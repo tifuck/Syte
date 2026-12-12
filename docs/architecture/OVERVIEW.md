@@ -95,6 +95,23 @@ stay platform-neutral (P1.2.4).
 The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
 JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
 
+Precise forms, fixed by P1.2.1 (crate docs have the details):
+
+- Every u64 (`event_id`, `ts_mono_ns`, the key's start time) is a decimal
+  JSON string, because JSON numbers above 2^53 lose precision in many
+  consumers. A pid is a JSON number.
+- `ts_wall` is nanoseconds since the Unix epoch as a decimal string;
+  its text form for display is RFC 3339 UTC.
+- `boot_id` changes whenever the agent starts, since the `event_id`
+  counter restarts then. `boot_id` and `host_id` are lowercase UUID
+  strings. `(boot_id, event_id)` identifies an event.
+- `ts_mono_ns` values compare only within one `boot_id`.
+- `kind` is derived from the payload, not set on its own. The list of kinds
+  and their names is `EventKind` in `crates/common/src/kind.rs`. A reader
+  that meets an unknown kind skips and counts that event.
+- `proc` is `null` for events without a process (for example
+  `usb.attach`).
+
 ## Service and clients (ADR-0016)
 
 - The agent is a systemd system service, enabled on install, started at
