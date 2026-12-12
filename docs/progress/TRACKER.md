@@ -81,7 +81,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P1.4 Agent daemon skeleton
 
 - [ ] P1.4.1 TOML config: defaults, validation, unknown-key errors. Needs: P0.2.1.
-- [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Needs: P1.2.4.
+- [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Implements `EventSink` over its queues and drives `Sensor` (P1.2.4): decides stop latency, sensor restart, where events are stamped, and how queue evictions are counted per sensor. Needs: P1.2.4.
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Also reports or refuses a start outside the initial time namespace, where process keys stop matching (from P1.3.3). Needs: P1.1.2.
 - [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Follows the P1.2.3 protocol decisions (OVERVIEW.md, local IPC); maps the store's alert sequence to the opaque list cursor (the protocol lists oldest first, the store newest first); escapes control characters when `ctl` prints text. Needs: P1.2.3, P1.4.2.
 - [x] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. → [task](tasks/P1.4.5.md) (done 2026-12-12)
@@ -190,8 +190,8 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P4.1 Control
 
 - [ ] P4.1.1 Modes off, audit, protect; global and per rule; default audit (ADR-0006). Needs: P3.2.1.
-- [ ] P4.1.2 Guards: critical-process list, self, active operator SSH sessions, allowlist, package-owned file protection, rate limits, dry run. Needs: P4.1.1, P3.2.3, P2.4.2, P3.4.3.
-- [ ] P4.1.3 Action audit records. Needs: P4.1.1.
+- [ ] P4.1.2 Guards: critical-process list, self, active operator SSH sessions, allowlist, package-owned file protection, rate limits, dry run. Defines the policy-private approval type executors accept (P1.2.4 boundary). Needs: P4.1.1, P3.2.3, P2.4.2, P3.4.3.
+- [ ] P4.1.3 Action audit records. Decides the audit `action` column form: bare action names from `ActionKind` or a dotted name as SCHEMA.md says (from P1.2.4). Needs: P4.1.1.
 
 ### P4.2 Process and file actions
 
