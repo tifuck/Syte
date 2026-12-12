@@ -904,9 +904,10 @@ top-level `event` or `match`.
   absent is not counted.
 - After firing, the group is cleared; the next alert needs `count` fresh
   events. Further alerts for the same group merge by dedupe (8.3).
-- Bounded memory: a group holds at most `count` entries: event times, or
-  for `distinct` a 64-bit keyed hash of each value with its last time (a
-  repeated value refreshes its time). Hash collisions can only undercount.
+- Bounded memory: a group holds at most `count` entries. An entry is the
+  event's time and event id (for evidence, 8.2), plus for `distinct` a
+  64-bit keyed hash of the value; a repeated value refreshes its entry.
+  Hash collisions can only undercount.
 - Expiry: entries older than the window are dropped; an empty group is
   removed.
 
@@ -933,6 +934,331 @@ silently (PLAN.md: no unbounded queues).
   an attacker who floods a rule's first step to push out a real partial
   also raises the health signal.
 - Worst case at these bounds: 16384 partials of under 1 KiB each and 4096
-  groups of at most 256 entries of 16 bytes, about 32 MiB in total, inside
+  groups of at most 256 entries of 24 bytes, about 40 MiB in total, inside
   the memory budget (PLAN.md section 8); typical use is far below. The
   engine config may lower the bounds, not raise them.
+
+## 8. Alerts
+
+### 8.1 From rule to alert
+
+A match produces one `alert.raise` event. Its process is the acting
+process of the matching event: for a sequence, of the last step's event;
+for a threshold, of the event that reached `count`.
+
+| `Alert` field | Value |
+|---|---|
+| `Alert.rule_id` | `id` |
+| `Alert.title` | `title`, as written |
+| `Alert.category` | `category` |
+| `Alert.severity` | the override's `severity` (9.4), else `severity` |
+| `Alert.confidence` | `confidence` |
+| `Alert.attack` | `attack` |
+| `Alert.count` | 1; dedupe (8.3) raises it |
+| `Alert.evidence` | 8.2 |
+
+### 8.2 Evidence
+
+| `Evidence` field | Single-event | Sequence | Threshold |
+|---|---|---|---|
+| `Evidence.events` | the event | one event per step, in step order | the group's events, newest first, at most 32 (with `distinct`: the newest event per value) |
+| `Evidence.processes` | the chain from the session leader (or the oldest known ancestor) down to the alert's process, at most 16 | same, for the last step's process | same, for the last event's process |
+| `Evidence.user` | auth kinds: `auth.user`; others: the alert process's real uid, with the account name when known | same, last step | same, last event |
+| `Evidence.login_ip` | auth kinds: `auth.source`; others: `process.login_ip` | same, last step | same, last event |
+| `Evidence.files` | file kinds: `file.path` and `file.id`; `process.exec`: `process.exe` and `process.exe_id`; module and kexec loads: their path and id | the files of every step, without duplicates | the files of the events in `events` |
+| `Evidence.connections` | `net.connect`, `net.accept`, `net.listen`, `net.close`: the `Connection` | the connections of every step | the connections of the events in `events` |
+
+Lists are cut at the `limits.rs` bounds (`ALERT_EVENTS_MAX`,
+`ALERT_PROCESSES_MAX`, `ALERT_FILES_MAX`, `ALERT_CONNECTIONS_MAX`) and
+flagged truncated. To fill `events` for thresholds, each threshold entry
+keeps the event id with its time (7.6). The store keeps the full cited
+events and tree (OVERVIEW.md).
+
+### 8.3 Dedupe key
+
+DETECTION.md: "same rule + same process key + same object within a window
+is one alert with a count". The window and the merge are P3.2.1; this
+table fixes the object per kind.
+
+| Kinds | Object |
+|---|---|
+| `process.exec` | `process.exe_id`, else `process.exe` |
+| `process.ptrace`, `process.vm_write` | `target.key` |
+| `process.cred_change` | `cred.new.euid` |
+| `process.rename` | `rename.new` |
+| `process.memfd_create` | `memfd.name` |
+| `process.fork`, `process.exit` | none |
+| file kinds | `file.id`, else `file.path` |
+| `net.connect`, `net.accept`, `net.close` | `net.remote.ip` and `net.remote.port` |
+| `net.listen` | `net.local.port` |
+| `net.raw_socket` | `net.raw.family` and `net.raw.protocol` |
+| `net.promisc` | `net.promisc.interface` |
+| auth kinds | `auth.source` and `auth.user.name` |
+| `kernel.module_load`, `kernel.module_unload` | `kernel.module.name` |
+| `kernel.bpf_load` | `kernel.bpf.name`, else `kernel.bpf.prog_type` |
+| `kernel.kexec_load` | `kernel.kexec.id`, else `kernel.kexec.path` |
+| `kernel.mount` | `kernel.mount.target` |
+
+- Single-event rule: (rule id, process key, object of the event).
+- Sequence: (rule id, process key and object of the last step's event).
+- Threshold: (rule id, the `by` values). The process varies between the
+  events of a group (one `sshd` per connection), so it is not part of the
+  key.
+- An absent part of the object is left out of the key.
+
+### 8.4 No templating
+
+Titles and descriptions are fixed text in v1. Event values reach outputs
+only through evidence, which is bounded and redacted for remote outputs
+(OVERVIEW.md, outputs). A templating feature, if ever needed, is a format
+revision.
+
+## 9. Response, modes and overrides
+
+### 9.1 Actions
+
+`response` is a list of action maps, at most 4, each action at most once.
+The names are stable and map to RESPONSE.md, actions.
+
+| Action | RESPONSE.md | `target` (default first) | Parameters |
+|---|---|---|---|
+| `kill` | Kill process | `process` | `tree`: bool, default `false` (the process and its descendants) |
+| `suspend` | Suspend process | `process` | `tree`: bool, default `false` |
+| `quarantine` | Quarantine file | `file` on file kinds, else `exe` | none |
+| `block_exec` | Block execution | `file` on file kinds, else `exe` | none |
+| `block_ip` | Block IP | `net.remote.ip` on net kinds, `auth.source` on auth kinds, or `process.login_ip` | `expiry`: duration 1m to 30d (units of 7.3 plus `d`), default `1h` |
+| `isolate` | Isolate host (v1) | none | reserved: an error until P6.7.4 |
+
+- `process` is the acting process of the selected event; `file` is its
+  `file.id` and `file.path`; `exe` is `process.exe_id` and `process.exe`.
+- In a sequence, `step: <alias>` selects the step whose event supplies
+  the target; the default is the last step. In a threshold the event is
+  the one that reached `count`.
+- The parser checks that the target exists on the selected event's kinds.
+- Example: `response: [{action: block_ip, target: auth.source, expiry: 1h}]`.
+
+### 9.2 When actions run
+
+Actions run only when all six conditions of RESPONSE.md hold. The format
+supplies the first three; the engine checks the rest at run time.
+
+1. The effective mode (9.3) is `protect`.
+2. The alert's confidence is at least the rule's `min_confidence`
+   (default `high`; lowered only by an override, 9.4).
+3. The category is eligible (`pua` and `anomaly` are not, by default;
+   engine config).
+4. to 6. No allowlist entry matches, the target passes the
+   critical-process guard, and the action rate limit holds (P4.1.2).
+
+ADR-0006, no automatic kill in the built-in pack: `kill` in a rule from a
+pack source (packaged or updated) is a load error (R034). Only an operator
+can add it, in a local override's `response` or in a local rule. The other
+actions may appear in pack rules: they run only in `protect` mode, which
+no rule can turn on by itself.
+
+### 9.3 Modes
+
+Modes are operator data, never rule content: a pack must not be able to
+raise its own mode (ADR-0006: `audit` by default for every rule). A rule
+document has no `mode` key (R035). The effective mode of a rule is:
+
+1. the `mode` of a local override naming the rule, if any;
+2. else `off` for `status: disabled` or `deprecated`;
+3. else, for `status: experimental`, the global mode capped at `audit`;
+4. else the global mode (`agent.toml`, default `audit`).
+
+A rule with effective mode `off` is not evaluated and keeps no state.
+
+### 9.4 Override documents
+
+A local file in `rules.d` can change a pack or local rule without copying
+it. An override document has these keys; any other key is an error.
+
+| Key | Type | Required | Meaning |
+|---|---|---|---|
+| `format` | integer | yes | `1` |
+| `override` | text | yes | the id of the rule to change |
+| `mode` | enum | no | `off`, `audit`, `protect` |
+| `severity` | enum | no | replaces the rule's severity |
+| `min_confidence` | enum | no | `low`, `medium`, `high`: RESPONSE.md condition 2 |
+| `response` | list | no | replaces the rule's `response`; may contain `kill` |
+| `comment` | text | no | why, up to 512 bytes (shown by `ctl`) |
+
+```yaml
+format: 1
+override: LNX-PERSIST-0004
+mode: protect
+min_confidence: medium
+comment: change ticket 42
+```
+
+- At least one of `mode`, `severity`, `min_confidence`, `response` must be
+  present.
+- At most one override per rule id across all local files. A second one is
+  an error (R036) and its file is skipped.
+- An override naming an unknown id is a warning (W003), not an error: a
+  pack update may retire a rule, and that must not break local config.
+- `mode: off` is the per-rule disable of DETECTION.md and P3.5.6.
+- Boundary with P3.5.6: this document fixes the override shape. P3.5.6
+  owns the pack manifest and version, the `ctl` commands that write
+  override files, and rollback. Allowlists are P3.2.3.
+
+## 10. Limits
+
+The parser enforces every limit and reports the limit's name when one is
+exceeded (R005, R027, R037). The numbers fit the catalog (Appendix A) with
+margin; the largest expected rules are the data-stealer path lists (about
+100 globs) and the recon command list (about 40 names). A format revision
+can raise them.
+
+| Limit | Value | Reason |
+|---|---|---|
+| Rule file size | 1 MiB | a pack rule is a few KiB; bounds parser memory |
+| Documents per file | 256 (packs: 1) | local files group overrides |
+| Collection nesting | 16 | deepest valid rule is about 10 |
+| Scalar length | 8192 bytes | longest field value is a command line (8192) |
+| Rules per pack | 4096 | catalog v1 is about 150 rules |
+| Local rules plus overrides | 4096 | same order as a pack |
+| Loaded rules in total | 8192 | bounds compile time and dispatch tables |
+| `id` | 46 bytes | `LOCAL-` plus 40 |
+| `title`, `description` | 256, 4096 bytes | `TITLE_MAX_BYTES`; readable text |
+| `false_positives`, `references` | 16 and 8 entries of 512 bytes | prose, not data |
+| `attack` | 16 | `ALERT_ATTACK_MAX` |
+| Field conditions per rule (all steps) | 64 | catalog rules use under 10 |
+| Combinator depth | 4 | readable conditions; bounded recursion |
+| Values in one list | 256 | long lists belong in IOC lists |
+| Text patterns per rule | 512 | before `~` expansion |
+| Globs per rule | 256 | data-stealer lists |
+| Regexes per rule | 32 | regex is the costly operator |
+| Regex pattern length | 1024 bytes | readable; bounds compile time |
+| Compiled size per regex | 256 KiB (`size_limit`) | rejects patterns with huge automata |
+| Compiled regex size, all rules | 32 MiB | memory budget (PLAN.md section 8) |
+| Literal pattern bytes after `~` expansion, all rules | 16 MiB | Aho-Corasick and glob set memory |
+| Home directories in `~` expansion | 4096 | 5.6 |
+| Sequence steps | 2 to 8 | catalog needs 2 or 3 |
+| `by` fields | 0 to 4 | state key size |
+| References per step | 4 | partial identity size |
+| Window | 1s to 1h | state lifetime; brute force at one try a minute still fits |
+| Threshold `count` | 2 to 256 | entries kept per group |
+| Actions per rule | 4 | one per kind of target |
+| `block_ip` `expiry` | 1m to 30d | blocks always expire |
+| State | 7.7 | bounded memory |
+
+## 11. Validation and versioning
+
+### 11.1 Reports
+
+Each finding carries the file path, line and column, the rule id when
+known, the key path (for example `sequence.steps[1].match.process.exe_id`),
+a code from 11.2 and a message. The parser keeps going after an error to
+report up to 100 findings per file, but any error makes the document
+invalid. Messages never echo more than 64 bytes of the offending value.
+
+### 11.2 Codes
+
+Errors:
+
+| Code | Condition |
+|---|---|
+| R001 | file unreadable, over the size limit, not UTF-8, has a BOM or a control character |
+| R002 | YAML syntax error |
+| R003 | forbidden YAML feature: anchor, alias, tag, merge key, directive, complex key, null value |
+| R004 | duplicate key |
+| R005 | nesting, scalar length or documents per file over the limit |
+| R006 | empty document; a document with neither or both of `id` and `override` |
+| R007 | `format` missing or not an integer |
+| R008 | `format` not supported (newer than this parser, or not `1`) |
+| R009 | unknown key in a rule, sequence, step, threshold, action, override or operator map |
+| R010 | required key missing |
+| R011 | wrong YAML type for a key |
+| R012 | value not allowed: enum name, length, count, empty list |
+| R013 | malformed id; `LNX-` id outside a pack or `LOCAL-` id in a pack; pack file stem or directory does not match the id |
+| R014 | duplicate id across the loaded sources |
+| R015 | malformed or duplicate ATT&CK id |
+| R016 | not exactly one of `event`, `sequence`, `threshold`; top-level `match` beside `sequence` or `threshold` |
+| R017 | unknown event kind, `alert.raise`, or a kind listed twice |
+| R018 | unknown field name |
+| R019 | reserved field not available in this agent build (4.13) |
+| R020 | field defined for none of the kinds of its rule or step |
+| R021 | operator not valid for the field's class; `nocase` alone or with `regex`; `ref` outside a sequence |
+| R022 | bad literal: integer form or width, address, CIDR with host bits, pattern longer than the field limit |
+| R023 | bad glob: `**` placement, set, brace, escape, `path` glob not starting with `/` or `~` |
+| R024 | `~user` in a path pattern |
+| R025 | bad regex: syntax (including look-around and backreferences), length, compiled size |
+| R026 | combinator with an empty list or map, or nested deeper than 4 |
+| R027 | per-rule limit exceeded (10) |
+| R028 | sequence step count; alias syntax, reserved alias, duplicate alias |
+| R029 | `ref`: unknown or later alias, field not on that step's kinds, class mismatch or not allowed, more than 4 |
+| R030 | `by`: field not on every kind, class not allowed, more than 4 |
+| R031 | duration syntax or range |
+| R032 | threshold `count` range; `distinct` field class or not on the kinds |
+| R033 | `response`: unknown or repeated action, bad parameter, target not on the kinds, `isolate` before P6.7.4 |
+| R034 | `kill` in a rule from a pack source |
+| R035 | `mode` key in a rule document |
+| R036 | override without a change key, or a second override for one id |
+| R037 | global limit exceeded: rules per pack, loaded rules, compiled regex size, literal pattern bytes |
+
+Warnings (the document still loads):
+
+| Code | Condition |
+|---|---|
+| W001 | symlink or unexpected file skipped (2.3) |
+| W002 | field defined for some but not all kinds of its rule or step (absent on the others) |
+| W003 | override names an unknown rule id |
+| W004 | override names a `deprecated` rule (it stays off) |
+
+### 11.3 Failure policy
+
+- Pack sources load all or nothing. One invalid rule fails the whole pack.
+  Why: a pack is tested and signed as a unit, so an invalid rule means
+  corruption or a version mismatch, and loading the rest would hide a
+  detection gap. An updated pack that fails is rolled back to the previous
+  one (P6.7.3). A packaged pack that fails at startup loads no pack rules
+  and raises a critical health alert.
+- Local files load per file: an invalid file is skipped with all its
+  documents and raises a health alert; other files and the pack still
+  load. Why: a typo in a local override must not disable the pack. A
+  skipped override can only make the agent detect more or act less.
+- Reload (SIGHUP, `ctl`): the new rule set is compiled completely before
+  it replaces the running one. If the new pack fails, the running set
+  stays. `ctl config check` (P1.4.6) runs the same validation without
+  loading.
+
+### 11.4 Format versions
+
+- Every document declares `format`. This parser accepts exactly `1`.
+- A newer `format` is error R008: in a pack the pack fails (the pack
+  manifest's minimum agent version, ADR-0012, should prevent this); in
+  `rules.d` the file is skipped.
+- Any change a v1 parser would reject or read differently (a new key,
+  operator, combinator or semantics) is a new format version. New event
+  kinds and the activation of reserved fields are not: they come with an
+  agent release and its field table, and packs that use them declare the
+  minimum agent version.
+- A later parser either reads `format: 1` documents with exactly these
+  semantics or rejects them with R008; it never reinterprets them.
+
+## 12. Dispatch and cost
+
+So that rule authors know what is cheap:
+
+- Rules are indexed by event kind. An event visits only the rules of its
+  kind; a rule that lists several kinds is entered in several buckets.
+  There is no wildcard kind.
+- For each kind and field, the literal patterns of all rules are compiled
+  together: `eq` into hash sets, `prefix`, `suffix` and `contains` into
+  Aho-Corasick automata, `glob` and `regex` into a `RegexSet`. One pass per
+  field gives the conditions that hold, for all rules at once.
+- Fields cost by tier: (1) envelope, snapshot and payload fields: direct
+  reads; (2) tree fields: exec facts on non-exec kinds, `process.parent.*`
+  and `target.*` (one lookup), `process.ancestors.*` (up to 16 lookups);
+  (3) engine signals (4.13): read if present, never awaited; (4) sequence
+  and threshold state. The evaluator tests tier 1 conditions first and
+  goes further only while the rule can still match; state changes only
+  after a step's condition is true.
+- Authors should give every rule a cheap, selective tier 1 condition
+  (`process.exe`, `process.name`, `file.path`), prefer `prefix` and `glob`
+  to `regex`, and use lists rather than regex alternation.
+- No scripting and no user-defined functions (ADR-0004).
+- Budget: rule work per event must fit the p99 sensor-to-alert latency of
+  100 ms (PLAN.md section 8); P3.1.3 measures it with the full pack.
