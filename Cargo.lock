@@ -25,6 +25,10 @@ dependencies = [
 [[package]]
 name = "antimalware-ctl"
 version = "0.0.0"
+dependencies = [
+ "antimalware-common",
+ "serde_json",
+]
 
 [[package]]
 name = "antimalware-engine"
