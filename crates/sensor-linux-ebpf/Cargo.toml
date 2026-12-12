@@ -1,0 +1,14 @@
+# Placeholder until P1.1.1 makes it a no_std aya-ebpf crate for the BPF
+# target. Today it is an empty host library so the workspace builds; it is a
+# member but not a default member, as in the aya template.
+[package]
+name = "antimalware-sensor-linux-ebpf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# ADR-0009: kernel-side code is dual MIT and GPL-2.0.
+license = "MIT OR GPL-2.0-only"
+
+[lints]
+workspace = true

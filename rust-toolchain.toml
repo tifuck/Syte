@@ -1,0 +1,5 @@
+# Exact version for reproducible builds. Update it in its own commit.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
