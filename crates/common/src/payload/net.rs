@@ -71,7 +71,7 @@ pub enum SocketFamily {
     Inet,
     /// A raw IPv6 socket.
     Inet6,
-    /// A packet socket (link layer, `AF_PACKET`).
+    /// A packet socket (link layer, `AF_PACKET`; Linux-only).
     Packet,
 }
 

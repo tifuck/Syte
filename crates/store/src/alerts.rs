@@ -1,9 +1,9 @@
 //! Alerts with the events they cite.
 
-use antimalware_common::{Alert, Event, EventKey, EventPayload, Severity, User, WallTime};
+use antimalware_common::{Alert, Event, EventKey, Severity, User, WallTime};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::sql::{category_name, confidence_rank, severity_rank, u64_from_sql, u64_to_sql};
+use crate::sql::{confidence_rank, severity_rank, u64_from_sql, u64_to_sql};
 use crate::{Error, Result, Store};
 
 /// Most alerts one [`Store::list_alerts`] call returns.
@@ -94,10 +94,7 @@ impl StoredAlert {
     /// The alert payload. Always `Some` for alerts the store returns: it
     /// stores and returns only `alert.raise` events.
     pub fn alert(&self) -> Option<&Alert> {
-        match &self.event.payload {
-            EventPayload::AlertRaise(alert) => Some(alert),
-            _ => None,
-        }
+        self.event.alert()
     }
 }
 
@@ -178,7 +175,7 @@ impl AlertRow {
 
     fn decode(self) -> Result<StoredAlert> {
         let event = decode_event(&self.event, "alerts.event")?;
-        if !matches!(event.payload, EventPayload::AlertRaise(_)) {
+        if event.alert().is_none() {
             return Err(Error::Malformed("alerts.event"));
         }
         let acknowledged = match (self.acked_at, self.acked_by) {
@@ -243,7 +240,7 @@ impl Store {
     /// cannot store an alert twice. Dedupe (P3.2.1) raises the count of an
     /// existing alert through its own update, not through this call.
     pub fn store_alert(&mut self, alert: &Event, events: &[Event]) -> Result<AlertSeq> {
-        let EventPayload::AlertRaise(payload) = &alert.payload else {
+        let Some(payload) = alert.alert() else {
             return Err(Error::NotAnAlert);
         };
         let key = alert.key();
@@ -273,7 +270,7 @@ impl Store {
             u64_to_sql(key.event_id.get()),
             payload.rule_id.as_bytes(),
             payload.title.as_bytes(),
-            category_name(payload.category),
+            payload.category.as_str(),
             severity_rank(payload.severity),
             confidence_rank(payload.confidence),
             i64::from(payload.count.get()),

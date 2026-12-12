@@ -18,8 +18,16 @@ use crate::{NameText, ParseError, wire};
 /// On Linux the volume is the device number and the object the inode
 /// number; on Windows they will be the volume serial number and the 128-bit
 /// file id. The value is opaque: compare and hash it, do not interpret it.
-/// Two file ids only match when every source on the host encodes the volume
-/// the same way; which encoding that is belongs to the sensors.
+/// Rules, the store and the response side use it as it is, on every
+/// platform.
+///
+/// Equality and hashing are those of the pair: two ids are equal exactly
+/// when volume and object are. So the same file has the same id only when
+/// every sensor on the host encodes the volume the same way. That encoding
+/// is a contract of each platform's sensors, written in that platform's
+/// sensor design: Linux in LINUX-SENSORS.md (P2.1.1 fixes it; fanotify,
+/// eBPF and `stat` report the device differently), Windows with P8.1.2 and
+/// macOS with P9.1.3. Ids of different platforms never meet on one host.
 ///
 /// Text and wire form: `"<volume>:<object>"`, both canonical decimals, for
 /// example `"2049:1234567"`.
@@ -33,6 +41,16 @@ impl FileId {
     /// Builds a file id from a volume and an object number.
     pub const fn new(volume: u64, object: u128) -> Self {
         Self { volume, object }
+    }
+
+    /// Builds a file id from a device number and a 64-bit inode number, as
+    /// POSIX sensors read them. The device must be in the platform's shared
+    /// volume encoding (see the type docs).
+    pub const fn from_dev_inode(dev: u64, inode: u64) -> Self {
+        Self {
+            volume: dev,
+            object: inode as u128,
+        }
     }
 
     /// The volume part.
@@ -137,6 +155,21 @@ account_id! {
     UserId, uid, from_uid
 }
 
+impl UserId {
+    /// Whether this is the platform's superuser, the account permission
+    /// checks do not apply to: uid 0 on Linux and macOS. Windows ids (P8)
+    /// will map LocalSystem (`S-1-5-18`) here. Membership in an
+    /// administrators group is a property of a process or token, not of a
+    /// user id, and is not covered.
+    ///
+    /// A method on the id rather than a flag a sensor sets, so it holds for
+    /// an id anywhere (a process user, a file owner, a login, a decoded
+    /// event) without a wire field, and the engine never parses a uid.
+    pub const fn is_superuser(self) -> bool {
+        self.0 == 0
+    }
+}
+
 account_id! {
     /// Identifies a group on the host. Opaque: a POSIX gid today, a Windows
     /// SID later (P8).
@@ -178,6 +211,11 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<FileId>(r#""2049:1234567""#).unwrap(),
             id
+        );
+        assert_eq!(FileId::from_dev_inode(2049, 1_234_567), id);
+        assert_eq!(
+            FileId::from_dev_inode(u64::MAX, u64::MAX).object(),
+            u128::from(u64::MAX)
         );
         let max = FileId::new(u64::MAX, u128::MAX);
         assert_eq!(max.to_string().parse::<FileId>(), Ok(max));
@@ -230,6 +268,14 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<UserId>("1000").is_err());
+    }
+
+    #[test]
+    fn only_uid_0_is_the_superuser() {
+        assert!(UserId::from_uid(0).is_superuser());
+        for uid in [1, 1000, 65_534, u32::MAX] {
+            assert!(!UserId::from_uid(uid).is_superuser(), "{uid}");
+        }
     }
 
     #[test]

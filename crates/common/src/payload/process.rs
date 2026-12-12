@@ -50,18 +50,20 @@ pub struct ProcessSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creds: Option<Credentials>,
     /// The kernel session id (the session leader's pid on Linux). Not the
-    /// login session id of auth events.
+    /// login session id of auth events. POSIX-scoped: other platforms leave
+    /// it empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<u32>,
-    /// The controlling terminal name, for example `pts/0`.
+    /// The controlling terminal name, for example `pts/0`. POSIX-scoped:
+    /// other platforms leave it empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tty: Option<NameText>,
     /// The remote address of the login session the process descends from,
     /// for example the SSH client (P2.4.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_ip: Option<IpAddr>,
-    /// The Linux cgroup id (cgroup v2 inode number). Wire form: a decimal
-    /// string.
+    /// The Linux cgroup id (cgroup v2 inode number). Linux-only: other
+    /// platforms leave it empty. Wire form: a decimal string.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -73,10 +75,23 @@ pub struct ProcessSnapshot {
     pub container: Option<Container>,
 }
 
+impl ProcessSnapshot {
+    /// The account the process acts as, for rules and the response side,
+    /// which must not read platform credentials: the effective uid of
+    /// [`creds`](ProcessSnapshot::creds) on Linux (and macOS, P9). A
+    /// platform without POSIX credentials (Windows, P8, the token user)
+    /// adds an optional field and this method reads it; callers do not
+    /// change.
+    pub fn effective_user(&self) -> Option<UserId> {
+        self.creds.map(|creds| creds.euid)
+    }
+}
+
 /// A POSIX credential set: real, effective, saved and file-system ids.
 ///
 /// POSIX-specific (the file-system ids are Linux-only); platforms without
-/// it leave [`ProcessSnapshot::creds`] empty.
+/// it leave [`ProcessSnapshot::creds`] empty. Read the process user through
+/// [`ProcessSnapshot::effective_user`].
 ///
 /// Wire form: `{"uid":..,"euid":..,"suid":..,"fsuid":..,"gid":..,"egid":..,
 /// "sgid":..,"fsgid":..}`, each a [`UserId`] or [`GroupId`] string; all
@@ -171,6 +186,9 @@ pub struct Exec {
 /// The environment variables of an exec that rules check (library
 /// preloading and `PATH` hijacking). Each is absent when not set.
 ///
+/// Linux-scoped: the `LD_` variables are the ELF loader's. Other platforms'
+/// loader variables would be new optional fields.
+///
 /// Wire form: `{"ld_preload":<Text>,"ld_library_path":<Text>,"path":<Text>}`
 /// with unset variables omitted (`{}` when none is set).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,8 +242,9 @@ pub enum StdioKind {
 
 /// How an executable that is not a regular file on disk was run.
 ///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
+/// The values name Linux mechanisms; another platform's mechanism would be
+/// a new value. Wire form: the lowercase name. Closed set: an unknown name
+/// is a decode error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fileless {
@@ -255,7 +274,7 @@ pub struct Exit {
     /// The exit code of a process that exited on its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<u32>,
-    /// The signal number that ended the process.
+    /// The signal number that ended the process. POSIX-only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<u32>,
 }
@@ -373,6 +392,19 @@ mod tests {
         ]
         .concat();
         check(&snapshot, &json);
+    }
+
+    #[test]
+    fn effective_user_is_the_effective_uid() {
+        assert_eq!(ProcessSnapshot::default().effective_user(), None);
+        let mut ids = creds(1000);
+        ids.euid = UserId::from_uid(0);
+        let snapshot = ProcessSnapshot {
+            creds: Some(ids),
+            ..ProcessSnapshot::default()
+        };
+        assert_eq!(snapshot.effective_user(), Some(UserId::from_uid(0)));
+        assert!(snapshot.effective_user().is_some_and(UserId::is_superuser));
     }
 
     #[test]

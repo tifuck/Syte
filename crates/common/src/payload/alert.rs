@@ -12,65 +12,70 @@ use crate::limits::{
     ALERT_ATTACK_MAX, ALERT_CONNECTIONS_MAX, ALERT_EVENTS_MAX, ALERT_FILES_MAX, ALERT_PROCESSES_MAX,
 };
 use crate::{
-    Argv, Connection, EventKey, FileId, List, NameText, ParseError, PathText, ProcessKey,
-    ProcessSnapshot, Sha256, TitleText, User, wire,
+    Argv, BinaryProvenance, Connection, EventKey, FileId, List, NameText, ParseError, PathText,
+    ProcessKey, ProcessSnapshot, Sha256, TitleText, User, wire,
 };
 
-/// How bad an alert is. Ordered: `Info < Low < Medium < High < Critical`.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    /// Informational; no action needed.
-    Info,
-    /// Low.
-    Low,
-    /// Medium.
-    Medium,
-    /// High.
-    High,
-    /// Critical.
-    Critical,
+closed_enum! {
+    /// How bad an alert is. Ordered: `Info < Low < Medium < High < Critical`,
+    /// which is the declaration order and the order of [`Severity::ALL`].
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a decode
+    /// error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    Severity {
+        /// Informational; no action needed.
+        Info => "info",
+        /// Low.
+        Low => "low",
+        /// Medium.
+        Medium => "medium",
+        /// High.
+        High => "high",
+        /// Critical.
+        Critical => "critical",
+    }
 }
 
-/// How sure the rule is that the alert is a true positive. Ordered:
-/// `Low < Medium < High`. Automatic response needs `High` by default
-/// (RESPONSE.md).
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Confidence {
-    /// Low.
-    Low,
-    /// Medium.
-    Medium,
-    /// High.
-    High,
+closed_enum! {
+    /// How sure the rule is that the alert is a true positive. Ordered:
+    /// `Low < Medium < High`, which is the declaration order and the order
+    /// of [`Confidence::ALL`]. Automatic response needs `High` by default
+    /// (RESPONSE.md).
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a decode
+    /// error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    Confidence {
+        /// Low.
+        Low => "low",
+        /// Medium.
+        Medium => "medium",
+        /// High.
+        High => "high",
+    }
 }
 
-/// What kind of finding an alert is. No order.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error. `pua` is a v1 category (P6.5.4) defined now, so that older
-/// readers do not reject those alerts later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Category {
-    /// Known bad content (IOC hash, YARA rule).
-    Malware,
-    /// Suspicious behavior (behavior rules).
-    Behavior,
-    /// A change to a watched file or system state (FIM, package
-    /// verification).
-    Integrity,
-    /// Something new or unusual (first-seen, provenance).
-    Anomaly,
-    /// Potentially unwanted software and hacktools (v1, P6.5.4).
-    Pua,
+closed_enum! {
+    /// What kind of finding an alert is. No order.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a decode
+    /// error. `pua` is a v1 category (P6.5.4) defined now, so that older
+    /// readers do not reject those alerts later.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    Category {
+        /// Known bad content (IOC hash, YARA rule).
+        Malware => "malware",
+        /// Suspicious behavior (behavior rules).
+        Behavior => "behavior",
+        /// A change to a watched file or system state (FIM, package
+        /// verification).
+        Integrity => "integrity",
+        /// Something new or unusual (first-seen, provenance).
+        Anomaly => "anomaly",
+        /// Potentially unwanted software and hacktools (v1, P6.5.4).
+        Pua => "pua",
+    }
 }
 
 /// A MITRE ATT&CK technique id: `T` and four digits, optionally `.` and a
@@ -192,7 +197,8 @@ pub struct Alert {
 
 /// What an alert cites (DETECTION.md, alert model: event ids, the process
 /// tree from the session leader down, user and login origin, files,
-/// connections). Every list is bounded; binary provenance joins in P1.2.4.
+/// connections). Every list is bounded; binary provenance is on each
+/// process.
 ///
 /// Wire form: `{"events":[<EventKey>,...],"processes":[...],"user":<User>,
 /// "login_ip":"<ip>","files":[...],"connections":[<Connection>,...]}`.
@@ -221,11 +227,12 @@ pub struct Evidence {
     pub connections: List<Connection, ALERT_CONNECTIONS_MAX>,
 }
 
-/// One process in an alert's evidence: its key, its snapshot and its command
-/// line, as the process tree knew them.
+/// One process in an alert's evidence: its key, its snapshot, its command
+/// line and its binary provenance, as the process tree knew them.
 ///
 /// Wire form: `{"key":<ProcessKey>,"snapshot":<ProcessSnapshot>,
-/// "argv":<Argv>}`; `key` required, the others omitted when not known.
+/// "argv":<Argv>,"provenance":<BinaryProvenance>}`; `key` required, the
+/// others omitted when not known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessEvidence {
     /// The process.
@@ -240,6 +247,9 @@ pub struct ProcessEvidence {
     /// Its command line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub argv: Option<Argv>,
+    /// Where its executable comes from (P3.6.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<BinaryProvenance>,
 }
 
 /// One file in an alert's evidence.
@@ -275,7 +285,10 @@ pub(crate) mod tests {
             (Severity::High, "high"),
             (Severity::Critical, "critical"),
         ];
+        assert_eq!(Severity::ALL, severities.map(|(value, _)| value));
         for (value, name) in severities {
+            assert_eq!(value.as_str(), name);
+            assert_eq!(Severity::from_name(name), Ok(value));
             let json = format!("\"{name}\"");
             assert_eq!(serde_json::to_string(&value).unwrap(), json);
             assert_eq!(serde_json::from_str::<Severity>(&json).unwrap(), value);
@@ -287,25 +300,33 @@ pub(crate) mod tests {
             (Confidence::Medium, "medium"),
             (Confidence::High, "high"),
         ];
+        assert_eq!(Confidence::ALL, confidences.map(|(value, _)| value));
         for (value, name) in confidences {
+            assert_eq!(value.as_str(), name);
+            assert_eq!(Confidence::from_name(name), Ok(value));
             let json = format!("\"{name}\"");
             assert_eq!(serde_json::to_string(&value).unwrap(), json);
             assert_eq!(serde_json::from_str::<Confidence>(&json).unwrap(), value);
         }
         assert!(confidences.windows(2).all(|w| w[0].0 < w[1].0));
 
-        for (value, name) in [
+        let categories = [
             (Category::Malware, "malware"),
             (Category::Behavior, "behavior"),
             (Category::Integrity, "integrity"),
             (Category::Anomaly, "anomaly"),
             (Category::Pua, "pua"),
-        ] {
+        ];
+        assert_eq!(Category::ALL, categories.map(|(value, _)| value));
+        for (value, name) in categories {
+            assert_eq!(value.as_str(), name);
+            assert_eq!(value.to_string(), name);
+            assert_eq!(Category::from_name(name), Ok(value));
             let json = format!("\"{name}\"");
             assert_eq!(serde_json::to_string(&value).unwrap(), json);
             assert_eq!(serde_json::from_str::<Category>(&json).unwrap(), value);
         }
-        for bad in [r#""High""#, r#""severe""#, "3", "null"] {
+        for bad in [r#""High""#, r#""severe""#, "3", "null", r#"{"high":null}"#] {
             assert!(serde_json::from_str::<Severity>(bad).is_err(), "{bad}");
             assert!(serde_json::from_str::<Confidence>(bad).is_err(), "{bad}");
             assert!(serde_json::from_str::<Category>(bad).is_err(), "{bad}");
@@ -391,6 +412,10 @@ pub(crate) mod tests {
                         ..ProcessSnapshot::default()
                     })),
                     argv: Some(Argv::from_args(["./x"])),
+                    provenance: Some(BinaryProvenance {
+                        label: crate::Provenance::Unknown,
+                        package: None,
+                    }),
                 }]),
                 user: None,
                 login_ip: Some("198.51.100.4".parse().unwrap()),
@@ -420,7 +445,8 @@ pub(crate) mod tests {
             &format!(r#"{{"boot_id":"{boot}","event_id":"1"}},"#),
             &format!(r#"{{"boot_id":"{boot}","event_id":"2"}}],"#),
             r#""processes":[{"key":{"pid":10,"start_ns":"11"},"snapshot":{"name":"x"},"#,
-            r#""argv":["./x"]}],"login_ip":"198.51.100.4","#,
+            r#""argv":["./x"],"provenance":{"label":"unknown"}}],"#,
+            r#""login_ip":"198.51.100.4","#,
             r#""files":[{"path":"/tmp/x","id":"1:2","sha256":""#,
             &"0".repeat(64),
             r#""}],"connections":[{"protocol":"tcp","remote":"203.0.113.9:80"}]}}"#,
@@ -515,6 +541,10 @@ pub(crate) mod tests {
             key: ProcessKey::new(u32::MAX, u64::MAX),
             snapshot: Some(Arc::clone(&snapshot)),
             argv: Some(argv.clone()),
+            provenance: Some(BinaryProvenance {
+                label: crate::Provenance::PackagedModified,
+                package: Some(bad_text::<NAME_MAX_BYTES>()),
+            }),
         }));
         alert.evidence.files = List::from_items((0..99).map(|_| FileEvidence {
             path: bad_text::<PATH_MAX_BYTES>(),

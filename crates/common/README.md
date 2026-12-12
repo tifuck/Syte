@@ -2,26 +2,39 @@
 
 Shared library: event envelope and payload types, process key, control-socket message types (JSON lines, versioned), configuration structs, ids, error types. No I/O. Core types are platform-neutral (opaque file and user ids) so later Windows and macOS sensors share the engine (P1.2.4).
 
-What exists (P1.2.1, P1.2.2, P1.2.3):
+What exists (P1.2.1 to P1.2.4):
 
 - `ids.rs`: `EventId`, `BootId`, `HostId`, `EventKey` (boot id plus event
   id, unique across restarts), `ProcessKey` (pid plus start time in ns)
   and `RequestId` (ties the agent's lines to a control request).
 - `time.rs`: `MonoTime` (ordering) and `WallTime` (display, RFC 3339 text).
-- `kind.rs`: `EventKind`, the list of event kinds and their dotted names
-  (`process.exec`, `file.write_close`, ...). One table defines both.
+- `kind.rs`: `EventKind`, the list of event kinds, their dotted names
+  (`process.exec`, `file.write_close`, ...) and their drop `Priority`.
+  One table defines all three.
 - `event.rs`: `Envelope<P>`, `ProcessRef` (key plus shared
   `ProcessSnapshot`) and the `Payload` trait. The kind comes from the
   payload, so the two cannot disagree.
 - `payload/`: `EventPayload` (one variant per kind, one table defines the
-  pairing) and `Event`; one module per domain: `process.rs` (snapshot,
-  exec, fork, exit, credential change, rename, ptrace, memfd), `file.rs`,
-  `net.rs`, `auth.rs`, `kernel.rs`, `alert.rs` (severity, confidence,
-  category, ATT&CK ids, evidence).
+  pairing) and `Event` (`Event::alert` reads an alert); one module per
+  domain: `process.rs` (snapshot, exec, fork, exit, credential change,
+  rename, ptrace, memfd), `file.rs`, `net.rs`, `auth.rs`, `kernel.rs`, `alert.rs` (severity, confidence,
+  category, each with `as_str` and `ALL`; ATT&CK ids, evidence).
 - `bounded.rs`: `Text` (paths, names, arguments: bounded, truncation flag,
   exact bytes with non-UTF-8 as hex), `Argv` and `List`.
 - `limits.rs`: every size limit, in one place.
-- `identity.rs`: opaque `FileId`, `UserId`, `GroupId` and `User`.
+- `identity.rs`: opaque `FileId`, `UserId` (with `is_superuser`),
+  `GroupId` and `User`.
+- `provenance.rs`: `Provenance` (the four labels) and
+  `BinaryProvenance` (label plus owning package), carried in alert
+  evidence.
+- `sensor.rs`: the sensor boundary. `Sensor` (object safe), `EventSink`
+  (non-blocking `try_send`), `SensorEvent` and `EventStamper` (the
+  pipeline adds the ids), `SensorCounters`, `StopSignal`,
+  `SensorContext`, `SensorError`. Drop priorities are in `kind.rs`.
+- `response.rs`: the response boundary. `Mode`, `ActionKind`, `Action`
+  and its targets, `Actor`, `ActionRequest`, `Guard`, `ActionOutcome`,
+  and `ActionExecutor`, which takes only the policy crate's `Approval`
+  type.
 - `error.rs`: `ParseError` and `LineError`.
 - `wire.rs`: serde helpers. Every `u64` is a decimal string on the wire.
 - `line.rs`: JSON lines. `SCHEMA_VERSION` (written as `v` on every
@@ -44,6 +57,6 @@ decoding).
 
 Status: envelope, ids, timestamps and kinds (P1.2.1); payload types and the
 process snapshot (P1.2.2); JSON lines with a schema version and the
-control-socket messages (P1.2.3). Next: platform-neutral boundaries
-(P1.2.4).
+control-socket messages (P1.2.3); platform-neutral boundaries: sensor and
+response traits, provenance, neutral identity helpers (P1.2.4).
 Design: docs/architecture/OVERVIEW.md

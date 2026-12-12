@@ -28,6 +28,24 @@
 //! hex). Files and users are named by the opaque [`FileId`], [`UserId`] and
 //! [`GroupId`], never by raw inode numbers or uids.
 //!
+//! # Platform scope
+//!
+//! Identities are platform-neutral: a process is a [`ProcessKey`], a file a
+//! [`FileId`], a user a [`UserId`] plus a display name. Rules, the store and
+//! the response side use only these: [`ProcessSnapshot::effective_user`]
+//! names the user a process acts as and [`UserId::is_superuser`] says
+//! whether that is the superuser, without reading platform credentials.
+//! Facts that exist on some platforms only are optional fields whose docs
+//! name their scope; a sensor of another platform leaves them empty:
+//!
+//! - POSIX: [`Credentials`] (the eight POSIX ids), the kernel session id
+//!   and tty of [`ProcessSnapshot`], the exit signal, the mode and group
+//!   of [`FileMeta`] (its size and times are on every platform).
+//! - Linux: [`Capabilities`], the cgroup id, the loader variables in
+//!   [`ExecEnv`], the [`Fileless`] values, [`SocketFamily::Packet`], and the
+//!   kinds `process.memfd_create`, `kernel.bpf_load` and
+//!   `kernel.kexec_load`.
+//!
 //! # Wire form (JSON)
 //!
 //! - Every `u64` (event id, nanosecond timestamps, process start time) is a
@@ -131,6 +149,9 @@ mod kind;
 pub mod limits;
 mod line;
 mod payload;
+mod provenance;
+mod response;
+mod sensor;
 mod time;
 mod wire;
 
@@ -145,7 +166,7 @@ pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey, RequestId};
-pub use kind::EventKind;
+pub use kind::{EventKind, Priority};
 pub use line::{
     Decoded, LineSplitter, SCHEMA_VERSION, SkipReason, Skipped, decode_event_line,
     encode_event_line,
@@ -160,4 +181,13 @@ pub use payload::{
     Protocol, RawSocket, Rename, SensitiveRead, Sha256, SocketFamily, Stdio, StdioKind,
 };
 pub use payload::{Event, EventPayload};
+pub use provenance::{BinaryProvenance, Provenance};
+pub use response::{
+    Action, ActionExecutor, ActionKind, ActionOutcome, ActionRequest, Actor, Approval, FileTarget,
+    Guard, IpTarget, Mode, ProcessTarget,
+};
+pub use sensor::{
+    EventSink, EventStamper, SendError, Sensor, SensorContext, SensorCounters, SensorError,
+    SensorEvent, StopSignal,
+};
 pub use time::{MonoTime, WallTime};

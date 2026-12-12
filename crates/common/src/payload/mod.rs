@@ -68,6 +68,67 @@ macro_rules! open_enum {
 
 pub(crate) use open_enum;
 
+/// Defines a closed enum from one table of variants and wire names, so the
+/// enum, `ALL`, `as_str`, parsing and the serde forms cannot drift. The
+/// caller gives the derives (`Copy` is required), docs and variant
+/// attributes such as `#[default]`. Parsing or
+/// decoding any other name fails with [`ParseError::UnknownName`]; a reader
+/// older than the writer skips and counts the event that carries it.
+macro_rules! closed_enum {
+    (
+        $(#[$attr:meta])*
+        $name:ident {
+            $($(#[$vattr:meta])+ $variant:ident => $text:literal,)+
+        }
+    ) => {
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$vattr])+ $variant,)+
+        }
+
+        impl $name {
+            /// Every value, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// The wire name.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+
+            /// The value with this exact wire name; anything else, including
+            /// other case, is [`ParseError::UnknownName`](crate::ParseError::UnknownName).
+            pub fn from_name(name: &str) -> Result<Self, $crate::ParseError> {
+                match name {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err($crate::ParseError::UnknownName),
+                }
+            }
+        }
+
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                $crate::wire::deserialize_str(d, "a lowercase name", Self::from_name)
+            }
+        }
+    };
+}
+
+pub(crate) use closed_enum;
+
 #[cfg(test)]
 pub(crate) use alert::tests::largest_alert;
 
@@ -198,9 +259,20 @@ payloads! {
     AlertRaise(Alert),
 }
 
-/// An event with any payload: what sensors emit and the engine, store and
-/// clients read.
+/// An event with any payload: what the engine, store and clients read.
+/// Sensors emit [`SensorEvent`](crate::SensorEvent)s, which the pipeline
+/// completes into events.
 pub type Event = Envelope<EventPayload>;
+
+impl Event {
+    /// The alert, if this is an `alert.raise` event.
+    pub fn alert(&self) -> Option<&Alert> {
+        match &self.payload {
+            EventPayload::AlertRaise(alert) => Some(alert),
+            _ => None,
+        }
+    }
+}
 
 /// Whether `name` is 1 to [`OTHER_NAME_MAX_BYTES`] bytes of lowercase ASCII
 /// letters, digits, `.`, `_` and `-`.
@@ -423,9 +495,9 @@ mod tests {
             (
                 EventPayload::FileAttrChange(FileEvent {
                     meta: Some(FileMeta {
-                        mode: 0o4755,
-                        owner: UserId::from_uid(0),
-                        group: GroupId::from_gid(0),
+                        mode: Some(0o4755),
+                        owner: Some(UserId::from_uid(0)),
+                        group: Some(GroupId::from_gid(0)),
                         size: 0,
                         mtime: WallTime::from_unix_nanos(0),
                         ctime: WallTime::from_unix_nanos(0),
@@ -664,6 +736,20 @@ mod tests {
         );
         let event: Event = serde_json::from_str(&json).unwrap();
         assert_eq!(event.payload, EventPayload::FileCreate(file("/x")));
+    }
+
+    #[test]
+    fn only_alert_events_have_an_alert() {
+        for (payload, _) in samples() {
+            let is_alert = payload.kind() == EventKind::AlertRaise;
+            let expected = match &payload {
+                EventPayload::AlertRaise(alert) => Some(alert.clone()),
+                _ => None,
+            };
+            let event = event(payload, None);
+            assert_eq!(event.alert().is_some(), is_alert, "{}", event.kind());
+            assert_eq!(event.alert(), expected.as_ref());
+        }
     }
 
     #[test]
