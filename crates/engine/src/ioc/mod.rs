@@ -8,6 +8,9 @@
 //! [`IocSet`], which the agent swaps in whole on an update. Both are pure:
 //! the caller reads the files.
 //!
+//! For files: [`open_regular`] opens a path safely, [`FileHasher`]
+//! hashes an open file within a size cap and a deadline, [`VerdictCache`]
+//! keeps digests by [`FileIdentity`], and [`check_file`] combines them.
 //! For rules: [`IocSet::lookup_ip`] is the `net.remote.ioc` signal.
 //!
 //! ```
@@ -31,12 +34,16 @@
 //! assert_eq!(hit.label(), Some("Demo"));
 //! ```
 
+mod cache;
+mod check;
 mod diag;
 mod hash;
 pub mod limits;
 mod parse;
 mod set;
 
+pub use cache::{CacheStats, Insert, VerdictCache};
+pub use check::{FileVerdict, check_file};
 pub use diag::{Code, Diagnostic};
 pub use hash::{
     FileHasher, FileIdentity, FileKind, HashLimits, Hashed, NotChecked, OpenError, OpenedFile,
