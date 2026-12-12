@@ -2,7 +2,7 @@
 
 - Date: 2026-12-12
 - Task: P0.1.12
-- Status: draft
+- Status: complete
 
 This note is not legal advice and not a trademark clearance opinion. It
 records what public registers and indexes showed on 2026-12-12. A missing hit
@@ -17,6 +17,31 @@ Is the name safe to publish under? We checked trademark registers in Nice
 classes 9 and 42 (and 45 where relevant), software package namespaces,
 security products with the same or a similar name, and domains. The result
 gates the rename (P0.1.3) and publishing (P0.1.10).
+
+## Summary
+
+- The word SYTE is registered in the US for IT security services: US Reg.
+  No. 6494414, class 42, live, owned by Arctic Wolf Networks, Inc. Its
+  wording covers detecting and protecting against malware and malicious
+  activity, which is what this project does.
+- Arctic Wolf is itself an endpoint-security and managed detection vendor
+  and also owns the CYLANCE antivirus marks. An identical name for an
+  endpoint-protection product is the clearest case of likely confusion.
+- The EU, WIPO and UK registers could not be queried with the tools
+  available; they still need a manual check.
+- Namespaces are mostly free: no `syte` crate (or the planned `syte-*`
+  crates), no package named `syte` in Debian, Ubuntu, Fedora, Arch or
+  Homebrew, and no file named `syte` in Debian. PyPI `syte`, npm `syte` and GitHub
+  user `syte` are taken by unrelated projects.
+- The obvious domains (`syte.com`, `.net`, `.org`, `.io`, `.dev`, `.app`,
+  `.ai`, `getsyte.com`) are registered by others; `syte.sh`, `getsyte.io`,
+  `getsyte.dev`, `getsyte.org` and `syte.security` had no record.
+
+Result: fail. Deciding facts: (1) SYTE, US Reg. No. 6494414, is live in
+class 42 for IT security services that include detecting and protecting
+against malware; (2) its owner, Arctic Wolf Networks, sells endpoint
+security and managed detection and response, the same market as this
+project; (3) the mark is identical to the chosen name, not just similar.
 
 ## Findings
 
@@ -136,8 +161,8 @@ captcha page. Needs a manual check.
   https://arcticwolf.com/tetra-defense/, titled "Tetra Defense Is Now
   Arctic Wolf". That page lists the solutions "Managed Detection and
   Response", "Exposure Management", "Security Awareness & Training",
-  "Incident Response" and "Aurora Endpoint Security". Arctic Wolf is the current owner of the SYTE registration
-  above.
+  "Incident Response" and "Aurora Endpoint Security". Arctic Wolf is the
+  current owner of the SYTE registration above.
 - The Wayback Machine has 17 captures of `https://syte.tetradefense.com/`
   from 2021-01-21 to 2023-12-08, the last one titled "Arctic Wolf"
   (https://web.archive.org/web/20231208184939/https://syte.tetradefense.com/).
@@ -255,3 +280,33 @@ Nothing was registered or bought.
 - Unclear: `syte-security.com` and `usesyte.com` got HTTP 404 from
   Verisign RDAP, but the TLS connection ended with an error; recheck
   before relying on it.
+
+## Implications
+
+- P0.1.3 (rename): renaming the repository, crates and paths to `syte` now
+  risks doing the rename twice if the owner drops the name. The owner
+  decides whether P0.1.3 waits for an answer to the question below.
+- P0.1.10 (publish): this note gives no basis to publish under Syte. ADR-0015
+  says the check must pass before publishing; it did not pass.
+- ADR-0015 says a failed check leads to a new ADR that supersedes its name
+  part. That ADR, and any new name, are the owner's decision; this note
+  proposes neither.
+- The SYTE registration could lapse if Arctic Wolf files no Section 8
+  affidavit by 2028-03-21. That is not a reason to rely on it: the owner may
+  still file, and unregistered use can also count.
+- If a different name is chosen, the same checks apply to it; this note
+  can serve as the checklist.
+
+## Follow-up
+
+- Question for the owner: the name Syte matches a live US registration,
+  SYTE (Reg. No. 6494414, Arctic Wolf Networks, class 42 IT security
+  services including malware detection). Do you want to choose a different
+  name (a new ADR superseding the name in ADR-0015, then the same check on
+  the new name), or keep Syte after your own legal advice? P0.1.3 and
+  P0.1.10 depend on the answer.
+- Manual checks still open if Syte stays in consideration: EUIPO or TMview,
+  WIPO Global Brand Database, UKIPO, and the visual-search company Syte's
+  marks outside the US; Ubuntu exact-filename search and openSUSE package
+  search.
+- Domain availability changes daily; recheck right before any decision.

@@ -10,6 +10,7 @@ becomes an ADR in `../decisions/`.
 
 Newest first. Add one line per note.
 
+- 2026-12-12 [name-availability](2026-12-12-name-availability.md): trademark, package, GitHub and domain check for the name Syte; result: fail (live US mark SYTE for IT security, Arctic Wolf).
 - 2026-12-12 [plan-review](2026-12-12-plan-review.md): fanotify ignore marks and permission-event semantics, exec-check gaps, DNS attribution, VM test runners; update: fanotify group split, self-protection limits, YARA-X deserialization, git merge locking.
 - 2026-12-12 [competitor-survey](2026-12-12-competitor-survey.md): Linux AV, EDR and HIDS tools; feature baseline; lessons.
 - 2026-12-12 [os-telemetry-apis](2026-12-12-os-telemetry-apis.md): eBPF, fanotify, BPF LSM, Rust eBPF tooling; macOS and Windows APIs.
