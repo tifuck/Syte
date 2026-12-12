@@ -212,6 +212,34 @@ Ubuntu; tests that need BPF LSM there must add `bpf` to the
 `lsm=` kernel parameter. A different result is a finding: note it in the
 task log before testing.
 
+### Safety rules
+
+- Never run privileged, eBPF, fanotify permission or enforcement tests on
+  a workstation, least of all one with enforcement on. A wrong rule can
+  kill your session, block exec or cut the network.
+- Network: user-mode networking (`-nic user`) only. No bridged or tap
+  networking by default. Forward only SSH, only on `127.0.0.1`. Network
+  tests use documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`,
+  `203.0.113.0/24`, `2001:db8::/32`) and `example.com`.
+- No host directory mounted read-write into a VM. Copy artifacts in with
+  `scp`; copy results out the same way.
+- No malware samples, ever, in the VM, the repository or the cache.
+  Generate test artifacts at runtime (EICAR-style strings, fake keys) or use
+  the benign emulations in `scenarios/`.
+- VMs are disposable: a new overlay and a new SSH key for every run, and
+  the run directory is deleted afterwards. Never reuse a VM that ran
+  enforcement tests for anything else.
+- Keys and passwords: never commit a VM key, never put a password in
+  user-data or the repository.
+- Images and overlays live in `${XDG_CACHE_HOME:-$HOME/.cache}/<name>-test-vms`,
+  never in the repository. `.gitignore` has no pattern for `*.qcow2`,
+  `*.img` or `*.iso`; only the key name (`id_ed25519*`) and `*.log` are
+  covered, so do not create them in the tree.
+- Resources: each VM above takes 2 vCPUs and 4 GiB of RAM; the overlay
+  grows up to 20 GiB. After a crash, find leftover VMs with
+  `pgrep -a qemu-system` and remove stale `run.*` directories from the
+  cache.
+
 ### Next: automated runner
 
 P0.2.7 adds a script in `scripts/` that runs privileged tests on this
