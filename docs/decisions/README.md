@@ -21,6 +21,7 @@ pointers may be added under a dated `Notes` heading.
 - [0012](0012-rule-pack-distribution-and-signing.md) Rule-pack distribution (release assets) and Ed25519 signing. Accepted.
 - [0013](0013-pre-exec-cache-miss-policy.md) Pre-execution decision on a verdict cache miss. Accepted.
 - [0014](0014-tracking-with-outside-contributors.md) Progress tracking once the repository is public. Accepted.
+- [0016](0016-always-on-service-and-clients.md) Always-on agent service; CLI, desktop app and session helper are clients. Accepted.
 
 ## Template
 
