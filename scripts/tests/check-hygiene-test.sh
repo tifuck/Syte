@@ -12,6 +12,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 script=$here/../check-hygiene.sh
 hook=$here/../hooks/pre-commit
+# shellcheck disable=SC2015 # fail unless both files exist
 [ -f "$script" ] && [ -f "$hook" ] || {
 	echo "check-hygiene-test: scripts not found next to $here" >&2
 	exit 2
@@ -171,6 +172,7 @@ check "merge of main committed passes" 0 ""
 
 # 8. Placeholders.
 new_repo
+# shellcheck disable=SC2088 # a literal ~ placeholder is the test data
 printf '%s\n' '/home/<user>' '/home/<user>/x' '/home/<name>/...' \
 	'/home/<real-name>/' '~/x' '/Users/<name>/...' 'C:\Users\<name>\...' \
 	'https://example.com/x' >"$repo/placeholders.txt"

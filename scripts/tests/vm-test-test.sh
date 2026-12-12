@@ -58,6 +58,7 @@ expect() {
 
 # Runs the script's functions in a subshell: lib CODE.
 lib() {
+	# shellcheck source=/dev/null disable=SC2034 # VM_TEST_LIB is read by the sourced script
 	(VM_TEST_LIB=1 && . "$script" && eval "$1")
 }
 
@@ -192,6 +193,7 @@ rm "$tmp/bin/ss"
 nl='
 '
 ok=1
+# shellcheck disable=SC2016 # the words must reach the guest unexpanded
 for w in 'a b' "it's" '$(touch x)' '*' '"q"' "line1${nl}line2" '\n' ''; do
 	q=$(VM_TEST_LIB=1 sh -c '. "$1"; squote "$2"' _ "$script" "$w")
 	got=$(sh -c "printf '%s|' $q")
@@ -265,6 +267,7 @@ prepare_image() {
 main --cache "$tmp/cache" --accel tcg "$@"
 EOF
 frun() {
+	# shellcheck disable=SC2097,SC2098 # tmp=$tmp passes the same value to the child
 	F=$F script=$script tmp=$tmp sh "$tmp/frun.sh" "$@"
 }
 
@@ -291,6 +294,7 @@ FAKE_SSH_DOWN=1
 export FAKE_SSH_DOWN
 expect "run: boot timeout" 91 "no SSH within 3s" frun --boot-timeout 3 rocky9 -- true
 expect "run: no leftovers after boot timeout" 0 "" leftovers
+# shellcheck disable=SC2097,SC2098 # tmp=$tmp passes the same value to the child
 F=$F script=$script tmp=$tmp sh "$tmp/frun.sh" --boot-timeout 60 rocky9 -- true \
 	>"$tmp/out" 2>&1 &
 bg=$!

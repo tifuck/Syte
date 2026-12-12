@@ -198,6 +198,7 @@ enter_main() {
 	[ -n "$main" ] || die "not inside a git repository"
 	unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 	cd "$main" || die "cannot enter the main checkout"
+	# shellcheck disable=SC2015 # die if either step fails
 	gitdir=$(git rev-parse --git-common-dir) && gitdir=$(cd "$gitdir" && pwd) ||
 		die "cannot find the git directory of the main checkout"
 	command -v flock >/dev/null 2>&1 || die "flock(1) not found (util-linux)"
@@ -225,6 +226,7 @@ need_clean() {
 load_task() {
 	id=$1
 	task=docs/progress/tasks/$id.md
+	# shellcheck disable=SC2015 # die unless the file exists and is tracked
 	[ -f "$task" ] && git ls-files --error-unmatch -- "$task" >/dev/null 2>&1 ||
 		die "$task not found on main"
 	need_clean "$task"
@@ -337,6 +339,7 @@ verify() {
 	git diff --quiet HEAD -- "$@" ||
 		die "$bad the files differ from HEAD: $*"
 	while IFS="$tab" read -r p line; do
+		# shellcheck disable=SC2015 # die if git show fails or the line is missing
 		git show "HEAD:$p" >"$tmp/show" && grep -qxF -e "$line" "$tmp/show" ||
 			die "$bad HEAD:$p lacks the line: $line"
 	done <"$tmp/expect"
@@ -435,6 +438,7 @@ cmd_claim() {
 }
 
 claim_open() {
+	# shellcheck disable=SC2015 # usage error unless both are set
 	[ -n "$title" ] && [ -n "$branch" ] ||
 		usage_die "claiming an open task needs --title and --branch"
 	one_line "title" "$title"
@@ -447,6 +451,7 @@ claim_open() {
 	git check-ref-format --branch "$branch" >/dev/null 2>&1 ||
 		usage_die "not a valid branch name: $branch"
 	nsteps=$(awk 'END { print NR }' "$tmp/steplist")
+	# shellcheck disable=SC2015 # usage error unless both bounds hold
 	[ "$nsteps" -ge 2 ] && [ "$nsteps" -le 7 ] ||
 		usage_die "give 2 to 7 --step options; \"Merged to main\" is added as the last step"
 	read_text "$tmp/goal" || usage_die "the goal text comes on stdin"
@@ -496,6 +501,7 @@ claim_open() {
 }
 
 pick_up() {
+	# shellcheck disable=SC2015 # usage error unless both tests pass
 	[ -z "$title$branch" ] && [ ! -s "$tmp/steplist" ] ||
 		usage_die "a paused task keeps its title, branch and steps; claim it with only --owner"
 	set_field "$task" State active
@@ -607,7 +613,7 @@ done_task() {
 	esac
 	replace_line "$task" "$sl" "$(sed -n "${sl}p" "$task")" "- [x] $sn. $st"
 	expect "$task" "- [x] $sn. $st"
-	set_field "$task" State done
+	set_field "$task" State "done"
 	add_log "$task" "merged ($1); done."
 
 	tracker_line "$id"
@@ -647,6 +653,7 @@ cmd_done() {
 			die "commit $2 does not contain branch $branch"
 	else
 		mc=$(git rev-parse HEAD)
+		# shellcheck disable=SC2015 # die unless the tip is known and HEAD merges it
 		[ -n "$tip" ] &&
 			[ "$(git rev-parse --quiet --verify HEAD^2)" = "$tip" ] ||
 			die "HEAD does not merge branch $branch; name the merge commit: done $id <merge-commit>"
@@ -690,6 +697,7 @@ cmd_merge() {
 	fi
 	merged=$(git rev-parse --short HEAD)
 	after_merge="$branch is merged as $merged but not marked done; fix the cause, then run: progress.sh done $id $merged"
+	# shellcheck disable=SC2015 # die unless both parents are the expected ones
 	[ "$(git rev-parse HEAD^1)" = "$head" ] &&
 		[ "$(git rev-parse HEAD^2)" = "$tip" ] ||
 		die "HEAD is not the expected merge commit"
@@ -737,6 +745,7 @@ cmd_commit() {
 case $cmd in
 claim) ;;
 *)
+	# shellcheck disable=SC2015 # usage error unless both tests pass
 	[ -z "$owner$title$branch" ] && [ ! -s "$tmp/steplist" ] ||
 		usage_die "--owner, --title, --branch and --step belong to claim"
 	;;

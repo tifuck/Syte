@@ -64,6 +64,7 @@ EOF
 }
 
 # In-VM checks of tests/README.md ("Checks before testing"), run as root.
+# shellcheck disable=SC2016 # expanded by the guest shell, not here
 checks='r=$(uname -r)
 echo "kernel: $r"
 . /etc/os-release && echo "os: $PRETTY_NAME"
@@ -115,7 +116,7 @@ sums_hash() {
 	sha512) len=128 ;;
 	*) return 1 ;;
 	esac
-	A=$(printf '%s' "$3" | tr a-z A-Z) F=$2 awk -v len="$len" '
+	A=$(printf '%s' "$3" | tr '[:lower:]' '[:upper:]') F=$2 awk -v len="$len" '
 	$1 == ENVIRON["A"] && $2 == "(" ENVIRON["F"] ")" && $3 == "=" && NF == 4 { h[$4] = 1 }
 	NF == 2 && ($2 == ENVIRON["F"] || $2 == "*" ENVIRON["F"]) { h[$1] = 1 }
 	END {
@@ -238,13 +239,13 @@ prepare_image() {
 	fi
 	base=$dir/$sha/$file
 	if [ ! -f "$base" ] || [ "$(file_hash "$algo" "$base")" != "$sha" ]; then
-		rm -rf "$dir/$sha"
+		rm -rf "${dir:?}/$sha"
 		mkdir -p "$dir/$sha"
 		msg "$entry: downloading $img_url"
 		fetch "$img_url" "$base.part" || die "$EX_IMAGE" "cannot fetch $img_url"
 		got=$(file_hash "$algo" "$base.part")
 		if [ "$got" != "$sha" ]; then
-			rm -rf "$dir/$sha"
+			rm -rf "${dir:?}/$sha"
 			die "$EX_IMAGE" "$file: $algo $got does not match $sha"
 		fi
 		mv "$base.part" "$base"
@@ -300,6 +301,7 @@ EOF
 	tries=0
 	while :; do
 		port=$(free_port) || die "$EX_RUNNER" "no free TCP port"
+		# shellcheck disable=SC2086 # accel_args is a fixed option list, split on purpose
 		if qemu-system-x86_64 -machine q35 $accel_args -smp "$cpus" -m "$memory" \
 			-drive file="$run/disk.qcow2",if=virtio,format=qcow2 \
 			-drive file="$run/seed.iso",if=virtio,format=raw,readonly=on \
@@ -466,7 +468,7 @@ EOF
 	cache=$(cd "$cache" && pwd)
 	t0=$(date +%s)
 	result=runner-error
-	kernel= os= sha= file= port=
+	kernel='' os='' sha='' file='' port=''
 	run=$(mktemp -d "$cache/run.XXXXXX")
 	trap finish EXIT
 	trap 'result=signal; exit 129' HUP
@@ -479,6 +481,7 @@ EOF
 	start_vm
 	msg "$entry: booting (accel $accel, ssh port $port, console $run/console.log)"
 	wait_ssh
+	# shellcheck disable=SC2016 # expanded by the guest shell, not here
 	info=$(vm_ssh 'uname -r; . /etc/os-release; echo "$PRETTY_NAME"' </dev/null) ||
 		die "$EX_BOOT" "cannot read the guest kernel release"
 	kernel=$(printf '%s\n' "$info" | sed -n 1p)
