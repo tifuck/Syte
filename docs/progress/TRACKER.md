@@ -138,7 +138,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.1 Rule language
 
-- [ ] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). Needs: P1.2.2.
+- [~] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). Needs: P1.2.2. → [task](tasks/P3.1.1.md)
 - [ ] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1.
 - [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. Needs: P3.1.3.
