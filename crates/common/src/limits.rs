@@ -27,3 +27,8 @@ pub const ARGV_MAX_ARGS: usize = 256;
 
 /// Longest environment variable value kept, in bytes.
 pub const ENV_MAX_BYTES: usize = 4096;
+
+/// Longest name an open enum (for example `Protocol`) keeps for a value it
+/// does not know. Longer names are rejected, not truncated: a cut name would
+/// be a different name.
+pub const OTHER_NAME_MAX_BYTES: usize = 64;

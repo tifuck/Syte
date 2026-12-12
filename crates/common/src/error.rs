@@ -20,8 +20,11 @@ pub enum ParseError {
     /// Not a user or group id text form: a canonical decimal up to
     /// `u32::MAX`.
     InvalidId,
-    /// Not an even number of hex digits.
+    /// Not an even number of hex digits, or not the expected number.
     InvalidHex,
+    /// Not a valid name for an open enum: 1 to 64 bytes of lowercase ASCII
+    /// letters, digits, `.`, `_` and `-`.
+    InvalidName,
 }
 
 impl fmt::Display for ParseError {
@@ -35,6 +38,7 @@ impl fmt::Display for ParseError {
             Self::InvalidFileId => "invalid file id: expected <volume>:<object> in decimal",
             Self::InvalidId => "invalid user or group id: expected a decimal up to 4294967295",
             Self::InvalidHex => "invalid hex: expected an even number of hex digits",
+            Self::InvalidName => "invalid name: expected 1 to 64 of [a-z0-9._-]",
         })
     }
 }

@@ -85,13 +85,18 @@ event_kinds! {
     FileCreate => "file.create",
     /// A file opened for writing was closed.
     FileWriteClose => "file.write_close",
-    /// A file was renamed or moved; the event is reported for the
-    /// destination path.
+    /// A file was renamed or moved. One event carries both paths; the
+    /// destination is the file's path, so rules on `file.path` see the new
+    /// name.
     FileRenameTo => "file.rename_to",
     /// A file was deleted.
     FileDelete => "file.delete",
     /// A file's attributes (metadata such as mode or owner) changed.
     FileAttrChange => "file.attr_change",
+    /// A process opened a watched sensitive file for reading (credentials,
+    /// keys, browser profiles, wallets, shell history) or another process's
+    /// memory through `/proc/<pid>/mem`.
+    FileSensitiveRead => "file.sensitive_read",
     /// A process connected a socket to a remote address.
     NetConnect => "net.connect",
     /// A process accepted an incoming connection.
@@ -100,6 +105,10 @@ event_kinds! {
     NetListen => "net.listen",
     /// A connection was closed.
     NetClose => "net.close",
+    /// A process created a raw or packet socket.
+    NetRawSocket => "net.raw_socket",
+    /// A network interface entered or left promiscuous mode.
+    NetPromisc => "net.promisc",
     /// A USB device was attached (v1, P6.5.3).
     UsbAttach => "usb.attach",
 }
