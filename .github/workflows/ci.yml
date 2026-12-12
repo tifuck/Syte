@@ -181,3 +181,37 @@ jobs:
           clang --version
       - name: Build the eBPF crate (host placeholder)
         run: cargo build -p antimalware-sensor-linux-ebpf --locked
+
+  # ADR-0019: the VM test runner (scripts/vm-test.sh). Its offline tests run
+  # first. Then it boots the oldest and newest matrix entries (ADR-0011:
+  # Rocky 9 and Fedora) with KVM, which GitHub-hosted Linux runners provide
+  # once /dev/kvm is opened to the runner user with the udev rule from
+  # GitHub's changelog (docs/research/2026-12-12-vm-test-runners.md). Images
+  # come from the vendor hosts and are verified on every run; no cache yet.
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: VM runner tests (offline)
+        run: sh scripts/tests/vm-test-test.sh
+      # Recommends kept on purpose: QEMU's firmware and ROM packages may be
+      # among them (not checked).
+      - name: Install QEMU and xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils xorriso
+          qemu-system-x86_64 --version
+      - name: Open /dev/kvm to the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Rocky Linux 9 (oldest kernel)
+        run: sh scripts/vm-test.sh --accel kvm --check rocky9 -- uname -r
+      - name: Fedora (newest kernel)
+        run: sh scripts/vm-test.sh --accel kvm --check fedora -- uname -r
