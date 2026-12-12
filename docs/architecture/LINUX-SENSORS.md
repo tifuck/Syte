@@ -48,6 +48,89 @@ the degraded backends land in v1 (P6.7.7).
   With aya these reads live in C shims until Rust emits CO-RE relocations
   (ADR-0010).
 
+### Process-key start time
+
+The process key is `(pid, start_ns)` (OVERVIEW.md, event model). The startup
+snapshot reads the start time from `/proc` and the live sensors from the
+kernel's `task_struct`; both must give the same number for the same process,
+or lineage breaks. Decided in P1.3.3 for P1.3.1 to implement.
+
+**Rule.** `start_ns` is the process's start on `CLOCK_BOOTTIME`, cut down to
+whole clock ticks of 10 ms (`USER_HZ` = 100) and expressed in nanoseconds:
+
+- `/proc` side: `start_ns = starttime * 10_000_000`, with `starttime` the
+  22nd field of `/proc/<pid>/stat`.
+- eBPF side: `start_ns = (b / 10_000_000) * 10_000_000`, with
+  `b = task->group_leader->start_boottime` (integer division, so it
+  truncates as the kernel does).
+- `pid` is the thread group id (the process id, not a thread id) as seen
+  from the host's pid namespace.
+
+**Why this rule.**
+
+- `/proc/<pid>/stat` field 22 is `nsec_to_clock_t(timens_add_boottime_ns(
+  task->start_boottime))`
+  ([fs/proc/array.c](https://github.com/torvalds/linux/blob/master/fs/proc/array.c),
+  `do_task_stat`). `start_boottime` is `ktime_get_boottime_ns()` taken in
+  `copy_process`
+  ([kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)).
+  The field is in clock ticks; divide by `sysconf(_SC_CLK_TCK)`
+  ([proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)).
+- `nsec_to_clock_t` is a plain integer division by `NSEC_PER_SEC / USER_HZ`
+  when `USER_HZ` divides 10^9
+  ([kernel/time/time.c](https://github.com/torvalds/linux/blob/master/kernel/time/time.c)).
+  `USER_HZ` is a fixed ABI value, 100 on every architecture except Alpha
+  (1024)
+  ([uapi asm-generic/param.h](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/param.h),
+  [arch/alpha param.h](https://github.com/torvalds/linux/blob/master/arch/alpha/include/uapi/asm/param.h)),
+  and it is what `sysconf(_SC_CLK_TCK)` returns: the kernel passes
+  `CLOCKS_PER_SEC` (= `USER_HZ`) as `AT_CLKTCK` in the aux vector
+  ([fs/binfmt_elf.c](https://github.com/torvalds/linux/blob/master/fs/binfmt_elf.c),
+  [time(7)](https://man7.org/linux/man-pages/man7/time.7.html)). The
+  sensor therefore uses the constant 100 instead of a syscall; a test
+  checks it against `AT_CLKTCK` in `/proc/self/auxv` on every test host.
+- Nothing in `/proc` gives the start time finer than a tick, so the live
+  side must drop the same precision. `start_time` (`CLOCK_MONOTONIC`) is the
+  wrong field: it stops during suspend, so it drifts from `/proc` after the
+  first suspend.
+- Exec keeps the key: when a non-leader thread execs, `de_thread` copies
+  the old leader's `start_time` and `start_boottime`
+  ([fs/exec.c](https://github.com/torvalds/linux/blob/master/fs/exec.c)).
+  Reading `group_leader->start_boottime` gives the same value for every
+  thread of a process.
+
+**Resolution loss.** Two processes get the same key only if they have the
+same pid and start in the same 10 ms tick. Pids are allocated cyclically up
+to `pid_max` (`idr_alloc_cyclic` in
+[kernel/pid.c](https://github.com/torvalds/linux/blob/master/kernel/pid.c);
+`pid_max` is 4194304 on current 64-bit distributions and at least 32768), so
+reusing a pid by normal forking needs a wrap through the whole pid space:
+more than 3 million forks per second even at `pid_max` 32768. The residual
+risk is pid steering: `clone3` with `set_tid` (or `ns_last_pid`) chooses the
+pid directly, which for the host pid namespace needs `CAP_SYS_ADMIN` or
+`CAP_CHECKPOINT_RESTORE` in the initial user namespace
+([clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html)), so root.
+A root attacker can thus make two processes with one key; the live sensor
+still sees the exit before the second fork, so the process tree (P1.3.4)
+must start a new lifetime when a fork or exec arrives for a key that already
+exited. `start_ns` is an identifier, not a precise timestamp.
+
+**Time namespaces.** The offset added by `timens_add_boottime_ns` is that
+of the *reading* task's time namespace (`current->nsproxy->time_ns`,
+[time_namespace.h](https://github.com/torvalds/linux/blob/master/include/linux/time_namespace.h)),
+not that of the process read. The agent runs in the initial time namespace
+(offset 0), so `/proc` gives host `CLOCK_BOOTTIME` values for every
+process, including processes in containers with a boot-time offset
+([time_namespaces(7)](https://man7.org/linux/man-pages/man7/time_namespaces.7.html)).
+eBPF reads `start_boottime` raw, also without an offset. An agent started
+inside a non-initial time namespace would produce keys that do not match;
+the capability probe (P1.4.3) should refuse or report that.
+
+**Timestamps.** The snapshot emits no timestamps of its own; the caller
+stamps snapshot-derived events. Which clock `ts_mono_ns` uses stays with
+P1.3.1; `CLOCK_BOOTTIME` (`bpf_ktime_get_boot_ns`) would make it directly
+comparable with `start_ns`.
+
 ## File sensor
 
 - Two fanotify groups, because the kernel rejects permission classes on a
