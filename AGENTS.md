@@ -43,7 +43,7 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 │   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf, GPL-compatible license)
 │   ├── engine/               detection: process tree, rules, IOC, YARA-X, FIM, scoring
 │   ├── response/             actions: kill, suspend, quarantine, block, isolate
-│   ├── store/                local SQLite store: events, alerts, FIM baseline, quarantine index
+│   ├── store/                local SQLite store: alerts with context, FIM baseline, quarantine index
 │   ├── agent/                daemon binary: sensors -> engine -> response -> store -> outputs
 │   └── ctl/                  admin CLI, talks to the agent over a unix socket
 ├── rules/                    detection content (data, not code)

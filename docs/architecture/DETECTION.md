@@ -115,9 +115,15 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
 - Classes:
   - `sensitive`: always alert on any change, with who, from where, and a diff
     summary for text files. Acknowledging accepts the new baseline.
+    A change made inside a package-manager transaction (by the package
+    manager or its maintainer scripts) is still reported, at `info` with the
+    package name.
   - `system`: alert unless the change happened inside a package-manager
     transaction (then log as `info` with the package name).
   - `custom`: user-defined paths and severities.
+- Watchlist entries can name expected writers (for example NetworkManager,
+  `systemd-resolved` and DHCP clients for `/etc/resolv.conf`); changes by them
+  are logged at `info`, changes by anything else alert.
 - Default sensitive watchlist (`rules/fim/`, per distro where needed):
   - SSH: `~/.ssh/authorized_keys*`, `~/.ssh/config`, `/etc/ssh/sshd_config`,
     `/etc/ssh/sshd_config.d/`
@@ -130,20 +136,22 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
   - PATH & user bins: `~/.local/bin/`, `/usr/local/bin/`, `/usr/local/sbin/`
   - Scheduled jobs & maintenance: `/etc/crontab`, `/etc/cron.*/`,
     `/var/spool/cron/`, `/etc/anacrontab`, at spool, `/etc/logrotate.d/`
-  - Services & login banners: `/etc/systemd/system/`,
-    `/usr/lib/systemd/system/`, systemd generators, `~/.config/systemd/user/`,
+  - Services & login banners: `/etc/systemd/system/`, systemd generators,
+    `~/.config/systemd/user/`,
     `/etc/init.d/`, `/etc/rc.local`, `/etc/update-motd.d/`
   - Shell startup: `/etc/profile`, `/etc/profile.d/`, `/etc/bash.bashrc`,
     `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.zshrc`
   - Desktop autostart: `~/.config/autostart/`, `/etc/xdg/autostart/`
-  - Kernel & boot: `/etc/modules`, `/etc/modules-load.d/`, `/etc/modprobe.d/`,
-    `/lib/modules/`, `/boot/`, `/etc/default/grub`, `/etc/sysctl.conf`,
+  - Kernel & boot config: `/etc/modules`, `/etc/modules-load.d/`,
+    `/etc/modprobe.d/`, `/etc/default/grub`, `/etc/sysctl.conf`,
     `/etc/sysctl.d/`
   - Devices: `/etc/udev/rules.d/`
-  - Name resolution: `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`
+  - Name resolution: `/etc/hosts`, `/etc/nsswitch.conf`; `/etc/resolv.conf`
+    with expected writers
   - Package sources & hooks: `/etc/apt/sources.list*`, `/etc/apt/apt.conf.d/`,
     `/etc/yum.repos.d/`, `/etc/dnf/plugins/`
-  - System binaries (`system` class): `/usr/bin`, `/usr/sbin`, `/usr/lib`
+  - Package-managed system files (`system` class): `/usr/bin`, `/usr/sbin`,
+    `/usr/lib` (including `/usr/lib/systemd/system/`), `/lib/modules/`, `/boot/`
   - The agent's own binary, config, rules and state
 
 ## Content scanning and updates
@@ -163,12 +171,16 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
   max scan time, archive depth and compression-ratio limits (P6.5.1, zip-bomb
   safe). Background scans run at idle CPU/IO priority and pause on battery or
   high host load (P3.3.6).
-- **Caching:** verdicts cached by file identity in userspace and clean-file
-  entries pushed to the kernel skip cache (P2.1.5) until the file changes or
-  rules update.
-- **Automatic updates (P3.5.7):** scheduled fetch of signed rule and
-  signature packs, signature verification before load, atomic swap, automatic
-  rollback on validation or reload failure.
+- **Caching:** verdicts cached by file identity in userspace; clean files get
+  a fanotify ignore mark (P2.1.6), which the kernel clears when the file is
+  modified. A rule update flushes the marks.
+- **Initial content (P3.5.9):** YARA and IOC sets from license-checked
+  sources; source URL and license recorded in the `rules/yara/` and
+  `rules/ioc/` READMEs. MVP packs ship with the package.
+- **Automatic updates (v1, P6.7.3):** scheduled fetch of signed rule and
+  signature packs, signature verification before load, monotonic pack version
+  (downgrade protection), atomic swap, automatic rollback on validation or
+  reload failure. Update source and signing key: Q9.
 
 ## Default detection catalog (target for rule pack v1, P3.5)
 
@@ -221,6 +233,8 @@ Defense evasion
 - Shell history cleared or disabled [T1070.003]
 - Timestomping of binaries or configs [T1070.006]
 - Process name does not match its exe (masquerading) [T1036.005]
+- Dynamic loader run directly on a binary (`ld-linux*.so <file>`), which
+  avoids exec checks
 - ptrace attach or `process_vm_writev` into another process [T1055.008]
 - Stopping security tooling: this agent, auditd, SELinux `setenforce 0`,
   AppArmor unload, firewall flush [T1562.001, T1562.004]
@@ -244,8 +258,8 @@ Discovery and lateral movement
 
 Command and control, exfiltration
 
-- Connections to IOC IPs or domains [T1071]
-- Large uploads to rare destinations [T1048]
+- Connections to IOC IPs [T1071]; IOC domains once DNS lands (v1, P6.7.2)
+- Large uploads to rare destinations (v1, needs P6.7.1) [T1048]
 - Raw or packet sockets, promiscuous interfaces [T1040]
 - v1 (P6.6.3): offline GeoIP/ASN anomalies, DGA domains, new listening ports,
   first-time network process, Tor indicators
