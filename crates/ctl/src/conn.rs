@@ -1,0 +1,192 @@
+//! One connection to the agent: connect with clear errors, send a
+//! request, read decoded lines.
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use antimalware_common::limits::LINE_MAX_BYTES;
+use antimalware_common::{
+    Decoded, LineError, LineSplitter, Request, RequestId, RequestLine, Response, ResponseLine,
+    SCHEMA_VERSION,
+};
+
+use crate::output::escape;
+use crate::{
+    EXIT_ERROR, EXIT_PERMISSION, EXIT_PROTOCOL, EXIT_TIMEOUT, EXIT_UNREACHABLE, permission_message,
+};
+
+/// The id of the one request `ctl` sends per connection.
+const ID: RequestId = RequestId::new(1);
+
+/// Why `ctl` stops: the exit code and what to print on stderr (nothing
+/// when empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The exit code.
+    pub code: u8,
+    /// The message, already escaped.
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(code: u8, message: String) -> Self {
+        Self { code, message }
+    }
+
+    pub fn quiet(code: u8) -> Self {
+        Self::new(code, String::new())
+    }
+
+    pub fn closed() -> Self {
+        Self::new(
+            EXIT_PROTOCOL,
+            "the agent closed the connection without an answer".to_owned(),
+        )
+    }
+
+    pub fn unexpected(response: &Response) -> Self {
+        Self::new(
+            EXIT_PROTOCOL,
+            format!("unexpected `{}` line from the agent", response.type_name()),
+        )
+    }
+}
+
+/// A connection to the agent.
+pub struct Conn {
+    stream: UnixStream,
+    splitter: LineSplitter,
+    buf: Vec<u8>,
+}
+
+impl Conn {
+    /// Connects to the socket at `path`.
+    pub fn connect(path: &Path) -> Result<Self, Failure> {
+        let shown = escape(&path.to_string_lossy());
+        let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => Failure::new(
+                EXIT_UNREACHABLE,
+                format!("the agent is not running: no socket at {shown}"),
+            ),
+            ErrorKind::ConnectionRefused => Failure::new(
+                EXIT_UNREACHABLE,
+                format!("the agent is not running: nothing listens on {shown}"),
+            ),
+            ErrorKind::PermissionDenied => {
+                Failure::new(EXIT_PERMISSION, permission_message(&shown))
+            }
+            _ => Failure::new(EXIT_UNREACHABLE, format!("cannot connect to {shown}: {e}")),
+        })?;
+        Ok(Self {
+            stream,
+            splitter: LineSplitter::new(LINE_MAX_BYTES),
+            buf: vec![0; 64 << 10],
+        })
+    }
+
+    /// Read and write timeout; `None` waits forever.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Failure> {
+        self.stream
+            .set_read_timeout(timeout)
+            .and_then(|()| self.stream.set_write_timeout(timeout))
+            .map_err(|e| Failure::new(EXIT_ERROR, format!("socket timeout: {e}")))
+    }
+
+    /// Sends one request.
+    pub fn send(&mut self, request: Request) -> Result<(), Failure> {
+        let line = RequestLine { id: ID, request }
+            .encode()
+            .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot encode the request: {e}")))?;
+        self.stream.write_all(&line).map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => timeout(),
+            _ => Failure::new(EXIT_PROTOCOL, format!("cannot send the request: {e}")),
+        })
+    }
+
+    /// The next line the agent sent for this request, raw (without its
+    /// newline) and decoded; `None` at the end of the connection. Lines
+    /// this `ctl` cannot interpret are skipped; an `error` line ends `ctl`
+    /// with [`EXIT_ERROR`].
+    pub fn next(&mut self) -> Result<Option<(Vec<u8>, ResponseLine)>, Failure> {
+        loop {
+            while let Some(line) = self.splitter.pop() {
+                let raw = line.map_err(|e| protocol(&e))?;
+                match ResponseLine::decode(raw) {
+                    Ok(Decoded::Message(message)) => {
+                        let raw = raw.to_vec();
+                        return check(message).map(|message| Some((raw, message)));
+                    }
+                    Ok(Decoded::Skipped(_)) => {}
+                    Err(e) => return Err(protocol(&e)),
+                }
+            }
+            let n = match self.stream.read(&mut self.buf) {
+                Ok(0) => {
+                    return if self.splitter.has_partial() {
+                        Err(Failure::new(
+                            EXIT_PROTOCOL,
+                            "the agent closed the connection in the middle of a line".to_owned(),
+                        ))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err(timeout());
+                }
+                Err(e) => {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!("reading from the agent failed: {e}"),
+                    ));
+                }
+            };
+            self.splitter.push(self.buf.get(..n).unwrap_or_default());
+        }
+    }
+}
+
+fn timeout() -> Failure {
+    Failure::new(EXIT_TIMEOUT, "no answer from the agent in time".to_owned())
+}
+
+fn protocol(error: &LineError) -> Failure {
+    match error {
+        LineError::UnsupportedVersion { found } => Failure::new(
+            EXIT_PROTOCOL,
+            format!(
+                "protocol version mismatch: the agent speaks version {found}, this ctl \
+                 version {SCHEMA_VERSION}; use the ctl of the same release as the agent"
+            ),
+        ),
+        other => Failure::new(
+            EXIT_PROTOCOL,
+            format!("malformed line from the agent: {other}"),
+        ),
+    }
+}
+
+/// Accepts lines for this request; turns `error` lines into failures.
+fn check(line: ResponseLine) -> Result<ResponseLine, Failure> {
+    if let Response::Error(error) = &line.response {
+        return Err(Failure::new(
+            EXIT_ERROR,
+            format!(
+                "the agent answered {}: {}",
+                escape(error.code.as_str()),
+                crate::output::text(&error.message)
+            ),
+        ));
+    }
+    if line.id != Some(ID) {
+        return Err(Failure::new(
+            EXIT_PROTOCOL,
+            "a line from the agent for another request".to_owned(),
+        ));
+    }
+    Ok(line)
+}

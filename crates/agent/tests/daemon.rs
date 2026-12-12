@@ -61,7 +61,7 @@ fn check_config_reports_good_and_bad_files() {
     assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFIG)));
     let err = text(&out.stderr);
     assert!(
-        err.contains("line 4, key `pipeline.queue_capacity`: out of range"),
+        err.contains("line 6, key `pipeline.queue_capacity`: out of range"),
         "{err}"
     );
 

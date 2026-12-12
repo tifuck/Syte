@@ -10,12 +10,17 @@
 //! # Exit codes
 //!
 //! - [`EXIT_OK`] (0): stopped cleanly, or a check or `--version` succeeded.
-//! - [`EXIT_UNCLEAN`] (1): stopped, but a sensor or the consumer did not
-//!   finish within the shutdown deadline, or the consumer failed.
+//! - [`EXIT_UNCLEAN`] (1): stopped, but a sensor, the consumer or the
+//!   control thread did not finish within the shutdown deadline, or the
+//!   consumer failed.
 //! - [`EXIT_USAGE`] (2): unknown or incomplete arguments.
 //! - [`EXIT_CONFIG`] (3): the configuration file was refused.
 //! - [`EXIT_STARTUP`] (4): startup failed after the configuration was read
-//!   (state directory, host id, signal handlers, threads).
+//!   (state directory, host id, signal handlers, threads), or another
+//!   agent listens on the control socket. Other control-socket problems
+//!   (an unsafe directory, a file in the way) are logged at error level and
+//!   the agent runs without the socket: protection does not depend on a
+//!   client (ADR-0016).
 //!
 //! A systemd unit can exclude [`EXIT_USAGE`] and [`EXIT_CONFIG`] from
 //! restarts (`RestartPreventExitStatus=`), since a restart cannot fix them
@@ -46,15 +51,23 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
+use std::path::Path;
+use std::sync::Arc;
+
 use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, Sensor};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::config_file::{self, Origin};
+use crate::control::server::{ControlServer, StatusSource};
+use crate::control::socket::{ControlSocket, SocketError};
+use crate::control::tap::{EventTap, Hub};
+use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
 use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
-use crate::stage::CountingConsumer;
+use crate::stage::{CountingConsumer, Observed};
+use crate::test_hooks;
 
 /// Clean stop, or a successful check or `--version`.
 pub const EXIT_OK: u8 = 0;
@@ -126,9 +139,40 @@ enum Wake {
 
 /// The sensors this build runs, in start order. P1.3.1 adds the process
 /// sensor here; the capability probe (P1.4.3) chooses each sensor's
-/// backend and leaves out sensors the host cannot run.
+/// backend and leaves out sensors the host cannot run. Test builds may add
+/// a mock sensor (`test_hooks`); other builds add none.
 fn sensors(_config: &Config) -> Vec<Box<dyn Sensor>> {
-    Vec::new()
+    test_hooks::sensors()
+}
+
+/// Resolves the admin group and creates the control socket
+/// (`control::socket`). A missing group gives a root-only socket and a
+/// warning.
+fn control_socket(config: &Config, euid: u32) -> Result<ControlSocket, SocketError> {
+    let control = config.control();
+    let name = control.admin_group.as_str();
+    let gid = match access::read_db(Path::new(access::GROUP_FILE)) {
+        Ok(group) => access::group_gid(&group, name),
+        Err(e) => {
+            log::warn!("cannot read {}: {e}", access::GROUP_FILE);
+            None
+        }
+    };
+    if gid.is_none() {
+        log::warn!(
+            "admin group `{name}` not found in {}: the control socket is root-only (0600) \
+             until the group exists and the agent restarts",
+            access::GROUP_FILE
+        );
+    }
+    let path = control.socket_path.path().as_path();
+    let socket = ControlSocket::bind(path, euid, gid)?;
+    let shown = logger::escape(&path.to_string_lossy());
+    match socket.group() {
+        Some(gid) => log::info!("control socket {shown}: mode 0660, group `{name}` (gid {gid})"),
+        None => log::info!("control socket {shown}: mode 0600"),
+    }
+    Ok(socket)
 }
 
 /// Runs the agent with the arguments after the program name.
@@ -232,6 +276,8 @@ fn serve(config: &Config) -> u8 {
 }
 
 fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Receiver<Wake>) -> u8 {
+    let started = Instant::now();
+    let euid = rustix::process::geteuid().as_raw();
     let state_dir = config.agent().state_dir.as_path();
     let ids = identity::load_or_create_host_id(state_dir)
         .and_then(|host| Ok((host, identity::new_boot_id()?)));
@@ -242,6 +288,33 @@ fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Rece
             return EXIT_STARTUP;
         }
     };
+    // Before the sensors start: a second agent on the same socket stops
+    // here. Any other socket problem leaves the agent running without
+    // it (ADR-0016).
+    let socket = match control_socket(config, euid) {
+        Ok(socket) => Some(socket),
+        Err(e) if e.is_in_use() => {
+            log::error!("cannot start: control socket {e}");
+            return EXIT_STARTUP;
+        }
+        Err(e) => {
+            log::error!("control socket unavailable: {e}; running without it");
+            None
+        }
+    };
+    let buffer = usize::try_from(config.control().client_buffer_bytes.get()).unwrap_or(usize::MAX);
+    let hub = match Hub::new(buffer, SUBSCRIBERS_MAX_BYTES) {
+        Ok(hub) => Arc::new(hub),
+        Err(e) => {
+            log::error!("cannot start: control socket wake-up: {e}");
+            if let Some(socket) = socket {
+                socket.remove();
+            }
+            return EXIT_STARTUP;
+        }
+    };
+    let consumer =
+        Observed::new(CountingConsumer::new()).with(Box::new(EventTap::new(Arc::clone(&hub))));
     let capacity = config.pipeline().queue_capacity.get();
     let failure_tx = wake_tx.clone();
     let sensors = sensors(config);
@@ -250,7 +323,7 @@ fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Rece
         usize::try_from(capacity).unwrap_or(usize::MAX),
         sensors,
         EventStamper::new(boot_id, host_id),
-        Box::new(CountingConsumer::new()),
+        Box::new(consumer),
         Box::new(move || {
             let _ = failure_tx.send(Wake::ConsumerFailed);
         }),
@@ -259,9 +332,28 @@ fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Rece
         Ok(pipeline) => pipeline,
         Err(e) => {
             log::error!("cannot start the pipeline: {e}");
+            if let Some(socket) = socket {
+                socket.remove();
+            }
             return EXIT_STARTUP;
         }
     };
+    let status = StatusSource {
+        stats: pipeline.stats(),
+        host_id,
+        boot_id,
+        started,
+    };
+    let limits = test_hooks::control_limits(Limits::default());
+    let control = socket.and_then(|socket| {
+        let path = socket.path().to_path_buf();
+        ControlServer::start(socket, Arc::clone(&hub), status, limits, euid)
+            .map_err(|e| {
+                log::error!("control socket unavailable: cannot start its thread: {e}");
+                let _ = std::fs::remove_file(&path);
+            })
+            .ok()
+    });
     log::info!(
         "{READY}: version {}, host id {host_id}, boot id {boot_id}, {sensor_count} sensors, \
          queue capacity {capacity}",
@@ -273,7 +365,10 @@ fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Rece
         Ok(Wake::ConsumerFailed) => log::error!("consumer failed: shutting down"),
         Err(_) => log::error!("wake channel closed: shutting down"),
     }
-    let report = pipeline.shutdown(Instant::now() + SHUTDOWN_DEADLINE);
+    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    // The pipeline first, so subscribers get every event before `end`.
+    let report = pipeline.shutdown(deadline);
+    let control_finished = control.is_none_or(|control| control.shutdown(deadline));
     let queue = &report.snapshot.queue;
     log::info!(
         "stopped: {} events accepted, {} consumed, {} evicted, {} refused, {} left",
@@ -283,7 +378,7 @@ fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Rece
         queue.refused,
         queue.length
     );
-    if report.is_clean() {
+    if report.is_clean() && control_finished {
         EXIT_OK
     } else {
         log::error!("unclean shutdown");

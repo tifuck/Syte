@@ -57,6 +57,11 @@ pub fn tag(event: &SensorEvent) -> (Priority, u32) {
     (event.kind().priority(), n)
 }
 
+/// The number of a stamped event made from [`event`].
+pub fn tag_of(event: &antimalware_common::Event) -> u32 {
+    u32::try_from(event.ts_mono_ns.as_nanos()).unwrap()
+}
+
 /// Polls `done` until it holds or `limit` passes. For states only
 /// observable through snapshots; the outcome does not depend on timing.
 pub fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {

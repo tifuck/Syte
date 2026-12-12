@@ -15,6 +15,7 @@ dependencies = [
 name = "antimalware-agent"
 version = "0.0.0"
 dependencies = [
+ "antimalware-agent",
  "antimalware-common",
  "log",
  "rustix",
@@ -33,6 +34,11 @@ dependencies = [
 [[package]]
 name = "antimalware-ctl"
 version = "0.0.0"
+dependencies = [
+ "antimalware-common",
+ "rustix",
+ "serde_json",
+]
 
 [[package]]
 name = "antimalware-engine"

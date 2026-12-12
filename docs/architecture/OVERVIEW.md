@@ -46,24 +46,31 @@ Status: design draft (P0). Update this file when the implementation diverges.
 - One daemon process. Dedicated OS threads poll the eBPF ring buffers and the
   two fanotify groups (notification and permission), so slow analysis never
   delays the kernel side.
-- A tokio runtime handles I/O: control socket, outputs, timers, signed rule
-  update checks. It arrives with the control socket (P1.4.4); the pipeline
-  (P1.4.2) uses threads, a mutex and condition variables only, and its
-  consumer boundary is a synchronous trait that a tokio task can feed from
-  with a non-blocking send.
+- No async runtime (ADR-0020). One `control` thread serves the control
+  socket with a `poll(2)` loop over the listening socket, the client
+  sockets (non-blocking) and an `eventfd` for wake-ups; it sleeps until
+  the nearest client deadline or a wake-up. The pipeline (P1.4.2) uses
+  threads, a mutex and condition variables; the `events.tail` tap feeds
+  the control thread from the consumer thread without blocking. Later
+  outputs and update checks start as blocking clients on their own
+  threads with bounded queues; a runtime needs a new ADR.
 - Pipeline threads (P1.4.2, `crates/agent`): one per sensor
   (`sensor-<name>`), which waits on its source at most
   `MAX_POLL_TIMEOUT` (100 ms) before it checks the stop signal; one
   `consumer` thread, which blocks on the queue's condition variable while
   the queue is empty; one `signals` thread, blocked reading signal-hook's
-  pipe; the main thread, blocked on a channel until a shutdown request. No
-  thread polls or sleeps in a loop, so an idle agent uses no CPU.
+  pipe; the `control` thread (P1.4.4), blocked in `poll`; the main
+  thread, blocked on a channel until a shutdown request. No thread polls
+  or sleeps in a loop, so an idle agent uses no CPU.
 - Signals: SIGTERM and SIGINT shut down; SIGHUP is reserved for reload
   (P1.4.6). Shutdown stops the sensors, closes the queue and lets the
-  consumer drain it, all within `SHUTDOWN_DEADLINE` (5 s); a thread still
+  consumer drain it, then removes the control socket, sends subscribers
+  `end` (`shutdown`) and closes every connection, all within
+  `SHUTDOWN_DEADLINE` (5 s); a thread still
   running then is logged and the process exits anyway with code 1 (a hung
   agent protects nothing; systemd restarts it). Exit codes: 0 clean, 1
-  unclean, 2 usage, 3 configuration refused, 4 startup error.
+  unclean, 2 usage, 3 configuration refused, 4 startup error (including
+  another agent on the control socket).
 - A sensor that returns an error or panics (caught at its thread) is
   recorded with the kinds it no longer covers; the others keep running.
   There is no in-process restart: systemd restarts the whole agent, which
@@ -247,16 +254,40 @@ boundary; its crate docs have the details.
   connected. Clients read unacknowledged alerts on connect, so nothing raised
   while they were closed is lost.
 - Each client connection has a bounded buffer; a slow client is dropped and
-  counted, never allowed to stall the pipeline (P1.4.7).
+  counted, never allowed to stall the pipeline. P1.4.4 implements it for
+  `events.tail`: `control.client_buffer_bytes` of encoded lines per
+  subscriber (32 MiB for all together); a full buffer drops the newest
+  event for that subscriber and counts it, one `lost` line follows when
+  there is room, and a buffer full for 30 s ends the stream with
+  `too_slow`. P1.4.7 confirms or replaces this policy.
 - Clients report a stopped agent clearly and reconnect when it returns.
+  `ctl` exits 3 with the socket path when the agent is not running
+  (P1.4.4); reconnecting streams come with P1.4.7.
 
 ## Local IPC (ctl to agent)
 
-- Unix socket `/run/<name>/ctl.sock`, owned by root and an admin group.
-  Peer credentials (`SO_PEERCRED`) are checked on every request: the admin
-  group gets read-only commands (status, alerts, reports, event tail);
-  changes (mode, allowlist, quarantine, rules, block, isolate, update) need
-  uid 0 (P1.4.4).
+- Unix socket `/run/<name>/ctl.sock` (`control.socket_path`), owned by
+  root and the admin group (`control.admin_group`), mode `0660`; `0600`
+  with a warning while the group does not exist (the package creates it,
+  P5.3.2). Its directory is created `0711` if missing and must be owned
+  by root and not writable by group or others. A stale socket (nothing
+  listening) is replaced; any other file at the path is left alone and
+  the agent runs without the socket; a live socket means another agent,
+  and this one refuses to start. The mode is set before `listen(2)`, so
+  no connection is possible under a wider mode. The socket is removed on
+  a clean stop. (P1.4.4, `crates/agent/src/control/`.)
+- Roles: the kernel records the peer's uid, gid and pid at `connect(2)`
+  (`SO_PEERCRED`); the agent computes the role once per connection and
+  checks it on every request against the request type's role, since the
+  credentials cannot change on a connection. uid 0 (and the agent's own
+  user, the same in production; it lets tests run unprivileged) may send
+  everything; the admin group (the peer's gid, or the user's membership
+  in `/etc/group` and `/etc/passwd`, read again for each connection;
+  NSS sources such as LDAP are not consulted yet) gets read-only commands
+  (status, alerts, reports, event tail); changes (mode, allowlist,
+  quarantine, rules, block, isolate, update) need uid 0. A denied request
+  gets `permission_denied`, is logged at warn with uid and pid, and the
+  connection stays usable.
 - JSON lines (types in `crates/common`, versioned with the event schema,
   ADR-0007): every line is `{"v":1,"id":"<request id>","type":"<name>",
   "body":{...}}`. The client picks the id; every line the agent sends for
@@ -289,6 +320,15 @@ boundary; its crate docs have the details.
   field is bounded, request bodies reject unknown fields, agent lines
   ignore them. Text in responses comes from the monitored system; `ctl`
   and other clients escape control characters before printing it.
+- Limits (P1.4.4): at most 16 connections, 4 of them reserved for root,
+  so the admin group cannot lock root out; a connection over the limit
+  gets one `internal` error line without an id ("too many clients") and
+  is closed. A request line unfinished after 10 s, a connection idle for
+  60 s and answers unread for 10 s close the connection; at most 200
+  requests per second per connection; answers beyond 64 KiB pause reading
+  of further requests. The alert requests answer `internal` ("not
+  available yet") until the store is wired in (P1.6.1), which also maps
+  the store's alert sequence to the opaque cursor.
 
 ## Pipeline and efficiency rules
 

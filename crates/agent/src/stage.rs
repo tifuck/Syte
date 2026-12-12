@@ -20,9 +20,16 @@
 //! keeps accepting events, and when it fills it evicts by the drop policy,
 //! so a slow consumer costs events, never stalls a sensor.
 //!
-//! The boundary is synchronous and runtime-free so it fits either world:
-//! a tokio-based consumer (P1.4.4) implements `consume` with a
-//! non-blocking `try_send` into a bounded tokio channel.
+//! The boundary is synchronous and runtime-free (ADR-0020).
+//!
+//! # Composition
+//!
+//! The daemon runs one consumer: [`Observed`], which shows each event to
+//! a list of [`Observer`]s by reference (the `events.tail` tap of
+//! P1.4.4) and then hands it to one final consumer by value (the
+//! [`CountingConsumer`] until the engine takes its place in P1.6.1, which
+//! adds the counter as an observer or wraps the engine). Observers follow
+//! the same rule as consumers: return quickly, never block.
 //!
 //! # Waiting and failure
 //!
@@ -59,8 +66,55 @@ impl<F: FnMut(Event) + Send> Consumer for F {
     }
 }
 
-/// A consumer that only counts: the agent's consumer until the engine is
-/// wired in (P1.6.1).
+/// Sees every stamped event by reference, on the consumer thread, before
+/// the final consumer takes it. Same rule as [`Consumer`]: never block.
+pub trait Observer: Send {
+    /// Looks at one event.
+    fn observe(&mut self, event: &Event);
+}
+
+/// A consumer that shows each event to its observers, in the order they
+/// were added, then hands it to `consumer`.
+pub struct Observed<C> {
+    observers: Vec<Box<dyn Observer>>,
+    consumer: C,
+}
+
+impl<C> fmt::Debug for Observed<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Observed")
+            .field("observers", &self.observers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Consumer> Observed<C> {
+    /// `consumer` with no observers yet.
+    pub fn new(consumer: C) -> Self {
+        Self {
+            observers: Vec::new(),
+            consumer,
+        }
+    }
+
+    /// Adds an observer after the ones already added.
+    pub fn with(mut self, observer: Box<dyn Observer>) -> Self {
+        self.observers.push(observer);
+        self
+    }
+}
+
+impl<C: Consumer> Consumer for Observed<C> {
+    fn consume(&mut self, event: Event) {
+        for observer in &mut self.observers {
+            observer.observe(&event);
+        }
+        self.consumer.consume(event);
+    }
+}
+
+/// A consumer that only counts: the agent's final consumer until the
+/// engine is wired in (P1.6.1).
 #[derive(Debug, Clone, Default)]
 pub struct CountingConsumer {
     count: Arc<AtomicU64>,
@@ -80,6 +134,12 @@ impl CountingConsumer {
 
 impl Consumer for CountingConsumer {
     fn consume(&mut self, _event: Event) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Observer for CountingConsumer {
+    fn observe(&mut self, _event: &Event) {
         self.count.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -210,5 +270,59 @@ impl StageStats {
             })
         })
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use antimalware_common::{BootId, HostId, Priority};
+
+    use super::*;
+    use crate::test_support;
+
+    struct Log(Arc<Mutex<Vec<(char, u32)>>>, char);
+
+    impl Observer for Log {
+        fn observe(&mut self, event: &Event) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((self.1, test_support::tag_of(event)));
+        }
+    }
+
+    impl Consumer for Log {
+        fn consume(&mut self, event: Event) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((self.1, test_support::tag_of(&event)));
+        }
+    }
+
+    #[test]
+    fn observers_see_each_event_in_order_before_the_consumer() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let counter = CountingConsumer::new();
+        let mut consumer = Observed::new(Log(Arc::clone(&log), 'c'))
+            .with(Box::new(Log(Arc::clone(&log), 'a')))
+            .with(Box::new(counter.clone()))
+            .with(Box::new(Log(Arc::clone(&log), 'b')));
+        let mut stamper =
+            EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
+        for n in [1, 2] {
+            consumer.consume(
+                stamper
+                    .stamp(test_support::event(Priority::Normal, n))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            [('a', 1), ('b', 1), ('c', 1), ('a', 2), ('b', 2), ('c', 2)]
+        );
+        assert_eq!(counter.count(), 2, "the counter composes as an observer");
     }
 }
