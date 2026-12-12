@@ -128,10 +128,10 @@ jobs:
         run: sh scripts/tests/check-hygiene-test.sh
       - name: Progress helper tests
         run: sh scripts/tests/progress-test.sh
-      # Report only until the scripts are shellcheck clean; then make it
-      # blocking (follow-up task).
-      - name: shellcheck (report only)
-        continue-on-error: true
+      # Blocking: the scripts are shellcheck clean with the version the image
+      # ships. A finding that is intended gets a disable directive with a
+      # reason on the line above it.
+      - name: shellcheck
         run: |
           shellcheck --version
           shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh

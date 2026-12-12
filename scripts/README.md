@@ -1,6 +1,6 @@
 # scripts
 
-Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7). POSIX sh, shellcheck clean. No secrets, no machine-specific paths.
+Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7). POSIX sh, shellcheck clean (enforced in CI). No secrets, no machine-specific paths.
 
 Status: hygiene check and its pre-commit hook done (P0.2.2); progress helper
 done (P0.2.6); VM test runner done (P0.2.7, x86_64 hosts). See
@@ -219,7 +219,8 @@ secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
 - `deny`: `cargo deny check` with `deny.toml` (ADR-0009 license allowlist,
   advisories, bans, crates.io only), cargo-deny 0.22.3.
 - `hygiene`: `check-hygiene.sh` on the added lines of the change, both test
-  scripts above, and shellcheck on `scripts/` (report only for now).
+  scripts above, and shellcheck on `scripts/` with the image's version
+  (blocking).
 - `secrets`: gitleaks over every commit of every fetched ref.
 - `ebpf`: clang (ADR-0010) and a build of the eBPF crate, a host placeholder
   until P1.1.1.
@@ -242,4 +243,11 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 cargo deny check
 sh scripts/check-hygiene.sh
+shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh
 ```
+
+shellcheck runs at its default severity and takes the shell from the
+`#!/bin/sh` line. It must print nothing; CI fails otherwise. An intended
+construct gets `# shellcheck disable=SCxxxx # <reason>` on the line above
+it, never a file-wide disable. The scripts are clean with shellcheck 0.9.0,
+the version the `ubuntu-24.04` image ships, and with 0.12.0.
