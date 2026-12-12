@@ -41,12 +41,15 @@ mod payload;
 mod time;
 mod wire;
 
-pub use bounded::{ArgText, Argv, EnvText, List, NameText, PathText, Text};
+pub use bounded::{ArgText, Argv, EnvText, List, NameText, PathText, Text, TitleText};
 pub use error::ParseError;
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey};
 pub use kind::EventKind;
+pub use payload::{
+    Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
+};
 pub use payload::{
     AuthEvent, AuthService, BpfLoad, Capabilities, Connection, Container, CredChange, Credentials,
     Direction, Exec, ExecEnv, Exit, FileEvent, FileMeta, FileRename, Fileless, Fork, KernelModule,

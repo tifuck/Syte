@@ -25,6 +25,9 @@ pub enum ParseError {
     /// Not a valid name for an open enum: 1 to 64 bytes of lowercase ASCII
     /// letters, digits, `.`, `_` and `-`.
     InvalidName,
+    /// Not an ATT&CK technique id: `T` and four digits, optionally `.` and
+    /// three digits.
+    InvalidTechniqueId,
 }
 
 impl fmt::Display for ParseError {
@@ -39,6 +42,7 @@ impl fmt::Display for ParseError {
             Self::InvalidId => "invalid user or group id: expected a decimal up to 4294967295",
             Self::InvalidHex => "invalid hex: expected an even number of hex digits",
             Self::InvalidName => "invalid name: expected 1 to 64 of [a-z0-9._-]",
+            Self::InvalidTechniqueId => "invalid ATT&CK technique id: expected T0000 or T0000.000",
         })
     }
 }

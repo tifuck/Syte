@@ -28,6 +28,25 @@ pub const ARGV_MAX_ARGS: usize = 256;
 /// Longest environment variable value kept, in bytes.
 pub const ENV_MAX_BYTES: usize = 4096;
 
+/// Longest alert title, in bytes.
+pub const TITLE_MAX_BYTES: usize = 256;
+
+/// Most ATT&CK technique ids on one alert.
+pub const ALERT_ATTACK_MAX: usize = 16;
+
+/// Most event references in one alert's evidence.
+pub const ALERT_EVENTS_MAX: usize = 32;
+
+/// Most processes in one alert's evidence (the chain from the session
+/// leader down).
+pub const ALERT_PROCESSES_MAX: usize = 16;
+
+/// Most files in one alert's evidence.
+pub const ALERT_FILES_MAX: usize = 16;
+
+/// Most connections in one alert's evidence.
+pub const ALERT_CONNECTIONS_MAX: usize = 16;
+
 /// Longest name an open enum (for example `Protocol`) keeps for a value it
 /// does not know. Longer names are rejected, not truncated: a cut name would
 /// be a different name.

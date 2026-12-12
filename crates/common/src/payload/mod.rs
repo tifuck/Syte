@@ -64,12 +64,16 @@ macro_rules! open_enum {
     };
 }
 
+mod alert;
 mod auth;
 mod file;
 mod kernel;
 mod net;
 mod process;
 
+pub use alert::{
+    Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
+};
 pub use auth::{AuthEvent, AuthService, Outcome};
 pub use file::{FileEvent, FileMeta, FileRename, SensitiveRead, Sha256};
 pub use kernel::{BpfLoad, KernelModule, KexecLoad, Mount};

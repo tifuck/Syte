@@ -128,6 +128,8 @@ event_kinds! {
     KernelMount => "kernel.mount",
     /// A USB device was attached (v1, P6.5.3).
     UsbAttach => "usb.attach",
+    /// A rule matched and raised an alert.
+    AlertRaise => "alert.raise",
 }
 
 impl fmt::Display for EventKind {
@@ -181,7 +183,7 @@ mod tests {
             assert!(
                 matches!(
                     domain,
-                    "process" | "file" | "net" | "auth" | "kernel" | "usb"
+                    "process" | "file" | "net" | "auth" | "kernel" | "usb" | "alert"
                 ),
                 "{name}"
             );
