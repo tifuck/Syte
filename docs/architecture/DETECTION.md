@@ -181,7 +181,9 @@ expected-alert test.
 
 ## Content scanning and updates
 
-- **Engines:** SHA-256 IOC lists (P3.3.1), YARA-X compiled rule sets shared
+- **Engines:** SHA-256 IOC lists (P3.3.1; format, limits and matching in
+  [IOC-LISTS.md](IOC-LISTS.md), which also holds the IP lists behind
+  `net.remote.ioc`), YARA-X compiled rule sets shared
   across workers (P3.3.2; yara-x 1.19.0 or later, and compiled rules are
   deserialized only after signature verification), optional ClamAV via `clamd` socket (P6.5.2).
 - **Triggers:** write-close of executables/scripts/libraries, exec, boot and
@@ -198,9 +200,55 @@ expected-alert test.
   max scan time, archive depth and compression-ratio limits (P6.5.1, zip-bomb
   safe). Background scans run at idle CPU/IO priority and pause on battery or
   high host load (P3.3.6).
+- **Hashing (P3.3.1):** by descriptor, never by re-resolved path. Scanners
+  open a path with `O_PATH | O_NOFOLLOW`, check with `fstat` that it is a
+  regular file, then reopen it through `/proc/self/fd` with `O_RDONLY |
+  O_NONBLOCK | O_CLOEXEC | O_NOCTTY`: a final symlink, FIFO, socket or
+  device is refused without being opened (opening `/dev/watchdog` would
+  arm it). The hash reads with `pread` in 256 KiB chunks into a reusable
+  buffer. A file over the size cap is not read ("too large"); the deadline
+  is checked before every chunk ("budget exceeded", with the bytes hashed);
+  after the read the file must not have grown and `fstat` must give the
+  same identity, or the outcome is "changed" and nothing is cached. A read
+  blocked in the kernel (network or FUSE file system) can overrun the
+  deadline, so hashing runs on a worker, never on the permission responder.
+  Measured on the development host (Ryzen 7 7800X3D, page cache, release):
+  1.8 GB/s with the SHA extensions (64 MiB in 37 ms), 445 MB/s with the
+  portable code (64 MiB in 151 ms). ADR-0013's 64 MiB in 100 ms holds only
+  on CPUs with SHA extensions and for files in the page cache; without
+  them the budget covers about 44 MiB (P4.2.3).
 - **Caching:** verdicts cached by file identity in userspace; clean files get
   a fanotify ignore mark (P2.1.6), which the kernel clears when the file is
   modified. A rule update flushes the marks.
+  - The userspace cache (P3.3.1) maps the identity (device, inode, size,
+    mtime, ctime, times in nanoseconds) to the content digest, not to a
+    verdict: the verdict is the digest looked up in the current IOC set,
+    so a list update never leaves a stale verdict (a removed false
+    positive stops matching at once) and costs no rehash. A clean verdict
+    names the set's generation. YARA-X verdicts (P3.3.2) will need their
+    own rule-set generation in the entry.
+  - Bounded entry count, CLOCK eviction (a hit marks an entry; new entries
+    start unmarked, so a flood of new files evicts other unused entries
+    first). One mutex around the map only; hashing runs outside it.
+  - Only a completed hash of an unchanged file is stored, and only for
+    files on local file systems (ext4, xfs, btrfs, tmpfs and others whose
+    times the kernel sets): a FUSE or network server, which an
+    unprivileged user can run, can change content under an unchanged
+    identity. The ignore marks of P2.1.6 have the same gap on those file
+    systems.
+  - The key holds ctime because an unprivileged owner can restore mtime
+    after a change (timestomping) but cannot set ctime. Residual risks:
+    root can set the clock and then the times, or write the block device;
+    and two same-size writes within one timestamp tick keep the identity.
+    Before Linux 6.13 (multigrain timestamps,
+    https://docs.kernel.org/filesystems/multigrain-ts.html) ext4, xfs and
+    btrfs stamp times from a clock that advances once per jiffy (1 to 10
+    ms); FAT keeps mtime in 2-second steps. So the cache refuses to store a
+    file whose mtime or ctime is less than 2 seconds old, or in the future
+    ("racy git"); such a file is hashed again on its next check, and its
+    write-close event triggers a rescan (P3.3.3).
+  - An unprivileged user can only evict entries (bounded) or cause
+    rehashes, never plant a wrong digest.
 - **Initial content (P3.5.9):** YARA and IOC sets chosen under the ADR-0009
   content policy; source URL and license recorded in the `rules/yara/` and
   `rules/ioc/` READMEs. MVP packs ship with the package.

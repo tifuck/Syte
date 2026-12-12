@@ -268,9 +268,10 @@ the loader holds one file's bytes at a time.
 
 Findings carry the file path, line and column, the list id when known, a
 code and a message, as RULES.md 11.1. The parser keeps going after an error
-(except after I001 for the file size or a BOM, I003, I004, I008 and I009,
-which make the rest meaningless) and reports up to 100 findings per file;
-further findings are counted. Messages quote at most 64 bytes of the
+and reports up to 100 findings per file; further findings are counted. It
+stops after I001 for the file size or a BOM, I003, I004, a missing or
+unknown type (I006, I008) and I009, which make the rest meaningless, and
+after I015 for a per-list limit. Messages quote at most 64 bytes of the
 offending text, escaped. `ctl config check` (P1.4.6) runs the same
 validation.
 
