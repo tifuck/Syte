@@ -204,20 +204,32 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
 
 ## Local storage
 
-SQLite in WAL mode under the state directory, root-only (`0600` files in a
-`0700` directory). The rolling event window
-stays in memory (bounded), so normal activity causes no disk writes; an alert
-stores the events and process tree it cites.
+SQLite (bundled in the binary) in WAL mode: `/var/lib/<name>/store.db`,
+root-only (`0600` files in a `0700` directory). The store creates them with
+those modes and refuses to open a directory or file that is group- or
+world-accessible, owned by another user or a symlink, rather than repair it
+(P1.4.5). The rolling event window stays in memory (bounded), so normal
+activity causes no disk writes; an alert stores the events it cites, and
+the process chain from the session leader down inside its evidence.
 
-- `alerts`: with their event context, kept until acknowledged plus retention period.
-- `fim_baseline`: path, hash, mode, owner, xattrs, mtime, ctime, package owner.
+- `alerts`, `events`, `alert_events`: alerts with their event context,
+  kept until acknowledged plus retention period.
+- `fim_baseline`: path, hash, size, mode, owner, group, xattrs, mtime,
+  ctime, package owner, class.
 - `first_seen`: seen binaries, parent-child pairs, process destinations, SSH
   origins and sudo users (P3.6.1).
-- `scan_history`: scan runs, profiles, counts and findings for `ctl report`
-  (P5.1.4).
+- `scan_history`, `scan_findings`: scan runs, profiles, counts and
+  findings for `ctl report` (P5.1.4).
 - `quarantine`: index of vault entries with original metadata.
 - `allowlists`: entries with scope, expiry and who added them (P3.2.3).
 - `action_audit`: every response action and operator change (P4.1.3).
+
+Commits are durable on power loss (`synchronous=FULL`), deleted rows are
+zeroed (`secure_delete`), and the file is integrity-checked on open. The
+schema version is `PRAGMA user_version`; migrations are embedded,
+append-only and each runs in one transaction; a database from a newer build
+is refused unchanged. The API is synchronous, one connection, bound
+parameters only. Columns, forms and indices: `crates/store/SCHEMA.md`.
 
 ## Outputs
 
