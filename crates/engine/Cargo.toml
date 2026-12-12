@@ -8,7 +8,13 @@ license.workspace = true
 
 [dependencies]
 antimalware-common.workspace = true
+regex.workspace = true
+regex-automata.workspace = true
+regex-syntax.workspace = true
 saphyr-parser.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true
