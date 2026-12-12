@@ -140,6 +140,7 @@
 #![warn(missing_docs)]
 
 mod bounded;
+mod config;
 mod control;
 mod error;
 mod event;
@@ -156,6 +157,11 @@ mod time;
 mod wire;
 
 pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
+pub use config::{
+    AbsPath, AgentConfig, CONFIG_PATH, ClientBufferBytes, Config, ControlConfig, GroupName,
+    LogLevel, NAME, PipelineConfig, QueueCapacity, ResponseConfig, RulesConfig, SocketPath,
+    ValueError,
+};
 pub use control::{
     AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,
     End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter, Lost, PageSize,

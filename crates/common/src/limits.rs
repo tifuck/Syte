@@ -87,3 +87,16 @@ pub const STATUS_COUNTERS_MAX: usize = 128;
 
 /// Most capability probe results in a status response.
 pub const STATUS_CAPABILITIES_MAX: usize = 128;
+
+/// Largest configuration file, in bytes. Every reader of `agent.toml` (the
+/// agent, `ctl config check`) refuses a larger file before parsing it;
+/// [`Config::from_toml_str`](crate::Config::from_toml_str) does too. The
+/// default file is a few KiB.
+pub const CONFIG_MAX_BYTES: usize = 64 << 10;
+
+/// Longest unix socket path, in bytes: Linux `sun_path` holds 108 bytes
+/// including the terminating NUL.
+pub const SOCKET_PATH_MAX_BYTES: usize = 107;
+
+/// Longest group name, in bytes: the limit of shadow-utils `groupadd`.
+pub const GROUP_NAME_MAX_BYTES: usize = 32;
