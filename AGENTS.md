@@ -36,11 +36,13 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 ├── CLAUDE.md                 pointer to this file
 ├── README.md                 public overview
 ├── CONTRIBUTING.md           human contributor guide (same workflow)
+├── LICENSE-{MIT,APACHE}      MIT OR Apache-2.0 (ADR-0009)
+├── SECURITY.md, CODE_OF_CONDUCT.md  vulnerability reporting; conduct rules
 ├── .gitignore
 ├── crates/                   Rust workspace members (scaffolded in P0.2.1)
 │   ├── common/               event schema, IPC messages, config types, ids, errors
 │   ├── sensor-linux/         userspace Linux sensors: eBPF loader, fanotify, netlink, procfs
-│   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf, GPL-compatible license)
+│   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf; MIT OR GPL-2.0-only, own LICENSE-*)
 │   ├── engine/               detection: process tree, rules, IOC, YARA-X, FIM, scoring
 │   ├── response/             actions: kill, suspend, quarantine, block, isolate
 │   ├── store/                local SQLite store: alerts, FIM baseline, first-seen, scan history, quarantine, allowlists, action audit
