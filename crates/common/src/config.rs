@@ -6,12 +6,19 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
+use std::ops::Range;
 use std::path::Path;
 
 use serde::Deserialize;
-use serde::de::{self, Deserializer, Visitor};
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, Visitor};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
 
-use crate::limits::{GROUP_NAME_MAX_BYTES, PATH_MAX_BYTES, SOCKET_PATH_MAX_BYTES};
+use crate::limits::{
+    CONFIG_MAX_BYTES, GROUP_NAME_MAX_BYTES, MESSAGE_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES,
+    SOCKET_PATH_MAX_BYTES,
+};
 use crate::payload::closed_enum;
 use crate::{Mode, ParseError};
 
@@ -371,6 +378,31 @@ fn log_level<'de, D: Deserializer<'de>>(d: D) -> Result<LogLevel, D::Error> {
     closed_name(d, LogLevel::ALL, LogLevel::from_name)
 }
 
+/// Reads a section: a TOML table and nothing else. The derived
+/// `Deserialize` of a struct also takes an array, field by field in
+/// order, which is not a form this file has.
+fn table<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Table<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Table<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a table")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(Table(PhantomData))
+}
+
 /// Defines an integer newtype with a range and a default, checked at
 /// compile time to lie in the range.
 macro_rules! ranged_int {
@@ -466,10 +498,15 @@ ranged_int! {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, expecting = "a TOML document")]
 pub struct Config {
+    #[serde(deserialize_with = "table")]
     agent: AgentConfig,
+    #[serde(deserialize_with = "table")]
     pipeline: PipelineConfig,
+    #[serde(deserialize_with = "table")]
     control: ControlConfig,
+    #[serde(deserialize_with = "table")]
     response: ResponseConfig,
+    #[serde(deserialize_with = "table")]
     rules: RulesConfig,
 }
 
@@ -498,11 +535,246 @@ impl Config {
     pub fn rules(&self) -> &RulesConfig {
         &self.rules
     }
+
+    /// Parses and validates the text of `agent.toml`. A pure function of
+    /// the text: no file access. Refuses text over [`CONFIG_MAX_BYTES`]
+    /// before parsing it. Never panics.
+    pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        let (config, _root) = parse::<Self>(text, SECRET_KEYS)?;
+        Ok(config)
+    }
+}
+
+/// Keys whose values are secrets, as dotted paths (`outputs.webhook.url`).
+/// An error at such a key, inside it or at a table that contains it names
+/// the key and never its value. Output sections (P5.2.x) add their keys
+/// here.
+const SECRET_KEYS: &[&str] = &[];
+
+/// Parses `text` into `T`: the size limit, then TOML, then `T`'s own
+/// rules. Returns the parsed document too, for checks across keys.
+fn parse<'i, T: DeserializeOwned>(
+    text: &'i str,
+    secrets: &[&str],
+) -> Result<(T, Spanned<DeTable<'i>>), ConfigError> {
+    if text.len() > CONFIG_MAX_BYTES {
+        return Err(ConfigError {
+            key: None,
+            line: None,
+            message: Some(format!("larger than {CONFIG_MAX_BYTES} bytes").into()),
+        });
+    }
+    let root = DeTable::parse(text).map_err(|e| ConfigError::from_toml(text, None, &e, secrets))?;
+    let value = T::deserialize(toml::de::Deserializer::from(root.clone()))
+        .map_err(|e| ConfigError::from_toml(text, Some(root.get_ref()), &e, secrets))?;
+    Ok((value, root))
+}
+
+/// One step of a key path: a key, or an index into an array.
+enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+/// Why a configuration document was refused: which key, on which line,
+/// and what is wrong.
+///
+/// Every part is bounded and printable: control characters are escaped,
+/// the key path is cut at [`NAME_MAX_BYTES`] and the message at
+/// [`MESSAGE_MAX_BYTES`]. The message never quotes the value of a secret
+/// key: for those it is left out when the error is made, so no formatting
+/// can show it. Messages for other keys may quote the rejected value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    key: Option<Box<str>>,
+    line: Option<usize>,
+    message: Option<Box<str>>,
+}
+
+/// What [`ConfigError`] says instead of the message for a secret key.
+const REDACTED: &str = "invalid value (not shown: the key holds a secret)";
+
+impl ConfigError {
+    /// The key the error is about, as a dotted path (`control.socket_path`,
+    /// `agent."odd key"`); `None` for an error of the whole document, such
+    /// as a syntax error or its size.
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// The line the error is on, from 1; `None` when no line applies (the
+    /// document's size).
+    pub fn line(&self) -> Option<usize> {
+        self.line
+    }
+
+    /// What is wrong; `None` for a secret key, whose error names the key
+    /// only.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// An error of the toml crate: its message and span, never its
+    /// `Display` form, which quotes the source line.
+    fn from_toml(
+        text: &str,
+        root: Option<&DeTable<'_>>,
+        error: &toml::de::Error,
+        secrets: &[&str],
+    ) -> Self {
+        let pos = error.span().map(|span| span.start);
+        let mut path = Vec::new();
+        if let (Some(root), Some(pos)) = (root, pos) {
+            locate(root, pos, &mut path);
+        }
+        Self::at(text, &path, pos, error.message(), secrets)
+    }
+
+    /// An error at `path` (empty: the whole document), at byte `pos` of
+    /// `text`.
+    fn at(
+        text: &str,
+        path: &[Segment],
+        pos: Option<usize>,
+        message: &str,
+        secrets: &[&str],
+    ) -> Self {
+        let line = pos.map(|pos| {
+            let before = text.as_bytes().get(..pos).unwrap_or(text.as_bytes());
+            before.iter().filter(|&&b| b == b'\n').count() + 1
+        });
+        let key = (!path.is_empty()).then(|| render_path(path));
+        let message = (!is_secret(path, secrets)).then(|| bounded(message, MESSAGE_MAX_BYTES));
+        Self { key, line, message }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self.message().unwrap_or(REDACTED);
+        match (self.line, self.key()) {
+            (Some(line), Some(key)) => write!(f, "line {line}, key `{key}`: {message}"),
+            (Some(line), None) => write!(f, "line {line}: {message}"),
+            (None, Some(key)) => write!(f, "key `{key}`: {message}"),
+            (None, None) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Finds the deepest key whose key or value covers byte `pos` and leaves
+/// its path in `path`. Depth is bounded by the parser's nesting limit.
+fn locate(table: &DeTable<'_>, pos: usize, path: &mut Vec<Segment>) -> bool {
+    for (key, value) in table.iter() {
+        path.push(Segment::Key(key.get_ref().to_string()));
+        if locate_value(value, pos, path) || covers(key.span(), pos) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn locate_value(value: &Spanned<DeValue<'_>>, pos: usize, path: &mut Vec<Segment>) -> bool {
+    // An error about a value itself points at its start. The first table
+    // of an array of tables starts there too: the error is the array's.
+    if value.span().start == pos {
+        return true;
+    }
+    let inside = match value.get_ref() {
+        DeValue::Table(table) => locate(table, pos, path),
+        DeValue::Array(items) => items.iter().enumerate().any(|(i, item)| {
+            path.push(Segment::Index(i));
+            let found = locate_value(item, pos, path);
+            if !found {
+                path.pop();
+            }
+            found
+        }),
+        _ => false,
+    };
+    inside || covers(value.span(), pos)
+}
+
+fn covers(span: Range<usize>, pos: usize) -> bool {
+    span.start <= pos && pos < span.end
+}
+
+/// Whether `path` is a secret key, inside one or a table holding one.
+fn is_secret(path: &[Segment], secrets: &[&str]) -> bool {
+    let keys: Vec<&str> = path
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Key(key) => Some(key.as_str()),
+            Segment::Index(_) => None,
+        })
+        .collect();
+    !keys.is_empty()
+        && secrets.iter().any(|secret| {
+            let secret: Vec<&str> = secret.split('.').collect();
+            let n = keys.len().min(secret.len());
+            keys[..n] == secret[..n]
+        })
+}
+
+/// The path in TOML's dotted form: bare keys as they are, other keys
+/// quoted with escapes, array indices as `[i]`.
+fn render_path(path: &[Segment]) -> Box<str> {
+    let mut out = String::new();
+    for segment in path {
+        match segment {
+            Segment::Key(key) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                let bare = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if bare {
+                    out.push_str(key);
+                } else {
+                    out.push('"');
+                    out.extend(key.chars().flat_map(char::escape_debug));
+                    out.push('"');
+                }
+            }
+            Segment::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+        if out.len() > NAME_MAX_BYTES {
+            break;
+        }
+    }
+    bounded(&out, NAME_MAX_BYTES)
+}
+
+/// `text` with control characters escaped, cut to at most `max` bytes
+/// (ending in `…` when cut).
+fn bounded(text: &str, max: usize) -> Box<str> {
+    const CUT: char = '…';
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if out.len() > max {
+        let mut end = max.saturating_sub(CUT.len_utf8());
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push(CUT);
+    }
+    out.into()
 }
 
 /// `[agent]`: the daemon as a whole.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, expecting = "the [agent] table")]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     /// `state_dir`: the directory of the local store, updated rule packs
     /// (v1) and the quarantine vault; root-only, the store enforces it
@@ -526,7 +798,7 @@ impl Default for AgentConfig {
 
 /// `[pipeline]`: the event path from sensors to the engine (P1.4.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, expecting = "the [pipeline] table")]
+#[serde(default, deny_unknown_fields)]
 pub struct PipelineConfig {
     /// `queue_capacity`: [`QueueCapacity`], in events. Default 16384.
     pub queue_capacity: QueueCapacity,
@@ -534,7 +806,7 @@ pub struct PipelineConfig {
 
 /// `[control]`: the control socket (OVERVIEW.md, local IPC; P1.4.4).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, expecting = "the [control] table")]
+#[serde(default, deny_unknown_fields)]
 pub struct ControlConfig {
     /// `socket_path`: where the agent creates the socket (P1.4.4). Default
     /// `/run/<name>/ctl.sock`.
@@ -558,7 +830,7 @@ impl Default for ControlConfig {
 
 /// `[response]`: what the agent does about alerts (RESPONSE.md).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, expecting = "the [response] table")]
+#[serde(default, deny_unknown_fields)]
 pub struct ResponseConfig {
     /// `mode`: the global response mode, `off`, `audit` or `protect`
     /// (RESPONSE.md, modes). Default `audit` (ADR-0006). Read by the
@@ -570,7 +842,7 @@ pub struct ResponseConfig {
 /// `[rules]`: where detection content is loaded from (OVERVIEW.md,
 /// filesystem layout).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields, expecting = "the [rules] table")]
+#[serde(default, deny_unknown_fields)]
 pub struct RulesConfig {
     /// `packaged_dir`: rule packs shipped with the package, lowest
     /// precedence. Default `/usr/share/<name>/rules`. Read by the rule
@@ -594,6 +866,426 @@ impl Default for RulesConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The field names a type's derived `Deserialize` accepts, read from
+    /// the derive itself, so the list cannot drift from the type.
+    fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
+        #[derive(Debug)]
+        struct Fields(&'static [&'static str]);
+
+        impl fmt::Display for Fields {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{:?}", self.0)
+            }
+        }
+
+        impl std::error::Error for Fields {}
+
+        impl de::Error for Fields {
+            fn custom<M: fmt::Display>(_: M) -> Self {
+                Self(&[])
+            }
+        }
+
+        struct Probe;
+
+        impl<'de> Deserializer<'de> for Probe {
+            type Error = Fields;
+
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Fields> {
+                Err(Fields(&[]))
+            }
+
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Fields> {
+                Err(Fields(fields))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        let Err(Fields(fields)) = T::deserialize(Probe) else {
+            panic!("the probe never yields a value");
+        };
+        assert!(!fields.is_empty());
+        fields
+    }
+
+    /// Every section and its keys, from the types.
+    fn schema() -> Vec<(&'static str, &'static [&'static str])> {
+        let sections = [
+            ("agent", fields::<AgentConfig>()),
+            ("pipeline", fields::<PipelineConfig>()),
+            ("control", fields::<ControlConfig>()),
+            ("response", fields::<ResponseConfig>()),
+            ("rules", fields::<RulesConfig>()),
+        ];
+        let names: Vec<_> = sections.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, fields::<Config>(), "a section is missing here");
+        sections.to_vec()
+    }
+
+    fn parse_ok(text: &str) -> Config {
+        Config::from_toml_str(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+
+    fn parse_err(text: &str) -> ConfigError {
+        match Config::from_toml_str(text) {
+            Ok(config) => panic!("{text:?} parsed: {config:?}"),
+            Err(e) => e,
+        }
+    }
+
+    /// Checks an error's key, line and a part of its message.
+    fn check_err(text: &str, key: Option<&str>, line: usize, message: &str) {
+        let e = parse_err(text);
+        assert_eq!((e.key(), e.line()), (key, Some(line)), "{text:?}: {e}");
+        let text_form = e.to_string();
+        assert!(text_form.contains(message), "{text:?}: {text_form}");
+        assert!(
+            text_form.starts_with(&format!("line {line}")),
+            "{text_form}"
+        );
+    }
+
+    const ALL_SET: &str = r#"
+[agent]
+state_dir = "/srv/state"
+log_level = "debug"
+
+[pipeline]
+queue_capacity = 4_096
+
+[control]
+socket_path = "/run/am/ctl.sock"
+admin_group = "secops"
+client_buffer_bytes = 8388608
+
+[response]
+mode = "protect"
+
+[rules]
+packaged_dir = "/opt/am/rules"
+local_dir = "/etc/am/rules.d"
+"#;
+
+    #[test]
+    fn an_empty_document_is_the_defaults() {
+        for text in ["", "\n\n", "# only a comment\n", " \t\r\n"] {
+            assert_eq!(parse_ok(text), Config::default(), "{text:?}");
+        }
+        let sections: String = schema().iter().map(|(s, _)| format!("[{s}]\n")).collect();
+        assert_eq!(parse_ok(&sections), Config::default());
+    }
+
+    #[test]
+    fn every_key_is_read() {
+        let config = parse_ok(ALL_SET);
+        let agent = config.agent();
+        assert_eq!(agent.state_dir.as_str(), "/srv/state");
+        assert_eq!(agent.log_level, LogLevel::Debug);
+        assert_eq!(config.pipeline().queue_capacity.get(), 4096);
+        let control = config.control();
+        assert_eq!(control.socket_path.path().as_str(), "/run/am/ctl.sock");
+        assert_eq!(control.admin_group.as_str(), "secops");
+        assert_eq!(control.client_buffer_bytes.get(), 8 << 20);
+        assert_eq!(config.response().mode, Mode::Protect);
+        assert_eq!(config.rules().packaged_dir.as_str(), "/opt/am/rules");
+        assert_eq!(config.rules().local_dir.as_str(), "/etc/am/rules.d");
+
+        let lines: Vec<&str> = ALL_SET.lines().filter(|l| l.contains(" = ")).collect();
+        let keys: usize = schema().iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(lines.len(), keys, "ALL_SET sets every key");
+        for line in lines {
+            let (section, _) = schema()
+                .into_iter()
+                .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
+                .unwrap();
+            let one = format!("[{section}]\n{line}\n");
+            assert_ne!(parse_ok(&one), Config::default(), "{one}");
+        }
+        for &level in LogLevel::ALL {
+            let config = parse_ok(&format!("[agent]\nlog_level = \"{level}\""));
+            assert_eq!(config.agent().log_level, level);
+        }
+        for &mode in Mode::ALL {
+            let config = parse_ok(&format!("[response]\nmode = \"{mode}\""));
+            assert_eq!(config.response().mode, mode);
+        }
+    }
+
+    #[test]
+    fn other_toml_forms_of_the_same_keys_are_read() {
+        let dotted = parse_ok("response.mode = \"off\"\nagent.log_level = 'warn'\n");
+        assert_eq!(dotted.response().mode, Mode::Off);
+        assert_eq!(dotted.agent().log_level, LogLevel::Warn);
+        let inline = parse_ok("pipeline = { queue_capacity = 0x800 }\n");
+        assert_eq!(inline.pipeline().queue_capacity.get(), 2048);
+    }
+
+    #[test]
+    fn unknown_keys_and_sections_name_the_key_and_line() {
+        check_err("bogus = 1\n", Some("bogus"), 1, "unknown field `bogus`");
+        check_err("\n\n[bogus]\n", Some("bogus"), 3, "unknown field `bogus`");
+        check_err(
+            "[agent]\n[agent.sub]\nx = 1\n",
+            Some("agent.sub"),
+            2,
+            "unknown field",
+        );
+        for (section, keys) in schema() {
+            let text = format!("# comment\n[{section}]\nbogus_key = 1\n");
+            let key = format!("{section}.bogus_key");
+            check_err(&text, Some(&key), 3, "unknown field `bogus_key`");
+            let message = parse_err(&text).to_string();
+            for key in keys {
+                assert!(message.contains(&format!("`{key}`")), "{message}");
+            }
+
+            let dotted = format!("\n{section}.bogus_key = true\n");
+            check_err(&dotted, Some(&key), 2, "unknown field `bogus_key`");
+            let inline = format!("{section} = {{ bogus_key = 1 }}\n");
+            check_err(&inline, Some(&key), 1, "unknown field `bogus_key`");
+            // A misspelling, the case the rule exists for.
+            let typo = format!("[{section}]\n{}x = 1\n", keys[0]);
+            check_err(
+                &typo,
+                Some(&format!("{section}.{}x", keys[0])),
+                2,
+                "unknown field",
+            );
+        }
+        check_err("[Agent]\n", Some("Agent"), 1, "unknown field `Agent`");
+        check_err(
+            "[agent]\n\"state dir\\u001b\" = 1\n",
+            Some("agent.\"state dir\\u{1b}\""),
+            2,
+            "unknown field",
+        );
+        let e = parse_err("[agent]\n\"\\u001b[2J\" = 1\n");
+        assert!(!e.to_string().chars().any(char::is_control), "{e}");
+    }
+
+    #[test]
+    fn wrong_types_are_errors_that_name_the_key() {
+        for (text, key, message) in [
+            (
+                "[agent]\nstate_dir = 5",
+                "agent.state_dir",
+                "expected an absolute path",
+            ),
+            (
+                "[agent]\nstate_dir = [\"/x\"]",
+                "agent.state_dir",
+                "expected an absolute path",
+            ),
+            (
+                "[agent]\nlog_level = true",
+                "agent.log_level",
+                "expected one of `error`",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = \"4096\"",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = 4096.0",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = true",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[control]\nsocket_path = {}",
+                "control.socket_path",
+                "an absolute path",
+            ),
+            (
+                "[control]\nadmin_group = 0",
+                "control.admin_group",
+                "expected a group name",
+            ),
+            (
+                "[control]\nclient_buffer_bytes = 1979-05-27",
+                "control.client_buffer_bytes",
+                "an integer",
+            ),
+            (
+                "[response]\nmode = 1",
+                "response.mode",
+                "expected one of `off`, `audit`, `protect`",
+            ),
+            (
+                "[rules]\nlocal_dir = false",
+                "rules.local_dir",
+                "an absolute path",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = 99999999999999999999",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+        ] {
+            check_err(
+                text,
+                Some(key),
+                if text.contains('\n') { 2 } else { 1 },
+                message,
+            );
+        }
+        check_err(
+            "[agent]\nlog_level = \"yes\"",
+            Some("agent.log_level"),
+            2,
+            "unknown name",
+        );
+        for (section, _) in schema() {
+            for value in ["1", "\"x\"", "[]", "[\"/x\", \"info\"]"] {
+                let text = format!("{section} = {value}");
+                check_err(&text, Some(section), 1, "expected a table");
+            }
+            let text = format!("[[{section}]]\n");
+            check_err(&text, Some(section), 1, "expected a table");
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_and_syntax_errors_name_the_line() {
+        check_err(
+            "[agent]\nlog_level = \"info\"\nlog_level = \"warn\"\n",
+            None,
+            3,
+            "duplicate key",
+        );
+        check_err("[agent]\n\n[agent]\n", None, 3, "duplicate key");
+        check_err(
+            "agent.log_level = \"info\"\n[agent]\nlog_level = \"warn\"\n",
+            None,
+            2,
+            "",
+        );
+        check_err("[agent\n", None, 1, "");
+        check_err("\n[agent]\nlog_level = \"info\n", None, 3, "");
+        check_err("[response]\nmode = audit\n", None, 2, "");
+    }
+
+    #[test]
+    fn the_size_limit_is_checked_before_parsing() {
+        let fits = format!("#{}", " ".repeat(CONFIG_MAX_BYTES - 1));
+        assert_eq!(parse_ok(&fits), Config::default());
+        let over = format!("{fits} ");
+        let e = parse_err(&over);
+        assert_eq!((e.key(), e.line()), (None, None));
+        assert_eq!(e.to_string(), "larger than 65536 bytes");
+        let garbage = "[[[\u{0}".repeat(1 << 18);
+        assert_eq!(parse_err(&garbage), e);
+    }
+
+    /// A stand-in for a section with a secret key (outputs arrive with
+    /// P5.2.x), parsed by the same function as [`Config`].
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Secrets {
+        #[serde(default)]
+        outputs: Option<Outputs>,
+        #[serde(default)]
+        public: Option<u32>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Outputs {
+        url: u32,
+        #[serde(default)]
+        name: Option<u32>,
+    }
+
+    #[test]
+    fn errors_never_show_the_value_of_a_secret_key() {
+        const SECRET: &str = "https://hooks.example.com/T0KEN-s3cr3t";
+        let secrets = ["outputs.url"];
+        let err = |text: &str| parse::<Secrets>(text, &secrets).unwrap_err();
+        let (ok, _) =
+            parse::<Secrets>("public = 3\n[outputs]\nurl = 1\nname = 2\n", &secrets).unwrap();
+        let outputs = ok.outputs.unwrap();
+        assert_eq!(
+            (ok.public, outputs.url, outputs.name),
+            (Some(3), 1, Some(2))
+        );
+        for (text, key, line) in [
+            (format!("[outputs]\nurl = \"{SECRET}\"\n"), "outputs.url", 2),
+            (format!("outputs.url = '{SECRET}'\n"), "outputs.url", 1),
+            (
+                format!("outputs = {{ url = [\"{SECRET}\"] }}\n"),
+                "outputs.url",
+                1,
+            ),
+            (format!("outputs = \"{SECRET}\"\n"), "outputs", 1),
+            (
+                format!("[outputs]\nurl = {{ x = \"{SECRET}\" }}\n"),
+                "outputs.url",
+                2,
+            ),
+        ] {
+            let e = err(&text);
+            assert_eq!(
+                (e.key(), e.line(), e.message()),
+                (Some(key), Some(line), None),
+                "{text}"
+            );
+            assert_eq!(
+                e.to_string(),
+                format!("line {line}, key `{key}`: {REDACTED}")
+            );
+        }
+        // Syntax errors name the line and the grammar, never the input.
+        for text in [
+            format!("[outputs]\nurl = \"{SECRET}\\q\"\n"),
+            format!("[outputs]\nurl = \"{SECRET}\n"),
+            format!("[outputs]\nurl = {SECRET}\n"),
+        ] {
+            let e = err(&text);
+            assert_eq!((e.key(), e.line()), (None, Some(2)), "{text}");
+            assert!(!e.to_string().contains("T0KEN"), "{e}");
+        }
+        // Keys next to a secret are not secret: their errors keep the
+        // message, so the redaction above is what hides the value.
+        let e = err(&format!("public = \"{SECRET}\"\n"));
+        assert!(e.to_string().contains("T0KEN"), "{e}");
+        let e = err(&format!("[outputs]\nurl = 1\nname = \"{SECRET}\"\n"));
+        assert!(e.to_string().contains("T0KEN"), "{e}");
+        let e = parse::<Secrets>(&format!("[outputs]\nurl = \"{SECRET}\"\n"), &[]).unwrap_err();
+        assert!(e.to_string().contains("T0KEN"), "{e}");
+    }
+
+    #[test]
+    fn error_text_is_bounded() {
+        let long_key = "k".repeat(10_000);
+        let e = parse_err(&format!("[agent]\n{long_key} = 1\n"));
+        assert!(e.key().unwrap().len() <= NAME_MAX_BYTES, "{e}");
+        assert!(e.key().unwrap().ends_with('…'));
+        assert!(e.message().unwrap().len() <= MESSAGE_MAX_BYTES, "{e}");
+        let long_value = "v".repeat(60_000);
+        let e = parse_err(&format!("[pipeline]\nqueue_capacity = \"{long_value}\"\n"));
+        assert!(e.message().unwrap().len() <= MESSAGE_MAX_BYTES, "{e}");
+        assert_eq!(bounded("abc", 3).as_ref(), "abc");
+        assert_eq!(bounded("abcd", 3).as_ref(), "…");
+        assert_eq!(bounded("abcdé", 6).as_ref(), "abcdé");
+        assert_eq!(bounded("abcdéf", 6).as_ref(), "abc…");
+        assert_eq!(bounded("a\nb", 10).as_ref(), "a\\nb");
+    }
 
     #[test]
     fn defaults_are_the_documented_values_and_valid() {
