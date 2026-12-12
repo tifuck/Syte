@@ -53,7 +53,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P0.2.6 `scripts/progress.sh`: claim, step, pause, done and merge subcommands that edit progress files and commit, all serialized by one lock on the main checkout (`flock` on a file in its `.git` directory), with verification; an ADR and AGENTS.md sections 5 and 7 make the script the required path. → [task](tasks/P0.2.6.md) (done 2026-12-12)
 - [x] P0.2.7 Automated VM test runner for privileged tests on a kernel matrix (evaluate vmtest, virtme-ng, little-vm-helper; record the choice in an ADR); script in `scripts/`, CI job when published. → [task](tasks/P0.2.7.md) (done 2026-12-12)
 - [x] P0.2.8 `check-hygiene.sh --range <rev-range>`: scan the added lines of a commit range with the existing diff scan and apply the branch rule against the range base; replace the `git reset --soft` workaround in the CI hygiene job. → [task](tasks/P0.2.8.md) (done 2026-12-12)
-- [~] P0.2.9 Run shellcheck on `scripts/`, fix its findings and make the CI shellcheck step blocking (it has never run; not installed on the dev machine). Needs: P0.2.3. → [task](tasks/P0.2.9.md)
+- [x] P0.2.9 Run shellcheck on `scripts/`, fix its findings and make the CI shellcheck step blocking (it has never run; not installed on the dev machine). → [task](tasks/P0.2.9.md) (done 2026-12-12)
 - [ ] P0.2.10 Keep pinned CI actions and tool versions current (dependabot for `github-actions` or a documented manual routine; owner choice at publishing). Needs: P0.1.10.
 
 ## P1 Telemetry spike and event pipeline (Linux)
