@@ -104,7 +104,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P2.1 File sensor
 
-- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). RULES.md B.2: file-capability presence for `file.has_caps`. Needs: P1.4.2, P1.4.3.
+- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). RULES.md B.2: file-capability presence for `file.has_caps`. From P2.1.3: derive watch roots per FIM-WATCHLISTS.md section 8, choose and measure mark types, confirm the mount-mark and mark-limit facts the spec marks unverified. Needs: P1.4.2, P1.4.3.
 - [ ] P2.1.2 Attribute file events to process keys. Needs: P2.1.1, P1.3.4.
 - [x] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). → [task](tasks/P2.1.3.md) (done 2026-12-12)
 - [ ] P2.1.4 Sensitive file reads filtered in kernel by eBPF on file open, matched by dentry and parent-directory inode (not the caller's path string) and refreshed when watched files are replaced by rename: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history, and cross-process `/proc/<pid>/mem`. Decide whether `/proc/<pid>/mem` opens carry the open mode (write means injection; from P1.2.2). Needs: P1.1.2.
@@ -144,7 +144,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). → [task](tasks/P3.1.1.md) (done 2026-12-12)
 - [~] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1. → [task](tasks/P3.1.2.md)
-- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. Needs: P3.1.2, P1.3.4.
+- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
 
@@ -165,9 +165,9 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.4 Integrity
 
-- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). Needs: P2.1.2, P2.1.3, P1.4.5.
+- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). From P2.1.3: write the watchlist parser on the rule parser's YAML reader (codes F001 and up), the ownership table, writer check and built-in `agent` list; turn the `rules/fim/README.md` checks into tests; the baseline needs a symlink's target text, which SCHEMA.md lacks; settle the open points of FIM-WATCHLISTS.md section 15. Needs: P2.1.2, P2.1.3, P1.4.5.
 - [ ] P3.4.2 Metadata-first scheduled verification (compare size, mode, owner, mtime, ctime; hash only on change); classes sensitive, system, custom. Needs: P3.4.1.
-- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. RULES.md B.2: expose `process.pkg_transaction` per process, not only to FIM. Needs: P3.4.1.
+- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. RULES.md B.2: expose `process.pkg_transaction` per process, not only to FIM. From P2.1.3: expose the package manager's executable path so the provenance check applies to transaction downgrades. Needs: P3.4.1.
 
 ### P3.5 Rule pack v1 (catalog in DETECTION.md; each rule with a scenario and a test)
 
