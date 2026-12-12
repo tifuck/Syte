@@ -69,7 +69,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.2.2 Payload types: process, file, network, auth, kernel, alert. → [task](tasks/P1.2.2.md) (done 2026-12-12)
 - [x] P1.2.3 JSON lines encoding with schema version; control-socket message types; update OVERVIEW.md. → [task](tasks/P1.2.3.md) (done 2026-12-12)
 - [x] P1.2.4 Platform-neutral core types and boundaries: opaque file id and user id, provenance enum, sensor and response traits, so engine, response and store hold no Linux-only types; update OVERVIEW.md. Also: `as_str` and `ALL` for severity, confidence and category, and a typed accessor for an event's alert payload (the store repeats the names today; from P1.4.5). → [task](tasks/P1.2.4.md) (done 2026-12-12)
-- [ ] P1.2.5 Split the standard-stream kind `socket` into network and unix sockets in `StdioKind`, the startup snapshot and the rule format, for reverse-shell precision (RULES.md B.2, found in P3.1.1). Needs: P1.3.5, P3.1.1.
+- [ ] P1.2.5 Split the standard-stream kind `socket` into network and unix sockets in `StdioKind`, the startup snapshot and the rule format, for reverse-shell precision (RULES.md B.2, found in P3.1.1). Also gives `StdioKind`, `Fileless`, `Direction`, `SocketFamily` and `Outcome` the name table (`from_name`, `ALL`) the rule parser maps locally today (from P3.1.2). Needs: P1.3.5, P3.1.1.
 
 ### P1.3 Process telemetry
 
@@ -144,9 +144,10 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). → [task](tasks/P3.1.1.md) (done 2026-12-12)
 - [x] P3.1.2 Rule parser with line-numbered validation errors. → [task](tasks/P3.1.2.md) (done 2026-12-12)
-- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Needs: P3.1.2, P1.3.4.
+- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Receives the validated model from P3.1.2; left to compile: `~` expansion with the home cap, matchers, the literal byte total after expansion, effective modes. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
+- [ ] P3.1.6 Agent rule loader: read the rule directories under the source rules of RULES.md 2.3, report symlinks and unreadable files, hand files to the parser's rule-set assembly, raise a health signal on pack failure or skipped local files (found in P3.1.2: the parser does no file I/O). Needs: P3.1.2, P1.4.4.
 
 ### P3.2 Alerts
 
@@ -176,7 +177,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P3.5.3 Privilege escalation rules: new SUID/SGID or file capability, unexpected uid 0, unusual writes to `/etc/passwd` or `/etc/shadow` (each with scenario and test). File-capability presence is not in `FileMeta` yet (from P1.2.2). Needs: P3.1.4, P2.1.2, P2.3.4, P3.4.1.
 - [ ] P3.5.4 Credential access and data-stealer rules: reads of `/etc/shadow`, SSH keys, cloud and Kubernetes credentials, browser, wallet, password-manager, GPG and history files, `/proc/<pid>/mem` (each with scenario and test). Needs: P3.1.4, P2.1.4.
 - [ ] P3.5.5 Command and control, exfiltration and impact rules: IOC IPs, raw and packet sockets, promiscuous interfaces, mass deletion in configured data directories (each with scenario and test); DNS, volume and miner rules follow in P6.6.7. RULES.md B.3: mass deletion in operator-configured directories: local rule template or a FIM-class field. Needs: P3.1.4, P2.1.2, P2.2.1, P2.2.4, P3.3.1.
-- [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. Needs: P3.1.2.
+- [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. From P3.1.2: decide whether skipped non-rule files in a pack get a warning, and whether an override in a pack keeps code R006. Needs: P3.1.2.
 - [-] P3.5.7 Automatic signed rule and signature updates. (dropped: moved to v1 as P6.7.3, with downgrade protection)
 - [ ] P3.5.8 PATH and library hijacking rules: shadowing system commands, PATH edits in shell startup/`/etc/environment`/sudo `secure_path`, writable dirs in root PATH, `LD_PRELOAD`/`LD_LIBRARY_PATH` to writable dirs (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3.
 - [ ] P3.5.9 Initial YARA and IOC content: evaluate sources, check licenses against the ADR-0009 content policy (record source URL and license in `rules/yara/README.md` and `rules/ioc/README.md`), import script, refresh policy. Needs: P3.3.1, P3.3.2.
