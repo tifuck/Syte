@@ -2,6 +2,7 @@
 
 The project is in the planning phase. The workflow below applies to humans and
 AI agents alike; [AGENTS.md](AGENTS.md) sections 5 to 8 are the full reference.
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Workflow
 
@@ -48,4 +49,4 @@ and `MIT OR GPL-2.0-only` for `crates/sensor-linux-ebpf`
 
 Do not open public issues for vulnerabilities. Use GitHub private
 vulnerability reporting ("Report a vulnerability" on the repository's
-Security tab); `SECURITY.md` follows in P0.1.5.
+Security tab), as described in [SECURITY.md](SECURITY.md).
