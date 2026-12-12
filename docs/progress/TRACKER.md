@@ -16,7 +16,8 @@ Line formats:
 - `- [!] P0.1.3 Title. (blocked: <reason>)`
 
 Available work: `[ ]` tasks whose `Needs` are all `[x]`, and `[~]` tasks whose
-task file says `paused`.
+task file says `paused`. Tasks and sub-phases may be added or split when
+implementation uncovers gaps (AGENTS.md 5.4).
 
 **Current phase:** P0 Foundation
 
@@ -26,7 +27,7 @@ task file says `paused`.
 
 - [x] P0.1.1 Repository scaffold: git, AGENTS.md, plan, architecture drafts, research, ADRs, tracker, directory READMEs. → [task](tasks/P0.1.1.md) (done 2026-12-12)
 - [x] P0.1.2 Tracking v2 (sub-phases, task files, live progress on main) and client-only scope. → [task](tasks/P0.1.2.md) (done 2026-12-12)
-- [!] P0.1.3 Choose the project name; replace the working name `antimalware` and `<name>` placeholders. (blocked: owner decision Q1)
+- [!] P0.1.3 Choose the project name; replace the working name `antimalware` and `<name>` placeholders. (blocked: owner decision Q1; placeholder kept for now)
 - [!] P0.1.4 Choose the license; add `LICENSE`; GPL-compatible license for the eBPF crate. (blocked: owner decision Q2)
 - [!] P0.1.5 `SECURITY.md` with private vulnerability reporting, and a code of conduct, before publishing. (blocked: owner decision Q8)
 - [~] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md)
@@ -57,7 +58,7 @@ task file says `paused`.
 
 - [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Needs: P1.1.2, P1.2.2.
 - [ ] P1.3.2 Fork and exit events. Needs: P1.3.1.
-- [ ] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree. Needs: P1.2.2.
+- [ ] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Needs: P1.2.2.
 - [ ] P1.3.4 Process tree with lineage and exited-process retention. Needs: P1.3.2, P1.3.3.
 
 ### P1.4 Agent daemon skeleton
@@ -66,7 +67,7 @@ task file says `paused`.
 - [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Needs: P1.2.1.
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permissions, cgroup v2) and backend selection. Needs: P1.1.2.
 - [ ] P1.4.4 Control socket with peer-credential check; `ctl status` and `ctl events tail`. Needs: P1.2.3, P1.4.2.
-- [ ] P1.4.5 Local store: SQLite schema and migrations for the event window and alerts. Needs: P1.2.2.
+- [ ] P1.4.5 Local store: SQLite schema and migrations for the event window, alerts, first-seen and scan history. Needs: P1.2.2.
 
 ### P1.5 Measurement
 
@@ -78,8 +79,9 @@ task file says `paused`.
 
 - [ ] P2.1.1 fanotify watcher on watched trees: create, write-close, move, delete, attribute change. Needs: P1.4.2.
 - [ ] P2.1.2 Attribute file events to process keys. Needs: P2.1.1, P1.3.4.
-- [ ] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md sensitive list, per-distro paths). Needs: P1.4.1.
-- [ ] P2.1.4 Sensitive file reads (shadow, SSH private keys, cloud credentials) filtered in kernel. Needs: P1.1.2.
+- [ ] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). Needs: P1.4.1.
+- [ ] P2.1.4 Sensitive file reads filtered in kernel: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history. Needs: P1.1.2.
+- [ ] P2.1.5 Kernel-level clean-file skip cache in eBPF (keyed by file identity), evicted automatically on write, truncate, rename or attribute change. Needs: P1.1.2, P2.1.1.
 
 ### P2.2 Network sensor
 
@@ -111,35 +113,46 @@ task file says `paused`.
 
 - [ ] P3.1.1 Rule format v1 spec in DETECTION.md. Needs: P1.2.2.
 - [ ] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1.
-- [ ] P3.1.3 Evaluator: single-event and process-lineage conditions. Needs: P3.1.2, P1.3.4.
+- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. Needs: P3.1.3.
 
 ### P3.2 Alerts
 
-- [ ] P3.2.1 Alert model: severity, confidence, ATT&CK ids, evidence, dedupe; stored locally. Needs: P1.4.5.
+- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Needs: P1.4.5.
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
 - [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Needs: P3.2.1.
 
 ### P3.3 Content scanning
 
-- [ ] P3.3.1 SHA-256 IOC matching with a verdict cache keyed by file identity. Needs: P1.4.2.
-- [ ] P3.3.2 YARA-X scanning: `ctl scan` and scheduled scans, with limits. Needs: P1.4.4.
+- [ ] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity, feeding clean entries to the kernel skip cache. Needs: P1.4.2, P2.1.5.
+- [ ] P3.3.2 YARA-X scanning: `ctl scan` and scheduled scans, targeting executables/scripts/libraries and skipping large media, with size and time limits. Needs: P1.4.4.
 - [ ] P3.3.3 Scan on write-close and on exec. Needs: P3.3.2, P2.1.1.
+- [ ] P3.3.4 Scan profiles: quick (persistence locations, running binaries, `/tmp`, `/dev/shm`, Downloads), full, and custom. Needs: P3.3.2.
+- [ ] P3.3.5 Install and boot scan of every running binary and loaded shared library. Needs: P1.3.3, P3.3.2.
+- [ ] P3.3.6 Low-priority background scan scheduler: idle CPU and I/O priority (`nice`/`ionice`), throttling or pausing on battery or high host load. Needs: P3.3.2.
 
 ### P3.4 Integrity
 
 - [ ] P3.4.1 FIM baseline database and real-time diff. Needs: P2.1.2, P2.1.3, P1.4.5.
-- [ ] P3.4.2 Scheduled full verification; classes sensitive, system, custom. Needs: P3.4.1.
-- [ ] P3.4.3 Package integrity verification (dpkg, rpm) and package-transaction awareness. Needs: P3.4.1.
+- [ ] P3.4.2 Metadata-first scheduled verification (compare size, mode, owner, mtime, ctime; hash only on change); classes sensitive, system, custom. Needs: P3.4.1.
+- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing, and package-transaction awareness. Needs: P3.4.1.
 
 ### P3.5 Rule pack v1 (catalog in DETECTION.md; each rule with a scenario and a test)
 
-- [ ] P3.5.1 Execution rules. Needs: P3.1.4.
+- [ ] P3.5.1 Execution rules (including encoded/obfuscated command lines). Needs: P3.1.4, P3.6.3.
 - [ ] P3.5.2 Persistence rules. Needs: P3.1.4.
 - [ ] P3.5.3 Privilege escalation and defense evasion rules. Needs: P3.1.4.
-- [ ] P3.5.4 Credential access, discovery and lateral movement rules. Needs: P3.1.4.
+- [ ] P3.5.4 Credential access, data-stealers, discovery and lateral movement rules. Needs: P3.1.4, P2.1.4.
 - [ ] P3.5.5 Command and control, exfiltration and impact rules. Needs: P3.1.4, P2.2.3.
 - [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. Needs: P3.1.2.
+- [ ] P3.5.7 Automatic signed rule and signature updates: scheduled fetch, signature verification, atomic swap and rollback on failure. Needs: P3.5.6.
+- [ ] P3.5.8 PATH and library hijacking rules: shadowing system commands, PATH edits in shell startup/`/etc/environment`/sudo `secure_path`, writable dirs in root PATH, `LD_PRELOAD`/`LD_LIBRARY_PATH` to writable dirs. Needs: P3.1.4, P2.1.3.
+
+### P3.6 Provenance and lightweight anomaly
+
+- [ ] P3.6.1 First-seen tracking: new binary run on host, new parent-child pair, new network destination for a process, SSH login from a new IP or user, first sudo by a user. Needs: P1.4.5, P1.3.4, P2.2.1, P2.4.1.
+- [ ] P3.6.2 Binary provenance: packaged and unmodified (dpkg/rpm) versus unknown, recently written or in a user-writable directory. Needs: P3.4.3, P1.3.4.
+- [ ] P3.6.3 Suspicious command-line analyzer: base64/hex blobs, encoded payloads and high-entropy arguments. Needs: P1.3.1, P3.1.3.
 
 ## P4 Response
 
@@ -165,8 +178,9 @@ task file says `paused`.
 ### P5.1 CLI
 
 - [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Needs: P1.4.4, P3.2.1.
-- [ ] P5.1.2 `ctl` scan, quarantine, rules, allowlist, mode commands. Needs: P5.1.1, P4.2.2.
+- [ ] P5.1.2 `ctl` scan (profiles), quarantine, rules, updates, allowlist, mode commands. Needs: P5.1.1, P3.3.4, P3.5.7, P4.2.2.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
+- [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
 
 ### P5.2 Outputs
 
@@ -179,13 +193,14 @@ task file says `paused`.
 - [ ] P5.3.1 systemd unit: resource limits, watchdog, restart policy. Needs: P1.4.2.
 - [ ] P5.3.2 Packaging: deb, rpm, tarball, install script; static build if feasible. Needs: P5.3.1.
 - [ ] P5.3.3 Local store retention and size caps. Needs: P1.4.5.
+- [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
 
 ### P5.4 Release
 
-- [ ] P5.4.1 User documentation: install, configure, tune, enable protect mode. Needs: P5.1.2.
+- [ ] P5.4.1 User documentation: install, configure, tune, enable protect mode. Needs: P5.1.2, P5.3.4.
 - [ ] P5.4.2 MVP release checklist and tag. Needs: every other P1 to P5 task.
 
-## P6 Hardening and performance (v1 release)
+## P6 Hardening, performance and v1 detections (v1 release)
 
 ### P6.1 Self-protection
 
@@ -195,18 +210,35 @@ task file says `paused`.
 ### P6.2 Supply chain
 
 - [ ] P6.2.1 Signed releases. Needs: P5.3.2.
-- [ ] P6.2.2 Signed rule packs, verified before load. Needs: P3.5.6.
+- [ ] P6.2.2 Rule-pack key rotation and monotonic-version downgrade protection. Needs: P3.5.7.
 
 ### P6.3 Robustness
 
-- [ ] P6.3.1 Fuzz targets: rule parser, control-socket messages, file inputs to scanners. Needs: P3.1.2, P1.4.4.
+- [ ] P6.3.1 Fuzz targets: rule parser, control-socket messages, file and archive inputs to scanners. Needs: P3.1.2, P1.4.4.
 - [ ] P6.3.2 Sandboxed scanner process (seccomp, no network, limits). Needs: P3.3.3.
 
-### P6.4 Performance and compatibility
+### P6.4 Performance, compatibility and release
 
 - [ ] P6.4.1 Performance pass against PLAN.md budgets; publish numbers. Needs: P5.4.2.
 - [ ] P6.4.2 Distro and kernel test matrix in VMs. Needs: P0.2.4.
 - [ ] P6.4.3 External security review before v1. Needs: P6.1.2, P6.3.2.
+- [ ] P6.4.4 v1 release checklist and tag. Needs: every other P6 task.
+
+### P6.5 v1 scanning and device coverage
+
+- [ ] P6.5.1 Archive scanning (zip, tar, gz, xz) with depth, compression-ratio and size limits (zip-bomb safe). Needs: P3.3.2.
+- [ ] P6.5.2 Optional ClamAV integration (`clamd` unix socket) with strict timeouts. Needs: P3.3.2.
+- [ ] P6.5.3 USB attach alerts and optional quick scan on mount. Needs: P2.1.1, P3.3.2.
+- [ ] P6.5.4 Lower-severity PUA and hacktool category (unwanted software, miners, scanners). Needs: P3.2.1, P3.5.6.
+
+### P6.6 v1 behavioral and host detections
+
+- [ ] P6.6.1 Risk score per process tree; escalate suspicious trees to deeper checks (deep scan, later memory scan and pcap). Needs: P3.2.2, P3.3.2, P3.6.1, P3.6.2.
+- [ ] P6.6.2 Unusual login heuristics: new IP or country, odd hours, success right after brute-force failures. Needs: P2.4.1, P3.6.1.
+- [ ] P6.6.3 Network intelligence: offline GeoIP and ASN lookup, DGA domain detection, new listening ports, first-time network process, Tor indicators. Needs: P2.2.3, P3.6.1.
+- [ ] P6.6.4 Desktop spyware signals: access to input/keyboard (`evdev`), webcam (`video4linux`), microphone and screen capture by unusual processes. Needs: P2.1.4.
+- [ ] P6.6.5 Supply-chain install-script detection: npm, pip, cargo and similar spawning shells or unexpected network connections. Needs: P3.1.4, P2.2.1.
+- [ ] P6.6.6 Boot integrity checks: Secure Boot state, kernel boot options (`/proc/cmdline`), `/boot` and bootloader changes. Needs: P3.4.1.
 
 ## P7 Advanced detection
 
@@ -218,7 +250,7 @@ task file says `paused`.
 
 ### P7.2 Behavior depth
 
-- [ ] P7.2.1 Per-host baselines and anomaly scoring (learning mode). Needs: P5.4.2.
+- [ ] P7.2.1 Per-host baselines and anomaly scoring (learning mode). Needs: P5.4.2, P3.6.1.
 - [ ] P7.2.2 Ransomware: canary files, write entropy, rename rate. Needs: P2.1.2.
 
 ### P7.3 Host depth
@@ -226,6 +258,7 @@ task file says `paused`.
 - [ ] P7.3.1 Rootkit cross-view checks; foreign eBPF programs; kernel taint. Needs: P2.3.3.
 - [ ] P7.3.2 Process memory scanning with YARA-X (opt-in). Needs: P3.3.2.
 - [ ] P7.3.3 Hardening and posture report. Needs: P5.4.2.
+- [ ] P7.3.4 Container escape detections (namespace breakouts, sensitive host mounts, cgroup `release_agent` abuse). Needs: P2.5.2, P2.3.3.
 
 ### P7.4 Opt-in extras
 
@@ -233,17 +266,17 @@ task file says `paused`.
 - [ ] P7.4.2 Rollback of protected directories via filesystem snapshots. Needs: P4.2.2.
 - [ ] P7.4.3 Threat-intel feed ingestion with license checks. Needs: P3.3.1.
 
-## P8 macOS
+## P8 Windows
 
-### P8.1 macOS sensor
+### P8.1 Windows sensor
 
-- [ ] P8.1.1 Research note and ADR: Endpoint Security system extension (Swift) with a bridge to the Rust core.
-- [ ] P8.1.2 Apply for the Endpoint Security entitlement (owner action; long lead time). Needs: P8.1.1.
-- [ ] P8.1.3 macOS sensor MVP: exec, file and network events into the shared engine. Needs: P8.1.2.
+- [ ] P8.1.1 Research note and ADR: ETW user-mode sensor first; driver and WHQL signing path later.
+- [ ] P8.1.2 Windows sensor MVP via ETW. Needs: P8.1.1.
 
-## P9 Windows
+## P9 macOS
 
-### P9.1 Windows sensor
+### P9.1 macOS sensor
 
-- [ ] P9.1.1 Research note and ADR: ETW user-mode sensor first; driver and signing path later.
-- [ ] P9.1.2 Windows sensor MVP via ETW. Needs: P9.1.1.
+- [ ] P9.1.1 Research note and ADR: Endpoint Security system extension (Swift) with a bridge to the Rust core.
+- [ ] P9.1.2 Apply for the Endpoint Security entitlement (owner action; long lead time). Needs: P9.1.1.
+- [ ] P9.1.3 macOS sensor MVP: exec, file and network events into the shared engine. Needs: P9.1.2.
