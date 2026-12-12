@@ -47,6 +47,172 @@ Terms used below:
 - "must" is a requirement on the parser or evaluator; "should" is
   guidance for rule authors.
 
+## 2. Files and documents
+
+### 2.1 Encoding and YAML subset
+
+Rule files are hostile input (THREAT-MODEL.md, malicious rule content).
+The parser accepts a small subset of YAML 1.2 and rejects the rest before
+it builds any value.
+
+- Encoding: UTF-8 without a byte order mark. Line ends LF or CR LF. A NUL
+  or other C0 control character other than tab, LF and CR, anywhere in the
+  file, is an error.
+- Allowed: block mappings and sequences, flow sequences (`[a, b]`) and flow
+  mappings (`{glob: "/tmp/**"}`), plain, single-quoted, double-quoted and
+  block scalars (`|`, `>`), comments, document markers `---` and `...`.
+- Forbidden, each an error: anchors (`&a`) and aliases (`*a`); tags
+  (anything starting with `!`, including `!!str`); merge keys (`<<`);
+  directives (`%YAML`, `%TAG`); complex keys (`? `); keys that are not
+  scalars; null values (empty value, `~`, `null`); duplicate keys at any
+  level; a scalar longer than 8192 bytes; nesting deeper than 16
+  collections.
+- Typing follows the schema, not YAML's tag resolution. Where text is
+  expected, a plain scalar is its literal text: `process.name: yes` means
+  the name `yes`, and `7z` is text. Where an integer is expected, only the
+  forms in 5.3 are valid. A boolean is exactly `true` or `false`.
+- The parser must read YAML as a stream of events with line and column,
+  so it can reject forbidden features and report positions. Aliases are
+  never expanded.
+
+Why: anchors, aliases and merge keys allow exponential expansion and make
+a rule's meaning depend on text elsewhere; tags and YAML 1.1 typing turn
+`no` into `false` and `010` into 8.
+
+### 2.2 Documents
+
+A file holds one or more YAML documents. Each document is one rule (it has
+the key `id`) or one override (it has the key `override`, 9.4). A
+document with no content is an error. In a pack, a file holds exactly one
+rule (2.3).
+
+### 2.3 Sources, files and layout
+
+| Source | Location | Holds | An invalid file |
+|---|---|---|---|
+| Packaged pack | `/usr/share/<name>/rules/behavior/` | pack rules | fails the pack (11.3) |
+| Updated pack (v1, P6.7.3) | the active pack under `/var/lib/<name>/` | pack rules | fails the pack; rollback |
+| Local | `/etc/<name>/rules.d/*.rules.yaml` | local rules, overrides | skips that file (11.3) |
+
+- Precedence follows OVERVIEW.md: packaged packs, then updated packs, then
+  local overrides. An updated pack replaces the packaged pack as a whole
+  (the newer pack version is active); rules are not merged across packs.
+  Local overrides change pack rules (9.4); local rules add rules.
+- Pack layout, also used in this repository under `rules/behavior/`:
+  `<tactic-dir>/<ID>.yaml`, one rule per file, the file stem equal to the
+  rule id and the directory equal to the id's tactic (2.4). The parser
+  checks all three for pack sources. Why: one file per rule gives one
+  history, one review and one test per rule, and makes duplicate ids
+  impossible within a directory.
+- In `rules.d`, rule and override documents live in files named
+  `*.rules.yaml`. Other files there belong to other formats (allowlists,
+  P3.2.3) and the rule parser does not read them.
+- The loader reads regular files only, in byte order of their paths.
+  Symlinks, directories inside `rules.d`, hidden files (name starting with
+  `.`) and files without the expected suffix are skipped; a skipped symlink
+  is a warning.
+
+### 2.4 Rule ids
+
+Pack rule ids have the form `LNX-<TACTIC>-<NNNN>`: the platform `LNX`, a
+tactic code from the table, four decimal digits. Local rules use
+`LOCAL-<TEXT>` with `<TEXT>` 1 to 40 of `A-Z`, `0-9` and `-`. Regular
+expressions: `^LNX-(EXEC|PERSIST|PRIV|EVADE|CRED|DISC|LATMOV|COLLECT|C2|EXFIL|IMPACT|INIT)-[0-9]{4}$`
+and `^LOCAL-[A-Z0-9-]{1,40}$`.
+
+| Code | ATT&CK tactic | Directory |
+|---|---|---|
+| `INIT` | Initial access | `initial-access/` |
+| `EXEC` | Execution | `execution/` |
+| `PERSIST` | Persistence | `persistence/` |
+| `PRIV` | Privilege escalation | `privilege-escalation/` |
+| `EVADE` | Defense evasion | `defense-evasion/` |
+| `CRED` | Credential access | `credential-access/` |
+| `DISC` | Discovery | `discovery/` |
+| `LATMOV` | Lateral movement | `lateral-movement/` |
+| `COLLECT` | Collection | `collection/` |
+| `C2` | Command and control | `command-and-control/` |
+| `EXFIL` | Exfiltration | `exfiltration/` |
+| `IMPACT` | Impact | `impact/` |
+
+- The tactic is the rule's primary tactic when it is created. It never
+  changes, even if the `attack` list changes later. PATH and library
+  hijacking rules (P3.5.8) use `PERSIST`.
+- Ids are unique across every loaded source. A pack rule id is permanent:
+  never renumbered, never reused for another detection. A retired rule
+  stays in the pack with `status: deprecated` (3.2) so its id stays taken
+  and local overrides that name it stay valid.
+- `LNX-` ids are only valid in packs and `LOCAL-` ids only in `rules.d`,
+  so a local rule can never shadow a pack rule (it uses an override
+  instead).
+
+## 3. Rule document
+
+### 3.1 Keys
+
+Every key below is a top-level key of a rule document. Any other key is an
+error. Exactly one of `event`, `sequence` and `threshold` must be present.
+
+| Key | Type | Required | Default | Allowed values |
+|---|---|---|---|---|
+| `format` | integer | yes | | `1` (11.4) |
+| `id` | text | yes | | 2.4 |
+| `title` | text | yes | | 1 to 256 bytes, one line |
+| `description` | text | yes | | 1 to 4096 bytes |
+| `false_positives` | list of text | yes | | 1 to 16 entries, each 1 to 512 bytes |
+| `references` | list of text | no | `[]` | up to 8 `https://` URLs, each up to 512 bytes |
+| `attack` | list of text | no | `[]` | up to 16 distinct ATT&CK ids, `T` and four digits, optionally `.` and three digits (`TechniqueId`) |
+| `severity` | enum | yes | | `info`, `low`, `medium`, `high`, `critical` (`Severity`) |
+| `confidence` | enum | yes | | `low`, `medium`, `high` (`Confidence`) |
+| `category` | enum | no | `behavior` | `behavior`, `integrity`, `anomaly`, `pua`, `malware` (`Category`) |
+| `class` | enum | no | `standard` | `standard`, `sensitive` |
+| `status` | enum | no | `stable` | `stable`, `experimental`, `disabled`, `deprecated` |
+| `event` | text or list of text | single-event form | | event kind names (3.3) |
+| `match` | condition map | no | always true | section 5 |
+| `sequence` | map | sequence form | | 7.1 |
+| `threshold` | map | threshold form | | 7.4 |
+| `response` | list of maps | no | `[]` | 9.1 |
+
+### 3.2 Meaning of the keys
+
+- `format`: the version of this specification the document follows. It
+  is required so that a later format can never be misread as v1.
+- `title`: becomes the alert title as written. There is no templating in
+  v1: titles are fixed text, so they stay short, translatable later and
+  safe to show (no attacker-controlled text in a title).
+- `description`: what the rule detects and why it matters.
+- `false_positives`: the known benign triggers (DETECTION.md: every rule
+  records them). Write `none known` when there are none.
+- `attack`: copied to the alert. Only the shape is checked, as by
+  `TechniqueId`.
+- `category`: copied to the alert. It also decides whether automatic
+  response is eligible (RESPONSE.md, condition 3: `pua` and `anomaly` do
+  not auto-enforce by default). `malware` is for known-bad content, for
+  example a connection to an IOC address.
+- `class`: `sensitive` means alerts of this rule are never auto-suppressed
+  by learning (first-seen and the first-run learning period, P3.6.1,
+  P5.3.4; THREAT-MODEL.md). Rules of severity `high` or `critical` are
+  treated as `sensitive` whatever this key says.
+- `status`: `stable` runs at the global mode. `experimental` runs, but its
+  effective mode is at most `audit` unless a local override names a mode
+  (9.3), so new rules can ship without ever acting. `disabled` ships off
+  (effective mode `off`) until an override enables it. `deprecated` is
+  off and kept only to reserve the id.
+- `response`: actions for `protect` mode (section 9). An empty list means
+  detect only.
+
+A rule cannot set its own mode: there is no `mode` key in a rule (9.3).
+There is no separate exceptions key either: conditions the author knows
+are benign are written into `match` with `none` (5.1); operator
+exceptions are allowlists (P3.2.3), which are data outside the rule.
+
+### 3.3 Event kinds
+
+`event` names one kind or a list of kinds (any of them), exactly as in
+`EventKind` (`kind.rs`): the 28 names other than `alert.raise`. There is no
+wildcard: a rule must name its kinds, because the evaluator indexes rules
+by kind (section 12). Duplicates in the list are an error.
+
 ## 4. Field reference
 
 A rule names fields with dotted names. Every name below maps to one field
@@ -332,3 +498,216 @@ evaluated is absent; the evaluator never waits for one (section 12).
 
 `process.cmdline_signals` is a list: the operators apply to any element,
 as for `args`. P3.6.3 may add names through a format revision.
+
+## 5. Conditions and operators
+
+### 5.1 Condition maps
+
+A condition map is a YAML mapping. Each key is a field name (section 4)
+or one of the combinators `all`, `any` and `none`. The map is true when
+every entry is true (AND).
+
+| Combinator | Value | True when |
+|---|---|---|
+| `all` | non-empty list of condition maps | every map is true |
+| `any` | non-empty list of condition maps | at least one map is true |
+| `none` | non-empty list of condition maps | no map is true |
+
+- NOT is written `none`: `none: [X]` is "not X", and `none: [X, Y]` is
+  "neither X nor Y", the usual form of a list of benign exceptions. There
+  is no `not` key, so there is one way to write negation.
+- An empty condition map is an error; omit `match` instead.
+- Combinators nest at most 4 deep: count the combinators on the path from
+  the top map to the deepest condition.
+- A YAML map cannot repeat a key, so two conditions on one field are
+  written as one operator map with two operators (5.2) or inside `all`.
+- Evaluation has no side effects, so the evaluator may test entries in any
+  order and stop early; the result is the same.
+
+### 5.2 Value forms
+
+The value of a field entry has one of three forms:
+
+| Form | Example | Meaning |
+|---|---|---|
+| scalar | `process.name: bash` | `eq` |
+| list of scalars | `process.name: [sh, bash]` | `eq` any of them |
+| operator map | `file.path: {prefix: /tmp/, nocase: true}` | every operator in the map holds |
+
+In an operator map each operator takes a scalar or a non-empty list of
+scalars, and a list means any of them. The exceptions take exactly one
+value: `exists`, `truncated` and `nocase` (a boolean), `any_bits` and
+`all_bits` (an integer) and `ref` (a reference). `nocase` is a modifier
+and must not stand alone. A list (any of) is never empty.
+
+### 5.3 Literals
+
+- Text: the YAML string. Its UTF-8 bytes are what is compared. A pattern
+  longer than the field's byte limit (section 4) can never match and is an
+  error.
+- Integer: decimal digits, or `0x` with hex digits, or `0o` with octal
+  digits; no sign, no `_`, no leading zero in decimal. It must fit the
+  field's width (u16, u32, u64). `uid` and `gid` take the POSIX id as an
+  integer.
+- Enum: one of the names listed for the field. A closed enum rejects other
+  names. An open enum (`net.protocol`, `auth.service`) also accepts any
+  name valid for `OtherName`: 1 to 64 of `a-z`, `0-9`, `.`, `_`, `-`.
+- IP address: IPv4 dotted decimal or IPv6 text, without a scope id.
+- CIDR: an address, `/` and a prefix length (0 to 32, or 0 to 128). Host
+  bits must be zero (`192.0.2.1/24` is an error), which catches typos.
+
+### 5.4 Operators
+
+"Value" is the field's value in the event. "Truncated" means
+`Text::is_truncated` (for `args` see 5.8): the kept bytes are a prefix of
+the real value.
+
+| Operator | Classes | True when | On a truncated value |
+|---|---|---|---|
+| `eq` | all but `file_id`, `proc_key` | the value equals the literal (text: the same bytes) | false: the real value is longer than any valid pattern |
+| `prefix` | text, path, args | the value starts with the pattern | tested on the kept bytes; a true result is certain |
+| `suffix` | text, path, args | the value ends with the pattern | false |
+| `contains` | text, path, args | the pattern occurs in the value | tested on the kept bytes |
+| `glob` | text, path, args | the whole value matches the glob (5.5) | false, except globs ending in `/**` (5.5) |
+| `regex` | text, path, args | the regex finds a match (5.9) | false if end-anchored, else tested on the kept bytes (5.9) |
+| `lt`, `le`, `gt`, `ge` | int, uid, gid, port | value is less, less or equal, greater, greater or equal | n/a |
+| `any_bits` | int | value AND mask is not 0 | n/a |
+| `all_bits` | int | value AND mask equals mask | n/a |
+| `cidr` | ip | the address is in the network (5.7) | n/a |
+| `exists` | all | `true`: the field has a value; `false`: it is absent | unaffected |
+| `truncated` | text, path, args | the value's truncated flag equals the literal | the purpose of the operator |
+| `nocase` | modifier of `eq`, `prefix`, `suffix`, `contains`, `glob` on text, path, args | ASCII letters compare without case; other bytes exactly | as the operator it modifies |
+| `ref` | all but bool, text, path, args | sequences only: equals a field of an earlier step (7.3) | n/a |
+
+`regex` uses `(?i)` instead of `nocase`; using both is an error. `eq` on
+`enum` and `bool` compares names and values; `eq` on `ip` follows 5.7.
+
+A truncated value can still be caught: `truncated: true` on a shell's
+`process.cmdline` flags a command line padded past 8192 bytes to push a
+payload out of view.
+
+### 5.5 Glob dialect
+
+A glob matches the whole value, from the first byte to the last, on bytes.
+
+| Token | Matches |
+|---|---|
+| `*` | zero or more bytes, none of them `/` |
+| `?` | exactly one byte other than `/` |
+| `/**/` | `/`, or `/` plus one or more whole components plus `/` |
+| `/**` at the end | `/` followed by one or more bytes: everything below the directory |
+| `[abc]`, `[a-z]` | one byte in the set |
+| `[!abc]` | one byte not in the set and not `/` |
+| `\x` | the character `x`, for `x` one of `*`, `?`, `[`, `]`, `\` |
+| any other byte | itself |
+
+- `**` is valid only as a whole component of a `path` glob (`/**/` or a
+  final `/**`). Anywhere else, and in `text` and `args` globs, it is an
+  error.
+- Sets hold ASCII characters and ranges only; `]` first in a set is
+  literal; `/` in a set is an error, since a set never matches `/`.
+- `{` and `}` are errors: there is no brace alternation; use a list of
+  globs. Any other escape is an error.
+- A leading `.` is not special: `*` matches hidden names.
+- Paths are compared as the sensor reports them: absolute, and the matcher
+  does no `..` resolution. A `path` glob must start with `/` or `~` (5.6).
+- Case is exact unless `nocase` is set.
+- On a truncated value a glob is false, except a glob `P/**`: it is true
+  when the kept bytes begin with a match of `P` followed by `/`. A
+  truncated path is still known to lie below `P`.
+- Reference semantics: the parser compiles each glob into an anchored
+  byte regex with Unicode off.
+
+### 5.6 Home directories: `~`
+
+- In `eq`, `prefix` and `glob` patterns of `path` fields, a pattern that
+  is `~` or starts with `~/` stands for one pattern per home directory:
+  `~` is replaced by each. Anywhere else `~` is a literal byte. `~user` is
+  an error. In `text` and `args` fields `~` is always literal.
+- Home directories: the sixth field of every line of `/etc/passwd` that is
+  an absolute path other than `/`, without a trailing `/`, deduplicated.
+  This includes `/root` and service accounts (DETECTION.md: every local
+  user, not only `/home/*`). The file is parsed as hostile input: at most
+  65536 lines and 4096 home directories; the rest is dropped, counted and
+  reported as a health signal.
+- Expansion happens when rules are compiled. The engine must recompile the
+  matchers that use `~` when `/etc/passwd` changes (it is on the sensitive
+  FIM watchlist, so the agent sees every change) and swap them in
+  atomically; events are matched against the old set until the swap. If
+  `/etc/passwd` cannot be read, the last good set stays; at startup with
+  no good set, `~` expands to `/root` only and a health signal is raised.
+- Expanded patterns count toward the compiled-set limits (section 10), not
+  toward the per-rule pattern limits.
+- Accounts from other name services (LDAP, sssd, systemd-homed) are not in
+  `/etc/passwd` and are not covered (B.3).
+
+### 5.7 Addresses
+
+- `eq` compares addresses, not text: `2001:db8::1` equals
+  `2001:0db8:0:0:0:0:0:1`.
+- An IPv4-mapped IPv6 value (`::ffff:192.0.2.1`) is compared as the IPv4
+  address, for `eq` and `cidr`, so a dual-stack socket cannot hide an IPv4
+  peer. An IPv4 network matches IPv4 values only, an IPv6 network IPv6
+  values only.
+- The scope id of a link-local value is ignored.
+
+### 5.8 Arguments and the command line
+
+- `process.args` (and the lineage `args` fields) is a list. A text
+  operator on it is true when it is true for any argument. Each argument
+  has its own truncated flag (the argument that crossed the byte budget is
+  cut). `truncated` on the field tests `Argv::is_truncated`: an argument
+  was dropped or cut.
+- `process.cmdline` is the kept arguments joined with one space (0x20),
+  with no quoting or escaping; it is truncated when the `Argv` is. So
+  `sh -c "a b"` and `sh -c a b` give the same command line; a rule that
+  depends on argument boundaries uses `process.args`.
+- `argv[0]` is what the caller passed, not the executable. Rules about the
+  program use `process.exe` or `process.name`.
+
+### 5.9 Regular expressions
+
+- Dialect: the syntax of the Rust `regex` crate, matched with
+  `regex::bytes` (and `RegexSet` for many patterns), Unicode mode on by
+  default. The crate has no look-around and no backreferences, so a
+  pattern using them fails to compile and is an error; matching takes time
+  linear in the input.
+- A regex searches anywhere in the value (unanchored); write `^` and `$`
+  to anchor.
+- Limits (section 10): pattern length, compiled size per regex
+  (`RegexBuilder::size_limit`), and total compiled size. Exceeding one is
+  an error at load, never a failure at match time.
+- Non-UTF-8 values: matching runs on the exact bytes. Unicode classes and
+  `.` match only valid UTF-8 sequences; `(?-u:.)` matches any byte and
+  `(?-u:\xFF)` one specific byte. ASCII text inside an invalid value is
+  still found.
+- Truncated values: a regex that can match only at the end of the text
+  (it contains `$` without the `m` flag, or `\z`) is end-anchored and is
+  false on a truncated value. The parser decides this from the parsed
+  pattern's assertions. Any other regex searches the kept bytes. A `\b` at
+  the cut point can match where the full value would not; this is
+  accepted.
+
+### 5.10 Absent fields
+
+Every operator is false on an absent field, except `exists: false`, which
+is true. Combinators use ordinary two-valued logic on these results, so
+`none: [{process.parent.name: nginx}]` is true when the parent is not
+known.
+
+Why: negation in rules is almost always a list of benign exceptions, and
+missing data must not suppress a detection. An exec from `/dev/shm` with
+`none: [{process.provenance: packaged_unmodified}]` still alerts while
+provenance is not known. A rule that needs the data says so with
+`exists: true`.
+
+### 5.11 Bytes, UTF-8 and case
+
+- Text operators compare the exact kept bytes (`Text::as_bytes`), never
+  the lossy display form. A value that is not valid UTF-8 can match any
+  operator on the bytes it shares with the pattern.
+- Patterns are UTF-8 (YAML is UTF-8), so `eq`, `prefix`, `suffix`,
+  `contains` and `glob` can only express valid UTF-8 bytes; a rule that
+  must match other bytes uses `regex` with `(?-u:\xNN)`.
+- `nocase` folds ASCII letters only. `(?i)` in a regex follows the crate's
+  Unicode simple case folding.
