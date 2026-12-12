@@ -28,6 +28,21 @@
 //! hex). Files and users are named by the opaque [`FileId`], [`UserId`] and
 //! [`GroupId`], never by raw inode numbers or uids.
 //!
+//! # Platform scope
+//!
+//! Identities are platform-neutral: a process is a [`ProcessKey`], a file a
+//! [`FileId`], a user a [`UserId`] plus a display name. Rules, the store and
+//! the response side use only these. Facts that exist on some platforms
+//! only are optional fields whose docs name their scope; a sensor of
+//! another platform leaves them empty:
+//!
+//! - POSIX: [`Credentials`] (the eight POSIX ids), the kernel session id
+//!   and tty of [`ProcessSnapshot`], the exit signal.
+//! - Linux: [`Capabilities`], the cgroup id, the loader variables in
+//!   [`ExecEnv`], the [`Fileless`] values, [`SocketFamily::Packet`], and the
+//!   kinds `process.memfd_create`, `kernel.bpf_load` and
+//!   `kernel.kexec_load`.
+//!
 //! # Wire form (JSON)
 //!
 //! - Every `u64` (event id, nanosecond timestamps, process start time) is a

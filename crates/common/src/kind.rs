@@ -26,6 +26,11 @@ macro_rules! event_kinds {
         /// stream: the line decoders return
         /// [`Decoded::Skipped`](crate::Decoded::Skipped) for it.
         ///
+        /// Kinds name what happened, not one platform's API, but some exist
+        /// on Linux only (`process.memfd_create`, `kernel.bpf_load`,
+        /// `kernel.kexec_load`): a sensor of another platform never emits
+        /// them, and the engine needs no case for platforms.
+        ///
         /// The enum is deliberately not `#[non_exhaustive]`: every consumer
         /// lives in this workspace, and an exhaustive `match` makes the
         /// compiler point at each place that must handle a new kind.

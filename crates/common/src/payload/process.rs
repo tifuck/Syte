@@ -50,18 +50,20 @@ pub struct ProcessSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creds: Option<Credentials>,
     /// The kernel session id (the session leader's pid on Linux). Not the
-    /// login session id of auth events.
+    /// login session id of auth events. POSIX-scoped: other platforms leave
+    /// it empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<u32>,
-    /// The controlling terminal name, for example `pts/0`.
+    /// The controlling terminal name, for example `pts/0`. POSIX-scoped:
+    /// other platforms leave it empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tty: Option<NameText>,
     /// The remote address of the login session the process descends from,
     /// for example the SSH client (P2.4.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_ip: Option<IpAddr>,
-    /// The Linux cgroup id (cgroup v2 inode number). Wire form: a decimal
-    /// string.
+    /// The Linux cgroup id (cgroup v2 inode number). Linux-only: other
+    /// platforms leave it empty. Wire form: a decimal string.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -171,6 +173,9 @@ pub struct Exec {
 /// The environment variables of an exec that rules check (library
 /// preloading and `PATH` hijacking). Each is absent when not set.
 ///
+/// Linux-scoped: the `LD_` variables are the ELF loader's. Other platforms'
+/// loader variables would be new optional fields.
+///
 /// Wire form: `{"ld_preload":<Text>,"ld_library_path":<Text>,"path":<Text>}`
 /// with unset variables omitted (`{}` when none is set).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,8 +229,9 @@ pub enum StdioKind {
 
 /// How an executable that is not a regular file on disk was run.
 ///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
+/// The values name Linux mechanisms; another platform's mechanism would be
+/// a new value. Wire form: the lowercase name. Closed set: an unknown name
+/// is a decode error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fileless {
@@ -255,7 +261,7 @@ pub struct Exit {
     /// The exit code of a process that exited on its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<u32>,
-    /// The signal number that ended the process.
+    /// The signal number that ended the process. POSIX-only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<u32>,
 }
