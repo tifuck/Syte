@@ -8,7 +8,7 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 
 | Backend | Gives us | Needs |
 |---|---|---|
-| eBPF (aya; CO-RE field reads via C shims, Q11) | process, syscall, file attribution, network, kernel events | BTF, ring buffer (5.8+); full target 5.10+ |
+| eBPF (aya; CO-RE field reads via C shims, ADR-0010) | process, syscall, file attribution, network, kernel events | BTF and ring buffer; supported floor 5.14 (ADR-0011) |
 | fanotify | file create/modify/move/delete, open/exec permission decisions (block), clean-file ignore marks | `CONFIG_FANOTIFY_ACCESS_PERMISSIONS`; exec perm since 5.0; `FAN_MARK_IGNORE` and evictable marks probed at startup (upstream 6.0 and 5.19, backported to 5.10.220 and 5.15.154) |
 | netlink proc connector | exec/fork/exit (pid only) | fallback for kernels without usable eBPF (v1, P6.7.7) |
 | netlink sock_diag | socket snapshot with owner inode | startup snapshot, cross-view checks |
@@ -23,7 +23,7 @@ At startup a **capability probe** (P1.4.3) checks kernel version, BTF, ring
 buffer, BPF LSM presence, fanotify permission support, `FAN_MARK_IGNORE`,
 `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2 and systemd, and
 picks backends. `ctl status` shows the chosen backends and any coverage gaps.
-Kernels below the support floor (Q5) run with the sensors they support until
+Kernels below the support floor (ADR-0011) run with the sensors they support until
 the degraded backends land in v1 (P6.7.7).
 
 ## Process sensor
@@ -46,7 +46,7 @@ the degraded backends land in v1 (P6.7.7).
 - Kernel-struct reads (for example the parent task, the argument range in
   `mm`, credentials) use CO-RE so one object runs on every supported kernel.
   With aya these reads live in C shims until Rust emits CO-RE relocations
-  (research note update, Q11).
+  (ADR-0010).
 
 ## File sensor
 
@@ -76,9 +76,9 @@ the degraded backends land in v1 (P6.7.7).
   the systemd watchdog kills a hung agent, which releases pending events.
   fanotify has no pid exclusion, so the responder allows the agent's own pid
   and the helper processes it spawned (package verification, `nft`, the
-  scanner child) without analysis. What it does on a cache miss (allow at
-  once, or wait a short budget for a hash and IOC check) is owner question
-  Q13.
+  scanner child) without analysis. On a cache miss in `protect` mode it
+  waits up to a short budget for a hash and IOC lookup, then fails open
+  (ADR-0013).
 - `FAN_OPEN_EXEC_PERM` fires only for `execve`, `execveat` and `uselib`.
   Scripts passed to an interpreter, binaries loaded by `ld.so <file>` and
   memfd exec avoid it. The process sensor detects these; blocking them needs
@@ -109,13 +109,13 @@ the degraded backends land in v1 (P6.7.7).
 - Raw and packet sockets, promiscuous mode changes: always reported
   (sniffing indicator).
 - Later (P7.1): traffic-control or socket-filter programs for TLS SNI, JA4
-  and HTTP host metadata; opt-in pcap ring for flagged flows; opt-in TLS
-  plaintext through uprobes on TLS libraries (Q7).
+  and HTTP host metadata; opt-in local pcap ring for flagged flows. TLS
+  plaintext inspection is out of scope (decided 2026-12-12).
 
 ## Auth sensor
 
 - journald entries from sshd, sudo, su, login; utmp and wtmp for sessions
-  (non-systemd hosts: Q12).
+  (systemd required, ADR-0011).
 - Correlate a login session (source IP, user) with the processes it starts,
   so every alert can say who did it and from where.
 

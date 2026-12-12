@@ -17,6 +17,13 @@ AI agents alike; [AGENTS.md](AGENTS.md) sections 5 to 8 are the full reference.
 5. Stopping early: commit everything, write the Handoff section, set the task
    to `paused` so someone else can continue it.
 
+## Outside contributors
+
+Once the repository is public, open a pull request (or an issue first) that
+names the task ID from the tracker. Do not edit `docs/progress/`: a
+maintainer claims the task for you and keeps its progress current
+([ADR-0014](docs/decisions/0014-tracking-with-outside-contributors.md)).
+
 ## Rules that matter most
 
 - Progress files (`docs/progress/`) change only on `main`, never in a branch.
@@ -27,7 +34,14 @@ AI agents alike; [AGENTS.md](AGENTS.md) sections 5 to 8 are the full reference.
 - Privileged and enforcement tests run in disposable VMs.
 - New technology or workflow choices need an ADR in `docs/decisions/`.
 
+## License
+
+Contributions are accepted under the project licenses: `MIT OR Apache-2.0`,
+and `MIT OR GPL-2.0-only` for `crates/sensor-linux-ebpf`
+([ADR-0009](docs/decisions/0009-licensing.md)).
+
 ## Reporting security issues
 
-Do not open public issues for vulnerabilities. A private reporting channel
-will be set up before the repository is published (TRACKER P0.1.5).
+Do not open public issues for vulnerabilities. Use GitHub private
+vulnerability reporting ("Report a vulnerability" on the repository's
+Security tab); `SECURITY.md` follows in P0.1.5.

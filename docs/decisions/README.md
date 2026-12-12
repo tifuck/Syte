@@ -14,7 +14,13 @@ pointers may be added under a dated `Notes` heading.
 - [0005](0005-git-worktree-and-tracker-workflow.md) Git worktrees per agent; tracker in branches. Superseded by 0008.
 - [0006](0006-enforcement-off-by-default.md) Audit mode by default; automatic actions only for high confidence. Accepted.
 - [0007](0007-client-only-scope.md) Scope: endpoint client only; local IPC as JSON lines. Accepted.
-- [0008](0008-progress-tracking-v2.md) Progress tracking v2: live progress on main, per-task files. Accepted.
+- [0008](0008-progress-tracking-v2.md) Progress tracking v2: live progress on main, per-task files. Accepted (amended by 0014).
+- [0009](0009-licensing.md) Licensing: `MIT OR Apache-2.0`; eBPF crate `MIT OR GPL-2.0-only`; detection content policy. Accepted.
+- [0010](0010-ebpf-core-c-shims.md) eBPF CO-RE reads through small C shims. Accepted, gated by P1.1.2.
+- [0011](0011-linux-support-floor-and-systemd.md) Linux support floor (kernel 5.14+ with BTF) and systemd requirement. Accepted.
+- [0012](0012-rule-pack-distribution-and-signing.md) Rule-pack distribution (release assets) and Ed25519 signing. Accepted.
+- [0013](0013-pre-exec-cache-miss-policy.md) Pre-execution decision on a verdict cache miss. Accepted.
+- [0014](0014-tracking-with-outside-contributors.md) Progress tracking once the repository is public. Accepted.
 
 ## Template
 

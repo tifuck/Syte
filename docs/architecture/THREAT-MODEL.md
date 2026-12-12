@@ -11,7 +11,7 @@ component gains a new input, privilege or network surface.
 - Accuracy of alerts (an attacker wants silence or noise).
 - Alert data: contains command lines, paths and IPs; may include secrets typed
   on command lines. Stored root-only (P1.4.5); the alert file is `0640`;
-  redaction for remote outputs: Q14.
+  remote outputs redact likely secrets by default.
 - Output credentials: webhook URLs and mail credentials in the config.
 
 ## Adversaries and mitigations
@@ -60,8 +60,8 @@ component gains a new input, privilege or network surface.
   validation.
 - Automatic rule and signature updates (v1, P6.7.3) verify cryptographic
   signatures before parsing or loading, enforce monotonic pack versions
-  against downgrade attacks, and swap atomically. Signing key rotation:
-  P6.2.2.
+  against downgrade attacks, and swap atomically. Signing: Ed25519 with an
+  offline maintainer key (ADR-0012); key rotation: P6.2.2.
 
 **External scanner integration (optional ClamAV, P6.5.2)**
 - Talks to a local `clamd` unix socket with strict timeouts; a dead or
@@ -84,5 +84,7 @@ component gains a new input, privilege or network surface.
 
 The agent sees command lines, file paths and network peers of every user on
 the host. All data stays on the host by default. Remote outputs send alerts
-only, never the raw event stream. Payload capture and TLS plaintext
-inspection are opt-in only and documented (OPEN-QUESTIONS Q7).
+only, never the raw event stream. Packet capture of flagged flows is
+opt-in, local and size-capped; TLS plaintext inspection is out of scope
+(decided 2026-12-12). Remote outputs redact likely secrets in command lines
+by default.

@@ -184,13 +184,13 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
 - **Caching:** verdicts cached by file identity in userspace; clean files get
   a fanotify ignore mark (P2.1.6), which the kernel clears when the file is
   modified. A rule update flushes the marks.
-- **Initial content (P3.5.9):** YARA and IOC sets from license-checked
-  sources; source URL and license recorded in the `rules/yara/` and
+- **Initial content (P3.5.9):** YARA and IOC sets chosen under the ADR-0009
+  content policy; source URL and license recorded in the `rules/yara/` and
   `rules/ioc/` READMEs. MVP packs ship with the package.
 - **Automatic updates (v1, P6.7.3):** scheduled fetch of signed rule and
   signature packs, signature verification before load, monotonic pack version
   (downgrade protection), atomic swap, automatic rollback on validation or
-  reload failure. Update source and signing key: Q9.
+  reload failure. Source and signing: ADR-0012.
 
 ## Default detection catalog (target for rule pack v1, P3.5)
 

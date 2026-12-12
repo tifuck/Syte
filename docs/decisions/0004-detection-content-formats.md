@@ -41,3 +41,5 @@ and updatable without rebuilding the agent. Design: [../architecture/DETECTION.m
 - 2026-12-12: Pack signing and verification ship with automatic updates
   (P6.7.3, which replaces P3.5.7); P6.2.2 covers signing key rotation. Until
   then, packs ship with the package (P0.1.7).
+- 2026-12-12: Distribution and signing (release assets, Ed25519) are in
+  ADR-0012; the content license policy is in ADR-0009.

@@ -25,9 +25,9 @@ later memory scan or packet capture) automatically even in `audit` mode; it
 does not bypass the enforcement checks above.
 
 With pre-execution blocking in `protect` mode, a file never seen before has no
-cached verdict. Whether the responder allows it at once and scans in the
-background, or waits a short budget for a hash and IOC check, is owner
-question Q13.
+cached verdict: the exec waits up to a short budget (default 100 ms) for a
+SHA-256 and IOC lookup, then fails open while the full scan finishes in the
+background (ADR-0013). In `audit` mode an exec is never held.
 
 ## Actions
 
