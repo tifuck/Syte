@@ -229,7 +229,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.3 Install and run
 
-- [ ] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. From P1.4.2: `READY=1` and watchdog notifications, `RestartPreventExitStatus` for exit codes 2 and 3; a release profile must keep unwinding, since sensor panics are caught at the thread boundary. Needs: P1.4.2.
+- [~] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. From P1.4.2: `READY=1` and watchdog notifications, `RestartPreventExitStatus` for exit codes 2 and 3; a release profile must keep unwinding, since sensor panics are caught at the thread boundary. Needs: P1.4.2. → [task](tasks/P5.3.1.md)
 - [ ] P5.3.2 Native packages: deb and rpm with default config and the packaged rule packs. Needs: P5.3.1, P0.1.3.
 - [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
