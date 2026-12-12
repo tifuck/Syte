@@ -83,7 +83,7 @@ process, file and network activity on Linux, macOS and Windows?
   Go TLS, without a MITM proxy. Requires root. Privacy-sensitive: opt-in only.
 - Source: https://github.com/gojue/ecapture
 
-## macOS (P8)
+## macOS (P9)
 
 - Endpoint Security framework: userland API to receive system events
   (process exec, fork, mounts, signals and more) and allow or deny them.
@@ -97,7 +97,7 @@ process, file and network activity on Linux, macOS and Windows?
   https://www.elastic.co/blog/mac-system-extensions-for-threat-detection-part-3 ,
   https://learn.microsoft.com/en-us/defender-endpoint/mac-support-sys-ext
 
-## Windows (P9)
+## Windows (P8)
 
 - Early Launch Anti-Malware (ELAM) drivers must be specially signed by
   Microsoft after passing certification tests (WHQL).
@@ -113,6 +113,11 @@ process, file and network activity on Linux, macOS and Windows?
   blocking without kernel modules. Plan for kernels without BPF LSM.
 - Rust end to end is feasible with aya; keep a libbpf-rs fallback.
 - macOS needs a Swift system extension and an Apple entitlement, so it is a
-  separate track with lead time; apply early when P8 approaches.
+  separate track with lead time; apply early when P9 approaches.
 - Windows kernel-level protection has a signing and certification cost;
   start with user-mode ETW.
+
+## Update 2026-12-12
+
+Platform priority confirmed by owner (Q3): Linux first, then Windows (P8),
+then macOS (P9). Section phase pointers above were updated accordingly.

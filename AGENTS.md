@@ -12,8 +12,7 @@ with a CLI. It watches processes, files, network activity, logins and kernel
 changes, detects malicious behavior while it is happening, and stops it when it
 is confident. Everything runs and stays on the host; alerts go to local logs
 and, if configured, to webhooks, email or desktop notifications. A central
-multi-host server is out of scope (ADR-0007). Linux first; macOS and Windows
-later. Full plan: [docs/PLAN.md](docs/PLAN.md).
+multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows next; macOS after. Full plan: [docs/PLAN.md](docs/PLAN.md).
 
 ## 2. Session start checklist
 
@@ -70,7 +69,7 @@ later. Full plan: [docs/PLAN.md](docs/PLAN.md).
 ```
 
 Planned later, do not create before their phase starts:
-`crates/sensor-macos/` (P8) and `crates/sensor-windows/` (P9).
+`crates/sensor-windows/` (P8) and `crates/sensor-macos/` (P9).
 
 Every directory has a short `README.md` with its purpose and status. Keep it
 current when the directory changes.
@@ -184,9 +183,12 @@ git commit -m "progress: P2.2.1 step 2 done" -- docs/progress/tasks/P2.2.1.md do
    mark the next step `[~]`, set `Last update`, add a log line.
 3. Progress commit: `progress: <ID> step <n> done`.
 
-**New work found**: add a `[ ]` task to TRACKER.md with the next free number
-in the right sub-phase and its `Needs`. Progress commit right away. If your
-own task is bigger than planned, split it: add tasks, note it in your log.
+**New work or oversight found**: the plan leaves room to evolve. Add a `[ ]`
+task to TRACKER.md with the next free number in the right sub-phase (or a new
+sub-phase if needed) and its `Needs`, then progress commit right away. If the
+gap changes scope or needs a product choice, add it to OPEN-QUESTIONS.md
+instead of guessing. If your own task is bigger than planned, split it: add
+tasks, note it in your log.
 
 **Blocked**: task file state `blocked` with the reason; TRACKER marker `[!]`
 with `(blocked: <reason>)`; owner questions go to OPEN-QUESTIONS.md. Progress
@@ -336,7 +338,7 @@ script and pre-commit hook replace this command in P0.2.2.
 
 - **Languages** (ADR-0001, ADR-0007): Rust (stable) for all userspace code;
   Rust (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002); Swift for the
-  macOS sensor later. POSIX shell only for small dev scripts. Another
+  macOS sensor (P9). POSIX shell only for small dev scripts. Another
   language needs an ADR.
 - **Dependencies**: prefer std and crates already in use. A new crate must be
   maintained and license-compatible; say why in the commit.
