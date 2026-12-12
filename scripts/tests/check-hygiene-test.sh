@@ -208,6 +208,155 @@ check "--progress flags a staged new progress file" 1 \
 
 check "unknown option is a usage error" 2 "usage" --bogus
 
+# usage_error NAME ARGS...: exit 2 and a single line of output.
+usage_error() {
+	name=$1
+	shift
+	check "$name" 2 "check-hygiene: " "$@"
+	if [ "$(wc -l <"$tmp/out")" -ne 1 ]; then
+		echo "FAIL $name prints one line"
+		fails=$((fails + 1))
+	fi
+}
+
+# --range scans the added lines of a commit range.
+new_repo
+printf 'base\n' >"$repo/old.txt"
+g add old.txt
+g commit -q -m "add old"
+g checkout -q -b feat/T1-x
+printf 'fine\n%s\n' "$home_path" >"$repo/new.txt"
+g add new.txt
+g commit -q -m "T1: add new"
+check "--range flags an added line" 1 "new.txt:2: home-path" \
+	--range main...feat/T1-x
+check "--range two-dot flags an added line" 1 "new.txt:2: home-path" \
+	--range main..feat/T1-x
+printf '%s\n' "$key_header" >"$repo/staged.txt"
+printf '%s\n' "$key_header" >"$repo/untracked.txt"
+g add staged.txt
+check "--range ignores staged and untracked files" 0 "" \
+	--range feat/T1-x...feat/T1-x
+g rm -q --cached staged.txt
+rm "$repo/staged.txt" "$repo/untracked.txt"
+
+# A finding the range removes, or that sits outside the range, passes.
+new_repo
+printf '%s\n' "$home_path" >"$repo/old.txt"
+g add old.txt
+g commit -q -m "add old"
+g checkout -q -b feat/T1-x
+echo "fine" >"$repo/old.txt"
+g add old.txt
+g commit -q -m "T1: remove the finding"
+check "--range passes a removed finding" 0 "" --range main...feat/T1-x
+echo "more" >"$repo/more.txt"
+g add more.txt
+g commit -q -m "T1: add more"
+check "--range passes a finding in a commit outside it" 0 "" \
+	--range feat/T1-x~1..feat/T1-x
+check "--range on the finding's own commit fails" 1 "old.txt:1: home-path" \
+	--range main~1..main
+
+# Known limit: a line added and removed again inside the range is not in the
+# net diff, so it passes. The secret scan in CI covers every commit.
+new_repo
+g checkout -q -b feat/T1-x
+printf '%s\n' "$home_path" >"$repo/tmp.txt"
+g add tmp.txt
+g commit -q -m "T1: add a finding"
+g rm -q tmp.txt
+g commit -q -m "T1: remove it again"
+check "--range does not see a line added and removed inside it" 0 "" \
+	--range main...feat/T1-x
+
+# Three dots scan the branch since the merge base; two dots the difference
+# between the ends, which here restores a line that main removed.
+new_repo
+printf '%s\n' "$home_path" >"$repo/old.txt"
+g add old.txt
+g commit -q -m "add old"
+g checkout -q -b feat/T1-x
+echo "fine" >"$repo/new.txt"
+g add new.txt
+g commit -q -m "T1: add new"
+g checkout -q main
+g rm -q old.txt
+g commit -q -m "remove old"
+check "--range A...B scans only B's changes" 0 "" --range main...feat/T1-x
+check "--range A..B scans the difference between the ends" 1 \
+	"old.txt:1: home-path" --range main..feat/T1-x
+
+# Branch rule for a range.
+new_repo
+g checkout -q -b chore/T1-x
+echo "- [~] T1" >"$repo/docs/progress/TRACKER.md"
+g add docs/progress/TRACKER.md
+g commit -q -m "T1: edit progress"
+check "--range with a progress change fails" 1 \
+	"docs/progress/TRACKER.md: progress file changed in the range" \
+	--range main...chore/T1-x
+
+# A branch behind main's progress, and one that merged main, pass.
+new_repo
+g checkout -q -b feat/T1-x
+echo "code" >"$repo/code.txt"
+g add code.txt
+g commit -q -m "T1: add code"
+g checkout -q main
+echo "- [~] T1" >"$repo/docs/progress/TRACKER.md"
+echo "task" >"$repo/docs/progress/T1.md"
+g add docs/progress
+g commit -q -m "progress: T1 claim"
+check "--range of a branch behind main's progress passes" 0 "" \
+	--range main...feat/T1-x
+check "--range two-dot of a branch behind main's progress fails" 1 \
+	"docs/progress/T1.md: progress file changed in the range" \
+	--range main..feat/T1-x
+g checkout -q feat/T1-x
+g merge -q --no-ff --no-edit main >/dev/null
+g checkout -q main
+echo "- [x] T1" >"$repo/docs/progress/TRACKER.md"
+g add docs/progress/TRACKER.md
+g commit -q -m "progress: T1 done"
+check "--range of a branch that merged main passes" 0 "" \
+	--range main...feat/T1-x
+check "--range of a branch that merged main's tip passes" 0 "" \
+	--range main~1...feat/T1-x
+
+# A range on main: --no-branch-rule allows progress commits, not findings.
+check "--range on main with progress commits fails the branch rule" 1 \
+	"progress file changed in the range" --range main~2..main
+check "--no-branch-rule passes progress commits" 0 "" \
+	--range main~2..main --no-branch-rule
+printf '%s\n' "$slack_url" >"$repo/hook.txt"
+g add hook.txt
+g commit -q -m "add hook"
+check "--no-branch-rule still flags a finding" 1 "hook.txt:1: slack-webhook" \
+	--range main~3..main --no-branch-rule
+
+# The whole tree of a first commit: the range from the empty tree.
+new_repo
+printf 'x\n%s\n' "$aws_key" >"$repo/first.txt"
+g add first.txt
+g commit -q --amend -m init
+empty=$(g hash-object -t tree /dev/null)
+check "--range from the empty tree scans a first commit" 1 \
+	"first.txt:2: aws-access-key" --range "$empty..main" --no-branch-rule
+usage_error "--range of a first commit's parent is an error" \
+	--range main~1..main
+
+# Usage errors: exit 2, one line, nothing scanned.
+usage_error "--range without an argument" --range
+usage_error "--range with an unknown revision" --range main...nosuch
+usage_error "--range with a single revision" --range main
+usage_error "--range with an empty end" --range main..
+usage_error "--range starting with -" --range -x..main
+usage_error "--range with a tree in a three-dot range" --range "$empty...main"
+usage_error "--range with --progress" --range main..main --progress
+usage_error "--progress with --range" --progress --range main..main
+usage_error "--no-branch-rule without --range" --no-branch-rule
+
 # The scripts pass their own check, and the hook blocks a bad commit.
 new_repo
 mkdir -p "$repo/scripts/hooks" "$repo/scripts/tests"

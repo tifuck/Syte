@@ -79,15 +79,15 @@ if [ "$mode" = range ]; then
 		'' | -*) die "not a range: $range (want A...B or A..B)" ;;
 		esac
 	done
-	head=$(git rev-parse --verify --quiet "$b^{commit}") ||
+	head=$(git rev-parse --verify --quiet "$b^{commit}" 2>/dev/null) ||
 		die "not a commit: $b"
 	if [ "$sep" = ... ]; then
-		side=$(git rev-parse --verify --quiet "$a^{commit}") ||
+		side=$(git rev-parse --verify --quiet "$a^{commit}" 2>/dev/null) ||
 			die "not a commit: $a"
 		base=$(git merge-base "$side" "$head") ||
 			die "no merge base: $range"
 	else
-		side=$(git rev-parse --verify --quiet "$a^{tree}") ||
+		side=$(git rev-parse --verify --quiet "$a^{tree}" 2>/dev/null) ||
 			die "not a commit or tree: $a"
 		base=$side
 	fi
