@@ -61,7 +61,7 @@
 //! after a quiet window, and then at most one per window, writes a warn
 //! record with the count lost since the previous one. The alert model
 //! (P3.2.1) replaces that record with an agent health alert raised from
-//! the same place ([`Queue::note_loss`]).
+//! the same place (`Queue::note_loss`).
 //!
 //! # Memory
 //!

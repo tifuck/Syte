@@ -385,8 +385,8 @@ cargo test --workspace --locked
 sh scripts/check-hygiene.sh               # with changes staged (section 8)
 sh scripts/tests/check-hygiene-test.sh    # tests of scripts/
 sh scripts/tests/progress-test.sh
-cargo run --locked -p antimalware-agent   # both binaries are empty
-cargo run --locked -p antimalware-ctl     # placeholders today
+cargo run --locked -p antimalware-agent -- --config <file>  # see crates/agent/README.md
+cargo run --locked -p antimalware-ctl     # placeholder today
 ```
 
 `--workspace` includes the eBPF crate, which plain `cargo build` skips (not a
