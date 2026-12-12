@@ -120,3 +120,37 @@ with a minimal tracker and the repository's task template: every command and
 refusal, a merge conflict, hygiene findings, runs from a linked worktree, the
 lock wait and timeout, and 16 parallel `step` and `log` runs plus a merge
 followed by `git fsck`. Same output and exit status.
+
+## CI
+
+`.github/workflows/ci.yml` (P0.2.3) runs once the repository is published
+(P0.1.10). Every job runs on `ubuntu-24.04` with a read-only token and no
+secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
+
+- `lint`: `cargo fmt --all --check` and clippy with `-D warnings`.
+- `test`: `cargo build` and `cargo test` of the whole workspace, `--locked`.
+- `deny`: `cargo deny check` with `deny.toml` (ADR-0009 license allowlist,
+  advisories, bans, crates.io only), cargo-deny 0.22.3.
+- `hygiene`: `check-hygiene.sh` on the added lines of the change, both test
+  scripts above, and shellcheck on `scripts/` (report only for now).
+- `secrets`: gitleaks over every commit of every fetched ref.
+- `ebpf`: clang (ADR-0010) and a build of the eBPF crate, a host placeholder
+  until P1.1.1.
+
+The hygiene check scans the staged diff, which is empty in CI. The job moves
+`HEAD` back to the base with `git reset --soft` so that the staged diff is
+the change under test: for a pull request, the added lines of `base...head`
+and the branch rule against the base; for a push to `main`, the added lines
+since the commit before the push. It does not see lines that a range adds and
+removes again; the secret scan covers every commit.
+
+Run the same checks locally:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo deny check
+sh scripts/check-hygiene.sh
+```
