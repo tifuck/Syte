@@ -1,0 +1,38 @@
+# Configuration of the antimalware agent: /etc/antimalware/agent.toml
+#
+# Every key is commented out and shows its default. To change one, remove
+# the "#" in front of the key and edit the value; an empty file is valid.
+# Unknown keys, wrong types and values out of range are errors: the agent
+# refuses the file and names the key and the line.
+#
+# Paths are absolute. Sizes are in bytes and durations in milliseconds,
+# with the unit in the key name. The file must be owned by root and not
+# writable by group or others; it is installed with mode 0600.
+
+[agent]
+# Directory of the local store and other state; root-only (0700).
+#state_dir = "/var/lib/antimalware"
+# Least severe log record written: error, warn, info, debug or trace.
+#log_level = "info"
+
+[pipeline]
+# Most events waiting between the sensors and the engine (1024 to 262144).
+#queue_capacity = 16384
+
+[control]
+# Control socket for ctl and other clients (at most 107 bytes).
+#socket_path = "/run/antimalware/ctl.sock"
+# Group allowed read-only ctl commands; changes need root.
+#admin_group = "antimalware"
+# Bytes buffered per client before its items are dropped (1048576 to 16777216).
+#client_buffer_bytes = 2097152
+
+[response]
+# Response mode: off, audit (detect and alert) or protect (also act).
+#mode = "audit"
+
+[rules]
+# Rule packs shipped with the package; lowest precedence.
+#packaged_dir = "/usr/share/antimalware/rules"
+# Local rule overrides and allowlists; highest precedence.
+#local_dir = "/etc/antimalware/rules.d"

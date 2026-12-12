@@ -1756,4 +1756,70 @@ local_dir = "/etc/am/rules.d"
         let mib = "\u{1b}[\"{".repeat(1 << 18);
         assert_eq!(parse_err(&mib).to_string(), "larger than 65536 bytes");
     }
+
+    /// The default configuration file the packages install.
+    const PACKAGED: &str = include_str!("../../../packaging/agent.toml");
+
+    /// The packaged file's sections and commented-out keys, in file order,
+    /// after checking that every line has one of the allowed forms.
+    fn packaged_keys() -> Vec<(String, String)> {
+        let mut section = String::new();
+        let mut keys = Vec::new();
+        let mut comment_before = false;
+        for (n, line) in PACKAGED.lines().enumerate() {
+            let n = n + 1;
+            if line.is_empty() || line == "#" || line.starts_with("# ") {
+                comment_before = line.starts_with("# ");
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.to_owned();
+            } else if let Some((key, _)) = line.strip_prefix('#').and_then(|l| l.split_once(" = "))
+            {
+                assert!(!section.is_empty(), "line {n}: key before any section");
+                assert!(comment_before, "line {n}: key without a comment line");
+                keys.push((section.clone(), key.to_owned()));
+            } else {
+                panic!("line {n}: not a comment, a section or a commented-out key: {line:?}");
+            }
+            comment_before = false;
+        }
+        keys
+    }
+
+    #[test]
+    fn the_packaged_file_is_the_defaults() {
+        assert!(PACKAGED.len() <= CONFIG_MAX_BYTES);
+        assert_eq!(parse_ok(PACKAGED), Config::default());
+        // Every value shown is the default.
+        let uncommented: String = PACKAGED
+            .lines()
+            .map(|line| match line.strip_prefix('#') {
+                Some(rest) if rest.starts_with(|c: char| c.is_ascii_lowercase()) => rest,
+                _ => line,
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(uncommented, PACKAGED);
+        assert_eq!(parse_ok(&uncommented), Config::default(), "{uncommented}");
+    }
+
+    #[test]
+    fn the_packaged_file_lists_every_key_in_order() {
+        let documented = packaged_keys();
+        let known: Vec<(String, String)> = schema()
+            .into_iter()
+            .flat_map(|(section, keys)| {
+                keys.iter()
+                    .map(move |k| (section.to_owned(), (*k).to_owned()))
+            })
+            .collect();
+        assert_eq!(documented, known);
+        let headers: Vec<&str> = PACKAGED
+            .lines()
+            .filter_map(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')))
+            .collect();
+        let sections: Vec<&str> = schema().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(headers, sections);
+    }
 }
