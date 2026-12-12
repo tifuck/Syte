@@ -689,9 +689,11 @@ mod tests {
         fs::write(odd.join("status"), b"Uid:\tx\n").unwrap();
         fs::write(odd.join("cgroup"), b"0::/a\n0::/b\n").unwrap();
         fs::write(odd.join("cmdline"), vec![b'a'; CMDLINE_MAX_BYTES + 10]).unwrap();
+        // A numeric symlink is not followed, even to a valid process dir.
+        tree.link(&tree.root, "36", &odd);
         let snapshot = walk(&tree.root).unwrap();
         let c = snapshot.counters;
-        assert_eq!((c.seen, c.read, c.malformed), (5, 1, 4), "{c:?}");
+        assert_eq!((c.seen, c.read, c.malformed), (6, 1, 5), "{c:?}");
         assert_eq!(c.files_malformed, 2, "{c:?}");
         let odd = record(&snapshot, 35);
         assert_eq!(odd.snapshot.creds, None);
