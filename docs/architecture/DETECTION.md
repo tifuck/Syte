@@ -5,23 +5,33 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
 
 ## Layers
 
-1. **Known bad content**: SHA-256 IOC lists and YARA-X rules on files at
-   write-close, at exec, on demand and on schedule.
-2. **Behavior rules**: conditions on the live event stream with process
-   lineage and time-window sequences.
-3. **Integrity**: file integrity monitoring (FIM) against a hashed baseline;
-   package-manager verification of system binaries.
-4. **Anomaly** (later): per-host baselines of process-to-network and
-   parent-to-child pairs; rare events scored higher.
-5. **Cross-view checks** (later): processes, modules and sockets seen by eBPF
-   compared with `/proc`, sysfs and netlink to find hidden objects.
+1. **Known bad content**: SHA-256 IOC lists, YARA-X rules, and optional
+   ClamAV (`clamd`, v1) on files at write-close, exec, boot/install, on
+   demand and on schedule. Includes archive scanning with strict limits (v1).
+2. **Behavior rules**: conditions on the live event stream with event-type
+   indexed dispatch, fast multi-pattern matching, process lineage and
+   time-window sequences.
+3. **Provenance and first-seen (MVP)**: lightweight anomaly tracking without
+   heavy ML: whether a binary comes from an unmodified OS package, plus
+   first-seen records for binaries, parent-child pairs, network destinations,
+   SSH logins and sudo usage.
+4. **Integrity**: file integrity monitoring (FIM) against a hashed baseline
+   (metadata-first on scheduled scans), package-manager verification, and
+   boot integrity checks (v1).
+5. **Risk-scored escalation (v1)**: small signals accumulate on each process
+   tree; crossing a threshold triggers deeper inspection (deep scan, later
+   memory scan and packet capture) without taxing normal processes.
+6. **Deep anomaly and cross-view checks (Later)**: full per-host baselines,
+   beaconing/DNS-tunneling, ransomware heuristics, rootkit cross-view checks,
+   container escape detections.
 
 ## Alert model
 
-- `rule_id`, title, severity (`info`, `low`, `medium`, `high`, `critical`),
+- `rule_id`, title, category (`malware`, `behavior`, `integrity`, `anomaly`,
+  `pua` in v1), severity (`info`, `low`, `medium`, `high`, `critical`),
   confidence (`low`, `medium`, `high`), ATT&CK technique ids.
-- Evidence: event ids, the process tree from the session leader down, the
-  user and login origin, files, connections.
+- Evidence: event ids, the process tree from the session leader down, binary
+  provenance, user and login origin, files, connections.
 - Dedupe: same rule + same process key + same object within a window is one
   alert with a count.
 - Incidents: several alerts on the same process tree or session within a
@@ -30,7 +40,10 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
 ## Behavior rule format (draft, finalized in P3.1.1)
 
 YAML, one rule per document. Sigma-inspired but evaluated on our event
-schema, with lineage and sequences. Example:
+schema, with lineage, provenance and sequences. At load time rules are
+indexed by event kind and string/regex matchers are compiled into
+multi-pattern engines (Aho-Corasick / RegexSet) so each event checks only
+relevant rules (P3.1.3). Example:
 
 ```yaml
 id: LNX-PERSIST-0004
@@ -73,12 +86,32 @@ response: []
 Rules live in `rules/behavior/`, grouped by tactic. Every rule needs a
 benign trigger scenario in `tests/scenarios/` and an expected-alert test.
 
+## First-seen tracking and binary provenance (MVP)
+
+- **First-seen store (P3.6.1):** records observed `(exe hash/path)`,
+  `(parent -> child)`, `(process -> remote IP/domain)`, `(SSH user + source
+  IP)`, and `(user -> sudo)`. Seeded during the first-run audit learning
+  period (P5.3.4). After learning, unseen tuples emit a low-severity signal
+  or feed process-tree risk scoring; sensitive cases (new SSH source IP)
+  alert directly.
+- **Binary provenance (P3.6.2):** resolves each executable against the OS
+  package database (dpkg/rpm) and compares metadata/checksums. Labels each
+  process as `packaged_unmodified`, `packaged_modified`, `local_known` or
+  `unknown` (especially recently written or in a user-writable directory).
+  Rules can filter on provenance to cut noise while scrutinizing unknown
+  binaries harder.
+- **Command-line analyzer (P3.6.3):** flags base64/hex blobs, encoded
+  payloads and high-entropy argument strings on shells and interpreters.
+
 ## File integrity monitoring
 
 - Baseline: path, SHA-256, size, mode, owner, group, xattrs (including
-  security labels and capabilities), mtime, owning package if known.
+  security labels and capabilities), mtime, ctime, owning package if known.
 - Real time: file events on watched paths are diffed against the baseline.
-- Scheduled: full verification (default daily, low I/O priority).
+- Scheduled (P3.4.2): **metadata-first verification** checks size, mode,
+  owner, mtime and `ctime` first, hashing only when metadata changed (plus
+  periodic deep spot-checks). Package-owned files trust dpkg/rpm checksums
+  (P3.4.3).
 - Classes:
   - `sensitive`: always alert on any change, with who, from where, and a diff
     summary for text files. Acknowledging accepts the new baseline.
@@ -86,34 +119,56 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
     transaction (then log as `info` with the package name).
   - `custom`: user-defined paths and severities.
 - Default sensitive watchlist (`rules/fim/`, per distro where needed):
-  - SSH: `~/.ssh/authorized_keys*`, `/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d/`
-  - Accounts: `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/gshadow`,
-    `/etc/sudoers`, `/etc/sudoers.d/`
+  - SSH: `~/.ssh/authorized_keys*`, `~/.ssh/config`, `/etc/ssh/sshd_config`,
+    `/etc/ssh/sshd_config.d/`
+  - Accounts & privileges: `/etc/passwd`, `/etc/shadow`, `/etc/group`,
+    `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d/`, polkit rules
+    (`/etc/polkit-1/`, `/usr/share/polkit-1/rules.d/`)
   - Auth stack: `/etc/pam.d/`, PAM module directories
-  - Loader: `/etc/ld.so.preload`, `/etc/ld.so.conf`, `/etc/ld.so.conf.d/`
-  - Scheduled jobs: `/etc/crontab`, `/etc/cron.*/`, `/var/spool/cron/`,
-    `/etc/anacrontab`, at spool
-  - Services: `/etc/systemd/system/`, `/usr/lib/systemd/system/`,
-    `~/.config/systemd/user/`, `/etc/init.d/`, `/etc/rc.local`
+  - Environment & loader: `/etc/environment`, `/etc/ld.so.preload`,
+    `/etc/ld.so.conf`, `/etc/ld.so.conf.d/`
+  - PATH & user bins: `~/.local/bin/`, `/usr/local/bin/`, `/usr/local/sbin/`
+  - Scheduled jobs & maintenance: `/etc/crontab`, `/etc/cron.*/`,
+    `/var/spool/cron/`, `/etc/anacrontab`, at spool, `/etc/logrotate.d/`
+  - Services & login banners: `/etc/systemd/system/`,
+    `/usr/lib/systemd/system/`, systemd generators, `~/.config/systemd/user/`,
+    `/etc/init.d/`, `/etc/rc.local`, `/etc/update-motd.d/`
   - Shell startup: `/etc/profile`, `/etc/profile.d/`, `/etc/bash.bashrc`,
     `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.zshrc`
   - Desktop autostart: `~/.config/autostart/`, `/etc/xdg/autostart/`
-  - Kernel: `/etc/modules`, `/etc/modules-load.d/`, `/etc/modprobe.d/`,
-    `/lib/modules/`, `/boot/`, `/etc/default/grub`
+  - Kernel & boot: `/etc/modules`, `/etc/modules-load.d/`, `/etc/modprobe.d/`,
+    `/lib/modules/`, `/boot/`, `/etc/default/grub`, `/etc/sysctl.conf`,
+    `/etc/sysctl.d/`
   - Devices: `/etc/udev/rules.d/`
   - Name resolution: `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`
-  - Package sources: `/etc/apt/sources.list*`, `/etc/yum.repos.d/`
+  - Package sources & hooks: `/etc/apt/sources.list*`, `/etc/apt/apt.conf.d/`,
+    `/etc/yum.repos.d/`, `/etc/dnf/plugins/`
   - System binaries (`system` class): `/usr/bin`, `/usr/sbin`, `/usr/lib`
   - The agent's own binary, config, rules and state
 
-## Content scanning
+## Content scanning and updates
 
-- YARA-X compiled rule sets, loaded once, shared across scan workers.
-- Triggers: write-close of executables and scripts, exec, on demand
-  (`ctl scan <path>`) and on schedule.
-- Limits: max file size, max scan time, archive depth (if archives are
-  scanned at all), worker count, I/O priority idle.
-- Results cached by file identity until the file changes or rules update.
+- **Engines:** SHA-256 IOC lists (P3.3.1), YARA-X compiled rule sets shared
+  across workers (P3.3.2), optional ClamAV via `clamd` socket (P6.5.2).
+- **Triggers:** write-close of executables/scripts/libraries, exec, boot and
+  install scan of all running binaries and loaded libraries (P3.3.5), USB
+  mount (P6.5.3), on demand (`ctl scan`), scheduled.
+- **Scan profiles (P3.3.4):**
+  - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
+    `/var/tmp`, `/dev/shm`, user Downloads.
+  - `full`: all local filesystems (excluding virtual and network filesystems).
+  - `custom`: operator-specified paths and limits.
+- **Filtering and limits:** real-time scans target executables, scripts,
+  libraries and configured types, skipping large media files. Max file size,
+  max scan time, archive depth and compression-ratio limits (P6.5.1, zip-bomb
+  safe). Background scans run at idle CPU/IO priority and pause on battery or
+  high host load (P3.3.6).
+- **Caching:** verdicts cached by file identity in userspace and clean-file
+  entries pushed to the kernel skip cache (P2.1.5) until the file changes or
+  rules update.
+- **Automatic updates (P3.5.7):** scheduled fetch of signed rule and
+  signature packs, signature verification before load, atomic swap, automatic
+  rollback on validation or reload failure.
 
 ## Default detection catalog (target for rule pack v1, P3.5)
 
@@ -129,15 +184,29 @@ Execution
 - Fileless exec: `memfd_create` then exec, or exec of a deleted file [T1620]
 - Web server or app runtime (nginx, apache, php-fpm, node, java) spawning a
   shell or recon tools [T1505.003]
+- Encoded or obfuscated command lines (base64/hex/high entropy) [T1027]
 
 Persistence
 
-- Cron and at changes [T1053.003]; systemd services and timers [T1543.002, T1053.006]
-- Shell startup files [T1546.004]; SSH authorized keys [T1098.004]
-- `ld.so.preload` or `LD_PRELOAD` in service environments [T1574.006]
-- Kernel module load [T1547.006]; PAM changes [T1556.003]
-- rc scripts [T1037.004]; XDG autostart [T1547.013]; udev rules
+- Cron, anacron, at and logrotate changes [T1053.003]; systemd services,
+  timers and generators [T1543.002, T1053.006]
+- Shell startup files, `/etc/environment`, `/etc/update-motd.d/` [T1546.004]
+- SSH authorized keys and `~/.ssh/config` [T1098.004]
+- `ld.so.preload` or `LD_PRELOAD` / `LD_LIBRARY_PATH` in service
+  environments [T1574.006]
+- Kernel module load [T1547.006]; PAM and polkit changes [T1556.003]
+- apt/dnf hooks, rc scripts [T1037.004], XDG autostart [T1547.013], udev rules
 - New local user or group, sudoers changes [T1136.001, T1548.003]
+
+PATH and library hijacking (P3.5.8)
+
+- New executable shadowing a system command (for example `~/.local/bin/sudo`
+  or `ssh`) [T1574.007]
+- `PATH` edits in shell startup files, `/etc/environment` or sudo
+  `secure_path` [T1574.007]
+- User-writable directory present in root's `PATH` [T1574.007]
+- `LD_PRELOAD` or `LD_LIBRARY_PATH` pointing to a user-writable directory
+  [T1574.006]
 
 Privilege escalation
 
@@ -157,10 +226,13 @@ Defense evasion
   AppArmor unload, firewall flush [T1562.001, T1562.004]
 - eBPF program loaded by an unexpected process [T1014]
 
-Credential access
+Credential access and data-stealers
 
 - Reads of `/etc/shadow`, SSH private keys, cloud and Kubernetes credential
-  files, browser credential stores by unusual processes [T1003.008, T1552.004]
+  files by unusual processes [T1003.008, T1552.004]
+- Data-stealer targets read by unusual processes: browser profiles, crypto
+  wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell
+  history [T1555, T1552.001]
 - Reading another process's memory (`/proc/<pid>/mem`) [T1003]
 
 Discovery and lateral movement
@@ -173,23 +245,38 @@ Discovery and lateral movement
 Command and control, exfiltration
 
 - Connections to IOC IPs or domains [T1071]
-- Beaconing: regular-interval connections to a rare destination (later) [T1071]
-- DNS tunneling: long, high-entropy subdomains, high query rate (later) [T1071.004, T1572]
 - Large uploads to rare destinations [T1048]
 - Raw or packet sockets, promiscuous interfaces [T1040]
+- v1 (P6.6.3): offline GeoIP/ASN anomalies, DGA domains, new listening ports,
+  first-time network process, Tor indicators
+- Later (P7.1.3): beaconing and DNS tunneling [T1071.004, T1572]
 
 Impact
 
 - Cryptominer: stratum protocol, known pool domains, sustained high CPU by an
   unknown binary [T1496]
-- Ransomware: mass rename or rewrite with high-entropy output, canary file
-  touched (later) [T1486]
 - Mass deletion in data directories [T1485]
+- Later (P7.2.2): ransomware mass rename/rewrite with high entropy, canary
+  file touched [T1486]
+
+v1 additions (P6.6) and Later (P7.3)
+
+- Unusual logins: new IP/country, odd hours, success right after brute-force
+  failures (P6.6.2)
+- Desktop spyware: unusual process reading `/dev/input/event*` (keylogger),
+  webcam, microphone or screen capture (P6.6.4) [T1056, T1125, T1113]
+- Supply chain: npm, pip, cargo or similar install scripts spawning shells or
+  unexpected network connections (P6.6.5) [T1195.002]
+- Boot integrity: Secure Boot disabled, kernel cmdline altered, `/boot`
+  tampered (P6.6.6) [T1542]
+- Container escape signs: namespace breakouts, sensitive host mounts, cgroup
+  `release_agent` abuse (P7.3.4) [T1611]
 
 ## False-positive management
 
 - Allowlists by path, hash, process lineage, user, rule id, with expiry and
   an audit trail of who added them.
-- Per-rule enable and disable; rule packs are versioned so changes can be
-  rolled back.
+- Per-rule enable and disable; rule packs are versioned with rollback.
 - Every rule records known benign triggers in its description.
+- PUA and hacktool detections use a separate lower-severity category (P6.5.4)
+  so admin tools do not trigger malware enforcement.

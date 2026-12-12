@@ -11,7 +11,7 @@ Rust workspace members. The workspace itself is created in P0.2.1; until then ea
 - `agent`: daemon binary
 - `ctl`: admin CLI
 
-Planned later: `sensor-macos` (P8), `sensor-windows` (P9).
+Planned later: `sensor-windows` (P8), `sensor-macos` (P9).
 
 Status: not started. See docs/progress/TRACKER.md (P0.2.1).
 Design: docs/architecture/OVERVIEW.md

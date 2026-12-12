@@ -41,3 +41,5 @@ eBPF in Rust per ADR-0002.
 - 2026-12-12: The fleet server and web dashboard are out of scope
   (ADR-0007). Rust covers the agent and CLI; protobuf and TypeScript are not
   used. Task-ID pointers follow tracking v2 (ADR-0008).
+- 2026-12-12: Platform order set to Linux, Windows (P8), macOS (P9) (Q3).
+  Swift for macOS now applies at P9.

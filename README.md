@@ -17,7 +17,7 @@ and servers.
 
 ## Platforms
 
-Linux first, including headless server distributions. macOS and Windows later.
+Linux first (desktop and headless CLI). Windows next (P8), then macOS (P9).
 See [docs/PLAN.md](docs/PLAN.md#4-platforms).
 
 ## Repository layout
