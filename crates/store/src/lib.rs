@@ -5,6 +5,9 @@
 //! One [`Store`] owns one SQLite connection to `store.db` in the agent's
 //! state directory. The API is synchronous: every call blocks the calling
 //! thread until SQLite returns, and the agent decides which thread that is.
+//! A writer holds the database lock for one transaction: at most one alert
+//! with 32 cited events and their links plus one `fsync` today, a few
+//! milliseconds on local storage. Other connections wait up to 5 s for it.
 //! The rolling event window is not stored; it stays in memory.
 //!
 //! # Rules for code in this crate
