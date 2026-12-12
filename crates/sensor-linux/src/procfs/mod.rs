@@ -2,6 +2,8 @@
 //! libraries and open sockets that were running before the agent started, so
 //! the process tree (P1.3.4) and the boot scan (P3.3.5) can be seeded.
 //!
+//! - [`walk`]: one pass over `/proc`, giving a [`Snapshot`] of
+//!   [`ProcessRecord`]s and [`Counters`].
 //! - [`parse`]: pure parsers, bytes in and typed values out.
 //! - [`limits`]: every read limit.
 //!
@@ -9,8 +11,13 @@
 //! (LINUX-SENSORS.md, process-key start time): [`start_ns_from_ticks`] here,
 //! [`start_ns_from_boottime`] for the live sensors.
 
+#[cfg(test)]
+mod fixture;
 pub mod limits;
 pub mod parse;
+mod walk;
+
+pub use walk::{Counters, ProcessRecord, Snapshot, walk};
 
 /// The kernel's `USER_HZ`: the clock ticks per second of every `/proc` time
 /// field and the value of `sysconf(_SC_CLK_TCK)`. A fixed ABI value of 100

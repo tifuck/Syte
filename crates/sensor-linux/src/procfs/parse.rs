@@ -556,21 +556,7 @@ pub(crate) fn parse_hex_u64(input: &[u8]) -> Result<u64, Malformed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A stat line for `pid` with name `comm`, written as the kernel does.
-    fn stat_line(pid: u32, comm: &[u8], ppid: i64, start: u64) -> Vec<u8> {
-        let mut line = format!("{pid} (").into_bytes();
-        line.extend_from_slice(comm);
-        line.extend_from_slice(
-            format!(
-                ") S {ppid} 100 100 34816 100 4194560 10 0 0 0 5 3 0 0 20 0 1 0 {start} \
-                 18210816 1937 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0 \
-                 0 0 0 0 0 0 0 0\n"
-            )
-            .as_bytes(),
-        );
-        line
-    }
+    use crate::procfs::fixture::stat_line;
 
     #[test]
     fn stat_parses_every_used_field() {

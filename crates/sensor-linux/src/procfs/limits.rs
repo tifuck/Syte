@@ -15,6 +15,10 @@ pub const STAT_MAX_BYTES: usize = 4096;
 /// many groups) are skipped; the lines the snapshot uses are short.
 pub const STATUS_MAX_LINE: usize = 4096;
 
+/// Most bytes read of `/proc/<pid>/status`: enough for a `Groups:` line
+/// with the kernel's maximum of 65536 groups.
+pub const STATUS_MAX_BYTES: usize = 1 << 20;
+
 /// Most `/proc/<pid>/status` lines read (the kernel writes about 60).
 pub const STATUS_MAX_LINES: usize = 256;
 
