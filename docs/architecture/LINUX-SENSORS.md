@@ -37,7 +37,8 @@ the degraded backends land in v1 (P6.7.7).
   relevant environment flags (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH`
   anomalies when available).
 - Startup: walk `/proc` to seed the tree with processes, loaded shared
-  libraries (`/proc/<pid>/maps`) and open sockets started before us.
+  libraries (`/proc/<pid>/maps`) and open sockets started before us
+  (startup snapshot below).
 - Credential changes (`commit_creds`), capability changes, `setuid` family.
 - `ptrace`, `process_vm_writev`, `memfd_create`, `execveat` on a memfd,
   `init_module` / `finit_module`, `bpf()` program loads by other processes,
@@ -130,6 +131,78 @@ the capability probe (P1.4.3) should refuse or report that.
 stamps snapshot-derived events. Which clock `ts_mono_ns` uses stays with
 P1.3.1; `CLOCK_BOOTTIME` (`bpf_ktime_get_boot_ns`) would make it directly
 comparable with `start_ns`.
+
+### Startup snapshot (P1.3.3)
+
+`procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
+returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`
+per process and socket, and counters. It starts no threads, emits no events
+and caches nothing; the pipeline (P1.4.2) and the tree (P1.3.4) call it.
+Parsers are pure functions over bytes, reusable by the degraded mode
+(P6.7.7) and the fuzz targets (P6.3.1). Every read has a limit
+(`procfs/limits.rs`); `/proc` content is hostile, so nothing can make the
+walk panic or allocate without bound.
+
+- **Per process.** `stat` (key, name, parent pid, session, tty, kernel
+  thread flag, zombie), `status` (the eight POSIX ids, capability sets),
+  `cmdline` (bounded `Argv`, truncation flagged), `exe` and `cwd`
+  (readlink), the exe `FileId` (stat through `/proc/<pid>/exe`, works for
+  deleted files), `cgroup` (v2 id), `maps`, `fd`. Threads (`task/`) are not
+  walked: `/proc` lists one entry per process.
+- **Consistency.** `stat` is read first and last; if the second read fails
+  or shows another start time, the record is dropped and counted (`exited`,
+  `reused`). An exec during the read can still mix old and new fields
+  under the same key; the live exec event for that key corrects them.
+- **Parent.** The parent key is the parent pid plus the parent's start time
+  from the same walk, only if the parent started no later than the child.
+  Otherwise none (counted). `stat` gives `real_parent`, so an orphan shows
+  its reaper, not its creator.
+- **Fileless.** The exe link text ends in ` (deleted)` for unlinked files,
+  but a file can really have that name. The walk stats the link text as
+  written: if it finds the same file as `exe`, the file is live; otherwise
+  the process is fileless, `memfd` when the text starts with `/memfd:`.
+  The exe text is kept as the kernel shows it.
+- **File ids.** The volume is `st_dev` as `stat(2)` reports it; `maps`
+  device numbers are converted to the same encoding. On btrfs and
+  overlayfs `st_dev` differs from the superblock device that `maps` and
+  eBPF (`i_sb->s_dev`) see; the shared volume encoding is still open
+  (P2.1.1).
+- **Cgroup id.** The inode number of the cgroup v2 directory, which is the
+  kernel's cgroup id on 64-bit (`cgroup_id()` returns `kn->id`,
+  [cgroup.h](https://github.com/torvalds/linux/blob/master/include/linux/cgroup.h);
+  `kernfs_id_ino`,
+  [kernfs.h](https://github.com/torvalds/linux/blob/master/include/linux/kernfs.h)),
+  the value `bpf_get_current_cgroup_id` returns. The cgroup path is written
+  raw by the kernel, so lines are checked strictly (exactly one `0::` line,
+  no `..`); a newline in a delegated cgroup's name can still cut the path
+  to a prefix inside that delegated subtree. Container resolution is P2.5.2.
+- **Tty.** Named only where the kernel fixes the name: `pts/<n>` (136:n),
+  `tty<n>` and `ttyS<n>` (major 4). Other terminals are left empty.
+- **Not in `/proc`.** Login origin (P2.4.2), container (P2.5.2), argv as
+  executed (a process can rewrite its `cmdline`), environment and stdio
+  (not read).
+- **Mappings.** Distinct executable mappings per process: files (path,
+  `FileId`, ` (deleted)` marker), memfd, anonymous executable memory, and
+  named regions (`[vdso]`, `[anon:<name>]`). Non-executable mappings are
+  ignored. Paths unescape `\012` to a newline; since the kernel does not
+  escape backslashes, a path is a hint
+  ([proc_pid_maps(5)](https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html)).
+  The boot scan (P3.3.5) scans each distinct `FileId` once and must check
+  the id of what it opens.
+- **Sockets.** First version: socket inodes from `/proc/<pid>/fd`
+  (`socket:[<inode>]`) joined with `/proc/net/{tcp,tcp6,udp,udp6}`, giving
+  the common `Connection` (protocol, local, remote) plus the owner key and a
+  listening flag. Covered: TCP and UDP of the agent's network namespace.
+  Not covered: other network namespaces, raw, packet, unix and netlink
+  sockets (counted as unmatched). Netlink `sock_diag` would add namespaces
+  and socket owners' uids; it is left for a later task. Consumers treat
+  listening sockets like `net.listen` and the others like open
+  connections of unknown direction; no new event kind is defined.
+- **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
+  `fd` give `EACCES`; the record keeps what was readable and the
+  `files_denied` counter shows the gap.
+- **Use.** Start the live sensors before the walk, then apply each record
+  only for keys no live event has described yet: live data wins.
 
 ## File sensor
 
