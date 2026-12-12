@@ -126,8 +126,6 @@ event_kinds! {
     KernelKexecLoad => "kernel.kexec_load",
     /// A process mounted a file system.
     KernelMount => "kernel.mount",
-    /// A USB device was attached (v1, P6.5.3).
-    UsbAttach => "usb.attach",
     /// A rule matched and raised an alert.
     AlertRaise => "alert.raise",
 }
@@ -183,7 +181,7 @@ mod tests {
             assert!(
                 matches!(
                     domain,
-                    "process" | "file" | "net" | "auth" | "kernel" | "usb" | "alert"
+                    "process" | "file" | "net" | "auth" | "kernel" | "alert"
                 ),
                 "{name}"
             );
@@ -204,7 +202,6 @@ mod tests {
             "file.create",
             "file.rename_to",
             "net.connect",
-            "usb.attach",
         ] {
             assert!(name.parse::<EventKind>().is_ok(), "{name}");
         }
@@ -227,6 +224,7 @@ mod tests {
             "process.spawn",
             "file.rename",
             "usb.detach",
+            "usb.attach",
             "pr\u{f6}cess.exec",
             long.as_str(),
         ] {

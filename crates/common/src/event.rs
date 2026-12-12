@@ -107,7 +107,7 @@ pub struct Envelope<P> {
     /// When it happened, on the wall clock: use for display.
     pub ts_wall: WallTime,
     /// The process the event is about, or `None` for events no process
-    /// caused or that cannot be attributed (for example `usb.attach`).
+    /// caused or that cannot be attributed (for example `net.promisc`).
     pub proc: Option<ProcessRef>,
     /// Kind-specific data; decides [`Envelope::kind`].
     pub payload: P,
@@ -368,10 +368,10 @@ mod tests {
 
         let mut no_proc = sample();
         no_proc.proc = None;
-        no_proc.payload.kind = EventKind::UsbAttach;
+        no_proc.payload.kind = EventKind::NetPromisc;
         let json = serde_json::to_string(&no_proc).unwrap();
         assert!(
-            json.contains(r#""kind":"usb.attach","proc":null,"#),
+            json.contains(r#""kind":"net.promisc","proc":null,"#),
             "{json}"
         );
         assert_eq!(decode(&json).unwrap(), no_proc);
