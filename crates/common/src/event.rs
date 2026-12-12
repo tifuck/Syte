@@ -224,3 +224,228 @@ impl<'de, P: Payload> DeserializeSeed<'de> for PayloadSeed<P> {
         P::deserialize_for_kind(self.0, d)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in payload; P1.2.2 brings the real ones.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    struct TestPayload {
+        #[serde(skip)]
+        kind: EventKind,
+        value: u32,
+    }
+
+    #[derive(Deserialize)]
+    struct TestBody {
+        value: u32,
+    }
+
+    impl Payload for TestPayload {
+        fn kind(&self) -> EventKind {
+            self.kind
+        }
+
+        fn deserialize_for_kind<'de, D: Deserializer<'de>>(
+            kind: EventKind,
+            d: D,
+        ) -> Result<Self, D::Error> {
+            let body = TestBody::deserialize(d)?;
+            Ok(Self {
+                kind,
+                value: body.value,
+            })
+        }
+    }
+
+    /// Breaks the trait contract: always `process.exit`, whatever `kind` says.
+    #[derive(Debug, Serialize)]
+    struct WrongKindPayload;
+
+    impl Payload for WrongKindPayload {
+        fn kind(&self) -> EventKind {
+            EventKind::ProcessExit
+        }
+
+        fn deserialize_for_kind<'de, D: Deserializer<'de>>(
+            _kind: EventKind,
+            d: D,
+        ) -> Result<Self, D::Error> {
+            IgnoredAny::deserialize(d)?;
+            Ok(Self)
+        }
+    }
+
+    fn sample() -> Envelope<TestPayload> {
+        Envelope {
+            event_id: EventId::new(42),
+            boot_id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".parse().unwrap(),
+            host_id: "01234567-89ab-cdef-0123-456789abcdef".parse().unwrap(),
+            ts_mono_ns: MonoTime::from_nanos((1 << 53) + 1),
+            ts_wall: WallTime::from_unix_nanos(1_765_584_000_123_456_789),
+            proc: Some(ProcessRef::new(ProcessKey::new(4242, u64::MAX))),
+            payload: TestPayload {
+                kind: EventKind::FileWriteClose,
+                value: 7,
+            },
+        }
+    }
+
+    const SAMPLE_JSON: &str = concat!(
+        r#"{"event_id":"42","#,
+        r#""boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","#,
+        r#""host_id":"01234567-89ab-cdef-0123-456789abcdef","#,
+        r#""ts_mono_ns":"9007199254740993","#,
+        r#""ts_wall":"1765584000123456789","#,
+        r#""kind":"file.write_close","#,
+        r#""proc":{"key":{"pid":4242,"start_ns":"18446744073709551615"}},"#,
+        r#""payload":{"value":7}}"#,
+    );
+
+    const FIELDS: [&str; 8] = [
+        "event_id",
+        "boot_id",
+        "host_id",
+        "ts_mono_ns",
+        "ts_wall",
+        "kind",
+        "proc",
+        "payload",
+    ];
+
+    fn decode(json: &str) -> Result<Envelope<TestPayload>, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn envelope_has_the_pinned_wire_form() {
+        assert_eq!(serde_json::to_string(&sample()).unwrap(), SAMPLE_JSON);
+    }
+
+    #[test]
+    fn envelope_round_trips() {
+        let event = sample();
+        let back = decode(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(back, event);
+        assert_eq!(back.kind(), EventKind::FileWriteClose);
+        assert_eq!(
+            back.key(),
+            EventKey {
+                boot_id: event.boot_id,
+                event_id: event.event_id,
+            }
+        );
+
+        let mut no_proc = sample();
+        no_proc.proc = None;
+        no_proc.payload.kind = EventKind::UsbAttach;
+        let json = serde_json::to_string(&no_proc).unwrap();
+        assert!(
+            json.contains(r#""kind":"usb.attach","proc":null,"#),
+            "{json}"
+        );
+        assert_eq!(decode(&json).unwrap(), no_proc);
+    }
+
+    #[test]
+    fn kind_follows_the_payload() {
+        let mut event = sample();
+        event.payload.kind = EventKind::NetConnect;
+        assert_eq!(event.kind(), EventKind::NetConnect);
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains(r#""kind":"net.connect""#), "{json}");
+    }
+
+    #[test]
+    fn decoding_accepts_sorted_keys() {
+        let sorted = concat!(
+            r#"{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"42","#,
+            r#""host_id":"01234567-89ab-cdef-0123-456789abcdef","#,
+            r#""kind":"file.write_close","payload":{"value":7},"#,
+            r#""proc":{"key":{"pid":4242,"start_ns":"18446744073709551615"}},"#,
+            r#""ts_mono_ns":"9007199254740993","ts_wall":"1765584000123456789"}"#,
+        );
+        assert_eq!(decode(sorted).unwrap(), sample());
+    }
+
+    #[test]
+    fn decoding_ignores_unknown_fields() {
+        let json = SAMPLE_JSON.replacen('{', r#"{"future":{"nested":[1,2]},"#, 1);
+        assert_eq!(decode(&json).unwrap(), sample());
+        let json = SAMPLE_JSON.replacen(r#"{"key""#, r#"{"snapshot":null,"key""#, 1);
+        assert_eq!(decode(&json).unwrap(), sample());
+    }
+
+    #[test]
+    fn decoding_rejects_missing_fields() {
+        for field in FIELDS {
+            let mut map: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(SAMPLE_JSON).unwrap();
+            map.remove(field);
+            let json = serde_json::to_string(&map).unwrap();
+            let err = decode(&json).unwrap_err();
+            assert!(err.to_string().contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn decoding_rejects_bad_values_and_shapes() {
+        let cases = [
+            SAMPLE_JSON.replace("file.write_close", "file.unknown_kind"),
+            SAMPLE_JSON.replace(r#""event_id":"42""#, r#""event_id":42"#),
+            SAMPLE_JSON.replace(r#""boot_id":"0f1e"#, r#""boot_id":"zz1e"#),
+            SAMPLE_JSON.replace(r#""host_id":"0123"#, r#""host_id":"-123"#),
+            SAMPLE_JSON.replace(
+                r#""ts_wall":"1765584000123456789""#,
+                r#""ts_wall":"2025-12-13T00:00:00Z""#,
+            ),
+            SAMPLE_JSON.replace(
+                r#""ts_mono_ns":"9007199254740993""#,
+                r#""ts_mono_ns":9007199254740993"#,
+            ),
+            SAMPLE_JSON.replace(r#""pid":4242"#, r#""pid":-4242"#),
+            SAMPLE_JSON.replace(r#""proc":{"key":"#, r#""proc":{"nokey":"#),
+            SAMPLE_JSON.replace(r#""payload":{"value":7}"#, r#""payload":{"value":"7"}"#),
+            SAMPLE_JSON.replacen('{', r#"{"event_id":"1","#, 1),
+            SAMPLE_JSON.replacen('{', r#"{"kind":"file.create","#, 1),
+            SAMPLE_JSON.replacen('{', r#"{"proc":null,"#, 1),
+            SAMPLE_JSON.replace(
+                r#""payload":{"value":7}}"#,
+                r#""payload":{"value":7},"payload":{"value":7}}"#,
+            ),
+            SAMPLE_JSON[..SAMPLE_JSON.len() - 1].to_owned(),
+            String::from("[]"),
+            String::from("null"),
+            String::from("{}"),
+        ];
+        for json in &cases {
+            assert!(decode(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn decoding_rejects_payload_before_kind() {
+        let json = SAMPLE_JSON
+            .replace(r#""kind":"file.write_close","#, "")
+            .replace(
+                r#"{"value":7}}"#,
+                r#"{"value":7},"kind":"file.write_close"}"#,
+            );
+        let err = decode(&json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`kind` must come before `payload`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn decoding_rejects_a_payload_of_another_kind() {
+        let err = serde_json::from_str::<Envelope<WrongKindPayload>>(SAMPLE_JSON).unwrap_err();
+        assert!(
+            err.to_string().contains("payload does not match `kind`"),
+            "{err}"
+        );
+    }
+}

@@ -76,3 +76,45 @@ pub(crate) mod decimal_u64 {
         super::deserialize_str(d, "a decimal u64 string", super::parse_decimal_u64)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_canonical_decimals() {
+        assert_eq!(parse_decimal_u64("0"), Ok(0));
+        assert_eq!(parse_decimal_u64("42"), Ok(42));
+        assert_eq!(parse_decimal_u64("9007199254740993"), Ok((1 << 53) + 1));
+        assert_eq!(parse_decimal_u64("18446744073709551615"), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn rejects_non_canonical_decimals() {
+        let long = "1".repeat(1000);
+        for bad in [
+            "",
+            "-1",
+            "+1",
+            "01",
+            "00",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "0x10",
+            "abc",
+            "\u{0661}",
+            "18446744073709551616",
+            "99999999999999999999",
+            "000000000000000000001",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                parse_decimal_u64(bad),
+                Err(ParseError::InvalidDecimal),
+                "{bad:?}"
+            );
+        }
+    }
+}

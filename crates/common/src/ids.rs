@@ -239,3 +239,194 @@ impl fmt::Display for ProcessKey {
         write!(f, "{}@{}", self.pid, self.start_ns)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, RandomState};
+
+    use super::*;
+
+    const BOOT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    const BOOT_BYTES: [u8; 16] = [
+        0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1,
+        0xf0,
+    ];
+
+    #[test]
+    fn process_key_survives_pid_reuse() {
+        let first = ProcessKey::new(4242, 1_000);
+        let reused = ProcessKey::new(4242, 2_000);
+        assert_ne!(first, reused);
+        let hasher = RandomState::new();
+        assert_ne!(hasher.hash_one(first), hasher.hash_one(reused));
+        let set: HashSet<_> = [first, reused].into_iter().collect();
+        assert_eq!(set.len(), 2);
+
+        let same = ProcessKey::new(4242, 1_000);
+        assert_eq!(first, same);
+        assert_eq!(hasher.hash_one(first), hasher.hash_one(same));
+        assert!(set.contains(&same));
+    }
+
+    #[test]
+    fn process_key_accessors_and_text() {
+        let key = ProcessKey::new(u32::MAX, u64::MAX);
+        assert_eq!(key.pid(), u32::MAX);
+        assert_eq!(key.start_ns(), u64::MAX);
+        assert_eq!(key.to_string(), "4294967295@18446744073709551615");
+    }
+
+    #[test]
+    fn event_ids_order_by_value() {
+        assert!(EventId::new(1) < EventId::new(2));
+        assert!(EventId::new(u64::MAX) > EventId::new((1 << 53) + 1));
+        assert_eq!(EventId::new(7).get(), 7);
+        assert_eq!(EventId::new(u64::MAX).to_string(), "18446744073709551615");
+    }
+
+    #[test]
+    fn event_key_is_unique_per_boot() {
+        let boot_a = BootId::from_bytes([1; 16]);
+        let boot_b = BootId::from_bytes([2; 16]);
+        let a1 = EventKey {
+            boot_id: boot_a,
+            event_id: EventId::new(1),
+        };
+        let b1 = EventKey {
+            boot_id: boot_b,
+            event_id: EventId::new(1),
+        };
+        assert_ne!(a1, b1);
+        let set: HashSet<_> = [a1, b1, a1].into_iter().collect();
+        assert_eq!(set.len(), 2);
+        assert_eq!(a1.to_string(), "01010101-0101-0101-0101-010101010101/1");
+    }
+
+    #[test]
+    fn uuid_text_round_trips() {
+        let boot: BootId = BOOT.parse().unwrap();
+        assert_eq!(boot.as_bytes(), &BOOT_BYTES);
+        assert_eq!(boot.to_string(), BOOT);
+        let upper: HostId = BOOT.to_uppercase().parse().unwrap();
+        assert_eq!(upper, HostId::from_bytes(BOOT_BYTES));
+        assert_eq!(upper.to_string(), BOOT);
+        for bytes in [[0; 16], [0xff; 16]] {
+            let host = HostId::from_bytes(bytes);
+            assert_eq!(host.to_string().parse::<HostId>(), Ok(host));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_uuid_text() {
+        for bad in [
+            "",
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "{0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}",
+            "urn:uuid:0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f",
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f00",
+            "0f1e2d3c4-b5a-6978-8796-a5b4c3d2e1f0",
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1-0",
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fg",
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f ",
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e\u{e9}",
+        ] {
+            assert_eq!(
+                bad.parse::<BootId>(),
+                Err(ParseError::InvalidUuid),
+                "{bad:?}"
+            );
+            assert_eq!(
+                bad.parse::<HostId>(),
+                Err(ParseError::InvalidUuid),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ids_have_the_documented_wire_form() {
+        for (value, text) in [
+            (0, "\"0\""),
+            ((1 << 53) + 1, "\"9007199254740993\""),
+            (u64::MAX, "\"18446744073709551615\""),
+        ] {
+            let id = EventId::new(value);
+            assert_eq!(serde_json::to_string(&id).unwrap(), text);
+            assert_eq!(serde_json::from_str::<EventId>(text).unwrap(), id);
+        }
+
+        let boot = BootId::from_bytes(BOOT_BYTES);
+        let json = format!("\"{BOOT}\"");
+        assert_eq!(serde_json::to_string(&boot).unwrap(), json);
+        assert_eq!(serde_json::from_str::<BootId>(&json).unwrap(), boot);
+        let host = HostId::from_bytes(BOOT_BYTES);
+        assert_eq!(serde_json::to_string(&host).unwrap(), json);
+        assert_eq!(serde_json::from_str::<HostId>(&json).unwrap(), host);
+
+        let key = ProcessKey::new(4242, u64::MAX);
+        let json = r#"{"pid":4242,"start_ns":"18446744073709551615"}"#;
+        assert_eq!(serde_json::to_string(&key).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ProcessKey>(json).unwrap(), key);
+
+        let event_key = EventKey {
+            boot_id: boot,
+            event_id: EventId::new(9),
+        };
+        let json = format!(r#"{{"boot_id":"{BOOT}","event_id":"9"}}"#);
+        assert_eq!(serde_json::to_string(&event_key).unwrap(), json);
+        assert_eq!(serde_json::from_str::<EventKey>(&json).unwrap(), event_key);
+    }
+
+    #[test]
+    fn rejects_malformed_id_json() {
+        for bad in [
+            "42",
+            "-1",
+            "1.5",
+            "null",
+            "true",
+            "[]",
+            "{}",
+            r#""""#,
+            r#""-1""#,
+            r#""01""#,
+            r#""1e3""#,
+            r#""18446744073709551616""#,
+            r#""\u0031x""#,
+        ] {
+            assert!(serde_json::from_str::<EventId>(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "null",
+            "0",
+            r#""""#,
+            r#""0f1e2d3c4b5a69788796a5b4c3d2e1f0""#,
+            r#""0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1fz""#,
+        ] {
+            assert!(serde_json::from_str::<BootId>(bad).is_err(), "{bad}");
+            assert!(serde_json::from_str::<HostId>(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            r#"{"pid":-1,"start_ns":"1"}"#,
+            r#"{"pid":4294967296,"start_ns":"1"}"#,
+            r#"{"pid":1.5,"start_ns":"1"}"#,
+            r#"{"pid":"1","start_ns":"1"}"#,
+            r#"{"pid":1,"start_ns":1}"#,
+            r#"{"pid":1,"start_ns":"-1"}"#,
+            r#"{"pid":1}"#,
+            r#"{"start_ns":"1"}"#,
+            r#"{"pid":1,"start_ns":"1","pid":2}"#,
+            "null",
+        ] {
+            assert!(serde_json::from_str::<ProcessKey>(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            r#"{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"}"#,
+            r#"{"boot_id":"x","event_id":"1"}"#,
+        ] {
+            assert!(serde_json::from_str::<EventKey>(bad).is_err(), "{bad}");
+        }
+    }
+}

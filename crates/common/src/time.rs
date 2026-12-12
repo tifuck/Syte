@@ -91,3 +91,64 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let year = yoe + era * 400 + u64::from(month <= 2);
     (year, month, day)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_order_by_value() {
+        assert!(MonoTime::from_nanos(1) < MonoTime::from_nanos(2));
+        assert!(MonoTime::from_nanos(u64::MAX) > MonoTime::from_nanos(1 << 53));
+        assert!(WallTime::from_unix_nanos(0) < WallTime::from_unix_nanos(u64::MAX));
+        assert_eq!(MonoTime::from_nanos(5).as_nanos(), 5);
+        assert_eq!(WallTime::from_unix_nanos(5).as_unix_nanos(), 5);
+    }
+
+    #[test]
+    fn wall_time_displays_as_rfc3339_utc() {
+        for (nanos, text) in [
+            (0, "1970-01-01T00:00:00.000000000Z"),
+            (1_765_584_000_000_000_000, "2025-12-13T00:00:00.000000000Z"),
+            (951_782_400_000_000_001, "2000-02-29T00:00:00.000000001Z"),
+            (1_709_164_800_999_999_999, "2024-02-29T00:00:00.999999999Z"),
+            (4_107_456_000_000_000_000, "2100-02-28T00:00:00.000000000Z"),
+            (4_107_542_400_000_000_000, "2100-03-01T00:00:00.000000000Z"),
+            (u64::MAX, "2554-07-21T23:34:33.709551615Z"),
+        ] {
+            assert_eq!(WallTime::from_unix_nanos(nanos).to_string(), text);
+        }
+    }
+
+    #[test]
+    fn timestamps_have_the_documented_wire_form() {
+        for (value, text) in [
+            (0, "\"0\""),
+            ((1 << 53) + 1, "\"9007199254740993\""),
+            (u64::MAX, "\"18446744073709551615\""),
+        ] {
+            let mono = MonoTime::from_nanos(value);
+            assert_eq!(serde_json::to_string(&mono).unwrap(), text);
+            assert_eq!(serde_json::from_str::<MonoTime>(text).unwrap(), mono);
+            let wall = WallTime::from_unix_nanos(value);
+            assert_eq!(serde_json::to_string(&wall).unwrap(), text);
+            assert_eq!(serde_json::from_str::<WallTime>(text).unwrap(), wall);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_timestamp_json() {
+        for bad in [
+            "0",
+            "9007199254740993",
+            "null",
+            r#""""#,
+            r#""-5""#,
+            r#""2025-12-13T00:00:00Z""#,
+            r#""18446744073709551616""#,
+        ] {
+            assert!(serde_json::from_str::<MonoTime>(bad).is_err(), "{bad}");
+            assert!(serde_json::from_str::<WallTime>(bad).is_err(), "{bad}");
+        }
+    }
+}

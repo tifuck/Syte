@@ -109,3 +109,98 @@ impl<'de> Deserialize<'de> for EventKind {
         wire::deserialize_str(d, "an event kind name", str::parse)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn every_kind_round_trips_through_its_name() {
+        for &kind in EventKind::ALL {
+            assert_eq!(kind.as_str().parse::<EventKind>(), Ok(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+            let json = format!("\"{}\"", kind.as_str());
+            assert_eq!(serde_json::to_string(&kind).unwrap(), json);
+            assert_eq!(serde_json::from_str::<EventKind>(&json).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn names_are_unique() {
+        let names: HashSet<_> = EventKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names.len(), EventKind::ALL.len());
+        let kinds: HashSet<_> = EventKind::ALL.iter().collect();
+        assert_eq!(kinds.len(), EventKind::ALL.len());
+    }
+
+    #[test]
+    fn names_are_dotted_lowercase() {
+        for kind in EventKind::ALL {
+            let name = kind.as_str();
+            let (domain, action) = name.split_once('.').unwrap();
+            assert!(
+                matches!(domain, "process" | "file" | "net" | "usb"),
+                "{name}"
+            );
+            assert!(!action.is_empty() && !action.starts_with('_'), "{name}");
+            assert!(
+                action.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_from_the_design_docs_exist() {
+        for name in [
+            "process.exec",
+            "process.exit",
+            "file.write_close",
+            "file.create",
+            "file.rename_to",
+            "net.connect",
+            "usb.attach",
+        ] {
+            assert!(name.parse::<EventKind>().is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_and_malformed_names() {
+        let long = "process.exec".repeat(1000);
+        for bad in [
+            "",
+            "process",
+            "process.",
+            ".exec",
+            "process.exec ",
+            " process.exec",
+            "Process.Exec",
+            "PROCESS.EXEC",
+            "process.exec\0",
+            "process_exec",
+            "process.spawn",
+            "file.rename",
+            "usb.detach",
+            "pr\u{f6}cess.exec",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                bad.parse::<EventKind>(),
+                Err(ParseError::UnknownEventKind),
+                "{bad:?}"
+            );
+        }
+        for bad in [
+            "\"process.spawn\"",
+            "\"\"",
+            "1",
+            "null",
+            "[\"process.exec\"]",
+        ] {
+            assert!(serde_json::from_str::<EventKind>(bad).is_err(), "{bad}");
+        }
+    }
+}
