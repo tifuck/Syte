@@ -148,8 +148,10 @@ qemu-system-x86_64 \
   -daemonize -pidfile qemu.pid
 ```
 
-The command uses QEMU's default BIOS firmware. The images were not
-boot-tested for this guide; if one does not boot, add OVMF UEFI firmware.
+The command uses QEMU's default BIOS firmware. All six x86_64 images
+booted with it on 2026-12-12 (P0.2.7); none needs UEFI firmware. The seed
+creates only `tester`; the images' default users (`ubuntu`, `fedora`, ...)
+are not created.
 
 4. Wait for SSH, copy the built artifacts in, and log in. Set `ART` to the
    directory that holds the test binaries. The loop stops if QEMU exits;
@@ -210,7 +212,8 @@ should read `[none]`, since these VMs boot without Secure Boot; another
 mode restricts some eBPF features. The LSM list contains `bpf` except on
 Ubuntu; tests that need BPF LSM there must add `bpf` to the
 `lsm=` kernel parameter. A different result is a finding: note it in the
-task log before testing.
+task log before testing. Results of the first boot of every entry:
+[../docs/research/2026-12-12-vm-test-runners.md](../docs/research/2026-12-12-vm-test-runners.md).
 
 ### Safety rules
 
