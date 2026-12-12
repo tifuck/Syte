@@ -46,18 +46,22 @@ Status: design draft (P0). Update this file when the implementation diverges.
 - One daemon process. Dedicated OS threads poll the eBPF ring buffers and the
   two fanotify groups (notification and permission), so slow analysis never
   delays the kernel side.
-- A tokio runtime handles I/O: control socket, outputs, timers, signed rule
-  update checks. It arrives with the control socket (P1.4.4); the pipeline
-  (P1.4.2) uses threads, a mutex and condition variables only, and its
-  consumer boundary is a synchronous trait that a tokio task can feed from
-  with a non-blocking send.
+- No async runtime (ADR-0020). One `control` thread serves the control
+  socket with a `poll(2)` loop over the listening socket, the client
+  sockets (non-blocking) and an `eventfd` for wake-ups; it sleeps until
+  the nearest client deadline or a wake-up. The pipeline (P1.4.2) uses
+  threads, a mutex and condition variables; the `events.tail` tap feeds
+  the control thread from the consumer thread without blocking. Later
+  outputs and update checks start as blocking clients on their own
+  threads with bounded queues; a runtime needs a new ADR.
 - Pipeline threads (P1.4.2, `crates/agent`): one per sensor
   (`sensor-<name>`), which waits on its source at most
   `MAX_POLL_TIMEOUT` (100 ms) before it checks the stop signal; one
   `consumer` thread, which blocks on the queue's condition variable while
   the queue is empty; one `signals` thread, blocked reading signal-hook's
-  pipe; the main thread, blocked on a channel until a shutdown request. No
-  thread polls or sleeps in a loop, so an idle agent uses no CPU.
+  pipe; the `control` thread (P1.4.4), blocked in `poll`; the main
+  thread, blocked on a channel until a shutdown request. No thread polls
+  or sleeps in a loop, so an idle agent uses no CPU.
 - Signals: SIGTERM and SIGINT shut down; SIGHUP is reserved for reload
   (P1.4.6). Shutdown stops the sensors, closes the queue and lets the
   consumer drain it, all within `SHUTDOWN_DEADLINE` (5 s); a thread still
