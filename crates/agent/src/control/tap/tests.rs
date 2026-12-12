@@ -1,0 +1,235 @@
+use antimalware_common::{
+    BootId, Decoded, EventStamper, HostId, Lost, Priority, Response, ResponseLine,
+};
+
+use super::*;
+use crate::test_support;
+
+fn stamped(priority: Priority, n: u32) -> Event {
+    let mut stamper = EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
+    stamper.stamp(test_support::event(priority, n)).unwrap()
+}
+
+/// What one normal-priority event costs in a buffer of subscriber `id`.
+fn cost(id: u64) -> usize {
+    let line = ResponseLine {
+        id: Some(RequestId::new(id)),
+        response: Response::Event(Box::new(stamped(Priority::Normal, 1))),
+    };
+    line.encode().unwrap().len()
+}
+
+fn hub(limit: usize) -> Hub {
+    Hub::new(limit, usize::MAX).unwrap()
+}
+
+fn signals(hub: &Hub) -> u64 {
+    let mut buf = [0u8; 8];
+    match rustix::io::read(hub.waker(), &mut buf) {
+        Ok(8) => u64::from_ne_bytes(buf),
+        _ => 0,
+    }
+}
+
+fn line(sub: &Subscription, item: Item) -> Vec<u8> {
+    match item {
+        Item::Event(body) => [&sub.head()[..], &body[..]].concat(),
+        Item::Lost(count) => ResponseLine {
+            id: Some(sub.id()),
+            response: Response::Lost(Lost { count }),
+        }
+        .encode()
+        .unwrap(),
+    }
+}
+
+#[test]
+fn nothing_is_encoded_without_subscribers() {
+    let hub = hub(1 << 20);
+    for n in 0..100 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 0);
+    assert_eq!(signals(&hub), 0);
+
+    let sub = hub.subscribe(RequestId::new(1), None);
+    hub.observe(&stamped(Priority::Normal, 1));
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 1);
+    hub.unsubscribe(&sub);
+    assert_eq!(hub.subscribers(), 0);
+    assert_eq!(hub.buffered_bytes(), 0, "the buffer is freed");
+    hub.observe(&stamped(Priority::Normal, 2));
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_kind_filter_applies_before_encoding() {
+    let hub = hub(1 << 20);
+    let filter = KindFilter::new([EventKind::ProcessExit]);
+    let sub = hub.subscribe(RequestId::new(3), filter);
+    hub.observe(&stamped(Priority::Low, 1));
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 0);
+    assert_eq!(hub.pop(&sub), None);
+    hub.observe(&stamped(Priority::Normal, 2));
+    assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn shared_lines_equal_the_protocol_encoding() {
+    let hub = hub(1 << 20);
+    let a = hub.subscribe(RequestId::new(7), None);
+    let b = hub.subscribe(RequestId::new(u64::MAX), None);
+    let event = stamped(Priority::Normal, 9);
+    hub.observe(&event);
+    let (Some(Item::Event(x)), Some(Item::Event(y))) = (hub.pop(&a), hub.pop(&b)) else {
+        panic!("one event each");
+    };
+    assert!(Arc::ptr_eq(&x, &y), "encoded once, shared");
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 1);
+    for (sub, body, id) in [(&a, x, 7), (&b, y, u64::MAX)] {
+        let expected = ResponseLine {
+            id: Some(RequestId::new(id)),
+            response: Response::Event(Box::new(event.clone())),
+        };
+        let got = line(sub, Item::Event(body));
+        assert_eq!(got, expected.encode().unwrap());
+        assert_eq!(
+            ResponseLine::decode(&got[..got.len() - 1]),
+            Ok(Decoded::Message(expected))
+        );
+    }
+}
+
+#[test]
+fn a_full_buffer_drops_the_newest_counts_and_recovers() {
+    let c = cost(5);
+    assert!(c > LOST_LINE_BYTES);
+    let hub = hub(3 * c + LOST_LINE_BYTES);
+    let sub = hub.subscribe(RequestId::new(5), None);
+    for n in 0..5 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    assert_eq!(hub.buffered_bytes(), 3 * c, "bounded by the limit");
+    assert_eq!(hub.counters().lost.load(Ordering::Relaxed), 2);
+    assert!(hub.overflowing_since(&sub).is_some());
+
+    // Room for one event and the `lost` line: both go in, in order.
+    assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+    hub.observe(&stamped(Priority::Normal, 5));
+    assert_eq!(hub.overflowing_since(&sub), None);
+    let mut items = Vec::new();
+    while let Some(item) = hub.pop(&sub) {
+        items.push(item);
+    }
+    assert!(matches!(
+        items.as_slice(),
+        [
+            Item::Event(_),
+            Item::Event(_),
+            Item::Lost(2),
+            Item::Event(_)
+        ]
+    ));
+    let Item::Event(last) = &items[3] else {
+        panic!()
+    };
+    let last = line(&sub, Item::Event(Arc::clone(last)));
+    let Ok(Decoded::Message(ResponseLine {
+        response: Response::Event(event),
+        ..
+    })) = ResponseLine::decode(&last[..last.len() - 1])
+    else {
+        panic!("an event line");
+    };
+    assert_eq!(
+        test_support::tag_of(&event),
+        5,
+        "the newest event after the gap"
+    );
+    assert_eq!(hub.buffered_bytes(), 0);
+    assert!(hub.counters().high_water.load(Ordering::Relaxed) <= 3 * c + LOST_LINE_BYTES);
+}
+
+#[test]
+fn lost_is_reported_when_the_buffer_empties_without_new_events() {
+    let c = cost(5);
+    let hub = hub(2 * c);
+    let sub = hub.subscribe(RequestId::new(5), None);
+    for n in 0..10 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+    assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+    assert_eq!(hub.pop(&sub), Some(Item::Lost(8)));
+    assert_eq!(hub.overflowing_since(&sub), None);
+    assert_eq!(hub.pop(&sub), None);
+    hub.observe(&stamped(Priority::Normal, 11));
+    assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+}
+
+#[test]
+fn a_sustained_overflow_keeps_its_start() {
+    let hub = hub(cost(5));
+    let sub = hub.subscribe(RequestId::new(5), None);
+    hub.observe(&stamped(Priority::Normal, 0));
+    hub.observe(&stamped(Priority::Normal, 1));
+    let first = hub.overflowing_since(&sub).unwrap();
+    for n in 2..50 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    assert_eq!(hub.overflowing_since(&sub), Some(first));
+    assert_eq!(hub.counters().lost.load(Ordering::Relaxed), 49);
+}
+
+#[test]
+fn the_global_budget_bounds_all_subscribers() {
+    let c = cost(1);
+    let hub = Hub::new(10 * c, 3 * c).unwrap();
+    let a = hub.subscribe(RequestId::new(1), None);
+    let b = hub.subscribe(RequestId::new(2), None);
+    hub.observe(&stamped(Priority::Normal, 0));
+    hub.observe(&stamped(Priority::Normal, 1));
+    assert_eq!(hub.buffered_bytes(), 3 * c);
+    assert_eq!(hub.counters().lost.load(Ordering::Relaxed), 1);
+    hub.unsubscribe(&a);
+    assert_eq!(hub.buffered_bytes(), c);
+    hub.close_all();
+    assert_eq!(hub.buffered_bytes(), 0);
+    assert_eq!(hub.subscribers(), 0);
+    hub.observe(&stamped(Priority::Normal, 2));
+    assert_eq!(hub.pop(&b), None, "closed");
+}
+
+#[test]
+fn the_control_thread_is_woken_once_per_batch() {
+    let hub = hub(1 << 20);
+    let sub = hub.subscribe(RequestId::new(1), None);
+    for n in 0..10 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    assert_eq!(signals(&hub), 1);
+    while hub.pop(&sub).is_some() {}
+    hub.observe(&stamped(Priority::Normal, 10));
+    assert_eq!(signals(&hub), 1);
+    assert_eq!(signals(&hub), 0);
+}
+
+#[test]
+fn the_lost_budget_covers_the_longest_lost_line() {
+    let longest = ResponseLine {
+        id: Some(RequestId::new(u64::MAX)),
+        response: Response::Lost(Lost { count: u64::MAX }),
+    };
+    let len = longest.encode().unwrap().len();
+    assert!(len <= LOST_LINE_BYTES, "{len}");
+}
+
+#[test]
+fn the_tap_is_an_observer() {
+    let hub = Arc::new(hub(1 << 20));
+    let sub = hub.subscribe(RequestId::new(1), None);
+    let mut tap = EventTap::new(Arc::clone(&hub));
+    tap.observe(&stamped(Priority::Normal, 1));
+    assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+}

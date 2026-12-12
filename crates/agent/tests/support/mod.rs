@@ -29,17 +29,25 @@ impl TempDir {
         Self(path)
     }
 
-    /// A configuration file with the state directory inside this
-    /// directory, plus `extra` lines.
+    /// A configuration file with the state directory and the control
+    /// socket inside this directory, plus `extra` lines.
     pub fn config(&self, extra: &str, mode: u32) -> PathBuf {
         let path = self.0.join("agent.toml");
         let text = format!(
-            "[agent]\nstate_dir = \"{}\"\n{extra}",
-            self.0.join("state").display()
+            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n{extra}",
+            self.0.join("state").display(),
+            self.socket().display()
         );
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
         path
+    }
+}
+
+impl TempDir {
+    /// Where [`config`](Self::config) puts the control socket.
+    pub fn socket(&self) -> PathBuf {
+        self.0.join("run/ctl.sock")
     }
 }
 

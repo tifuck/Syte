@@ -71,7 +71,9 @@
 //! before the shutdown deadline; then every connection is closed.
 
 pub mod access;
+pub mod server;
 pub mod socket;
+pub mod tap;
 
 use std::time::Duration;
 
