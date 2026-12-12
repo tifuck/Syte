@@ -392,8 +392,31 @@ those.
 
 ## 10. Commands
 
-No code exists yet. When the Cargo workspace lands (P0.2.1), replace this
-section with the exact build, test, lint and run commands (P0.2.5).
+Run these from the worktree root, in one shell. `rust-toolchain.toml` pins
+the toolchain; cargo may need `$HOME/.cargo/bin` on PATH. Worktrees sit in a
+temp dir that is often RAM-backed (tmpfs), wiped on reboot and shared by
+parallel agents, so each worktree builds into its own directory on disk,
+outside the repository: no build output in RAM or in the repo, and no lock
+waits on a target dir shared with other agents.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(git rev-parse --show-toplevel)")"
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+sh scripts/check-hygiene.sh               # with changes staged (section 8)
+sh scripts/tests/check-hygiene-test.sh    # tests of scripts/
+sh scripts/tests/progress-test.sh
+cargo run --locked -p antimalware-agent   # both binaries are empty
+cargo run --locked -p antimalware-ctl     # placeholders today
+```
+
+`--workspace` includes `crates/sensor-linux-ebpf`, a member but not a default
+member, so a plain `cargo build` skips it. Privileged tests run only in VMs
+(`tests/README.md`). Before you remove a worktree, delete its build directory
+from the same shell: `rm -rf "$CARGO_TARGET_DIR"`.
 
 ## 11. Keeping this file current
 
