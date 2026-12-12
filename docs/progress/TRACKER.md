@@ -28,7 +28,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [x] P0.1.1 Repository scaffold: git, AGENTS.md, plan, architecture drafts, research, ADRs, tracker, directory READMEs. → [task](tasks/P0.1.1.md) (done 2026-12-12)
 - [x] P0.1.2 Tracking v2 (sub-phases, task files, live progress on main) and client-only scope. → [task](tasks/P0.1.2.md) (done 2026-12-12)
 - [ ] P0.1.3 Rename the project to Syte (Q1, ADR-0015): replace the working name `antimalware` and `<name>` placeholders in docs, paths and later crate and binary names. Needs: P0.1.11.
-- [ ] P0.1.4 License files per ADR-0009: `LICENSE-MIT` and `LICENSE-APACHE` at the root, `LICENSE-GPL-2.0` in `crates/sensor-linux-ebpf`, README license section; SPDX `license` fields follow in P0.2.1.
+- [~] P0.1.4 License files per ADR-0009: `LICENSE-MIT` and `LICENSE-APACHE` at the root, `LICENSE-GPL-2.0` in `crates/sensor-linux-ebpf`, README license section; SPDX `license` fields follow in P0.2.1. → [task](tasks/P0.1.4.md)
 - [ ] P0.1.5 `SECURITY.md` (GitHub private vulnerability reporting, supported versions, response targets) and `CODE_OF_CONDUCT.md` (Contributor Covenant), before publishing.
 - [x] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md) (done 2026-12-12)
 - [x] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. → [task](tasks/P0.1.7.md) (done 2026-12-12)
