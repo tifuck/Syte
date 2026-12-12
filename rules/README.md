@@ -9,5 +9,6 @@ Detection content. Data, not code; shipped as versioned rule packs (ADR-0004); p
 
 Third-party content: record source URL and license in the subdirectory README before adding it; allowed licenses and the separate-pack rule are in ADR-0009. Never add malware samples.
 
-Status: not started. See docs/progress/TRACKER.md (P2.1.3, P3.5).
+Status: default FIM watchlists in `fim/` (P2.1.3); behavior, YARA and IOC
+content not started. See docs/progress/TRACKER.md (P3.5).
 Design: docs/architecture/DETECTION.md

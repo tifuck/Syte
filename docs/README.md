@@ -18,6 +18,7 @@ main checkout, not in a worktree.
 - [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): Linux telemetry sources and fallbacks.
 - [architecture/DETECTION.md](architecture/DETECTION.md): rules, FIM, scanning, detection catalog.
 - [architecture/RULES.md](architecture/RULES.md): behavior rule format v1 specification (fields, operators, sequences, limits).
+- [architecture/FIM-WATCHLISTS.md](architecture/FIM-WATCHLISTS.md): FIM watchlist format v1 (entries, classes, path patterns, writers, watch roots, overrides, limits).
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, safety guards.
 - [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself.
 
