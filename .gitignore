@@ -1,0 +1,42 @@
+# Build output
+/target/
+**/target/
+node_modules/
+dist/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Secrets: never commit (AGENTS.md section 8)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.token
+secrets/
+
+# Local runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+/quarantine/
+/local/
+
+# Samples and captures: never commit malware or traffic
+/samples/
+*.pcap
+*.pcapng

@@ -1,0 +1,62 @@
+# Response
+
+Status: design draft (P0). Decision: ADR-0006 (enforcement off by default).
+
+## Modes
+
+- `off`: rule or feature disabled.
+- `audit`: detect and alert only. **Default for everything.**
+- `protect`: detect, alert, and run the rule's response actions.
+
+Mode is set globally and can be overridden per rule. A rule's actions run only
+when all of these hold:
+
+1. effective mode is `protect`;
+2. the alert confidence is `high` (or the operator lowered the threshold for
+   that rule explicitly);
+3. no allowlist entry matches;
+4. the target passes the critical-process guard;
+5. the action rate limit is not exceeded.
+
+## Actions
+
+| Action | Mechanism | Reversible |
+|---|---|---|
+| Kill process | `SIGKILL` to the process (or tree) | no |
+| Suspend process | `SIGSTOP`, or freeze its cgroup | yes (`ctl resume`) |
+| Quarantine file | move into vault, strip permissions, record metadata | yes (`ctl quarantine restore`) |
+| Block execution | fanotify `FAN_OPEN_EXEC_PERM` deny for matching files | yes (allowlist or release) |
+| Block IP | nftables set entry with expiry | yes (expiry or `ctl unblock`) |
+| Isolate host | nftables policy: drop all except fleet server and allowlist | yes (`ctl unisolate`, server) |
+| Deny via BPF LSM (later) | LSM hook returns error | yes (policy change) |
+
+Notes from prior art: a kill signal sent during a syscall does not guarantee
+that the syscall's effect did not happen (Tetragon documentation). Where an
+operation itself must not complete, use a deny mechanism (fanotify permission
+event or LSM return value), not only a signal.
+
+## Critical-process guard
+
+Never kill or suspend: PID 1, kernel threads, the agent itself, the systemd
+journal and udev daemons, the session manager of the operator's current
+login, and any process on the configured guard list. Never quarantine files
+owned by an installed package without `--force` (offer package reinstall
+instead). The guard list is data and testable.
+
+## Quarantine vault
+
+- Location: `/var/lib/<name>/quarantine/`, root-only, `noexec` if possible.
+- Entry: content stored with all permissions removed (optionally encrypted),
+  plus metadata (original path, owner, group, mode, xattrs, timestamps,
+  hashes, detection that caused it, time).
+- Restore puts back content and all metadata exactly, then rescans.
+- Retention configurable; deletion audited.
+
+## Safety
+
+- Dry run: `protect` actions can be simulated (`would have killed ...`).
+- Every action writes an audit record: what, why (alert id), when, who
+  (rule, local operator, or server user).
+- Host isolation always keeps the fleet server reachable so it can be undone
+  remotely, and expires after a configurable time if the server is unreachable.
+- fanotify permission checks fail open on timeout and report it.

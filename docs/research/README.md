@@ -1,0 +1,44 @@
+# Research
+
+Dated notes on anything learned from outside the repository. One topic per
+file, named `YYYY-MM-DD-<topic>.md`. Every external claim has a source URL.
+Do not silently rewrite old findings: append an `Update YYYY-MM-DD` section
+or write a new note that links the old one. A finding that leads to a choice
+becomes an ADR in `../decisions/`.
+
+## Index
+
+Newest first. Add one line per note.
+
+- 2026-12-12 [competitor-survey](2026-12-12-competitor-survey.md): Linux AV, EDR and HIDS tools; feature baseline; lessons.
+- 2026-12-12 [os-telemetry-apis](2026-12-12-os-telemetry-apis.md): eBPF, fanotify, BPF LSM, Rust eBPF tooling; macOS and Windows APIs.
+
+## Template
+
+```markdown
+# <Title>
+
+- Date: YYYY-MM-DD
+- Task: <tracker ID>
+- Status: draft | complete | superseded by <file>
+
+## Question
+
+What we wanted to know and why.
+
+## Summary
+
+Three to six bullets with the answer.
+
+## Findings
+
+Details, each with a source URL. Mark secondary sources and unverified claims.
+
+## Implications
+
+What this means for our design; links to ADRs or tracker tasks it creates.
+
+## Follow-up
+
+Open questions and suggested tasks.
+```
