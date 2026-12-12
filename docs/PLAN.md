@@ -18,8 +18,8 @@ and stops it when it is sure. It runs on desktops and headless servers with a
 full CLI, keeps all data on the host, and stays light enough to run
 continuously without hammering CPU or disk.
 
-Working name: `antimalware` (placeholder until the owner chooses a final name;
-Q1).
+Name: Syte (ADR-0015). The working name `antimalware` stays in paths and files
+until P0.1.3 renames them.
 
 ## 2. Principles
 
@@ -79,7 +79,8 @@ Non-goals for now:
 - Mobile platforms.
 - Replacing a network firewall or a dedicated network IDS appliance.
 - A desktop GUI or tray app before v1; the CLI and desktop notifications
-  cover desktops (decided 2026-12-12).
+  cover desktops (decided 2026-12-12). The desktop app follows after v1 as
+  P10; design in [design/DESKTOP-APP.md](design/DESKTOP-APP.md) (ADR-0015).
 - TLS plaintext inspection (decided 2026-12-12).
 - Non-systemd distributions and kernels below 5.14 in the MVP (ADR-0011).
 
@@ -337,6 +338,7 @@ or split as implementation uncovers gaps:
 - **P8** Windows, after the v1 release.
 - **P9** macOS; its research can start with P8 because the Apple entitlement
   has a long lead time.
+- **P10** Desktop app for Linux, after the v1 release: toolkit choice, control-socket read API, app shell, Overview, Alert detail and Processes screens, status icon, packaging. Design in [design/DESKTOP-APP.md](design/DESKTOP-APP.md).
 
 ## 10. Risks
 

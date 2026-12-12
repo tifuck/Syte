@@ -20,6 +20,11 @@ main checkout, not in a worktree.
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, safety guards.
 - [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself.
 
+## Design (how it looks)
+
+- [design/README.md](design/README.md): name, logo, palette and the desktop app design (ADR-0015).
+- [design/DESKTOP-APP.md](design/DESKTOP-APP.md): design spec and the data each screen needs.
+
 ## Decisions (why it works that way)
 
 - [decisions/README.md](decisions/README.md): ADR index and template.

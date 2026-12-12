@@ -61,6 +61,7 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
     ├── PLAN.md               master plan: scope, features, phases, budgets
     ├── architecture/         how it works (design docs per area)
     ├── decisions/            ADRs: why it works that way
+    ├── design/               brand, logo, desktop app design spec, mockup, screenshots
     ├── research/             dated research notes with sources
     └── progress/             live progress, changed only on main (section 5)
         ├── TRACKER.md        index: phases, sub-phases, tasks, status markers
