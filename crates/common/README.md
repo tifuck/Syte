@@ -42,6 +42,15 @@ What exists (P1.2.1 to P1.2.4):
   per line; `Decoded` (a message, or a line to skip and count: unknown
   type or event kind); event lines for JSON lines files; `LineSplitter`,
   which cuts a byte stream into bounded lines without I/O.
+- `config.rs`: the agent configuration (`agent.toml`). `Config` with
+  one section per component, `Config::from_toml_str` (size limit, TOML,
+  unknown keys and sections refused, every value validated, checks across
+  keys) and `ConfigError` (key path, line, bounded message; never the
+  value of a secret key). Value types: `AbsPath`, `SocketPath`,
+  `GroupName`, `QueueCapacity`, `ClientBufferBytes`, `LogLevel`. `NAME`
+  is the working name in one place; `CONFIG_PATH` the file. The module
+  docs give the conventions for new keys and what a reader of the file
+  must check.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
   (`status`, `events.tail`, `alerts.list`, `alerts.get`,
   `alerts.tail`), each with its `Role` and `Reply` from one table;
@@ -53,10 +62,11 @@ The crate docs (`cargo doc -p antimalware-common --no-deps`) give the exact
 wire form of each type.
 
 Dependencies: `serde` (derive), `serde_json` (line encoding and
-decoding).
+decoding), `toml` (configuration; parsing only, no writer).
 
 Status: envelope, ids, timestamps and kinds (P1.2.1); payload types and the
 process snapshot (P1.2.2); JSON lines with a schema version and the
 control-socket messages (P1.2.3); platform-neutral boundaries: sensor and
-response traits, provenance, neutral identity helpers (P1.2.4).
+response traits, provenance, neutral identity helpers (P1.2.4); the TOML
+configuration with defaults and validation (P1.4.1).
 Design: docs/architecture/OVERVIEW.md
