@@ -32,10 +32,15 @@
 //! ```
 
 mod diag;
+mod hash;
 pub mod limits;
 mod parse;
 mod set;
 
 pub use diag::{Code, Diagnostic};
+pub use hash::{
+    FileHasher, FileIdentity, FileKind, HashLimits, Hashed, NotChecked, OpenError, OpenedFile,
+    open_regular,
+};
 pub use parse::{ListInfo, ListType, Origin, ParsedList, parse_list};
 pub use set::{HashMatch, IocLoad, IocSet, IocSetBuilder, IpMatch};
