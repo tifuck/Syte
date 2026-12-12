@@ -31,7 +31,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [!] P0.1.4 Choose the license; add `LICENSE`; GPL-compatible license for the eBPF crate. (blocked: owner decision Q2)
 - [!] P0.1.5 `SECURITY.md` with private vulnerability reporting, and a code of conduct, before publishing. (blocked: owner decision Q8)
 - [x] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md) (done 2026-12-12)
-- [~] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. Needs: P0.1.6. → [task](tasks/P0.1.7.md)
+- [x] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. → [task](tasks/P0.1.7.md) (done 2026-12-12)
 
 ### P0.2 Tooling
 
