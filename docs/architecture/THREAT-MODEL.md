@@ -10,7 +10,8 @@ component gains a new input, privilege or network surface.
   quarantine and block).
 - Accuracy of alerts (an attacker wants silence or noise).
 - Alert data: contains command lines, paths and IPs; may include secrets typed
-  on command lines.
+  on command lines. Stored root-only (P1.4.5); the alert file is `0640`;
+  redaction for remote outputs: Q14.
 - Output credentials: webhook URLs and mail credentials in the config.
 
 ## Adversaries and mitigations
@@ -30,8 +31,13 @@ component gains a new input, privilege or network surface.
 - Poisons first-seen or baseline learning: `sensitive` FIM paths and
   high-severity rules are never auto-suppressed by learning; first-run
   learning has a finite window and records what was learned for review.
-- Abuses the control socket: root and admin group only, peer credential check,
-  messages parsed as untrusted input.
+- Abuses the control socket: root and admin group only, peer credential check
+  per request; the admin group is read-only and changes need uid 0; messages
+  parsed as untrusted input.
+- Hides a malicious change inside a package transaction (a trojanized local
+  package or maintainer script): only transactions run by an unmodified
+  packaged package manager are downgraded, and paths packages never write
+  keep full severity (DETECTION.md, FIM classes).
 
 **Attacker who gained root**
 - Can ultimately disable any userspace agent. Goals: detect the attempt and
@@ -39,8 +45,12 @@ component gains a new input, privilege or network surface.
   change, eBPF detach, module load, `ptrace` of the agent.
 - Last-gasp alert to the configured remote outputs (webhook, email) on stop or
   tamper (P6.1.2).
-- Self-protection (P6.1.1): deny writes to agent files via fanotify or BPF
-  LSM where available; passphrase to disable protection.
+- Self-protection (P6.1.1): fanotify cannot deny writes, unlinks or renames,
+  so file protection uses BPF LSM hooks where the kernel enables them, with
+  FIM tamper alerts and MAC policy guidance elsewhere; passphrase to disable
+  protection.
+- Flushes the firewall ruleset to lift blocks: the agent watches nftables
+  changes, re-applies its table and alerts (P4.3.1).
 - Stopping the agent (`SIGSTOP`) stalls access to permission-marked files
   until the systemd watchdog kills it (P2.1.7); the stall and the restart are
   themselves tamper signals.
@@ -66,6 +76,9 @@ component gains a new input, privilege or network surface.
 **Malicious rule content**
 - Rule files are parsed as untrusted input with limits on size, regex
   complexity and evaluation cost.
+- Compiled YARA-X rules are deserialized only after signature verification,
+  with yara-x 1.19.0 or later (advisory GHSA-2jx3-ff3v-j7jj; research note
+  2026-12-12-plan-review.md).
 
 ## Privacy
 

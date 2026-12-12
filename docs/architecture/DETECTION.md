@@ -58,7 +58,7 @@ class: sensitive          # never auto-suppressed by learning
 event: [file.write_close, file.create, file.rename_to]
 match:
   file.path:
-    glob: ["/root/.ssh/authorized_keys*", "/home/*/.ssh/authorized_keys*"]
+    glob: ["~/.ssh/authorized_keys*"]   # every user's home, from /etc/passwd
 response: []              # detect only
 ```
 
@@ -79,9 +79,13 @@ sequence:
         process.name: [curl, wget, python3, perl]
     - event: process.exec
       match:
-        process.exe_inode: "{download.file.inode}"
+        process.exe_id: "{download.file.id}"
 response: []
 ```
+
+`~` in rules and watchlists means the home directory of every local user listed
+in `/etc/passwd` (including `/root`), not only `/home/*`. File identity is the
+opaque `file.id` (OVERVIEW.md, event model), never a raw inode.
 
 Rules live in `rules/behavior/`, grouped by tactic. Every rule needs a
 benign trigger scenario in `tests/scenarios/` and an expected-alert test.
@@ -115,9 +119,12 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
 - Classes:
   - `sensitive`: always alert on any change, with who, from where, and a diff
     summary for text files. Acknowledging accepts the new baseline.
-    A change made inside a package-manager transaction (by the package
-    manager or its maintainer scripts) is still reported, at `info` with the
-    package name.
+    A change made inside a package-manager transaction is reported at
+    `info` with the package name only when the package manager is an
+    unmodified packaged binary (P3.6.2); paths packages never write
+    (`authorized_keys`, `~/.ssh/config`, `ld.so.preload`, anything in home
+    directories) keep full severity even then. Transactions are detected from
+    the package manager's process tree, lock and log files (P3.4.3).
   - `system`: alert unless the change happened inside a package-manager
     transaction (then log as `info` with the package name).
   - `custom`: user-defined paths and severities.
@@ -150,17 +157,20 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
     with expected writers
   - Package sources & hooks: `/etc/apt/sources.list*`, `/etc/apt/apt.conf.d/`,
     `/etc/yum.repos.d/`, `/etc/dnf/plugins/`
-  - Package-managed system files (`system` class): `/usr/bin`, `/usr/sbin`,
-    `/usr/lib` (including `/usr/lib/systemd/system/`), `/lib/modules/`, `/boot/`
   - The agent's own binary, config, rules and state
+- Default `system` watchlist: package-managed files in `/usr/bin`,
+  `/usr/sbin`, `/usr/lib` (including `/usr/lib/systemd/system/`),
+  `/lib/modules/`, `/boot/`.
 
 ## Content scanning and updates
 
 - **Engines:** SHA-256 IOC lists (P3.3.1), YARA-X compiled rule sets shared
-  across workers (P3.3.2), optional ClamAV via `clamd` socket (P6.5.2).
+  across workers (P3.3.2; yara-x 1.19.0 or later, and compiled rules are
+  deserialized only after signature verification), optional ClamAV via `clamd` socket (P6.5.2).
 - **Triggers:** write-close of executables/scripts/libraries, exec, boot and
   install scan of all running binaries and loaded libraries (P3.3.5), USB
-  mount (P6.5.3), on demand (`ctl scan`), scheduled.
+  mount (P6.5.3), on demand (`ctl scan`, P3.3.2), scheduled
+  (P3.3.6).
 - **Scan profiles (P3.3.4):**
   - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
     `/var/tmp`, `/dev/shm`, user Downloads.
@@ -184,7 +194,11 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
 
 ## Default detection catalog (target for rule pack v1, P3.5)
 
-ATT&CK technique ids in brackets.
+ATT&CK technique ids in brackets. Rule tasks: execution P3.5.1; persistence
+P3.5.2 and P3.5.10; privilege escalation P3.5.3; defense evasion P3.5.11;
+credential access P3.5.4; discovery and lateral movement P3.5.12; C2,
+exfiltration and impact P3.5.5 (v1 network rules P6.6.7); PATH and library
+hijacking P3.5.8.
 
 Execution
 
@@ -231,8 +245,10 @@ Defense evasion
 - Log deletion or truncation under `/var/log`, journal vacuum by non-admin
   tooling [T1070.002]
 - Shell history cleared or disabled [T1070.003]
-- Timestomping of binaries or configs [T1070.006]
-- Process name does not match its exe (masquerading) [T1036.005]
+- Timestomping of binaries or configs (FIM: mtime moved backwards, P3.4.1)
+  [T1070.006]
+- Process name does not match its exe (masquerading; rename telemetry,
+  P2.3.5) [T1036.005]
 - Dynamic loader run directly on a binary (`ld-linux*.so <file>`), which
   avoids exec checks
 - ptrace attach or `process_vm_writev` into another process [T1055.008]
@@ -258,8 +274,8 @@ Discovery and lateral movement
 
 Command and control, exfiltration
 
-- Connections to IOC IPs [T1071]; IOC domains once DNS lands (v1, P6.7.2)
-- Large uploads to rare destinations (v1, needs P6.7.1) [T1048]
+- Connections to IOC IPs [T1071]; IOC domains in v1 (P6.6.7)
+- Large uploads to rare destinations (v1, P6.6.7) [T1048]
 - Raw or packet sockets, promiscuous interfaces [T1040]
 - v1 (P6.6.3): offline GeoIP/ASN anomalies, DGA domains, new listening ports,
   first-time network process, Tor indicators
@@ -267,9 +283,10 @@ Command and control, exfiltration
 
 Impact
 
-- Cryptominer: stratum protocol, known pool domains, sustained high CPU by an
-  unknown binary [T1496]
-- Mass deletion in data directories [T1485]
+- Cryptominer (v1, P6.6.7): known pool domains and sustained high CPU by an
+  unknown binary; stratum protocol detection needs packet metadata (Later,
+  P7.1) [T1496]
+- Mass deletion in configured data directories (custom FIM watch) [T1485]
 - Later (P7.2.2): ransomware mass rename/rewrite with high entropy, canary
   file touched [T1486]
 
