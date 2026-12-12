@@ -60,16 +60,18 @@ mod identity;
 mod ids;
 mod kind;
 pub mod limits;
+mod line;
 mod payload;
 mod time;
 mod wire;
 
 pub use bounded::{ArgText, Argv, EnvText, List, NameText, PathText, Text, TitleText};
-pub use error::ParseError;
+pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
-pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey};
+pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey, RequestId};
 pub use kind::EventKind;
+pub use line::{LineSplitter, SCHEMA_VERSION, decode_event_line, encode_event_line};
 pub use payload::{
     Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
 };
