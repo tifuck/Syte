@@ -14,7 +14,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
 | Session helper | v1 (P6.7.6) | each graphical user, systemd user unit | Desktop notifications and tray state; client of the control socket |
-| Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional |
+| Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional; its one install also installs and starts the agent (ADR-0017) |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
 ## Data flow on one host
