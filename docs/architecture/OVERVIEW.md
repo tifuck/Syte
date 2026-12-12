@@ -355,6 +355,52 @@ the redaction can be turned off per output. Local outputs keep full data.
 
 ## Configuration
 
-TOML. One file, sections per component. Every key has a default, so an empty
-file is valid. Unknown keys are an error. `ctl config check` validates before
-reload. Reload on SIGHUP without dropping sensors (P1.4.6).
+TOML. One file, `/etc/<name>/agent.toml`, sections per component. Every key
+has a default, so an empty file is valid. Unknown keys are an error. `ctl
+config check` validates before reload. Reload on SIGHUP without dropping
+sensors (P1.4.6).
+
+`Config` in `crates/common` (`config.rs`, P1.4.1) holds the types, the
+parser and the validation; it does no I/O. The packages install
+`packaging/agent.toml` with every key commented out at its default; a test
+keeps the file and the defaults equal. A key exists only once a task reads it:
+
+| Key | Default | Allowed | Read by |
+|---|---|---|---|
+| `agent.state_dir` | `/var/lib/<name>` | path | store (P1.4.2, P1.6.1) |
+| `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) |
+| `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) |
+| `control.socket_path` | `/run/<name>/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) |
+| `control.admin_group` | `<name>` | group name, 1 to 32 bytes | control socket (P1.4.4) |
+| `control.client_buffer_bytes` | `2097152` (2 MiB) | 1 MiB to 16 MiB | clients (P1.4.4, P1.4.7) |
+| `response.mode` | `audit` (ADR-0006) | `off`, `audit`, `protect` | response policy (P4.1.2) |
+| `rules.packaged_dir` | `/usr/share/<name>/rules` | path | rule loader (P3.1.2) |
+| `rules.local_dir` | `/etc/<name>/rules.d` | path | rule loader (P3.1.2) |
+
+The queue default holds about 16 MiB at about 1 KiB per queued event, a
+tenth of the memory budget (PLAN.md section 8); a client buffer holds at
+least one line of the longest size (1 MiB).
+
+- **Errors:** an unknown key or section, a wrong type (a section that is not
+  a table included), a value out of range and a duplicate key refuse the
+  whole file. The error names the key as a dotted path and its line. It
+  never shows the value of a secret key (webhook URLs, mail credentials:
+  THREAT-MODEL.md) and never quotes the source line.
+- **Values:** paths are absolute, at most 4095 bytes, with no `..`
+  component and no control character; they must not overlap where owners
+  differ (state directory, socket, packaged and local rules). Integers have
+  a minimum and a maximum and reject negatives. Sizes are integer bytes and
+  durations integer milliseconds, with the unit in the key name
+  (`_bytes`, `_ms`). Booleans are `true` or `false`. Names from a closed
+  set are lowercase; an error lists the valid ones.
+- **Reading the file** (agent, `ctl config check`): check the opened file,
+  not the path: a regular file owned by root, not writable by group or
+  others, at most 64 KiB, UTF-8. Packages install it `0600`, because output
+  sections will hold secrets.
+- **New keys** arrive with the task that reads them: a new section struct
+  with `#[serde(default, deny_unknown_fields)]` and defaults, or a field in
+  an existing one, plus a line in `packaging/agent.toml`. Adding keys keeps
+  old files valid. Outputs (P5.2.x), FIM, scanning and update settings come
+  that way.
+- **Reload:** which keys apply on SIGHUP and which need a restart is decided
+  in P1.4.6.
