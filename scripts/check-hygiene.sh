@@ -1,7 +1,8 @@
 #!/bin/sh
 # Open-source hygiene gate (AGENTS.md section 8).
 #
-# Usage: sh scripts/check-hygiene.sh [--progress]
+# Usage: sh scripts/check-hygiene.sh
+#            [--progress | --range <rev-range> [--no-branch-rule]]
 #
 # Default: scans the added lines of the staged diff and the content of
 # untracked, non-ignored files for secrets, chat webhook URLs and dev-machine
@@ -12,6 +13,16 @@
 # --progress: for progress commits, which commit with `--` paths instead of
 # the index. Scans only the added lines of `git diff HEAD -- docs/progress`
 # (staged and unstaged). The untracked scan and the branch rule are skipped.
+#
+# --range <rev-range>: for CI and reviews of commits. Scans the added lines of
+# a commit range instead of the staged diff and untracked files. A...B scans
+# the changes on B since its merge base with A, which is what a pull request
+# from B into A adds. A..B scans the difference from A to B; A may also be a
+# tree, so <empty-tree>..B scans every line of B, where <empty-tree> is the
+# output of `git hash-object -t tree /dev/null`. A single revision and empty
+# ends are refused. Branch rule: the range must not change docs/progress/
+# (the diff that is scanned), unless B's docs/progress/ matches A's, as after
+# a merge of A. --no-branch-rule skips it, for ranges on main.
 #
 # Prints file:line and the pattern class of each finding, never the match.
 # Exit status: 0 clean, 1 findings, 2 usage or internal error.
@@ -28,13 +39,23 @@ die() {
 	exit 2
 }
 
+usage="usage: check-hygiene.sh [--progress | --range <rev-range> [--no-branch-rule]]"
 mode=default
-case $# in
-0) ;;
-1) [ "$1" = --progress ] || die "usage: check-hygiene.sh [--progress]"
-   mode=progress ;;
-*) die "usage: check-hygiene.sh [--progress]" ;;
-esac
+rule=on
+while [ $# -gt 0 ]; do
+	case $1 in
+	--progress) [ "$mode" = default ] || die "$usage"
+		mode=progress ;;
+	--range) [ "$mode" = default ] && [ $# -ge 2 ] || die "$usage"
+		mode=range
+		range=$2
+		shift ;;
+	--no-branch-rule) rule=off ;;
+	*) die "$usage" ;;
+	esac
+	shift
+done
+[ "$rule" = on ] || [ "$mode" = range ] || die "$usage"
 
 top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git work tree"
 cd "$top" || die "cannot enter the work tree"
@@ -42,6 +63,35 @@ cd "$top" || die "cannot enter the work tree"
 tmp=$(mktemp -d) || die "mktemp failed"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 2' HUP INT TERM
+
+# Resolves the range before anything is scanned: $base and $head are the
+# object names to diff, $side is the resolved left end.
+if [ "$mode" = range ]; then
+	case $range in
+	*...*) sep=... ;;
+	*..*) sep=.. ;;
+	*) die "not a range: $range (want A...B or A..B)" ;;
+	esac
+	a=${range%%"$sep"*}
+	b=${range#*"$sep"}
+	for end in "$a" "$b"; do
+		case $end in
+		'' | -*) die "not a range: $range (want A...B or A..B)" ;;
+		esac
+	done
+	head=$(git rev-parse --verify --quiet "$b^{commit}" 2>/dev/null) ||
+		die "not a commit: $b"
+	if [ "$sep" = ... ]; then
+		side=$(git rev-parse --verify --quiet "$a^{commit}" 2>/dev/null) ||
+			die "not a commit: $a"
+		base=$(git merge-base "$side" "$head") ||
+			die "no merge base: $range"
+	else
+		side=$(git rev-parse --verify --quiet "$a^{tree}" 2>/dev/null) ||
+			die "not a commit or tree: $a"
+		base=$side
+	fi
+fi
 
 # Every scanned line goes to $text; the same line of $meta holds its file:line.
 meta=$tmp/meta
@@ -71,6 +121,8 @@ diff_added() {
 
 if [ "$mode" = progress ]; then
 	diff_added HEAD -- docs/progress
+elif [ "$mode" = range ]; then
+	diff_added "$base" "$head"
 else
 	diff_added --cached
 	git -c core.quotePath=false ls-files --others --exclude-standard \
@@ -134,7 +186,20 @@ branch_rule() {
 	[ ! -s "$tmp/progress" ]
 }
 
+# Branch rule for a range: the scanned diff must not touch docs/progress/,
+# unless head's docs/progress/ matches the left end's.
+range_rule() {
+	git diff --quiet "$side" "$head" -- docs/progress && return 0
+	git diff --name-only "$base" "$head" -- docs/progress >"$tmp/progress" ||
+		die "git diff of docs/progress failed"
+	sed 's/$/: progress file changed in the range/' "$tmp/progress"
+	[ ! -s "$tmp/progress" ]
+}
+
 if [ "$mode" = default ] && ! branch_rule; then
+	status=1
+fi
+if [ "$mode" = range ] && [ "$rule" = on ] && ! range_rule; then
 	status=1
 fi
 

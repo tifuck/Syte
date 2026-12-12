@@ -82,15 +82,16 @@ jobs:
       - name: cargo deny check (licenses, bans, advisories, sources)
         run: cargo deny check
 
-  # The hygiene check (scripts/check-hygiene.sh) scans the staged diff and
-  # untracked files, which are empty in a CI checkout. So this job stages the
-  # change under test: it moves HEAD back to the base with `git reset --soft`,
-  # which leaves the index at the tested commit. The staged diff is then
-  # exactly the added lines of base...head.
-  # - Pull request: base is the merge base of the pull request base and head;
-  #   the branch rule checks docs/progress/ against the base, named main.
-  # - Push to main: base is the commit before the push; the branch rule does
-  #   not apply on main. With no previous commit, the whole tree is scanned.
+  # The hygiene check (scripts/check-hygiene.sh) scans the added lines of the
+  # change under test with --range; the staged diff and untracked files it
+  # scans by default are empty in a CI checkout.
+  # - Pull request: base...head, the pull request's changes since its merge
+  #   base with the base commit, and the branch rule: they must not change
+  #   docs/progress/ unless head's docs/progress/ matches the base's.
+  # - Push to main: before..head with --no-branch-rule, since progress
+  #   commits belong on main. With no previous commit in the fetched history
+  #   (first push, or a force push), the range starts at the empty tree and
+  #   the whole tree is scanned.
   # Not covered: lines added and removed again inside the range (the secret
   # scan below covers every commit), binary files, and anything a pattern
   # cannot catch (hostnames, internal IPs, usernames).
@@ -113,17 +114,16 @@ jobs:
         run: |
           set -eu
           if [ "$EVENT" = pull_request ]; then
-            git update-ref refs/heads/main "$BASE_SHA"
-            base=$(git merge-base "$BASE_SHA" HEAD)
-            git reset --soft "$base"
+            set -- --range "$BASE_SHA...HEAD"
           elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            git reset --soft "$BEFORE"
+            set -- --range "$BEFORE..HEAD" --no-branch-rule
           else
             echo "No previous commit for this push: scanning the whole tree."
-            git update-ref -d HEAD
+            set -- --range "$(git hash-object -t tree /dev/null)..HEAD" --no-branch-rule
           fi
-          git diff --cached --shortstat
-          sh scripts/check-hygiene.sh
+          echo "Scanning $2:"
+          git diff --shortstat "$2"
+          sh scripts/check-hygiene.sh "$@"
       - name: Hygiene check tests
         run: sh scripts/tests/check-hygiene-test.sh
       - name: Progress helper tests
