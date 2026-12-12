@@ -2,6 +2,7 @@
 #![warn(missing_docs)]
 
 pub mod queue;
+pub mod runner;
 
 #[cfg(test)]
 mod test_support;
