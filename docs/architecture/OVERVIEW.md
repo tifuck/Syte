@@ -47,7 +47,27 @@ Status: design draft (P0). Update this file when the implementation diverges.
   two fanotify groups (notification and permission), so slow analysis never
   delays the kernel side.
 - A tokio runtime handles I/O: control socket, outputs, timers, signed rule
-  update checks.
+  update checks. It arrives with the control socket (P1.4.4); the pipeline
+  (P1.4.2) uses threads, a mutex and condition variables only, and its
+  consumer boundary is a synchronous trait that a tokio task can feed from
+  with a non-blocking send.
+- Pipeline threads (P1.4.2, `crates/agent`): one per sensor
+  (`sensor-<name>`), which waits on its source at most
+  `MAX_POLL_TIMEOUT` (100 ms) before it checks the stop signal; one
+  `consumer` thread, which blocks on the queue's condition variable while
+  the queue is empty; one `signals` thread, blocked reading signal-hook's
+  pipe; the main thread, blocked on a channel until a shutdown request. No
+  thread polls or sleeps in a loop, so an idle agent uses no CPU.
+- Signals: SIGTERM and SIGINT shut down; SIGHUP is reserved for reload
+  (P1.4.6). Shutdown stops the sensors, closes the queue and lets the
+  consumer drain it, all within `SHUTDOWN_DEADLINE` (5 s); a thread still
+  running then is logged and the process exits anyway with code 1 (a hung
+  agent protects nothing; systemd restarts it). Exit codes: 0 clean, 1
+  unclean, 2 usage, 3 configuration refused, 4 startup error.
+- A sensor that returns an error or panics (caught at its thread) is
+  recorded with the kinds it no longer covers; the others keep running.
+  There is no in-process restart: systemd restarts the whole agent, which
+  also re-runs the capability probe (P1.4.3, P5.3.1).
 - A bounded worker pool does CPU-heavy work: hashing, YARA-X scans, archive
   unpacking, optional `clamd` requests.
 - Background and scheduled scans run at idle CPU and I/O priority
@@ -273,7 +293,34 @@ boundary; its crate docs have the details.
 ## Pipeline and efficiency rules
 
 - **Bounded queues:** on overflow, drop the oldest low-priority events first
-  (never alerts), count drops per sensor, raise a health alert.
+  (never alerts), count drops per sensor, raise a health alert. The
+  pipeline (P1.4.2) has one queue for all sensors, `pipeline.queue_capacity`
+  events, a FIFO ring per priority class under one lock, so send, evict and
+  take are O(1). A sensor's send never waits for space. When the queue is
+  full, an event of priority `p` evicts the oldest event of the lowest
+  class `q` present if `q < p`, or if `q == p` and `p` is not alert
+  (tie rule: a flood of one class keeps its newest); otherwise it is
+  refused and the sensor counts it as dropped. Alerts are never evicted.
+- **Order and stamping:** the consumer takes events in arrival order, not
+  by priority, so causal order within a sensor (fork, exec, exit) holds for
+  the process tree; priority decides what is lost, not what is late. The
+  consumer thread stamps each event as it leaves the queue, so event ids
+  follow arrival order and lost events never get one. Alerts come out of
+  the consumer and never wait in this queue. The consumer must not block
+  (ADR-0016); slow work goes behind its own bounded buffer.
+- **Counters:** per sensor, seen, filtered, sent (accepted by the queue)
+  and dropped (refused) from the sensor, plus evicted, kept by the queue
+  per emitting sensor. `ctl status` shows `dropped` as refused plus
+  evicted. Pipeline counters: `queue.capacity`, `queue.length`,
+  `queue.high_water`, `queue.accepted`, `queue.refused`,
+  `queue.evicted`, `queue.consumed`, `queue.losing`,
+  `consumer.unstamped`, `consumer.failed`. A loss marks the queue as
+  losing for 10 s and writes a warning at most every 10 s; the alert model
+  (P3.2.1) turns it into a health alert.
+- **Memory:** the bound counts events. About 1 KiB per typical event, so
+  the default queue holds about 16 MiB; a queue of maximal events (full
+  command lines, paths) can exceed the budget, so a byte bound is still to
+  add.
 - **Filter in the kernel first:** eBPF maps hold watched paths, ignored
   processes and sampled kinds; clean files carry fanotify ignore marks that
   the kernel clears on modification (P2.1.6).
