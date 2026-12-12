@@ -11,7 +11,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Detection engine | `crates/engine` | inside agent | Process tree state, rules, first-seen, provenance, IOC, YARA-X, FIM, risk scoring |
 | Response | `crates/response` | inside agent | Enforce actions under mode and guard checks |
 | Local store | `crates/store` | inside agent | SQLite: alerts with event context, FIM baseline, first-seen, scan history, quarantine index |
-| Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
+| Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors; the platform boundary: sensor and response traits and types, provenance (P1.2.4) |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
 | Session helper | v1 (P6.7.6) | each graphical user, systemd user unit | Desktop notifications and tray state; client of the control socket |
 | Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional; its one install also installs and starts the agent (ADR-0017) |
@@ -94,13 +94,14 @@ shares one snapshot per process state between events, so attaching it costs
 no copy. Argv, cwd, selected environment variables (`LD_PRELOAD`,
 `LD_LIBRARY_PATH`, `PATH`), what stdin, stdout and stderr are, the fileless
 flag and capabilities come once, in the `process.exec` payload, and the tree
-keeps them. Exe hash, provenance, risk score and exit time are the tree's.
+keeps them. Exe hash, provenance, risk score and exit time are the tree's;
+an alert carries the provenance of each process in its evidence.
 A typical exec event with its snapshot is about 840 bytes of JSON.
 
 **File id** is opaque: `(dev, inode)` on Linux, the volume and file id on
 Windows later. Rules and the store use `file.id`, never a raw inode, and users
 are an opaque user id plus a display name, so the engine, response and store
-stay platform-neutral (P1.2.4).
+stay platform-neutral (next section).
 
 The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
 JSON lines (P1.2.3): one compact JSON object per line,
@@ -169,6 +170,50 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
 - An alert carries references to the events and processes it cites plus a
   bounded copy of the facts outputs need (process chain, user, login IP,
   files, connections); the store keeps the full cited events and tree.
+
+## Platform boundary (P1.2.4)
+
+The engine, response and store hold no Linux-only types, so Windows (P8)
+and macOS (P9) sensors feed the same engine. `crates/common` defines the
+boundary; its crate docs have the details.
+
+- **Identity:** a process is its key (pid, start time), a file its
+  `FileId` (volume and object; equal when both are), a user a `UserId`
+  plus a display name. The volume encoding is a contract of each
+  platform's sensors (Linux: P2.1.1 in LINUX-SENSORS.md). The engine asks
+  `effective_user()` for the user a process acts as and `is_superuser()`
+  instead of comparing uids (uid 0; LocalSystem on Windows later).
+- **Platform-scoped facts** are optional fields that other platforms leave
+  empty: POSIX credentials, Linux capabilities, cgroup id, kernel session
+  id, tty, loader variables, the fileless flag values. File metadata always
+  has size, `mtime` and `ctime`; mode, owner and group when the platform
+  has them. Linux-only kinds (`process.memfd_create`, `kernel.bpf_load`,
+  `kernel.kexec_load`) are never emitted elsewhere.
+- **Binary provenance:** `packaged_unmodified`, `packaged_modified`,
+  `local_known` or `unknown`, with the owning package when there is one.
+  The resolver (P3.6.2) sets it; the tree keeps it per process and alert
+  evidence carries it per process; events do not.
+- **Sensors:** a `Sensor` has a stable name, the kinds it can emit and a
+  `run` that polls its source on a dedicated OS thread until stop is
+  requested. It hands each event to an `EventSink` that never blocks: a
+  full queue makes the sensor drop and count the event, a closed one makes
+  it return. Counters: seen, filtered, sent, dropped. A sensor that cannot
+  start or loses its source returns an error naming the missing
+  capability or the reason, and its kinds count as not covered. A sensor
+  emits an event without ids (timestamps, process, payload); the pipeline
+  adds `event_id` from one counter and the boot and host ids. Each kind
+  has a drop priority (low, normal, high, alert) in the kind table. No
+  async runtime, thread or channel is chosen here: the pipeline (P1.4.2)
+  implements the sink and runs the sensors.
+- **Response:** modes `off`, `audit` (default), `protect`. Actions
+  `kill` and `suspend` (a process or its tree, by key), `quarantine` and
+  `block_exec` (path and file id), `block_ip` (address and expiry). A
+  request names the action, the alert by event key, the actor (`rule`,
+  `operator`, `agent`) and dry run; the outcome is `done`,
+  `simulated`, `refused` (with the guard) or `failed` (with a bounded
+  reason). A platform's executor implements `ActionExecutor` and accepts
+  only the policy crate's approval type, which only the policy (P4.1.x)
+  can construct.
 
 ## Service and clients (ADR-0016)
 
