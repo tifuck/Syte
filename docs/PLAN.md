@@ -241,6 +241,9 @@ Research basis:
 - v1: email; desktop notifications on GUI hosts through a per-user session
   helper.
 - MVP: `.deb`, `.rpm`, tarball and install script; static build if feasible.
+- P10: one desktop download per distribution family that installs the app,
+  the agent service, `ctl` and the session helper, and starts the service
+  during install; the app connects to it when opened (ADR-0017, P10.3.4).
 - MVP: local store retention and size caps.
 - Later: hardening and posture report.
 

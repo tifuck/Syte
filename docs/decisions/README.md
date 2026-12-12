@@ -23,6 +23,7 @@ pointers may be added under a dated `Notes` heading.
 - [0014](0014-tracking-with-outside-contributors.md) Progress tracking once the repository is public. Accepted.
 - [0015](0015-brand-and-desktop-app-design.md) Product name Syte, Watcher logo, Monochrome palette, desktop app design. Accepted.
 - [0016](0016-always-on-service-and-clients.md) Always-on agent service; CLI, desktop app and session helper are clients. Accepted.
+- [0017](0017-one-install-for-desktop-users.md) One install for desktop users: app, service and session helper together. Accepted.
 
 ## Template
 
