@@ -70,19 +70,20 @@ pub(crate) use open_enum;
 
 /// Defines a closed enum from one table of variants and wire names, so the
 /// enum, `ALL`, `as_str`, parsing and the serde forms cannot drift. The
-/// caller gives the derives (`Copy` is required) and docs. Parsing or
+/// caller gives the derives (`Copy` is required), docs and variant
+/// attributes such as `#[default]`. Parsing or
 /// decoding any other name fails with [`ParseError::UnknownName`]; a reader
 /// older than the writer skips and counts the event that carries it.
 macro_rules! closed_enum {
     (
         $(#[$attr:meta])*
         $name:ident {
-            $($(#[doc = $vdoc:literal])+ $variant:ident => $text:literal,)+
+            $($(#[$vattr:meta])+ $variant:ident => $text:literal,)+
         }
     ) => {
         $(#[$attr])*
         pub enum $name {
-            $($(#[doc = $vdoc])+ $variant,)+
+            $($(#[$vattr])+ $variant,)+
         }
 
         impl $name {

@@ -8,10 +8,35 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::ParseError;
 use crate::wire;
 
-/// Defines [`EventKind`] from one table of variants and wire names, so the
-/// enum, [`EventKind::ALL`], [`EventKind::as_str`] and parsing cannot drift.
+/// How much events of a kind matter when a bounded queue overflows
+/// (OVERVIEW.md, pipeline and efficiency rules). Ordered:
+/// `Low < Normal < High < Alert`.
+///
+/// Drop policy: a full queue gives up the oldest event of the lowest
+/// priority it holds first, and never an `Alert` event. `Low` kinds are
+/// frequent and their loss is recoverable (the snapshot on later events
+/// still names the parent; a connection's close only ends it). `High`
+/// kinds are rare and each one is evidence (credential changes, process
+/// tampering, logins, kernel changes). The pipeline (P1.4.2) applies the
+/// policy; each kind's priority is in the kind table
+/// ([`EventKind::priority`]) and nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    /// Dropped first.
+    Low,
+    /// Most telemetry.
+    Normal,
+    /// Rare, high-signal kinds: dropped only when nothing lower is queued.
+    High,
+    /// `alert.raise`: never dropped.
+    Alert,
+}
+
+/// Defines [`EventKind`] from one table of variants, wire names and drop
+/// priorities, so the enum, [`EventKind::ALL`], [`EventKind::as_str`],
+/// [`EventKind::priority`] and parsing cannot drift.
 macro_rules! event_kinds {
-    ($($(#[doc = $doc:literal])+ $variant:ident => $name:literal,)+) => {
+    ($($(#[doc = $doc:literal])+ $variant:ident => $name:literal, $priority:ident,)+) => {
         /// What happened: selects the payload and the rules that see an
         /// event.
         ///
@@ -50,6 +75,13 @@ macro_rules! event_kinds {
                     $(EventKind::$variant => $name,)+
                 }
             }
+
+            /// How much events of this kind matter when a queue overflows.
+            pub const fn priority(self) -> Priority {
+                match self {
+                    $(EventKind::$variant => Priority::$priority,)+
+                }
+            }
         }
 
         impl FromStr for EventKind {
@@ -70,70 +102,70 @@ macro_rules! event_kinds {
 
 event_kinds! {
     /// A process started running a new program (exec).
-    ProcessExec => "process.exec",
+    ProcessExec => "process.exec", Normal,
     /// A process created a child process (fork).
-    ProcessFork => "process.fork",
+    ProcessFork => "process.fork", Low,
     /// A process exited.
-    ProcessExit => "process.exit",
+    ProcessExit => "process.exit", Normal,
     /// A process changed its credentials or capabilities (`setuid` family,
     /// `commit_creds`).
-    ProcessCredChange => "process.cred_change",
+    ProcessCredChange => "process.cred_change", High,
     /// A process got a new process name (`prctl(PR_SET_NAME)` or a write to
     /// `/proc/<pid>/comm`).
-    ProcessRename => "process.rename",
+    ProcessRename => "process.rename", Normal,
     /// A process attached to another with `ptrace`.
-    ProcessPtrace => "process.ptrace",
+    ProcessPtrace => "process.ptrace", High,
     /// A process wrote into another process's memory (`process_vm_writev`).
-    ProcessVmWrite => "process.vm_write",
+    ProcessVmWrite => "process.vm_write", High,
     /// A process created a memory file (`memfd_create`).
-    ProcessMemfdCreate => "process.memfd_create",
+    ProcessMemfdCreate => "process.memfd_create", High,
     /// A file was created.
-    FileCreate => "file.create",
+    FileCreate => "file.create", Normal,
     /// A file opened for writing was closed.
-    FileWriteClose => "file.write_close",
+    FileWriteClose => "file.write_close", Normal,
     /// A file was renamed or moved. One event carries both paths; the
     /// destination is the file's path, so rules on `file.path` see the new
     /// name.
-    FileRenameTo => "file.rename_to",
+    FileRenameTo => "file.rename_to", Normal,
     /// A file was deleted.
-    FileDelete => "file.delete",
+    FileDelete => "file.delete", Normal,
     /// A file's attributes (metadata such as mode or owner) changed.
-    FileAttrChange => "file.attr_change",
+    FileAttrChange => "file.attr_change", Normal,
     /// A process opened a watched sensitive file for reading (credentials,
     /// keys, browser profiles, wallets, shell history) or another process's
     /// memory through `/proc/<pid>/mem`.
-    FileSensitiveRead => "file.sensitive_read",
+    FileSensitiveRead => "file.sensitive_read", High,
     /// A process connected a socket to a remote address.
-    NetConnect => "net.connect",
+    NetConnect => "net.connect", Normal,
     /// A process accepted an incoming connection.
-    NetAccept => "net.accept",
+    NetAccept => "net.accept", Normal,
     /// A process started listening on a socket.
-    NetListen => "net.listen",
+    NetListen => "net.listen", Normal,
     /// A connection was closed.
-    NetClose => "net.close",
+    NetClose => "net.close", Low,
     /// A process created a raw or packet socket.
-    NetRawSocket => "net.raw_socket",
+    NetRawSocket => "net.raw_socket", High,
     /// A network interface entered or left promiscuous mode.
-    NetPromisc => "net.promisc",
+    NetPromisc => "net.promisc", High,
     /// A login attempt (SSH, console or another login service), successful
     /// or not.
-    AuthLogin => "auth.login",
+    AuthLogin => "auth.login", High,
     /// A `sudo` attempt, successful or not.
-    AuthSudo => "auth.sudo",
+    AuthSudo => "auth.sudo", High,
     /// A `su` attempt, successful or not.
-    AuthSu => "auth.su",
+    AuthSu => "auth.su", High,
     /// A kernel module was loaded.
-    KernelModuleLoad => "kernel.module_load",
+    KernelModuleLoad => "kernel.module_load", High,
     /// A kernel module was unloaded.
-    KernelModuleUnload => "kernel.module_unload",
+    KernelModuleUnload => "kernel.module_unload", High,
     /// A process loaded an eBPF program.
-    KernelBpfLoad => "kernel.bpf_load",
+    KernelBpfLoad => "kernel.bpf_load", High,
     /// A process loaded a new kernel for `kexec`.
-    KernelKexecLoad => "kernel.kexec_load",
+    KernelKexecLoad => "kernel.kexec_load", High,
     /// A process mounted a file system.
-    KernelMount => "kernel.mount",
+    KernelMount => "kernel.mount", High,
     /// A rule matched and raised an alert.
-    AlertRaise => "alert.raise",
+    AlertRaise => "alert.raise", Alert,
 }
 
 impl fmt::Display for EventKind {
@@ -169,6 +201,22 @@ mod tests {
             assert_eq!(serde_json::to_string(&kind).unwrap(), json);
             assert_eq!(serde_json::from_str::<EventKind>(&json).unwrap(), kind);
         }
+    }
+
+    #[test]
+    fn only_alerts_have_the_alert_priority() {
+        for &kind in EventKind::ALL {
+            assert_eq!(
+                kind.priority() == Priority::Alert,
+                kind == EventKind::AlertRaise,
+                "{kind}"
+            );
+        }
+        assert_eq!(EventKind::ProcessFork.priority(), Priority::Low);
+        assert_eq!(EventKind::ProcessExec.priority(), Priority::Normal);
+        assert_eq!(EventKind::KernelModuleLoad.priority(), Priority::High);
+        assert!(Priority::Low < Priority::Normal);
+        assert!(Priority::High < Priority::Alert);
     }
 
     #[test]

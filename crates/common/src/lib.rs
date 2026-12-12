@@ -150,6 +150,8 @@ pub mod limits;
 mod line;
 mod payload;
 mod provenance;
+mod response;
+mod sensor;
 mod time;
 mod wire;
 
@@ -164,7 +166,7 @@ pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey, RequestId};
-pub use kind::EventKind;
+pub use kind::{EventKind, Priority};
 pub use line::{
     Decoded, LineSplitter, SCHEMA_VERSION, SkipReason, Skipped, decode_event_line,
     encode_event_line,
@@ -180,4 +182,12 @@ pub use payload::{
 };
 pub use payload::{Event, EventPayload};
 pub use provenance::{BinaryProvenance, Provenance};
+pub use response::{
+    Action, ActionExecutor, ActionKind, ActionOutcome, ActionRequest, Actor, Approval, FileTarget,
+    Guard, IpTarget, Mode, ProcessTarget,
+};
+pub use sensor::{
+    EventSink, EventStamper, SendError, Sensor, SensorContext, SensorCounters, SensorError,
+    SensorEvent, StopSignal,
+};
 pub use time::{MonoTime, WallTime};
