@@ -1,7 +1,8 @@
 #!/bin/sh
 # Open-source hygiene gate (AGENTS.md section 8).
 #
-# Usage: sh scripts/check-hygiene.sh [--progress | --range <rev-range>]
+# Usage: sh scripts/check-hygiene.sh
+#            [--progress | --range <rev-range> [--no-branch-rule]]
 #
 # Default: scans the added lines of the staged diff and the content of
 # untracked, non-ignored files for secrets, chat webhook URLs and dev-machine
@@ -19,7 +20,9 @@
 # from B into A adds. A..B scans the difference from A to B; A may also be a
 # tree, so <empty-tree>..B scans every line of B, where <empty-tree> is the
 # output of `git hash-object -t tree /dev/null`. A single revision and empty
-# ends are refused.
+# ends are refused. Branch rule: the range must not change docs/progress/
+# (the diff that is scanned), unless B's docs/progress/ matches A's, as after
+# a merge of A. --no-branch-rule skips it, for ranges on main.
 #
 # Prints file:line and the pattern class of each finding, never the match.
 # Exit status: 0 clean, 1 findings, 2 usage or internal error.
@@ -36,8 +39,9 @@ die() {
 	exit 2
 }
 
-usage="usage: check-hygiene.sh [--progress | --range <rev-range>]"
+usage="usage: check-hygiene.sh [--progress | --range <rev-range> [--no-branch-rule]]"
 mode=default
+rule=on
 while [ $# -gt 0 ]; do
 	case $1 in
 	--progress) [ "$mode" = default ] || die "$usage"
@@ -46,10 +50,12 @@ while [ $# -gt 0 ]; do
 		mode=range
 		range=$2
 		shift ;;
+	--no-branch-rule) rule=off ;;
 	*) die "$usage" ;;
 	esac
 	shift
 done
+[ "$rule" = on ] || [ "$mode" = range ] || die "$usage"
 
 top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git work tree"
 cd "$top" || die "cannot enter the work tree"
@@ -180,7 +186,20 @@ branch_rule() {
 	[ ! -s "$tmp/progress" ]
 }
 
+# Branch rule for a range: the scanned diff must not touch docs/progress/,
+# unless head's docs/progress/ matches the left end's.
+range_rule() {
+	git diff --quiet "$side" "$head" -- docs/progress && return 0
+	git diff --name-only "$base" "$head" -- docs/progress >"$tmp/progress" ||
+		die "git diff of docs/progress failed"
+	sed 's/$/: progress file changed in the range/' "$tmp/progress"
+	[ ! -s "$tmp/progress" ]
+}
+
 if [ "$mode" = default ] && ! branch_rule; then
+	status=1
+fi
+if [ "$mode" = range ] && [ "$rule" = on ] && ! range_rule; then
 	status=1
 fi
 
