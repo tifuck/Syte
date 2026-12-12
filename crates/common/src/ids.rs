@@ -403,6 +403,18 @@ mod tests {
     }
 
     #[test]
+    fn request_ids_keep_their_value() {
+        for value in [0, 7, u64::MAX] {
+            let id = RequestId::new(value);
+            assert_eq!(id.get(), value);
+            assert_eq!(id.to_string(), value.to_string());
+            let json = format!("\"{value}\"");
+            assert_eq!(serde_json::to_string(&id).unwrap(), json);
+            assert_eq!(serde_json::from_str::<RequestId>(&json).unwrap(), id);
+        }
+    }
+
+    #[test]
     fn rejects_malformed_id_json() {
         for bad in [
             "42",

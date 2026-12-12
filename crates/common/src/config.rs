@@ -1412,6 +1412,61 @@ local_dir = "/etc/am/rules.d"
         assert_eq!(bounded("abcdé", 6).as_ref(), "abcdé");
         assert_eq!(bounded("abcdéf", 6).as_ref(), "abc…");
         assert_eq!(bounded("a\nb", 10).as_ref(), "a\\nb");
+        // The cut falls inside a character: back to its start.
+        assert_eq!(bounded("€€€", 7).as_ref(), "€…");
+        assert_eq!(bounded("a€€€", 8).as_ref(), "a€…");
+    }
+
+    /// A stand-in for sections with lists and tables of tables (none
+    /// exist yet), parsed by the same function as [`Config`].
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Nested {
+        #[serde(default)]
+        items: Vec<Item>,
+        #[serde(default)]
+        named: std::collections::BTreeMap<String, Item>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Item {
+        #[serde(default)]
+        x: u32,
+    }
+
+    #[test]
+    fn errors_inside_lists_name_the_index() {
+        let (ok, _) = parse::<Nested>("items = [{ x = 1 }]\n[named.a]\nx = 2\n", &[]).unwrap();
+        assert_eq!((ok.items.len(), ok.items[0].x, ok.named["a"].x), (1, 1, 2));
+        let err = |text: &str| parse::<Nested>(text, &[]).unwrap_err();
+        for (text, line) in [
+            ("items = [{ x = 1 }, { x = 1, y = 2 }]\n", 1),
+            ("[[items]]\nx = 1\n[[items]]\nx = 1\ny = 2\n", 5),
+        ] {
+            let e = err(text);
+            assert_eq!(
+                (e.key(), e.line()),
+                (Some("items[1].y"), Some(line)),
+                "{text}"
+            );
+        }
+        let e = err("items = [{ x = 1 }, { x = 1 }, { x = \"a\" }]\n");
+        assert_eq!(e.key(), Some("items[2].x"));
+    }
+
+    #[test]
+    fn a_key_path_cut_at_the_limit_is_marked() {
+        // `named.<k>` is exactly NAME_MAX_BYTES long; the error is one key
+        // deeper, so the path is cut and says so.
+        let k = "k".repeat(NAME_MAX_BYTES - "named.".len());
+        let e = parse::<Nested>(&format!("[named.{k}]\nbogus = 1\n"), &[]).unwrap_err();
+        let key = e.key().unwrap();
+        assert!(key.len() <= NAME_MAX_BYTES, "{key}");
+        assert!(key.starts_with("named.kkk") && key.ends_with('…'), "{key}");
+        let k = "k".repeat(NAME_MAX_BYTES - "named..bogus".len());
+        let e = parse::<Nested>(&format!("[named.{k}]\nbogus = 1\n"), &[]).unwrap_err();
+        assert_eq!(e.key(), Some(format!("named.{k}.bogus").as_str()));
     }
 
     #[test]
