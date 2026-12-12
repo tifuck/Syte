@@ -2,9 +2,246 @@
 
 Cross-crate tests. Unit tests live in each crate.
 
-- `integration/`: tests needing root, eBPF or enforcement. Run only in disposable VMs.
-- `scenarios/`: benign attack emulations mapped to MITRE ATT&CK, one per rule, with the expected alert.
+- `integration/`: tests needing root, eBPF or enforcement. Run only in
+  disposable VMs.
+- `scenarios/`: benign attack emulations mapped to MITRE ATT&CK, one per
+  rule, with the expected alert.
 
-No malware samples, ever. Generate test artifacts at runtime. VM guide: P0.2.4; automated VM runner: P0.2.7.
+No malware samples, ever. Generate test artifacts at runtime.
 
-Status: not started. See docs/progress/TRACKER.md (P0.2.4, P0.2.7).
+Status: test VM guide below (P0.2.4). The automated VM runner is not
+started (P0.2.7). See docs/progress/TRACKER.md.
+
+## Test VM guide
+
+The manual way to run privileged tests in a throwaway VM. The automated
+kernel-matrix runner (P0.2.7) will replace this procedure for CI and
+day-to-day runs. Sources for every fact in this section, checked
+2026-12-12:
+[../docs/research/2026-12-12-test-vm-images.md](../docs/research/2026-12-12-test-vm-images.md).
+
+### What runs where
+
+- **Workstation**: builds, lints, `cargo test` unit tests, building eBPF
+  objects, anything that runs as your user and attaches nothing to the
+  kernel.
+- **Disposable VM only**: anything that needs root, loads eBPF programs,
+  uses fanotify permission events, changes nftables rules, or enforces
+  (kill, suspend, quarantine, exec deny, network block). Running the agent
+  itself counts. When in doubt, use a VM.
+
+### VM matrix
+
+The support range comes from ADR-0011. All six vendors publish x86_64 and
+aarch64 qcow2 cloud images with cloud-init.
+
+| Distribution | Role | Kernel line | Images |
+| --- | --- | --- | --- |
+| Rocky Linux 9 | oldest kernel, RHEL family, SELinux | 5.14.0 el9 (backports) | [dl.rockylinux.org](https://dl.rockylinux.org/pub/rocky/9/images/) |
+| Ubuntu 22.04 LTS | LTS, AppArmor | 5.15 | [cloud-images.ubuntu.com](https://cloud-images.ubuntu.com/jammy/current/) |
+| Ubuntu 24.04 LTS | LTS, AppArmor | 6.8 | [cloud-images.ubuntu.com](https://cloud-images.ubuntu.com/noble/current/) |
+| Debian 12 | LTS | 6.1 | [cloud.debian.org](https://cloud.debian.org/images/cloud/bookworm/latest/) |
+| Debian 13 | stable | 6.12 | [cloud.debian.org](https://cloud.debian.org/images/cloud/trixie/latest/) |
+| Fedora 45 | newest kernel, SELinux | 7.2 | [fedoraproject.org](https://fedoraproject.org/cloud/download) |
+
+All six kernels have BTF and fanotify permission events. `bpf` is in the
+default LSM list on Rocky, Debian and Fedora, but not on Ubuntu. "Fedora
+current" moves: update the row and the research note when a new Fedora
+release ships.
+
+Image and checksum files (x86_64; for aarch64 use the `aarch64` or `arm64`
+file next to it):
+
+- Rocky 9: `x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2`, checksum
+  `CHECKSUM` (SHA-256), signature `CHECKSUM.asc`.
+- Ubuntu: `jammy-server-cloudimg-amd64.img` or
+  `noble-server-cloudimg-amd64.img` (qcow2), checksum `SHA256SUMS`,
+  signature `SHA256SUMS.gpg`.
+- Debian: `debian-12-genericcloud-amd64.qcow2` or
+  `debian-13-genericcloud-amd64.qcow2`, checksum `SHA512SUMS`. Debian
+  publishes no signature for cloud images; rely on HTTPS.
+- Fedora 45: `Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2` in
+  `https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/`,
+  checksum `Fedora-Cloud-45-1.4-x86_64-CHECKSUM` (SHA-256, signed inline).
+
+Signature commands and key fingerprints are in the research note. Use the
+vendor hosts above, not third-party mirrors.
+
+### Host prerequisites
+
+- Linux host with KVM: your user can read and write `/dev/kvm` (usually
+  through the `kvm` group). Without KVM, replace `-accel kvm -cpu host`
+  with `-accel tcg -cpu max`; it works but is slow.
+- QEMU: `qemu-system-x86_64` and `qemu-img` (packages `qemu-system-x86`
+  and `qemu-utils` on Debian and Ubuntu, `qemu-system-x86-core` and
+  `qemu-img` on Fedora).
+- A tool to build the cloud-init seed image: `cloud-localds` (package
+  `cloud-image-utils` on Debian and Ubuntu, `cloud-utils-cloud-localds`
+  on Fedora), or `xorriso`, or `genisoimage`.
+- OpenSSH client (`ssh`, `ssh-keygen`, `scp`), `curl`, coreutils
+  (`sha256sum`, `sha512sum`) and `gpgv` for signatures.
+- Disk: 0.3 to 0.7 GB per cached image plus a few GB per running VM.
+  RAM: 4 GiB per VM with the command below.
+
+### Create, use and destroy a disposable VM
+
+Example: Debian 13 on x86_64. For another matrix entry change `BASE`,
+`IMG` and the checksum line. Everything lives in a cache directory outside
+the repository; replace `<name>` with the project name or keep it as is.
+
+1. Download and verify the pristine image once per image version. It is
+   made read-only so nothing writes to it.
+
+```sh
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/<name>-test-vms"
+mkdir -p "$CACHE/images" && cd "$CACHE/images"
+BASE=https://cloud.debian.org/images/cloud/trixie/latest
+IMG=debian-13-genericcloud-amd64.qcow2
+curl -fLO "$BASE/$IMG"
+curl -fLO "$BASE/SHA512SUMS"
+sha512sum -c --ignore-missing SHA512SUMS && chmod a-w "$IMG"
+```
+
+To refresh the image later, delete it first (`rm -f "$IMG"`).
+
+2. Create a run directory, a qcow2 overlay backed by the pristine image,
+   a fresh SSH key and the cloud-init seed. The key is made for this run
+   only and dies with it. No password is set; password login stays off.
+
+```sh
+RUN="$(mktemp -d "$CACHE/run.XXXXXX")" && cd "$RUN"
+qemu-img create -f qcow2 -F qcow2 -b "$CACHE/images/$IMG" disk.qcow2 20G
+ssh-keygen -q -t ed25519 -N '' -C test-vm -f ./id_ed25519
+cat > meta-data <<EOF
+instance-id: $(basename "$RUN")
+local-hostname: testvm
+EOF
+cat > user-data <<EOF
+#cloud-config
+users:
+  - name: tester
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - $(cat ./id_ed25519.pub)
+ssh_pwauth: false
+EOF
+cloud-localds seed.iso user-data meta-data
+```
+
+Without `cloud-localds`, build the same seed with
+`xorriso -as mkisofs -output seed.iso -volid cidata -joliet -rock user-data meta-data`
+(or `genisoimage` with the same arguments).
+
+3. Boot it in the background. User-mode networking only, with SSH
+   forwarded to a port bound to `127.0.0.1`. Use another free port for
+   each VM that runs at the same time.
+
+```sh
+qemu-system-x86_64 \
+  -machine q35 -accel kvm -cpu host -smp 2 -m 4G \
+  -drive file=disk.qcow2,if=virtio,format=qcow2 \
+  -drive file=seed.iso,if=virtio,format=raw,readonly=on \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -display none -serial file:console.log \
+  -daemonize -pidfile qemu.pid
+```
+
+The command uses QEMU's default BIOS firmware. The images were not
+boot-tested for this guide; if one does not boot, add OVMF UEFI firmware.
+
+4. Wait for SSH, copy the built artifacts in, and log in. Set `ART` to the
+   directory that holds the test binaries. The loop stops if QEMU exits;
+   boot messages go to `console.log`.
+
+```sh
+SSH="ssh -i ./id_ed25519 -p 2222 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o UserKnownHostsFile=./known_hosts -o StrictHostKeyChecking=accept-new tester@127.0.0.1"
+until $SSH true 2>/dev/null; do kill -0 "$(cat qemu.pid 2>/dev/null)" 2>/dev/null || break; sleep 5; done
+ART=/path/to/artifacts
+scp -r -i ./id_ed25519 -P 2222 -o UserKnownHostsFile=./known_hosts "$ART" tester@127.0.0.1:
+$SSH
+```
+
+5. Reset or snapshot. Pick one:
+
+   - Discard all changes: stop the VM, `rm disk.qcow2`, and repeat the
+     `qemu-img create` line from step 2. The pristine image never changes.
+   - Throwaway boot: add `-snapshot` to the QEMU command. Writes go to
+     temporary files and the overlay stays as it was.
+   - Named checkpoint inside a run, with the VM stopped:
+     `qemu-img snapshot -c clean disk.qcow2` to save,
+     `qemu-img snapshot -a clean disk.qcow2` to go back.
+
+6. Destroy it after every run:
+
+```sh
+kill "$(cat "$RUN/qemu.pid")"
+cd "$CACHE" && rm -rf "$RUN"
+```
+
+#### aarch64
+
+On an aarch64 host use `qemu-system-aarch64 -machine virt -accel kvm -cpu
+host` with the `arm64` or `aarch64` image and UEFI firmware passed with
+`-bios` (package `qemu-efi-aarch64` on Debian and Ubuntu, file
+`/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`; `edk2-aarch64` on Fedora). The
+drives, seed and network options stay the same. On an x86_64 host the same
+command with `-accel tcg -cpu max` emulates aarch64; slow, but enough to
+check that a program loads.
+
+### Checks before testing
+
+Run inside the VM after login. Record the output with the test results.
+
+```sh
+uname -r
+ls -l /sys/kernel/btf/vmlinux
+stat -fc %T /sys/fs/cgroup/
+grep -E '^CONFIG_FANOTIFY(_ACCESS_PERMISSIONS)?=' "/boot/config-$(uname -r)"
+sudo cat /sys/kernel/security/lsm; echo
+sudo cat /sys/kernel/security/lockdown
+systemctl --version | head -n 1
+```
+
+Expected on every matrix entry: the kernel line from the table, a
+`vmlinux` file, `cgroup2fs` and both fanotify options `=y`. Lockdown
+should read `[none]`, since these VMs boot without Secure Boot; another
+mode restricts some eBPF features. The LSM list contains `bpf` except on
+Ubuntu; tests that need BPF LSM there must add `bpf` to the
+`lsm=` kernel parameter. A different result is a finding: note it in the
+task log before testing.
+
+### Safety rules
+
+- Never run privileged, eBPF, fanotify permission or enforcement tests on
+  a workstation, least of all one with enforcement on. A wrong rule can
+  kill your session, block exec or cut the network.
+- Network: user-mode networking (`-nic user`) only. No bridged or tap
+  networking by default. Forward only SSH, only on `127.0.0.1`. Network
+  tests use documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`,
+  `203.0.113.0/24`, `2001:db8::/32`) and `example.com`.
+- No host directory mounted read-write into a VM. Copy artifacts in with
+  `scp`; copy results out the same way.
+- No malware samples, ever, in the VM, the repository or the cache.
+  Generate test artifacts at runtime (EICAR-style strings, fake keys) or use
+  the benign emulations in `scenarios/`.
+- VMs are disposable: a new overlay and a new SSH key for every run, and
+  the run directory is deleted afterwards. Never reuse a VM that ran
+  enforcement tests for anything else.
+- Keys and passwords: never commit a VM key, never put a password in
+  user-data or the repository.
+- Images and overlays live in `${XDG_CACHE_HOME:-$HOME/.cache}/<name>-test-vms`,
+  never in the repository. `.gitignore` has no pattern for `*.qcow2`,
+  `*.img` or `*.iso`; only the key name (`id_ed25519*`) and `*.log` are
+  covered, so do not create them in the tree.
+- Resources: each VM above takes 2 vCPUs and 4 GiB of RAM; the overlay
+  grows up to 20 GiB. After a crash, find leftover VMs with
+  `pgrep -a qemu-system` and remove stale `run.*` directories from the
+  cache.
+
+### Next: automated runner
+
+P0.2.7 adds a script in `scripts/` that runs privileged tests on this
+kernel matrix (vmtest, virtme-ng or little-vm-helper, chosen in an ADR) and
+a CI job. Until then, use the procedure above.
