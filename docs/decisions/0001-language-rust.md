@@ -43,3 +43,5 @@ eBPF in Rust per ADR-0002.
   used. Task-ID pointers follow tracking v2 (ADR-0008).
 - 2026-12-12: Platform order set to Linux, Windows (P8), macOS (P9) (Q3).
   Swift for macOS now applies at P9.
+- 2026-12-12: Small C shims for eBPF CO-RE field reads are allowed by
+  ADR-0010; they are the only C in the project.

@@ -50,8 +50,8 @@ by default on most distributions. fanotify offers blocking permission events.
 - 2026-12-12: Rust does not yet emit CO-RE relocation records. aya loads
   CO-RE objects, but kernel-struct reads need C shims (clang at build time)
   or C eBPF with libbpf-rs, so "one language end to end" does not hold today.
-  The P1.1 spike tests real relocations; the choice needs owner question Q11
-  and an ADR (research note update, P0.1.8).
+  The P1.1 spike tests real relocations (research note update, P0.1.8).
+  ADR-0010 settles the path: aya with small C shims for CO-RE reads.
 - 2026-12-12: fanotify runs as two groups, a notification group with file
   identifiers and a permission group, because the kernel rejects permission
   classes on groups that report file identifiers (P0.1.8).

@@ -59,3 +59,8 @@ Procedures: [AGENTS.md](../../AGENTS.md) sections 5 to 7.
   is caught by re-reading before committing and checking after.
 - A helper script (P0.2.6) and the hygiene check (P0.2.2) will automate the
   procedure and reject progress edits on branches.
+
+## Notes
+
+- 2026-12-12: ADR-0014 adds the path for outside contributors once the
+  repository is public.
