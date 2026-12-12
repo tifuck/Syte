@@ -1,8 +1,86 @@
 //! The agent configuration, `agent.toml` (OVERVIEW.md, configuration).
 //!
-//! [`Config::default`] is the configuration of an empty file. Every value
-//! has a type that carries its rule, so a value that breaks it cannot be
-//! built.
+//! [`Config::from_toml_str`] turns the text of the file into a [`Config`]
+//! or a [`ConfigError`]; [`Config::default`] is the configuration of an
+//! empty file. Validation is part of parsing: every value has a type that
+//! carries its rule, and the checks across keys run before a `Config` is
+//! returned, so an invalid `Config` cannot exist. No I/O here.
+//!
+//! # Format
+//!
+//! - TOML, one file ([`CONFIG_PATH`]), one table per component:
+//!   `[agent]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`.
+//! - Every key has a default, so an empty file is valid; a missing key or
+//!   section takes its default. `packaging/agent.toml` lists every key with
+//!   its default, and a test keeps it equal to [`Config::default`].
+//! - What the agent does not know is an error, never ignored: an unknown
+//!   key or section, a value of the wrong type or form (a section that is
+//!   not a table), a value out of range, a duplicate key (TOML rejects it).
+//!   This is security configuration: a misspelt key must not leave a
+//!   default silently in place.
+//!
+//! # Conventions for every key
+//!
+//! Later tasks follow these when they add keys:
+//!
+//! - Section names are component names; key names are snake_case.
+//! - Paths are [`AbsPath`] (or a narrower type such as [`SocketPath`]):
+//!   absolute, bounded, no `..`, no control characters. A relative path
+//!   would depend on the daemon's working directory; root creates and opens
+//!   these paths. Existence is checked by the user of the path, not here.
+//! - A required string is never empty. Strings from a closed set (modes,
+//!   levels) are lowercase names of an enum with an `ALL` table; an unknown
+//!   name is an error that lists the valid ones.
+//! - Integers use the smallest unsigned type that fits their range and have
+//!   a minimum, a default and a maximum ([`QueueCapacity`] shows the form).
+//!   A negative value has its own message.
+//! - Sizes are integer bytes, durations integer milliseconds, with the unit
+//!   in the key name (`client_buffer_bytes`, `timeout_ms`); counts name what
+//!   they count (`queue_capacity`, in events). Values carry no unit
+//!   suffixes; TOML's `_` digit separators are allowed (`2_097_152`).
+//! - Booleans are TOML booleans: `true` or `false`, never `"yes"`.
+//! - A key whose value is a secret (webhook URLs, mail credentials:
+//!   THREAT-MODEL.md) is listed in `SECRET_KEYS`, so its errors never show
+//!   the value.
+//!
+//! # Errors
+//!
+//! A [`ConfigError`] names the key as a dotted path and its line, with a
+//! bounded message; for a secret key it names the key only. Syntax errors
+//! name the line. An error never quotes the source line.
+//!
+//! # Reading the file
+//!
+//! The agent (P1.4.2, P1.4.6) and `ctl config check` read the file; every
+//! reader must:
+//!
+//! - Check the opened descriptor (`fstat`), not the path, so the file
+//!   checked is the file read.
+//! - Refuse a file that is not a regular file, not owned by uid 0, or
+//!   writable by group or others. Output sections (P5.2.x) will hold
+//!   secrets, so packages install it `0600`.
+//! - Read at most [`CONFIG_MAX_BYTES`] plus one byte and refuse a longer
+//!   file, then refuse text that is not UTF-8.
+//! - Log a refused file's error with [`ConfigError`]'s `Display`, never the
+//!   file content.
+//!
+//! # Adding a section or key
+//!
+//! A task that adds configuration adds a struct for its section with
+//! `#[serde(default, deny_unknown_fields)]`, a `Default` impl with the
+//! documented defaults, and a field in [`Config`] with
+//! `#[serde(deserialize_with = "table")]` and an accessor; or a field in an
+//! existing section. Each key gets a doc comment naming its consumer task,
+//! default and range, and a type that carries its rule. The task adds the
+//! key to `packaging/agent.toml` and its section to the tests' schema list;
+//! the tests then check the default, unknown keys and the packaged file.
+//! Adding is additive: an older file stays valid. Removing or renaming a
+//! key breaks existing files and needs a migration note.
+//!
+//! # Reload
+//!
+//! Which keys can change on reload (SIGHUP) and which need a restart is
+//! decided with reload, in P1.4.6; nothing here marks it yet.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -540,8 +618,57 @@ impl Config {
     /// the text: no file access. Refuses text over [`CONFIG_MAX_BYTES`]
     /// before parsing it. Never panics.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
-        let (config, _root) = parse::<Self>(text, SECRET_KEYS)?;
+        let (config, root) = parse::<Self>(text, SECRET_KEYS)?;
+        if let Some((first, second)) = config.overlap() {
+            // Name the key the document sets; the defaults never overlap.
+            let (key, other, pos) = match key_pos(root.get_ref(), second) {
+                Some(pos) => (second, first, Some(pos)),
+                None => (first, second, key_pos(root.get_ref(), first)),
+            };
+            let path: Vec<Segment> = key.split('.').map(|k| Segment::Key(k.to_owned())).collect();
+            let message = ValueError::Overlaps { other }.to_string();
+            return Err(ConfigError::at(text, &path, pos, &message, SECRET_KEYS));
+        }
         Ok(config)
+    }
+
+    /// The first two keys, in file order, whose paths are equal or one
+    /// inside the other. They need different owners and permissions: the
+    /// state directory is root-only (`0700`), the packaged rules belong to
+    /// the package manager, the local rules to the administrator, and the
+    /// socket's directory must be reachable by the admin group.
+    fn overlap(&self) -> Option<(&'static str, &'static str)> {
+        let paths = [
+            ("agent.state_dir", self.agent.state_dir.as_path()),
+            (
+                "control.socket_path",
+                self.control.socket_path.path().as_path(),
+            ),
+            ("rules.packaged_dir", self.rules.packaged_dir.as_path()),
+            ("rules.local_dir", self.rules.local_dir.as_path()),
+        ];
+        paths.iter().enumerate().find_map(|(i, &(first, a))| {
+            let later = paths.get(i + 1..).unwrap_or_default();
+            later
+                .iter()
+                .find(|(_, b)| a.starts_with(b) || b.starts_with(a))
+                .map(|&(second, _)| (first, second))
+        })
+    }
+}
+
+/// The byte offset of the key at dotted `path` in the document, if the
+/// document sets it.
+fn key_pos(table: &DeTable<'_>, path: &str) -> Option<usize> {
+    let (first, rest) = match path.split_once('.') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (path, None),
+    };
+    let (key, value) = table.iter().find(|(key, _)| key.get_ref() == first)?;
+    match (rest, value.get_ref()) {
+        (None, _) => Some(key.span().start),
+        (Some(rest), DeValue::Table(table)) => key_pos(table, rest),
+        (Some(_), _) => None,
     }
 }
 
@@ -1421,5 +1548,212 @@ local_dir = "/etc/am/rules.d"
             u64::from(ClientBufferBytes::MIN),
             crate::limits::LINE_MAX_BYTES as u64
         );
+    }
+
+    #[test]
+    fn integers_are_checked_at_their_bounds() {
+        for (section, key, min, max) in [
+            ("pipeline", "queue_capacity", 1024_i64, 262_144_i64),
+            ("control", "client_buffer_bytes", 1 << 20, 16 << 20),
+        ] {
+            let text = |value: i64| format!("[{section}]\n{key} = {value}\n");
+            let path = format!("{section}.{key}");
+            for good in [min, min + 1, max - 1, max] {
+                parse_ok(&text(good));
+            }
+            let range = format!("out of range: expected {min} to {max}");
+            for bad in [min - 1, max + 1, 0, i64::MAX] {
+                check_err(&text(bad), Some(&path), 2, &range);
+            }
+            for negative in [-1, i64::MIN] {
+                check_err(&text(negative), Some(&path), 2, "must not be negative");
+            }
+        }
+        let config = parse_ok(
+            "[pipeline]\nqueue_capacity = 262144\n[control]\nclient_buffer_bytes = 1048576\n",
+        );
+        assert_eq!(
+            config.pipeline().queue_capacity,
+            QueueCapacity::new(262_144).unwrap()
+        );
+        assert_eq!(config.control().client_buffer_bytes.get(), 1 << 20);
+    }
+
+    #[test]
+    fn paths_are_checked_in_every_path_key() {
+        for (section, key, max) in [
+            ("agent", "state_dir", AbsPath::MAX_BYTES),
+            ("control", "socket_path", SOCKET_PATH_MAX_BYTES),
+            ("rules", "packaged_dir", AbsPath::MAX_BYTES),
+            ("rules", "local_dir", AbsPath::MAX_BYTES),
+        ] {
+            let text = |value: &str| format!("[{section}]\n{key} = \"{value}\"\n");
+            let path = format!("{section}.{key}");
+            let longest = format!("/x/{}", "a".repeat(max - 3));
+            parse_ok(&text(&longest));
+            parse_ok(&text("/srv/other/./place/"));
+            let too_long = format!("{longest}a");
+            for (value, message) in [
+                ("", "must not be empty"),
+                ("relative/path", "must be an absolute path"),
+                ("./x", "must be an absolute path"),
+                ("/srv/../etc/shadow", "must not contain a `..` component"),
+                ("/srv/x/..", "must not contain a `..` component"),
+                ("/srv/x\\u0000y", "must not contain control characters"),
+                ("/srv/x\\ny", "must not contain control characters"),
+                (too_long.as_str(), &format!("longer than {max} bytes")),
+            ] {
+                check_err(&text(value), Some(&path), 2, message);
+            }
+        }
+    }
+
+    #[test]
+    fn the_admin_group_is_checked() {
+        let text = |value: &str| format!("[control]\nadmin_group = \"{value}\"\n");
+        let longest = "g".repeat(GROUP_NAME_MAX_BYTES);
+        let config = parse_ok(&text(&longest));
+        assert_eq!(config.control().admin_group.as_str(), longest);
+        let too_long = format!("{longest}g");
+        check_err(
+            &text(""),
+            Some("control.admin_group"),
+            2,
+            "must not be empty",
+        );
+        for bad in [
+            too_long.as_str(),
+            "0",
+            "-wheel",
+            "wheel adm",
+            "wh:eel",
+            "wheel\\n",
+        ] {
+            check_err(
+                &text(bad),
+                Some("control.admin_group"),
+                2,
+                "not a group name",
+            );
+        }
+    }
+
+    #[test]
+    fn paths_with_different_owners_must_not_overlap() {
+        for (text, key, line, other) in [
+            (
+                "[agent]\nstate_dir = \"/etc/antimalware\"",
+                "agent.state_dir",
+                2,
+                "rules.local_dir",
+            ),
+            (
+                "[agent]\nstate_dir = \"/\"",
+                "agent.state_dir",
+                2,
+                "control.socket_path",
+            ),
+            (
+                "[rules]\nlocal_dir = \"/var/lib/antimalware/rules\"",
+                "rules.local_dir",
+                2,
+                "agent.state_dir",
+            ),
+            (
+                "[control]\nsocket_path = \"/var/lib/antimalware/ctl.sock\"",
+                "control.socket_path",
+                2,
+                "agent.state_dir",
+            ),
+            (
+                "[rules]\nlocal_dir = \"/usr/share/antimalware/rules/\"",
+                "rules.local_dir",
+                2,
+                "rules.packaged_dir",
+            ),
+            (
+                "[agent]\nstate_dir = \"/srv/x\"\n[rules]\npackaged_dir = \"/srv/./x\"",
+                "rules.packaged_dir",
+                4,
+                "agent.state_dir",
+            ),
+            (
+                "[rules]\npackaged_dir = \"/srv/x/y\"\n[agent]\nstate_dir = \"/srv/x\"",
+                "rules.packaged_dir",
+                2,
+                "agent.state_dir",
+            ),
+        ] {
+            check_err(text, Some(key), line, &format!("`{other}`"));
+        }
+        // Components, not text: a common text prefix is no overlap.
+        parse_ok("[agent]\nstate_dir = \"/var/lib/antimalware2\"");
+        parse_ok("[control]\nsocket_path = \"/var/lib/antimalware.sock\"");
+        assert_eq!(Config::default().overlap(), None);
+        assert_eq!(parse_ok(ALL_SET).overlap(), None);
+    }
+
+    /// Parses `text` within a time bound and checks the error is small.
+    fn hostile(text: &str) {
+        let start = std::time::Instant::now();
+        let result = Config::from_toml_str(text);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        if let Err(e) = result {
+            assert!(e.to_string().len() < 1024, "{e}");
+            assert!(!e.to_string().chars().any(char::is_control), "{e}");
+        }
+    }
+
+    #[test]
+    fn hostile_documents_return_errors_quickly() {
+        let fill = |unit: &str| unit.repeat(CONFIG_MAX_BYTES / unit.len() - 16);
+        let documents = [
+            format!("a = {}", fill("[")),
+            format!("a = {}", fill("{a=")),
+            format!("[agent]\nstate_dir = {}", fill("[")),
+            format!("{}a = 1", fill("a.")),
+            format!("[{}a]", fill("a.")),
+            format!("[[{}a]]", fill("a.")),
+            fill("[[x]]\n"),
+            fill("[agent]\n"),
+            fill("\"\\u0000\" = 1\n"),
+            format!("[agent]\nstate_dir = \"/{}\"", fill("a")),
+            format!("[agent]\nstate_dir = \"\"\"{}\"\"\"", fill("\\n")),
+            format!("[agent]\n{}", fill("k = 1\n")),
+            format!("{}{}", "a = [".repeat(70), "]".repeat(70)),
+            format!(
+                "[agent]\nstate_dir = {}{}",
+                "{a = ".repeat(70),
+                "}".repeat(70)
+            ),
+            format!("{}\n", "x".repeat(CONFIG_MAX_BYTES)),
+            "\u{feff}[agent]\n".to_owned(),
+            "\u{0}".to_owned(),
+            "\r".to_owned(),
+            "[agent]\r\nlog_level = \"info\"\r\n".to_owned(),
+        ];
+        for text in &documents {
+            hostile(text);
+        }
+        // Pseudo-random text from a fixed seed: ASCII, TOML punctuation and
+        // other Unicode.
+        let alphabet: Vec<char> = "[]{}=.,\"'#\n \\abc019_-+:tfe\u{7f}\u{1b}é\u{2028}\u{10ffff}"
+            .chars()
+            .collect();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..64 {
+            let text: String = (0..4096)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    alphabet[usize::try_from(seed % alphabet.len() as u64).unwrap()]
+                })
+                .collect();
+            hostile(&text);
+        }
+        let mib = "\u{1b}[\"{".repeat(1 << 18);
+        assert_eq!(parse_err(&mib).to_string(), "larger than 65536 bytes");
     }
 }
