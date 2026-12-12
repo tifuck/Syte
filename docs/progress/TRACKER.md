@@ -35,19 +35,22 @@ implementation uncovers gaps (AGENTS.md 5.4).
 
 ### P0.2 Tooling
 
-- [ ] P0.2.1 Cargo workspace skeleton: root `Cargo.toml`, one empty crate per `crates/` directory, `rust-toolchain.toml`, rustfmt and clippy config. Acceptance: `cargo build` and `cargo test` pass.
+Finish P0.2.2 and P0.2.6 before agents work in parallel.
+
+- [ ] P0.2.1 Cargo workspace skeleton: root `Cargo.toml`, one empty crate per `crates/` directory, `rust-toolchain.toml`, rustfmt and clippy config. Acceptance: `cargo build` and `cargo test` pass. Needs: P0.1.4.
 - [ ] P0.2.2 `scripts/check-hygiene.sh` (AGENTS.md section 8 patterns; also fails when a non-main branch changes `docs/progress/`) plus opt-in pre-commit hook. Acceptance: flags a staged fake private key header, a `/home/<real-name>/` path, and a progress edit on a branch; passes on a clean tree.
 - [ ] P0.2.3 CI workflow (GitHub Actions, enabled when published): fmt, clippy `-D warnings`, test, `cargo deny`, secret scan, hygiene script. Needs: P0.2.1, P0.2.2.
 - [ ] P0.2.4 Test VM guide in `tests/README.md`: disposable VM matrix (Ubuntu 24.04, Debian 12, Fedora current, Rocky 9), running privileged tests safely.
 - [ ] P0.2.5 Replace AGENTS.md section 10 with the real build, test, lint and run commands. Needs: P0.2.1.
 - [ ] P0.2.6 `scripts/progress.sh`: claim, step, pause, done subcommands that edit progress files and make the progress commit with lock retry and verification.
+- [ ] P0.2.7 Automated VM test runner for privileged tests on a kernel matrix (evaluate vmtest, virtme-ng, little-vm-helper; record the choice in an ADR); script in `scripts/`, CI job when published. Needs: P0.2.1, P0.2.4.
 
 ## P1 Telemetry spike and event pipeline (Linux)
 
 ### P1.1 eBPF feasibility
 
 - [ ] P1.1.1 Spike: aya program on the `sched_process_exec` tracepoint, CO-RE, ring buffer to userspace, in a dev VM. Needs: P0.2.1, P0.2.4.
-- [ ] P1.1.2 Run the spike on the oldest and newest target kernels; research note with results; go/no-go for ADR-0002 (supersede it if no-go). Needs: P1.1.1.
+- [ ] P1.1.2 Run the spike with the P0.2.7 runner on the oldest (support floor, Q5) and newest target kernels; research note with results; go/no-go for ADR-0002 (supersede it if no-go). Needs: P1.1.1, P0.2.7.
 
 ### P1.2 Data model
 
@@ -68,11 +71,15 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Needs: P1.2.1.
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permissions, cgroup v2) and backend selection. Needs: P1.1.2.
 - [ ] P1.4.4 Control socket with peer-credential check; `ctl status` and `ctl events tail`. Needs: P1.2.3, P1.4.2.
-- [ ] P1.4.5 Local store: SQLite schema and migrations for the event window, alerts, first-seen and scan history. Needs: P1.2.2.
+- [ ] P1.4.5 Local store: SQLite schema and migrations for alerts with their event context, first-seen and scan history; the rolling event window stays in memory. Needs: P1.2.2.
 
 ### P1.5 Measurement
 
 - [ ] P1.5.1 Overhead benchmark harness (exec, file, connection storms); baseline numbers in a research note. Needs: P1.3.1, P1.4.2.
+
+### P1.6 First alert end to end
+
+- [ ] P1.6.1 Vertical slice: exec event, one built-in rule, alert stored locally and visible through `ctl` (`ctl events tail`); proves the pipeline before sensor breadth. Needs: P1.3.1, P1.4.4, P1.4.5.
 
 ## P2 Linux sensor coverage
 
@@ -82,13 +89,15 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P2.1.2 Attribute file events to process keys. Needs: P2.1.1, P1.3.4.
 - [ ] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). Needs: P1.4.1.
 - [ ] P2.1.4 Sensitive file reads filtered in kernel: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history. Needs: P1.1.2.
-- [ ] P2.1.5 Kernel-level clean-file skip cache in eBPF (keyed by file identity), evicted automatically on write, truncate, rename or attribute change. Needs: P1.1.2, P2.1.1.
+- [-] P2.1.5 Kernel-level clean-file skip cache in eBPF. (dropped: fanotify ignore marks already clear on modify; replaced by P2.1.6)
+- [ ] P2.1.6 Clean-file cache via fanotify ignore marks: per-file ignore mask without `FAN_MARK_IGNORED_SURV_MODIFY` (the kernel clears it on modify), `FAN_MARK_EVICTABLE` so marks never pin inodes, flush on rule update. Needs: P2.1.1.
+- [ ] P2.1.7 fanotify permission responder: dedicated thread that answers every permission event within a deadline (allow on timeout) and never waits on analysis; systemd watchdog kills a hung agent so the kernel releases pending events; test with a stalled analysis path. Needs: P2.1.1.
 
 ### P2.2 Network sensor
 
 - [ ] P2.2.1 Connection events per process: connect, accept, listen, close; TCP and UDP; IPv4 and IPv6. Needs: P1.1.2, P1.2.2.
-- [ ] P2.2.2 Per-remote-IP traffic accounting per process (bytes and packets in and out). Needs: P2.2.1.
-- [ ] P2.2.3 DNS queries and answers per process; IP-to-domain cache. Needs: P2.2.1.
+- [-] P2.2.2 Per-remote-IP traffic accounting per process. (dropped: moved to v1 as P6.7.1)
+- [-] P2.2.3 DNS queries and answers per process. (dropped: moved to v1 as P6.7.2)
 - [ ] P2.2.4 Raw and packet sockets; promiscuous mode changes. Needs: P1.1.2.
 
 ### P2.3 Security syscalls and kernel events
@@ -125,9 +134,9 @@ implementation uncovers gaps (AGENTS.md 5.4).
 
 ### P3.3 Content scanning
 
-- [ ] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity, feeding clean entries to the kernel skip cache. Needs: P1.4.2, P2.1.5.
+- [ ] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity. Needs: P1.4.2.
 - [ ] P3.3.2 YARA-X scanning: `ctl scan` and scheduled scans, targeting executables/scripts/libraries and skipping large media, with size and time limits. Needs: P1.4.4.
-- [ ] P3.3.3 Scan on write-close and on exec. Needs: P3.3.2, P2.1.1.
+- [ ] P3.3.3 Scan on write-close and on exec; clean verdicts set fanotify ignore marks. Needs: P3.3.2, P2.1.1, P2.1.6, P2.1.7.
 - [ ] P3.3.4 Scan profiles: quick (persistence locations, running binaries, `/tmp`, `/dev/shm`, Downloads), full, and custom. Needs: P3.3.2.
 - [ ] P3.3.5 Install and boot scan of every running binary and loaded shared library. Needs: P1.3.3, P3.3.2.
 - [ ] P3.3.6 Low-priority background scan scheduler: idle CPU and I/O priority (`nice`/`ionice`), throttling or pausing on battery or high host load. Needs: P3.3.2.
@@ -144,10 +153,11 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P3.5.2 Persistence rules. Needs: P3.1.4.
 - [ ] P3.5.3 Privilege escalation and defense evasion rules. Needs: P3.1.4.
 - [ ] P3.5.4 Credential access, data-stealers, discovery and lateral movement rules. Needs: P3.1.4, P2.1.4.
-- [ ] P3.5.5 Command and control, exfiltration and impact rules. Needs: P3.1.4, P2.2.3.
+- [ ] P3.5.5 Command and control, exfiltration and impact rules (DNS-based and traffic-volume rules follow in v1 with P6.7.1 and P6.7.2). Needs: P3.1.4, P2.2.1.
 - [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. Needs: P3.1.2.
-- [ ] P3.5.7 Automatic signed rule and signature updates: scheduled fetch, signature verification, atomic swap and rollback on failure. Needs: P3.5.6.
+- [-] P3.5.7 Automatic signed rule and signature updates. (dropped: moved to v1 as P6.7.3, with downgrade protection)
 - [ ] P3.5.8 PATH and library hijacking rules: shadowing system commands, PATH edits in shell startup/`/etc/environment`/sudo `secure_path`, writable dirs in root PATH, `LD_PRELOAD`/`LD_LIBRARY_PATH` to writable dirs. Needs: P3.1.4, P2.1.3.
+- [ ] P3.5.9 Initial YARA and IOC content: evaluate sources, check licenses (record source URL and license in `rules/yara/README.md` and `rules/ioc/README.md`), import script, refresh policy. Needs: P3.3.1, P3.3.2.
 
 ### P3.6 Provenance and lightweight anomaly
 
@@ -167,27 +177,27 @@ implementation uncovers gaps (AGENTS.md 5.4).
 
 - [ ] P4.2.1 Kill and suspend (SIGSTOP or cgroup freeze) for a process or tree. Needs: P4.1.2.
 - [ ] P4.2.2 Quarantine vault with exact restore. Needs: P4.1.2.
-- [ ] P4.2.3 Pre-execution block via fanotify `FAN_OPEN_EXEC_PERM`; timeout and fail open. Needs: P4.1.2, P3.3.3.
+- [ ] P4.2.3 Pre-execution block via fanotify `FAN_OPEN_EXEC_PERM` through the P2.1.7 responder (fail open); document the gaps (interpreter scripts, `ld.so <file>`, memfd exec). Needs: P4.1.2, P3.3.3.
 
 ### P4.3 Network actions
 
-- [ ] P4.3.1 IP block via nftables set with expiry. Needs: P4.1.2.
-- [ ] P4.3.2 Host isolation that keeps loopback, the allowlist and the operator's SSH access; auto-expiry. Needs: P4.3.1.
+- [ ] P4.3.1 IP block via nftables set with expiry, in the agent's own table; tested alongside firewalld, ufw and Docker. Needs: P4.1.2.
+- [-] P4.3.2 Host isolation. (dropped: moved to v1 as P6.7.4)
 
 ## P5 Local operations (MVP release)
 
 ### P5.1 CLI
 
 - [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Needs: P1.4.4, P3.2.1.
-- [ ] P5.1.2 `ctl` scan (profiles), quarantine, rules, updates, allowlist, mode commands. Needs: P5.1.1, P3.3.4, P3.5.7, P4.2.2.
+- [ ] P5.1.2 `ctl` scan (profiles), quarantine, rules, allowlist, mode commands. Needs: P5.1.1, P3.3.4, P4.2.2.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
 
 ### P5.2 Outputs
 
 - [ ] P5.2.1 Alert output to journald and a JSON lines file. Needs: P3.2.1.
-- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) and email. Needs: P5.2.1.
-- [ ] P5.2.3 Desktop notifications on GUI hosts. Needs: P5.2.1.
+- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON); email moves to v1 (P6.7.5). Needs: P5.2.1.
+- [-] P5.2.3 Desktop notifications on GUI hosts. (dropped: moved to v1 as P6.7.6)
 
 ### P5.3 Install and run
 
@@ -211,7 +221,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 ### P6.2 Supply chain
 
 - [ ] P6.2.1 Signed releases. Needs: P5.3.2.
-- [ ] P6.2.2 Rule-pack key rotation and monotonic-version downgrade protection. Needs: P3.5.7.
+- [ ] P6.2.2 Rule-pack signing key rotation (downgrade protection ships in P6.7.3). Needs: P6.7.3.
 
 ### P6.3 Robustness
 
@@ -221,7 +231,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 ### P6.4 Performance, compatibility and release
 
 - [ ] P6.4.1 Performance pass against PLAN.md budgets; publish numbers. Needs: P5.4.2.
-- [ ] P6.4.2 Distro and kernel test matrix in VMs. Needs: P0.2.4.
+- [ ] P6.4.2 Distro and kernel test matrix in VMs. Needs: P0.2.7.
 - [ ] P6.4.3 External security review before v1. Needs: P6.1.2, P6.3.2.
 - [ ] P6.4.4 v1 release checklist and tag. Needs: every other P6 task.
 
@@ -236,10 +246,19 @@ implementation uncovers gaps (AGENTS.md 5.4).
 
 - [ ] P6.6.1 Risk score per process tree; escalate suspicious trees to deeper checks (deep scan, later memory scan and pcap). Needs: P3.2.2, P3.3.2, P3.6.1, P3.6.2.
 - [ ] P6.6.2 Unusual login heuristics: new IP or country, odd hours, success right after brute-force failures. Needs: P2.4.1, P3.6.1.
-- [ ] P6.6.3 Network intelligence: offline GeoIP and ASN lookup, DGA domain detection, new listening ports, first-time network process, Tor indicators. Needs: P2.2.3, P3.6.1.
+- [ ] P6.6.3 Network intelligence: offline GeoIP and ASN lookup, DGA domain detection, new listening ports, first-time network process, Tor indicators. Needs: P6.7.2, P3.6.1.
 - [ ] P6.6.4 Desktop spyware signals: access to input/keyboard (`evdev`), webcam (`video4linux`), microphone and screen capture by unusual processes. Needs: P2.1.4.
 - [ ] P6.6.5 Supply-chain install-script detection: npm, pip, cargo and similar spawning shells or unexpected network connections. Needs: P3.1.4, P2.2.1.
 - [ ] P6.6.6 Boot integrity checks: Secure Boot state, kernel boot options (`/proc/cmdline`), `/boot` and bootloader changes. Needs: P3.4.1.
+
+### P6.7 v1 telemetry and outputs (moved from MVP)
+
+- [ ] P6.7.1 Per-remote-IP traffic accounting per process (bytes and packets in and out). Needs: P2.2.1.
+- [ ] P6.7.2 DNS queries and answers per process; IP-to-domain cache. Attribute lookups to the requesting app, not the local resolver service (`systemd-resolved`); evaluate resolver uprobes; DNS over HTTPS is out of reach. Needs: P2.2.1.
+- [ ] P6.7.3 Automatic signed rule and signature updates: scheduled fetch, signature verification, monotonic pack version (downgrade protection), atomic swap, rollback on failure, `ctl update`. Update source and signing key per Q9. Needs: P3.5.6.
+- [ ] P6.7.4 Host isolation that keeps loopback, the allowlist and the operator's SSH access; auto-expiry; agent's own nftables table, tested alongside firewalld, ufw and Docker. Needs: P4.3.1.
+- [ ] P6.7.5 Email alert output. Needs: P5.2.1.
+- [ ] P6.7.6 Desktop notifications on GUI hosts through a per-user session helper (the root daemon has no session bus). Needs: P5.2.1.
 
 ## P7 Advanced detection
 
@@ -247,7 +266,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 
 - [ ] P7.1.1 Packet metadata: TLS SNI, JA4, HTTP host. Needs: P2.2.1.
 - [ ] P7.1.2 Opt-in pcap ring for flagged flows. Needs: P7.1.1.
-- [ ] P7.1.3 Beaconing and DNS-tunneling detection. Needs: P2.2.3.
+- [ ] P7.1.3 Beaconing and DNS-tunneling detection. Needs: P6.7.2.
 
 ### P7.2 Behavior depth
 
@@ -260,6 +279,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P7.3.2 Process memory scanning with YARA-X (opt-in). Needs: P3.3.2.
 - [ ] P7.3.3 Hardening and posture report. Needs: P5.4.2.
 - [ ] P7.3.4 Container escape detections (namespace breakouts, sensitive host mounts, cgroup `release_agent` abuse). Needs: P2.5.2, P2.3.3.
+- [ ] P7.3.5 BPF LSM enforcement backend where the kernel enables it (`bprm_check_security`, `mmap_file`, `file_open`); closes the `FAN_OPEN_EXEC_PERM` gaps. Needs: P1.4.3, P4.2.3.
 
 ### P7.4 Opt-in extras
 
