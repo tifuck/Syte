@@ -14,6 +14,7 @@ the repository or a worktree, with your changes staged:
 ```sh
 sh scripts/check-hygiene.sh             # before every commit
 sh scripts/check-hygiene.sh --progress  # before a progress commit
+sh scripts/check-hygiene.sh --range main...HEAD  # a branch's commits
 ```
 
 Default mode scans the added lines of the staged diff and the content of
@@ -33,6 +34,29 @@ matches `main`'s. Without a `main` branch the rule is skipped with a note.
 `--progress` is for progress commits, which commit with `--` paths instead of
 the index. It scans the added lines of `git diff HEAD -- docs/progress`
 (staged and unstaged) and skips the untracked scan and the branch rule.
+
+`--range <rev-range>` scans the added lines of a commit range instead of the
+staged diff and untracked files. Both ends are required:
+
+- `A...B`: the changes on `B` since its merge base with `A`, which is what a
+  pull request from `B` into `A` adds. The intended form.
+- `A..B`: the difference from `A` to `B`. If `A` is ahead of the merge base,
+  lines that `A` removed and `B` still has count as added. `A` may be a tree:
+  `<empty-tree>..B` scans every line of `B`, where `<empty-tree>` is the
+  output of `git hash-object -t tree /dev/null` (a first commit has no
+  parent to start from).
+
+A single revision, an empty end, an end starting with `-` or one that does
+not resolve is a usage error (exit 2, nothing scanned). With a range, the
+branch rule fails when the scanned diff changes `docs/progress/`, unless
+`B`'s `docs/progress/` matches `A`'s (a branch that merged `A`). With
+`A...B` a branch that is only behind `A`'s progress commits passes; with
+`A..B` it fails. `--no-branch-rule` (only with `--range`) skips the rule,
+for ranges on `main`, where progress commits belong.
+
+A range scans its net diff: a line added by one commit and removed by a
+later one in the same range is not seen. The secret scan in CI covers every
+commit.
 
 Each finding prints as `file:line: class`; the matched text is never printed.
 Exit status: 0 clean, 1 findings, 2 usage or internal error. The patterns
@@ -168,7 +192,8 @@ sh scripts/tests/vm-test-test.sh
 
 Builds throwaway repositories under `mktemp -d`, generates every fake secret
 at runtime and checks each pattern class, the untracked and binary handling,
-the branch rule (including merges of `main`), `--progress` and the hook.
+the branch rule (including merges of `main`), `--progress`, `--range`
+and the hook.
 Prints PASS or FAIL per case and exits 1 on any failure.
 
 `progress-test.sh` runs the real `progress.sh` in throwaway repositories
@@ -202,12 +227,11 @@ secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
   opened with GitHub's documented udev rule, and `vm-test.sh --check` on
   `rocky9` and `fedora` (ADR-0019). Not run yet.
 
-The hygiene check scans the staged diff, which is empty in CI. The job moves
-`HEAD` back to the base with `git reset --soft` so that the staged diff is
-the change under test: for a pull request, the added lines of `base...head`
-and the branch rule against the base; for a push to `main`, the added lines
-since the commit before the push. It does not see lines that a range adds and
-removes again; the secret scan covers every commit.
+The hygiene job runs the check with `--range`: for a pull request,
+`base...head` with the branch rule; for a push to `main`, `before..head`
+with `--no-branch-rule`, or the whole tree from the empty tree when there
+is no previous commit. It does not see lines that a range adds and removes
+again; the secret scan covers every commit.
 
 Run the same checks locally:
 
