@@ -28,21 +28,22 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [x] P0.1.1 Repository scaffold: git, AGENTS.md, plan, architecture drafts, research, ADRs, tracker, directory READMEs. → [task](tasks/P0.1.1.md) (done 2026-12-12)
 - [x] P0.1.2 Tracking v2 (sub-phases, task files, live progress on main) and client-only scope. → [task](tasks/P0.1.2.md) (done 2026-12-12)
 - [!] P0.1.3 Choose the project name; replace the working name `antimalware` and `<name>` placeholders. (blocked: owner decision Q1; placeholder kept for now)
-- [!] P0.1.4 Choose the license; add `LICENSE`; GPL-compatible license for the eBPF crate. (blocked: owner decision Q2)
-- [!] P0.1.5 `SECURITY.md` with private vulnerability reporting, and a code of conduct, before publishing. (blocked: owner decision Q8)
+- [ ] P0.1.4 License files per ADR-0009: `LICENSE-MIT` and `LICENSE-APACHE` at the root, `LICENSE-GPL-2.0` in `crates/sensor-linux-ebpf`, README license section; SPDX `license` fields follow in P0.2.1.
+- [ ] P0.1.5 `SECURITY.md` (GitHub private vulnerability reporting, supported versions, response targets) and `CODE_OF_CONDUCT.md` (Contributor Covenant), before publishing.
 - [x] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md) (done 2026-12-12)
 - [x] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. → [task](tasks/P0.1.7.md) (done 2026-12-12)
 - [x] P0.1.8 Apply independent review findings: eBPF CO-RE path, fanotify group design, self-protection mechanism, workflow locking, telemetry gaps, task splits and gating. → [task](tasks/P0.1.8.md) (done 2026-12-12)
 - [~] P0.1.9 Record delegated owner decisions (Q2, Q5 to Q15) as ADRs and answers; update plan, docs and tracker. Needs: P0.1.8. → [task](tasks/P0.1.9.md)
+- [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), CI enabled. Needs: P0.1.3, P0.1.4, P0.1.5, P0.2.2, P0.2.3.
 
 ### P0.2 Tooling
 
 Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
-- [ ] P0.2.1 Cargo workspace skeleton: root `Cargo.toml`, one empty crate per `crates/` directory, `rust-toolchain.toml`, rustfmt and clippy config. Acceptance: `cargo build` and `cargo test` pass. Needs: P0.1.4.
+- [ ] P0.2.1 Cargo workspace skeleton: root `Cargo.toml`, one empty crate per `crates/` directory, `rust-toolchain.toml`, rustfmt and clippy config, SPDX `license` field per ADR-0009 in every manifest. Acceptance: `cargo build` and `cargo test` pass. Needs: P0.1.4.
 - [ ] P0.2.2 `scripts/check-hygiene.sh`: AGENTS.md section 8 patterns plus chat webhook URLs (Discord, Slack); checks staged and untracked files; fails when a branch changes `docs/progress/`, except a merge of `main` whose `docs/progress/` matches `main`; plus opt-in pre-commit hook. Acceptance: flags a staged fake private key header, a `/home/<real-name>/` path, a webhook URL and a progress edit on a branch; allows merging `main` into a branch; passes on a clean tree.
-- [ ] P0.2.3 CI workflow (GitHub Actions, enabled when published): fmt, clippy `-D warnings`, test, `cargo deny`, secret scan, hygiene script. Needs: P0.2.1, P0.2.2.
-- [ ] P0.2.4 Test VM guide in `tests/README.md`: disposable VM matrix covering the Q5 floor and current releases (Debian 11, Ubuntu 22.04, Ubuntu 24.04, Debian 12, Fedora current, Rocky 9), running privileged tests safely.
+- [ ] P0.2.3 CI workflow (GitHub Actions, enabled when published): fmt, clippy `-D warnings`, test, `cargo deny` (license allowlist from ADR-0009), secret scan, hygiene script; clang for the eBPF crate (ADR-0010). Needs: P0.2.1, P0.2.2.
+- [ ] P0.2.4 Test VM guide in `tests/README.md`: disposable VM matrix for the ADR-0011 support range (Rocky 9 as the oldest kernel, Ubuntu 22.04, Ubuntu 24.04, Debian 12, Debian 13, Fedora current), running privileged tests safely.
 - [ ] P0.2.5 Replace AGENTS.md section 10 with the real build, test, lint and run commands, including where build output goes when worktrees live on a RAM-backed temp dir (per-worktree `CARGO_TARGET_DIR` on disk). Needs: P0.2.1.
 - [ ] P0.2.6 `scripts/progress.sh`: claim, step, pause, done and merge subcommands that edit progress files and commit, all serialized by one lock on the main checkout (`flock` on a file in its `.git` directory), with verification; an ADR and AGENTS.md sections 5 and 7 make the script the required path.
 - [ ] P0.2.7 Automated VM test runner for privileged tests on a kernel matrix (evaluate vmtest, virtme-ng, little-vm-helper; record the choice in an ADR); script in `scripts/`, CI job when published. Needs: P0.2.1, P0.2.4.
@@ -51,8 +52,8 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P1.1 eBPF feasibility
 
-- [ ] P1.1.1 Spike: aya program on `sched_process_exec` that reads a `task_struct` field whose offset differs across kernels through CO-RE (C shim per the aya book), ring buffer to userspace, in a dev VM. Acceptance: `llvm-objdump -dr` shows CO-RE relocation records; live exec events arrive in userspace. Needs: P0.2.1, P0.2.4.
-- [ ] P1.1.2 Load the same P1.1.1 object, not rebuilt, with the P0.2.7 runner on the oldest (Q5 floor) and newest target kernels; research note with results; go/no-go ADR choosing aya with C shims or libbpf-rs (Q11). Acceptance: the relocated field reads correct values on both kernels. Needs: P1.1.1, P0.2.7.
+- [ ] P1.1.1 Spike: aya program on `sched_process_exec` that reads a `task_struct` field whose offset differs across kernels through CO-RE (C shim, ADR-0010), ring buffer to userspace, in a dev VM. Acceptance: `llvm-objdump -dr` shows CO-RE relocation records; live exec events arrive in userspace. Needs: P0.2.1, P0.2.4.
+- [ ] P1.1.2 Load the same P1.1.1 object, not rebuilt, with the P0.2.7 runner on the oldest (Rocky 9, ADR-0011) and newest target kernels; research note with results; go/no-go for ADR-0010 (supersede it with libbpf-rs if no-go). Acceptance: the relocated field reads correct values on both kernels. Needs: P1.1.1, P0.2.7.
 
 ### P1.2 Data model
 
@@ -95,7 +96,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P2.1.4 Sensitive file reads filtered in kernel by eBPF on file open, matched by dentry and parent-directory inode (not the caller's path string) and refreshed when watched files are replaced by rename: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history, and cross-process `/proc/<pid>/mem`. Needs: P1.1.2.
 - [-] P2.1.5 Kernel-level clean-file skip cache in eBPF. (dropped: fanotify ignore marks already clear on modify; replaced by P2.1.6)
 - [ ] P2.1.6 Clean-file cache via ignore marks on the fanotify permission group: per-file ignore mask without `FAN_MARK_IGNORED_SURV_MODIFY` (the kernel clears it on modify), `FAN_MARK_EVICTABLE` when the probe finds it, otherwise a bounded set with oldest-first removal; flush on rule update. Needs: P2.1.7, P1.4.3.
-- [ ] P2.1.7 fanotify permission group (`FAN_CLASS_CONTENT`, separate from P2.1.1) and dedicated responder thread: answers every event within a deadline (allow on timeout), never waits on analysis, allows the agent and its tracked helper processes; systemd watchdog kills a hung agent so the kernel releases pending events. Acceptance: with the analysis path stalled, file opens under the mark still complete within the deadline. Needs: P1.4.2, P1.4.3.
+- [ ] P2.1.7 fanotify permission group (`FAN_CLASS_CONTENT`, separate from P2.1.1) and dedicated responder thread: answers every event within a deadline (allow on timeout), never waits on analysis, allows the agent and its tracked helper processes; cache misses follow ADR-0013; systemd watchdog kills a hung agent so the kernel releases pending events. Acceptance: with the analysis path stalled, file opens under the mark still complete within the deadline. Needs: P1.4.2, P1.4.3.
 
 ### P2.2 Network sensor
 
@@ -114,12 +115,12 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P2.4 Auth and sessions
 
-- [ ] P2.4.1 journald auth events: sshd (success and failure), sudo, su, login (non-systemd hosts: Q12). Needs: P1.4.2.
+- [ ] P2.4.1 journald auth events: sshd (success and failure), sudo, su, login (systemd required, ADR-0011). Needs: P1.4.2.
 - [ ] P2.4.2 Link login sessions (user, source IP) to the processes they start. Needs: P2.4.1, P1.3.4.
 
 ### P2.5 Coverage and context
 
-- [-] P2.5.1 Degraded-mode backends and coverage-gap report. (dropped: moved to v1 as P6.7.7; revisit if Q5 needs pre-5.10 kernels in the MVP)
+- [-] P2.5.1 Degraded-mode backends and coverage-gap report. (dropped: moved to v1 as P6.7.7)
 - [ ] P2.5.2 Container awareness: cgroup to container id and runtime. Needs: P1.3.1.
 
 ## P3 Detection engine
@@ -162,7 +163,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. Needs: P3.1.2.
 - [-] P3.5.7 Automatic signed rule and signature updates. (dropped: moved to v1 as P6.7.3, with downgrade protection)
 - [ ] P3.5.8 PATH and library hijacking rules: shadowing system commands, PATH edits in shell startup/`/etc/environment`/sudo `secure_path`, writable dirs in root PATH, `LD_PRELOAD`/`LD_LIBRARY_PATH` to writable dirs (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3.
-- [ ] P3.5.9 Initial YARA and IOC content: evaluate sources, check licenses (record source URL and license in `rules/yara/README.md` and `rules/ioc/README.md`), import script, refresh policy. Needs: P3.3.1, P3.3.2.
+- [ ] P3.5.9 Initial YARA and IOC content: evaluate sources, check licenses against the ADR-0009 content policy (record source URL and license in `rules/yara/README.md` and `rules/ioc/README.md`), import script, refresh policy. Needs: P3.3.1, P3.3.2.
 - [ ] P3.5.10 Persistence rules, part 2: `ld.so.preload` and `LD_PRELOAD` in services, kernel module load, PAM and polkit, apt/dnf hooks, rc scripts, XDG autostart, udev rules, new users or groups, sudoers (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3, P2.3.3.
 - [ ] P3.5.11 Defense evasion rules: log and history tampering, timestomping, masquerading, direct `ld.so` exec, ptrace and `process_vm_writev`, stopping security tooling, eBPF loads by unexpected processes (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.3.1, P2.3.3, P2.3.5, P3.4.1.
 - [ ] P3.5.12 Discovery and lateral movement rules: recon bursts from non-interactive parents, port scanning, outbound SSH from non-SSH clients, SSH brute force against this host (each with scenario and test). Needs: P3.1.4, P2.2.1, P2.4.1.
@@ -185,7 +186,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [ ] P4.2.1 Kill and suspend (SIGSTOP or cgroup freeze) for a process or tree. Needs: P4.1.2.
 - [ ] P4.2.2 Quarantine vault: copy by descriptor across filesystems (`EXDEV`), unlink only if the path still names the same file, hardlink count recorded, exact restore with an optional allowlist entry. Needs: P4.1.2.
-- [ ] P4.2.3 Pre-execution block via fanotify `FAN_OPEN_EXEC_PERM` through the P2.1.7 responder (fail open); document the gaps (interpreter scripts, `ld.so <file>`, memfd exec). Acceptance: in protect mode a known-bad test file fails to exec; with the analysis path stalled, exec still completes. Needs: P4.1.2, P3.3.3.
+- [ ] P4.2.3 Pre-execution block via fanotify `FAN_OPEN_EXEC_PERM` through the P2.1.7 responder (fail open; cache misses per ADR-0013); document the gaps (interpreter scripts, `ld.so <file>`, memfd exec). Acceptance: in protect mode a known-bad test file fails to exec; with the analysis path stalled, exec still completes. Needs: P4.1.2, P3.3.3.
 
 ### P4.3 Network actions
 
@@ -205,7 +206,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P5.2 Outputs
 
 - [ ] P5.2.1 Alert output to journald and a JSON lines file. Needs: P3.2.1.
-- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON); email moves to v1 (P6.7.5). Needs: P5.2.1.
+- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) with likely secrets in command lines redacted by default; email moves to v1 (P6.7.5). Needs: P5.2.1.
 - [-] P5.2.3 Desktop notifications on GUI hosts. (dropped: moved to v1 as P6.7.6)
 
 ### P5.3 Install and run
@@ -231,7 +232,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P6.2 Supply chain
 
 - [ ] P6.2.1 Signed releases. Needs: P5.3.2.
-- [ ] P6.2.2 Rule-pack signing key rotation (downgrade protection ships in P6.7.3). Needs: P6.7.3.
+- [ ] P6.2.2 Rule-pack signing key rotation per ADR-0012 (at most two trusted keys during a rotation; downgrade protection ships in P6.7.3). Needs: P6.7.3.
 
 ### P6.3 Robustness
 
@@ -266,9 +267,9 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [ ] P6.7.1 Per-remote-IP traffic accounting per process (bytes and packets in and out). Needs: P2.2.1.
 - [ ] P6.7.2 DNS queries and answers per process; IP-to-domain cache. Attribute lookups to the requesting app, not the local resolver service (`systemd-resolved`); evaluate resolver uprobes; DNS over HTTPS is out of reach. Needs: P2.2.1.
-- [ ] P6.7.3 Automatic signed rule and signature updates: scheduled fetch, signature verification before parsing or deserializing, monotonic pack version (downgrade protection), atomic swap, ignore-mark flush, rollback on failure, `ctl update`. Update source and signing key per Q9. Needs: P3.5.6, P3.5.9, P2.1.6, P5.1.5.
+- [ ] P6.7.3 Automatic signed rule and signature updates: scheduled fetch, signature verification before parsing or deserializing, monotonic pack version (downgrade protection), atomic swap, ignore-mark flush, rollback on failure, `ctl update`. Source and signing per ADR-0012 (release assets, Ed25519 minisign signatures). Needs: P3.5.6, P3.5.9, P2.1.6, P5.1.5.
 - [ ] P6.7.4 Host isolation that keeps loopback, the allowlist and the operator's SSH access; auto-expiry; agent's own nftables table, re-applied after a flush; `ctl isolate` and `ctl unisolate`. Needs: P4.3.1, P2.4.2, P5.1.5.
-- [ ] P6.7.5 Email alert output. Needs: P5.2.1.
+- [ ] P6.7.5 Email alert output, with the same secret redaction as webhooks. Needs: P5.2.1.
 - [ ] P6.7.6 Desktop notifications on GUI hosts through a per-user session helper (the root daemon has no session bus). Needs: P5.2.1.
 - [ ] P6.7.7 Degraded-mode backends for kernels below the support floor (netlink proc connector, sock_diag polling, inotify) and coverage-gap report in `ctl status` (moved from P2.5.1). Needs: P1.4.3, P1.4.4.
 
@@ -277,7 +278,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P7.1 Network depth
 
 - [ ] P7.1.1 Packet metadata: TLS SNI, JA4, HTTP host. Needs: P2.2.1.
-- [ ] P7.1.2 Opt-in pcap ring for flagged flows. Needs: P7.1.1.
+- [ ] P7.1.2 Opt-in local pcap ring for flagged flows: size-capped, never sent to remote outputs. Needs: P7.1.1.
 - [ ] P7.1.3 Beaconing and DNS-tunneling detection. Needs: P6.7.1, P6.7.2.
 
 ### P7.2 Behavior depth
@@ -295,7 +296,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P7.4 Opt-in extras
 
-- [ ] P7.4.1 TLS plaintext via uprobes (opt-in; privacy review first; owner decision Q7). Needs: P7.1.1.
+- [-] P7.4.1 TLS plaintext via uprobes. (dropped: no TLS plaintext inspection, decided 2026-12-12, Q7)
 - [ ] P7.4.2 Rollback of protected directories via filesystem snapshots. Needs: P4.2.2.
 - [ ] P7.4.3 Threat-intel feed ingestion with license checks. Needs: P3.3.1.
 
