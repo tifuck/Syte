@@ -39,7 +39,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P0.1.12 Trademark and name-availability check for Syte (trademark registers, crates.io, distro package names, domains); research note; supersede ADR-0015's name if it fails. Needs: P0.1.11.
 - [x] P0.1.13 Always-on service and client model (ADR-0016): the agent runs as an installed system service from boot whether or not a client runs; `ctl`, the desktop app and the session helper only connect to it. → [task](tasks/P0.1.13.md) (done 2026-12-12)
 - [x] P0.1.14 One install for desktop users (ADR-0017): the single desktop download installs the app, the agent service and the session helper, and starts the service during install. → [task](tasks/P0.1.14.md) (done 2026-12-12)
-- [~] P0.1.15 Desktop uninstall asks whether to remove the agent service too (Q16, ADR-0017 note). → [task](tasks/P0.1.15.md)
+- [x] P0.1.15 Desktop uninstall asks whether to remove the agent service too (Q16, ADR-0017 note). → [task](tasks/P0.1.15.md) (done 2026-12-12)
 
 ### P0.2 Tooling
 
