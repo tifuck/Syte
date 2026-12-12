@@ -69,10 +69,11 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.2.2 Payload types: process, file, network, auth, kernel, alert. → [task](tasks/P1.2.2.md) (done 2026-12-12)
 - [x] P1.2.3 JSON lines encoding with schema version; control-socket message types; update OVERVIEW.md. → [task](tasks/P1.2.3.md) (done 2026-12-12)
 - [x] P1.2.4 Platform-neutral core types and boundaries: opaque file id and user id, provenance enum, sensor and response traits, so engine, response and store hold no Linux-only types; update OVERVIEW.md. Also: `as_str` and `ALL` for severity, confidence and category, and a typed accessor for an event's alert payload (the store repeats the names today; from P1.4.5). → [task](tasks/P1.2.4.md) (done 2026-12-12)
+- [ ] P1.2.5 Split the standard-stream kind `socket` into network and unix sockets in `StdioKind`, the startup snapshot and the rule format, for reverse-shell precision (RULES.md B.2, found in P3.1.1). Needs: P1.3.5, P3.1.1.
 
 ### P1.3 Process telemetry
 
-- [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Start-time rule is fixed in LINUX-SENSORS.md (P1.3.3): `group_leader->start_boottime` truncated to 10 ms ticks; `ts_mono_ns` clock still to decide. Needs: P1.1.2, P1.2.2.
+- [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Start-time rule is fixed in LINUX-SENSORS.md (P1.3.3): `group_leader->start_boottime` truncated to 10 ms ticks; `ts_mono_ns` clock still to decide. RULES.md B.2: report a has-terminal flag (an absent tty name is ambiguous). Needs: P1.1.2, P1.2.2.
 - [ ] P1.3.2 Fork and exit events. Needs: P1.3.1.
 - [x] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Process keys must match those of live events: same start-time clock and resolution as P1.3.1. → [task](tasks/P1.3.3.md) (done 2026-12-12)
 - [ ] P1.3.4 Process tree with lineage and exited-process retention. Live events win over snapshot records; a fork or exec for a key that already exited starts a new lifetime (from P1.3.3). Needs: P1.3.2, P1.3.3.
@@ -100,7 +101,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P2.1 File sensor
 
-- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). Needs: P1.4.2, P1.4.3.
+- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). RULES.md B.2: file-capability presence for `file.has_caps`. Needs: P1.4.2, P1.4.3.
 - [ ] P2.1.2 Attribute file events to process keys. Needs: P2.1.1, P1.3.4.
 - [ ] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). Needs: P1.4.1.
 - [ ] P2.1.4 Sensitive file reads filtered in kernel by eBPF on file open, matched by dentry and parent-directory inode (not the caller's path string) and refreshed when watched files are replaced by rename: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history, and cross-process `/proc/<pid>/mem`. Decide whether `/proc/<pid>/mem` opens carry the open mode (write means injection; from P1.2.2). Needs: P1.1.2.
@@ -110,7 +111,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P2.2 Network sensor
 
-- [ ] P2.2.1 Connection events per process: connect, accept, listen, close; TCP and UDP; IPv4 and IPv6. Needs: P1.1.2, P1.2.2.
+- [ ] P2.2.1 Connection events per process: connect, accept, listen, close; TCP and UDP; IPv4 and IPv6. RULES.md B.2: failed connection attempts carry an outcome (port-scan rule). Needs: P1.1.2, P1.2.2.
 - [-] P2.2.2 Per-remote-IP traffic accounting per process. (dropped: moved to v1 as P6.7.1)
 - [-] P2.2.3 DNS queries and answers per process. (dropped: moved to v1 as P6.7.2)
 - [ ] P2.2.4 Raw and packet sockets; promiscuous mode changes. Needs: P1.1.2.
@@ -122,7 +123,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P2.3.2 `memfd_create` and exec of memory or deleted files. Needs: P1.3.1.
 - [ ] P2.3.3 Module load, `bpf()` loads by other processes, kexec, mount. Needs: P1.1.2.
 - [ ] P2.3.4 Credential and capability changes. Needs: P1.3.1.
-- [ ] P2.3.5 Process rename telemetry: `prctl(PR_SET_NAME)` and `/proc/<pid>/comm` writes (masquerading signal). Decide whether a `comm` write by another process records the writer (from P1.2.2). Needs: P1.3.1.
+- [ ] P2.3.5 Process rename telemetry: `prctl(PR_SET_NAME)` and `/proc/<pid>/comm` writes (masquerading signal). Decide whether a `comm` write by another process records the writer (from P1.2.2). RULES.md B.2: a derived masquerading field comparing `comm` with the exe name. Needs: P1.3.1.
 
 ### P2.4 Auth and sessions
 
@@ -140,18 +141,19 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). → [task](tasks/P3.1.1.md) (done 2026-12-12)
 - [ ] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1.
-- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. Needs: P3.1.2, P1.3.4.
-- [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. Needs: P3.1.3.
+- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. Needs: P3.1.2, P1.3.4.
+- [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
+- [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
 
 ### P3.2 Alerts
 
-- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). Needs: P1.4.5.
+- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. Needs: P1.4.5.
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
 - [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). Needs: P3.2.1.
 
 ### P3.3 Content scanning
 
-- [ ] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity. Needs: P1.4.2.
+- [ ] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity. RULES.md B.2: IP IOC lists for `net.remote.ioc`, needed by P3.5.5. Needs: P1.4.2.
 - [ ] P3.3.2 YARA-X scanning engine (yara-x 1.19.0 or later) and on-demand `ctl scan`, targeting executables, scripts and libraries, skipping large media, with size and time limits and measured memory. Needs: P1.4.4, P1.4.5.
 - [ ] P3.3.3 Scan on write-close and on exec (SHA-256 IOC and YARA-X); clean verdicts set ignore marks on the permission group. Needs: P3.3.1, P3.3.2, P2.1.1, P2.1.6, P2.1.7.
 - [ ] P3.3.4 Scan profiles: quick (persistence locations, running binaries, `/tmp`, `/dev/shm`, Downloads), full, and custom. Needs: P3.3.2.
@@ -160,17 +162,17 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.4 Integrity
 
-- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). Needs: P2.1.2, P2.1.3, P1.4.5.
+- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). Needs: P2.1.2, P2.1.3, P1.4.5.
 - [ ] P3.4.2 Metadata-first scheduled verification (compare size, mode, owner, mtime, ctime; hash only on change); classes sensitive, system, custom. Needs: P3.4.1.
-- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. Needs: P3.4.1.
+- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. RULES.md B.2: expose `process.pkg_transaction` per process, not only to FIM. Needs: P3.4.1.
 
 ### P3.5 Rule pack v1 (catalog in DETECTION.md; each rule with a scenario and a test)
 
-- [ ] P3.5.1 Execution rules: reverse shells and socket one-liners, download-and-exec, exec from temp dirs, fileless memfd or deleted-file exec, web servers spawning shells, encoded or obfuscated command lines (each with scenario and test). Needs: P3.1.4, P3.6.3, P2.1.2, P2.2.1, P2.3.2.
+- [ ] P3.5.1 Execution rules: reverse shells and socket one-liners, download-and-exec, exec from temp dirs, fileless memfd or deleted-file exec, web servers spawning shells, encoded or obfuscated command lines (each with scenario and test). RULES.md B.3: `curl | sh` needs unordered steps or pipe-peer telemetry. Needs: P3.1.4, P3.6.3, P2.1.2, P2.2.1, P2.3.2.
 - [ ] P3.5.2 Persistence rules, part 1: cron, anacron, at, logrotate; systemd units, timers and generators; shell startup, `/etc/environment`, motd; SSH authorized keys and config (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3.
 - [ ] P3.5.3 Privilege escalation rules: new SUID/SGID or file capability, unexpected uid 0, unusual writes to `/etc/passwd` or `/etc/shadow` (each with scenario and test). File-capability presence is not in `FileMeta` yet (from P1.2.2). Needs: P3.1.4, P2.1.2, P2.3.4, P3.4.1.
 - [ ] P3.5.4 Credential access and data-stealer rules: reads of `/etc/shadow`, SSH keys, cloud and Kubernetes credentials, browser, wallet, password-manager, GPG and history files, `/proc/<pid>/mem` (each with scenario and test). Needs: P3.1.4, P2.1.4.
-- [ ] P3.5.5 Command and control, exfiltration and impact rules: IOC IPs, raw and packet sockets, promiscuous interfaces, mass deletion in configured data directories (each with scenario and test); DNS, volume and miner rules follow in P6.6.7. Needs: P3.1.4, P2.1.2, P2.2.1, P2.2.4, P3.3.1.
+- [ ] P3.5.5 Command and control, exfiltration and impact rules: IOC IPs, raw and packet sockets, promiscuous interfaces, mass deletion in configured data directories (each with scenario and test); DNS, volume and miner rules follow in P6.6.7. RULES.md B.3: mass deletion in operator-configured directories: local rule template or a FIM-class field. Needs: P3.1.4, P2.1.2, P2.2.1, P2.2.4, P3.3.1.
 - [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. Needs: P3.1.2.
 - [-] P3.5.7 Automatic signed rule and signature updates. (dropped: moved to v1 as P6.7.3, with downgrade protection)
 - [ ] P3.5.8 PATH and library hijacking rules: shadowing system commands, PATH edits in shell startup/`/etc/environment`/sudo `secure_path`, writable dirs in root PATH, `LD_PRELOAD`/`LD_LIBRARY_PATH` to writable dirs (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3.
@@ -182,7 +184,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P3.6 Provenance and lightweight anomaly
 
 - [ ] P3.6.1 First-seen tracking: new binary run on host, new parent-child pair, new network destination for a process, SSH login from a new IP or user, first sudo by a user. Fixes how each first-seen kind encodes subject and object in the store (from P1.4.5). Needs: P1.4.5, P1.3.4, P2.2.1, P2.4.1.
-- [ ] P3.6.2 Binary provenance: packaged and unmodified (dpkg/rpm) versus unknown, recently written or in a user-writable directory. Needs: P3.4.3.
+- [ ] P3.6.2 Binary provenance: packaged and unmodified (dpkg/rpm) versus unknown, recently written or in a user-writable directory. RULES.md B.2: a user-writable-directory signal for the PATH and LD_PRELOAD rules. Needs: P3.4.3.
 - [ ] P3.6.3 Suspicious command-line analyzer: base64/hex blobs, encoded payloads and high-entropy arguments. Needs: P3.1.3.
 
 ## P4 Response
