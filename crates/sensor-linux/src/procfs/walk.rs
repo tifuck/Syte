@@ -8,7 +8,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{Exec, FileId, PathText, ProcessKey, ProcessSnapshot, Protocol};
+use antimalware_common::{
+    Exec, FileId, PathText, ProcessKey, ProcessSnapshot, Protocol, Stdio, StdioKind,
+};
 
 use super::limits::{
     CGROUP_MAX_BYTES, CMDLINE_MAX_BYTES, FDS_MAX, PROCESSES_MAX, SOCKETS_MAX, STAT_MAX_BYTES,
@@ -17,6 +19,7 @@ use super::limits::{
 use super::maps::{self, Mapping};
 use super::net::{self, NetEntry, SocketRecord};
 use super::parse::{self, DELETED_SUFFIX, Stat};
+use super::stdio::{self, FdLink};
 
 /// What one walk over `/proc` found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,8 +59,14 @@ pub struct ProcessRecord {
     /// ` (deleted)` suffix; `exe.fileless` in [`ProcessRecord::exec`] says
     /// whether the file is really gone.
     pub snapshot: ProcessSnapshot,
-    /// Command line, working directory, fileless flag and capabilities.
-    /// `env` and `stdio` are not read (`None`).
+    /// Command line, working directory, fileless flag, capabilities and
+    /// standard streams. `env` is not read (`None`).
+    ///
+    /// `stdio` is set only when descriptors 0, 1 and 2 were all classified
+    /// (a closed one is [`StdioKind::Closed`]); it is `None` for kernel
+    /// threads, for processes that were exiting (zombies included) at either
+    /// `stat` read, and when a descriptor could not be read or classified
+    /// ([`Counters::stdio_denied`], [`Counters::stdio_unknown`]).
     pub exec: Exec,
     /// Whether this is a kernel thread (`PF_KTHREAD`): no exe, empty
     /// command line, normally a child of `kthreadd` (pid 2).
@@ -130,6 +139,17 @@ pub struct Counters {
     pub net_lines_skipped: u64,
     /// `/proc/net` tables not read to the end (line cap or read error).
     pub net_tables_cut: u64,
+    /// Standard descriptors (0, 1, 2) reported as closed, over all records
+    /// with `stdio`.
+    pub stdio_closed: u64,
+    /// Records without `stdio` because `fd`, a standard descriptor's link or
+    /// its file was not readable. Expected for other users' processes when
+    /// the agent is not root.
+    pub stdio_denied: u64,
+    /// Records without `stdio` for another reason: link text the kernel
+    /// does not write, a failed read or `stat`, or an `fd` listing that was
+    /// cut or failed part-way.
+    pub stdio_unknown: u64,
 }
 
 /// Walks `proc_root` (normally `/proc`) once and returns every process that
@@ -278,6 +298,42 @@ fn net_tables(
     rows
 }
 
+/// What [`Reader::fds`] found for one standard descriptor.
+#[derive(Debug, Clone, Default)]
+enum Standard {
+    /// Not in the listing.
+    #[default]
+    Unlisted,
+    /// Listed, with this link text.
+    Link(Vec<u8>),
+    /// Listed, but closed before its link was read.
+    Closed,
+    /// Not readable (`EACCES`, `EPERM`).
+    Denied,
+    /// Not read for another reason.
+    Failed,
+}
+
+/// What [`Reader::fds`] found in `fd`.
+struct Fds {
+    /// Socket inodes, distinct, in the order found.
+    sockets: Vec<u64>,
+    /// Descriptors 0, 1 and 2.
+    standard: [Standard; 3],
+    /// Whether every entry was listed and looked at, so that a standard
+    /// descriptor not listed is closed.
+    complete: bool,
+}
+
+/// Why a process has no `stdio`.
+#[derive(Debug, Clone, Copy)]
+enum Gap {
+    /// A descriptor or `fd` was not readable.
+    Denied,
+    /// Any other reason.
+    Unknown,
+}
+
 /// Why a process has no record.
 enum Skip {
     Exited,
@@ -351,7 +407,13 @@ impl Reader<'_> {
         let cwd = self.link("cwd");
         let cgroup_id = cgroup_root.and_then(|root| self.cgroup_id(root));
         let maps = self.maps();
-        let sockets = self.socket_inodes();
+        let Fds {
+            sockets,
+            standard,
+            complete,
+        } = self.fds();
+        let stdio = (!stat.kernel_thread && !stat.exiting && stat.state != b'Z')
+            .then(|| self.stdio(standard, complete, stat.tty_nr));
 
         let again = self.stat().map_err(|skip| match skip {
             Skip::Exited | Skip::Malformed => Skip::Exited,
@@ -360,6 +422,27 @@ impl Reader<'_> {
         if again.start_ticks != stat.start_ticks {
             return Err(Skip::Reused);
         }
+        let stdio = match stdio {
+            // Exited during the read: its files may be gone.
+            _ if again.exiting || again.state == b'Z' => None,
+            Some(Ok(stdio)) => {
+                let closed = [stdio.stdin, stdio.stdout, stdio.stderr]
+                    .into_iter()
+                    .filter(|&kind| kind == StdioKind::Closed)
+                    .count();
+                self.counters.stdio_closed += u64::try_from(closed).unwrap_or(u64::MAX);
+                Some(stdio)
+            }
+            Some(Err(Gap::Denied)) => {
+                self.counters.stdio_denied += 1;
+                None
+            }
+            Some(Err(Gap::Unknown)) => {
+                self.counters.stdio_unknown += 1;
+                None
+            }
+            None => None,
+        };
 
         let record = ProcessRecord {
             key: ProcessKey::new(pid, start_ns),
@@ -377,7 +460,7 @@ impl Reader<'_> {
                 argv,
                 cwd: cwd.as_deref().map(PathText::from_bytes),
                 env: None,
-                stdio: None,
+                stdio,
                 fileless,
                 caps: status.and_then(|s| s.caps),
             },
@@ -468,46 +551,146 @@ impl Reader<'_> {
         maps
     }
 
-    /// The distinct socket inodes among the open files in `fd`, looking at
-    /// most at [`FDS_MAX`] entries and keeping at most [`SOCKETS_MAX`].
-    fn socket_inodes(&mut self) -> Vec<u64> {
-        let Some(entries) = fs::read_dir(self.dir.join("fd"))
-            .map_err(|e| self.note(&e))
-            .ok()
-        else {
-            return Vec::new();
+    /// The open files in `fd`, looking at most at [`FDS_MAX`] entries: the
+    /// distinct socket inodes (at most [`SOCKETS_MAX`]) and what was found
+    /// for descriptors 0, 1 and 2. One pass, one `readlink` per entry.
+    fn fds(&mut self) -> Fds {
+        let entries = match fs::read_dir(self.dir.join("fd")) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.note(&e);
+                let found = match failure(&e) {
+                    Failure::Denied => Standard::Denied,
+                    Failure::Gone | Failure::Other => Standard::Failed,
+                };
+                return Fds {
+                    sockets: Vec::new(),
+                    standard: [found.clone(), found.clone(), found],
+                    complete: false,
+                };
+            }
         };
-        let mut inodes = Vec::new();
+        let mut fds = Fds {
+            sockets: Vec::new(),
+            standard: Default::default(),
+            complete: true,
+        };
         let mut seen = HashSet::new();
         for (count, entry) in entries.enumerate() {
             if count == FDS_MAX {
                 self.counters.fds_cut += 1;
+                fds.complete = false;
                 break;
             }
             let Ok(entry) = entry else {
+                fds.complete = false;
                 continue;
+            };
+            let standard = match entry.file_name().as_bytes() {
+                b"0" => fds.standard.get_mut(0),
+                b"1" => fds.standard.get_mut(1),
+                b"2" => fds.standard.get_mut(2),
+                _ => None,
             };
             // An fd closed since the listing is gone: not counted.
             let target = match fs::read_link(entry.path()) {
                 Ok(target) => target.into_os_string().into_vec(),
                 Err(e) => {
                     self.note(&e);
+                    if let Some(found) = standard {
+                        *found = match failure(&e) {
+                            Failure::Gone => Standard::Closed,
+                            Failure::Denied => Standard::Denied,
+                            Failure::Other => Standard::Failed,
+                        };
+                    }
                     continue;
                 }
             };
+            if let Some(found) = standard {
+                *found = Standard::Link(target.clone());
+            }
             let Some(inode) = net::parse_socket_link(&target) else {
                 continue;
             };
             if !seen.insert(inode) {
                 continue;
             }
-            if inodes.len() == SOCKETS_MAX {
+            if fds.sockets.len() == SOCKETS_MAX {
                 self.counters.sockets_cut += 1;
+                fds.complete = false;
                 break;
             }
-            inodes.push(inode);
+            fds.sockets.push(inode);
         }
-        inodes
+        fds
+    }
+
+    /// The kinds of descriptors 0, 1 and 2 (all three, or why not), given
+    /// what [`Reader::fds`] found and the controlling terminal from `stat`.
+    fn stdio(
+        &mut self,
+        standard: [Standard; 3],
+        complete: bool,
+        tty_nr: u32,
+    ) -> Result<Stdio, Gap> {
+        let mut kinds = [StdioKind::Closed; 3];
+        let mut gap = None;
+        for (fd, (found, kind)) in standard.into_iter().zip(&mut kinds).enumerate() {
+            match self.standard_kind(fd, found, complete, tty_nr) {
+                Ok(found) => *kind = found,
+                Err(Gap::Denied) => gap = Some(Gap::Denied),
+                Err(Gap::Unknown) => {
+                    gap.get_or_insert(Gap::Unknown);
+                }
+            }
+        }
+        if let Some(gap) = gap {
+            return Err(gap);
+        }
+        let [stdin, stdout, stderr] = kinds;
+        Ok(Stdio {
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// The kind of standard descriptor `fd`. Not listed in a complete
+    /// listing, or gone when read, means closed. A path is classified by the
+    /// type of the open file, from a `stat` through the `fd` link.
+    fn standard_kind(
+        &mut self,
+        fd: usize,
+        found: Standard,
+        complete: bool,
+        tty_nr: u32,
+    ) -> Result<StdioKind, Gap> {
+        let text = match found {
+            Standard::Unlisted if complete => return Ok(StdioKind::Closed),
+            Standard::Closed => return Ok(StdioKind::Closed),
+            Standard::Denied => return Err(Gap::Denied),
+            Standard::Unlisted | Standard::Failed => return Err(Gap::Unknown),
+            Standard::Link(text) => text,
+        };
+        match stdio::parse_fd_link(&text) {
+            Some(FdLink::Kind(kind)) => Ok(kind),
+            Some(FdLink::Path) => match fs::metadata(self.dir.join("fd").join(fd.to_string())) {
+                Ok(meta) => Ok(stdio::path_kind(&text, meta.mode(), meta.rdev(), tty_nr)),
+                Err(e) => {
+                    self.note(&e);
+                    match failure(&e) {
+                        Failure::Gone => Ok(StdioKind::Closed),
+                        Failure::Denied => Err(Gap::Denied),
+                        Failure::Other => Err(Gap::Unknown),
+                    }
+                }
+            },
+            None => {
+                self.counters.files_malformed += 1;
+                Err(Gap::Unknown)
+            }
+        }
     }
 
     /// The cgroup id: the inode number of the process's cgroup v2 directory
@@ -789,6 +972,157 @@ mod tests {
         assert!(socket.listening);
         let c = snapshot.counters;
         assert_eq!((c.sockets_unmatched, c.net_lines_skipped), (1, 0), "{c:?}");
+    }
+
+    fn stdio(stdin: StdioKind, stdout: StdioKind, stderr: StdioKind) -> Option<Stdio> {
+        Some(Stdio {
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// A process with `fd/<n>` pointing at each `(n, target)`.
+    fn with_fds(tree: &ProcTree, pid: u32, fds: &[(&str, &Path)]) -> PathBuf {
+        let dir = tree.process(pid, 0, 5);
+        fs::create_dir_all(dir.join("fd")).unwrap();
+        for (fd, target) in fds {
+            tree.link(&dir.join("fd"), fd, target);
+        }
+        dir
+    }
+
+    #[test]
+    fn standard_streams_are_classified() {
+        use StdioKind::{Closed, File, Other, Pipe, Socket, Tty};
+
+        let tree = ProcTree::new();
+        let shell = [
+            ("0", Path::new("socket:[41]")),
+            ("1", Path::new("socket:[41]")),
+            ("2", Path::new("socket:[41]")),
+        ];
+        with_fds(&tree, 70, &shell);
+        // A real file named like a socket: its link text is a path.
+        let fake = tree.root.join("socket:[41]");
+        fs::write(&fake, b"x").unwrap();
+        with_fds(
+            &tree,
+            71,
+            &[
+                ("0", Path::new("pipe:[5]")),
+                ("1", &fake),
+                ("2", Path::new("/dev/null")),
+                ("3", Path::new("anon_inode:[eventpoll]")),
+            ],
+        );
+        // Stderr closed; stdout an anonymous inode; stdin a terminal.
+        with_fds(
+            &tree,
+            72,
+            &[
+                ("0", Path::new("/dev/tty")),
+                ("1", Path::new("anon_inode:[eventfd]")),
+                ("5", Path::new("socket:[9]")),
+            ],
+        );
+        // A path whose file is gone when stated: closed since its link
+        // was read.
+        with_fds(
+            &tree,
+            73,
+            &[
+                ("0", Path::new("/nonexistent/x")),
+                ("1", Path::new("pipe:[1]")),
+                ("2", Path::new("pipe:[1]")),
+            ],
+        );
+        // Kernel threads have none.
+        let kthread = with_fds(&tree, 74, &shell);
+        fs::write(
+            kthread.join("stat"),
+            String::from_utf8(stat_line(74, b"kworker", 2, 5))
+                .unwrap()
+                .replace(" 4194560 ", " 2129984 "),
+        )
+        .unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        assert_eq!(
+            record(&snapshot, 70).exec.stdio,
+            stdio(Socket, Socket, Socket)
+        );
+        assert_eq!(record(&snapshot, 71).exec.stdio, stdio(Pipe, File, Other));
+        assert_eq!(record(&snapshot, 72).exec.stdio, stdio(Tty, Other, Closed));
+        assert_eq!(record(&snapshot, 73).exec.stdio, stdio(Closed, Pipe, Pipe));
+        let kthread = record(&snapshot, 74);
+        assert!(kthread.kernel_thread);
+        assert_eq!(kthread.exec.stdio, None);
+        let c = snapshot.counters;
+        assert_eq!(
+            (c.stdio_closed, c.stdio_denied, c.stdio_unknown),
+            (2, 0, 0),
+            "{c:?}"
+        );
+        assert_eq!(
+            c.files_denied + c.files_failed + c.files_malformed,
+            0,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn unclassified_standard_streams_leave_stdio_empty() {
+        let tree = ProcTree::new();
+        // No fd directory (the process exited, or a broken tree).
+        tree.process(80, 0, 5);
+        // Link text the kernel never writes.
+        with_fds(
+            &tree,
+            81,
+            &[
+                ("0", Path::new("socket:[x]")),
+                ("1", Path::new("pipe:[1]")),
+                ("2", Path::new("pipe:[1]")),
+            ],
+        );
+        // Exits during the read: its files may already be gone.
+        with_fds(&tree, 82, &[]);
+        let root = tree.root.clone();
+        let snapshot = walk_with(&tree.root, &mut |pid| {
+            if pid == 82 {
+                let exiting = String::from_utf8(stat_line(82, b"tool", 0, 5))
+                    .unwrap()
+                    .replace(" 4194560 ", " 4194564 ");
+                fs::write(root.join("82/stat"), exiting).unwrap();
+            }
+        })
+        .unwrap();
+        for pid in [80, 81, 82] {
+            assert_eq!(record(&snapshot, pid).exec.stdio, None, "{pid}");
+        }
+        let c = snapshot.counters;
+        assert_eq!(
+            (c.stdio_closed, c.stdio_denied, c.stdio_unknown),
+            (0, 0, 2),
+            "{c:?}"
+        );
+        assert_eq!(c.files_malformed, 1, "{c:?}");
+    }
+
+    #[test]
+    fn unreadable_standard_streams_are_counted() {
+        if is_root() {
+            return;
+        }
+        let tree = ProcTree::new();
+        let locked = with_fds(&tree, 90, &[("0", Path::new("pipe:[1]"))]);
+        fs::set_permissions(locked.join("fd"), fs::Permissions::from_mode(0o000)).unwrap();
+        let snapshot = walk(&tree.root).unwrap();
+        assert_eq!(record(&snapshot, 90).exec.stdio, None);
+        let c = snapshot.counters;
+        assert_eq!((c.stdio_denied, c.stdio_unknown), (1, 0), "{c:?}");
+        assert_eq!(c.files_denied, 1, "{c:?}");
     }
 
     #[test]

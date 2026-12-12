@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-antimalware-common = { path = "../common" }
+antimalware-common.workspace = true
 
 [lints]
 workspace = true

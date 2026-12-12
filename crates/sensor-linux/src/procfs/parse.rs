@@ -42,6 +42,10 @@ impl fmt::Display for Malformed {
 
 impl std::error::Error for Malformed {}
 
+/// `PF_EXITING` in `task->flags` (include/linux/sched.h): the process is
+/// exiting; set before its open files are released.
+const PF_EXITING: u64 = 0x0000_0004;
+
 /// `PF_KTHREAD` in `task->flags` (include/linux/sched.h): a kernel thread.
 const PF_KTHREAD: u64 = 0x0020_0000;
 
@@ -66,6 +70,9 @@ pub struct Stat {
     pub tty_nr: u32,
     /// Whether field 9 (`flags`) has `PF_KTHREAD`.
     pub kernel_thread: bool,
+    /// Whether field 9 (`flags`) has `PF_EXITING`: the process is exiting
+    /// (zombies included) and its open files may already be gone.
+    pub exiting: bool,
     /// Field 22, the start time in clock ticks since boot.
     pub start_ticks: u64,
 }
@@ -136,6 +143,7 @@ pub fn parse_stat(input: &[u8]) -> Result<Stat, Malformed> {
         session: u32::try_from(session).ok(),
         tty_nr: tty_nr.cast_unsigned(),
         kernel_thread: flags & PF_KTHREAD != 0,
+        exiting: flags & PF_EXITING != 0,
         start_ticks,
     })
 }
@@ -568,6 +576,7 @@ mod tests {
         assert_eq!(stat.session, Some(100));
         assert_eq!(stat.tty_nr, 34816);
         assert!(!stat.kernel_thread);
+        assert!(!stat.exiting);
         assert_eq!(stat.start_ticks, 123_456);
         assert_eq!(stat.start_ns(), Some(1_234_560_000_000));
     }
@@ -603,12 +612,17 @@ mod tests {
                      18446744073709551615 0 0 0 0 0 0 0 2147483647 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
         let stat = parse_stat(line).unwrap();
         assert!(stat.kernel_thread);
+        assert!(!stat.exiting);
         assert_eq!(stat.ppid, None);
         assert_eq!(stat.session, Some(0));
         assert_eq!(stat.tty_nr, 0);
         // An exiting process reports ppid 0 and sid -1.
         let stat = parse_stat(&stat_line(5, b"x", 0, 1)).unwrap();
         assert_eq!(stat.ppid, None);
+        let line = String::from_utf8(stat_line(5, b"x", 0, 1))
+            .unwrap()
+            .replace(" 4194560 ", " 4194564 ");
+        assert!(parse_stat(line.as_bytes()).unwrap().exiting);
         let mut line = stat_line(5, b"x", -1, 1);
         line = String::from_utf8(line)
             .unwrap()

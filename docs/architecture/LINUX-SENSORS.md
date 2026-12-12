@@ -147,12 +147,15 @@ walk panic or allocate without bound.
   thread flag, zombie), `status` (the eight POSIX ids, capability sets),
   `cmdline` (bounded `Argv`, truncation flagged), `exe` and `cwd`
   (readlink), the exe `FileId` (stat through `/proc/<pid>/exe`, works for
-  deleted files), `cgroup` (v2 id), `maps`, `fd`. Threads (`task/`) are not
-  walked: `/proc` lists one entry per process.
-- **Consistency.** `stat` is read first and last; if the second read fails
-  or shows another start time, the record is dropped and counted (`exited`,
-  `reused`). An exec during the read can still mix old and new fields
-  under the same key; the live exec event for that key corrects them.
+  deleted files), `cgroup` (v2 id), `maps`, `fd` (sockets and standard
+  streams). Threads (`task/`) are not walked: `/proc` lists one entry per
+  process.
+- **Consistency.** `stat` is read first and last, with every other read of
+  the process (the standard-stream stats included) between them; if the
+  second read fails or shows another start time, the record is dropped
+  and counted (`exited`, `reused`). An exec during the read can still mix
+  old and new fields under the same key; the live exec event for that key
+  corrects them.
 - **Parent.** The parent key is the parent pid plus the parent's start time
   from the same walk, only if the parent started no later than the child.
   Otherwise none (counted). `stat` gives `real_parent`, so an orphan shows
@@ -179,8 +182,40 @@ walk panic or allocate without bound.
 - **Tty.** Named only where the kernel fixes the name: `pts/<n>` (136:n),
   `tty<n>` and `ttyS<n>` (major 4). Other terminals are left empty.
 - **Not in `/proc`.** Login origin (P2.4.2), container (P2.5.2), argv as
-  executed (a process can rewrite its `cmdline`), environment and stdio
-  (not read).
+  executed (a process can rewrite its `cmdline`). The environment is in
+  `/proc` but not read: `Exec.env` stays empty.
+- **Standard streams (P1.3.5).** `Exec.stdio` from descriptors 0, 1 and
+  2, taken in the same pass over `fd` that finds sockets. The kernel writes
+  the link text with `d_path`
+  ([fs/d_path.c](https://github.com/torvalds/linux/blob/master/fs/d_path.c)):
+  objects of the unmounted pseudo filesystems get a generated name
+  (`socket:[<inode>]`, `pipe:[<inode>]`, `anon_inode:<type>`,
+  `net:[<n>]`;
+  [proc_pid_fd(5)](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)),
+  at most `NAME_MAX` bytes; every other file gets its path from the root,
+  which always starts with `/` (plus ` (deleted)` when unlinked). A file
+  named `socket:[1]` therefore shows as `/<dir>/socket:[1]` and cannot
+  pass for a socket. Sockets and pipes are classified from the text,
+  `anon_inode` and other names are `other`, and text of any other form is
+  malformed. A path does not say whether the file is regular, a FIFO or a
+  device, so the walk stats it through the `fd` link (at most three stats
+  per process): a FIFO is `pipe`, a regular file `file`, a character
+  device `tty` when its major is a terminal's (3, 4, 136 to 143, 5:0,
+  5:1), when it is the controlling terminal from `stat` (any name, as in
+  containers), or when its name is `/dev/pts/<n>`, `/dev/tty*` or
+  `/dev/console`; anything else (`/dev/null`, directories) is `other`.
+  On a development host the unprivileged live walk of 590 processes took
+  about 180 ms with these stats, against about 175 ms before.
+- **Stdio gaps.** `Stdio` has no unknown kind, so it is filled only when
+  all three descriptors are known. A descriptor missing from a complete
+  listing, or gone when read, is `closed` (`stdio_closed`). An unreadable
+  `fd` or descriptor (`stdio_denied`), malformed text, a failed stat or a
+  cut listing (`stdio_unknown`) leave the field empty. Kernel threads and
+  processes exiting at either `stat` read (`PF_EXITING`, zombies
+  included, whose files may already be released) get none. A descriptor
+  replaced between its `readlink` and its stat can be misread. The stat
+  reaches the open file, so on a hung network filesystem it can block, as
+  the exe stat can.
 - **Mappings.** Distinct executable mappings per process: files (path,
   `FileId`, ` (deleted)` marker), memfd, anonymous executable memory, and
   named regions (`[vdso]`, `[anon:<name>]`). Non-executable mappings are
@@ -200,7 +235,7 @@ walk panic or allocate without bound.
   connections of unknown direction; no new event kind is defined.
 - **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
   `fd` give `EACCES`; the record keeps what was readable and the
-  `files_denied` counter shows the gap.
+  `files_denied` and `stdio_denied` counters show the gap.
 - **Use.** Start the live sensors before the walk, then apply each record
   only for keys no live event has described yet: live data wins.
 
