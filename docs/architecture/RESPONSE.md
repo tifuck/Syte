@@ -24,6 +24,11 @@ Process-tree risk scoring (P6.6.1) escalates *inspection* (deeper scans,
 later memory scan or packet capture) automatically even in `audit` mode; it
 does not bypass the enforcement checks above.
 
+With pre-execution blocking in `protect` mode, a file never seen before has no
+cached verdict. Whether the responder allows it at once and scans in the
+background, or waits a short budget for a hash and IOC check, is owner
+question Q13.
+
 ## Actions
 
 | Action | Mechanism | Reversible |
@@ -60,7 +65,15 @@ Never quarantine files owned by an installed package without `--force`
 - Entry: content stored with all permissions removed (optionally encrypted),
   plus metadata (original path, owner, group, mode, xattrs, timestamps,
   hashes, detection that caused it, time).
+- Move: open the file, copy it by descriptor into the vault (usually another
+  filesystem, where `rename` fails with `EXDEV`), `fsync`, then unlink the
+  original only if its path still points to the same file identity.
+- Hardlinks: a file with more than one link stays reachable through the
+  others; the agent records and reports the link count, and protect mode also
+  blocks its execution (P4.2.3).
 - Restore puts back content and all metadata exactly, then rescans.
+  `ctl quarantine restore --allowlist` adds an allowlist entry first, so a
+  false positive is not quarantined again.
 - Retention configurable; deletion audited.
 
 ## Host isolation (v1, P6.7.4)
@@ -76,8 +89,13 @@ Never quarantine files owned by an installed package without `--force`
 IP blocks (P4.3.1) and isolation (P6.7.4) live in the agent's own nftables
 table and never edit rules owned by firewalld, ufw or Docker. A drop in any
 nftables table is final, so blocks and isolation hold alongside other
-tables; an accept in our table cannot override another table's drop. Test on
-hosts running each of them.
+tables; an accept in our table cannot override another table's drop. The
+table hooks `input`, `output` and `forward` (container traffic passes
+`forward`). A service reload or admin script can flush the whole ruleset, so
+the agent watches nftables change notifications over netlink (as `nft
+monitor` does), re-applies active blocks and isolation, and alerts on
+unexpected removal [T1562.004]. Test on hosts running firewalld, ufw and
+Docker.
 
 ## Safety
 

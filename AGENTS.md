@@ -43,7 +43,7 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 │   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf, GPL-compatible license)
 │   ├── engine/               detection: process tree, rules, IOC, YARA-X, FIM, scoring
 │   ├── response/             actions: kill, suspend, quarantine, block, isolate
-│   ├── store/                local SQLite store: alerts with context, FIM baseline, quarantine index
+│   ├── store/                local SQLite store: alerts, FIM baseline, first-seen, scan history, quarantine, allowlists, action audit
 │   ├── agent/                daemon binary: sensors -> engine -> response -> store -> outputs
 │   └── ctl/                  admin CLI, talks to the agent over a unix socket
 ├── rules/                    detection content (data, not code)
@@ -337,7 +337,8 @@ script and pre-commit hook replace this command in P0.2.2.
 ## 9. Engineering rules
 
 - **Languages** (ADR-0001, ADR-0007): Rust (stable) for all userspace code;
-  Rust (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002); Swift for the
+  Rust (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002; CO-RE field
+  reads may need C, owner question Q11); Swift for the
   macOS sensor (P9). POSIX shell only for small dev scripts. Another
   language needs an ADR.
 - **Dependencies**: prefer std and crates already in use. A new crate must be

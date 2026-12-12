@@ -84,8 +84,10 @@ Priority order confirmed by owner (2026-12-12, Q3):
      - Full feature set: kernel 5.10+ with BTF (`CONFIG_DEBUG_INFO_BTF=y`).
        Covers Ubuntu 22.04+, Debian 11+, RHEL/Rocky/Alma 9+, current Fedora,
        Arch, openSUSE Leap 15.6+ and Tumbleweed.
-     - Degraded mode on older kernels: fanotify, netlink proc connector,
-       procfs, optional audit (see `architecture/LINUX-SENSORS.md`).
+     - Degraded mode on older kernels (v1, P6.7.7): fanotify, netlink proc
+       connector, procfs, optional audit (see `architecture/LINUX-SENSORS.md`).
+     - Init system: systemd assumed (watchdog, journald, resource limits);
+       non-systemd hosts are owner question Q12.
      - CPU architectures: x86_64 and aarch64.
 2. **Windows second** (phase P8): user-mode ETW sensor first; kernel drivers
    (minifilter, WFP, ELAM) require Microsoft WHQL signing later.
@@ -119,8 +121,8 @@ Research basis:
   other processes, credential and capability changes, `mount`, `kexec`.
 - MVP: login and privilege events: SSH logins (success and failure), sudo, su,
   correlated with the processes each session starts.
-- MVP: container awareness (cgroup to container id and runtime) and degraded
-  mode on older kernels.
+- MVP: container awareness (cgroup to container id and runtime).
+- v1: degraded mode on kernels below the support floor (P6.7.7).
 - v1: per-remote-IP traffic accounting per process (bytes and packets in/out).
 - v1: DNS queries and answers per process, attributed to the requesting app
   rather than the local resolver service, with an IP-to-domain cache.
@@ -206,18 +208,19 @@ Research basis:
 - v1: host isolation keeping loopback, allowlist and active operator SSH
   access; auto-expiry unless confirmed.
 - Later: BPF LSM enforcement where enabled (closes the pre-exec gaps);
-  snapshot-based rollback of
-  protected directories.
+  snapshot-based rollback of protected directories.
 
 ### 5.4 Operations
 
 - MVP: `ctl` CLI: status, alerts, scans (quick/full/custom), scan history and
-  summary reports (`ctl report`), quarantine, rules, allowlist, mode,
-  live event tail, process tree view. `ctl update` comes with automatic
+  summary reports (`ctl report`), quarantine, rules, allowlist, mode, resume,
+  unblock, config check, live event tail, process tree view. Read-only
+  commands for an admin group; changes for root only. `ctl update` comes with automatic
   updates in v1.
 - MVP: first-run onboarding: initial scan of running binaries and quick paths,
   FIM baseline creation, audit learning window.
-- MVP: systemd service with resource limits and watchdog.
+- MVP: systemd service with resource limits (`MemoryHigh` throttle under a
+  higher `MemoryMax`), watchdog, and reload on SIGHUP.
 - MVP: alert outputs: journald, JSON lines file for SIEM ingestion, webhooks
   (Discord, Slack, ntfy, generic JSON).
 - v1: email; desktop notifications on GUI hosts through a per-user session
@@ -228,7 +231,9 @@ Research basis:
 
 ### 5.5 Self-protection (v1)
 
-- Protect the agent's binary, config, rules and state from modification.
+- Protect the agent's binary, config, rules and state from modification with
+  BPF LSM hooks where the kernel enables them (fanotify cannot block writes,
+  unlinks or renames); elsewhere, FIM tamper alerts and MAC policy guidance.
 - Alert on stop or tamper attempts; send a last-gasp alert to configured
   remote outputs first.
 - Passphrase required to disable protection locally.
@@ -251,7 +256,8 @@ socket. Details:
 ## 7. Tech stack
 
 - Rust (stable) for the agent and CLI: ADR-0001.
-- eBPF in Rust with aya, plus fanotify, for Linux telemetry: ADR-0002.
+- eBPF with aya, plus fanotify, for Linux telemetry: ADR-0002. CO-RE field
+  reads need C shims or libbpf-rs until Rust emits CO-RE relocations (Q11).
 - YAML behavior rules, YARA-X, SHA-256 IOC lists, signed packs: ADR-0004.
 - Local IPC as JSON lines over a unix socket: ADR-0007.
 - SQLite for the local store; TOML configuration.
@@ -263,7 +269,9 @@ Budgets to validate in P1.5.1 and P6.4.1. Change them only with measurements:
 
 - Idle steady state: under 1% of one CPU core, averaged.
 - Heavy workload (for example a large compile): under 5% added wall time.
-- Memory: under 150 MB RSS typical; hard cap enforced by systemd `MemoryMax`.
+- Memory: under 150 MB RSS typical, including the scanner child and YARA-X
+  compiled rules (measured in P3.3.2); systemd `MemoryHigh` throttles before a
+  higher `MemoryMax` hard cap.
 - Sensor-to-alert latency: p99 under 100 ms.
 - fanotify permission decision: p99 under 5 ms on a cache hit; fail open on
   timeout (the kernel has no timeout of its own; the agent enforces it).
@@ -298,21 +306,27 @@ Phases (sub-phases, dependencies and tasks in
 or split as implementation uncovers gaps:
 
 - **P0** Foundation: repository, decisions, tooling.
-- **P1** Telemetry spike and event pipeline: aya spike, data model, process telemetry, daemon skeleton, measurement, first end-to-end alert.
-- **P2** Linux sensor coverage: files, clean-file cache and permission responder, network connections, syscalls, auth, degraded mode, containers.
-- **P3** Detection engine: rule language, alerts, content scanning and profiles, integrity, rule pack v1 and auto-updates, provenance and first-seen.
+- **P1** Telemetry spike and event pipeline: aya spike, data model and platform-neutral core types, process telemetry, daemon skeleton, measurement, first end-to-end alert.
+- **P2** Linux sensor coverage: files, clean-file cache and permission responder, network connections, syscalls, auth, containers.
+- **P3** Detection engine: rule language, alerts, content scanning and profiles, integrity, rule pack v1 and initial content, provenance and first-seen.
 - **P4** Response: control, process and file actions, network actions.
 - **P5** Local operations: CLI and reports, outputs, install and first-run, release. **MVP release.**
-- **P6** Hardening, performance and v1 detections: self-protection, supply chain, robustness, performance, v1 scanning/USB/ClamAV/PUA, v1 behavioral/risk-score/spyware/boot detections, v1 telemetry and outputs moved from MVP (traffic accounting, DNS, automatic updates, host isolation, email, desktop notifications). **v1 release.**
+- **P6** Hardening, performance and v1 detections: self-protection, supply chain, robustness, performance, v1 scanning/USB/ClamAV/PUA, v1 behavioral/risk-score/spyware/boot detections, v1 telemetry and outputs moved from MVP (traffic accounting, DNS, automatic updates, host isolation, email, desktop notifications, degraded mode). **v1 release.**
 - **P7** Advanced detection: packet metadata/pcap, baselines, ransomware, rootkits, container escapes, memory scan, posture report, BPF LSM enforcement, opt-in extras.
-- **P8** Windows.
-- **P9** macOS.
+- **P8** Windows, after the v1 release.
+- **P9** macOS; its research can start with P8 because the Apple entitlement
+  has a long lead time.
 
 ## 10. Risks
 
-- **aya maturity for CO-RE across kernels.** Mitigation: P1.1 spike is a
-  go/no-go gate on the Q5 kernel floor, run by an automated VM runner
-  (P0.2.7); fallback is C eBPF with libbpf-rs (ADR-0002).
+- **eBPF CO-RE from Rust is not native yet.** aya loads CO-RE objects, but
+  Rust does not emit CO-RE relocations, so kernel-struct reads need C shims
+  or C eBPF with libbpf-rs (Q11). Mitigation: the P1.1 spike reads a field
+  whose offset differs across kernels and runs one unrebuilt object on the
+  Q5 floor and the newest kernel with the VM runner (P0.2.7); go/no-go ADR.
+- **Concurrent agents on one main checkout.** Progress commits and merges
+  race on the shared index and files. Mitigation: one lock serializes every
+  main-checkout write (P0.2.6) before agents work in parallel.
 - **False positives with enforcement on.** Mitigation: audit by default,
   first-run learning period, confidence gating, allowlists, scenario tests for
   every rule.

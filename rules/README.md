@@ -1,6 +1,6 @@
 # rules
 
-Detection content. Data, not code; shipped as versioned, signed rule packs (ADR-0004).
+Detection content. Data, not code; shipped as versioned rule packs (ADR-0004); packs are signed from v1 (P6.7.3).
 
 - `behavior/`: YAML behavior rules
 - `yara/`: YARA rules for YARA-X

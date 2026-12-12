@@ -121,3 +121,24 @@ process, file and network activity on Linux, macOS and Windows?
 
 Platform priority confirmed by owner (Q3): Linux first, then Windows (P8),
 then macOS (P9). Section phase pointers above were updated accordingly.
+
+## Update 2026-12-12: aya CO-RE status (P0.1.8)
+
+- The aya book's CO-RE status page (checked by its authors on 2026-10-19):
+  the aya loader applies CO-RE relocations, but the Rust compiler does not yet
+  emit CO-RE relocation records for ordinary Rust field accesses (pre-RFC,
+  RFC #3966, issue #160616). Such accesses compile to fixed offsets and break
+  when a kernel's struct layout differs.
+- Documented workaround: keep kernel-struct field accesses in small C shims
+  compiled by clang with `BPF_CORE_READ` and `vmlinux.h`, and keep the rest
+  of the program in Rust. The alternative is C eBPF with libbpf-rs.
+- Correction to "Rust eBPF tooling" above: "CO-RE support documented" covers
+  the loader, not relocation emission from Rust source.
+- Implications: either path needs C and clang at build time for eBPF, which
+  the "Rust only" rule (AGENTS.md section 9, ADR-0001) does not allow without
+  an ADR (owner question Q11). The spike (P1.1.1) must read a `task_struct`
+  field whose offset differs between kernels and show CO-RE relocation records
+  in the object; P1.1.2 loads that same object, unrebuilt, on the oldest and
+  newest target kernels.
+- Sources: https://aya-rs.dev/book/aya/co-re/support ,
+  https://aya-rs.dev/book/aya/co-re/rust-with-c-shims

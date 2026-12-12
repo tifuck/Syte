@@ -12,7 +12,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Response | `crates/response` | inside agent | Enforce actions under mode and guard checks |
 | Local store | `crates/store` | inside agent | SQLite: alerts with event context, FIM baseline, first-seen, scan history, quarantine index |
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
-| CLI | `crates/ctl` | admin user via sudo | Local control over the unix control socket |
+| CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
 ## Data flow on one host
@@ -42,7 +42,8 @@ Status: design draft (P0). Update this file when the implementation diverges.
 ## Process and thread model
 
 - One daemon process. Dedicated OS threads poll the eBPF ring buffers and the
-  fanotify descriptor, so slow analysis never delays the kernel side.
+  two fanotify groups (notification and permission), so slow analysis never
+  delays the kernel side.
 - A tokio runtime handles I/O: control socket, outputs, timers, signed rule
   update checks.
 - A bounded worker pool does CPU-heavy work: hashing, YARA-X scans, archive
@@ -58,7 +59,9 @@ Status: design draft (P0). Update this file when the implementation diverges.
   needed). The systemd watchdog kills a hung agent, which releases pending
   events.
 - P6.3.2 moves scanning of untrusted file content into a separate, sandboxed
-  child process (seccomp, no network, resource limits).
+  child process (seccomp that still allows YARA-X's Wasmtime JIT, no network,
+  resource limits). The scanner child is a tracked helper: the permission
+  responder allows its file opens without analysis.
 
 ## Event model
 
@@ -82,13 +85,21 @@ origin (for example SSH source IP), cgroup and container id, risk score (v1),
 start time, exit time. Exited processes stay for a retention window so late
 events and sequence rules can still resolve them.
 
+**File id** is opaque: `(dev, inode)` on Linux, the volume and file id on
+Windows later. Rules and the store use `file.id`, never a raw inode, and users
+are an opaque user id plus a display name, so the engine, response and store
+stay platform-neutral (P1.2.4).
+
 The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
 JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
 
 ## Local IPC (ctl to agent)
 
 - Unix socket `/run/<name>/ctl.sock`, owned by root and an admin group.
-  Peer credentials (`SO_PEERCRED`) are checked on every connection.
+  Peer credentials (`SO_PEERCRED`) are checked on every request: the admin
+  group gets read-only commands (status, alerts, reports, event tail);
+  changes (mode, allowlist, quarantine, rules, block, isolate, update) need
+  uid 0 (P1.4.4).
 - JSON lines: one request, one response; plus subscription streams for live
   events and alerts.
 - Message types in `crates/common`, versioned with the event schema (ADR-0007).
@@ -123,7 +134,8 @@ JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
 
 ## Local storage
 
-SQLite in WAL mode under the state directory. The rolling event window
+SQLite in WAL mode under the state directory, root-only (`0600` files in a
+`0700` directory). The rolling event window
 stays in memory (bounded), so normal activity causes no disk writes; an alert
 stores the events and process tree it cites.
 
@@ -134,6 +146,8 @@ stores the events and process tree it cites.
 - `scan_history`: scan runs, profiles, counts and findings for `ctl report`
   (P5.1.4).
 - `quarantine`: index of vault entries with original metadata.
+- `allowlists`: entries with scope, expiry and who added them (P3.2.3).
+- `action_audit`: every response action and operator change (P4.1.3).
 
 ## Outputs
 
@@ -142,16 +156,21 @@ JSON); in v1 also email and desktop notifications on GUI hosts. The root
 daemon has no access to user session buses, so desktop notifications go
 through a small per-user session helper (P6.7.6). Each output has a severity
 threshold. Webhook URLs and mail credentials are secrets: root-only config,
-never logged.
+never logged. The JSON lines alert file is `0640` (root and the admin group).
+Whether remote outputs redact likely secrets in command lines is owner
+question Q14.
 
 ## Filesystem layout on a host
 
 `<name>` is the final project name (OPEN-QUESTIONS Q1).
 
 - `/etc/<name>/agent.toml`: configuration.
+- `/usr/share/<name>/rules/`: rule packs shipped with the package.
+- `/var/lib/<name>/`: state database, updated rule packs (v1: active +
+  previous for rollback), quarantine vault.
 - `/etc/<name>/rules.d/`: local rule overrides and allowlists.
-- `/var/lib/<name>/`: state database, rule packs (active + previous for
-  rollback), quarantine vault.
+- Rule precedence, lowest first: packaged packs, updated packs, local
+  overrides.
 - `/run/<name>/ctl.sock`: control socket.
 - Logs: journald; alerts also as JSON lines under `/var/log/<name>/`.
 
@@ -159,4 +178,4 @@ never logged.
 
 TOML. One file, sections per component. Every key has a default, so an empty
 file is valid. Unknown keys are an error. `ctl config check` validates before
-reload. Reload on SIGHUP without dropping sensors.
+reload. Reload on SIGHUP without dropping sensors (P1.4.6).
