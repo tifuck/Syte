@@ -36,10 +36,10 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 ├── README.md, CONTRIBUTING.md  public overview; human contributor guide (same workflow)
 ├── LICENSE-{MIT,APACHE}      MIT OR Apache-2.0 (ADR-0009)
 ├── SECURITY.md, CODE_OF_CONDUCT.md  vulnerability reporting; conduct rules
-├── .gitignore
+├── .gitignore; .github/workflows/, deny.toml  CI and dependency policy (arriving with P0.2.3)
 ├── Cargo.toml, Cargo.lock    Rust workspace manifest (members, shared lints); lockfile
 ├── rust-toolchain.toml       pinned toolchain; rustfmt.toml, clippy.toml: format, lint config
-├── crates/                   Rust workspace members (scaffolded in P0.2.1)
+├── crates/                   Rust workspace members
 │   ├── common/               event schema, IPC messages, config types, ids, errors
 │   ├── sensor-linux/         userspace Linux sensors: eBPF loader, fanotify, netlink, procfs
 │   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf; MIT OR GPL-2.0-only, own LICENSE-*)
@@ -72,10 +72,9 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 ```
 
 Planned later, do not create before their phase starts:
-`crates/sensor-windows/` (P8) and `crates/sensor-macos/` (P9).
-
-Every directory has a short `README.md` with its purpose and status. Keep it
-current when the directory changes.
+`crates/sensor-windows/` (P8) and `crates/sensor-macos/` (P9). Every directory
+has a short `README.md` with its purpose and status. Keep it current when the
+directory changes.
 
 ## 4. Where things go
 
@@ -110,12 +109,9 @@ current when the directory changes.
 - A task is small: one agent session, 3 to 8 **steps**. The steps live in the
   task file and are ticked one by one. A task that turns out bigger is split
   into new tasks before more work is done.
-- `TRACKER.md` is the index. Markers:
-  - `[ ]` open
-  - `[~]` started: the task file says `active` (owned) or `paused` (open for pickup)
-  - `[x]` done: merged to `main`
-  - `[!]` blocked: reason in parentheses
-  - `[-]` dropped: reason in parentheses
+- `TRACKER.md` is the index. Markers: `[ ]` open; `[~]` started, the task
+  file says `active` (owned) or `paused` (open for pickup); `[x]` done,
+  merged to `main`; `[!]` blocked and `[-]` dropped, reason in parentheses.
 - `tasks/<ID>.md` exists for every started task (template:
   `tasks/_TEMPLATE.md`). It holds state, owner, branch, step checklist with
   commit hashes, where things live, a timestamped log and a handoff note. It
@@ -145,11 +141,10 @@ current when the directory changes.
 ### 5.3 Progress commit
 
 Every write in the main checkout, progress commits and merges, goes through
-`scripts/progress.sh` (ADR-0018). Run it from your worktree or the main
-checkout. It works in the main checkout under one lock: it re-reads the
-files, edits exact lines, runs the hygiene check, commits only the files it
-changed with `git commit -- <paths>` and verifies the commit. Below,
-`progress.sh` means:
+`scripts/progress.sh` (ADR-0018), run from your worktree or the main
+checkout. It works there under one lock: it re-reads the files, edits exact
+lines, runs the hygiene check, commits only the files it changed
+(`git commit -- <paths>`) and verifies the commit. Below, `progress.sh` means:
 
 ```sh
 MAIN="$(git worktree list --porcelain | head -n 1 | cut -d' ' -f2-)"
@@ -176,39 +171,33 @@ sh "$MAIN/scripts/progress.sh" help          # every command and option
 ### 5.4 Procedures
 
 **Claim**
-
 1. In the main checkout, read TRACKER.md and choose an available task.
 2. `progress.sh claim <ID> --title "<title>" --branch <type>/<ID>-<slug>
    --step "<step>" ... <goal.md`: the goal with acceptance criteria on
    stdin, 2 to 7 steps (it adds "Merged to main" as the last), `--owner` if
    the owner is not you. It marks the line `[~]` with the task link, creates
-   `tasks/<ID>.md` from `tasks/_TEMPLATE.md` (state `active`, owner,
-   branch, needs, timestamps) and commits `progress: <ID> claim`. It refuses
-   a task that is not `[ ]`, has a task file, or waits on a `Needs` task
-   that is not `[x]`: choose another.
+   `tasks/<ID>.md` from the template (state `active`) and commits
+   `progress: <ID> claim`. It refuses a task that is not `[ ]`, has a task
+   file, or waits on a `Needs` task that is not `[x]`: choose another.
 3. Create your worktree and branch (section 6).
 
 **Step done**
-
 1. Commit the work on your branch.
 2. Right away: `progress.sh step <ID> <n> <commit>`. It ticks step n with
-   the short hash, marks the next step `[~]`, sets `Last update`, adds a
-   log line and commits `progress: <ID> step <n> done`. The commit must be
-   on the task branch.
+   the short hash, marks the next step `[~]`, sets `Last update`, logs and
+   commits. The commit must be on the task branch.
 
-**New work or oversight found**: the plan leaves room to evolve. Add a `[ ]`
-task to TRACKER.md with the next free number in the right sub-phase (or a new
-sub-phase if needed) and its `Needs`, then `progress.sh commit` right away.
-If the gap changes scope or needs a product choice, add it to
-OPEN-QUESTIONS.md instead of guessing. If your own task is bigger than
-planned, split it: add tasks, note it in your log.
+**New work or oversight found**: add a `[ ]` task to TRACKER.md with the next
+free number in the right sub-phase (or a new sub-phase if needed) and its
+`Needs`, then `progress.sh commit` right away. If the gap changes scope or
+needs a product choice, add it to OPEN-QUESTIONS.md instead of guessing. If
+your own task is bigger than planned, split it: add tasks, note it in your log.
 
 **Blocked**: task file state `blocked` with the reason; TRACKER marker `[!]`
 with `(blocked: <reason>)`; owner questions go to OPEN-QUESTIONS.md.
 `progress.sh commit`. When unblocked: back to `[~]` and `active`.
 
 **Pause** (stopping before done, for any reason):
-
 1. Commit everything on your branch (`wip:` subject prefix if incomplete).
    Nothing may stay uncommitted.
 2. `progress.sh pause <ID> <handoff.md`: the Handoff on stdin (exact state,
@@ -224,24 +213,23 @@ never restart from scratch.
 
 **Take over a stale task**: an `active` task whose `Last update` is older than
 24 hours counts as paused. Set the owner, log "taken over from <owner>, stale
-since <time>", and `progress.sh commit`.
-If `git worktree add` says the branch is in use by another worktree: if that
-path still exists and `git -C <path> status --short` shows changes, commit them
-there as `wip: salvage uncommitted work` first; if the path is gone, run
+since <time>", and `progress.sh commit`. If `git worktree add` says the
+branch is in use by another worktree: if that path still exists and
+`git -C <path> status --short` shows changes, commit them there as
+`wip: salvage uncommitted work` first; if the path is gone, run
 `git worktree prune` and retry.
 
 **Finish**
-
 1. All steps except the last are ticked; checks and the hygiene check
    (section 8) pass on the branch.
 2. `progress.sh merge <ID>`. Under the lock it checks the steps, that
    `git diff --name-only main...<branch> -- docs/progress` is empty and that
    nothing is staged in the main checkout, runs `git merge --no-ff <branch>`,
    then ticks "Merged to main" with the merge commit hash, sets state `done`,
-   logs, turns TRACKER `[~]` into `[x]` with `(done YYYY-MM-DD)` and commits
-   `progress: <ID> done`. On conflict it runs `git merge --abort`: merge
-   `main` into your branch inside your worktree, fix, re-test, retry. If the
-   merge succeeded but marking done failed, fix the cause and run
+   turns TRACKER `[~]` into `[x]` with `(done YYYY-MM-DD)`, logs and
+   commits. On conflict it runs `git merge --abort`: merge `main` into your
+   branch inside your worktree, fix, re-test, retry. If the merge succeeded
+   but marking done failed, fix the cause and run
    `progress.sh done <ID> <merge-commit>`.
 3. If this ends a phase, update the "Current phase" line (`progress.sh commit`).
 4. `git worktree remove "$WT"` and `git branch -d <branch>`.
@@ -287,7 +275,6 @@ Each subagent owns exactly one task, one branch and one worktree. There is no
 integration branch: every task branch merges straight into `main`.
 
 Orchestrator:
-
 1. Choose tasks that can run in parallel: `Needs` all `[x]`, and file sets
    that do not overlap (usually different crates or rule directories).
 2. Claim each task (5.4) with
@@ -304,7 +291,6 @@ Orchestrator:
 6. Before ending: every claimed task is `done`, or `paused` with a Handoff.
 
 Subagent:
-
 - Work only inside your worktree. Edit only the files you own; need another
   file changed? Ask the orchestrator.
 - After every finished step: commit on your branch, then immediately run
@@ -315,18 +301,15 @@ Subagent:
   files. The script cannot tell callers apart; keeping to this is on you.
 - When all steps except "Merged to main" are ticked,
   `progress.sh log <ID> "ready for merge"` and report to the orchestrator:
-  - branch and final commit hash
-  - verification: exact commands run and their results
-  - what is unfinished or risky
-  - new tasks discovered (title and suggested sub-phase)
-  - open questions for the owner
+  branch and final commit hash; verification (exact commands run and their
+  results); what is unfinished or risky; new tasks discovered (title and
+  suggested sub-phase); open questions for the owner.
 
 ## 8. Open-source hygiene (every commit)
 
 This repository will be published. Every commit must be safe to publish.
 
 Never commit:
-
 - Secrets: tokens, passwords, API keys, private keys, certificates with keys,
   `.env` files, webhook URLs with tokens, signing keys.
 - Machine-specific data: absolute paths from a dev machine
@@ -344,20 +327,15 @@ ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`.
 A test key or certificate that must be committed is named `*-TEST-ONLY*` and
 is never used outside tests.
 
-Before every commit, with your changes staged (exit 0 means clean):
-
-```sh
-sh scripts/check-hygiene.sh
-```
-
-It scans staged and untracked files for dev-machine paths, private keys,
-tokens and chat webhook URLs, and fails when a branch changes `docs/progress/`
-(section 5.2). Details and the opt-in pre-commit hook: `scripts/README.md`.
+Before every commit, run `sh scripts/check-hygiene.sh` with your changes
+staged (exit 0 means clean). It scans staged and untracked files for
+dev-machine paths, private keys, tokens and chat webhook URLs, and fails when
+a branch changes `docs/progress/` (section 5.2). Details and the opt-in
+pre-commit hook: `scripts/README.md`.
 
 Progress commits use `--` paths instead of the index; `scripts/progress.sh`
-runs `sh scripts/check-hygiene.sh --progress` before each of them. Also read
-your diff for hostnames, internal IPs and usernames; the patterns cannot catch
-those.
+runs `sh scripts/check-hygiene.sh --progress` before each. Also read your diff
+for hostnames, internal IPs and usernames; the patterns cannot catch those.
 
 ## 9. Engineering rules
 
@@ -384,16 +362,36 @@ those.
 - **Response safety** (ADR-0006): default mode is audit (detect only).
   Enforcement code always checks allowlists and the critical-process guard,
   supports dry-run, and has tests. Never ship a rule that auto-kills by default.
-- **Testing**: unit tests per crate. Anything needing root, eBPF or
-  enforcement runs in a disposable VM, never on a workstation with real
-  enforcement on.
+- **Testing**: unit tests per crate. Anything needing root, eBPF or enforcement
+  runs in a disposable VM, never on a workstation with real enforcement on.
 - **Docs**: update the component README and the architecture doc in the same
   branch as the code.
 
 ## 10. Commands
 
-No code exists yet. When the Cargo workspace lands (P0.2.1), replace this
-section with the exact build, test, lint and run commands (P0.2.5).
+Run from the worktree root, in one shell. `rust-toolchain.toml` pins the
+toolchain; cargo may need `$HOME/.cargo/bin` on PATH. Worktrees sit in a temp
+dir that is often RAM-backed (tmpfs), wiped on reboot and shared by parallel
+agents, so each worktree builds into its own directory on disk, outside the
+repo: no build output in RAM or the repo, no lock waits on a shared target dir.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(git rev-parse --show-toplevel)")"
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+sh scripts/check-hygiene.sh               # with changes staged (section 8)
+sh scripts/tests/check-hygiene-test.sh    # tests of scripts/
+sh scripts/tests/progress-test.sh
+cargo run --locked -p antimalware-agent   # both binaries are empty
+cargo run --locked -p antimalware-ctl     # placeholders today
+```
+
+`--workspace` includes the eBPF crate, which plain `cargo build` skips (not a
+default member). Privileged tests run only in VMs (`tests/README.md`). Before
+removing a worktree, run `rm -rf "$CARGO_TARGET_DIR"` in the same shell.
 
 ## 11. Keeping this file current
 

@@ -1,7 +1,8 @@
 # Contributing
 
-The project is in the planning phase. The workflow below applies to humans and
-AI agents alike; [AGENTS.md](AGENTS.md) sections 5 to 8 are the full reference.
+The project is in early development. The workflow below applies to humans and
+AI agents alike; [AGENTS.md](AGENTS.md) sections 5 to 8 are the full reference,
+and section 10 lists the build, test, lint and run commands.
 Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Workflow

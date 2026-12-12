@@ -1,6 +1,7 @@
 # crates
 
 Rust workspace members, listed in the root `Cargo.toml`. Each crate is still an empty skeleton (P0.2.1).
+Build, test and lint commands: AGENTS.md section 10.
 
 - `common`: event schema, IPC messages, config types, ids, errors
 - `sensor-linux`: userspace Linux sensors
