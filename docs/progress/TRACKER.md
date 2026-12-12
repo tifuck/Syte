@@ -83,7 +83,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Needs: P1.2.4.
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Needs: P1.1.2.
 - [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Needs: P1.2.3, P1.4.2.
-- [~] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. Needs: P1.2.2. → [task](tasks/P1.4.5.md)
+- [x] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. → [task](tasks/P1.4.5.md) (done 2026-12-12)
 - [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. Needs: P1.4.1, P1.4.4.
 - [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Needs: P1.4.4.
 
