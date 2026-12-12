@@ -37,6 +37,7 @@ mod identity;
 mod ids;
 mod kind;
 pub mod limits;
+mod payload;
 mod time;
 mod wire;
 
@@ -46,4 +47,8 @@ pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey};
 pub use kind::EventKind;
+pub use payload::{
+    Capabilities, Container, CredChange, Credentials, Exec, ExecEnv, Exit, Fileless, Fork,
+    MemfdCreate, ProcessAccess, ProcessSnapshot, Rename, Stdio, StdioKind,
+};
 pub use time::{MonoTime, WallTime};

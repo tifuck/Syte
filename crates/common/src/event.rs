@@ -2,12 +2,16 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
-use crate::{BootId, EventId, EventKey, EventKind, HostId, MonoTime, ProcessKey, WallTime};
+use crate::{
+    BootId, EventId, EventKey, EventKind, HostId, MonoTime, ProcessKey, ProcessSnapshot, WallTime,
+    wire,
+};
 
 /// Kind-specific event data. The payload decides the event's kind.
 ///
@@ -31,22 +35,47 @@ pub trait Payload: Serialize + Sized {
     ) -> Result<Self, D::Error>;
 }
 
-/// The process an event is about: its key and, from P1.2.2, a cached
-/// snapshot of its state when the event happened.
+/// The process an event is about: its key and a cached snapshot of its
+/// state when the event happened.
 ///
-/// Wire form: `{"key":{"pid":<number>,"start_ns":"<decimal>"}}`; P1.2.2 adds
-/// the snapshot as a further field. Readers ignore fields they do not know.
+/// The snapshot is shared (`Arc`): a sensor keeps one per process state and
+/// attaches it to each event without copying. It is optional because some
+/// sources know only the key; [`ProcessSnapshot`] says which fields it
+/// holds and which live only in the process payloads.
+///
+/// Wire form: `{"key":{"pid":<number>,"start_ns":"<decimal>"},
+/// "snapshot":<ProcessSnapshot>}`, `snapshot` omitted when absent; decoding
+/// treats a missing `snapshot` and `null` alike. Readers ignore fields they
+/// do not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ProcessRef {
     /// The process key.
     pub key: ProcessKey,
+    /// The process state when the event happened, if known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "wire::opt_arc"
+    )]
+    pub snapshot: Option<Arc<ProcessSnapshot>>,
 }
 
 impl ProcessRef {
     /// A reference that carries only the key.
     pub const fn new(key: ProcessKey) -> Self {
-        Self { key }
+        Self {
+            key,
+            snapshot: None,
+        }
+    }
+
+    /// A reference with the key and a snapshot.
+    pub const fn with_snapshot(key: ProcessKey, snapshot: Arc<ProcessSnapshot>) -> Self {
+        Self {
+            key,
+            snapshot: Some(snapshot),
+        }
     }
 }
 
@@ -375,6 +404,33 @@ mod tests {
         assert_eq!(decode(&json).unwrap(), sample());
         let json = SAMPLE_JSON.replacen(r#"{"key""#, r#"{"snapshot":null,"key""#, 1);
         assert_eq!(decode(&json).unwrap(), sample());
+    }
+
+    #[test]
+    fn process_ref_carries_an_optional_snapshot() {
+        let key = ProcessKey::new(4242, 7);
+        let bare = ProcessRef::new(key);
+        let json = r#"{"key":{"pid":4242,"start_ns":"7"}}"#;
+        assert_eq!(serde_json::to_string(&bare).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ProcessRef>(json).unwrap(), bare);
+
+        let snapshot = Arc::new(ProcessSnapshot {
+            name: Some(crate::NameText::from("sh")),
+            ..ProcessSnapshot::default()
+        });
+        let full = ProcessRef::with_snapshot(key, Arc::clone(&snapshot));
+        let json = r#"{"key":{"pid":4242,"start_ns":"7"},"snapshot":{"name":"sh"}}"#;
+        assert_eq!(serde_json::to_string(&full).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ProcessRef>(json).unwrap(), full);
+        assert!(
+            serde_json::from_str::<ProcessRef>(r#"{"key":{"pid":1,"start_ns":"1"},"snapshot":[]}"#)
+                .is_err()
+        );
+
+        let mut event = sample();
+        event.proc = Some(full);
+        let back = decode(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(back, event);
     }
 
     #[test]

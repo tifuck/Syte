@@ -69,6 +69,18 @@ event_kinds! {
     ProcessFork => "process.fork",
     /// A process exited.
     ProcessExit => "process.exit",
+    /// A process changed its credentials or capabilities (`setuid` family,
+    /// `commit_creds`).
+    ProcessCredChange => "process.cred_change",
+    /// A process got a new process name (`prctl(PR_SET_NAME)` or a write to
+    /// `/proc/<pid>/comm`).
+    ProcessRename => "process.rename",
+    /// A process attached to another with `ptrace`.
+    ProcessPtrace => "process.ptrace",
+    /// A process wrote into another process's memory (`process_vm_writev`).
+    ProcessVmWrite => "process.vm_write",
+    /// A process created a memory file (`memfd_create`).
+    ProcessMemfdCreate => "process.memfd_create",
     /// A file was created.
     FileCreate => "file.create",
     /// A file opened for writing was closed.

@@ -107,6 +107,50 @@ impl<T> Visitor<'_> for ParseVisitor<T> {
     }
 }
 
+/// `#[serde(default, with = "crate::wire::opt_decimal_u64")]` for
+/// `Option<u64>` fields: `None` is `null` (or the field is skipped).
+pub(crate) mod opt_decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(v) => s.collect_str(v),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Decimal(#[serde(with = "super::decimal_u64")] u64);
+        Ok(Option::<Decimal>::deserialize(d)?.map(|v| v.0))
+    }
+}
+
+/// `#[serde(default, with = "crate::wire::opt_arc")]` for `Option<Arc<T>>`
+/// fields, written as `T` itself or `null`.
+pub(crate) mod opt_arc {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer, T: Serialize>(
+        v: &Option<Arc<T>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(v) => T::serialize(v, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<Arc<T>>, D::Error> {
+        Ok(Option::<T>::deserialize(d)?.map(Arc::new))
+    }
+}
+
 /// `#[serde(with = "crate::wire::decimal_u64")]` for `u64` fields.
 pub(crate) mod decimal_u64 {
     use serde::{Deserializer, Serializer};
