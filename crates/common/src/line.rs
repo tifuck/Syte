@@ -9,18 +9,47 @@ use std::io;
 use std::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use serde_json::ser::Formatter;
 
 use crate::limits::LINE_MAX_BYTES;
-use crate::{Event, LineError, RequestId};
+use crate::{Event, EventKind, LineError, RequestId};
 
-/// The version of the event and message schema, written as `v` on every
-/// line. Breaking changes bump it; additive ones do not (crate docs, wire
-/// form).
+/// The version of the event and control-message schema.
+///
+/// Every line carries it as `v`, so each line is self-describing: a JSON
+/// lines file can hold lines written before and after an agent upgrade,
+/// and a client learns the agent's version from any line it reads. The line
+/// header (`v`, `id`, `type`, `body`) and the framing stay the same in
+/// every version, so a reader can always find `v` and `id` and answer.
+///
+/// Reader rule: a reader decodes the versions it was built for, today only
+/// this one. A line with any other `v`, lower (an older writer) or higher
+/// (a newer writer), is [`LineError::UnsupportedVersion`] with the version
+/// found; the reader never guesses. A reader that must read older files
+/// later keeps a decoder per older version it supports.
+///
+/// Additive changes keep the version; readers built for it cope:
+///
+/// - a new optional field: readers of events, responses and stream lines
+///   ignore unknown fields;
+/// - a new event kind or a new value of a closed enum: readers skip and
+///   count that one event ([`Decoded::Skipped`]);
+/// - a new value of an open enum, error code or end reason: kept as
+///   `Other`;
+/// - a new line type: readers skip and count the line;
+/// - a new request type: an older agent answers `unknown_request`;
+/// - a new optional request field: an older agent answers
+///   `invalid_request` (request bodies reject unknown fields), and the
+///   client may retry without it;
+/// - a higher limit for a value readers truncate (`Text`, `List`).
+///
+/// Breaking changes bump it: removing or renaming a field, type, kind or
+/// value; changing a field's type, unit or meaning; making a field required
+/// or adding a required one; any other change of a limit.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Writes compact JSON like serde_json's default formatter, but also escapes
@@ -116,6 +145,8 @@ impl<B: Serialize + ?Sized> Serialize for Line<'_, B> {
 #[derive(Deserialize)]
 pub(crate) struct Header<'a> {
     pub(crate) v: u64,
+    #[serde(default)]
+    pub(crate) id: Option<RequestId>,
     #[serde(rename = "type", borrow)]
     pub(crate) ty: Cow<'a, str>,
 }
@@ -174,8 +205,95 @@ fn object<'de, D: Deserializer<'de>, B: Deserialize<'de>>(d: D) -> Result<B, D::
     d.deserialize_map(ObjectVisitor(PhantomData))
 }
 
+/// The result of decoding a well-formed line of this schema version: a
+/// message, or a line this reader cannot interpret and skips.
+///
+/// A skipped line is not an error: the stream or file stays usable. Count
+/// skipped lines by [`SkipReason`] and go on. Lines that are not
+/// well-formed, or of another schema version, are [`LineError`]s instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decoded<T> {
+    /// A message this reader understands.
+    Message(T),
+    /// A line to skip and count.
+    Skipped(Skipped),
+}
+
+/// A skipped line: which request it belongs to, if any, and why it was
+/// skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Skipped {
+    /// The `id` of the line.
+    pub id: Option<RequestId>,
+    /// Why it was skipped.
+    pub reason: SkipReason,
+}
+
+/// Why a well-formed line was skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkipReason {
+    /// A line `type` this reader does not know (a newer writer's).
+    UnknownType,
+    /// An event whose `kind` this reader does not know (a newer
+    /// writer's).
+    UnknownKind,
+    /// An event of a known kind whose fields do not decode: a closed-enum
+    /// value from a newer writer, or a bad value. The two cannot be told
+    /// apart without trusting the writer, and either way the event cannot
+    /// be used.
+    UndecodableEvent,
+}
+
 /// The type name of a line that carries one event.
 pub(crate) const EVENT: &str = "event";
+
+/// The `kind` of an event object, whatever its other fields hold.
+#[derive(Deserialize)]
+pub(crate) struct KindProbe<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+}
+
+/// A body that holds an event somewhere: where its `kind` is.
+pub(crate) trait EventBody<'a>: Deserialize<'a> {
+    /// The body with only the event's `kind` decoded.
+    type Probe: Deserialize<'a>;
+
+    /// The event's `kind` in the probe.
+    fn kind(probe: &Self::Probe) -> &str;
+}
+
+impl<'a> EventBody<'a> for Event {
+    type Probe = KindProbe<'a>;
+
+    fn kind(probe: &Self::Probe) -> &str {
+        &probe.kind
+    }
+}
+
+/// Decodes a body that holds an event. A body that is missing or not an
+/// object is [`LineError::InvalidBody`]; an object that does not decode is
+/// skipped, as [`SkipReason::UnknownKind`] if its event's `kind` is a
+/// string this reader does not know and as
+/// [`SkipReason::UndecodableEvent`] otherwise.
+pub(crate) fn read_event_body<'a, B: EventBody<'a>>(
+    text: &'a str,
+) -> Result<Result<B, SkipReason>, LineError> {
+    let error = match read_body::<B>(text) {
+        Ok(body) => return Ok(Ok(body)),
+        Err(error) => error,
+    };
+    if error.classify() != Category::Data || read_body::<IgnoredAny>(text).is_err() {
+        return Err(json_error(&error, LineError::InvalidBody));
+    }
+    let unknown = read_body::<B::Probe>(text)
+        .is_ok_and(|probe| B::kind(&probe).parse::<EventKind>().is_err());
+    Ok(Err(if unknown {
+        SkipReason::UnknownKind
+    } else {
+        SkipReason::UndecodableEvent
+    }))
+}
 
 /// Encodes an event as one line of a JSON lines file:
 /// `{"v":1,"type":"event","body":<Event>}` and `\n`. Fails only if the
@@ -190,14 +308,28 @@ pub fn encode_event_line(event: &Event) -> Result<Vec<u8>, LineError> {
     encode(&line, LINE_MAX_BYTES)
 }
 
-/// Decodes one line of a JSON lines file, given without its terminator.
-pub fn decode_event_line(line: &[u8]) -> Result<Event, LineError> {
+/// Decodes one line of a JSON lines file, given without its terminator
+/// (a trailing `\n` or `\r\n` is accepted as JSON whitespace but counts
+/// against the limit).
+///
+/// A line of another `type` or an event this reader cannot interpret is
+/// [`Decoded::Skipped`]; skip it, count it and read on.
+pub fn decode_event_line(line: &[u8]) -> Result<Decoded<Event>, LineError> {
     let (text, header) = read_header(line, LINE_MAX_BYTES)?;
     header.check_version()?;
+    let skipped = |reason| {
+        Decoded::Skipped(Skipped {
+            id: header.id,
+            reason,
+        })
+    };
     if header.ty != EVENT {
-        return Err(LineError::InvalidBody);
+        return Ok(skipped(SkipReason::UnknownType));
     }
-    read_body(text).map_err(|e| json_error(&e, LineError::InvalidBody))
+    Ok(match read_event_body(text)? {
+        Ok(event) => Decoded::Message(event),
+        Err(reason) => skipped(reason),
+    })
 }
 
 /// Splits a byte stream into lines without unbounded buffering.
@@ -346,9 +478,12 @@ mod tests {
             String::from_utf8(line.clone()).unwrap(),
             event_line(SAMPLE_EVENT) + "\n"
         );
-        assert_eq!(decode_event_line(&line[..line.len() - 1]).unwrap(), event);
+        assert_eq!(
+            decode_event_line(&line[..line.len() - 1]),
+            Ok(Decoded::Message(event.clone()))
+        );
         // The terminator is JSON whitespace, so a line passed with it decodes.
-        assert_eq!(decode_event_line(&line).unwrap(), event);
+        assert_eq!(decode_event_line(&line), Ok(Decoded::Message(event)));
     }
 
     #[test]
@@ -367,7 +502,7 @@ mod tests {
         splitter.push(&line);
         for _ in 0..2 {
             let one = splitter.pop().unwrap().unwrap();
-            assert_eq!(decode_event_line(one).unwrap(), event);
+            assert_eq!(decode_event_line(one), Ok(Decoded::Message(event.clone())));
         }
         assert_eq!(splitter.pop(), None);
     }
@@ -391,7 +526,6 @@ mod tests {
             (&good[..good.len() - 1], LineError::Truncated),
             ("{", LineError::Truncated),
             (deep.as_str(), LineError::InvalidHeader),
-            (deep_body.as_str(), LineError::InvalidBody),
             ("[]", LineError::InvalidHeader),
             (r#"[1,"event",{}]"#, LineError::InvalidHeader),
             (r#"{"v":1,"type":"event","body":{}} {}"#, LineError::Syntax),
@@ -401,6 +535,12 @@ mod tests {
         ] {
             assert_eq!(decode_event_line(line.as_bytes()), Err(error), "{line:.80}");
         }
+        // Nesting far past serde_json's recursion limit (128) inside a
+        // skipped value: no stack overflow, the event is skipped.
+        assert_eq!(
+            decode_event_line(deep_body.as_bytes()),
+            skipped(None, SkipReason::UndecodableEvent)
+        );
         assert_eq!(
             decode_event_line(b"{\"v\":1,\"type\":\"ev\xffent\"}"),
             Err(LineError::InvalidUtf8)
@@ -440,8 +580,6 @@ mod tests {
             r#"{"v":1,"type":"event","body":null}"#.to_owned(),
             r#"{"v":1,"type":"event","body":[]}"#.to_owned(),
             r#"{"v":1,"type":"event","body":"x"}"#.to_owned(),
-            event_line(&SAMPLE_EVENT.replace(r#""7""#, "7")),
-            event_line(SAMPLE_EVENT).replace(r#""type":"event""#, r#""type":"status""#),
         ] {
             assert_eq!(
                 decode_event_line(line.as_bytes()),
@@ -455,8 +593,8 @@ mod tests {
             SAMPLE_EVENT.replacen('{', r#"{"new":true,"#, 1)
         );
         assert_eq!(
-            decode_event_line(line.as_bytes()).unwrap(),
-            sample_event("/tmp/x")
+            decode_event_line(line.as_bytes()),
+            Ok(Decoded::Message(sample_event("/tmp/x")))
         );
     }
 
@@ -600,5 +738,111 @@ mod tests {
         }
         s.push(b"\n{}\n");
         assert_eq!(pop_all(&mut s), [ok("{}")]);
+    }
+
+    fn skipped(id: Option<RequestId>, reason: SkipReason) -> Result<Decoded<Event>, LineError> {
+        Ok(Decoded::Skipped(Skipped { id, reason }))
+    }
+
+    #[test]
+    fn unknown_kinds_and_values_are_skipped_not_errors() {
+        use SkipReason::{UndecodableEvent, UnknownKind, UnknownType};
+        let cases = [
+            (
+                SAMPLE_EVENT.replace("file.create", "usb.attach"),
+                UnknownKind,
+            ),
+            (
+                SAMPLE_EVENT.replace("file.create", "File.Create"),
+                UnknownKind,
+            ),
+            (
+                SAMPLE_EVENT.replace(
+                    r#""payload":{"path":"/tmp/x"}"#,
+                    r#""payload":{"anything":[1]}"#,
+                ),
+                UndecodableEvent,
+            ),
+            (SAMPLE_EVENT.replace(r#""7""#, "7"), UndecodableEvent),
+            (
+                SAMPLE_EVENT.replace(r#""kind":"file.create","#, ""),
+                UndecodableEvent,
+            ),
+            (
+                SAMPLE_EVENT.replace(r#""file.create""#, "5"),
+                UndecodableEvent,
+            ),
+            ("{}".to_owned(), UndecodableEvent),
+        ];
+        for (body, reason) in &cases {
+            let line = event_line(body);
+            assert_eq!(
+                decode_event_line(line.as_bytes()),
+                skipped(None, *reason),
+                "{line}"
+            );
+        }
+
+        // A closed-enum value from a newer writer: an alert severity.
+        let alert = concat!(
+            r#"{"rule_id":"R","title":"T","category":"anomaly","severity":"urgent","#,
+            r#""confidence":"low","count":1,"evidence":{}}"#
+        );
+        let body = SAMPLE_EVENT
+            .replace("file.create", "alert.raise")
+            .replace(r#"{"path":"/tmp/x"}"#, alert);
+        let line = event_line(&body);
+        assert_eq!(
+            decode_event_line(line.as_bytes()),
+            skipped(None, UndecodableEvent)
+        );
+        let line = event_line(&body.replace("urgent", "high"));
+        assert!(matches!(
+            decode_event_line(line.as_bytes()),
+            Ok(Decoded::Message(_))
+        ));
+
+        // Another line type, with its id kept.
+        let line = r#"{"v":1,"id":"9","type":"health","body":{"x":1}}"#;
+        assert_eq!(
+            decode_event_line(line.as_bytes()),
+            skipped(Some(RequestId::new(9)), UnknownType)
+        );
+        let line = event_line(SAMPLE_EVENT).replace(r#""type":"event""#, r#""type":"status""#);
+        assert_eq!(
+            decode_event_line(line.as_bytes()),
+            skipped(None, UnknownType)
+        );
+        // Version and shape are checked before the type and the kind.
+        let line = r#"{"v":2,"type":"health","body":{}}"#;
+        assert_eq!(
+            decode_event_line(line.as_bytes()),
+            Err(LineError::UnsupportedVersion { found: 2 })
+        );
+        let line = r#"{"v":1,"id":9,"type":"health","body":{}}"#;
+        assert_eq!(
+            decode_event_line(line.as_bytes()),
+            Err(LineError::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn a_stream_survives_skipped_and_bad_lines() {
+        let good = encode_event_line(&sample_event("/tmp/x")).unwrap();
+        let unknown = event_line(&SAMPLE_EVENT.replace("file.create", "usb.attach")) + "\n";
+        let mut splitter = LineSplitter::new(LINE_MAX_BYTES);
+        splitter.push(&good);
+        splitter.push(unknown.as_bytes());
+        splitter.push(b"{not json\n");
+        splitter.push(&good);
+        let (mut events, mut skipped, mut errors) = (0, 0, 0);
+        while let Some(line) = splitter.pop() {
+            match line.and_then(decode_event_line) {
+                Ok(Decoded::Message(_)) => events += 1,
+                Ok(Decoded::Skipped(_)) => skipped += 1,
+                Err(_) => errors += 1,
+            }
+        }
+        assert_eq!((events, skipped, errors), (2, 1, 1));
     }
 }

@@ -71,7 +71,10 @@ pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey, RequestId};
 pub use kind::EventKind;
-pub use line::{LineSplitter, SCHEMA_VERSION, decode_event_line, encode_event_line};
+pub use line::{
+    Decoded, LineSplitter, SCHEMA_VERSION, SkipReason, Skipped, decode_event_line,
+    encode_event_line,
+};
 pub use payload::{
     Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
 };
