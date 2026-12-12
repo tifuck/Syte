@@ -293,7 +293,7 @@ snapshot field is also absent when the sensor did not know it.
 | `process.sgid` | `Credentials.sgid` | `gid` | |
 | `process.fsgid` | `Credentials.fsgid` | `gid` | |
 | `process.session_id` | `ProcessSnapshot.session_id` | `int` (u32) | kernel session id, not `auth.session` |
-| `process.tty` | `ProcessSnapshot.tty` | `text` (256) | absent means "no known name", see B.3 |
+| `process.tty` | `ProcessSnapshot.tty` | `text` (256) | absent means "no known name" (B.2, item 8) |
 | `process.login_ip` | `ProcessSnapshot.login_ip` | `ip` | login origin (P2.4.2) |
 | `process.cgroup_id` | `ProcessSnapshot.cgroup_id` | `int` (u64) | |
 | `process.container.id` | `Container.id` (`ProcessSnapshot.container`) | `text` (256) | absent outside containers (P2.5.2) |
@@ -776,15 +776,15 @@ The supported session conditions are `process.session_id`, `process.tty`
 (absent when the process has no known terminal) and `process.login_ip`
 (the source address of the login the process descends from, P2.4.2), plus
 the reserved `process.login_user.*` (4.13). A "non-interactive" process
-is written `process.tty: {exists: false}`; B.3 records why that is
-approximate today. Auth events carry their own `auth.session`, which is
+is written `process.tty: {exists: false}`; B.2 (item 8) records why that
+is approximate today. Auth events carry their own `auth.session`, which is
 not the kernel session id.
 
 ## 7. Sequences and thresholds
 
 ### 7.1 Sequence form
 
-```yaml
+```text
 sequence:
   window: 60s            # required, 7.3
   by: [process.key]      # required, 0 to 4 fields, 7.2
@@ -839,7 +839,7 @@ the window.
 
 A step condition may compare a field with a field of an earlier step:
 
-```yaml
+```text
 process.exe_id: {ref: download.file.id}
 ```
 
@@ -884,7 +884,7 @@ process.exe_id: {ref: download.file.id}
 
 ### 7.6 Threshold form
 
-```yaml
+```text
 threshold:
   event: auth.login      # required, as the top-level `event`
   match: { ... }         # optional condition map
@@ -1262,3 +1262,403 @@ So that rule authors know what is cheap:
 - No scripting and no user-defined functions (ADR-0004).
 - Budget: rule work per event must fit the p99 sensor-to-alert latency of
   100 ms (PLAN.md section 8); P3.1.3 measures it with the full pack.
+
+## 13. Formal summary
+
+`[x]` is optional, `{ }` is a YAML map whose keys may come in any order,
+`a | b` is a choice, `[x, ...]` a non-empty YAML list. Every map rejects
+keys not listed. Limits are in section 10.
+
+```text
+file       = document { "---" document }
+document   = rule | override
+
+rule       = { format: 1, id: ID, title: TEXT, description: TEXT,
+               false_positives: [TEXT, ...], [references: [URL, ...]],
+               [attack: [TECHNIQUE, ...]], severity: SEVERITY,
+               confidence: CONFIDENCE, [category: CATEGORY],
+               [class: standard | sensitive],
+               [status: stable | experimental | disabled | deprecated],
+               ( event: kinds, [match: cond]
+               | sequence: seq
+               | threshold: thr ),
+               [response: [action, ...]] }
+kinds      = KIND | [KIND, ...]                  # 3.3, no alert.raise
+
+cond       = { entry, ... }                      # AND, never empty
+entry      = FIELD: value                        # section 4
+           | all: [cond, ...] | any: [cond, ...] | none: [cond, ...]
+value      = SCALAR                              # eq
+           | [SCALAR, ...]                       # eq, any of
+           | { op, ... }                         # every op holds
+op         = eq: lits | prefix: lits | suffix: lits | contains: lits
+           | glob: lits | regex: lits | lt: INT | le: INT | gt: INT
+           | ge: INT | any_bits: INT | all_bits: INT | cidr: lits
+           | exists: BOOL | truncated: BOOL | nocase: BOOL
+           | ref: ALIAS "." FIELD                # sequence steps only
+lits       = SCALAR | [SCALAR, ...]
+
+seq        = { window: DURATION, by: [FIELD, ...] | [],
+               steps: [step, step, ...] }        # 2 to 8 steps
+step       = { [as: ALIAS], event: kinds, [match: cond] }
+thr        = { event: kinds, [match: cond], by: [FIELD, ...] | [],
+               window: DURATION, count: INT, [distinct: FIELD] }
+
+action     = { action: kill | suspend, [target: process], [tree: BOOL],
+               [step: ALIAS] }
+           | { action: quarantine | block_exec, [target: file | exe],
+               [step: ALIAS] }
+           | { action: block_ip,
+               [target: net.remote.ip | auth.source | process.login_ip],
+               [expiry: DURATION_D], [step: ALIAS] }
+
+override   = { format: 1, override: ID, [mode: off | audit | protect],
+               [severity: SEVERITY], [min_confidence: CONFIDENCE],
+               [response: [action, ...]], [comment: TEXT] }
+
+ID         = /^LNX-(INIT|EXEC|PERSIST|PRIV|EVADE|CRED|DISC|LATMOV|COLLECT|C2|EXFIL|IMPACT)-[0-9]{4}$/
+           | /^LOCAL-[A-Z0-9-]{1,40}$/
+TECHNIQUE  = /^T[0-9]{4}(\.[0-9]{3})?$/
+ALIAS      = /^[a-z][a-z0-9_]{0,31}$/            # minus reserved words, 7.1
+DURATION   = /^[1-9][0-9]*(ms|s|m|h)$/           # 1s to 1h
+DURATION_D = /^[1-9][0-9]*(m|h|d)$/              # 1m to 30d
+INT        = decimal | 0x hex | 0o octal         # 5.3
+URL        = text starting with "https://"
+```
+
+Checks that the outline cannot show: the field exists on the rule's or
+step's kinds (R020); the operator fits the field's class (4.1, 5.4); `ref`
+and `by` classes (7.2, 7.4); `**` and `~` placement (5.5, 5.6); `kill`
+only from local sources (9.2); limits (section 10).
+
+## 14. Examples
+
+Every example is valid under this specification. The first two replace the
+drafts in DETECTION.md.
+
+Single event, glob and `~` (every user's home, including `/root`):
+
+```yaml
+format: 1
+id: LNX-PERSIST-0004
+title: SSH authorized_keys modified
+description: >
+  A process changed an authorized_keys file. Rare on most hosts and a
+  common persistence technique. Alerts even when the owner made the change.
+false_positives:
+  - An administrator or a provisioning tool (cloud-init, Ansible) adding a key.
+attack: [T1098.004]
+severity: high
+confidence: medium
+class: sensitive
+event: [file.create, file.write_close, file.rename_to]
+match:
+  file.path:
+    glob: ["~/.ssh/authorized_keys*"]
+response: []
+```
+
+Sequence with a reference between steps:
+
+```yaml
+format: 1
+id: LNX-EXEC-0007
+title: Downloaded file executed within 60 seconds
+description: >
+  A file written by a download tool or script interpreter was executed as
+  a program within a minute.
+false_positives:
+  - Install scripts fetched and run by an administrator.
+attack: [T1105, T1059.004]
+severity: medium
+confidence: medium
+sequence:
+  window: 60s
+  by: []
+  steps:
+    - as: download
+      event: file.write_close
+      match:
+        process.name: [curl, wget, python3, perl]
+    - event: process.exec
+      match:
+        process.exe_id: {ref: download.file.id}
+response: []
+```
+
+Exec fields, reverse shell:
+
+```yaml
+format: 1
+id: LNX-EXEC-0001
+title: Shell with sockets as standard input and output
+description: >
+  A shell started with stdin and stdout connected to sockets, the shape of
+  a reverse shell.
+false_positives:
+  - Remote administration tools that run shells over their own sockets.
+attack: [T1059.004]
+severity: high
+confidence: medium
+event: process.exec
+match:
+  process.name: [sh, bash, dash, zsh, ksh, ash, busybox]
+  process.stdin: socket
+  process.stdout: socket
+```
+
+Exec fields, fileless execution:
+
+```yaml
+format: 1
+id: LNX-EXEC-0005
+title: Program executed from memory or from a deleted file
+description: >
+  The executable of a new program is a memfd or a file that no longer
+  exists on disk.
+false_positives:
+  - runc re-executes itself from a memfd when it starts a container.
+attack: [T1620]
+severity: high
+confidence: medium
+event: process.exec
+match:
+  process.fileless: [memfd, deleted]
+  none:
+    - process.name: runc
+```
+
+Lineage, web server spawning a shell:
+
+```yaml
+format: 1
+id: LNX-EXEC-0006
+title: Web server or app runtime spawned a shell
+description: >
+  A shell whose parent is a web server or application runtime, the usual
+  result of a web shell or remote code execution.
+false_positives:
+  - CGI scripts and applications that call a shell by design.
+attack: [T1505.003]
+severity: high
+confidence: medium
+event: process.exec
+match:
+  process.name: [sh, bash, dash, zsh, ksh]
+  process.parent.name:
+    prefix: [nginx, apache2, httpd, php-fpm, node, java]
+```
+
+Threshold with distinct counting, port scan:
+
+```yaml
+format: 1
+id: LNX-DISC-0002
+title: One process connected to many ports
+description: >
+  A process made outbound connections to 50 or more distinct ports within
+  10 seconds.
+false_positives:
+  - Port scanners run by administrators; service discovery agents.
+attack: [T1046]
+severity: medium
+confidence: medium
+threshold:
+  event: net.connect
+  match:
+    net.direction: outbound
+  by: [process.key]
+  window: 10s
+  count: 50
+  distinct: net.remote.port
+```
+
+Threshold with a response action, SSH brute force:
+
+```yaml
+format: 1
+id: LNX-CRED-0010
+title: SSH brute force against this host
+description: >
+  Ten or more failed SSH logins from one source address within a minute.
+false_positives:
+  - A misconfigured client or script retrying with a wrong key.
+attack: [T1110]
+severity: medium
+confidence: high
+threshold:
+  event: auth.login
+  match:
+    auth.service: sshd
+    auth.outcome: failure
+  by: [auth.source]
+  window: 60s
+  count: 10
+response:
+  - action: block_ip
+    target: auth.source
+    expiry: 1h
+```
+
+Kernel event without conditions, module load:
+
+```yaml
+format: 1
+id: LNX-PERSIST-0020
+title: Kernel module loaded
+description: >
+  A kernel module was loaded. Rare after boot on servers; rootkits load
+  modules.
+false_positives:
+  - Driver loads at boot or after a hardware change; DKMS module builds.
+attack: [T1547.006]
+severity: medium
+confidence: low
+class: sensitive
+event: kernel.module_load
+```
+
+Network event with exceptions, packet socket:
+
+```yaml
+format: 1
+id: LNX-CRED-0011
+title: Packet socket opened by an unexpected process
+description: >
+  A process opened a link-layer packet socket, which can capture all
+  traffic on an interface.
+false_positives:
+  - Packet capture by administrators (tcpdump, Wireshark).
+attack: [T1040]
+severity: medium
+confidence: medium
+event: net.raw_socket
+match:
+  net.raw.family: packet
+  none:
+    - process.name: [dhclient, dhcpcd, NetworkManager, systemd-network, wpa_supplicant, lldpd]
+```
+
+## Appendix A. Catalog check
+
+Each line of the DETECTION.md default catalog for the MVP rule tasks,
+checked against v1. Verdicts:
+
+- **now**: expressible with fields that exist;
+- **signal**: needs a reserved field (4.13) from the named task;
+- **partial**: expressible, but less precise than the catalog line; the
+  gap is in B.2 or B.3;
+- **no**: not expressible; what is missing is in B.2.
+
+File rules assume the file sensor watches the paths they name (B.2, item
+5).
+
+| Catalog line | Task | Verdict | How, or what is missing |
+|---|---|---|---|
+| Shell with socket stdin/stdout | P3.5.1 | partial | `process.stdin`, `process.stdout`: `socket` (14); `socket` includes unix sockets (B.2-1) |
+| Interpreter one-liners opening sockets | P3.5.1 | now | `process.exec` with `process.cmdline` `contains`/`regex` (`/dev/tcp/`, `socket.socket`, `nc -e`); or a sequence exec then `net.connect`, `by: [process.key]` |
+| Download piped into a shell | P3.5.1 | partial | sequence `by: [process.parent.key]`: downloader exec with URL args, then shell exec with `process.stdin: pipe`; pipeline members exec in either order and the pipe peer is unknown (B.3) |
+| Exec from `/tmp`, `/var/tmp`, `/dev/shm`, hidden directory | P3.5.1 | now | `process.exe` glob `/tmp/**`, `/dev/shm/**`, `/**/.*/**`; scripts run by an interpreter via `process.args` glob |
+| Fileless exec (memfd, deleted) | P3.5.1 | now | `process.fileless` (14) |
+| Web server or runtime spawning shell or recon tools | P3.5.1 | now | `process.parent.name` or `process.ancestors.name` (14) |
+| Encoded or obfuscated command lines | P3.5.1 | signal | `process.cmdline_signals` (P3.6.3); a `regex` for long base64 runs works now |
+| Cron, anacron, at, logrotate changes | P3.5.2 | now | file kinds, `file.path` globs; package noise needs `process.pkg_transaction` (P3.4.3) |
+| systemd services, timers, generators | P3.5.2 | now | file kinds under `/etc/systemd/`, `/usr/lib/systemd/system*/`, `~/.config/systemd/user/**` |
+| Shell startup files, `/etc/environment`, motd | P3.5.2 | now | file kinds, path lists with `~` |
+| SSH authorized keys, `~/.ssh/config` | P3.5.2 | now | example LNX-PERSIST-0004 |
+| `ld.so.preload`; `LD_PRELOAD`/`LD_LIBRARY_PATH` in services | P3.5.10 | partial | file rule for `/etc/ld.so.preload`; exec with `process.env.ld_preload: {exists: true}` and `process.parent.pid: 1`; needs the environment read at exec (P1.3.1) |
+| Kernel module load | P3.5.10 | now | example LNX-PERSIST-0020 |
+| PAM and polkit changes | P3.5.10 | now | file kinds under `/etc/pam.d/`, PAM module dirs, polkit dirs |
+| apt/dnf hooks, rc scripts, XDG autostart, udev rules | P3.5.10 | now | file kinds, path globs |
+| New local user or group, sudoers changes | P3.5.10 | partial | writes to `/etc/passwd`, `/etc/group`, `/etc/sudoers*`; "a user was added" needs a FIM content signal (B.2-10) |
+| New executable shadowing a system command | P3.5.8 | now | file kinds in `~/.local/bin/`, `/usr/local/bin/`, `/usr/local/sbin/` with names from a list of system commands, `file.mode` `any_bits: 0o111` |
+| `PATH` edits in startup files, `/etc/environment`, `secure_path` | P3.5.8 | partial | any write to those files (covered above); "PATH changed" needs a FIM content signal (B.2-10) |
+| User-writable directory in root's `PATH` | P3.5.8 | partial | exec with `process.uid: 0` and `process.env.path` `regex` for `/tmp`, `/home/`, empty entries; real writability needs a signal (B.2-11) |
+| `LD_PRELOAD`/`LD_LIBRARY_PATH` to a user-writable directory | P3.5.8 | partial | `process.env.ld_preload` `regex` on known writable prefixes; same gap (B.2-11) |
+| New SUID/SGID binary | P3.5.3 | now | `file.attr_change`, `file.write_close`, `file.create` with `file.mode` `any_bits: 0o6000`; needs metadata read by the sensor |
+| New file capability | P3.5.3 | signal | `file.has_caps` (B.2-2) |
+| Unexpected uid change to 0 | P3.5.3 | now | `process.cred_change`, `cred.new.euid: 0`, `none` of `cred.old.euid: 0` and the `sudo`, `su`, `login`, `sshd` names |
+| Writes to `/etc/passwd`, `/etc/shadow` by unusual processes | P3.5.3 | now | file kinds with `none` over expected `process.exe` values; `process.provenance` (P3.6.2) sharpens it |
+| Log deletion or truncation under `/var/log`; journal vacuum | P3.5.11 | now | `file.delete` and `file.write_close` with `file.size: 0` under `/var/log/**`, `none` for logrotate; exec of `journalctl` with `--vacuum` args |
+| Shell history cleared or disabled | P3.5.11 | partial | delete or truncation of history files; shell builtins (`history -c`, `unset HISTFILE`) create no event (B.3) |
+| Timestomping | P3.5.11 | signal | `file.timestomp` (P3.4.1) |
+| Process name does not match its exe | P3.5.11 | no | needs a comparison of `rename.new` with the exe name (B.2-6); now only names that imitate kernel threads (`rename.new` prefix `[`) |
+| Dynamic loader run directly | P3.5.11 | now | `process.exec` with `process.exe` globs `/lib*/ld-linux*.so*`, `/usr/lib*/**/ld-linux*.so*` |
+| ptrace or `process_vm_writev` into another process | P3.5.11 | now | `process.ptrace`, `process.vm_write`, `none` over debuggers; "target is not my child" is not expressible (B.3) |
+| Stopping security tooling | P3.5.11 | now | exec of `systemctl` with `stop`/`disable`/`mask` and the unit names, `setenforce 0`, `aa-teardown`, `nft flush ruleset`, `iptables -F` via `process.args`; agent stop also raises its own tamper signal (P6.1.2) |
+| eBPF program loaded by an unexpected process | P3.5.11 | now | `kernel.bpf_load` with `none` over expected `process.exe` |
+| Reads of `/etc/shadow`, SSH keys, cloud and Kubernetes credentials | P3.5.4 | now | `file.sensitive_read` with `file.path` globs and `none` over expected readers |
+| Data-stealer targets | P3.5.4 | now | same, longer path lists |
+| Reading another process's memory | P3.5.4 | now | `file.sensitive_read` with `target.key: {exists: true}`; read or write mode is not reported (P2.1.4) |
+| Burst of recon commands from a non-interactive parent | P3.5.12 | partial | threshold on `process.exec`, `by: [process.parent.key]`, `distinct: process.name`, `process.parent.tty: {exists: false}`; "no tty" and "unknown" look the same (B.2-8) |
+| Port scanning | P3.5.12 | partial | example LNX-DISC-0002 (ports) and a second rule with `distinct: net.remote.ip`; needs failed connection attempts reported (B.2-3) |
+| Outbound SSH from non-SSH clients | P3.5.12 | now | `net.connect`, `net.remote.port: 22`, `none` over `ssh`, `scp`, `sftp`, `rsync`, `git` |
+| SSH brute force against this host | P3.5.12 | now | example LNX-CRED-0010 |
+| Connections to IOC IPs | P3.5.5 | signal | `net.remote.ioc` (B.2-4) |
+| Raw or packet sockets, promiscuous interfaces | P3.5.5 | now | example LNX-CRED-0011; `net.promisc` with `net.promisc.enabled: true` |
+| Mass deletion in configured data directories | P3.5.5 | partial | threshold on `file.delete`, `by: [process.key]`; the directories are operator data, so it is a local rule written by the operator (B.3) |
+| v1 and later lines (IOC domains, large uploads, GeoIP, DGA, miners, ransomware, P6.6, P7) | P6.6, P6.7, P7 | not checked | outside the MVP rule tasks; `net.remote.domain` is reserved (P6.7.2) |
+
+## Appendix B. Gaps and open questions
+
+### B.1 Decisions this specification made
+
+The design choices not dictated by earlier documents are reported with the
+task (P3.1.1 task file and report) for review; the main ones are: one rule
+per pack file, `ref` instead of the draft's string reference, `none`
+instead of `not`, absent fields false with two-valued negation, parent
+means creator, explicit `by` without a default, oldest-first eviction,
+all-or-nothing packs and per-file local loading, and no `mode` in rules.
+
+### B.2 Proposed tracker changes
+
+1. Standard streams: `StdioKind::Socket` does not tell an internet socket
+   from a unix socket, so the reverse-shell rule also sees services whose
+   streams are unix sockets. Split the kind (P1.3.1, P1.3.5).
+2. File capabilities: `FileMeta` has no file-capability field; add a flag
+   so `file.has_caps` can exist (P3.5.3 notes it; needs a payload task in
+   P1.2 or P2.1.1).
+3. Failed connections: port-scan rules need connection attempts that fail
+   (refused, timed out), with an outcome; P2.2.1 should report them.
+4. IP IOC lists: P3.3.1 covers SHA-256 only; IOC IP lookup for
+   `net.remote.ioc` needs a task (P3.3.1 extension or a new P3.3 task)
+   before P3.5.5.
+5. Watched paths: file events arrive only for watched trees. The rule
+   loader must add the directory prefix of every `file.path` pattern of the
+   loaded rules to the file sensor's watch set, or rules on unwatched paths
+   never fire (new task in P3.1, with P2.1.1 and P2.1.3).
+6. Masquerading: a derived boolean that compares the process name with
+   the first 15 bytes of the exe's file name (P2.3.5 or P3.5.11), and a
+   reserved field name for it (format revision or field table update).
+7. Package transactions: P3.4.3 must expose `process.pkg_transaction` per
+   process, not only to FIM.
+8. Terminal: the snapshot cannot tell "no controlling terminal" from "a
+   terminal without a known name"; add a has-terminal flag (P1.3.1).
+9. Alert evidence: `Evidence` has no place for a second process (the
+   target of ptrace or `vm_write`); P3.2.1 should add one.
+10. FIM content signals: "a user was added" and "PATH changed" need a
+    summary of what changed inside known text files (P3.4.1).
+11. User-writable directories: a signal that a path lies in a
+    user-writable directory (P3.6.2 computes this for executables) would
+    make the `PATH` and `LD_PRELOAD` rules precise.
+
+### B.3 Known limitations and open questions
+
+- Sequences assume arrival order; events from different sensors can
+  arrive out of order. P3.1.4 should measure this and decide whether a
+  short reorder buffer is needed.
+- Pipelines (`curl ... | sh`) start their members in no fixed order, and
+  the pipe peer is not reported. Unordered steps or pipe-peer identity
+  would be a format or telemetry extension; owner decision.
+- "One ancestor with two properties" is not expressible; each
+  `process.ancestors.*` entry may match a different ancestor.
+- "The target is my own descendant" (debuggers) is not expressible.
+- Shell builtins create no events; history clearing by builtin is
+  invisible to rules.
+- Operator-specific paths (mass deletion in data directories) need a
+  local rule; whether packs should offer variables or a FIM-class field
+  instead is an owner question.
+- `~` covers `/etc/passwd` accounts only; users from LDAP, sssd or
+  systemd-homed are not expanded.
+- Masquerading and the `\b`-at-cut-point regex case are accepted
+  imprecisions.

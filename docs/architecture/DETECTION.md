@@ -37,25 +37,38 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
 - Incidents: several alerts on the same process tree or session within a
   window are grouped, and the group severity can escalate.
 
-## Behavior rule format (draft, finalized in P3.1.1)
+## Behavior rule format (v1)
 
-YAML, one rule per document. Sigma-inspired but evaluated on our event
-schema, with lineage, provenance and sequences. At load time rules are
-indexed by event kind and string/regex matchers are compiled into
-multi-pattern engines (Aho-Corasick / RegexSet) so each event checks only
-relevant rules (P3.1.3). Example:
+Full specification: [RULES.md](RULES.md) (P3.1.1): YAML subset, rule
+keys, the field reference mapped to `crates/common`, operators and their
+semantics on truncated and non-UTF-8 values, lineage, sequences and
+thresholds with bounded state, alerts, response and overrides, limits and
+validation errors.
+
+In short: YAML, one rule per document, one rule per file in a pack.
+Sigma-inspired but evaluated on our event schema, with lineage,
+provenance and sequences. Rules name their event kinds explicitly; at load
+time they are indexed by kind and their patterns are compiled into
+multi-pattern matchers (Aho-Corasick / RegexSet) so each event checks only
+relevant rules (P3.1.3). `process.*` is the acting process (snapshot plus
+exec facts), `process.parent.*` and `process.ancestors.*` its lineage, and
+`file.*`, `net.*`, `auth.*`, `kernel.*` the payload. A rule never sets its
+own mode, and no pack rule can contain `kill` (ADR-0006). Example:
 
 ```yaml
+format: 1
 id: LNX-PERSIST-0004
 title: SSH authorized_keys modified
 description: >
-  A process changed an authorized_keys file. Rare on most hosts and a common
-  persistence technique. Alerts even when the owner made the change.
+  A process changed an authorized_keys file. Rare on most hosts and a
+  common persistence technique. Alerts even when the owner made the change.
+false_positives:
+  - An administrator or a provisioning tool (cloud-init, Ansible) adding a key.
 attack: [T1098.004]
 severity: high
 confidence: medium
 class: sensitive          # never auto-suppressed by learning
-event: [file.write_close, file.create, file.rename_to]
+event: [file.create, file.write_close, file.rename_to]
 match:
   file.path:
     glob: ["~/.ssh/authorized_keys*"]   # every user's home, from /etc/passwd
@@ -65,13 +78,20 @@ response: []              # detect only
 Sequence example:
 
 ```yaml
+format: 1
 id: LNX-EXEC-0007
 title: Downloaded file executed within 60 seconds
+description: >
+  A file written by a download tool or script interpreter was executed as
+  a program within a minute.
+false_positives:
+  - Install scripts fetched and run by an administrator.
 attack: [T1105, T1059.004]
 severity: medium
 confidence: medium
 sequence:
   window: 60s
+  by: []                  # any process; the steps are tied by the file
   steps:
     - as: download
       event: file.write_close
@@ -79,7 +99,7 @@ sequence:
         process.name: [curl, wget, python3, perl]
     - event: process.exec
       match:
-        process.exe_id: "{download.file.id}"
+        process.exe_id: {ref: download.file.id}
 response: []
 ```
 
@@ -87,8 +107,9 @@ response: []
 in `/etc/passwd` (including `/root`), not only `/home/*`. File identity is the
 opaque `file.id` (OVERVIEW.md, event model), never a raw inode.
 
-Rules live in `rules/behavior/`, grouped by tactic. Every rule needs a
-benign trigger scenario in `tests/scenarios/` and an expected-alert test.
+Rules live in `rules/behavior/<tactic>/<ID>.yaml` (RULES.md, section 2).
+Every rule needs a benign trigger scenario in `tests/scenarios/` and an
+expected-alert test.
 
 ## First-seen tracking and binary provenance (MVP)
 
@@ -198,7 +219,8 @@ ATT&CK technique ids in brackets. Rule tasks: execution P3.5.1; persistence
 P3.5.2 and P3.5.10; privilege escalation P3.5.3; defense evasion P3.5.11;
 credential access P3.5.4; discovery and lateral movement P3.5.12; C2,
 exfiltration and impact P3.5.5 (v1 network rules P6.6.7); PATH and library
-hijacking P3.5.8.
+hijacking P3.5.8. Whether rule format v1 can express each line: RULES.md,
+Appendix A.
 
 Execution
 

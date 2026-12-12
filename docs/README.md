@@ -17,6 +17,7 @@ main checkout, not in a worktree.
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC, storage.
 - [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): Linux telemetry sources and fallbacks.
 - [architecture/DETECTION.md](architecture/DETECTION.md): rules, FIM, scanning, detection catalog.
+- [architecture/RULES.md](architecture/RULES.md): behavior rule format v1 specification (fields, operators, sequences, limits).
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, safety guards.
 - [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself.
 
