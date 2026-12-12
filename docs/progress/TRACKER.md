@@ -37,7 +37,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), CI enabled. Needs: P0.1.3, P0.1.4, P0.1.5, P0.1.12, P0.2.2, P0.2.3.
 - [~] P0.1.11 Lock in brand and desktop app design: ADR for the name Syte, the Watcher logo, the Monochrome palette and the Console layout; design spec, logo files, mockup and screenshots in `docs/design/`; plan the desktop app as P10. → [task](tasks/P0.1.11.md)
 - [ ] P0.1.12 Trademark and name-availability check for Syte (trademark registers, crates.io, distro package names, domains); research note; supersede ADR-0015's name if it fails. Needs: P0.1.11.
-- [~] P0.1.13 Always-on service and client model (ADR-0016): the agent runs as an installed system service from boot whether or not a client runs; `ctl`, the desktop app and the session helper only connect to it. → [task](tasks/P0.1.13.md)
+- [x] P0.1.13 Always-on service and client model (ADR-0016): the agent runs as an installed system service from boot whether or not a client runs; `ctl`, the desktop app and the session helper only connect to it. → [task](tasks/P0.1.13.md) (done 2026-12-12)
 
 ### P0.2 Tooling
 
