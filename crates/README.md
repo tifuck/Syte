@@ -1,6 +1,6 @@
 # crates
 
-Rust workspace members, listed in the root `Cargo.toml`. Each crate is still an empty skeleton (P0.2.1).
+Rust workspace members, listed in the root `Cargo.toml`. `common` holds the event schema (P1.2.1, P1.2.2); the other crates are still empty skeletons (P0.2.1).
 Build, test and lint commands: AGENTS.md section 10.
 
 - `common`: event schema, IPC messages, config types, ids, errors
@@ -14,5 +14,5 @@ Build, test and lint commands: AGENTS.md section 10.
 
 Planned later: `sensor-windows` (P8), `sensor-macos` (P9).
 
-Status: workspace skeleton done (P0.2.1); crates are empty.
+Status: workspace skeleton done (P0.2.1); event schema in `common` (P1.2.1, P1.2.2); the other crates are empty.
 Design: docs/architecture/OVERVIEW.md
