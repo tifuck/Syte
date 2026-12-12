@@ -259,9 +259,20 @@ payloads! {
     AlertRaise(Alert),
 }
 
-/// An event with any payload: what sensors emit and the engine, store and
-/// clients read.
+/// An event with any payload: what the engine, store and clients read.
+/// Sensors emit [`SensorEvent`](crate::SensorEvent)s, which the pipeline
+/// completes into events.
 pub type Event = Envelope<EventPayload>;
+
+impl Event {
+    /// The alert, if this is an `alert.raise` event.
+    pub fn alert(&self) -> Option<&Alert> {
+        match &self.payload {
+            EventPayload::AlertRaise(alert) => Some(alert),
+            _ => None,
+        }
+    }
+}
 
 /// Whether `name` is 1 to [`OTHER_NAME_MAX_BYTES`] bytes of lowercase ASCII
 /// letters, digits, `.`, `_` and `-`.
@@ -725,6 +736,20 @@ mod tests {
         );
         let event: Event = serde_json::from_str(&json).unwrap();
         assert_eq!(event.payload, EventPayload::FileCreate(file("/x")));
+    }
+
+    #[test]
+    fn only_alert_events_have_an_alert() {
+        for (payload, _) in samples() {
+            let is_alert = payload.kind() == EventKind::AlertRaise;
+            let expected = match &payload {
+                EventPayload::AlertRaise(alert) => Some(alert.clone()),
+                _ => None,
+            };
+            let event = event(payload, None);
+            assert_eq!(event.alert().is_some(), is_alert, "{}", event.kind());
+            assert_eq!(event.alert(), expected.as_ref());
+        }
     }
 
     #[test]

@@ -15,13 +15,14 @@
 //!   flag is not in the column; it is in the JSON wire form kept next to it.
 //! - Boot ids are 16-byte `BLOB`s; user, group and file ids are `TEXT` in
 //!   their wire form.
-//! - Closed enums are `TEXT` wire names, except severity and confidence,
-//!   which are `INTEGER` ranks so a minimum can be queried.
+//! - Closed enums are `TEXT` wire names (their `as_str`), except severity
+//!   and confidence, which are `INTEGER` ranks (their position in `ALL`)
+//!   so a minimum can be queried.
 //! - Whole values (events, users, details) are `TEXT` holding their JSON
 //!   wire form: decoding it gives back exactly what was stored, also when
 //!   the types grow.
 
-use antimalware_common::{Category, Confidence, Severity};
+use antimalware_common::{Confidence, Severity};
 
 const TOP_BIT: u64 = 1 << 63;
 
@@ -35,35 +36,16 @@ pub(crate) const fn u64_from_sql(value: i64) -> u64 {
     value.cast_unsigned() ^ TOP_BIT
 }
 
-/// Severity as a rank: `info` 0 to `critical` 4.
+/// Severity as a rank, its position in `Severity::ALL`: `info` 0 to
+/// `critical` 4. The common crate declares the variants in that order.
 pub(crate) const fn severity_rank(severity: Severity) -> i64 {
-    match severity {
-        Severity::Info => 0,
-        Severity::Low => 1,
-        Severity::Medium => 2,
-        Severity::High => 3,
-        Severity::Critical => 4,
-    }
+    severity as i64
 }
 
-/// Confidence as a rank: `low` 0 to `high` 2.
+/// Confidence as a rank, its position in `Confidence::ALL`: `low` 0 to
+/// `high` 2.
 pub(crate) const fn confidence_rank(confidence: Confidence) -> i64 {
-    match confidence {
-        Confidence::Low => 0,
-        Confidence::Medium => 1,
-        Confidence::High => 2,
-    }
-}
-
-/// The category's wire name.
-pub(crate) const fn category_name(category: Category) -> &'static str {
-    match category {
-        Category::Malware => "malware",
-        Category::Behavior => "behavior",
-        Category::Integrity => "integrity",
-        Category::Anomaly => "anomaly",
-        Category::Pua => "pua",
-    }
+    confidence as i64
 }
 
 #[cfg(test)]
@@ -122,36 +104,14 @@ mod tests {
     }
 
     #[test]
-    fn enum_columns_match_the_wire_names_and_order() {
-        for category in [
-            Category::Malware,
-            Category::Behavior,
-            Category::Integrity,
-            Category::Anomaly,
-            Category::Pua,
-        ] {
-            assert_eq!(
-                serde_json::to_string(&category).unwrap(),
-                format!("\"{}\"", category_name(category))
-            );
+    fn ranks_are_the_positions_in_all() {
+        for (rank, &severity) in (0..).zip(Severity::ALL) {
+            assert_eq!(severity_rank(severity), rank, "{severity}");
         }
-        let severities = [
-            Severity::Info,
-            Severity::Low,
-            Severity::Medium,
-            Severity::High,
-            Severity::Critical,
-        ];
-        assert!(
-            severities
-                .windows(2)
-                .all(|w| severity_rank(w[0]) < severity_rank(w[1]))
-        );
-        let confidences = [Confidence::Low, Confidence::Medium, Confidence::High];
-        assert!(
-            confidences
-                .windows(2)
-                .all(|w| confidence_rank(w[0]) < confidence_rank(w[1]))
-        );
+        assert_eq!(severity_rank(Severity::Critical), 4);
+        for (rank, &confidence) in (0..).zip(Confidence::ALL) {
+            assert_eq!(confidence_rank(confidence), rank, "{confidence}");
+        }
+        assert_eq!(confidence_rank(Confidence::High), 2);
     }
 }

@@ -16,61 +16,66 @@ use crate::{
     ProcessKey, ProcessSnapshot, Sha256, TitleText, User, wire,
 };
 
-/// How bad an alert is. Ordered: `Info < Low < Medium < High < Critical`.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    /// Informational; no action needed.
-    Info,
-    /// Low.
-    Low,
-    /// Medium.
-    Medium,
-    /// High.
-    High,
-    /// Critical.
-    Critical,
+closed_enum! {
+    /// How bad an alert is. Ordered: `Info < Low < Medium < High < Critical`,
+    /// which is the declaration order and the order of [`Severity::ALL`].
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a decode
+    /// error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    Severity {
+        /// Informational; no action needed.
+        Info => "info",
+        /// Low.
+        Low => "low",
+        /// Medium.
+        Medium => "medium",
+        /// High.
+        High => "high",
+        /// Critical.
+        Critical => "critical",
+    }
 }
 
-/// How sure the rule is that the alert is a true positive. Ordered:
-/// `Low < Medium < High`. Automatic response needs `High` by default
-/// (RESPONSE.md).
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Confidence {
-    /// Low.
-    Low,
-    /// Medium.
-    Medium,
-    /// High.
-    High,
+closed_enum! {
+    /// How sure the rule is that the alert is a true positive. Ordered:
+    /// `Low < Medium < High`, which is the declaration order and the order
+    /// of [`Confidence::ALL`]. Automatic response needs `High` by default
+    /// (RESPONSE.md).
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a decode
+    /// error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    Confidence {
+        /// Low.
+        Low => "low",
+        /// Medium.
+        Medium => "medium",
+        /// High.
+        High => "high",
+    }
 }
 
-/// What kind of finding an alert is. No order.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error. `pua` is a v1 category (P6.5.4) defined now, so that older
-/// readers do not reject those alerts later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Category {
-    /// Known bad content (IOC hash, YARA rule).
-    Malware,
-    /// Suspicious behavior (behavior rules).
-    Behavior,
-    /// A change to a watched file or system state (FIM, package
-    /// verification).
-    Integrity,
-    /// Something new or unusual (first-seen, provenance).
-    Anomaly,
-    /// Potentially unwanted software and hacktools (v1, P6.5.4).
-    Pua,
+closed_enum! {
+    /// What kind of finding an alert is. No order.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a decode
+    /// error. `pua` is a v1 category (P6.5.4) defined now, so that older
+    /// readers do not reject those alerts later.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    Category {
+        /// Known bad content (IOC hash, YARA rule).
+        Malware => "malware",
+        /// Suspicious behavior (behavior rules).
+        Behavior => "behavior",
+        /// A change to a watched file or system state (FIM, package
+        /// verification).
+        Integrity => "integrity",
+        /// Something new or unusual (first-seen, provenance).
+        Anomaly => "anomaly",
+        /// Potentially unwanted software and hacktools (v1, P6.5.4).
+        Pua => "pua",
+    }
 }
 
 /// A MITRE ATT&CK technique id: `T` and four digits, optionally `.` and a
@@ -280,7 +285,10 @@ pub(crate) mod tests {
             (Severity::High, "high"),
             (Severity::Critical, "critical"),
         ];
+        assert_eq!(Severity::ALL, severities.map(|(value, _)| value));
         for (value, name) in severities {
+            assert_eq!(value.as_str(), name);
+            assert_eq!(Severity::from_name(name), Ok(value));
             let json = format!("\"{name}\"");
             assert_eq!(serde_json::to_string(&value).unwrap(), json);
             assert_eq!(serde_json::from_str::<Severity>(&json).unwrap(), value);
@@ -292,25 +300,33 @@ pub(crate) mod tests {
             (Confidence::Medium, "medium"),
             (Confidence::High, "high"),
         ];
+        assert_eq!(Confidence::ALL, confidences.map(|(value, _)| value));
         for (value, name) in confidences {
+            assert_eq!(value.as_str(), name);
+            assert_eq!(Confidence::from_name(name), Ok(value));
             let json = format!("\"{name}\"");
             assert_eq!(serde_json::to_string(&value).unwrap(), json);
             assert_eq!(serde_json::from_str::<Confidence>(&json).unwrap(), value);
         }
         assert!(confidences.windows(2).all(|w| w[0].0 < w[1].0));
 
-        for (value, name) in [
+        let categories = [
             (Category::Malware, "malware"),
             (Category::Behavior, "behavior"),
             (Category::Integrity, "integrity"),
             (Category::Anomaly, "anomaly"),
             (Category::Pua, "pua"),
-        ] {
+        ];
+        assert_eq!(Category::ALL, categories.map(|(value, _)| value));
+        for (value, name) in categories {
+            assert_eq!(value.as_str(), name);
+            assert_eq!(value.to_string(), name);
+            assert_eq!(Category::from_name(name), Ok(value));
             let json = format!("\"{name}\"");
             assert_eq!(serde_json::to_string(&value).unwrap(), json);
             assert_eq!(serde_json::from_str::<Category>(&json).unwrap(), value);
         }
-        for bad in [r#""High""#, r#""severe""#, "3", "null"] {
+        for bad in [r#""High""#, r#""severe""#, "3", "null", r#"{"high":null}"#] {
             assert!(serde_json::from_str::<Severity>(bad).is_err(), "{bad}");
             assert!(serde_json::from_str::<Confidence>(bad).is_err(), "{bad}");
             assert!(serde_json::from_str::<Category>(bad).is_err(), "{bad}");
