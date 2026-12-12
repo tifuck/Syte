@@ -20,7 +20,9 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidDecimal => "invalid decimal u64: expected 1 to 20 ASCII digits without a leading zero",
+            Self::InvalidDecimal => {
+                "invalid decimal u64: expected 1 to 20 ASCII digits without a leading zero"
+            }
             Self::InvalidUuid => "invalid UUID: expected 8-4-4-4-12 hex digits",
             Self::UnknownEventKind => "unknown event kind",
         })
