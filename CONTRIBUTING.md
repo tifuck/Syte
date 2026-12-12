@@ -28,7 +28,8 @@ maintainer claims the task for you and keeps its progress current
 
 - Progress files (`docs/progress/`) change only on `main`, never in a branch.
 - No secrets, private keys, local paths, hostnames or internal IPs in any
-  commit (AGENTS.md section 8).
+  commit (AGENTS.md section 8). Run `sh scripts/check-hygiene.sh` before
+  every commit.
 - No malware samples in the repository, ever.
 - Detection is on by default; automatic enforcement is not (ADR-0006).
 - Privileged and enforcement tests run in disposable VMs.
