@@ -326,16 +326,20 @@ ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`.
 A test key or certificate that must be committed is named `*-TEST-ONLY*` and
 is never used outside tests.
 
-Before every commit (no output means clean):
+Before every commit, with your changes staged (exit 0 means clean):
 
 ```sh
-git diff --cached -U0 | grep -nE '/home/[a-z_][a-z0-9_-]*/|/Users/[A-Za-z]|[A-Za-z]:\\Users\\[A-Za-z]|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}'
+sh scripts/check-hygiene.sh
 ```
 
+It scans staged and untracked files for dev-machine paths, private keys,
+tokens and chat webhook URLs, and fails when a branch changes `docs/progress/`
+(section 5.2). Details and the opt-in pre-commit hook: `scripts/README.md`.
+
 Progress commits use `--` paths instead of the index; check those with
-`git diff -- docs/progress` before committing. Also read your diff for
-hostnames, internal IPs and usernames; the pattern cannot catch those. A
-script and pre-commit hook replace this command in P0.2.2.
+`sh scripts/check-hygiene.sh --progress` before committing. Also read your
+diff for hostnames, internal IPs and usernames; the patterns cannot catch
+those.
 
 ## 9. Engineering rules
 
