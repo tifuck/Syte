@@ -1269,4 +1269,449 @@ mod tests {
             assert_eq!(RequestLine::decode(&encoded), Ok(line));
         }
     }
+
+    fn request_error(line: &str) -> RequestError {
+        RequestLine::decode(line.as_bytes()).unwrap_err()
+    }
+
+    #[test]
+    fn malformed_request_lines_are_errors_without_an_id() {
+        let long = format!(
+            r#"{{"v":1,"id":"1","type":"status","body":{{}},"pad":"{}"}}"#,
+            "x".repeat(REQUEST_LINE_MAX_BYTES)
+        );
+        for (line, error) in [
+            (long.as_str(), LineError::TooLong),
+            ("", LineError::Empty),
+            ("  ", LineError::Empty),
+            ("status", LineError::Syntax),
+            (
+                r#"{"v":1,"id":"1","type":"status","body":{}"#,
+                LineError::Truncated,
+            ),
+            (r#"{"v":1,"id":"1","type":"stat"#, LineError::Truncated),
+            ("[]", LineError::InvalidHeader),
+            ("42", LineError::InvalidHeader),
+            (r#""status""#, LineError::InvalidHeader),
+            (
+                r#"{"v":1,"type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+            (
+                r#"{"v":1,"id":1,"type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+            (
+                r#"{"v":1,"id":"01","type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+            (
+                r#"{"v":1,"id":"-1","type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+            (r#"{"v":1,"id":"1","body":{}}"#, LineError::InvalidHeader),
+            (
+                r#"{"id":"1","type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+            (
+                r#"{"v":"1","id":"1","type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+            (
+                r#"{"v":1,"id":"1","id":"2","type":"status","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+        ] {
+            let got = request_error(line);
+            assert_eq!(got, RequestError { id: None, error }, "{line:.80}");
+            assert_eq!(got.code(), ErrorCode::Malformed);
+            assert_eq!(got.response().id, None);
+        }
+        assert_eq!(
+            RequestLine::decode(b"{\"v\":1,\"id\":\"1\",\"type\":\"st\xc3\x28tus\"}"),
+            Err(RequestError {
+                id: None,
+                error: LineError::InvalidUtf8,
+            })
+        );
+    }
+
+    #[test]
+    fn version_errors_keep_the_id() {
+        for (v, found) in [("0", 0), ("2", 2), ("4294967296", 1 << 32)] {
+            let line = format!(r#"{{"v":{v},"id":"3","type":"status","body":{{}}}}"#);
+            let error = request_error(&line);
+            assert_eq!(
+                error,
+                RequestError {
+                    id: Some(id(3)),
+                    error: LineError::UnsupportedVersion { found },
+                }
+            );
+            assert_eq!(error.code(), ErrorCode::UnsupportedVersion);
+            let answer = String::from_utf8(error.response().encode().unwrap()).unwrap();
+            assert!(
+                answer.starts_with(
+                    r#"{"v":1,"id":"3","type":"error","body":{"code":"unsupported_version","#
+                ),
+                "{answer}"
+            );
+            assert!(
+                ResponseLine::decode(line.replace("status", "lost").as_bytes())
+                    == Err(LineError::UnsupportedVersion { found })
+            );
+        }
+        // A newer agent's lines: the client learns the version it found.
+        let line = r#"{"v":2,"id":"1","type":"status","body":{"anything":true}}"#;
+        assert_eq!(
+            ResponseLine::decode(line.as_bytes()),
+            Err(LineError::UnsupportedVersion { found: 2 })
+        );
+    }
+
+    #[test]
+    fn invalid_request_bodies_are_errors_with_the_id() {
+        let max_cursor = "~".repeat(CURSOR_MAX_BYTES);
+        let long_cursor = "~".repeat(CURSOR_MAX_BYTES + 1);
+        let many_kinds = vec![r#""process.exec""#; KIND_FILTER_MAX + 1].join(",");
+        let bodies = [
+            ("status", "".to_owned()),
+            ("status", r#","body":null"#.to_owned()),
+            ("status", r#","body":[]"#.to_owned()),
+            ("status", r#","body":"{}""#.to_owned()),
+            ("status", r#","body":{"verbose":true}"#.to_owned()),
+            ("status", r#","body":{},"body":{}"#.to_owned()),
+            ("events.tail", r#","body":{"kinds":[]}"#.to_owned()),
+            (
+                "events.tail",
+                r#","body":{"kinds":["usb.attach"]}"#.to_owned(),
+            ),
+            (
+                "events.tail",
+                r#","body":{"kinds":"process.exec"}"#.to_owned(),
+            ),
+            (
+                "events.tail",
+                format!(r#","body":{{"kinds":[{many_kinds}]}}"#),
+            ),
+            (
+                "events.tail",
+                r#","body":{"kind":["process.exec"]}"#.to_owned(),
+            ),
+            ("alerts.list", r#","body":{"limit":0}"#.to_owned()),
+            ("alerts.list", r#","body":{"limit":1001}"#.to_owned()),
+            ("alerts.list", r#","body":{"limit":-1}"#.to_owned()),
+            ("alerts.list", r#","body":{"limit":1.5}"#.to_owned()),
+            ("alerts.list", r#","body":{"limit":"5"}"#.to_owned()),
+            ("alerts.list", r#","body":{"limit":4294967296}"#.to_owned()),
+            ("alerts.list", r#","body":{"since":""}"#.to_owned()),
+            ("alerts.list", r#","body":{"since":"a b"}"#.to_owned()),
+            ("alerts.list", r#","body":{"since":"a\nb"}"#.to_owned()),
+            (
+                "alerts.list",
+                "\u{2c}\"body\":{\"since\":\"caf\u{e9}\"}".to_owned(),
+            ),
+            (
+                "alerts.list",
+                format!(r#","body":{{"since":"{long_cursor}"}}"#),
+            ),
+            ("alerts.list", r#","body":{"since":1}"#.to_owned()),
+            ("alerts.get", r#","body":{}"#.to_owned()),
+            (
+                "alerts.get",
+                r#","body":{"alert":{"boot_id":"x","event_id":"1"}}"#.to_owned(),
+            ),
+            (
+                "alerts.get",
+                format!(r#","body":{{"alert":{{"boot_id":"{BOOT}","event_id":1}}}}"#),
+            ),
+            (
+                "alerts.tail",
+                r#","body":{"since":null,"until":"x"}"#.to_owned(),
+            ),
+            (
+                "alerts.tail",
+                format!(r#","body":{{"since":"{long_cursor}"}}"#),
+            ),
+        ];
+        for (ty, body) in &bodies {
+            let line = format!(r#"{{"v":1,"id":"5","type":"{ty}"{body}}}"#);
+            let error = request_error(&line);
+            assert_eq!(
+                error,
+                RequestError {
+                    id: Some(id(5)),
+                    error: LineError::InvalidBody,
+                },
+                "{line:.120}"
+            );
+            assert_eq!(error.code(), ErrorCode::InvalidRequest);
+        }
+        // At the limits, and with unknown fields outside the body.
+        let since = format!(
+            r#"{{"v":1,"id":"5","type":"alerts.list","body":{{"since":"{max_cursor}","limit":1000}},"trace":[1]}}"#
+        );
+        assert!(RequestLine::decode(since.as_bytes()).is_ok());
+        let kinds = vec![r#""process.exec""#; KIND_FILTER_MAX].join(",");
+        let line =
+            format!(r#"{{"v":1,"id":"5","type":"events.tail","body":{{"kinds":[{kinds}]}}}}"#);
+        assert!(RequestLine::decode(line.as_bytes()).is_ok());
+        let line = r#"{"body":{"limit":1},"type":"alerts.list","id":"5","v":1,"x":null}"#;
+        assert_eq!(
+            RequestLine::decode(line.as_bytes()),
+            Ok(RequestLine {
+                id: id(5),
+                request: Request::AlertsList(AlertsListParams {
+                    since: None,
+                    limit: PageSize::new(1),
+                }),
+            })
+        );
+        // A null optional parameter means the same as a missing one.
+        let line = r#"{"v":1,"id":"5","type":"alerts.tail","body":{"since":null}}"#;
+        assert_eq!(
+            RequestLine::decode(line.as_bytes()),
+            Ok(RequestLine {
+                id: id(5),
+                request: Request::AlertsTail(AlertsTailParams::default()),
+            })
+        );
+    }
+
+    #[test]
+    fn bounded_values_enforce_their_limits() {
+        let longest = "a".repeat(crate::limits::OTHER_NAME_MAX_BYTES);
+        assert_eq!(Ident::new(&longest).unwrap().as_str(), longest);
+        let too_long = "a".repeat(crate::limits::OTHER_NAME_MAX_BYTES + 1);
+        for bad in ["", "Process", "a b", "a/b", "\u{e9}", too_long.as_str()] {
+            assert_eq!(Ident::new(bad), Err(ParseError::InvalidName), "{bad:?}");
+        }
+        let longest = "~".repeat(CURSOR_MAX_BYTES);
+        assert_eq!(Cursor::new(&longest).unwrap().as_str(), longest);
+        let too_long = "~".repeat(CURSOR_MAX_BYTES + 1);
+        for bad in [
+            "",
+            " ",
+            "a b",
+            "a\tb",
+            "a\u{7f}",
+            "\u{e9}",
+            too_long.as_str(),
+        ] {
+            assert_eq!(Cursor::new(bad), Err(ParseError::InvalidCursor), "{bad:?}");
+        }
+        assert_eq!(PageSize::new(0), None);
+        assert_eq!(PageSize::new(1).map(PageSize::get), Some(1));
+        assert_eq!(PageSize::new(PAGE_MAX_ITEMS), Some(PageSize::MAX));
+        assert_eq!(PageSize::new(PAGE_MAX_ITEMS + 1), None);
+        assert_eq!(KindFilter::new([]), None);
+        assert_eq!(
+            KindFilter::new(vec![EventKind::AuthSu; KIND_FILTER_MAX + 1]),
+            None
+        );
+        let filter = KindFilter::new([EventKind::AuthSu]).unwrap();
+        assert!(filter.contains(EventKind::AuthSu) && !filter.contains(EventKind::AuthSudo));
+        assert_eq!(filter.kinds(), &[EventKind::AuthSu]);
+
+        // Response bodies: names are rejected, lists and texts truncated.
+        let status_line =
+            |status: &str| format!(r#"{{"v":1,"id":"1","type":"status","body":{status}}}"#);
+        let bad_name = STATUS_JSON.replace(r#""name":"btf""#, &format!(r#""name":"{too_long}""#));
+        assert_eq!(
+            ResponseLine::decode(status_line(&bad_name).as_bytes()),
+            Err(LineError::InvalidBody)
+        );
+        let sensor = r#"{"name":"s","seen":"1","filtered":"0","sent":"1","dropped":"0"}"#;
+        let sensors = vec![sensor; STATUS_SENSORS_MAX + 5].join(",");
+        let capability = r#"{"name":"c","available":true}"#;
+        let capabilities = vec![capability; STATUS_CAPABILITIES_MAX + 5].join(",");
+        let counter = r#"{"name":"n","value":"1"}"#;
+        let counters = vec![counter; STATUS_COUNTERS_MAX + 5].join(",");
+        let version = "9".repeat(1000);
+        let big = format!(
+            r#"{{"agent_version":"{version}","schema_version":1,"host_id":"{HOST}","boot_id":"{BOOT}","uptime_ns":"1","sensors":[{sensors}],"pipeline":[{counters}],"capabilities":[{capabilities}],"later":{{}}}}"#
+        );
+        let Ok(Decoded::Message(ResponseLine {
+            response: Response::Status(status),
+            ..
+        })) = ResponseLine::decode(status_line(&big).as_bytes())
+        else {
+            panic!("{big:.200}");
+        };
+        assert_eq!(status.agent_version.len(), crate::limits::NAME_MAX_BYTES);
+        assert!(status.agent_version.is_truncated());
+        assert_eq!(status.sensors.items().len(), STATUS_SENSORS_MAX);
+        assert!(status.sensors.is_truncated());
+        assert_eq!(status.pipeline.items().len(), STATUS_COUNTERS_MAX);
+        assert_eq!(status.capabilities.items().len(), STATUS_CAPABILITIES_MAX);
+        // Missing lists decode as empty.
+        let minimal = format!(
+            r#"{{"agent_version":"1","schema_version":1,"host_id":"{HOST}","boot_id":"{BOOT}","uptime_ns":"0"}}"#
+        );
+        assert!(matches!(
+            ResponseLine::decode(status_line(&minimal).as_bytes()),
+            Ok(Decoded::Message(_))
+        ));
+
+        let message = "m".repeat(crate::limits::MESSAGE_MAX_BYTES * 4);
+        let line = format!(
+            r#"{{"v":1,"id":"1","type":"error","body":{{"code":"internal","message":"{message}"}}}}"#
+        );
+        let Ok(Decoded::Message(ResponseLine {
+            response: Response::Error(error),
+            ..
+        })) = ResponseLine::decode(line.as_bytes())
+        else {
+            panic!("{line:.100}");
+        };
+        assert_eq!(error.message.len(), crate::limits::MESSAGE_MAX_BYTES);
+        assert!(error.message.is_truncated());
+
+        let long = format!(
+            r#"{{"v":1,"id":"1","type":"lost","body":{{"count":"1"}},"pad":"{}"}}"#,
+            "x".repeat(LINE_MAX_BYTES)
+        );
+        assert_eq!(
+            ResponseLine::decode(long.as_bytes()),
+            Err(LineError::TooLong)
+        );
+    }
+
+    #[test]
+    fn malformed_response_bodies_are_errors() {
+        for line in [
+            r#"{"v":1,"id":"1","type":"status","body":{}}"#,
+            r#"{"v":1,"id":"1","type":"status","body":[]}"#,
+            r#"{"v":1,"id":"1","type":"error","body":{"code":"internal"}}"#,
+            r#"{"v":1,"id":"1","type":"error","body":{"code":"Internal","message":"m"}}"#,
+            r#"{"v":1,"id":"1","type":"lost","body":{"count":12}}"#,
+            r#"{"v":1,"id":"1","type":"lost","body":{"count":"-1"}}"#,
+            r#"{"v":1,"id":"1","type":"lost"}"#,
+            r#"{"v":1,"id":"1","type":"end","body":{"reason":"complete","cursor":""}}"#,
+            r#"{"v":1,"id":"1","type":"end","body":{}}"#,
+            r#"{"v":1,"id":"1","type":"event","body":null}"#,
+            r#"{"v":1,"id":"1","type":"alert","body":[]}"#,
+        ] {
+            assert_eq!(
+                ResponseLine::decode(line.as_bytes()),
+                Err(LineError::InvalidBody),
+                "{line}"
+            );
+        }
+        for (line, error) in [
+            ("", LineError::Empty),
+            ("{", LineError::Truncated),
+            ("}", LineError::Syntax),
+            ("[1]", LineError::InvalidHeader),
+            (
+                r#"{"v":1,"id":7,"type":"end","body":{}}"#,
+                LineError::InvalidHeader,
+            ),
+        ] {
+            assert_eq!(ResponseLine::decode(line.as_bytes()), Err(error), "{line}");
+        }
+        // An alert item with a bad cursor cannot be used either: skipped.
+        let line = format!(
+            r#"{{"v":1,"id":"4","type":"alert","body":{{"cursor":"","alert":{ALERT_EVENT_JSON}}}}}"#
+        );
+        assert_eq!(
+            ResponseLine::decode(line.as_bytes()),
+            Ok(Decoded::Skipped(Skipped {
+                id: Some(id(4)),
+                reason: SkipReason::UndecodableEvent,
+            }))
+        );
+    }
+
+    #[test]
+    fn response_bodies_ignore_unknown_fields() {
+        let line = r#"{"v":1,"id":"2","type":"lost","body":{"count":"3","since":"x"},"meta":{}}"#;
+        assert_eq!(
+            ResponseLine::decode(line.as_bytes()),
+            Ok(Decoded::Message(ResponseLine {
+                id: Some(id(2)),
+                response: Response::Lost(Lost { count: 3 }),
+            }))
+        );
+        let line = format!(
+            r#"{{"v":1,"id":"4","type":"alert","body":{{"ack":false,"cursor":"c-42","alert":{}}}}}"#,
+            ALERT_EVENT_JSON.replacen('{', r#"{"score":7,"#, 1)
+        );
+        assert!(matches!(
+            ResponseLine::decode(line.as_bytes()),
+            Ok(Decoded::Message(_))
+        ));
+    }
+
+    #[test]
+    fn text_with_line_breaks_stays_on_one_line() {
+        let nasty = "a\nb\rc\u{2028}d\u{2029}e\u{85}f\u{1b}[31m";
+        let mut status = status();
+        status.agent_version = NameText::from(nasty);
+        let lines = [
+            ResponseLine {
+                id: Some(id(1)),
+                response: Response::Status(status),
+            },
+            ResponseLine {
+                id: Some(id(2)),
+                response: Response::Error(ErrorBody {
+                    code: ErrorCode::Internal,
+                    message: MessageText::from(nasty),
+                }),
+            },
+            ResponseLine {
+                id: Some(id(3)),
+                response: Response::Event(Box::new(sample_event(nasty))),
+            },
+        ];
+        let mut splitter = crate::LineSplitter::new(LINE_MAX_BYTES);
+        for line in &lines {
+            let encoded = line.encode().unwrap();
+            assert_eq!(encoded.iter().filter(|&&b| b == b'\n').count(), 1);
+            assert!(!encoded.contains(&b'\r'));
+            let text = String::from_utf8(encoded.clone()).unwrap();
+            assert!(
+                !text.contains(['\u{85}', '\u{2028}', '\u{2029}', '\u{1b}']),
+                "{text}"
+            );
+            splitter.push(&encoded);
+        }
+        for line in lines {
+            let one = splitter.pop().unwrap().unwrap();
+            assert_eq!(ResponseLine::decode(one), Ok(Decoded::Message(line)));
+        }
+        assert_eq!(splitter.pop(), None);
+    }
+
+    #[test]
+    fn request_errors_answer_with_bounded_messages() {
+        for error in [
+            LineError::TooLong,
+            LineError::Empty,
+            LineError::InvalidUtf8,
+            LineError::Syntax,
+            LineError::Truncated,
+            LineError::InvalidHeader,
+            LineError::UnsupportedVersion { found: u64::MAX },
+            LineError::UnknownRequest,
+            LineError::InvalidBody,
+        ] {
+            let answer = RequestError {
+                id: Some(id(1)),
+                error,
+            }
+            .response();
+            let Response::Error(body) = &answer.response else {
+                panic!("{answer:?}");
+            };
+            assert!(!body.message.is_truncated(), "{error}");
+            let encoded = answer.encode().unwrap();
+            assert_eq!(
+                ResponseLine::decode(&encoded),
+                Ok(Decoded::Message(answer.clone()))
+            );
+        }
+    }
 }
