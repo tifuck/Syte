@@ -1,0 +1,455 @@
+//! Runs the built agent and talks to its control socket over raw
+//! connections: socket file, identity, protocol errors, hostile clients,
+//! limits, slow subscribers. Unprivileged; every file lives in a fresh
+//! temp directory. Timeouts under test are shortened through the test
+//! hooks (`ANTIMALWARE_TEST_CONTROL`, debug builds with the `test-hooks`
+//! feature only); every wait has a generous deadline and ends on the
+//! state it waits for, not on a sleep.
+#![cfg(test)]
+
+mod support;
+
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use antimalware_agent::control::MAX_CLIENTS;
+use antimalware_agent::control::server::ALERTS_UNAVAILABLE;
+use antimalware_agent::daemon::{EXIT_STARTUP, READY};
+use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
+use antimalware_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
+use antimalware_common::{
+    Decoded, EndReason, ErrorCode, LineSplitter, Response, ResponseLine, Status,
+};
+use rustix::process::Signal;
+use support::{Agent, LONG, TempDir, run, text};
+
+/// A raw connection to the agent.
+struct Raw {
+    stream: UnixStream,
+    splitter: LineSplitter,
+}
+
+impl Raw {
+    fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        Self {
+            stream,
+            splitter: LineSplitter::new(LINE_MAX_BYTES),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+    }
+
+    /// The next line, or `None` once the agent closed the connection.
+    fn line(&mut self) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            if let Some(line) = self.splitter.pop() {
+                return Some(line.unwrap().to_vec());
+            }
+            match self.stream.read(&mut buf) {
+                Ok(0) => return None,
+                Ok(n) => self.splitter.push(&buf[..n]),
+                // Closed with requests of ours still unread on its side.
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return None,
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+    }
+
+    fn response(&mut self) -> ResponseLine {
+        let line = self.line().expect("a line before the end");
+        match ResponseLine::decode(&line) {
+            Ok(Decoded::Message(message)) => message,
+            other => panic!("{other:?}: {}", String::from_utf8_lossy(&line)),
+        }
+    }
+}
+
+fn request(id: u64, ty: &str, body: &str) -> String {
+    format!("{{\"v\":1,\"id\":\"{id}\",\"type\":\"{ty}\",\"body\":{body}}}\n")
+}
+
+fn error(line: &ResponseLine) -> (ErrorCode, String) {
+    match &line.response {
+        Response::Error(body) => (body.code.clone(), body.message.to_string()),
+        other => panic!("not an error: {other:?}"),
+    }
+}
+
+fn status(path: &Path) -> Status {
+    try_status(path).expect("a status answer")
+}
+
+/// `status`, or `None` if the agent refused the connection (client
+/// limit).
+fn try_status(path: &Path) -> Option<Status> {
+    let mut raw = Raw::connect(path);
+    raw.send(request(1, "status", "{}").as_bytes());
+    match raw.response().response {
+        Response::Status(status) => Some(status),
+        Response::Error(e) if e.message.to_string().contains("too many clients") => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn counter(status: &Status, name: &str) -> u64 {
+    status
+        .pipeline
+        .items()
+        .iter()
+        .find(|c| c.name.as_str() == name)
+        .unwrap_or_else(|| panic!("no counter {name}"))
+        .value
+}
+
+/// Polls `status` until `done` holds; the outcome does not depend on
+/// timing, only how long it takes.
+fn wait_status(path: &Path, done: impl Fn(&Status) -> bool) -> Status {
+    let deadline = Instant::now() + LONG;
+    loop {
+        let status = try_status(path);
+        if let Some(status) = status.filter(&done) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "never reached");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Starts an agent with a config in `tmp` and the given test hooks.
+fn start(tmp: &TempDir, extra: &str, env: &[(&str, &str)]) -> Agent {
+    let config = tmp.config(extra, 0o600);
+    let mut agent = Agent::start_with(&config, env);
+    agent.wait_for(READY);
+    agent
+}
+
+/// The name of the group `gid` in `/etc/group`, if listed there.
+fn group_name(gid: u32) -> Option<String> {
+    let text = fs::read_to_string("/etc/group").ok()?;
+    text.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.len() >= 4 && fields[2] == gid.to_string()).then(|| fields[0].to_owned())
+    })
+}
+
+#[test]
+fn the_socket_has_its_owner_and_mode_and_is_removed_on_stop() {
+    let tmp = TempDir::new("ctl-mode");
+    let agent = start(&tmp, "", &[]);
+    let meta = fs::symlink_metadata(tmp.socket()).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(meta.mode() & 0o7777, 0o600, "no admin group: root only");
+    let dir = fs::metadata(tmp.0.join("run")).unwrap();
+    assert_eq!(dir.mode() & 0o7777, 0o711);
+    assert!(
+        agent
+            .seen
+            .iter()
+            .any(|l| l.contains("not found in /etc/group"))
+    );
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    assert!(!tmp.socket().exists(), "removed on a clean stop");
+
+    // With the agent user's own group as the admin group: 0660.
+    let gid = rustix::process::getegid().as_raw();
+    let Some(name) = group_name(gid) else {
+        return; // the group is not in /etc/group (NSS only): nothing to check
+    };
+    let tmp = TempDir::new("ctl-mode-group");
+    let agent = start(&tmp, &format!("admin_group = \"{name}\"\n"), &[]);
+    let meta = fs::symlink_metadata(tmp.socket()).unwrap();
+    assert_eq!(meta.mode() & 0o7777, 0o660);
+    assert_eq!(meta.gid(), gid);
+    drop(agent);
+}
+
+#[test]
+fn status_reports_the_agent_identity() {
+    let tmp = TempDir::new("ctl-status");
+    let agent = start(&tmp, "", &[]);
+    let ready = agent.seen.iter().find(|l| l.contains(READY)).unwrap();
+    let status = status(&tmp.socket());
+    assert!(
+        ready.contains(&format!("host id {}", status.host_id)),
+        "{ready}"
+    );
+    assert!(
+        ready.contains(&format!("boot id {}", status.boot_id)),
+        "{ready}"
+    );
+    assert_eq!(
+        status.agent_version.as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(counter(&status, "control.clients"), 1);
+    assert_eq!(counter(&status, "queue.capacity"), 16384);
+    let host_id = fs::read_to_string(tmp.0.join("state/host-id")).unwrap();
+    assert_eq!(host_id.trim(), status.host_id.to_string());
+}
+
+#[test]
+fn a_second_agent_on_the_same_socket_refuses_to_start() {
+    let tmp = TempDir::new("ctl-second");
+    let _first = start(&tmp, "", &[]);
+    let config = tmp.0.join("agent.toml");
+    let out = run(&["--config", config.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_STARTUP)));
+    assert!(
+        text(&out.stderr).contains("another process"),
+        "{}",
+        text(&out.stderr)
+    );
+    status(&tmp.socket()); // the first one still serves
+}
+
+#[test]
+fn a_stale_socket_from_a_killed_agent_is_replaced() {
+    let tmp = TempDir::new("ctl-stale");
+    let agent1 = start(&tmp, "", &[]);
+    agent1.signal(Signal::KILL);
+    let (code, _, _) = agent1.wait_exit(LONG);
+    assert_eq!(code, None, "killed");
+    assert!(fs::symlink_metadata(tmp.socket()).is_ok(), "left behind");
+    let mut agent2 = Agent::start(&tmp.0.join("agent.toml"));
+    agent2.wait_for("removed the stale socket");
+    agent2.wait_for(READY);
+    status(&tmp.socket());
+}
+
+#[test]
+fn garbage_and_over_long_lines_get_malformed_and_are_closed() {
+    let tmp = TempDir::new("ctl-garbage");
+    let _agent = start(&tmp, "", &[]);
+    let long = vec![b'a'; REQUEST_LINE_MAX_BYTES + 100];
+    for input in [&b"\x00\xff\x1b[2J not json"[..], &long[..]] {
+        let mut raw = Raw::connect(&tmp.socket());
+        // The agent may close before the rest of an over-long line is sent.
+        let _ = raw.stream.write_all(&[input, b"\n"].concat());
+        let line = raw.response();
+        assert_eq!(line.id, None);
+        assert_eq!(error(&line).0, ErrorCode::Malformed);
+        assert_eq!(raw.line(), None, "closed after malformed");
+    }
+    let status = status(&tmp.socket());
+    assert_eq!(counter(&status, "control.requests.invalid"), 2);
+}
+
+#[test]
+fn an_unknown_request_keeps_the_connection_usable() {
+    let tmp = TempDir::new("ctl-unknown");
+    let _agent = start(&tmp, "", &[]);
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.send(request(7, "frobnicate", r#"{"x":1}"#).as_bytes());
+    let line = raw.response();
+    assert_eq!(line.id.unwrap().get(), 7);
+    assert_eq!(error(&line).0, ErrorCode::UnknownRequest);
+    raw.send(request(8, "status", "{}").as_bytes());
+    assert!(matches!(raw.response().response, Response::Status(_)));
+}
+
+#[test]
+fn alert_requests_get_the_not_yet_available_error() {
+    let tmp = TempDir::new("ctl-alerts");
+    let _agent = start(&tmp, "", &[]);
+    let mut raw = Raw::connect(&tmp.socket());
+    let key = r#"{"alert":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"1"}}"#;
+    raw.send(
+        [
+            request(1, "alerts.list", r#"{"limit":10}"#),
+            request(2, "alerts.get", key),
+            request(3, "alerts.tail", "{}"),
+        ]
+        .concat()
+        .as_bytes(),
+    );
+    for id in 1..=3 {
+        let line = raw.response();
+        assert_eq!(line.id.unwrap().get(), id);
+        assert_eq!(
+            error(&line),
+            (ErrorCode::Internal, ALERTS_UNAVAILABLE.to_owned())
+        );
+    }
+    raw.send(request(4, "status", "{}").as_bytes());
+    assert!(matches!(raw.response().response, Response::Status(_)));
+}
+
+#[test]
+fn a_half_written_request_is_closed_after_the_timeout() {
+    let tmp = TempDir::new("ctl-partial");
+    let _agent = start(
+        &tmp,
+        "",
+        &[("ANTIMALWARE_TEST_CONTROL", "request=500,idle=60000")],
+    );
+    let mut raw = Raw::connect(&tmp.socket());
+    let sent = Instant::now();
+    raw.send(br#"{"v":1,"id":"1","type":"sta"#);
+    assert_eq!(raw.line(), None, "closed without an answer");
+    assert!(
+        sent.elapsed() >= Duration::from_millis(500),
+        "{:?}",
+        sent.elapsed()
+    );
+    let status = status(&tmp.socket());
+    assert_eq!(counter(&status, "control.timeouts"), 1);
+}
+
+#[test]
+fn an_idle_connection_is_closed_after_the_timeout() {
+    let tmp = TempDir::new("ctl-idle");
+    let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "idle=500")]);
+    let mut raw = Raw::connect(&tmp.socket());
+    let opened = Instant::now();
+    assert_eq!(raw.line(), None);
+    assert!(opened.elapsed() >= Duration::from_millis(500));
+}
+
+#[test]
+fn connections_over_the_limit_are_told_and_closed() {
+    let tmp = TempDir::new("ctl-limit");
+    let _agent = start(&tmp, "", &[]);
+    let mut held: Vec<Raw> = (0..MAX_CLIENTS)
+        .map(|_| Raw::connect(&tmp.socket()))
+        .collect();
+    for (i, raw) in held.iter_mut().enumerate() {
+        raw.send(request(i as u64, "status", "{}").as_bytes());
+        assert!(matches!(raw.response().response, Response::Status(_)));
+    }
+    let mut extra = Raw::connect(&tmp.socket());
+    let line = extra.response();
+    assert_eq!(line.id, None);
+    let (code, message) = error(&line);
+    assert_eq!(code, ErrorCode::Internal);
+    assert!(message.contains("too many clients"), "{message}");
+    assert_eq!(extra.line(), None);
+    held.pop();
+    let status = wait_status(&tmp.socket(), |s| {
+        counter(s, "control.clients") == MAX_CLIENTS as u64
+    });
+    assert!(counter(&status, "control.rejected") >= 1);
+}
+
+#[test]
+fn a_client_that_never_reads_its_answers_is_closed() {
+    let tmp = TempDir::new("ctl-noread");
+    let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "write=300")]);
+    let mut raw = Raw::connect(&tmp.socket());
+    let requests = request(1, "status", "{}").repeat(20_000);
+    let writer = thread::spawn(move || {
+        // Fails once the agent closes the connection.
+        let _ = raw.stream.write_all(requests.as_bytes());
+        raw
+    });
+    let status = wait_status(&tmp.socket(), |s| counter(s, "control.timeouts") >= 1);
+    assert_eq!(
+        counter(&status, "control.clients"),
+        1,
+        "only this status client"
+    );
+    drop(writer.join().unwrap());
+}
+
+#[test]
+fn a_frozen_subscriber_never_stalls_the_pipeline() {
+    let tmp = TempDir::new("ctl-frozen");
+    let _agent = start(
+        &tmp,
+        "client_buffer_bytes = 1048576\n",
+        &[
+            ("ANTIMALWARE_TEST_SENSOR", "flood"),
+            ("ANTIMALWARE_TEST_CONTROL", "too_slow=600000"),
+        ],
+    );
+    let mut frozen = Raw::connect(&tmp.socket());
+    frozen.send(request(5, "events.tail", "{}").as_bytes());
+    let before = wait_status(&tmp.socket(), |s| counter(s, "control.events.lost") > 0);
+    let after = wait_status(&tmp.socket(), |s| {
+        counter(s, "queue.consumed") > counter(&before, "queue.consumed")
+            && counter(s, "control.events.lost") > counter(&before, "control.events.lost")
+    });
+    for status in [&before, &after] {
+        assert!(counter(status, "control.buffered_bytes") <= 1 << 20);
+        assert!(counter(status, "control.buffered_high_water") <= 1 << 20);
+        assert_eq!(counter(status, "control.subscribers"), 1);
+    }
+    // The frozen client wakes up: it gets what was buffered, then `lost`.
+    let deadline = Instant::now() + LONG;
+    loop {
+        let line = frozen.response();
+        assert_eq!(line.id.unwrap().get(), 5);
+        match line.response {
+            Response::Event(_) => {}
+            Response::Lost(lost) => {
+                assert!(lost.count > 0);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline, "no lost line");
+    }
+}
+
+#[test]
+fn a_subscriber_full_for_too_long_is_ended_too_slow() {
+    let tmp = TempDir::new("ctl-tooslow");
+    let _agent = start(
+        &tmp,
+        "client_buffer_bytes = 1048576\n",
+        &[
+            ("ANTIMALWARE_TEST_SENSOR", "flood"),
+            ("ANTIMALWARE_TEST_CONTROL", "too_slow=300"),
+        ],
+    );
+    let mut slow = Raw::connect(&tmp.socket());
+    slow.send(request(6, "events.tail", "{}").as_bytes());
+    let status = wait_status(&tmp.socket(), |s| {
+        counter(s, "control.subscribers.too_slow") >= 1
+    });
+    assert_eq!(counter(&status, "control.subscribers"), 0);
+    loop {
+        let line = slow.response();
+        match line.response {
+            Response::Event(_) => {}
+            Response::End(end) => {
+                assert_eq!(end.reason, EndReason::TooSlow);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(slow.line(), None);
+}
+
+#[test]
+fn a_subscriber_gets_end_shutdown_on_sigterm() {
+    let tmp = TempDir::new("ctl-shutdown");
+    let agent = start(&tmp, "", &[("ANTIMALWARE_TEST_SENSOR", "tick")]);
+    let mut sub = Raw::connect(&tmp.socket());
+    sub.send(request(3, "events.tail", "{}").as_bytes());
+    assert!(matches!(sub.response().response, Response::Event(_)));
+    agent.signal(Signal::TERM);
+    let end = loop {
+        let line = sub.response();
+        if let Response::End(end) = line.response {
+            break end;
+        }
+    };
+    assert_eq!(end.reason, EndReason::Shutdown);
+    assert_eq!(sub.line(), None);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+}

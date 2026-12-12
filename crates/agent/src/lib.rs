@@ -1,0 +1,62 @@
+//! The agent daemon as a library: the event pipeline and the daemon's
+//! startup and shutdown. The binary (`main.rs`) only calls
+//! [`daemon::main`].
+//!
+//! # Modules
+//!
+//! - [`queue`]: the one bounded queue between sensors and the consumer,
+//!   with the priority drop policy and its counters.
+//! - [`runner`]: one thread per sensor, the stop signal, failure
+//!   recording, [`runner::MAX_POLL_TIMEOUT`].
+//! - [`stage`]: the consumer thread, which stamps events and hands them to
+//!   a [`stage::Consumer`].
+//! - [`pipeline`]: the three together, start and bounded shutdown,
+//!   counters for `ctl status`.
+//! - [`identity`]: boot id and the persisted host id.
+//! - [`config_file`]: reading `agent.toml` with owner and mode checks.
+//! - [`logger`]: single-line records on stderr with sd-daemon priorities.
+//! - [`control`]: the control socket: socket file, peer credentials and
+//!   roles, the `events.tail` tap, the `control` thread.
+//! - [`daemon`]: command line, signals, exit codes.
+//!
+//! # Threads, not async
+//!
+//! The pipeline uses OS threads, a mutex and condition variables; the
+//! control socket one thread with a `poll(2)` loop. No async runtime
+//! (ADR-0020). The control thread reads the pipeline through
+//! [`pipeline::PipelineStats`] and is fed events by an observer on the
+//! consumer stage ([`stage::Observer`]).
+#![warn(missing_docs)]
+
+pub mod config_file;
+pub mod control;
+pub mod daemon;
+pub mod identity;
+pub mod logger;
+pub mod pipeline;
+pub mod queue;
+pub mod runner;
+pub mod stage;
+
+#[cfg(test)]
+mod test_support;
+
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub mod test_hooks;
+
+/// Stand-in for the test hooks in every other build: no mock sensor, the
+/// production limits (`test_hooks` module docs).
+#[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+mod test_hooks {
+    use antimalware_common::Sensor;
+
+    use crate::control::Limits;
+
+    pub fn sensors() -> Vec<Box<dyn Sensor>> {
+        Vec::new()
+    }
+
+    pub fn control_limits(limits: Limits) -> Limits {
+        limits
+    }
+}

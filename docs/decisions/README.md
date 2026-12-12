@@ -26,6 +26,7 @@ pointers may be added under a dated `Notes` heading.
 - [0017](0017-one-install-for-desktop-users.md) One install for desktop users: app, service and session helper together. Accepted.
 - [0018](0018-progress-helper-script-and-lock.md) Progress helper script with one lock on the main checkout. Accepted.
 - [0019](0019-vm-test-runner-sh-qemu-cloud-init.md) VM test runner: a POSIX sh script around QEMU and cloud-init. Accepted.
+- [0020](0020-agent-io-model-poll-reactor.md) Agent I/O model: one poll-based thread for the control socket, no async runtime. Accepted.
 
 ## Template
 

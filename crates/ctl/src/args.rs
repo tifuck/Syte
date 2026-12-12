@@ -1,0 +1,262 @@
+//! The command line: global options, then a command and its options.
+//!
+//! No argument-parsing crate: the surface is small. A command is one
+//! variant of [`Command`] with a parser for its own options in
+//! [`parse_command`]; a new command (P5.1.x) adds a variant, a match arm
+//! there, its help lines in `USAGE` and its handler in `main.rs`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use antimalware_common::limits::KIND_FILTER_MAX;
+use antimalware_common::{ControlConfig, EventKind};
+
+/// What to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// `status [--json]`.
+    Status {
+        /// Print the response body as JSON.
+        json: bool,
+    },
+    /// `events tail [--kind <name>]... [--json]`.
+    EventsTail {
+        /// Only these kinds; every kind when empty.
+        kinds: Vec<EventKind>,
+        /// Print each event line as received.
+        json: bool,
+    },
+    /// `help`, `--help`, `-h`.
+    Help,
+    /// `--version`.
+    Version,
+}
+
+/// The parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// The control socket.
+    pub socket: PathBuf,
+    /// The command.
+    pub command: Command,
+}
+
+/// The agent's default socket path: `ctl` does not read `agent.toml`,
+/// which is root-only (`0600`); a socket elsewhere is given with
+/// `--socket`.
+pub fn default_socket() -> PathBuf {
+    PathBuf::from(ControlConfig::default().socket_path.path().as_str())
+}
+
+fn text(arg: &OsString) -> Result<&str, String> {
+    arg.to_str().ok_or_else(|| {
+        format!(
+            "argument {} is not UTF-8",
+            crate::output::escape(&arg.to_string_lossy())
+        )
+    })
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
+    let mut args = args.into_iter().peekable();
+    let mut socket = None;
+    while let Some(arg) = args.peek() {
+        match text(arg)? {
+            "--socket" => {
+                args.next();
+                if socket.is_some() {
+                    return Err("--socket given twice".to_owned());
+                }
+                let path = args.next().ok_or("--socket needs a path")?;
+                if path.is_empty() {
+                    return Err("--socket needs a path".to_owned());
+                }
+                socket = Some(PathBuf::from(path));
+            }
+            "--help" | "-h" => {
+                args.next();
+                return finish(socket, Command::Help, args);
+            }
+            "--version" => {
+                args.next();
+                return finish(socket, Command::Version, args);
+            }
+            _ => break,
+        }
+    }
+    let command = parse_command(&mut args)?;
+    finish(socket, command, args)
+}
+
+fn finish(
+    socket: Option<PathBuf>,
+    command: Command,
+    mut rest: impl Iterator<Item = OsString>,
+) -> Result<Options, String> {
+    if let Some(extra) = rest.next() {
+        return Err(format!(
+            "unexpected argument {}",
+            crate::output::escape(&extra.to_string_lossy())
+        ));
+    }
+    Ok(Options {
+        socket: socket.unwrap_or_else(default_socket),
+        command,
+    })
+}
+
+/// The command and its options; consumes what it understands.
+fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let Some(first) = args.next() else {
+        return Err("no command given".to_owned());
+    };
+    match text(&first)? {
+        "status" => {
+            let mut json = false;
+            for arg in args {
+                match text(&arg)? {
+                    "--json" => json = true,
+                    other => return Err(unknown("status", other)),
+                }
+            }
+            Ok(Command::Status { json })
+        }
+        "events" => {
+            let sub = args.next().ok_or("`events` needs a subcommand: tail")?;
+            match text(&sub)? {
+                "tail" => parse_tail(args),
+                other => Err(format!(
+                    "unknown subcommand `events {}`; known: tail",
+                    crate::output::escape(other)
+                )),
+            }
+        }
+        "help" => Ok(Command::Help),
+        other => Err(format!(
+            "unknown command `{}`",
+            crate::output::escape(other)
+        )),
+    }
+}
+
+fn parse_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut kinds = Vec::new();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--kind" => {
+                let name = args.next().ok_or("--kind needs an event kind")?;
+                let name = text(&name)?;
+                let kind: EventKind = name.parse().map_err(|_| {
+                    format!(
+                        "unknown event kind `{}`; kinds look like process.exec, file.create, \
+                         net.connect",
+                        crate::output::escape(name)
+                    )
+                })?;
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+                if kinds.len() > KIND_FILTER_MAX {
+                    return Err(format!("at most {KIND_FILTER_MAX} --kind options"));
+                }
+            }
+            other => return Err(unknown("events tail", other)),
+        }
+    }
+    Ok(Command::EventsTail { kinds, json })
+}
+
+fn unknown(command: &str, arg: &str) -> String {
+    format!(
+        "unknown option {} for `{command}`",
+        crate::output::escape(arg)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(args: &[&str]) -> Result<Options, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn commands_and_options_parse() {
+        let status = parse_str(&["status"]).unwrap();
+        assert_eq!(status.command, Command::Status { json: false });
+        assert_eq!(status.socket, PathBuf::from("/run/antimalware/ctl.sock"));
+        let json = parse_str(&["--socket", "/tmp/x.sock", "status", "--json"]).unwrap();
+        assert_eq!(json.command, Command::Status { json: true });
+        assert_eq!(json.socket, PathBuf::from("/tmp/x.sock"));
+        let tail = parse_str(&[
+            "events",
+            "tail",
+            "--kind",
+            "process.exec",
+            "--json",
+            "--kind",
+            "net.connect",
+            "--kind",
+            "process.exec",
+        ])
+        .unwrap();
+        assert_eq!(
+            tail.command,
+            Command::EventsTail {
+                kinds: vec![EventKind::ProcessExec, EventKind::NetConnect],
+                json: true
+            }
+        );
+        assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
+        assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
+        assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
+        assert_eq!(parse_str(&["--version"]).unwrap().command, Command::Version);
+    }
+
+    #[test]
+    fn bad_command_lines_are_errors() {
+        for (args, message) in [
+            (&[][..], "no command given"),
+            (&["frob"][..], "unknown command `frob`"),
+            (
+                &["status", "--verbose"][..],
+                "unknown option --verbose for `status`",
+            ),
+            (&["events"][..], "`events` needs a subcommand: tail"),
+            (
+                &["events", "list"][..],
+                "unknown subcommand `events list`; known: tail",
+            ),
+            (
+                &["events", "tail", "--kind"][..],
+                "--kind needs an event kind",
+            ),
+            (&["--socket"][..], "--socket needs a path"),
+            (&["--socket", ""][..], "--socket needs a path"),
+            (
+                &["--socket", "/a", "--socket", "/b", "status"][..],
+                "--socket given twice",
+            ),
+            (&["--help", "status"][..], "unexpected argument status"),
+            (&["status\u{1b}[2J"][..], "unknown command `status\\x1b[2J`"),
+        ] {
+            assert_eq!(parse_str(args).unwrap_err(), message, "{args:?}");
+        }
+        let err = parse_str(&["events", "tail", "--kind", "usb.attach"]).unwrap_err();
+        assert!(err.starts_with("unknown event kind `usb.attach`"), "{err}");
+    }
+
+    #[test]
+    fn non_utf8_arguments_are_errors_but_socket_paths_may_be_any_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(b"st\xffatus".to_vec());
+        assert!(parse(vec![bad]).unwrap_err().contains("not UTF-8"));
+        let path = OsString::from_vec(b"/tmp/\xff.sock".to_vec());
+        let options = parse(vec!["--socket".into(), path.clone(), "status".into()]).unwrap();
+        assert_eq!(options.socket, PathBuf::from(path));
+    }
+}

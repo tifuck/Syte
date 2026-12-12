@@ -1,0 +1,176 @@
+//! The pipeline: queue, consumer stage and sensor runner, started and
+//! stopped together.
+//!
+//! # Threads and how they wait
+//!
+//! - One thread per sensor, named `sensor-<name>`: waits on its source
+//!   with a timeout of at most [`MAX_POLL_TIMEOUT`](crate::runner::MAX_POLL_TIMEOUT).
+//! - One consumer thread: blocks on the queue's condition variable while
+//!   the queue is empty.
+//! - The caller (the daemon's main thread) blocks on its own channel.
+//!
+//! No thread polls or sleeps in a loop, so an idle pipeline uses no CPU.
+//!
+//! # Start and stop order
+//!
+//! Start: the consumer first, then the sensors, so the queue drains from
+//! the first event. The startup `/proc` walk (P1.3.3) runs after the live
+//! sensors start (LINUX-SENSORS.md, startup snapshot).
+//!
+//! Stop, within one deadline: request the sensors' stop and wait for their
+//! threads; close the queue (late sends get `Closed`); let the consumer
+//! drain what is left and wait for it. Events still queued when the
+//! deadline passes are lost with the process.
+
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use antimalware_common::{Counter, EventStamper, Ident, Sensor, SensorStatus};
+
+use crate::queue::{Queue, QueueSnapshot};
+use crate::runner::{SensorRunner, SensorSnapshot, SensorStats};
+use crate::stage::{Consumer, ConsumerStage, StageStats};
+
+/// The longest a shutdown waits for the sensors to stop and the consumer
+/// to drain the queue, together. Sensors stop within
+/// [`MAX_POLL_TIMEOUT`](crate::runner::MAX_POLL_TIMEOUT); the rest is
+/// margin for the drain. Far below systemd's default stop timeout (90 s).
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// A running pipeline.
+pub struct Pipeline {
+    queue: Arc<Queue>,
+    runner: SensorRunner,
+    stage: ConsumerStage,
+}
+
+impl fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a shutdown went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Sensors still running at the deadline.
+    pub hung_sensors: Vec<Ident>,
+    /// Whether the consumer drained the queue and ended in time.
+    pub consumer_finished: bool,
+    /// Whether the consumer had panicked.
+    pub consumer_failed: bool,
+    /// The counters after the stop.
+    pub snapshot: PipelineSnapshot,
+}
+
+impl ShutdownReport {
+    /// Whether everything stopped in time and nothing failed.
+    pub fn is_clean(&self) -> bool {
+        self.hung_sensors.is_empty() && self.consumer_finished && !self.consumer_failed
+    }
+}
+
+impl Pipeline {
+    /// Starts the consumer stage and then `sensors` over one queue of
+    /// `capacity` events. `on_consumer_failure` is called if the consumer
+    /// panics.
+    pub fn start(
+        capacity: usize,
+        sensors: Vec<Box<dyn Sensor>>,
+        stamper: EventStamper,
+        consumer: Box<dyn Consumer>,
+        on_consumer_failure: Box<dyn FnOnce() + Send>,
+    ) -> io::Result<Self> {
+        let queue = Arc::new(Queue::new(capacity, sensors.len()));
+        let stage = ConsumerStage::start(&queue, stamper, consumer, on_consumer_failure)?;
+        let runner = match SensorRunner::start(&queue, sensors) {
+            Ok(runner) => runner,
+            Err(e) => {
+                queue.close();
+                stage.join(Instant::now() + SHUTDOWN_DEADLINE);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            queue,
+            runner,
+            stage,
+        })
+    }
+
+    /// A handle that reads the counters from any thread (P1.4.4).
+    pub fn stats(&self) -> PipelineStats {
+        PipelineStats {
+            queue: Arc::clone(&self.queue),
+            sensors: self.runner.stats(),
+            stage: self.stage.stats(),
+        }
+    }
+
+    /// Stops the sensors, closes the queue and lets the consumer drain it,
+    /// all by `deadline`.
+    pub fn shutdown(self, deadline: Instant) -> ShutdownReport {
+        let stats = self.stats();
+        let hung_sensors = self.runner.stop(deadline);
+        self.queue.close();
+        let consumer_finished = self.stage.join(deadline);
+        ShutdownReport {
+            hung_sensors,
+            consumer_finished,
+            consumer_failed: stats.stage.failed(),
+            snapshot: stats.snapshot(),
+        }
+    }
+}
+
+/// Reads the pipeline's counters from any thread.
+#[derive(Debug, Clone)]
+pub struct PipelineStats {
+    queue: Arc<Queue>,
+    sensors: SensorStats,
+    stage: StageStats,
+}
+
+impl PipelineStats {
+    /// The counters now.
+    pub fn snapshot(&self) -> PipelineSnapshot {
+        PipelineSnapshot {
+            sensors: self.sensors.snapshot(),
+            queue: self.queue.snapshot(),
+            stage: self.stage.counters(),
+        }
+    }
+}
+
+/// The pipeline's counters at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineSnapshot {
+    /// Per sensor, in start order.
+    pub sensors: Vec<SensorSnapshot>,
+    /// The queue.
+    pub queue: QueueSnapshot,
+    /// The consumer stage's named counters.
+    pub stage: Vec<Counter>,
+}
+
+impl PipelineSnapshot {
+    /// The `sensors` list of the `status` response.
+    pub fn sensor_statuses(&self) -> Vec<SensorStatus> {
+        self.sensors.iter().map(SensorSnapshot::status).collect()
+    }
+
+    /// The `pipeline` list of the `status` response: the queue's counters,
+    /// then the stage's.
+    pub fn counters(&self) -> Vec<Counter> {
+        let mut counters = self.queue.counters();
+        counters.extend(self.stage.iter().cloned());
+        counters
+    }
+}
+
+#[cfg(test)]
+mod tests;

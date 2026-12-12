@@ -1,0 +1,439 @@
+# Default sensitive watchlist. Format: docs/architecture/FIM-WATCHLISTS.md.
+# Paths and their distribution variants:
+# docs/research/2026-12-12-fim-paths-by-distribution.md.
+# SPDX-License-Identifier: MIT OR Apache-2.0
+format: 1
+id: sensitive
+title: Sensitive paths
+description: >
+  Persistence, privilege, authentication and boot configuration. Any change
+  alerts, with who made it and from where. Changes inside a package
+  transaction run by an unmodified package manager are logged at info,
+  except for paths packages never write.
+entries:
+  # --- SSH ---------------------------------------------------------------
+  - id: ssh-authorized-keys
+    description: >
+      Public keys that may log in as the user; the glob covers the default
+      authorized_keys2 too.
+    class: sensitive
+    paths:
+      - "~/.ssh/authorized_keys*"
+    attack: [T1098.004]
+
+  - id: ssh-user-config
+    description: >
+      SSH client configuration of the user; ProxyCommand and LocalCommand
+      run commands.
+    class: sensitive
+    paths:
+      - "~/.ssh/config"
+    attack: [T1098.004]
+
+  - id: ssh-user-login-files
+    description: >
+      Run (rc) or read (environment) by sshd at every login of the user.
+    class: sensitive
+    paths:
+      - "~/.ssh/rc"
+      - "~/.ssh/environment"
+
+  - id: ssh-system
+    description: >
+      sshd and client configuration with drop-in directories, the global
+      login script sshrc and the host keys.
+    class: sensitive
+    paths:
+      - /etc/ssh/
+
+  # --- Accounts and privileges -------------------------------------------
+  - id: accounts
+    description: Local users, groups and password hashes.
+    class: sensitive
+    paths:
+      - /etc/passwd
+      - /etc/shadow
+      - /etc/group
+      - /etc/gshadow
+    attack: [T1136.001]
+
+  - id: sudo
+    description: >
+      sudo policy with its include directory, and sudo.conf, which loads
+      policy and logging plugins.
+    class: sensitive
+    paths:
+      - /etc/sudoers
+      - /etc/sudoers.d/
+      - /etc/sudo.conf
+    attack: [T1548.003]
+
+  - id: polkit
+    description: >
+      polkit authorization rules (JavaScript), action defaults and the older
+      localauthority files.
+    class: sensitive
+    paths:
+      - /etc/polkit-1/
+      - /usr/share/polkit-1/
+      - /var/lib/polkit-1/
+
+  # --- Authentication stack ----------------------------------------------
+  - id: pam-config
+    description: >
+      PAM service stacks, vendor stacks, module configuration (including
+      pam_env.conf) and authselect profiles that pam.d links to.
+    class: sensitive
+    paths:
+      - /etc/pam.d/
+      - /etc/pam.conf
+      - /etc/security/
+      - /etc/authselect/
+      - /usr/lib/pam.d/
+      - /usr/share/pam/
+    attack: [T1556.003]
+
+  - id: pam-modules
+    description: PAM module directories (RHEL family, Debian family, Arch).
+    class: sensitive
+    paths:
+      - /usr/lib64/security/
+      - /usr/lib/*-linux-gnu/security/
+      - /usr/lib/security/
+    attack: [T1556.003]
+
+  # --- Name service switch -------------------------------------------------
+  - id: nss
+    description: >
+      Name service switch configuration and the NSS modules it loads into
+      every process that looks up users, groups or hosts.
+    class: sensitive
+    paths:
+      - /etc/nsswitch.conf
+      - /usr/lib64/libnss_*
+      - /usr/lib/*-linux-gnu/libnss_*
+      - /usr/lib/libnss_*
+
+  - id: hosts-file
+    description: Static host name resolution.
+    class: sensitive
+    paths:
+      - /etc/hosts
+
+  - id: resolv-conf
+    description: >
+      DNS resolver configuration and the systemd-resolved files it usually
+      links to. Changes by NetworkManager (sbin and Fedora's bin path) and
+      systemd-resolved are logged at info; DHCP clients write through shell
+      scripts and cannot be named.
+    class: sensitive
+    paths:
+      - /etc/resolv.conf
+      - /run/systemd/resolve/stub-resolv.conf
+      - /run/systemd/resolve/resolv.conf
+    writers:
+      - /usr/sbin/NetworkManager
+      - /usr/bin/NetworkManager
+      - /usr/lib/systemd/systemd-resolved
+
+  # --- Environment and dynamic loader ------------------------------------
+  - id: environment
+    description: >
+      Environment for PAM sessions (/etc/environment) and for systemd user
+      managers (environment.d); can set PATH and LD_PRELOAD.
+    class: sensitive
+    paths:
+      - /etc/environment
+      - /etc/environment.d/
+      - "~/.config/environment.d/"
+    attack: [T1546.004, T1574.007]
+
+  - id: ld-so-preload
+    description: Libraries the dynamic loader injects into every program.
+    class: sensitive
+    paths:
+      - /etc/ld.so.preload
+    packages_never_write: true
+    attack: [T1574.006]
+
+  - id: ld-so-config
+    description: Library search path configuration of the dynamic loader.
+    class: sensitive
+    paths:
+      - /etc/ld.so.conf
+      - /etc/ld.so.conf.d/
+    attack: [T1574.006]
+
+  - id: ld-so-cache
+    description: >
+      Compiled library search list of the dynamic loader. Rebuilt by
+      ldconfig (ldconfig.real on Ubuntu, Fedora's bin path), whose changes
+      are logged at info.
+    class: sensitive
+    paths:
+      - /etc/ld.so.cache
+    writers:
+      - /usr/sbin/ldconfig
+      - /usr/sbin/ldconfig.real
+      - /usr/bin/ldconfig
+    attack: [T1574.006]
+
+  # --- PATH and user binaries --------------------------------------------
+  - id: user-bin
+    description: >
+      Per-user executable directories that the default shell startup files
+      put in PATH.
+    class: sensitive
+    paths:
+      - "~/.local/bin/"
+      - "~/bin/"
+    attack: [T1574.007]
+
+  - id: local-bin
+    description: Administrator executables, early in the default PATH.
+    class: sensitive
+    paths:
+      - /usr/local/bin/
+      - /usr/local/sbin/
+    attack: [T1574.007]
+
+  # --- Scheduled jobs and maintenance ------------------------------------
+  - id: cron-system
+    description: >
+      System crontab, cron.d and run-parts directories, cron access control
+      and anacron jobs.
+    class: sensitive
+    paths:
+      - /etc/crontab
+      - /etc/cron.*/
+      - /etc/anacrontab
+    attack: [T1053.003]
+
+  - id: cron-spool
+    description: >
+      User crontabs (/var/spool/cron on RHEL, crontabs/ below it on
+      Debian); also Debian's at spool (atjobs, atspool).
+    class: sensitive
+    paths:
+      - /var/spool/cron/
+    attack: [T1053.003]
+
+  - id: at-spool
+    description: at job spool on the RHEL family, and at access control.
+    class: sensitive
+    paths:
+      - /var/spool/at/
+      - /etc/at.allow
+      - /etc/at.deny
+
+  - id: logrotate
+    description: logrotate configuration; postrotate scripts run as root.
+    class: sensitive
+    paths:
+      - /etc/logrotate.conf
+      - /etc/logrotate.d/
+
+  # --- Services and login ------------------------------------------------
+  - id: systemd-config
+    description: >
+      Administrator units, timers, drop-ins, enablement links, user units
+      for all users, generators and manager configuration
+      (DefaultEnvironment).
+    class: sensitive
+    paths:
+      - /etc/systemd/
+      - /etc/xdg/systemd/
+    attack: [T1543.002, T1053.006]
+
+  - id: systemd-local-units
+    description: >
+      Units, generators and configuration installed by the administrator
+      under /usr/local.
+    class: sensitive
+    paths:
+      - /usr/local/lib/systemd/
+    attack: [T1543.002]
+
+  - id: systemd-generators
+    description: >
+      Generator executables run by systemd at boot and at every reload,
+      before units load.
+    class: sensitive
+    paths:
+      - /run/systemd/system-generators/
+      - /run/systemd/user-generators/
+      - /usr/lib/systemd/system-generators/
+      - /usr/lib/systemd/user-generators/
+      - /usr/lib/systemd/system-environment-generators/
+      - /usr/lib/systemd/user-environment-generators/
+    attack: [T1543.002]
+
+  - id: systemd-user-units
+    description: >
+      Units, timers and manager configuration of the user's systemd
+      instance.
+    class: sensitive
+    paths:
+      - "~/.config/systemd/"
+      - "~/.local/share/systemd/user/"
+    attack: [T1543.002, T1053.006]
+
+  - id: sysv-init
+    description: >
+      SysV init scripts and rc.local, still run by systemd's compatibility
+      generators (RHEL keeps them under /etc/rc.d).
+    class: sensitive
+    paths:
+      - /etc/init.d/
+      - /etc/rc.local
+      - /etc/rc.d/
+      - /etc/rc?.d/
+    attack: [T1037.004]
+
+  - id: motd-scripts
+    description: >
+      Scripts pam_motd runs as root at every login (Debian family).
+    class: sensitive
+    paths:
+      - /etc/update-motd.d/
+    attack: [T1546.004]
+
+  # --- Shell startup -------------------------------------------------------
+  - id: shell-startup-system
+    description: >
+      System-wide startup files of sh, bash (Debian and RHEL names) and zsh
+      (Debian and upstream locations).
+    class: sensitive
+    paths:
+      - /etc/profile
+      - /etc/profile.d/
+      - /etc/bash.bashrc
+      - /etc/bashrc
+      - /etc/bash.bash_logout
+      - /etc/zsh/
+      - /etc/zshenv
+      - /etc/zprofile
+      - /etc/zshrc
+      - /etc/zlogin
+      - /etc/zlogout
+    attack: [T1546.004]
+
+  - id: shell-startup-user
+    description: Per-user startup and logout files of sh, bash and zsh.
+    class: sensitive
+    paths:
+      - "~/.profile"
+      - "~/.bashrc"
+      - "~/.bash_profile"
+      - "~/.bash_login"
+      - "~/.bash_logout"
+      - "~/.zshenv"
+      - "~/.zprofile"
+      - "~/.zshrc"
+      - "~/.zlogin"
+      - "~/.zlogout"
+    attack: [T1546.004]
+
+  # --- Desktop autostart -------------------------------------------------
+  - id: xdg-autostart
+    description: Desktop entries started at graphical login.
+    class: sensitive
+    paths:
+      - "~/.config/autostart/"
+      - /etc/xdg/autostart/
+    attack: [T1547.013]
+
+  # --- Kernel, boot and devices ------------------------------------------
+  - id: kernel-modules-config
+    description: >
+      Modules loaded at boot and modprobe options, aliases and install
+      commands.
+    class: sensitive
+    paths:
+      - /etc/modules
+      - /etc/modules-load.d/
+      - /etc/modprobe.d/
+      - /run/modules-load.d/
+      - /run/modprobe.d/
+      - /usr/local/lib/modules-load.d/
+      - /usr/local/lib/modprobe.d/
+    attack: [T1547.006]
+
+  - id: sysctl
+    description: Kernel parameters applied at boot.
+    class: sensitive
+    paths:
+      - /etc/sysctl.conf
+      - /etc/sysctl.d/
+      - /run/sysctl.d/
+      - /usr/local/lib/sysctl.d/
+
+  - id: grub-config
+    description: >
+      grub-mkconfig input: settings including the kernel command line, and
+      the scripts it runs as root.
+    class: sensitive
+    paths:
+      - /etc/default/grub
+      - /etc/grub.d/
+
+  - id: kernel-install-hooks
+    description: >
+      Kernel command line and hooks run on kernel installs (kernel-install
+      plugins, Debian kernel hooks) and initramfs builder configuration and
+      hooks.
+    class: sensitive
+    paths:
+      - /etc/kernel/
+      - /etc/initramfs-tools/
+      - /etc/dracut.conf
+      - /etc/dracut.conf.d/
+
+  - id: udev-rules
+    description: Device rules; RUN keys execute programs as root.
+    class: sensitive
+    paths:
+      - /etc/udev/rules.d/
+      - /run/udev/rules.d/
+      - /usr/local/lib/udev/rules.d/
+
+  # --- Package sources and hooks -----------------------------------------
+  - id: apt
+    description: >
+      APT sources, keyrings, preferences and configuration, including the
+      Pre-Invoke and Post-Invoke hooks, and the packaged keyrings.
+    class: sensitive
+    paths:
+      - /etc/apt/
+      - /usr/share/keyrings/
+
+  - id: dpkg-config
+    description: dpkg options, including pre-invoke and post-invoke hooks.
+    class: sensitive
+    paths:
+      - /etc/dpkg/
+
+  - id: dnf-yum
+    description: >
+      DNF and YUM configuration, repositories, plugin configuration and
+      action hooks, and the trusted rpm signing keys.
+    class: sensitive
+    paths:
+      - /etc/dnf/
+      - /etc/yum.repos.d/
+      - /etc/yum.conf
+      - /etc/yum/
+      - /etc/pki/rpm-gpg/
+
+  - id: pacman
+    description: pacman configuration, mirror lists and transaction hooks.
+    class: sensitive
+    paths:
+      - /etc/pacman.conf
+      - /etc/pacman.d/
+
+  - id: zypper
+    description: zypper and libzypp configuration and repositories.
+    class: sensitive
+    paths:
+      - /etc/zypp/

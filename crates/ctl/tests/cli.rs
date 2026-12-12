@@ -1,0 +1,494 @@
+//! Runs the real `antimalware-ctl` against the real agent (and against
+//! fake agents for the error paths). Unprivileged; files live in fresh
+//! temp directories; every agent started is stopped or killed.
+//!
+//! The agent binary is the one `cargo test --workspace` builds next to
+//! `antimalware-ctl`; its integration tests enable its `test-hooks`
+//! feature, which provides the mock sensor these tests use
+//! (`ANTIMALWARE_TEST_SENSOR`).
+#![cfg(test)]
+
+use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use antimalware_common::{Decoded, EventKind, Response, ResponseLine, Status};
+use rustix::process::{Pid, Signal};
+
+const CTL: &str = env!("CARGO_BIN_EXE_antimalware-ctl");
+const LONG: Duration = Duration::from_secs(60);
+
+fn agent_bin() -> PathBuf {
+    let path = Path::new(CTL).with_file_name("antimalware-agent");
+    assert!(
+        path.exists(),
+        "{} missing: run the workspace tests (cargo test --workspace)",
+        path.display()
+    );
+    path
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("antimalware-ctl-it-{}-{label}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("run/ctl.sock")
+    }
+
+    fn config(&self) -> PathBuf {
+        let path = self.0.join("agent.toml");
+        let text = format!(
+            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n",
+            self.0.join("state").display(),
+            self.socket().display()
+        );
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A running agent; killed on drop if it still runs.
+struct Agent {
+    child: Option<Child>,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Agent {
+    fn start(tmp: &TempDir, sensor: Option<&str>) -> Self {
+        let mut command = Command::new(agent_bin());
+        command
+            .arg("--config")
+            .arg(tmp.config())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(sensor) = sensor {
+            command.env("ANTIMALWARE_TEST_SENSOR", sensor);
+        }
+        let mut child = command.spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut agent = Self {
+            child: Some(child),
+            lines,
+            seen: Vec::new(),
+        };
+        if sensor.is_some() {
+            agent.wait_for("test hooks: mock sensor");
+        }
+        agent.wait_for("agent ready");
+        agent
+    }
+
+    fn wait_for(&mut self, needle: &str) -> String {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left).unwrap_or_else(|e| {
+                panic!(
+                    "no {needle:?} ({e}); an agent built without its test hooks? seen {:?}",
+                    self.seen
+                )
+            });
+            self.seen.push(line.clone());
+            if line.contains(needle) {
+                return line;
+            }
+        }
+    }
+
+    fn signal(&self, signal: Signal) {
+        let pid = Pid::from_child(self.child.as_ref().unwrap());
+        rustix::process::kill_process(pid, signal).unwrap();
+    }
+
+    fn wait_exit(mut self) -> Option<i32> {
+        wait_child(self.child.take().unwrap())
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Waits for `child` within [`LONG`]; kills it after that.
+fn wait_child(mut child: Child) -> Option<i32> {
+    let deadline = Instant::now() + LONG;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("no exit within {LONG:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn ctl(socket: &Path, args: &[&str]) -> Output {
+    Command::new(CTL)
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A `ctl` process whose stdout lines the test reads.
+fn spawn_ctl(socket: &Path, args: &[&str]) -> (Child, BufReader<ChildStdout>) {
+    let mut child = Command::new(CTL)
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    (child, stdout)
+}
+
+fn event_line(line: &str) -> antimalware_common::Event {
+    match ResponseLine::decode(line.trim_end().as_bytes()) {
+        Ok(Decoded::Message(ResponseLine {
+            response: Response::Event(event),
+            ..
+        })) => *event,
+        other => panic!("{other:?}: {line}"),
+    }
+}
+
+/// The mock sensor's kinds, in order (`test_hooks::KINDS` in the agent).
+const MOCK_KINDS: [EventKind; 6] = [
+    EventKind::ProcessExec,
+    EventKind::ProcessExit,
+    EventKind::FileCreate,
+    EventKind::NetConnect,
+    EventKind::AuthSudo,
+    EventKind::KernelModuleLoad,
+];
+
+#[test]
+fn no_agent_is_reported_with_the_path() {
+    let tmp = TempDir::new("none");
+    let out = ctl(&tmp.socket(), &["status"]);
+    assert_eq!(out.status.code(), Some(3));
+    let err = text(&out.stderr);
+    assert!(err.contains("not running"), "{err}");
+    assert!(err.contains(&tmp.socket().display().to_string()), "{err}");
+
+    let stale = tmp.0.join("stale.sock");
+    drop(UnixListener::bind(&stale).unwrap());
+    let out = ctl(&stale, &["events", "tail"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(text(&out.stderr).contains("nothing listens"));
+}
+
+#[test]
+fn a_socket_it_cannot_open_names_the_group() {
+    if rustix::process::geteuid().is_root() {
+        return; // root opens any socket
+    }
+    let tmp = TempDir::new("perm");
+    let path = tmp.0.join("ctl.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
+    let out = ctl(&path, &["status"]);
+    assert_eq!(out.status.code(), Some(4));
+    let err = text(&out.stderr);
+    assert!(err.contains("permission denied"), "{err}");
+    assert!(err.contains("admin group"), "{err}");
+}
+
+#[test]
+fn status_shows_identity_and_counters() {
+    let tmp = TempDir::new("status");
+    let agent = Agent::start(&tmp, Some("tick"));
+    let ready = agent.seen.last().unwrap().clone();
+    let out = ctl(&tmp.socket(), &["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let host = ready
+        .split("host id ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    let boot = ready
+        .split("boot id ")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    assert!(
+        stdout.contains(&format!("host id         {host}\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("boot id         {boot}\n")),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&format!("agent version   {}\n", env!("CARGO_PKG_VERSION"))));
+    for needle in [
+        "\n  mock  ",
+        "queue.consumed",
+        "control.requests.served",
+        "(not probed)",
+    ] {
+        assert!(stdout.contains(needle), "{needle}: {stdout}");
+    }
+
+    let out = ctl(&tmp.socket(), &["status", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let json = text(&out.stdout);
+    assert_eq!(json.matches('\n').count(), 1, "one JSON document");
+    let status: Status = serde_json::from_str(&json).unwrap();
+    assert_eq!(status.host_id.to_string(), host);
+    assert_eq!(status.boot_id.to_string(), boot);
+    assert_eq!(status.sensors.items()[0].name.as_str(), "mock");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(value["pipeline"].is_array());
+    drop(agent);
+}
+
+#[test]
+fn tail_json_streams_events_in_order_until_shutdown() {
+    let tmp = TempDir::new("tail");
+    let agent = Agent::start(&tmp, Some("tick"));
+    let (child, mut stdout) = spawn_ctl(&tmp.socket(), &["events", "tail", "--json"]);
+    let mut last_id = None;
+    for _ in 0..12 {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let event = event_line(&line);
+        let id = event.event_id.get();
+        if let Some(last) = last_id {
+            assert_eq!(id, last + 1, "ids in order, none lost at this rate");
+        }
+        last_id = Some(id);
+        let n = usize::try_from(event.ts_mono_ns.as_nanos()).unwrap();
+        assert_eq!(event.kind(), MOCK_KINDS[n % 6], "{line}");
+    }
+    agent.signal(Signal::TERM);
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    for line in rest.lines() {
+        event_line(line);
+    }
+    let mut stderr = String::new();
+    let mut child = child;
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(wait_child(child), Some(0), "{stderr}");
+    assert!(stderr.contains("shutting down"), "{stderr}");
+    assert_eq!(agent.wait_exit(), Some(0));
+}
+
+#[test]
+fn tail_filters_by_kind_and_prints_text() {
+    let tmp = TempDir::new("filter");
+    let _agent = Agent::start(&tmp, Some("tick"));
+    let (mut child, mut stdout) = spawn_ctl(
+        &tmp.socket(),
+        &[
+            "events",
+            "tail",
+            "--json",
+            "--kind",
+            "net.connect",
+            "--kind",
+            "auth.sudo",
+        ],
+    );
+    for _ in 0..4 {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let kind = event_line(&line).kind();
+        assert!(
+            matches!(kind, EventKind::NetConnect | EventKind::AuthSudo),
+            "{line}"
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let (mut child, mut stdout) =
+        spawn_ctl(&tmp.socket(), &["events", "tail", "--kind", "net.connect"]);
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains(" net.connect pid=10"), "{line}");
+    assert!(line.contains(" mock-"), "{line}");
+    assert!(line.ends_with("tcp remote=192.0.2.1:443\n"), "{line}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn tail_into_a_closed_pipe_exits_quietly() {
+    let tmp = TempDir::new("pipe");
+    let _agent = Agent::start(&tmp, Some("tick"));
+    // `ctl events tail --json | head -n 1`
+    let (mut child, mut stdout) = spawn_ctl(&tmp.socket(), &["events", "tail", "--json"]);
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    event_line(&line);
+    drop(stdout);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(wait_child(child), Some(0));
+    assert_eq!(stderr, "", "no panic, no error");
+}
+
+/// A fake agent: accepts one connection, reads the request line and
+/// answers with `reply` (nothing if empty), then holds the connection for
+/// `hold`.
+fn fake_agent(tmp: &TempDir, reply: &'static str, hold: Duration) -> PathBuf {
+    let path = tmp.0.join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut stream = stream;
+        let _ = stream.write_all(reply.as_bytes());
+        thread::sleep(hold);
+    });
+    path
+}
+
+#[test]
+fn protocol_errors_from_the_agent_have_their_own_exit_codes() {
+    let cases: [(&str, &[&str], &str, i32, &str); 6] = [
+        (
+            "version",
+            &["status"],
+            "{\"v\":2,\"id\":\"1\",\"type\":\"status\",\"body\":{}}\n",
+            5,
+            "the agent speaks version 2, this ctl version 1",
+        ),
+        (
+            "error",
+            &["status"],
+            "{\"v\":1,\"id\":\"1\",\"type\":\"error\",\"body\":{\"code\":\"permission_denied\",\"message\":\"no\\u001b[2J\"}}\n",
+            1,
+            "the agent answered permission_denied: no\\x1b[2J",
+        ),
+        (
+            "garbage",
+            &["status"],
+            "not json\n",
+            5,
+            "malformed line from the agent",
+        ),
+        (
+            "too-slow",
+            &["events", "tail"],
+            "{\"v\":1,\"id\":\"1\",\"type\":\"end\",\"body\":{\"reason\":\"too_slow\"}}\n",
+            7,
+            "read too slowly",
+        ),
+        (
+            "lost",
+            &["events", "tail"],
+            "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"12\"}}\n{\"v\":1,\"id\":\"1\",\"type\":\"end\",\"body\":{\"reason\":\"complete\"}}\n",
+            0,
+            "dropped 12 events",
+        ),
+        (
+            "closed",
+            &["status"],
+            "",
+            5,
+            "closed the connection without an answer",
+        ),
+    ];
+    for (label, args, reply, code, message) in cases {
+        let tmp = TempDir::new(&format!("fake-{label}"));
+        let path = fake_agent(&tmp, reply, Duration::ZERO);
+        let out = ctl(&path, args);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert!(err.contains(message), "{label}: {err}");
+    }
+}
+
+#[test]
+fn a_silent_agent_times_out() {
+    let tmp = TempDir::new("silent");
+    let path = fake_agent(&tmp, "", LONG);
+    let out = Command::new(CTL)
+        .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "300")
+        .arg("--socket")
+        .arg(&path)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("no answer from the agent in time"));
+}
+
+#[test]
+fn usage_and_help() {
+    let out = Command::new(CTL).arg("frob").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("unknown command `frob`"));
+    let out = Command::new(CTL).arg("--help").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let help = text(&out.stdout);
+    for needle in ["exit codes:", "events tail", "--socket", "  7  "] {
+        assert!(help.contains(needle), "{needle}");
+    }
+}

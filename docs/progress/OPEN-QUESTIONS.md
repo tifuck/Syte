@@ -7,6 +7,14 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q19 Operator control over packaged sensitive FIM entries.** Raised
+  2026-12-12 (P2.1.3). LINUX-SENSORS.md says sensitive paths are always
+  watched. The watchlist format (FIM-WATCHLISTS.md) lets a local override
+  disable or downgrade a packaged `sensitive` entry, explicitly and visibly
+  (`ctl status`, a warning on load), on the grounds that it is the
+  operator's host. Confirm that rule, or forbid disabling sensitive entries
+  (downgrade only, or neither). P3.4.1 implements whichever is chosen.
+
 - **Q18 Product name after the failed availability check.** Raised
   2026-12-12 (P0.1.12). The check of the name Syte (ADR-0015) ended with
   result "fail": research note
