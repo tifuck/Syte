@@ -51,25 +51,105 @@
 //!
 //! Decoding is of untrusted input: malformed values are errors, never
 //! panics.
+//!
+//! # JSON lines
+//!
+//! Events in files and every control-socket message travel as JSON lines:
+//! one compact JSON object per line, ended by `\n`, of the form
+//! `{"v":1,"id":"<request id>","type":"<name>","body":{...}}` (`id` only
+//! on the socket). Encoders write exactly one line and escape every
+//! character that could break it; decoders take one line as bytes and
+//! enforce [`limits::LINE_MAX_BYTES`] (agent lines, files) or
+//! [`limits::REQUEST_LINE_MAX_BYTES`] (requests). [`LineSplitter`] cuts a
+//! byte stream into lines without unbounded buffering.
+//!
+//! - `v` is [`SCHEMA_VERSION`], on every line, so files written across
+//!   upgrades stay readable line by line. A reader decodes only the
+//!   versions it was built for; [`SCHEMA_VERSION`] states the rule and
+//!   what counts as an additive or a breaking change.
+//! - A well-formed line a reader cannot interpret (unknown `type`, unknown
+//!   event kind, closed-enum value it does not know) decodes to
+//!   [`Decoded::Skipped`]: count it and read on. A malformed line or one of
+//!   another version is a [`LineError`].
+//! - Event files: [`encode_event_line`] and [`decode_event_line`].
+//! - Control socket: [`RequestLine`] from clients, [`ResponseLine`] from
+//!   the agent (next section).
+//!
+//! # Control socket
+//!
+//! `type` names the body, as `kind` names the payload of an event; `body`
+//! is always an object, `{}` when empty. A client sends [`RequestLine`]s;
+//! the agent sends [`ResponseLine`]s, never more than one event per line.
+//!
+//! ## Conversation
+//!
+//! - The agent answers each request with one or more lines that carry the
+//!   request's `id` ([`Reply`] says which). Requests on one connection are
+//!   answered in the order they arrive, one after the other, never
+//!   interleaved; a client may send several before reading (pipelining)
+//!   and gives each its own id.
+//! - A subscription (`events.tail`, `alerts.tail`) takes the connection
+//!   over: it is the last request a client sends on that connection. The
+//!   agent answers the requests before it, then streams until the client
+//!   closes the connection or the agent sends `end`; it discards anything
+//!   else the client sends. One subscription per connection; a client opens
+//!   another connection for other requests.
+//! - Stream lines: `lost` says how many items were dropped for this client
+//!   because it read too slowly, and the stream goes on; `end` closes a
+//!   stream, with a reason (`complete`, `too_slow` when the agent dropped
+//!   the subscriber, `shutdown`).
+//! - Errors: a request the agent cannot serve gets one `error` line with the
+//!   request's id and a stable [`ErrorCode`]; the connection stays usable.
+//!   [`RequestError::response`] builds it for lines that do not decode. A
+//!   line without a readable header is answered with `malformed` and no
+//!   `id`, and the agent closes the connection.
+//!
+//! ## Roles
+//!
+//! Each request type has a [`Role`] ([`RequestType::role`]); the agent
+//! checks it against the peer credentials of the connection for every
+//! request (P1.4.4) and answers `permission_denied` otherwise.
+//!
+//! ## Untrusted input
+//!
+//! Any local process that can open the socket can send requests: every
+//! field is bounded ([`limits`]), request bodies reject unknown fields (an
+//! ignored parameter could change what a request does), and decoding never
+//! panics. No schema type is recursive; serde_json skips unknown values
+//! without recursion and stops typed nesting at 128 levels. Bodies the agent sends ignore unknown fields, as
+//! events do. Text in responses comes from the monitored system: a client
+//! must escape control characters before it prints any of it to a terminal.
 #![warn(missing_docs)]
 
 mod bounded;
+mod control;
 mod error;
 mod event;
 mod identity;
 mod ids;
 mod kind;
 pub mod limits;
+mod line;
 mod payload;
 mod time;
 mod wire;
 
-pub use bounded::{ArgText, Argv, EnvText, List, NameText, PathText, Text, TitleText};
-pub use error::ParseError;
+pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
+pub use control::{
+    AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,
+    End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter, Lost, PageSize,
+    Reply, Request, RequestError, RequestLine, RequestType, Response, ResponseLine, Role,
+    SensorStatus, Status, StatusParams,
+};
+pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};
-pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey};
+pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey, RequestId};
 pub use kind::EventKind;
+pub use line::{
+    Decoded, LineSplitter, SCHEMA_VERSION, SkipReason, Skipped, decode_event_line,
+    encode_event_line,
+};
 pub use payload::{
     Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
 };

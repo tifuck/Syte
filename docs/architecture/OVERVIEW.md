@@ -103,7 +103,29 @@ are an opaque user id plus a display name, so the engine, response and store
 stay platform-neutral (P1.2.4).
 
 The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
-JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
+JSON lines (P1.2.3): one compact JSON object per line,
+`{"v":1,"type":"event","body":<event>}` in files, at most 1 MiB, never
+more than one event per line, with no raw line break inside (`\n`, `\r`,
+U+0085, U+2028 and U+2029 are escaped).
+
+- `v` is the schema version (`SCHEMA_VERSION`), on every line of every
+  channel, so a JSON lines file written across agent upgrades stays
+  readable line by line. The line header (`v`, `id`, `type`, `body`)
+  never changes.
+- A reader decodes only the versions it was built for (today only 1); a
+  line with a lower or higher version is an "unsupported version" error
+  that names the version found. A file reader skips and counts such lines;
+  a client reports the mismatch.
+- Additive changes keep the version: new optional fields, kinds, line
+  types, request types, open-enum values, error codes and closed-enum
+  values (older readers skip and count those events), higher limits for
+  truncated values. Breaking changes bump it: removed or renamed fields,
+  types, kinds or values; changed types, units or meaning; new required
+  fields; other limit changes.
+- A well-formed line a reader cannot interpret (unknown `type`, unknown
+  kind, a closed-enum value it does not know) is skipped and counted
+  without failing the stream; a malformed line is a protocol error. The
+  decoder's result type keeps the two apart.
 
 Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
 
@@ -170,9 +192,38 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
   group gets read-only commands (status, alerts, reports, event tail);
   changes (mode, allowlist, quarantine, rules, block, isolate, update) need
   uid 0 (P1.4.4).
-- JSON lines: one request, one response; plus subscription streams for live
-  events and alerts.
-- Message types in `crates/common`, versioned with the event schema (ADR-0007).
+- JSON lines (types in `crates/common`, versioned with the event schema,
+  ADR-0007): every line is `{"v":1,"id":"<request id>","type":"<name>",
+  "body":{...}}`. The client picks the id; every line the agent sends for
+  a request carries it. Request lines are at most 64 KiB, agent lines at
+  most 1 MiB.
+- Requests (MVP): `status` (agent version, schema version, host and boot
+  id, uptime, per-sensor seen, filtered, sent and dropped counters,
+  pipeline counters, capability probe results), `events.tail` (live
+  events, optional kind filter, no replay), `alerts.list` (stored alerts
+  after an opaque cursor, oldest first, pages of at most 1000, including
+  those raised while no client was connected), `alerts.get` (one alert
+  and the events it cites) and `alerts.tail` (live alerts, optionally
+  after a cursor first, with no gap). All are read-only. Acknowledge and
+  the other commands come with their tasks (P5.1.x) as new request types.
+- Answers: one result line, or item lines then `end` (lists), or a
+  stream (subscriptions); any request can instead get one `error` line
+  with a stable code (`unknown_request`, `invalid_request`,
+  `unsupported_version`, `permission_denied`, `not_found`,
+  `internal`, `malformed`). Requests on a connection are answered in
+  order, never interleaved; clients may pipeline. An unknown request type
+  gets `unknown_request` and the connection stays usable; a line with no
+  readable header gets `malformed` and the connection is closed.
+- A subscription takes its connection over (the last request on it). The
+  agent sends `lost` with a count when it dropped items for a slow
+  client, and `end` with a reason (`complete`, `too_slow`,
+  `shutdown`). After lost alerts, a client lists again from its last
+  cursor.
+- Every request type declares its role in one table: read-only (admin
+  group or root) or change (root). Requests are untrusted input: every
+  field is bounded, request bodies reject unknown fields, agent lines
+  ignore them. Text in responses comes from the monitored system; `ctl`
+  and other clients escape control characters before printing it.
 
 ## Pipeline and efficiency rules
 

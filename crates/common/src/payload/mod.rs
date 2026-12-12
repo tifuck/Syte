@@ -66,6 +66,11 @@ macro_rules! open_enum {
     };
 }
 
+pub(crate) use open_enum;
+
+#[cfg(test)]
+pub(crate) use alert::tests::largest_alert;
+
 mod alert;
 mod auth;
 mod file;
@@ -197,6 +202,16 @@ payloads! {
 /// clients read.
 pub type Event = Envelope<EventPayload>;
 
+/// Whether `name` is 1 to [`OTHER_NAME_MAX_BYTES`] bytes of lowercase ASCII
+/// letters, digits, `.`, `_` and `-`.
+pub(crate) fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= OTHER_NAME_MAX_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
 /// A name of an open enum (such as [`Protocol`]) that this version does not
 /// know.
 ///
@@ -209,12 +224,7 @@ pub struct OtherName(Box<str>);
 
 impl OtherName {
     pub(crate) fn new(name: &str) -> Result<Self, ParseError> {
-        let valid = !name.is_empty()
-            && name.len() <= OTHER_NAME_MAX_BYTES
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
-        if valid {
+        if is_name(name) {
             Ok(Self(name.into()))
         } else {
             Err(ParseError::InvalidName)

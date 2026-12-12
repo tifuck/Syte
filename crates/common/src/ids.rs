@@ -1,4 +1,4 @@
-//! Identifiers: event, agent boot, host and process.
+//! Identifiers: event, agent boot, host, process and control request.
 
 use std::fmt;
 use std::str::FromStr;
@@ -231,6 +231,35 @@ impl ProcessKey {
 impl fmt::Display for ProcessKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}@{}", self.pid, self.start_ns)
+    }
+}
+
+/// Correlates the lines the agent sends for a request with that request.
+///
+/// The client chooses it; the agent copies it into every line it sends for
+/// the request and never checks it for uniqueness. A client that pipelines
+/// requests on one connection gives each its own id.
+///
+/// Wire form: a decimal string, for example `"7"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RequestId(#[serde(with = "wire::decimal_u64")] u64);
+
+impl RequestId {
+    /// Wraps a value.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The value.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
     }
 }
 

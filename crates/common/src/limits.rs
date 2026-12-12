@@ -1,12 +1,13 @@
-//! Size limits for values that come from the monitored system, in one
-//! place.
+//! Size limits for values that come from the monitored system and for
+//! the line protocol (JSON lines, control socket), in one place.
 //!
 //! Paths, names, arguments and similar values are hostile input: a process
 //! controls its own command line, file names and environment. Every such
 //! value in a payload is a [`Text`](crate::Text), [`Argv`](crate::Argv) or
 //! [`List`](crate::List) whose type carries one of these limits, so no
 //! payload can exceed them however it was built or decoded. Changing a limit
-//! changes what events can hold: treat it as a schema change (P1.2.3).
+//! changes what events and messages can hold: it follows the schema
+//! version rule in the crate docs (wire form, versions).
 
 /// Longest path, in bytes: Linux `PATH_MAX`, including room for the
 /// longest path the kernel hands to a process.
@@ -48,6 +49,41 @@ pub const ALERT_FILES_MAX: usize = 16;
 pub const ALERT_CONNECTIONS_MAX: usize = 16;
 
 /// Longest name an open enum (for example `Protocol`) keeps for a value it
-/// does not know. Longer names are rejected, not truncated: a cut name would
-/// be a different name.
+/// does not know, and longest [`Ident`](crate::Ident). Longer names are
+/// rejected, not truncated: a cut name would be a different name.
 pub const OTHER_NAME_MAX_BYTES: usize = 64;
+
+/// Longest line a reader accepts, in bytes, without its `\n` or `\r\n`
+/// terminator: every line from the agent (responses, stream messages) and
+/// every line of a JSON lines file. One line holds at most one event; the
+/// largest alert event the limits above allow is about 0.6 MiB.
+pub const LINE_MAX_BYTES: usize = 1 << 20;
+
+/// Longest request line the agent accepts, in bytes, without its
+/// terminator. Requests come from any local process that can open the
+/// socket, so the agent buffers at most this much per client.
+pub const REQUEST_LINE_MAX_BYTES: usize = 64 << 10;
+
+/// Longest [`Cursor`](crate::Cursor), in bytes. Longer cursors are
+/// rejected, not truncated.
+pub const CURSOR_MAX_BYTES: usize = 128;
+
+/// Most event kinds in an `events.tail` filter. Longer filters are
+/// rejected, not truncated: a cut filter would select other events.
+pub const KIND_FILTER_MAX: usize = 64;
+
+/// Most items one `alerts.list` request returns; the page size a client
+/// asks for is 1 to this.
+pub const PAGE_MAX_ITEMS: u32 = 1000;
+
+/// Longest human-readable error message, in bytes.
+pub const MESSAGE_MAX_BYTES: usize = 512;
+
+/// Most sensors in a status response.
+pub const STATUS_SENSORS_MAX: usize = 64;
+
+/// Most pipeline counters in a status response.
+pub const STATUS_COUNTERS_MAX: usize = 128;
+
+/// Most capability probe results in a status response.
+pub const STATUS_CAPABILITIES_MAX: usize = 128;

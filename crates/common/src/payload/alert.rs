@@ -259,7 +259,7 @@ pub struct FileEvidence {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::limits::{
         ARGV_MAX_ARGS, ARGV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES, TITLE_MAX_BYTES,
@@ -483,10 +483,9 @@ mod tests {
     }
 
     /// The largest alert the limits allow, with every text at its limit and
-    /// not valid UTF-8 (hex doubles its size): the bound outputs and the
-    /// store must accept.
-    #[test]
-    fn largest_alert_stays_under_one_mebibyte() {
+    /// not valid UTF-8 (hex doubles its size), and the largest process
+    /// snapshot: the bound outputs and the store must accept.
+    pub(crate) fn largest_alert() -> (Alert, Arc<ProcessSnapshot>) {
         fn bad_text<const MAX: usize>() -> Text<MAX> {
             Text::from_bytes(&vec![0xff; MAX])
         }
@@ -524,6 +523,12 @@ mod tests {
         }));
         alert.evidence.connections =
             List::from_items(vec![alert.evidence.connections.items()[0].clone(); 99]);
+        (alert, snapshot)
+    }
+
+    #[test]
+    fn largest_alert_stays_under_one_mebibyte() {
+        let (alert, _) = largest_alert();
         let size = serde_json::to_string(&alert).unwrap().len();
         println!("largest alert payload: {size} bytes of JSON");
         assert!(size < 1 << 20, "{size}");

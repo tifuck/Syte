@@ -26,7 +26,8 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::{
-    ARGV_MAX_ARGS, ARGV_MAX_BYTES, ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES, TITLE_MAX_BYTES,
+    ARGV_MAX_ARGS, ARGV_MAX_BYTES, ENV_MAX_BYTES, MESSAGE_MAX_BYTES, NAME_MAX_BYTES,
+    PATH_MAX_BYTES, TITLE_MAX_BYTES,
 };
 use crate::{ParseError, wire};
 
@@ -45,6 +46,9 @@ pub type EnvText = Text<ENV_MAX_BYTES>;
 
 /// An alert title, at most [`TITLE_MAX_BYTES`] bytes.
 pub type TitleText = Text<TITLE_MAX_BYTES>;
+
+/// A human-readable error message, at most [`MESSAGE_MAX_BYTES`] bytes.
+pub type MessageText = Text<MESSAGE_MAX_BYTES>;
 
 /// A byte string from the monitored system (a path, a name, an argument),
 /// at most `MAX` bytes, with its exact bytes kept.
