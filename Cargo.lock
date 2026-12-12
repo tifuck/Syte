@@ -29,6 +29,9 @@ version = "0.0.0"
 [[package]]
 name = "antimalware-sensor-linux"
 version = "0.0.0"
+dependencies = [
+ "antimalware-common",
+]
 
 [[package]]
 name = "antimalware-sensor-linux-ebpf"
