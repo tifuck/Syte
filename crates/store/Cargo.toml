@@ -10,6 +10,7 @@ license.workspace = true
 antimalware-common.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 # `fs` for `umask` in tests/umask.rs only.

@@ -17,9 +17,11 @@
 //! - No `unsafe`: rusqlite's safe API is enough.
 #![warn(missing_docs)]
 
+mod alerts;
 mod error;
 mod migrate;
 mod open;
+mod sql;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -28,6 +30,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+pub use alerts::{ALERT_PAGE_MAX, Acknowledgement, AlertDetail, AlertQuery, AlertSeq, StoredAlert};
 pub use error::{Error, Result};
 
 /// The local store: one connection to the database in the state directory.

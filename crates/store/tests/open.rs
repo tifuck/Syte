@@ -1,4 +1,5 @@
 //! Opening a store: directory and file permissions, refusals, damaged files.
+#![cfg(test)]
 
 mod support;
 

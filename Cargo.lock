@@ -41,6 +41,7 @@ dependencies = [
  "antimalware-common",
  "rusqlite",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]

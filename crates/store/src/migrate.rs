@@ -33,7 +33,7 @@ use crate::{Error, Result};
 pub(crate) const APPLICATION_ID: i32 = 0x616d_7374;
 
 /// The migrations, oldest first. Append-only.
-pub(crate) const MIGRATIONS: &[&str] = &[];
+pub(crate) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
 
 /// The schema version of the database. Refuses a file that is not a store
 /// database and one newer than `known` migrations. Only reads.

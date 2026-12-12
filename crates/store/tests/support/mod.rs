@@ -1,4 +1,5 @@
 //! Helpers shared by the integration tests.
+#![cfg(test)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
