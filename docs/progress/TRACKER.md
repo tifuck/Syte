@@ -74,7 +74,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Needs: P1.1.2, P1.2.2.
 - [ ] P1.3.2 Fork and exit events. Needs: P1.3.1.
-- [ ] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Process keys must match those of live events: same start-time clock and resolution as P1.3.1. Needs: P1.2.2.
+- [~] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Process keys must match those of live events: same start-time clock and resolution as P1.3.1. Needs: P1.2.2. → [task](tasks/P1.3.3.md)
 - [ ] P1.3.4 Process tree with lineage and exited-process retention. Needs: P1.3.2, P1.3.3.
 
 ### P1.4 Agent daemon skeleton
