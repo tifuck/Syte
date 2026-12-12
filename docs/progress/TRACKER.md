@@ -30,7 +30,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [!] P0.1.3 Choose the project name; replace the working name `antimalware` and `<name>` placeholders. (blocked: owner decision Q1; placeholder kept for now)
 - [!] P0.1.4 Choose the license; add `LICENSE`; GPL-compatible license for the eBPF crate. (blocked: owner decision Q2)
 - [!] P0.1.5 `SECURITY.md` with private vulnerability reporting, and a code of conduct, before publishing. (blocked: owner decision Q8)
-- [~] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md)
+- [x] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md) (done 2026-12-12)
 
 ### P0.2 Tooling
 
