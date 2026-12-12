@@ -54,6 +54,7 @@
 #![warn(missing_docs)]
 
 mod bounded;
+mod control;
 mod error;
 mod event;
 mod identity;
@@ -65,7 +66,13 @@ mod payload;
 mod time;
 mod wire;
 
-pub use bounded::{ArgText, Argv, EnvText, List, NameText, PathText, Text, TitleText};
+pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
+pub use control::{
+    AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,
+    End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter, Lost, PageSize,
+    Reply, Request, RequestError, RequestLine, RequestType, Response, ResponseLine, Role,
+    SensorStatus, Status, StatusParams,
+};
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};

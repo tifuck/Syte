@@ -251,7 +251,7 @@ pub(crate) const EVENT: &str = "event";
 #[derive(Deserialize)]
 pub(crate) struct KindProbe<'a> {
     #[serde(borrow)]
-    kind: Cow<'a, str>,
+    pub(crate) kind: Cow<'a, str>,
 }
 
 /// A body that holds an event somewhere: where its `kind` is.
@@ -437,7 +437,7 @@ impl LineSplitter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         EventId, EventPayload, FileEvent, MonoTime, PathText, ProcessKey, ProcessRef, WallTime,
