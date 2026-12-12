@@ -21,6 +21,7 @@ pointers may be added under a dated `Notes` heading.
 - [0012](0012-rule-pack-distribution-and-signing.md) Rule-pack distribution (release assets) and Ed25519 signing. Accepted.
 - [0013](0013-pre-exec-cache-miss-policy.md) Pre-execution decision on a verdict cache miss. Accepted.
 - [0014](0014-tracking-with-outside-contributors.md) Progress tracking once the repository is public. Accepted.
+- [0015](0015-brand-and-desktop-app-design.md) Product name Syte, Watcher logo, Monochrome palette, desktop app design. Accepted.
 
 ## Template
 
