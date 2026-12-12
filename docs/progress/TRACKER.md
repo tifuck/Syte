@@ -66,7 +66,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P1.2 Data model
 
 - [x] P1.2.1 Event envelope and process key types in `crates/common`. → [task](tasks/P1.2.1.md) (done 2026-12-12)
-- [~] P1.2.2 Payload types: process, file, network, auth, kernel, alert. Needs: P1.2.1. → [task](tasks/P1.2.2.md)
+- [x] P1.2.2 Payload types: process, file, network, auth, kernel, alert. → [task](tasks/P1.2.2.md) (done 2026-12-12)
 - [ ] P1.2.3 JSON lines encoding with schema version; control-socket message types; update OVERVIEW.md. Needs: P1.2.2.
 - [ ] P1.2.4 Platform-neutral core types and boundaries: opaque file id and user id, provenance enum, sensor and response traits, so engine, response and store hold no Linux-only types; update OVERVIEW.md. Needs: P1.2.2.
 
