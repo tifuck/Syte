@@ -11,10 +11,8 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Detection engine | `crates/engine` | inside agent | Process tree state, rules, IOC, YARA-X, FIM, scoring |
 | Response | `crates/response` | inside agent | Enforce actions under mode and guard checks |
 | Local store | `crates/store` | inside agent | SQLite: events window, alerts, FIM baseline, quarantine index |
-| Shared types | `crates/common` | library | Event schema, config, ids, errors |
-| CLI | `crates/ctl` | admin user via sudo | Local control over a unix socket; remote mode against server |
-| Fleet server | `crates/server` | service user | Ingest, storage, API, web dashboard, notifications |
-| Contracts | `proto/` | n/a | Protobuf for agent-server and ctl-agent |
+| Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
+| CLI | `crates/ctl` | admin user via sudo | Local control over the unix control socket |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
 ## Data flow on one host
@@ -33,9 +31,9 @@ Status: design draft (P0). Update this file when the implementation diverges.
                                         |           quarantine, nftables, exec deny     |
                                         |                    |                          |
                                         | store (SQLite) <---+---> outputs: journald,   |
-                                        |                    |     JSONL, webhook, email|
-                                        | uplink (gRPC, mTLS) <----> fleet server       |
-                                        | control socket      <----> ctl                |
+                                        |                         JSONL, webhooks,      |
+                                        |                         email, desktop        |
+                                        | control socket (JSON lines) <----> ctl        |
                                         +-----------------------------------------------+
 ```
 
@@ -43,20 +41,20 @@ Status: design draft (P0). Update this file when the implementation diverges.
 
 - One daemon process. Dedicated OS threads poll the eBPF ring buffers and the
   fanotify descriptor, so slow analysis never delays the kernel side.
-- A tokio runtime handles I/O: control socket, uplink, outputs, timers.
+- A tokio runtime handles I/O: control socket, outputs, timers.
 - A bounded worker pool does CPU-heavy work: hashing, YARA-X scans.
 - fanotify permission events have their own fast path: cache lookup, then
   allow or deny within the timeout. Slow verdicts fail open and are finished
   asynchronously (alert, and quarantine if needed).
-- P7-04 moves scanning of untrusted file content into a separate, sandboxed
+- P6.3.2 moves scanning of untrusted file content into a separate, sandboxed
   child process (seccomp, no network, resource limits).
 
 ## Event model
 
 Every event shares an envelope:
 
-- `event_id`: u64, monotonic per agent boot, plus `boot_id` for global uniqueness.
-- `host_id`: UUID assigned at install or enrollment.
+- `event_id`: u64, monotonic per agent boot, plus `boot_id` for uniqueness.
+- `host_id`: UUID generated at install.
 - `ts_mono_ns` (ordering) and `ts_wall` (display).
 - `kind`: `process.exec`, `process.exit`, `file.write_close`, `net.connect`, ...
 - `proc`: a process key plus a cached snapshot (see below).
@@ -71,8 +69,16 @@ session id, login origin (for example SSH source IP), cgroup and container id,
 start time, exit time. Exited processes stay for a retention window so late
 events and sequence rules can still resolve them.
 
-The schema is defined once in `proto/` and mirrored in `crates/common`
-(P1-02). Breaking changes bump the schema version.
+The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
+JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
+
+## Local IPC (ctl to agent)
+
+- Unix socket `/run/<name>/ctl.sock`, owned by root and an admin group.
+  Peer credentials (`SO_PEERCRED`) are checked on every connection.
+- JSON lines: one request, one response; plus subscription streams for live
+  events and alerts.
+- Message types in `crates/common`, versioned with the event schema (ADR-0007).
 
 ## Pipeline rules
 
@@ -91,7 +97,13 @@ SQLite in WAL mode under the state directory:
 - `alerts`: kept until acknowledged plus retention period.
 - `fim_baseline`: path, hash, mode, owner, xattrs, mtime, package owner.
 - `quarantine`: index of vault entries with original metadata.
-- `outbox`: alerts and events not yet acknowledged by the fleet server.
+
+## Outputs
+
+journald, a JSON lines alert file, webhooks (Discord, Slack, ntfy, generic
+JSON), email, desktop notifications on GUI hosts. Each output has a severity
+threshold. Webhook URLs and mail credentials are secrets: root-only config,
+never logged.
 
 ## Filesystem layout on a host
 
@@ -99,8 +111,8 @@ SQLite in WAL mode under the state directory:
 
 - `/etc/<name>/agent.toml`: configuration.
 - `/etc/<name>/rules.d/`: local rule overrides and allowlists.
-- `/var/lib/<name>/`: state database, rule packs, quarantine vault, keys.
-- `/run/<name>/ctl.sock`: control socket (root and an admin group only).
+- `/var/lib/<name>/`: state database, rule packs, quarantine vault.
+- `/run/<name>/ctl.sock`: control socket.
 - Logs: journald; alerts also as JSON lines under `/var/log/<name>/`.
 
 ## Configuration

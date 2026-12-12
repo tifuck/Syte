@@ -1,17 +1,16 @@
 # Project plan
 
-Draft 1, 2026-12-12. Pending owner decisions are listed in
+Draft 2, 2026-12-12. Pending owner decisions are listed in
 [progress/OPEN-QUESTIONS.md](progress/OPEN-QUESTIONS.md). Task-level status is
 in [progress/TRACKER.md](progress/TRACKER.md); this file is the "what and why".
 
 ## 1. Vision
 
-An open-source endpoint protection agent that sees what a machine is doing in
+An open-source endpoint protection client that sees what a machine is doing in
 real time (processes, files, network, logins, kernel changes), recognizes
-malicious behavior while it is happening, and stops it when it is sure. It
-runs headless on servers, works fully offline on one machine, and optionally
-reports to one self-hosted server so a handful or hundreds of machines are
-watched from one place.
+malicious behavior while it is happening, and stops it when it is sure. It runs
+on desktops and on headless servers, managed through a CLI, and keeps all of
+its data on the host.
 
 ## 2. Principles
 
@@ -27,10 +26,9 @@ watched from one place.
 4. **Cheap by design.** Filter in the kernel, cache verdicts, bound every
    queue, measure the overhead of every sensor.
 5. **Never the weakest link.** The agent runs as root and parses hostile data:
-   memory-safe language, strict input limits, least privilege where possible,
-   and no remote-shell feature.
-6. **No vendor cloud.** Everything works offline. The fleet server is
-   self-hosted and optional.
+   memory-safe language, strict input limits, least privilege where possible.
+6. **Local first.** No vendor cloud and no central server. Everything works
+   offline; data leaves the host only through outputs the operator configures.
 7. **Explainable alerts.** Every alert carries its evidence: process tree,
    user, session origin, files, connections, matched rule.
 
@@ -42,20 +40,19 @@ Goals:
 - Detection: behavior rules, file content (YARA-X), hashes, file integrity,
   anomalies, rootkit checks.
 - Response: kill, suspend, quarantine, block execution, block IPs, isolate host.
-- Headless operation with a complete CLI; optional desktop notifications.
-- Self-hosted fleet server with web dashboard and alert notifications.
+- Full CLI for headless use; desktop notifications on GUI hosts.
 
 Non-goals for now:
 
+- A central management server or web dashboard for many clients (ADR-0007).
 - Kernel modules (eBPF and fanotify only; ADR-0002).
-- Email or web-proxy scanning, vulnerability or patch management, MDM.
-- A hosted SaaS backend.
+- Email or web-proxy scanning, vulnerability or patch management.
 - Mobile platforms.
 - Replacing a network firewall or a dedicated network IDS appliance.
 
 ## 4. Platforms
 
-- **Linux first**, including headless server distributions.
+- **Linux first**: desktops and headless server distributions.
 - Proposed support target (owner to confirm, OPEN-QUESTIONS Q5):
   - Full feature set: kernel 5.10+ with BTF (`CONFIG_DEBUG_INFO_BTF=y`).
     Covers Ubuntu 22.04+, Debian 11+, RHEL/Rocky/Alma 9+, current Fedora,
@@ -63,14 +60,14 @@ Non-goals for now:
   - Degraded mode on older kernels: fanotify, netlink proc connector, procfs,
     optional audit (see `architecture/LINUX-SENSORS.md`).
   - CPU architectures: x86_64 and aarch64.
-- **macOS** after Linux v1 (P9): Endpoint Security system extension in Swift.
+- **macOS** after Linux v1 (P8): Endpoint Security system extension in Swift.
   Needs an Apple-granted entitlement.
-- **Windows** after macOS (P10): ETW first; kernel drivers need Microsoft signing.
+- **Windows** after macOS (P9): ETW first; kernel drivers need Microsoft signing.
 
 ## 5. Feature set
 
-Tiers: **MVP** = first usable single-host Linux release. **v1** = fleet
-server and enforcement. **Later** = advanced. Research basis:
+Tiers: **MVP** = first usable Linux release (phases P1 to P5). **v1** = MVP
+plus hardening (P6). **Later** = P7 and beyond. Research basis:
 [research/2026-12-12-competitor-survey.md](research/2026-12-12-competitor-survey.md).
 
 ### 5.1 Visibility (sensors)
@@ -83,11 +80,11 @@ server and enforcement. **Later** = advanced. Research basis:
 - MVP: network connections per process (connect, accept, listen) for TCP and
   UDP, IPv4 and IPv6.
 - MVP: per-remote-IP traffic accounting per process (bytes and packets in/out).
+- MVP: DNS queries and answers per process, with an IP-to-domain cache.
 - MVP: security-relevant syscalls: ptrace, `process_vm_writev`, `memfd_create`
   plus exec of memory files, kernel module load, `bpf()`, credential changes,
   `mount`, capability changes.
 - MVP: login and privilege events: SSH logins (success and failure), sudo, su.
-- v1: DNS queries and answers per process, with an IP-to-domain cache.
 - Later: packet metadata (TLS SNI, JA4 fingerprints, HTTP host), optional
   payload capture for flagged flows, opt-in TLS plaintext via uprobes.
 
@@ -100,11 +97,11 @@ server and enforcement. **Later** = advanced. Research basis:
   cryptominers, web-shell activity (catalog in DETECTION.md).
 - MVP: file integrity monitoring with a hashed baseline, real-time diffs and
   scheduled full verification. A "sensitive" class always alerts.
+- MVP: package integrity verification (`dpkg --verify`, `rpm -V`).
 - MVP: on-demand and scheduled scans: SHA-256 IOC lists and YARA-X rules.
 - MVP: real-time scan on write-close and on execution.
 - MVP: allowlists by path, hash, process lineage and rule.
-- v1: package integrity verification (`dpkg --verify`, `rpm -V`) for system binaries.
-- v1: versioned, signed rule packs with per-rule enable and disable.
+- MVP: versioned rule packs with per-rule enable and disable.
 - Later: per-host behavior baselines and anomaly scoring (learning mode).
 - Later: beaconing and DNS-tunneling detection; ransomware heuristics
   (canary files, write entropy, rename rate).
@@ -117,9 +114,10 @@ server and enforcement. **Later** = advanced. Research basis:
 - MVP: modes `off`, `audit`, `protect`, globally and per rule. Default `audit`.
 - MVP: kill or suspend a process or a whole process tree.
 - MVP: quarantine with exact restore (content, owner, mode, timestamps).
-- v1: pre-execution block of known-bad files (fanotify `FAN_OPEN_EXEC_PERM`).
-- v1: block remote IPs (nftables set with expiry).
-- v1: host isolation: all traffic blocked except the fleet server and allowlist.
+- MVP: pre-execution block of known-bad files (fanotify `FAN_OPEN_EXEC_PERM`).
+- MVP: block remote IPs (nftables set with expiry).
+- MVP: host isolation: all traffic blocked except loopback, the allowlist and
+  the operator's SSH access; expires unless confirmed.
 - Later: BPF LSM enforcement where the kernel enables it.
 - Later: rollback of protected directories via filesystem snapshots.
 
@@ -128,29 +126,19 @@ server and enforcement. **Later** = advanced. Research basis:
 - MVP: `ctl` CLI: status, alerts, scans, quarantine, rules, allowlist, mode,
   live event tail, process tree view.
 - MVP: systemd service with resource limits and watchdog.
-- MVP: alert output to journald, a JSON lines file for SIEM ingestion, and
-  webhooks (Discord, Slack, ntfy), plus email.
-- v1: `.deb`, `.rpm`, tarball and install script; static build if feasible.
-- Later: desktop notifications on GUI hosts; Lynis-style hardening report.
+- MVP: alert outputs: journald, a JSON lines file for SIEM ingestion,
+  webhooks (Discord, Slack, ntfy, generic JSON), email, desktop notifications.
+- MVP: `.deb`, `.rpm`, tarball and install script; static build if feasible.
+- Later: hardening and posture report.
 
-### 5.5 Fleet
+### 5.5 Self-protection (v1)
 
-- v1: self-hosted server, single binary, SQLite by default.
-- v1: enrollment with one-time tokens, mutual TLS, outbound-only agent connections.
-- v1: all hosts, health, alerts and timelines in one web dashboard and CLI.
-- v1: remote actions (scan, kill, quarantine, release, isolate, fetch file,
-  push rules and config), all audited. No remote shell, by design.
-- v1: offline buffering on the agent, resumed on reconnect.
-- Later: live queries across hosts (osquery-style), PostgreSQL backend, RBAC.
+- Protect the agent's binary, config, rules and state from modification.
+- Alert on stop or tamper attempts; send a last alert to remote outputs first.
+- Passphrase required to disable protection locally.
+- Signed releases and signed rule packs.
 
-### 5.6 Self-protection
-
-- v1: protect the agent's binary, config, rules and state from modification.
-- v1: alert on stop or tamper attempts; send a last alert to the server first.
-- v1: passphrase required to disable protection locally.
-- v1: signed releases and signed rule updates.
-
-### 5.7 Simple extras with high value
+### 5.6 Simple extras with high value
 
 - Alert on new listening ports, new SUID or capability binaries, new users or
   groups, sudoers and SSH config changes.
@@ -163,28 +151,27 @@ server and enforcement. **Later** = advanced. Research basis:
 
 One privileged daemon per host. Sensors feed a bounded event pipeline into the
 detection engine; alerts go to the response layer (gated by mode and guards),
-the local store, local outputs, and the uplink to the fleet server. Details:
+the local store and the configured outputs. `ctl` talks to the daemon over a
+unix socket. Details:
 
-- [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model
+- [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC
 - [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): telemetry sources and fallbacks
 - [architecture/DETECTION.md](architecture/DETECTION.md): rules, FIM, scanning, catalog
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, guards
-- [architecture/FLEET.md](architecture/FLEET.md): server, protocol, enrollment
 - [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself
 
 ## 7. Tech stack
 
-- Rust (stable) for agent, CLI and server: ADR-0001.
+- Rust (stable) for the agent and CLI: ADR-0001.
 - eBPF in Rust with aya, plus fanotify, for Linux telemetry: ADR-0002.
-- gRPC (tonic) over mutual TLS (rustls), SQLite, single-binary server: ADR-0003.
 - YAML behavior rules, YARA-X, SHA-256 IOC lists, signed packs: ADR-0004.
-- TOML configuration.
-- TypeScript web dashboard (framework chosen at P6).
-- Swift for the macOS system extension (P9).
+- Local IPC as JSON lines over a unix socket: ADR-0007.
+- SQLite for the local store; TOML configuration.
+- Swift for the macOS system extension (P8).
 
 ## 8. Performance budgets
 
-Targets to validate in P1-09 and P7-05. Change them only with measurements.
+Targets to validate in P1.5.1 and P6.4.1. Change them only with measurements.
 
 - Idle steady state: under 1% of one CPU core, averaged.
 - Heavy workload (for example a large compile): under 5% added wall time.
@@ -195,23 +182,22 @@ Targets to validate in P1-09 and P7-05. Change them only with measurements.
 
 ## 9. Roadmap
 
-Phases (task detail in [progress/TRACKER.md](progress/TRACKER.md)):
+Phases (sub-phases and tasks in [progress/TRACKER.md](progress/TRACKER.md)):
 
-- **P0** Repository foundation: docs, workflow, workspace, CI, hygiene tooling.
-- **P1** Telemetry spike and event pipeline: aya spike, event schema, process tree, daemon skeleton.
-- **P2** Linux sensor coverage: files, network, syscalls, auth, fallbacks, containers.
-- **P3** Detection engine: rule format, evaluator, rule pack, IOC, YARA-X, FIM.
-- **P4** Response: modes, guards, kill, quarantine, exec block, IP block, isolation.
-- **P5** Local operations: CLI, systemd, packages, outputs. **MVP release.**
-- **P6** Fleet server and dashboard. **v1 release** together with P7.
-- **P7** Hardening and performance: self-protection, signing, fuzzing, benchmarks.
-- **P8** Advanced detection: packet metadata, baselines, ransomware, rootkits.
-- **P9** macOS.
-- **P10** Windows.
+- **P0** Foundation: repository, decisions, tooling.
+- **P1** Telemetry spike and event pipeline: aya spike, data model, process telemetry, daemon skeleton, measurement.
+- **P2** Linux sensor coverage: files, network, syscalls, auth, degraded mode, containers.
+- **P3** Detection engine: rule language, alerts, content scanning, integrity, rule pack v1.
+- **P4** Response: control, process and file actions, network actions.
+- **P5** Local operations: CLI, outputs, install, release. **MVP release.**
+- **P6** Hardening and performance: self-protection, signing, robustness, performance. **v1 release.**
+- **P7** Advanced detection: network, behavior and host depth; opt-in extras.
+- **P8** macOS.
+- **P9** Windows.
 
 ## 10. Risks
 
-- **aya maturity for CO-RE across kernels.** Mitigation: P1-01 spike is a
+- **aya maturity for CO-RE across kernels.** Mitigation: P1.1 spike is a
   go/no-go gate; fallback is C eBPF with libbpf-rs (ADR-0002).
 - **False positives with enforcement on.** Mitigation: audit by default,
   confidence gating, allowlists, scenario tests for every rule.
@@ -222,15 +208,17 @@ Phases (task detail in [progress/TRACKER.md](progress/TRACKER.md)):
   enterprise kernels). Mitigation: capability probe at startup and documented
   degraded modes.
 - **The agent as an attack target.** Mitigation: THREAT-MODEL.md, fuzzing,
-  privilege separation of scanners, no remote shell.
-- **Scope size.** Mitigation: strict phase order; MVP is single-host Linux.
+  privilege separation of scanners.
+- **Locking out a remote operator** with host isolation or blocks.
+  Mitigation: SSH access kept by default, automatic expiry, audit mode first.
+- **Scope size.** Mitigation: strict phase order; the MVP is Linux only.
 
 ## 11. Position
 
 Open-source Linux tools each cover a slice: ClamAV and LMD scan files; Wazuh
-is a broad HIDS with a heavy server stack; Falco, Tetragon and Tracee focus on
-container runtime detection; osquery gives visibility, not prevention;
-OpenSnitch is a desktop network firewall. Commercial EDRs combine everything
-but are closed and paid. The gap we target: one light, open-source agent that
-combines file scanning, behavior detection, file integrity, per-process network
-monitoring and response, with a simple self-hosted server for small fleets.
+is a broad HIDS that needs a heavy server stack; Falco, Tetragon and Tracee
+focus on container runtime detection; osquery gives visibility, not
+prevention; OpenSnitch is a desktop network firewall. Commercial EDRs combine
+everything but are closed, paid and cloud-managed. The gap we target: one
+light, open-source, local-first client that combines file scanning, behavior
+detection, file integrity, per-process network monitoring and response.

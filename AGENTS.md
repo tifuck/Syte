@@ -6,28 +6,28 @@ are, where new things go, how work is tracked, and how work is merged.
 
 ## 1. The project in one paragraph
 
-A real-time endpoint protection agent for Linux (working name `antimalware`).
-It watches processes, files, network activity, logins and kernel changes,
-detects malicious behavior while it is happening, and stops it when it is
-confident. It runs headless on servers (daemon + CLI), works fully offline on a
-single machine, and can report to one self-hosted fleet server so many machines
-are reviewed in one place. Linux first; macOS and Windows later. The full plan
-is [docs/PLAN.md](docs/PLAN.md).
-
-Current phase and next tasks: top of
-[docs/progress/TRACKER.md](docs/progress/TRACKER.md).
+A real-time endpoint protection client for Linux (working name `antimalware`).
+It runs on the machine it protects, desktop or headless server, as a daemon
+with a CLI. It watches processes, files, network activity, logins and kernel
+changes, detects malicious behavior while it is happening, and stops it when it
+is confident. Everything runs and stays on the host; alerts go to local logs
+and, if configured, to webhooks, email or desktop notifications. A central
+multi-host server is out of scope (ADR-0007). Linux first; macOS and Windows
+later. Full plan: [docs/PLAN.md](docs/PLAN.md).
 
 ## 2. Session start checklist
 
 1. Read this file.
-2. Read `docs/progress/TRACKER.md`: current phase, `[~]` in-progress items,
-   `[!]` blocked items.
-3. Read the newest two or three entries of `docs/progress/LOG.md` (handoff notes).
+2. Go to the main checkout (section 6) and read `docs/progress/TRACKER.md`
+   **there**. Only the main checkout has the live progress state; a worktree's
+   copy is as old as its branch.
+3. Read the task file of every `[~]` task (`docs/progress/tasks/<ID>.md`):
+   who owns what, and which tasks are `paused` and open for pickup.
 4. Read `docs/progress/OPEN-QUESTIONS.md`. Do not answer an open question
    yourself. Ask the owner, or work around it.
-5. Read the docs for the area you will touch: `docs/architecture/`,
-   `docs/decisions/`, `docs/research/`.
-6. Create your worktree (section 6) before you edit anything.
+5. Pick or receive a task. Read the docs for its area (`docs/architecture/`,
+   `docs/decisions/`, `docs/research/`) so you can plan its steps.
+6. Claim it (section 5.4) before you write code or create a branch.
 
 ## 3. Repository map
 
@@ -38,45 +38,50 @@ Current phase and next tasks: top of
 ├── README.md                 public overview
 ├── CONTRIBUTING.md           human contributor guide (same workflow)
 ├── .gitignore
-├── crates/                   Rust workspace members (not scaffolded yet, P0-04)
-│   ├── common/               event schema types, config, ids, errors
+├── crates/                   Rust workspace members (scaffolded in P0.2.1)
+│   ├── common/               event schema, IPC messages, config types, ids, errors
 │   ├── sensor-linux/         userspace Linux sensors: eBPF loader, fanotify, netlink, procfs
 │   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf, GPL-compatible license)
 │   ├── engine/               detection: process tree, rules, IOC, YARA-X, FIM, scoring
 │   ├── response/             actions: kill, suspend, quarantine, block, isolate
 │   ├── store/                local SQLite store: events, alerts, FIM baseline, quarantine index
-│   ├── agent/                daemon binary: sensors -> engine -> response -> store -> uplink
-│   ├── ctl/                  admin CLI, talks to the agent over a unix socket
-│   └── server/               fleet server binary: ingest, API, dashboard host
-├── proto/                    protobuf contracts: agent <-> server, ctl <-> agent
+│   ├── agent/                daemon binary: sensors -> engine -> response -> store -> outputs
+│   └── ctl/                  admin CLI, talks to the agent over a unix socket
 ├── rules/                    detection content (data, not code)
 │   ├── behavior/             YAML behavior rules
 │   ├── yara/                 YARA rules
 │   ├── ioc/                  hash / IP / domain lists, with source and license
 │   └── fim/                  sensitive-path watchlists
-├── web/                      fleet dashboard (TypeScript), phase P6
-├── packaging/                systemd units, deb/rpm, installer, default config
+├── packaging/                systemd unit, deb/rpm, installer, default config
 ├── tests/
 │   ├── integration/          cross-crate and privileged tests, run in VMs
 │   └── scenarios/            benign attack emulations mapped to MITRE ATT&CK
-├── scripts/                  dev tooling (hygiene check, VM helpers)
+├── scripts/                  dev tooling (hygiene check, progress helper)
 └── docs/
     ├── README.md             docs index
     ├── PLAN.md               master plan: scope, features, phases, budgets
     ├── architecture/         how it works (design docs per area)
     ├── decisions/            ADRs: why it works that way
     ├── research/             dated research notes with sources
-    └── progress/             TRACKER.md, LOG.md, OPEN-QUESTIONS.md
+    └── progress/             live progress, changed only on main (section 5)
+        ├── TRACKER.md        index: phases, sub-phases, tasks, status markers
+        ├── tasks/            one file per started task: state, steps, log, handoff
+        └── OPEN-QUESTIONS.md decisions the owner must make
 ```
 
 Planned later, do not create before their phase starts:
-`crates/sensor-macos/` (P9) and `crates/sensor-windows/` (P10).
+`crates/sensor-macos/` (P8) and `crates/sensor-windows/` (P9).
 
 Every directory has a short `README.md` with its purpose and status. Keep it
 current when the directory changes.
 
 ## 4. Where things go
 
+- **Task status**: `docs/progress/TRACKER.md` (index) and
+  `docs/progress/tasks/<ID>.md` (live detail). Nowhere else.
+- **Work in progress**: your task file (steps, log, handoff) plus the commits
+  on your branch. If it is not in one of those two places, it does not exist
+  for the next agent.
 - **Research** (anything learned from outside the repo): a new file
   `docs/research/YYYY-MM-DD-<topic>.md` using the template in
   `docs/research/README.md`, plus one line in that index. Every external claim
@@ -84,129 +89,213 @@ current when the directory changes.
   `Update YYYY-MM-DD` section or write a new note.
 - **Decisions** (technology, format, trade-off, workflow rule): a new ADR
   `docs/decisions/NNNN-<title>.md` using the template in
-  `docs/decisions/README.md`, plus one line in that index. Never edit an
+  `docs/decisions/README.md`, plus one line in that index. Never change an
   accepted ADR's decision; supersede it with a new ADR.
 - **Design** of a component: `docs/architecture/<AREA>.md`. Update it in the
   same branch as code that changes the design.
-- **Task status**: `docs/progress/TRACKER.md`. This is the only place status lives.
-- **Session handoff**: `docs/progress/LOG.md`, newest entry first.
 - **Questions for the owner**: `docs/progress/OPEN-QUESTIONS.md`.
-- **Work in progress**: a `[~]` marker in TRACKER.md plus your branch. If you
-  stop mid-task, commit what you have to your branch with a `wip:` subject
-  prefix and say what remains in the tracker note and LOG.md.
 - **Scratch files, logs, downloads**: your temp dir. Never in the repo.
+- **History**: `git log --oneline -- docs/progress` shows every progress event
+  in order; `git log --invert-grep --grep='^progress:'` hides them.
 
 ## 5. Progress tracking (mandatory)
 
-`docs/progress/TRACKER.md` is the single source of truth for implementation
-status. Markers:
+### 5.1 Structure
 
-- `[ ]` not started
-- `[~]` in progress: append `(<branch>, started YYYY-MM-DD)`
-- `[x]` done: append `(done YYYY-MM-DD, <branch>)`
-- `[!]` blocked: append `(blocked: <reason>)` and add the question to OPEN-QUESTIONS.md
-- `[-]` dropped: append `(dropped: <reason>)`
+- **Phase** `P3` (Detection engine) contains **sub-phases** `P3.2` (Alerts),
+  which contain **tasks** `P3.2.1`. Tasks are the unit of claiming, branching
+  and merging. IDs are permanent; never renumber or reuse them.
+- A task is small: one agent session, 3 to 8 **steps**. The steps live in the
+  task file and are ticked one by one. A task that turns out bigger is split
+  into new tasks before more work is done.
+- `TRACKER.md` is the index. Markers:
+  - `[ ]` open
+  - `[~]` started: the task file says `active` (owned) or `paused` (open for pickup)
+  - `[x]` done: merged to `main`
+  - `[!]` blocked: reason in parentheses
+  - `[-]` dropped: reason in parentheses
+- `tasks/<ID>.md` exists for every started task (template:
+  `tasks/_TEMPLATE.md`). It holds state, owner, branch, step checklist with
+  commit hashes, where things live, a timestamped log and a handoff note. It
+  stays after the task is done, as history.
+- Available work: `[ ]` tasks whose `Needs` are all `[x]`, and `[~]` tasks
+  whose task file says `paused`.
 
-Rules:
+### 5.2 Rules
 
-1. Before you start a task, change its marker to `[~]`.
-2. **As soon as a step is finished and verified, open TRACKER.md and change
-   its marker to `[x]` by hand.** Do it right then, not at the end of the
-   session. Never batch status updates. Never mark a step done that you did
-   not verify.
-3. "Done" means: acceptance criteria in the task met, tests pass, docs updated,
-   ready to merge. "Code written" is not done.
-4. Partly done: keep `[~]` and add a short note on what remains.
-5. New work discovered: add a task with the next free ID in the right phase.
-   Never renumber or reuse IDs.
-6. Update the "Current phase" and "Next up" lines at the top when they change.
-7. At session end, add a LOG.md entry (template at the top of LOG.md).
-8. Who edits: a solo agent edits TRACKER.md and LOG.md in its own branch.
-   Subagents never edit TRACKER.md or LOG.md; they report, and the
-   orchestrator marks each task `[x]` right after it merges that subagent's
-   branch (section 7).
+1. **Progress is live.** Update the progress files the moment something
+   happens: claim, every finished step, blocked, paused, done, new task found.
+   Never batch updates, never leave them for the end of the session, never
+   wait for a merge, a review or another agent.
+2. **Progress files change only on `main`**, in the main checkout, each update
+   committed right away (5.3). Never edit `docs/progress/` in a branch or
+   worktree. This is what makes a claim or a finished step visible to every
+   other agent within seconds.
+3. **One writer per task file**: its owner. TRACKER.md lines change at claim,
+   block, unblock and done, and when tasks are added.
+4. **Claim before work.** No code, no branch, no worktree for a task that is
+   not claimed by you. Never start a second branch for a claimed task.
+5. **Tick only verified, committed work.** A ticked step names the commit on
+   the branch that completed it.
 
-## 6. Git workflow: one worktree per agent, in temp
+### 5.3 Progress commit
 
-- Git tracks everything. Default branch: `main`.
-- The main checkout (the repository directory itself) stays clean on `main`.
-  Never edit files there. Only merges happen there.
-- All work happens in a git worktree under a temp directory, on its own branch.
-  Worktree root: your harness's private temp dir if it gives you one, otherwise
-  `${TMPDIR:-/tmp}/antimalware-wt/`.
-- Branch name: `<type>/<task-id>-<slug>`. Types: `feat`, `fix`, `docs`,
-  `chore`, `research`, `refactor`, `test`. Example: `feat/P1-03-exec-events`.
-
-Start:
+Every progress update is saved like this:
 
 ```sh
-# in the main checkout
-git status --short                      # must print nothing
-WT="${TMPDIR:-/tmp}/antimalware-wt/P1-03-exec-events"
-git worktree add -b feat/P1-03-exec-events "$WT" main
+MAIN="$(git worktree list --porcelain | head -n 1 | cut -d' ' -f2-)"
+cd "$MAIN"
+# re-read the file, then make exact-line edits
+git add docs/progress/tasks/P2.2.1.md      # only when the file is new
+git commit -m "progress: P2.2.1 step 2 done" -- docs/progress/tasks/P2.2.1.md docs/progress/TRACKER.md
+```
+
+- Name only the files you changed, all under `docs/progress/`. The `--`
+  pathspec commits only those files, whatever else is staged.
+- Error about `index.lock`: another agent is committing. Wait 2 seconds and
+  retry. Delete the lock only if no git process is running.
+- "cannot do a partial commit during a merge": another agent is merging.
+  Wait a few seconds and retry; merges in the main checkout are never left
+  half-done (5.4 Finish).
+- "nothing to commit": another agent's progress commit already took your
+  edit along. Confirm with `git log -1 --format='%h %s' -- <file>` and continue.
+- Never run `git stash`, `git reset --hard`, `git checkout -- .` or
+  `git clean` in the main checkout: other agents may have edits in flight there.
+
+### 5.4 Procedures
+
+**Claim**
+
+1. In the main checkout, re-read TRACKER.md and choose an available task.
+2. Change its marker to `[~]` and append ` → [task](tasks/<ID>.md)`.
+3. Copy `tasks/_TEMPLATE.md` to `tasks/<ID>.md`. Fill in state `active`,
+   owner, branch, timestamps (`date -u +%Y-%m-%dT%H:%MZ`), goal with
+   acceptance criteria, and the step plan. The last step is always
+   "Merged to main".
+4. Just before committing, re-read the TRACKER line. If someone else marked
+   it `[~]` meanwhile, undo your edits and choose another task.
+5. Progress commit: `progress: <ID> claim`.
+6. Create your worktree and branch (section 6).
+
+**Step done**
+
+1. Commit the work on your branch.
+2. Right away, in the main checkout: tick the step with the short commit hash,
+   mark the next step `[~]`, set `Last update`, add a log line.
+3. Progress commit: `progress: <ID> step <n> done`.
+
+**New work found**: add a `[ ]` task to TRACKER.md with the next free number
+in the right sub-phase and its `Needs`. Progress commit right away. If your
+own task is bigger than planned, split it: add tasks, note it in your log.
+
+**Blocked**: task file state `blocked` with the reason; TRACKER marker `[!]`
+with `(blocked: <reason>)`; owner questions go to OPEN-QUESTIONS.md. Progress
+commit. When unblocked: back to `[~]` and `active`.
+
+**Pause** (stopping before done, for any reason):
+
+1. Commit everything on your branch (`wip:` subject prefix if incomplete).
+   Nothing may stay uncommitted.
+2. Fill in the Handoff section: exact state, the next action, known traps.
+3. State `paused`, owner `none`, log line. Progress commit:
+   `progress: <ID> paused`.
+4. Remove your worktree. The branch is the record.
+
+**Pick up a paused task**: set owner and state `active`, log "picked up",
+progress commit. Then `git worktree add "$WT" <existing-branch>` (no `-b`).
+Read the Handoff, `git log main..<branch>` and `git diff main...<branch>`
+before you continue. Continue on that branch; never restart from scratch.
+
+**Take over a stale task**: an `active` task whose `Last update` is older than
+24 hours counts as paused. Log "taken over from <owner>, stale since <time>".
+If `git worktree add` says the branch is in use by another worktree: if that
+path still exists and `git -C <path> status --short` shows changes, commit them
+there as `wip: salvage uncommitted work` first; if the path is gone, run
+`git worktree prune` and retry.
+
+**Finish**
+
+1. All steps except the last are ticked; checks and the hygiene check
+   (section 8) pass on the branch.
+2. `git diff --name-only main...<branch> -- docs/progress` prints nothing.
+3. In the main checkout: `git merge --no-ff <branch>`. On conflict:
+   `git merge --abort`, merge `main` into your branch inside your worktree,
+   fix, re-test, retry.
+4. Right away: tick "Merged to main" with the merge commit hash, state `done`,
+   log line; TRACKER `[~]` to `[x]` with `(done YYYY-MM-DD)`. If this ends a
+   phase, update the "Current phase" line. Progress commit:
+   `progress: <ID> done`.
+5. `git worktree remove "$WT"` and `git branch -d <branch>`.
+
+### 5.5 Session end
+
+- Every task you own is `done`, or `paused` with a Handoff.
+- No uncommitted changes in your worktrees; none of your edits left
+  uncommitted under `docs/progress/` in the main checkout.
+
+## 6. Git workflow: one worktree per task, in temp
+
+- Git tracks everything. Default branch: `main`.
+- The **main checkout** is the repository directory itself, the first entry
+  of `git worktree list`. It is used for exactly two things: progress commits
+  (5.3) and merges (5.4 Finish). Never edit code or docs there.
+- All other work happens in a git worktree under a temp directory, on the
+  task's own branch. Worktree root: your harness's private temp dir if it
+  gives you one, otherwise `${TMPDIR:-/tmp}/antimalware-wt/`.
+- Branch name: `<type>/<task-id>-<slug>`. Types: `feat`, `fix`, `docs`,
+  `chore`, `research`, `refactor`, `test`. Example: `feat/P1.3.1-exec-events`.
+
+```sh
+cd "$MAIN"
+WT="${TMPDIR:-/tmp}/antimalware-wt/P1.3.1-exec-events"
+git worktree add -b feat/P1.3.1-exec-events "$WT" main
 cd "$WT"
 ```
 
-Work:
-
-- Small commits, imperative subject, task ID first:
-  `P1-03: emit exec events from sched_process_exec`.
+- Commit subjects start with the task ID:
+  `P1.3.1: emit exec events from sched_process_exec`.
 - Stage explicit paths. No blind `git add -A`.
-- Commit often. Temp directories are wiped on reboot; uncommitted work is lost.
-- Run the hygiene check (section 8) before every commit.
-
-Finish (solo agent, after checks pass and TRACKER.md is updated in the branch):
-
-```sh
-# in the main checkout
-git merge --no-ff feat/P1-03-exec-events
-git worktree remove "$WT"
-git branch -d feat/P1-03-exec-events
-git worktree prune
-```
-
-Never: commit directly to `main`, force-push, rewrite pushed history, skip
-hooks (`--no-verify`), or change git config on someone's machine.
+- Commit at least at every finished step. Temp directories are wiped on
+  reboot; uncommitted work is lost.
+- Never: commit code or docs to `main` directly, force-push, rewrite pushed
+  history, skip hooks (`--no-verify`), or change git config.
 
 ## 7. Multi-agent orchestration
 
-The main agent (orchestrator) plans, delegates, reviews and merges.
-Subagents implement. Every agent, main or sub, works in its own worktree.
+The orchestrator (main agent) plans, claims, delegates, reviews and merges.
+Each subagent owns exactly one task, one branch and one worktree. There is no
+integration branch: every task branch merges straight into `main`.
 
 Orchestrator:
 
-1. Create your own worktree and branch from `main` (section 6). This is the
-   integration branch for the session.
-2. Split the work into tasks with **non-overlapping file ownership**.
-3. For each subagent, create its worktree and branch from your integration
-   branch:
-   `git worktree add -b <type>/<task-id>-<slug> "$WT_ROOT/<task-id>-<slug>" <integration-branch>`.
-4. Give each subagent a self-contained brief: absolute worktree path, branch,
-   task IDs, owned files, acceptance criteria, how to verify, and the report
-   format below. Mark its tasks `[~]` in TRACKER.md on your branch.
-5. When a subagent reports: review `git diff <integration-branch>...<sub-branch>`,
-   merge with `git merge --no-ff <sub-branch>`, run the checks, then
-   **immediately mark its tasks `[x]` in TRACKER.md and commit**. One merge,
-   one tracker update. Do not wait for the other subagents.
-6. Resolve conflicts yourself. If a subagent branch is badly stale or wrong,
-   send it back with specific fixes instead of patching blindly.
-7. When all work is merged: add the LOG.md entry, merge the integration branch
-   into `main` from the main checkout, then remove every worktree and branch
-   of the session.
+1. Choose tasks that can run in parallel: `Needs` all `[x]`, and file sets
+   that do not overlap (usually different crates or rule directories).
+2. Claim each task (5.4) with owner `subagent:<label> (orchestrator:<label>)`
+   and create each worktree and branch from `main`. One progress commit for
+   several claims is fine.
+3. Brief each subagent: main checkout path, worktree path, branch, task ID and
+   task file, owned files, acceptance criteria, how to verify, and the
+   subagent rules below.
+4. When a subagent reports, handle it immediately; do not wait for the
+   others. Review `git diff main...<branch>`, run the checks, then Finish
+   (5.4) for that task. If changes are needed, send them back and log it.
+5. Add tasks that subagents report as discovered work.
+6. Before ending: every claimed task is `done`, or `paused` with a Handoff.
 
 Subagent:
 
-- Work only inside the worktree you were given. Edit only the files you own.
-  Need another file changed? Ask the orchestrator.
-- Commit on your branch. Do not merge, push, or rebase other branches.
-- Do not edit TRACKER.md or LOG.md.
-- Research you do goes into a new `docs/research/` note in your branch.
-- Final report to the orchestrator:
+- Work only inside your worktree. Edit only the files you own; need another
+  file changed? Ask the orchestrator.
+- After every finished step: commit on your branch, then immediately update
+  **your own task file only** in the main checkout and make a progress commit
+  (5.3). Others read your progress live; do not wait to report it.
+- Never edit TRACKER.md or other task files. Never merge.
+- When all steps except "Merged to main" are ticked, log "ready for merge"
+  and report to the orchestrator:
   - branch and final commit hash
-  - files changed
   - verification: exact commands run and their results
   - what is unfinished or risky
-  - new tasks discovered (title + suggested phase)
+  - new tasks discovered (title and suggested sub-phase)
   - open questions for the owner
 
 ## 8. Open-source hygiene (every commit)
@@ -216,10 +305,10 @@ This repository will be published. Every commit must be safe to publish.
 Never commit:
 
 - Secrets: tokens, passwords, API keys, private keys, certificates with keys,
-  `.env` files, enrollment tokens, signing keys.
+  `.env` files, webhook URLs with tokens, signing keys.
 - Machine-specific data: absolute paths from a dev machine
-  (`/home/<name>/...`, `/Users/<name>/...`, `C:\Users\<name>\...`), real
-  usernames, hostnames, internal IPs, MAC addresses, serial numbers.
+  (`/home/<name>/...`, `/Users/<name>/...`, `C:\Users\<name>\...`), worktree
+  paths, real usernames, hostnames, internal IPs, MAC addresses, serial numbers.
 - Malware. No live samples anywhere in the repo, its history, or CI.
   Generate test artifacts (EICAR-style strings, fake keys) at test runtime,
   or use the benign emulations in `tests/scenarios/`.
@@ -238,23 +327,24 @@ Before every commit (no output means clean):
 git diff --cached -U0 | grep -nE '/home/[a-z_][a-z0-9_-]*/|/Users/[A-Za-z]|[A-Za-z]:\\Users\\[A-Za-z]|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}'
 ```
 
-Also read your diff for hostnames, internal IPs and usernames; the pattern
-cannot catch those. A script, pre-commit hook and CI secret scan replace this
-command in P0-05 and P0-06.
+Progress commits use `--` paths instead of the index; check those with
+`git diff -- docs/progress` before committing. Also read your diff for
+hostnames, internal IPs and usernames; the pattern cannot catch those. A
+script and pre-commit hook replace this command in P0.2.2.
 
 ## 9. Engineering rules
 
-- **Languages** (ADR-0001): Rust (stable) for all userspace code; Rust
-  (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002); protobuf for wire
-  contracts; TypeScript for the web dashboard; Swift for the macOS sensor
-  later. POSIX shell only for small dev scripts. Another language needs an ADR.
+- **Languages** (ADR-0001, ADR-0007): Rust (stable) for all userspace code;
+  Rust (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002); Swift for the
+  macOS sensor later. POSIX shell only for small dev scripts. Another
+  language needs an ADR.
 - **Dependencies**: prefer std and crates already in use. A new crate must be
-  maintained and license-compatible; say why in the commit or PR.
+  maintained and license-compatible; say why in the commit.
 - **`unsafe`**: only at FFI and eBPF boundaries, each block with a
   `// SAFETY:` comment.
 - **Untrusted input**: scanned files, packets, `/proc` contents, event
-  payloads, rule files and server messages are hostile. Bound sizes, set
-  timeouts, never panic on bad input. Parsers get fuzz targets (P7-03).
+  payloads, rule files and control-socket messages are hostile. Bound sizes,
+  set timeouts, never panic on bad input. Parsers get fuzz targets (P6.3.1).
 - **Performance**: no unbounded queues; drop and count instead. Filter in the
   kernel where possible. Every sensor ships with a measured overhead number
   against the budgets in `docs/PLAN.md`.
@@ -269,11 +359,11 @@ command in P0-05 and P0-06.
 
 ## 10. Commands
 
-No code exists yet. When the Cargo workspace lands (P0-04), replace this
-section with the exact build, test, lint and run commands (P0-09).
+No code exists yet. When the Cargo workspace lands (P0.2.1), replace this
+section with the exact build, test, lint and run commands (P0.2.5).
 
 ## 11. Keeping this file current
 
 - Update the repository map when a directory is added, moved or removed.
-- Keep this file under about 300 lines; move detail into `docs/`.
-- A change to the workflow rules in sections 5 to 8 needs an ADR.
+- Keep this file under about 400 lines; move detail into `docs/`.
+- A change to the rules in sections 5 to 8 needs an ADR.

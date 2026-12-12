@@ -27,7 +27,7 @@ when all of these hold:
 | Quarantine file | move into vault, strip permissions, record metadata | yes (`ctl quarantine restore`) |
 | Block execution | fanotify `FAN_OPEN_EXEC_PERM` deny for matching files | yes (allowlist or release) |
 | Block IP | nftables set entry with expiry | yes (expiry or `ctl unblock`) |
-| Isolate host | nftables policy: drop all except fleet server and allowlist | yes (`ctl unisolate`, server) |
+| Isolate host | nftables policy: drop all except loopback, allowlist, operator SSH | yes (`ctl unisolate` or expiry) |
 | Deny via BPF LSM (later) | LSM hook returns error | yes (policy change) |
 
 Notes from prior art: a kill signal sent during a syscall does not guarantee
@@ -38,10 +38,10 @@ event or LSM return value), not only a signal.
 ## Critical-process guard
 
 Never kill or suspend: PID 1, kernel threads, the agent itself, the systemd
-journal and udev daemons, the session manager of the operator's current
-login, and any process on the configured guard list. Never quarantine files
-owned by an installed package without `--force` (offer package reinstall
-instead). The guard list is data and testable.
+journal and udev daemons, the session manager and SSH session of the
+operator's current login, and any process on the configured guard list.
+Never quarantine files owned by an installed package without `--force`
+(offer package reinstall instead). The guard list is data and testable.
 
 ## Quarantine vault
 
@@ -52,11 +52,17 @@ instead). The guard list is data and testable.
 - Restore puts back content and all metadata exactly, then rescans.
 - Retention configurable; deletion audited.
 
+## Host isolation
+
+- Keeps loopback, allowlisted destinations, and by default inbound SSH from
+  the source addresses of currently logged-in operators, so a remote admin is
+  not locked out.
+- Expires after a configurable time unless confirmed with `ctl isolate --keep`.
+- Undo: `ctl unisolate`.
+
 ## Safety
 
 - Dry run: `protect` actions can be simulated (`would have killed ...`).
 - Every action writes an audit record: what, why (alert id), when, who
-  (rule, local operator, or server user).
-- Host isolation always keeps the fleet server reachable so it can be undone
-  remotely, and expires after a configurable time if the server is unreachable.
+  (rule or local operator).
 - fanotify permission checks fail open on timeout and report it.

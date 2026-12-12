@@ -1,7 +1,7 @@
 # Competitor survey: Linux anti-malware, EDR and HIDS
 
 - Date: 2026-12-12
-- Task: P0-01
+- Task: P0.1.1
 - Status: complete for planning; deepen per area when its phase starts.
 - Method: web search and vendor or project documentation. Third-party
   summaries are marked as secondary. Commercial claims are vendor claims and
@@ -243,6 +243,15 @@ alert channels (email, chat webhooks).
 ## Follow-up research
 
 - Detailed Falco, Tracee and Sigma rule sets for Linux: which detections to
-  port first (P3-04).
-- Exact aya CO-RE coverage and build requirements (P1-01).
-- License compatibility of public IOC feeds (P8-11).
+  port first (P3.5).
+- Exact aya CO-RE coverage and build requirements (P1.1.1).
+- License compatibility of public IOC feeds (P7.4.3).
+
+## Update 2026-12-12
+
+The owner put the central fleet server out of scope for this repository
+(ADR-0007). The summary's "simple self-hosted server for small fleets" and the
+fleet-related "Take" items (Wazuh manager, osquery Fleet, Velociraptor,
+CrowdSec multi-machine) are no longer planned here. The gap we target is now a
+local-first client; see PLAN.md section 11. Task IDs in this note were updated
+to the tracking v2 scheme (ADR-0008).

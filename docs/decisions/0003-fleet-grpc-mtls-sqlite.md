@@ -1,14 +1,14 @@
 # 0003. Fleet: single server binary, gRPC over mutual TLS, SQLite
 
-- Status: Accepted
+- Status: Superseded by 0007
 - Date: 2026-12-12
-- Task: P0-01
+- Task: P0.1.1
 
 ## Context
 
 Owners want several machines (starting around five) to report to one place
 and to act on alerts from there. Existing open-source options either have
-heavy server stacks or cover only one area. Design: [../architecture/FLEET.md](../architecture/FLEET.md).
+heavy server stacks or cover only one area. Design: `docs/architecture/FLEET.md` (removed by ADR-0007; see git history at commit `30368c9`).
 
 ## Decision
 
