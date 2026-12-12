@@ -52,6 +52,12 @@ pub const MAPPINGS_MAX: usize = 1024;
 /// Most `/proc/<pid>/fd` entries looked at per process.
 pub const FDS_MAX: usize = 1 << 16;
 
+/// Longest generated name classified in an fd link (`socket:[<inode>]`,
+/// `anon_inode:<type>`). The kernel builds these with `dynamic_dname`,
+/// which refuses names over `NAME_MAX` (255 bytes); paths are not cut
+/// (only their start is looked at).
+pub const FD_NAME_MAX_BYTES: usize = 255;
+
 /// Most sockets kept per process.
 pub const SOCKETS_MAX: usize = 4096;
 
