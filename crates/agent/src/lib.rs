@@ -15,6 +15,8 @@
 //! - [`identity`]: boot id and the persisted host id.
 //! - [`config_file`]: reading `agent.toml` with owner and mode checks.
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
+//! - [`control`]: the control socket: socket file, peer credentials and
+//!   roles.
 //! - [`daemon`]: command line, signals, exit codes.
 //!
 //! # Threads, not async
@@ -27,6 +29,7 @@
 #![warn(missing_docs)]
 
 pub mod config_file;
+pub mod control;
 pub mod daemon;
 pub mod identity;
 pub mod logger;

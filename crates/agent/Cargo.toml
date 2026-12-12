@@ -10,8 +10,9 @@ license.workspace = true
 antimalware-common.workspace = true
 log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
-# `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std.
-rustix = { workspace = true, features = ["std", "fs", "rand"] }
+# `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
+# `net`: control socket setup and SO_PEERCRED.
+rustix = { workspace = true, features = ["std", "fs", "rand", "net"] }
 signal-hook.workspace = true
 
 [lints]
