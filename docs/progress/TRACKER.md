@@ -68,7 +68,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.2.1 Event envelope and process key types in `crates/common`. → [task](tasks/P1.2.1.md) (done 2026-12-12)
 - [x] P1.2.2 Payload types: process, file, network, auth, kernel, alert. → [task](tasks/P1.2.2.md) (done 2026-12-12)
 - [~] P1.2.3 JSON lines encoding with schema version; control-socket message types; update OVERVIEW.md. Needs: P1.2.2. → [task](tasks/P1.2.3.md)
-- [ ] P1.2.4 Platform-neutral core types and boundaries: opaque file id and user id, provenance enum, sensor and response traits, so engine, response and store hold no Linux-only types; update OVERVIEW.md. Needs: P1.2.2.
+- [ ] P1.2.4 Platform-neutral core types and boundaries: opaque file id and user id, provenance enum, sensor and response traits, so engine, response and store hold no Linux-only types; update OVERVIEW.md. Also: `as_str` and `ALL` for severity, confidence and category, and a typed accessor for an event's alert payload (the store repeats the names today; from P1.4.5). Needs: P1.2.2.
 
 ### P1.3 Process telemetry
 
@@ -143,9 +143,9 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.2 Alerts
 
-- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Needs: P1.4.5.
+- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). Needs: P1.4.5.
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
-- [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Needs: P3.2.1.
+- [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). Needs: P3.2.1.
 
 ### P3.3 Content scanning
 
@@ -158,7 +158,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.4 Integrity
 
-- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Needs: P2.1.2, P2.1.3, P1.4.5.
+- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). Needs: P2.1.2, P2.1.3, P1.4.5.
 - [ ] P3.4.2 Metadata-first scheduled verification (compare size, mode, owner, mtime, ctime; hash only on change); classes sensitive, system, custom. Needs: P3.4.1.
 - [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. Needs: P3.4.1.
 
@@ -179,7 +179,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.6 Provenance and lightweight anomaly
 
-- [ ] P3.6.1 First-seen tracking: new binary run on host, new parent-child pair, new network destination for a process, SSH login from a new IP or user, first sudo by a user. Needs: P1.4.5, P1.3.4, P2.2.1, P2.4.1.
+- [ ] P3.6.1 First-seen tracking: new binary run on host, new parent-child pair, new network destination for a process, SSH login from a new IP or user, first sudo by a user. Fixes how each first-seen kind encodes subject and object in the store (from P1.4.5). Needs: P1.4.5, P1.3.4, P2.2.1, P2.4.1.
 - [ ] P3.6.2 Binary provenance: packaged and unmodified (dpkg/rpm) versus unknown, recently written or in a user-writable directory. Needs: P3.4.3.
 - [ ] P3.6.3 Suspicious command-line analyzer: base64/hex blobs, encoded payloads and high-entropy arguments. Needs: P3.1.3.
 
@@ -194,7 +194,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P4.2 Process and file actions
 
 - [ ] P4.2.1 Kill and suspend (SIGSTOP or cgroup freeze) for a process or tree. Needs: P4.1.2.
-- [ ] P4.2.2 Quarantine vault: copy by descriptor across filesystems (`EXDEV`), unlink only if the path still names the same file, hardlink count recorded, exact restore with an optional allowlist entry. Needs: P4.1.2.
+- [ ] P4.2.2 Quarantine vault: copy by descriptor across filesystems (`EXDEV`), unlink only if the path still names the same file, hardlink count recorded, exact restore with an optional allowlist entry. Decides who assigns the vault entry id, store or vault (from P1.4.5). Needs: P4.1.2.
 - [ ] P4.2.3 Pre-execution block via fanotify `FAN_OPEN_EXEC_PERM` through the P2.1.7 responder (fail open; cache misses per ADR-0013); document the gaps (interpreter scripts, `ld.so <file>`, memfd exec). Acceptance: in protect mode a known-bad test file fails to exec; with the analysis path stalled, exec still completes. Needs: P4.1.2, P3.3.3.
 
 ### P4.3 Network actions
@@ -222,7 +222,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [ ] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. Needs: P1.4.2.
 - [ ] P5.3.2 Native packages: deb and rpm with default config and the packaged rule packs. Needs: P5.3.1, P0.1.3.
-- [ ] P5.3.3 Local store retention and size caps. Needs: P1.4.5.
+- [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
 - [ ] P5.3.5 Tarball release layout, install script and static-build feasibility. Needs: P5.3.1.
 - [ ] P5.3.6 Always-on service (ADR-0016): packages and install script enable and start the unit (`WantedBy=multi-user.target`), it starts at boot before any login, `Restart=always` with a start-rate limit, no socket or on-demand activation; stopping or disabling needs root and raises an alert. Acceptance: in a VM, after reboot with nobody logged in the agent runs and alerts; after `kill -9` systemd restarts it. Needs: P5.3.1, P5.3.2, P5.3.5.
