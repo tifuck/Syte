@@ -3,7 +3,8 @@
 Design spec for the Syte desktop app (ADR-0015). The app is built in phase
 P10, after v1 (Q6). It is an unprivileged client of the agent's control
 socket, like `ctl`: it reads state and sends the same requests, under the same
-peer-credential roles (P1.4.4, P10.1.2). It holds no detection logic.
+peer-credential roles (P1.4.4, P10.1.2). It holds no detection logic, and
+closing it never affects protection (ADR-0016, P10.3.3).
 
 Reference: [mockup](mockups/desktop-app.html) and screenshots
 ([Overview](screenshots/overview.png),
