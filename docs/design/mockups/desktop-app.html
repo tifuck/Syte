@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Syte desktop app: design mockup</title>
+<!-- Design reference for ADR-0015 and docs/design/DESKTOP-APP.md. Static mockup,
+not product code. All data is fictional; addresses use documentation ranges.
+Open with ?screen=ov|al|pr; add &bare for an unscaled 1280x800 capture. -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap">
+<style>
+*{box-sizing:border-box}
+:root{--bg:#0D0D0E;--side:#0A0A0B;--panel:#141415;--raise:#1C1C1E;--line:#28282B;--line2:#1E1E20;--text:#EDEDEE;--muted:#8E8E93;--dim:#5F5F64;--acc:#EDEDEE;--acc-ink:#0D0D0E;--hi:#FF4F4F;--mid:#F2B33D;--ok:#4ADE80;--hl:rgba(255,255,255,.04);--shadow:0 1px 2px rgba(0,0,0,.35)}
+body{margin:0;background:#050506;color:var(--text);font:15px/1.5 Geist,system-ui,sans-serif}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;max-width:1280px;margin:0 auto;padding:16px}
+.top b{font-weight:600}
+.top nav{display:flex;gap:4px;padding:3px;border:1px solid var(--line);border-radius:10px}
+.top nav a{color:var(--muted);text-decoration:none;padding:6px 12px;border-radius:7px}
+.top nav a[aria-current]{background:var(--raise);color:var(--text)}
+.top nav a:focus-visible{outline:2px solid var(--text)}
+.stage{position:relative;width:100%;max-width:1280px;margin:0 auto 32px;aspect-ratio:16/10;overflow:hidden;border-radius:14px;border:1px solid var(--line)}
+.stage .mock{position:absolute;left:0;top:0;width:1280px;height:800px;transform-origin:0 0;overflow:hidden}
+.stage .mock[hidden]{display:none}
+body.bare{background:var(--bg)}
+body.bare .top{display:none}
+body.bare .stage{max-width:none;width:1280px;height:800px;margin:0;border:0;border-radius:0;aspect-ratio:auto}
+@media (prefers-reduced-motion:reduce){.ap-pulse,.hx-pulse{animation:none!important}}
+.mock{background:var(--bg);color:var(--text);font:13px/1.45 Geist,system-ui,sans-serif;display:grid;grid-template-columns:236px 1fr}
+.mock *{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;letter-spacing:inherit;text-decoration:none;list-style:none;box-shadow:none;text-align:inherit}
+.mock svg{flex:none}
+.mock .mono{font-family:'Geist Mono',ui-monospace,monospace}
+.ap-side{background:var(--side);border-right:1px solid var(--line2);display:flex;flex-direction:column;padding:14px 12px}
+.ap-brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px}
+.ap-brand svg{width:24px;height:24px;color:var(--text);--mk-a:var(--acc)}
+.ap-brand span{font-size:15px;font-weight:600;letter-spacing:-.01em}
+.ap-host{display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);box-shadow:inset 0 1px 0 var(--hl)}
+.ap-host .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 22%,transparent)}
+.ap-host b{display:block;font-weight:500}
+.ap-host small{display:block;font-size:11.5px;color:var(--muted)}
+.ap-host svg{margin-left:auto;width:16px;height:16px;color:var(--dim)}
+.ap-nav p{font-size:11.5px;color:var(--dim);padding:16px 10px 6px}
+.ap-nav a{display:flex;align-items:center;gap:10px;height:32px;padding:0 10px;border-radius:8px;color:var(--muted)}
+.ap-nav a svg{width:16px;height:16px}
+.ap-nav a.on{background:var(--raise);color:var(--text);box-shadow:inset 0 1px 0 var(--hl)}
+.ap-nav em{margin-left:auto;font-style:normal;font-size:11px;line-height:18px;padding:0 7px;border-radius:99px;background:var(--raise);color:var(--muted)}
+.ap-nav em.hi{background:color-mix(in srgb,var(--hi) 16%,transparent);color:var(--hi)}
+.ap-mode{margin-top:auto;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--panel);box-shadow:inset 0 1px 0 var(--hl)}
+.ap-mode b{display:flex;align-items:center;gap:8px;font-weight:500}
+.ap-mode b i{width:8px;height:8px;border-radius:50%;background:var(--mid)}
+.ap-mode>span{display:block;color:var(--muted);font-size:12px;margin:4px 0 10px}
+.ap-mode .sg{display:grid;grid-template-columns:1fr 1fr 1fr;padding:2px;border-radius:8px;background:var(--bg);border:1px solid var(--line2);font-size:11.5px;text-align:center}
+.ap-mode .sg span{padding:4px 0;border-radius:6px;color:var(--muted)}
+.ap-mode .sg span.on{background:var(--raise);color:var(--text);font-weight:500}
+.ap-main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.ap-top{height:52px;flex:none;display:flex;align-items:center;gap:10px;padding:0 24px;border-bottom:1px solid var(--line2)}
+.ap-top h1{font-size:14px;font-weight:500;margin-right:auto}
+.ap-top h1 span{color:var(--dim)}
+.ap-search{display:flex;align-items:center;gap:8px;width:320px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--dim)}
+.ap-search svg{width:15px;height:15px}
+.ap-search kbd{margin-left:auto;font-size:11px;padding:0 6px;line-height:18px;border:1px solid var(--line);border-radius:5px;color:var(--muted)}
+.ap-chip{display:flex;align-items:center;gap:6px;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.ap-chip svg{width:14px;height:14px;color:var(--dim)}
+.ap-ib{position:relative;width:32px;height:32px;display:grid;place-items:center;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--muted)}
+.ap-ib svg{width:16px;height:16px}
+.ap-ib i{position:absolute;top:6px;right:7px;width:6px;height:6px;border-radius:50%;background:var(--hi);box-shadow:0 0 0 2px var(--panel)}
+.ap-body{flex:1;min-height:0;padding:20px 24px;display:flex;flex-direction:column;gap:16px}
+.ap-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:inset 0 1px 0 var(--hl),var(--shadow);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.ap-card>header{display:flex;align-items:center;gap:10px;padding:12px 16px;flex:none}
+.ap-card h3{font-size:13px;font-weight:500}
+.ap-card>header .r{margin-left:auto;font-size:12px;color:var(--muted);display:flex;align-items:center;gap:12px}
+.ap-status{display:flex;align-items:center;gap:20px;height:60px;flex:none}
+.ap-state{display:flex;align-items:center;gap:14px;margin-right:auto}
+.ap-pulse{width:10px;height:10px;border-radius:50%;background:var(--ok);animation:apP 2.4s ease-out infinite}
+@keyframes apP{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 55%,transparent)}80%,100%{box-shadow:0 0 0 10px transparent}}
+.ap-state h2{font-size:20px;font-weight:600;letter-spacing:-.02em}
+.ap-state p{color:var(--muted)}
+.ap-state p b{color:var(--hi);font-weight:500}
+.ap-kpi{display:flex;align-items:center;gap:12px;padding-left:20px;border-left:1px solid var(--line)}
+.ap-kpi dt{font-size:11.5px;color:var(--muted)}
+.ap-kpi dd{font-size:18px;font-weight:500;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.ap-kpi dd small{font-size:12px;color:var(--muted);font-weight:400}
+.ap-kpi svg{width:64px;height:26px}
+.ap-row{display:grid;grid-template-columns:1fr 380px;gap:16px;min-height:0}
+.ap-row.r1{height:330px;flex:none}
+.ap-row.r2{flex:1}
+.ap-legend{display:flex;gap:12px;font-size:11.5px;color:var(--muted)}
+.ap-legend li{display:flex;align-items:center;gap:6px}
+.ap-legend i{width:9px;height:10px;clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}
+.ap-legend i.sq{width:8px;height:8px;clip-path:none;border-radius:2px}
+.ap-legend i.dt{width:7px;height:7px;clip-path:none;border-radius:50%}
+.ap-card svg.hexmap,.ap-card svg.chart{display:block;margin:0 16px 14px}
+.ap-al{display:grid;grid-template-columns:40px 1fr auto;gap:4px 12px;padding:12px 16px;border-top:1px solid var(--line2)}
+.ap-al .ring{grid-row:1/3;width:40px;height:40px}
+.ap-al b{font-weight:500}
+.ap-al time{font-size:11.5px;color:var(--dim)}
+.ap-chain{grid-column:2/4;display:flex;align-items:center;gap:4px;flex-wrap:wrap;font:11.5px 'Geist Mono',monospace;color:var(--muted)}
+.ap-chain span{padding:0 6px;line-height:19px;border-radius:5px;background:var(--raise);border:1px solid var(--line2)}
+.ap-chain span.h{color:var(--hi);border-color:color-mix(in srgb,var(--hi) 35%,transparent);background:color-mix(in srgb,var(--hi) 10%,transparent)}
+.ap-chain i{font-style:normal;color:var(--dim)}
+.ap-al .acts{grid-column:2/4;display:flex;gap:6px;margin-top:6px}
+.ap-btn{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--line);background:var(--raise);color:var(--text);font-size:12px;font-weight:500;white-space:nowrap}
+.ap-btn svg{width:13px;height:13px}
+.ap-btn.p{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
+.ap-btn.d{background:var(--hi);border-color:var(--hi);color:#fff}
+.ap-btn.g{background:none;border-color:transparent;color:var(--muted)}
+.ap-sub{padding:10px 16px 6px;font-size:11.5px;color:var(--dim);border-top:1px solid var(--line2)}
+.ap-mini li{display:grid;grid-template-columns:8px 1fr auto;gap:10px;align-items:center;padding:6px 16px;font-size:12.5px}
+.ap-mini i{width:6px;height:6px;border-radius:50%;background:var(--dim)}
+.ap-mini i.m{background:var(--mid)}
+.ap-mini time{color:var(--dim);font-size:11.5px}
+.ap-sens li{display:grid;grid-template-columns:8px 92px 1fr 58px;gap:10px;align-items:center;padding:0 16px;height:34px;border-top:1px solid var(--line2);font-size:12.5px}
+.ap-sens li>i{width:6px;height:6px;border-radius:50%;background:var(--ok)}
+.ap-sens li.w>i{background:var(--hi)}
+.ap-sens li.z>i{background:var(--dim)}
+.ap-sens .bar{height:4px;border-radius:2px;background:var(--raise);position:relative;overflow:hidden}
+.ap-sens .bar::after{content:"";position:absolute;left:0;top:0;bottom:0;width:var(--v);border-radius:2px;background:var(--acc);opacity:.8}
+.ap-sens li.w .bar::after{background:var(--hi);opacity:1}
+.ap-sens em{font:11.5px 'Geist Mono',monospace;text-align:right;color:var(--muted)}
+.ap-split{flex:1;min-height:0;display:grid;grid-template-columns:300px 1fr}
+.ap-list{border-right:1px solid var(--line2);padding:14px 10px;display:flex;flex-direction:column;gap:2px;background:color-mix(in srgb,var(--side) 55%,var(--bg))}
+.ap-filter{display:flex;gap:6px;padding:0 6px 10px}
+.ap-filter span{font-size:12px;line-height:24px;padding:0 10px;border-radius:99px;border:1px solid var(--line);color:var(--muted)}
+.ap-filter span.on{background:var(--raise);color:var(--text)}
+.ap-li{display:grid;grid-template-columns:30px 1fr auto;gap:2px 10px;padding:10px;border-radius:10px}
+.ap-li.on{background:var(--panel);box-shadow:inset 2px 0 0 var(--acc),inset 0 0 0 1px var(--line)}
+.ap-sc{grid-row:1/3;height:22px;display:grid;place-items:center;border-radius:6px;background:var(--raise);color:var(--muted);font:500 12px 'Geist Mono',monospace}
+.ap-sc.h{background:color-mix(in srgb,var(--hi) 15%,transparent);color:var(--hi)}
+.ap-sc.m{background:color-mix(in srgb,var(--mid) 15%,transparent);color:var(--mid)}
+.ap-li b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ap-li time{font-size:11.5px;color:var(--dim)}
+.ap-li small{grid-column:2/4;font:11.5px 'Geist Mono',monospace;color:var(--muted)}
+.ap-det{padding:20px 24px;display:flex;flex-direction:column;gap:14px;min-width:0;min-height:0}
+.ap-dh{display:flex;align-items:flex-start;gap:16px;flex:none}
+.ap-dh>div:first-child{margin-right:auto;min-width:0}
+.ap-tags{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.ap-tag{font-size:11.5px;line-height:20px;padding:0 8px;border-radius:99px;background:var(--raise);color:var(--muted);white-space:nowrap}
+.ap-tag.h{background:color-mix(in srgb,var(--hi) 15%,transparent);color:var(--hi)}
+.ap-tag.m{background:color-mix(in srgb,var(--mid) 15%,transparent);color:var(--mid)}
+.ap-dh h2{font-size:22px;font-weight:600;letter-spacing:-.02em}
+.ap-dh p{color:var(--muted);margin-top:2px}
+.ap-acts{display:flex;gap:8px}
+.ap-acts .ap-btn{height:32px;padding:0 12px;font-size:12.5px}
+.ap-tabs{display:flex;gap:22px;border-bottom:1px solid var(--line2);color:var(--muted);flex:none}
+.ap-tabs span{padding-bottom:10px}
+.ap-tabs span.on{color:var(--text);box-shadow:inset 0 -2px 0 var(--acc)}
+.ap-graph{flex:none}
+.ap-graph svg{display:block;margin:0 16px 14px}
+.ap-graph text{font:12px Geist,sans-serif;fill:var(--text)}
+.ap-graph text.m{font:11px 'Geist Mono',monospace;fill:var(--muted)}
+.ap-graph text.h{fill:var(--hi)}
+.ap-graph .nd{fill:var(--raise);stroke:var(--dim);stroke-width:1.2}
+.ap-graph .nd.h{fill:color-mix(in srgb,var(--hi) 18%,var(--panel));stroke:var(--hi)}
+.ap-graph .core{fill:var(--dim)}
+.ap-graph .core.h{fill:var(--hi)}
+.ap-graph .e{fill:none;stroke:var(--dim);stroke-width:1.4;opacity:.7}
+.ap-graph .e.h{stroke:var(--hi);opacity:1;stroke-width:1.6}
+.ap-g2{display:grid;grid-template-columns:1fr 1fr;gap:14px;flex:1;min-height:0}
+.ap-tl li{display:grid;grid-template-columns:92px 8px 1fr;gap:10px;padding:6px 16px;font-size:12.5px;align-items:start}
+.ap-tl time{font:11.5px 'Geist Mono',monospace;color:var(--dim);padding-top:1px}
+.ap-tl i{width:7px;height:7px;border-radius:50%;background:var(--dim);margin-top:6px}
+.ap-tl i.h{background:var(--hi)}
+.ap-tl code{font:11.5px 'Geist Mono',monospace;background:var(--raise);padding:0 4px;border-radius:4px}
+.ap-why{padding:0 16px 6px}
+.ap-why li{display:grid;grid-template-columns:1fr auto;gap:5px 10px;font-size:12.5px;margin-bottom:9px}
+.ap-why em{font:500 12px 'Geist Mono',monospace;color:var(--hi)}
+.ap-why i{grid-column:1/3;height:4px;border-radius:2px;background:var(--raise);position:relative;overflow:hidden}
+.ap-why i::after{content:"";position:absolute;left:0;top:0;bottom:0;width:var(--v);background:var(--hi);border-radius:2px}
+.ap-facts{padding:8px 16px 10px;border-top:1px solid var(--line2)}
+.ap-facts div{display:grid;grid-template-columns:76px 1fr;gap:10px;padding:4px 0;font-size:12px}
+.ap-facts dt{color:var(--muted)}
+.ap-facts dd{font:11.5px 'Geist Mono',monospace}
+.ap-proc{display:grid;grid-template-columns:1fr 320px;gap:16px;flex:1;min-height:0}
+.ap-proc .ap-card>header .ap-filter{padding:0;margin-left:auto}
+.ap-ins .hd{padding:16px}
+.ap-ins .hd h2{font:600 18px 'Geist Mono',monospace;letter-spacing:-.01em;margin:8px 0 2px}
+.ap-ins .hd p{color:var(--muted);font-size:12px}
+.ap-kv{padding:6px 16px 10px;border-top:1px solid var(--line2)}
+.ap-kv div{display:grid;grid-template-columns:72px 1fr;gap:10px;padding:4px 0;font-size:12px}
+.ap-kv dt{color:var(--muted)}
+.ap-kv dd{font:11.5px 'Geist Mono',monospace}
+.ap-sec{padding:12px 16px;border-top:1px solid var(--line2)}
+.ap-sec h4{font-size:12px;color:var(--muted);font-weight:500;margin-bottom:6px}
+.ap-sec li{display:flex;justify-content:space-between;gap:8px;font:11.5px 'Geist Mono',monospace;padding:3px 0}
+.ap-sec li span:last-child{color:var(--dim)}
+.ap-sec li.h{color:var(--hi)}
+.ap-ins .foot{margin-top:auto;display:flex;gap:6px;padding:14px 16px;border-top:1px solid var(--line2)}
+.hx-pulse{animation:hxp 2.4s ease-out infinite;transform-box:fill-box;transform-origin:center}
+@keyframes hxp{0%{opacity:.9;transform:scale(.85)}100%{opacity:0;transform:scale(1.7)}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="lv-eye" viewBox="0 0 48 48"><g fill="currentColor"><circle cx="38" cy="24" r="4"/><circle cx="31" cy="36.12" r="4"/><circle cx="17" cy="36.12" r="4"/><circle cx="10" cy="24" r="4"/><circle cx="17" cy="11.88" r="4"/><circle cx="31" cy="11.88" r="4"/></g><circle cx="24" cy="24" r="6.6" fill="none" stroke-width="2.4" style="stroke:var(--mk-a,currentColor)"/><circle cx="24" cy="24" r="2.6" style="fill:var(--mk-a,currentColor)"/></symbol>
+<symbol id="i-overview" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></g></symbol>
+<symbol id="i-alerts" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 21 19.5H3z"/><path d="M12 10v4.5M12 17h.01"/></g></symbol>
+<symbol id="i-hex" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3.5 19.4 7.8v8.4L12 20.5 4.6 16.2V7.8z"/><circle cx="12" cy="12" r="2.2"/></g></symbol>
+<symbol id="i-net" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.6 2.4 3.8 5.2 3.8 8.5s-1.2 6.1-3.8 8.5c-2.6-2.4-3.8-5.2-3.8-8.5S9.4 5.9 12 3.5z"/></g></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5h7l4 4V20.5H7z"/><path d="M14 3.5v4h4"/></g></symbol>
+<symbol id="i-box" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 10h16M10 14h4"/></g></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="m8.5 12 2.5 2.5 4.5-5"/></g></symbol>
+<symbol id="i-log" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9.5 8.5h5M9.5 12h5M9.5 15.5h3"/></g></symbol>
+<symbol id="i-rules" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 7h14M5 12h14M5 17h9"/></g></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/></g></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6"/><path d="m15.5 15.5 4 4"/></g></symbol>
+<symbol id="i-chev" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 10 4 4 4-4"/></g></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15zM10 20.5h4"/></g></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></g></symbol>
+<symbol id="i-block" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="m6.5 6.5 11 11"/></g></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></g></symbol>
+</defs></svg>
+<header class="top"><b>Syte desktop app: design mockup</b><nav aria-label="Screen"><a href="?screen=ov" data-s="ov">Overview</a><a href="?screen=al" data-s="al">Alert detail</a><a href="?screen=pr" data-s="pr">Processes</a></nav></header>
+<div class="stage" id="stage" role="img" aria-label="Syte desktop app mockup">
+<div class="mock" data-screen="ov">
+<aside class="ap-side">
+<div class="ap-brand"><svg viewBox="0 0 48 48"><use href="#lv-eye"/></svg><span>Syte</span></div>
+<div class="ap-host"><span class="dot"></span><div><b>web-01</b><small>Ubuntu 24.04, kernel 6.8</small></div><svg viewBox="0 0 24 24"><use href="#i-chev"/></svg></div>
+<nav class="ap-nav"><p>Monitor</p>
+<a class="on"><svg viewBox="0 0 24 24"><use href="#i-overview"/></svg>Overview</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-alerts"/></svg>Alerts<em class="hi">2</em></a>
+<a><svg viewBox="0 0 24 24"><use href="#i-hex"/></svg>Processes</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-net"/></svg>Network</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-file"/></svg>Files</a>
+<p>Respond</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-box"/></svg>Quarantine<em>1</em></a>
+<a><svg viewBox="0 0 24 24"><use href="#i-check"/></svg>Allowlist</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-log"/></svg>Response log</a>
+<p>Configure</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-rules"/></svg>Rules</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg>Settings</a></nav>
+<div class="ap-mode"><b><i></i>Audit mode</b><span>Threats are reported, not stopped.</span><div class="sg"><span>Off</span><span class="on">Audit</span><span>Protect</span></div></div>
+</aside>
+<div class="ap-main">
+<header class="ap-top"><h1>Overview</h1><div class="ap-search"><svg viewBox="0 0 24 24"><use href="#i-search"/></svg>Search events, paths, hashes<kbd>Ctrl K</kbd></div><span class="ap-chip">Last 24 hours<svg viewBox="0 0 24 24"><use href="#i-chev"/></svg></span><span class="ap-ib"><svg viewBox="0 0 24 24"><use href="#i-bell"/></svg><i></i></span></header>
+<div class="ap-body">
+<section class="ap-status">
+<div class="ap-state"><span class="ap-pulse"></span><div><h2>Watching web-01</h2><p><b>2 open alerts</b> need review. Up 3 days 4 hours.</p></div></div>
+<dl class="ap-kpi"><div><dt>Events</dt><dd>1,240<small>/s</small></dd></div><svg class="spark" data-seed="1"></svg></dl>
+<dl class="ap-kpi"><div><dt>CPU</dt><dd>0.6<small>%</small></dd></div><svg class="spark" data-seed="4"></svg></dl>
+<dl class="ap-kpi"><div><dt>Memory</dt><dd>38<small> MB</small></dd></div></dl>
+<dl class="ap-kpi"><div><dt>Dropped</dt><dd>0</dd></div></dl>
+</section>
+<div class="ap-row r1">
+<section class="ap-card"><header><h3>Process map</h3><div class="r"><span><span class="pcount">0</span> processes by service</span><ul class="ap-legend"><li><i style="background:color-mix(in srgb,var(--acc) 25%,transparent)"></i>Quiet</li><li><i style="background:var(--acc)"></i>Busy</li><li><i style="background:var(--hi)"></i>Alert</li></ul></div></header>
+<svg class="hexmap" data-layout="small" data-w="566" data-h="268" data-count=".pcount" style="width:566px;height:268px"></svg></section>
+<section class="ap-card"><header><h3>Needs review</h3><span class="r">2 open</span></header>
+<div class="ap-al"><svg class="ring" viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" style="fill:none;stroke:var(--raise);stroke-width:3"/><circle cx="20" cy="20" r="17" stroke-dasharray="98.3 200" transform="rotate(-90 20 20)" style="fill:none;stroke:var(--hi);stroke-width:3;stroke-linecap:round"/><text x="20" y="24.5" text-anchor="middle" style="font:600 12px Geist,sans-serif;fill:var(--text)">92</text></svg><b>Reverse shell from web server</b><time>2m</time><div class="ap-chain"><span>nginx</span><i>›</i><span class="h">bash -i</span><i>›</i><span class="h">203.0.113.24</span></div><div class="acts"><span class="ap-btn p">Review</span><span class="ap-btn"><svg viewBox="0 0 24 24"><use href="#i-stop"/></svg>Stop tree</span><span class="ap-btn g">Allow</span></div></div>
+<div class="ap-al"><svg class="ring" viewBox="0 0 40 40"><circle cx="20" cy="20" r="17" style="fill:none;stroke:var(--raise);stroke-width:3"/><circle cx="20" cy="20" r="17" stroke-dasharray="94 200" transform="rotate(-90 20 20)" style="fill:none;stroke:var(--hi);stroke-width:3;stroke-linecap:round"/><text x="20" y="24.5" text-anchor="middle" style="font:600 12px Geist,sans-serif;fill:var(--text)">88</text></svg><b>Unsigned kernel module loaded</b><time>14m</time><div class="ap-chain"><span>insmod</span><i>›</i><span class="h">/tmp/.x/hid_x.ko</span></div></div>
+<p class="ap-sub">Earlier today</p>
+<ul class="ap-mini"><li><i class="m"></i><span>SSH key added for deploy</span><time>13:02</time></li><li><i class="m"></i><span>Cron job created</span><time>11:10</time></li></ul>
+</section>
+</div>
+<div class="ap-row r2">
+<section class="ap-card"><header><h3>Activity</h3><div class="r"><ul class="ap-legend"><li><i class="sq" style="background:var(--acc)"></i>Processes</li><li><i class="sq" style="background:color-mix(in srgb,var(--acc) 45%,transparent)"></i>Files</li><li><i class="sq" style="background:color-mix(in srgb,var(--text) 18%,transparent)"></i>Network</li><li><i class="dt" style="background:var(--hi)"></i>Alert</li></ul></div></header>
+<svg class="chart" data-w="566" data-h="204" style="width:566px;height:204px"></svg></section>
+<section class="ap-card"><header><h3>Sensors</h3><span class="r">0.6% of 2% CPU budget</span></header>
+<ul class="ap-sens">
+<li class="w" style="--v:64%"><i></i><span>Processes</span><span class="bar"></span><em>640/s</em></li>
+<li style="--v:46%"><i></i><span>Files</span><span class="bar"></span><em>212/s</em></li>
+<li style="--v:58%"><i></i><span>Network</span><span class="bar"></span><em>96/s</em></li>
+<li style="--v:18%"><i></i><span>Logins</span><span class="bar"></span><em>3 today</em></li>
+<li class="w" style="--v:30%"><i></i><span>Kernel</span><span class="bar"></span><em>1 today</em></li>
+<li class="z" style="--v:3%"><i></i><span>Scanner</span><span class="bar"></span><em>idle</em></li>
+</ul></section>
+</div>
+</div>
+</div>
+</div>
+<div class="mock" data-screen="al" hidden>
+<aside class="ap-side">
+<div class="ap-brand"><svg viewBox="0 0 48 48"><use href="#lv-eye"/></svg><span>Syte</span></div>
+<div class="ap-host"><span class="dot"></span><div><b>web-01</b><small>Ubuntu 24.04, kernel 6.8</small></div><svg viewBox="0 0 24 24"><use href="#i-chev"/></svg></div>
+<nav class="ap-nav"><p>Monitor</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-overview"/></svg>Overview</a>
+<a class="on"><svg viewBox="0 0 24 24"><use href="#i-alerts"/></svg>Alerts<em class="hi">2</em></a>
+<a><svg viewBox="0 0 24 24"><use href="#i-hex"/></svg>Processes</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-net"/></svg>Network</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-file"/></svg>Files</a>
+<p>Respond</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-box"/></svg>Quarantine<em>1</em></a>
+<a><svg viewBox="0 0 24 24"><use href="#i-check"/></svg>Allowlist</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-log"/></svg>Response log</a>
+<p>Configure</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-rules"/></svg>Rules</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg>Settings</a></nav>
+<div class="ap-mode"><b><i></i>Audit mode</b><span>Threats are reported, not stopped.</span><div class="sg"><span>Off</span><span class="on">Audit</span><span>Protect</span></div></div>
+</aside>
+<div class="ap-main">
+<header class="ap-top"><h1><span>Alerts /</span> a-7f3e</h1><div class="ap-search"><svg viewBox="0 0 24 24"><use href="#i-search"/></svg>Search events, paths, hashes<kbd>Ctrl K</kbd></div><span class="ap-ib"><svg viewBox="0 0 24 24"><use href="#i-bell"/></svg><i></i></span></header>
+<div class="ap-split">
+<div class="ap-list">
+<div class="ap-filter"><span class="on">Open 2</span><span>Seen 2</span><span>All 6</span></div>
+<div class="ap-li on"><span class="ap-sc h">92</span><b>Reverse shell from web server</b><time>14:00</time><small>nginx › bash -i</small></div>
+<div class="ap-li"><span class="ap-sc h">88</span><b>Unsigned kernel module</b><time>13:48</time><small>insmod hid_x.ko</small></div>
+<div class="ap-li"><span class="ap-sc m">64</span><b>SSH key added for deploy</b><time>13:02</time><small>authorized_keys</small></div>
+<div class="ap-li"><span class="ap-sc m">58</span><b>Cron job created</b><time>11:10</time><small>/etc/cron.d/sysupd</small></div>
+<div class="ap-li"><span class="ap-sc">30</span><b>Test file quarantined</b><time>09:05</time><small>eicar.com</small></div>
+<div class="ap-li"><span class="ap-sc">22</span><b>Login from new address</b><time>05:12</time><small>198.51.100.7</small></div>
+</div>
+<div class="ap-det">
+<div class="ap-dh"><div><div class="ap-tags"><span class="ap-tag h">High, 92</span><span class="ap-tag h">Open</span><span class="ap-tag m">Audit mode: not stopped</span><span class="ap-tag mono">a-7f3e</span></div><h2>Reverse shell from web server</h2><p>Today at 14:00:02 on web-01. Rule <span class="mono">rev-shell-web</span>.</p></div>
+<div class="ap-acts"><span class="ap-btn d"><svg viewBox="0 0 24 24"><use href="#i-stop"/></svg>Stop process tree</span><span class="ap-btn"><svg viewBox="0 0 24 24"><use href="#i-block"/></svg>Block address</span><span class="ap-btn"><svg viewBox="0 0 24 24"><use href="#i-more"/></svg></span></div></div>
+<div class="ap-tabs"><span class="on">Summary</span><span>Process tree</span><span>Timeline</span><span>Raw event</span></div>
+<section class="ap-card ap-graph"><header><h3>Attack chain</h3><span class="r">9 processes, 10 seconds</span></header>
+<svg viewBox="0 0 662 200" style="width:662px;height:200px">
+<path class="e" d="M44 100H108M136 100H200"/>
+<path class="e h" d="M228 100H292M320 100H384M412 100C450 100 450 25 480 25"/>
+<path class="e" d="M412 100C450 100 450 75 480 75M412 100C450 100 450 125 480 125M412 100C450 100 450 175 480 175"/>
+<text x="260" y="72" text-anchor="middle" class="m h">web server spawned a shell</text>
+<polygon class="nd" points="30,84 43.86,92 43.86,108 30,116 16.14,108 16.14,92"/><circle class="core" cx="30" cy="100" r="3"/>
+<polygon class="nd" points="122,84 135.86,92 135.86,108 122,116 108.14,108 108.14,92"/><circle class="core" cx="122" cy="100" r="3"/>
+<polygon class="nd" points="214,84 227.86,92 227.86,108 214,116 200.14,108 200.14,92"/><circle class="core" cx="214" cy="100" r="3"/>
+<polygon class="nd h" points="306,84 319.86,92 319.86,108 306,116 292.14,108 292.14,92"/><circle class="core h" cx="306" cy="100" r="3"/>
+<polygon class="nd h" points="398,84 411.86,92 411.86,108 398,116 384.14,108 384.14,92"/><circle class="core h" cx="398" cy="100" r="3"/>
+<circle class="nd h" cx="490" cy="25" r="10"/><circle class="core h" cx="490" cy="25" r="2.5"/>
+<polygon class="nd" points="490,64 499.53,69.5 499.53,80.5 490,86 480.47,80.5 480.47,69.5"/>
+<polygon class="nd" points="490,114 499.53,119.5 499.53,130.5 490,136 480.47,130.5 480.47,119.5"/>
+<polygon class="nd" points="490,164 499.53,169.5 499.53,180.5 490,186 480.47,180.5 480.47,169.5"/>
+<text x="30" y="136" text-anchor="middle">systemd</text><text x="30" y="150" text-anchor="middle" class="m">1, root</text>
+<text x="122" y="136" text-anchor="middle">nginx: master</text><text x="122" y="150" text-anchor="middle" class="m">1180, root</text>
+<text x="214" y="136" text-anchor="middle">nginx: worker</text><text x="214" y="150" text-anchor="middle" class="m">1184, www-data</text>
+<text x="306" y="136" text-anchor="middle" class="h">sh -c</text><text x="306" y="150" text-anchor="middle" class="m">22817</text>
+<text x="398" y="136" text-anchor="middle" class="h">bash -i</text><text x="398" y="150" text-anchor="middle" class="m">22818</text>
+<text x="510" y="23" class="h">203.0.113.24:4444</text><text x="510" y="37" class="m">tcp out on stdin</text>
+<text x="510" y="73">id</text><text x="510" y="87" class="m">22831</text>
+<text x="510" y="123">uname -a</text><text x="510" y="137" class="m">22832</text>
+<text x="510" y="173">curl -s …/x.sh</text><text x="510" y="187" class="m">22840, wrote x.sh</text>
+</svg></section>
+<div class="ap-g2">
+<section class="ap-card"><header><h3>Timeline</h3><span class="r">14:00:02 to 14:00:12</span></header>
+<ul class="ap-tl">
+<li><time>14:00:02.114</time><i class="h"></i><div>nginx worker ran <code>sh -c</code></div></li>
+<li><time>14:00:02.120</time><i class="h"></i><div>Shell became <code>bash -i</code></div></li>
+<li><time>14:00:02.131</time><i class="h"></i><div>Connected to 203.0.113.24:4444</div></li>
+<li><time>14:00:05.402</time><i></i><div>Ran <code>id</code> and <code>uname -a</code></div></li>
+<li><time>14:00:11.630</time><i></i><div><code>curl</code> downloaded x.sh</div></li>
+<li><time>14:00:11.702</time><i></i><div>Wrote <code>/tmp/.x/x.sh</code>, not run</div></li>
+</ul></section>
+<section class="ap-card"><header><h3>Why it scored 92</h3></header>
+<ul class="ap-why">
+<li style="--v:100%"><span>Web server started a shell</span><em>+30</em><i></i></li>
+<li style="--v:100%"><span>Shell reads from a network socket</span><em>+30</em><i></i></li>
+<li style="--v:67%"><span>Interactive shell</span><em>+20</em><i></i></li>
+<li style="--v:40%"><span>Address never seen on this host</span><em>+12</em><i></i></li>
+</ul>
+<dl class="ap-facts"><div><dt>User</dt><dd>www-data (33)</dd></div><div><dt>SHA-256</dt><dd>3f2a9c…e81d07</dd></div><div><dt>Technique</dt><dd>T1059.004 Unix shell</dd></div></dl>
+</section>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div class="mock" data-screen="pr" hidden>
+<aside class="ap-side">
+<div class="ap-brand"><svg viewBox="0 0 48 48"><use href="#lv-eye"/></svg><span>Syte</span></div>
+<div class="ap-host"><span class="dot"></span><div><b>web-01</b><small>Ubuntu 24.04, kernel 6.8</small></div><svg viewBox="0 0 24 24"><use href="#i-chev"/></svg></div>
+<nav class="ap-nav"><p>Monitor</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-overview"/></svg>Overview</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-alerts"/></svg>Alerts<em class="hi">2</em></a>
+<a class="on"><svg viewBox="0 0 24 24"><use href="#i-hex"/></svg>Processes</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-net"/></svg>Network</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-file"/></svg>Files</a>
+<p>Respond</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-box"/></svg>Quarantine<em>1</em></a>
+<a><svg viewBox="0 0 24 24"><use href="#i-check"/></svg>Allowlist</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-log"/></svg>Response log</a>
+<p>Configure</p>
+<a><svg viewBox="0 0 24 24"><use href="#i-rules"/></svg>Rules</a>
+<a><svg viewBox="0 0 24 24"><use href="#i-gear"/></svg>Settings</a></nav>
+<div class="ap-mode"><b><i></i>Audit mode</b><span>Threats are reported, not stopped.</span><div class="sg"><span>Off</span><span class="on">Audit</span><span>Protect</span></div></div>
+</aside>
+<div class="ap-main">
+<header class="ap-top"><h1>Processes</h1><div class="ap-search"><svg viewBox="0 0 24 24"><use href="#i-search"/></svg>Filter by name, user, PID<kbd>/</kbd></div><span class="ap-chip">Group by service<svg viewBox="0 0 24 24"><use href="#i-chev"/></svg></span><span class="ap-ib"><svg viewBox="0 0 24 24"><use href="#i-bell"/></svg><i></i></span></header>
+<div class="ap-body">
+<div class="ap-proc">
+<section class="ap-card"><header><h3>Live process map</h3><span class="r"><span><span class="pcount2">0</span> running</span></span><div class="ap-filter"><span class="on">All</span><span>Talking to the internet</span><span>New today</span><span>Alerts 2</span></div></header>
+<svg class="hexmap" data-layout="big" data-w="628" data-h="628" data-count=".pcount2" style="width:628px;height:628px"></svg></section>
+<section class="ap-card ap-ins">
+<div class="hd"><div class="ap-tags"><span class="ap-tag h">Alert a-7f3e</span><span class="ap-tag">Selected</span></div><h2>bash -i</h2><p>Process 22818, started 2 minutes ago</p></div>
+<dl class="ap-kv"><div><dt>User</dt><dd>www-data (33)</dd></div><div><dt>Parent</dt><dd>sh -c, 22817</dd></div><div><dt>Service</dt><dd>nginx.service</dd></div><div><dt>Binary</dt><dd>/usr/bin/bash</dd></div><div><dt>CPU, RAM</dt><dd>0.0%, 3.1 MB</dd></div></dl>
+<div class="ap-sec"><h4>Connections</h4><ul><li class="h"><span>tcp 203.0.113.24:4444</span><span>stdin, stdout</span></li></ul></div>
+<div class="ap-sec"><h4>Children</h4><ul><li><span>id</span><span>exited</span></li><li><span>uname -a</span><span>exited</span></li><li><span>curl -s …/x.sh</span><span>exited</span></li></ul></div>
+<div class="ap-sec"><h4>Files written</h4><ul><li><span>/tmp/.x/x.sh</span><span>14:00:11</span></li></ul></div>
+<div class="foot"><span class="ap-btn d"><svg viewBox="0 0 24 24"><use href="#i-stop"/></svg>Stop</span><span class="ap-btn p">Open alert</span><span class="ap-btn g">Allow</span></div>
+</section>
+</div>
+</div>
+</div>
+</div>
+</div>
+<script>
+const NS='http://www.w3.org/2000/svg';
+function mk(p,t,a){const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);p.appendChild(e);return e;}
+const N=24,hourOf=i=>(14+i)%24;
+const act=i=>{const h=hourOf(i);const d=h>=8&&h<=19?1:(h>=6&&h<=21?.72:.44);return d+.07*Math.sin(i*1.9)+.05*Math.cos(i*.7);};
+const S={p:[],f:[],n:[]};
+for(let i=0;i<N;i++){const a=act(i);S.p.push(2.3*a+(i===23?.8:0));S.f.push(.8*a+(i===23?.25:0));S.n.push(.45*a+(i===23?.4:0));}
+const MARKS=[[15,'dim'],[19,'dim'],[21,'mid'],[23,'hi']];
+const LBL=[[0,'14:00'],[6,'20:00'],[12,'02:00'],[18,'08:00'],[23,'Now']];
+function bars(svg){const W=+svg.dataset.w,H=+svg.dataset.h,gap=5,top=18,bot=22,ch=H-top-bot,max=5.4,bw=(W-gap*(N-1))/N;
+ svg.setAttribute('viewBox','0 0 '+W+' '+H);
+ for(let g=0;g<4;g++){const y=(top+ch*g/3).toFixed(1);mk(svg,'line',{x1:0,x2:W,y1:y,y2:y,style:'stroke:var(--line2)'});}
+ const segs=[['p','fill:var(--acc);fill-opacity:.9'],['f','fill:var(--acc);fill-opacity:.42'],['n','fill:var(--text);fill-opacity:.16']];
+ for(let i=0;i<N;i++){let y=top+ch;const x=i*(bw+gap);segs.forEach(([k,st])=>{const h=S[k][i]/max*ch;y-=h;mk(svg,'rect',{x:x.toFixed(1),y:(y+1).toFixed(1),width:bw.toFixed(1),height:Math.max(1,h-2).toFixed(1),rx:2,style:st});});}
+ MARKS.forEach(([i,c])=>{const x=i*(bw+gap)+bw/2,t=top+ch-(S.p[i]+S.f[i]+S.n[i])/max*ch;mk(svg,'circle',{cx:x.toFixed(1),cy:(t-7).toFixed(1),r:3.5,style:'fill:var(--'+c+')'});});
+ LBL.forEach(([i,s])=>{const x=i===0?0:i===23?W:i*(bw+gap)+bw/2;const e=mk(svg,'text',{x:x,y:H-5,'text-anchor':i===0?'start':i===23?'end':'middle',style:'font:11px Geist,sans-serif;fill:var(--dim)'});e.textContent=s;});}
+function spark(svg){const s=+svg.dataset.seed,pts=[];svg.setAttribute('viewBox','0 0 100 26');svg.setAttribute('preserveAspectRatio','none');
+ for(let i=0;i<=24;i++){let v=.45+.2*Math.sin(i*.8+s)+.1*Math.sin(i*2.1+s*1.7);if(i>=22)v+=.25;pts.push((i*100/24).toFixed(1)+','+(24-v*20).toFixed(1));}
+ const line=pts.join(' ');
+ mk(svg,'polygon',{points:'0,26 '+line+' 100,26',style:'fill:var(--acc);fill-opacity:.12'});
+ mk(svg,'polyline',{points:line,'vector-effect':'non-scaling-stroke',style:'fill:none;stroke:var(--acc);stroke-width:1.5'});}
+const LAYOUTS={
+ small:{R:9,groups:[['systemd and core',92,146,78,'t'],['nginx',250,114,56,'t'],['kernel',250,212,32,'b'],['postgres',392,140,58,'t'],['sshd',510,86,40,'t'],['cron',510,200,40,'t']],alerts:[1,2],sel:false},
+ big:{R:12,groups:[['systemd and core',150,190,118,'t'],['nginx',420,170,98,'t'],['kernel',300,400,46,'t'],['sshd and sessions',150,420,80,'t'],['postgres',470,420,90,'t'],['cron',300,560,50,'t']],alerts:[1,2],sel:true}
+};
+function hexPts(cx,cy,r){let s='';for(let k=0;k<6;k++){const a=Math.PI/180*(60*k-90);s+=(cx+r*Math.cos(a)).toFixed(1)+','+(cy+r*Math.sin(a)).toFixed(1)+' ';}return s.trim();}
+const hash=(a,b)=>{const v=Math.sin(a*127.1+b*311.7)*43758.5453;return v-Math.floor(v);};
+function hexmap(svg){const L=LAYOUTS[svg.dataset.layout],W=+svg.dataset.w,H=+svg.dataset.h,R=L.R,w=Math.sqrt(3)*R,rh=1.5*R;
+ svg.setAttribute('viewBox','0 0 '+W+' '+H);
+ const cnt=L.groups.map(()=>0),best=L.groups.map(()=>({d:1e9}));let total=0;
+ for(let row=0;;row++){const cy=row*rh+R+14;if(cy>H-R)break;
+  for(let col=0;;col++){const cx=col*w+(row%2?w:w/2);if(cx>W-R)break;
+   let gi=-1;for(let g=0;g<L.groups.length;g++){const G=L.groups[g];if(Math.hypot(cx-G[1],cy-G[2])<G[3]*(.84+.22*hash(col+g,row))){gi=g;break;}}
+   if(gi<0)continue;
+   const v=Math.pow(hash(row+3,col+7),2.2);
+   const p=mk(svg,'polygon',{points:hexPts(cx,cy,R-1.4),style:'fill:var(--acc);fill-opacity:'+(.08+.7*v).toFixed(2)});
+   cnt[gi]++;total++;
+   const G=L.groups[gi],dd=Math.hypot(cx-(G[1]+R*1.6),cy-(G[2]-R*.5));if(dd<best[gi].d)best[gi]={d:dd,p:p,cx:cx,cy:cy};}}
+ L.alerts.forEach((g,j)=>{const b=best[g];if(!b.p)return;b.p.setAttribute('style','fill:var(--hi);fill-opacity:1');
+  mk(svg,'polygon',{points:hexPts(b.cx,b.cy,R+3),'class':'hx-pulse',style:'fill:none;stroke:var(--hi);stroke-width:1.2'});
+  if(j===0&&L.sel){mk(svg,'polygon',{points:hexPts(b.cx,b.cy,R+7),style:'fill:none;stroke:var(--text);stroke-width:1.6'});
+   const t=mk(svg,'text',{x:(b.cx+R+14).toFixed(1),y:(b.cy+4).toFixed(1),style:'font:500 12px Geist Mono,monospace;fill:var(--text);paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round'});t.textContent='bash -i 22818';}});
+ L.groups.forEach((G,i)=>{const y=G[4]==='b'?G[2]+G[3]*1.08+12:G[2]-G[3]*1.08-6;
+  const t=mk(svg,'text',{x:G[1],y:y,'text-anchor':'middle',style:'font:500 11.5px Geist,sans-serif;fill:var(--muted);paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round'});t.textContent=G[0]+' ';
+  const s=document.createElementNS(NS,'tspan');s.setAttribute('style','fill:var(--dim);font-weight:400');s.textContent=cnt[i];t.appendChild(s);});
+ if(svg.dataset.count)document.querySelectorAll(svg.dataset.count).forEach(o=>{o.textContent=total;});}
+document.querySelectorAll('svg.chart').forEach(bars);
+document.querySelectorAll('svg.spark').forEach(spark);
+document.querySelectorAll('svg.hexmap').forEach(hexmap);
+const q=new URLSearchParams(location.search);
+const screen=['ov','al','pr'].includes(q.get('screen'))?q.get('screen'):'ov';
+if(q.has('bare'))document.body.classList.add('bare');
+document.querySelectorAll('.mock').forEach(m=>{m.hidden=m.dataset.screen!==screen;});
+document.querySelectorAll('.top nav a').forEach(a=>{if(a.dataset.s===screen)a.setAttribute('aria-current','page');});
+const stage=document.getElementById('stage');
+function fit(){const m=stage.querySelectorAll('.mock');if(document.body.classList.contains('bare')){m.forEach(x=>{x.style.transform='';});return;}const k=Math.min(1,stage.clientWidth/1280);m.forEach(x=>{x.style.transform='scale('+k+')';});}
+new ResizeObserver(fit).observe(stage);fit();
+</script>
+</body>
+</html>
