@@ -3,12 +3,15 @@
 
 use std::fs;
 use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
-use antimalware_common::Protocol;
+use antimalware_common::{Protocol, StdioKind};
 use antimalware_sensor_linux::procfs::{self, MappingKind, NS_PER_TICK, USER_HZ};
 
 /// `AT_CLKTCK` from include/uapi/linux/auxvec.h.
@@ -101,6 +104,8 @@ fn walk_finds_this_process() {
     let owner = fs::metadata("/proc/self").unwrap().uid();
     assert_eq!(snap.creds.unwrap().euid.uid(), Some(owner));
     assert!(me.exec.caps.is_some());
+    // Its own descriptors are always readable.
+    assert!(me.exec.stdio.is_some(), "{c:?}");
 
     let ppid = std::os::unix::process::parent_id();
     let parent = snap.parent.unwrap();
@@ -128,6 +133,49 @@ fn walk_finds_this_process() {
         assert_eq!(record.snapshot.exe, None, "{record:?}");
         assert!(record.exec.argv.args().is_empty(), "{record:?}");
     }
+}
+
+/// A child process that is killed and reaped on drop, also when a test
+/// assertion fails.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn walk_classifies_the_standard_streams_of_a_child() {
+    // Stdin from a pipe, stdout to a connected socket: the shape of a
+    // reverse shell. Stderr to /dev/null.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let child = Reaped(
+        Command::new("sleep")
+            .arg("600")
+            .stdin(Stdio::piped())
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let snapshot = procfs::walk(Path::new("/proc")).unwrap();
+    let record = snapshot
+        .processes
+        .iter()
+        .find(|r| r.key.pid() == pid)
+        .unwrap_or_else(|| panic!("child {pid} not found: {:?}", snapshot.counters));
+    let stdio = record
+        .exec
+        .stdio
+        .unwrap_or_else(|| panic!("no stdio: {:?}", snapshot.counters));
+    assert_eq!(stdio.stdin, StdioKind::Pipe);
+    assert_eq!(stdio.stdout, StdioKind::Socket);
+    assert_eq!(stdio.stderr, StdioKind::Other);
+    drop(child);
+    drop(ours);
 }
 
 #[test]
