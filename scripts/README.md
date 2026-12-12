@@ -2,8 +2,9 @@
 
 Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7). POSIX sh, shellcheck clean. No secrets, no machine-specific paths.
 
-Status: hygiene check and its pre-commit hook done (P0.2.2). Progress helper
-and VM test runner not started. See docs/progress/TRACKER.md (P0.2.6, P0.2.7).
+Status: hygiene check and its pre-commit hook done (P0.2.2); progress helper
+done (P0.2.6). VM test runner not started. See docs/progress/TRACKER.md
+(P0.2.7).
 
 ## Hygiene check
 
@@ -56,13 +57,66 @@ ln -s ../../scripts/hooks/pre-commit "$(git rev-parse --git-common-dir)/hooks/pr
 The link works when the common git directory is `.git` in the main checkout.
 Agents never change git config (AGENTS.md section 6); they run the script.
 
+## Progress helper
+
+`progress.sh` performs every write in the main checkout: progress commits
+and merges (AGENTS.md sections 5 to 7, ADR-0018). Run it from the main
+checkout or any worktree; prefer the main checkout's copy:
+
+```sh
+MAIN="$(git worktree list --porcelain | head -n 1 | cut -d' ' -f2-)"
+export PROGRESS_AGENT="subagent:<label>"
+sh "$MAIN/scripts/progress.sh" help
+```
+
+Commands:
+
+- `claim <ID> --title <t> --branch <b> --step <s>... [--owner <o>] <goal`:
+  claims an open task; 2 to 7 steps, "Merged to main" is added. On a paused
+  task, `claim <ID> [--owner <o>]` picks it up.
+- `step <ID> <n> <commit>`: ticks step n; the commit must be on the task
+  branch and not on `main`.
+- `pause <ID> <handoff`: state `paused`, owner `none`, Handoff from stdin.
+- `merge <ID>`: `git merge --no-ff` of the task branch, then `done`.
+- `done <ID> [<merge-commit>]`: marks a merged task done (recovery).
+- `log <ID> <text>`: a log line in the task file.
+- `commit <message> <path>...`: commits edits already made under
+  `docs/progress/`; the message starts with `progress: `.
+
+How it works:
+
+- It finds the main checkout as the first entry of `git worktree list` and
+  works only there, on `main`, with no merge in progress.
+- One exclusive `flock(1)` lock (util-linux) on `progress.lock` in the
+  main checkout's git directory serializes every run, including a whole
+  merge. `PROGRESS_LOCK_TIMEOUT` sets the wait in seconds (default 120);
+  on timeout the run fails and changes nothing.
+- Inside the lock it re-reads the files and makes exact-line edits. A file
+  it edits must have no uncommitted changes. It runs
+  `sh scripts/check-hygiene.sh --progress` from the main checkout, commits
+  with `git commit -m <subject> -- <paths>` and verifies HEAD's subject,
+  its file list and the intended lines.
+- On a refusal or a failed check it restores the files it changed from
+  copies and commits nothing. It never runs stash, reset, checkout or clean.
+- The agent label for log lines comes from `--agent` or `PROGRESS_AGENT`;
+  there is no default. Exit status: 0 done, 1 refused or failed, 2 usage.
+- `Needs` checks cover task IDs in the tracker line; prose such as "every
+  other P6 task" is not checked.
+
 ## Tests
 
 ```sh
 sh scripts/tests/check-hygiene-test.sh
+sh scripts/tests/progress-test.sh
 ```
 
 Builds throwaway repositories under `mktemp -d`, generates every fake secret
 at runtime and checks each pattern class, the untracked and binary handling,
 the branch rule (including merges of `main`), `--progress` and the hook.
 Prints PASS or FAIL per case and exits 1 on any failure.
+
+`progress-test.sh` runs the real `progress.sh` in throwaway repositories
+with a minimal tracker and the repository's task template: every command and
+refusal, a merge conflict, hygiene findings, runs from a linked worktree, the
+lock wait and timeout, and 16 parallel `step` and `log` runs plus a merge
+followed by `git fsck`. Same output and exit status.
