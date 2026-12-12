@@ -511,4 +511,145 @@ mod tests {
         assert_eq!(operator.as_str(), "operator");
         assert_eq!(Actor::Agent.as_str(), "agent");
     }
+
+    /// A stand-in for the policy crate: only `decide` builds an approval.
+    mod policy {
+        use super::*;
+
+        #[derive(Debug)]
+        pub struct Approved(ActionRequest);
+
+        /// Approves everything except an action on pid 1.
+        pub fn decide(request: ActionRequest) -> Result<Approved, ActionOutcome> {
+            let pid_1 = match &request.action {
+                Action::Kill(target) | Action::Suspend(target) => target.key.pid() == 1,
+                _ => false,
+            };
+            if pid_1 {
+                Err(ActionOutcome::Refused {
+                    guard: Guard::CriticalProcess,
+                })
+            } else {
+                Ok(Approved(request))
+            }
+        }
+
+        impl Approval for Approved {
+            fn request(&self) -> &ActionRequest {
+                &self.0
+            }
+        }
+    }
+
+    /// Records what it is given; fails quarantines, refuses package files
+    /// at execution time.
+    #[derive(Default)]
+    struct MockExecutor {
+        received: Vec<ActionRequest>,
+    }
+
+    impl ActionExecutor for MockExecutor {
+        type Approval = policy::Approved;
+
+        fn actions(&self) -> &[ActionKind] {
+            ActionKind::ALL
+        }
+
+        fn execute(&mut self, approved: policy::Approved) -> ActionOutcome {
+            let request = approved.request().clone();
+            let outcome = match (&request.action, request.dry_run) {
+                (_, true) => ActionOutcome::Simulated,
+                (Action::Quarantine(_), false) => ActionOutcome::Failed {
+                    reason: MessageText::from("EXDEV"),
+                },
+                (Action::BlockExec(_), false) => ActionOutcome::Refused {
+                    guard: Guard::PackageFile,
+                },
+                _ => ActionOutcome::Done,
+            };
+            self.received.push(request);
+            outcome
+        }
+    }
+
+    #[test]
+    fn an_executor_gets_only_approved_actions_and_reports_each_outcome() {
+        let request = |action: Action, dry_run| ActionRequest {
+            action,
+            alert: None,
+            actor: Actor::Agent,
+            dry_run,
+        };
+        let pid_1 = Action::Kill(ProcessTarget {
+            key: ProcessKey::new(1, 1),
+            tree: false,
+        });
+        let actions = samples().into_iter().map(|(action, _)| action);
+        let mut requests: Vec<_> = actions.map(|action| request(action, false)).collect();
+        requests.insert(1, request(pid_1, false));
+        requests.push(request(samples().remove(0).0, true));
+
+        let mut executor: Box<dyn ActionExecutor<Approval = policy::Approved>> =
+            Box::new(MockExecutor::default());
+        assert_eq!(executor.actions(), ActionKind::ALL);
+        let outcomes: Vec<_> = requests
+            .iter()
+            .map(|r| match policy::decide(r.clone()) {
+                Ok(approved) => executor.execute(approved),
+                Err(refused) => refused,
+            })
+            .collect();
+        let names: Vec<_> = outcomes.iter().map(ActionOutcome::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "done",
+                "refused",
+                "done",
+                "failed",
+                "refused",
+                "done",
+                "simulated"
+            ]
+        );
+        assert_eq!(
+            outcomes[1],
+            ActionOutcome::Refused {
+                guard: Guard::CriticalProcess
+            }
+        );
+        assert_eq!(
+            outcomes[4],
+            ActionOutcome::Refused {
+                guard: Guard::PackageFile
+            }
+        );
+    }
+
+    #[test]
+    fn the_policy_decides_what_the_executor_sees() {
+        let mut executor = MockExecutor::default();
+        let refused = ActionRequest {
+            action: Action::Suspend(ProcessTarget {
+                key: ProcessKey::new(1, 5),
+                tree: true,
+            }),
+            alert: None,
+            actor: Actor::Agent,
+            dry_run: false,
+        };
+        let approved = ActionRequest {
+            action: Action::Kill(ProcessTarget {
+                key: ProcessKey::new(4242, 5),
+                tree: true,
+            }),
+            ..refused.clone()
+        };
+        for request in [refused, approved.clone()] {
+            if let Ok(decision) = policy::decide(request) {
+                assert_eq!(executor.execute(decision), ActionOutcome::Done);
+            }
+        }
+        assert_eq!(executor.received, [approved]);
+    }
 }

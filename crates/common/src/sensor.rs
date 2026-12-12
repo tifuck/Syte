@@ -310,3 +310,262 @@ pub trait Sensor: Send {
     /// sink is closed (then `Ok(())`), or until it fails.
     fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{Exit, ProcessKey};
+
+    /// A bounded queue standing in for the pipeline's.
+    struct MockSink {
+        queue: Mutex<VecDeque<SensorEvent>>,
+        capacity: usize,
+        closed: AtomicBool,
+    }
+
+    impl MockSink {
+        fn new(capacity: usize) -> Self {
+            Self {
+                queue: Mutex::new(VecDeque::new()),
+                capacity,
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn drain(&self) -> Vec<SensorEvent> {
+            self.queue.lock().unwrap().drain(..).collect()
+        }
+    }
+
+    impl EventSink for MockSink {
+        fn try_send(&self, event: SensorEvent) -> Result<(), SendError> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(SendError::Closed);
+            }
+            let mut queue = self.queue.lock().unwrap();
+            if queue.len() == self.capacity {
+                return Err(SendError::Full);
+            }
+            queue.push_back(event);
+            Ok(())
+        }
+    }
+
+    fn exit_event(n: u32) -> SensorEvent {
+        SensorEvent {
+            ts_mono_ns: MonoTime::from_nanos(u64::from(n) * 10),
+            ts_wall: WallTime::from_unix_nanos(u64::from(n) * 20),
+            proc: Some(ProcessRef::new(ProcessKey::new(n, 1))),
+            payload: EventPayload::ProcessExit(Exit {
+                code: Some(n),
+                signal: None,
+            }),
+        }
+    }
+
+    /// Reads `records` records, filters every third, emits the rest, then
+    /// idles until stopped.
+    struct ScriptedSensor {
+        name: Ident,
+        records: u32,
+    }
+
+    impl Sensor for ScriptedSensor {
+        fn name(&self) -> &Ident {
+            &self.name
+        }
+
+        fn kinds(&self) -> &[EventKind] {
+            &[EventKind::ProcessExit]
+        }
+
+        fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+            for n in 0..self.records {
+                ctx.seen(1);
+                if n % 3 == 2 {
+                    ctx.filtered(1);
+                } else if !ctx.emit(exit_event(n)) {
+                    return Ok(());
+                }
+            }
+            while !ctx.stop_requested() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    }
+
+    /// Cannot start: a capability is missing.
+    struct MissingCapabilitySensor {
+        name: Ident,
+    }
+
+    impl Sensor for MissingCapabilitySensor {
+        fn name(&self) -> &Ident {
+            &self.name
+        }
+
+        fn kinds(&self) -> &[EventKind] {
+            &[EventKind::FileCreate, EventKind::FileDelete]
+        }
+
+        fn run(&mut self, _ctx: SensorContext<'_>) -> Result<(), SensorError> {
+            Err(SensorError::Unavailable(Ident::new("btf").unwrap()))
+        }
+    }
+
+    fn ident(name: &str) -> Ident {
+        Ident::new(name).unwrap()
+    }
+
+    fn stamper() -> EventStamper {
+        EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]))
+    }
+
+    #[test]
+    fn a_sensor_drops_and_counts_on_back_pressure_and_stops_on_request() {
+        let sink = MockSink::new(3);
+        let counters = SensorCounters::new();
+        let stop = StopSignal::new();
+        let mut sensor: Box<dyn Sensor> = Box::new(ScriptedSensor {
+            name: ident("process"),
+            records: 7,
+        });
+        let result = thread::scope(|scope| {
+            let ctx = SensorContext::new(&sink, &counters, &stop);
+            let running = scope.spawn(move || sensor.run(ctx));
+            while counters.status(ident("process")).seen < 7 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!running.is_finished(), "runs until asked to stop");
+            stop.request();
+            running.join().unwrap()
+        });
+        assert_eq!(result, Ok(()));
+        // 7 records: 2 filtered, 5 emitted into a queue of 3.
+        assert_eq!(
+            counters.status(ident("process")),
+            SensorStatus {
+                name: ident("process"),
+                seen: 7,
+                filtered: 2,
+                sent: 3,
+                dropped: 2,
+            }
+        );
+
+        let queued = sink.drain();
+        let mut stamper = stamper();
+        let events: Vec<Event> = queued
+            .iter()
+            .map(|e| stamper.stamp(e.clone()).unwrap())
+            .collect();
+        let ids: Vec<u64> = events.iter().map(|e| e.event_id.get()).collect();
+        assert_eq!(ids, [0, 1, 2]);
+        for (event, sent) in events.iter().zip(&queued) {
+            assert_eq!(event.boot_id, BootId::from_bytes([1; 16]));
+            assert_eq!(event.host_id, HostId::from_bytes([2; 16]));
+            assert_eq!(event.ts_mono_ns, sent.ts_mono_ns);
+            assert_eq!(event.ts_wall, sent.ts_wall);
+            assert_eq!(event.proc, sent.proc);
+            assert_eq!(event.payload, sent.payload);
+            assert_eq!(event.kind(), sent.kind());
+        }
+        let codes: Vec<_> = events
+            .iter()
+            .map(|e| match &e.payload {
+                EventPayload::ProcessExit(exit) => exit.code,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, [Some(0), Some(1), Some(3)], "emission order kept");
+        assert_eq!(stamper.stamp(exit_event(9)).unwrap().event_id.get(), 3);
+    }
+
+    #[test]
+    fn a_closed_sink_ends_the_run() {
+        let sink = MockSink::new(10);
+        sink.closed.store(true, Ordering::Release);
+        let counters = SensorCounters::new();
+        let stop = StopSignal::new();
+        let mut sensor = ScriptedSensor {
+            name: ident("process"),
+            records: 5,
+        };
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        assert_eq!(sensor.run(ctx), Ok(()));
+        let status = counters.status(ident("process"));
+        assert_eq!((status.seen, status.sent, status.dropped), (1, 0, 1));
+        assert!(!stop.is_requested());
+    }
+
+    #[test]
+    fn different_sensors_run_side_by_side_as_trait_objects() {
+        let mut sensors: Vec<Box<dyn Sensor>> = vec![
+            Box::new(ScriptedSensor {
+                name: ident("process"),
+                records: 2,
+            }),
+            Box::new(MissingCapabilitySensor {
+                name: ident("file"),
+            }),
+        ];
+        let names: Vec<_> = sensors.iter().map(|s| s.name().to_string()).collect();
+        assert_eq!(names, ["process", "file"]);
+        assert_eq!(
+            sensors[1].kinds(),
+            [EventKind::FileCreate, EventKind::FileDelete]
+        );
+
+        let sink = MockSink::new(10);
+        let counters = [SensorCounters::new(), SensorCounters::new()];
+        let stop = StopSignal::new();
+        stop.request();
+        let results: Vec<_> = thread::scope(|scope| {
+            let running: Vec<_> = sensors
+                .iter_mut()
+                .zip(&counters)
+                .map(|(sensor, counters)| {
+                    let ctx = SensorContext::new(&sink, counters, &stop);
+                    scope.spawn(move || sensor.run(ctx))
+                })
+                .collect();
+            running.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(
+            results,
+            [Ok(()), Err(SensorError::Unavailable(ident("btf")))]
+        );
+        assert_eq!(counters[0].status(ident("process")).sent, 2);
+        assert_eq!(sink.drain().len(), 2);
+        assert_eq!(
+            results[1].as_ref().unwrap_err().to_string(),
+            "missing capability btf"
+        );
+        assert_eq!(
+            SensorError::Failed(MessageText::from("ring buffer gone")).to_string(),
+            "sensor failed: ring buffer gone"
+        );
+    }
+
+    #[test]
+    fn the_stamper_never_reuses_an_id() {
+        let mut stamper = EventStamper {
+            next: Some(u64::MAX - 1),
+            ..stamper()
+        };
+        let a = stamper.stamp(exit_event(1)).unwrap();
+        let b = stamper.stamp(exit_event(2)).unwrap();
+        assert_eq!(
+            (a.event_id.get(), b.event_id.get()),
+            (u64::MAX - 1, u64::MAX)
+        );
+        assert_eq!(stamper.stamp(exit_event(3)), None);
+        assert_eq!(stamper.stamp(exit_event(4)), None);
+    }
+}
