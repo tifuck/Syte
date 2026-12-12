@@ -1,4 +1,4 @@
-//! Parse errors for ids, timestamps and event kinds.
+//! Parse errors for ids, timestamps, event kinds and payload values.
 
 use std::fmt;
 
@@ -15,6 +15,13 @@ pub enum ParseError {
     InvalidUuid,
     /// Not one of the names in [`EventKind::ALL`](crate::EventKind::ALL).
     UnknownEventKind,
+    /// Not a file id text form: `<volume>:<object>`, two canonical decimals.
+    InvalidFileId,
+    /// Not a user or group id text form: a canonical decimal up to
+    /// `u32::MAX`.
+    InvalidId,
+    /// Not an even number of hex digits.
+    InvalidHex,
 }
 
 impl fmt::Display for ParseError {
@@ -25,6 +32,9 @@ impl fmt::Display for ParseError {
             }
             Self::InvalidUuid => "invalid UUID: expected 8-4-4-4-12 hex digits",
             Self::UnknownEventKind => "unknown event kind",
+            Self::InvalidFileId => "invalid file id: expected <volume>:<object> in decimal",
+            Self::InvalidId => "invalid user or group id: expected a decimal up to 4294967295",
+            Self::InvalidHex => "invalid hex: expected an even number of hex digits",
         })
     }
 }

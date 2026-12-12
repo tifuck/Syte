@@ -30,15 +30,20 @@
 //! panics.
 #![warn(missing_docs)]
 
+mod bounded;
 mod error;
 mod event;
+mod identity;
 mod ids;
 mod kind;
+pub mod limits;
 mod time;
 mod wire;
 
+pub use bounded::{ArgText, Argv, EnvText, List, NameText, PathText, Text};
 pub use error::ParseError;
 pub use event::{Envelope, Payload, ProcessRef};
+pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey};
 pub use kind::EventKind;
 pub use time::{MonoTime, WallTime};

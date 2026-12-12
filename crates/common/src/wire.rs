@@ -9,24 +9,67 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use serde::de::{self, Deserializer, Visitor};
+use serde::{Serialize, Serializer};
 
 use crate::ParseError;
 
 /// Longest decimal `u64`: `18446744073709551615`.
 const U64_MAX_DIGITS: usize = 20;
 
+/// Longest decimal `u128` (39 digits).
+const U128_MAX_DIGITS: usize = 39;
+
+/// Whether `s` is ASCII digits only, at most `max_digits` of them, with no
+/// sign, no whitespace and no leading zero (except `0` itself).
+fn is_canonical_decimal(s: &str, max_digits: usize) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= max_digits
+        && bytes.iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 1 || bytes[0] != b'0')
+}
+
 /// Parses the canonical decimal form of a `u64`: ASCII digits only, no sign,
 /// no whitespace, no leading zero (except `0` itself), no overflow.
 pub(crate) fn parse_decimal_u64(s: &str) -> Result<u64, ParseError> {
-    let bytes = s.as_bytes();
-    let canonical = !bytes.is_empty()
-        && bytes.len() <= U64_MAX_DIGITS
-        && bytes.iter().all(u8::is_ascii_digit)
-        && (bytes.len() == 1 || bytes[0] != b'0');
-    if !canonical {
+    if !is_canonical_decimal(s, U64_MAX_DIGITS) {
         return Err(ParseError::InvalidDecimal);
     }
     s.parse().map_err(|_| ParseError::InvalidDecimal)
+}
+
+/// Parses the canonical decimal form of a `u128`, by the same rules as
+/// [`parse_decimal_u64`].
+pub(crate) fn parse_decimal_u128(s: &str) -> Result<u128, ParseError> {
+    if !is_canonical_decimal(s, U128_MAX_DIGITS) {
+        return Err(ParseError::InvalidDecimal);
+    }
+    s.parse().map_err(|_| ParseError::InvalidDecimal)
+}
+
+/// The value of one hex digit, in either case.
+pub(crate) const fn hex_value(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Bytes written as lowercase hex digits, two per byte, without allocating.
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl Serialize for Hex<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
 }
 
 /// Deserializes a value from a string with `parse`. Only strings are
@@ -116,5 +159,35 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_canonical_u128_decimals() {
+        assert_eq!(parse_decimal_u128("0"), Ok(0));
+        assert_eq!(
+            parse_decimal_u128("340282366920938463463374607431768211455"),
+            Ok(u128::MAX)
+        );
+        for bad in [
+            "",
+            "01",
+            "-1",
+            "340282366920938463463374607431768211456",
+            "1000000000000000000000000000000000000000",
+        ] {
+            assert_eq!(
+                parse_decimal_u128(bad),
+                Err(ParseError::InvalidDecimal),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_digits() {
+        assert_eq!(Hex(&[0x00, 0xab, 0xff]).to_string(), "00abff");
+        assert_eq!(hex_value(b'a'), Some(10));
+        assert_eq!(hex_value(b'F'), Some(15));
+        assert_eq!(hex_value(b'g'), None);
     }
 }
