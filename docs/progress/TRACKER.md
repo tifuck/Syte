@@ -34,7 +34,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [x] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. → [task](tasks/P0.1.7.md) (done 2026-12-12)
 - [x] P0.1.8 Apply independent review findings: eBPF CO-RE path, fanotify group design, self-protection mechanism, workflow locking, telemetry gaps, task splits and gating. → [task](tasks/P0.1.8.md) (done 2026-12-12)
 - [x] P0.1.9 Record delegated owner decisions (Q2, Q5 to Q15) as ADRs and answers; update plan, docs and tracker. → [task](tasks/P0.1.9.md) (done 2026-12-12)
-- [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), "Reported content" enabled for the code of conduct contact, CI enabled; Q17 confirmed. Needs: P0.1.3, P0.1.4, P0.1.5, P0.1.12, P0.2.2, P0.2.3.
+- [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), "Reported content" enabled for the code of conduct contact, CI enabled; Q17 confirmed; first-run CI checklist from the P0.2.3 task log (all six jobs green on a push and on a fork pull request, required status checks in the ruleset). Needs: P0.1.3, P0.1.4, P0.1.5, P0.1.12, P0.2.2, P0.2.3.
 - [x] P0.1.11 Lock in brand and desktop app design: ADR for the name Syte, the Watcher logo, the Monochrome palette and the Console layout; design spec, logo files, mockup and screenshots in `docs/design/`; plan the desktop app as P10. → [task](tasks/P0.1.11.md) (done 2026-12-12)
 - [x] P0.1.12 Trademark and name-availability check for Syte (trademark registers, crates.io, distro package names, domains); research note; supersede ADR-0015's name if it fails. → [task](tasks/P0.1.12.md) (done 2026-12-12)
 - [x] P0.1.13 Always-on service and client model (ADR-0016): the agent runs as an installed system service from boot whether or not a client runs; `ctl`, the desktop app and the session helper only connect to it. → [task](tasks/P0.1.13.md) (done 2026-12-12)
@@ -52,6 +52,9 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P0.2.5 Replace AGENTS.md section 10 with the real build, test, lint and run commands, including where build output goes when worktrees live on a RAM-backed temp dir (per-worktree `CARGO_TARGET_DIR` on disk). → [task](tasks/P0.2.5.md) (done 2026-12-12)
 - [x] P0.2.6 `scripts/progress.sh`: claim, step, pause, done and merge subcommands that edit progress files and commit, all serialized by one lock on the main checkout (`flock` on a file in its `.git` directory), with verification; an ADR and AGENTS.md sections 5 and 7 make the script the required path. → [task](tasks/P0.2.6.md) (done 2026-12-12)
 - [ ] P0.2.7 Automated VM test runner for privileged tests on a kernel matrix (evaluate vmtest, virtme-ng, little-vm-helper; record the choice in an ADR); script in `scripts/`, CI job when published. Needs: P0.2.1, P0.2.4.
+- [ ] P0.2.8 `check-hygiene.sh --range <rev-range>`: scan the added lines of a commit range with the existing diff scan and apply the branch rule against the range base; replace the `git reset --soft` workaround in the CI hygiene job. Needs: P0.2.3.
+- [ ] P0.2.9 Run shellcheck on `scripts/`, fix its findings and make the CI shellcheck step blocking (it has never run; not installed on the dev machine). Needs: P0.2.3.
+- [ ] P0.2.10 Keep pinned CI actions and tool versions current (dependabot for `github-actions` or a documented manual routine; owner choice at publishing). Needs: P0.1.10.
 
 ## P1 Telemetry spike and event pipeline (Linux)
 
