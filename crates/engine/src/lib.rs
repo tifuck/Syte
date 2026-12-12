@@ -2,4 +2,5 @@
 //! provenance, IOC and YARA-X matching, FIM and risk scoring.
 #![warn(missing_docs)]
 
+pub mod ioc;
 pub mod rules;

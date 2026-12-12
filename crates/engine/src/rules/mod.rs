@@ -36,7 +36,7 @@
 //! assert!(matches!(rule.form(), Form::Single(_)));
 //! ```
 
-mod diag;
+pub(crate) mod diag;
 mod fields;
 mod glob;
 pub mod limits;
