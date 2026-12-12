@@ -143,7 +143,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P3.1 Rule language
 
 - [x] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). → [task](tasks/P3.1.1.md) (done 2026-12-12)
-- [~] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1. → [task](tasks/P3.1.2.md)
+- [x] P3.1.2 Rule parser with line-numbered validation errors. → [task](tasks/P3.1.2.md) (done 2026-12-12)
 - [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
