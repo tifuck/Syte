@@ -7,13 +7,15 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
-- **Q1 Project name.** Working name is `antimalware`. Owner confirmed on
-  2026-12-12 to keep the placeholder for now until a final name is chosen.
-  Needed later for crate names, binary names, paths (`/etc/<name>`),
-  packages. Blocks P0.1.3, and through it packaging (P5.3.2), publishing
-  (P0.1.10) and the MVP release (P5.4.2).
+None.
 
 ## Answered
+
+- **Q1 Project name.** Answered 2026-12-12 (owner): **Syte**, read as
+  "sight". Recorded in ADR-0015 with the logo and desktop app design.
+  A quick web search found no security product of that name, but Syte is
+  also a visual-search company; a trademark and availability check (P0.1.12)
+  runs before publishing. Unblocks P0.1.3.
 
 - **Q2 License.** Answered 2026-12-12 (owner: "whatever is free"):
   `MIT OR Apache-2.0`; the eBPF crate `MIT OR GPL-2.0-only`, its programs
@@ -23,7 +25,9 @@ the entry to "Answered". Question numbers are permanent.
   openSUSE Leap 16+ and Tumbleweed); RHEL 8, Debian 11 and Leap 15 are not
   supported in the MVP; degraded backends stay in v1 (P6.7.7). ADR-0011.
 - **Q6 Desktop GUI.** Answered 2026-12-12 (decided by the agent under the owner's delegation): no GUI or tray app before v1; the CLI and
-  desktop notifications (P6.7.6) cover desktops.
+  desktop notifications (P6.7.6) cover desktops. Update 2026-12-12: the
+  owner chose the desktop app design (ADR-0015); the app is planned as P10,
+  after v1.
 - **Q7 Packet payloads.** Answered 2026-12-12 (decided by the agent under the owner's delegation): packet metadata (P7.1.1) and an opt-in,
   local, size-capped pcap of flagged flows (P7.1.2) that is never sent to
   remote outputs. No TLS plaintext inspection (P7.4.1 dropped).

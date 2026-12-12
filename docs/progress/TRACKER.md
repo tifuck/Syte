@@ -27,14 +27,16 @@ implementation uncovers gaps (AGENTS.md 5.4).
 
 - [x] P0.1.1 Repository scaffold: git, AGENTS.md, plan, architecture drafts, research, ADRs, tracker, directory READMEs. → [task](tasks/P0.1.1.md) (done 2026-12-12)
 - [x] P0.1.2 Tracking v2 (sub-phases, task files, live progress on main) and client-only scope. → [task](tasks/P0.1.2.md) (done 2026-12-12)
-- [!] P0.1.3 Choose the project name; replace the working name `antimalware` and `<name>` placeholders. (blocked: owner decision Q1; placeholder kept for now)
+- [ ] P0.1.3 Rename the project to Syte (Q1, ADR-0015): replace the working name `antimalware` and `<name>` placeholders in docs, paths and later crate and binary names. Needs: P0.1.11.
 - [ ] P0.1.4 License files per ADR-0009: `LICENSE-MIT` and `LICENSE-APACHE` at the root, `LICENSE-GPL-2.0` in `crates/sensor-linux-ebpf`, README license section; SPDX `license` fields follow in P0.2.1.
 - [ ] P0.1.5 `SECURITY.md` (GitHub private vulnerability reporting, supported versions, response targets) and `CODE_OF_CONDUCT.md` (Contributor Covenant), before publishing.
 - [x] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md) (done 2026-12-12)
 - [x] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. → [task](tasks/P0.1.7.md) (done 2026-12-12)
 - [x] P0.1.8 Apply independent review findings: eBPF CO-RE path, fanotify group design, self-protection mechanism, workflow locking, telemetry gaps, task splits and gating. → [task](tasks/P0.1.8.md) (done 2026-12-12)
 - [x] P0.1.9 Record delegated owner decisions (Q2, Q5 to Q15) as ADRs and answers; update plan, docs and tracker. → [task](tasks/P0.1.9.md) (done 2026-12-12)
-- [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), CI enabled. Needs: P0.1.3, P0.1.4, P0.1.5, P0.2.2, P0.2.3.
+- [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), CI enabled. Needs: P0.1.3, P0.1.4, P0.1.5, P0.1.12, P0.2.2, P0.2.3.
+- [~] P0.1.11 Lock in brand and desktop app design: ADR for the name Syte, the Watcher logo, the Monochrome palette and the Console layout; design spec, logo files, mockup and screenshots in `docs/design/`; plan the desktop app as P10. → [task](tasks/P0.1.11.md)
+- [ ] P0.1.12 Trademark and name-availability check for Syte (trademark registers, crates.io, distro package names, domains); research note; supersede ADR-0015's name if it fails. Needs: P0.1.11.
 
 ### P0.2 Tooling
 
@@ -314,3 +316,25 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P9.1.1 Research note and ADR: Endpoint Security system extension (Swift) with a bridge to the Rust core. Needs: P8.1.1.
 - [ ] P9.1.2 Apply for the Endpoint Security entitlement (owner action; long lead time). Needs: P9.1.1.
 - [ ] P9.1.3 macOS sensor MVP: exec, file and network events into the shared engine. Needs: P9.1.2.
+
+## P10 Desktop app (Linux, after v1)
+
+Design: `docs/design/DESKTOP-APP.md` (ADR-0015). No GUI before v1 (Q6); the app
+is an unprivileged client of the agent's control socket, like `ctl`.
+
+### P10.1 Foundations
+
+- [ ] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Needs: P6.4.4.
+- [ ] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Needs: P10.1.1, P5.1.5.
+
+### P10.2 Screens
+
+- [ ] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Needs: P10.1.2.
+- [ ] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. Needs: P10.2.1.
+- [ ] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. Needs: P10.2.1.
+- [ ] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1.
+
+### P10.3 Desktop integration and release
+
+- [ ] P10.3.1 Top bar status icon with watching, alert and paused states, built on the per-user session helper from P6.7.6. Needs: P10.2.1, P6.7.6.
+- [ ] P10.3.2 Desktop app packaging: deb and rpm, desktop entry, icon set, AppStream metadata. Needs: P10.2.2, P10.2.3, P10.2.4, P10.3.1, P5.3.2.
