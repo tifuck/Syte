@@ -53,3 +53,10 @@ it exists.
 - Uninstalling the desktop app is a product choice to settle in P10.3.2: it
   either removes the service too or leaves protection running; the
   uninstaller must say which.
+
+## Notes
+
+- 2026-12-12: the owner settled the uninstall choice (Q16). Uninstalling the
+  desktop app asks whether to also remove the agent service or keep
+  protection running. A removal that cannot ask (non-interactive package
+  manager run) keeps the service and prints how to remove it. Task P10.3.5.
