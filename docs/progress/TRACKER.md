@@ -37,6 +37,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [ ] P0.1.10 Publish the repository: public GitHub repository, private vulnerability reporting on, `main` ruleset requiring pull requests with maintainers as bypass actors (ADR-0014), CI enabled. Needs: P0.1.3, P0.1.4, P0.1.5, P0.1.12, P0.2.2, P0.2.3.
 - [~] P0.1.11 Lock in brand and desktop app design: ADR for the name Syte, the Watcher logo, the Monochrome palette and the Console layout; design spec, logo files, mockup and screenshots in `docs/design/`; plan the desktop app as P10. → [task](tasks/P0.1.11.md)
 - [ ] P0.1.12 Trademark and name-availability check for Syte (trademark registers, crates.io, distro package names, domains); research note; supersede ADR-0015's name if it fails. Needs: P0.1.11.
+- [x] P0.1.13 Always-on service and client model (ADR-0016): the agent runs as an installed system service from boot whether or not a client runs; `ctl`, the desktop app and the session helper only connect to it. → [task](tasks/P0.1.13.md) (done 2026-12-12)
 
 ### P0.2 Tooling
 
@@ -79,6 +80,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Needs: P1.2.3, P1.4.2.
 - [ ] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. Needs: P1.2.2.
 - [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. Needs: P1.4.1, P1.4.4.
+- [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Needs: P1.4.4.
 
 ### P1.5 Measurement
 
@@ -218,6 +220,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P5.3.3 Local store retention and size caps. Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
 - [ ] P5.3.5 Tarball release layout, install script and static-build feasibility. Needs: P5.3.1.
+- [ ] P5.3.6 Always-on service (ADR-0016): packages and install script enable and start the unit (`WantedBy=multi-user.target`), it starts at boot before any login, `Restart=always` with a start-rate limit, no socket or on-demand activation; stopping or disabling needs root and raises an alert. Acceptance: in a VM, after reboot with nobody logged in the agent runs and alerts; after `kill -9` systemd restarts it. Needs: P5.3.1, P5.3.2, P5.3.5.
 
 ### P5.4 Release
 
@@ -273,6 +276,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P6.7.4 Host isolation that keeps loopback, the allowlist and the operator's SSH access; auto-expiry; agent's own nftables table, re-applied after a flush; `ctl isolate` and `ctl unisolate`. Needs: P4.3.1, P2.4.2, P5.1.5.
 - [ ] P6.7.5 Email alert output, with the same secret redaction as webhooks. Needs: P5.2.1.
 - [ ] P6.7.6 Desktop notifications on GUI hosts through a per-user session helper (the root daemon has no session bus). Needs: P5.2.1.
+- [ ] P6.7.8 Session helper lifecycle (ADR-0016): starts on every graphical login as a systemd user unit (XDG autostart fallback), independent of the desktop app; reconnects after agent restarts; on login shows unacknowledged alerts raised while the user was away. Needs: P6.7.6, P1.4.7.
 - [ ] P6.7.7 Degraded-mode backends for kernels below the support floor (netlink proc connector, sock_diag polling, inotify) and coverage-gap report in `ctl status` (moved from P2.5.1). Needs: P1.4.3, P1.4.4.
 
 ## P7 Advanced detection
@@ -337,4 +341,5 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 ### P10.3 Desktop integration and release
 
 - [ ] P10.3.1 Top bar status icon with watching, alert and paused states, built on the per-user session helper from P6.7.6. Needs: P10.2.1, P6.7.6.
+- [ ] P10.3.3 Desktop app lifecycle (ADR-0016): closing the window ends only the UI process; the agent and session helper keep running; on start the app connects, shows state and alerts since it last ran, and shows a clear state when the agent is stopped. Acceptance: with the app closed, a scenario alert still raises a desktop notification and appears in the app on next start. Needs: P10.2.1, P6.7.8.
 - [ ] P10.3.2 Desktop app packaging: deb and rpm, desktop entry, icon set, AppStream metadata. Needs: P10.2.2, P10.2.3, P10.2.4, P10.3.1, P5.3.2.

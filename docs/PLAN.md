@@ -40,7 +40,12 @@ until P0.1.3 renames them.
 6. **Local first.** No vendor cloud and no central server in this repository
    (ADR-0007). Everything works offline; data leaves the host only through
    outputs the operator configures.
-7. **Explainable alerts.** Every alert carries its evidence: process tree,
+7. **Always on; every interface is a client.** The agent is a system
+   service that starts at boot and runs whether or not anyone is logged in or
+   has the CLI or desktop app open. `ctl`, the desktop app and the session
+   helper only connect to it; closing them never pauses protection or
+   alerting (ADR-0016).
+8. **Explainable alerts.** Every alert carries its evidence: process tree,
    user, session origin, binary provenance, files, connections, matched rule.
 
 ## 3. Scope
@@ -227,7 +232,9 @@ Research basis:
 - MVP: first-run onboarding: initial scan of running binaries and quick paths,
   FIM baseline creation, audit learning window.
 - MVP: systemd service with resource limits (`MemoryHigh` throttle under a
-  higher `MemoryMax`), watchdog, and reload on SIGHUP.
+  higher `MemoryMax`), watchdog, and reload on SIGHUP. Enabled and started on
+  install, runs from boot with no login and restarts on exit; clients are
+  optional (ADR-0016, P5.3.6, P1.4.7).
 - MVP: alert outputs: journald, JSON lines file for SIEM ingestion, webhooks
   (Discord, Slack, ntfy, generic JSON). Remote outputs redact likely secrets
   in command lines by default.
@@ -253,7 +260,9 @@ Research basis:
 One privileged daemon per host. Sensors feed a bounded event pipeline into the
 detection engine; alerts go to the response layer (gated by mode and guards),
 the local store and configured outputs. `ctl` talks to the daemon over a unix
-socket. Details:
+socket. The daemon is always on and never waits for a client; `ctl`, the
+session helper and the later desktop app (P10) connect to it and catch up on
+unacknowledged alerts when they start (ADR-0016). Details:
 
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC, efficiency pipeline
 - [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): telemetry sources, clean-file cache, permission responder, fallbacks

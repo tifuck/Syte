@@ -13,6 +13,8 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Local store | `crates/store` | inside agent | SQLite: alerts with event context, FIM baseline, first-seen, scan history, quarantine index |
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
+| Session helper | v1 (P6.7.6) | each graphical user, systemd user unit | Desktop notifications and tray state; client of the control socket |
+| Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
 ## Data flow on one host
@@ -92,6 +94,21 @@ stay platform-neutral (P1.2.4).
 
 The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
 JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
+
+## Service and clients (ADR-0016)
+
+- The agent is a systemd system service, enabled on install, started at
+  boot before any login, restarted on exit (P5.3.6). It is never started on
+  demand by a client.
+- `ctl`, the session helper and the desktop app are clients. They hold no
+  sensors, rules or state; starting or closing them changes nothing in
+  protection.
+- Alerts go to the store and configured outputs with or without a client
+  connected. Clients read unacknowledged alerts on connect, so nothing raised
+  while they were closed is lost.
+- Each client connection has a bounded buffer; a slow client is dropped and
+  counted, never allowed to stall the pipeline (P1.4.7).
+- Clients report a stopped agent clearly and reconnect when it returns.
 
 ## Local IPC (ctl to agent)
 
