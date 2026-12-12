@@ -1,0 +1,1825 @@
+//! The agent configuration, `agent.toml` (OVERVIEW.md, configuration).
+//!
+//! [`Config::from_toml_str`] turns the text of the file into a [`Config`]
+//! or a [`ConfigError`]; [`Config::default`] is the configuration of an
+//! empty file. Validation is part of parsing: every value has a type that
+//! carries its rule, and the checks across keys run before a `Config` is
+//! returned, so an invalid `Config` cannot exist. No I/O here.
+//!
+//! # Format
+//!
+//! - TOML, one file ([`CONFIG_PATH`]), one table per component:
+//!   `[agent]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`.
+//! - Every key has a default, so an empty file is valid; a missing key or
+//!   section takes its default. `packaging/agent.toml` lists every key with
+//!   its default, and a test keeps it equal to [`Config::default`].
+//! - What the agent does not know is an error, never ignored: an unknown
+//!   key or section, a value of the wrong type or form (a section that is
+//!   not a table), a value out of range, a duplicate key (TOML rejects it).
+//!   This is security configuration: a misspelt key must not leave a
+//!   default silently in place.
+//!
+//! # Conventions for every key
+//!
+//! Later tasks follow these when they add keys:
+//!
+//! - Section names are component names; key names are snake_case.
+//! - Paths are [`AbsPath`] (or a narrower type such as [`SocketPath`]):
+//!   absolute, bounded, no `..`, no control characters. A relative path
+//!   would depend on the daemon's working directory; root creates and opens
+//!   these paths. Existence is checked by the user of the path, not here.
+//! - A required string is never empty. Strings from a closed set (modes,
+//!   levels) are lowercase names of an enum with an `ALL` table; an unknown
+//!   name is an error that lists the valid ones.
+//! - Integers use the smallest unsigned type that fits their range and have
+//!   a minimum, a default and a maximum ([`QueueCapacity`] shows the form).
+//!   A negative value has its own message.
+//! - Sizes are integer bytes, durations integer milliseconds, with the unit
+//!   in the key name (`client_buffer_bytes`, `timeout_ms`); counts name what
+//!   they count (`queue_capacity`, in events). Values carry no unit
+//!   suffixes; TOML's `_` digit separators are allowed (`2_097_152`).
+//! - Booleans are TOML booleans: `true` or `false`, never `"yes"`.
+//! - A key whose value is a secret (webhook URLs, mail credentials:
+//!   THREAT-MODEL.md) is listed in `SECRET_KEYS`, so its errors never show
+//!   the value.
+//!
+//! # Errors
+//!
+//! A [`ConfigError`] names the key as a dotted path and its line, with a
+//! bounded message; for a secret key it names the key only. Syntax errors
+//! name the line. An error never quotes the source line.
+//!
+//! # Reading the file
+//!
+//! The agent (P1.4.2, P1.4.6) and `ctl config check` read the file; every
+//! reader must:
+//!
+//! - Check the opened descriptor (`fstat`), not the path, so the file
+//!   checked is the file read.
+//! - Refuse a file that is not a regular file, not owned by uid 0, or
+//!   writable by group or others. Output sections (P5.2.x) will hold
+//!   secrets, so packages install it `0600`.
+//! - Read at most [`CONFIG_MAX_BYTES`] plus one byte and refuse a longer
+//!   file, then refuse text that is not UTF-8.
+//! - Log a refused file's error with [`ConfigError`]'s `Display`, never the
+//!   file content.
+//!
+//! # Adding a section or key
+//!
+//! A task that adds configuration adds a struct for its section with
+//! `#[serde(default, deny_unknown_fields)]`, a `Default` impl with the
+//! documented defaults, and a field in [`Config`] with
+//! `#[serde(deserialize_with = "table")]` and an accessor; or a field in an
+//! existing section. Each key gets a doc comment naming its consumer task,
+//! default and range, and a type that carries its rule. The task adds the
+//! key to `packaging/agent.toml` and its section to the tests' schema list;
+//! the tests then check the default, unknown keys and the packaged file.
+//! Adding is additive: an older file stays valid. Removing or renaming a
+//! key breaks existing files and needs a migration note.
+//!
+//! # Reload
+//!
+//! Which keys can change on reload (SIGHUP) and which need a restart is
+//! decided with reload, in P1.4.6; nothing here marks it yet.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::marker::PhantomData;
+use std::ops::Range;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, Visitor};
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
+
+use crate::limits::{
+    CONFIG_MAX_BYTES, GROUP_NAME_MAX_BYTES, MESSAGE_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES,
+    SOCKET_PATH_MAX_BYTES,
+};
+use crate::payload::closed_enum;
+use crate::{Mode, ParseError};
+
+/// The project's working name, the one place it is written: paths and the
+/// admin group below derive from it. The rename (P0.1.3) changes this line.
+macro_rules! name {
+    () => {
+        "antimalware"
+    };
+}
+
+/// The project's working name, as used in paths and the default admin
+/// group. The rename (P0.1.3) changes it in one place.
+pub const NAME: &str = name!();
+
+/// Where the configuration file is: `/etc/<name>/agent.toml`
+/// (OVERVIEW.md, filesystem layout).
+pub const CONFIG_PATH: &str = concat!("/etc/", name!(), "/agent.toml");
+
+closed_enum! {
+    /// The least severe log record the agent writes (P1.4.2).
+    ///
+    /// Configuration form: the lowercase name. Closed set. The default is
+    /// `info`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    LogLevel {
+        /// Errors only.
+        Error => "error",
+        /// Errors and warnings.
+        Warn => "warn",
+        /// Also start, stop, reload and other state changes.
+        #[default]
+        Info => "info",
+        /// Also details for debugging.
+        Debug => "debug",
+        /// Everything, including per-event records.
+        Trace => "trace",
+    }
+}
+
+/// A configuration value that breaks the rule of its key.
+///
+/// It carries no copy of the value: a value may be a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueError {
+    /// An empty string where a value is required.
+    Empty,
+    /// A path that does not start with `/`.
+    Relative,
+    /// A path with a `..` component.
+    ParentComponent,
+    /// A control character (which includes NUL).
+    ControlCharacter,
+    /// Longer than the key allows.
+    TooLong {
+        /// The most bytes allowed.
+        max: usize,
+    },
+    /// Not a group name of the documented form.
+    InvalidGroupName,
+    /// A negative integer.
+    Negative,
+    /// An integer outside the key's range.
+    OutOfRange {
+        /// The smallest value allowed.
+        min: u64,
+        /// The largest value allowed.
+        max: u64,
+    },
+    /// A path equal to, inside of or containing the path of another key
+    /// (named here) that needs other owners or permissions.
+    Overlaps {
+        /// The other key, as a dotted path such as `agent.state_dir`.
+        other: &'static str,
+    },
+}
+
+impl fmt::Display for ValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("must not be empty"),
+            Self::Relative => f.write_str("must be an absolute path (starting with `/`)"),
+            Self::ParentComponent => f.write_str("must not contain a `..` component"),
+            Self::ControlCharacter => {
+                f.write_str("must not contain control characters (NUL, newline and others)")
+            }
+            Self::TooLong { max } => write!(f, "longer than {max} bytes"),
+            Self::InvalidGroupName => write!(
+                f,
+                "not a group name: 1 to {GROUP_NAME_MAX_BYTES} ASCII letters, digits, `_`, `-` \
+                 or `.`, starting with a letter or `_`"
+            ),
+            Self::Negative => f.write_str("must not be negative"),
+            Self::OutOfRange { min, max } => write!(f, "out of range: expected {min} to {max}"),
+            Self::Overlaps { other } => write!(
+                f,
+                "must not be equal to, inside of or contain `{other}`: the two need different \
+                 owners or permissions"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ValueError {}
+
+/// Checks a path of at most `max` bytes for the rules of [`AbsPath`].
+fn check_path(path: &str, max: usize) -> Result<(), ValueError> {
+    if path.is_empty() {
+        return Err(ValueError::Empty);
+    }
+    if !path.starts_with('/') {
+        return Err(ValueError::Relative);
+    }
+    if path.len() > max {
+        return Err(ValueError::TooLong { max });
+    }
+    if path.chars().any(char::is_control) {
+        return Err(ValueError::ControlCharacter);
+    }
+    if path.split('/').any(|part| part == "..") {
+        return Err(ValueError::ParentComponent);
+    }
+    Ok(())
+}
+
+/// An absolute path to a file or directory the agent, a root daemon,
+/// creates or opens.
+///
+/// Invariants: starts with `/`; at most `PATH_MAX_BYTES - 1` (4095) bytes,
+/// so it fits `PATH_MAX` with its NUL; no `..` component, so the path names
+/// the place it reads as and a check on a prefix (such as
+/// [`ValueError::Overlaps`]) holds; no control character, which excludes
+/// NUL (the kernel would cut the path there) and line breaks (the path
+/// appears in logs). Anything else is a [`ValueError`]. Nothing here checks
+/// whether the path exists: that is I/O, done by its user.
+///
+/// Configuration form: a TOML string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AbsPath(Cow<'static, str>);
+
+impl AbsPath {
+    /// The longest path, in bytes.
+    pub const MAX_BYTES: usize = PATH_MAX_BYTES - 1;
+
+    /// Checks and copies a path.
+    pub fn new(path: &str) -> Result<Self, ValueError> {
+        check_path(path, Self::MAX_BYTES)?;
+        Ok(Self(Cow::Owned(path.to_owned())))
+    }
+
+    /// A default from this module; a test checks each with
+    /// [`new`](Self::new).
+    const fn known(path: &'static str) -> Self {
+        Self(Cow::Borrowed(path))
+    }
+
+    /// The path as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The path.
+    pub fn as_path(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+impl fmt::Display for AbsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for AbsPath {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(CheckedStr {
+            expecting: "an absolute path",
+            check: Self::new,
+        })
+    }
+}
+
+/// The path of a unix socket the agent creates: an [`AbsPath`] of at most
+/// [`SOCKET_PATH_MAX_BYTES`] (107) bytes, the most `sun_path` holds.
+///
+/// Configuration form: a TOML string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SocketPath(AbsPath);
+
+impl SocketPath {
+    /// Checks and copies a socket path.
+    pub fn new(path: &str) -> Result<Self, ValueError> {
+        check_path(path, SOCKET_PATH_MAX_BYTES)?;
+        Ok(Self(AbsPath(Cow::Owned(path.to_owned()))))
+    }
+
+    /// The path.
+    pub fn path(&self) -> &AbsPath {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for SocketPath {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(CheckedStr {
+            expecting: "an absolute path",
+            check: Self::new,
+        })
+    }
+}
+
+/// The name of a local group. Resolving it to a group id is the agent's
+/// job (P1.4.4): a name that resolves to no group is an error there.
+///
+/// Invariants: 1 to [`GROUP_NAME_MAX_BYTES`] (32) bytes of ASCII letters,
+/// digits, `_`, `-` and `.`, starting with a letter or `_` (so it is never
+/// a number, which tools read as a group id, and never an option such as
+/// `-g`). Anything else is [`ValueError::InvalidGroupName`].
+///
+/// Configuration form: a TOML string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupName(Cow<'static, str>);
+
+impl GroupName {
+    /// Checks and copies a group name.
+    pub fn new(name: &str) -> Result<Self, ValueError> {
+        if name.is_empty() {
+            return Err(ValueError::Empty);
+        }
+        let mut bytes = name.bytes();
+        let first = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        let rest = bytes.all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+        if first && rest && name.len() <= GROUP_NAME_MAX_BYTES {
+            Ok(Self(Cow::Owned(name.to_owned())))
+        } else {
+            Err(ValueError::InvalidGroupName)
+        }
+    }
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for GroupName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for GroupName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(CheckedStr {
+            expecting: "a group name",
+            check: Self::new,
+        })
+    }
+}
+
+/// Reads a string and checks it. The error names the rule, never the
+/// value.
+struct CheckedStr<T> {
+    expecting: &'static str,
+    check: fn(&str) -> Result<T, ValueError>,
+}
+
+impl<T> Visitor<'_> for CheckedStr<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.expecting)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<T, E> {
+        (self.check)(v).map_err(E::custom)
+    }
+}
+
+/// Reads an integer from `min` to `max`. A negative value and one out of
+/// range get their own messages, which name the range, not the value.
+struct RangedInt {
+    min: u64,
+    max: u64,
+}
+
+impl Visitor<'_> for RangedInt {
+    type Value = u64;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "an integer from {} to {}", self.min, self.max)
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+        let v = u64::try_from(v).map_err(|_| E::custom(ValueError::Negative))?;
+        self.visit_u64(v)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+        if (self.min..=self.max).contains(&v) {
+            Ok(v)
+        } else {
+            Err(E::custom(ValueError::OutOfRange {
+                min: self.min,
+                max: self.max,
+            }))
+        }
+    }
+}
+
+/// Reads a name from a closed set. An unknown name is an error that lists
+/// the valid ones (from `all`, the enum's own table) and not the value.
+fn closed_name<'de, D, T>(
+    d: D,
+    all: &'static [T],
+    parse: fn(&str) -> Result<T, ParseError>,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: fmt::Display,
+{
+    struct Names<T: 'static> {
+        all: &'static [T],
+        parse: fn(&str) -> Result<T, ParseError>,
+    }
+
+    impl<T: fmt::Display> Names<T> {
+        fn list(&self) -> String {
+            let names: Vec<String> = self.all.iter().map(|t| format!("`{t}`")).collect();
+            names.join(", ")
+        }
+    }
+
+    impl<T: fmt::Display> Visitor<'_> for Names<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "one of {}", self.list())
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<T, E> {
+            (self.parse)(v)
+                .map_err(|_| E::custom(format!("unknown name: expected one of {}", self.list())))
+        }
+    }
+
+    d.deserialize_str(Names { all, parse })
+}
+
+fn mode<'de, D: Deserializer<'de>>(d: D) -> Result<Mode, D::Error> {
+    closed_name(d, Mode::ALL, Mode::from_name)
+}
+
+fn log_level<'de, D: Deserializer<'de>>(d: D) -> Result<LogLevel, D::Error> {
+    closed_name(d, LogLevel::ALL, LogLevel::from_name)
+}
+
+/// Reads a section: a TOML table and nothing else. The derived
+/// `Deserialize` of a struct also takes an array, field by field in
+/// order, which is not a form this file has.
+fn table<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Table<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Table<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a table")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(Table(PhantomData))
+}
+
+/// Defines an integer newtype with a range and a default, checked at
+/// compile time to lie in the range.
+macro_rules! ranged_int {
+    (
+        $(#[$attr:meta])*
+        $name:ident($ty:ty): $min:expr, default $default:expr, max $max:expr;
+    ) => {
+        $(#[$attr])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name($ty);
+
+        impl $name {
+            /// The smallest value.
+            pub const MIN: $ty = $min;
+            /// The largest value.
+            pub const MAX: $ty = $max;
+            /// The value of an empty file.
+            pub const DEFAULT: Self = Self($default);
+
+            /// Checks a value.
+            pub fn new(value: $ty) -> Result<Self, ValueError> {
+                if (Self::MIN..=Self::MAX).contains(&value) {
+                    Ok(Self(value))
+                } else {
+                    Err(ValueError::OutOfRange {
+                        min: u64::from(Self::MIN),
+                        max: u64::from(Self::MAX),
+                    })
+                }
+            }
+
+            /// The value.
+            pub const fn get(self) -> $ty {
+                self.0
+            }
+        }
+
+        const _: () = assert!($name::MIN <= $name::DEFAULT.0 && $name::DEFAULT.0 <= $name::MAX);
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::DEFAULT
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = d.deserialize_i64(RangedInt {
+                    min: u64::from(Self::MIN),
+                    max: u64::from(Self::MAX),
+                })?;
+                <$ty>::try_from(value)
+                    .map_err(|_| {
+                        de::Error::custom(ValueError::OutOfRange {
+                            min: u64::from(Self::MIN),
+                            max: u64::from(Self::MAX),
+                        })
+                    })
+                    .map(Self)
+            }
+        }
+    };
+}
+
+ranged_int! {
+    /// Most events waiting in the queue between the sensors and the engine
+    /// (P1.4.2). When it is full, the pipeline drops the oldest
+    /// low-priority events and counts them (OVERVIEW.md, pipeline rules).
+    ///
+    /// Default 16384: at about 1 KiB per queued event (a typical exec event
+    /// is about 840 bytes of JSON, OVERVIEW.md, event model) a full queue
+    /// holds about 16 MiB, a tenth of the 150 MB memory budget (PLAN.md
+    /// section 8), and absorbs seconds of an exec storm. Minimum 1024: a
+    /// smaller queue drops events in ordinary bursts. Maximum 262144: about
+    /// 256 MiB, above the whole memory budget.
+    QueueCapacity(u32): 1024, default 16_384, max 262_144;
+}
+
+ranged_int! {
+    /// Most bytes the agent buffers for one control-socket client before it
+    /// drops that client's items (P1.4.4, P1.4.7; OVERVIEW.md, service and
+    /// clients).
+    ///
+    /// Default 2 MiB: about 2500 typical events of about 840 bytes.
+    /// Minimum 1 MiB, [`LINE_MAX_BYTES`](crate::limits::LINE_MAX_BYTES), so
+    /// the longest line always fits. Maximum 16 MiB, so a few clients stay
+    /// well inside the memory budget.
+    ClientBufferBytes(u32): 1 << 20, default 2 << 20, max 16 << 20;
+}
+
+/// The agent configuration: one section per component. Built only by
+/// [`Default`] and by parsing, so every value is valid.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields, expecting = "a TOML document")]
+pub struct Config {
+    #[serde(deserialize_with = "table")]
+    agent: AgentConfig,
+    #[serde(deserialize_with = "table")]
+    pipeline: PipelineConfig,
+    #[serde(deserialize_with = "table")]
+    control: ControlConfig,
+    #[serde(deserialize_with = "table")]
+    response: ResponseConfig,
+    #[serde(deserialize_with = "table")]
+    rules: RulesConfig,
+}
+
+impl Config {
+    /// The `[agent]` section.
+    pub fn agent(&self) -> &AgentConfig {
+        &self.agent
+    }
+
+    /// The `[pipeline]` section.
+    pub fn pipeline(&self) -> &PipelineConfig {
+        &self.pipeline
+    }
+
+    /// The `[control]` section.
+    pub fn control(&self) -> &ControlConfig {
+        &self.control
+    }
+
+    /// The `[response]` section.
+    pub fn response(&self) -> &ResponseConfig {
+        &self.response
+    }
+
+    /// The `[rules]` section.
+    pub fn rules(&self) -> &RulesConfig {
+        &self.rules
+    }
+
+    /// Parses and validates the text of `agent.toml`. A pure function of
+    /// the text: no file access. Refuses text over [`CONFIG_MAX_BYTES`]
+    /// before parsing it. Never panics.
+    pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        let (config, root) = parse::<Self>(text, SECRET_KEYS)?;
+        if let Some((first, second)) = config.overlap() {
+            // Name the key the document sets; the defaults never overlap.
+            let (key, other, pos) = match key_pos(root.get_ref(), second) {
+                Some(pos) => (second, first, Some(pos)),
+                None => (first, second, key_pos(root.get_ref(), first)),
+            };
+            let path: Vec<Segment> = key.split('.').map(|k| Segment::Key(k.to_owned())).collect();
+            let message = ValueError::Overlaps { other }.to_string();
+            return Err(ConfigError::at(text, &path, pos, &message, SECRET_KEYS));
+        }
+        Ok(config)
+    }
+
+    /// The first two keys, in file order, whose paths are equal or one
+    /// inside the other. They need different owners and permissions: the
+    /// state directory is root-only (`0700`), the packaged rules belong to
+    /// the package manager, the local rules to the administrator, and the
+    /// socket's directory must be reachable by the admin group.
+    fn overlap(&self) -> Option<(&'static str, &'static str)> {
+        let paths = [
+            ("agent.state_dir", self.agent.state_dir.as_path()),
+            (
+                "control.socket_path",
+                self.control.socket_path.path().as_path(),
+            ),
+            ("rules.packaged_dir", self.rules.packaged_dir.as_path()),
+            ("rules.local_dir", self.rules.local_dir.as_path()),
+        ];
+        paths.iter().enumerate().find_map(|(i, &(first, a))| {
+            let later = paths.get(i + 1..).unwrap_or_default();
+            later
+                .iter()
+                .find(|(_, b)| a.starts_with(b) || b.starts_with(a))
+                .map(|&(second, _)| (first, second))
+        })
+    }
+}
+
+/// The byte offset of the key at dotted `path` in the document, if the
+/// document sets it.
+fn key_pos(table: &DeTable<'_>, path: &str) -> Option<usize> {
+    let (first, rest) = match path.split_once('.') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (path, None),
+    };
+    let (key, value) = table.iter().find(|(key, _)| key.get_ref() == first)?;
+    match (rest, value.get_ref()) {
+        (None, _) => Some(key.span().start),
+        (Some(rest), DeValue::Table(table)) => key_pos(table, rest),
+        (Some(_), _) => None,
+    }
+}
+
+/// Keys whose values are secrets, as dotted paths (`outputs.webhook.url`).
+/// An error at such a key, inside it or at a table that contains it names
+/// the key and never its value. Output sections (P5.2.x) add their keys
+/// here.
+const SECRET_KEYS: &[&str] = &[];
+
+/// Parses `text` into `T`: the size limit, then TOML, then `T`'s own
+/// rules. Returns the parsed document too, for checks across keys.
+fn parse<'i, T: DeserializeOwned>(
+    text: &'i str,
+    secrets: &[&str],
+) -> Result<(T, Spanned<DeTable<'i>>), ConfigError> {
+    if text.len() > CONFIG_MAX_BYTES {
+        return Err(ConfigError {
+            key: None,
+            line: None,
+            message: Some(format!("larger than {CONFIG_MAX_BYTES} bytes").into()),
+        });
+    }
+    let root = DeTable::parse(text).map_err(|e| ConfigError::from_toml(text, None, &e, secrets))?;
+    let value = T::deserialize(toml::de::Deserializer::from(root.clone()))
+        .map_err(|e| ConfigError::from_toml(text, Some(root.get_ref()), &e, secrets))?;
+    Ok((value, root))
+}
+
+/// One step of a key path: a key, or an index into an array.
+enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+/// Why a configuration document was refused: which key, on which line,
+/// and what is wrong.
+///
+/// Every part is bounded and printable: control characters are escaped,
+/// the key path is cut at [`NAME_MAX_BYTES`] and the message at
+/// [`MESSAGE_MAX_BYTES`]. The message never quotes the value of a secret
+/// key: for those it is left out when the error is made, so no formatting
+/// can show it. Messages for other keys may quote the rejected value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    key: Option<Box<str>>,
+    line: Option<usize>,
+    message: Option<Box<str>>,
+}
+
+/// What [`ConfigError`] says instead of the message for a secret key.
+const REDACTED: &str = "invalid value (not shown: the key holds a secret)";
+
+impl ConfigError {
+    /// The key the error is about, as a dotted path (`control.socket_path`,
+    /// `agent."odd key"`); `None` for an error of the whole document, such
+    /// as a syntax error or its size.
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// The line the error is on, from 1; `None` when no line applies (the
+    /// document's size).
+    pub fn line(&self) -> Option<usize> {
+        self.line
+    }
+
+    /// What is wrong; `None` for a secret key, whose error names the key
+    /// only.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// An error of the toml crate: its message and span, never its
+    /// `Display` form, which quotes the source line.
+    fn from_toml(
+        text: &str,
+        root: Option<&DeTable<'_>>,
+        error: &toml::de::Error,
+        secrets: &[&str],
+    ) -> Self {
+        let pos = error.span().map(|span| span.start);
+        let mut path = Vec::new();
+        if let (Some(root), Some(pos)) = (root, pos) {
+            locate(root, pos, &mut path);
+        }
+        Self::at(text, &path, pos, error.message(), secrets)
+    }
+
+    /// An error at `path` (empty: the whole document), at byte `pos` of
+    /// `text`.
+    fn at(
+        text: &str,
+        path: &[Segment],
+        pos: Option<usize>,
+        message: &str,
+        secrets: &[&str],
+    ) -> Self {
+        let line = pos.map(|pos| {
+            let before = text.as_bytes().get(..pos).unwrap_or(text.as_bytes());
+            before.iter().filter(|&&b| b == b'\n').count() + 1
+        });
+        let key = (!path.is_empty()).then(|| render_path(path));
+        let message = (!is_secret(path, secrets)).then(|| bounded(message, MESSAGE_MAX_BYTES));
+        Self { key, line, message }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self.message().unwrap_or(REDACTED);
+        match (self.line, self.key()) {
+            (Some(line), Some(key)) => write!(f, "line {line}, key `{key}`: {message}"),
+            (Some(line), None) => write!(f, "line {line}: {message}"),
+            (None, Some(key)) => write!(f, "key `{key}`: {message}"),
+            (None, None) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Finds the deepest key whose key or value covers byte `pos` and leaves
+/// its path in `path`. Depth is bounded by the parser's nesting limit.
+fn locate(table: &DeTable<'_>, pos: usize, path: &mut Vec<Segment>) -> bool {
+    for (key, value) in table.iter() {
+        path.push(Segment::Key(key.get_ref().to_string()));
+        if locate_value(value, pos, path) || covers(key.span(), pos) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn locate_value(value: &Spanned<DeValue<'_>>, pos: usize, path: &mut Vec<Segment>) -> bool {
+    // An error about a value itself points at its start. The first table
+    // of an array of tables starts there too: the error is the array's.
+    if value.span().start == pos {
+        return true;
+    }
+    let inside = match value.get_ref() {
+        DeValue::Table(table) => locate(table, pos, path),
+        DeValue::Array(items) => items.iter().enumerate().any(|(i, item)| {
+            path.push(Segment::Index(i));
+            let found = locate_value(item, pos, path);
+            if !found {
+                path.pop();
+            }
+            found
+        }),
+        _ => false,
+    };
+    inside || covers(value.span(), pos)
+}
+
+fn covers(span: Range<usize>, pos: usize) -> bool {
+    span.start <= pos && pos < span.end
+}
+
+/// Whether `path` is a secret key, inside one or a table holding one.
+fn is_secret(path: &[Segment], secrets: &[&str]) -> bool {
+    let keys: Vec<&str> = path
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Key(key) => Some(key.as_str()),
+            Segment::Index(_) => None,
+        })
+        .collect();
+    !keys.is_empty()
+        && secrets.iter().any(|secret| {
+            let secret: Vec<&str> = secret.split('.').collect();
+            let n = keys.len().min(secret.len());
+            keys[..n] == secret[..n]
+        })
+}
+
+/// The path in TOML's dotted form: bare keys as they are, other keys
+/// quoted with escapes, array indices as `[i]`.
+fn render_path(path: &[Segment]) -> Box<str> {
+    let mut out = String::new();
+    for segment in path {
+        match segment {
+            Segment::Key(key) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                let bare = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if bare {
+                    out.push_str(key);
+                } else {
+                    out.push('"');
+                    out.extend(key.chars().flat_map(char::escape_debug));
+                    out.push('"');
+                }
+            }
+            Segment::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+        if out.len() > NAME_MAX_BYTES {
+            break;
+        }
+    }
+    bounded(&out, NAME_MAX_BYTES)
+}
+
+/// `text` with control characters escaped, cut to at most `max` bytes
+/// (ending in `…` when cut).
+fn bounded(text: &str, max: usize) -> Box<str> {
+    const CUT: char = '…';
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if out.len() > max {
+        let mut end = max.saturating_sub(CUT.len_utf8());
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push(CUT);
+    }
+    out.into()
+}
+
+/// `[agent]`: the daemon as a whole.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    /// `state_dir`: the directory of the local store, updated rule packs
+    /// (v1) and the quarantine vault; root-only, the store enforces it
+    /// (crates/store, P1.4.5). Default `/var/lib/<name>`. Read when the
+    /// agent opens its store (P1.4.2, P1.6.1).
+    pub state_dir: AbsPath,
+    /// `log_level`: the least severe record the agent logs (P1.4.2).
+    /// Default `info`.
+    #[serde(deserialize_with = "log_level")]
+    pub log_level: LogLevel,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: AbsPath::known(concat!("/var/lib/", name!())),
+            log_level: LogLevel::default(),
+        }
+    }
+}
+
+/// `[pipeline]`: the event path from sensors to the engine (P1.4.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PipelineConfig {
+    /// `queue_capacity`: [`QueueCapacity`], in events. Default 16384.
+    pub queue_capacity: QueueCapacity,
+}
+
+/// `[control]`: the control socket (OVERVIEW.md, local IPC; P1.4.4).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlConfig {
+    /// `socket_path`: where the agent creates the socket (P1.4.4). Default
+    /// `/run/<name>/ctl.sock`.
+    pub socket_path: SocketPath,
+    /// `admin_group`: the group that owns the socket with root and may send
+    /// read-only requests (P1.4.4). Default `<name>`.
+    pub admin_group: GroupName,
+    /// `client_buffer_bytes`: [`ClientBufferBytes`]. Default 2 MiB.
+    pub client_buffer_bytes: ClientBufferBytes,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: SocketPath(AbsPath::known(concat!("/run/", name!(), "/ctl.sock"))),
+            admin_group: GroupName(Cow::Borrowed(name!())),
+            client_buffer_bytes: ClientBufferBytes::default(),
+        }
+    }
+}
+
+/// `[response]`: what the agent does about alerts (RESPONSE.md).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResponseConfig {
+    /// `mode`: the global response mode, `off`, `audit` or `protect`
+    /// (RESPONSE.md, modes). Default `audit` (ADR-0006). Read by the
+    /// response policy (P4.1.2) and reported by the agent.
+    #[serde(deserialize_with = "mode")]
+    pub mode: Mode,
+}
+
+/// `[rules]`: where detection content is loaded from (OVERVIEW.md,
+/// filesystem layout).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RulesConfig {
+    /// `packaged_dir`: rule packs shipped with the package, lowest
+    /// precedence. Default `/usr/share/<name>/rules`. Read by the rule
+    /// loader (P3.1.2).
+    pub packaged_dir: AbsPath,
+    /// `local_dir`: local rule overrides and allowlists, highest
+    /// precedence. Default `/etc/<name>/rules.d`. Read by the rule loader
+    /// (P3.1.2).
+    pub local_dir: AbsPath,
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            packaged_dir: AbsPath::known(concat!("/usr/share/", name!(), "/rules")),
+            local_dir: AbsPath::known(concat!("/etc/", name!(), "/rules.d")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The field names a type's derived `Deserialize` accepts, read from
+    /// the derive itself, so the list cannot drift from the type.
+    fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
+        #[derive(Debug)]
+        struct Fields(&'static [&'static str]);
+
+        impl fmt::Display for Fields {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{:?}", self.0)
+            }
+        }
+
+        impl std::error::Error for Fields {}
+
+        impl de::Error for Fields {
+            fn custom<M: fmt::Display>(_: M) -> Self {
+                Self(&[])
+            }
+        }
+
+        struct Probe;
+
+        impl<'de> Deserializer<'de> for Probe {
+            type Error = Fields;
+
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Fields> {
+                Err(Fields(&[]))
+            }
+
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Fields> {
+                Err(Fields(fields))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        let Err(Fields(fields)) = T::deserialize(Probe) else {
+            panic!("the probe never yields a value");
+        };
+        assert!(!fields.is_empty());
+        fields
+    }
+
+    /// Every section and its keys, from the types.
+    fn schema() -> Vec<(&'static str, &'static [&'static str])> {
+        let sections = [
+            ("agent", fields::<AgentConfig>()),
+            ("pipeline", fields::<PipelineConfig>()),
+            ("control", fields::<ControlConfig>()),
+            ("response", fields::<ResponseConfig>()),
+            ("rules", fields::<RulesConfig>()),
+        ];
+        let names: Vec<_> = sections.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, fields::<Config>(), "a section is missing here");
+        sections.to_vec()
+    }
+
+    fn parse_ok(text: &str) -> Config {
+        Config::from_toml_str(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+
+    fn parse_err(text: &str) -> ConfigError {
+        match Config::from_toml_str(text) {
+            Ok(config) => panic!("{text:?} parsed: {config:?}"),
+            Err(e) => e,
+        }
+    }
+
+    /// Checks an error's key, line and a part of its message.
+    fn check_err(text: &str, key: Option<&str>, line: usize, message: &str) {
+        let e = parse_err(text);
+        assert_eq!((e.key(), e.line()), (key, Some(line)), "{text:?}: {e}");
+        let text_form = e.to_string();
+        assert!(text_form.contains(message), "{text:?}: {text_form}");
+        assert!(
+            text_form.starts_with(&format!("line {line}")),
+            "{text_form}"
+        );
+    }
+
+    const ALL_SET: &str = r#"
+[agent]
+state_dir = "/srv/state"
+log_level = "debug"
+
+[pipeline]
+queue_capacity = 4_096
+
+[control]
+socket_path = "/run/am/ctl.sock"
+admin_group = "secops"
+client_buffer_bytes = 8388608
+
+[response]
+mode = "protect"
+
+[rules]
+packaged_dir = "/opt/am/rules"
+local_dir = "/etc/am/rules.d"
+"#;
+
+    #[test]
+    fn an_empty_document_is_the_defaults() {
+        for text in ["", "\n\n", "# only a comment\n", " \t\r\n"] {
+            assert_eq!(parse_ok(text), Config::default(), "{text:?}");
+        }
+        let sections: String = schema().iter().map(|(s, _)| format!("[{s}]\n")).collect();
+        assert_eq!(parse_ok(&sections), Config::default());
+    }
+
+    #[test]
+    fn every_key_is_read() {
+        let config = parse_ok(ALL_SET);
+        let agent = config.agent();
+        assert_eq!(agent.state_dir.as_str(), "/srv/state");
+        assert_eq!(agent.log_level, LogLevel::Debug);
+        assert_eq!(config.pipeline().queue_capacity.get(), 4096);
+        let control = config.control();
+        assert_eq!(control.socket_path.path().as_str(), "/run/am/ctl.sock");
+        assert_eq!(control.admin_group.as_str(), "secops");
+        assert_eq!(control.client_buffer_bytes.get(), 8 << 20);
+        assert_eq!(config.response().mode, Mode::Protect);
+        assert_eq!(config.rules().packaged_dir.as_str(), "/opt/am/rules");
+        assert_eq!(config.rules().local_dir.as_str(), "/etc/am/rules.d");
+
+        let lines: Vec<&str> = ALL_SET.lines().filter(|l| l.contains(" = ")).collect();
+        let keys: usize = schema().iter().map(|(_, keys)| keys.len()).sum();
+        assert_eq!(lines.len(), keys, "ALL_SET sets every key");
+        for line in lines {
+            let (section, _) = schema()
+                .into_iter()
+                .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
+                .unwrap();
+            let one = format!("[{section}]\n{line}\n");
+            assert_ne!(parse_ok(&one), Config::default(), "{one}");
+        }
+        for &level in LogLevel::ALL {
+            let config = parse_ok(&format!("[agent]\nlog_level = \"{level}\""));
+            assert_eq!(config.agent().log_level, level);
+        }
+        for &mode in Mode::ALL {
+            let config = parse_ok(&format!("[response]\nmode = \"{mode}\""));
+            assert_eq!(config.response().mode, mode);
+        }
+    }
+
+    #[test]
+    fn other_toml_forms_of_the_same_keys_are_read() {
+        let dotted = parse_ok("response.mode = \"off\"\nagent.log_level = 'warn'\n");
+        assert_eq!(dotted.response().mode, Mode::Off);
+        assert_eq!(dotted.agent().log_level, LogLevel::Warn);
+        let inline = parse_ok("pipeline = { queue_capacity = 0x800 }\n");
+        assert_eq!(inline.pipeline().queue_capacity.get(), 2048);
+    }
+
+    #[test]
+    fn unknown_keys_and_sections_name_the_key_and_line() {
+        check_err("bogus = 1\n", Some("bogus"), 1, "unknown field `bogus`");
+        check_err("\n\n[bogus]\n", Some("bogus"), 3, "unknown field `bogus`");
+        check_err(
+            "[agent]\n[agent.sub]\nx = 1\n",
+            Some("agent.sub"),
+            2,
+            "unknown field",
+        );
+        for (section, keys) in schema() {
+            let text = format!("# comment\n[{section}]\nbogus_key = 1\n");
+            let key = format!("{section}.bogus_key");
+            check_err(&text, Some(&key), 3, "unknown field `bogus_key`");
+            let message = parse_err(&text).to_string();
+            for key in keys {
+                assert!(message.contains(&format!("`{key}`")), "{message}");
+            }
+
+            let dotted = format!("\n{section}.bogus_key = true\n");
+            check_err(&dotted, Some(&key), 2, "unknown field `bogus_key`");
+            let inline = format!("{section} = {{ bogus_key = 1 }}\n");
+            check_err(&inline, Some(&key), 1, "unknown field `bogus_key`");
+            // A misspelling, the case the rule exists for.
+            let typo = format!("[{section}]\n{}x = 1\n", keys[0]);
+            check_err(
+                &typo,
+                Some(&format!("{section}.{}x", keys[0])),
+                2,
+                "unknown field",
+            );
+        }
+        check_err("[Agent]\n", Some("Agent"), 1, "unknown field `Agent`");
+        check_err(
+            "[agent]\n\"state dir\\u001b\" = 1\n",
+            Some("agent.\"state dir\\u{1b}\""),
+            2,
+            "unknown field",
+        );
+        let e = parse_err("[agent]\n\"\\u001b[2J\" = 1\n");
+        assert!(!e.to_string().chars().any(char::is_control), "{e}");
+    }
+
+    #[test]
+    fn wrong_types_are_errors_that_name_the_key() {
+        for (text, key, message) in [
+            (
+                "[agent]\nstate_dir = 5",
+                "agent.state_dir",
+                "expected an absolute path",
+            ),
+            (
+                "[agent]\nstate_dir = [\"/x\"]",
+                "agent.state_dir",
+                "expected an absolute path",
+            ),
+            (
+                "[agent]\nlog_level = true",
+                "agent.log_level",
+                "expected one of `error`",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = \"4096\"",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = 4096.0",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = true",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[control]\nsocket_path = {}",
+                "control.socket_path",
+                "an absolute path",
+            ),
+            (
+                "[control]\nadmin_group = 0",
+                "control.admin_group",
+                "expected a group name",
+            ),
+            (
+                "[control]\nclient_buffer_bytes = 1979-05-27",
+                "control.client_buffer_bytes",
+                "an integer",
+            ),
+            (
+                "[response]\nmode = 1",
+                "response.mode",
+                "expected one of `off`, `audit`, `protect`",
+            ),
+            (
+                "[rules]\nlocal_dir = false",
+                "rules.local_dir",
+                "an absolute path",
+            ),
+            (
+                "[pipeline]\nqueue_capacity = 99999999999999999999",
+                "pipeline.queue_capacity",
+                "an integer",
+            ),
+        ] {
+            check_err(
+                text,
+                Some(key),
+                if text.contains('\n') { 2 } else { 1 },
+                message,
+            );
+        }
+        check_err(
+            "[agent]\nlog_level = \"yes\"",
+            Some("agent.log_level"),
+            2,
+            "unknown name",
+        );
+        for (section, _) in schema() {
+            for value in ["1", "\"x\"", "[]", "[\"/x\", \"info\"]"] {
+                let text = format!("{section} = {value}");
+                check_err(&text, Some(section), 1, "expected a table");
+            }
+            let text = format!("[[{section}]]\n");
+            check_err(&text, Some(section), 1, "expected a table");
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_and_syntax_errors_name_the_line() {
+        check_err(
+            "[agent]\nlog_level = \"info\"\nlog_level = \"warn\"\n",
+            None,
+            3,
+            "duplicate key",
+        );
+        check_err("[agent]\n\n[agent]\n", None, 3, "duplicate key");
+        check_err(
+            "agent.log_level = \"info\"\n[agent]\nlog_level = \"warn\"\n",
+            None,
+            2,
+            "",
+        );
+        check_err("[agent\n", None, 1, "");
+        check_err("\n[agent]\nlog_level = \"info\n", None, 3, "");
+        check_err("[response]\nmode = audit\n", None, 2, "");
+    }
+
+    #[test]
+    fn the_size_limit_is_checked_before_parsing() {
+        let fits = format!("#{}", " ".repeat(CONFIG_MAX_BYTES - 1));
+        assert_eq!(parse_ok(&fits), Config::default());
+        let over = format!("{fits} ");
+        let e = parse_err(&over);
+        assert_eq!((e.key(), e.line()), (None, None));
+        assert_eq!(e.to_string(), "larger than 65536 bytes");
+        let garbage = "[[[\u{0}".repeat(1 << 18);
+        assert_eq!(parse_err(&garbage), e);
+    }
+
+    /// A stand-in for a section with a secret key (outputs arrive with
+    /// P5.2.x), parsed by the same function as [`Config`].
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Secrets {
+        #[serde(default)]
+        outputs: Option<Outputs>,
+        #[serde(default)]
+        public: Option<u32>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Outputs {
+        url: u32,
+        #[serde(default)]
+        name: Option<u32>,
+    }
+
+    #[test]
+    fn errors_never_show_the_value_of_a_secret_key() {
+        const SECRET: &str = "https://hooks.example.com/T0KEN-s3cr3t";
+        let secrets = ["outputs.url"];
+        let err = |text: &str| parse::<Secrets>(text, &secrets).unwrap_err();
+        let (ok, _) =
+            parse::<Secrets>("public = 3\n[outputs]\nurl = 1\nname = 2\n", &secrets).unwrap();
+        let outputs = ok.outputs.unwrap();
+        assert_eq!(
+            (ok.public, outputs.url, outputs.name),
+            (Some(3), 1, Some(2))
+        );
+        for (text, key, line) in [
+            (format!("[outputs]\nurl = \"{SECRET}\"\n"), "outputs.url", 2),
+            (format!("outputs.url = '{SECRET}'\n"), "outputs.url", 1),
+            (
+                format!("outputs = {{ url = [\"{SECRET}\"] }}\n"),
+                "outputs.url",
+                1,
+            ),
+            (format!("outputs = \"{SECRET}\"\n"), "outputs", 1),
+            (
+                format!("[outputs]\nurl = {{ x = \"{SECRET}\" }}\n"),
+                "outputs.url",
+                2,
+            ),
+        ] {
+            let e = err(&text);
+            assert_eq!(
+                (e.key(), e.line(), e.message()),
+                (Some(key), Some(line), None),
+                "{text}"
+            );
+            assert_eq!(
+                e.to_string(),
+                format!("line {line}, key `{key}`: {REDACTED}")
+            );
+        }
+        // Syntax errors name the line and the grammar, never the input.
+        for text in [
+            format!("[outputs]\nurl = \"{SECRET}\\q\"\n"),
+            format!("[outputs]\nurl = \"{SECRET}\n"),
+            format!("[outputs]\nurl = {SECRET}\n"),
+        ] {
+            let e = err(&text);
+            assert_eq!((e.key(), e.line()), (None, Some(2)), "{text}");
+            assert!(!e.to_string().contains("T0KEN"), "{e}");
+        }
+        // Keys next to a secret are not secret: their errors keep the
+        // message, so the redaction above is what hides the value.
+        let e = err(&format!("public = \"{SECRET}\"\n"));
+        assert!(e.to_string().contains("T0KEN"), "{e}");
+        let e = err(&format!("[outputs]\nurl = 1\nname = \"{SECRET}\"\n"));
+        assert!(e.to_string().contains("T0KEN"), "{e}");
+        let e = parse::<Secrets>(&format!("[outputs]\nurl = \"{SECRET}\"\n"), &[]).unwrap_err();
+        assert!(e.to_string().contains("T0KEN"), "{e}");
+    }
+
+    #[test]
+    fn error_text_is_bounded() {
+        let long_key = "k".repeat(10_000);
+        let e = parse_err(&format!("[agent]\n{long_key} = 1\n"));
+        assert!(e.key().unwrap().len() <= NAME_MAX_BYTES, "{e}");
+        assert!(e.key().unwrap().ends_with('…'));
+        assert!(e.message().unwrap().len() <= MESSAGE_MAX_BYTES, "{e}");
+        let long_value = "v".repeat(60_000);
+        let e = parse_err(&format!("[pipeline]\nqueue_capacity = \"{long_value}\"\n"));
+        assert!(e.message().unwrap().len() <= MESSAGE_MAX_BYTES, "{e}");
+        assert_eq!(bounded("abc", 3).as_ref(), "abc");
+        assert_eq!(bounded("abcd", 3).as_ref(), "…");
+        assert_eq!(bounded("abcdé", 6).as_ref(), "abcdé");
+        assert_eq!(bounded("abcdéf", 6).as_ref(), "abc…");
+        assert_eq!(bounded("a\nb", 10).as_ref(), "a\\nb");
+    }
+
+    #[test]
+    fn defaults_are_the_documented_values_and_valid() {
+        let config = Config::default();
+        let agent = config.agent();
+        assert_eq!(agent.state_dir.as_str(), "/var/lib/antimalware");
+        assert_eq!(agent.log_level, LogLevel::Info);
+        assert_eq!(config.pipeline().queue_capacity.get(), 16384);
+        let control = config.control();
+        assert_eq!(
+            control.socket_path.path().as_str(),
+            "/run/antimalware/ctl.sock"
+        );
+        assert_eq!(control.admin_group.as_str(), "antimalware");
+        assert_eq!(control.client_buffer_bytes.get(), 2 * 1024 * 1024);
+        assert_eq!(config.response().mode, Mode::Audit);
+        let rules = config.rules();
+        assert_eq!(rules.packaged_dir.as_str(), "/usr/share/antimalware/rules");
+        assert_eq!(rules.local_dir.as_str(), "/etc/antimalware/rules.d");
+        assert_eq!(CONFIG_PATH, "/etc/antimalware/agent.toml");
+
+        for path in [
+            &agent.state_dir,
+            control.socket_path.path(),
+            &rules.packaged_dir,
+            &rules.local_dir,
+        ] {
+            assert_eq!(AbsPath::new(path.as_str()).as_ref(), Ok(path));
+        }
+        let socket = control.socket_path.path().as_str();
+        assert_eq!(SocketPath::new(socket).as_ref(), Ok(&control.socket_path));
+        let group = control.admin_group.as_str();
+        assert_eq!(GroupName::new(group).as_ref(), Ok(&control.admin_group));
+    }
+
+    #[test]
+    fn log_levels_have_the_documented_names() {
+        let names: Vec<_> = LogLevel::ALL.iter().map(|l| l.as_str()).collect();
+        assert_eq!(names, ["error", "warn", "info", "debug", "trace"]);
+        assert_eq!(LogLevel::default(), LogLevel::Info);
+    }
+
+    #[test]
+    fn paths_follow_the_rules() {
+        let max = "/".repeat(AbsPath::MAX_BYTES);
+        for good in [
+            "/",
+            "/var/lib/x",
+            "/a/./b",
+            "/a//b/",
+            "/a/..b/c..",
+            max.as_str(),
+        ] {
+            assert_eq!(
+                AbsPath::new(good).map(|p| p.to_string()),
+                Ok(good.to_owned())
+            );
+        }
+        let long = "/".repeat(AbsPath::MAX_BYTES + 1);
+        for (bad, err) in [
+            ("", ValueError::Empty),
+            ("var/lib/x", ValueError::Relative),
+            ("./x", ValueError::Relative),
+            ("~/x", ValueError::Relative),
+            ("/var/../etc", ValueError::ParentComponent),
+            ("/..", ValueError::ParentComponent),
+            ("/var/lib/..", ValueError::ParentComponent),
+            ("/var\0/x", ValueError::ControlCharacter),
+            ("/var/x\n", ValueError::ControlCharacter),
+            ("/var/\u{1b}[31m", ValueError::ControlCharacter),
+            (long.as_str(), ValueError::TooLong { max: 4095 }),
+        ] {
+            assert_eq!(AbsPath::new(bad), Err(err), "{bad:?}");
+        }
+        let socket = format!("/{}", "s".repeat(SOCKET_PATH_MAX_BYTES - 1));
+        assert!(SocketPath::new(&socket).is_ok());
+        assert_eq!(
+            SocketPath::new(&format!("{socket}s")),
+            Err(ValueError::TooLong { max: 107 })
+        );
+        assert_eq!(SocketPath::new("run/x.sock"), Err(ValueError::Relative));
+    }
+
+    #[test]
+    fn group_names_follow_the_rules() {
+        let max = "g".repeat(GROUP_NAME_MAX_BYTES);
+        for good in ["wheel", "_admin", "Adm-1.x_y", "a", max.as_str()] {
+            assert_eq!(
+                GroupName::new(good).map(|g| g.to_string()),
+                Ok(good.to_owned())
+            );
+        }
+        assert_eq!(GroupName::new(""), Err(ValueError::Empty));
+        let long = "g".repeat(GROUP_NAME_MAX_BYTES + 1);
+        for bad in [
+            "1000",
+            "-g",
+            ".x",
+            "a b",
+            "a:b",
+            "a/b",
+            "é",
+            "a\0",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                GroupName::new(bad),
+                Err(ValueError::InvalidGroupName),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ranged_integers_check_their_bounds() {
+        assert_eq!(QueueCapacity::new(1024).map(QueueCapacity::get), Ok(1024));
+        assert_eq!(
+            QueueCapacity::new(262_144).map(QueueCapacity::get),
+            Ok(262_144)
+        );
+        let range = ValueError::OutOfRange {
+            min: 1024,
+            max: 262_144,
+        };
+        assert_eq!(QueueCapacity::new(1023), Err(range));
+        assert_eq!(QueueCapacity::new(262_145), Err(range));
+        assert_eq!(QueueCapacity::default(), QueueCapacity::DEFAULT);
+        assert!(ClientBufferBytes::new(1 << 20).is_ok());
+        assert!(ClientBufferBytes::new(16 << 20).is_ok());
+        assert!(ClientBufferBytes::new((1 << 20) - 1).is_err());
+        assert!(ClientBufferBytes::new((16 << 20) + 1).is_err());
+        assert_eq!(
+            u64::from(ClientBufferBytes::MIN),
+            crate::limits::LINE_MAX_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn integers_are_checked_at_their_bounds() {
+        for (section, key, min, max) in [
+            ("pipeline", "queue_capacity", 1024_i64, 262_144_i64),
+            ("control", "client_buffer_bytes", 1 << 20, 16 << 20),
+        ] {
+            let text = |value: i64| format!("[{section}]\n{key} = {value}\n");
+            let path = format!("{section}.{key}");
+            for good in [min, min + 1, max - 1, max] {
+                parse_ok(&text(good));
+            }
+            let range = format!("out of range: expected {min} to {max}");
+            for bad in [min - 1, max + 1, 0, i64::MAX] {
+                check_err(&text(bad), Some(&path), 2, &range);
+            }
+            for negative in [-1, i64::MIN] {
+                check_err(&text(negative), Some(&path), 2, "must not be negative");
+            }
+        }
+        let config = parse_ok(
+            "[pipeline]\nqueue_capacity = 262144\n[control]\nclient_buffer_bytes = 1048576\n",
+        );
+        assert_eq!(
+            config.pipeline().queue_capacity,
+            QueueCapacity::new(262_144).unwrap()
+        );
+        assert_eq!(config.control().client_buffer_bytes.get(), 1 << 20);
+    }
+
+    #[test]
+    fn paths_are_checked_in_every_path_key() {
+        for (section, key, max) in [
+            ("agent", "state_dir", AbsPath::MAX_BYTES),
+            ("control", "socket_path", SOCKET_PATH_MAX_BYTES),
+            ("rules", "packaged_dir", AbsPath::MAX_BYTES),
+            ("rules", "local_dir", AbsPath::MAX_BYTES),
+        ] {
+            let text = |value: &str| format!("[{section}]\n{key} = \"{value}\"\n");
+            let path = format!("{section}.{key}");
+            let longest = format!("/x/{}", "a".repeat(max - 3));
+            parse_ok(&text(&longest));
+            parse_ok(&text("/srv/other/./place/"));
+            let too_long = format!("{longest}a");
+            for (value, message) in [
+                ("", "must not be empty"),
+                ("relative/path", "must be an absolute path"),
+                ("./x", "must be an absolute path"),
+                ("/srv/../etc/shadow", "must not contain a `..` component"),
+                ("/srv/x/..", "must not contain a `..` component"),
+                ("/srv/x\\u0000y", "must not contain control characters"),
+                ("/srv/x\\ny", "must not contain control characters"),
+                (too_long.as_str(), &format!("longer than {max} bytes")),
+            ] {
+                check_err(&text(value), Some(&path), 2, message);
+            }
+        }
+    }
+
+    #[test]
+    fn the_admin_group_is_checked() {
+        let text = |value: &str| format!("[control]\nadmin_group = \"{value}\"\n");
+        let longest = "g".repeat(GROUP_NAME_MAX_BYTES);
+        let config = parse_ok(&text(&longest));
+        assert_eq!(config.control().admin_group.as_str(), longest);
+        let too_long = format!("{longest}g");
+        check_err(
+            &text(""),
+            Some("control.admin_group"),
+            2,
+            "must not be empty",
+        );
+        for bad in [
+            too_long.as_str(),
+            "0",
+            "-wheel",
+            "wheel adm",
+            "wh:eel",
+            "wheel\\n",
+        ] {
+            check_err(
+                &text(bad),
+                Some("control.admin_group"),
+                2,
+                "not a group name",
+            );
+        }
+    }
+
+    #[test]
+    fn paths_with_different_owners_must_not_overlap() {
+        for (text, key, line, other) in [
+            (
+                "[agent]\nstate_dir = \"/etc/antimalware\"",
+                "agent.state_dir",
+                2,
+                "rules.local_dir",
+            ),
+            (
+                "[agent]\nstate_dir = \"/\"",
+                "agent.state_dir",
+                2,
+                "control.socket_path",
+            ),
+            (
+                "[rules]\nlocal_dir = \"/var/lib/antimalware/rules\"",
+                "rules.local_dir",
+                2,
+                "agent.state_dir",
+            ),
+            (
+                "[control]\nsocket_path = \"/var/lib/antimalware/ctl.sock\"",
+                "control.socket_path",
+                2,
+                "agent.state_dir",
+            ),
+            (
+                "[rules]\nlocal_dir = \"/usr/share/antimalware/rules/\"",
+                "rules.local_dir",
+                2,
+                "rules.packaged_dir",
+            ),
+            (
+                "[agent]\nstate_dir = \"/srv/x\"\n[rules]\npackaged_dir = \"/srv/./x\"",
+                "rules.packaged_dir",
+                4,
+                "agent.state_dir",
+            ),
+            (
+                "[rules]\npackaged_dir = \"/srv/x/y\"\n[agent]\nstate_dir = \"/srv/x\"",
+                "rules.packaged_dir",
+                2,
+                "agent.state_dir",
+            ),
+        ] {
+            check_err(text, Some(key), line, &format!("`{other}`"));
+        }
+        // Components, not text: a common text prefix is no overlap.
+        parse_ok("[agent]\nstate_dir = \"/var/lib/antimalware2\"");
+        parse_ok("[control]\nsocket_path = \"/var/lib/antimalware.sock\"");
+        assert_eq!(Config::default().overlap(), None);
+        assert_eq!(parse_ok(ALL_SET).overlap(), None);
+    }
+
+    /// Parses `text` within a time bound and checks the error is small.
+    fn hostile(text: &str) {
+        let start = std::time::Instant::now();
+        let result = Config::from_toml_str(text);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        if let Err(e) = result {
+            assert!(e.to_string().len() < 1024, "{e}");
+            assert!(!e.to_string().chars().any(char::is_control), "{e}");
+        }
+    }
+
+    #[test]
+    fn hostile_documents_return_errors_quickly() {
+        let fill = |unit: &str| unit.repeat(CONFIG_MAX_BYTES / unit.len() - 16);
+        let documents = [
+            format!("a = {}", fill("[")),
+            format!("a = {}", fill("{a=")),
+            format!("[agent]\nstate_dir = {}", fill("[")),
+            format!("{}a = 1", fill("a.")),
+            format!("[{}a]", fill("a.")),
+            format!("[[{}a]]", fill("a.")),
+            fill("[[x]]\n"),
+            fill("[agent]\n"),
+            fill("\"\\u0000\" = 1\n"),
+            format!("[agent]\nstate_dir = \"/{}\"", fill("a")),
+            format!("[agent]\nstate_dir = \"\"\"{}\"\"\"", fill("\\n")),
+            format!("[agent]\n{}", fill("k = 1\n")),
+            format!("{}{}", "a = [".repeat(70), "]".repeat(70)),
+            format!(
+                "[agent]\nstate_dir = {}{}",
+                "{a = ".repeat(70),
+                "}".repeat(70)
+            ),
+            format!("{}\n", "x".repeat(CONFIG_MAX_BYTES)),
+            "\u{feff}[agent]\n".to_owned(),
+            "\u{0}".to_owned(),
+            "\r".to_owned(),
+            "[agent]\r\nlog_level = \"info\"\r\n".to_owned(),
+        ];
+        for text in &documents {
+            hostile(text);
+        }
+        // Pseudo-random text from a fixed seed: ASCII, TOML punctuation and
+        // other Unicode.
+        let alphabet: Vec<char> = "[]{}=.,\"'#\n \\abc019_-+:tfe\u{7f}\u{1b}é\u{2028}\u{10ffff}"
+            .chars()
+            .collect();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..64 {
+            let text: String = (0..4096)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    alphabet[usize::try_from(seed % alphabet.len() as u64).unwrap()]
+                })
+                .collect();
+            hostile(&text);
+        }
+        let mib = "\u{1b}[\"{".repeat(1 << 18);
+        assert_eq!(parse_err(&mib).to_string(), "larger than 65536 bytes");
+    }
+
+    /// The default configuration file the packages install.
+    const PACKAGED: &str = include_str!("../../../packaging/agent.toml");
+
+    /// The packaged file's sections and commented-out keys, in file order,
+    /// after checking that every line has one of the allowed forms.
+    fn packaged_keys() -> Vec<(String, String)> {
+        let mut section = String::new();
+        let mut keys = Vec::new();
+        let mut comment_before = false;
+        for (n, line) in PACKAGED.lines().enumerate() {
+            let n = n + 1;
+            if line.is_empty() || line == "#" || line.starts_with("# ") {
+                comment_before = line.starts_with("# ");
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = name.to_owned();
+            } else if let Some((key, _)) = line.strip_prefix('#').and_then(|l| l.split_once(" = "))
+            {
+                assert!(!section.is_empty(), "line {n}: key before any section");
+                assert!(comment_before, "line {n}: key without a comment line");
+                keys.push((section.clone(), key.to_owned()));
+            } else {
+                panic!("line {n}: not a comment, a section or a commented-out key: {line:?}");
+            }
+            comment_before = false;
+        }
+        keys
+    }
+
+    #[test]
+    fn the_packaged_file_is_the_defaults() {
+        assert!(PACKAGED.len() <= CONFIG_MAX_BYTES);
+        assert_eq!(parse_ok(PACKAGED), Config::default());
+        // Every value shown is the default.
+        let uncommented: String = PACKAGED
+            .lines()
+            .map(|line| match line.strip_prefix('#') {
+                Some(rest) if rest.starts_with(|c: char| c.is_ascii_lowercase()) => rest,
+                _ => line,
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(uncommented, PACKAGED);
+        assert_eq!(parse_ok(&uncommented), Config::default(), "{uncommented}");
+    }
+
+    #[test]
+    fn the_packaged_file_lists_every_key_in_order() {
+        let documented = packaged_keys();
+        let known: Vec<(String, String)> = schema()
+            .into_iter()
+            .flat_map(|(section, keys)| {
+                keys.iter()
+                    .map(move |k| (section.to_owned(), (*k).to_owned()))
+            })
+            .collect();
+        assert_eq!(documented, known);
+        let headers: Vec<&str> = PACKAGED
+            .lines()
+            .filter_map(|l| l.strip_prefix('[').and_then(|l| l.strip_suffix(']')))
+            .collect();
+        let sections: Vec<&str> = schema().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(headers, sections);
+    }
+}

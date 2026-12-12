@@ -137,9 +137,18 @@
 //! without recursion and stops typed nesting at 128 levels. Bodies the agent sends ignore unknown fields, as
 //! events do. Text in responses comes from the monitored system: a client
 //! must escape control characters before it prints any of it to a terminal.
+//!
+//! # Configuration
+//!
+//! [`Config`] is `agent.toml`: TOML, one section per component, every key
+//! with a default, unknown keys an error. [`Config::from_toml_str`] parses
+//! and validates the text; reading the file is the agent's job. The
+//! module docs of `config.rs` give the conventions every key follows and
+//! what a reader of the file must check.
 #![warn(missing_docs)]
 
 mod bounded;
+mod config;
 mod control;
 mod error;
 mod event;
@@ -156,6 +165,11 @@ mod time;
 mod wire;
 
 pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
+pub use config::{
+    AbsPath, AgentConfig, CONFIG_PATH, ClientBufferBytes, Config, ConfigError, ControlConfig,
+    GroupName, LogLevel, NAME, PipelineConfig, QueueCapacity, ResponseConfig, RulesConfig,
+    SocketPath, ValueError,
+};
 pub use control::{
     AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,
     End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter, Lost, PageSize,

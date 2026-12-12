@@ -149,39 +149,35 @@ expected-alert test.
   - `system`: alert unless the change happened inside a package-manager
     transaction (then log as `info` with the package name).
   - `custom`: user-defined paths and severities.
-- Watchlist entries can name expected writers (for example NetworkManager,
-  `systemd-resolved` and DHCP clients for `/etc/resolv.conf`); changes by them
-  are logged at `info`, changes by anything else alert.
-- Default sensitive watchlist (`rules/fim/`, per distro where needed):
-  - SSH: `~/.ssh/authorized_keys*`, `~/.ssh/config`, `/etc/ssh/sshd_config`,
-    `/etc/ssh/sshd_config.d/`
-  - Accounts & privileges: `/etc/passwd`, `/etc/shadow`, `/etc/group`,
-    `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d/`, polkit rules
-    (`/etc/polkit-1/`, `/usr/share/polkit-1/rules.d/`)
-  - Auth stack: `/etc/pam.d/`, PAM module directories
-  - Environment & loader: `/etc/environment`, `/etc/ld.so.preload`,
-    `/etc/ld.so.conf`, `/etc/ld.so.conf.d/`
-  - PATH & user bins: `~/.local/bin/`, `/usr/local/bin/`, `/usr/local/sbin/`
-  - Scheduled jobs & maintenance: `/etc/crontab`, `/etc/cron.*/`,
-    `/var/spool/cron/`, `/etc/anacrontab`, at spool, `/etc/logrotate.d/`
-  - Services & login banners: `/etc/systemd/system/`, systemd generators,
-    `~/.config/systemd/user/`,
-    `/etc/init.d/`, `/etc/rc.local`, `/etc/update-motd.d/`
-  - Shell startup: `/etc/profile`, `/etc/profile.d/`, `/etc/bash.bashrc`,
-    `~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.zshrc`
-  - Desktop autostart: `~/.config/autostart/`, `/etc/xdg/autostart/`
-  - Kernel & boot config: `/etc/modules`, `/etc/modules-load.d/`,
-    `/etc/modprobe.d/`, `/etc/default/grub`, `/etc/sysctl.conf`,
-    `/etc/sysctl.d/`
-  - Devices: `/etc/udev/rules.d/`
-  - Name resolution: `/etc/hosts`, `/etc/nsswitch.conf`; `/etc/resolv.conf`
-    with expected writers
-  - Package sources & hooks: `/etc/apt/sources.list*`, `/etc/apt/apt.conf.d/`,
-    `/etc/yum.repos.d/`, `/etc/dnf/plugins/`
-  - The agent's own binary, config, rules and state
-- Default `system` watchlist: package-managed files in `/usr/bin`,
-  `/usr/sbin`, `/usr/lib` (including `/usr/lib/systemd/system/`),
-  `/lib/modules/`, `/boot/`.
+- Watchlist entries can name expected writers (for example NetworkManager
+  and `systemd-resolved` for `/etc/resolv.conf`); changes by them are
+  logged at `info`, changes by anything else alert. A writer is identified
+  by its executable path and binary provenance, never by its name.
+- Watchlists: YAML in `rules/fim/`, format in
+  [FIM-WATCHLISTS.md](FIM-WATCHLISTS.md) (entries, path patterns, ownership,
+  writers, watch roots, local overrides, limits). One list serves every
+  distribution: a missing path is watched for its creation. Paths per
+  distribution family:
+  [../research/2026-12-12-fim-paths-by-distribution.md](../research/2026-12-12-fim-paths-by-distribution.md).
+- Default `sensitive` list (`rules/fim/sensitive.yaml`), by family:
+  SSH keys, client and server configuration and login scripts; accounts,
+  sudo and polkit; PAM configuration and modules; NSS, `/etc/hosts` and
+  `/etc/resolv.conf`; `/etc/environment`, `environment.d` and the
+  dynamic loader's configuration, preload and cache; `~/.local/bin`,
+  `~/bin`, `/usr/local/bin` and `/usr/local/sbin`; cron, anacron, at and logrotate;
+  systemd units, generators and manager configuration (system and user);
+  SysV init and `rc.local`; `/etc/update-motd.d/`; shell startup files;
+  XDG autostart; kernel module, sysctl, GRUB, kernel-install and initramfs
+  configuration; udev rules; APT, dpkg, DNF/YUM, pacman and zypper sources,
+  keys and hooks. The file lists every path.
+- Default `system` list (`rules/fim/system.yaml`): the package-managed
+  trees `/usr/bin`, `/usr/sbin`, `/usr/lib` (including
+  `/usr/lib/systemd/system/` and the kernel modules in
+  `/usr/lib/modules/`), `/usr/lib64`, `/usr/libexec`, `/boot/` and
+  `/efi/`; `/bin`, `/sbin`, `/lib` and `/lib64` are the merged-`/usr`
+  links, or the real trees on a host without merged `/usr`.
+- The agent's own binary, configuration, rules and state: a built-in
+  `sensitive` list the agent adds itself (FIM-WATCHLISTS.md section 10).
 
 ## Content scanning and updates
 

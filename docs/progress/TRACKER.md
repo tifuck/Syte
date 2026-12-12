@@ -81,17 +81,20 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P1.4 Agent daemon skeleton
 
-- [~] P1.4.1 TOML config: defaults, validation, unknown-key errors. Needs: P0.2.1. → [task](tasks/P1.4.1.md)
-- [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Implements `EventSink` over its queues and drives `Sensor` (P1.2.4): decides stop latency, sensor restart, where events are stamped, and how queue evictions are counted per sensor. Needs: P1.2.4.
+- [x] P1.4.1 TOML config: defaults, validation, unknown-key errors. → [task](tasks/P1.4.1.md) (done 2026-12-12)
+- [x] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Implements `EventSink` over its queues and drives `Sensor` (P1.2.4): decides stop latency, sensor restart, where events are stamped, and how queue evictions are counted per sensor. → [task](tasks/P1.4.2.md) (done 2026-12-12)
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Also reports or refuses a start outside the initial time namespace, where process keys stop matching (from P1.3.3). Needs: P1.1.2.
-- [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Follows the P1.2.3 protocol decisions (OVERVIEW.md, local IPC); maps the store's alert sequence to the opaque list cursor (the protocol lists oldest first, the store newest first); escapes control characters when `ctl` prints text. Needs: P1.2.3, P1.4.2.
+- [~] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Follows the P1.2.3 protocol decisions (OVERVIEW.md, local IPC); maps the store's alert sequence to the opaque list cursor (the protocol lists oldest first, the store newest first); escapes control characters when `ctl` prints text. From P1.4.2: builds `status` from `PipelineStats::snapshot()`, attaches the events tap as a non-blocking `Consumer`; decides the agent's I/O model (threads or an async runtime) in an ADR. Needs: P1.2.3, P1.4.2. → [task](tasks/P1.4.4.md)
 - [x] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. → [task](tasks/P1.4.5.md) (done 2026-12-12)
-- [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. Needs: P1.4.1, P1.4.4.
+- [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. States per key whether a change applies on reload or needs a restart (left open by P1.4.1). From P1.4.2: aligns the config-owner rule (the agent accepts its effective uid or root; the config docs say root only) and replaces the SIGHUP log line. Needs: P1.4.1, P1.4.4.
 - [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Decides the slow-subscriber policy: drop items and send `lost`, or end the stream with `too_slow` (both defined in P1.2.3). Needs: P1.4.4.
+- [ ] P1.4.8 Byte budget for the event queue: a size estimate per event in `crates/common` and a byte bound next to the event-count bound in the agent queue, so a flood of maximal events cannot exceed the memory budget (found in P1.4.2: the queue is bounded by count only; slots alone reach 368 MiB at the maximum capacity). Needs: P1.4.2, P1.5.2.
 
 ### P1.5 Measurement
 
-- [ ] P1.5.1 Overhead benchmark harness (exec, file, connection storm generators); exec and pipeline baseline in a research note (file and network baselines follow their sensors; full pass in P6.4.1). Needs: P1.3.1, P1.4.2.
+- [ ] P1.5.1 Overhead benchmark harness (exec, file, connection storm generators); exec and pipeline baseline in a research note (file and network baselines follow their sensors; full pass in P6.4.1). From P1.4.2: measure queue throughput; a batched pop may be needed. Needs: P1.3.1, P1.4.2.
+- [~] P1.5.2 Test adequacy audit of merged crates (`common`, `store`, `sensor-linux`): mutation testing, review of what the tests assert, missing tests added for surviving mutants that matter; research note with the mutation scores and the method, so later crates get the same pass before their phase ends (owner request 2026-12-12). Needs: P1.2.4, P1.4.5, P1.3.5. → [task](tasks/P1.5.2.md)
+- [ ] P1.5.3 Test adequacy audit of `engine` and `agent`, same method as P1.5.2. Needs: P1.5.2, P3.1.2, P1.4.2.
 
 ### P1.6 First alert end to end
 
@@ -101,9 +104,9 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P2.1 File sensor
 
-- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). RULES.md B.2: file-capability presence for `file.has_caps`. Needs: P1.4.2, P1.4.3.
+- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). RULES.md B.2: file-capability presence for `file.has_caps`. From P2.1.3: derive watch roots per FIM-WATCHLISTS.md section 8, choose and measure mark types, confirm the mount-mark and mark-limit facts the spec marks unverified. Needs: P1.4.2, P1.4.3.
 - [ ] P2.1.2 Attribute file events to process keys. Needs: P2.1.1, P1.3.4.
-- [ ] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). Needs: P1.4.1.
+- [x] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). → [task](tasks/P2.1.3.md) (done 2026-12-12)
 - [ ] P2.1.4 Sensitive file reads filtered in kernel by eBPF on file open, matched by dentry and parent-directory inode (not the caller's path string) and refreshed when watched files are replaced by rename: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history, and cross-process `/proc/<pid>/mem`. Decide whether `/proc/<pid>/mem` opens carry the open mode (write means injection; from P1.2.2). Needs: P1.1.2.
 - [-] P2.1.5 Kernel-level clean-file skip cache in eBPF. (dropped: fanotify ignore marks already clear on modify; replaced by P2.1.6)
 - [ ] P2.1.6 Clean-file cache via ignore marks on the fanotify permission group: per-file ignore mask without `FAN_MARK_IGNORED_SURV_MODIFY` (the kernel clears it on modify), `FAN_MARK_EVICTABLE` when the probe finds it, otherwise a bounded set with oldest-first removal; flush on rule update. Needs: P2.1.7, P1.4.3.
@@ -141,13 +144,13 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). → [task](tasks/P3.1.1.md) (done 2026-12-12)
 - [~] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1. → [task](tasks/P3.1.2.md)
-- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. Needs: P3.1.2, P1.3.4.
+- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
 
 ### P3.2 Alerts
 
-- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. Needs: P1.4.5.
+- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. Needs: P1.4.5.
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
 - [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). Needs: P3.2.1.
 
@@ -162,9 +165,9 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.4 Integrity
 
-- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). Needs: P2.1.2, P2.1.3, P1.4.5.
+- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). From P2.1.3: write the watchlist parser on the rule parser's YAML reader (codes F001 and up), the ownership table, writer check and built-in `agent` list; turn the `rules/fim/README.md` checks into tests; the baseline needs a symlink's target text, which SCHEMA.md lacks; settle the open points of FIM-WATCHLISTS.md section 15. Needs: P2.1.2, P2.1.3, P1.4.5.
 - [ ] P3.4.2 Metadata-first scheduled verification (compare size, mode, owner, mtime, ctime; hash only on change); classes sensitive, system, custom. Needs: P3.4.1.
-- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. RULES.md B.2: expose `process.pkg_transaction` per process, not only to FIM. Needs: P3.4.1.
+- [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. RULES.md B.2: expose `process.pkg_transaction` per process, not only to FIM. From P2.1.3: expose the package manager's executable path so the provenance check applies to transaction downgrades. Needs: P3.4.1.
 
 ### P3.5 Rule pack v1 (catalog in DETECTION.md; each rule with a scenario and a test)
 
@@ -219,12 +222,12 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P5.2 Outputs
 
 - [ ] P5.2.1 Alert output to journald and a JSON lines file. The file line form is `{"v":1,"type":"event","body":…}` (P1.2.3); a flatter form for SIEM tools would be a product choice. Needs: P3.2.1.
-- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) with likely secrets in command lines redacted by default; email moves to v1 (P6.7.5). Needs: P5.2.1.
+- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) with likely secrets in command lines redacted by default; email moves to v1 (P6.7.5). Decides whether a group- or world-readable `agent.toml` is refused once it holds secrets (from P1.4.1). Needs: P5.2.1.
 - [-] P5.2.3 Desktop notifications on GUI hosts. (dropped: moved to v1 as P6.7.6)
 
 ### P5.3 Install and run
 
-- [ ] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. Needs: P1.4.2.
+- [ ] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. From P1.4.2: `READY=1` and watchdog notifications, `RestartPreventExitStatus` for exit codes 2 and 3; a release profile must keep unwinding, since sensor panics are caught at the thread boundary. Needs: P1.4.2.
 - [ ] P5.3.2 Native packages: deb and rpm with default config and the packaged rule packs. Needs: P5.3.1, P0.1.3.
 - [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
