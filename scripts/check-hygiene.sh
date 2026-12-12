@@ -1,0 +1,114 @@
+#!/bin/sh
+# Open-source hygiene gate (AGENTS.md section 8).
+#
+# Usage: sh scripts/check-hygiene.sh [--progress]
+#
+# Default: scans the added lines of the staged diff and the content of
+# untracked, non-ignored files for secrets, chat webhook URLs and dev-machine
+# paths. Binary files are skipped.
+#
+# --progress: for progress commits, which commit with `--` paths instead of
+# the index. Scans only the added lines of `git diff HEAD -- docs/progress`
+# (staged and unstaged).
+#
+# Prints file:line and the pattern class of each finding, never the match.
+# Exit status: 0 clean, 1 findings, 2 usage or internal error.
+#
+# No file is allowlisted: no pattern below matches its own text, and the
+# test script builds its fake artifacts from parts at runtime.
+set -eu
+
+LC_ALL=C
+export LC_ALL
+
+die() {
+	printf 'check-hygiene: %s\n' "$*" >&2
+	exit 2
+}
+
+mode=default
+case $# in
+0) ;;
+1) [ "$1" = --progress ] || die "usage: check-hygiene.sh [--progress]"
+   mode=progress ;;
+*) die "usage: check-hygiene.sh [--progress]" ;;
+esac
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git work tree"
+cd "$top" || die "cannot enter the work tree"
+
+tmp=$(mktemp -d) || die "mktemp failed"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# Every scanned line goes to $text; the same line of $meta holds its file:line.
+meta=$tmp/meta
+text=$tmp/text
+: >"$meta"
+: >"$text"
+
+# Appends the added lines of the unified diff (-U0) in file $1.
+collect_diff() {
+	awk -v meta="$meta" -v text="$text" '
+	/^diff --git / { hdr = 1; next }
+	hdr && /^\+\+\+ / {
+		f = substr($0, 5); sub(/\t$/, "", f); sub(/^b\//, "", f); next
+	}
+	/^@@ / { hdr = 0; split($3, a, ","); n = substr(a[1], 2) + 0; next }
+	hdr { next }
+	/^\+/ { print f ":" n >>meta; print substr($0, 2) >>text; n++ }
+	' "$1" || die "cannot parse the diff"
+}
+
+diff_added() {
+	git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv \
+		--no-renames --src-prefix=a/ --dst-prefix=b/ -U0 --diff-filter=d \
+		"$@" >"$tmp/diff" || die "git diff failed"
+	collect_diff "$tmp/diff"
+}
+
+if [ "$mode" = progress ]; then
+	diff_added HEAD -- docs/progress
+else
+	diff_added --cached
+	git -c core.quotePath=false ls-files --others --exclude-standard \
+		>"$tmp/untracked" || die "git ls-files failed"
+	while IFS= read -r f; do
+		[ -f "$f" ] && [ ! -h "$f" ] || continue
+		grep -Iq '' "$f" || continue
+		F=$f awk -v meta="$meta" -v text="$text" '
+		{ print ENVIRON["F"] ":" NR >>meta; print >>text }
+		' "$f" || die "cannot read $f"
+	done <"$tmp/untracked"
+fi
+
+# Pattern classes: AGENTS.md section 8, plus Discord and Slack webhook URLs.
+: >"$tmp/hits"
+while read -r class re; do
+	grep -anE -e "$re" "$text" >"$tmp/match" || [ $? -eq 1 ] ||
+		die "grep failed"
+	cut -d: -f1 "$tmp/match" | sed "s/\$/ $class/" >>"$tmp/hits"
+done <<'EOF'
+home-path /home/[a-z_][a-z0-9_-]*/
+macos-user-path /Users/[A-Za-z]
+windows-user-path [A-Za-z]:\\Users\\[A-Za-z]
+private-key BEGIN [A-Z ]*PRIVATE KEY
+github-token ghp_[A-Za-z0-9]{20,}
+github-pat github_pat_[A-Za-z0-9_]{20,}
+aws-access-key AKIA[0-9A-Z]{16}
+slack-token xox[baprs]-[A-Za-z0-9-]{10,}
+discord-webhook discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]
+slack-webhook hooks\.slack\.com/services/[A-Za-z0-9]
+EOF
+
+status=0
+if [ -s "$tmp/hits" ]; then
+	awk 'NR == FNR { m[NR] = $0; next } { print m[$1] ": " $2 }' \
+		"$meta" "$tmp/hits"
+	status=1
+fi
+
+if [ "$status" -ne 0 ]; then
+	echo "check-hygiene: FAILED (AGENTS.md section 8)" >&2
+fi
+exit "$status"
