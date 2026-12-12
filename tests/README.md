@@ -263,3 +263,37 @@ cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms`
 Rocky 9 and Fedora. Use the manual steps when the runner cannot run (no
 KVM and no time for TCG, aarch64 hosts, interactive debugging beyond
 `--keep`).
+
+## Test adequacy
+
+Mutation testing checks that the unit tests fail when the code is wrong:
+[cargo-mutants](https://mutants.rs/) changes one expression at a time and
+runs the crate's tests; a mutant no test fails on is behaviour nothing
+checks. It is a developer tool, never a dependency. Method, scores and the
+classification of every missed mutant:
+[../docs/research/2026-12-12-test-adequacy.md](../docs/research/2026-12-12-test-adequacy.md).
+Run it per crate before a phase ends (P1.5.3 does `engine` and `agent`).
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+TOOLS="${TMPDIR:-/tmp}/cargo-mutants"
+OUT="${TMPDIR:-/tmp}/mutants-out"
+cargo install --locked cargo-mutants --version 27.1.0 --root "$TOOLS"
+export PATH="$TOOLS/bin:$PATH"
+cargo mutants --list -p antimalware-store            # what would be tried
+for p in antimalware-common antimalware-store antimalware-sensor-linux; do
+  cargo mutants -p "$p" -j 4 --no-shuffle -o "$OUT/$p"
+done
+```
+
+- `-o` keeps `mutants.out/` out of the tree; each job builds in its own
+  copy of the tree under `$TMPDIR` (point `TMPDIR` at a disk with a few
+  GB free; unset `CARGO_TARGET_DIR` so the jobs do not share one).
+- Results: `$OUT/<package>/mutants.out/missed.txt` (mutants no test
+  caught), `caught.txt`, `timeout.txt`, `unviable.txt` (did not
+  compile) and `outcomes.json`. Score: caught / (caught + missed).
+- Every missed mutant is either fixed with a test or classified in the
+  research note (equivalent, unreachable or defensive, display only).
+- Mutation testing sees only changes to existing code. It does not find
+  a missing check, a wrong specification or anything only an
+  integration or privileged test can show.
