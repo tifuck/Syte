@@ -170,7 +170,7 @@ error. Exactly one of `event`, `sequence` and `threshold` must be present.
 | `event` | text or list of text | single-event form | | event kind names (3.3) |
 | `match` | condition map | no | always true | section 5 |
 | `sequence` | map | sequence form | | 7.1 |
-| `threshold` | map | threshold form | | 7.4 |
+| `threshold` | map | threshold form | | 7.6 |
 | `response` | list of maps | no | `[]` | 9.1 |
 
 ### 3.2 Meaning of the keys
@@ -241,7 +241,7 @@ Each field has one class. The class decides which operators apply
 `exists` applies to every class. A list of values means any of them
 (5.2). `file_id` and `proc_key` values are host-specific and opaque
 (OVERVIEW.md, event model), so a rule cannot write one as a literal: it can
-only test presence, compare with another step (`ref`, 7.3) or group by it
+only test presence, compare with another step (`ref`, 7.4) or group by it
 (`by`, 7.2).
 
 ### 4.2 Namespaces
@@ -577,7 +577,7 @@ the real value.
 | `exists` | all | `true`: the field has a value; `false`: it is absent | unaffected |
 | `truncated` | text, path, args | the value's truncated flag equals the literal | the purpose of the operator |
 | `nocase` | modifier of `eq`, `prefix`, `suffix`, `contains`, `glob` on text, path, args | ASCII letters compare without case; other bytes exactly | as the operator it modifies |
-| `ref` | all but bool, text, path, args | sequences only: equals a field of an earlier step (7.3) | n/a |
+| `ref` | all but bool, text, path, args | sequences only: equals a field of an earlier step (7.4) | n/a |
 
 `regex` uses `(?i)` instead of `nocase`; using both is an error. `eq` on
 `enum` and `bool` compares names and values; `eq` on `ip` follows 5.7.
