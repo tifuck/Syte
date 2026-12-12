@@ -128,7 +128,7 @@ JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
   (P3.4.1), and start in `audit` mode with a learning window to seed
   first-seen tables (P3.6.1).
 - **Updates:** in the MVP, rule packs ship with the package. Automatic
-  updates (v1, P6.7.3): scheduled fetch of signed rule and signature packs,
+  updates (v1, P6.7.3, ADR-0012): scheduled fetch of signed rule and signature packs,
   signature and monotonic version check before load, atomic directory
   swap, automatic rollback if validation or reload fails.
 
@@ -157,8 +157,9 @@ daemon has no access to user session buses, so desktop notifications go
 through a small per-user session helper (P6.7.6). Each output has a severity
 threshold. Webhook URLs and mail credentials are secrets: root-only config,
 never logged. The JSON lines alert file is `0640` (root and the admin group).
-Whether remote outputs redact likely secrets in command lines is owner
-question Q14.
+Remote outputs (webhooks, email) redact likely secrets in command lines by
+default (for example password and token arguments, credentials in URLs);
+the redaction can be turned off per output. Local outputs keep full data.
 
 ## Filesystem layout on a host
 

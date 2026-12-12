@@ -73,6 +73,10 @@ Non-goals for now:
 - Email or web-proxy scanning, vulnerability or patch management.
 - Mobile platforms.
 - Replacing a network firewall or a dedicated network IDS appliance.
+- A desktop GUI or tray app before v1; the CLI and desktop notifications
+  cover desktops (decided 2026-12-12).
+- TLS plaintext inspection (decided 2026-12-12).
+- Non-systemd distributions and kernels below 5.14 in the MVP (ADR-0011).
 
 ## 4. Platforms
 
@@ -80,14 +84,14 @@ Priority order confirmed by owner (2026-12-12, Q3):
 
 1. **Linux and Linux CLI first** (phases P0 to P7): desktops and headless
    server distributions.
-   - Proposed support target (owner to confirm, Q5):
-     - Full feature set: kernel 5.10+ with BTF (`CONFIG_DEBUG_INFO_BTF=y`).
-       Covers Ubuntu 22.04+, Debian 11+, RHEL/Rocky/Alma 9+, current Fedora,
-       Arch, openSUSE Leap 15.6+ and Tumbleweed.
+   - Support target (ADR-0011):
+     - Full feature set: kernel 5.14+ with BTF (`CONFIG_DEBUG_INFO_BTF=y`) on
+       distributions in free vendor support: RHEL/Rocky/Alma 9+, Ubuntu 22.04
+       LTS+, Debian 12+, current Fedora, Arch, openSUSE Leap 16+ and
+       Tumbleweed. Oldest test kernel: Rocky 9.
      - Degraded mode on older kernels (v1, P6.7.7): fanotify, netlink proc
        connector, procfs, optional audit (see `architecture/LINUX-SENSORS.md`).
-     - Init system: systemd assumed (watchdog, journald, resource limits);
-       non-systemd hosts are owner question Q12.
+     - systemd is required (watchdog, journald, resource limits).
      - CPU architectures: x86_64 and aarch64.
 2. **Windows second** (phase P8): user-mode ETW sensor first; kernel drivers
    (minifilter, WFP, ELAM) require Microsoft WHQL signing later.
@@ -131,8 +135,8 @@ Research basis:
   `video4linux`, microphone, screen capture).
 - v1: boot integrity signals (Secure Boot state, `/proc/cmdline`, `/boot` and
   bootloader changes).
-- Later: packet metadata (TLS SNI, JA4 fingerprints, HTTP host), optional
-  payload capture for flagged flows, opt-in TLS plaintext via uprobes (Q7).
+- Later: packet metadata (TLS SNI, JA4 fingerprints, HTTP host) and opt-in
+  local packet capture of flagged flows, never sent to remote outputs.
 
 ### 5.2 Detection
 
@@ -167,9 +171,9 @@ Research basis:
 - MVP: allowlists by path, hash, process lineage, user and rule (with expiry
   and audit trail).
 - MVP: versioned rule packs with per-rule enable/disable, shipped with the
-  package. Initial YARA and IOC content from license-checked sources.
+  package. Initial YARA and IOC content under the ADR-0009 content policy.
 - v1: **automatic signed updates** with downgrade protection, atomic swap and
-  rollback (update source and signing key: Q9).
+  rollback (release assets, Ed25519 signatures: ADR-0012).
 - v1: **risk score per process tree**; suspicious trees escalate to deeper
   checks (deep scan, later memory scan and packet capture).
 - v1: archive scanning (zip, tar, gz, xz) with depth, compression-ratio and
@@ -201,8 +205,10 @@ Research basis:
   timestamps).
 - MVP: pre-execution block of known-bad files (`FAN_OPEN_EXEC_PERM`),
   answered by a dedicated responder thread that fails open on its own
-  deadline. Known gaps (detected, not blocked): scripts run through an
-  interpreter, direct `ld.so` invocation, memfd exec.
+  deadline; on a cache miss in `protect` mode the exec waits up to a short
+  budget for a hash and IOC check (ADR-0013). Known gaps (detected, not
+  blocked): scripts run through an interpreter, direct `ld.so` invocation,
+  memfd exec.
 - MVP: block remote IPs (nftables set with expiry, in the agent's own table,
   alongside firewalld, ufw and Docker rules).
 - v1: host isolation keeping loopback, allowlist and active operator SSH
@@ -222,7 +228,8 @@ Research basis:
 - MVP: systemd service with resource limits (`MemoryHigh` throttle under a
   higher `MemoryMax`), watchdog, and reload on SIGHUP.
 - MVP: alert outputs: journald, JSON lines file for SIEM ingestion, webhooks
-  (Discord, Slack, ntfy, generic JSON).
+  (Discord, Slack, ntfy, generic JSON). Remote outputs redact likely secrets
+  in command lines by default.
 - v1: email; desktop notifications on GUI hosts through a per-user session
   helper.
 - MVP: `.deb`, `.rpm`, tarball and install script; static build if feasible.
@@ -257,7 +264,10 @@ socket. Details:
 
 - Rust (stable) for the agent and CLI: ADR-0001.
 - eBPF with aya, plus fanotify, for Linux telemetry: ADR-0002. CO-RE field
-  reads need C shims or libbpf-rs until Rust emits CO-RE relocations (Q11).
+  reads through small C shims until Rust emits CO-RE relocations: ADR-0010.
+- Licenses: `MIT OR Apache-2.0`; the eBPF crate `MIT OR GPL-2.0-only`:
+  ADR-0009.
+- Signed rule-pack updates (v1): ADR-0012.
 - YAML behavior rules, YARA-X, SHA-256 IOC lists, signed packs: ADR-0004.
 - Local IPC as JSON lines over a unix socket: ADR-0007.
 - SQLite for the local store; TOML configuration.
@@ -275,6 +285,8 @@ Budgets to validate in P1.5.1 and P6.4.1. Change them only with measurements:
 - Sensor-to-alert latency: p99 under 100 ms.
 - fanotify permission decision: p99 under 5 ms on a cache hit; fail open on
   timeout (the kernel has no timeout of its own; the agent enforces it).
+- Exec on a verdict cache miss in `protect` mode: held at most the configured
+  budget (default 100 ms, ADR-0013).
 - No unbounded queues. Dropped events are counted and raise a health alert.
 
 How the agent stays instant without hammering CPU or disk:
@@ -320,10 +332,10 @@ or split as implementation uncovers gaps:
 ## 10. Risks
 
 - **eBPF CO-RE from Rust is not native yet.** aya loads CO-RE objects, but
-  Rust does not emit CO-RE relocations, so kernel-struct reads need C shims
-  or C eBPF with libbpf-rs (Q11). Mitigation: the P1.1 spike reads a field
-  whose offset differs across kernels and runs one unrebuilt object on the
-  Q5 floor and the newest kernel with the VM runner (P0.2.7); go/no-go ADR.
+  Rust does not emit CO-RE relocations, so kernel-struct reads go through
+  small C shims (ADR-0010; libbpf-rs as fallback). Mitigation: the P1.1 spike
+  reads a field whose offset differs across kernels and runs one unrebuilt
+  object on Rocky 9 and the newest kernel with the VM runner (P0.2.7).
 - **Concurrent agents on one main checkout.** Progress commits and merges
   race on the shared index and files. Mitigation: one lock serializes every
   main-checkout write (P0.2.6) before agents work in parallel.

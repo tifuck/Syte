@@ -1,6 +1,6 @@
 # crates/sensor-linux-ebpf
 
-Kernel-side eBPF programs written with `aya-ebpf` (no_std). CO-RE field reads may need C shims until Rust emits CO-RE relocations (owner question Q11). Tracepoints first, kprobes or fentry only where needed. Programs declare a GPL-compatible license; this crate's license is set in P0.1.4.
+Kernel-side eBPF programs written with `aya-ebpf` (no_std), with small C shims for CO-RE kernel-struct reads (ADR-0010). Tracepoints first, kprobes or fentry only where needed. License `MIT OR GPL-2.0-only`; programs declare `Dual MIT/GPL` (ADR-0009).
 
 Status: not started. See docs/progress/TRACKER.md (P1.1 spike first).
 Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md

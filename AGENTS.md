@@ -136,6 +136,8 @@ current when the directory changes.
    not claimed by you. Never start a second branch for a claimed task.
 5. **Tick only verified, committed work.** A ticked step names the commit on
    the branch that completed it.
+6. **Outside contributors** (once the repository is public) never edit
+   `docs/progress/`; a maintainer claims and tracks their task (ADR-0014).
 
 ### 5.3 Progress commit
 
@@ -337,12 +339,17 @@ script and pre-commit hook replace this command in P0.2.2.
 ## 9. Engineering rules
 
 - **Languages** (ADR-0001, ADR-0007): Rust (stable) for all userspace code;
-  Rust (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002; CO-RE field
-  reads may need C, owner question Q11); Swift for the
+  Rust (`aya-ebpf`) for kernel-side eBPF programs (ADR-0002), with small C
+  shims only for CO-RE kernel-struct reads (ADR-0010); Swift for the
   macOS sensor (P9). POSIX shell only for small dev scripts. Another
   language needs an ADR.
 - **Dependencies**: prefer std and crates already in use. A new crate must be
-  maintained and license-compatible; say why in the commit.
+  maintained and on the ADR-0009 license allowlist; say why in the commit.
+- **Licenses** (ADR-0009): `MIT OR Apache-2.0`; `crates/sensor-linux-ebpf`
+  is `MIT OR GPL-2.0-only`. Third-party detection content follows the
+  ADR-0009 content policy.
+- **Platforms** (ADR-0011): kernel 5.14+ with BTF on supported distributions;
+  systemd required.
 - **`unsafe`**: only at FFI and eBPF boundaries, each block with a
   `// SAFETY:` comment.
 - **Untrusted input**: scanned files, packets, `/proc` contents, event
