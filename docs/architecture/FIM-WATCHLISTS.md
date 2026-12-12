@@ -391,11 +391,12 @@ decide it:
   unless the group is created with `FAN_UNLIMITED_MARKS` (needs
   `CAP_SYS_ADMIN`, which the agent has); both are from fanotify_init(2)
   and fanotify(7) and were not re-checked today.
-- The default lists' `tree` roots under `/usr` and `/boot` hold tens of
-  thousands of directories on a typical host; the other roots number in
-  the hundreds after `~` expansion (validation output in the P2.1.3
-  report). A plausible split for P2.1.1 to measure: filesystem marks
-  where `tree` roots are large, directory marks elsewhere.
+- Sizes measured for P2.1.3: the default lists give about 54 roots with
+  one home and about 11 more per home (263 with 20 homes), before missing
+  roots are replaced. The `tree` roots hold few directories each, except
+  `/usr/lib`: 800 to 2,500 directories in the matrix cloud images and
+  about 9,000 on a desktop. A plausible split for P2.1.1 to measure:
+  a filesystem mark where `/usr` lives, directory marks elsewhere.
 
 ### 8.4 Filesystems
 
@@ -483,7 +484,7 @@ in RULES.md 5.6.
 
 | Limit | Value | Reason |
 |---|---|---|
-| Watchlist file size | 1 MiB | the default sensitive list is about 30 KiB |
+| Watchlist file size | 1 MiB | the default sensitive list is about 13 KiB |
 | Documents per file | 256 (packs: 1) | as RULES.md 10 |
 | Nesting, scalar length | 16, 8192 bytes | RULES.md 2.1 |
 | Lists per pack | 64 | two default lists |
@@ -593,7 +594,8 @@ and overlaps (4.6), interpreter writers (F021), limits (section 11).
 
 ## 14. Examples
 
-A pack list (excerpt of `rules/fim/sensitive.yaml`):
+A pack list, shortened from `rules/fim/sensitive.yaml` (descriptions
+abbreviated):
 
 ```yaml
 format: 1

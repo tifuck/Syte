@@ -393,3 +393,125 @@ spool, zypper's configuration directory, the FHS 3.0 (bot wall), and
 `fanotify_mark(2)` and `fanotify_init(2)` for the mark facts in
 FIM-WATCHLISTS.md 8.3. ATT&CK technique ids were not fetched; the lists
 use only ids DETECTION.md already cites.
+
+## Update 2026-12-12: listed paths in the matrix images
+
+After the lists were written, every non-glob, non-home path of
+`rules/fim/sensitive.yaml` and `system.yaml` (trailing `/` removed) was
+tested in the same six images (same image checksums as above). `y` exists
+(file or directory), `l` symlink, `-` missing. Columns: R, U22, U24, D12,
+D13, F.
+
+| Path | R | U22 | U24 | D12 | D13 | F |
+|---|---|---|---|---|---|---|
+| `/etc/ssh` | y | y | y | y | y | y |
+| `/etc/passwd` | y | y | y | y | y | y |
+| `/etc/shadow` | y | y | y | y | y | y |
+| `/etc/group` | y | y | y | y | y | y |
+| `/etc/gshadow` | y | y | y | y | y | y |
+| `/etc/sudoers` | y | y | y | y | y | y |
+| `/etc/sudoers.d` | y | y | y | y | y | y |
+| `/etc/sudo.conf` | y | y | y | y | y | y |
+| `/etc/polkit-1` | y | y | y | y | y | - |
+| `/usr/share/polkit-1` | y | y | y | y | y | y |
+| `/var/lib/polkit-1` | y | y | y | y | - | - |
+| `/etc/pam.d` | y | y | y | y | y | y |
+| `/etc/pam.conf` | - | y | y | y | y | - |
+| `/etc/security` | y | y | y | y | y | y |
+| `/etc/authselect` | y | - | - | - | - | y |
+| `/usr/lib/pam.d` | y | y | y | y | y | y |
+| `/usr/share/pam` | - | y | y | y | y | - |
+| `/usr/lib64/security` | y | - | - | - | - | y |
+| `/usr/lib/security` | - | - | - | - | - | - |
+| `/etc/nsswitch.conf` | y | y | y | y | y | l |
+| `/etc/hosts` | y | y | y | y | y | y |
+| `/etc/resolv.conf` | y | l | l | l | l | l |
+| `/run/systemd/resolve/stub-resolv.conf` | - | y | y | y | y | y |
+| `/run/systemd/resolve/resolv.conf` | - | y | y | y | y | y |
+| `/etc/environment` | y | y | y | y | y | y |
+| `/etc/environment.d` | - | - | - | - | - | - |
+| `/etc/ld.so.preload` | - | - | - | - | - | - |
+| `/etc/ld.so.conf` | y | y | y | y | y | y |
+| `/etc/ld.so.conf.d` | y | y | y | y | y | y |
+| `/etc/ld.so.cache` | y | y | y | y | y | y |
+| `/usr/local/bin` | y | y | y | y | y | y |
+| `/usr/local/sbin` | y | y | y | y | y | l |
+| `/etc/crontab` | y | y | y | - | - | - |
+| `/etc/anacrontab` | y | - | - | - | - | - |
+| `/var/spool/cron` | y | y | y | - | - | - |
+| `/var/spool/at` | - | - | - | - | - | - |
+| `/etc/at.allow` | - | - | - | - | - | - |
+| `/etc/at.deny` | - | - | - | - | - | - |
+| `/etc/logrotate.conf` | y | y | y | - | - | y |
+| `/etc/logrotate.d` | y | y | y | y | y | y |
+| `/etc/systemd` | y | y | y | y | y | y |
+| `/etc/xdg/systemd` | y | y | y | y | y | y |
+| `/usr/local/lib/systemd` | - | - | - | - | - | - |
+| `/run/systemd/system-generators` | - | - | - | - | - | - |
+| `/run/systemd/user-generators` | - | - | - | - | - | - |
+| `/usr/lib/systemd/system-generators` | y | y | y | y | y | y |
+| `/usr/lib/systemd/user-generators` | y | y | y | y | y | y |
+| `/usr/lib/systemd/system-environment-generators` | - | y | y | y | - | y |
+| `/usr/lib/systemd/user-environment-generators` | y | y | y | y | y | y |
+| `/etc/init.d` | - | y | y | y | y | - |
+| `/etc/rc.local` | l | - | - | - | - | - |
+| `/etc/rc.d` | y | - | - | - | - | - |
+| `/etc/update-motd.d` | - | y | y | y | y | - |
+| `/etc/profile` | y | y | y | y | y | y |
+| `/etc/profile.d` | y | y | y | y | y | y |
+| `/etc/bash.bashrc` | - | y | y | y | y | - |
+| `/etc/bashrc` | y | - | - | - | - | y |
+| `/etc/bash.bash_logout` | - | - | - | - | - | - |
+| `/etc/zsh` | - | - | - | - | - | - |
+| `/etc/zshenv` | - | - | - | - | - | - |
+| `/etc/zprofile` | - | - | - | - | - | - |
+| `/etc/zshrc` | - | - | - | - | - | - |
+| `/etc/zlogin` | - | - | - | - | - | - |
+| `/etc/zlogout` | - | - | - | - | - | - |
+| `/etc/xdg/autostart` | y | y | y | - | - | y |
+| `/etc/modules` | - | y | y | y | y | - |
+| `/etc/modules-load.d` | y | y | y | y | y | y |
+| `/etc/modprobe.d` | y | y | y | y | y | y |
+| `/run/modules-load.d` | - | - | - | - | - | - |
+| `/run/modprobe.d` | - | - | - | - | - | y |
+| `/usr/local/lib/modules-load.d` | - | - | - | - | - | - |
+| `/usr/local/lib/modprobe.d` | - | - | - | - | - | - |
+| `/etc/sysctl.conf` | y | y | y | y | - | y |
+| `/etc/sysctl.d` | y | y | y | y | y | y |
+| `/run/sysctl.d` | - | - | - | - | - | - |
+| `/usr/local/lib/sysctl.d` | - | - | - | - | - | - |
+| `/etc/default/grub` | y | y | y | y | y | y |
+| `/etc/grub.d` | y | y | y | y | y | y |
+| `/etc/kernel` | y | y | y | y | y | y |
+| `/etc/initramfs-tools` | - | y | y | y | y | - |
+| `/etc/dracut.conf` | y | - | - | - | - | y |
+| `/etc/dracut.conf.d` | y | - | - | - | - | y |
+| `/etc/udev/rules.d` | y | y | y | y | y | y |
+| `/run/udev/rules.d` | - | y | y | y | y | - |
+| `/usr/local/lib/udev/rules.d` | - | - | - | - | - | - |
+| `/etc/apt` | - | y | y | y | y | - |
+| `/usr/share/keyrings` | - | y | y | y | y | - |
+| `/etc/dpkg` | - | y | y | y | y | - |
+| `/etc/dnf` | y | - | - | - | - | y |
+| `/etc/yum.repos.d` | y | - | - | - | - | y |
+| `/etc/yum.conf` | l | - | - | - | - | - |
+| `/etc/yum` | y | - | - | - | - | - |
+| `/etc/pki/rpm-gpg` | y | - | - | - | - | y |
+| `/etc/pacman.conf` | - | - | - | - | - | - |
+| `/etc/pacman.d` | - | - | - | - | - | - |
+| `/etc/zypp` | - | - | - | - | - | - |
+| `/usr/bin` | y | y | y | y | y | y |
+| `/usr/sbin` | y | y | y | y | y | l |
+| `/usr/lib` | y | y | y | y | y | y |
+| `/usr/lib64` | y | y | y | y | y | y |
+| `/usr/libexec` | y | y | y | y | y | y |
+| `/boot` | y | y | y | y | y | y |
+| `/efi` | y | - | - | - | - | - |
+| `/bin` | l | l | l | l | l | l |
+| `/sbin` | l | l | l | l | l | l |
+| `/lib` | l | l | l | l | l | l |
+| `/lib64` | l | l | l | l | l | l |
+
+Directories below the `tree` roots, counted with `find -type d`, are
+small except `/usr/lib` (R 1614, U22 1609, U24 2530, D12 833, D13 817,
+F 2028), `/usr/lib64` (R 207, F 223) and `/etc/systemd` (12 to 30).
