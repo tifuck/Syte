@@ -7,7 +7,17 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
-None.
+- **Q17 Security policy and code of conduct defaults.** Raised 2026-12-12
+  (P0.1.5). `SECURITY.md` and `CODE_OF_CONDUCT.md` are merged with these
+  defaults, which need the owner's confirmation before publishing (P0.1.10):
+  1. Response targets: acknowledge within 3 working days, first assessment
+     within 10 working days, fix or dated mitigation plan within 30 days of
+     the assessment, coordinated disclosure at most 90 days after the report.
+  2. Code of conduct contact: GitHub "Report content" then "Report to
+     repository admins" (no email, no named person).
+  3. Contributor Covenant 2.1 (CC BY 4.0, on the ADR-0009 allowlist). The
+     current upstream version 3.0 is CC BY-SA 4.0, which is not on the
+     allowlist; moving to it needs an ADR.
 
 ## Answered
 
