@@ -120,6 +120,22 @@ entries:
     paths:
       - /etc/hosts
 
+  - id: resolv-conf
+    description: >
+      DNS resolver configuration and the systemd-resolved files it usually
+      links to. Changes by NetworkManager (sbin and Fedora's bin path) and
+      systemd-resolved are logged at info; DHCP clients write through shell
+      scripts and cannot be named.
+    class: sensitive
+    paths:
+      - /etc/resolv.conf
+      - /run/systemd/resolve/stub-resolv.conf
+      - /run/systemd/resolve/resolv.conf
+    writers:
+      - /usr/sbin/NetworkManager
+      - /usr/bin/NetworkManager
+      - /usr/lib/systemd/systemd-resolved
+
   # --- Environment and dynamic loader ------------------------------------
   - id: environment
     description: >
@@ -146,6 +162,20 @@ entries:
     paths:
       - /etc/ld.so.conf
       - /etc/ld.so.conf.d/
+    attack: [T1574.006]
+
+  - id: ld-so-cache
+    description: >
+      Compiled library search list of the dynamic loader. Rebuilt by
+      ldconfig (ldconfig.real on Ubuntu, Fedora's bin path), whose changes
+      are logged at info.
+    class: sensitive
+    paths:
+      - /etc/ld.so.cache
+    writers:
+      - /usr/sbin/ldconfig
+      - /usr/sbin/ldconfig.real
+      - /usr/bin/ldconfig
     attack: [T1574.006]
 
   # --- PATH and user binaries --------------------------------------------

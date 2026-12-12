@@ -1,0 +1,79 @@
+# Default system watchlist. Format: docs/architecture/FIM-WATCHLISTS.md.
+# Paths: docs/research/2026-12-12-fim-paths-by-distribution.md.
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Merged /usr: on every supported distribution /bin, /sbin, /lib and /lib64
+# are symlinks into /usr (Fedora 42 and later also link /usr/sbin to bin).
+# A directory pattern whose path is a symlink covers the link only, so the
+# trees are watched once, through /usr. On a host without merged /usr the
+# same entries watch the real /bin, /sbin, /lib and /lib64 trees (including
+# /lib/modules). Sensitive entries nested in these trees (PAM and NSS
+# modules, systemd generators, vendor PAM stacks) take precedence there.
+format: 1
+id: system
+title: Package-managed system files
+description: >
+  Executables, libraries, kernel modules and boot files installed by the
+  package manager. A change alerts unless it happens inside a package
+  transaction, which is logged at info with the package name.
+entries:
+  - id: usr-bin
+    description: Packaged executables.
+    class: system
+    paths:
+      - /usr/bin/
+
+  - id: usr-sbin
+    description: >
+      Packaged administration executables (a symlink to bin on Fedora 42
+      and later).
+    class: system
+    paths:
+      - /usr/sbin/
+
+  - id: usr-lib
+    description: >
+      Packaged libraries, helpers, vendor unit files
+      (/usr/lib/systemd/system/) and kernel modules (/usr/lib/modules/).
+    class: system
+    paths:
+      - /usr/lib/
+
+  - id: usr-lib64
+    description: Packaged 64-bit libraries (RHEL family; a few files elsewhere).
+    class: system
+    paths:
+      - /usr/lib64/
+
+  - id: usr-libexec
+    description: Packaged helper executables not meant to be in PATH.
+    class: system
+    paths:
+      - /usr/libexec/
+
+  - id: boot
+    description: >
+      Kernels, initramfs images, boot loader files and BLS entries, on
+      /boot, the EFI system partition below it, and /efi.
+    class: system
+    paths:
+      - /boot/
+      - /efi/
+
+  - id: root-bin-dirs
+    description: >
+      /bin and /sbin: symlinks into /usr on merged-/usr hosts (the link is
+      watched), real directories otherwise.
+    class: system
+    paths:
+      - /bin/
+      - /sbin/
+
+  - id: root-lib-dirs
+    description: >
+      /lib and /lib64: symlinks into /usr on merged-/usr hosts (the link is
+      watched), real directories with /lib/modules otherwise.
+    class: system
+    paths:
+      - /lib/
+      - /lib64/
