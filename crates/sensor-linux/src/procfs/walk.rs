@@ -1,6 +1,6 @@
 //! The walk over `/proc`: one record per running process, plus counters.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read};
@@ -8,11 +8,14 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{Exec, FileId, PathText, ProcessKey, ProcessSnapshot};
+use antimalware_common::{Exec, FileId, PathText, ProcessKey, ProcessSnapshot, Protocol};
 
 use super::limits::{
-    CGROUP_MAX_BYTES, CMDLINE_MAX_BYTES, PROCESSES_MAX, STAT_MAX_BYTES, STATUS_MAX_BYTES,
+    CGROUP_MAX_BYTES, CMDLINE_MAX_BYTES, FDS_MAX, PROCESSES_MAX, SOCKETS_MAX, STAT_MAX_BYTES,
+    STATUS_MAX_BYTES,
 };
+use super::maps::{self, Mapping};
+use super::net::{self, NetEntry, SocketRecord};
 use super::parse::{self, DELETED_SUFFIX, Stat};
 
 /// What one walk over `/proc` found.
@@ -20,6 +23,9 @@ use super::parse::{self, DELETED_SUFFIX, Stat};
 pub struct Snapshot {
     /// One record per process that was read consistently, in pid order.
     pub processes: Vec<ProcessRecord>,
+    /// The TCP and UDP sockets of the host network namespace held by those
+    /// processes, in owner pid order: one record per holder and socket.
+    pub sockets: Vec<SocketRecord>,
     /// What the walk saw, skipped and cut.
     pub counters: Counters,
 }
@@ -58,6 +64,13 @@ pub struct ProcessRecord {
     pub kernel_thread: bool,
     /// Whether the process has exited and waits to be reaped (state `Z`).
     pub zombie: bool,
+    /// The distinct executable mappings from `maps`: the program, its
+    /// loaded shared libraries, memory files and executable memory without
+    /// a file. Empty for kernel threads and when `maps` was not readable.
+    pub mappings: Vec<Mapping>,
+    /// Whether `mappings` is incomplete (a cap was hit or the read failed
+    /// part-way).
+    pub mappings_truncated: bool,
 }
 
 /// What a walk saw, skipped and cut. All counts are of this walk only.
@@ -98,6 +111,25 @@ pub struct Counters {
     /// Records with a parent pid but no parent key: the parent was not read
     /// in this walk, or the pid now belongs to a younger process.
     pub parents_unresolved: u64,
+    /// `maps` lines skipped as malformed or over-long, over all processes.
+    pub maps_lines_skipped: u64,
+    /// Processes whose mapping list was cut (see
+    /// [`ProcessRecord::mappings_truncated`]).
+    pub mappings_cut: u64,
+    /// Processes with more open files than [`FDS_MAX`]: the rest were not
+    /// looked at for sockets.
+    pub fds_cut: u64,
+    /// Processes with more sockets than [`SOCKETS_MAX`]: the rest were
+    /// dropped.
+    pub sockets_cut: u64,
+    /// Socket inodes held by a process but in none of the `/proc/net`
+    /// tables: unix, raw, packet and netlink sockets, sockets of another
+    /// network namespace, or sockets closed since.
+    pub sockets_unmatched: u64,
+    /// `/proc/net` table lines skipped as malformed or over-long.
+    pub net_lines_skipped: u64,
+    /// `/proc/net` tables not read to the end (line cap or read error).
+    pub net_tables_cut: u64,
 }
 
 /// Walks `proc_root` (normally `/proc`) once and returns every process that
@@ -148,6 +180,10 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
             counters: &mut counters,
         };
         match reader.process(pid, cgroup_root.as_deref(), between) {
+            Ok(read) if read.record.mappings_truncated => {
+                counters.mappings_cut += 1;
+                found.push(read);
+            }
             Ok(read) => found.push(read),
             Err(Skip::Exited) => counters.exited += 1,
             Err(Skip::Reused) => counters.reused += 1,
@@ -159,26 +195,87 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
 
     let starts: HashMap<u32, u64> = found
         .iter()
-        .map(|(record, _)| (record.key.pid(), record.key.start_ns()))
+        .map(|read| (read.record.key.pid(), read.record.key.start_ns()))
         .collect();
-    let mut processes = Vec::with_capacity(found.len());
-    for (mut record, ppid) in found {
-        if let Some(ppid) = ppid {
+    for read in &mut found {
+        if let Some(ppid) = read.ppid {
             match starts.get(&ppid) {
-                Some(&start) if start <= record.key.start_ns() => {
-                    record.snapshot.parent = Some(ProcessKey::new(ppid, start));
+                Some(&start) if start <= read.record.key.start_ns() => {
+                    read.record.snapshot.parent = Some(ProcessKey::new(ppid, start));
                 }
                 _ => counters.parents_unresolved += 1,
             }
         }
-        processes.push(record);
     }
-    processes.sort_by_key(|record| record.key.pid());
+    found.sort_by_key(|read| read.record.key.pid());
+
+    let wanted: HashSet<u64> = found
+        .iter()
+        .flat_map(|read| read.sockets.iter().copied())
+        .collect();
+    let tables = if wanted.is_empty() {
+        HashMap::new()
+    } else {
+        net_tables(proc_root, &wanted, &mut counters)
+    };
+    let mut sockets = Vec::new();
+    for read in &found {
+        for inode in &read.sockets {
+            match tables.get(inode) {
+                Some((protocol, entry)) => {
+                    sockets.push(entry.record(read.record.key, protocol.clone()));
+                }
+                None => counters.sockets_unmatched += 1,
+            }
+        }
+    }
+
+    let processes: Vec<_> = found.into_iter().map(|read| read.record).collect();
     counters.read = u64::try_from(processes.len()).unwrap_or(u64::MAX);
     Ok(Snapshot {
         processes,
+        sockets,
         counters,
     })
+}
+
+/// One process as read, before parents and sockets are joined.
+struct ReadProcess {
+    record: ProcessRecord,
+    ppid: Option<u32>,
+    /// Socket inodes from `fd`, distinct, in the order found.
+    sockets: Vec<u64>,
+}
+
+/// The rows of the four `/proc/net` tables whose inode is in `wanted`, by
+/// inode. `<proc_root>/net` is the reader's network namespace.
+fn net_tables(
+    proc_root: &Path,
+    wanted: &HashSet<u64>,
+    counters: &mut Counters,
+) -> HashMap<u64, (Protocol, NetEntry)> {
+    let mut rows = HashMap::new();
+    for (name, protocol, v6) in net::TABLES {
+        let file = match File::open(proc_root.join("net").join(name)) {
+            Ok(file) => file,
+            Err(e) => {
+                match failure(&e) {
+                    // No IPv6, or no such table in a test tree.
+                    Failure::Gone => {}
+                    Failure::Denied => counters.files_denied += 1,
+                    Failure::Other => counters.files_failed += 1,
+                }
+                continue;
+            }
+        };
+        let table = net::parse_net_table(BufReader::new(file), v6, wanted);
+        counters.net_lines_skipped += table.skipped_lines;
+        counters.net_tables_cut += u64::from(table.truncated);
+        for (inode, entry) in table.entries {
+            rows.entry(inode).or_insert((protocol.clone(), entry));
+        }
+    }
+    rows
 }
 
 /// Why a process has no record.
@@ -219,14 +316,14 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Reads one process; returns its record (parent not yet resolved) and
-    /// its parent pid.
+    /// Reads one process: its record (parent not yet resolved), parent pid
+    /// and socket inodes.
     fn process(
         &mut self,
         pid: u32,
         cgroup_root: Option<&Path>,
         between: &mut dyn FnMut(u32),
-    ) -> Result<(ProcessRecord, Option<u32>), Skip> {
+    ) -> Result<ReadProcess, Skip> {
         let stat = self.stat()?;
         if stat.pid != pid {
             return Err(Skip::Malformed);
@@ -253,6 +350,8 @@ impl Reader<'_> {
         });
         let cwd = self.link("cwd");
         let cgroup_id = cgroup_root.and_then(|root| self.cgroup_id(root));
+        let maps = self.maps();
+        let sockets = self.socket_inodes();
 
         let again = self.stat().map_err(|skip| match skip {
             Skip::Exited | Skip::Malformed => Skip::Exited,
@@ -284,8 +383,14 @@ impl Reader<'_> {
             },
             kernel_thread: stat.kernel_thread,
             zombie: stat.state == b'Z',
+            mappings: maps.mappings,
+            mappings_truncated: maps.truncated,
         };
-        Ok((record, stat.ppid))
+        Ok(ReadProcess {
+            record,
+            ppid: stat.ppid,
+            sockets,
+        })
     }
 
     /// Reads and parses `stat`.
@@ -348,6 +453,61 @@ impl Reader<'_> {
             .map(|m| file_id(&m))
             .map_err(|e| self.note(&e))
             .ok()
+    }
+
+    /// The executable mappings from `maps`.
+    fn maps(&mut self) -> maps::Maps {
+        let Some(file) = File::open(self.dir.join("maps"))
+            .map_err(|e| self.note(&e))
+            .ok()
+        else {
+            return maps::Maps::default();
+        };
+        let maps = maps::parse_maps(BufReader::new(file));
+        self.counters.maps_lines_skipped += maps.skipped_lines;
+        maps
+    }
+
+    /// The distinct socket inodes among the open files in `fd`, looking at
+    /// most at [`FDS_MAX`] entries and keeping at most [`SOCKETS_MAX`].
+    fn socket_inodes(&mut self) -> Vec<u64> {
+        let Some(entries) = fs::read_dir(self.dir.join("fd"))
+            .map_err(|e| self.note(&e))
+            .ok()
+        else {
+            return Vec::new();
+        };
+        let mut inodes = Vec::new();
+        let mut seen = HashSet::new();
+        for (count, entry) in entries.enumerate() {
+            if count == FDS_MAX {
+                self.counters.fds_cut += 1;
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            // An fd closed since the listing is gone: not counted.
+            let target = match fs::read_link(entry.path()) {
+                Ok(target) => target.into_os_string().into_vec(),
+                Err(e) => {
+                    self.note(&e);
+                    continue;
+                }
+            };
+            let Some(inode) = net::parse_socket_link(&target) else {
+                continue;
+            };
+            if !seen.insert(inode) {
+                continue;
+            }
+            if inodes.len() == SOCKETS_MAX {
+                self.counters.sockets_cut += 1;
+                break;
+            }
+            inodes.push(inode);
+        }
+        inodes
     }
 
     /// The cgroup id: the inode number of the process's cgroup v2 directory
@@ -578,6 +738,55 @@ mod tests {
         assert_eq!(record(&snapshot, 50).exec.fileless, Some(Fileless::Deleted));
         assert_eq!(record(&snapshot, 51).exec.fileless, Some(Fileless::Memfd));
         assert_eq!(record(&snapshot, 52).exec.fileless, None);
+    }
+
+    #[test]
+    fn mappings_and_sockets_are_joined_to_their_process() {
+        use crate::procfs::MappingKind;
+
+        let tree = ProcTree::new();
+        let server = tree.process(60, 0, 5);
+        fs::write(
+            server.join("maps"),
+            "1000-2000 r-xp 00000000 08:01 10 /bin/server\n\
+             3000-4000 r-xp 00000000 00:01 99 /memfd:x (deleted)\n\
+             5000-6000 rw-p 00000000 00:00 0 [heap]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(server.join("fd")).unwrap();
+        let fd = server.join("fd");
+        tree.link(&fd, "3", Path::new("socket:[777]"));
+        tree.link(&fd, "4", Path::new("/dev/null"));
+        tree.link(&fd, "5", Path::new("socket:[888]"));
+        tree.link(&fd, "6", Path::new("socket:[777]"));
+        // A child that inherited the listening socket.
+        let child = tree.process(61, 60, 6);
+        fs::create_dir_all(child.join("fd")).unwrap();
+        tree.link(&child.join("fd"), "0", Path::new("socket:[777]"));
+        fs::create_dir_all(tree.root.join("net")).unwrap();
+        let listen = "127.0.0.1:8080".parse().unwrap();
+        fs::write(
+            tree.root.join("net/tcp"),
+            format!(
+                "  sl  local_address rem_address   st\n   0: {} 00000000:0000 0A 0:0 0:0 0 0 0 777 1\n",
+                crate::procfs::net::tests::addr_field(listen)
+            ),
+        )
+        .unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        let server = record(&snapshot, 60);
+        let kinds: Vec<_> = server.mappings.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [MappingKind::File, MappingKind::Memfd]);
+        assert!(!server.mappings_truncated);
+        let owners: Vec<_> = snapshot.sockets.iter().map(|s| s.owner.pid()).collect();
+        assert_eq!(owners, [60, 61]);
+        let socket = &snapshot.sockets[0];
+        assert_eq!(socket.inode, 777);
+        assert_eq!(socket.connection.local, Some(listen));
+        assert!(socket.listening);
+        let c = snapshot.counters;
+        assert_eq!((c.sockets_unmatched, c.net_lines_skipped), (1, 0), "{c:?}");
     }
 
     #[test]

@@ -14,9 +14,13 @@
 #[cfg(test)]
 mod fixture;
 pub mod limits;
+mod maps;
+mod net;
 pub mod parse;
 mod walk;
 
+pub use maps::{Mapping, MappingKind, Maps, parse_maps, parse_maps_line};
+pub use net::{NetEntry, SocketRecord, parse_net_line, parse_socket_link};
 pub use walk::{Counters, ProcessRecord, Snapshot, walk};
 
 /// The kernel's `USER_HZ`: the clock ticks per second of every `/proc` time
