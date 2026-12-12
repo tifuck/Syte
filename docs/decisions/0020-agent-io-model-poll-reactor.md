@@ -99,9 +99,9 @@ The control socket's rules (limits, timeouts, roles) are in OVERVIEW.md
 
 ## Consequences
 
-- No new dependency; `rustix` features `net` and `event` in the agent and
-  `net` in `ctl` (which is a plain blocking client: one connection, socket
-  timeouts).
+- No new dependency; `rustix` gains the features `net` and `event` in the
+  agent. `ctl` is a plain blocking client on std's `UnixStream`: one
+  connection, socket timeouts.
 - OVERVIEW.md's process and thread model drops the tokio runtime and
   names the `control` thread.
 - P1.6.1 (alerts through the socket) decides whether store reads run on
