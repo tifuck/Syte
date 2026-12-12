@@ -11,6 +11,11 @@ None.
 
 ## Answered
 
+- **Q16 Desktop app uninstall.** Answered 2026-12-12 (owner): uninstalling
+  the desktop app asks the user whether to also remove the agent service or
+  keep protection running. When the removal cannot ask (non-interactive),
+  the service stays and the user is told how to remove it. Note on ADR-0017;
+  task P10.3.5.
 - **Q1 Project name.** Answered 2026-12-12 (owner): **Syte**, read as
   "sight". Recorded in ADR-0015 with the logo and desktop app design.
   A quick web search found no security product of that name, but Syte is
