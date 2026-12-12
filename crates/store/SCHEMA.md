@@ -1,0 +1,231 @@
+# Store schema
+
+The tables of `store.db`, as migration 1 (`migrations/0001_initial.sql`)
+creates them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
+compares this file with the database: every table, column (name, order,
+type) and explicit index listed here must exist, and nothing else. A new
+migration updates this file in the same commit.
+
+Column forms (`src/sql.rs`):
+
+- `u64`: a `u64` from the common crate (event ids, nanosecond timestamps,
+  process start times, file sizes) stored as `INTEGER` with its top bit
+  flipped. The order is kept, so range queries and `ORDER BY` work if every
+  bound value is encoded the same way. Columns named `*_ns`, `event_id`,
+  `alert_event_id` and `size` use it.
+- `bytes`: text from the monitored system (paths, names, rule ids, titles)
+  as a `BLOB` of its exact bytes, valid UTF-8 or not. Lookups compare the
+  exact bytes. The truncation flag lives in the JSON form, not in the
+  column.
+- `json`: a `TEXT` holding a value's JSON wire form from the common crate.
+- Timestamps are wall clock nanoseconds since the Unix epoch unless named
+  `*_mono_ns`.
+- Store-assigned ids and counts are plain non-negative `INTEGER`s;
+  booleans are `INTEGER` 0 or 1.
+- Open vocabularies (actions, outcomes, states, kinds, scopes) are `TEXT`
+  without a `CHECK`, so a later task can add values without rebuilding the
+  table. The store API is the only writer.
+
+## `alerts`
+
+One row per alert, identified by the key of its `alert.raise` event. Rows
+stay until acknowledged and then until retention (P5.3.3) removes them.
+
+- `seq` INTEGER, primary key, `AUTOINCREMENT`: store order, never reused,
+  also after deletes, so clients can page and catch up by it.
+- `boot_id` BLOB: alert key, boot id (16 bytes).
+- `event_id` INTEGER: alert key, event id (u64). Unique with `boot_id`.
+- `rule_id` BLOB: rule id (bytes).
+- `title` BLOB: rule title (bytes).
+- `category` TEXT: category wire name (`behavior`, ...).
+- `severity` INTEGER: rank, `info` 0 to `critical` 4.
+- `confidence` INTEGER: rank, `low` 0 to `high` 2.
+- `count` INTEGER: matches this alert stands for, at least 1.
+- `pid` INTEGER: pid of the alert's process; NULL when the event has none.
+- `proc_start_ns` INTEGER: start time of that process (u64); NULL with
+  `pid`. With `pid` the process key, for dedupe lookups (P3.2.1).
+- `first_seen_ns` INTEGER: first match (u64, wall clock).
+- `last_seen_ns` INTEGER: last match (u64, wall clock).
+- `acked_at_ns` INTEGER: when acknowledged (u64); NULL while open.
+- `acked_by` TEXT: who acknowledged (json, `User`); NULL with
+  `acked_at_ns`.
+- `event` TEXT: the full `alert.raise` event (json): payload, envelope and
+  process reference. The source of truth; the other columns are copies for
+  queries.
+
+Queries: list newest first (`seq` range, `ORDER BY seq DESC`) uses the
+primary key; get and acknowledge by key use the unique index on
+`(boot_id, event_id)`.
+
+## `events`
+
+Events cited by alerts, stored once each by event key.
+
+- `boot_id` BLOB: event key, boot id (16 bytes).
+- `event_id` INTEGER: event key, event id (u64). Primary key with
+  `boot_id`.
+- `kind` TEXT: event kind name (`process.exec`, ...).
+- `ts_mono_ns` INTEGER: monotonic timestamp (u64).
+- `ts_wall_ns` INTEGER: wall clock timestamp (u64).
+- `pid` INTEGER: pid of the event's process; NULL when it has none.
+- `proc_start_ns` INTEGER: that process's start time (u64); NULL with `pid`.
+- `event` TEXT: the full event (json).
+
+## `alert_events`
+
+Which alert cites which stored event.
+
+- `alert_seq` INTEGER: the alert (`alerts.seq`); deleting the alert
+  deletes its links.
+- `boot_id` BLOB: the event's boot id; with `event_id` a foreign key to
+  `events`, so a cited event cannot be deleted before its alerts.
+- `event_id` INTEGER: the event's id (u64).
+- `position` INTEGER: index of the event in the alert's
+  `evidence.events`; events are returned in this order.
+- Index `alert_events_by_event` on `(boot_id, event_id)`: alerts citing an
+  event, needed by the foreign key check and by retention (P5.3.3) to find
+  events no alert cites any more.
+
+## `action_audit`
+
+Every response action and operator change (RESPONSE.md, safety). Rows
+reference alerts by key, without a foreign key, so the audit outlives
+alert retention.
+
+- `seq` INTEGER, primary key, `AUTOINCREMENT`: record order.
+- `at_ns` INTEGER: when (u64, wall clock).
+- `action` TEXT: what, a dotted name. Used today: `alert.acknowledge`.
+  P4.1.3 adds the response actions.
+- `alert_boot_id` BLOB: why: the alert's boot id; NULL for an action no
+  alert caused.
+- `alert_event_id` INTEGER: the alert's event id (u64); NULL with
+  `alert_boot_id`.
+- `actor_kind` TEXT: who: `rule` (automatic response), `operator` or
+  `agent`.
+- `actor_rule` BLOB: for `rule`: the rule id (bytes).
+- `actor_user` TEXT: for `operator`: the user (json, `User`).
+- `target` TEXT: what the action acted on (json, shape per action): a
+  process key, path, address or allowlist entry. NULL for alert actions.
+- `outcome` TEXT: result. Used today: `ok`. P4.1.3 adds the rest.
+- `dry_run` INTEGER: 1 if only simulated.
+- `detail` TEXT: extra facts per action (json); NULL if none.
+- Index `action_audit_by_alert` on `(alert_boot_id, alert_event_id)`:
+  actions taken for one alert, for `ctl alerts show` (P5.1.1).
+
+## `fim_baseline`
+
+The accepted state of each watched path (DETECTION.md, file integrity
+monitoring). Schema only; P3.4.1 adds the API.
+
+- `path` BLOB, primary key: the path (bytes); lookups are exact.
+- `class` TEXT: `sensitive`, `system` or `custom`.
+- `sha256` BLOB: content hash (32 bytes); NULL when not hashed (not a
+  regular file, or absent).
+- `size` INTEGER: size (u64).
+- `mode` INTEGER: `st_mode`, type and permission bits.
+- `owner_id` TEXT: owner (`UserId` wire form).
+- `group_id` TEXT: group (`GroupId` wire form).
+- `xattrs` TEXT: extended attributes, including security labels and
+  capabilities (json, shape set by P3.4.1).
+- `mtime_ns` INTEGER: content change time (u64).
+- `ctime_ns` INTEGER: status change time (u64).
+- `file_id` TEXT: file identity (`FileId` wire form).
+- `package` BLOB: owning package name (bytes); NULL if none or unknown.
+- `recorded_ns` INTEGER: when this baseline was recorded or accepted (u64).
+
+The metadata columns are NULL when the file did not exist when recorded:
+an absent sensitive file (for example `/etc/ld.so.preload`) is a baseline
+too.
+
+## `first_seen`
+
+Tuples seen on this host (DETECTION.md, first-seen tracking). Schema only;
+P3.6.1 adds the API and fixes the encoding of each kind.
+
+- `kind` TEXT: `exe` (executable hash or path), `parent_child`,
+  `process_dest` (process to remote IP or domain), `ssh_login` (user and
+  source IP) or `sudo` (user).
+- `subject` BLOB: first element of the tuple (bytes).
+- `object` BLOB: second element (bytes); empty for one-element kinds.
+  Primary key with `kind` and `subject`.
+- `first_seen_ns` INTEGER: first seen (u64).
+- `last_seen_ns` INTEGER: last seen (u64).
+- `count` INTEGER: times seen, at least 1.
+- `learned` INTEGER: 1 if recorded during the learning period, kept for
+  review (THREAT-MODEL.md).
+
+## `scan_history`
+
+One row per scan run, for `ctl report` (P5.1.4). Schema only; P3.3.2 adds
+the API.
+
+- `run_id` INTEGER, primary key, `AUTOINCREMENT`: the run.
+- `profile` TEXT: `quick`, `full`, `custom` or another profile name.
+- `started_ns` INTEGER: start (u64).
+- `ended_ns` INTEGER: end (u64); NULL while running or if interrupted.
+- `outcome` TEXT: how it ended (`completed`, `cancelled`, `failed`); NULL
+  while running.
+- `files_scanned` INTEGER: files scanned.
+- `bytes_scanned` INTEGER: bytes scanned.
+- `files_skipped` INTEGER: files skipped (size, type or time limits).
+- `errors` INTEGER: files that could not be scanned.
+- `findings` INTEGER: alerts raised.
+- `detail` TEXT: targets, limits and per-reason counts (json); NULL if
+  none.
+
+## `scan_findings`
+
+The alerts a scan run raised. References alerts by key without a foreign
+key, so the history outlives alert retention.
+
+- `run_id` INTEGER: the run; deleting the run deletes its findings.
+- `alert_boot_id` BLOB: the alert's boot id.
+- `alert_event_id` INTEGER: the alert's event id (u64). Primary key with
+  `run_id` and `alert_boot_id`.
+
+## `quarantine`
+
+Index of vault entries (RESPONSE.md, quarantine vault). Schema only; P4.2.2
+adds the API.
+
+- `entry_id` INTEGER, primary key, `AUTOINCREMENT`: the vault entry, never
+  reused.
+- `original_path` BLOB: where the file was (bytes).
+- `file_id` TEXT: its identity then (`FileId` wire form).
+- `size` INTEGER: size (u64).
+- `mode` INTEGER: `st_mode`.
+- `owner_id` TEXT: owner (`UserId` wire form).
+- `group_id` TEXT: group (`GroupId` wire form).
+- `xattrs` TEXT: extended attributes (json, shape set by P4.2.2).
+- `mtime_ns` INTEGER: content change time (u64).
+- `ctime_ns` INTEGER: status change time (u64).
+- `sha256` BLOB: content hash (32 bytes).
+- `link_count` INTEGER: hard links when quarantined.
+- `alert_boot_id` BLOB: the detection: the alert's boot id; NULL for a
+  manual quarantine.
+- `alert_event_id` INTEGER: the alert's event id (u64); NULL with
+  `alert_boot_id`.
+- `quarantined_ns` INTEGER: when (u64).
+- `state` TEXT: `quarantined`, `restored` or `deleted`.
+- `state_changed_ns` INTEGER: when the state last changed (u64).
+- `detail` TEXT: anything else P4.2.2 records (json); NULL if none.
+- Index `quarantine_by_path` on `(original_path)`: entries for one path,
+  for restore by path and "already quarantined" checks (P4.2.2).
+
+The metadata columns are nullable so platforms without POSIX metadata fit.
+
+## `allowlists`
+
+Allowlist entries added through the agent (DETECTION.md, false-positive
+management). Schema only; P3.2.3 adds the API. Additions and removals are
+audited in `action_audit`.
+
+- `id` INTEGER, primary key, `AUTOINCREMENT`: the entry.
+- `scope` TEXT: `path`, `hash`, `lineage`, `user` or `rule`.
+- `value` BLOB: what is allowed (bytes; encoding per scope set by P3.2.3).
+- `expires_ns` INTEGER: expiry (u64); NULL for none.
+- `added_ns` INTEGER: when added (u64).
+- `added_by` TEXT: who (json, `User`).
+- `reason` TEXT: why, as the operator wrote it.
+- Index `allowlists_by_value` on `(scope, value)`: whether a value is
+  allowlisted, for the engine check and duplicate detection (P3.2.3).

@@ -6,5 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+antimalware-common.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# `fs` for `umask` in tests/umask.rs only.
+rustix = { workspace = true, features = ["fs"] }
+
 [lints]
 workspace = true
