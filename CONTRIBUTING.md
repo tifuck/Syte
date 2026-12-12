@@ -6,16 +6,18 @@ AI agents alike; [AGENTS.md](AGENTS.md) sections 5 to 8 are the full reference.
 ## Workflow
 
 1. Pick an available task in [docs/progress/TRACKER.md](docs/progress/TRACKER.md)
-   and claim it on `main` before starting: marker `[~]`, a task file in
-   `docs/progress/tasks/`, and a `progress:` commit.
+   and claim it on `main` before starting with `sh scripts/progress.sh claim`:
+   marker `[~]`, a task file in `docs/progress/tasks/`, and a `progress:`
+   commit.
 2. Work in a git worktree on a branch named `<type>/<task-id>-<slug>`.
 3. Commit each finished step on the branch, with the task ID first:
    `P1.3.1: emit exec events`. Right after each step, tick it in your task
-   file on `main` with a `progress:` commit.
-4. When done: merge with `--no-ff` (or open a pull request once the repository
-   is public), then mark the task `[x]` right away.
-5. Stopping early: commit everything, write the Handoff section, set the task
-   to `paused` so someone else can continue it.
+   file on `main` with `sh scripts/progress.sh step`.
+4. When done: `sh scripts/progress.sh merge` merges with `--no-ff` and marks
+   the task `[x]` (or open a pull request once the repository is public).
+5. Stopping early: commit everything, then `sh scripts/progress.sh pause`
+   writes the Handoff and sets the task to `paused` so someone else can
+   continue it.
 
 ## Outside contributors
 
@@ -26,7 +28,8 @@ maintainer claims the task for you and keeps its progress current
 
 ## Rules that matter most
 
-- Progress files (`docs/progress/`) change only on `main`, never in a branch.
+- Progress files (`docs/progress/`) change only on `main`, never in a branch,
+  and only through `scripts/progress.sh` (ADR-0018).
 - No secrets, private keys, local paths, hostnames or internal IPs in any
   commit (AGENTS.md section 8). Run `sh scripts/check-hygiene.sh` before
   every commit.

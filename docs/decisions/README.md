@@ -24,6 +24,7 @@ pointers may be added under a dated `Notes` heading.
 - [0015](0015-brand-and-desktop-app-design.md) Product name Syte, Watcher logo, Monochrome palette, desktop app design. Accepted.
 - [0016](0016-always-on-service-and-clients.md) Always-on agent service; CLI, desktop app and session helper are clients. Accepted.
 - [0017](0017-one-install-for-desktop-users.md) One install for desktop users: app, service and session helper together. Accepted.
+- [0018](0018-progress-helper-script-and-lock.md) Progress helper script with one lock on the main checkout. Accepted.
 
 ## Template
 

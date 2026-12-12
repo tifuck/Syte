@@ -142,25 +142,32 @@ current when the directory changes.
 
 ### 5.3 Progress commit
 
-Every progress update is saved like this:
+Every write in the main checkout, progress commits and merges, goes through
+`scripts/progress.sh` (ADR-0018). Run it from your worktree or the main
+checkout. It works in the main checkout under one lock: it re-reads the
+files, edits exact lines, runs the hygiene check, commits only the files it
+changed with `git commit -- <paths>` and verifies the commit. Below,
+`progress.sh` means:
 
 ```sh
 MAIN="$(git worktree list --porcelain | head -n 1 | cut -d' ' -f2-)"
-cd "$MAIN"
-# re-read the file, then make exact-line edits
-git add docs/progress/tasks/P2.2.1.md      # only when the file is new
-git commit -m "progress: P2.2.1 step 2 done" -- docs/progress/tasks/P2.2.1.md docs/progress/TRACKER.md
+export PROGRESS_AGENT="subagent:<label>"     # your label for log lines
+sh "$MAIN/scripts/progress.sh" step P2.2.1 2 abc1234
+sh "$MAIN/scripts/progress.sh" help          # every command and option
 ```
 
-- Name only the files you changed, all under `docs/progress/`. The `--`
-  pathspec commits only those files, whatever else is staged.
-- Error about `index.lock`: another agent is committing. Wait 2 seconds and
-  retry. Delete the lock only if no git process is running.
-- "cannot do a partial commit during a merge": another agent is merging.
-  Wait a few seconds and retry; merges in the main checkout are never left
-  half-done (5.4 Finish).
-- "nothing to commit": another agent's progress commit already took your
-  edit along. Confirm with `git log -1 --format='%h %s' -- <file>` and continue.
+- A log-only note: `progress.sh log <ID> "<text>"`. Any other edit (new
+  tracker tasks, blocked, unblocked, OPEN-QUESTIONS.md): re-read the file in
+  the main checkout, edit it, and right away run
+  `progress.sh commit "progress: <what>" <paths>` (only paths under
+  `docs/progress/`).
+- A refused command or a failed check commits nothing and undoes its edits;
+  read its message. A lock timeout means another run is slow: retry.
+- Fallback only when the script cannot run (say why in your log): re-read,
+  make exact-line edits, `git add` new files,
+  `sh scripts/check-hygiene.sh --progress`, then
+  `git commit -m "progress: <ID> <event>" -- <paths>` naming only the files
+  you changed. On an `index.lock` error, wait 2 seconds and retry.
 - Never run `git stash`, `git reset --hard`, `git checkout -- .` or
   `git clean` in the main checkout: other agents may have edits in flight there.
 
@@ -168,51 +175,54 @@ git commit -m "progress: P2.2.1 step 2 done" -- docs/progress/tasks/P2.2.1.md do
 
 **Claim**
 
-1. In the main checkout, re-read TRACKER.md and choose an available task.
-2. Change its marker to `[~]` and append ` → [task](tasks/<ID>.md)`.
-3. Copy `tasks/_TEMPLATE.md` to `tasks/<ID>.md`. Fill in state `active`,
-   owner, branch, timestamps (`date -u +%Y-%m-%dT%H:%MZ`), goal with
-   acceptance criteria, and the step plan. The last step is always
-   "Merged to main".
-4. Just before committing, re-read the TRACKER line. If someone else marked
-   it `[~]` meanwhile, undo your edits and choose another task.
-5. Progress commit: `progress: <ID> claim`.
-6. Create your worktree and branch (section 6).
+1. In the main checkout, read TRACKER.md and choose an available task.
+2. `progress.sh claim <ID> --title "<title>" --branch <type>/<ID>-<slug>
+   --step "<step>" ... <goal.md`: the goal with acceptance criteria on
+   stdin, 2 to 7 steps (it adds "Merged to main" as the last), `--owner` if
+   the owner is not you. It marks the line `[~]` with the task link, creates
+   `tasks/<ID>.md` from `tasks/_TEMPLATE.md` (state `active`, owner,
+   branch, needs, timestamps) and commits `progress: <ID> claim`. It refuses
+   a task that is not `[ ]`, has a task file, or waits on a `Needs` task
+   that is not `[x]`: choose another.
+3. Create your worktree and branch (section 6).
 
 **Step done**
 
 1. Commit the work on your branch.
-2. Right away, in the main checkout: tick the step with the short commit hash,
-   mark the next step `[~]`, set `Last update`, add a log line.
-3. Progress commit: `progress: <ID> step <n> done`.
+2. Right away: `progress.sh step <ID> <n> <commit>`. It ticks step n with
+   the short hash, marks the next step `[~]`, sets `Last update`, adds a
+   log line and commits `progress: <ID> step <n> done`. The commit must be
+   on the task branch.
 
 **New work or oversight found**: the plan leaves room to evolve. Add a `[ ]`
 task to TRACKER.md with the next free number in the right sub-phase (or a new
-sub-phase if needed) and its `Needs`, then progress commit right away. If the
-gap changes scope or needs a product choice, add it to OPEN-QUESTIONS.md
-instead of guessing. If your own task is bigger than planned, split it: add
-tasks, note it in your log.
+sub-phase if needed) and its `Needs`, then `progress.sh commit` right away.
+If the gap changes scope or needs a product choice, add it to
+OPEN-QUESTIONS.md instead of guessing. If your own task is bigger than
+planned, split it: add tasks, note it in your log.
 
 **Blocked**: task file state `blocked` with the reason; TRACKER marker `[!]`
-with `(blocked: <reason>)`; owner questions go to OPEN-QUESTIONS.md. Progress
-commit. When unblocked: back to `[~]` and `active`.
+with `(blocked: <reason>)`; owner questions go to OPEN-QUESTIONS.md.
+`progress.sh commit`. When unblocked: back to `[~]` and `active`.
 
 **Pause** (stopping before done, for any reason):
 
 1. Commit everything on your branch (`wip:` subject prefix if incomplete).
    Nothing may stay uncommitted.
-2. Fill in the Handoff section: exact state, the next action, known traps.
-3. State `paused`, owner `none`, log line. Progress commit:
-   `progress: <ID> paused`.
-4. Remove your worktree. The branch is the record.
+2. `progress.sh pause <ID> <handoff.md`: the Handoff on stdin (exact state,
+   the next action, known traps); it sets state `paused`, owner `none`, a
+   log line, and commits `progress: <ID> paused`.
+3. Remove your worktree. The branch is the record.
 
-**Pick up a paused task**: set owner and state `active`, log "picked up",
-progress commit. Then `git worktree add "$WT" <existing-branch>` (no `-b`).
-Read the Handoff, `git log main..<branch>` and `git diff main...<branch>`
-before you continue. Continue on that branch; never restart from scratch.
+**Pick up a paused task**: `progress.sh claim <ID>` sets owner and state
+`active` and logs "picked up". Then `git worktree add "$WT" <existing-branch>`
+(no `-b`). Read the Handoff, `git log main..<branch>` and
+`git diff main...<branch>` before you continue. Continue on that branch;
+never restart from scratch.
 
 **Take over a stale task**: an `active` task whose `Last update` is older than
-24 hours counts as paused. Log "taken over from <owner>, stale since <time>".
+24 hours counts as paused. Set the owner, log "taken over from <owner>, stale
+since <time>", and `progress.sh commit`.
 If `git worktree add` says the branch is in use by another worktree: if that
 path still exists and `git -C <path> status --short` shows changes, commit them
 there as `wip: salvage uncommitted work` first; if the path is gone, run
@@ -222,15 +232,17 @@ there as `wip: salvage uncommitted work` first; if the path is gone, run
 
 1. All steps except the last are ticked; checks and the hygiene check
    (section 8) pass on the branch.
-2. `git diff --name-only main...<branch> -- docs/progress` prints nothing.
-3. In the main checkout: `git merge --no-ff <branch>`. On conflict:
-   `git merge --abort`, merge `main` into your branch inside your worktree,
-   fix, re-test, retry.
-4. Right away: tick "Merged to main" with the merge commit hash, state `done`,
-   log line; TRACKER `[~]` to `[x]` with `(done YYYY-MM-DD)`. If this ends a
-   phase, update the "Current phase" line. Progress commit:
-   `progress: <ID> done`.
-5. `git worktree remove "$WT"` and `git branch -d <branch>`.
+2. `progress.sh merge <ID>`. Under the lock it checks the steps, that
+   `git diff --name-only main...<branch> -- docs/progress` is empty and that
+   nothing is staged in the main checkout, runs `git merge --no-ff <branch>`,
+   then ticks "Merged to main" with the merge commit hash, sets state `done`,
+   logs, turns TRACKER `[~]` into `[x]` with `(done YYYY-MM-DD)` and commits
+   `progress: <ID> done`. On conflict it runs `git merge --abort`: merge
+   `main` into your branch inside your worktree, fix, re-test, retry. If the
+   merge succeeded but marking done failed, fix the cause and run
+   `progress.sh done <ID> <merge-commit>`.
+3. If this ends a phase, update the "Current phase" line (`progress.sh commit`).
+4. `git worktree remove "$WT"` and `git branch -d <branch>`.
 
 ### 5.5 Session end
 
@@ -243,7 +255,8 @@ there as `wip: salvage uncommitted work` first; if the path is gone, run
 - Git tracks everything. Default branch: `main`.
 - The **main checkout** is the repository directory itself, the first entry
   of `git worktree list`. It is used for exactly two things: progress commits
-  (5.3) and merges (5.4 Finish). Never edit code or docs there.
+  (5.3) and merges (5.4 Finish), both through `scripts/progress.sh`. Never
+  edit code or docs there.
 - All other work happens in a git worktree under a temp directory, on the
   task's own branch. Worktree root: your harness's private temp dir if it
   gives you one, otherwise `${TMPDIR:-/tmp}/antimalware-wt/`.
@@ -275,15 +288,16 @@ Orchestrator:
 
 1. Choose tasks that can run in parallel: `Needs` all `[x]`, and file sets
    that do not overlap (usually different crates or rule directories).
-2. Claim each task (5.4) with owner `subagent:<label> (orchestrator:<label>)`
-   and create each worktree and branch from `main`. One progress commit for
-   several claims is fine.
+2. Claim each task (5.4) with
+   `--owner "subagent:<label> (orchestrator:<label>)"` and create each
+   worktree and branch from `main`.
 3. Brief each subagent: main checkout path, worktree path, branch, task ID and
    task file, owned files, acceptance criteria, how to verify, and the
    subagent rules below.
 4. When a subagent reports, handle it immediately; do not wait for the
    others. Review `git diff main...<branch>`, run the checks, then Finish
-   (5.4) for that task. If changes are needed, send them back and log it.
+   (5.4, `progress.sh merge`) for that task. If changes are needed, send
+   them back and log it.
 5. Add tasks that subagents report as discovered work.
 6. Before ending: every claimed task is `done`, or `paused` with a Handoff.
 
@@ -291,12 +305,14 @@ Subagent:
 
 - Work only inside your worktree. Edit only the files you own; need another
   file changed? Ask the orchestrator.
-- After every finished step: commit on your branch, then immediately update
-  **your own task file only** in the main checkout and make a progress commit
-  (5.3). Others read your progress live; do not wait to report it.
-- Never edit TRACKER.md or other task files. Never merge.
-- When all steps except "Merged to main" are ticked, log "ready for merge"
-  and report to the orchestrator:
+- After every finished step: commit on your branch, then immediately run
+  `progress.sh step` for **your own task only** (5.3). Others read your
+  progress live; do not wait to report it.
+- Use only `step`, `pause`, `log` and `commit` on your own task file.
+  Never `claim`, `merge` or `done`, never edit TRACKER.md or other task
+  files. The script cannot tell callers apart; keeping to this is on you.
+- When all steps except "Merged to main" are ticked,
+  `progress.sh log <ID> "ready for merge"` and report to the orchestrator:
   - branch and final commit hash
   - verification: exact commands run and their results
   - what is unfinished or risky
@@ -336,9 +352,9 @@ It scans staged and untracked files for dev-machine paths, private keys,
 tokens and chat webhook URLs, and fails when a branch changes `docs/progress/`
 (section 5.2). Details and the opt-in pre-commit hook: `scripts/README.md`.
 
-Progress commits use `--` paths instead of the index; check those with
-`sh scripts/check-hygiene.sh --progress` before committing. Also read your
-diff for hostnames, internal IPs and usernames; the patterns cannot catch
+Progress commits use `--` paths instead of the index; `scripts/progress.sh`
+runs `sh scripts/check-hygiene.sh --progress` before each of them. Also read
+your diff for hostnames, internal IPs and usernames; the patterns cannot catch
 those.
 
 ## 9. Engineering rules

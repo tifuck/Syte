@@ -64,3 +64,5 @@ Procedures: [AGENTS.md](../../AGENTS.md) sections 5 to 7.
 
 - 2026-12-12: ADR-0014 adds the path for outside contributors once the
   repository is public.
+- 2026-12-12: ADR-0018 makes `scripts/progress.sh` the required path for
+  every main-checkout write, serialized by one lock.
