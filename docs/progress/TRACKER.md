@@ -99,10 +99,10 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P2.1 File sensor
 
-- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Needs: P1.4.2, P1.4.3.
+- [ ] P2.1.1 fanotify notification group (`FAN_CLASS_NOTIF`, `FAN_REPORT_DFID_NAME` with FID) on watched trees: create, write-close, move, delete, attribute change; handle resolution with `open_by_handle_at`, counted errors on filesystems without usable handles. Uses the one `file.id` volume encoding all sensors share (fanotify fsid, eBPF `s_dev` and `st_dev` differ; from P1.2.2). Needs: P1.4.2, P1.4.3.
 - [ ] P2.1.2 Attribute file events to process keys. Needs: P2.1.1, P1.3.4.
 - [ ] P2.1.3 FIM watchlist format and default lists in `rules/fim/` (DETECTION.md expanded sensitive list including `/etc/environment`, `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.ssh/config`, `~/.local/bin`, systemd generators, logrotate, sysctl; per-distro paths). Needs: P1.4.1.
-- [ ] P2.1.4 Sensitive file reads filtered in kernel by eBPF on file open, matched by dentry and parent-directory inode (not the caller's path string) and refreshed when watched files are replaced by rename: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history, and cross-process `/proc/<pid>/mem`. Needs: P1.1.2.
+- [ ] P2.1.4 Sensitive file reads filtered in kernel by eBPF on file open, matched by dentry and parent-directory inode (not the caller's path string) and refreshed when watched files are replaced by rename: `/etc/shadow`, SSH private keys, cloud/Kubernetes credentials, browser profiles, crypto wallets, password managers, GPG keys, `.git-credentials`, `.netrc`, shell history, and cross-process `/proc/<pid>/mem`. Decide whether `/proc/<pid>/mem` opens carry the open mode (write means injection; from P1.2.2). Needs: P1.1.2.
 - [-] P2.1.5 Kernel-level clean-file skip cache in eBPF. (dropped: fanotify ignore marks already clear on modify; replaced by P2.1.6)
 - [ ] P2.1.6 Clean-file cache via ignore marks on the fanotify permission group: per-file ignore mask without `FAN_MARK_IGNORED_SURV_MODIFY` (the kernel clears it on modify), `FAN_MARK_EVICTABLE` when the probe finds it, otherwise a bounded set with oldest-first removal; flush on rule update. Needs: P2.1.7, P1.4.3.
 - [ ] P2.1.7 fanotify permission group (`FAN_CLASS_CONTENT`, separate from P2.1.1) and dedicated responder thread: answers every event within a deadline (allow on timeout), never waits on analysis, allows the agent and its tracked helper processes; cache misses follow ADR-0013; systemd watchdog kills a hung agent so the kernel releases pending events. Acceptance: with the analysis path stalled, file opens under the mark still complete within the deadline. Needs: P1.4.2, P1.4.3.
@@ -120,12 +120,12 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P2.3.2 `memfd_create` and exec of memory or deleted files. Needs: P1.3.1.
 - [ ] P2.3.3 Module load, `bpf()` loads by other processes, kexec, mount. Needs: P1.1.2.
 - [ ] P2.3.4 Credential and capability changes. Needs: P1.3.1.
-- [ ] P2.3.5 Process rename telemetry: `prctl(PR_SET_NAME)` and `/proc/<pid>/comm` writes (masquerading signal). Needs: P1.3.1.
+- [ ] P2.3.5 Process rename telemetry: `prctl(PR_SET_NAME)` and `/proc/<pid>/comm` writes (masquerading signal). Decide whether a `comm` write by another process records the writer (from P1.2.2). Needs: P1.3.1.
 
 ### P2.4 Auth and sessions
 
 - [ ] P2.4.1 journald auth events: sshd (success and failure), sudo, su, login (systemd required, ADR-0011). Needs: P1.4.2.
-- [ ] P2.4.2 Link login sessions (user, source IP) to the processes they start. Needs: P2.4.1, P1.3.4.
+- [ ] P2.4.2 Link login sessions (user, source IP) to the processes they start. Picks which session id links logins to processes: kernel sid in the snapshot or the login-session text on auth events (from P1.2.2). Needs: P2.4.1, P1.3.4.
 
 ### P2.5 Coverage and context
 
@@ -136,14 +136,14 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.1 Rule language
 
-- [ ] P3.1.1 Rule format v1 spec in DETECTION.md. Needs: P1.2.2.
+- [ ] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). Needs: P1.2.2.
 - [ ] P3.1.2 Rule parser with line-numbered validation errors. Needs: P3.1.1.
 - [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. Needs: P3.1.3.
 
 ### P3.2 Alerts
 
-- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Needs: P1.4.5.
+- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Needs: P1.4.5.
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
 - [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Needs: P3.2.1.
 
@@ -166,7 +166,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [ ] P3.5.1 Execution rules: reverse shells and socket one-liners, download-and-exec, exec from temp dirs, fileless memfd or deleted-file exec, web servers spawning shells, encoded or obfuscated command lines (each with scenario and test). Needs: P3.1.4, P3.6.3, P2.1.2, P2.2.1, P2.3.2.
 - [ ] P3.5.2 Persistence rules, part 1: cron, anacron, at, logrotate; systemd units, timers and generators; shell startup, `/etc/environment`, motd; SSH authorized keys and config (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3.
-- [ ] P3.5.3 Privilege escalation rules: new SUID/SGID or file capability, unexpected uid 0, unusual writes to `/etc/passwd` or `/etc/shadow` (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.3.4, P3.4.1.
+- [ ] P3.5.3 Privilege escalation rules: new SUID/SGID or file capability, unexpected uid 0, unusual writes to `/etc/passwd` or `/etc/shadow` (each with scenario and test). File-capability presence is not in `FileMeta` yet (from P1.2.2). Needs: P3.1.4, P2.1.2, P2.3.4, P3.4.1.
 - [ ] P3.5.4 Credential access and data-stealer rules: reads of `/etc/shadow`, SSH keys, cloud and Kubernetes credentials, browser, wallet, password-manager, GPG and history files, `/proc/<pid>/mem` (each with scenario and test). Needs: P3.1.4, P2.1.4.
 - [ ] P3.5.5 Command and control, exfiltration and impact rules: IOC IPs, raw and packet sockets, promiscuous interfaces, mass deletion in configured data directories (each with scenario and test); DNS, volume and miner rules follow in P6.6.7. Needs: P3.1.4, P2.1.2, P2.2.1, P2.2.4, P3.3.1.
 - [ ] P3.5.6 Rule pack versioning and per-rule enable and disable. Needs: P3.1.2.
@@ -260,7 +260,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [ ] P6.5.1 Archive scanning (zip, tar, gz, xz) with depth, compression-ratio and size limits (zip-bomb safe). Needs: P3.3.2.
 - [ ] P6.5.2 Optional ClamAV integration (`clamd` unix socket) with strict timeouts. Needs: P3.3.2.
-- [ ] P6.5.3 USB attach alerts and optional quick scan on mount. Needs: P2.1.1, P3.3.2.
+- [ ] P6.5.3 USB attach alerts and optional quick scan on mount. Re-adds the `usb.attach` kind with its payload (removed in P1.2.2). Needs: P2.1.1, P3.3.2.
 - [ ] P6.5.4 Lower-severity PUA and hacktool category (unwanted software, miners, scanners). Needs: P3.2.1, P3.5.6.
 
 ### P6.6 v1 behavioral and host detections
