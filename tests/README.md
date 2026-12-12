@@ -281,14 +281,21 @@ OUT="${TMPDIR:-/tmp}/mutants-out"
 cargo install --locked cargo-mutants --version 27.1.0 --root "$TOOLS"
 export PATH="$TOOLS/bin:$PATH"
 cargo mutants --list -p antimalware-store            # what would be tried
-for p in antimalware-common antimalware-store antimalware-sensor-linux; do
-  cargo mutants -p "$p" -j 4 --no-shuffle -o "$OUT/$p"
-done
+(
+  unset CARGO_TARGET_DIR
+  ulimit -v 4194304
+  for p in antimalware-common antimalware-store antimalware-sensor-linux; do
+    cargo mutants -p "$p" -j 4 --no-shuffle --timeout 20 -o "$OUT/$p"
+  done
+)
 ```
 
 - `-o` keeps `mutants.out/` out of the tree; each job builds in its own
   copy of the tree under `$TMPDIR` (point `TMPDIR` at a disk with a few
   GB free; unset `CARGO_TARGET_DIR` so the jobs do not share one).
+- `ulimit -v` caps each process at 4 GiB: some mutants make a test
+  allocate in an endless loop, and without the cap they can exhaust the
+  host's memory before their timeout.
 - Results: `$OUT/<package>/mutants.out/missed.txt` (mutants no test
   caught), `caught.txt`, `timeout.txt`, `unviable.txt` (did not
   compile) and `outcomes.json`. Score: caught / (caught + missed).

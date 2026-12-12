@@ -138,9 +138,10 @@ All class b, c and d mutants above except two display mutants that the new
 tests catch as a side effect (`RequestId` `Display` and the store
 `Error` `Display`). No class a mutant is left.
 
-Timeouts (the test run hung and was killed, so the mutant was detected but
-not counted as caught): common 12 in both runs (`LineSplitter::pop`
-mutants that loop forever, and `sensor.rs` mutants under which a test waits
-for a sensor thread that never stops), plus `config.rs:894` `-=` to `/=`
-after the fix; sensor-linux 2 after the fix (`parse.rs:475`, where a
-persistent read error now loops forever in the walk tests).
+Timeouts (a test hung and was killed after 20 s: the mutant was detected
+but is not counted as caught) are not fully deterministic between runs.
+Final run: common 11 (`LineSplitter::pop` mutants that loop forever, the
+`sensor.rs` mutants under which a test waits for a sensor thread that never
+stops, and `config.rs:894` `-=` to `/=`, which the new test turns from
+missed into an endless loop); sensor-linux 2 (`parse.rs:475`, where a
+persistent read error now loops forever in the walk tests); store 0.
