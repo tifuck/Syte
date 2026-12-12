@@ -76,7 +76,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P1.3.2 Fork and exit events. Needs: P1.3.1.
 - [x] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Process keys must match those of live events: same start-time clock and resolution as P1.3.1. → [task](tasks/P1.3.3.md) (done 2026-12-12)
 - [ ] P1.3.4 Process tree with lineage and exited-process retention. Live events win over snapshot records; a fork or exec for a key that already exited starts a new lifetime (from P1.3.3). Needs: P1.3.2, P1.3.3.
-- [~] P1.3.5 Standard-stream classification in the startup snapshot: derive `Exec.stdio` from descriptors 0, 1 and 2 (socket, pipe, tty) of running processes, so reverse shells started before the agent are visible (found in P1.3.3). Needs: P1.3.3. → [task](tasks/P1.3.5.md)
+- [x] P1.3.5 Standard-stream classification in the startup snapshot: derive `Exec.stdio` from descriptors 0, 1 and 2 (socket, pipe, tty) of running processes, so reverse shells started before the agent are visible (found in P1.3.3). → [task](tasks/P1.3.5.md) (done 2026-12-12)
 
 ### P1.4 Agent daemon skeleton
 
