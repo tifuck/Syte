@@ -73,16 +73,6 @@ nl='
 tracker=docs/progress/TRACKER.md
 template=docs/progress/tasks/_TEMPLATE.md
 
-[ $# -gt 0 ] || usage_die "no command"
-cmd=$1
-shift
-case $cmd in
-help | -h | --help)
-	usage
-	exit 0
-	;;
-esac
-
 tmp=$(mktemp -d) || die "mktemp failed"
 : >"$tmp/edited"
 : >"$tmp/added"
@@ -117,7 +107,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
 
-# Options may come anywhere after the command; "--" ends them.
+# Options may come anywhere; "--" ends them. The first argument left is the
+# command.
 agent=${PROGRESS_AGENT-}
 owner=
 title=
@@ -157,6 +148,16 @@ while [ "$n" -gt 0 ]; do
 	*) set -- "$@" "$a" ;;
 	esac
 done
+
+[ $# -gt 0 ] || usage_die "no command"
+cmd=$1
+shift
+case $cmd in
+help)
+	usage
+	exit 0
+	;;
+esac
 
 lock_timeout=${PROGRESS_LOCK_TIMEOUT:-120}
 printf '%s\n' "$lock_timeout" | grep -qxE '[0-9]+(\.[0-9]+)?' ||
@@ -500,9 +501,9 @@ pick_up() {
 	set_field "$task" State active
 	set_field "$task" Owner "$owner"
 	if [ "$owner" = "$agent" ]; then
-		add_log "$task" "picked up"
+		add_log "$task" "picked up."
 	else
-		add_log "$task" "picked up for $owner"
+		add_log "$task" "picked up for $owner."
 	fi
 	commit_progress "progress: $id picked up" "$task"
 }
@@ -550,6 +551,150 @@ cmd_step() {
 	fi
 	add_log "$task" "step $n done ($short)."
 	commit_progress "progress: $id step $n done" "$task"
+}
+
+cmd_pause() {
+	[ $# -eq 1 ] || usage_die "usage: pause <ID> <handoff"
+	check_id "$1"
+	need_agent
+	read_text "$tmp/handoff" || usage_die "the handoff text comes on stdin"
+	enter_main
+	load_task "$1"
+	field "$task" State
+	[ "$fv" = active ] || die "$id is $fv, not active"
+	set_field "$task" State paused
+	set_field "$task" Owner none
+	# The Handoff section body becomes the handoff text.
+	backup "$task"
+	awk -v f="$tmp/handoff" '
+	$0 == "## Handoff" {
+		print; print ""; while ((getline l < f) > 0) print l
+		skip = 1; c++; next
+	}
+	skip && /^## / { print ""; skip = 0 }
+	!skip { print }
+	END { exit (c != 1) }' "$task" >"$tmp/new" ||
+		die "$task: no single ## Handoff section; nothing committed"
+	cat "$tmp/new" >"$task"
+	expect "$task" "$(sed -n 1p "$tmp/handoff")"
+	add_log "$task" "paused."
+	commit_progress "progress: $id paused" "$task"
+}
+
+# ready_to_merge: every step but the last is ticked and the last is not.
+ready_to_merge() {
+	list_steps "$task"
+	awk -F "$tab" -v last="$lastn" '$3 != last && $2 != "x" { print $3 }' \
+		"$tmp/steps" >"$tmp/hit"
+	[ ! -s "$tmp/hit" ] ||
+		die "$id has unticked steps: $(tr '\n' ' ' <"$tmp/hit")"
+	get_step "$lastn"
+	[ "$sm" != x ] || die "$id: the last step is already ticked"
+}
+
+# done_task MERGE: ticks the last step with MERGE (a short hash), state done,
+# tracker line [x] in the done format.
+done_task() {
+	need_clean "$tracker"
+	field "$task" State
+	case $fv in
+	done | dropped) die "$id is already $fv" ;;
+	esac
+	ready_to_merge
+	case $st in
+	*"<hash>"*) st="${st%%<hash>*}$1${st#*<hash>}" ;;
+	*) st="$st (merge commit $1)" ;;
+	esac
+	replace_line "$task" "$sl" "$(sed -n "${sl}p" "$task")" "- [x] $sn. $st"
+	expect "$task" "- [x] $sn. $st"
+	set_field "$task" State done
+	add_log "$task" "merged ($1); done."
+
+	tracker_line "$id"
+	link=" → [task](tasks/$id.md)"
+	case $tl in
+	"- [~] "*"$link") ;;
+	*) die "$tracker: the line for $id is not \"- [~] ...$link\"" ;;
+	esac
+	body=${tl#"- [~] "}
+	body=${body%"$link"}
+	body=${body%% Needs: *}
+	new="- [x] $body$link (done ${ts%%T*})"
+	replace_line "$tracker" "$tn" "$tl" "$new"
+	expect "$tracker" "$new"
+	commit_progress "progress: $id done" "$task" "$tracker"
+}
+
+cmd_done() {
+	[ $# -eq 1 ] || [ $# -eq 2 ] || usage_die "usage: done <ID> [<merge-commit>]"
+	check_id "$1"
+	case ${2-} in
+	-* | *"$nl"*) usage_die "bad commit: $2" ;;
+	esac
+	need_agent
+	enter_main
+	load_task "$1"
+	field "$task" Branch
+	branch=$fv
+	tip=$(git rev-parse --quiet --verify "refs/heads/$branch") || tip=
+	if [ $# -eq 2 ]; then
+		mc=$(git rev-parse --quiet --verify "$2^{commit}") ||
+			die "commit $2 not found"
+		git merge-base --is-ancestor "$mc" main || die "commit $2 is not on main"
+		git rev-parse --quiet --verify "$mc^2" >/dev/null ||
+			die "commit $2 is not a merge commit"
+		[ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$mc" ||
+			die "commit $2 does not contain branch $branch"
+	else
+		mc=$(git rev-parse HEAD)
+		[ -n "$tip" ] &&
+			[ "$(git rev-parse --quiet --verify HEAD^2)" = "$tip" ] ||
+			die "HEAD does not merge branch $branch; name the merge commit: done $id <merge-commit>"
+	fi
+	done_task "$(git rev-parse --short "$mc")"
+}
+
+cmd_merge() {
+	[ $# -eq 1 ] || usage_die "usage: merge <ID>"
+	check_id "$1"
+	need_agent
+	enter_main
+	load_task "$1"
+	need_clean "$tracker"
+	field "$task" State
+	case $fv in
+	done | dropped) die "$id is already $fv" ;;
+	esac
+	ready_to_merge
+	field "$task" Branch
+	branch=$fv
+	tip=$(git rev-parse --quiet --verify "refs/heads/$branch") ||
+		die "branch $branch not found"
+	git diff --name-only "main...$branch" -- docs/progress >"$tmp/hit" ||
+		die "git diff main...$branch failed"
+	if [ -s "$tmp/hit" ]; then
+		cat "$tmp/hit" >&2
+		die "branch $branch changes docs/progress/; progress files change only on main (AGENTS.md 5.2)"
+	fi
+	git diff --cached --quiet ||
+		die "the main checkout has staged changes; a merge would abort on them"
+	head=$(git rev-parse HEAD)
+	if ! git merge -q --no-ff --no-edit "$branch" >"$tmp/out" 2>&1 9>&-; then
+		cat "$tmp/out" >&2
+		if git rev-parse --quiet --verify MERGE_HEAD >/dev/null; then
+			git merge --abort 9>&- ||
+				die "git merge --abort failed; the main checkout needs a manual fix"
+			die "merge of $branch conflicts and was aborted; main is unchanged. In your worktree run git merge main, fix, re-test, then retry (AGENTS.md 5.4)"
+		fi
+		die "git merge of $branch failed; main is unchanged"
+	fi
+	merged=$(git rev-parse --short HEAD)
+	after_merge="$branch is merged as $merged but not marked done; fix the cause, then run: progress.sh done $id $merged"
+	[ "$(git rev-parse HEAD^1)" = "$head" ] &&
+		[ "$(git rev-parse HEAD^2)" = "$tip" ] ||
+		die "HEAD is not the expected merge commit"
+	printf '%s Merge branch %s\n' "$merged" "$branch"
+	done_task "$merged"
 }
 
 cmd_log() {
@@ -600,6 +745,9 @@ esac
 case $cmd in
 claim) cmd_claim "$@" ;;
 step) cmd_step "$@" ;;
+pause) cmd_pause "$@" ;;
+merge) cmd_merge "$@" ;;
+done) cmd_done "$@" ;;
 log) cmd_log "$@" ;;
 commit) cmd_commit "$@" ;;
 *) usage_die "unknown command: $cmd" ;;
