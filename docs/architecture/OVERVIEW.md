@@ -8,9 +8,9 @@ Status: design draft (P0). Update this file when the implementation diverges.
 |---|---|---|---|
 | Agent daemon | `crates/agent` | root, systemd service | Wires everything below; one per host |
 | Linux sensors | `crates/sensor-linux`, `crates/sensor-linux-ebpf` | inside agent | Collect raw telemetry, enrich, emit events |
-| Detection engine | `crates/engine` | inside agent | Process tree state, rules, IOC, YARA-X, FIM, scoring |
+| Detection engine | `crates/engine` | inside agent | Process tree state, rules, first-seen, provenance, IOC, YARA-X, FIM, risk scoring |
 | Response | `crates/response` | inside agent | Enforce actions under mode and guard checks |
-| Local store | `crates/store` | inside agent | SQLite: events window, alerts, FIM baseline, quarantine index |
+| Local store | `crates/store` | inside agent | SQLite: events window, alerts, FIM baseline, first-seen, scan history, quarantine index |
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
 | CLI | `crates/ctl` | admin user via sudo | Local control over the unix control socket |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
@@ -21,11 +21,13 @@ Status: design draft (P0). Update this file when the implementation diverges.
  kernel                                  agent daemon (root)
 +-----------------------------+         +-----------------------------------------------+
 | eBPF programs               |  ring   | sensors: decode, enrich                       |
-|  tracepoints, kprobes/fentry| buffer  |  (process tree, users, containers, DNS cache) |
-|  cgroup_skb, LSM (optional) +-------->|                    |                          |
-| fanotify (file + exec perm) +-------->|                    v  bounded queue           |
-| netlink, procfs, journald   +-------->| engine: rules, IOC, YARA-X, FIM, scoring      |
-+-----------------------------+         |                    |  alerts                  |
+|  tracepoints, kprobes/fentry| buffer  |  (process tree, users, provenance, containers,|
+|  cgroup_skb, LSM (optional) +-------->|   DNS cache, clean-file skip cache)           |
+| fanotify (file + exec perm) +-------->|                    |                          |
+| netlink, procfs, journald   +-------->|                    v  bounded queue           |
+| udev (USB), efivars (boot)  +-------->| engine: indexed rules, first-seen, IOC,       |
++-----------------------------+         |         YARA-X, FIM, process-tree risk score  |
+                                        |                    |  alerts                  |
                                         |                    v                          |
                                         | response: mode + guards -> kill, suspend,     |
                                         |           quarantine, nftables, exec deny     |
@@ -41,11 +43,17 @@ Status: design draft (P0). Update this file when the implementation diverges.
 
 - One daemon process. Dedicated OS threads poll the eBPF ring buffers and the
   fanotify descriptor, so slow analysis never delays the kernel side.
-- A tokio runtime handles I/O: control socket, outputs, timers.
-- A bounded worker pool does CPU-heavy work: hashing, YARA-X scans.
-- fanotify permission events have their own fast path: cache lookup, then
-  allow or deny within the timeout. Slow verdicts fail open and are finished
-  asynchronously (alert, and quarantine if needed).
+- A tokio runtime handles I/O: control socket, outputs, timers, signed rule
+  update checks.
+- A bounded worker pool does CPU-heavy work: hashing, YARA-X scans, archive
+  unpacking, optional `clamd` requests.
+- Background and scheduled scans run at idle CPU and I/O priority
+  (`nice`/`ionice`) and throttle or pause on battery or high host load
+  (P3.3.6).
+- fanotify permission events have their own fast path: kernel skip cache or
+  userspace verdict cache lookup, then allow or deny within the timeout. Slow
+  verdicts fail open and are finished asynchronously (alert, and quarantine
+  if needed).
 - P6.3.2 moves scanning of untrusted file content into a separate, sandboxed
   child process (seccomp, no network, resource limits).
 
@@ -56,7 +64,8 @@ Every event shares an envelope:
 - `event_id`: u64, monotonic per agent boot, plus `boot_id` for uniqueness.
 - `host_id`: UUID generated at install.
 - `ts_mono_ns` (ordering) and `ts_wall` (display).
-- `kind`: `process.exec`, `process.exit`, `file.write_close`, `net.connect`, ...
+- `kind`: `process.exec`, `process.exit`, `file.write_close`, `net.connect`,
+  `usb.attach`, ...
 - `proc`: a process key plus a cached snapshot (see below).
 - `payload`: kind-specific fields.
 
@@ -64,8 +73,9 @@ Every event shares an envelope:
 not. Every event references the key so lineage stays correct after PID reuse.
 
 The process tree keeps, per process: key, parent key, exe path, exe hash
-(lazy), argv (bounded), cwd, uids and gids, capabilities summary, tty,
-session id, login origin (for example SSH source IP), cgroup and container id,
+(lazy), binary provenance (packaged unmodified vs unknown/writable dir), argv
+(bounded), cwd, uids and gids, capabilities summary, tty, session id, login
+origin (for example SSH source IP), cgroup and container id, risk score (v1),
 start time, exit time. Exited processes stay for a retention window so late
 events and sequence rules can still resolve them.
 
@@ -80,14 +90,32 @@ JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
   events and alerts.
 - Message types in `crates/common`, versioned with the event schema (ADR-0007).
 
-## Pipeline rules
+## Pipeline and efficiency rules
 
-- Every queue is bounded. On overflow, drop the oldest low-priority events
-  first (never alerts), count drops per sensor, raise a health alert.
-- Filter in the kernel first (eBPF maps hold watched paths, ignored
-  processes, sampled kinds) so userspace sees only what matters.
-- Cache verdicts by file identity (device, inode, mtime, size, ctime) so a
-  file is hashed and scanned once until it changes.
+- **Bounded queues:** on overflow, drop the oldest low-priority events first
+  (never alerts), count drops per sensor, raise a health alert.
+- **Filter in the kernel first:** eBPF maps hold watched paths, ignored
+  processes, sampled kinds, and a clean-file skip cache keyed by file
+  identity and invalidated automatically on modification (P2.1.5).
+- **Verdict cache:** cache content-scan results by file identity (device,
+  inode, mtime, ctime, size) until the file changes or rules update.
+- **Trust the package database:** unmodified files owned by dpkg or rpm rely
+  on package metadata rather than redundant re-hashing (P3.4.3, P3.6.2).
+- **Indexed dispatch:** rules are indexed by event kind and matched via
+  compiled multi-pattern matchers (P3.1.3).
+- **Risk-gated escalation (v1):** expensive checks (deep scan, later memory
+  scan and packet capture) run only on process trees whose risk score crosses
+  a threshold (P6.6.1).
+
+## First-run onboarding and updates
+
+- **First run (P5.3.4):** scan every running binary and loaded library
+  (P3.3.5), run a quick scan (P3.3.4), build the initial FIM baseline
+  (P3.4.1), and start in `audit` mode with a learning window to seed
+  first-seen tables (P3.6.1).
+- **Automatic updates (P3.5.7):** scheduled fetch of signed rule and
+  signature packs, signature and version check before load, atomic directory
+  swap, automatic rollback if validation or reload fails.
 
 ## Local storage
 
@@ -95,7 +123,11 @@ SQLite in WAL mode under the state directory:
 
 - `events`: rolling window, size-capped, for context and investigations.
 - `alerts`: kept until acknowledged plus retention period.
-- `fim_baseline`: path, hash, mode, owner, xattrs, mtime, package owner.
+- `fim_baseline`: path, hash, mode, owner, xattrs, mtime, ctime, package owner.
+- `first_seen`: seen binaries, parent-child pairs, process destinations, SSH
+  origins and sudo users (P3.6.1).
+- `scan_history`: scan runs, profiles, counts and findings for `ctl report`
+  (P5.1.4).
 - `quarantine`: index of vault entries with original metadata.
 
 ## Outputs
@@ -111,7 +143,8 @@ never logged.
 
 - `/etc/<name>/agent.toml`: configuration.
 - `/etc/<name>/rules.d/`: local rule overrides and allowlists.
-- `/var/lib/<name>/`: state database, rule packs, quarantine vault.
+- `/var/lib/<name>/`: state database, rule packs (active + previous for
+  rollback), quarantine vault.
 - `/run/<name>/ctl.sock`: control socket.
 - Logs: journald; alerts also as JSON lines under `/var/log/<name>/`.
 

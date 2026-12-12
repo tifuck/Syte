@@ -14,9 +14,15 @@ when all of these hold:
 1. effective mode is `protect`;
 2. the alert confidence is `high` (or the operator lowered the threshold for
    that rule explicitly);
-3. no allowlist entry matches;
-4. the target passes the critical-process guard;
-5. the action rate limit is not exceeded.
+3. the alert category is eligible for automatic enforcement (`pua` and
+   `anomaly` / first-seen alerts do not auto-enforce by default);
+4. no allowlist entry matches;
+5. the target passes the critical-process guard;
+6. the action rate limit is not exceeded.
+
+Process-tree risk scoring (P6.6.1) escalates *inspection* (deeper scans,
+later memory scan or packet capture) automatically even in `audit` mode; it
+does not bypass the enforcement checks above.
 
 ## Actions
 
