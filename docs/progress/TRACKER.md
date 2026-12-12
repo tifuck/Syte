@@ -83,10 +83,10 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P1.4.1 TOML config: defaults, validation, unknown-key errors. Needs: P0.2.1.
 - [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Needs: P1.2.4.
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Also reports or refuses a start outside the initial time namespace, where process keys stop matching (from P1.3.3). Needs: P1.1.2.
-- [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Needs: P1.2.3, P1.4.2.
+- [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Follows the P1.2.3 protocol decisions (OVERVIEW.md, local IPC); maps the store's alert sequence to the opaque list cursor (the protocol lists oldest first, the store newest first); escapes control characters when `ctl` prints text. Needs: P1.2.3, P1.4.2.
 - [x] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. → [task](tasks/P1.4.5.md) (done 2026-12-12)
 - [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. Needs: P1.4.1, P1.4.4.
-- [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Needs: P1.4.4.
+- [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Decides the slow-subscriber policy: drop items and send `lost`, or end the stream with `too_slow` (both defined in P1.2.3). Needs: P1.4.4.
 
 ### P1.5 Measurement
 
@@ -208,7 +208,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.1 CLI
 
-- [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Needs: P1.4.4, P3.2.1.
+- [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). Needs: P1.4.4, P3.2.1.
 - [ ] P5.1.2 `ctl` scan (profiles) and quarantine commands. Needs: P5.1.1, P3.3.4, P4.2.2.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
@@ -216,7 +216,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.2 Outputs
 
-- [ ] P5.2.1 Alert output to journald and a JSON lines file. Needs: P3.2.1.
+- [ ] P5.2.1 Alert output to journald and a JSON lines file. The file line form is `{"v":1,"type":"event","body":…}` (P1.2.3); a flatter form for SIEM tools would be a product choice. Needs: P3.2.1.
 - [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) with likely secrets in command lines redacted by default; email moves to v1 (P6.7.5). Needs: P5.2.1.
 - [-] P5.2.3 Desktop notifications on GUI hosts. (dropped: moved to v1 as P6.7.6)
 
