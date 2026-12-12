@@ -18,7 +18,11 @@
 #![warn(missing_docs)]
 
 mod error;
+mod migrate;
 mod open;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 use std::path::Path;
 
@@ -39,11 +43,20 @@ impl Store {
     ///
     /// Refuses a directory or database file that is not owned by the
     /// effective user or that group or others can access, a database file
-    /// that is a symlink, and a damaged database.
+    /// that is a symlink, and a damaged database. Then applies the schema
+    /// migrations the database lacks; a database from a newer build is
+    /// refused, not modified.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_with(dir, migrate::MIGRATIONS)
+    }
+
+    /// [`open`](Store::open) with a given migration list.
+    fn open_with(dir: &Path, migrations: &[&str]) -> Result<Self> {
         let db = open::prepare(dir)?;
-        let conn = open::connect(&db)?;
+        let mut conn = open::connect(&db)?;
+        migrate::version(&conn, migrations.len())?;
         open::configure(&conn)?;
+        migrate::migrate(&mut conn, migrations)?;
         Ok(Self { conn })
     }
 }
