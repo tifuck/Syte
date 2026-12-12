@@ -20,7 +20,9 @@ use std::collections::HashSet;
 use saphyr_parser::{Event, Marker, Parser, ScalarStyle, Span};
 
 use crate::rules::diag::{Code, Diagnostics, Position, escape, excerpt};
-use crate::rules::limits::{FILE_MAX_BYTES, Limit, NESTING_MAX, SCALAR_MAX_BYTES};
+use crate::rules::limits::{
+    EXCERPT_MAX_BYTES, FILE_MAX_BYTES, Limit, NESTING_MAX, SCALAR_MAX_BYTES,
+};
 
 /// A YAML node with the position of its first character.
 #[derive(Debug)]
@@ -66,23 +68,12 @@ pub(crate) struct Document {
     pub(crate) root: Option<Node>,
 }
 
-/// The result of reading a file: its valid documents, and whether any
-/// document was dropped for an error (or reading stopped early).
-#[derive(Debug)]
-pub(crate) struct Read {
-    pub(crate) documents: Vec<Document>,
-    pub(crate) failed: bool,
-}
-
 /// Checks the bytes of a file (R001) and reads its documents, at most
-/// `max_documents` of them (R005 beyond).
-pub(crate) fn read(bytes: &[u8], max_documents: usize, diags: &mut Diagnostics) -> Read {
-    let failed = Read {
-        documents: Vec::new(),
-        failed: true,
-    };
+/// `max_documents` of them (R005 beyond). Returns the documents without
+/// errors; every error is in `diags`.
+pub(crate) fn read(bytes: &[u8], max_documents: usize, diags: &mut Diagnostics) -> Vec<Document> {
     let Some(text) = check_bytes(bytes, diags) else {
-        return failed;
+        return Vec::new();
     };
     Reader::new(text, max_documents, diags).run()
 }
@@ -184,7 +175,6 @@ struct Reader<'a> {
     max_documents: usize,
     diags: &'a mut Diagnostics,
     documents: Vec<Document>,
-    failed: bool,
     stack: Vec<Frame>,
     /// The document being read: its position, its root once complete, and
     /// the error count when it started.
@@ -205,7 +195,6 @@ impl<'a> Reader<'a> {
             max_documents,
             diags,
             documents: Vec::new(),
-            failed: false,
             stack: Vec::new(),
             current: None,
             count: 0,
@@ -217,39 +206,36 @@ impl<'a> Reader<'a> {
         self.diags.push(code, at, None, "", message);
     }
 
-    fn run(mut self) -> Read {
+    fn run(mut self) -> Vec<Document> {
         let mut parser = Parser::new_from_str(self.text);
         loop {
             let (event, span) = match parser.next_event() {
                 None => break,
                 Some(Ok(next)) => next,
                 Some(Err(err)) => {
-                    let message = format!("YAML syntax error: {}", escape(err.info(), 128));
+                    let message = format!(
+                        "YAML syntax error: {}",
+                        escape(err.info(), EXCERPT_MAX_BYTES)
+                    );
                     self.error(Code::R002, Some(pos(err.marker())), message);
-                    self.failed = true;
                     break;
                 }
             };
             if !self.event(event, span) {
-                self.failed = true;
                 break;
             }
             if span.end.index() > self.last_end.index() {
                 self.last_end = span.end;
             }
         }
-        if self.count == 0 && !self.failed {
+        if self.count == 0 && self.diags.errors() == 0 {
             self.error(
                 Code::R006,
                 Some(Position::new(1, 1)),
                 "file holds no document".to_owned(),
             );
-            self.failed = true;
         }
-        Read {
-            documents: self.documents,
-            failed: self.failed,
-        }
+        self.documents
     }
 
     /// Handles one event; `false` stops reading the file.
@@ -275,12 +261,10 @@ impl<'a> Reader<'a> {
                 true
             }
             Event::DocumentEnd => {
-                if let Some((doc_pos, root, errors)) = self.current.take() {
-                    if self.diags.errors() == errors {
-                        self.documents.push(Document { pos: doc_pos, root });
-                    } else {
-                        self.failed = true;
-                    }
+                if let Some((doc_pos, root, errors)) = self.current.take()
+                    && self.diags.errors() == errors
+                {
+                    self.documents.push(Document { pos: doc_pos, root });
                 }
                 true
             }
@@ -523,7 +507,7 @@ mod tests {
     use super::*;
     use crate::rules::diag::Diagnostic;
 
-    fn read_str(text: &str) -> (Read, Vec<Diagnostic>) {
+    fn read_str(text: &str) -> (Vec<Document>, Vec<Diagnostic>) {
         let mut diags = Diagnostics::new("t.rules.yaml");
         let read = read(text.as_bytes(), 256, &mut diags);
         (read, diags.into_parts().0)
@@ -557,12 +541,11 @@ mod tests {
             "z: 1\n",
         ));
         assert!(diags.is_empty(), "{diags:?}");
-        assert!(!read.failed);
-        assert_eq!(read.documents.len(), 2);
+        assert_eq!(read.len(), 2);
         let Some(Node {
             value: Value::Map(entries),
             ..
-        }) = &read.documents[0].root
+        }) = &read[0].root
         else {
             panic!("not a map");
         };
@@ -609,7 +592,7 @@ mod tests {
                 found.contains(&(Code::R003, line, column)),
                 "{text:?}: {found:?}"
             );
-            assert!(read_str(text).0.documents.is_empty(), "{text:?}");
+            assert!(read_str(text).0.is_empty(), "{text:?}");
         }
     }
 
@@ -617,21 +600,21 @@ mod tests {
     fn quoted_nulls_and_merge_keys_are_text() {
         let (read, diags) = read_str("a: \"null\"\n'<<': '~'\nb: '' \n");
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(read.documents.len(), 1);
+        assert_eq!(read.len(), 1);
     }
 
     #[test]
     fn question_marks_in_values_are_not_keys() {
         let (read, diags) = read_str("a: what?\nb: \"? x\"\nc: [?x]\n# ? comment\nd: 1 # ?\n");
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(read.documents.len(), 1);
+        assert_eq!(read.len(), 1);
     }
 
     #[test]
     fn percent_inside_scalars_is_not_a_directive() {
         let (read, diags) = read_str("a: \"x\n  %y\"\nb: |\n  %z\nc: |\n\n  %w\n");
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(read.documents.len(), 1);
+        assert_eq!(read.len(), 1);
     }
 
     #[test]
@@ -650,8 +633,7 @@ mod tests {
         assert_eq!(codes("a: 1\nb: x\0\n"), [(Code::R001, 2, 5)]);
         assert_eq!(codes("a: \u{1b}[31m\n"), [(Code::R001, 1, 4)]);
         let mut diags = Diagnostics::new("t");
-        let read = read(b"a: 1\nb: \xff\n", 256, &mut diags);
-        assert!(read.failed);
+        assert!(read(b"a: 1\nb: \xff\n", 256, &mut diags).is_empty());
         let (list, _) = diags.into_parts();
         assert_eq!(list[0].code(), Code::R001);
         assert_eq!(list[0].position(), Some(Position::new(2, 4)));
@@ -661,7 +643,7 @@ mod tests {
     fn accepts_crlf_and_tabs_in_scalars() {
         let (read, diags) = read_str("a: 1\r\nb: \"x\ty\"\r\n");
         assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(read.documents.len(), 1);
+        assert_eq!(read.len(), 1);
     }
 
     #[test]
@@ -725,10 +707,10 @@ mod tests {
     fn document_limit() {
         let docs = |n: usize| (0..n).map(|i| format!("---\na: {i}\n")).collect::<String>();
         let mut diags = Diagnostics::new("t");
-        assert_eq!(read(docs(3).as_bytes(), 3, &mut diags).documents.len(), 3);
+        assert_eq!(read(docs(3).as_bytes(), 3, &mut diags).len(), 3);
         assert_eq!(diags.errors(), 0);
-        let read = read(docs(4).as_bytes(), 3, &mut diags);
-        assert!(read.failed);
+        read(docs(4).as_bytes(), 3, &mut diags);
+        assert_eq!(diags.errors(), 1);
         let (list, _) = diags.into_parts();
         assert_eq!(list[0].code(), Code::R005);
         assert_eq!(list[0].position(), Some(Position::new(7, 1)));
@@ -740,9 +722,9 @@ mod tests {
         let mut diags = Diagnostics::new("t");
         let mut text = "a: 1\n".to_owned();
         text.push_str(&" ".repeat(FILE_MAX_BYTES - text.len()));
-        assert!(!read(text.as_bytes(), 1, &mut diags).failed);
+        assert_eq!(read(text.as_bytes(), 1, &mut diags).len(), 1);
         text.push(' ');
-        assert!(read(text.as_bytes(), 1, &mut diags).failed);
+        assert!(read(text.as_bytes(), 1, &mut diags).is_empty());
         let (list, _) = diags.into_parts();
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].code(), list[0].position()), (Code::R001, None));

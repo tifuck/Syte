@@ -1,31 +1,49 @@
 //! The behavior rule parser (RULES.md, P3.1.2).
+//!
+//! Rule files are hostile input (THREAT-MODEL.md, malicious rule content).
+//! [`parse_file`] reads one file into validated documents and findings;
+//! [`load_rule_set`] checks the files of the active pack and of `rules.d`
+//! together under the failure policy of RULES.md 11.3. Both are pure: the
+//! caller reads the files.
+//!
+//! What the evaluator receives is fully validated: every field exists on
+//! its rule's or step's kinds (or W002 says where it is absent), every
+//! operator fits its field's class, literals are typed, globs are tokens
+//! of the dialect, regexes compile within their size limit, `ref`s point
+//! at earlier steps with matching classes, actions fit their targets, and
+//! every limit of section 10 holds. Left to the evaluator: expanding `~`
+//! from `/etc/passwd`, compiling matchers, and the totals after
+//! expansion.
+//!
+//! ```
+//! use antimalware_engine::rules::{Document, Form, Source, parse_file};
+//!
+//! let text = "format: 1
+//! id: LOCAL-DEMO
+//! title: Demo
+//! description: Demo rule.
+//! false_positives: [none known]
+//! severity: low
+//! confidence: low
+//! event: process.exec
+//! match:
+//!   process.name: [nc, ncat]
+//! ";
+//! let parsed = parse_file(Source::Local, "demo.rules.yaml", text.as_bytes());
+//! assert!(!parsed.has_errors(), "{:?}", parsed.diagnostics());
+//! let Some(Document::Rule(rule)) = parsed.documents().first() else { panic!() };
+//! assert_eq!(rule.id().as_str(), "LOCAL-DEMO");
+//! assert!(matches!(rule.form(), Form::Single(_)));
+//! ```
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the schema layer (step 4) uses the collector")
-)]
 mod diag;
-#[expect(dead_code, reason = "the schema layer (step 4) uses the field table")]
 mod fields;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the schema layer (step 4) parses operands")
-)]
 mod glob;
 pub mod limits;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the schema layer (step 4) parses operands")
-)]
 mod literal;
-#[expect(dead_code, reason = "the schema layer (step 4) builds the model")]
 mod model;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the schema layer (step 4) parses operands")
-)]
+mod parse;
 mod pattern;
-#[expect(dead_code, reason = "the schema layer (step 4) consumes the tree")]
 mod yaml;
 
 pub use diag::{Code, Diagnostic, Level, Position};
@@ -36,3 +54,62 @@ pub use model::{
     Single, Source, Status, Step, StepRef, Target, TextMatch, TextOp, TextPattern, Threshold,
     Values,
 };
+
+/// The result of [`parse_file`]: the file's valid documents and every
+/// finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFile {
+    documents: Vec<Document>,
+    diagnostics: Vec<Diagnostic>,
+    errors: usize,
+    dropped: usize,
+}
+
+impl ParsedFile {
+    /// The documents without errors, in file order. A document with an
+    /// error is left out; under 11.3 the caller then skips the file (local)
+    /// or fails the pack.
+    pub fn documents(&self) -> &[Document] {
+        &self.documents
+    }
+
+    /// The findings, at most [`FINDINGS_PER_FILE_MAX`](limits::FINDINGS_PER_FILE_MAX).
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// Whether the file has any error, including findings past the cap.
+    pub const fn has_errors(&self) -> bool {
+        self.errors > 0
+    }
+
+    /// Findings past the cap, counted but not kept.
+    pub const fn dropped_findings(&self) -> usize {
+        self.dropped
+    }
+}
+
+/// Parses one rule file from `source`. `path` is relative to the source's
+/// rules root (`<tactic-dir>/<ID>.yaml` in a pack, checked against the
+/// id) and is quoted in findings as given.
+///
+/// Checks of one file only: ids that repeat across files, override
+/// conflicts and the totals are [`load_rule_set`]'s.
+pub fn parse_file(source: Source, path: &str, bytes: &[u8]) -> ParsedFile {
+    let mut diags = diag::Diagnostics::new(path);
+    let documents = parse::parse_documents(
+        source,
+        path,
+        bytes,
+        limits::REGEX_COMPILED_TOTAL_MAX_BYTES,
+        &mut diags,
+    );
+    let errors = diags.errors();
+    let (diagnostics, dropped) = diags.into_parts();
+    ParsedFile {
+        documents,
+        diagnostics,
+        errors,
+        dropped,
+    }
+}
