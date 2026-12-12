@@ -1,52 +1,6 @@
 //! Control-socket messages between the agent and its clients (`ctl`, the
-//! session helper, the desktop app), as JSON lines.
-//!
-//! # Lines
-//!
-//! Every line is `{"v":1,"id":"<request id>","type":"<name>","body":{...}}`
-//! (see [`SCHEMA_VERSION`](crate::SCHEMA_VERSION) for `v`). `type` names
-//! the body, as `kind` names the payload of an event; `body` is always an
-//! object, `{}` when empty. A client sends [`RequestLine`]s, at most
-//! [`REQUEST_LINE_MAX_BYTES`] each; the agent sends [`ResponseLine`]s, at
-//! most [`LINE_MAX_BYTES`] each and never more than one event per line.
-//!
-//! # Conversation
-//!
-//! - The agent answers each request with one or more lines that carry the
-//!   request's `id` ([`Reply`] says which). Requests on one connection are
-//!   answered in the order they arrive, one after the other, never
-//!   interleaved; a client may send several before reading (pipelining)
-//!   and gives each its own id.
-//! - A subscription (`events.tail`, `alerts.tail`) takes the connection
-//!   over: it is the last request a client sends on that connection. The
-//!   agent answers the requests before it, then streams until the client
-//!   closes the connection or the agent sends `end`; it discards anything
-//!   else the client sends. One subscription per connection; a client opens
-//!   another connection for other requests.
-//! - Stream lines: `lost` says how many items were dropped for this client
-//!   because it read too slowly, and the stream goes on; `end` closes a
-//!   stream, with a reason (`complete`, `too_slow` when the agent dropped
-//!   the subscriber, `shutdown`).
-//! - Errors: a request the agent cannot serve gets one `error` line with the
-//!   request's id and a stable [`ErrorCode`]; the connection stays usable.
-//!   [`RequestError::response`] builds it for lines that do not decode. A
-//!   line without a readable header is answered with `malformed` and no
-//!   `id`, and the agent closes the connection.
-//!
-//! # Roles
-//!
-//! Each request type has a [`Role`] ([`RequestType::role`]); the agent
-//! checks it against the peer credentials of the connection for every
-//! request (P1.4.4) and answers `permission_denied` otherwise.
-//!
-//! # Untrusted input
-//!
-//! Any local process that can open the socket can send requests: every field
-//! is bounded ([`limits`](crate::limits)), request bodies reject unknown
-//! fields (an ignored parameter could change what a request does), and
-//! decoding never panics. Bodies the agent sends ignore unknown fields, as
-//! events do. Text in responses comes from the monitored system: a client
-//! must escape control characters before it prints any of it to a terminal.
+//! session helper, the desktop app), as JSON lines. The crate docs
+//! (section "Control socket") describe the conversation.
 
 use std::fmt;
 

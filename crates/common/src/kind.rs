@@ -23,7 +23,8 @@ macro_rules! event_kinds {
         /// [`ParseError::UnknownEventKind`], and so does decoding an event
         /// that carries one. A reader older than the writer must treat that
         /// error on one event as "skip it and count it", not as a broken
-        /// stream (the line framing in P1.2.3 makes that possible).
+        /// stream: the line decoders return
+        /// [`Decoded::Skipped`](crate::Decoded::Skipped) for it.
         ///
         /// The enum is deliberately not `#[non_exhaustive]`: every consumer
         /// lives in this workspace, and an exhaustive `match` makes the

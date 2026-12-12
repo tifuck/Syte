@@ -29,8 +29,10 @@ use crate::{Event, EventKind, LineError, RequestId};
 /// Reader rule: a reader decodes the versions it was built for, today only
 /// this one. A line with any other `v`, lower (an older writer) or higher
 /// (a newer writer), is [`LineError::UnsupportedVersion`] with the version
-/// found; the reader never guesses. A reader that must read older files
-/// later keeps a decoder per older version it supports.
+/// found; the reader never guesses. On the control socket the agent
+/// answers `unsupported_version` and a client reports the mismatch; a
+/// file reader skips and counts the line. A reader that must read older
+/// files later keeps a decoder per older version it supports.
 ///
 /// Additive changes keep the version; readers built for it cope:
 ///
