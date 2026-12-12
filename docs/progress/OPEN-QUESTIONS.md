@@ -7,6 +7,21 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q18 Product name after the failed availability check.** Raised
+  2026-12-12 (P0.1.12). The check of the name Syte (ADR-0015) ended with
+  result "fail": research note
+  `docs/research/2026-12-12-name-availability.md` reports a live US
+  registration of the identical word mark SYTE (Reg. No. 6494414, class 42,
+  IT security services including malware detection), owned by Arctic Wolf
+  Networks, an endpoint-security vendor. The orchestrator could not reach
+  the register to re-check the record independently, and the EU, WIPO and UK
+  registers were not queried. The note is not legal advice. Choose one:
+  1. Pick a different name: a new ADR supersedes the name part of ADR-0015
+     and the same check runs on the new name.
+  2. Keep Syte after the owner's own legal advice.
+  Blocks P0.1.3 (rename) and, through it, P0.1.10 (publish) and P5.3.2
+  (packages). Until answered, code keeps the working name `antimalware`.
+
 - **Q17 Security policy and code of conduct defaults.** Raised 2026-12-12
   (P0.1.5). `SECURITY.md` and `CODE_OF_CONDUCT.md` are merged with these
   defaults, which need the owner's confirmation before publishing (P0.1.10):
