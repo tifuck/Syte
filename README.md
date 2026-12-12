@@ -30,6 +30,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). AI agents start at [AGENTS.md](AGENTS.md
 
 ## License
 
-`MIT OR Apache-2.0`; the kernel-side eBPF crate is `MIT OR GPL-2.0-only`
-([ADR-0009](docs/decisions/0009-licensing.md)). License files are added in
-P0.1.4.
+Licensed under `MIT OR Apache-2.0`, at your option: [LICENSE-MIT](LICENSE-MIT)
+and [LICENSE-APACHE](LICENSE-APACHE). The kernel-side eBPF crate
+`crates/sensor-linux-ebpf` is `MIT OR GPL-2.0-only`:
+[LICENSE-MIT](crates/sensor-linux-ebpf/LICENSE-MIT) and
+[LICENSE-GPL-2.0](crates/sensor-linux-ebpf/LICENSE-GPL-2.0).
+Contributions are accepted under the same licenses, with no contributor
+license agreement ([ADR-0009](docs/decisions/0009-licensing.md)).
