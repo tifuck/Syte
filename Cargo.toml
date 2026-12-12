@@ -33,6 +33,9 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+antimalware-common = { path = "crates/common" }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 
 [workspace.lints.rust]
 # `unsafe` only at FFI and eBPF boundaries (AGENTS.md section 9). A crate that
