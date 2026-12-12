@@ -1,0 +1,53 @@
+# cargo-deny policy (P0.2.3). Written for cargo-deny 0.22.3, the version CI
+# installs (.github/workflows/ci.yml). Run locally: cargo deny check
+
+[graph]
+# Every target and every feature, so no dependency escapes the checks.
+all-features = true
+
+[advisories]
+# Vulnerability advisories always fail the check.
+# Unmaintained and unsound crates fail anywhere in the graph, not only as
+# direct dependencies. Ignore one only with an id, a reason and an expiry.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+# ADR-0009 dependency allowlist. Anything else needs a note in that ADR first.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+# GPL-2.0 only inside the eBPF crate (ADR-0009), not for any other crate.
+exceptions = [
+    { allow = ["GPL-2.0-only"], crate = "antimalware-sensor-linux-ebpf" },
+]
+# The allowlist is policy, not an inventory: unused entries are fine.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Every workspace crate is `publish = false`. Check their license fields too,
+# so a crate manifest that leaves ADR-0009 fails here.
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between the private workspace crates are not wildcards.
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io; no other registry and no git sources.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
