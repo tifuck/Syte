@@ -1,4 +1,5 @@
-//! The daemon binary: loads config, starts sensors, engine, response, store,
-//! outputs and the control socket.
+//! The daemon binary: everything is in the library (`daemon::main`).
 
-fn main() {}
+fn main() -> std::process::ExitCode {
+    antimalware_agent::daemon::main(std::env::args_os().skip(1))
+}
