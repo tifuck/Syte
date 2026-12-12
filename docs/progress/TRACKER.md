@@ -242,7 +242,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P6.4.1 Performance pass against PLAN.md budgets; publish numbers. Needs: P5.4.2.
 - [ ] P6.4.2 Distro and kernel test matrix in VMs with the packaged agent. Needs: P0.2.7, P5.3.2.
 - [ ] P6.4.3 External security review before v1. Needs: P6.1.2, P6.3.2.
-- [ ] P6.4.4 v1 release checklist and tag. Needs: every other P6 task.
+- [ ] P6.4.4 v1 release checklist and tag. Needs: P5.4.2, every other P6 task.
 
 ### P6.5 v1 scanning and device coverage
 
