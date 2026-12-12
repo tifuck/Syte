@@ -65,28 +65,37 @@ pub struct SensitiveRead {
     pub target: Option<ProcessKey>,
 }
 
-/// POSIX file metadata, as the file integrity baseline compares it
-/// (DETECTION.md, file integrity monitoring).
+/// File metadata, as the file integrity baseline compares it (DETECTION.md,
+/// file integrity monitoring).
 ///
-/// POSIX-specific (mode and owner ids); platforms without it leave
-/// [`FileEvent::meta`] empty. Wire form: `{"mode":<number>,"owner":<UserId>,
-/// "group":<GroupId>,"size":"<decimal>","mtime":"<decimal>",
-/// "ctime":"<decimal>"}`, all required.
+/// Size and the two timestamps exist on every platform and are required;
+/// FIM and rules compare them without knowing the platform. Mode and group
+/// are POSIX, and the owner is missing on file systems without one: those
+/// are optional, so another platform fills what it has instead of leaving
+/// [`FileEvent::meta`] empty.
+///
+/// Wire form: `{"mode":<number>,"owner":<UserId>,"group":<GroupId>,
+/// "size":"<decimal>","mtime":"<decimal>","ctime":"<decimal>"}`; `mode`,
+/// `owner` and `group` omitted when not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileMeta {
     /// File type and permission bits (`st_mode`), including set-user-id and
-    /// set-group-id.
-    pub mode: u32,
+    /// set-group-id. POSIX-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
     /// Owner.
-    pub owner: UserId,
-    /// Group.
-    pub group: GroupId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<UserId>,
+    /// Group. POSIX-only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupId>,
     /// Size in bytes.
     #[serde(with = "wire::decimal_u64")]
     pub size: u64,
     /// Last content modification.
     pub mtime: WallTime,
-    /// Last status change (POSIX `ctime`, not a creation time).
+    /// Last status change (POSIX `ctime`, NTFS change time; not a creation
+    /// time).
     pub ctime: WallTime,
 }
 
@@ -173,9 +182,9 @@ mod tests {
                 path: PathText::from_bytes(b"/tmp/\xff"),
                 id: Some(FileId::new(2049, 12)),
                 meta: Some(FileMeta {
-                    mode: 0o104_755,
-                    owner: UserId::from_uid(0),
-                    group: GroupId::from_gid(0),
+                    mode: Some(0o104_755),
+                    owner: Some(UserId::from_uid(0)),
+                    group: Some(GroupId::from_gid(0)),
                     size: 1 << 40,
                     mtime: WallTime::from_unix_nanos(1),
                     ctime: WallTime::from_unix_nanos(2),
@@ -185,6 +194,21 @@ mod tests {
                 r#"{"path":{"hex":"2f746d702fff"},"id":"2049:12","meta":{"mode":35309,"#,
                 r#""owner":"0","group":"0","size":"1099511627776","mtime":"1","ctime":"2"}}"#
             ),
+        );
+        check(
+            &FileEvent {
+                path: PathText::from("C:\\x"),
+                id: None,
+                meta: Some(FileMeta {
+                    mode: None,
+                    owner: None,
+                    group: None,
+                    size: 3,
+                    mtime: WallTime::from_unix_nanos(4),
+                    ctime: WallTime::from_unix_nanos(5),
+                }),
+            },
+            r#"{"path":"C:\\x","meta":{"size":"3","mtime":"4","ctime":"5"}}"#,
         );
         check(
             &FileRename {
@@ -234,6 +258,7 @@ mod tests {
             r#"{"path":null}"#,
             r#"{"path":"/x","id":"x"}"#,
             r#"{"path":"/x","meta":{"mode":1}}"#,
+            r#"{"path":"/x","meta":{"size":"1","mtime":"1"}}"#,
             r#"{"path":"/x","meta":{"mode":-1,"owner":"0","group":"0","size":"1","mtime":"1","ctime":"1"}}"#,
             r#"{"path":"/x","meta":{"mode":1,"owner":"0","group":"0","size":1,"mtime":"1","ctime":"1"}}"#,
             "[]",

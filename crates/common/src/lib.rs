@@ -32,12 +32,15 @@
 //!
 //! Identities are platform-neutral: a process is a [`ProcessKey`], a file a
 //! [`FileId`], a user a [`UserId`] plus a display name. Rules, the store and
-//! the response side use only these. Facts that exist on some platforms
-//! only are optional fields whose docs name their scope; a sensor of
-//! another platform leaves them empty:
+//! the response side use only these: [`ProcessSnapshot::effective_user`]
+//! names the user a process acts as and [`UserId::is_superuser`] says
+//! whether that is the superuser, without reading platform credentials.
+//! Facts that exist on some platforms only are optional fields whose docs
+//! name their scope; a sensor of another platform leaves them empty:
 //!
 //! - POSIX: [`Credentials`] (the eight POSIX ids), the kernel session id
-//!   and tty of [`ProcessSnapshot`], the exit signal.
+//!   and tty of [`ProcessSnapshot`], the exit signal, the mode and group
+//!   of [`FileMeta`] (its size and times are on every platform).
 //! - Linux: [`Capabilities`], the cgroup id, the loader variables in
 //!   [`ExecEnv`], the [`Fileless`] values, [`SocketFamily::Packet`], and the
 //!   kinds `process.memfd_create`, `kernel.bpf_load` and
@@ -146,6 +149,7 @@ mod kind;
 pub mod limits;
 mod line;
 mod payload;
+mod provenance;
 mod time;
 mod wire;
 
@@ -175,4 +179,5 @@ pub use payload::{
     Protocol, RawSocket, Rename, SensitiveRead, Sha256, SocketFamily, Stdio, StdioKind,
 };
 pub use payload::{Event, EventPayload};
+pub use provenance::{BinaryProvenance, Provenance};
 pub use time::{MonoTime, WallTime};

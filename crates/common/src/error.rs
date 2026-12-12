@@ -31,6 +31,9 @@ pub enum ParseError {
     InvalidTechniqueId,
     /// Not a cursor: 1 to 128 bytes of printable ASCII without spaces.
     InvalidCursor,
+    /// Not one of the names of a closed enum (for example a provenance
+    /// label or a response mode).
+    UnknownName,
 }
 
 impl fmt::Display for ParseError {
@@ -47,6 +50,7 @@ impl fmt::Display for ParseError {
             Self::InvalidName => "invalid name: expected 1 to 64 of [a-z0-9._-]",
             Self::InvalidTechniqueId => "invalid ATT&CK technique id: expected T0000 or T0000.000",
             Self::InvalidCursor => "invalid cursor: expected 1 to 128 printable ASCII bytes",
+            Self::UnknownName => "unknown name",
         })
     }
 }

@@ -12,8 +12,8 @@ use crate::limits::{
     ALERT_ATTACK_MAX, ALERT_CONNECTIONS_MAX, ALERT_EVENTS_MAX, ALERT_FILES_MAX, ALERT_PROCESSES_MAX,
 };
 use crate::{
-    Argv, Connection, EventKey, FileId, List, NameText, ParseError, PathText, ProcessKey,
-    ProcessSnapshot, Sha256, TitleText, User, wire,
+    Argv, BinaryProvenance, Connection, EventKey, FileId, List, NameText, ParseError, PathText,
+    ProcessKey, ProcessSnapshot, Sha256, TitleText, User, wire,
 };
 
 /// How bad an alert is. Ordered: `Info < Low < Medium < High < Critical`.
@@ -192,7 +192,8 @@ pub struct Alert {
 
 /// What an alert cites (DETECTION.md, alert model: event ids, the process
 /// tree from the session leader down, user and login origin, files,
-/// connections). Every list is bounded; binary provenance joins in P1.2.4.
+/// connections). Every list is bounded; binary provenance is on each
+/// process.
 ///
 /// Wire form: `{"events":[<EventKey>,...],"processes":[...],"user":<User>,
 /// "login_ip":"<ip>","files":[...],"connections":[<Connection>,...]}`.
@@ -221,11 +222,12 @@ pub struct Evidence {
     pub connections: List<Connection, ALERT_CONNECTIONS_MAX>,
 }
 
-/// One process in an alert's evidence: its key, its snapshot and its command
-/// line, as the process tree knew them.
+/// One process in an alert's evidence: its key, its snapshot, its command
+/// line and its binary provenance, as the process tree knew them.
 ///
 /// Wire form: `{"key":<ProcessKey>,"snapshot":<ProcessSnapshot>,
-/// "argv":<Argv>}`; `key` required, the others omitted when not known.
+/// "argv":<Argv>,"provenance":<BinaryProvenance>}`; `key` required, the
+/// others omitted when not known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessEvidence {
     /// The process.
@@ -240,6 +242,9 @@ pub struct ProcessEvidence {
     /// Its command line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub argv: Option<Argv>,
+    /// Where its executable comes from (P3.6.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<BinaryProvenance>,
 }
 
 /// One file in an alert's evidence.
@@ -391,6 +396,10 @@ pub(crate) mod tests {
                         ..ProcessSnapshot::default()
                     })),
                     argv: Some(Argv::from_args(["./x"])),
+                    provenance: Some(BinaryProvenance {
+                        label: crate::Provenance::Unknown,
+                        package: None,
+                    }),
                 }]),
                 user: None,
                 login_ip: Some("198.51.100.4".parse().unwrap()),
@@ -420,7 +429,8 @@ pub(crate) mod tests {
             &format!(r#"{{"boot_id":"{boot}","event_id":"1"}},"#),
             &format!(r#"{{"boot_id":"{boot}","event_id":"2"}}],"#),
             r#""processes":[{"key":{"pid":10,"start_ns":"11"},"snapshot":{"name":"x"},"#,
-            r#""argv":["./x"]}],"login_ip":"198.51.100.4","#,
+            r#""argv":["./x"],"provenance":{"label":"unknown"}}],"#,
+            r#""login_ip":"198.51.100.4","#,
             r#""files":[{"path":"/tmp/x","id":"1:2","sha256":""#,
             &"0".repeat(64),
             r#""}],"connections":[{"protocol":"tcp","remote":"203.0.113.9:80"}]}}"#,
@@ -515,6 +525,10 @@ pub(crate) mod tests {
             key: ProcessKey::new(u32::MAX, u64::MAX),
             snapshot: Some(Arc::clone(&snapshot)),
             argv: Some(argv.clone()),
+            provenance: Some(BinaryProvenance {
+                label: crate::Provenance::PackagedModified,
+                package: Some(bad_text::<NAME_MAX_BYTES>()),
+            }),
         }));
         alert.evidence.files = List::from_items((0..99).map(|_| FileEvidence {
             path: bad_text::<PATH_MAX_BYTES>(),
