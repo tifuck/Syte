@@ -55,3 +55,5 @@ by default on most distributions. fanotify offers blocking permission events.
 - 2026-12-12: fanotify runs as two groups, a notification group with file
   identifiers and a permission group, because the kernel rejects permission
   classes on groups that report file identifiers (P0.1.8).
+- 2026-12-12: The support floor is kernel 5.14 with BTF on supported
+  distributions (ADR-0011), replacing "about 5.10" above.
