@@ -7,7 +7,8 @@ peer-credential roles (P1.4.4, P10.1.2). It holds no detection logic, and
 closing it never affects protection (ADR-0016, P10.3.3). Desktop users
 install one download that brings the app, the agent service and the session
 helper and starts the service during install; opening the app only connects
-to it (ADR-0017, P10.3.4).
+to it (ADR-0017, P10.3.4). Uninstalling the app asks whether to also remove
+the service or keep protection running (Q16, P10.3.5).
 
 Reference: [mockup](mockups/desktop-app.html) and screenshots
 ([Overview](screenshots/overview.png),
