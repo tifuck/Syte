@@ -92,6 +92,8 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P1.5 Measurement
 
 - [ ] P1.5.1 Overhead benchmark harness (exec, file, connection storm generators); exec and pipeline baseline in a research note (file and network baselines follow their sensors; full pass in P6.4.1). Needs: P1.3.1, P1.4.2.
+- [ ] P1.5.2 Test adequacy audit of merged crates (`common`, `store`, `sensor-linux`): mutation testing, review of what the tests assert, missing tests added for surviving mutants that matter; research note with the mutation scores and the method, so later crates get the same pass before their phase ends (owner request 2026-12-12). Needs: P1.2.4, P1.4.5, P1.3.5.
+- [ ] P1.5.3 Test adequacy audit of `engine` and `agent`, same method as P1.5.2. Needs: P1.5.2, P3.1.2, P1.4.2.
 
 ### P1.6 First alert end to end
 
