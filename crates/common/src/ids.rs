@@ -106,18 +106,12 @@ fn parse_uuid(s: &str) -> Result<[u8; 16], ParseError> {
         let (Some(&hi), Some(&lo)) = (digits.next(), digits.next()) else {
             return Err(ParseError::InvalidUuid);
         };
-        *byte = (hex_value(hi)? << 4) | hex_value(lo)?;
+        let (Some(hi), Some(lo)) = (wire::hex_value(hi), wire::hex_value(lo)) else {
+            return Err(ParseError::InvalidUuid);
+        };
+        *byte = (hi << 4) | lo;
     }
     Ok(out)
-}
-
-fn hex_value(c: u8) -> Result<u8, ParseError> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        b'A'..=b'F' => Ok(c - b'A' + 10),
-        _ => Err(ParseError::InvalidUuid),
-    }
 }
 
 impl fmt::Display for BootId {

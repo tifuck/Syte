@@ -73,7 +73,7 @@ Every event shares an envelope:
 - `host_id`: UUID generated at install.
 - `ts_mono_ns` (ordering) and `ts_wall` (display).
 - `kind`: `process.exec`, `process.exit`, `file.write_close`, `net.connect`,
-  `usb.attach`, ...
+  `alert.raise`, ...
 - `proc`: a process key plus a cached snapshot (see below).
 - `payload`: kind-specific fields.
 
@@ -87,6 +87,16 @@ origin (for example SSH source IP), cgroup and container id, risk score (v1),
 start time, exit time. Exited processes stay for a retention window so late
 events and sequence rules can still resolve them.
 
+Every event's `proc` carries only the small part of that state as its
+snapshot: parent key, process name, exe path and file id, uids and gids,
+kernel session id, tty, login origin IP, cgroup id and container. A sensor
+shares one snapshot per process state between events, so attaching it costs
+no copy. Argv, cwd, selected environment variables (`LD_PRELOAD`,
+`LD_LIBRARY_PATH`, `PATH`), what stdin, stdout and stderr are, the fileless
+flag and capabilities come once, in the `process.exec` payload, and the tree
+keeps them. Exe hash, provenance, risk score and exit time are the tree's.
+A typical exec event with its snapshot is about 840 bytes of JSON.
+
 **File id** is opaque: `(dev, inode)` on Linux, the volume and file id on
 Windows later. Rules and the store use `file.id`, never a raw inode, and users
 are an opaque user id plus a display name, so the engine, response and store
@@ -95,7 +105,7 @@ stay platform-neutral (P1.2.4).
 The schema lives in `crates/common` (P1.2.1, P1.2.2) and is serialized as
 JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
 
-Precise forms, fixed by P1.2.1 (crate docs have the details):
+Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
 
 - Every u64 (`event_id`, `ts_mono_ns`, the key's start time) is a decimal
   JSON string, because JSON numbers above 2^53 lose precision in many
@@ -110,7 +120,33 @@ Precise forms, fixed by P1.2.1 (crate docs have the details):
   and their names is `EventKind` in `crates/common/src/kind.rs`. A reader
   that meets an unknown kind skips and counts that event.
 - `proc` is `null` for events without a process (for example
-  `usb.attach`).
+  `net.promisc`).
+- Kinds by domain: `process` (`exec`, `fork`, `exit`, `cred_change`,
+  `rename`, `ptrace`, `vm_write`, `memfd_create`), `file` (`create`,
+  `write_close`, `rename_to`, `delete`, `attr_change`, `sensitive_read`),
+  `net` (`connect`, `accept`, `listen`, `close`, `raw_socket`, `promisc`),
+  `auth` (`login`, `sudo`, `su`), `kernel` (`module_load`,
+  `module_unload`, `bpf_load`, `kexec_load`, `mount`) and `alert.raise`.
+  Every kind has a payload; `usb.attach` returns with its payload in
+  P6.5.3.
+- `file.rename_to` is one event: the destination in `path` and `id`, as
+  for the other file kinds, and the source in `from`. Fileless execution is
+  a `fileless` flag (`memfd` or `deleted`) on `process.exec`, not a kind.
+- `file.id` is the string `<volume>:<object>` in decimal (device and inode
+  on Linux). User and group ids are strings (the decimal uid or gid today).
+- Paths, names and command lines are bounded (limits in
+  `crates/common/src/limits.rs`, for example 4096 bytes per path and 8192
+  bytes per command line); longer values are truncated and flagged. Bytes
+  that are not UTF-8 are kept exactly, as hex. A complete UTF-8 value is a
+  plain JSON string; a truncated or non-UTF-8 one is an object that says so.
+- An optional payload field that is not known is omitted; a missing field
+  and `null` mean the same.
+- Enums with a fixed set (severity, confidence, category) reject unknown
+  names, as kinds do; open ones (protocol, auth service) keep an unknown
+  name as written.
+- An alert carries references to the events and processes it cites plus a
+  bounded copy of the facts outputs need (process chain, user, login IP,
+  files, connections); the store keeps the full cited events and tree.
 
 ## Service and clients (ADR-0016)
 

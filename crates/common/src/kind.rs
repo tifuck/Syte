@@ -69,17 +69,34 @@ event_kinds! {
     ProcessFork => "process.fork",
     /// A process exited.
     ProcessExit => "process.exit",
+    /// A process changed its credentials or capabilities (`setuid` family,
+    /// `commit_creds`).
+    ProcessCredChange => "process.cred_change",
+    /// A process got a new process name (`prctl(PR_SET_NAME)` or a write to
+    /// `/proc/<pid>/comm`).
+    ProcessRename => "process.rename",
+    /// A process attached to another with `ptrace`.
+    ProcessPtrace => "process.ptrace",
+    /// A process wrote into another process's memory (`process_vm_writev`).
+    ProcessVmWrite => "process.vm_write",
+    /// A process created a memory file (`memfd_create`).
+    ProcessMemfdCreate => "process.memfd_create",
     /// A file was created.
     FileCreate => "file.create",
     /// A file opened for writing was closed.
     FileWriteClose => "file.write_close",
-    /// A file was renamed or moved; the event is reported for the
-    /// destination path.
+    /// A file was renamed or moved. One event carries both paths; the
+    /// destination is the file's path, so rules on `file.path` see the new
+    /// name.
     FileRenameTo => "file.rename_to",
     /// A file was deleted.
     FileDelete => "file.delete",
     /// A file's attributes (metadata such as mode or owner) changed.
     FileAttrChange => "file.attr_change",
+    /// A process opened a watched sensitive file for reading (credentials,
+    /// keys, browser profiles, wallets, shell history) or another process's
+    /// memory through `/proc/<pid>/mem`.
+    FileSensitiveRead => "file.sensitive_read",
     /// A process connected a socket to a remote address.
     NetConnect => "net.connect",
     /// A process accepted an incoming connection.
@@ -88,8 +105,29 @@ event_kinds! {
     NetListen => "net.listen",
     /// A connection was closed.
     NetClose => "net.close",
-    /// A USB device was attached (v1, P6.5.3).
-    UsbAttach => "usb.attach",
+    /// A process created a raw or packet socket.
+    NetRawSocket => "net.raw_socket",
+    /// A network interface entered or left promiscuous mode.
+    NetPromisc => "net.promisc",
+    /// A login attempt (SSH, console or another login service), successful
+    /// or not.
+    AuthLogin => "auth.login",
+    /// A `sudo` attempt, successful or not.
+    AuthSudo => "auth.sudo",
+    /// A `su` attempt, successful or not.
+    AuthSu => "auth.su",
+    /// A kernel module was loaded.
+    KernelModuleLoad => "kernel.module_load",
+    /// A kernel module was unloaded.
+    KernelModuleUnload => "kernel.module_unload",
+    /// A process loaded an eBPF program.
+    KernelBpfLoad => "kernel.bpf_load",
+    /// A process loaded a new kernel for `kexec`.
+    KernelKexecLoad => "kernel.kexec_load",
+    /// A process mounted a file system.
+    KernelMount => "kernel.mount",
+    /// A rule matched and raised an alert.
+    AlertRaise => "alert.raise",
 }
 
 impl fmt::Display for EventKind {
@@ -141,7 +179,10 @@ mod tests {
             let name = kind.as_str();
             let (domain, action) = name.split_once('.').unwrap();
             assert!(
-                matches!(domain, "process" | "file" | "net" | "usb"),
+                matches!(
+                    domain,
+                    "process" | "file" | "net" | "auth" | "kernel" | "alert"
+                ),
                 "{name}"
             );
             assert!(!action.is_empty() && !action.starts_with('_'), "{name}");
@@ -161,7 +202,6 @@ mod tests {
             "file.create",
             "file.rename_to",
             "net.connect",
-            "usb.attach",
         ] {
             assert!(name.parse::<EventKind>().is_ok(), "{name}");
         }
@@ -184,6 +224,7 @@ mod tests {
             "process.spawn",
             "file.rename",
             "usb.detach",
+            "usb.attach",
             "pr\u{f6}cess.exec",
             long.as_str(),
         ] {
