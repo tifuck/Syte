@@ -72,16 +72,17 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P1.3 Process telemetry
 
-- [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Needs: P1.1.2, P1.2.2.
+- [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Start-time rule is fixed in LINUX-SENSORS.md (P1.3.3): `group_leader->start_boottime` truncated to 10 ms ticks; `ts_mono_ns` clock still to decide. Needs: P1.1.2, P1.2.2.
 - [ ] P1.3.2 Fork and exit events. Needs: P1.3.1.
 - [x] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Process keys must match those of live events: same start-time clock and resolution as P1.3.1. → [task](tasks/P1.3.3.md) (done 2026-12-12)
-- [ ] P1.3.4 Process tree with lineage and exited-process retention. Needs: P1.3.2, P1.3.3.
+- [ ] P1.3.4 Process tree with lineage and exited-process retention. Live events win over snapshot records; a fork or exec for a key that already exited starts a new lifetime (from P1.3.3). Needs: P1.3.2, P1.3.3.
+- [ ] P1.3.5 Standard-stream classification in the startup snapshot: derive `Exec.stdio` from descriptors 0, 1 and 2 (socket, pipe, tty) of running processes, so reverse shells started before the agent are visible (found in P1.3.3). Needs: P1.3.3.
 
 ### P1.4 Agent daemon skeleton
 
 - [ ] P1.4.1 TOML config: defaults, validation, unknown-key errors. Needs: P0.2.1.
 - [ ] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Needs: P1.2.4.
-- [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Needs: P1.1.2.
+- [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Also reports or refuses a start outside the initial time namespace, where process keys stop matching (from P1.3.3). Needs: P1.1.2.
 - [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Needs: P1.2.3, P1.4.2.
 - [x] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. → [task](tasks/P1.4.5.md) (done 2026-12-12)
 - [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. Needs: P1.4.1, P1.4.4.
@@ -113,6 +114,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [-] P2.2.2 Per-remote-IP traffic accounting per process. (dropped: moved to v1 as P6.7.1)
 - [-] P2.2.3 DNS queries and answers per process. (dropped: moved to v1 as P6.7.2)
 - [ ] P2.2.4 Raw and packet sockets; promiscuous mode changes. Needs: P1.1.2.
+- [ ] P2.2.5 Socket snapshot through netlink `sock_diag`: TCP and UDP in every network namespace, raw and packet sockets, joined to owners; replaces the `/proc/net` first version, which covers only the agent's network namespace (found in P1.3.3). Needs: P1.3.3.
 
 ### P2.3 Security syscalls and kernel events
 
