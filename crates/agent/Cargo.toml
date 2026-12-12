@@ -9,6 +9,9 @@ license.workspace = true
 [dependencies]
 antimalware-common.workspace = true
 log.workspace = true
+# `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
+# `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std.
+rustix = { workspace = true, features = ["std", "fs", "rand"] }
 
 [lints]
 workspace = true
