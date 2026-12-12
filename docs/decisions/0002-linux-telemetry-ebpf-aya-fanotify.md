@@ -1,8 +1,8 @@
 # 0002. Linux telemetry: eBPF with aya, plus fanotify
 
-- Status: Accepted, gated by spike P1-01
+- Status: Accepted, gated by spikes P1.1.1 and P1.1.2
 - Date: 2026-12-12
-- Task: P0-01
+- Task: P0.1.1
 
 ## Context
 
@@ -29,7 +29,7 @@ by default on most distributions. fanotify offers blocking permission events.
 ## Alternatives considered
 
 - **C eBPF + libbpf-rs**: reference CO-RE implementation, most mature. Kept
-  as the fallback if the P1-01 spike shows aya CO-RE gaps on target kernels.
+  as the fallback if the P1.1 spike shows aya CO-RE gaps on target kernels.
 - **Audit subsystem only**: no blocking, overhead at high event rates,
   conflicts with auditd.
 - **Kernel module**: full power, but stability and security risk, rebuilds
@@ -39,8 +39,8 @@ by default on most distributions. fanotify offers blocking permission events.
 
 - One language end to end; no clang or libbpf needed at runtime.
 - The eBPF crate likely needs a nightly toolchain and `bpf-linker` to build
-  (verify in P1-01; pin versions in `rust-toolchain.toml`).
+  (verify in P1.1.1; pin versions in `rust-toolchain.toml`).
 - Minimum kernel for full features is about 5.10 with BTF; older kernels get
   degraded mode.
-- P1-01 go/no-go: load a tracepoint program with CO-RE on the oldest and newest
+- P1.1.2 go/no-go: load a tracepoint program with CO-RE on the oldest and newest
   target kernels; on failure, write ADR superseding this one with libbpf-rs.

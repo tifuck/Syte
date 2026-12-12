@@ -1,8 +1,8 @@
 # OS telemetry and enforcement APIs
 
 - Date: 2026-12-12
-- Task: P0-01
-- Status: planning-level survey. Verify version details in P1-01 and P1-06.
+- Task: P0.1.1
+- Status: planning-level survey. Verify version details in P1.1.2 and P1.4.3.
 
 ## Question
 
@@ -34,7 +34,7 @@ process, file and network activity on Linux, macOS and Windows?
 - aya: write both userspace and eBPF programs in Rust; CO-RE support
   documented; growing adoption; work in progress (FOSDEM 2026) to promote
   Rust's eBPF targets to Tier 2. Current builds of the eBPF side use a
-  nightly toolchain and `bpf-linker` (verify in P1-01).
+  nightly toolchain and `bpf-linker` (verify in P1.1.1).
 - libbpf (C) remains the reference CO-RE implementation; `libbpf-rs` wraps it
   for Rust userspace. Third-party comparisons rate libbpf slightly ahead on
   maturity.
@@ -83,7 +83,7 @@ process, file and network activity on Linux, macOS and Windows?
   Go TLS, without a MITM proxy. Requires root. Privacy-sensitive: opt-in only.
 - Source: https://github.com/gojue/ecapture
 
-## macOS (P9)
+## macOS (P8)
 
 - Endpoint Security framework: userland API to receive system events
   (process exec, fork, mounts, signals and more) and allow or deny them.
@@ -97,7 +97,7 @@ process, file and network activity on Linux, macOS and Windows?
   https://www.elastic.co/blog/mac-system-extensions-for-threat-detection-part-3 ,
   https://learn.microsoft.com/en-us/defender-endpoint/mac-support-sys-ext
 
-## Windows (P10)
+## Windows (P9)
 
 - Early Launch Anti-Malware (ELAM) drivers must be specially signed by
   Microsoft after passing certification tests (WHQL).
@@ -113,6 +113,6 @@ process, file and network activity on Linux, macOS and Windows?
   blocking without kernel modules. Plan for kernels without BPF LSM.
 - Rust end to end is feasible with aya; keep a libbpf-rs fallback.
 - macOS needs a Swift system extension and an Apple entitlement, so it is a
-  separate track with lead time; apply early when P9 approaches.
+  separate track with lead time; apply early when P8 approaches.
 - Windows kernel-level protection has a signing and certification cost;
   start with user-mode ETW.

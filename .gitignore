@@ -1,7 +1,6 @@
 # Build output
 /target/
 **/target/
-node_modules/
 dist/
 
 # Editors and OS

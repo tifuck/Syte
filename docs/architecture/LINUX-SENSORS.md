@@ -18,7 +18,7 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 | inotify | file changes without attribution | last-resort fallback |
 | nftables (netlink) | packet filtering | response, not a sensor |
 
-At startup a **capability probe** (P1-06) checks kernel version, BTF, ring
+At startup a **capability probe** (P1.4.3) checks kernel version, BTF, ring
 buffer, BPF LSM presence, fanotify permission support, cgroup v2, and picks
 backends. `ctl status` shows the chosen backends and any coverage gaps.
 
@@ -61,7 +61,7 @@ backends. `ctl status` shows the chosen backends and any coverage gaps.
   domain cache so alerts show names.
 - Raw and packet sockets, promiscuous mode changes: always reported
   (sniffing indicator).
-- Later (P8): traffic-control or socket-filter programs for TLS SNI, JA4 and
+- Later (P7.1): traffic-control or socket-filter programs for TLS SNI, JA4 and
   HTTP host metadata; opt-in pcap ring for flagged flows; opt-in TLS
   plaintext through uprobes on TLS libraries.
 

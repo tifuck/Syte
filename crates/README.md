@@ -1,8 +1,8 @@
 # crates
 
-Rust workspace members. The workspace itself is created in P0-04; until then each directory holds only this kind of README.
+Rust workspace members. The workspace itself is created in P0.2.1; until then each directory holds only its README.
 
-- `common`: shared event schema, config, ids, errors
+- `common`: event schema, IPC messages, config types, ids, errors
 - `sensor-linux`: userspace Linux sensors
 - `sensor-linux-ebpf`: kernel-side eBPF programs
 - `engine`: detection
@@ -10,9 +10,8 @@ Rust workspace members. The workspace itself is created in P0-04; until then eac
 - `store`: local SQLite storage
 - `agent`: daemon binary
 - `ctl`: admin CLI
-- `server`: fleet server binary
 
-Planned later: `sensor-macos` (P9), `sensor-windows` (P10).
+Planned later: `sensor-macos` (P8), `sensor-windows` (P9).
 
-Status: not started. See docs/progress/TRACKER.md (P0-04).
+Status: not started. See docs/progress/TRACKER.md (P0.2.1).
 Design: docs/architecture/OVERVIEW.md

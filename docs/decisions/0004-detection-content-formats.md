@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-12
-- Task: P0-01
+- Task: P0.1.1
 
 ## Context
 
@@ -18,7 +18,7 @@ and updatable without rebuilding the agent. Design: [../architecture/DETECTION.m
 - **IOCs**: SHA-256 hashes, IPs, CIDRs and domains as plain text or CSV with
   a header naming the source and license. Files under `rules/ioc/`.
 - **FIM watchlists**: YAML under `rules/fim/`.
-- **Packs**: content is shipped as a versioned rule pack, signed (P7-02);
+- **Packs**: content is shipped as a versioned rule pack, signed (P6.2.2);
   the agent verifies the signature before loading.
 
 ## Alternatives considered
@@ -33,5 +33,5 @@ and updatable without rebuilding the agent. Design: [../architecture/DETECTION.m
 
 ## Consequences
 
-- We own a rule spec and must document and version it (P3-01).
+- We own a rule spec and must document and version it (P3.1.1).
 - Every rule needs a scenario test (`tests/scenarios/`).

@@ -1,18 +1,20 @@
 # Architecture decision records (ADRs)
 
 One file per decision: `NNNN-<title>.md`, numbered in order. An accepted ADR's
-decision is never edited; a later ADR supersedes it, and the old one's status
-changes to `Superseded by NNNN`. Small clarifications may be appended under
-a `Notes` heading with a date.
+decision is never changed; a later ADR supersedes it, and the old one's status
+changes to `Superseded by NNNN`. Small clarifications and updated task-ID
+pointers may be added under a dated `Notes` heading.
 
 ## Index
 
-- [0001](0001-language-rust.md) Rust for agent, CLI and server. Accepted.
-- [0002](0002-linux-telemetry-ebpf-aya-fanotify.md) Linux telemetry: eBPF with aya, plus fanotify; no kernel modules. Accepted, gated by P1-01.
-- [0003](0003-fleet-grpc-mtls-sqlite.md) Fleet: single server binary, gRPC over mutual TLS, SQLite, outbound agents, no remote shell. Accepted.
+- [0001](0001-language-rust.md) Rust for agent and CLI. Accepted (see its notes).
+- [0002](0002-linux-telemetry-ebpf-aya-fanotify.md) Linux telemetry: eBPF with aya, plus fanotify; no kernel modules. Accepted, gated by P1.1.2.
+- [0003](0003-fleet-grpc-mtls-sqlite.md) Fleet server with gRPC over mutual TLS. Superseded by 0007.
 - [0004](0004-detection-content-formats.md) Detection content: YAML behavior rules, YARA-X, SHA-256 IOC lists, signed packs. Accepted.
-- [0005](0005-git-worktree-and-tracker-workflow.md) Git worktrees in temp per agent; tracker as single status source. Accepted.
+- [0005](0005-git-worktree-and-tracker-workflow.md) Git worktrees per agent; tracker in branches. Superseded by 0008.
 - [0006](0006-enforcement-off-by-default.md) Audit mode by default; automatic actions only for high confidence. Accepted.
+- [0007](0007-client-only-scope.md) Scope: endpoint client only; local IPC as JSON lines. Accepted.
+- [0008](0008-progress-tracking-v2.md) Progress tracking v2: live progress on main, per-task files. Accepted.
 
 ## Template
 

@@ -1,8 +1,8 @@
 # 0005. Git worktrees in temp per agent; tracker as single status source
 
-- Status: Accepted
+- Status: Superseded by 0008
 - Date: 2026-12-12
-- Task: P0-01
+- Task: P0.1.1
 
 ## Context
 

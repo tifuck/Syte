@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-12
-- Task: P0-01
+- Task: P0.1.1
 
 ## Context
 
@@ -16,7 +16,7 @@ CLI share the event schema with the agent.
 
 Rust (stable toolchain) for all userspace components: agent, sensors, engine,
 response, store, CLI, server. Protobuf for wire contracts. TypeScript for the
-web dashboard. Swift only for the macOS system extension (P9). Kernel-side
+web dashboard. Swift only for the macOS system extension (P8). Kernel-side
 eBPF in Rust per ADR-0002.
 
 ## Alternatives considered
@@ -35,3 +35,9 @@ eBPF in Rust per ADR-0002.
 - Mature libraries: tokio, tonic, rustls, rusqlite, serde.
 - Precedent: Kunai (Rust + eBPF security monitor), YARA-X.
 - Steeper learning curve and longer compile times.
+
+## Notes
+
+- 2026-12-12: The fleet server and web dashboard are out of scope
+  (ADR-0007). Rust covers the agent and CLI; protobuf and TypeScript are not
+  used. Task-ID pointers follow tracking v2 (ADR-0008).

@@ -5,18 +5,20 @@ Start with [../AGENTS.md](../AGENTS.md) for workflow rules and the repository ma
 ## Plan and progress
 
 - [PLAN.md](PLAN.md): vision, scope, features, platforms, budgets, roadmap.
-- [progress/TRACKER.md](progress/TRACKER.md): task status, single source of truth.
-- [progress/LOG.md](progress/LOG.md): session log and handoff notes, newest first.
+- [progress/TRACKER.md](progress/TRACKER.md): index of phases, sub-phases and tasks with status.
+- [progress/tasks/](progress/tasks/): one live file per started task (state, steps, log, handoff); [template](progress/tasks/_TEMPLATE.md).
 - [progress/OPEN-QUESTIONS.md](progress/OPEN-QUESTIONS.md): decisions the owner must make.
+
+Progress files change only on `main` (AGENTS.md section 5). Read them in the
+main checkout, not in a worktree.
 
 ## Architecture (how it works)
 
-- [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, storage.
+- [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC, storage.
 - [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): Linux telemetry sources and fallbacks.
 - [architecture/DETECTION.md](architecture/DETECTION.md): rules, FIM, scanning, detection catalog.
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, safety guards.
-- [architecture/FLEET.md](architecture/FLEET.md): fleet server, protocol, enrollment.
-- [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent and server.
+- [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself.
 
 ## Decisions (why it works that way)
 

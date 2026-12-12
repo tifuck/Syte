@@ -27,7 +27,7 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
 - Incidents: several alerts on the same process tree or session within a
   window are grouped, and the group severity can escalate.
 
-## Behavior rule format (draft, finalized in P3-01)
+## Behavior rule format (draft, finalized in P3.1.1)
 
 YAML, one rule per document. Sigma-inspired but evaluated on our event
 schema, with lineage and sequences. Example:
@@ -110,12 +110,12 @@ benign trigger scenario in `tests/scenarios/` and an expected-alert test.
 
 - YARA-X compiled rule sets, loaded once, shared across scan workers.
 - Triggers: write-close of executables and scripts, exec, on demand
-  (`ctl scan <path>`), scheduled, and files fetched by the server.
+  (`ctl scan <path>`) and on schedule.
 - Limits: max file size, max scan time, archive depth (if archives are
   scanned at all), worker count, I/O priority idle.
 - Results cached by file identity until the file changes or rules update.
 
-## Default detection catalog (target for rule pack v1, P3-04)
+## Default detection catalog (target for rule pack v1, P3.5)
 
 ATT&CK technique ids in brackets.
 

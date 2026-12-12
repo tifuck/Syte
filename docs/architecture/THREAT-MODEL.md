@@ -1,50 +1,45 @@
 # Threat model
 
 Status: draft (P0). The agent runs as root on every protected host, so its
-own weaknesses become the hosts' weaknesses. Review this file whenever a
+own weaknesses become the host's weaknesses. Review this file whenever a
 component gains a new input, privilege or network surface.
 
 ## Assets
 
-- Integrity of every protected host (the agent has root and can kill,
+- Integrity of the protected host (the agent has root and can kill,
   quarantine and block).
 - Accuracy of alerts (an attacker wants silence or noise).
-- Fleet server: commands, enrollment CA, alert data (contains command lines,
-  paths, IPs; may include secrets typed on command lines).
+- Alert data: contains command lines, paths and IPs; may include secrets typed
+  on command lines.
+- Output credentials: webhook URLs and mail credentials in the config.
 
 ## Adversaries and mitigations
 
 **Unprivileged local attacker**
 - Floods events to cause drops: bounded queues, priority drop policy, drop
   counters raise a health alert.
-- Crafts files to crash or exploit scanners: Rust, size and time limits, fuzzing
-  (P7-03), sandboxed scanner process (P7-04).
+- Crafts files to crash or exploit scanners: Rust, size and time limits,
+  fuzzing (P6.3.1), sandboxed scanner process (P6.3.2).
 - Tricks the agent into acting on the wrong object (path races): act on file
   descriptors and file identities, not re-resolved paths.
-- Abuses the control socket: root and admin group only, peer credential check.
+- Abuses the control socket: root and admin group only, peer credential check,
+  messages parsed as untrusted input.
 
 **Attacker who gained root**
 - Can ultimately disable any userspace agent. Goals: detect the attempt and
   report it before losing visibility. Signals: agent stop, binary or config
   change, eBPF detach, module load, `ptrace` of the agent.
-- Last-gasp alert to the server on stop or tamper; the server flags hosts that
-  go silent.
-- Self-protection (P7-01): deny writes to agent files via fanotify or BPF
+- Last-gasp alert to the configured remote outputs (webhook, email) on stop or
+  tamper (P6.1.2).
+- Self-protection (P6.1.1): deny writes to agent files via fanotify or BPF
   LSM where available; passphrase to disable protection.
 
-**Network attacker between agent and server**
-- Mutual TLS 1.3, CA pinning at enrollment, no plaintext fallback.
-
-**Compromised fleet server**
-- No remote shell or arbitrary command execution in the protocol.
-- Agents can restrict accepted remote actions locally.
-- Rule and config pushes are validated by the agent like local files.
-- Later: require signed rule packs from an offline signing key, independent
-  of the server.
+**Network observer of outputs**
+- Webhooks and email use TLS; certificate validation is never disabled.
 
 **Supply chain**
-- Signed releases and signed rule packs (P7-02); verify before load.
-- Dependency review and advisory checks (`cargo deny`, P0-06).
+- Signed releases (P6.2.1) and signed rule packs (P6.2.2); verify before load.
+- Dependency review and advisory checks (`cargo deny`, P0.2.3).
 - Reproducible build goal for release artifacts.
 
 **Malicious rule content**
@@ -53,6 +48,7 @@ component gains a new input, privilege or network surface.
 
 ## Privacy
 
-The agent sees command lines, file paths and network peers of every user.
-Defaults minimize what leaves the host (`alerts` upload level). Payload
-capture and TLS plaintext inspection are opt-in only and documented.
+The agent sees command lines, file paths and network peers of every user on
+the host. All data stays on the host by default. Remote outputs send alerts
+only, never the raw event stream. Payload capture and TLS plaintext
+inspection are opt-in only and documented (OPEN-QUESTIONS Q7).

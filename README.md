@@ -1,7 +1,7 @@
 # antimalware (working name)
 
-Real-time, behavior-based malware detection and response for Linux, with an
-optional self-hosted server that collects alerts from many machines.
+Real-time, behavior-based malware detection and response for Linux desktops
+and servers.
 
 > **Status: planning.** No code yet. Plan: [docs/PLAN.md](docs/PLAN.md).
 > Progress: [docs/progress/TRACKER.md](docs/progress/TRACKER.md).
@@ -11,8 +11,8 @@ optional self-hosted server that collects alerts from many machines.
 - Watch processes, files, network activity, logins and kernel changes in real time.
 - Detect malicious behavior while it happens, not only known-bad files.
 - Stop confirmed threats: kill, quarantine, block, isolate.
-- Run headless on servers (daemon + CLI). A GUI is optional.
-- Report from many hosts to one self-hosted server.
+- Run on desktops and headless servers: a daemon with a full CLI.
+- Keep everything on the host; send alerts to logs, webhooks, email or the desktop.
 - Stay light: kernel-side filtering, bounded memory, measured overhead.
 
 ## Platforms

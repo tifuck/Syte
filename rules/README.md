@@ -9,5 +9,5 @@ Detection content. Data, not code; shipped as versioned, signed rule packs (ADR-
 
 Third-party content: record source URL and license in the subdirectory README before adding it. Never add malware samples.
 
-Status: not started. See docs/progress/TRACKER.md (P2-02, P3-04).
+Status: not started. See docs/progress/TRACKER.md (P2.1.3, P3.5).
 Design: docs/architecture/DETECTION.md
