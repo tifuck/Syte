@@ -24,9 +24,9 @@ component gains a new input, privilege or network surface.
   sandboxed scanner process (P6.3.2).
 - Tricks the agent into acting on the wrong object (path races): act on file
   descriptors and file identities, not re-resolved paths.
-- Poisons the clean-file skip cache: cache entries are keyed by file identity
-  and evicted in the kernel on write, truncate, rename or attribute change
-  (P2.1.5).
+- Poisons the clean-file cache: it is a fanotify ignore mark on the inode,
+  cleared by the kernel when the file content is modified (P2.1.6); a rule
+  update flushes all marks.
 - Poisons first-seen or baseline learning: `sensitive` FIM paths and
   high-severity rules are never auto-suppressed by learning; first-run
   learning has a finite window and records what was learned for review.
@@ -41,20 +41,24 @@ component gains a new input, privilege or network surface.
   tamper (P6.1.2).
 - Self-protection (P6.1.1): deny writes to agent files via fanotify or BPF
   LSM where available; passphrase to disable protection.
+- Stopping the agent (`SIGSTOP`) stalls access to permission-marked files
+  until the systemd watchdog kills it (P2.1.7); the stall and the restart are
+  themselves tamper signals.
 
 **Network observer or tampered update mirror**
 - Webhooks, email and update fetches use TLS with strict certificate
   validation.
-- Automatic rule and signature updates (P3.5.7) verify cryptographic
-  signatures before parsing or loading, swap atomically, and enforce
-  monotonic pack versions against downgrade attacks (P6.2.2).
+- Automatic rule and signature updates (v1, P6.7.3) verify cryptographic
+  signatures before parsing or loading, enforce monotonic pack versions
+  against downgrade attacks, and swap atomically. Signing key rotation:
+  P6.2.2.
 
 **External scanner integration (optional ClamAV, P6.5.2)**
 - Talks to a local `clamd` unix socket with strict timeouts; a dead or
   unresponsive `clamd` never stalls the agent or disables native detection.
 
 **Supply chain**
-- Signed releases (P6.2.1) and signed rule packs (P3.5.7, P6.2.2); verify
+- Signed releases (P6.2.1) and signed rule packs (P6.7.3, P6.2.2); verify
   before load.
 - Dependency review and advisory checks (`cargo deny`, P0.2.3).
 - Reproducible build goal for release artifacts.

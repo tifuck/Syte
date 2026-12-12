@@ -1,6 +1,6 @@
 # Project plan
 
-Draft 3, 2026-12-12. Pending owner decisions are listed in
+Draft 4, 2026-12-12. Pending owner decisions are listed in
 [progress/OPEN-QUESTIONS.md](progress/OPEN-QUESTIONS.md). Task-level status is
 in [progress/TRACKER.md](progress/TRACKER.md); this file is the "what and why".
 
@@ -106,15 +106,13 @@ Research basis:
   command line, cwd, tty, session, container/cgroup).
 - MVP: startup snapshot of all running processes, sockets and loaded modules.
 - MVP: file events on watched paths (create, write-close, move, delete,
-  attribute changes) with the responsible process, plus a kernel-level
-  clean-file skip cache invalidated on modification.
+  attribute changes) with the responsible process, plus a clean-file cache
+  using fanotify ignore marks, which the kernel clears on modification.
 - MVP: kernel-filtered reads of sensitive files (`/etc/shadow`, SSH private
   keys, cloud/Kubernetes credentials, browser profiles, crypto wallets,
   password managers, GPG keys, `.git-credentials`, `.netrc`, shell history).
 - MVP: network connections per process (connect, accept, listen, close) for
   TCP and UDP, IPv4 and IPv6.
-- MVP: per-remote-IP traffic accounting per process (bytes and packets in/out).
-- MVP: DNS queries and answers per process, with an IP-to-domain cache.
 - MVP: raw and packet sockets, promiscuous mode changes.
 - MVP: security-relevant syscalls: ptrace, `process_vm_writev`, `memfd_create`
   plus exec of memory or deleted files, kernel module load, `bpf()` loads by
@@ -123,6 +121,9 @@ Research basis:
   correlated with the processes each session starts.
 - MVP: container awareness (cgroup to container id and runtime) and degraded
   mode on older kernels.
+- v1: per-remote-IP traffic accounting per process (bytes and packets in/out).
+- v1: DNS queries and answers per process, attributed to the requesting app
+  rather than the local resolver service, with an IP-to-domain cache.
 - v1: USB device attach alerts and optional scan on mount.
 - v1: desktop spyware device access (input/keyboard `evdev`, webcam
   `video4linux`, microphone, screen capture).
@@ -151,7 +152,9 @@ Research basis:
   and metadata-first scheduled verification. An expanded `sensitive` class
   always alerts (SSH keys and config, sudoers, PAM, `/etc/environment`,
   `/etc/update-motd.d/`, apt/dnf hooks, polkit, NSS, `~/.local/bin`, systemd
-  generators, logrotate, sysctl, cron, `ld.so.preload`, kernel and boot).
+  generators, logrotate, sysctl, cron, `ld.so.preload`, kernel module and boot
+  config). Changes made inside a package-manager transaction are reported at
+  `info` with the package name, so upgrades do not flood alerts.
 - MVP: package integrity verification (`dpkg --verify`, `rpm -V`) and
   package-transaction awareness.
 - MVP: content scanning with SHA-256 IOC lists (verdict cached by file
@@ -161,8 +164,10 @@ Research basis:
   library.
 - MVP: allowlists by path, hash, process lineage, user and rule (with expiry
   and audit trail).
-- MVP: versioned rule packs with per-rule enable/disable, plus **automatic
-  signed updates** with atomic swap and rollback.
+- MVP: versioned rule packs with per-rule enable/disable, shipped with the
+  package. Initial YARA and IOC content from license-checked sources.
+- v1: **automatic signed updates** with downgrade protection, atomic swap and
+  rollback (update source and signing key: Q9).
 - v1: **risk score per process tree**; suspicious trees escalate to deeper
   checks (deep scan, later memory scan and packet capture).
 - v1: archive scanning (zip, tar, gz, xz) with depth, compression-ratio and
@@ -192,25 +197,31 @@ Research basis:
 - MVP: kill or suspend (`SIGSTOP` or cgroup freeze) a process or tree.
 - MVP: quarantine vault with exact restore (content, owner, mode, xattrs,
   timestamps).
-- MVP: pre-execution block of known-bad files (`FAN_OPEN_EXEC_PERM`), strict
-  timeout and fail open.
-- MVP: block remote IPs (nftables set with expiry).
-- MVP: host isolation keeping loopback, allowlist and active operator SSH
+- MVP: pre-execution block of known-bad files (`FAN_OPEN_EXEC_PERM`),
+  answered by a dedicated responder thread that fails open on its own
+  deadline. Known gaps (detected, not blocked): scripts run through an
+  interpreter, direct `ld.so` invocation, memfd exec.
+- MVP: block remote IPs (nftables set with expiry, in the agent's own table,
+  alongside firewalld, ufw and Docker rules).
+- v1: host isolation keeping loopback, allowlist and active operator SSH
   access; auto-expiry unless confirmed.
-- Later: BPF LSM enforcement where enabled; snapshot-based rollback of
+- Later: BPF LSM enforcement where enabled (closes the pre-exec gaps);
+  snapshot-based rollback of
   protected directories.
 
 ### 5.4 Operations
 
 - MVP: `ctl` CLI: status, alerts, scans (quick/full/custom), scan history and
-  summary reports (`ctl report`), quarantine, rules, updates, allowlist, mode,
-  live event tail, process tree view.
+  summary reports (`ctl report`), quarantine, rules, allowlist, mode,
+  live event tail, process tree view. `ctl update` comes with automatic
+  updates in v1.
 - MVP: first-run onboarding: initial scan of running binaries and quick paths,
   FIM baseline creation, audit learning window.
 - MVP: systemd service with resource limits and watchdog.
 - MVP: alert outputs: journald, JSON lines file for SIEM ingestion, webhooks
-  (Discord, Slack, ntfy, generic JSON), email, desktop notifications on GUI
-  hosts.
+  (Discord, Slack, ntfy, generic JSON).
+- v1: email; desktop notifications on GUI hosts through a per-user session
+  helper.
 - MVP: `.deb`, `.rpm`, tarball and install script; static build if feasible.
 - MVP: local store retention and size caps.
 - Later: hardening and posture report.
@@ -221,8 +232,8 @@ Research basis:
 - Alert on stop or tamper attempts; send a last-gasp alert to configured
   remote outputs first.
 - Passphrase required to disable protection locally.
-- Signed releases and hardened key rotation / downgrade protection for rule
-  packs.
+- Signed releases and rule-pack signing key rotation (downgrade protection
+  ships with automatic updates).
 
 ## 6. Architecture summary
 
@@ -232,7 +243,7 @@ the local store and configured outputs. `ctl` talks to the daemon over a unix
 socket. Details:
 
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC, efficiency pipeline
-- [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): telemetry sources, kernel skip cache, fallbacks
+- [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): telemetry sources, clean-file cache, permission responder, fallbacks
 - [architecture/DETECTION.md](architecture/DETECTION.md): rules, first-seen, provenance, FIM, scanning, catalog
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, guards
 - [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself
@@ -254,16 +265,17 @@ Budgets to validate in P1.5.1 and P6.4.1. Change them only with measurements:
 - Heavy workload (for example a large compile): under 5% added wall time.
 - Memory: under 150 MB RSS typical; hard cap enforced by systemd `MemoryMax`.
 - Sensor-to-alert latency: p99 under 100 ms.
-- fanotify permission decision: p99 under 5 ms on a cache hit; fail open on timeout.
+- fanotify permission decision: p99 under 5 ms on a cache hit; fail open on
+  timeout (the kernel has no timeout of its own; the agent enforces it).
 - No unbounded queues. Dropped events are counted and raise a health alert.
 
 How the agent stays instant without hammering CPU or disk:
 
 1. **Event-driven, never polling.** Kernel hooks (eBPF, fanotify) push events
    the instant they happen; no periodic disk crawls for real-time protection.
-2. **Kernel-side filtering and skip list.** Uninteresting events never cross
-   into userspace. Clean files are tracked in a kernel skip cache keyed by
-   file identity and invalidated automatically on modification.
+2. **Kernel-side filtering and clean-file cache.** Uninteresting events never
+   cross into userspace. Clean files get a fanotify ignore mark, which the
+   kernel clears when the file is modified.
 3. **Trust the package database.** System files owned by dpkg/rpm are verified
    against package checksums rather than re-hashed independently.
 4. **Metadata-first FIM.** Scheduled integrity checks compare size, mode,
@@ -286,35 +298,42 @@ Phases (sub-phases, dependencies and tasks in
 or split as implementation uncovers gaps:
 
 - **P0** Foundation: repository, decisions, tooling.
-- **P1** Telemetry spike and event pipeline: aya spike, data model, process telemetry, daemon skeleton, measurement.
-- **P2** Linux sensor coverage: files and kernel skip cache, network, syscalls, auth, degraded mode, containers.
+- **P1** Telemetry spike and event pipeline: aya spike, data model, process telemetry, daemon skeleton, measurement, first end-to-end alert.
+- **P2** Linux sensor coverage: files, clean-file cache and permission responder, network connections, syscalls, auth, degraded mode, containers.
 - **P3** Detection engine: rule language, alerts, content scanning and profiles, integrity, rule pack v1 and auto-updates, provenance and first-seen.
 - **P4** Response: control, process and file actions, network actions.
 - **P5** Local operations: CLI and reports, outputs, install and first-run, release. **MVP release.**
-- **P6** Hardening, performance and v1 detections: self-protection, supply chain, robustness, performance, v1 scanning/USB/ClamAV/PUA, v1 behavioral/risk-score/spyware/boot detections. **v1 release.**
-- **P7** Advanced detection: packet metadata/pcap, baselines, ransomware, rootkits, container escapes, memory scan, posture report, opt-in extras.
+- **P6** Hardening, performance and v1 detections: self-protection, supply chain, robustness, performance, v1 scanning/USB/ClamAV/PUA, v1 behavioral/risk-score/spyware/boot detections, v1 telemetry and outputs moved from MVP (traffic accounting, DNS, automatic updates, host isolation, email, desktop notifications). **v1 release.**
+- **P7** Advanced detection: packet metadata/pcap, baselines, ransomware, rootkits, container escapes, memory scan, posture report, BPF LSM enforcement, opt-in extras.
 - **P8** Windows.
 - **P9** macOS.
 
 ## 10. Risks
 
 - **aya maturity for CO-RE across kernels.** Mitigation: P1.1 spike is a
-  go/no-go gate; fallback is C eBPF with libbpf-rs (ADR-0002).
+  go/no-go gate on the Q5 kernel floor, run by an automated VM runner
+  (P0.2.7); fallback is C eBPF with libbpf-rs (ADR-0002).
 - **False positives with enforcement on.** Mitigation: audit by default,
   first-run learning period, confidence gating, allowlists, scenario tests for
   every rule.
 - **fanotify permission events can stall the system** if the agent is slow or
-  hung. Mitigation: strict timeouts, fail open, exclude the agent's own I/O,
-  watchdog.
+  hung: the kernel waits until the agent answers or exits. Mitigation: a
+  dedicated responder thread with its own deadline, fail open, narrow
+  permission marks, the agent's own I/O excluded, and a systemd watchdog that
+  kills a hung agent (which releases pending events).
+- **FIM noise on upgrades.** Package upgrades and DHCP rewrite watched files.
+  Mitigation: package-transaction awareness in every FIM class, expected
+  writers for dynamic files, package-managed paths in the `system` class.
 - **Kernel diversity** (BPF LSM disabled by default on most distros, older
   enterprise kernels). Mitigation: capability probe at startup and documented
-  degraded modes.
+  degraded modes; kernel-matrix VM tests from P0 (P0.2.7).
 - **The agent as an attack target.** Mitigation: THREAT-MODEL.md, fuzzing,
   privilege separation of scanners, signed updates with downgrade protection.
 - **Locking out a remote operator** with host isolation or blocks.
   Mitigation: SSH access kept by default, automatic expiry, audit mode first.
-- **Scope size.** Mitigation: strict phase order; MVP is single-host Linux
-  with a clean CLI.
+- **Scope size.** Mitigation: strict phase order; a first end-to-end alert
+  in P1 (P1.6.1); MVP is single-host Linux with a clean CLI; non-essential
+  telemetry and outputs wait for v1 (P6.7).
 
 ## 11. Position
 

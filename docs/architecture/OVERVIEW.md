@@ -10,7 +10,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Linux sensors | `crates/sensor-linux`, `crates/sensor-linux-ebpf` | inside agent | Collect raw telemetry, enrich, emit events |
 | Detection engine | `crates/engine` | inside agent | Process tree state, rules, first-seen, provenance, IOC, YARA-X, FIM, risk scoring |
 | Response | `crates/response` | inside agent | Enforce actions under mode and guard checks |
-| Local store | `crates/store` | inside agent | SQLite: events window, alerts, FIM baseline, first-seen, scan history, quarantine index |
+| Local store | `crates/store` | inside agent | SQLite: alerts with event context, FIM baseline, first-seen, scan history, quarantine index |
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors |
 | CLI | `crates/ctl` | admin user via sudo | Local control over the unix control socket |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
@@ -22,7 +22,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 +-----------------------------+         +-----------------------------------------------+
 | eBPF programs               |  ring   | sensors: decode, enrich                       |
 |  tracepoints, kprobes/fentry| buffer  |  (process tree, users, provenance, containers,|
-|  cgroup_skb, LSM (optional) +-------->|   DNS cache, clean-file skip cache)           |
+|  cgroup_skb, LSM (optional) +-------->|   DNS cache, clean-file verdict cache)        |
 | fanotify (file + exec perm) +-------->|                    |                          |
 | netlink, procfs, journald   +-------->|                    v  bounded queue           |
 | udev (USB), efivars (boot)  +-------->| engine: indexed rules, first-seen, IOC,       |
@@ -50,10 +50,13 @@ Status: design draft (P0). Update this file when the implementation diverges.
 - Background and scheduled scans run at idle CPU and I/O priority
   (`nice`/`ionice`) and throttle or pause on battery or high host load
   (P3.3.6).
-- fanotify permission events have their own fast path: kernel skip cache or
-  userspace verdict cache lookup, then allow or deny within the timeout. Slow
-  verdicts fail open and are finished asynchronously (alert, and quarantine
-  if needed).
+- fanotify permission events have their own responder thread (P2.1.7).
+  Clean files never reach it (fanotify ignore marks); other events get a
+  userspace verdict cache lookup, then allow or deny within the deadline. The
+  kernel has no timeout of its own, so the responder never waits on analysis:
+  slow verdicts fail open and finish asynchronously (alert, and quarantine if
+  needed). The systemd watchdog kills a hung agent, which releases pending
+  events.
 - P6.3.2 moves scanning of untrusted file content into a separate, sandboxed
   child process (seccomp, no network, resource limits).
 
@@ -95,8 +98,8 @@ JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
 - **Bounded queues:** on overflow, drop the oldest low-priority events first
   (never alerts), count drops per sensor, raise a health alert.
 - **Filter in the kernel first:** eBPF maps hold watched paths, ignored
-  processes, sampled kinds, and a clean-file skip cache keyed by file
-  identity and invalidated automatically on modification (P2.1.5).
+  processes and sampled kinds; clean files carry fanotify ignore marks that
+  the kernel clears on modification (P2.1.6).
 - **Verdict cache:** cache content-scan results by file identity (device,
   inode, mtime, ctime, size) until the file changes or rules update.
 - **Trust the package database:** unmodified files owned by dpkg or rpm rely
@@ -113,16 +116,18 @@ JSON lines with a schema version (P1.2.3). Breaking changes bump the version.
   (P3.3.5), run a quick scan (P3.3.4), build the initial FIM baseline
   (P3.4.1), and start in `audit` mode with a learning window to seed
   first-seen tables (P3.6.1).
-- **Automatic updates (P3.5.7):** scheduled fetch of signed rule and
-  signature packs, signature and version check before load, atomic directory
+- **Updates:** in the MVP, rule packs ship with the package. Automatic
+  updates (v1, P6.7.3): scheduled fetch of signed rule and signature packs,
+  signature and monotonic version check before load, atomic directory
   swap, automatic rollback if validation or reload fails.
 
 ## Local storage
 
-SQLite in WAL mode under the state directory:
+SQLite in WAL mode under the state directory. The rolling event window
+stays in memory (bounded), so normal activity causes no disk writes; an alert
+stores the events and process tree it cites.
 
-- `events`: rolling window, size-capped, for context and investigations.
-- `alerts`: kept until acknowledged plus retention period.
+- `alerts`: with their event context, kept until acknowledged plus retention period.
 - `fim_baseline`: path, hash, mode, owner, xattrs, mtime, ctime, package owner.
 - `first_seen`: seen binaries, parent-child pairs, process destinations, SSH
   origins and sudo users (P3.6.1).
@@ -133,7 +138,9 @@ SQLite in WAL mode under the state directory:
 ## Outputs
 
 journald, a JSON lines alert file, webhooks (Discord, Slack, ntfy, generic
-JSON), email, desktop notifications on GUI hosts. Each output has a severity
+JSON); in v1 also email and desktop notifications on GUI hosts. The root
+daemon has no access to user session buses, so desktop notifications go
+through a small per-user session helper (P6.7.6). Each output has a severity
 threshold. Webhook URLs and mail credentials are secrets: root-only config,
 never logged.
 

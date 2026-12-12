@@ -35,3 +35,9 @@ and updatable without rebuilding the agent. Design: [../architecture/DETECTION.m
 
 - We own a rule spec and must document and version it (P3.1.1).
 - Every rule needs a scenario test (`tests/scenarios/`).
+
+## Notes
+
+- 2026-12-12: Pack signing and verification ship with automatic updates
+  (P6.7.3, which replaces P3.5.7); P6.2.2 covers signing key rotation. Until
+  then, packs ship with the package (P0.1.7).
