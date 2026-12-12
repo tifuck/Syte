@@ -5,11 +5,13 @@
 #
 # Default: scans the added lines of the staged diff and the content of
 # untracked, non-ignored files for secrets, chat webhook URLs and dev-machine
-# paths. Binary files are skipped.
+# paths. Binary files are skipped. Then applies the branch rule: a branch other
+# than main must not change docs/progress/ (AGENTS.md section 5.2), except a
+# merge of main whose resulting docs/progress/ matches main's.
 #
 # --progress: for progress commits, which commit with `--` paths instead of
 # the index. Scans only the added lines of `git diff HEAD -- docs/progress`
-# (staged and unstaged).
+# (staged and unstaged). The untracked scan and the branch rule are skipped.
 #
 # Prints file:line and the pattern class of each finding, never the match.
 # Exit status: 0 clean, 1 findings, 2 usage or internal error.
@@ -105,6 +107,34 @@ status=0
 if [ -s "$tmp/hits" ]; then
 	awk 'NR == FNR { m[NR] = $0; next } { print m[$1] ": " $2 }' \
 		"$meta" "$tmp/hits"
+	status=1
+fi
+
+# Branch rule. The resulting docs/progress/ is the index during a merge and
+# HEAD otherwise; when it matches main's and nothing else is staged there, the
+# branch changes nothing in it.
+branch_rule() {
+	branch=$(git symbolic-ref --quiet --short HEAD) || branch=
+	[ "$branch" != main ] || return 0
+	if ! git rev-parse --quiet --verify refs/heads/main >/dev/null; then
+		echo "check-hygiene: no main branch, branch rule skipped" >&2
+		return 0
+	fi
+	if git rev-parse --quiet --verify MERGE_HEAD >/dev/null; then
+		git diff --cached --quiet main -- docs/progress && return 0
+	else
+		git diff --quiet main HEAD -- docs/progress &&
+			git diff --cached --quiet -- docs/progress && return 0
+	fi
+	{
+		git diff --cached --name-only -- docs/progress &&
+		git diff --name-only main...HEAD -- docs/progress
+	} >"$tmp/progress" || die "git diff of docs/progress failed"
+	sort -u "$tmp/progress" | sed "s|\$|: progress file changed on branch ${branch:-HEAD}|"
+	[ ! -s "$tmp/progress" ]
+}
+
+if [ "$mode" = default ] && ! branch_rule; then
 	status=1
 fi
 
