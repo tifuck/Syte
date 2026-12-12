@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/common",
+    "crates/sensor-linux",
+    "crates/sensor-linux-ebpf",
+    "crates/engine",
+    "crates/response",
+    "crates/store",
+    "crates/agent",
+    "crates/ctl",
+]
+# The eBPF crate is built for the BPF target, not the host (ADR-0002, P1.1.1),
+# so a plain `cargo build` leaves it out. `--workspace` still includes it.
+default-members = [
+    "crates/common",
+    "crates/sensor-linux",
+    "crates/engine",
+    "crates/response",
+    "crates/store",
+    "crates/agent",
+    "crates/ctl",
+]
+
+# Package names carry the working name `antimalware-` until the rename (P0.1.3).
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+# `unsafe` only at FFI and eBPF boundaries (AGENTS.md section 9). A crate that
+# needs it opts in with a justified `allow`.
+unsafe_code = "deny"
+
+# Warnings fail CI through `-D warnings`. clippy.toml exempts test code from
+# the panic lints.
+[workspace.lints.clippy]
+# A panic in the root daemon stops protection; hostile input must give errors.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# Lengths and offsets from hostile input must not truncate silently.
+cast_possible_truncation = "warn"
+# Every `unsafe` block carries a `// SAFETY:` comment (AGENTS.md section 9).
+undocumented_unsafe_blocks = "warn"
+# Debug output and stubs must not ship.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
