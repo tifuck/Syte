@@ -711,3 +711,228 @@ provenance is not known. A rule that needs the data says so with
   must match other bytes uses `regex` with `(?-u:\xNN)`.
 - `nocase` folds ASCII letters only. `(?i)` in a regex follows the crate's
   Unicode simple case folding.
+
+## 6. Process lineage
+
+### 6.1 Which process a prefix names
+
+| Prefix | Process |
+|---|---|
+| `process.` | the acting process (`Envelope.proc`) |
+| `process.parent.` | its creator (6.2) |
+| `process.ancestors.` | any of: the creator, the creator's creator, and so on (6.3) |
+| `target.` | the process acted on (4.6) |
+
+### 6.2 Parent means creator
+
+- The parent is the process that created the acting process (the actor
+  of its `process.fork`), not the current parent. When a process is
+  orphaned the kernel re-parents it to init or a subreaper; a double fork
+  is the usual way to hide where a process came from. Lineage rules follow
+  the creator so that `nginx` → `sh` → (fork, `sh` exits) → `python` still
+  shows `nginx` as an ancestor.
+- Requirement on the tree (P1.3.4): record for each process the key of the
+  process that forked it, and never overwrite it on re-parenting. A process
+  keeps its key and its creator across exec.
+- When the tree has no creator record (for example a process seeded from
+  `/proc`, where `stat` gives the current parent), the parent is
+  `ProcessSnapshot.parent`, which can be a reaper. `process.parent.key`
+  follows the same rule: the creator record first, else the snapshot.
+
+### 6.3 Ancestors
+
+- The ancestor chain starts at the parent and follows creators upward. It
+  stops after 16 processes, at a process with no known creator, or at
+  pid 1 (included). Why 16: real chains on servers and desktops are well
+  below it, it matches the evidence chain (`ALERT_PROCESSES_MAX`), and it
+  bounds the walk to 16 hash lookups.
+- `process.ancestors.<field>` is true when it is true for any process in
+  the chain. Each `process.ancestors.*` entry is tested on its own: two
+  entries in one map can be satisfied by two different ancestors. "One
+  ancestor with both properties" is not expressible in v1 (B.3).
+- The fields of each ancestor are those of its latest image as the tree
+  knows it when the event is evaluated. Earlier images of a process (before
+  its last exec) are not part of lineage in v1; the exec event of each
+  image is where rules see it.
+- Exited processes stay in the tree for its retention window (OVERVIEW.md),
+  so lineage of late events still resolves. Requirement on the tree: that
+  retention must be at least the longest window of any loaded rule
+  (section 7), subject to the tree's own bound (drop and count).
+
+### 6.4 Unknown lineage
+
+When the tree has no record of the parent or of an ancestor, every field
+of that process is absent: a positive condition on it is false and a
+`none` over it is true (5.10). A lineage rule therefore does not match on
+unknown lineage. Why: "web server spawning a shell" must not fire on every
+shell whose parent the agent never saw; the other way round would make a
+benign exception (`none: [{process.parent.name: sshd}]`) fail open. A rule
+that must hold even without lineage tests `process.parent.key` with
+`exists: false` explicitly.
+
+### 6.5 Session and login origin
+
+The supported session conditions are `process.session_id`, `process.tty`
+(absent when the process has no known terminal) and `process.login_ip`
+(the source address of the login the process descends from, P2.4.2), plus
+the reserved `process.login_user.*` (4.13). A "non-interactive" process
+is written `process.tty: {exists: false}`; B.3 records why that is
+approximate today. Auth events carry their own `auth.session`, which is
+not the kernel session id.
+
+## 7. Sequences and thresholds
+
+### 7.1 Sequence form
+
+```yaml
+sequence:
+  window: 60s            # required, 7.3
+  by: [process.key]      # required, 0 to 4 fields, 7.2
+  steps:                 # required, 2 to 8 steps
+    - as: first          # optional alias, required when referenced
+      event: file.write_close
+      match: { ... }     # optional condition map
+    - event: process.exec
+      match: { ... }
+```
+
+The keys of `sequence` are exactly `window`, `by` and `steps`; the keys
+of a step are exactly `as`, `event` and `match`. A sequence rule has no
+top-level `event` or `match`.
+
+An alias matches `^[a-z][a-z0-9_]{0,31}$`, is unique in the rule, and is
+none of `event`, `process`, `target`, `exit`, `cred`, `rename`, `memfd`,
+`file`, `net`, `auth`, `kernel`, `all`, `any`, `none`.
+
+### 7.2 Correlation scope: `by`
+
+`by` lists the fields whose values must be equal in every step (in a
+threshold: in every counted event). It is required, with no default, so
+every rule states its scope. Common scopes:
+
+| `by` | Scope |
+|---|---|
+| `[process.key]` | the same process |
+| `[process.parent.key]` | children of the same parent (siblings in a pipeline) |
+| `[process.session_id]` | the same kernel session |
+| `[process.uid]` | the same user |
+| `[auth.source]` | the same remote address |
+| `[]` | the whole host; steps are tied only by references (7.4) |
+
+- Each field must exist on every kind of every step. Allowed classes:
+  `proc_key`, `file_id`, `int`, `uid`, `gid`, `port`, `ip`, `enum`,
+  `bool`, and `text` of at most 256 bytes. `path`, `args` and longer text
+  are not allowed: they would make state large.
+- Equality is as for `eq` (5.7 for addresses); text compares exact bytes,
+  and a truncated text value does not take part.
+- An event whose `by` field is absent does not take part in the rule.
+
+### 7.3 Windows
+
+A window is a duration: a positive integer and a unit, `ms`, `s`, `m` or
+`h` (`^[1-9][0-9]*(ms|s|m|h)$`), from 1s to 1h. Times are `ts_mono_ns`;
+the evaluator's clock is the same monotonic clock. A sequence matches when
+the time from its first step's event to its last step's event is at most
+the window.
+
+### 7.4 References between steps
+
+A step condition may compare a field with a field of an earlier step:
+
+```yaml
+process.exe_id: {ref: download.file.id}
+```
+
+- The value of `ref` is `<alias>.<field>`. The alias must belong to an
+  earlier step; the field must exist on that step's kinds.
+- Both fields must have the same class (`int` and `port` count as one
+  class). Allowed classes: `proc_key`, `file_id`, `int`, `uid`, `gid`,
+  `port`, `ip`, `enum`. Text classes are not allowed (state size).
+- Comparison is equality only (5.7 for addresses). If either value is
+  absent, the comparison is false.
+- At most 4 references per step.
+- The draft's string form `"{download.file.id}"` is replaced by `ref`:
+  in YAML an unquoted `{...}` is a mapping, and a string form would need
+  escaping rules for literal braces in patterns.
+
+### 7.5 Sequence semantics
+
+- Order: step k+1 matches only an event with `ts_mono_ns` greater than or
+  equal to that of step k's event and evaluated after it. Events are
+  evaluated in arrival order, so a later step whose event arrives before
+  the earlier step's event is missed (B.3).
+- Partial match: a sequence that has matched steps 1 to k. Its identity is
+  the rule, k, the `by` values, and the values of the fields that later
+  steps reference. The evaluator indexes partials by identity, so a step
+  with references costs a hash lookup, not a scan.
+- An event that matches step k+1 for a partial at step k moves that
+  partial to step k+1. An event may advance several partials and also start
+  a new partial at step 1, but it never fills two steps of one partial.
+- Repeats: when a new partial has the same identity as an existing one at
+  the same step, the newer replaces the older. A repeated first step thus
+  restarts the window from the newest event; state does not grow with
+  repeats.
+- Completion: when the last step matches, the alert is raised (section 8)
+  and the partial is removed.
+- Expiry: a partial expires when the clock passes its first step's time
+  plus the window. Expired partials are removed when next touched and by a
+  sweep at least once per second.
+- Negative steps (absence of an event) are not in v1: no MVP catalog rule
+  needs them (Appendix A).
+- State lives in memory. An agent restart clears it. A rule reload keeps
+  the state of rules whose compiled form did not change and drops the rest.
+
+### 7.6 Threshold form
+
+```yaml
+threshold:
+  event: auth.login      # required, as the top-level `event`
+  match: { ... }         # optional condition map
+  by: [auth.source]      # required, 0 to 4 fields (7.2)
+  window: 60s            # required (7.3)
+  count: 10              # required, 2 to 256
+  distinct: auth.user.name   # optional field (7.2 classes)
+```
+
+The keys of `threshold` are exactly these six. A threshold rule has no
+top-level `event` or `match`.
+
+- Per group (the `by` values), the evaluator keeps the matching events of
+  the last window. The rule fires when at least `count` matching events
+  have times within one window, or, with `distinct`, when at least `count`
+  distinct values of that field have. An event whose `distinct` field is
+  absent is not counted.
+- After firing, the group is cleared; the next alert needs `count` fresh
+  events. Further alerts for the same group merge by dedupe (8.3).
+- Bounded memory: a group holds at most `count` entries: event times, or
+  for `distinct` a 64-bit keyed hash of each value with its last time (a
+  repeated value refreshes its time). Hash collisions can only undercount.
+- Expiry: entries older than the window are dropped; an empty group is
+  removed.
+
+### 7.7 State limits
+
+Sequence and threshold state is bounded per rule and in total. Hitting a
+bound evicts, counts and reports; it never grows and never drops
+silently (PLAN.md: no unbounded queues).
+
+| State | Per rule | Total |
+|---|---|---|
+| Sequence partials | 4096 | 16384 |
+| Threshold groups | 1024 | 4096 |
+| Entries per threshold group | `count` (at most 256) | |
+
+- Eviction: at a per-rule bound, the rule's oldest entry (earliest first
+  step for a partial, oldest last update for a group) is evicted. At a
+  total bound, the oldest entry of the rule with the most entries is
+  evicted.
+- Every eviction increments a per-rule counter. The first eviction of a
+  rule in each 60 s interval raises a health signal with the rule id and
+  the counts, shown by `ctl status`.
+- Why evict the oldest: old partials are the likeliest to expire unmatched;
+  an attacker who floods a rule's first step to push out a real partial
+  also raises the health signal.
+- Worst case at these bounds: 16384 partials of under 1 KiB each and 4096
+  groups of at most 256 entries of 16 bytes, about 32 MiB in total, inside
+  the memory budget (PLAN.md section 8); typical use is far below. The
+  engine config may lower the bounds, not raise them.
