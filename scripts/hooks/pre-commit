@@ -1,0 +1,8 @@
+#!/bin/sh
+# Opt-in pre-commit hook: runs the hygiene check (scripts/README.md).
+# Enable it once per clone, from the repository root:
+#   git config core.hooksPath scripts/hooks
+set -eu
+
+top=$(git rev-parse --show-toplevel)
+exec sh "$top/scripts/check-hygiene.sh"
