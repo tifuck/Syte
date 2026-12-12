@@ -1,0 +1,798 @@
+//! The walk over `/proc`: one record per running process, plus counters.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufReader, Read};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use antimalware_common::{Exec, FileId, PathText, ProcessKey, ProcessSnapshot, Protocol};
+
+use super::limits::{
+    CGROUP_MAX_BYTES, CMDLINE_MAX_BYTES, FDS_MAX, PROCESSES_MAX, SOCKETS_MAX, STAT_MAX_BYTES,
+    STATUS_MAX_BYTES,
+};
+use super::maps::{self, Mapping};
+use super::net::{self, NetEntry, SocketRecord};
+use super::parse::{self, DELETED_SUFFIX, Stat};
+
+/// What one walk over `/proc` found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// One record per process that was read consistently, in pid order.
+    pub processes: Vec<ProcessRecord>,
+    /// The TCP and UDP sockets of the host network namespace held by those
+    /// processes, in owner pid order: one record per holder and socket.
+    pub sockets: Vec<SocketRecord>,
+    /// What the walk saw, skipped and cut.
+    pub counters: Counters,
+}
+
+/// One process as `/proc` showed it during the walk.
+///
+/// The fields split as the event model splits them (OVERVIEW.md): the
+/// [`ProcessSnapshot`] fields every event carries, and the exec-only facts
+/// in an [`Exec`] that the process tree keeps. A field that could not be
+/// read (permission, kernel thread, a race) is absent; the counters say how
+/// often that happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRecord {
+    /// The process key: pid plus start time (LINUX-SENSORS.md, process-key
+    /// start time), the same key the live sensors produce.
+    pub key: ProcessKey,
+    /// Parent key, name (`comm`), exe path and file id, credentials, kernel
+    /// session id, tty and cgroup id. Login origin and container are never
+    /// set here (not in `/proc`; P2.4.2 and P2.5.2).
+    ///
+    /// `parent` is the current `real_parent`: after the original parent
+    /// exited, the reaper the kernel reparented to, not necessarily the
+    /// creator. It is set only when the parent was read in the same walk and
+    /// started no later than this process; otherwise it is `None` and
+    /// [`Counters::parents_unresolved`] counts it.
+    ///
+    /// `exe` is the link text as the kernel shows it, including a
+    /// ` (deleted)` suffix; `exe.fileless` in [`ProcessRecord::exec`] says
+    /// whether the file is really gone.
+    pub snapshot: ProcessSnapshot,
+    /// Command line, working directory, fileless flag and capabilities.
+    /// `env` and `stdio` are not read (`None`).
+    pub exec: Exec,
+    /// Whether this is a kernel thread (`PF_KTHREAD`): no exe, empty
+    /// command line, normally a child of `kthreadd` (pid 2).
+    pub kernel_thread: bool,
+    /// Whether the process has exited and waits to be reaped (state `Z`).
+    pub zombie: bool,
+    /// The distinct executable mappings from `maps`: the program, its
+    /// loaded shared libraries, memory files and executable memory without
+    /// a file. Empty for kernel threads and when `maps` was not readable.
+    pub mappings: Vec<Mapping>,
+    /// Whether `mappings` is incomplete (a cap was hit or the read failed
+    /// part-way).
+    pub mappings_truncated: bool,
+}
+
+/// What a walk saw, skipped and cut. All counts are of this walk only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Numeric entries in the proc root (processes, not threads: `/proc`
+    /// lists only thread group leaders).
+    pub seen: u64,
+    /// Processes read consistently: one record each.
+    pub read: u64,
+    /// Processes skipped because they exited before or during their read
+    /// (`ENOENT` or `ESRCH`). Normal on a busy host.
+    pub exited: u64,
+    /// Processes skipped because their start time changed between the first
+    /// and the last read of `stat`: the pid was reused mid-read.
+    pub reused: u64,
+    /// Processes skipped because `stat` was not readable (`EACCES`,
+    /// `EPERM`, for example with `hidepid`).
+    pub denied: u64,
+    /// Processes skipped because `stat` was malformed, named another pid or
+    /// the entry was not a directory.
+    pub malformed: u64,
+    /// Processes skipped for another I/O error on `stat`, and directory
+    /// entries that could not be read.
+    pub failed: u64,
+    /// Processes not read because the snapshot already held
+    /// [`PROCESSES_MAX`] records.
+    pub processes_cut: u64,
+    /// Other files of read processes (`exe`, `cwd`, `status`, `cgroup`,
+    /// `maps`, `fd`, ...) that were not readable. Expected for other users'
+    /// processes when the agent is not root.
+    pub files_denied: u64,
+    /// Other files of read processes that were malformed or over their limit
+    /// (the record keeps the fields that did parse).
+    pub files_malformed: u64,
+    /// Other files of read processes that failed with another I/O error.
+    pub files_failed: u64,
+    /// Records with a parent pid but no parent key: the parent was not read
+    /// in this walk, or the pid now belongs to a younger process.
+    pub parents_unresolved: u64,
+    /// `maps` lines skipped as malformed or over-long, over all processes.
+    pub maps_lines_skipped: u64,
+    /// Processes whose mapping list was cut (see
+    /// [`ProcessRecord::mappings_truncated`]).
+    pub mappings_cut: u64,
+    /// Processes with more open files than [`FDS_MAX`]: the rest were not
+    /// looked at for sockets.
+    pub fds_cut: u64,
+    /// Processes with more sockets than [`SOCKETS_MAX`]: the rest were
+    /// dropped.
+    pub sockets_cut: u64,
+    /// Socket inodes held by a process but in none of the `/proc/net`
+    /// tables: unix, raw, packet and netlink sockets, sockets of another
+    /// network namespace, or sockets closed since.
+    pub sockets_unmatched: u64,
+    /// `/proc/net` table lines skipped as malformed or over-long.
+    pub net_lines_skipped: u64,
+    /// `/proc/net` tables not read to the end (line cap or read error).
+    pub net_tables_cut: u64,
+}
+
+/// Walks `proc_root` (normally `/proc`) once and returns every process that
+/// was running, with counters.
+///
+/// The proc root must be the agent's own `/proc`: pids, ids and start times
+/// are as seen from its namespaces (the host's). The cgroup v2 mount is
+/// taken from `<proc_root>/self/mountinfo`. Threads are not walked: `/proc`
+/// lists one entry per process and `task/` is not read.
+///
+/// Each process is read with one consistency rule: `stat` first and last,
+/// and the record is dropped (counted in [`Counters::exited`] or
+/// [`Counters::reused`]) if the second read fails or shows another start
+/// time. Every file read is bounded by [`super::limits`]; no content can
+/// make the walk panic or allocate without bound.
+///
+/// Errors only when the proc root itself cannot be listed.
+pub fn walk(proc_root: &Path) -> io::Result<Snapshot> {
+    walk_with(proc_root, &mut |_| {})
+}
+
+/// [`walk`], calling `between` after the first `stat` read of each process,
+/// so tests can change the tree mid-read.
+pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::Result<Snapshot> {
+    let entries = fs::read_dir(proc_root)?;
+    let cgroup_root = cgroup2_root(proc_root);
+    let mut counters = Counters::default();
+    let mut found = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            counters.failed += 1;
+            continue;
+        };
+        let Ok(pid) = parse::parse_u32(entry.file_name().as_bytes()) else {
+            continue;
+        };
+        counters.seen += 1;
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            counters.malformed += 1;
+            continue;
+        }
+        if found.len() >= PROCESSES_MAX {
+            counters.processes_cut += 1;
+            continue;
+        }
+        let mut reader = Reader {
+            dir: entry.path(),
+            counters: &mut counters,
+        };
+        match reader.process(pid, cgroup_root.as_deref(), between) {
+            Ok(read) if read.record.mappings_truncated => {
+                counters.mappings_cut += 1;
+                found.push(read);
+            }
+            Ok(read) => found.push(read),
+            Err(Skip::Exited) => counters.exited += 1,
+            Err(Skip::Reused) => counters.reused += 1,
+            Err(Skip::Denied) => counters.denied += 1,
+            Err(Skip::Malformed) => counters.malformed += 1,
+            Err(Skip::Failed) => counters.failed += 1,
+        }
+    }
+
+    let starts: HashMap<u32, u64> = found
+        .iter()
+        .map(|read| (read.record.key.pid(), read.record.key.start_ns()))
+        .collect();
+    for read in &mut found {
+        if let Some(ppid) = read.ppid {
+            match starts.get(&ppid) {
+                Some(&start) if start <= read.record.key.start_ns() => {
+                    read.record.snapshot.parent = Some(ProcessKey::new(ppid, start));
+                }
+                _ => counters.parents_unresolved += 1,
+            }
+        }
+    }
+    found.sort_by_key(|read| read.record.key.pid());
+
+    let wanted: HashSet<u64> = found
+        .iter()
+        .flat_map(|read| read.sockets.iter().copied())
+        .collect();
+    let tables = if wanted.is_empty() {
+        HashMap::new()
+    } else {
+        net_tables(proc_root, &wanted, &mut counters)
+    };
+    let mut sockets = Vec::new();
+    for read in &found {
+        for inode in &read.sockets {
+            match tables.get(inode) {
+                Some((protocol, entry)) => {
+                    sockets.push(entry.record(read.record.key, protocol.clone()));
+                }
+                None => counters.sockets_unmatched += 1,
+            }
+        }
+    }
+
+    let processes: Vec<_> = found.into_iter().map(|read| read.record).collect();
+    counters.read = u64::try_from(processes.len()).unwrap_or(u64::MAX);
+    Ok(Snapshot {
+        processes,
+        sockets,
+        counters,
+    })
+}
+
+/// One process as read, before parents and sockets are joined.
+struct ReadProcess {
+    record: ProcessRecord,
+    ppid: Option<u32>,
+    /// Socket inodes from `fd`, distinct, in the order found.
+    sockets: Vec<u64>,
+}
+
+/// The rows of the four `/proc/net` tables whose inode is in `wanted`, by
+/// inode. `<proc_root>/net` is the reader's network namespace.
+fn net_tables(
+    proc_root: &Path,
+    wanted: &HashSet<u64>,
+    counters: &mut Counters,
+) -> HashMap<u64, (Protocol, NetEntry)> {
+    let mut rows = HashMap::new();
+    for (name, protocol, v6) in net::TABLES {
+        let file = match File::open(proc_root.join("net").join(name)) {
+            Ok(file) => file,
+            Err(e) => {
+                match failure(&e) {
+                    // No IPv6, or no such table in a test tree.
+                    Failure::Gone => {}
+                    Failure::Denied => counters.files_denied += 1,
+                    Failure::Other => counters.files_failed += 1,
+                }
+                continue;
+            }
+        };
+        let table = net::parse_net_table(BufReader::new(file), v6, wanted);
+        counters.net_lines_skipped += table.skipped_lines;
+        counters.net_tables_cut += u64::from(table.truncated);
+        for (inode, entry) in table.entries {
+            rows.entry(inode).or_insert((protocol.clone(), entry));
+        }
+    }
+    rows
+}
+
+/// Why a process has no record.
+enum Skip {
+    Exited,
+    Reused,
+    Denied,
+    Malformed,
+    Failed,
+}
+
+/// How a read failed.
+enum Failure {
+    /// The process or file is gone (`ENOENT`, `ESRCH`).
+    Gone,
+    /// Not allowed (`EACCES`, `EPERM`).
+    Denied,
+    /// Anything else.
+    Other,
+}
+
+/// `ESRCH` on Linux: `/proc` files of a process that just exited.
+const ESRCH: i32 = 3;
+
+fn failure(error: &io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::NotFound => Failure::Gone,
+        io::ErrorKind::PermissionDenied => Failure::Denied,
+        _ if error.raw_os_error() == Some(ESRCH) => Failure::Gone,
+        _ => Failure::Other,
+    }
+}
+
+/// Reads the files of one process directory and counts what fails.
+struct Reader<'a> {
+    dir: PathBuf,
+    counters: &'a mut Counters,
+}
+
+impl Reader<'_> {
+    /// Reads one process: its record (parent not yet resolved), parent pid
+    /// and socket inodes.
+    fn process(
+        &mut self,
+        pid: u32,
+        cgroup_root: Option<&Path>,
+        between: &mut dyn FnMut(u32),
+    ) -> Result<ReadProcess, Skip> {
+        let stat = self.stat()?;
+        if stat.pid != pid {
+            return Err(Skip::Malformed);
+        }
+        let start_ns = stat.start_ns().ok_or(Skip::Malformed)?;
+        between(pid);
+
+        let status = self.status();
+        let argv = match self.bounded("cmdline", CMDLINE_MAX_BYTES) {
+            Some((bytes, cut)) => parse::parse_cmdline(&bytes, cut),
+            None => parse::parse_cmdline(b"", false),
+        };
+        let exe = self.link("exe");
+        let exe_id = exe.as_ref().and_then(|_| self.file_id("exe"));
+        let fileless = exe.as_deref().and_then(|target| {
+            let same = exe_id.is_some()
+                && target.starts_with(b"/")
+                && target.ends_with(DELETED_SUFFIX)
+                && fs::metadata(OsStr::from_bytes(target))
+                    .ok()
+                    .map(|m| file_id(&m))
+                    == exe_id;
+            parse::fileless_kind(target, same)
+        });
+        let cwd = self.link("cwd");
+        let cgroup_id = cgroup_root.and_then(|root| self.cgroup_id(root));
+        let maps = self.maps();
+        let sockets = self.socket_inodes();
+
+        let again = self.stat().map_err(|skip| match skip {
+            Skip::Exited | Skip::Malformed => Skip::Exited,
+            other => other,
+        })?;
+        if again.start_ticks != stat.start_ticks {
+            return Err(Skip::Reused);
+        }
+
+        let record = ProcessRecord {
+            key: ProcessKey::new(pid, start_ns),
+            snapshot: ProcessSnapshot {
+                name: Some(stat.comm),
+                exe: exe.as_deref().map(PathText::from_bytes),
+                exe_id,
+                creds: status.and_then(|s| s.creds),
+                session_id: stat.session,
+                tty: parse::tty_name(stat.tty_nr),
+                cgroup_id,
+                ..ProcessSnapshot::default()
+            },
+            exec: Exec {
+                argv,
+                cwd: cwd.as_deref().map(PathText::from_bytes),
+                env: None,
+                stdio: None,
+                fileless,
+                caps: status.and_then(|s| s.caps),
+            },
+            kernel_thread: stat.kernel_thread,
+            zombie: stat.state == b'Z',
+            mappings: maps.mappings,
+            mappings_truncated: maps.truncated,
+        };
+        Ok(ReadProcess {
+            record,
+            ppid: stat.ppid,
+            sockets,
+        })
+    }
+
+    /// Reads and parses `stat`.
+    fn stat(&self) -> Result<Stat, Skip> {
+        let (bytes, cut) = read_bounded(&self.dir.join("stat"), STAT_MAX_BYTES).map_err(|e| {
+            match failure(&e) {
+                Failure::Gone => Skip::Exited,
+                Failure::Denied => Skip::Denied,
+                Failure::Other => Skip::Failed,
+            }
+        })?;
+        if cut {
+            return Err(Skip::Malformed);
+        }
+        parse::parse_stat(&bytes).map_err(|_| Skip::Malformed)
+    }
+
+    /// Counts a failed read of a file other than `stat`. A missing file is
+    /// not counted: kernel threads have no `exe`, and a process that exited
+    /// is caught by the second `stat` read.
+    fn note(&mut self, error: &io::Error) {
+        match failure(error) {
+            Failure::Gone => {}
+            Failure::Denied => self.counters.files_denied += 1,
+            Failure::Other => self.counters.files_failed += 1,
+        }
+    }
+
+    /// Reads at most `max` bytes of a file; the flag says it was longer.
+    fn bounded(&mut self, name: &str, max: usize) -> Option<(Vec<u8>, bool)> {
+        read_bounded(&self.dir.join(name), max)
+            .map_err(|e| self.note(&e))
+            .ok()
+    }
+
+    fn status(&mut self) -> Option<parse::Status> {
+        let file = File::open(self.dir.join("status"))
+            .map_err(|e| self.note(&e))
+            .ok()?;
+        let limit = u64::try_from(STATUS_MAX_BYTES).unwrap_or(u64::MAX);
+        parse::parse_status(BufReader::new(file.take(limit)))
+            .map_err(|_| self.counters.files_malformed += 1)
+            .ok()
+    }
+
+    /// The target of a link such as `exe` or `cwd`. The kernel builds these
+    /// targets in one page (`d_path`), so the read is bounded by the
+    /// kernel; [`PathText`] cuts anything over `PATH_MAX_BYTES`.
+    fn link(&mut self, name: &str) -> Option<Vec<u8>> {
+        fs::read_link(self.dir.join(name))
+            .map(|target| target.into_os_string().into_vec())
+            .map_err(|e| self.note(&e))
+            .ok()
+    }
+
+    /// The identity of the file a link such as `exe` points at, through the
+    /// link itself (works for deleted files too).
+    fn file_id(&mut self, name: &str) -> Option<FileId> {
+        fs::metadata(self.dir.join(name))
+            .map(|m| file_id(&m))
+            .map_err(|e| self.note(&e))
+            .ok()
+    }
+
+    /// The executable mappings from `maps`.
+    fn maps(&mut self) -> maps::Maps {
+        let Some(file) = File::open(self.dir.join("maps"))
+            .map_err(|e| self.note(&e))
+            .ok()
+        else {
+            return maps::Maps::default();
+        };
+        let maps = maps::parse_maps(BufReader::new(file));
+        self.counters.maps_lines_skipped += maps.skipped_lines;
+        maps
+    }
+
+    /// The distinct socket inodes among the open files in `fd`, looking at
+    /// most at [`FDS_MAX`] entries and keeping at most [`SOCKETS_MAX`].
+    fn socket_inodes(&mut self) -> Vec<u64> {
+        let Some(entries) = fs::read_dir(self.dir.join("fd"))
+            .map_err(|e| self.note(&e))
+            .ok()
+        else {
+            return Vec::new();
+        };
+        let mut inodes = Vec::new();
+        let mut seen = HashSet::new();
+        for (count, entry) in entries.enumerate() {
+            if count == FDS_MAX {
+                self.counters.fds_cut += 1;
+                break;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            // An fd closed since the listing is gone: not counted.
+            let target = match fs::read_link(entry.path()) {
+                Ok(target) => target.into_os_string().into_vec(),
+                Err(e) => {
+                    self.note(&e);
+                    continue;
+                }
+            };
+            let Some(inode) = net::parse_socket_link(&target) else {
+                continue;
+            };
+            if !seen.insert(inode) {
+                continue;
+            }
+            if inodes.len() == SOCKETS_MAX {
+                self.counters.sockets_cut += 1;
+                break;
+            }
+            inodes.push(inode);
+        }
+        inodes
+    }
+
+    /// The cgroup id: the inode number of the process's cgroup v2 directory
+    /// under `root`, which is the kernel's cgroup id (`cgroup_id()` returns
+    /// `kn->id`, which is the kernfs inode number on 64-bit).
+    fn cgroup_id(&mut self, root: &Path) -> Option<u64> {
+        let (bytes, cut) = self.bounded("cgroup", CGROUP_MAX_BYTES)?;
+        let path = match (cut, parse::parse_cgroup(&bytes)) {
+            (false, Ok(path)) => path?,
+            _ => {
+                self.counters.files_malformed += 1;
+                return None;
+            }
+        };
+        let relative = path.strip_prefix(b"/").unwrap_or(path);
+        fs::metadata(root.join(OsStr::from_bytes(relative)))
+            .map(|m| m.ino())
+            .map_err(|e| self.note(&e))
+            .ok()
+    }
+}
+
+/// The file id of a file: `st_dev` as `stat(2)` reports it, and the inode
+/// number (LINUX-SENSORS.md, process sensor: the volume encoding of this
+/// sensor).
+fn file_id(meta: &Metadata) -> FileId {
+    FileId::new(meta.dev(), u128::from(meta.ino()))
+}
+
+/// Reads at most `max` bytes of a file; the flag says the file was longer.
+pub(crate) fn read_bounded(path: &Path, max: usize) -> io::Result<(Vec<u8>, bool)> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    let cut = bytes.len() > max;
+    bytes.truncate(max);
+    Ok((bytes, cut))
+}
+
+/// The cgroup v2 mount point from `<proc_root>/self/mountinfo`.
+fn cgroup2_root(proc_root: &Path) -> Option<PathBuf> {
+    let file = File::open(proc_root.join("self/mountinfo")).ok()?;
+    let mount_point = parse::parse_cgroup2_mount(BufReader::new(file))?;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(mount_point)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use antimalware_common::Fileless;
+
+    use super::*;
+    use crate::procfs::NS_PER_TICK;
+    use crate::procfs::fixture::{ProcTree, is_root, stat_line};
+
+    fn record(snapshot: &Snapshot, pid: u32) -> &ProcessRecord {
+        snapshot
+            .processes
+            .iter()
+            .find(|r| r.key.pid() == pid)
+            .unwrap()
+    }
+
+    #[test]
+    fn walk_reads_processes_and_resolves_parents() {
+        let tree = ProcTree::new();
+        let tool = tree.root.join("bin/tool");
+        let init = tree.process(1, 0, 1);
+        tree.link(&init, "exe", &tool);
+        tree.link(&init, "cwd", &tree.root);
+        tree.process(2, 0, 1);
+        let child = tree.process(300, 1, 500);
+        fs::write(child.join("cgroup"), b"0::/a/b\n").unwrap();
+        fs::create_dir_all(tree.root.join("cgroup/a/b")).unwrap();
+        // Parent pid 299 was not read: no parent key.
+        tree.process(301, 299, 600);
+        // Entries that are not processes.
+        fs::create_dir_all(tree.root.join("sys")).unwrap();
+        fs::write(tree.root.join("uptime"), b"1.0 1.0\n").unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        let c = snapshot.counters;
+        assert_eq!((c.seen, c.read, c.parents_unresolved), (4, 4, 1), "{c:?}");
+        let pids: Vec<_> = snapshot.processes.iter().map(|r| r.key.pid()).collect();
+        assert_eq!(pids, [1, 2, 300, 301]);
+
+        let init = record(&snapshot, 1);
+        assert_eq!(init.key, ProcessKey::new(1, NS_PER_TICK));
+        assert_eq!(init.snapshot.parent, None);
+        assert_eq!(init.snapshot.name.as_ref().unwrap().as_str(), Some("tool"));
+        let tool_meta = fs::metadata(&tool).unwrap();
+        assert_eq!(
+            init.snapshot.exe.as_ref().unwrap().as_bytes(),
+            tool.as_os_str().as_bytes()
+        );
+        assert_eq!(init.snapshot.exe_id, Some(file_id(&tool_meta)));
+        assert_eq!(init.snapshot.session_id, Some(100));
+        assert_eq!(init.snapshot.tty.as_ref().unwrap().as_str(), Some("pts/0"));
+        assert_eq!(init.snapshot.creds.unwrap().uid.uid(), Some(1000));
+        let root_ino = fs::metadata(tree.root.join("cgroup")).unwrap().ino();
+        assert_eq!(init.snapshot.cgroup_id, Some(root_ino));
+        assert_eq!(init.exec.argv.args().len(), 2);
+        assert_eq!(
+            init.exec.cwd.as_ref().unwrap().as_bytes(),
+            tree.root.as_os_str().as_bytes()
+        );
+        assert_eq!(init.exec.fileless, None);
+        assert_eq!(init.exec.caps.unwrap().ambient, 0);
+        assert!(!init.kernel_thread && !init.zombie);
+
+        let child = record(&snapshot, 300);
+        assert_eq!(child.snapshot.parent, Some(ProcessKey::new(1, NS_PER_TICK)));
+        assert_eq!(child.key.start_ns(), 500 * NS_PER_TICK);
+        let ab_ino = fs::metadata(tree.root.join("cgroup/a/b")).unwrap().ino();
+        assert_eq!(child.snapshot.cgroup_id, Some(ab_ino));
+        // No exe link: absent, not an error.
+        assert_eq!(child.snapshot.exe, None);
+        assert_eq!(record(&snapshot, 301).snapshot.parent, None);
+        assert_eq!(
+            c.files_denied + c.files_failed + c.files_malformed,
+            0,
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn a_parent_younger_than_its_child_is_not_its_parent() {
+        let tree = ProcTree::new();
+        // Pid 10 was reused by a process that started after its "child".
+        tree.process(10, 1, 900);
+        tree.process(11, 10, 800);
+        let snapshot = walk(&tree.root).unwrap();
+        assert_eq!(record(&snapshot, 11).snapshot.parent, None);
+        assert_eq!(snapshot.counters.parents_unresolved, 2);
+        // Started in the same tick: kept.
+        let tree = ProcTree::new();
+        tree.process(10, 0, 800);
+        tree.process(11, 10, 800);
+        let snapshot = walk(&tree.root).unwrap();
+        assert_eq!(
+            record(&snapshot, 11).snapshot.parent,
+            Some(ProcessKey::new(10, 800 * NS_PER_TICK))
+        );
+    }
+
+    #[test]
+    fn processes_that_exit_or_are_reused_mid_read_are_dropped() {
+        let tree = ProcTree::new();
+        tree.process(20, 0, 5);
+        tree.process(21, 0, 5);
+        tree.process(22, 0, 5);
+        // A directory whose stat is already gone.
+        fs::create_dir_all(tree.root.join("23")).unwrap();
+        let root = tree.root.clone();
+        let snapshot = walk_with(&tree.root, &mut |pid| match pid {
+            20 => fs::remove_dir_all(root.join("20")).unwrap(),
+            21 => fs::write(root.join("21/stat"), stat_line(21, b"new", 1, 6)).unwrap(),
+            _ => {}
+        })
+        .unwrap();
+        let c = snapshot.counters;
+        assert_eq!((c.seen, c.read, c.exited, c.reused), (4, 1, 2, 1), "{c:?}");
+        assert_eq!(snapshot.processes[0].key.pid(), 22);
+    }
+
+    #[test]
+    fn malformed_and_foreign_entries_are_counted() {
+        let tree = ProcTree::new();
+        let bad = tree.process(30, 0, 5);
+        fs::write(bad.join("stat"), b"30 (x) S 1 2").unwrap();
+        let wrong = tree.process(31, 0, 5);
+        fs::write(wrong.join("stat"), stat_line(32, b"x", 0, 5)).unwrap();
+        fs::write(tree.root.join("33"), b"a file").unwrap();
+        let huge = tree.process(34, 0, 5);
+        fs::write(huge.join("stat"), vec![b'7'; STAT_MAX_BYTES + 1]).unwrap();
+        let odd = tree.process(35, 0, 5);
+        fs::write(odd.join("status"), b"Uid:\tx\n").unwrap();
+        fs::write(odd.join("cgroup"), b"0::/a\n0::/b\n").unwrap();
+        fs::write(odd.join("cmdline"), vec![b'a'; CMDLINE_MAX_BYTES + 10]).unwrap();
+        // A numeric symlink is not followed, even to a valid process dir.
+        tree.link(&tree.root, "36", &odd);
+        let snapshot = walk(&tree.root).unwrap();
+        let c = snapshot.counters;
+        assert_eq!((c.seen, c.read, c.malformed), (6, 1, 5), "{c:?}");
+        assert_eq!(c.files_malformed, 2, "{c:?}");
+        let odd = record(&snapshot, 35);
+        assert_eq!(odd.snapshot.creds, None);
+        assert_eq!(odd.snapshot.cgroup_id, None);
+        assert!(odd.exec.argv.is_truncated());
+    }
+
+    #[test]
+    fn unreadable_files_are_counted_not_fatal() {
+        if is_root() {
+            return;
+        }
+        let tree = ProcTree::new();
+        let hidden = tree.process(40, 0, 5);
+        fs::set_permissions(hidden.join("stat"), fs::Permissions::from_mode(0o000)).unwrap();
+        let partial = tree.process(41, 0, 5);
+        fs::set_permissions(partial.join("status"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(partial.join("cmdline"), fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = tree.process(42, 0, 5);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let snapshot = walk(&tree.root).unwrap();
+        let c = snapshot.counters;
+        assert_eq!((c.seen, c.read, c.denied), (3, 1, 2), "{c:?}");
+        assert_eq!(c.files_denied, 2, "{c:?}");
+        let partial = record(&snapshot, 41);
+        assert_eq!(partial.snapshot.creds, None);
+        assert!(partial.exec.argv.args().is_empty());
+    }
+
+    #[test]
+    fn deleted_and_memfd_executables_are_fileless() {
+        let tree = ProcTree::new();
+        let deleted = tree.process(50, 0, 5);
+        tree.link(&deleted, "exe", Path::new("/nonexistent/tool (deleted)"));
+        let memfd = tree.process(51, 0, 5);
+        tree.link(&memfd, "exe", Path::new("/memfd:payload (deleted)"));
+        // A live file whose name really ends in " (deleted)".
+        let named = tree.root.join("bin/x (deleted)");
+        fs::write(&named, b"x").unwrap();
+        let live = tree.process(52, 0, 5);
+        tree.link(&live, "exe", &named);
+        let snapshot = walk(&tree.root).unwrap();
+        // A fake exe link has no file behind it, so no id: still fileless.
+        assert_eq!(record(&snapshot, 50).exec.fileless, Some(Fileless::Deleted));
+        assert_eq!(record(&snapshot, 51).exec.fileless, Some(Fileless::Memfd));
+        assert_eq!(record(&snapshot, 52).exec.fileless, None);
+    }
+
+    #[test]
+    fn mappings_and_sockets_are_joined_to_their_process() {
+        use crate::procfs::MappingKind;
+
+        let tree = ProcTree::new();
+        let server = tree.process(60, 0, 5);
+        fs::write(
+            server.join("maps"),
+            "1000-2000 r-xp 00000000 08:01 10 /bin/server\n\
+             3000-4000 r-xp 00000000 00:01 99 /memfd:x (deleted)\n\
+             5000-6000 rw-p 00000000 00:00 0 [heap]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(server.join("fd")).unwrap();
+        let fd = server.join("fd");
+        tree.link(&fd, "3", Path::new("socket:[777]"));
+        tree.link(&fd, "4", Path::new("/dev/null"));
+        tree.link(&fd, "5", Path::new("socket:[888]"));
+        tree.link(&fd, "6", Path::new("socket:[777]"));
+        // A child that inherited the listening socket.
+        let child = tree.process(61, 60, 6);
+        fs::create_dir_all(child.join("fd")).unwrap();
+        tree.link(&child.join("fd"), "0", Path::new("socket:[777]"));
+        fs::create_dir_all(tree.root.join("net")).unwrap();
+        let listen = "127.0.0.1:8080".parse().unwrap();
+        fs::write(
+            tree.root.join("net/tcp"),
+            format!(
+                "  sl  local_address rem_address   st\n   0: {} 00000000:0000 0A 0:0 0:0 0 0 0 777 1\n",
+                crate::procfs::net::tests::addr_field(listen)
+            ),
+        )
+        .unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        let server = record(&snapshot, 60);
+        let kinds: Vec<_> = server.mappings.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [MappingKind::File, MappingKind::Memfd]);
+        assert!(!server.mappings_truncated);
+        let owners: Vec<_> = snapshot.sockets.iter().map(|s| s.owner.pid()).collect();
+        assert_eq!(owners, [60, 61]);
+        let socket = &snapshot.sockets[0];
+        assert_eq!(socket.inode, 777);
+        assert_eq!(socket.connection.local, Some(listen));
+        assert!(socket.listening);
+        let c = snapshot.counters;
+        assert_eq!((c.sockets_unmatched, c.net_lines_skipped), (1, 0), "{c:?}");
+    }
+
+    #[test]
+    fn a_missing_proc_root_is_an_error() {
+        assert!(walk(Path::new("/nonexistent/proc")).is_err());
+    }
+}

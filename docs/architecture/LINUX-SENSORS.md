@@ -37,7 +37,8 @@ the degraded backends land in v1 (P6.7.7).
   relevant environment flags (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH`
   anomalies when available).
 - Startup: walk `/proc` to seed the tree with processes, loaded shared
-  libraries (`/proc/<pid>/maps`) and open sockets started before us.
+  libraries (`/proc/<pid>/maps`) and open sockets started before us
+  (startup snapshot below).
 - Credential changes (`commit_creds`), capability changes, `setuid` family.
 - `ptrace`, `process_vm_writev`, `memfd_create`, `execveat` on a memfd,
   `init_module` / `finit_module`, `bpf()` program loads by other processes,
@@ -47,6 +48,161 @@ the degraded backends land in v1 (P6.7.7).
   `mm`, credentials) use CO-RE so one object runs on every supported kernel.
   With aya these reads live in C shims until Rust emits CO-RE relocations
   (ADR-0010).
+
+### Process-key start time
+
+The process key is `(pid, start_ns)` (OVERVIEW.md, event model). The startup
+snapshot reads the start time from `/proc` and the live sensors from the
+kernel's `task_struct`; both must give the same number for the same process,
+or lineage breaks. Decided in P1.3.3 for P1.3.1 to implement.
+
+**Rule.** `start_ns` is the process's start on `CLOCK_BOOTTIME`, cut down to
+whole clock ticks of 10 ms (`USER_HZ` = 100) and expressed in nanoseconds:
+
+- `/proc` side: `start_ns = starttime * 10_000_000`, with `starttime` the
+  22nd field of `/proc/<pid>/stat`.
+- eBPF side: `start_ns = (b / 10_000_000) * 10_000_000`, with
+  `b = task->group_leader->start_boottime` (integer division, so it
+  truncates as the kernel does).
+- `pid` is the thread group id (the process id, not a thread id) as seen
+  from the host's pid namespace.
+
+**Why this rule.**
+
+- `/proc/<pid>/stat` field 22 is `nsec_to_clock_t(timens_add_boottime_ns(
+  task->start_boottime))`
+  ([fs/proc/array.c](https://github.com/torvalds/linux/blob/master/fs/proc/array.c),
+  `do_task_stat`). `start_boottime` is `ktime_get_boottime_ns()` taken in
+  `copy_process`
+  ([kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)).
+  The field is in clock ticks; divide by `sysconf(_SC_CLK_TCK)`
+  ([proc_pid_stat(5)](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)).
+- `nsec_to_clock_t` is a plain integer division by `NSEC_PER_SEC / USER_HZ`
+  when `USER_HZ` divides 10^9
+  ([kernel/time/time.c](https://github.com/torvalds/linux/blob/master/kernel/time/time.c)).
+  `USER_HZ` is a fixed ABI value, 100 on every architecture except Alpha
+  (1024)
+  ([uapi asm-generic/param.h](https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/param.h),
+  [arch/alpha param.h](https://github.com/torvalds/linux/blob/master/arch/alpha/include/uapi/asm/param.h)),
+  and it is what `sysconf(_SC_CLK_TCK)` returns: the kernel passes
+  `CLOCKS_PER_SEC` (= `USER_HZ`) as `AT_CLKTCK` in the aux vector
+  ([fs/binfmt_elf.c](https://github.com/torvalds/linux/blob/master/fs/binfmt_elf.c),
+  [time(7)](https://man7.org/linux/man-pages/man7/time.7.html)). The
+  sensor therefore uses the constant 100 instead of a syscall; a test
+  checks it against `AT_CLKTCK` in `/proc/self/auxv` on every test host.
+- Nothing in `/proc` gives the start time finer than a tick, so the live
+  side must drop the same precision. `start_time` (`CLOCK_MONOTONIC`) is the
+  wrong field: it stops during suspend, so it drifts from `/proc` after the
+  first suspend.
+- Exec keeps the key: when a non-leader thread execs, `de_thread` copies
+  the old leader's `start_time` and `start_boottime`
+  ([fs/exec.c](https://github.com/torvalds/linux/blob/master/fs/exec.c)).
+  Reading `group_leader->start_boottime` gives the same value for every
+  thread of a process.
+
+**Resolution loss.** Two processes get the same key only if they have the
+same pid and start in the same 10 ms tick. Pids are allocated cyclically up
+to `pid_max` (`idr_alloc_cyclic` in
+[kernel/pid.c](https://github.com/torvalds/linux/blob/master/kernel/pid.c);
+`pid_max` is 4194304 on current 64-bit distributions and at least 32768), so
+reusing a pid by normal forking needs a wrap through the whole pid space:
+more than 3 million forks per second even at `pid_max` 32768. The residual
+risk is pid steering: `clone3` with `set_tid` (or `ns_last_pid`) chooses the
+pid directly, which for the host pid namespace needs `CAP_SYS_ADMIN` or
+`CAP_CHECKPOINT_RESTORE` in the initial user namespace
+([clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html)), so root.
+A root attacker can thus make two processes with one key; the live sensor
+still sees the exit before the second fork, so the process tree (P1.3.4)
+must start a new lifetime when a fork or exec arrives for a key that already
+exited. `start_ns` is an identifier, not a precise timestamp.
+
+**Time namespaces.** The offset added by `timens_add_boottime_ns` is that
+of the *reading* task's time namespace (`current->nsproxy->time_ns`,
+[time_namespace.h](https://github.com/torvalds/linux/blob/master/include/linux/time_namespace.h)),
+not that of the process read. The agent runs in the initial time namespace
+(offset 0), so `/proc` gives host `CLOCK_BOOTTIME` values for every
+process, including processes in containers with a boot-time offset
+([time_namespaces(7)](https://man7.org/linux/man-pages/man7/time_namespaces.7.html)).
+eBPF reads `start_boottime` raw, also without an offset. An agent started
+inside a non-initial time namespace would produce keys that do not match;
+the capability probe (P1.4.3) should refuse or report that.
+
+**Timestamps.** The snapshot emits no timestamps of its own; the caller
+stamps snapshot-derived events. Which clock `ts_mono_ns` uses stays with
+P1.3.1; `CLOCK_BOOTTIME` (`bpf_ktime_get_boot_ns`) would make it directly
+comparable with `start_ns`.
+
+### Startup snapshot (P1.3.3)
+
+`procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
+returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`
+per process and socket, and counters. It starts no threads, emits no events
+and caches nothing; the pipeline (P1.4.2) and the tree (P1.3.4) call it.
+Parsers are pure functions over bytes, reusable by the degraded mode
+(P6.7.7) and the fuzz targets (P6.3.1). Every read has a limit
+(`procfs/limits.rs`); `/proc` content is hostile, so nothing can make the
+walk panic or allocate without bound.
+
+- **Per process.** `stat` (key, name, parent pid, session, tty, kernel
+  thread flag, zombie), `status` (the eight POSIX ids, capability sets),
+  `cmdline` (bounded `Argv`, truncation flagged), `exe` and `cwd`
+  (readlink), the exe `FileId` (stat through `/proc/<pid>/exe`, works for
+  deleted files), `cgroup` (v2 id), `maps`, `fd`. Threads (`task/`) are not
+  walked: `/proc` lists one entry per process.
+- **Consistency.** `stat` is read first and last; if the second read fails
+  or shows another start time, the record is dropped and counted (`exited`,
+  `reused`). An exec during the read can still mix old and new fields
+  under the same key; the live exec event for that key corrects them.
+- **Parent.** The parent key is the parent pid plus the parent's start time
+  from the same walk, only if the parent started no later than the child.
+  Otherwise none (counted). `stat` gives `real_parent`, so an orphan shows
+  its reaper, not its creator.
+- **Fileless.** The exe link text ends in ` (deleted)` for unlinked files,
+  but a file can really have that name. The walk stats the link text as
+  written: if it finds the same file as `exe`, the file is live; otherwise
+  the process is fileless, `memfd` when the text starts with `/memfd:`.
+  The exe text is kept as the kernel shows it.
+- **File ids.** The volume is `st_dev` as `stat(2)` reports it; `maps`
+  device numbers are converted to the same encoding. On btrfs and
+  overlayfs `st_dev` differs from the superblock device that `maps` and
+  eBPF (`i_sb->s_dev`) see; the shared volume encoding is still open
+  (P2.1.1).
+- **Cgroup id.** The inode number of the cgroup v2 directory, which is the
+  kernel's cgroup id on 64-bit (`cgroup_id()` returns `kn->id`,
+  [cgroup.h](https://github.com/torvalds/linux/blob/master/include/linux/cgroup.h);
+  `kernfs_id_ino`,
+  [kernfs.h](https://github.com/torvalds/linux/blob/master/include/linux/kernfs.h)),
+  the value `bpf_get_current_cgroup_id` returns. The cgroup path is written
+  raw by the kernel, so lines are checked strictly (exactly one `0::` line,
+  no `..`); a newline in a delegated cgroup's name can still cut the path
+  to a prefix inside that delegated subtree. Container resolution is P2.5.2.
+- **Tty.** Named only where the kernel fixes the name: `pts/<n>` (136:n),
+  `tty<n>` and `ttyS<n>` (major 4). Other terminals are left empty.
+- **Not in `/proc`.** Login origin (P2.4.2), container (P2.5.2), argv as
+  executed (a process can rewrite its `cmdline`), environment and stdio
+  (not read).
+- **Mappings.** Distinct executable mappings per process: files (path,
+  `FileId`, ` (deleted)` marker), memfd, anonymous executable memory, and
+  named regions (`[vdso]`, `[anon:<name>]`). Non-executable mappings are
+  ignored. Paths unescape `\012` to a newline; since the kernel does not
+  escape backslashes, a path is a hint
+  ([proc_pid_maps(5)](https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html)).
+  The boot scan (P3.3.5) scans each distinct `FileId` once and must check
+  the id of what it opens.
+- **Sockets.** First version: socket inodes from `/proc/<pid>/fd`
+  (`socket:[<inode>]`) joined with `/proc/net/{tcp,tcp6,udp,udp6}`, giving
+  the common `Connection` (protocol, local, remote) plus the owner key and a
+  listening flag. Covered: TCP and UDP of the agent's network namespace.
+  Not covered: other network namespaces, raw, packet, unix and netlink
+  sockets (counted as unmatched). Netlink `sock_diag` would add namespaces
+  and socket owners' uids; it is left for a later task. Consumers treat
+  listening sockets like `net.listen` and the others like open
+  connections of unknown direction; no new event kind is defined.
+- **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
+  `fd` give `EACCES`; the record keeps what was readable and the
+  `files_denied` counter shows the gap.
+- **Use.** Start the live sensors before the walk, then apply each record
+  only for keys no live event has described yet: live data wins.
 
 ## File sensor
 
