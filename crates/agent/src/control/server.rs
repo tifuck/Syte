@@ -247,7 +247,9 @@ struct Client {
     window_requests: u32,
     denied: u64,
     denied_logged: Option<Instant>,
-    /// Stream items are left after this turn's share.
+    /// The last pull did not find the subscription empty, so no wake-up
+    /// is due for what it still holds: pull again once the write buffer
+    /// is empty.
     more_stream: bool,
     done: bool,
 }
@@ -310,7 +312,7 @@ impl Client {
             Mode::Requests => {
                 self.lines_pending && self.out_bytes < OUT_SOFT_MAX_BYTES && !self.rate_paused(now)
             }
-            Mode::Subscribed(_) => self.more_stream,
+            Mode::Subscribed(_) => self.more_stream && self.out.is_empty(),
             Mode::Closing => false,
         }
     }
@@ -498,24 +500,28 @@ impl Client {
     }
 
     /// Moves stream items into the write buffer while the socket takes
-    /// them, at most [`ITEMS_PER_TURN`].
+    /// them, at most [`ITEMS_PER_TURN`]. Only an empty subscription
+    /// re-arms the tap's wake-up ([`Hub::pop`]); until then
+    /// `more_stream` keeps the loop coming back.
     fn pull(&mut self, hub: &Hub, now: Instant) {
         let Mode::Subscribed(sub) = &self.mode else {
             return;
         };
         let sub = Arc::clone(sub);
-        self.more_stream = false;
+        self.more_stream = true;
         for _ in 0..ITEMS_PER_TURN {
             if !self.out.is_empty() {
                 return;
             }
             match hub.pop(&sub) {
                 Some(item) => self.push_item(&sub, item, now),
-                None => return,
+                None => {
+                    self.more_stream = false;
+                    return;
+                }
             }
             self.flush(now);
         }
-        self.more_stream = self.out.is_empty();
     }
 
     fn push_item(&mut self, sub: &Subscription, item: Item, now: Instant) {

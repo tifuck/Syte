@@ -65,18 +65,26 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// A running agent with its stderr lines arriving on a channel.
+/// A running agent with its stderr lines arriving on a channel. Killed
+/// on drop if it still runs (a failed test).
 pub struct Agent {
-    child: Child,
+    child: Option<Child>,
     lines: Receiver<String>,
     pub seen: Vec<String>,
 }
 
 impl Agent {
     pub fn start(config: &Path) -> Self {
+        Self::start_with(config, &[])
+    }
+
+    /// Starts the agent with extra environment variables (the test hooks:
+    /// `ANTIMALWARE_TEST_SENSOR`, `ANTIMALWARE_TEST_CONTROL`).
+    pub fn start_with(config: &Path, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(BIN)
             .arg("--config")
             .arg(config)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -93,7 +101,7 @@ impl Agent {
             }
         });
         Self {
-            child,
+            child: Some(child),
             lines,
             seen: Vec::new(),
         }
@@ -116,7 +124,7 @@ impl Agent {
     }
 
     pub fn signal(&self, signal: Signal) {
-        let pid = Pid::from_child(&self.child);
+        let pid = Pid::from_child(self.child.as_ref().unwrap());
         rustix::process::kill_process(pid, signal).unwrap();
     }
 
@@ -124,7 +132,7 @@ impl Agent {
     pub fn wait_exit(mut self, limit: Duration) -> (Option<i32>, Vec<String>, Duration) {
         let started = Instant::now();
         let (tx, rx) = mpsc::channel();
-        let mut child = self.child;
+        let mut child = self.child.take().unwrap();
         thread::spawn(move || {
             let _ = tx.send(child.wait());
         });
@@ -137,6 +145,15 @@ impl Agent {
         while let Ok(line) = self.lines.recv_timeout(LONG) {
             self.seen.push(line);
         }
-        (status.code(), self.seen, took)
+        (status.code(), std::mem::take(&mut self.seen), took)
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

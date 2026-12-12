@@ -10,5 +10,9 @@ license.workspace = true
 antimalware-common.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+# Integration tests: SIGTERM to the agent they start.
+rustix = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

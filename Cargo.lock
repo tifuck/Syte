@@ -27,6 +27,7 @@ name = "antimalware-ctl"
 version = "0.0.0"
 dependencies = [
  "antimalware-common",
+ "rustix",
  "serde_json",
 ]
 

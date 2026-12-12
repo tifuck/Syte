@@ -48,6 +48,22 @@ pub const EXIT_STREAM_ENDED: u8 = 7;
 /// How long `status` waits for its answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Debug builds only: replaces [`STATUS_TIMEOUT`] (milliseconds), so the
+/// integration tests can check the timeout without waiting for it.
+/// Release builds never read it.
+pub const TEST_TIMEOUT_VAR: &str = "ANTIMALWARE_CTL_TEST_TIMEOUT_MS";
+
+fn status_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(TEST_TIMEOUT_VAR)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    STATUS_TIMEOUT
+}
+
 const USAGE: &str = "\
 usage: antimalware-ctl [--socket <path>] <command> [options]
 
@@ -129,7 +145,7 @@ fn print(text: &str) -> Result<u8, Failure> {
 
 fn status(options: &Options, json: bool) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
-    conn.set_timeout(Some(STATUS_TIMEOUT))?;
+    conn.set_timeout(Some(status_timeout()))?;
     conn.send(Request::Status(StatusParams {}))?;
     let (_, line) = conn.next()?.ok_or_else(Failure::closed)?;
     match line.response {
@@ -155,7 +171,7 @@ fn tail(
     json: bool,
 ) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
-    conn.set_timeout(Some(STATUS_TIMEOUT))?;
+    conn.set_timeout(Some(status_timeout()))?;
     let params = EventsTailParams {
         kinds: KindFilter::new(kinds.iter().copied()),
     };
