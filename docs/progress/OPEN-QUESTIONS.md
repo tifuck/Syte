@@ -7,6 +7,18 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q20 Follow-ups from the test adequacy audit.** Raised 2026-12-12
+  (P1.5.2, research note `2026-12-12-test-adequacy.md`). Three choices:
+  1. Four tests return early when run as root and still pass, so their
+     checks do not run in a root CI job. Make them fail or print a notice
+     when skipped, or keep them silent.
+  2. A mutation-testing job in CI: a full run of three crates took about
+     8 minutes locally, an estimated 20 to 30 minutes on a hosted runner.
+     Weekly full run, changed-lines-only on pull requests, both, or none.
+  3. The store's state directory may itself be a symbolic link (only the
+     files inside are checked without following links). Refuse a linked
+     state directory, or keep allowing it.
+
 - **Q19 Operator control over packaged sensitive FIM entries.** Raised
   2026-12-12 (P2.1.3). LINUX-SENSORS.md says sensitive paths are always
   watched. The watchlist format (FIM-WATCHLISTS.md) lets a local override
