@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use antimalware_engine::ioc::{Code, Diagnostic, ParsedList, parse_list};
+use antimalware_engine::ioc::{Code, Diagnostic, IocLoad, IocSetBuilder, ParsedList, parse_list};
 use antimalware_engine::rules::Source;
 
 /// A valid local list header of `list_type`: lines 1 to 5. Entries
@@ -42,6 +42,15 @@ pub fn findings(diags: &[Diagnostic]) -> Vec<(Code, u32, u32)> {
 
 pub fn codes(list: &ParsedList) -> Vec<(Code, u32, u32)> {
     findings(list.diagnostics())
+}
+
+/// Builds a set from (source, path, text) files.
+pub fn load(files: &[(Source, &str, &str)]) -> IocLoad {
+    let mut builder = IocSetBuilder::new();
+    for (source, path, text) in files {
+        builder.add_file(*source, path, text.as_bytes());
+    }
+    builder.finish()
 }
 
 /// Deterministic pseudo-random digests (xorshift), distinct for distinct
