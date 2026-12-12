@@ -341,6 +341,217 @@ verify() {
 	done <"$tmp/expect"
 }
 
+# tracker_line ID: sets tn and tl to the line number and text of the task's
+# tracker line.
+tracker_line() {
+	PV_ID=$1 awk '
+	substr($0, 1, 3) == "- [" && substr($0, 5, 2) == "] " &&
+	index(substr($0, 7), ENVIRON["PV_ID"] " ") == 1 { print NR "\t" $0; c++ }
+	END { exit (c != 1) }' "$tracker" >"$tmp/hit" ||
+		die "$tracker: no single line for $1"
+	IFS="$tab" read -r tn tl <"$tmp/hit"
+}
+
+# list_steps FILE: writes "line<TAB>marker<TAB>number<TAB>text" per step of
+# the ## Steps section to $tmp/steps; marker is o (open), ~ or x.
+list_steps() {
+	awk '
+	/^## / { s = ($0 == "## Steps"); next }
+	s && /^- \[[ ~x]\] [0-9]+\. / {
+		m = substr($0, 4, 1); if (m == " ") m = "o"
+		r = substr($0, 7); d = index(r, ". ")
+		print NR "\t" m "\t" substr(r, 1, d - 1) "\t" substr(r, d + 2); c++
+	}
+	END { exit !c }' "$1" >"$tmp/steps" || die "$1: no steps under ## Steps"
+	lastn=$(tail -n 1 "$tmp/steps" | cut -f3)
+}
+
+# get_step N: sets sl, sm, sn and st for step N from $tmp/steps.
+get_step() {
+	awk -F "$tab" -v n="$1" '$3 == n { print; c++ } END { exit (c != 1) }' \
+		"$tmp/steps" >"$tmp/hit" || die "$task: no single step $1"
+	IFS="$tab" read -r sl sm sn st <"$tmp/hit"
+}
+
+# Creates the task file from the template; the goal is in $tmp/goal, the
+# step lines in $tmp/steplines.
+render_task() {
+	PV_ID=$id PV_TITLE=$title PV_OWNER=$owner PV_BRANCH=$branch \
+	PV_NEEDS=$needs PV_TS=$ts PV_LOG=$1 awk -v goal="$tmp/goal" \
+		-v steps="$tmp/steplines" '
+	function out(s) {
+		if (s == "") { blank = 1; return }
+		if (blank && started) print ""
+		blank = 0; started = 1; print s
+	}
+	function put(f,   l) { while ((getline l < f) > 0) out(l); close(f) }
+	function set(k, s) { c[k]++; out(s) }
+	/^<!--/ { skip = 1 }
+	skip { if (index($0, "-->")) skip = 0; next }
+	$0 == "# <ID> <title>" { set("title", "# " ENVIRON["PV_ID"] " " ENVIRON["PV_TITLE"]); next }
+	/^- State: / { set("state", "- State: active"); next }
+	/^- Owner: / { set("owner", "- Owner: " ENVIRON["PV_OWNER"]); next }
+	/^- Branch: / { set("branch", "- Branch: " ENVIRON["PV_BRANCH"]); next }
+	/^- Needs: / { set("needs", "- Needs: " ENVIRON["PV_NEEDS"]); next }
+	/^- Claimed: / { set("claimed", "- Claimed: " ENVIRON["PV_TS"]); next }
+	/^- Last update: / { set("update", "- Last update: " ENVIRON["PV_TS"]); next }
+	$0 == "What done means for this task, with acceptance criteria." {
+		c["goal"]++; put(goal); next
+	}
+	/^- \[[ ~x]\] [0-9]+\. / { if (!c["steps"]) { c["steps"] = 1; put(steps) }; next }
+	/^- YYYY-MM-DDTHH:MMZ / { set("log", "- " ENVIRON["PV_TS"] " " ENVIRON["PV_LOG"]); next }
+	$0 == "## Handoff" { set("handoff", $0); out(""); out("Not applicable (active)."); next }
+	{ out($0) }
+	END {
+		split("title state owner branch needs claimed update goal steps log handoff", k)
+		for (i in k) if (c[k[i]] != 1) exit 1
+	}' "$template" >"$tmp/task" ||
+		die "$template does not have the expected shape; nothing committed"
+	printf '%s\n' "$task" >>"$tmp/created"
+	cat "$tmp/task" >"$task"
+}
+
+cmd_claim() {
+	[ $# -eq 1 ] || usage_die "usage: claim <ID> [options]"
+	check_id "$1"
+	need_agent
+	owner=${owner:-$agent}
+	one_line "owner" "$owner"
+	enter_main
+	id=$1
+	task=docs/progress/tasks/$id.md
+	tracker_line "$id"
+	case $tl in
+	"- [ ] "*) claim_open ;;
+	"- [~] "*)
+		load_task "$id"
+		field "$task" State
+		[ "$fv" = paused ] || die "$id is already claimed (state $fv)"
+		pick_up
+		;;
+	*) die "$id is not open: its tracker marker is ${tl%% "$id" *}" ;;
+	esac
+}
+
+claim_open() {
+	[ -n "$title" ] && [ -n "$branch" ] ||
+		usage_die "claiming an open task needs --title and --branch"
+	one_line "title" "$title"
+	one_line "branch" "$branch"
+	case $branch in
+	feat/"$id"-?* | fix/"$id"-?* | docs/"$id"-?* | chore/"$id"-?* | \
+	research/"$id"-?* | refactor/"$id"-?* | test/"$id"-?*) ;;
+	*) usage_die "branch must be <type>/$id-<slug> (AGENTS.md section 6)" ;;
+	esac
+	git check-ref-format --branch "$branch" >/dev/null 2>&1 ||
+		usage_die "not a valid branch name: $branch"
+	nsteps=$(awk 'END { print NR }' "$tmp/steplist")
+	[ "$nsteps" -ge 2 ] && [ "$nsteps" -le 7 ] ||
+		usage_die "give 2 to 7 --step options; \"Merged to main\" is added as the last step"
+	read_text "$tmp/goal" || usage_die "the goal text comes on stdin"
+	[ ! -e "$task" ] || die "$task already exists"
+	need_clean "$tracker"
+
+	# Needs: the task IDs between " Needs: " and the end of the line.
+	PV_TL=$tl awk 'BEGIN {
+		s = ENVIRON["PV_TL"]; i = index(s, " Needs: "); if (!i) exit
+		s = substr(s, i + 8)
+		while (match(s, /P[0-9]+\.[0-9]+\.[0-9]+/)) {
+			print substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+		}
+	}' >"$tmp/needs"
+	open=
+	while IFS= read -r need; do
+		tracker_line "$need"
+		case $tl in
+		"- [x] "*) ;;
+		*) open="$open $need" ;;
+		esac
+	done <"$tmp/needs"
+	[ -z "$open" ] || die "$id needs tasks that are not done:$open"
+	needs=$(awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }' "$tmp/needs")
+	needs=${needs:-none}
+
+	awk -v last="$((nsteps + 1))" '
+	{ print "- [" (NR == 1 ? "~" : " ") "] " NR ". " $0 }
+	END { print "- [ ] " last ". Merged to main (merge commit <hash>)" }' \
+		"$tmp/steplist" >"$tmp/steplines"
+	if [ "$owner" = "$agent" ]; then
+		logline="$agent: claimed; step plan written."
+	else
+		logline="$agent: claimed for $owner; step plan written."
+	fi
+	render_task "$logline"
+	expect "$task" "# $id $title"
+	expect "$task" "- Owner: $owner"
+	expect "$task" "- Branch: $branch"
+	expect "$task" "- $ts $logline"
+
+	tracker_line "$id"
+	new="- [~] ${tl#"- [ ] "} → [task](tasks/$id.md)"
+	replace_line "$tracker" "$tn" "$tl" "$new"
+	expect "$tracker" "$new"
+	commit_progress "progress: $id claim" "$tracker" "$task"
+}
+
+pick_up() {
+	[ -z "$title$branch" ] && [ ! -s "$tmp/steplist" ] ||
+		usage_die "a paused task keeps its title, branch and steps; claim it with only --owner"
+	set_field "$task" State active
+	set_field "$task" Owner "$owner"
+	if [ "$owner" = "$agent" ]; then
+		add_log "$task" "picked up"
+	else
+		add_log "$task" "picked up for $owner"
+	fi
+	commit_progress "progress: $id picked up" "$task"
+}
+
+cmd_step() {
+	[ $# -eq 3 ] || usage_die "usage: step <ID> <n> <commit>"
+	check_id "$1"
+	printf '%s\n' "$2" | grep -qxE '[1-9][0-9]*' || usage_die "bad step number: $2"
+	case $3 in
+	'' | -* | *"$nl"*) usage_die "bad commit: $3" ;;
+	esac
+	need_agent
+	enter_main
+	load_task "$1"
+	n=$2
+	field "$task" State
+	[ "$fv" = active ] || die "$id is $fv, not active"
+	field "$task" Branch
+	branch=$fv
+	git rev-parse --quiet --verify "refs/heads/$branch" >/dev/null ||
+		die "branch $branch not found"
+	full=$(git rev-parse --quiet --verify "$3^{commit}") ||
+		die "commit $3 not found"
+	git merge-base --is-ancestor "$full" "refs/heads/$branch" ||
+		die "commit $3 is not on branch $branch"
+	! git merge-base --is-ancestor "$full" main ||
+		die "commit $3 is already on main; name the branch commit that finished step $n"
+	short=$(git rev-parse --short "$full")
+	list_steps "$task"
+	get_step "$n"
+	[ "$n" != "$lastn" ] ||
+		die "step $n is the last step (Merged to main); merge or done ticks it"
+	[ "$sm" != x ] || die "step $n is already ticked"
+	new="- [x] $n. $st ($short)"
+	replace_line "$task" "$sl" "$(sed -n "${sl}p" "$task")" "$new"
+	expect "$task" "$new"
+	awk -F "$tab" -v n="$n" '$3 > n && $2 != "x" { print; exit }' \
+		"$tmp/steps" >"$tmp/hit"
+	if [ -s "$tmp/hit" ]; then
+		IFS="$tab" read -r sl sm sn st <"$tmp/hit"
+		if [ "$sm" = o ]; then
+			replace_line "$task" "$sl" "- [ ] $sn. $st" "- [~] $sn. $st"
+			expect "$task" "- [~] $sn. $st"
+		fi
+	fi
+	add_log "$task" "step $n done ($short)."
+	commit_progress "progress: $id step $n done" "$task"
+}
+
 cmd_log() {
 	[ $# -eq 2 ] || usage_die "usage: log <ID> <text>"
 	check_id "$1"
@@ -387,6 +598,8 @@ claim) ;;
 esac
 
 case $cmd in
+claim) cmd_claim "$@" ;;
+step) cmd_step "$@" ;;
 log) cmd_log "$@" ;;
 commit) cmd_commit "$@" ;;
 *) usage_die "unknown command: $cmd" ;;
