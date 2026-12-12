@@ -33,6 +33,7 @@ implementation uncovers gaps (AGENTS.md 5.4).
 - [x] P0.1.6 Refine plan, feature set (base AV + advanced + efficiency, excluding interactive firewall prompts), platform order (Linux, Windows, macOS), and tracker. → [task](tasks/P0.1.6.md) (done 2026-12-12)
 - [x] P0.1.7 Apply plan review findings: MVP scope cut, fanotify design fixes, FIM noise, content sources, update security, VM test automation. → [task](tasks/P0.1.7.md) (done 2026-12-12)
 - [x] P0.1.8 Apply independent review findings: eBPF CO-RE path, fanotify group design, self-protection mechanism, workflow locking, telemetry gaps, task splits and gating. → [task](tasks/P0.1.8.md) (done 2026-12-12)
+- [~] P0.1.9 Record delegated owner decisions (Q2, Q5 to Q15) as ADRs and answers; update plan, docs and tracker. Needs: P0.1.8. → [task](tasks/P0.1.9.md)
 
 ### P0.2 Tooling
 
