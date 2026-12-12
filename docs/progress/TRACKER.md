@@ -84,14 +84,15 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.4.1 TOML config: defaults, validation, unknown-key errors. → [task](tasks/P1.4.1.md) (done 2026-12-12)
 - [x] P1.4.2 Pipeline: bounded queues, drop counters, logging, clean shutdown. Implements `EventSink` over its queues and drives `Sensor` (P1.2.4): decides stop latency, sensor restart, where events are stamped, and how queue evictions are counted per sensor. → [task](tasks/P1.4.2.md) (done 2026-12-12)
 - [ ] P1.4.3 Kernel capability probe (BTF, ring buffer, BPF LSM, fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2, systemd) and backend selection; missing capabilities recorded for `ctl status`. Also reports or refuses a start outside the initial time namespace, where process keys stop matching (from P1.3.3). Needs: P1.1.2.
-- [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Follows the P1.2.3 protocol decisions (OVERVIEW.md, local IPC); maps the store's alert sequence to the opaque list cursor (the protocol lists oldest first, the store newest first); escapes control characters when `ctl` prints text. Needs: P1.2.3, P1.4.2.
+- [ ] P1.4.4 Control socket with a per-request peer-credential role check (admin group read-only, uid 0 for changes); `ctl status` and `ctl events tail`. Follows the P1.2.3 protocol decisions (OVERVIEW.md, local IPC); maps the store's alert sequence to the opaque list cursor (the protocol lists oldest first, the store newest first); escapes control characters when `ctl` prints text. From P1.4.2: builds `status` from `PipelineStats::snapshot()`, attaches the events tap as a non-blocking `Consumer`; decides the agent's I/O model (threads or an async runtime) in an ADR. Needs: P1.2.3, P1.4.2.
 - [x] P1.4.5 Local store: SQLite schema and migrations (root-only files) for alerts with their event context, FIM baseline, first-seen, scan history, quarantine index, allowlists and action audit; the rolling event window stays in memory. → [task](tasks/P1.4.5.md) (done 2026-12-12)
-- [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. States per key whether a change applies on reload or needs a restart (left open by P1.4.1). Needs: P1.4.1, P1.4.4.
+- [ ] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. States per key whether a change applies on reload or needs a restart (left open by P1.4.1). From P1.4.2: aligns the config-owner rule (the agent accepts its effective uid or root; the config docs say root only) and replaces the SIGHUP log line. Needs: P1.4.1, P1.4.4.
 - [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Decides the slow-subscriber policy: drop items and send `lost`, or end the stream with `too_slow` (both defined in P1.2.3). Needs: P1.4.4.
+- [ ] P1.4.8 Byte budget for the event queue: a size estimate per event in `crates/common` and a byte bound next to the event-count bound in the agent queue, so a flood of maximal events cannot exceed the memory budget (found in P1.4.2: the queue is bounded by count only; slots alone reach 368 MiB at the maximum capacity). Needs: P1.4.2, P1.5.2.
 
 ### P1.5 Measurement
 
-- [ ] P1.5.1 Overhead benchmark harness (exec, file, connection storm generators); exec and pipeline baseline in a research note (file and network baselines follow their sensors; full pass in P6.4.1). Needs: P1.3.1, P1.4.2.
+- [ ] P1.5.1 Overhead benchmark harness (exec, file, connection storm generators); exec and pipeline baseline in a research note (file and network baselines follow their sensors; full pass in P6.4.1). From P1.4.2: measure queue throughput; a batched pop may be needed. Needs: P1.3.1, P1.4.2.
 - [~] P1.5.2 Test adequacy audit of merged crates (`common`, `store`, `sensor-linux`): mutation testing, review of what the tests assert, missing tests added for surviving mutants that matter; research note with the mutation scores and the method, so later crates get the same pass before their phase ends (owner request 2026-12-12). Needs: P1.2.4, P1.4.5, P1.3.5. → [task](tasks/P1.5.2.md)
 - [ ] P1.5.3 Test adequacy audit of `engine` and `agent`, same method as P1.5.2. Needs: P1.5.2, P3.1.2, P1.4.2.
 
@@ -149,7 +150,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.2 Alerts
 
-- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. Needs: P1.4.5.
+- [ ] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. Needs: P1.4.5.
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
 - [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). Needs: P3.2.1.
 
@@ -226,7 +227,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.3 Install and run
 
-- [ ] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. Needs: P1.4.2.
+- [ ] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. From P1.4.2: `READY=1` and watchdog notifications, `RestartPreventExitStatus` for exit codes 2 and 3; a release profile must keep unwinding, since sensor panics are caught at the thread boundary. Needs: P1.4.2.
 - [ ] P5.3.2 Native packages: deb and rpm with default config and the packaged rule packs. Needs: P5.3.1, P0.1.3.
 - [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
