@@ -128,3 +128,130 @@ Authentication Token". Needs a manual check.
 
 **UKIPO.** Not queried. https://trademarks.ipo.gov.uk/ipo-tmtext returned a
 captcha page. Needs a manual check.
+
+### Security products with the same or a similar name
+
+- Arctic Wolf (https://arcticwolf.com/) is a security vendor. The old
+  domain https://www.tetradefense.com/ now redirects to
+  https://arcticwolf.com/tetra-defense/, titled "Tetra Defense Is Now
+  Arctic Wolf". That page lists the solutions "Managed Detection and
+  Response", "Exposure Management", "Security Awareness & Training",
+  "Incident Response" and "Aurora Endpoint Security". Arctic Wolf is the current owner of the SYTE registration
+  above.
+- The Wayback Machine has 17 captures of `https://syte.tetradefense.com/`
+  from 2021-01-21 to 2023-12-08, the last one titled "Arctic Wolf"
+  (https://web.archive.org/web/20231208184939/https://syte.tetradefense.com/).
+  The capture shows no readable content, so we could not see what the
+  service did. On 2026-12-12 `syte.tetradefense.com` did not resolve. The
+  page https://arcticwolf.com/ has no "Syte" text. Whether Arctic Wolf
+  still uses the name today is unknown; the registration is in force
+  either way.
+- SYTE SECURITY (cameras, US, dead) is listed above.
+- Web searches for a security, antivirus or EDR product called Syte or
+  "Sight" returned only off-topic results (sports, dictionaries); this is
+  weak evidence and not a clean result.
+
+### Software namespaces
+
+- crates.io (https://crates.io/api/v1/crates/<name>): `syte`,
+  `syte-common`, `syte-agent`, `syte-ctl`, `syte-sensor-linux`,
+  `syte-engine`, `syte-response`, `syte-store`, `syted` and `sytectl` all
+  answer "does not exist" (HTTP 404). A search for "syte"
+  (https://crates.io/api/v1/crates?q=syte) finds 6 crates, none named with
+  `syte`; one, `http-diff`, has its repository at
+  https://github.com/syte-ai/http-diff, the visual-search company's
+  organisation.
+- GitHub: the user `syte` exists (https://api.github.com/users/syte, a
+  personal account created 2012 with 96 public repositories, unrelated to
+  security as far as the account metadata shows). The organisation
+  `syte-ai` (https://api.github.com/orgs/syte-ai) is "Syte", blog
+  www.syte.ai. The names `syte-project`, `sytehq`, `syte-org`, `syte-sec`,
+  `syte-security`, `getsyte` and `syte-dev` returned 404 from
+  `https://api.github.com/users/<name>` (free at check time). The best-known
+  repository named syte is `rigoneri/syte`, an archived personal-website
+  project with about 2,750 stars
+  (https://api.github.com/search/repositories?q=syte+in:name&sort=stars).
+- PyPI: `syte` is taken, a 0.0.0 placeholder from 2021 described as "New
+  modern web framework for building API with Python 3"
+  (https://pypi.org/pypi/syte/json).
+- npm: `syte` is taken, a static site generator with a `syte` command,
+  last modified 2022-05-19 (https://registry.npmjs.org/syte). Other
+  packages: `node-syte`, `@syte-tech/ui` ("syte.ms ui components")
+  (https://registry.npmjs.org/-/v1/search?text=syte&size=10).
+- Debian: no package name contains "syte" in any suite
+  (https://packages.debian.org/search?keywords=syte&searchon=names&suite=all&section=all).
+  No file named exactly `syte` in sid or trixie
+  (https://packages.debian.org/search?searchon=contents&keywords=syte&mode=exactfilename&suite=sid&arch=any,
+  same with `suite=trixie`).
+- Ubuntu: no package name contains "syte" in any suite
+  (https://packages.ubuntu.com/search?keywords=syte&searchon=names&suite=all&section=all).
+  The filename search in noble
+  (https://packages.ubuntu.com/search?searchon=contents&keywords=syte&mode=filename&suite=noble&arch=any)
+  found 18 paths that only contain the letters inside longer names (for
+  example `easytest.py`); the exact-filename search timed out and was not
+  repeated.
+- Fedora: 0 results in Fedora 44, 45, EPEL 8 to 10.4 and Rawhide
+  (https://packages.fedoraproject.org/search?query=syte). The mdapi
+  endpoint https://mdapi.fedoraproject.org/rawhide/pkg/syte returned
+  "400: Bad Request", so it is not used as evidence.
+- Arch Linux: no official package named `syte`
+  (https://archlinux.org/packages/search/json/?name=syte). AUR name search
+  (https://aur.archlinux.org/rpc/v5/search/syte?by=name) finds only names
+  that contain the letters, such as `nsyte` ("Publish your site to nostr
+  and blossom servers"); no `syte` package.
+- openSUSE: not checked. https://software.opensuse.org/search?q=syte
+  answered with a JavaScript proof-of-work challenge (HTTP 403).
+- Homebrew: no formula or cask named `syte`, and none whose name contains
+  "syte" (https://formulae.brew.sh/api/formula.json,
+  https://formulae.brew.sh/api/cask.json; the direct URLs
+  https://formulae.brew.sh/api/formula/syte.json and
+  https://formulae.brew.sh/api/cask/syte.json return 404).
+- Repology: https://repology.org/project/syte/versions returned 404 (no
+  project of that name) through the fetch tool; direct `curl` requests got
+  403. Weak evidence.
+- Binary `syte` in major distributions: none found in the Debian, Arch and
+  Fedora indexes above. Ubuntu exact-filename and openSUSE were not
+  checked.
+
+### Domains
+
+Looked up with RDAP servers from the IANA bootstrap
+(https://data.iana.org/rdap/dns.json) and, for `.io` and `.sh` (no RDAP
+server in the bootstrap), with whois on port 43 (`whois.nic.io`,
+`whois.nic.sh`). "Not registered" means no record at lookup time only.
+Nothing was registered or bought.
+
+- `syte.com`: registered 2005-02-26
+  (https://rdap.verisign.com/com/v1/domain/syte.com). The site shows
+  "Syte · A page for your art", a page service for artists.
+- `syte.net`: registered 2003-12-11
+  (https://rdap.verisign.com/net/v1/domain/syte.net).
+- `syte.org`: registered 2004-02-04, name servers `ns.buydomains.com` and
+  `this-domain-for-sale.com`
+  (https://rdap.publicinterestregistry.org/rdap/domain/syte.org), so it
+  looks offered for sale; price not checked.
+- `syte.io`: registered 2018-04-13; registrant organisation "SYTE GmbH
+  i.G.", country DE (whois.nic.io). The site title is "Für jede Adresse
+  wissen, was wirklich geht | syte".
+- `syte.dev`: registered 2019-06-19
+  (https://pubapi.registry.google/rdap/domain/syte.dev); the site timed
+  out.
+- `syte.app`: registered 2018-05-11
+  (https://pubapi.registry.google/rdap/domain/syte.app); the apex did not
+  resolve.
+- `syte.ai`: registered 2017-12-16
+  (https://rdap.identitydigital.services/rdap/domain/syte.ai), used by the
+  visual-search company.
+- `getsyte.com`: registered 2026-12-05
+  (https://rdap.verisign.com/com/v1/domain/getsyte.com); the site shows
+  "SYte — Grid Overlay", a parking map for New York City.
+- `sytesecurity.com`: registered 2025-09-26
+  (https://rdap.verisign.com/com/v1/domain/sytesecurity.com); the site's
+  TLS certificate does not match the name, so its content is unknown.
+- Not registered at lookup time: `syte.sh` (whois.nic.sh: "Domain not
+  found."), `getsyte.io` (whois.nic.io: "Domain not found."), `getsyte.dev`
+  (Google RDAP 404), `getsyte.org` (PIR RDAP 404), `syte.security`
+  (CentralNic RDAP 404).
+- Unclear: `syte-security.com` and `usesyte.com` got HTTP 404 from
+  Verisign RDAP, but the TLS connection ended with an error; recheck
+  before relying on it.
