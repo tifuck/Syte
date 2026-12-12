@@ -14,6 +14,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 script=$here/../progress.sh
 hygiene=$here/../check-hygiene.sh
 template=$here/../../docs/progress/tasks/_TEMPLATE.md
+# shellcheck disable=SC2015 # fail unless all three files exist
 [ -f "$script" ] && [ -f "$hygiene" ] && [ -f "$template" ] || {
 	echo "progress-test: scripts or task template not found from $here" >&2
 	exit 2
@@ -492,7 +493,7 @@ claim P2.1.2
 setup_ok "claim P2.1.2"
 ready P2.1.2
 head=$(g rev-parse HEAD)
-pv done P2.1.2
+pv "done" P2.1.2
 start "done: refused when HEAD does not merge the branch"
 want_exit 1
 want_out "name the merge commit"
@@ -502,7 +503,7 @@ finish
 
 g merge -q --no-ff --no-edit feat/P2.1.2-x
 m=$(g rev-parse --short HEAD)
-pv done P2.1.2
+pv "done" P2.1.2
 start "done: alone after a merge by hand"
 want_exit 0
 want_subject "progress: P2.1.2 done"
@@ -519,7 +520,7 @@ g merge -q --no-ff --no-edit feat/P2.1.3-x
 m=$(g rev-parse --short HEAD)
 pv log P2.1.3 "merged by hand"
 setup_ok "log P2.1.3"
-pv done P2.1.3 "$m"
+pv "done" P2.1.3 "$m"
 start "done: alone with a named merge commit"
 want_exit 0
 want_subject "progress: P2.1.3 done"

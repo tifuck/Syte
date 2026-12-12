@@ -46,7 +46,8 @@ while [ $# -gt 0 ]; do
 	case $1 in
 	--progress) [ "$mode" = default ] || die "$usage"
 		mode=progress ;;
-	--range) [ "$mode" = default ] && [ $# -ge 2 ] || die "$usage"
+	--range) [ "$mode" = default ] || die "$usage"
+		[ $# -ge 2 ] || die "$usage"
 		mode=range
 		range=$2
 		shift ;;
@@ -128,7 +129,8 @@ else
 	git -c core.quotePath=false ls-files --others --exclude-standard \
 		>"$tmp/untracked" || die "git ls-files failed"
 	while IFS= read -r f; do
-		[ -f "$f" ] && [ ! -h "$f" ] || continue
+		[ -f "$f" ] || continue
+		[ ! -h "$f" ] || continue
 		grep -Iq '' "$f" || continue
 		F=$f awk -v meta="$meta" -v text="$text" '
 		{ print ENVIRON["F"] ":" NR >>meta; print >>text }
