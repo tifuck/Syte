@@ -1,0 +1,183 @@
+# CI (P0.2.3). Runs once the repository is published on GitHub (P0.1.10).
+#
+# - No secrets; the token is read-only (`permissions: contents: read`).
+# - Every third-party action is pinned to a full commit SHA, its version in a
+#   comment. Tools fetched by `run:` steps are pinned to a version, and a
+#   downloaded binary is checked against its SHA-256 from the release page.
+# - The Rust toolchain comes from rust-toolchain.toml through the rustup that
+#   the runner image ships; no toolchain action.
+# - No cache yet: correctness first.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Pushes to main each get
+# their own group (the commit SHA), so none of them is cancelled or skipped.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail instead of silently installing a toolchain other than the pinned one.
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+      - name: Build
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --locked
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+      # deny.toml is written for this version. Built from crates.io with its
+      # own Cargo.lock.
+      - name: Install cargo-deny 0.22.3
+        run: cargo install cargo-deny --locked --version 0.22.3
+      - name: cargo deny check (licenses, bans, advisories, sources)
+        run: cargo deny check
+
+  # The hygiene check (scripts/check-hygiene.sh) scans the staged diff and
+  # untracked files, which are empty in a CI checkout. So this job stages the
+  # change under test: it moves HEAD back to the base with `git reset --soft`,
+  # which leaves the index at the tested commit. The staged diff is then
+  # exactly the added lines of base...head.
+  # - Pull request: base is the merge base of the pull request base and head;
+  #   the branch rule checks docs/progress/ against the base, named main.
+  # - Push to main: base is the commit before the push; the branch rule does
+  #   not apply on main. With no previous commit, the whole tree is scanned.
+  # Not covered: lines added and removed again inside the range (the secret
+  # scan below covers every commit), binary files, and anything a pattern
+  # cannot catch (hostnames, internal IPs, usernames).
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The pull request head, not the merge commit, so the scan sees only
+          # the pull request's own changes. Empty on push: the pushed commit.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Hygiene check of the added lines
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -eu
+          if [ "$EVENT" = pull_request ]; then
+            git update-ref refs/heads/main "$BASE_SHA"
+            base=$(git merge-base "$BASE_SHA" HEAD)
+            git reset --soft "$base"
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git reset --soft "$BEFORE"
+          else
+            echo "No previous commit for this push: scanning the whole tree."
+            git update-ref -d HEAD
+          fi
+          git diff --cached --shortstat
+          sh scripts/check-hygiene.sh
+      - name: Hygiene check tests
+        run: sh scripts/tests/check-hygiene-test.sh
+      - name: Progress helper tests
+        run: sh scripts/tests/progress-test.sh
+      # Report only until the scripts are shellcheck clean; then make it
+      # blocking (follow-up task).
+      - name: shellcheck (report only)
+        continue-on-error: true
+        run: |
+          shellcheck --version
+          shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh
+
+  # Full-history secret scan with the gitleaks binary (MIT). The
+  # gitleaks-action is not used: its EULA requires a license key for
+  # organization repositories and it calls a license service.
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks 8.30.1
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" |
+            sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" version
+      - name: Scan every commit of every fetched ref
+        run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose --log-opts=--all .'
+
+  # ADR-0010: the eBPF crate needs clang for its CO-RE C shims.
+  # Placeholder: the crate is an empty host library today, so this builds no
+  # BPF object and does not use clang yet. P1.1.1 replaces the build step with
+  # the real BPF-target build (nightly toolchain, bpf-linker).
+  ebpf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          rustc --version
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+          clang --version
+      - name: Build the eBPF crate (host placeholder)
+        run: cargo build -p antimalware-sensor-linux-ebpf --locked
