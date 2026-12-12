@@ -3,7 +3,9 @@
 
 mod support;
 
+use std::error::Error as _;
 use std::fs::{self, Permissions};
+use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
@@ -107,6 +109,96 @@ fn refuses_a_missing_parent() {
     let tmp = TempDir::new();
     let err = Store::open(&tmp.path().join("missing/state")).unwrap_err();
     assert!(matches!(err, Error::Io { .. }), "{err}");
+}
+
+fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+#[test]
+fn refuses_a_symlinked_side_file() {
+    for file in ["store.db-wal", "store.db-shm", "store.db-journal"] {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("state");
+        drop(Store::open(&dir).unwrap());
+        let path = dir.join(file);
+        let _ = fs::remove_file(&path);
+        let target = tmp.path().join("elsewhere");
+        fs::write(&target, b"").unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &path).unwrap();
+        let err = Store::open(&dir).unwrap_err();
+        assert!(
+            matches!(&err, Error::NotAFile(p) if p == &path),
+            "{file}: {err}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_wider_rollback_journal() {
+    let tmp = TempDir::new();
+    let dir = tmp.path().join("state");
+    drop(Store::open(&dir).unwrap());
+    let path = dir.join("store.db-journal");
+    fs::write(&path, b"").unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+    let err = Store::open(&dir).unwrap_err();
+    assert!(
+        matches!(&err, Error::Permissions { path: p, mode: 0o640 } if p == &path),
+        "{err}"
+    );
+}
+
+#[test]
+fn creation_errors_keep_their_path_and_cause() {
+    if is_root() {
+        return;
+    }
+    let denied = |err: &Error, want: &Path| {
+        matches!(err, Error::Io { path, source }
+            if path == want && source.kind() == ErrorKind::PermissionDenied)
+    };
+    // The parent is not writable: the directory cannot be created.
+    let tmp = TempDir::new();
+    let parent = tmp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, Permissions::from_mode(0o500)).unwrap();
+    let dir = parent.join("state");
+    let err = Store::open(&dir).unwrap_err();
+    fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
+    assert!(denied(&err, &dir), "{err}");
+    // The directory is root-only but not writable: no database file.
+    let dir = tmp.path().join("state");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+    let err = Store::open(&dir).unwrap_err();
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    assert!(denied(&err, &dir.join("store.db")), "{err}");
+}
+
+#[test]
+fn errors_say_what_is_wrong_and_keep_their_cause() {
+    let tmp = TempDir::new();
+    let err = Store::open(&tmp.path().join("missing/state")).unwrap_err();
+    let cause = err
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>());
+    assert_eq!(cause.map(std::io::Error::kind), Some(ErrorKind::NotFound));
+
+    let dir = tmp.path().join("state");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o750)).unwrap();
+    let err = Store::open(&dir).unwrap_err();
+    assert!(err.source().is_none());
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{}: mode 0750 gives access to group or others; \
+             the store needs 0700 directories and 0600 files",
+            dir.display()
+        )
+    );
 }
 
 #[test]
