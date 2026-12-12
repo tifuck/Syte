@@ -1026,7 +1026,7 @@ The names are stable and map to RESPONSE.md, actions.
 | `suspend` | Suspend process | `process` | `tree`: bool, default `false` |
 | `quarantine` | Quarantine file | `file` on file kinds, else `exe` | none |
 | `block_exec` | Block execution | `file` on file kinds, else `exe` | none |
-| `block_ip` | Block IP | `net.remote.ip` on net kinds, `auth.source` on auth kinds, or `process.login_ip` | `expiry`: duration 1m to 30d (units of 7.3 plus `d`), default `1h` |
+| `block_ip` | Block IP | `net.remote.ip` on the kinds that have it (4.9), `auth.source` on auth kinds, else `process.login_ip` | `expiry`: duration 1m to 30d (units of 7.3 plus `d`), default `1h` |
 | `isolate` | Isolate host (v1) | none | reserved: an error until P6.7.4 |
 
 - `process` is the acting process of the selected event; `file` is its
