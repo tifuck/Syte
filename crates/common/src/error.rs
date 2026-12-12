@@ -1,0 +1,32 @@
+//! Parse errors for ids, timestamps and event kinds.
+
+use std::fmt;
+
+/// A value from text or the wire that does not have the documented form.
+///
+/// The error carries no copy of the rejected input: inputs are untrusted and
+/// may be large, so callers that need context add it themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    /// Not a canonical decimal `u64`: empty, a non-digit, a leading zero,
+    /// or a value above `u64::MAX`.
+    InvalidDecimal,
+    /// Not a hyphenated UUID text form (8-4-4-4-12 hex digits).
+    InvalidUuid,
+    /// Not one of the names in [`EventKind::ALL`](crate::EventKind::ALL).
+    UnknownEventKind,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidDecimal => {
+                "invalid decimal u64: expected 1 to 20 ASCII digits without a leading zero"
+            }
+            Self::InvalidUuid => "invalid UUID: expected 8-4-4-4-12 hex digits",
+            Self::UnknownEventKind => "unknown event kind",
+        })
+    }
+}
+
+impl std::error::Error for ParseError {}

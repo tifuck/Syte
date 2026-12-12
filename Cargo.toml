@@ -30,6 +30,10 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace.dependencies]
+serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
+
 [workspace.lints.rust]
 # `unsafe` only at FFI and eBPF boundaries (AGENTS.md section 9). A crate that
 # needs it opts in with a justified `allow`.
