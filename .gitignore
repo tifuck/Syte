@@ -35,6 +35,11 @@ secrets/
 /quarantine/
 /local/
 
+# Test VM images and cloud-init seeds (tests/README.md)
+*.qcow2
+*.img
+*.iso
+
 # Samples and captures: never commit malware or traffic
 /samples/
 *.pcap

@@ -3,8 +3,8 @@
 Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7). POSIX sh, shellcheck clean. No secrets, no machine-specific paths.
 
 Status: hygiene check and its pre-commit hook done (P0.2.2); progress helper
-done (P0.2.6). VM test runner not started. See docs/progress/TRACKER.md
-(P0.2.7).
+done (P0.2.6); VM test runner done (P0.2.7, x86_64 hosts). See
+docs/progress/TRACKER.md.
 
 ## Hygiene check
 
@@ -103,11 +103,67 @@ How it works:
 - `Needs` checks cover task IDs in the tracker line; prose such as "every
   other P6 task" is not checked.
 
+## VM test runner
+
+`vm-test.sh` runs one command as root in a disposable VM of one kernel
+matrix entry (ADR-0011, ADR-0019) and destroys the VM. It automates the
+test VM guide in `tests/README.md`; the guide is the reference for what
+it does and the fallback when it cannot run.
+
+```sh
+sh scripts/vm-test.sh --list                         # matrix entries
+sh scripts/vm-test.sh --check rocky9 -- uname -r     # checks, then a command
+sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
+```
+
+- Arguments: `[options] <entry> [<artifact>...] [-- <command> [<arg>...]]`.
+  Entries: `rocky9`, `ubuntu2204`, `ubuntu2404`, `debian12`,
+  `debian13`, `fedora`. The header of the script lists every option and
+  its environment variable: cache directory, CPUs, memory, boot and command
+  timeouts, accelerator, `--pin`, `--check`, `--keep`.
+- Artifacts are copied with `scp -p` into `~tester/artifacts` in the guest;
+  nothing from the host is mounted. The command runs there as root through
+  `sudo`, stdin closed. Each word after `--` arrives as one argument: the
+  runner single-quotes every word and the guest shell only removes those
+  quotes. For pipes or redirections pass a shell:
+  `-- sh -c 'dmesg | tail -n 5'`.
+- Images: a table at the top of the script (image URL, checksum file,
+  algorithm, signature, key URL, pinned fingerprint) is the only source.
+  Images are downloaded once into the cache
+  (`${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms` by default), kept
+  read-only under their checksum, and verified on every run against the
+  checksum file fetched in that run. Rocky, Ubuntu and Fedora checksum files
+  must carry a good signature from the pinned key (`gpgv`); Debian
+  publishes none, so Debian relies on HTTPS. An unverified image is never
+  booted.
+- "latest" URLs move. Every run prints a summary line on stderr with the
+  entry, kernel release, OS release, image file and checksum, accelerator,
+  result and duration; keep it with test results. To repeat a run on an
+  exact image, point the table row at the vendor's dated file (for example
+  Rocky's `Rocky-9-GenericCloud-Base-9.9-20261112.0.x86_64.qcow2` or a dated
+  Ubuntu or Debian directory) and pass `--pin <checksum>`.
+- Each run: overlay on the base image, fresh ed25519 key, NoCloud seed
+  (xorriso, genisoimage or cloud-localds), user-mode network with only SSH
+  forwarded on 127.0.0.1 to a free port (parallel runs do not collide),
+  serial console in the run directory. On exit, failure or a signal it
+  kills QEMU by the pid in its pidfile, only if that process names the run
+  directory, and deletes the run directory. `--keep` leaves the VM up and
+  prints how to connect and how to clean up.
+- Exit status: the command's; 2 usage, 90 image download or verification,
+  91 boot failure or timeout (the console tail is printed), 92 command
+  timeout, 93 other runner errors. The summary line's `result=` tells a
+  runner failure from a command that exits with the same number.
+- Needs: `qemu-system-x86_64`, `qemu-img`, OpenSSH client, `curl`, `gpg`,
+  `gpgv`, `flock`, coreutils, and one seed tool. KVM if `/dev/kvm` is
+  readable and writable, else TCG (slow). x86_64 hosts only; aarch64 is
+  manual for now (`tests/README.md`).
+
 ## Tests
 
 ```sh
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
+sh scripts/tests/vm-test-test.sh
 ```
 
 Builds throwaway repositories under `mktemp -d`, generates every fake secret
@@ -120,6 +176,12 @@ with a minimal tracker and the repository's task template: every command and
 refusal, a merge conflict, hygiene findings, runs from a linked worktree, the
 lock wait and timeout, and 16 parallel `step` and `log` runs plus a merge
 followed by `git fsck`. Same output and exit status.
+
+`vm-test-test.sh` needs no network and no VM: usage errors, the image
+table, checksum and signature checks with throwaway files and a throwaway
+GnuPG key, free-port selection, quoting of the guest command, and whole
+runs against fake QEMU, ssh and scp (exit status, command and boot
+timeouts, cleanup after failure and SIGTERM). Same output and exit status.
 
 ## CI
 
@@ -136,6 +198,9 @@ secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
 - `secrets`: gitleaks over every commit of every fetched ref.
 - `ebpf`: clang (ADR-0010) and a build of the eBPF crate, a host placeholder
   until P1.1.1.
+- `vm`: the VM runner's offline tests, then QEMU from apt, `/dev/kvm`
+  opened with GitHub's documented udev rule, and `vm-test.sh --check` on
+  `rocky9` and `fedora` (ADR-0019). Not run yet.
 
 The hygiene check scans the staged diff, which is empty in CI. The job moves
 `HEAD` back to the base with `git reset --soft` so that the staged diff is
