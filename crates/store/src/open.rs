@@ -201,6 +201,21 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::TempDir;
+
+    #[test]
+    fn connect_does_not_follow_a_symlink() {
+        // `prepare` refuses a symlink first; this is the second line of
+        // defense against one swapped in after that check.
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("state");
+        drop(crate::Store::open(&dir).unwrap());
+        let link = tmp.path().join("link.db");
+        std::os::unix::fs::symlink(dir.join(DB_FILE), &link).unwrap();
+        let err = connect(&link).unwrap_err();
+        assert!(matches!(err, Error::Database(_)), "{err}");
+        assert!(connect(&dir.join(DB_FILE)).is_ok());
+    }
 
     #[test]
     fn refuses_another_owner() {

@@ -302,4 +302,28 @@ mod tests {
         // No controlling terminal (0) never matches device 0:0.
         assert_eq!(path_kind(b"/x", chr, 0, 0), StdioKind::Other);
     }
+
+    #[test]
+    fn terminal_majors_use_all_bits_of_the_major() {
+        let chr = S_IFCHR | 0o620;
+        // Majors above 0xfff whose low 12 bits are a terminal's major.
+        for major in [0x1000 + 136, 0x1000 + 4, 0x2000 + 3] {
+            let rdev = encode_dev(major, 1);
+            assert_eq!(path_kind(b"/x", chr, rdev, 0), StdioKind::Other, "{major}");
+        }
+    }
+
+    #[test]
+    fn generated_names_are_limited_to_name_max() {
+        let name = |len: usize| {
+            let mut text = b"anon_inode:".to_vec();
+            text.resize(len, b'x');
+            text
+        };
+        assert_eq!(
+            parse_fd_link(&name(FD_NAME_MAX_BYTES)),
+            Some(FdLink::Kind(StdioKind::Other))
+        );
+        assert_eq!(parse_fd_link(&name(FD_NAME_MAX_BYTES + 1)), None);
+    }
 }

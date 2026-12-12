@@ -201,6 +201,8 @@ fn unescape_newlines(input: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use antimalware_common::limits::PATH_MAX_BYTES;
+
     use super::*;
 
     fn line(text: &str) -> Option<Mapping> {
@@ -323,5 +325,28 @@ mod tests {
         let maps = parse_maps(many.as_bytes());
         assert_eq!(maps.mappings.len(), MAPPINGS_MAX);
         assert!(maps.truncated);
+    }
+
+    #[test]
+    fn reading_stops_at_the_line_cap() {
+        let lines = |n: usize| "x\n".repeat(n);
+        let maps = parse_maps(lines(MAPS_MAX_LINES).as_bytes());
+        let cap = u64::try_from(MAPS_MAX_LINES).unwrap();
+        assert_eq!((maps.skipped_lines, maps.truncated), (cap, false));
+        let maps = parse_maps(lines(MAPS_MAX_LINES + 1).as_bytes());
+        assert_eq!((maps.skipped_lines, maps.truncated), (cap, true));
+    }
+
+    #[test]
+    fn a_path_of_escaped_newlines_fits_the_line_limit() {
+        // The longest path, every byte a newline the kernel writes as
+        // `\012`: four times PATH_MAX_BYTES on the line.
+        let path = format!("/{}", "\\012".repeat(PATH_MAX_BYTES - 1));
+        let text = format!("7f0000000000-7f0000001000 r-xp 00000000 08:01 12 {path}\n");
+        let maps = parse_maps(text.as_bytes());
+        assert_eq!(maps.skipped_lines, 0);
+        let mapping = maps.mappings.first().unwrap();
+        assert_eq!(mapping.path.len(), PATH_MAX_BYTES);
+        assert!(mapping.path.as_bytes()[1..].iter().all(|&b| b == b'\n'));
     }
 }

@@ -1533,6 +1533,22 @@ mod tests {
     }
 
     #[test]
+    fn page_sizes_keep_their_value() {
+        for items in [1, 50, PAGE_MAX_ITEMS] {
+            assert_eq!(PageSize::new(items).map(PageSize::get), Some(items));
+        }
+        let line = r#"{"v":1,"id":"5","type":"alerts.list","body":{"limit":1000}}"#;
+        let Ok(RequestLine {
+            request: Request::AlertsList(params),
+            ..
+        }) = RequestLine::decode(line.as_bytes())
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(params.limit.map(PageSize::get), Some(PAGE_MAX_ITEMS));
+    }
+
+    #[test]
     fn malformed_response_bodies_are_errors() {
         for line in [
             r#"{"v":1,"id":"1","type":"status","body":{}}"#,

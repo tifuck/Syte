@@ -563,8 +563,11 @@ pub(crate) fn parse_hex_u64(input: &[u8]) -> Result<u64, Malformed> {
 
 #[cfg(test)]
 mod tests {
+    use antimalware_common::limits::PATH_MAX_BYTES;
+
     use super::*;
     use crate::procfs::fixture::stat_line;
+    use crate::procfs::limits::MOUNTINFO_MAX_LINE;
 
     #[test]
     fn stat_parses_every_used_field() {
@@ -917,5 +920,126 @@ mod tests {
         assert!(parse_i64(b"-").is_err());
         assert_eq!(parse_hex_u64(b"ffffffffffffffff"), Ok(u64::MAX));
         assert!(parse_hex_u64(b"").is_err());
+    }
+
+    #[test]
+    fn stat_errors_name_what_is_wrong() {
+        let text = String::from_utf8(stat_line(7, b"x", 1, 99)).unwrap();
+        for (bad, error) in [
+            (Vec::new(), Malformed::MissingField),
+            (b"7 (x".to_vec(), Malformed::MissingField),
+            // The last `)` comes before the first `(`: there is no name.
+            (b") 7 (".to_vec(), Malformed::InvalidFormat),
+            (b"7 )x (".to_vec(), Malformed::InvalidFormat),
+            (b"7 (x)".to_vec(), Malformed::InvalidFormat),
+            (b"7 (x)S 1".to_vec(), Malformed::InvalidFormat),
+            (
+                text.get(..60).unwrap().as_bytes().to_vec(),
+                Malformed::MissingField,
+            ),
+            (
+                text.replacen("7 (", "-7 (", 1).into_bytes(),
+                Malformed::InvalidNumber,
+            ),
+            (
+                text.replacen(") S", ") SS", 1).into_bytes(),
+                Malformed::InvalidFormat,
+            ),
+            (
+                text.replacen(" 99 ", " -99 ", 1).into_bytes(),
+                Malformed::InvalidNumber,
+            ),
+        ] {
+            assert_eq!(
+                parse_stat(&bad),
+                Err(error),
+                "{:?}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
+    }
+
+    #[test]
+    fn cgroup_v2_needs_id_0_and_no_controllers() {
+        // A line without controllers but another id (forged with a newline
+        // in a cgroup name), and a line with id 0 and controllers, are not
+        // the v2 line.
+        assert_eq!(parse_cgroup(b"1::/a\n0::/b\n").unwrap(), Some(&b"/b"[..]));
+        assert_eq!(
+            parse_cgroup(b"0:cpu:/a\n0::/b\n").unwrap(),
+            Some(&b"/b"[..])
+        );
+        assert_eq!(parse_cgroup(b"1::/a\n").unwrap(), None);
+    }
+
+    #[test]
+    fn mountinfo_keeps_a_long_escaped_mount_point() {
+        // 1500 escaped spaces: 6000 bytes on one line, more than a path but
+        // within MOUNTINFO_MAX_LINE.
+        let escaped = "\\040".repeat(1500);
+        let info = format!("30 25 0:26 / /{escaped} rw - cgroup2 cgroup2 rw\n");
+        assert!(info.len() > PATH_MAX_BYTES + 9 && info.len() <= MOUNTINFO_MAX_LINE);
+        let mut want = b"/".to_vec();
+        want.extend(std::iter::repeat_n(b' ', 1500));
+        assert_eq!(parse_cgroup2_mount(info.as_bytes()), Some(want));
+    }
+
+    /// A reader that fails once with `kind`, then gives `data`.
+    struct FailsOnce {
+        kind: Option<io::ErrorKind>,
+        data: &'static [u8],
+    }
+
+    impl io::Read for FailsOnce {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("read through BufRead only")
+        }
+    }
+
+    impl BufRead for FailsOnce {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            match self.kind.take() {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => Ok(self.data),
+            }
+        }
+
+        fn consume(&mut self, n: usize) {
+            self.data = self.data.get(n..).unwrap_or_default();
+        }
+    }
+
+    #[test]
+    fn lines_retry_interrupted_reads_and_report_other_errors() {
+        let mut lines = Lines::new(
+            FailsOnce {
+                kind: Some(io::ErrorKind::Interrupted),
+                data: b"one\n",
+            },
+            16,
+        );
+        assert_eq!(lines.next_line().unwrap(), Some(Line::Text(b"one")));
+        let mut lines = Lines::new(
+            FailsOnce {
+                kind: Some(io::ErrorKind::Other),
+                data: b"one\n",
+            },
+            16,
+        );
+        assert_eq!(lines.next_line().unwrap_err().kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn lines_count_the_limit_across_reader_chunks() {
+        // An 8-byte buffer hands each line over in several chunks.
+        let input = b"0123456789abcdef\n0123456789abcdefghij\nok\n";
+        let mut lines = Lines::new(io::BufReader::with_capacity(8, &input[..]), 16);
+        assert_eq!(
+            lines.next_line().unwrap(),
+            Some(Line::Text(b"0123456789abcdef"))
+        );
+        assert_eq!(lines.next_line().unwrap(), Some(Line::TooLong));
+        assert_eq!(lines.next_line().unwrap(), Some(Line::Text(b"ok")));
+        assert_eq!(lines.next_line().unwrap(), None);
     }
 }
