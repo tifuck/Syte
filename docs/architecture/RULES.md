@@ -1165,7 +1165,7 @@ Errors:
 | R003 | forbidden YAML feature: anchor, alias, tag, merge key, directive, complex key, null value |
 | R004 | duplicate key |
 | R005 | nesting, scalar length or documents per file over the limit |
-| R006 | empty document; a document with neither or both of `id` and `override` |
+| R006 | empty document; a document with neither or both of `id` and `override`; an override in a pack |
 | R007 | `format` missing or not an integer |
 | R008 | `format` not supported (newer than this parser, or not `1`) |
 | R009 | unknown key in a rule, sequence, step, threshold, action, override or operator map |
