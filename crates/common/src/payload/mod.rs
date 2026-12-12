@@ -64,11 +64,15 @@ macro_rules! open_enum {
     };
 }
 
+mod auth;
 mod file;
+mod kernel;
 mod net;
 mod process;
 
+pub use auth::{AuthEvent, AuthService, Outcome};
 pub use file::{FileEvent, FileMeta, FileRename, SensitiveRead, Sha256};
+pub use kernel::{BpfLoad, KernelModule, KexecLoad, Mount};
 pub use net::{Connection, Direction, Promisc, Protocol, RawSocket, SocketFamily};
 pub use process::{
     Capabilities, Container, CredChange, Credentials, Exec, ExecEnv, Exit, Fileless, Fork,

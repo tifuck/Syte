@@ -109,6 +109,23 @@ event_kinds! {
     NetRawSocket => "net.raw_socket",
     /// A network interface entered or left promiscuous mode.
     NetPromisc => "net.promisc",
+    /// A login attempt (SSH, console or another login service), successful
+    /// or not.
+    AuthLogin => "auth.login",
+    /// A `sudo` attempt, successful or not.
+    AuthSudo => "auth.sudo",
+    /// A `su` attempt, successful or not.
+    AuthSu => "auth.su",
+    /// A kernel module was loaded.
+    KernelModuleLoad => "kernel.module_load",
+    /// A kernel module was unloaded.
+    KernelModuleUnload => "kernel.module_unload",
+    /// A process loaded an eBPF program.
+    KernelBpfLoad => "kernel.bpf_load",
+    /// A process loaded a new kernel for `kexec`.
+    KernelKexecLoad => "kernel.kexec_load",
+    /// A process mounted a file system.
+    KernelMount => "kernel.mount",
     /// A USB device was attached (v1, P6.5.3).
     UsbAttach => "usb.attach",
 }
@@ -162,7 +179,10 @@ mod tests {
             let name = kind.as_str();
             let (domain, action) = name.split_once('.').unwrap();
             assert!(
-                matches!(domain, "process" | "file" | "net" | "usb"),
+                matches!(
+                    domain,
+                    "process" | "file" | "net" | "auth" | "kernel" | "usb"
+                ),
                 "{name}"
             );
             assert!(!action.is_empty() && !action.starts_with('_'), "{name}");

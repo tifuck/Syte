@@ -48,9 +48,9 @@ pub use identity::{FileId, GroupId, User, UserId};
 pub use ids::{BootId, EventId, EventKey, HostId, ProcessKey};
 pub use kind::EventKind;
 pub use payload::{
-    Capabilities, Connection, Container, CredChange, Credentials, Direction, Exec, ExecEnv, Exit,
-    FileEvent, FileMeta, FileRename, Fileless, Fork, MemfdCreate, OtherName, ProcessAccess,
-    ProcessSnapshot, Promisc, Protocol, RawSocket, Rename, SensitiveRead, Sha256, SocketFamily,
-    Stdio, StdioKind,
+    AuthEvent, AuthService, BpfLoad, Capabilities, Connection, Container, CredChange, Credentials,
+    Direction, Exec, ExecEnv, Exit, FileEvent, FileMeta, FileRename, Fileless, Fork, KernelModule,
+    KexecLoad, MemfdCreate, Mount, OtherName, Outcome, ProcessAccess, ProcessSnapshot, Promisc,
+    Protocol, RawSocket, Rename, SensitiveRead, Sha256, SocketFamily, Stdio, StdioKind,
 };
 pub use time::{MonoTime, WallTime};
