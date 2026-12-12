@@ -9,14 +9,15 @@ Cross-crate tests. Unit tests live in each crate.
 
 No malware samples, ever. Generate test artifacts at runtime.
 
-Status: test VM guide below (P0.2.4). The automated VM runner is not
-started (P0.2.7). See docs/progress/TRACKER.md.
+Status: test VM guide below (P0.2.4); automated VM runner
+`scripts/vm-test.sh` (P0.2.7, ADR-0019). See docs/progress/TRACKER.md.
 
 ## Test VM guide
 
-The manual way to run privileged tests in a throwaway VM. The automated
-kernel-matrix runner (P0.2.7) will replace this procedure for CI and
-day-to-day runs. Sources for every fact in this section, checked
+The manual way to run privileged tests in a throwaway VM. For CI and
+day-to-day runs use the automated runner (section "Automated runner"
+below), which does exactly this; the manual steps stay the reference and
+the fallback. Sources for every fact in this section, checked
 2026-12-12:
 [../docs/research/2026-12-12-test-vm-images.md](../docs/research/2026-12-12-test-vm-images.md).
 
@@ -235,16 +236,30 @@ task log before testing. Results of the first boot of every entry:
 - Keys and passwords: never commit a VM key, never put a password in
   user-data or the repository.
 - Images and overlays live in `${XDG_CACHE_HOME:-$HOME/.cache}/<name>-test-vms`,
-  never in the repository. `.gitignore` has no pattern for `*.qcow2`,
-  `*.img` or `*.iso`; only the key name (`id_ed25519*`) and `*.log` are
-  covered, so do not create them in the tree.
+  never in the repository. `.gitignore` covers `*.qcow2`, `*.img`,
+  `*.iso`, the key name (`id_ed25519*`) and `*.log` as a safety net; still
+  do not create them in the tree.
 - Resources: each VM above takes 2 vCPUs and 4 GiB of RAM; the overlay
   grows up to 20 GiB. After a crash, find leftover VMs with
   `pgrep -a qemu-system` and remove stale `run.*` directories from the
   cache.
 
-### Next: automated runner
+### Automated runner
 
-P0.2.7 adds a script in `scripts/` that runs privileged tests on this
-kernel matrix (vmtest, virtme-ng or little-vm-helper, chosen in an ADR) and
-a CI job. Until then, use the procedure above.
+`scripts/vm-test.sh` (ADR-0019) runs the procedure above for one matrix
+entry and one command: verify the image, boot an overlay, copy artifacts
+in, run the command as root, destroy the VM. Details, options and exit
+codes: [../scripts/README.md](../scripts/README.md#vm-test-runner).
+
+```sh
+sh scripts/vm-test.sh --check rocky9 -- uname -r
+sh scripts/vm-test.sh fedora ./build/probe -- ./probe --once
+```
+
+`--check` runs the "Checks before testing" list and prints one line per
+check; record that output and the summary line with the test results. The
+cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms`
+(`--cache` or `VM_TEST_CACHE` to change it). CI job `vm` runs it on
+Rocky 9 and Fedora. Use the manual steps when the runner cannot run (no
+KVM and no time for TCG, aarch64 hosts, interactive debugging beyond
+`--keep`).

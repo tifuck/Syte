@@ -25,6 +25,7 @@ pointers may be added under a dated `Notes` heading.
 - [0016](0016-always-on-service-and-clients.md) Always-on agent service; CLI, desktop app and session helper are clients. Accepted.
 - [0017](0017-one-install-for-desktop-users.md) One install for desktop users: app, service and session helper together. Accepted.
 - [0018](0018-progress-helper-script-and-lock.md) Progress helper script with one lock on the main checkout. Accepted.
+- [0019](0019-vm-test-runner-sh-qemu-cloud-init.md) VM test runner: a POSIX sh script around QEMU and cloud-init. Accepted.
 
 ## Template
 
