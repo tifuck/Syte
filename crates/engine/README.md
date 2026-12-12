@@ -2,8 +2,8 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: behavior rule parser (P3.1.2, module `rules`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
-Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md
+Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md
 
 ## Rule parser (`src/rules/`)
 
@@ -49,3 +49,62 @@ with RULES.md.
 - `regex` 1.13 (byte API, Unicode on), `regex-syntax` 0.8 (end-anchor
   analysis, 5.9) and `regex-automata` 0.4 (compiled NFA size for the
   totals), all MIT OR Apache-2.0 and one family.
+
+## IOC matching (`src/ioc/`)
+
+Known-bad indicators (IOC-LISTS.md): SHA-256 lists for files, IP lists for
+the rule field `net.remote.ioc`. Pure except for hashing, which reads an
+open file; no threads, events or directory walks.
+
+- `parse_list(source, path, bytes)`: one list file into its header,
+  entries and findings (codes I001 to I104, at most 100 per file, quoting
+  at most 64 escaped bytes). Streams over lines without copying them; the
+  size limit is checked first.
+- `IocSetBuilder`: takes files one at a time, applies the failure policy
+  (the pack all or nothing, local files one by one, ids and totals across
+  lists) and builds an immutable `IocSet` with a process-unique
+  generation. The agent swaps sets whole (`Arc`); P6.7.3 rolls back on
+  `PackStatus::Failed`.
+- `IocSet::lookup_sha256`: binary search in one sorted array of digests,
+  metadata in a side table (36 bytes per entry). `IocSet::lookup_ip`: one
+  sorted array per prefix length, longest prefix first, IPv4-mapped
+  addresses as IPv4; the most specific network wins. No allocation.
+- `open_regular(path)`: `O_PATH | O_NOFOLLOW`, `fstat`, regular files only,
+  reopened by `/proc/self/fd`; `FileIdentity::of(&File)` for descriptors
+  from fanotify.
+- `FileHasher::hash(&File, &HashLimits)`: SHA-256 by `pread` in 256 KiB
+  chunks, size cap, deadline checked between chunks, identity checked
+  after the read; typed outcomes (`NotChecked`).
+- `VerdictCache`: digests by identity (device, inode, size, mtime,
+  ctime), bounded, CLOCK eviction, one mutex around the map, refuses files
+  changed in the last 2 seconds.
+- `check_file(&File, &IocSet, &VerdictCache, &mut FileHasher, &HashLimits)`:
+  identity, cache, hash, lookup; `FileVerdict::Clean`, `KnownBad` or
+  `NotChecked`.
+
+Files: `limits.rs` (every limit and default), `diag.rs` (codes),
+`parse.rs`, `set.rs`, `hash.rs`, `cache.rs`, `check.rs`. Tests in
+`tests/ioc_*.rs`: each code at its position, each limit at its boundary,
+hostile files, lookups, NIST vectors, the safe open, the cache and an end
+to end check with the EICAR test file (assembled at run time), plus the
+drift test against IOC-LISTS.md. `tests/ioc_scale.rs` has an ignored
+`measurements` test (run it in release with `--ignored --nocapture`).
+
+Measured on the development host (Ryzen 7 7800X3D, release build):
+
+- Parsing 10^6 SHA-256 lines (65 MB): 0.35 s; building the set: 0.04 s.
+- Hash set: 36 bytes per entry at 10^4, 10^5 and 10^6 entries; lookups
+  about 100, 175 and 480 ns. A `HashSet<[u8; 32]>` costs 54, 43 and 69
+  bytes per entry for 20 to 110 ns lookups: the sorted array halves the
+  memory at a million entries, and lookups run per scanned file.
+- IP set of 10^5 networks: about 25 ns per lookup, 1.4 MB.
+- SHA-256: 1.8 GB/s with the CPU's SHA extensions (64 MiB in 37 ms from
+  the page cache), 445 MB/s with the portable code (64 MiB in 151 ms).
+
+### Dependencies
+
+- `sha2` 0.11 (RustCrypto, MIT OR Apache-2.0), without default features:
+  SHA-256 with run-time detection of the x86 SHA and ARMv8 extensions
+  (`cpufeatures`); the `unsafe` stays inside that crate.
+- `rustix` (already in the workspace) with `fs` and `std`: `O_PATH`
+  opens and `fstatfs`.
