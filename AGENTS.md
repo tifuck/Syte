@@ -32,13 +32,13 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 
 ```text
 .
-├── AGENTS.md                 this file: map and rules
-├── CLAUDE.md                 pointer to this file
-├── README.md                 public overview
-├── CONTRIBUTING.md           human contributor guide (same workflow)
+├── AGENTS.md, CLAUDE.md      this file (map and rules); pointer to it
+├── README.md, CONTRIBUTING.md  public overview; human contributor guide (same workflow)
 ├── LICENSE-{MIT,APACHE}      MIT OR Apache-2.0 (ADR-0009)
 ├── SECURITY.md, CODE_OF_CONDUCT.md  vulnerability reporting; conduct rules
 ├── .gitignore
+├── Cargo.toml, Cargo.lock    Rust workspace manifest (members, shared lints); lockfile
+├── rust-toolchain.toml       pinned toolchain; rustfmt.toml, clippy.toml: format, lint config
 ├── crates/                   Rust workspace members (scaffolded in P0.2.1)
 │   ├── common/               event schema, IPC messages, config types, ids, errors
 │   ├── sensor-linux/         userspace Linux sensors: eBPF loader, fanotify, netlink, procfs
