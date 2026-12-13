@@ -488,7 +488,107 @@ fn usage_and_help() {
     let out = Command::new(CTL).arg("--help").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let help = text(&out.stdout);
-    for needle in ["exit codes:", "events tail", "--socket", "  7  "] {
+    for needle in [
+        "exit codes:",
+        "events tail",
+        "config check",
+        "--socket",
+        "  7  ",
+        "  8  ",
+        "  9  ",
+    ] {
         assert!(help.contains(needle), "{needle}");
     }
+}
+
+/// `config check` and the agent's `--check-config` on the same file.
+fn check_both(file: &Path) -> (Output, Output) {
+    let ctl = Command::new(CTL)
+        .args(["config", "check", "--file"])
+        .arg(file)
+        .output()
+        .unwrap();
+    let agent = Command::new(agent_bin())
+        .args(["--check-config", "--config"])
+        .arg(file)
+        .output()
+        .unwrap();
+    (ctl, agent)
+}
+
+#[test]
+fn config_check_gives_the_agents_verdict_with_the_agent_stopped() {
+    let tmp = TempDir::new("check");
+    assert!(!tmp.socket().exists(), "no agent runs for these checks");
+
+    let good = tmp.config();
+    let (ctl, agent) = check_both(&good);
+    assert_eq!(ctl.status.code(), Some(0), "{}", text(&ctl.stderr));
+    assert_eq!(
+        text(&ctl.stdout),
+        format!("{}: configuration is valid\n", good.display())
+    );
+    assert_eq!(text(&ctl.stdout), text(&agent.stdout));
+    assert_eq!(text(&ctl.stderr), "");
+
+    let bad = tmp.0.join("bad.toml");
+    fs::write(
+        &bad,
+        "[agent]\nlog_level = \"debug\"\n\n[pipeline]\nqueue_capacity = 5\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bad, Permissions::from_mode(0o600)).unwrap();
+    let (ctl, agent) = check_both(&bad);
+    assert_eq!(ctl.status.code(), Some(8));
+    assert_eq!(agent.status.code(), Some(3));
+    let message = text(&agent.stderr);
+    assert!(
+        message.contains("line 5, key `pipeline.queue_capacity`: out of range"),
+        "{message}"
+    );
+    assert_eq!(text(&ctl.stderr), format!("antimalware-ctl: {message}"));
+    assert_eq!(text(&ctl.stdout), "");
+
+    // Unsafe: the agent refuses it, so the check does.
+    fs::set_permissions(&bad, Permissions::from_mode(0o622)).unwrap();
+    let (ctl, agent) = check_both(&bad);
+    assert_eq!(ctl.status.code(), Some(8));
+    assert!(text(&ctl.stderr).contains("writable by group or others"));
+    assert_eq!(
+        text(&ctl.stderr),
+        format!("antimalware-ctl: {}", text(&agent.stderr))
+    );
+
+    let missing = tmp.0.join("missing.toml");
+    let (ctl, agent) = check_both(&missing);
+    assert_eq!(ctl.status.code(), Some(9));
+    assert_eq!(agent.status.code(), Some(5));
+    let err = text(&ctl.stderr);
+    assert!(
+        err.starts_with(&format!("antimalware-ctl: {}", text(&agent.stderr))),
+        "{err}"
+    );
+    assert!(err.contains("No such file"), "{err}");
+    assert!(
+        err.contains("cannot read the file, so it was not checked"),
+        "{err}"
+    );
+
+    if !rustix::process::geteuid().is_root() {
+        fs::set_permissions(&good, Permissions::from_mode(0o000)).unwrap();
+        let (ctl, _) = check_both(&good);
+        assert_eq!(ctl.status.code(), Some(9));
+        let err = text(&ctl.stderr);
+        assert!(
+            err.contains("Permission denied") && err.contains("run the check as root"),
+            "{err}"
+        );
+        fs::set_permissions(&good, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let out = Command::new(CTL)
+        .args(["config", "check", "--file"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }

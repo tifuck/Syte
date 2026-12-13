@@ -1,7 +1,8 @@
 //! Admin CLI: talks to the local agent over its unix control socket.
 //!
 //! A small synchronous client: one connection per run, one request, the
-//! answer read with a timeout (a stream without one). `USAGE` lists the
+//! answer read with a timeout (a stream without one). `config check`
+//! needs no connection: it runs the agent binary's `--check-config`. `USAGE` lists the
 //! commands and the exit codes; `crates/ctl/README.md` repeats them.
 //!
 //! Signals: Rust ignores SIGPIPE, so a closed stdout (`ctl events tail |
@@ -44,6 +45,20 @@ pub const EXIT_TIMEOUT: u8 = 6;
 /// The agent ended the stream because this client read too slowly (or
 /// for a reason this `ctl` does not know).
 pub const EXIT_STREAM_ENDED: u8 = 7;
+/// `config check`: the agent would refuse the file (invalid or unsafe).
+pub const EXIT_CONFIG_INVALID: u8 = 8;
+/// `config check`: the file could not be read (missing, permission
+/// denied), so it could not be judged.
+pub const EXIT_CONFIG_UNREADABLE: u8 = 9;
+
+/// The agent binary `config check` runs: the one installed next to `ctl`.
+pub const AGENT_BIN: &str = "antimalware-agent";
+
+/// Exit codes of the agent's `--check-config` (its `daemon` module):
+/// valid, refused, unreadable.
+const AGENT_CHECK_OK: i32 = 0;
+const AGENT_CHECK_REFUSED: i32 = 3;
+const AGENT_CHECK_UNREADABLE: i32 = 5;
 
 /// How long `status` waits for its answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,6 +90,10 @@ commands:
                                   stops or ctl is interrupted; --kind selects
                                   kinds (process.exec, file.create, ...);
                                   --json prints each event line as received
+  config check [--file <path>]    check agent.toml as the agent reads it at
+                                  start and on reload (default
+                                  /etc/antimalware/agent.toml); works with
+                                  the agent stopped; run as root
   help                            this text
 
 options:
@@ -91,6 +110,8 @@ exit codes:
   5  protocol error (version mismatch, malformed or unexpected answer)
   6  no answer from the agent in time
   7  the agent ended the stream: this client read too slowly
+  8  config check: the agent would refuse the file
+  9  config check: the file could not be read (missing, permission denied)
 
 Text from the agent is printed with control characters escaped.
 ";
@@ -115,6 +136,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         )),
         Command::Status { json } => status(&options, *json),
         Command::EventsTail { kinds, json } => tail(&options, kinds, *json),
+        Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
     match result {
         Ok(code) => code,
@@ -222,6 +244,67 @@ fn tail(
             }
             other => return Err(Failure::unexpected(&other)),
         }
+    }
+}
+
+/// Runs the agent's own `--check-config` on `file` (the default path
+/// when `None`): the same reader checks, parser and messages as the
+/// agent at start and on reload, with no second implementation. Without
+/// `--file` a missing file means the defaults, as for the agent started
+/// by the unit; with `--file` a missing file is an error, as with the
+/// agent's `--config`.
+fn config_check(file: Option<&std::path::Path>) -> Result<u8, Failure> {
+    let agent = std::env::current_exe()
+        .map(|exe| exe.with_file_name(AGENT_BIN))
+        .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot find {AGENT_BIN}: {e}")))?;
+    let mut command = std::process::Command::new(&agent);
+    command.arg("--check-config");
+    if let Some(file) = file {
+        command.arg("--config").arg(file);
+    }
+    let out = command
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            Failure::new(
+                EXIT_ERROR,
+                format!(
+                    "cannot run the check: {}: {e}; config check uses the {AGENT_BIN} \
+                     installed next to ctl",
+                    output::escape(&agent.to_string_lossy())
+                ),
+            )
+        })?;
+    let lines = |bytes: &[u8]| -> String {
+        bytes
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| format!("{}\n", output::escape_bytes(line)))
+            .collect()
+    };
+    match out.status.code() {
+        Some(AGENT_CHECK_OK) => print(&lines(&out.stdout)),
+        Some(AGENT_CHECK_REFUSED) => Err(Failure::new(
+            EXIT_CONFIG_INVALID,
+            lines(&out.stderr).trim_end().to_owned(),
+        )),
+        Some(AGENT_CHECK_UNREADABLE) => Err(Failure::new(
+            EXIT_CONFIG_UNREADABLE,
+            format!(
+                "{}\nantimalware-ctl: cannot read the file, so it was not checked; agent.toml is \
+                 root-only (0600): run the check as root",
+                lines(&out.stderr).trim_end()
+            ),
+        )),
+        _ => Err(Failure::new(
+            EXIT_ERROR,
+            format!(
+                "the check failed: {} exited with {}: {}",
+                output::escape(&agent.to_string_lossy()),
+                out.status,
+                lines(&out.stderr).trim_end()
+            ),
+        )),
     }
 }
 

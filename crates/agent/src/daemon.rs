@@ -15,6 +15,10 @@
 //!   consumer failed.
 //! - [`EXIT_USAGE`] (2): unknown or incomplete arguments.
 //! - [`EXIT_CONFIG`] (3): the configuration file was refused.
+//! - [`EXIT_UNREADABLE`] (5): with `--check-config` only, the file could
+//!   not be opened or read (missing at an explicit path, permission
+//!   denied, an I/O error): the check could not judge it. At startup that
+//!   is [`EXIT_CONFIG`] like any other refusal.
 //! - [`EXIT_STARTUP`] (4): startup failed after the configuration was read
 //!   (state directory, host id, signal handlers, threads), or another
 //!   agent listens on the control socket. Other control-socket problems
@@ -65,7 +69,7 @@ use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, Sensor};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::config_file::{self, Origin};
+use crate::config_file::{self, LoadError, Origin};
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
 use crate::control::tap::{EventTap, Hub};
@@ -89,6 +93,8 @@ pub const EXIT_USAGE: u8 = 2;
 pub const EXIT_CONFIG: u8 = 3;
 /// Startup failed after the configuration was read.
 pub const EXIT_STARTUP: u8 = 4;
+/// `--check-config`: the file could not be opened or read.
+pub const EXIT_UNREADABLE: u8 = 5;
 
 /// The message logged once the agent runs.
 pub const READY: &str = "agent ready";
@@ -248,7 +254,10 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             }
             Err(e) => {
                 eprintln!("configuration refused: {e}");
-                EXIT_CONFIG
+                match e {
+                    LoadError::Io(..) => EXIT_UNREADABLE,
+                    _ => EXIT_CONFIG,
+                }
             }
         };
     }

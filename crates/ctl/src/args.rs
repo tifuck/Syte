@@ -26,6 +26,11 @@ pub enum Command {
         /// Print each event line as received.
         json: bool,
     },
+    /// `config check [--file <path>]`.
+    ConfigCheck {
+        /// The file; the agent's default path when `None`.
+        file: Option<PathBuf>,
+    },
     /// `help`, `--help`, `-h`.
     Help,
     /// `--version`.
@@ -132,6 +137,16 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 )),
             }
         }
+        "config" => {
+            let sub = args.next().ok_or("`config` needs a subcommand: check")?;
+            match text(&sub)? {
+                "check" => parse_config_check(args),
+                other => Err(format!(
+                    "unknown subcommand `config {}`; known: check",
+                    crate::output::escape(other)
+                )),
+            }
+        }
         "help" => Ok(Command::Help),
         other => Err(format!(
             "unknown command `{}`",
@@ -167,6 +182,23 @@ fn parse_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Stri
         }
     }
     Ok(Command::EventsTail { kinds, json })
+}
+
+fn parse_config_check(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut file = None;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--file" => {
+                if file.is_some() {
+                    return Err("--file given twice".to_owned());
+                }
+                let path = args.next().filter(|p| !p.is_empty());
+                file = Some(PathBuf::from(path.ok_or("--file needs a path")?));
+            }
+            other => return Err(unknown("config check", other)),
+        }
+    }
+    Ok(Command::ConfigCheck { file })
 }
 
 fn unknown(command: &str, arg: &str) -> String {
@@ -211,6 +243,18 @@ mod tests {
                 json: true
             }
         );
+        assert_eq!(
+            parse_str(&["config", "check"]).unwrap().command,
+            Command::ConfigCheck { file: None }
+        );
+        assert_eq!(
+            parse_str(&["config", "check", "--file", "/root/a.toml"])
+                .unwrap()
+                .command,
+            Command::ConfigCheck {
+                file: Some(PathBuf::from("/root/a.toml"))
+            }
+        );
         assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
@@ -234,6 +278,24 @@ mod tests {
             (
                 &["events", "tail", "--kind"][..],
                 "--kind needs an event kind",
+            ),
+            (&["config"][..], "`config` needs a subcommand: check"),
+            (
+                &["config", "reload"][..],
+                "unknown subcommand `config reload`; known: check",
+            ),
+            (&["config", "check", "--file"][..], "--file needs a path"),
+            (
+                &["config", "check", "--file", ""][..],
+                "--file needs a path",
+            ),
+            (
+                &["config", "check", "--file", "/a", "--file", "/b"][..],
+                "--file given twice",
+            ),
+            (
+                &["config", "check", "--json"][..],
+                "unknown option --json for `config check`",
             ),
             (&["--socket"][..], "--socket needs a path"),
             (&["--socket", ""][..], "--socket needs a path"),
