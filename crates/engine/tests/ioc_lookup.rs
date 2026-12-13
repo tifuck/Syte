@@ -323,6 +323,7 @@ fn totals_at_the_boundary_and_one_past() {
         format!("l{LISTS_MAX:03}.ioc.txt")
     );
     assert_eq!(findings(load.diagnostics()), [(Code::I015, 0, 0)]);
+    assert_limit(load.diagnostics(), "`Lists loaded in total` (256)");
     assert_eq!(load.set().lists().len(), LISTS_MAX);
 
     // IP entries: a list at the total, then one more entry in another list.
@@ -338,6 +339,8 @@ fn totals_at_the_boundary_and_one_past() {
     ]);
     let skipped: Vec<&str> = load.skipped_files().iter().map(AsRef::as_ref).collect();
     assert_eq!(skipped, ["b.ioc.txt"]);
+    assert_eq!(findings(load.diagnostics()), [(Code::I015, 0, 0)]);
+    assert_limit(load.diagnostics(), "`IP entries loaded in total` (262144)");
     assert_eq!(load.set().ip_len(), IP_ENTRIES_MAX);
 
     // Labels: the total is reached by one list; a second list with only
@@ -356,9 +359,50 @@ fn totals_at_the_boundary_and_one_past() {
     ]);
     let skipped: Vec<&str> = load.skipped_files().iter().map(AsRef::as_ref).collect();
     assert_eq!(skipped, ["c.ioc.txt"]);
+    assert_eq!(findings(load.diagnostics()), [(Code::I015, 0, 0)]);
+    assert_limit(
+        load.diagnostics(),
+        "`Distinct labels loaded in total` (65536)",
+    );
     let set = load.into_set();
     let m = set.lookup_ip(ip("192.0.2.1")).unwrap();
     assert_eq!((m.list().id(), m.label()), ("local-known", Some("L7")));
+}
+
+/// The single finding names `limit` and its value.
+fn assert_limit(diags: &[antimalware_engine::ioc::Diagnostic], limit: &str) {
+    let [finding] = diags else {
+        panic!("{diags:?}");
+    };
+    assert!(
+        finding
+            .message()
+            .contains(&format!("over the limit {limit}")),
+        "{}",
+        finding.message()
+    );
+}
+
+#[test]
+fn memory_counts_each_entry_and_label() {
+    // 36 bytes per digest (32 and a 4-byte index into the metadata), 8 per
+    // IPv4 and 20 per IPv6 network, a label's length plus 16, and 8 per
+    // distinct (list, label) pair.
+    let hashes = head("sha256").replace("local-t", "local-h") + &hash_lines(&digests(3, 1));
+    let ips = head("ip").replace("local-t", "local-i")
+        + "192.0.2.1\n198.51.100.0/24 abc\n2001:db8::/32 abc\n203.0.113.0/24 de\n";
+    let load = load(&[
+        (Source::Local, "h.ioc.txt", &hashes),
+        (Source::Local, "i.ioc.txt", &ips),
+    ]);
+    assert!(load.diagnostics().is_empty(), "{:?}", load.diagnostics());
+    let set = load.set();
+    assert_eq!((set.sha256_len(), set.ip_len()), (3, 4));
+    let metas = 1 + 3;
+    assert_eq!(
+        set.memory_bytes(),
+        3 * 36 + 3 * 8 + 20 + (3 + 16) + (2 + 16) + metas * 8
+    );
 }
 
 #[test]

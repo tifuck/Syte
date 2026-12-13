@@ -210,3 +210,31 @@ fn outcomes_without_a_verdict_are_not_cached() {
     assert_eq!((stats.inserts, stats.len, stats.refused_recent), (0, 0, 0));
     let _ = SystemTime::now();
 }
+
+#[test]
+fn files_on_non_local_file_systems_bypass_the_cache() {
+    // A sysfs file with a real size and old times; sysfs is not in the
+    // list of file systems whose timestamps the kernel sets.
+    let path = std::path::Path::new("/sys/kernel/btf/vmlinux");
+    let Ok(opened) = open_regular(path) else {
+        eprintln!("skipped: {} is not readable", path.display());
+        return;
+    };
+    let set = IocSet::empty();
+    let cache = VerdictCache::new(16);
+    let mut hasher = FileHasher::new();
+    let first = check_file(opened.file(), &set, &cache, &mut hasher, &LIMITS);
+    let (digest, cached) = digest_of(&first);
+    assert!(!cached);
+    assert_eq!(cache.stats().inserts, 0);
+    assert_eq!(cache.stats().len, 0);
+    // Even a stored digest for the identity is not used.
+    let forged = Sha256::from_bytes([0xab; 32]);
+    let identity = opened.identity();
+    assert_eq!(
+        cache.insert(identity, forged, SystemTime::now()),
+        antimalware_engine::ioc::Insert::Stored
+    );
+    let again = check_file(opened.file(), &set, &cache, &mut hasher, &LIMITS);
+    assert_eq!(digest_of(&again), (digest, false));
+}

@@ -362,3 +362,130 @@ fn canonical_forms() {
     );
     assert_eq!(list.len(), 3);
 }
+
+#[test]
+fn only_digits_make_a_format_version() {
+    for (first, expected) in [
+        ("#ioc-list 10", (Code::I004, 1, 11)),
+        ("#ioc-list x", (Code::I003, 1, 1)),
+        ("#ioc-list 1a", (Code::I003, 1, 1)),
+        ("#ioc-list 2.0", (Code::I003, 1, 1)),
+    ] {
+        assert_eq!(only(&format!("{first}\n{D}\n")), [expected], "{first}");
+    }
+}
+
+#[test]
+fn the_first_of_a_control_character_and_bad_utf8_is_reported() {
+    let parse = |line: &[u8]| {
+        let mut bytes = head("sha256").into_bytes();
+        bytes.extend_from_slice(line);
+        bytes.push(b'\n');
+        parse_list(Source::Local, "t.ioc.txt", &bytes)
+    };
+    let control_first = parse(b"\x01a\xff");
+    assert_eq!(codes(&control_first), [(Code::I001, 6, 1)]);
+    assert!(
+        control_first.diagnostics()[0].message().contains("0x01"),
+        "{}",
+        control_first.diagnostics()[0].message()
+    );
+    let utf8_first = parse(b"a\xffb\x01");
+    assert_eq!(codes(&utf8_first), [(Code::I001, 6, 2)]);
+    assert!(
+        utf8_first.diagnostics()[0]
+            .message()
+            .contains("not valid UTF-8"),
+        "{}",
+        utf8_first.diagnostics()[0].message()
+    );
+}
+
+#[test]
+fn header_lines_may_be_indented() {
+    let list = local(
+        "#ioc-list 1\n  #type: ip\n\t#id: local-t\n #source: in-house\n #license: MIT OR Apache-2.0\n192.0.2.1\n",
+    );
+    assert_eq!(codes(&list), []);
+    let info = list.info().unwrap();
+    assert_eq!(info.list_type(), ListType::Ip);
+    assert_eq!(info.list_type().as_str(), "ip");
+    assert_eq!(ListType::Sha256.as_str(), "sha256");
+}
+
+#[test]
+fn list_accessors_report_what_was_parsed() {
+    let list = local(&format!("{}{D}\n", head("sha256")));
+    assert_eq!(list.path(), "t.ioc.txt");
+    assert_eq!(list.source(), Source::Local);
+    assert_eq!((list.len(), list.is_empty()), (1, false));
+    assert_eq!(list.dropped_findings(), 0);
+    let empty = local(&head("sha256"));
+    assert_eq!((empty.len(), empty.is_empty()), (0, true));
+    // 150 bad entries: 100 findings kept, 50 counted.
+    let bad = local(&format!("{}{}", head("sha256"), "zz\n".repeat(150)));
+    assert_eq!(bad.diagnostics().len(), 100);
+    assert_eq!(bad.dropped_findings(), 50);
+    assert!(bad.has_errors());
+}
+
+#[test]
+fn messages_name_the_unsupported_form() {
+    let message = |list: &antimalware_engine::ioc::ParsedList| {
+        let [finding] = list.diagnostics() else {
+            panic!("{:?}", list.diagnostics());
+        };
+        finding.message().to_owned()
+    };
+    for expr in [
+        "(MIT OR ISC)",
+        "MIT)",
+        "GPL-2.0-only WITH Classpath-exception-2.0",
+    ] {
+        let list = local(&(head("sha256").replace("MIT OR Apache-2.0", expr) + D + "\n"));
+        assert_eq!(codes(&list), [(Code::I010, 5, 11)], "{expr}");
+        assert!(
+            message(&list).contains("parentheses and `WITH` are not supported"),
+            "{expr}: {}",
+            message(&list)
+        );
+    }
+    for expr in ["GPL-2.0-only", "LGPL-2.1-only", "AGPL-3.0-only"] {
+        let text = pack_head("sha256", "x-hashes")
+            .replace("in-house", "https://example.com/feed")
+            .replace("MIT OR Apache-2.0", expr)
+            + D
+            + "\n";
+        let list = parse_list(Source::PackagedPack, "x-hashes.ioc.txt", text.as_bytes());
+        assert_eq!(codes(&list), [(Code::I010, 5, 11)], "{expr}");
+        assert!(
+            message(&list).contains("separate optional pack"),
+            "{expr}: {}",
+            message(&list)
+        );
+    }
+    let csv = local(&format!("{}{D},Family\n", head("sha256")));
+    assert_eq!(codes(&csv), [(Code::I011, 6, 1)]);
+    assert!(
+        message(&csv).contains("CSV is not supported"),
+        "{}",
+        message(&csv)
+    );
+    let csv = local(&format!("{}192.0.2.1,Family\n", head("ip")));
+    assert_eq!(codes(&csv), [(Code::I012, 6, 1)]);
+    assert!(
+        message(&csv).contains("CSV is not supported"),
+        "{}",
+        message(&csv)
+    );
+}
+
+#[test]
+fn broad_networks_warn_below_8_and_16_bits_only() {
+    let list = local(&format!(
+        "{}10.0.0.0/8\n2001::/16\n::ffff:11.0.0.0/104\n::ffff:0.0.0.0/103\n",
+        head("ip")
+    ));
+    assert_eq!(codes(&list), [(Code::I104, 9, 1)]);
+    assert_eq!(list.len(), 4);
+}

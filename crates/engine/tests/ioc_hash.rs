@@ -190,6 +190,54 @@ fn the_safe_open_refuses_everything_but_regular_files() {
 }
 
 #[test]
+fn the_opened_descriptor_is_read_only_non_blocking_and_close_on_exec() {
+    use rustix::fs::OFlags;
+    let dir = TempDir::new("flags");
+    let path = dir.file("f", b"x");
+    let opened = open_regular(&path).unwrap();
+    let status = rustix::fs::fcntl_getfl(opened.file()).unwrap();
+    assert!(status.contains(OFlags::NONBLOCK), "{status:?}");
+    assert_eq!(status & OFlags::RWMODE, OFlags::RDONLY, "{status:?}");
+    assert!(!status.contains(OFlags::PATH), "{status:?}");
+    let fd = rustix::io::fcntl_getfd(opened.file()).unwrap();
+    assert!(fd.contains(rustix::io::FdFlags::CLOEXEC), "{fd:?}");
+}
+
+#[test]
+fn read_errors_are_io_outcomes() {
+    // A descriptor open for writing only: `fstat` works, `pread` fails
+    // (EBADF). The empty file fails in the end-of-file probe, the other
+    // in the first chunk.
+    let dir = TempDir::new("ebadf");
+    for (name, content) in [("empty", &b""[..]), ("full", &b"content"[..])] {
+        let path = dir.file(name, content);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let outcome = FileHasher::new().hash(&file, &UNBOUNDED);
+        assert!(
+            matches!(outcome, Err(NotChecked::Io(_))),
+            "{name}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn open_errors_keep_their_cause() {
+    use std::error::Error;
+    let dir = TempDir::new("errors");
+    let err = open_regular(&dir.path().join("missing")).unwrap_err();
+    let cause = err
+        .source()
+        .and_then(|s| s.downcast_ref::<std::io::Error>());
+    assert_eq!(
+        cause.map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
+    let err = open_regular(dir.path()).unwrap_err();
+    assert!(matches!(err, OpenError::NotRegular(FileKind::Directory)));
+    assert!(err.source().is_none());
+}
+
+#[test]
 fn the_identity_comes_from_the_descriptor() {
     use std::os::unix::fs::MetadataExt;
     let dir = TempDir::new("identity");

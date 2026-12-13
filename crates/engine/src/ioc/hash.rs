@@ -490,6 +490,14 @@ mod tests {
     };
 
     #[test]
+    fn hashers_read_256_kib_chunks_by_default() {
+        assert_eq!(FileHasher::new().buf.len(), 256 * 1024);
+        assert_eq!(FileHasher::default().buf.len(), 256 * 1024);
+        assert_eq!(FileHasher::with_chunk(0).buf.len(), 1);
+        assert_eq!(FileHasher::with_chunk(7).buf.len(), 7);
+    }
+
+    #[test]
     fn only_local_file_systems_have_trusted_timestamps() {
         let temp = Temp::new("local", b"x");
         assert!(has_local_timestamps(&File::open(&temp.0).unwrap()));

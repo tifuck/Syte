@@ -158,6 +158,50 @@ fn hostile_inputs_end_with_bounded_findings_in_bounded_time() {
 }
 
 #[test]
+fn hostile_inputs_fail_with_the_expected_first_code() {
+    // The first finding says what is wrong with each input, so a parser
+    // that rejects it for another reason fails here.
+    let expected = [
+        ("garbage", Code::I003),
+        ("garbage after a sha256 header", Code::I011),
+        ("garbage after an ip header", Code::I012),
+        ("random bytes", Code::I001),
+        ("random bytes after a header", Code::I001),
+        ("printable noise after a header", Code::I012),
+        ("one line of 32 MiB", Code::I002),
+        ("long lines", Code::I002),
+        ("nuls", Code::I002),
+        ("invalid utf-8", Code::I001),
+        ("overlong utf-8", Code::I001),
+        ("lone crs", Code::I002),
+        ("bom", Code::I001),
+        ("header keys only", Code::I005),
+        ("misplaced header lines", Code::I005),
+        ("short bad entries", Code::I011),
+        ("short bad addresses", Code::I012),
+        ("duplicates", Code::I102),
+        ("bad labels", Code::I013),
+        ("escapes in values", Code::I012),
+        ("only newlines", Code::I003),
+        ("over the size limit", Code::I001),
+        ("crlf", Code::I103),
+    ];
+    let inputs = inputs();
+    assert_eq!(inputs.len(), expected.len());
+    for (name, bytes) in inputs {
+        let Some(&(_, code)) = expected.iter().find(|(n, _)| *n == name) else {
+            panic!("{name}: no expected code")
+        };
+        let parsed = parse_list(Source::Local, "t.ioc.txt", &bytes);
+        assert_eq!(
+            parsed.diagnostics().first().map(|d| d.code()),
+            Some(code),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn hostile_inputs_are_errors_except_the_valid_ones() {
     for (name, bytes) in inputs() {
         let list = parse_list(Source::Local, "t.ioc.txt", &bytes);
