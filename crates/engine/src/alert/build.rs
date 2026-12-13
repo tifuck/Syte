@@ -1,0 +1,577 @@
+//! From a match to an `alert.raise` payload (RULES.md 8.1, 8.2).
+//!
+//! Pure: no clock, no I/O, no lookups. Times come from the triggering
+//! event (or, for a scan without one, from the caller); process facts the
+//! event does not carry come from the caller as a [`Context`].
+
+use std::iter;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use antimalware_common::limits::{
+    ALERT_ATTACK_MAX, ALERT_CONNECTIONS_MAX, ALERT_EVENTS_MAX, ALERT_FILES_MAX, ALERT_PROCESSES_MAX,
+};
+use antimalware_common::{
+    Alert, Category, Confidence, Connection, DedupeKey, Event, EventKey, EventPayload, Evidence,
+    FileEvidence, FileId, KeyPart, List, MonoTime, NameText, PathText, ProcessEvidence, ProcessKey,
+    ProcessRef, SensorEvent, Severity, Sha256, TechniqueId, TitleText, User, WallTime,
+};
+
+use crate::alert::object::{file_object, object_of};
+use crate::ioc::HashMatch;
+use crate::rules::Rule;
+
+/// An event a sequence or threshold match cites: the event itself while
+/// the caller still holds it, else only its key. Facts (files,
+/// connections) come only from held events; keys are cited either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cited<'a> {
+    /// The event.
+    Event(&'a Event),
+    /// The key of an event the caller no longer holds.
+    Key(EventKey),
+}
+
+impl Cited<'_> {
+    fn key(self) -> EventKey {
+        match self {
+            Self::Event(event) => event.key(),
+            Self::Key(key) => key,
+        }
+    }
+}
+
+/// What a rule matched, by form (RULES.md 7, 8.1). `last` is the event
+/// whose acting process is the alert's: the single event, the last step's
+/// event, or the event that reached `count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matched<'a> {
+    /// A single-event rule matched `event`.
+    Single(&'a Event),
+    /// A sequence completed with `last`; `earlier` holds the events of
+    /// the steps before it, in step order.
+    Sequence {
+        /// The events of steps 1 to n-1, in step order.
+        earlier: &'a [Cited<'a>],
+        /// The last step's event.
+        last: &'a Event,
+    },
+    /// A threshold group reached `count` with `last`.
+    Threshold {
+        /// The other events of the group, newest first; with `distinct`,
+        /// the newest event per value (RULES.md 8.2). The evaluator
+        /// selects them; this builder keeps at most
+        /// [`ALERT_EVENTS_MAX`] including `last`.
+        earlier: &'a [Cited<'a>],
+        /// The event that reached `count`.
+        last: &'a Event,
+        /// The group's `by` values, one part per `by` field in rule order
+        /// (see [`key_part`](crate::alert::key_part)); the dedupe key of
+        /// a threshold match (RULES.md 8.3).
+        group: &'a [KeyPart],
+    },
+}
+
+impl<'a> Matched<'a> {
+    /// The event whose acting process is the alert's (RULES.md 8.1).
+    pub const fn last(&self) -> &'a Event {
+        match *self {
+            Self::Single(event) => event,
+            Self::Sequence { last, .. } | Self::Threshold { last, .. } => last,
+        }
+    }
+}
+
+/// Facts about the alert's process that the event does not carry and the
+/// caller resolved from its process tree. Every field may be empty: the
+/// builder then uses what the event has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Context<'a> {
+    /// The process chain from the session leader (or the oldest known
+    /// ancestor) down to the alert's process, oldest first, with argv and
+    /// provenance where known. If it does not end with the alert's
+    /// process, the builder appends that process from the event. A chain
+    /// longer than [`ALERT_PROCESSES_MAX`] keeps its newest entries (the
+    /// alert's process and its nearest ancestors) and is flagged
+    /// truncated.
+    pub lineage: &'a [ProcessEvidence],
+    /// What the caller knows of the second process (the ptrace or
+    /// `vm_write` target, the fork child, the reader's target). Used only
+    /// when its key is the one the event names.
+    pub target: Option<&'a ProcessEvidence>,
+    /// The account name of the alert process's real uid, when known.
+    /// Auth kinds use `auth.user` instead.
+    pub account: Option<&'a NameText>,
+    /// Content digests by file id, for files in the evidence.
+    pub digests: &'a [(FileId, Sha256)],
+}
+
+/// A behavior rule match: what the evaluator (P3.1.3, P3.1.4) passes.
+#[derive(Debug, Clone, Copy)]
+pub struct RuleMatch<'a> {
+    /// The rule that matched.
+    pub rule: &'a Rule,
+    /// The `severity` of a local override naming the rule (RULES.md 9.4):
+    /// it replaces the rule's severity on the alert.
+    pub severity_override: Option<Severity>,
+    /// What matched.
+    pub matched: Matched<'a>,
+    /// What the caller knows beyond the events.
+    pub context: Context<'a>,
+}
+
+/// When and through what a known-bad file was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger<'a> {
+    /// An event made the scanner look at the file (`file.write_close`,
+    /// `process.exec`): its process is the alert's, its times the
+    /// alert's, and it is cited.
+    Event(&'a Event),
+    /// A scan no event caused (on demand, scheduled): no process, the
+    /// verdict's times.
+    Scan {
+        /// When, on the monotonic clock of the events.
+        mono: MonoTime,
+        /// When, on the wall clock.
+        wall: WallTime,
+    },
+}
+
+/// A known-bad content match from the IOC check (IOC-LISTS.md 1): the
+/// scanner (P3.3.3) passes it.
+#[derive(Debug, Clone, Copy)]
+pub struct KnownBad<'a> {
+    /// The digest, list and label.
+    pub hit: HashMatch<'a>,
+    /// The scanned file's path.
+    pub path: &'a PathText,
+    /// The scanned file's identity, when known.
+    pub file_id: Option<FileId>,
+    /// What led to the scan.
+    pub trigger: Trigger<'a>,
+    /// What the caller knows of the trigger event's process.
+    pub context: Context<'a>,
+}
+
+/// An alert the agent raises about itself, with no rule (OVERVIEW.md,
+/// pipeline: "raise a health alert"). Rule ids are `agent:<name>`, a
+/// namespace rule files cannot use (RULES.md 2.4, 8.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AgentAlert {
+    /// The event queue lost events (`Queue::note_loss`, P1.4.2): some
+    /// activity was not analyzed.
+    QueueLoss,
+}
+
+impl AgentAlert {
+    /// The rule id on the alert.
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::QueueLoss => "agent:queue-loss",
+        }
+    }
+
+    /// The fixed title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::QueueLoss => "Events were lost: the event queue was full",
+        }
+    }
+
+    /// The severity: `medium`, a gap in visibility an attacker may have
+    /// caused on purpose (THREAT-MODEL.md, floods).
+    pub const fn severity(self) -> Severity {
+        match self {
+            Self::QueueLoss => Severity::Medium,
+        }
+    }
+
+    /// The confidence: `high`, the loss is certain.
+    pub const fn confidence(self) -> Confidence {
+        match self {
+            Self::QueueLoss => Confidence::High,
+        }
+    }
+
+    /// The category: `anomaly`, which never makes automatic response
+    /// eligible by default (RULES.md 9.2).
+    pub const fn category(self) -> Category {
+        match self {
+            Self::QueueLoss => Category::Anomaly,
+        }
+    }
+}
+
+/// The rule id prefix of known-bad content alerts: `ioc:<list id>`.
+pub const IOC_RULE_PREFIX: &str = "ioc:";
+
+/// The title of a known-bad content alert without a label; with a label it
+/// is followed by `: <label>`. Labels are list content, never text from
+/// the monitored system.
+pub const KNOWN_BAD_TITLE: &str = "Known bad file content";
+
+/// The fields of an alert that do not depend on the evidence.
+struct Head {
+    rule_id: NameText,
+    title: TitleText,
+    category: Category,
+    severity: Severity,
+    confidence: Confidence,
+    attack: List<TechniqueId, ALERT_ATTACK_MAX>,
+}
+
+impl Head {
+    fn of_rule(rule: &Rule, severity_override: Option<Severity>) -> Self {
+        Self {
+            rule_id: NameText::from(rule.id().as_str()),
+            title: TitleText::from(rule.title()),
+            category: rule.category(),
+            severity: severity_override.unwrap_or(rule.severity()),
+            confidence: rule.confidence(),
+            attack: List::from_items(rule.attack().iter().copied()),
+        }
+    }
+}
+
+/// The dedupe key of a rule match (RULES.md 8.3) with its rule id.
+pub(crate) fn rule_key(m: &RuleMatch<'_>) -> (NameText, DedupeKey) {
+    let key = match m.matched {
+        Matched::Threshold { group, .. } => DedupeKey {
+            process: None,
+            object: List::from_items(group.iter().cloned()),
+        },
+        Matched::Single(last) | Matched::Sequence { last, .. } => DedupeKey {
+            process: process_key(last),
+            object: object_of(last),
+        },
+    };
+    (NameText::from(m.rule.id().as_str()), key)
+}
+
+/// The dedupe key of a known-bad match: the list's rule id, the trigger's
+/// process and the file (`file.id`, else `file.path`).
+pub(crate) fn known_bad_key(m: &KnownBad<'_>) -> (NameText, DedupeKey) {
+    let process = match m.trigger {
+        Trigger::Event(event) => process_key(event),
+        Trigger::Scan { .. } => None,
+    };
+    let key = DedupeKey {
+        process,
+        object: file_object(m.file_id, m.path),
+    };
+    (known_bad_rule_id(&m.hit), key)
+}
+
+/// The dedupe key of an agent alert: its rule id alone.
+pub(crate) fn agent_key(alert: AgentAlert) -> (NameText, DedupeKey) {
+    (NameText::from(alert.rule_id()), DedupeKey::default())
+}
+
+fn known_bad_rule_id(hit: &HashMatch<'_>) -> NameText {
+    NameText::from(format!("{IOC_RULE_PREFIX}{}", hit.list().id()).as_str())
+}
+
+fn process_key(event: &Event) -> Option<ProcessKey> {
+    event.proc.as_ref().map(|proc| proc.key)
+}
+
+/// The alert for a rule match: RULES.md 8.1 for the fields, 8.2 for the
+/// evidence, 8.3 for the dedupe key. Count 1, first and last seen the
+/// last event's `ts_wall`.
+pub fn build_rule_alert(m: &RuleMatch<'_>) -> SensorEvent {
+    let last = m.matched.last();
+    let mut evidence = process_evidence(last, &m.context);
+    let (events, full): (Vec<EventKey>, Vec<&Event>) = match m.matched {
+        Matched::Single(event) => (vec![event.key()], vec![event]),
+        Matched::Sequence { earlier, last } => {
+            let mut keys: Vec<EventKey> = earlier.iter().map(|c| c.key()).collect();
+            keys.push(last.key());
+            let mut full: Vec<&Event> = earlier.iter().filter_map(|c| held(*c)).collect();
+            full.push(last);
+            (keys, full)
+        }
+        Matched::Threshold { earlier, last, .. } => {
+            let cited: Vec<Cited<'_>> = iter::once(Cited::Event(last))
+                .chain(earlier.iter().copied())
+                .take(ALERT_EVENTS_MAX + 1)
+                .collect();
+            let keys = cited.iter().map(|c| c.key()).collect();
+            let full = cited
+                .iter()
+                .take(ALERT_EVENTS_MAX)
+                .filter_map(|c| held(*c))
+                .collect();
+            (keys, full)
+        }
+    };
+    evidence.events = distinct_keys(events);
+    evidence.files = files(&full, m.context.digests);
+    evidence.connections = connections(&full);
+    // The second process: the last event's, else the latest held step's.
+    evidence.target = full
+        .iter()
+        .rev()
+        .find_map(|event| target(event, m.context.target));
+    let (_, key) = rule_key(m);
+    evidence.dedupe = Some(Box::new(key));
+    assemble(Head::of_rule(m.rule, m.severity_override), last, evidence)
+}
+
+/// The alert for a known-bad file: rule id `ioc:<list id>`, the fixed
+/// title with the entry's label, category `malware`, the list's severity
+/// and confidence hints, no ATT&CK ids; the file with its digest, the
+/// trigger event and its process.
+pub fn build_known_bad_alert(m: &KnownBad<'_>) -> SensorEvent {
+    let title = match m.hit.label() {
+        Some(label) => format!("{KNOWN_BAD_TITLE}: {label}"),
+        None => KNOWN_BAD_TITLE.to_owned(),
+    };
+    let list = m.hit.list();
+    let head = Head {
+        rule_id: known_bad_rule_id(&m.hit),
+        title: TitleText::from(title.as_str()),
+        category: Category::Malware,
+        severity: list.severity(),
+        confidence: list.confidence(),
+        attack: List::new(),
+    };
+    let file = FileEvidence {
+        path: m.path.clone(),
+        id: m.file_id,
+        sha256: Some(m.hit.digest()),
+    };
+    let (_, key) = known_bad_key(m);
+    match m.trigger {
+        Trigger::Event(event) => {
+            let mut evidence = process_evidence(event, &m.context);
+            evidence.events = List::from_items([event.key()]);
+            evidence.files = List::from_items([file]);
+            evidence.dedupe = Some(Box::new(key));
+            assemble(head, event, evidence)
+        }
+        Trigger::Scan { mono, wall } => {
+            let evidence = Evidence {
+                files: List::from_items([file]),
+                dedupe: Some(Box::new(key)),
+                ..Evidence::default()
+            };
+            emit(head, mono, wall, None, evidence)
+        }
+    }
+}
+
+/// The alert the agent raises about itself at `mono` and `wall`: no
+/// process, no events, an empty dedupe object (so repeats inside the
+/// window merge).
+pub fn build_agent_alert(alert: AgentAlert, mono: MonoTime, wall: WallTime) -> SensorEvent {
+    let head = Head {
+        rule_id: NameText::from(alert.rule_id()),
+        title: TitleText::from(alert.title()),
+        category: alert.category(),
+        severity: alert.severity(),
+        confidence: alert.confidence(),
+        attack: List::new(),
+    };
+    let evidence = Evidence {
+        dedupe: Some(Box::new(agent_key(alert).1)),
+        ..Evidence::default()
+    };
+    emit(head, mono, wall, None, evidence)
+}
+
+/// The cited event if the caller still holds it.
+fn held<'a>(cited: Cited<'a>) -> Option<&'a Event> {
+    match cited {
+        Cited::Event(event) => Some(event),
+        Cited::Key(_) => None,
+    }
+}
+
+/// The alert event at `last`'s times and process.
+fn assemble(head: Head, last: &Event, evidence: Evidence) -> SensorEvent {
+    emit(
+        head,
+        last.ts_mono_ns,
+        last.ts_wall,
+        last.proc.clone(),
+        evidence,
+    )
+}
+
+fn emit(
+    head: Head,
+    mono: MonoTime,
+    wall: WallTime,
+    proc: Option<ProcessRef>,
+    mut evidence: Evidence,
+) -> SensorEvent {
+    evidence.first_seen = Some(wall);
+    evidence.last_seen = Some(wall);
+    let Head {
+        rule_id,
+        title,
+        category,
+        severity,
+        confidence,
+        attack,
+    } = head;
+    SensorEvent {
+        ts_mono_ns: mono,
+        ts_wall: wall,
+        proc,
+        payload: EventPayload::AlertRaise(Alert {
+            rule_id,
+            title,
+            category,
+            severity,
+            confidence,
+            attack,
+            count: NonZeroU32::MIN,
+            evidence,
+        }),
+    }
+}
+
+/// The evidence of the alert's process: the chain, the user and the login
+/// address (RULES.md 8.2, rows `processes`, `user`, `login_ip`).
+fn process_evidence(last: &Event, context: &Context<'_>) -> Evidence {
+    let snapshot = last.proc.as_ref().and_then(|proc| proc.snapshot.as_deref());
+    let (user, login_ip) = match &last.payload {
+        EventPayload::AuthLogin(auth)
+        | EventPayload::AuthSudo(auth)
+        | EventPayload::AuthSu(auth) => (auth.user.clone(), auth.source),
+        _ => {
+            let uid = snapshot.and_then(|s| s.creds).map(|creds| creds.uid);
+            let account = context.account.cloned();
+            let user = (uid.is_some() || account.is_some()).then_some(User {
+                id: uid,
+                name: account,
+            });
+            (user, snapshot.and_then(|s| s.login_ip))
+        }
+    };
+    Evidence {
+        processes: chain(context.lineage, last.proc.as_ref()),
+        user,
+        login_ip,
+        ..Evidence::default()
+    }
+}
+
+/// The lineage chain ending with the alert's process, its newest
+/// [`ALERT_PROCESSES_MAX`] entries kept.
+fn chain(
+    lineage: &[ProcessEvidence],
+    proc: Option<&ProcessRef>,
+) -> List<ProcessEvidence, ALERT_PROCESSES_MAX> {
+    let mut chain = lineage.to_vec();
+    if let Some(proc) = proc
+        && chain.last().map(|p| p.key) != Some(proc.key)
+    {
+        chain.push(ProcessEvidence {
+            key: proc.key,
+            snapshot: proc.snapshot.as_ref().map(Arc::clone),
+            argv: None,
+            provenance: None,
+        });
+    }
+    let cut = chain.len().saturating_sub(ALERT_PROCESSES_MAX);
+    match cut.checked_sub(1) {
+        None => List::from_items(chain),
+        // `List` flags truncation when it is given more items than it
+        // keeps, and keeps the first ones: hand it the newest entries
+        // followed by one dropped entry, which it discards.
+        Some(dropped) => {
+            let filler = chain[dropped].clone();
+            List::from_items(chain.drain(cut..).chain(iter::once(filler)))
+        }
+    }
+}
+
+/// The keys in order without repeats, cut at [`ALERT_EVENTS_MAX`].
+fn distinct_keys(keys: Vec<EventKey>) -> List<EventKey, ALERT_EVENTS_MAX> {
+    let mut seen = Vec::with_capacity(keys.len());
+    for key in keys {
+        if !seen.contains(&key) {
+            seen.push(key);
+        }
+    }
+    List::from_items(seen)
+}
+
+/// The files of the events (RULES.md 8.2, row `files`), without repeats,
+/// with a digest where the caller knows one.
+fn files(events: &[&Event], digests: &[(FileId, Sha256)]) -> List<FileEvidence, ALERT_FILES_MAX> {
+    let mut files: Vec<FileEvidence> = Vec::new();
+    for event in events {
+        if let Some((path, id)) = file_of(event)
+            && !files.iter().any(|f| f.path == *path && f.id == id)
+        {
+            let sha256 = id.and_then(|id| {
+                digests
+                    .iter()
+                    .find(|(known, _)| *known == id)
+                    .map(|(_, digest)| *digest)
+            });
+            files.push(FileEvidence {
+                path: path.clone(),
+                id,
+                sha256,
+            });
+        }
+    }
+    List::from_items(files)
+}
+
+/// The file an event names: file kinds, the exec'd binary, module and
+/// kexec loads.
+fn file_of(event: &Event) -> Option<(&PathText, Option<FileId>)> {
+    match &event.payload {
+        EventPayload::FileCreate(f)
+        | EventPayload::FileWriteClose(f)
+        | EventPayload::FileDelete(f)
+        | EventPayload::FileAttrChange(f) => Some((&f.path, f.id)),
+        EventPayload::FileRenameTo(f) => Some((&f.path, f.id)),
+        EventPayload::FileSensitiveRead(f) => Some((&f.path, f.id)),
+        EventPayload::ProcessExec(_) => {
+            let snapshot = event.proc.as_ref()?.snapshot.as_deref()?;
+            Some((snapshot.exe.as_ref()?, snapshot.exe_id))
+        }
+        EventPayload::KernelModuleLoad(module) => Some((module.path.as_ref()?, module.id)),
+        EventPayload::KernelKexecLoad(kexec) => Some((kexec.path.as_ref()?, kexec.id)),
+        _ => None,
+    }
+}
+
+/// The connections of the events (RULES.md 8.2, row `connections`).
+fn connections(events: &[&Event]) -> List<Connection, ALERT_CONNECTIONS_MAX> {
+    List::from_items(events.iter().filter_map(|event| match &event.payload {
+        EventPayload::NetConnect(c)
+        | EventPayload::NetAccept(c)
+        | EventPayload::NetListen(c)
+        | EventPayload::NetClose(c) => Some(c.clone()),
+        _ => None,
+    }))
+}
+
+/// The second process an event names, with the caller's facts when they
+/// are about that process.
+fn target(event: &Event, known: Option<&ProcessEvidence>) -> Option<Box<ProcessEvidence>> {
+    let key = match &event.payload {
+        EventPayload::ProcessPtrace(access) | EventPayload::ProcessVmWrite(access) => access.target,
+        EventPayload::ProcessFork(fork) => fork.child,
+        EventPayload::FileSensitiveRead(read) => read.target?,
+        _ => return None,
+    };
+    let evidence = match known {
+        Some(known) if known.key == key => known.clone(),
+        _ => ProcessEvidence {
+            key,
+            snapshot: None,
+            argv: None,
+            provenance: None,
+        },
+    };
+    Some(Box::new(evidence))
+}
