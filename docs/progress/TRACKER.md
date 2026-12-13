@@ -155,7 +155,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.2 Alerts
 
-- [~] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. Needs: P1.4.5. → [task](tasks/P3.2.1.md)
+- [x] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. → [task](tasks/P3.2.1.md) (done 2026-12-13)
 - [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
 - [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). Needs: P3.2.1.
 
