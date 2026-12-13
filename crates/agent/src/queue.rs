@@ -1,13 +1,18 @@
 //! The bounded event queue between the sensor threads and the consumer
-//! thread: one queue for every sensor, holding at most `capacity` events.
+//! thread: one queue for every sensor, holding at most `capacity` events
+//! and at most `budget` bytes of their size estimates.
 //!
 //! # Structure
 //!
 //! One FIFO ring ([`VecDeque`]) per [`Priority`] class under one mutex,
-//! with one length bound shared by the four rings. Every event gets a
-//! sequence number when it is accepted. Both operations are O(1): taking
-//! the oldest event compares the heads of four rings, evicting takes the
-//! front of the lowest non-empty ring. Nothing scans the queue.
+//! with one length bound and one byte bound shared by the four rings.
+//! Every event gets a sequence number when it is accepted, and is charged
+//! its [`SensorEvent::size_estimate`], computed once before the lock is
+//! taken. Entries are boxed, so a ring slot is one pointer. Taking the
+//! oldest event compares the heads of four rings, evicting takes the front
+//! of the lowest non-empty ring: both O(1). A send that must make room for
+//! bytes may evict several events, one O(1) step each. Nothing scans the
+//! queue.
 //!
 //! # Order
 //!
@@ -29,18 +34,29 @@
 //!
 //! # Drop policy
 //!
-//! When the queue is full and an event of priority `p` arrives, let `q` be
-//! the lowest class that holds an event:
+//! An event fits when the queue holds fewer than `capacity` events and
+//! its size is at most the budget minus the bytes queued. When an event of
+//! priority `p` does not fit, let `q` be the lowest class that holds an
+//! event:
 //!
-//! - `q < p`: the oldest event of class `q` is evicted and the new event
-//!   is accepted.
+//! - `q < p`: the oldest event of class `q` is evicted.
 //! - `q == p` and `p` is not [`Priority::Alert`] (tie rule): the oldest
-//!   event of that class is evicted and the new event is accepted, so a
-//!   flood of one class keeps its newest events.
-//! - otherwise (`q > p`, or a queue full of alerts and another alert): the
-//!   new event is refused with [`SendError::Full`].
+//!   event of that class is evicted, so a flood of one class keeps its
+//!   newest events.
+//! - otherwise (`q > p`, or only alerts are left and another alert
+//!   arrives): the new event is refused with [`SendError::Full`].
 //!
-//! An [`Priority::Alert`] event is therefore never evicted.
+//! This repeats until the event fits; then it is accepted. For the count
+//! bound one eviction is always enough; for the byte bound several may be
+//! needed. Before evicting anything, the queue checks in O(1), from its
+//! per-class lengths and bytes, that evicting every event the rule allows
+//! would make room. If not, the event is refused and nothing is evicted:
+//! no event is given up for nothing. So an event larger than the whole
+//! budget is refused at once, and an event that needs the room of events
+//! it may not evict is refused with the queue untouched.
+//!
+//! An [`Priority::Alert`] event is therefore never evicted; alerts that
+//! fill either bound make the queue refuse further alerts.
 //!
 //! # Counters and attribution
 //!
@@ -50,9 +66,11 @@
 //! event carries the index of the sensor that emitted it, and the queue
 //! adds an eviction to that sensor's `evicted` counter. The queue's own
 //! counters (`accepted`, `refused`, `evicted`, `consumed`, the current and
-//! high-water length) are relaxed atomics, read without the lock by
-//! [`Queue::snapshot`]. They are statistics, not a consistent cut; once no
-//! thread sends or pops, `accepted == consumed + evicted + length`.
+//! high-water length, and the same in bytes, plus `bytes_full`: sends that
+//! found the byte budget exceeded) are relaxed atomics, read without the
+//! lock by [`Queue::snapshot`]. They are statistics, not a consistent cut;
+//! once no thread sends or pops, `accepted == consumed + evicted + length`
+//! and `bytes_accepted == bytes_consumed + bytes_evicted + bytes`.
 //!
 //! # Health
 //!
@@ -65,22 +83,35 @@
 //!
 //! # Memory
 //!
-//! The bound counts events, not bytes. A queued event is a ring slot (368
-//! bytes: a 352-byte [`SensorEvent`] plus sequence number and sensor index,
-//! measured on x86-64) and the heap its payload holds. Typical events are
-//! about 1 KiB in all, so the default capacity (16384) holds about 16 MiB, a
-//! tenth of the 150 MB budget (PLAN.md section 8).
+//! What the queue holds is bounded by both keys:
 //!
-//! Worst cases: rings grow on demand, doubling, and a ring that empties
-//! shrinks back to [`SHRINK_ABOVE`] slots; a ring that never empties keeps
-//! its largest size. Slots alone are then at most four rings of
-//! `capacity` (rounded up to a power of two) slots: 23 MiB at the default,
-//! 368 MiB at the maximum (262144). The payload heap is at most capacity
-//! times the largest event the common limits allow: an exec event with a
-//! full command line (8 KiB), environment values and paths (4 KiB each)
-//! holds tens of KiB, so a queue full of maximal events exceeds the budget
-//! even at the default. A byte bound needs a size estimate per event from
-//! `crates/common` (left open).
+//! - Event bytes: at most `budget` bytes of size estimates
+//!   (`pipeline.queue_bytes`, default 24 MiB, at most 256 MiB). The
+//!   estimate includes the event's inline size, which lives in its boxed
+//!   entry. It counts a shared process snapshot in full per event, so under
+//!   normal load a typical event is estimated at 0.7 to 1.2 KiB and the
+//!   count bound binds first (16384 such events take 11 to 20 MiB).
+//! - Entry headers (sequence number, sensor index, size: 24 bytes per
+//!   queued event), not estimated: 384 KiB at the default capacity, 6 MiB at
+//!   the maximum (262144).
+//! - Ring slots: one pointer each. A ring grows by doubling only when full,
+//!   and its length is at most `capacity`, so it has fewer than
+//!   `2 * capacity` slots; a ring that empties shrinks back to
+//!   [`SHRINK_ABOVE`] slots. At most 64 bytes per event of capacity: 1 MiB
+//!   at the default, 16 MiB at the maximum.
+//! - Allocator overhead, not in the estimate. Measured (release build,
+//!   glibc, four senders, consumer stalled, default keys): a flood of
+//!   maximal exec events (38 KiB estimate each) grew the process by 1.25
+//!   times the budget (30 MiB); a flood of events of 256 one-byte
+//!   arguments, the worst shape, by 2.1 times (50 MiB).
+//!
+//! At the defaults the queue's worst case is therefore about 52 MiB (24
+//! MiB times 2.1, plus 1.4 MiB of headers and slots), a third of the 150 MB
+//! budget (PLAN.md section 8), and about 32 MiB for floods of large events.
+//! Before the byte bound the same maximal-event flood took 602 MiB. At the
+//! maximum of both keys the worst case is about 560 MiB (256 MiB times
+//! 2.1, plus 22 MiB): beyond the typical budget, which an operator who
+//! raises both keys chooses.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -88,7 +119,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{Counter, EventSink, Ident, Priority, SendError, SensorEvent};
+use antimalware_common::{Counter, EventSink, Ident, Priority, QueueBytes, SendError, SensorEvent};
 
 /// How long one lost event keeps the queue in the losing state, and the
 /// shortest time between two loss warnings.
@@ -113,24 +144,30 @@ const fn class(priority: Priority) -> usize {
 /// The ring of [`Priority::Alert`]: never evicted.
 const ALERT: usize = class(Priority::Alert);
 
-/// One queued event.
+/// One queued event, boxed so that a ring slot is one pointer.
 struct Entry {
     seq: u64,
     source: usize,
+    /// The event's size estimate, charged against the byte budget.
+    size: usize,
     event: SensorEvent,
 }
 
 /// The state behind the lock.
 struct Inner {
-    rings: [VecDeque<Entry>; CLASSES],
+    rings: [VecDeque<Box<Entry>>; CLASSES],
     len: usize,
+    /// The sum of the queued events' sizes.
+    bytes: usize,
+    /// The same sum per ring.
+    class_bytes: [usize; CLASSES],
     next_seq: u64,
     closed: bool,
 }
 
 impl Inner {
     /// Removes and returns the oldest event of any class.
-    fn pop_oldest(&mut self) -> Option<Entry> {
+    fn pop_oldest(&mut self) -> Option<Box<Entry>> {
         let ring = self
             .rings
             .iter()
@@ -138,13 +175,65 @@ impl Inner {
             .filter_map(|(i, ring)| ring.front().map(|e| (e.seq, i)))
             .min()
             .map(|(_, i)| i)?;
-        let ring = self.rings.get_mut(ring)?;
+        self.pop_front(ring)
+    }
+
+    /// Removes and returns the oldest event of ring `class`.
+    fn pop_front(&mut self, class: usize) -> Option<Box<Entry>> {
+        let ring = self.rings.get_mut(class)?;
         let entry = ring.pop_front()?;
         if ring.is_empty() && ring.capacity() > SHRINK_ABOVE {
             ring.shrink_to(SHRINK_ABOVE);
         }
         self.len -= 1;
+        self.bytes -= entry.size;
+        if let Some(bytes) = self.class_bytes.get_mut(class) {
+            *bytes -= entry.size;
+        }
         Some(entry)
+    }
+
+    /// Makes room for an event of ring `incoming` and `size` bytes within
+    /// `capacity` events and `budget` bytes, by the drop policy: evicts
+    /// the oldest event of the lowest ring, which must be below
+    /// `incoming` or equal to it and not the alert ring, until the event
+    /// fits. Returns the evicted events, or `None` with nothing evicted
+    /// when evicting every event the policy allows would not make room.
+    /// The check is O(1); the loop takes one O(1) step per evicted event.
+    fn make_room(
+        &mut self,
+        incoming: usize,
+        size: usize,
+        capacity: usize,
+        budget: usize,
+    ) -> Option<Vec<Entry>> {
+        let fits =
+            |len: usize, bytes: usize| len < capacity && size <= budget.saturating_sub(bytes);
+        let evictable = if incoming == ALERT {
+            ALERT
+        } else {
+            incoming + 1
+        };
+        let rings = self.rings.get(..evictable)?;
+        let evictable_len: usize = rings.iter().map(VecDeque::len).sum();
+        let evictable_bytes: usize = self.class_bytes.get(..evictable)?.iter().sum();
+        if !fits(self.len - evictable_len, self.bytes - evictable_bytes) {
+            return None;
+        }
+        let mut victims = Vec::new();
+        while !fits(self.len, self.bytes) {
+            // Some evictable event is left, so the lowest ring holding an
+            // event is an evictable one.
+            let lowest = self.rings.iter().position(|ring| !ring.is_empty())?;
+            victims.push(*self.pop_front(lowest)?);
+        }
+        Some(victims)
+    }
+
+    /// The ring slots allocated, all rings together.
+    #[cfg(test)]
+    fn slots(&self) -> usize {
+        self.rings.iter().map(VecDeque::capacity).sum()
     }
 }
 
@@ -154,6 +243,7 @@ pub struct Queue {
     inner: Mutex<Inner>,
     ready: Condvar,
     capacity: usize,
+    budget: usize,
     evicted_by_source: Box<[AtomicU64]>,
     length: AtomicUsize,
     high_water: AtomicUsize,
@@ -161,6 +251,12 @@ pub struct Queue {
     refused: AtomicU64,
     evicted: AtomicU64,
     consumed: AtomicU64,
+    bytes: AtomicUsize,
+    bytes_high_water: AtomicUsize,
+    bytes_accepted: AtomicU64,
+    bytes_evicted: AtomicU64,
+    bytes_consumed: AtomicU64,
+    bytes_full: AtomicU64,
     health: Health,
 }
 
@@ -168,24 +264,29 @@ impl fmt::Debug for Queue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Queue")
             .field("capacity", &self.capacity)
+            .field("budget", &self.budget)
             .field("snapshot", &self.snapshot())
             .finish_non_exhaustive()
     }
 }
 
 impl Queue {
-    /// An empty queue for at most `capacity` events (at least 1) from
-    /// `sources` sensors, numbered from 0.
+    /// An empty queue for at most `capacity` events (at least 1) and the
+    /// default byte budget ([`QueueBytes::DEFAULT`]) from `sources`
+    /// sensors, numbered from 0.
     pub fn new(capacity: usize, sources: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 rings: Default::default(),
                 len: 0,
+                bytes: 0,
+                class_bytes: [0; CLASSES],
                 next_seq: 0,
                 closed: false,
             }),
             ready: Condvar::new(),
             capacity: capacity.max(1),
+            budget: default_budget(),
             evicted_by_source: (0..sources).map(|_| AtomicU64::new(0)).collect(),
             length: AtomicUsize::new(0),
             high_water: AtomicUsize::new(0),
@@ -193,7 +294,23 @@ impl Queue {
             refused: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
+            bytes: AtomicUsize::new(0),
+            bytes_high_water: AtomicUsize::new(0),
+            bytes_accepted: AtomicU64::new(0),
+            bytes_evicted: AtomicU64::new(0),
+            bytes_consumed: AtomicU64::new(0),
+            bytes_full: AtomicU64::new(0),
             health: Health::new(),
+        }
+    }
+
+    /// An empty queue for at most `capacity` events (at least 1) and at
+    /// most `budget` bytes of size estimates (at least 1) from `sources`
+    /// sensors, numbered from 0.
+    pub fn with_budget(capacity: usize, budget: usize, sources: usize) -> Self {
+        Self {
+            budget: budget.max(1),
+            ..Self::new(capacity, sources)
         }
     }
 
@@ -216,49 +333,73 @@ impl Queue {
     /// waits for space.
     pub fn try_send(&self, source: usize, event: SensorEvent) -> Result<(), SendError> {
         let incoming = class(event.kind().priority());
+        let size = event.size_estimate();
+        let mut entry = Box::new(Entry {
+            seq: 0,
+            source,
+            size,
+            event,
+        });
         let mut inner = self.lock();
         if inner.closed {
             return Err(SendError::Closed);
         }
-        let mut victim = None;
-        if inner.len >= self.capacity {
-            let lowest = inner.rings.iter().position(|ring| !ring.is_empty());
-            match lowest {
-                Some(q) if q < incoming || (q == incoming && q != ALERT) => {
-                    victim = inner.rings.get_mut(q).and_then(VecDeque::pop_front);
-                    inner.len -= usize::from(victim.is_some());
-                }
-                _ => {
+        let over_bytes = size > self.budget.saturating_sub(inner.bytes);
+        let victims = if inner.len >= self.capacity || over_bytes {
+            match inner.make_room(incoming, size, self.capacity, self.budget) {
+                Some(victims) => victims,
+                None => {
                     drop(inner);
+                    self.bytes_full
+                        .fetch_add(u64::from(over_bytes), Ordering::Relaxed);
                     self.refused.fetch_add(1, Ordering::Relaxed);
                     self.note_loss();
                     return Err(SendError::Full);
                 }
             }
-        }
-        let seq = inner.next_seq;
+        } else {
+            Vec::new()
+        };
+        entry.seq = inner.next_seq;
         inner.next_seq += 1;
         if let Some(ring) = inner.rings.get_mut(incoming) {
-            ring.push_back(Entry { seq, source, event });
+            ring.push_back(entry);
+        }
+        if let Some(bytes) = inner.class_bytes.get_mut(incoming) {
+            *bytes += size;
         }
         inner.len += 1;
-        let len = inner.len;
+        inner.bytes += size;
+        let (len, bytes) = (inner.len, inner.bytes);
         self.length.store(len, Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
         drop(inner);
 
         self.accepted.fetch_add(1, Ordering::Relaxed);
+        self.bytes_accepted
+            .fetch_add(to_u64(size), Ordering::Relaxed);
+        self.bytes_full
+            .fetch_add(u64::from(over_bytes), Ordering::Relaxed);
         self.high_water.fetch_max(len, Ordering::Relaxed);
+        self.bytes_high_water.fetch_max(bytes, Ordering::Relaxed);
         if len == 1 {
             // The consumer only waits on an empty queue.
             self.ready.notify_one();
         }
-        if let Some(victim) = victim {
-            // Drop the evicted payload outside the lock.
-            if let Some(count) = self.evicted_by_source.get(victim.source) {
-                count.fetch_add(1, Ordering::Relaxed);
+        if !victims.is_empty() {
+            // Drop the evicted payloads outside the lock.
+            let mut evicted_bytes = 0;
+            for victim in &victims {
+                if let Some(count) = self.evicted_by_source.get(victim.source) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                evicted_bytes += to_u64(victim.size);
             }
-            self.evicted.fetch_add(1, Ordering::Relaxed);
-            drop(victim);
+            self.evicted
+                .fetch_add(to_u64(victims.len()), Ordering::Relaxed);
+            self.bytes_evicted
+                .fetch_add(evicted_bytes, Ordering::Relaxed);
+            drop(victims);
             self.note_loss();
         }
         Ok(())
@@ -272,9 +413,13 @@ impl Queue {
         loop {
             if let Some(entry) = inner.pop_oldest() {
                 self.length.store(inner.len, Ordering::Relaxed);
+                self.bytes.store(inner.bytes, Ordering::Relaxed);
                 drop(inner);
                 self.consumed.fetch_add(1, Ordering::Relaxed);
-                return Some((entry.source, entry.event));
+                self.bytes_consumed
+                    .fetch_add(to_u64(entry.size), Ordering::Relaxed);
+                let Entry { source, event, .. } = *entry;
+                return Some((source, event));
             }
             if inner.closed {
                 return None;
@@ -299,6 +444,11 @@ impl Queue {
         self.capacity
     }
 
+    /// The most bytes of size estimates the queue holds.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
     /// The events queued now.
     pub fn len(&self) -> usize {
         self.length.load(Ordering::Relaxed)
@@ -319,6 +469,13 @@ impl Queue {
             refused: self.refused.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
             consumed: self.consumed.load(Ordering::Relaxed),
+            budget: self.budget,
+            bytes: self.bytes.load(Ordering::Relaxed),
+            bytes_high_water: self.bytes_high_water.load(Ordering::Relaxed),
+            bytes_accepted: self.bytes_accepted.load(Ordering::Relaxed),
+            bytes_evicted: self.bytes_evicted.load(Ordering::Relaxed),
+            bytes_consumed: self.bytes_consumed.load(Ordering::Relaxed),
+            bytes_full: self.bytes_full.load(Ordering::Relaxed),
             losing: self.health.losing(),
             evicted_by_source: self
                 .evicted_by_source
@@ -326,6 +483,12 @@ impl Queue {
                 .map(|c| c.load(Ordering::Relaxed))
                 .collect(),
         }
+    }
+
+    /// The ring slots allocated now, all rings together.
+    #[cfg(test)]
+    fn slots(&self) -> usize {
+        self.lock().slots()
     }
 
     /// Records one lost event for the health signal: marks the queue as
@@ -436,6 +599,21 @@ pub struct QueueSnapshot {
     pub evicted: u64,
     /// Events taken by the consumer.
     pub consumed: u64,
+    /// The most bytes of size estimates the queue holds.
+    pub budget: usize,
+    /// Bytes of size estimates queued now.
+    pub bytes: usize,
+    /// The most bytes queued at once since start.
+    pub bytes_high_water: usize,
+    /// Bytes of the events accepted.
+    pub bytes_accepted: u64,
+    /// Bytes of the events evicted.
+    pub bytes_evicted: u64,
+    /// Bytes of the events consumed.
+    pub bytes_consumed: u64,
+    /// Sends that found the byte budget exceeded: each evicted events to
+    /// make room or was refused (also counted in `evicted` or `refused`).
+    pub bytes_full: u64,
     /// Whether an event was lost within the last [`HEALTH_WINDOW`].
     pub losing: bool,
     /// Evictions per sensor, by sensor index.
@@ -446,9 +624,11 @@ impl QueueSnapshot {
     /// The pipeline counters of the `status` response, by name:
     /// `queue.capacity`, `queue.length`, `queue.high_water`,
     /// `queue.accepted`, `queue.refused`, `queue.evicted`,
-    /// `queue.consumed` and `queue.losing` (1 or 0).
+    /// `queue.consumed`, `queue.losing` (1 or 0), then the byte counters
+    /// `queue.bytes_budget`, `queue.bytes`, `queue.bytes_high_water`,
+    /// `queue.bytes_accepted`, `queue.bytes_evicted`,
+    /// `queue.bytes_consumed` and `queue.bytes_full`.
     pub fn counters(&self) -> Vec<Counter> {
-        let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         [
             ("queue.capacity", to_u64(self.capacity)),
             ("queue.length", to_u64(self.length)),
@@ -458,6 +638,13 @@ impl QueueSnapshot {
             ("queue.evicted", self.evicted),
             ("queue.consumed", self.consumed),
             ("queue.losing", u64::from(self.losing)),
+            ("queue.bytes_budget", to_u64(self.budget)),
+            ("queue.bytes", to_u64(self.bytes)),
+            ("queue.bytes_high_water", to_u64(self.bytes_high_water)),
+            ("queue.bytes_accepted", self.bytes_accepted),
+            ("queue.bytes_evicted", self.bytes_evicted),
+            ("queue.bytes_consumed", self.bytes_consumed),
+            ("queue.bytes_full", self.bytes_full),
         ]
         .into_iter()
         .filter_map(|(name, value)| {
@@ -468,6 +655,17 @@ impl QueueSnapshot {
         })
         .collect()
     }
+}
+
+/// The byte budget of an empty configuration file
+/// ([`QueueBytes::DEFAULT`]).
+pub fn default_budget() -> usize {
+    usize::try_from(QueueBytes::DEFAULT.get()).unwrap_or(usize::MAX)
+}
+
+/// A count or size as a counter value.
+fn to_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

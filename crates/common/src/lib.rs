@@ -152,6 +152,7 @@ mod config;
 mod control;
 mod error;
 mod event;
+mod heap;
 mod identity;
 mod ids;
 mod kind;
@@ -167,8 +168,8 @@ mod wire;
 pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
 pub use config::{
     AbsPath, AgentConfig, CONFIG_PATH, ClientBufferBytes, Config, ConfigError, ControlConfig,
-    GroupName, LogLevel, NAME, PipelineConfig, QueueCapacity, ResponseConfig, RulesConfig,
-    SocketPath, ValueError,
+    GroupName, LogLevel, NAME, PipelineConfig, QueueBytes, QueueCapacity, ResponseConfig,
+    RulesConfig, SocketPath, ValueError,
 };
 pub use control::{
     AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,
