@@ -172,6 +172,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [~] P3.3.7 Agent IOC list loader: read the packaged and local `*.ioc.txt` files, report symlinks and unreadable files, feed the set builder, swap the set atomically and raise a health signal on failure; mirrors P3.1.6 for rules (found in P3.3.1). From P3.5.6: take the IOC files from `VerifiedPack::files_of`; all content kinds swap together. From P3.1.6: plug into `verify_and_build` in the agent's `rules` module and extend `local_want` with the IOC suffix. Needs: P3.3.1, P3.1.6. → [task](tasks/P3.3.7.md)
 - [ ] P3.3.8 On-demand scan through the control socket: `ctl scan <path>` runs the YARA-X and SHA-256 IOC scan in the agent with the scanner's limits and reports findings (split from P3.3.2 on 2026-12-13 so the engine work does not overlap agent work in progress). Needs: P3.3.2, P3.3.9, P3.1.6, P1.4.4.
 - [ ] P3.3.9 Agent YARA loader: replace the P3.3.2 refusal guard with compilation from verified pack bytes. Publish the compiled set and generation with rules and IOCs, refuse the whole pack on failure and retain active content on failed reload. Test real pack startup and reload. Needs: P3.3.2, P3.3.7.
+- [ ] P3.3.10 Read local IOC lists one file at a time through the bounded directory walker. Preserve deterministic ordering, file checks, aggregate limits and whole-pack reload semantics. Test buffer lifetimes with small fixtures; distinguish raw input bytes from total RSS (found in P3.3.7). Needs: P3.3.7.
 
 ### P3.4 Integrity
 
