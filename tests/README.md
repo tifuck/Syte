@@ -276,12 +276,14 @@ Run it per crate before a phase ends (P1.5.3 does `engine` and `agent`).
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-TOOLS="${TMPDIR:-/tmp}/cargo-mutants"
-OUT="${TMPDIR:-/tmp}/mutants-out"
+SCRATCH=<a directory on disk with a few GB free>   # see below
+TOOLS="$SCRATCH/cargo-mutants"
+OUT="$SCRATCH/mutants-out"
 cargo install --locked cargo-mutants --version 27.1.0 --root "$TOOLS"
 export PATH="$TOOLS/bin:$PATH"
 cargo mutants --list -p antimalware-store            # what would be tried
 (
+  export TMPDIR="$SCRATCH"
   unset CARGO_TARGET_DIR
   ulimit -v 4194304
   for p in antimalware-common antimalware-store antimalware-sensor-linux; do
@@ -291,8 +293,27 @@ cargo mutants --list -p antimalware-store            # what would be tried
 ```
 
 - `-o` keeps `mutants.out/` out of the tree; each job builds in its own
-  copy of the tree under `$TMPDIR` (point `TMPDIR` at a disk with a few
-  GB free; unset `CARGO_TARGET_DIR` so the jobs do not share one).
+  copy of the tree under `$TMPDIR` (point `TMPDIR` at a directory on
+  disk with a few GB free, not at a RAM-backed `/tmp`; unset
+  `CARGO_TARGET_DIR` so the jobs do not share one).
+- `antimalware-agent` and `antimalware-ctl`: each crate's integration
+  tests run the other's binary, so add the other package to every cargo
+  command, and keep `TMPDIR` short (the tests make unix sockets under
+  it, and a socket path has at most 107 bytes; about 40 characters for
+  `TMPDIR` leave room):
+
+  ```sh
+  cargo mutants -p antimalware-agent --cargo-arg=--package=antimalware-ctl \
+    -j 4 --no-shuffle --timeout 30 -o "$OUT/antimalware-agent"
+  cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
+    -j 4 --no-shuffle --timeout 30 -o "$OUT/antimalware-ctl"
+  ```
+
+  Afterwards stop any `antimalware-agent` or `antimalware-ctl` process
+  whose command line names `$TMPDIR` and remove the leftover
+  `antimalware-agent-*` and `antimalware-ctl-*` directories there:
+  mutants that break the agent's signal handling or make a test time out
+  skip the tests' cleanup.
 - `ulimit -v` caps each process at 4 GiB: some mutants make a test
   allocate in an endless loop, and without the cap they can exhaust the
   host's memory before their timeout.

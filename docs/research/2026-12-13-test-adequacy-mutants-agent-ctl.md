@@ -18,7 +18,12 @@ P1.5.4), with its class, as in the P1.5.2 appendix:
 - **c** unreachable in a unit test or defensive, for the reason given.
 - **d** display, log or debug text only.
 
-Totals (156): agent 72 a, 18 b, 35 c, 25 d; ctl 4 a, 1 b, 1 c, 0 d. `test_hooks.rs`
+Totals (160): agent 73 a, 19 b, 35 c, 25 d; ctl 5 a, 2 b, 1 c, 0 d.
+Four of them were recorded as caught in the baseline only because a
+flaky test failed (section "Final run" of the note); they are listed
+here with their outcome when run alone: `agent/src/config_file.rs:124:62`
+(`^`), `agent/src/control/tap.rs:323:72` (`*`),
+`ctl/src/args.rs:177:32` (`==`) and `ctl/src/conn.rs:138:27`. `test_hooks.rs`
 is debug-only test support, not product code; its mutants are listed
 too. Paths are relative to `crates/`.
 
@@ -27,6 +32,7 @@ too. Paths are relative to `crates/`.
 | `agent/src/config_file.rs:113:34: delete ! in load` | a | fixed: only_a_missing_default_file_without_config_means_the_defaults |
 | `agent/src/config_file.rs:124:24: replace \| with ^ in load_as` | b | open flags are distinct bits, so or and xor agree |
 | `agent/src/config_file.rs:124:43: replace \| with ^ in load_as` | b | open flags are distinct bits, so or and xor agree |
+| `agent/src/config_file.rs:124:62: replace \| with ^ in load_as` | b | open flags are distinct bits, so or and xor agree |
 | `agent/src/config_file.rs:124:80: replace \| with & in load_as` | c | `&` binds before `\|`: drops `O_CLOEXEC` and `O_NOCTTY` from a descriptor that is closed before `load` returns; only a concurrent exec or a terminal device (refused as not a regular file) could tell |
 | `agent/src/config_file.rs:124:80: replace \| with ^ in load_as` | b | open flags are distinct bits, so or and xor agree |
 | `agent/src/control/access.rs:148:9: replace <impl std::fmt::Display for DbError>::fmt -> std::fmt::Result with Ok(Default::default())` | d | `Display` of `DbError` (log text) |
@@ -70,7 +76,7 @@ too. Paths are relative to `crates/`.
 | `agent/src/control/server.rs:558:27: replace match guard e.kind() == ErrorKind::WouldBlock with true in Client::flush` | a | fixed: socket_errors_end_the_connection (a broken pipe was taken for a full buffer) |
 | `agent/src/control/server.rs:559:27: replace match guard e.kind() == ErrorKind::Interrupted with false in Client::flush` | c | `EINTR` from a non-blocking `writev` cannot be provoked by a test |
 | `agent/src/control/server.rs:559:27: replace match guard e.kind() == ErrorKind::Interrupted with true in Client::flush` | a | fixed: socket_errors_end_the_connection (a write error looped forever; times out) |
-| `agent/src/control/server.rs:559:36: replace == with != in Client::flush` | c | differs only for `EINTR` from a non-blocking `writev`, which a test cannot provoke (other errors end the connection either way) |
+| `agent/src/control/server.rs:559:36: replace == with != in Client::flush` | a | fixed: socket_errors_end_the_connection (with `!=` a broken pipe loops forever; times out) |
 | `agent/src/control/server.rs:570:36: replace - with + in Client::advance` | a | fixed: written_bytes_are_taken_off_the_buffer_exactly (partial writes were only exercised by a real socket) |
 | `agent/src/control/server.rs:572:30: replace += with *= in Client::advance` | a | fixed: written_bytes_are_taken_off_the_buffer_exactly (partial writes were only exercised by a real socket) |
 | `agent/src/control/server.rs:572:30: replace += with -= in Client::advance` | a | fixed: written_bytes_are_taken_off_the_buffer_exactly (partial writes were only exercised by a real socket) |
@@ -110,6 +116,7 @@ too. Paths are relative to `crates/`.
 | `agent/src/control/socket.rs:322:19: replace match guard e.kind() == ErrorKind::NotFound with true in clear_stale` | b | an `lstat` error other than "not found" comes from resolving the same parent path that `bind(2)` resolves next, which then fails with the same error |
 | `agent/src/control/socket.rs:333:19: replace match guard e.kind() == ErrorKind::ConnectionRefused with true in clear_stale` | a | fixed: a_socket_it_cannot_probe_is_not_taken_for_stale (a live socket that refused the probe for another reason, here permission, was removed) |
 | `agent/src/control/tap.rs:242:23: replace > with >= in Hub::take_all` | a | fixed: taking_everything_adds_lost_only_after_a_loss (a `lost` line with count 0 before `end`) |
+| `agent/src/control/tap.rs:323:72: replace + with * in Hub::push` | c | differs only for an event whose line is within 2 bytes of LINE_MAX_BYTES (1 MiB); the common limits keep events far below (largest about 40 KiB) |
 | `agent/src/control/tap.rs:323:72: replace + with - in Hub::push` | c | differs only for an event whose line is within 2 bytes of LINE_MAX_BYTES (1 MiB); the common limits keep events far below (largest about 40 KiB) |
 | `agent/src/control/tap.rs:75:9: replace Waker::reset with ()` | a | fixed: an_idle_control_thread_sleeps_with_a_client_and_after_a_wake (an `eventfd` never cleared spins the control thread) |
 | `agent/src/daemon.rs:133:13: delete match arm Some("--config") in parse_args` | a | fixed: arguments_parse checks the message of a second `--config` (it fell through to "unknown argument") |
@@ -174,9 +181,11 @@ too. Paths are relative to `crates/`.
 | `agent/src/test_hooks.rs:179:9: replace <impl Sensor for MockSensor>::kinds -> &[EventKind] with Vec::leak(Vec::new())` | c | test hook: the mock sensor's kind list, which no test reads |
 | `agent/src/test_hooks.rs:88:13: delete match arm "request" in control_limits` | a | test hook, not product code; fixed anyway: a_half_written_request_is_closed_after_the_timeout now checks that the 500 ms limit applies (under 8 s) |
 | `agent/src/test_hooks.rs:90:13: delete match arm "write" in control_limits` | a | test hook, not product code; fixed anyway: a_client_that_never_reads_its_answers_is_closed now checks that the 300 ms limit applies (under 8 s) |
+| `ctl/src/args.rs:177:32: replace > with == in parse_tail` | b | `--kind` values are deduplicated and there are fewer event kinds (29) than KIND_FILTER_MAX (64), so neither `>` nor `>=` can hold |
 | `ctl/src/args.rs:177:32: replace > with >= in parse_tail` | b | `--kind` values are deduplicated and there are fewer event kinds (29) than KIND_FILTER_MAX (64), so neither `>` nor `>=` can hold |
 | `ctl/src/conn.rs:103:13: delete match arm ErrorKind::WouldBlock \| ErrorKind::TimedOut in Conn::send` | c | a send times out only if the socket buffer is full; one request line (under 2 KiB) never fills it |
 | `ctl/src/conn.rs:137:27: replace match guard e.kind() == ErrorKind::Interrupted with false in Conn::next` | a | fixed: a_status_wait_survives_a_stop_and_continue (EINTR after SIGSTOP and SIGCONT, signal(7), ended `status` with exit 5) |
+| `ctl/src/conn.rs:138:27: replace match guard matches!(e.kind(), ErrorKind::WouldBlock \| ErrorKind::TimedOut) with true in Conn::next` | a | fixed: a_connection_reset_is_a_protocol_error_not_a_timeout (a reset connection was reported as a timeout, exit 6 instead of 5) |
 | `ctl/src/main.rs:149:19: replace match guard e.kind() == ErrorKind::BrokenPipe with true in write_out` | a | fixed: output_that_cannot_be_written_is_an_error (a write error other than a closed pipe must exit 1 with the reason) |
 | `ctl/src/output.rs:207:5: replace pid -> u32 with 0` | a | fixed: events_print_on_one_line_per_kind now prints a `process.fork` child pid |
 | `ctl/src/output.rs:207:5: replace pid -> u32 with 1` | a | fixed: events_print_on_one_line_per_kind now prints a `process.fork` child pid |

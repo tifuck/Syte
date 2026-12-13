@@ -272,27 +272,34 @@ Code as on `main` at the start of P1.5.3. Wall time 6041 s with
 
 | Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
 | --- | --- | --- | --- | --- | --- | --- |
-| ioc/cache.rs | 50 | 31 | 13 | 6 | 0 | 70.5 % |
-| ioc/check.rs | 2 | 0 | 0 | 2 | 0 | n/a |
-| ioc/diag.rs | 33 | 25 | 0 | 8 | 0 | 100.0 % |
-| ioc/hash.rs | 67 | 35 | 18 | 12 | 2 | 66.0 % |
-| ioc/limits.rs | 12 | 10 | 1 | 1 | 0 | 90.9 % |
-| ioc/parse.rs | 295 | 251 | 25 | 19 | 0 | 90.9 % |
-| ioc/set.rs | 126 | 84 | 19 | 23 | 0 | 81.6 % |
-| rules/diag.rs | 50 | 43 | 1 | 5 | 1 | 97.7 % |
-| rules/fields.rs | 35 | 33 | 2 | 0 | 0 | 94.3 % |
-| rules/glob.rs | 79 | 71 | 4 | 4 | 0 | 94.7 % |
-| rules/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
-| rules/literal.rs | 33 | 29 | 1 | 3 | 0 | 96.7 % |
-| rules/mod.rs | 12 | 9 | 0 | 3 | 0 | 100.0 % |
-| rules/model.rs | 165 | 86 | 23 | 56 | 0 | 78.9 % |
-| rules/parse.rs | 370 | 288 | 32 | 50 | 0 | 90.0 % |
-| rules/pattern.rs | 8 | 4 | 2 | 2 | 0 | 66.7 % |
-| rules/set.rs | 56 | 45 | 3 | 8 | 0 | 93.8 % |
-| rules/yaml.rs | 89 | 74 | 10 | 5 | 0 | 88.1 % |
-| rules (all) | 909 | 693 | 78 | 137 | 1 | 89.9 % |
-| ioc (all) | 585 | 436 | 76 | 71 | 2 | 85.2 % |
-| engine | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
+| config_file.rs | 29 | 20 | 6 | 2 | 1 | 76.9 % |
+| control.rs | 2 | 0 | 0 | 0 | 2 | n/a |
+| control/access.rs | 63 | 54 | 5 | 4 | 0 | 91.5 % |
+| control/server.rs | 206 | 74 | 64 | 28 | 40 | 53.6 % |
+| control/socket.rs | 46 | 31 | 11 | 4 | 0 | 73.8 % |
+| control/tap.rs | 85 | 63 | 4 | 17 | 1 | 94.0 % |
+| daemon.rs | 34 | 16 | 5 | 5 | 8 | 76.2 % |
+| identity.rs | 53 | 31 | 16 | 5 | 1 | 66.0 % |
+| lib.rs | 3 | 0 | 3 | 0 | 0 | 0.0 % |
+| logger.rs | 18 | 10 | 2 | 1 | 5 | 83.3 % |
+| main.rs | 1 | 1 | 0 | 0 | 0 | 100.0 % |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 | 80.0 % |
+| queue.rs | 108 | 53 | 10 | 13 | 32 | 84.1 % |
+| reload.rs | 22 | 14 | 0 | 8 | 0 | 100.0 % |
+| runner.rs | 33 | 10 | 8 | 11 | 4 | 55.6 % |
+| service/notify.rs | 24 | 14 | 3 | 3 | 4 | 82.4 % |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 | 85.7 % |
+| stage.rs | 18 | 10 | 3 | 4 | 1 | 76.9 % |
+| test_hooks.rs | 31 | 7 | 7 | 4 | 13 | 50.0 % |
+| agent | 824 | 434 | 152 | 120 | 118 | 74.1 % |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 11 | 2 | 5 | 0 | 84.6 % |
+| conn.rs | 23 | 6 | 3 | 10 | 4 | 66.7 % |
+| main.rs | 20 | 18 | 1 | 0 | 1 | 94.7 % |
+| output.rs | 43 | 41 | 2 | 0 | 0 | 95.3 % |
+| ctl | 104 | 76 | 8 | 15 | 5 | 90.5 % |
 
 ### Classes of the missed mutants
 
@@ -558,8 +565,9 @@ cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
   baseline one ctl mutant (`args.rs:205`, `unknown` returning
   `"xyzzy"`) was caught only by that test; re-run alone (`-j 1`) on
   an unchanged copy of the baseline tree it is caught by
-  `bad_command_lines_are_errors`. No other caught mutant depended on
-  it.
+  `bad_command_lines_are_errors`. Three more flaky tests showed up in
+  the comparison with the final run (section "Final run"); the baseline
+  below is corrected for the four catches they caused.
 - Interrupted run: the agent baseline was stopped at 538 of 824 mutants
   by the worker's own 30-minute limit on background commands, not by
   the tool or the host. The files whose mutants were all done kept their
@@ -582,7 +590,10 @@ cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
 
 Code as on `main` at the start of P1.5.4. Wall time: ctl 160 s with
 `-j 3`; agent 1800 s for the first 538 mutants plus 905 s for the
-re-run part, `-j 3`. Paths relative to each crate's `src/`.
+re-run part, `-j 3`. Paths relative to each crate's `src/`. Four
+mutants recorded as caught only through a flaky test are counted as
+missed here, as they are when run alone (`config_file.rs`, `tap.rs`,
+`args.rs`, `conn.rs`; one each).
 
 | Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -617,14 +628,14 @@ re-run part, `-j 3`. Paths relative to each crate's `src/`.
 
 ### Classes of the missed mutants
 
-Of the 156 mutants missed in the baseline, 76 were real behaviour no
-test checked (class a: agent 72, ctl 4), 19 equivalent (b: 18, 1), 36
+Of the 160 mutants missed in the baseline, 78 were real behaviour no
+test checked (class a: agent 73, ctl 5), 21 equivalent (b: 19, 2), 36
 unreachable in a test or defensive (c: 35, 1) and 25 display or log text
-only (d: all agent). Class a per file: agent `control/server.rs` 44,
+only (d: all agent). Class a per file: agent `control/server.rs` 45,
 `identity.rs` 5, `control/socket.rs` 5, `queue.rs` 4,
 `control/access.rs` 4, `service/notify.rs` 3, `daemon.rs` 2,
 `control/tap.rs` 2, `test_hooks.rs` 2, `config_file.rs` 1; ctl
-`output.rs` 2, `main.rs` 1, `conn.rs` 1. Grouped by what was
+`output.rs` 2, `conn.rs` 2, `main.rs` 1. Grouped by what was
 untested (full list in the appendix):
 
 - **control server, the loop**: the request-rate bound
@@ -664,17 +675,18 @@ untested (full list in the appendix):
 - **ctl**: an output error other than a closed pipe (exit 1); `EINTR`
   after SIGSTOP and SIGCONT while `status` waits (signal(7): a socket
   with a receive timeout) ended `ctl` with exit 5 under the mutant;
+  a connection reset by the agent was reported as a timeout (6, not 5);
   the child pid of `process.fork` in the text form.
 - **test hooks**: the `request` and `write` overrides could be ignored
   (the integration tests only checked a lower bound); fixed with an upper
   bound well below the 10 s defaults.
 
-The 19 class b mutants are `|` against `^` on disjoint bits (open and
-poll flags, UUID bits, 13), two branches with equal outcomes
+The 21 class b mutants are `|` against `^` on disjoint bits (open and
+poll flags, UUID bits, 14), two branches with equal outcomes
 (`Chunk::slices` at the head's end, `lines_pending` outside request
 mode), `shrink_to` at the capacity it already has, the `log` facade's
 own level check, std's unbuffered stderr, a refused `--kind` count that
-deduplication makes unreachable, and two error paths that end in the
+deduplication makes unreachable (two mutants), and two error paths that end in the
 same error. The 36 class c mutants are races (another writer linking
 `host-id`, a file swapped after `bind(2)`, the last turn of the
 watchdog), errors a test cannot cause (`EINTR` from non-blocking calls,
@@ -747,3 +759,137 @@ Requirements with no test that mutation cannot see:
   rate-limited log lines (warn once, at most once per interval) where no
   state records them: no hook makes a sensor hang in the binary, and the
   tests do not capture logs.
+
+### Final run
+
+On the final tree, both crates, `-j 4`, `--timeout 30`, same commands
+(scratch on disk; `TMPDIR` a short path to it, below). Wall time: ctl
+about 3 minutes, agent 23 minutes. Both runs started after the incident
+below and ended with the tool's normal summary line. No mutant log shows
+a quota, space or linker error. Leftovers: 0 processes after the ctl run,
+3 agents after the agent run (killed), 201 temp directories removed.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| config_file.rs | 29 | 21 | 5 | 2 | 1 | 80.8 % |
+| control.rs | 2 | 0 | 0 | 1 | 1 | n/a |
+| control/access.rs | 63 | 56 | 1 | 4 | 2 | 98.2 % |
+| control/server.rs | 206 | 127 | 17 | 28 | 34 | 88.2 % |
+| control/socket.rs | 46 | 36 | 6 | 4 | 0 | 85.7 % |
+| control/tap.rs | 85 | 65 | 2 | 17 | 1 | 97.0 % |
+| daemon.rs | 34 | 18 | 3 | 5 | 8 | 85.7 % |
+| identity.rs | 53 | 36 | 11 | 5 | 1 | 76.6 % |
+| lib.rs | 3 | 0 | 3 | 0 | 0 | 0.0 % |
+| logger.rs | 18 | 10 | 2 | 1 | 5 | 83.3 % |
+| main.rs | 1 | 1 | 0 | 0 | 0 | 100.0 % |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 | 80.0 % |
+| queue.rs | 108 | 57 | 6 | 13 | 32 | 90.5 % |
+| reload.rs | 22 | 14 | 0 | 8 | 0 | 100.0 % |
+| runner.rs | 33 | 10 | 8 | 11 | 4 | 55.6 % |
+| service/notify.rs | 24 | 17 | 0 | 3 | 4 | 100.0 % |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 | 85.7 % |
+| stage.rs | 18 | 10 | 3 | 4 | 1 | 76.9 % |
+| test_hooks.rs | 31 | 9 | 5 | 4 | 13 | 64.3 % |
+| agent | 824 | 513 | 77 | 121 | 113 | 86.9 % |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 11 | 2 | 5 | 0 | 84.6 % |
+| conn.rs | 23 | 8 | 1 | 10 | 4 | 88.9 % |
+| main.rs | 20 | 17 | 0 | 0 | 3 | 100.0 % |
+| output.rs | 43 | 43 | 0 | 0 | 0 | 100.0 % |
+| ctl | 104 | 79 | 3 | 15 | 7 | 96.3 % |
+
+Before and after:
+
+| Part | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| agent, before | 824 | 434 | 152 | 120 | 118 | 74.1 % |
+| agent, after | 824 | 513 | 77 | 121 | 113 | 86.9 % |
+| ctl, before | 104 | 76 | 8 | 15 | 5 | 90.5 % |
+| ctl, after | 104 | 79 | 3 | 15 | 7 | 96.3 % |
+
+- Classes after: agent 0 a, 19 b, 35 c, 23 d; ctl 0 a, 2 b, 1 c. Every
+  class a mutant now has a test that the final run shows catching it, or
+  timing out where the new test turns the mutant into an endless loop
+  (`control/server.rs:559:27` and `:559:36`, a write error retried
+  forever; the spinning-thread mutants that the idle test sees fail
+  within 10 s). The two `role_text` mutants (d) are caught now too.
+  One mutant became unviable: `control.rs:98:42` (`OUT_SOFT_MAX_BYTES`
+  as `64 >> 10`, 0) makes a new test's `OUT_SOFT_MAX_BYTES - 1` overflow
+  at compile time.
+- `runner.rs` and `stage.rs` keep scores near 56 % and 77 %: all their
+  missed mutants are log lines, `Debug` and error paths of thread spawning
+  (classes c and d), as listed in the appendix.
+- More flaky tests: comparing the two runs showed four mutants caught in
+  the baseline but missed in the final run on unchanged code. Each had
+  been "caught" only by one integration test that failed for another
+  reason; run alone on an unchanged copy of the baseline tree, all four
+  are missed. Stress runs (the integration test binaries, 8 copies at a
+  time, 10 to 15 rounds) reproduced three races, all in the tests:
+  `a_burst_of_signals_is_merged_and_nothing_stops` (`tests/reload.rs`,
+  5 % of runs under that load) could take an earlier reload's log line
+  for its marker; `a_client_that_never_reads_its_answers_is_closed`
+  counted a probe connection the agent had not yet seen close (it failed
+  an unmutated baseline once); `no_agent_is_reported_with_the_path`
+  (`tests/cli.rs`) could reach a closed listener whose descriptor a
+  process spawned by another test still held until its exec. Fixed in
+  the tests; 120 runs, 8 at a time, then passed. In the final run one
+  more mutant (`logger.rs:49:9`, class b) was caught only by
+  `another_processs_watchdog_sends_no_keep_alives`; run alone it is
+  missed, and the table above counts it as missed. That failure did not
+  reproduce in 120 runs under the same load; its cause is unknown.
+- Incident: the first final run was killed part-way, and its scratch
+  directory deleted, by another worker's clean-up of the shared scratch
+  area. Its results were discarded; the runs above were started
+  afterwards. A scratch path on disk under the home directory was too
+  long for the tests' unix sockets (107 bytes at most): the unmutated
+  baseline failed with "File name too long". A short symlink to the disk
+  directory as `TMPDIR` fixed it; `tests/README.md` now says to keep
+  `TMPDIR` short for these crates.
+- 31 tests added (agent 155 to 183 with 3 ignored measurements not
+  counted, ctl 19 to 22), and existing tests given more assertions
+  (`arguments_parse`, `boot_ids_are_random_uuids`,
+  `sinks_exist_only_for_known_sources`,
+  `group_names_resolve_to_the_first_entry`, `never_removes_other_files`,
+  `every_request_is_checked_against_the_role`,
+  `hostile_text_stays_on_one_line`, `events_print_on_one_line_per_kind`,
+  `protocol_errors_from_the_agent_have_their_own_exit_codes`, and two
+  integration tests of the shortened timeouts). No test was weakened,
+  ignored or removed; no exclusion or configuration was added. The new
+  tests need no root (those that need a second user skip as root, like
+  the earlier ones), create files only under the temp dir, and stop every
+  process and thread they start.
+
+### Bugs
+
+No product code was changed. Every new test passed against the code as
+it was; the agent and ctl did what their docs say in every case the
+mutants pointed at. The defects found were in the tests: four races in
+the integration tests (one reproduced in the flake check before the
+baseline, three found by comparing the baseline with the final run) and
+tests that could not fail for whole areas (the request-rate bound, the
+loop's deadlines, a control thread that spins, the procfs progress
+counters one at a time).
+
+### Implications
+
+- The control server's poll loop was the weakest part (54 % in the
+  baseline): its integration tests exercise the happy paths with real
+  sockets, but the loop's bookkeeping (rate window, deadlines, `busy`,
+  partial writes) was only ever run, never asserted. Its unit tests now
+  drive `Client` and `Server` with injected times, which is the way to
+  test the next request types (P5.1.x).
+- Integration tests under parallel load are where flakes appear; a
+  mutation run is such a load. A mutant "caught" only by an integration
+  test that fails for an unrelated reason looks like a catch. Keep the
+  per-mutant failing test names (`---- <name> stdout ----` in each log)
+  and compare runs; this audit found four such false catches that way.
+- A full run of both crates takes about 25 minutes with `-j 4`
+  (timeouts dominate: about 115 agent mutants hang a test until the
+  30 s limit). The CI proposal above applies; these two crates need the
+  `--cargo-arg` form and a short scratch path.
+- Raw reports (baseline, re-run and final `missed.txt`, `caught.txt`,
+  `timeout.txt`, `unviable.txt`, `outcomes.json` and the failing test
+  names per mutant) were kept in the worker's scratch area, not in the
+  repository.
