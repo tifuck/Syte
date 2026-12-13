@@ -70,7 +70,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.2.3 JSON lines encoding with schema version; control-socket message types; update OVERVIEW.md. → [task](tasks/P1.2.3.md) (done 2026-12-12)
 - [x] P1.2.4 Platform-neutral core types and boundaries: opaque file id and user id, provenance enum, sensor and response traits, so engine, response and store hold no Linux-only types; update OVERVIEW.md. Also: `as_str` and `ALL` for severity, confidence and category, and a typed accessor for an event's alert payload (the store repeats the names today; from P1.4.5). → [task](tasks/P1.2.4.md) (done 2026-12-12)
 - [x] P1.2.5 Split the standard-stream kind `socket` into network and unix sockets in `StdioKind`, the startup snapshot and the rule format, for reverse-shell precision (RULES.md B.2, found in P3.1.1). Also gives `StdioKind`, `Fileless`, `Direction`, `SocketFamily` and `Outcome` the name table (`from_name`, `ALL`) the rule parser maps locally today (from P3.1.2). → [task](tasks/P1.2.5.md) (done 2026-12-13)
-- [ ] P1.2.6 Protocol additions found by the first server (P1.4.4): an `unavailable` error code, a subscription acknowledgement line so a client knows the live stream started, a rule for id-less error lines beyond `malformed`, a named constant for the default socket path, and an API to encode one event body for several request ids. All additive. Needs: P1.4.4, P1.5.2.
+- [ ] P1.2.6 Protocol additions found by the first server (P1.4.4): an `unavailable` error code, a subscription acknowledgement line so a client knows the live stream started, a rule for id-less error lines beyond `malformed`, a named constant for the default socket path, and an API to encode one event body for several request ids. All additive. From P1.4.6: consider a read-only request that validates the configuration file through the running agent and reports which keys differ (it would expose config error text to the admin group: owner decision). Needs: P1.4.4, P1.5.2.
 
 ### P1.3 Process telemetry
 
@@ -90,6 +90,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.4.6 Config reload on SIGHUP without dropping sensors; `ctl config check`. States per key whether a change applies on reload or needs a restart (left open by P1.4.1). From P1.4.2: aligns the config-owner rule (the agent accepts its effective uid or root; the config docs say root only) and replaces the SIGHUP log line. From P1.4.4: the `[control]` keys need a restart today. From P1.4.8: add the `pipeline.queue_bytes` row to the configuration table in OVERVIEW.md. From P5.3.1: add `ExecReload` to the unit once reload exists. → [task](tasks/P1.4.6.md) (done 2026-12-13)
 - [ ] P1.4.7 Client independence (ADR-0016): the agent never waits on a client (bounded per-client buffers, slow subscribers dropped and counted); alerts are stored and sent to outputs with no client connected; `ctl` reports a stopped or unreachable agent with a clear message and exit code; streams reconnect after an agent restart. Acceptance: with `ctl events tail` frozen, the pipeline keeps running; an alert raised with no client connected shows in the next `ctl` call. Decides the slow-subscriber policy: drop items and send `lost`, or end the stream with `too_slow` (both defined in P1.2.3). From P1.4.4: confirms or replaces the implemented slow-subscriber policy (drop newest, one `lost` line, `too_slow` after 30 s full). Needs: P1.4.4.
 - [x] P1.4.8 Byte budget for the event queue: a size estimate per event in `crates/common` and a byte bound next to the event-count bound in the agent queue, so a flood of maximal events cannot exceed the memory budget (found in P1.4.2: the queue is bounded by count only; slots alone reach 368 MiB at the maximum capacity). → [task](tasks/P1.4.8.md) (done 2026-12-13)
+- [ ] P1.4.9 Move the configuration file reader out of the agent library into a small shared place, so `ctl config check` does not link the whole agent (found in P1.4.6: `ctl` depends on the agent crate for the reader); update the OVERVIEW process model lines that still call SIGHUP reserved. Needs: P1.4.6.
 
 ### P1.5 Measurement
 
@@ -149,7 +150,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Receives the validated model from P3.1.2; left to compile: `~` expansion with the home cap, matchers, the literal byte total after expansion, effective modes. From P3.3.1: `net.remote.ioc` can be unreserved (`IocSet::lookup_ip`). From P1.2.5: the RULES.md 4.5 intro still says snapshot-seeded processes have no stdio; `enum_names` still hard-codes the open enums' names. Needs: P3.1.2, P1.3.4.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
-- [ ] P3.1.6 Agent rule loader: read the rule directories under the source rules of RULES.md 2.3, report symlinks and unreadable files, hand files to the parser's rule-set assembly, raise a health signal on pack failure or skipped local files (found in P3.1.2: the parser does no file I/O). Needs: P3.1.2, P1.4.4.
+- [ ] P3.1.6 Agent rule loader: read the rule directories under the source rules of RULES.md 2.3, report symlinks and unreadable files, hand files to the parser's rule-set assembly, raise a health signal on pack failure or skipped local files (found in P3.1.2: the parser does no file I/O). From P1.4.6: on reload, re-read the rule directories into a complete new rule set and swap it, failing as a whole; hook into the reloader. Needs: P3.1.2, P1.4.4.
 
 ### P3.2 Alerts
 
@@ -198,7 +199,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P4.1 Control
 
-- [ ] P4.1.1 Modes off, audit, protect; global and per rule; default audit (ADR-0006). Needs: P3.2.1.
+- [ ] P4.1.1 Modes off, audit, protect; global and per rule; default audit (ADR-0006). From P1.4.6: read the mode from `ConfigState::current()` at each decision; reload already publishes it. Needs: P3.2.1.
 - [ ] P4.1.2 Guards: critical-process list, self, active operator SSH sessions, allowlist, package-owned file protection, rate limits, dry run. Defines the policy-private approval type executors accept (P1.2.4 boundary). Needs: P4.1.1, P3.2.3, P2.4.2, P3.4.3.
 - [ ] P4.1.3 Action audit records. Decides the audit `action` column form: bare action names from `ActionKind` or a dotted name as SCHEMA.md says (from P1.2.4). Needs: P4.1.1.
 
@@ -226,7 +227,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P5.2 Outputs
 
 - [ ] P5.2.1 Alert output to journald and a JSON lines file. The file line form is `{"v":1,"type":"event","body":…}` (P1.2.3); a flatter form for SIEM tools would be a product choice. Needs: P3.2.1.
-- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) with likely secrets in command lines redacted by default; email moves to v1 (P6.7.5). Decides whether a group- or world-readable `agent.toml` is refused once it holds secrets (from P1.4.1). Needs: P5.2.1.
+- [ ] P5.2.2 Webhooks (Discord, Slack, ntfy, generic JSON) with likely secrets in command lines redacted by default; email moves to v1 (P6.7.5). Decides whether a group- or world-readable `agent.toml` is refused once it holds secrets (from P1.4.1). From P1.4.6: output keys with secrets go into `SECRET_KEYS` and the `RELOAD` table. Needs: P5.2.1.
 - [-] P5.2.3 Desktop notifications on GUI hosts. (dropped: moved to v1 as P6.7.6)
 
 ### P5.3 Install and run
@@ -235,7 +236,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P5.3.2 Native packages: deb and rpm with default config and the packaged rule packs. From P5.3.1: binaries install to `/usr/bin`, the unit to `/usr/lib/systemd/system/`; the package creates the admin group; record in an ADR-0011 note that the oldest systemd in the matrix is 249 (Ubuntu 22.04), not 252. Needs: P5.3.1, P0.1.3.
 - [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
-- [ ] P5.3.5 Tarball release layout, install script and static-build feasibility. From P5.3.1: the release binary needs glibc 2.34, which every matrix entry has; older distributions need a static build. Needs: P5.3.1.
+- [ ] P5.3.5 Tarball release layout, install script and static-build feasibility. From P5.3.1: the release binary needs glibc 2.34, which every matrix entry has; older distributions need a static build. From P1.4.6: a binary built on a newer glibc carries weak references to glibc 2.39 symbols through `std::process`, and the loader warns on every run on Rocky 9, Ubuntu 22.04 and Debian 12; release builds need an old-glibc build host or a static build. Needs: P5.3.1.
 - [ ] P5.3.6 Always-on service (ADR-0016): packages and install script enable and start the unit (`WantedBy=multi-user.target`), it starts at boot before any login, `Restart=always` with a start-rate limit, no socket or on-demand activation; stopping or disabling needs root and raises an alert. Acceptance: in a VM, after reboot with nobody logged in the agent runs and alerts; after `kill -9` systemd restarts it. From P5.3.1: the VM test covers start, restart, watchdog and stop on all six entries but not a real reboot with nobody logged in. Needs: P5.3.1, P5.3.2, P5.3.5.
 - [ ] P5.3.7 Admin-group membership through NSS (LDAP, SSSD, systemd-userdb): the control socket reads only `/etc/passwd` and `/etc/group` today (found in P1.4.4). Needs: P1.4.4.
 
@@ -260,7 +261,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P6.3 Robustness
 
 - [ ] P6.3.1 Fuzz targets: rule parser, control-socket messages, file and archive inputs to scanners. Needs: P3.1.2, P1.4.4, P3.3.2, P6.5.1.
-- [ ] P6.3.2 Sandboxed scanner process (seccomp that allows YARA-X's Wasmtime JIT, no network, limits), exempted from the permission responder as a tracked helper. Acceptance: scanning a crafted file cannot open the network or files outside its input. Needs: P3.3.3.
+- [ ] P6.3.2 Sandboxed scanner process (seccomp that allows YARA-X's Wasmtime JIT, no network, limits), exempted from the permission responder as a tracked helper. Acceptance: scanning a crafted file cannot open the network or files outside its input. From P1.4.6: spawning the scanner child with `std::process` hits the glibc 2.39 loader warning on older distributions; decide the spawn mechanism with P5.3.5. Needs: P3.3.3.
 
 ### P6.4 Performance, compatibility and release
 
