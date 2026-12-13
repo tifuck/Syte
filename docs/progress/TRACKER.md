@@ -151,7 +151,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
 - [ ] P3.1.6 Agent rule loader: read the rule directories under the source rules of RULES.md 2.3, report symlinks and unreadable files, hand files to the parser's rule-set assembly, raise a health signal on pack failure or skipped local files (found in P3.1.2: the parser does no file I/O). From P1.4.6: on reload, re-read the rule directories into a complete new rule set and swap it, failing as a whole; hook into the reloader. Needs: P3.1.2, P1.4.4.
-- [ ] P3.1.7 Fix rule-set assembly for late-rejected local files: a local file rejected by the override check (R033) keeps its rule ids reserved and its counts in the totals, so a later valid local file with the same id is skipped with R014 and neither loads; RULES.md 11.3 says the other files still load (found by the P1.5.3 audit, reproduction in the test adequacy note). Needs: P3.1.2, P1.5.3.
+- [~] P3.1.7 Fix rule-set assembly for late-rejected local files: a local file rejected by the override check (R033) keeps its rule ids reserved and its counts in the totals, so a later valid local file with the same id is skipped with R014 and neither loads; RULES.md 11.3 says the other files still load (found by the P1.5.3 audit, reproduction in the test adequacy note). Needs: P3.1.2, P1.5.3. → [task](tasks/P3.1.7.md)
 
 ### P3.2 Alerts
 
