@@ -408,6 +408,8 @@ mod tests {
                 (StdioKind::Socket, "socket"),
                 (StdioKind::File, "file"),
                 (StdioKind::Other, "other"),
+                (StdioKind::NetSocket, "net_socket"),
+                (StdioKind::UnixSocket, "unix_socket"),
             ],
             StdioKind::as_str,
             StdioKind::from_name,

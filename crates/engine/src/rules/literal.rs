@@ -261,7 +261,16 @@ mod tests {
     fn enum_names_are_the_common_names() {
         assert_eq!(
             enum_names(EnumDomain::StdioKind),
-            ["closed", "tty", "pipe", "socket", "file", "other"]
+            [
+                "closed",
+                "tty",
+                "pipe",
+                "socket",
+                "file",
+                "other",
+                "net_socket",
+                "unix_socket"
+            ]
         );
         assert_eq!(enum_names(EnumDomain::Fileless), ["memfd", "deleted"]);
         assert_eq!(enum_names(EnumDomain::Direction), ["outbound", "inbound"]);
