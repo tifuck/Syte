@@ -212,10 +212,12 @@ fn another_processs_watchdog_sends_no_keep_alives() {
             ("WATCHDOG_PID", "1"),
         ],
     );
-    assert!(expect_next(&socket, "READY=1").starts_with("READY=1\n"));
+    let ready = expect_next(&socket, "READY=1");
+    assert!(ready.starts_with("READY=1\n"), "{ready:?}");
     agent.wait_for(READY);
     agent.signal(Signal::TERM);
-    assert!(expect_next(&socket, "STOPPING=1").starts_with("STOPPING=1\n"));
+    let stopping = expect_next(&socket, "STOPPING=1");
+    assert!(stopping.starts_with("STOPPING=1\n"), "{stopping:?}");
     let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains("watchdog")), "{lines:#?}");
@@ -260,9 +262,11 @@ fn no_watchdog_without_a_socket_or_with_a_bad_interval() {
     let (socket, path) = manager(&tmp);
     let mut agent = Agent::start_with(&config, &[("NOTIFY_SOCKET", &path), ("WATCHDOG_USEC", "0")]);
     agent.wait_for("WATCHDOG_USEC=0 is not a usable interval; no watchdog keep-alives");
-    assert!(expect_next(&socket, "READY=1").starts_with("READY=1\n"));
+    let ready = expect_next(&socket, "READY=1");
+    assert!(ready.starts_with("READY=1\n"), "{ready:?}");
     agent.signal(Signal::TERM);
-    assert!(expect_next(&socket, "STOPPING=1").starts_with("STOPPING=1\n"));
+    let stopping = expect_next(&socket, "STOPPING=1");
+    assert!(stopping.starts_with("STOPPING=1\n"), "{stopping:?}");
     let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
 }

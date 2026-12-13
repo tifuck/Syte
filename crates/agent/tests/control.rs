@@ -348,8 +348,10 @@ fn a_half_written_request_is_closed_after_the_timeout() {
 fn an_idle_connection_is_closed_after_the_timeout() {
     let tmp = TempDir::new("ctl-idle");
     let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "idle=500")]);
-    let mut raw = Raw::connect(&tmp.socket());
+    // Before the connect: the agent starts the timeout when it accepts,
+    // which can be before this thread runs again after its connect.
     let opened = Instant::now();
+    let mut raw = Raw::connect(&tmp.socket());
     assert_eq!(raw.line(), None);
     assert!(opened.elapsed() >= Duration::from_millis(500));
 }
