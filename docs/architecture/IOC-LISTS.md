@@ -200,9 +200,10 @@ labels per list (section 6), not on labelled entries.
 
 ### 4.6 False positives
 
-This format has no allow mechanism; allowlists by hash and path are
-P3.2.3. Until then a false positive in a pack list cannot be suppressed
-on the host: it needs a pack update (or the agent left in `audit` mode,
+This format has no allow mechanism. An allowlist entry by hash or path
+([ALLOWLISTS.md](ALLOWLISTS.md)) suppresses a false positive of a pack
+list on the host, except for a `critical` alert, which no entry
+suppresses: that needs a pack update (or the agent left in `audit` mode,
 ADR-0006, which never acts on it). A local list entry is removed by
 editing the file. Local lists can only add indicators.
 
@@ -366,5 +367,3 @@ A local IP list (documentation ranges):
   file; until then GPL lists are refused in packs (P3.5.9, P6.7.3).
 - Domain lists: entry form (exact names, suffix matching), canonical
   form (IDNA, trailing dot) and limits arrive with DNS telemetry (P6.7.2).
-- Allowlists by hash (P3.2.3) suppress false positives; this format has
-  none.

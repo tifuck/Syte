@@ -63,7 +63,7 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
   `alert.reopen` record to the action audit, next to the operator's
   `alert.acknowledge`. `ctl` shows it as open, with its count, first and
   last seen; to stop repeats, the operator adds an allowlist entry
-  (P3.2.3).
+  ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - Health alerts: `agent:queue-loss` (category `anomaly`, severity
   `medium`, confidence `high`) when the event queue loses events; P1.6.1
   raises it from `Queue::note_loss`, and dedupe folds the repeats of one
