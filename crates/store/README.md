@@ -5,11 +5,11 @@ and the schema for the FIM baseline, first-seen records, scan history,
 quarantine index and allowlists. The rolling event window stays in memory
 and is never stored.
 
-Status: schema (migrations 1 and 2) and the alert API (P1.4.5), with
-dedupe updates and catch-up by change (P3.2.1). The typed APIs
-for the other tables come with their tasks: FIM baseline P3.4.1,
-first-seen P3.6.1, scan history P3.3.2 and P5.1.4, quarantine P4.2.2,
-allowlists P3.2.3, response actions in the audit P4.1.3. Retention and
+Status: schema (migrations 1 to 3) and the alert API (P1.4.5), with
+dedupe updates and catch-up by change (P3.2.1); the allowlist API with
+its audit trail (P3.2.3). The typed APIs for the other tables come with
+their tasks: FIM baseline P3.4.1, first-seen P3.6.1, scan history P3.3.2
+and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3. Retention and
 size caps: P5.3.3.
 Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 [SCHEMA.md](SCHEMA.md).
@@ -20,6 +20,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/open.rs`: state directory and file checks, connection settings.
 - `src/migrate.rs`: the migration list and runner.
 - `src/alerts.rs`: the alert API.
+- `src/allowlists.rs`: the allowlist API.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
 - `migrations/`: the SQL of each migration, embedded at build time.
@@ -125,6 +126,28 @@ grows with the database size (retention keeps that bounded, P5.3.3).
 - `acknowledge_alert` is idempotent: the first call sets who and when and
   writes one `alert.acknowledge` record to `action_audit`; later calls
   change nothing.
+
+## Allowlists
+
+Design: docs/architecture/ALLOWLISTS.md (section 8).
+
+- `add_allowlist_entry(&NewAllowlistEntry, by, at)`: refuses, writing
+  nothing, an unknown scope, a value of 0 or over 16387 bytes, a rule of
+  0 or over 256 bytes or on scope `rule`, a reason of 0 or over 512
+  bytes or with a control character, an `expires` not after `at`
+  (`Error::InvalidAllowlistEntry` naming the field), the same scope,
+  value and rule as a stored entry (`DuplicateAllowlistEntry` with its
+  id) and a 4097th entry (`AllowlistFull`). The full value validation
+  is the engine's `allowlist::Entry::parse`, which the agent runs first.
+- `list_allowlist_entries()`: every entry by id, expired ones too, at
+  most 4096.
+- `remove_allowlist_entry(id, by, at)`: `false` and nothing written
+  for an unknown id.
+- `expire_allowlist_entries(now)`: removes entries with `expires <=
+  now`.
+- Each change writes `allowlist.add`, `allowlist.remove` (operator) or
+  `allowlist.expire` (agent) to `action_audit` in its transaction, with
+  the whole entry as `target`.
 
 ## Dependencies
 
