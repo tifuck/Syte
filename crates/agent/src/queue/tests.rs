@@ -701,3 +701,231 @@ fn a_stalled_consumer_never_blocks_senders() {
         "low events were evicted first"
     );
 }
+
+/// An exec event: `args` arguments of `arg_len` bytes and, when `full`,
+/// every other text of the event and its snapshot at its limit.
+fn exec(n: u32, args: usize, arg_len: usize, full: bool) -> SensorEvent {
+    use antimalware_common::limits::{ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES};
+    use antimalware_common::{Argv, Container, EnvText, EventPayload, Exec, ExecEnv, NameText};
+    let text = |full_len: usize, short: &str| {
+        if full {
+            vec![b'x'; full_len]
+        } else {
+            short.as_bytes().to_vec()
+        }
+    };
+    let env = || Some(EnvText::from_bytes(&vec![b'e'; ENV_MAX_BYTES]));
+    let snapshot = ProcessSnapshot {
+        name: Some(NameText::from_bytes(&text(NAME_MAX_BYTES, "sh"))),
+        exe: Some(PathText::from_bytes(&text(PATH_MAX_BYTES, "/usr/bin/sh"))),
+        tty: Some(NameText::from_bytes(&text(NAME_MAX_BYTES, "pts/0"))),
+        container: full.then(|| Container {
+            id: NameText::from_bytes(&text(NAME_MAX_BYTES, "")),
+            runtime: Some(NameText::from_bytes(&text(NAME_MAX_BYTES, ""))),
+        }),
+        ..ProcessSnapshot::default()
+    };
+    let exec = Exec {
+        argv: Argv::from_args(vec![vec![b'a'; arg_len]; args]),
+        cwd: Some(PathText::from_bytes(&text(PATH_MAX_BYTES, "/root"))),
+        env: full.then(|| ExecEnv {
+            ld_preload: env(),
+            ld_library_path: env(),
+            path: env(),
+        }),
+        stdio: None,
+        fileless: None,
+        caps: None,
+    };
+    SensorEvent {
+        proc: Some(ProcessRef::with_snapshot(
+            ProcessKey::new(n, 1),
+            Arc::new(snapshot),
+        )),
+        payload: EventPayload::ProcessExec(exec),
+        ..event(N, n)
+    }
+}
+
+/// Emits `count` events of mixed priority and size through a sensor
+/// context.
+fn flood_sized(sink: &QueueSink, counters: &SensorCounters, count: u32, salt: u32) {
+    let stop = StopSignal::new();
+    let ctx = SensorContext::new(sink, counters, &stop);
+    for n in 0..count {
+        let p = [L, L, L, N, N, H, A][usize::try_from((n ^ salt) % 7).unwrap()];
+        let pad = [0, 0, 300, 4096][usize::try_from((n / 7 + salt) % 4).unwrap()];
+        ctx.emit(padded(p, n, pad));
+    }
+}
+
+#[test]
+fn a_flood_of_mixed_sizes_never_exceeds_either_bound() {
+    const SENDERS: usize = 4;
+    const EACH: u32 = 20_000;
+    const CAPACITY: usize = 1024;
+    let budget = 100 * padded_size(L, 0);
+    let q = Arc::new(Queue::with_budget(CAPACITY, budget, SENDERS));
+    let counters: Arc<Vec<SensorCounters>> =
+        Arc::new((0..SENDERS).map(|_| SensorCounters::new()).collect());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (q, done) = (Arc::clone(&q), Arc::clone(&done));
+        thread::spawn(move || {
+            let mut samples = 0_u64;
+            while !done.load(Ordering::Relaxed) {
+                let snap = q.snapshot();
+                assert!(snap.bytes <= budget, "{} > {budget}", snap.bytes);
+                assert!(snap.length <= CAPACITY, "{}", snap.length);
+                samples += 1;
+            }
+            samples
+        })
+    };
+    let consumer = {
+        let q = Arc::clone(&q);
+        thread::spawn(move || {
+            let mut consumed = 0_u64;
+            while q.pop().is_some() {
+                consumed += 1;
+                if consumed.is_multiple_of(64) {
+                    thread::sleep(Duration::from_micros(50));
+                }
+            }
+            consumed
+        })
+    };
+    let (done_tx, finished) = mpsc::channel();
+    for i in 0..SENDERS {
+        let (sink, counters, done_tx) =
+            (q.sink(i).unwrap(), Arc::clone(&counters), done_tx.clone());
+        thread::spawn(move || {
+            flood_sized(&sink, &counters[i], EACH, u32::try_from(i).unwrap());
+            done_tx.send(()).unwrap();
+        });
+    }
+    for _ in 0..SENDERS {
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("senders never wait for space");
+    }
+    q.close();
+    let consumed = consumer.join().unwrap();
+    done.store(true, Ordering::Relaxed);
+    assert!(sampler.join().unwrap() > 0);
+
+    let snap = q.snapshot();
+    assert!(snap.bytes_high_water <= budget);
+    assert!(snap.high_water <= CAPACITY);
+    assert!(snap.bytes_full > 0, "the byte bound was reached");
+    assert_eq!((snap.length, snap.bytes), (0, 0));
+    assert_eq!(consumed, snap.consumed);
+    let sent: u64 = counters
+        .iter()
+        .map(|c| c.status(crate::test_support::ident("s")).sent)
+        .sum();
+    assert_eq!(sent, snap.accepted);
+    assert_eq!(sent + snap.refused, u64::from(EACH) * SENDERS as u64);
+    assert_eq!(snap.evicted_by_source.iter().sum::<u64>(), snap.evicted);
+    assert_conserved(&q);
+}
+
+/// The resident set size of this process, in KiB.
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// Floods the default queue with copies of `template` from four threads
+/// while nobody consumes, and prints the memory it took.
+fn measure_flood(label: &str, template: &SensorEvent) {
+    const SENDERS: usize = 4;
+    const EACH: u32 = 20_000;
+    let before = rss_kib();
+    let q = Arc::new(Queue::with_budget(16_384, default_budget(), SENDERS));
+    let senders: Vec<_> = (0..SENDERS)
+        .map(|i| {
+            let (q, template) = (Arc::clone(&q), template.clone());
+            thread::spawn(move || {
+                for _ in 0..EACH {
+                    let _ = q.try_send(i, template.clone());
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        sender.join().unwrap();
+    }
+    let after = rss_kib();
+    let snap = q.snapshot();
+    println!(
+        "{label}: estimate {} B/event, queued {} events, {} of {} bytes (high water {}), \
+         evicted {}, refused {}; RSS {} KiB -> {} KiB (+{} KiB, {:.2} x budget)",
+        template.size_estimate(),
+        snap.length,
+        snap.bytes,
+        snap.budget,
+        snap.bytes_high_water,
+        snap.evicted,
+        snap.refused,
+        before,
+        after,
+        after - before,
+        (after - before) as f64 * 1024.0 / snap.budget as f64,
+    );
+    assert!(snap.bytes_high_water <= snap.budget);
+    assert!(snap.high_water <= snap.capacity);
+}
+
+/// Measurement, not a check: run alone, in release, with
+/// `cargo test --release -p antimalware-agent --lib -- --ignored --exact queue::tests::maximal_exec_flood_memory --nocapture`.
+#[test]
+#[ignore = "measurement; run alone in release"]
+fn maximal_exec_flood_memory() {
+    measure_flood("maximal exec events", &exec(1, 256, 32, true));
+}
+
+/// As above, for events of many tiny allocations, the worst case of
+/// allocator overhead.
+#[test]
+#[ignore = "measurement; run alone in release"]
+fn tiny_argument_flood_memory() {
+    measure_flood("256 one-byte arguments", &exec(1, 256, 1, false));
+}
+
+/// Measurement of the cost of `try_send` for typical events; uses only
+/// the API that predates the byte budget, so it runs on both versions.
+#[test]
+#[ignore = "measurement; run alone in release"]
+fn try_send_cost() {
+    const CAPACITY: usize = 16_384;
+    const ROUNDS: u32 = 50;
+    let q = Queue::new(CAPACITY, 1);
+    let template = exec(1, 5, 20, false);
+    let (mut fill, mut evict) = (Duration::ZERO, Duration::ZERO);
+    for _ in 0..ROUNDS {
+        let batch: Vec<SensorEvent> = (0..CAPACITY).map(|_| template.clone()).collect();
+        let started = Instant::now();
+        for e in batch {
+            q.try_send(0, e).unwrap();
+        }
+        fill += started.elapsed();
+        // The queue is full: every send now evicts the oldest.
+        let batch: Vec<SensorEvent> = (0..CAPACITY).map(|_| template.clone()).collect();
+        let started = Instant::now();
+        for e in batch {
+            q.try_send(0, e).unwrap();
+        }
+        evict += started.elapsed();
+        while !q.is_empty() {
+            q.pop();
+        }
+    }
+    let per = |d: Duration| d.as_nanos() as f64 / f64::from(ROUNDS) / CAPACITY as f64;
+    println!(
+        "try_send, typical exec event: {:.0} ns into free space, {:.0} ns with an eviction",
+        per(fill),
+        per(evict)
+    );
+}
