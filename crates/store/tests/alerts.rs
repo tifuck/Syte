@@ -229,6 +229,68 @@ fn a_failure_midway_stores_nothing() {
         .unwrap();
 }
 
+/// The column form of a u64 (src/sql.rs): top bit flipped, as i64.
+fn u64_sql(value: u64) -> i64 {
+    (value ^ (1 << 63)).cast_signed()
+}
+
+#[test]
+fn process_key_columns_hold_the_pid_and_start_time() {
+    let mut f = fixture();
+    let cited = file_event(1, b"/a");
+    let mut anonymous = file_event(2, b"/b");
+    anonymous.proc = None;
+    let mut alert = alert_event(10, Severity::Low, &[1, 2]);
+    alert.proc = Some(ProcessRef::new(ProcessKey::new(77, u64::MAX - 3)));
+    f.store.store_alert(&alert, &[cited, anonymous]).unwrap();
+
+    let conn = raw(&f.dir);
+    let columns: (Option<i64>, Option<i64>) = conn
+        .query_row("SELECT pid, proc_start_ns FROM alerts", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(columns, (Some(77), Some(u64_sql(u64::MAX - 3))));
+    let mut stmt = conn
+        .prepare("SELECT event_id, pid, proc_start_ns FROM events ORDER BY event_id")
+        .unwrap();
+    let rows: Vec<(i64, Option<i64>, Option<i64>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (u64_sql(1), Some(4242), Some(u64_sql(1))),
+            (u64_sql(2), None, None),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_audit_write_leaves_the_alert_unacknowledged() {
+    let mut f = fixture();
+    f.store
+        .store_alert(&alert_event(10, Severity::High, &[]), &[])
+        .unwrap();
+    raw(&f.dir)
+        .execute_batch("DROP TABLE action_audit;")
+        .unwrap();
+    let err = f
+        .store
+        .acknowledge_alert(key(10), &operator("admin"), WallTime::from_unix_nanos(5))
+        .unwrap_err();
+    assert!(matches!(err, Error::Database(_)), "{err}");
+    assert!(std::error::Error::source(&err).is_some());
+    let detail = f.store.get_alert(key(10)).unwrap().unwrap();
+    assert_eq!(detail.alert.acknowledged, None);
+    let acked: Option<i64> = raw(&f.dir)
+        .query_row("SELECT acked_at_ns FROM alerts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(acked, None);
+}
+
 #[test]
 fn lists_newest_first_with_paging_and_filters() {
     let mut f = fixture();
@@ -537,6 +599,54 @@ fn u64_boundaries_round_trip() {
     assert_eq!(order.len(), ids.len());
     assert!(order.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(order[0], i64::MIN);
+}
+
+#[test]
+fn tampered_rows_are_errors_that_name_the_column() {
+    fn malformed<T>(result: Result<T, Error>, column: &str) {
+        let err = result.err().unwrap();
+        assert!(matches!(err, Error::Malformed(c) if c == column), "{err}");
+    }
+    let mut f = fixture();
+    f.store
+        .store_alert(
+            &alert_event(10, Severity::Low, &[1]),
+            &[file_event(1, b"/a")],
+        )
+        .unwrap();
+    let conn = raw(&f.dir);
+    let list = |f: &Fixture| f.store.list_alerts(&AlertQuery::default());
+
+    conn.execute("UPDATE alerts SET event = 'not json'", [])
+        .unwrap();
+    malformed(list(&f), "alerts.event");
+    malformed(f.store.get_alert(key(10)), "alerts.event");
+    // Valid JSON of an event that is not an alert.
+    let other = serde_json::to_string(&file_event(10, b"/x")).unwrap();
+    conn.execute("UPDATE alerts SET event = ?1", [&other])
+        .unwrap();
+    malformed(list(&f), "alerts.event");
+
+    let alert = serde_json::to_string(&alert_event(10, Severity::Low, &[1])).unwrap();
+    conn.execute("UPDATE alerts SET event = ?1", [&alert])
+        .unwrap();
+    assert_eq!(list(&f).unwrap().len(), 1);
+    // Half an acknowledgement (the schema's CHECK refuses it; whoever
+    // edits the file can switch that off), then an acknowledger that does
+    // not decode.
+    conn.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    conn.execute("UPDATE alerts SET acked_at_ns = 0", [])
+        .unwrap();
+    malformed(list(&f), "alerts.acked_by");
+    conn.execute("UPDATE alerts SET acked_by = '[1]'", [])
+        .unwrap();
+    malformed(list(&f), "alerts.acked_by");
+    conn.execute("UPDATE alerts SET acked_at_ns = NULL, acked_by = NULL", [])
+        .unwrap();
+
+    conn.execute("UPDATE events SET event = '{}'", []).unwrap();
+    malformed(f.store.get_alert(key(10)), "events.event");
 }
 
 #[test]

@@ -43,6 +43,7 @@ regex-automata = { version = "0.4.19", default-features = false, features = ["st
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 log = { version = "0.4.35", default-features = false }
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
+sha2 = { version = "0.11.3", default-features = false }
 
 [workspace.lints.rust]
 # `unsafe` only at FFI and eBPF boundaries (AGENTS.md section 9). A crate that

@@ -31,6 +31,11 @@ What exists (P1.2.1 to P1.2.4):
   (non-blocking `try_send`), `SensorEvent` and `EventStamper` (the
   pipeline adds the ids), `SensorCounters`, `StopSignal`,
   `SensorContext`, `SensorError`. Drop priorities are in `kind.rs`.
+  `SensorEvent::size_estimate` gives the bytes an event keeps alive.
+- `heap.rs`: the size estimate behind it (P1.4.8): inline size plus owned
+  heap, summed per field by a crate-private trait with exhaustive patterns,
+  so a new payload field must be accounted for; shared snapshots counted
+  per event; allocator overhead not included.
 - `response.rs`: the response boundary. `Mode`, `ActionKind`, `Action`
   and its targets, `Actor`, `ActionRequest`, `Guard`, `ActionOutcome`,
   and `ActionExecutor`, which takes only the policy crate's `Approval`
@@ -47,7 +52,8 @@ What exists (P1.2.1 to P1.2.4):
   unknown keys and sections refused, every value validated, checks across
   keys) and `ConfigError` (key path, line, bounded message; never the
   value of a secret key). Value types: `AbsPath`, `SocketPath`,
-  `GroupName`, `QueueCapacity`, `ClientBufferBytes`, `LogLevel`. `NAME`
+  `GroupName`, `QueueCapacity`, `QueueBytes`, `ClientBufferBytes`,
+  `LogLevel`. `NAME`
   is the working name in one place; `CONFIG_PATH` the file. The module
   docs give the conventions for new keys and what a reader of the file
   must check.

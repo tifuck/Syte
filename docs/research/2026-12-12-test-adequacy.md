@@ -1,0 +1,223 @@
+# Test adequacy of common, store and sensor-linux
+
+- Date: 2026-12-12
+- Task: P1.5.2
+- Status: complete
+- Appendix: [2026-12-12-test-adequacy-mutants.md](2026-12-12-test-adequacy-mutants.md)
+  (every missed mutant and its class)
+
+## Question
+
+About 20 tasks were merged in one day, each by a worker that wrote its own
+code and its own tests. The tests pass. Would they fail if the code were
+wrong? The owner asked for this to be checked (2026-12-12) for the merged
+crates `common`, `store` and `sensor-linux`, and for the method to be
+written down so later crates get the same pass before their phase ends.
+
+## Summary
+
+- Mutation testing with cargo-mutants 27.1.0 over every mutant it
+  generates in the three crates (1187), before and after this task:
+
+  | Crate | Mutants | Caught | Missed | Unviable | Timeout | Score | Wall |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | common, before | 620 | 442 | 30 | 136 | 12 | 93.6 % | 270 s |
+  | common, after | 620 | 455 | 18 | 136 | 11 | 96.2 % | 286 s |
+  | store, before | 113 | 81 | 19 | 13 | 0 | 81.0 % | 37 s |
+  | store, after | 113 | 98 | 2 | 13 | 0 | 98.0 % | 31 s |
+  | sensor-linux, before | 454 | 363 | 61 | 30 | 0 | 85.6 % | 71 s |
+  | sensor-linux, after | 454 | 406 | 16 | 30 | 2 | 96.2 % | 152 s |
+
+  Score is caught / (caught + missed). Timeouts are mutants under which a
+  test hung: detected, but not in the score.
+- Of the 110 mutants missed before, 72 were real behaviour no test checked
+  (class a), 20 equivalent (b), 4 unreachable in a unit test (c) and 14
+  display text only (d). After: 0 a, 20 b, 4 c, 12 d. Every class a
+  mutant now has a test that the final run shows catching it.
+- No product bug was found. Every new test passed against the code as it
+  is; the gaps were in the tests, not in the code.
+- `common` was already well tested: wire forms pinned as literal JSON,
+  limits tested at and one past the boundary, exact error variants. The
+  weak spots were `store`'s open path (`SQLITE_OPEN_NOFOLLOW`, side files,
+  error causes, the process key columns) and `sensor-linux`'s walk: 8 of
+  its 22 counters and several read limits were never checked.
+- 29 tests added: common 147 to 152, store 37 to 45, sensor-linux 50 to
+  66. No test was weakened, ignored or removed; no exclusion was added.
+- Mutation testing only checks that tests notice changes to code that
+  exists. It cannot find a missing check, a wrong rule or a wrong
+  specification, and it does not replace integration or privileged tests.
+  None of those exist yet for the agent as a whole.
+
+## Method
+
+Tool: [cargo-mutants](https://mutants.rs/) 27.1.0, MIT
+([crates.io](https://crates.io/crates/cargo-mutants),
+[source](https://github.com/sourcefrog/cargo-mutants)). A developer tool,
+installed with `cargo install --locked` into a throwaway root in the temp
+area; it is not a dependency of any crate, so the ADR-0009 allowlist does
+not apply. It copies the source tree to a scratch directory, applies one
+mutation at a time (replace a function body with a value, swap a binary
+operator, delete a match arm or a `!`, replace a match guard with
+`true` or `false`), builds and runs the crate's tests, and records
+whether a test failed (caught), none did (missed), the mutant did not
+compile (unviable) or the tests hung (timeout)
+([mutation patterns](https://mutants.rs/mutants.html),
+[output files](https://mutants.rs/mutants-out.html),
+[timeouts](https://mutants.rs/timeouts.html)). Functions under
+`#[cfg(test)]` are never mutated. It does not mutate code that derives
+generate (serde), so the derived `deny_unknown_fields` rules and field
+names are covered only by the review below.
+
+Commands (repeatable from [tests/README.md](../../tests/README.md#test-adequacy)):
+
+```sh
+cargo install --locked cargo-mutants --root "$TOOLS"
+export TMPDIR=<scratch dir>    # the per-job tree copies go here
+unset CARGO_TARGET_DIR         # one target dir per copy
+ulimit -v 4194304              # see "Memory" below
+cargo mutants -p antimalware-store -j 4 --no-shuffle --timeout 20 -o "$OUT/store"
+cargo mutants -p antimalware-sensor-linux -j 4 --no-shuffle --timeout 20 -o "$OUT/sensor"
+cargo mutants -p antimalware-common -j 4 --no-shuffle --timeout 20 -o "$OUT/common"
+```
+
+- Every generated mutant of the three crates was tested, before and after;
+  nothing was sampled and nothing excluded. No configuration file is
+  needed: `-o` keeps `mutants.out` out of the tree.
+- `-p` mutates one package and runs only its tests: unit tests, its
+  `tests/` directory and `sensor-linux`'s live `/proc` tests (stable
+  across all runs; they caused no flaky result).
+- Host: 16 cores, shared with other workers (load 15 to 23 during the
+  runs), `/tmp` on tmpfs. The baseline ran with `-j 5` and the automatic
+  timeout (20 s); later runs with `-j 4 --timeout 20`. Wall times vary
+  with the load and with timeouts (each costs 20 s).
+- Memory: some mutants make a test loop while allocating (`LineSplitter::pop`
+  always returning a line feeds an ever-growing `Vec` in a test helper).
+  With several such mutants running at once, one run of `common` was
+  interrupted part-way while they ran, most likely by the host's
+  out-of-memory handling (not confirmed: the kernel log was not readable).
+  Capping each process's address space at 4 GiB (`ulimit -v`) makes such
+  a test die alone; the cap did not change any unviable count.
+- Each missed mutant was classified by reading the code (appendix), as
+  a (missing test), b (equivalent: one sentence says why no input can tell
+  it apart), c (unreachable in a unit test, or defensive) or d (display or
+  debug text). Then a test was written for every class a mutant and the
+  crate re-run until none was left.
+
+## Findings
+
+### Mutation results
+
+Class a mutants, grouped (full list in the appendix):
+
+- **store, opening** (3): `SQLITE_OPEN_NOFOLLOW` could be dropped from the
+  open flags without a test noticing; it guards against a symlink swapped
+  in after `prepare` checked the file. Creation errors other than "exists"
+  (a read-only parent or state directory) were not checked for their path
+  and cause.
+- **store, alerts and errors** (13): the `pid` and `proc_start_ns` columns
+  of `alerts` and `events` were written but never read back by a test;
+  `Error::source` was unchecked.
+- **sensor-linux, walk** (28): `failed`, `mappings_cut`, `fds_cut`,
+  `sockets_cut`, `maps_lines_skipped`, `net_lines_skipped`,
+  `net_tables_cut`, and `files_failed` and `files_denied` for the
+  `/proc/net` tables, were never asserted; `ESRCH` as "process gone" was
+  untested; a cut descriptor listing could report a missing standard
+  stream as closed; `read_bounded` was never tested at its limit.
+- **sensor-linux, parsers and limits** (17): the `maps` line cap never had
+  to apply; a line split over several reader chunks could escape
+  `Lines`' limit; interrupted reads; four read limits (`CMDLINE`,
+  `CGROUP`, `MOUNTINFO` line, `MAPS` line) could shrink without a test
+  failing; the fd generated-name limit was only tested 11 bytes past it;
+  terminal majors above `0xfff`; a socket peer with only an address or
+  only a port; the cgroup v2 line rule.
+- **common** (11): a `LineSplitter` that never frees popped lines (memory
+  per control client grows without bound) passed every test; error key
+  paths inside lists and at the 256-byte cut; bounded error text cut inside
+  a multi-byte character could exceed its limit; `PageSize::get` and
+  `RequestId::get` were never checked beyond trivial values.
+
+The 4 class c mutants are counters for situations a temp-dir tree cannot
+produce: `read_dir` failing mid-listing and more than 4,194,304 processes
+(`walk.rs:183`, `walk.rs:195`). The 20 class b mutants are `|` against
+`^` on disjoint bit fields (14), comparisons that cannot be equal or have
+equal outcomes at equality (4), a serde field-count hint, and one match arm
+that falls through to the same value.
+
+### Review of what the tests assert
+
+Beyond the mutants, the tests of the security-relevant modules were read
+for assertions that cannot fail or check too little.
+
+- `common`: no finding of weight. Round trips are pinned against literal
+  JSON, never against a value built with the code under test; hostile
+  input checks the exact `LineError` or `ParseError`; limits are tested
+  at and one past the boundary (`Ident`, `Cursor`, `PageSize`,
+  `KindFilter`, config size, line length).
+- `sensor-linux` hostile-input tests (`stat_rejects_hostile_input`,
+  `status_rejects_malformed_used_lines`,
+  `cgroup_rejects_forged_and_malformed_lines`, `malformed_lines_are_errors`
+  in `maps.rs`, `malformed_rows_are_errors` in `net.rs`) assert only
+  `is_err()`, not which `Malformed` kind. Fixed for `parse_stat`
+  (`stat_errors_name_what_is_wrong`), where a mutant showed it matters;
+  accepted for the others, whose callers count every kind the same way.
+- `sensor-linux` boundary tests were well past the limit, not at it
+  (`text_the_kernel_never_writes_is_rejected` used 266 bytes for a 255-byte
+  limit; the stat size test used limit + 1 only through a full walk).
+  Fixed (`generated_names_are_limited_to_name_max`,
+  `bounded_reads_flag_only_longer_files`).
+- `store`: `refuses_a_missing_parent` accepted any `Error::Io`; fixed by
+  checking the cause (`errors_say_what_is_wrong_and_keep_their_cause`).
+- Root-dependent tests return early as root and then pass without testing
+  anything: `unreadable_files_are_counted_not_fatal`,
+  `unreadable_standard_streams_are_counted`, the denied part of
+  `net_table_problems_are_counted` and `creation_errors_keep_their_path_and_cause`.
+  If CI runs tests as root they test nothing; the mutants they kill
+  (`open.rs:48`, `open.rs:67`, `walk.rs:285`) would survive there.
+
+Behaviour with no test that mutation cannot see (missing code would have
+no mutant), compared with the module docs:
+
+- `store` decoding of damaged or tampered rows (`Error::Malformed` for
+  `alerts.event`, `alerts.acked_by`, `events.event`): documented, never
+  tested. Added `tampered_rows_are_errors_that_name_the_column` (it also
+  bypasses the schema's `CHECK` as someone editing the file could); a
+  manual mutation of each decode check makes it fail.
+- `store` atomicity of `acknowledge_alert`: only `store_alert` was tested
+  for rollback. Added `a_failed_audit_write_leaves_the_alert_unacknowledged`.
+- `store` side files: a symlinked `-wal`, `-shm` or `-journal` and a
+  wider `-journal` were documented refusals with no test. Added.
+- `store` opening follows a symlink for the state directory itself
+  (`fs::metadata`); only the files are checked with `symlink_metadata`.
+  The docs do not promise otherwise and the target must still be owned by
+  the effective uid with mode `0700`; noted, not changed.
+
+### Bugs
+
+None. No product code was changed.
+
+## Implications
+
+- The same pass for `engine` and `agent` is P1.5.3. Run it on the full
+  crate, classify every missed mutant in a table like the appendix, and
+  write the tests before the phase ends; use the memory cap.
+- New code should come with tests that assert values: counters by exact
+  number, errors by variant, limits at and one past the boundary. Most
+  class a mutants here were counters and limits that a test exercised
+  without asserting.
+- CI (proposal only; the workflow is not changed here): a full run of the
+  three crates took about 8 minutes of wall time with 4 to 5 jobs on 16
+  shared cores, so roughly 20 to 30 minutes on a 4-core runner; too slow
+  for every pull request. Options: a weekly job over all crates that fails
+  on a new missed mutant not in a checked-in list, and `--in-diff` on
+  pull requests to test only mutants in changed code
+  ([in-diff](https://mutants.rs/in-diff.html)), which costs minutes. Either
+  needs the memory cap.
+
+## Follow-up
+
+- P1.5.3: the same pass for `crates/engine` and `crates/agent`.
+- Owner decision: whether CI gets a mutation job (above), and whether
+  tests that skip as root should fail or print a notice instead of passing.
+- Raw reports (baseline and final `missed.txt`, `caught.txt`,
+  `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
+  worker's temp area, not in the repository.

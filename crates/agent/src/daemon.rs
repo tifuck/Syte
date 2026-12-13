@@ -357,11 +357,13 @@ fn run_pipeline(
     let consumer =
         Observed::new(CountingConsumer::new()).with(Box::new(EventTap::new(Arc::clone(&hub))));
     let capacity = config.pipeline().queue_capacity.get();
+    let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
     let sensors = sensors(config);
     let sensor_count = sensors.len();
-    let pipeline = Pipeline::start(
+    let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
+        usize::try_from(queue_bytes).unwrap_or(usize::MAX),
         sensors,
         EventStamper::new(boot_id, host_id),
         Box::new(consumer),
@@ -397,7 +399,7 @@ fn run_pipeline(
     });
     log::info!(
         "{READY}: version {}, host id {host_id}, boot id {boot_id}, {sensor_count} sensors, \
-         queue capacity {capacity}",
+         queue capacity {capacity}, queue bytes {queue_bytes}",
         env!("CARGO_PKG_VERSION")
     );
 

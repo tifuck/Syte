@@ -21,7 +21,8 @@ docs state its rules.
 
 A library plus a thin binary, so the pipeline is unit-tested:
 
-- `queue`: the bounded priority queue, drop policy, counters, health.
+- `queue`: the bounded priority queue (events and bytes), drop policy,
+  counters, health, memory bound.
 - `runner`: sensor threads, stop deadline, failure recording,
   `MAX_POLL_TIMEOUT` for sensor authors.
 - `stage`: the consumer thread, stamping, the `Consumer` trait,

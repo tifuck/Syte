@@ -249,6 +249,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_peer_needs_only_an_address_or_a_port() {
+        let record = |remote: &str, protocol| {
+            parse_net_line(row("192.0.2.1:53", remote, 7, 9).as_bytes(), false)
+                .unwrap()
+                .record(ProcessKey::new(1, 2), protocol)
+        };
+        for remote in ["198.51.100.7:0", "0.0.0.0:53"] {
+            let udp = record(remote, Protocol::Udp);
+            assert_eq!(udp.connection.remote, Some(remote.parse().unwrap()));
+            assert!(!udp.listening, "{remote}");
+        }
+        // A TCP socket in another state than LISTEN never listens, peer or
+        // not (7 is TCP_CLOSE: bound, not connected).
+        let tcp = record("0.0.0.0:0", Protocol::Tcp);
+        assert_eq!(tcp.connection.remote, None);
+        assert!(!tcp.listening);
+    }
+
+    #[test]
     fn little_endian_kernel_text_decodes() {
         if cfg!(target_endian = "little") {
             let line = b"   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000000000000000 100 0 0 10 0";

@@ -740,13 +740,15 @@ fn cgroup2_root(proc_root: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use antimalware_common::Fileless;
+    use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES, PATH_MAX_BYTES};
 
     use super::*;
     use crate::procfs::NS_PER_TICK;
     use crate::procfs::fixture::{ProcTree, is_root, stat_line};
+    use crate::procfs::limits::MAPPINGS_MAX;
 
     fn record(snapshot: &Snapshot, pid: u32) -> &ProcessRecord {
         snapshot
@@ -1128,5 +1130,157 @@ mod tests {
     #[test]
     fn a_missing_proc_root_is_an_error() {
         assert!(walk(Path::new("/nonexistent/proc")).is_err());
+    }
+
+    #[test]
+    fn bounded_reads_flag_only_longer_files() {
+        let tree = ProcTree::new();
+        let file = tree.root.join("bounded");
+        for (len, cut) in [(0, false), (9, false), (10, false), (11, true), (100, true)] {
+            fs::write(&file, vec![b'x'; len]).unwrap();
+            let (bytes, was_cut) = read_bounded(&file, 10).unwrap();
+            assert_eq!((bytes.len(), was_cut), (len.min(10), cut), "{len}");
+        }
+    }
+
+    #[test]
+    fn failures_are_classified_by_errno() {
+        // ENOENT, ESRCH; EPERM, EACCES; EIO, ELOOP.
+        for errno in [2, 3] {
+            let e = io::Error::from_raw_os_error(errno);
+            assert!(matches!(failure(&e), Failure::Gone), "{errno}");
+        }
+        for errno in [1, 13] {
+            let e = io::Error::from_raw_os_error(errno);
+            assert!(matches!(failure(&e), Failure::Denied), "{errno}");
+        }
+        for errno in [5, 40] {
+            let e = io::Error::from_raw_os_error(errno);
+            assert!(matches!(failure(&e), Failure::Other), "{errno}");
+        }
+    }
+
+    #[test]
+    fn content_at_the_read_limits_is_complete() {
+        let tree = ProcTree::new();
+        // A command line of exactly CMDLINE_MAX_BYTES: the most an Argv
+        // keeps, each argument with its NUL.
+        let full = tree.process(100, 0, 5);
+        let mut cmdline = Vec::new();
+        for _ in 0..ARGV_MAX_ARGS {
+            cmdline.extend(std::iter::repeat_n(b'a', ARGV_MAX_BYTES / ARGV_MAX_ARGS));
+            cmdline.push(0);
+        }
+        assert_eq!(cmdline.len(), CMDLINE_MAX_BYTES);
+        fs::write(full.join("cmdline"), &cmdline).unwrap();
+        // A hybrid host's cgroup file: v1 lines with long paths before the
+        // v2 line, longer than one path in total.
+        let hybrid = tree.process(101, 0, 5);
+        let long = "a".repeat(PATH_MAX_BYTES - 1);
+        let cgroup = format!("2:name=x:/{long}\n1:name=y:/{long}\n0::/\n");
+        assert!(cgroup.len() > 2 * PATH_MAX_BYTES && cgroup.len() <= CGROUP_MAX_BYTES);
+        fs::write(hybrid.join("cgroup"), cgroup).unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        let full = record(&snapshot, 100);
+        assert_eq!(full.exec.argv.args().len(), ARGV_MAX_ARGS);
+        assert!(!full.exec.argv.is_truncated());
+        let root_ino = fs::metadata(tree.root.join("cgroup")).unwrap().ino();
+        assert_eq!(record(&snapshot, 101).snapshot.cgroup_id, Some(root_ino));
+        assert_eq!(snapshot.counters.files_malformed, 0);
+    }
+
+    #[test]
+    fn other_failures_and_cut_mappings_are_counted() {
+        let tree = ProcTree::new();
+        // A `stat` that opens but cannot be read (a directory): neither
+        // gone nor denied.
+        let odd = tree.process(110, 0, 5);
+        fs::remove_file(odd.join("stat")).unwrap();
+        fs::create_dir(odd.join("stat")).unwrap();
+        // An `exe` that is not a link: readlink fails with EINVAL.
+        let plain = tree.process(111, 0, 5);
+        fs::write(plain.join("exe"), b"x").unwrap();
+        // A malformed `maps` line and more distinct executable mappings
+        // than are kept.
+        let mapped = tree.process(112, 0, 5);
+        let mut maps = String::from("garbage\n");
+        for i in 0..=MAPPINGS_MAX {
+            maps.push_str(&format!("1000-2000 r-xp 00000000 08:01 {i} /lib/l{i}.so\n"));
+        }
+        fs::write(mapped.join("maps"), maps).unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        let c = snapshot.counters;
+        assert_eq!((c.seen, c.read, c.failed), (3, 2, 1), "{c:?}");
+        assert_eq!((c.files_failed, c.files_denied), (1, 0), "{c:?}");
+        assert_eq!(record(&snapshot, 111).snapshot.exe, None);
+        let mapped = record(&snapshot, 112);
+        assert_eq!(mapped.mappings.len(), MAPPINGS_MAX);
+        assert!(mapped.mappings_truncated);
+        assert!(!record(&snapshot, 111).mappings_truncated);
+        assert_eq!((c.maps_lines_skipped, c.mappings_cut), (1, 1), "{c:?}");
+    }
+
+    #[test]
+    fn net_table_problems_are_counted() {
+        let tree = ProcTree::new();
+        with_fds(&tree, 120, &[("3", Path::new("socket:[777]"))]);
+        let net = tree.root.join("net");
+        fs::create_dir_all(&net).unwrap();
+        let listen = crate::procfs::net::tests::addr_field("127.0.0.1:8080".parse().unwrap());
+        // tcp: a malformed row next to the socket's row.
+        fs::write(
+            net.join("tcp"),
+            format!("  sl  local_address\n garbage\n   0: {listen} 00000000:0000 0A 0:0 0:0 0 0 0 777 1\n"),
+        )
+        .unwrap();
+        // tcp6: a link loop, neither gone nor denied.
+        symlink("tcp6", net.join("tcp6")).unwrap();
+        // udp: a directory, which opens but cannot be read.
+        fs::create_dir(net.join("udp")).unwrap();
+        // udp6: not readable (unless root).
+        fs::write(net.join("udp6"), b"  sl\n").unwrap();
+        fs::set_permissions(net.join("udp6"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        let c = snapshot.counters;
+        assert_eq!(snapshot.sockets.len(), 1);
+        assert_eq!(snapshot.sockets[0].inode, 777);
+        assert_eq!(
+            (c.net_lines_skipped, c.net_tables_cut, c.files_failed),
+            (1, 1, 1),
+            "{c:?}"
+        );
+        assert_eq!(c.files_denied, u64::from(!is_root()), "{c:?}");
+    }
+
+    #[test]
+    fn descriptor_and_socket_caps_are_counted() {
+        let tree = ProcTree::new();
+        // More distinct sockets than are kept, and no descriptor 2: the
+        // listing was cut, so a descriptor not seen is not known closed.
+        let many = with_fds(
+            &tree,
+            130,
+            &[("0", Path::new("pipe:[1]")), ("1", Path::new("pipe:[1]"))],
+        );
+        for i in 0..=SOCKETS_MAX {
+            let target = format!("socket:[{}]", i + 1);
+            tree.link(&many.join("fd"), &(i + 3).to_string(), Path::new(&target));
+        }
+        // More descriptors than are looked at, none of them 0, 1 or 2.
+        let fds = with_fds(&tree, 131, &[]);
+        for i in 0..=FDS_MAX {
+            tree.link(&fds.join("fd"), &(i + 3).to_string(), Path::new("pipe:[2]"));
+        }
+
+        let snapshot = walk(&tree.root).unwrap();
+        let c = snapshot.counters;
+        assert_eq!((c.sockets_cut, c.fds_cut), (1, 1), "{c:?}");
+        assert_eq!(record(&snapshot, 130).exec.stdio, None);
+        assert_eq!(record(&snapshot, 131).exec.stdio, None);
+        assert_eq!((c.stdio_unknown, c.stdio_closed), (2, 0), "{c:?}");
+        assert_eq!(c.sockets_unmatched, u64::try_from(SOCKETS_MAX).unwrap());
     }
 }

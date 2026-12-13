@@ -742,6 +742,18 @@ pub(crate) mod tests {
         assert_eq!(pop_all(&mut s), [ok("{}")]);
     }
 
+    #[test]
+    fn splitter_memory_stays_bounded_with_many_short_lines() {
+        let mut s = LineSplitter::new(16);
+        for i in 0..1000 {
+            s.push(b"abc\nde");
+            s.push(b"f\n");
+            assert_eq!(pop_all(&mut s), [ok("abc"), ok("def")], "{i}");
+            // Popped lines are dropped at the next push.
+            assert!(s.buf.len() <= 16 + 1 + 6, "{i}: {}", s.buf.len());
+        }
+    }
+
     fn skipped(id: Option<RequestId>, reason: SkipReason) -> Result<Decoded<Event>, LineError> {
         Ok(Decoded::Skipped(Skipped { id, reason }))
     }

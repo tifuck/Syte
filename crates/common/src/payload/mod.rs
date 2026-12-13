@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::heap::HeapSize;
 use crate::limits::OTHER_NAME_MAX_BYTES;
 use crate::{Envelope, EventKind, ParseError, Payload};
 
@@ -49,6 +50,15 @@ macro_rules! open_enum {
         impl ::std::fmt::Display for $name {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(self.as_str())
+            }
+        }
+
+        impl $crate::heap::HeapSize for $name {
+            fn heap_size(&self) -> usize {
+                match self {
+                    Self::Other(other) => $crate::heap::HeapSize::heap_size(other),
+                    _ => 0,
+                }
             }
         }
 
@@ -195,6 +205,14 @@ macro_rules! payloads {
                 }
             }
         }
+
+        impl HeapSize for EventPayload {
+            fn heap_size(&self) -> usize {
+                match self {
+                    $(Self::$variant(payload) => payload.heap_size(),)+
+                }
+            }
+        }
     };
 }
 
@@ -306,6 +324,13 @@ impl OtherName {
     /// The name.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl HeapSize for OtherName {
+    fn heap_size(&self) -> usize {
+        // A boxed `str` of exactly the name.
+        self.0.len()
     }
 }
 

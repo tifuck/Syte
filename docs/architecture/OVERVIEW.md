@@ -334,13 +334,18 @@ boundary; its crate docs have the details.
 
 - **Bounded queues:** on overflow, drop the oldest low-priority events first
   (never alerts), count drops per sensor, raise a health alert. The
-  pipeline (P1.4.2) has one queue for all sensors, `pipeline.queue_capacity`
-  events, a FIFO ring per priority class under one lock, so send, evict and
-  take are O(1). A sensor's send never waits for space. When the queue is
-  full, an event of priority `p` evicts the oldest event of the lowest
+  pipeline (P1.4.2) has one queue for all sensors, at most
+  `pipeline.queue_capacity` events and `pipeline.queue_bytes` bytes of
+  their size estimates (P1.4.8), a FIFO ring per priority class under one
+  lock, so send, evict and take are O(1) (O(1) per evicted event). A
+  sensor's send never waits for space. While an event of priority `p`
+  does not fit either bound, it evicts the oldest event of the lowest
   class `q` present if `q < p`, or if `q == p` and `p` is not alert
   (tie rule: a flood of one class keeps its newest); otherwise it is
-  refused and the sensor counts it as dropped. Alerts are never evicted.
+  refused and the sensor counts it as dropped. The queue first checks that
+  evicting all it may would make room, so it never evicts for an event it
+  then refuses (an event larger than the budget is refused at once).
+  Alerts are never evicted.
 - **Order and stamping:** the consumer takes events in arrival order, not
   by priority, so causal order within a sensor (fork, exec, exit) holds for
   the process tree; priority decides what is lost, not what is late. The
@@ -354,13 +359,26 @@ boundary; its crate docs have the details.
   evicted. Pipeline counters: `queue.capacity`, `queue.length`,
   `queue.high_water`, `queue.accepted`, `queue.refused`,
   `queue.evicted`, `queue.consumed`, `queue.losing`,
+  `queue.bytes_budget`, `queue.bytes`, `queue.bytes_high_water`,
+  `queue.bytes_accepted`, `queue.bytes_evicted`, `queue.bytes_consumed`,
+  `queue.bytes_full` (sends that found the byte budget exceeded),
   `consumer.unstamped`, `consumer.failed`. A loss marks the queue as
   losing for 10 s and writes a warning at most every 10 s; the alert model
   (P3.2.1) turns it into a health alert.
-- **Memory:** the bound counts events. About 1 KiB per typical event, so
-  the default queue holds about 16 MiB; a queue of maximal events (full
-  command lines, paths) can exceed the budget, so a byte bound is still to
-  add.
+- **Memory:** each event is charged its size estimate (inline size plus
+  owned heap, a shared process snapshot counted per event, allocator
+  overhead not included; `SensorEvent::size_estimate`). Typical events are
+  estimated at 0.7 to 1.2 KiB, so with the defaults (16384 events, 24 MiB)
+  the count bound binds first and the byte bound only under floods of
+  large events (about 650 maximal exec events of 38 KiB). Ring slots are
+  pointers, at most 64 bytes per event of capacity. Guaranteed: estimated
+  bytes at most `queue_bytes`, plus 24 bytes of header per queued event,
+  plus the slots; measured allocator overhead 1.25 times for maximal exec
+  events and 2.1 times for the worst shape (many one-byte arguments). At
+  the defaults the worst case is about 52 MiB, a third of the 150 MB
+  budget (before the byte bound a maximal-event flood took 602 MiB); at
+  the maximum of both keys about 560 MiB, the operator's choice. Details
+  in the queue module docs.
 - **Filter in the kernel first:** eBPF maps hold watched paths, ignored
   processes and sampled kinds; clean files carry fanotify ignore marks that
   the kernel clears on modification (P2.1.6).

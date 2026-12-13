@@ -2,7 +2,9 @@ use std::sync::Barrier;
 use std::sync::mpsc;
 use std::thread;
 
-use antimalware_common::{SensorContext, SensorCounters, StopSignal};
+use antimalware_common::{
+    PathText, ProcessKey, ProcessRef, ProcessSnapshot, SensorContext, SensorCounters, StopSignal,
+};
 
 use super::*;
 use crate::test_support::{event, tag};
@@ -18,6 +20,32 @@ fn queue(capacity: usize) -> Queue {
 
 fn send(q: &Queue, priority: Priority, n: u32) -> Result<(), SendError> {
     q.try_send(0, event(priority, n))
+}
+
+/// The size estimate of an event made by [`event`].
+fn size(priority: Priority) -> u64 {
+    to_u64(event(priority, 0).size_estimate())
+}
+
+/// An event of `priority` carrying `n` whose process snapshot holds a
+/// path of `pad` bytes (at most 4096), so its size grows by `pad`.
+fn padded(priority: Priority, n: u32, pad: usize) -> SensorEvent {
+    let snapshot = ProcessSnapshot {
+        exe: Some(PathText::from_bytes(&vec![b'p'; pad])),
+        ..ProcessSnapshot::default()
+    };
+    SensorEvent {
+        proc: Some(ProcessRef::with_snapshot(
+            ProcessKey::new(1, 1),
+            Arc::new(snapshot),
+        )),
+        ..event(priority, n)
+    }
+}
+
+/// The size estimate of a [`padded`] event.
+fn padded_size(priority: Priority, pad: usize) -> usize {
+    padded(priority, 0, pad).size_estimate()
 }
 
 /// Pops everything queued, as (priority, number).
@@ -142,6 +170,7 @@ fn counters_follow_every_operation() {
     );
     assert!(snap.losing);
     assert_eq!(snap.accepted, snap.consumed + snap.evicted + 3);
+    let (sl, sn) = (size(L), size(N));
     let names: Vec<(String, u64)> = snap
         .counters()
         .into_iter()
@@ -158,7 +187,21 @@ fn counters_follow_every_operation() {
             ("queue.evicted".to_owned(), 1),
             ("queue.consumed".to_owned(), 1),
             ("queue.losing".to_owned(), 1),
+            ("queue.bytes_budget".to_owned(), 24 << 20),
+            ("queue.bytes".to_owned(), 3 * sn),
+            (
+                "queue.bytes_high_water".to_owned(),
+                (sl + 2 * sn).max(3 * sn)
+            ),
+            ("queue.bytes_accepted".to_owned(), 2 * sl + 3 * sn),
+            ("queue.bytes_evicted".to_owned(), sl),
+            ("queue.bytes_consumed".to_owned(), sl),
+            ("queue.bytes_full".to_owned(), 0),
         ]
+    );
+    assert_eq!(
+        snap.bytes_accepted,
+        snap.bytes_consumed + snap.bytes_evicted + to_u64(snap.bytes)
     );
 }
 
@@ -221,34 +264,276 @@ fn sinks_exist_only_for_known_sources() {
     assert_eq!(Queue::new(0, 0).capacity(), 1);
 }
 
+/// A queue for 100 events and `budget` bytes, from two sensors.
+fn bytes_queue(budget: usize) -> Queue {
+    Queue::with_budget(100, budget, 2)
+}
+
+/// Checks that every accepted event and byte is consumed, evicted or
+/// queued.
+fn assert_conserved(q: &Queue) {
+    let s = q.snapshot();
+    assert_eq!(s.accepted, s.consumed + s.evicted + to_u64(s.length));
+    assert_eq!(
+        s.bytes_accepted,
+        s.bytes_consumed + s.bytes_evicted + to_u64(s.bytes)
+    );
+}
+
+#[test]
+fn the_budget_has_a_default_and_a_floor() {
+    assert_eq!(default_budget(), 24 << 20);
+    assert_eq!(Queue::new(8, 0).budget(), 24 << 20);
+    assert_eq!(Queue::with_budget(8, 5000, 0).budget(), 5000);
+    assert_eq!(Queue::with_budget(8, 0, 0).budget(), 1);
+    let q = Arc::new(Queue::with_budget(0, 5000, 3));
+    assert_eq!(q.capacity(), 1);
+    assert!(q.sink(2).is_some() && q.sink(3).is_none());
+    assert_eq!(q.snapshot().budget, 5000);
+}
+
+#[test]
+fn an_event_that_fits_exactly_is_accepted_and_one_byte_more_is_not() {
+    let s = padded_size(L, 100);
+    assert_eq!(padded_size(L, 101), s + 1);
+    let q = bytes_queue(2 * s + 1);
+    q.try_send(0, padded(L, 0, 100)).unwrap();
+    q.try_send(1, padded(L, 1, 101)).unwrap();
+    let snap = q.snapshot();
+    assert_eq!(
+        (
+            snap.bytes,
+            snap.evicted,
+            snap.bytes_full,
+            snap.bytes_high_water
+        ),
+        (2 * s + 1, 0, 0, 2 * s + 1)
+    );
+
+    // One byte short: the tie rule evicts the oldest of the class.
+    let q = bytes_queue(2 * s);
+    q.try_send(0, padded(L, 0, 100)).unwrap();
+    q.try_send(1, padded(L, 1, 101)).unwrap();
+    let snap = q.snapshot();
+    assert_eq!(
+        (snap.bytes, snap.length, snap.evicted, snap.refused),
+        (s + 1, 1, 1, 0)
+    );
+    assert_eq!((snap.bytes_full, snap.bytes_evicted), (1, to_u64(s)));
+    assert_eq!(snap.evicted_by_source, [1, 0]);
+    assert_eq!(drain(&q), [(L, 1)]);
+    assert_eq!(q.snapshot().bytes, 0);
+    assert_conserved(&q);
+}
+
+#[test]
+fn an_event_larger_than_the_budget_is_refused_and_evicts_nothing() {
+    let budget = padded_size(H, 4000);
+    let q = bytes_queue(budget);
+    q.try_send(0, padded(H, 9, 4000)).unwrap();
+    assert_eq!(drain(&q), [(H, 9)], "the whole budget on an empty queue");
+    q.try_send(0, padded(L, 0, 0)).unwrap();
+    q.try_send(1, padded(L, 1, 0)).unwrap();
+    assert_eq!(q.try_send(0, padded(H, 2, 4001)), Err(SendError::Full));
+    let snap = q.snapshot();
+    assert_eq!(
+        (snap.refused, snap.evicted, snap.bytes_full, snap.length),
+        (1, 0, 1, 2)
+    );
+    assert!(snap.losing);
+    assert_eq!(drain(&q), [(L, 0), (L, 1)]);
+    assert_conserved(&q);
+}
+
+#[test]
+fn eviction_for_bytes_takes_as_many_events_as_needed() {
+    let small = padded_size(L, 0);
+    let big = padded_size(N, 2000);
+    let k = big.div_ceil(small);
+    assert!((2..6).contains(&k), "{k}");
+    let q = bytes_queue(6 * small);
+    for n in 0..6_u32 {
+        q.try_send(usize::try_from(n % 2).unwrap(), padded(L, n, 0))
+            .unwrap();
+    }
+    q.try_send(0, padded(N, 6, 2000)).unwrap();
+    let snap = q.snapshot();
+    assert_eq!(
+        (snap.evicted, snap.refused, snap.bytes_full),
+        (to_u64(k), 0, 1)
+    );
+    assert_eq!(
+        snap.evicted_by_source,
+        [to_u64(k.div_ceil(2)), to_u64(k / 2)]
+    );
+    assert_eq!(snap.bytes_evicted, to_u64(k * small));
+    assert_eq!(snap.bytes, (6 - k) * small + big);
+    let left: Vec<_> = (u32::try_from(k).unwrap()..6).map(|n| (L, n)).collect();
+    assert_eq!(drain(&q), [left, vec![(N, 6)]].concat());
+    assert_conserved(&q);
+}
+
+#[test]
+fn eviction_for_bytes_keeps_the_policy_and_arrival_order() {
+    let small = padded_size(L, 0);
+    assert_eq!(padded_size(H, 0), small);
+    assert_eq!(padded_size(N, 1), small + 1);
+    let q = bytes_queue(3 * small);
+    q.try_send(0, padded(L, 0, 0)).unwrap();
+    q.try_send(1, padded(H, 1, 0)).unwrap();
+    q.try_send(1, padded(L, 2, 0)).unwrap();
+    // Needs two events' room: both low events go, the high one stays.
+    q.try_send(0, padded(N, 3, 1)).unwrap();
+    let snap = q.snapshot();
+    assert_eq!(
+        (snap.evicted, snap.evicted_by_source.clone()),
+        (2, vec![1, 1])
+    );
+    assert_eq!(drain(&q), [(H, 1), (N, 3)]);
+
+    // Room only by evicting the high event too: refused, nothing evicted.
+    let q = bytes_queue(2 * small);
+    q.try_send(0, padded(L, 0, 0)).unwrap();
+    q.try_send(0, padded(H, 1, 0)).unwrap();
+    assert_eq!(q.try_send(0, padded(N, 2, 1)), Err(SendError::Full));
+    let snap = q.snapshot();
+    assert_eq!((snap.evicted, snap.refused, snap.bytes_full), (0, 1, 1));
+    assert_eq!(drain(&q), [(L, 0), (H, 1)]);
+    assert_conserved(&q);
+}
+
+#[test]
+fn alerts_are_never_evicted_for_bytes() {
+    let small = padded_size(L, 0);
+    let alert = padded_size(A, 0);
+    assert!(small < alert);
+    let q = bytes_queue(3 * alert);
+    for n in 0..3 {
+        q.try_send(0, padded(A, n, 0)).unwrap();
+    }
+    assert_eq!(q.try_send(0, padded(A, 3, 0)), Err(SendError::Full));
+    assert_eq!(q.try_send(0, padded(H, 4, 0)), Err(SendError::Full));
+    let snap = q.snapshot();
+    assert_eq!((snap.refused, snap.evicted, snap.bytes_full), (2, 0, 2));
+    assert_eq!(drain(&q), [(A, 0), (A, 1), (A, 2)]);
+
+    // A low event among alerts makes room for another alert.
+    q.try_send(1, padded(L, 10, 0)).unwrap();
+    q.try_send(0, padded(A, 11, 0)).unwrap();
+    q.try_send(0, padded(A, 12, 0)).unwrap();
+    q.try_send(0, padded(A, 13, 0)).unwrap();
+    assert_eq!(q.snapshot().evicted_by_source, [0, 1]);
+    assert_eq!(drain(&q), [(A, 11), (A, 12), (A, 13)]);
+    assert_conserved(&q);
+}
+
+#[test]
+fn both_bounds_hold_and_either_can_bind_first() {
+    // Small events: the count bound binds.
+    let q = Queue::with_budget(3, 1 << 20, 2);
+    for n in 0..4 {
+        send(&q, L, n).unwrap();
+    }
+    let snap = q.snapshot();
+    assert_eq!((snap.length, snap.evicted, snap.bytes_full), (3, 1, 0));
+    assert_eq!(snap.bytes, 3 * event(L, 0).size_estimate());
+
+    // Large events: the byte bound binds.
+    let big = padded_size(N, 4000);
+    let q = Queue::with_budget(100, 2 * big, 2);
+    for n in 0..3 {
+        q.try_send(0, padded(N, n, 4000)).unwrap();
+    }
+    let snap = q.snapshot();
+    assert_eq!((snap.length, snap.evicted, snap.bytes_full), (2, 1, 1));
+    assert_eq!(snap.bytes, 2 * big);
+    assert_eq!(drain(&q), [(N, 1), (N, 2)]);
+    assert_eq!(q.snapshot().bytes, 0);
+    assert_conserved(&q);
+}
+
+#[test]
+fn ring_storage_stays_near_the_capacity_after_bursts() {
+    for capacity in [1024, 10_000] {
+        let q = Queue::with_budget(capacity, 1 << 30, 2);
+        // Each class in turn fills the queue and evicts the one before.
+        for p in [L, N, H, A] {
+            for n in 0..u32::try_from(capacity).unwrap() {
+                send(&q, p, n).unwrap();
+            }
+        }
+        let snap = q.snapshot();
+        assert_eq!(
+            (snap.length, snap.evicted),
+            (capacity, 3 * to_u64(capacity))
+        );
+        let slot_bytes = q.slots() * size_of::<Box<Entry>>();
+        assert!(
+            slot_bytes <= CLASSES * 2 * capacity * size_of::<usize>(),
+            "{capacity}: {slot_bytes}"
+        );
+        if capacity > SHRINK_ABOVE {
+            // Emptied rings gave their slots back.
+            assert!(
+                q.slots() <= 3 * SHRINK_ABOVE + 2 * capacity,
+                "{}",
+                q.slots()
+            );
+        }
+        drain(&q);
+        assert!(q.slots() <= CLASSES * SHRINK_ABOVE.max(2 * capacity));
+    }
+}
+
+/// A queued event in the model: priority, number, source and size.
+type Item = (Priority, u32, usize, usize);
+
 /// The drop policy written as plainly as possible, for comparison.
 struct Model {
     capacity: usize,
-    items: Vec<(Priority, u32, usize)>,
+    budget: usize,
+    items: Vec<Item>,
     evicted: [u64; 2],
 }
 
 impl Model {
-    fn send(&mut self, p: Priority, n: u32, source: usize) -> Result<(), SendError> {
-        if self.items.len() == self.capacity {
-            let lowest = self.items.iter().map(|i| i.0).min().unwrap();
-            if lowest < p || (lowest == p && p != A) {
+    fn fits(&self, items: &[Item], size: usize) -> bool {
+        items.len() < self.capacity
+            && items.iter().map(|i| i.3).sum::<usize>() + size <= self.budget
+    }
+
+    fn send(&mut self, p: Priority, n: u32, source: usize, size: usize) -> Result<(), SendError> {
+        if !self.fits(&self.items, size) {
+            let allowed = |q: Priority| q < p || (q == p && p != A);
+            let kept: Vec<Item> = self
+                .items
+                .iter()
+                .filter(|i| !allowed(i.0))
+                .copied()
+                .collect();
+            if !self.fits(&kept, size) {
+                return Err(SendError::Full);
+            }
+            while !self.fits(&self.items, size) {
+                let lowest = self.items.iter().map(|i| i.0).min().unwrap();
                 let at = self.items.iter().position(|i| i.0 == lowest).unwrap();
                 let victim = self.items.remove(at);
                 self.evicted[victim.2] += 1;
-            } else {
-                return Err(SendError::Full);
             }
         }
-        self.items.push((p, n, source));
+        self.items.push((p, n, source, size));
         Ok(())
     }
 
     fn pop(&mut self) -> Option<(usize, (Priority, u32))> {
         (!self.items.is_empty()).then(|| {
-            let (p, n, s) = self.items.remove(0);
+            let (p, n, s, _) = self.items.remove(0);
             (s, (p, n))
         })
+    }
+
+    fn bytes(&self) -> usize {
+        self.items.iter().map(|i| i.3).sum()
     }
 }
 
@@ -261,10 +546,21 @@ fn the_queue_matches_a_reference_model() {
         seed ^= seed << 17;
         seed
     };
-    for capacity in [1, 2, 3, 8] {
-        let q = queue(capacity);
+    let small = padded_size(L, 0);
+    let budgets = [
+        (1, 1 << 20),
+        (2, 1 << 20),
+        (3, 1 << 20),
+        (8, 1 << 20),
+        (8, 3 * small),
+        (50, 5 * small),
+        (50, 20 * small),
+    ];
+    for (capacity, budget) in budgets {
+        let q = Queue::with_budget(capacity, budget, 2);
         let mut model = Model {
             capacity,
+            budget,
             items: Vec::new(),
             evicted: [0; 2],
         };
@@ -277,12 +573,18 @@ fn the_queue_matches_a_reference_model() {
             } else {
                 let p = [L, L, L, N, N, N, H, A][usize::try_from((r >> 8) % 8).unwrap()];
                 let source = usize::try_from((r >> 16) % 2).unwrap();
-                let got = q.try_send(source, event(p, n));
-                assert_eq!(got, model.send(p, n, source), "send {n} {p:?}");
+                let pad = [0, 0, 0, 1, 500, 2000, 4096][usize::try_from((r >> 24) % 7).unwrap()];
+                let e = padded(p, n, pad);
+                let size = e.size_estimate();
+                let got = q.try_send(source, e);
+                assert_eq!(got, model.send(p, n, source, size), "send {n} {p:?} {size}");
             }
             assert_eq!(q.len(), model.items.len());
+            assert_eq!(q.snapshot().bytes, model.bytes());
+            assert!(q.snapshot().bytes <= budget);
         }
         assert_eq!(q.snapshot().evicted_by_source, model.evicted);
+        assert_conserved(&q);
     }
 }
 
@@ -397,5 +699,233 @@ fn a_stalled_consumer_never_blocks_senders() {
     assert!(
         left.iter().all(|&(p, _)| p >= N),
         "low events were evicted first"
+    );
+}
+
+/// An exec event: `args` arguments of `arg_len` bytes and, when `full`,
+/// every other text of the event and its snapshot at its limit.
+fn exec(n: u32, args: usize, arg_len: usize, full: bool) -> SensorEvent {
+    use antimalware_common::limits::{ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES};
+    use antimalware_common::{Argv, Container, EnvText, EventPayload, Exec, ExecEnv, NameText};
+    let text = |full_len: usize, short: &str| {
+        if full {
+            vec![b'x'; full_len]
+        } else {
+            short.as_bytes().to_vec()
+        }
+    };
+    let env = || Some(EnvText::from_bytes(&vec![b'e'; ENV_MAX_BYTES]));
+    let snapshot = ProcessSnapshot {
+        name: Some(NameText::from_bytes(&text(NAME_MAX_BYTES, "sh"))),
+        exe: Some(PathText::from_bytes(&text(PATH_MAX_BYTES, "/usr/bin/sh"))),
+        tty: Some(NameText::from_bytes(&text(NAME_MAX_BYTES, "pts/0"))),
+        container: full.then(|| Container {
+            id: NameText::from_bytes(&text(NAME_MAX_BYTES, "")),
+            runtime: Some(NameText::from_bytes(&text(NAME_MAX_BYTES, ""))),
+        }),
+        ..ProcessSnapshot::default()
+    };
+    let exec = Exec {
+        argv: Argv::from_args(vec![vec![b'a'; arg_len]; args]),
+        cwd: Some(PathText::from_bytes(&text(PATH_MAX_BYTES, "/root"))),
+        env: full.then(|| ExecEnv {
+            ld_preload: env(),
+            ld_library_path: env(),
+            path: env(),
+        }),
+        stdio: None,
+        fileless: None,
+        caps: None,
+    };
+    SensorEvent {
+        proc: Some(ProcessRef::with_snapshot(
+            ProcessKey::new(n, 1),
+            Arc::new(snapshot),
+        )),
+        payload: EventPayload::ProcessExec(exec),
+        ..event(N, n)
+    }
+}
+
+/// Emits `count` events of mixed priority and size through a sensor
+/// context.
+fn flood_sized(sink: &QueueSink, counters: &SensorCounters, count: u32, salt: u32) {
+    let stop = StopSignal::new();
+    let ctx = SensorContext::new(sink, counters, &stop);
+    for n in 0..count {
+        let p = [L, L, L, N, N, H, A][usize::try_from((n ^ salt) % 7).unwrap()];
+        let pad = [0, 0, 300, 4096][usize::try_from((n / 7 + salt) % 4).unwrap()];
+        ctx.emit(padded(p, n, pad));
+    }
+}
+
+#[test]
+fn a_flood_of_mixed_sizes_never_exceeds_either_bound() {
+    const SENDERS: usize = 4;
+    const EACH: u32 = 20_000;
+    const CAPACITY: usize = 1024;
+    let budget = 100 * padded_size(L, 0);
+    let q = Arc::new(Queue::with_budget(CAPACITY, budget, SENDERS));
+    let counters: Arc<Vec<SensorCounters>> =
+        Arc::new((0..SENDERS).map(|_| SensorCounters::new()).collect());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (q, done) = (Arc::clone(&q), Arc::clone(&done));
+        thread::spawn(move || {
+            let mut samples = 0_u64;
+            while !done.load(Ordering::Relaxed) {
+                let snap = q.snapshot();
+                assert!(snap.bytes <= budget, "{} > {budget}", snap.bytes);
+                assert!(snap.length <= CAPACITY, "{}", snap.length);
+                samples += 1;
+            }
+            samples
+        })
+    };
+    let consumer = {
+        let q = Arc::clone(&q);
+        thread::spawn(move || {
+            let mut consumed = 0_u64;
+            while q.pop().is_some() {
+                consumed += 1;
+                if consumed.is_multiple_of(64) {
+                    thread::sleep(Duration::from_micros(50));
+                }
+            }
+            consumed
+        })
+    };
+    let (done_tx, finished) = mpsc::channel();
+    for i in 0..SENDERS {
+        let (sink, counters, done_tx) =
+            (q.sink(i).unwrap(), Arc::clone(&counters), done_tx.clone());
+        thread::spawn(move || {
+            flood_sized(&sink, &counters[i], EACH, u32::try_from(i).unwrap());
+            done_tx.send(()).unwrap();
+        });
+    }
+    for _ in 0..SENDERS {
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("senders never wait for space");
+    }
+    q.close();
+    let consumed = consumer.join().unwrap();
+    done.store(true, Ordering::Relaxed);
+    assert!(sampler.join().unwrap() > 0);
+
+    let snap = q.snapshot();
+    assert!(snap.bytes_high_water <= budget);
+    assert!(snap.high_water <= CAPACITY);
+    assert!(snap.bytes_full > 0, "the byte bound was reached");
+    assert_eq!((snap.length, snap.bytes), (0, 0));
+    assert_eq!(consumed, snap.consumed);
+    let sent: u64 = counters
+        .iter()
+        .map(|c| c.status(crate::test_support::ident("s")).sent)
+        .sum();
+    assert_eq!(sent, snap.accepted);
+    assert_eq!(sent + snap.refused, u64::from(EACH) * SENDERS as u64);
+    assert_eq!(snap.evicted_by_source.iter().sum::<u64>(), snap.evicted);
+    assert_conserved(&q);
+}
+
+/// The resident set size of this process, in KiB.
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// Floods the default queue with copies of `template` from four threads
+/// while nobody consumes, and prints the memory it took.
+fn measure_flood(label: &str, template: &SensorEvent) {
+    const SENDERS: usize = 4;
+    const EACH: u32 = 20_000;
+    let before = rss_kib();
+    let q = Arc::new(Queue::with_budget(16_384, default_budget(), SENDERS));
+    let senders: Vec<_> = (0..SENDERS)
+        .map(|i| {
+            let (q, template) = (Arc::clone(&q), template.clone());
+            thread::spawn(move || {
+                for _ in 0..EACH {
+                    let _ = q.try_send(i, template.clone());
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        sender.join().unwrap();
+    }
+    let after = rss_kib();
+    let snap = q.snapshot();
+    println!(
+        "{label}: estimate {} B/event, queued {} events, {} of {} bytes (high water {}), \
+         evicted {}, refused {}; RSS {} KiB -> {} KiB (+{} KiB, {:.2} x budget)",
+        template.size_estimate(),
+        snap.length,
+        snap.bytes,
+        snap.budget,
+        snap.bytes_high_water,
+        snap.evicted,
+        snap.refused,
+        before,
+        after,
+        after - before,
+        (after - before) as f64 * 1024.0 / snap.budget as f64,
+    );
+    assert!(snap.bytes_high_water <= snap.budget);
+    assert!(snap.high_water <= snap.capacity);
+}
+
+/// Measurement, not a check: run alone, in release, with
+/// `cargo test --release -p antimalware-agent --lib -- --ignored --exact queue::tests::maximal_exec_flood_memory --nocapture`.
+#[test]
+#[ignore = "measurement; run alone in release"]
+fn maximal_exec_flood_memory() {
+    measure_flood("maximal exec events", &exec(1, 256, 32, true));
+}
+
+/// As above, for events of many tiny allocations, the worst case of
+/// allocator overhead.
+#[test]
+#[ignore = "measurement; run alone in release"]
+fn tiny_argument_flood_memory() {
+    measure_flood("256 one-byte arguments", &exec(1, 256, 1, false));
+}
+
+/// Measurement of the cost of `try_send` for typical events; uses only
+/// the API that predates the byte budget, so it runs on both versions.
+#[test]
+#[ignore = "measurement; run alone in release"]
+fn try_send_cost() {
+    const CAPACITY: usize = 16_384;
+    const ROUNDS: u32 = 50;
+    let q = Queue::new(CAPACITY, 1);
+    let template = exec(1, 5, 20, false);
+    let (mut fill, mut evict) = (Duration::ZERO, Duration::ZERO);
+    for _ in 0..ROUNDS {
+        let batch: Vec<SensorEvent> = (0..CAPACITY).map(|_| template.clone()).collect();
+        let started = Instant::now();
+        for e in batch {
+            q.try_send(0, e).unwrap();
+        }
+        fill += started.elapsed();
+        // The queue is full: every send now evicts the oldest.
+        let batch: Vec<SensorEvent> = (0..CAPACITY).map(|_| template.clone()).collect();
+        let started = Instant::now();
+        for e in batch {
+            q.try_send(0, e).unwrap();
+        }
+        evict += started.elapsed();
+        while !q.is_empty() {
+            q.pop();
+        }
+    }
+    let per = |d: Duration| d.as_nanos() as f64 / f64::from(ROUNDS) / CAPACITY as f64;
+    println!(
+        "try_send, typical exec event: {:.0} ns into free space, {:.0} ns with an eviction",
+        per(fill),
+        per(evict)
     );
 }

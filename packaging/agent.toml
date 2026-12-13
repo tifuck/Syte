@@ -18,6 +18,8 @@
 [pipeline]
 # Most events waiting between the sensors and the engine (1024 to 262144).
 #queue_capacity = 16384
+# Most bytes of queued events, by their size estimate (4194304 to 268435456).
+#queue_bytes = 25165824
 
 [control]
 # Control socket for ctl and other clients (at most 107 bytes).
