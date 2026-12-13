@@ -219,6 +219,22 @@ fn a_queue_without_losses_is_not_losing_and_warnings_are_rate_limited() {
 }
 
 #[test]
+fn the_losing_state_ends_a_window_after_the_last_loss() {
+    // A queue made two windows ago whose only loss was at its start.
+    let health = Health {
+        start: Instant::now().checked_sub(2 * HEALTH_WINDOW).unwrap(),
+        ..Health::new()
+    };
+    health.last_loss.store(1, Ordering::Relaxed);
+    assert!(!health.losing());
+    // A loss now: losing again, and a warning is due with the count lost
+    // since the previous one.
+    health.lost_at_warning.store(5, Ordering::Relaxed);
+    assert_eq!(health.loss(|| 9), Some(4));
+    assert!(health.losing());
+}
+
+#[test]
 fn a_closed_queue_refuses_and_drains() {
     let q = queue(4);
     send(&q, N, 0).unwrap();
@@ -261,6 +277,7 @@ fn sinks_exist_only_for_known_sources() {
     let q = Arc::new(Queue::new(8, 2));
     assert!(q.sink(1).is_some());
     assert!(q.sink(2).is_none());
+    assert_eq!(q.capacity(), 8);
     assert_eq!(Queue::new(0, 0).capacity(), 1);
 }
 
@@ -483,6 +500,59 @@ fn ring_storage_stays_near_the_capacity_after_bursts() {
         drain(&q);
         assert!(q.slots() <= CLASSES * SHRINK_ABOVE.max(2 * capacity));
     }
+}
+
+#[test]
+fn a_ring_shrinks_only_once_empty() {
+    let q = Queue::with_budget(3 * SHRINK_ABOVE, 1 << 30, 2);
+    for n in 0..u32::try_from(2 * SHRINK_ABOVE).unwrap() {
+        send(&q, N, n).unwrap();
+    }
+    let grown = q.slots();
+    assert!(grown > SHRINK_ABOVE, "{grown}");
+    q.pop().unwrap();
+    assert_eq!(q.slots(), grown, "no reallocation while events are queued");
+    drain(&q);
+    assert_eq!(q.slots(), SHRINK_ABOVE, "given back once empty");
+}
+
+/// The state letter of thread `tid` of this process (`S`: sleeping).
+fn thread_state(tid: u32) -> char {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap();
+    stat.rsplit_once(") ").unwrap().1.chars().next().unwrap()
+}
+
+#[test]
+fn one_event_wakes_a_consumer_waiting_on_an_empty_queue() {
+    let q = Arc::new(queue(4));
+    let (tx, rx) = mpsc::channel();
+    let (tid_tx, tid_rx) = mpsc::channel();
+    let consumer = {
+        let q = Arc::clone(&q);
+        thread::spawn(move || {
+            tid_tx
+                .send(crate::service::watchdog::current_tid().unwrap())
+                .unwrap();
+            while let Some((_, e)) = q.pop() {
+                tx.send(tag(&e)).unwrap();
+            }
+        })
+    };
+    let tid = tid_rx.recv().unwrap();
+    for n in 0..3 {
+        // The consumer is blocked in `pop` on the empty queue: only the
+        // send's notification can wake it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !(q.is_empty() && thread_state(tid) == 'S') {
+            assert!(std::time::Instant::now() < deadline, "never idle");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(5));
+        send(&q, N, n).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok((N, n)));
+    }
+    q.close();
+    consumer.join().unwrap();
 }
 
 /// A queued event in the model: priority, number, source and size.

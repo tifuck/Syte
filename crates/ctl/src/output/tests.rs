@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use antimalware_common::{
     Alert, AuthEvent, AuthService, BootId, Capability, Category, Confidence, Connection, Counter,
-    Direction, EventId, Evidence, Exec, Exit, FileEvent, FileRename, HostId, Ident, KernelModule,
-    List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
-    SensorStatus, Severity, TitleText, User,
+    Direction, EventId, Evidence, Exec, Exit, FileEvent, FileRename, Fork, HostId, Ident,
+    KernelModule, List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef,
+    ProcessSnapshot, Protocol, SensorStatus, Severity, TitleText, User,
 };
 
 use super::*;
@@ -183,6 +183,12 @@ fn events_print_on_one_line_per_kind() {
         }),
         Some("sleep"),
     );
+    let fork = event(
+        EventPayload::ProcessFork(Fork {
+            child: ProcessKey::new(4343, 10),
+        }),
+        Some("bash"),
+    );
     let file = event(
         EventPayload::FileCreate(FileEvent {
             path: PathText::from_bytes(b"/tmp/\xffx\nforged"),
@@ -258,6 +264,7 @@ fn events_print_on_one_line_per_kind() {
             format!("{t} process.exec pid=4242 sh argv: /bin/sh -c echo \\x1b[2J; id cwd=/root"),
         ),
         (exit, format!("{t} process.exit pid=4242 sleep signal=9")),
+        (fork, format!("{t} process.fork pid=4242 bash child=4343")),
         (
             file,
             format!("{t} file.create pid=4242 touch path=/tmp/\\xffx\\nforged"),

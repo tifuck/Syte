@@ -118,6 +118,19 @@ fn unusable_values_disable_notifications() {
 }
 
 #[test]
+fn the_monotonic_time_is_the_kernel_clock_in_microseconds() {
+    let read = || {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        u64::try_from(t.tv_sec).unwrap() * 1_000_000 + u64::try_from(t.tv_nsec).unwrap() / 1000
+    };
+    let before = read();
+    let usec = monotonic_usec();
+    let after = read();
+    assert!(before <= usec && usec <= after, "{before} {usec} {after}");
+    assert!(before > 0);
+}
+
+#[test]
 fn the_reloading_message_has_the_documented_form() {
     assert_eq!(
         reloading_message(1_234_567, "a\rb"),

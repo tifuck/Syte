@@ -272,27 +272,34 @@ Code as on `main` at the start of P1.5.3. Wall time 6041 s with
 
 | Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
 | --- | --- | --- | --- | --- | --- | --- |
-| ioc/cache.rs | 50 | 31 | 13 | 6 | 0 | 70.5 % |
-| ioc/check.rs | 2 | 0 | 0 | 2 | 0 | n/a |
-| ioc/diag.rs | 33 | 25 | 0 | 8 | 0 | 100.0 % |
-| ioc/hash.rs | 67 | 35 | 18 | 12 | 2 | 66.0 % |
-| ioc/limits.rs | 12 | 10 | 1 | 1 | 0 | 90.9 % |
-| ioc/parse.rs | 295 | 251 | 25 | 19 | 0 | 90.9 % |
-| ioc/set.rs | 126 | 84 | 19 | 23 | 0 | 81.6 % |
-| rules/diag.rs | 50 | 43 | 1 | 5 | 1 | 97.7 % |
-| rules/fields.rs | 35 | 33 | 2 | 0 | 0 | 94.3 % |
-| rules/glob.rs | 79 | 71 | 4 | 4 | 0 | 94.7 % |
-| rules/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
-| rules/literal.rs | 33 | 29 | 1 | 3 | 0 | 96.7 % |
-| rules/mod.rs | 12 | 9 | 0 | 3 | 0 | 100.0 % |
-| rules/model.rs | 165 | 86 | 23 | 56 | 0 | 78.9 % |
-| rules/parse.rs | 370 | 288 | 32 | 50 | 0 | 90.0 % |
-| rules/pattern.rs | 8 | 4 | 2 | 2 | 0 | 66.7 % |
-| rules/set.rs | 56 | 45 | 3 | 8 | 0 | 93.8 % |
-| rules/yaml.rs | 89 | 74 | 10 | 5 | 0 | 88.1 % |
-| rules (all) | 909 | 693 | 78 | 137 | 1 | 89.9 % |
-| ioc (all) | 585 | 436 | 76 | 71 | 2 | 85.2 % |
-| engine | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
+| config_file.rs | 29 | 20 | 6 | 2 | 1 | 76.9 % |
+| control.rs | 2 | 0 | 0 | 0 | 2 | n/a |
+| control/access.rs | 63 | 54 | 5 | 4 | 0 | 91.5 % |
+| control/server.rs | 206 | 74 | 64 | 28 | 40 | 53.6 % |
+| control/socket.rs | 46 | 31 | 11 | 4 | 0 | 73.8 % |
+| control/tap.rs | 85 | 63 | 4 | 17 | 1 | 94.0 % |
+| daemon.rs | 34 | 16 | 5 | 5 | 8 | 76.2 % |
+| identity.rs | 53 | 31 | 16 | 5 | 1 | 66.0 % |
+| lib.rs | 3 | 0 | 3 | 0 | 0 | 0.0 % |
+| logger.rs | 18 | 10 | 2 | 1 | 5 | 83.3 % |
+| main.rs | 1 | 1 | 0 | 0 | 0 | 100.0 % |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 | 80.0 % |
+| queue.rs | 108 | 53 | 10 | 13 | 32 | 84.1 % |
+| reload.rs | 22 | 14 | 0 | 8 | 0 | 100.0 % |
+| runner.rs | 33 | 10 | 8 | 11 | 4 | 55.6 % |
+| service/notify.rs | 24 | 14 | 3 | 3 | 4 | 82.4 % |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 | 85.7 % |
+| stage.rs | 18 | 10 | 3 | 4 | 1 | 76.9 % |
+| test_hooks.rs | 31 | 7 | 7 | 4 | 13 | 50.0 % |
+| agent | 824 | 434 | 152 | 120 | 118 | 74.1 % |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 11 | 2 | 5 | 0 | 84.6 % |
+| conn.rs | 23 | 6 | 3 | 10 | 4 | 66.7 % |
+| main.rs | 20 | 18 | 1 | 0 | 1 | 94.7 % |
+| output.rs | 43 | 41 | 2 | 0 | 0 | 95.3 % |
+| ctl | 104 | 76 | 8 | 15 | 5 | 90.5 % |
 
 ### Classes of the missed mutants
 
@@ -505,3 +512,385 @@ fixed:
 - Raw reports (baseline, re-run and final `missed.txt`, `caught.txt`,
   `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
   worker's temp area, not in the repository.
+
+## Update 2026-12-13: agent and ctl (P1.5.4)
+
+The same pass for `crates/agent` (the daemon: queue, sensor runner,
+consumer stage, identity, configuration reader, reload, logger, systemd
+notifications and watchdog, and the control socket with its access
+decision, server and event tap) and `crates/ctl` (arguments,
+connection, output escaping, exit codes, `config check`). Appendix:
+[2026-12-13-test-adequacy-mutants-agent-ctl.md](2026-12-13-test-adequacy-mutants-agent-ctl.md)
+(every missed mutant and its class).
+
+### Method and commands
+
+As above, per crate, cargo-mutants 27.1.0, every generated mutant (agent
+824, ctl 104), nothing sampled or excluded, `--in-place` not used:
+
+```sh
+export TMPDIR=<scratch dir on disk>   # job copies and the tests' temp dirs
+unset CARGO_TARGET_DIR
+ulimit -v 4194304
+cargo mutants -p antimalware-agent --cargo-arg=--package=antimalware-ctl \
+  -j 3 --no-shuffle --timeout 30 -o "$OUT/agent"
+cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
+  -j 3 --no-shuffle --timeout 30 -o "$OUT/ctl"
+```
+
+- Both crates need the other's binary: `tests/reload.rs` of the agent
+  runs `antimalware-ctl`, and `tests/cli.rs` of ctl runs the agent
+  built with its test hooks. With `-p` alone the unmutated baseline
+  fails (the binary is missing), and `--test-package` was ignored by
+  27.1.0 next to `-p` (same failure). `--cargo-arg=--package=...`
+  adds the other package to both the build and the test command, so
+  every mutant runs the tests of both crates (`cargo test` stops at
+  the first failing test binary). Checked in the ctl run: the `cli`
+  test binary ran in all 90 logs that reached the tests (the baseline
+  and every viable mutant), and 17 mutants failed inside `tests/cli.rs`.
+- Timeout: the unmutated test binaries of both crates take 3.2 to 3.5 s,
+  also with 8 copies running at once; the build adds 5 to 7 s. 30 s is
+  about 9 times the test time. The integration tests wait up to 60 s
+  for a state, so a mutant that keeps the agent from becoming ready, or
+  turns a wait into a loop, shows as a timeout (detected, not scored).
+- Memory cap: the 4 GiB cap was kept; no unmutated test needed more
+  (child agents inherit the cap).
+- Flaky tests: the unmutated binaries were run 3 copies at a time 6
+  times (no failure) and 8 copies at a time 5 times: one failure of
+  `connections_over_the_limit_are_told_and_closed` (`tests/control.rs`):
+  its status probe after freeing a slot can reach the agent before the
+  agent has seen the slot free; the agent writes its refusal and closes,
+  and the probe's write failed with a broken pipe before it read the
+  refusal. Fixed in the test (the probe ignores the write error and
+  reads the refusal); 200 runs, 8 at a time, then passed. In the
+  baseline one ctl mutant (`args.rs:205`, `unknown` returning
+  `"xyzzy"`) was caught only by that test; re-run alone (`-j 1`) on
+  an unchanged copy of the baseline tree it is caught by
+  `bad_command_lines_are_errors`. Three more flaky tests showed up in
+  the comparison with the final run (section "Final run"); the baseline
+  below is corrected for the four catches they caused.
+- Interrupted run: the agent baseline was stopped at 538 of 824 mutants
+  by the worker's own 30-minute limit on background commands, not by
+  the tool or the host. The files whose mutants were all done kept their
+  outcomes; `logger.rs` (one outcome missing), `control/server.rs`,
+  `control/socket.rs`, `control/tap.rs`, `service/notify.rs` and
+  `service/watchdog.rs` were re-run in full (408 mutants, one `-f`
+  per file) on the same tree. Later runs were started detached.
+- Leftovers: mutants that break the agent's SIGTERM handling or make a
+  test time out leave the agents those tests started running (the test
+  process is killed before its cleanup) and their temp directories. After
+  each pass the processes started from the scratch directory were
+  listed and killed (ctl baseline 0, agent first part 6, second part 0)
+  and the leftover `antimalware-agent-*` and `antimalware-ctl-*`
+  directories removed (361 after the baseline).
+- Disk: no mutant log shows a quota, space or linker error. The
+  baseline ran in the RAM-backed `/tmp`; later passes used a scratch
+  directory on disk.
+
+### Baseline
+
+Code as on `main` at the start of P1.5.4. Wall time: ctl 160 s with
+`-j 3`; agent 1800 s for the first 538 mutants plus 905 s for the
+re-run part, `-j 3`. Paths relative to each crate's `src/`. Four
+mutants recorded as caught only through a flaky test are counted as
+missed here, as they are when run alone (`config_file.rs`, `tap.rs`,
+`args.rs`, `conn.rs`; one each).
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| config_file.rs | 29 | 21 | 5 | 2 | 1 | 80.8 % |
+| control.rs | 2 | 0 | 0 | 0 | 2 | n/a |
+| control/access.rs | 63 | 54 | 5 | 4 | 0 | 91.5 % |
+| control/server.rs | 206 | 74 | 64 | 28 | 40 | 53.6 % |
+| control/socket.rs | 46 | 31 | 11 | 4 | 0 | 73.8 % |
+| control/tap.rs | 85 | 64 | 3 | 17 | 1 | 95.5 % |
+| daemon.rs | 34 | 16 | 5 | 5 | 8 | 76.2 % |
+| identity.rs | 53 | 31 | 16 | 5 | 1 | 66.0 % |
+| lib.rs | 3 | 0 | 3 | 0 | 0 | 0.0 % |
+| logger.rs | 18 | 10 | 2 | 1 | 5 | 83.3 % |
+| main.rs | 1 | 1 | 0 | 0 | 0 | 100.0 % |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 | 80.0 % |
+| queue.rs | 108 | 53 | 10 | 13 | 32 | 84.1 % |
+| reload.rs | 22 | 14 | 0 | 8 | 0 | 100.0 % |
+| runner.rs | 33 | 10 | 8 | 11 | 4 | 55.6 % |
+| service/notify.rs | 24 | 14 | 3 | 3 | 4 | 82.4 % |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 | 85.7 % |
+| stage.rs | 18 | 10 | 3 | 4 | 1 | 76.9 % |
+| test_hooks.rs | 31 | 7 | 7 | 4 | 13 | 50.0 % |
+| agent | 824 | 436 | 150 | 120 | 118 | 74.4 % |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 12 | 1 | 5 | 0 | 92.3 % |
+| conn.rs | 23 | 7 | 2 | 10 | 4 | 77.8 % |
+| main.rs | 20 | 18 | 1 | 0 | 1 | 94.7 % |
+| output.rs | 43 | 41 | 2 | 0 | 0 | 95.3 % |
+| ctl | 104 | 78 | 6 | 15 | 5 | 92.9 % |
+
+### Classes of the missed mutants
+
+Of the 160 mutants missed in the baseline, 78 were real behaviour no
+test checked (class a: agent 73, ctl 5), 21 equivalent (b: 19, 2), 36
+unreachable in a test or defensive (c: 35, 1) and 25 display or log text
+only (d: all agent). Class a per file: agent `control/server.rs` 45,
+`identity.rs` 5, `control/socket.rs` 5, `queue.rs` 4,
+`control/access.rs` 4, `service/notify.rs` 3, `daemon.rs` 2,
+`control/tap.rs` 2, `test_hooks.rs` 2, `config_file.rs` 1; ctl
+`output.rs` 2, `conn.rs` 2, `main.rs` 1. Grouped by what was
+untested (full list in the appendix):
+
+- **control server, the loop**: the request-rate bound
+  (`MAX_REQUESTS_PER_SECOND`) had no test at all: `rate_paused`
+  could always say no. When the loop comes back at once (`busy`), what
+  it polls for (`interest`), each client deadline, the bookkeeping of
+  partially written answers, `POLLERR` and `POLLNVAL`, a reset or
+  broken connection, reading on while lines wait, and the rate limit of
+  the "denied" and "refused" warnings were not checked. Several of these
+  mutants make the control thread spin (a zero poll timeout, an
+  `eventfd` never cleared, "nothing to accept" taken for an error),
+  which no test noticed: the existing idle test had no client attached.
+- **control server, admission and shutdown**: the slots reserved for root
+  were tested only in `admits`; the server's count of unprivileged
+  clients could count the wrong ones. Shutdown could cut off pending
+  answers or spin until its deadline.
+- **control socket**: another agent's socket at the path could be
+  removed on stop; a live socket that refuses the probe for another
+  reason than "refused" (here permission) could be taken for stale and
+  removed; `is_in_use` was only ever asserted true, so "every socket
+  problem stops the start" passed (and so did the daemon's guard, against
+  ADR-0016); a failed `mkdir` was reported as the later `stat`.
+- **identity**: `IdentityError::source`; a variant-bit mask checked on
+  one random id (it passes half the time); the causes of a failed
+  `mkdir` and of a leftover `host-id.tmp` that cannot be removed.
+- **queue**: one event sent to an idle consumer (the test raced the
+  consumer's start, so a missing notification passed); a ring
+  reallocated on every pop instead of once empty; `queue.losing` that
+  never clears (the clock is not injectable; the new test builds the
+  health state with an earlier start); `capacity()`.
+- **access, configuration, daemon, notify, tap**: user and group ids of
+  11 digits with leading zeros were accepted; `is_member_on_host` was
+  never called; a missing default configuration file was never tested at
+  the real default path; a second `--config` gave the wrong message;
+  `MONOTONIC_USEC` was compared with the same function; a `lost`
+  line with count 0 before `end`.
+- **ctl**: an output error other than a closed pipe (exit 1); `EINTR`
+  after SIGSTOP and SIGCONT while `status` waits (signal(7): a socket
+  with a receive timeout) ended `ctl` with exit 5 under the mutant;
+  a connection reset by the agent was reported as a timeout (6, not 5);
+  the child pid of `process.fork` in the text form.
+- **test hooks**: the `request` and `write` overrides could be ignored
+  (the integration tests only checked a lower bound); fixed with an upper
+  bound well below the 10 s defaults.
+
+The 21 class b mutants are `|` against `^` on disjoint bits (open and
+poll flags, UUID bits, 14), two branches with equal outcomes
+(`Chunk::slices` at the head's end, `lines_pending` outside request
+mode), `shrink_to` at the capacity it already has, the `log` facade's
+own level check, std's unbuffered stderr, a refused `--kind` count that
+deduplication makes unreachable (two mutants), and two error paths that end in the
+same error. The 36 class c mutants are races (another writer linking
+`host-id`, a file swapped after `bind(2)`, the last turn of the
+watchdog), errors a test cannot cause (`EINTR` from non-blocking calls,
+`accept(2)` running out of descriptors, a sensor thread that cannot be
+spawned, a send that fills the socket buffer), the build without test
+hooks, nanosecond boundaries of the queue's health clock, a hung sensor
+in the binary, `O_CLOEXEC` and `O_NOCTTY` on descriptors closed at
+once, an event within 2 bytes of the 1 MiB line limit, and debug-only
+test data. The 25 class d mutants are `Debug` and `Display` output,
+the text of one message and log lines, among them the P5.3.1
+predictions: the procfs-unreadable warning, the stall line and the
+recovery line.
+
+### Review of what the tests assert
+
+- Watchdog (P5.3.1 predictions): cargo-mutants does not mutate method
+  calls, so the predicted mutants of the sensor progress count (one
+  counter term left out, `wrapping_add`) were not generated. Made by
+  hand: leaving out any one of `seen`, `filtered`, `sent` or
+  `dropped` passed every test (the busy sensors of the tests move two
+  counters at once). Added `each_event_counter_alone_shows_a_busy_sensor_alive`
+  (one spinning sensor per counter, each moving only that counter); each
+  of the four hand mutants now fails it. `wrapping_add` against `+`
+  differs only past 2^64. The three predicted log mutants survived
+  (class d); the unit tests do not capture log records.
+- `permission_denied`: every request type is `Role::Read`, and a
+  second user cannot connect without root. What a unit test can pin was
+  already there (the server answers `permission_denied` to an
+  `Access::None` peer for `status` and `events.tail`, serves an
+  `Access::ReadOnly` peer, and `Access::ReadOnly` does not allow
+  `Role::Change`); the message text is now asserted as well. The
+  admission count is now tested at the server with the server's agent uid
+  set to another uid and this process's group as the admin group, so the
+  test process is an admin-group peer (skipped as root).
+- Exit codes of ctl: codes 0 to 9 each have a test now. A line for
+  another request id, a line cut off by the end of the connection, a
+  stream closed without `end`, and an `end` reason this ctl does not
+  know had none (no mutant showed it: deleting a whole check is not a
+  mutation); added as cases of
+  `protocol_errors_from_the_agent_have_their_own_exit_codes`.
+- Escaping: ctl's tests cover every class (C0, DEL, C1, U+2028 and
+  U+2029, the bidi controls, bytes that are not UTF-8). The logger test
+  lacked U+2029 and DEL; added.
+- Timeouts at their boundary: the server's unit tests check each timeout
+  1 ms after its deadline and the new test checks each deadline's exact
+  value with distinct limits; the integration tests now also bound the
+  shortened timeouts from above.
+- Tests that cannot fail in some environments: the new tests for the
+  admin-group reserve, an unreadable parent directory and a socket that
+  refuses the probe return early as root, like the earlier ones;
+  `only_a_missing_default_file_without_config_means_the_defaults` prints
+  a notice and passes when `/etc/antimalware/agent.toml` exists, and
+  `membership_on_the_host_reads_the_system_files` when the user is not
+  in `/etc/passwd`. Both ran here.
+- Timing: the new tests wait on states with deadlines; three compare a
+  count over 100 ms to show that a thread sleeps (as the existing idle
+  tests do) and two check an upper bound far above the expected time.
+  The suites passed five times in a row (below).
+
+Requirements with no test that mutation cannot see:
+
+- The bind sequence (mode `0600` or `0660` before `listen(2)`): no
+  test can observe the socket between `bind` and `listen` without a
+  hook in that code. The module's argument (a connect fails before
+  `listen` whatever the mode) holds; not tested.
+- `is_member_on_host` failing closed for an unreadable or oversized
+  `/etc/passwd` or `/etc/group`: `read_db` is tested on temp files;
+  the system files cannot be made unreadable without root.
+- Exit code 1 for a sensor that does not stop at shutdown, and the
+  rate-limited log lines (warn once, at most once per interval) where no
+  state records them: no hook makes a sensor hang in the binary, and the
+  tests do not capture logs.
+
+### Final run
+
+On the final tree, both crates, `-j 4`, `--timeout 30`, same commands
+(scratch on disk; `TMPDIR` a short path to it, below). Wall time: ctl
+about 3 minutes, agent 23 minutes. Both runs started after the incident
+below and ended with the tool's normal summary line. No mutant log shows
+a quota, space or linker error. Leftovers: 0 processes after the ctl run,
+3 agents after the agent run (killed), 201 temp directories removed.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| config_file.rs | 29 | 21 | 5 | 2 | 1 | 80.8 % |
+| control.rs | 2 | 0 | 0 | 1 | 1 | n/a |
+| control/access.rs | 63 | 56 | 1 | 4 | 2 | 98.2 % |
+| control/server.rs | 206 | 127 | 17 | 28 | 34 | 88.2 % |
+| control/socket.rs | 46 | 36 | 6 | 4 | 0 | 85.7 % |
+| control/tap.rs | 85 | 65 | 2 | 17 | 1 | 97.0 % |
+| daemon.rs | 34 | 18 | 3 | 5 | 8 | 85.7 % |
+| identity.rs | 53 | 36 | 11 | 5 | 1 | 76.6 % |
+| lib.rs | 3 | 0 | 3 | 0 | 0 | 0.0 % |
+| logger.rs | 18 | 10 | 2 | 1 | 5 | 83.3 % |
+| main.rs | 1 | 1 | 0 | 0 | 0 | 100.0 % |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 | 80.0 % |
+| queue.rs | 108 | 57 | 6 | 13 | 32 | 90.5 % |
+| reload.rs | 22 | 14 | 0 | 8 | 0 | 100.0 % |
+| runner.rs | 33 | 10 | 8 | 11 | 4 | 55.6 % |
+| service/notify.rs | 24 | 17 | 0 | 3 | 4 | 100.0 % |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 | 85.7 % |
+| stage.rs | 18 | 10 | 3 | 4 | 1 | 76.9 % |
+| test_hooks.rs | 31 | 9 | 5 | 4 | 13 | 64.3 % |
+| agent | 824 | 513 | 77 | 121 | 113 | 86.9 % |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 11 | 2 | 5 | 0 | 84.6 % |
+| conn.rs | 23 | 8 | 1 | 10 | 4 | 88.9 % |
+| main.rs | 20 | 17 | 0 | 0 | 3 | 100.0 % |
+| output.rs | 43 | 43 | 0 | 0 | 0 | 100.0 % |
+| ctl | 104 | 79 | 3 | 15 | 7 | 96.3 % |
+
+Before and after:
+
+| Part | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| agent, before | 824 | 434 | 152 | 120 | 118 | 74.1 % |
+| agent, after | 824 | 513 | 77 | 121 | 113 | 86.9 % |
+| ctl, before | 104 | 76 | 8 | 15 | 5 | 90.5 % |
+| ctl, after | 104 | 79 | 3 | 15 | 7 | 96.3 % |
+
+- Classes after: agent 0 a, 19 b, 35 c, 23 d; ctl 0 a, 2 b, 1 c. Every
+  class a mutant now has a test that the final run shows catching it, or
+  timing out where the new test turns the mutant into an endless loop
+  (`control/server.rs:559:27` and `:559:36`, a write error retried
+  forever; the spinning-thread mutants that the idle test sees fail
+  within 10 s). The two `role_text` mutants (d) are caught now too.
+  One mutant became unviable: `control.rs:98:42` (`OUT_SOFT_MAX_BYTES`
+  as `64 >> 10`, 0) makes a new test's `OUT_SOFT_MAX_BYTES - 1` overflow
+  at compile time.
+- `runner.rs` and `stage.rs` keep scores near 56 % and 77 %: all their
+  missed mutants are log lines, `Debug` and error paths of thread spawning
+  (classes c and d), as listed in the appendix.
+- More flaky tests: comparing the two runs showed four mutants caught in
+  the baseline but missed in the final run on unchanged code. Each had
+  been "caught" only by one integration test that failed for another
+  reason; run alone on an unchanged copy of the baseline tree, all four
+  are missed. Stress runs (the integration test binaries, 8 copies at a
+  time, 10 to 15 rounds) reproduced three races, all in the tests:
+  `a_burst_of_signals_is_merged_and_nothing_stops` (`tests/reload.rs`,
+  5 % of runs under that load) could take an earlier reload's log line
+  for its marker; `a_client_that_never_reads_its_answers_is_closed`
+  counted a probe connection the agent had not yet seen close (it failed
+  an unmutated baseline once); `no_agent_is_reported_with_the_path`
+  (`tests/cli.rs`) could reach a closed listener whose descriptor a
+  process spawned by another test still held until its exec. Fixed in
+  the tests; 120 runs, 8 at a time, then passed. In the final run one
+  more mutant (`logger.rs:49:9`, class b) was caught only by
+  `another_processs_watchdog_sends_no_keep_alives`; run alone it is
+  missed, and the table above counts it as missed. That failure did not
+  reproduce in 120 runs under the same load; its cause is unknown.
+- Incident: the first final run was killed part-way, and its scratch
+  directory deleted, by another worker's clean-up of the shared scratch
+  area. Its results were discarded; the runs above were started
+  afterwards. A scratch path on disk under the home directory was too
+  long for the tests' unix sockets (107 bytes at most): the unmutated
+  baseline failed with "File name too long". A short symlink to the disk
+  directory as `TMPDIR` fixed it; `tests/README.md` now says to keep
+  `TMPDIR` short for these crates.
+- 31 tests added (agent 155 to 183 with 3 ignored measurements not
+  counted, ctl 19 to 22), and existing tests given more assertions
+  (`arguments_parse`, `boot_ids_are_random_uuids`,
+  `sinks_exist_only_for_known_sources`,
+  `group_names_resolve_to_the_first_entry`, `never_removes_other_files`,
+  `every_request_is_checked_against_the_role`,
+  `hostile_text_stays_on_one_line`, `events_print_on_one_line_per_kind`,
+  `protocol_errors_from_the_agent_have_their_own_exit_codes`, and two
+  integration tests of the shortened timeouts). No test was weakened,
+  ignored or removed; no exclusion or configuration was added. The new
+  tests need no root (those that need a second user skip as root, like
+  the earlier ones), create files only under the temp dir, and stop every
+  process and thread they start.
+
+### Bugs
+
+No product code was changed. Every new test passed against the code as
+it was; the agent and ctl did what their docs say in every case the
+mutants pointed at. The defects found were in the tests: four races in
+the integration tests (one reproduced in the flake check before the
+baseline, three found by comparing the baseline with the final run) and
+tests that could not fail for whole areas (the request-rate bound, the
+loop's deadlines, a control thread that spins, the procfs progress
+counters one at a time).
+
+### Implications
+
+- The control server's poll loop was the weakest part (54 % in the
+  baseline): its integration tests exercise the happy paths with real
+  sockets, but the loop's bookkeeping (rate window, deadlines, `busy`,
+  partial writes) was only ever run, never asserted. Its unit tests now
+  drive `Client` and `Server` with injected times, which is the way to
+  test the next request types (P5.1.x).
+- Integration tests under parallel load are where flakes appear; a
+  mutation run is such a load. A mutant "caught" only by an integration
+  test that fails for an unrelated reason looks like a catch. Keep the
+  per-mutant failing test names (`---- <name> stdout ----` in each log)
+  and compare runs; this audit found four such false catches that way.
+- A full run of both crates takes about 25 minutes with `-j 4`
+  (timeouts dominate: about 115 agent mutants hang a test until the
+  30 s limit). The CI proposal above applies; these two crates need the
+  `--cargo-arg` form and a short scratch path.
+- Raw reports (baseline, re-run and final `missed.txt`, `caught.txt`,
+  `timeout.txt`, `unviable.txt`, `outcomes.json` and the failing test
+  names per mutant) were kept in the worker's scratch area, not in the
+  repository.

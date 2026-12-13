@@ -133,6 +133,14 @@ fn every_request_is_checked_against_the_role() {
     let line = read_line(&mut r);
     assert_eq!(line.id, Some(RequestId::new(9)));
     assert_eq!(error_code(&line), ErrorCode::PermissionDenied);
+    let Response::Error(body) = &line.response else {
+        panic!("{line:?}");
+    };
+    assert_eq!(
+        body.message.as_str(),
+        Some("permission denied: `status` needs read access (root or the admin group)")
+    );
+    assert_eq!(role_text(Role::Change), "root (uid 0)");
     assert!(
         matches!(c.mode, Mode::Requests),
         "the connection stays usable"
@@ -423,6 +431,413 @@ fn a_client_that_never_reads_is_bounded() {
     drop(c);
     drop(w);
     let _ = feeder.join();
+}
+
+#[test]
+fn requests_over_the_rate_wait_for_the_next_second() {
+    let fx = Fixture::new();
+    let (mut c, w, _r) = pair_with_writer(Access::Full);
+    let start = c.window_start;
+    let n = MAX_REQUESTS_PER_SECOND + 50;
+    // Small answers (unknown_request), so only the rate stops reading.
+    let input: String = (0..n).map(|i| request(u64::from(i), "x", "{}")).collect();
+    (&w).write_all(input.as_bytes()).unwrap();
+    for _ in 0..64 {
+        c.service(PollFlags::IN, &fx.ctx(), start);
+    }
+    let invalid = || fx.counters.invalid.load(Ordering::Relaxed);
+    assert_eq!(invalid(), u64::from(MAX_REQUESTS_PER_SECOND));
+    assert!(c.lines_pending, "the rest waits");
+    let last = start + Duration::from_secs(1) - Duration::from_nanos(1);
+    assert!(c.rate_paused(start) && c.rate_paused(last));
+    assert!(!c.rate_paused(start + Duration::from_secs(1)));
+    assert!(!c.busy(last), "no busy loop while paused");
+    assert_eq!(
+        c.deadline(&fx.hub, &fx.limits),
+        Some(start + Duration::from_secs(1)),
+        "woken when the next second starts"
+    );
+    for _ in 0..64 {
+        c.service(PollFlags::IN, &fx.ctx(), last);
+    }
+    assert_eq!(invalid(), u64::from(MAX_REQUESTS_PER_SECOND));
+    for _ in 0..64 {
+        c.service(PollFlags::IN, &fx.ctx(), start + Duration::from_secs(1));
+    }
+    assert_eq!(invalid(), u64::from(n));
+    assert!(!c.done);
+}
+
+#[test]
+fn the_loop_comes_back_at_once_only_for_work_it_can_do() {
+    let fx = Fixture::new();
+    let now = Instant::now();
+    let (mut c, _w, _r) = pair_with_writer(Access::Full);
+    assert!(!c.busy(now), "nothing pending");
+    c.lines_pending = true;
+    assert!(c.busy(now));
+    c.out_bytes = OUT_SOFT_MAX_BYTES - 1;
+    assert!(c.busy(now));
+    c.out_bytes = OUT_SOFT_MAX_BYTES;
+    assert!(!c.busy(now), "waits for the client to read");
+    c.out_bytes = 0;
+    c.window_start = now;
+    c.window_requests = MAX_REQUESTS_PER_SECOND;
+    assert!(!c.busy(now), "waits for the next second");
+
+    let sub = fx.hub.subscribe(RequestId::new(1), None);
+    let (mut s, _w2, _r2) = pair_with_writer(Access::Full);
+    s.mode = Mode::Subscribed(Arc::clone(&sub));
+    assert!(!s.busy(now));
+    s.more_stream = true;
+    assert!(s.busy(now), "items left in the subscription");
+    s.push(Chunk::Owned(b"x\n".to_vec()), now);
+    assert!(!s.busy(now), "waits for the socket first");
+    s.mode = Mode::Closing;
+    s.out.clear();
+    assert!(!s.busy(now));
+    fx.hub.unsubscribe(&sub);
+}
+
+#[test]
+fn poll_interest_follows_the_state() {
+    let now = Instant::now();
+    let (mut c, _w, _r) = pair_with_writer(Access::Full);
+    assert_eq!(c.interest(), PollFlags::IN);
+    c.lines_pending = true;
+    assert_eq!(
+        c.interest(),
+        PollFlags::empty(),
+        "no reading while lines wait"
+    );
+    c.lines_pending = false;
+    c.read_closed = true;
+    assert_eq!(c.interest(), PollFlags::empty(), "nothing more to read");
+    c.push(Chunk::Owned(b"x\n".to_vec()), now);
+    assert_eq!(c.interest(), PollFlags::OUT);
+    c.read_closed = false;
+    c.mode = Mode::Closing;
+    assert_eq!(c.interest(), PollFlags::OUT, "closing reads nothing");
+}
+
+#[test]
+fn each_deadline_is_its_own_timeout_after_its_start() {
+    let limits = Limits {
+        request_timeout: Duration::from_secs(1),
+        idle_timeout: Duration::from_secs(2),
+        write_timeout: Duration::from_secs(3),
+        too_slow_after: Duration::from_secs(4),
+    };
+    let fx = Fixture::new();
+    let t = Instant::now();
+    let (mut c, _w, _r) = pair_with_writer(Access::Full);
+    c.last_activity = t;
+    assert_eq!(c.deadline(&fx.hub, &limits), Some(t + limits.idle_timeout));
+
+    c.partial_since = Some(t);
+    assert_eq!(
+        c.deadline(&fx.hub, &limits),
+        Some(t + limits.request_timeout)
+    );
+    c.partial_since = None;
+
+    c.push(Chunk::Owned(b"x\n".to_vec()), t);
+    assert_eq!(
+        c.deadline(&fx.hub, &limits),
+        Some(t + limits.write_timeout),
+        "no idle timeout while an answer waits"
+    );
+    c.out.clear();
+
+    c.lines_pending = true;
+    c.window_start = t;
+    c.window_requests = MAX_REQUESTS_PER_SECOND - 1;
+    assert_eq!(c.deadline(&fx.hub, &limits), None, "busy, not waiting");
+    c.window_requests = MAX_REQUESTS_PER_SECOND;
+    assert_eq!(
+        c.deadline(&fx.hub, &limits),
+        Some(t + Duration::from_secs(1))
+    );
+    c.lines_pending = false;
+    assert_eq!(c.deadline(&fx.hub, &limits), Some(t + limits.idle_timeout));
+
+    // A subscriber: only its sustained overflow, from when it started.
+    let hub = Hub::new(1, 1 << 20).unwrap();
+    let sub = hub.subscribe(RequestId::new(1), None);
+    let mut stamper = EventStamper::new(fx.status.boot_id, fx.status.host_id);
+    hub.observe(
+        &stamper
+            .stamp(test_support::event(Priority::Normal, 1))
+            .unwrap(),
+    );
+    let since = hub.overflowing_since(&sub).unwrap();
+    c.mode = Mode::Subscribed(Arc::clone(&sub));
+    assert_eq!(
+        c.deadline(&hub, &limits),
+        Some(since + limits.too_slow_after)
+    );
+    hub.unsubscribe(&sub);
+}
+
+#[test]
+fn socket_errors_end_the_connection() {
+    let fx = Fixture::new();
+    for flags in [PollFlags::ERR, PollFlags::NVAL] {
+        let (mut c, _w, _r) = pair_with_writer(Access::Full);
+        c.service(flags, &fx.ctx(), Instant::now());
+        assert!(c.done, "{flags:?}");
+    }
+
+    // The client went away without reading: the write fails at once.
+    let (mut c, w, r) = pair_with_writer(Access::Full);
+    drop((w, r));
+    c.push(Chunk::Owned(b"x\n".to_vec()), Instant::now());
+    c.flush(Instant::now());
+    assert!(c.done, "a broken pipe is not a full buffer");
+
+    // ...and a read of a connection reset by the client ends it too.
+    let (mut c, w, r) = pair_with_writer(Access::Full);
+    c.push(Chunk::Owned(b"never read\n".to_vec()), Instant::now());
+    c.flush(Instant::now());
+    assert!(!c.done && c.out.is_empty());
+    drop((w, r));
+    c.read(Instant::now());
+    assert!(c.done, "reset by the peer");
+}
+
+#[test]
+fn reading_stops_while_lines_wait() {
+    let (mut c, w, r) = pair_with_writer(Access::Full);
+    (&w).write_all(request(1, "status", "{}").as_bytes())
+        .unwrap();
+    drop((w, r));
+    c.read(Instant::now());
+    assert!(c.lines_pending && !c.read_closed);
+    c.read(Instant::now());
+    assert!(
+        !c.read_closed,
+        "the end is not read before the lines are served"
+    );
+}
+
+#[test]
+fn denied_requests_are_logged_at_most_once_per_interval() {
+    let (mut c, _w, _r) = pair_with_writer(Access::None);
+    let t = Instant::now();
+    c.note_denied(RequestType::Status, t);
+    assert_eq!(c.denied_logged, Some(t));
+    c.note_denied(RequestType::Status, t + DENIED_LOG_INTERVAL / 2);
+    assert_eq!(c.denied_logged, Some(t), "not logged again");
+    c.note_denied(RequestType::Status, t + DENIED_LOG_INTERVAL);
+    assert_eq!(c.denied_logged, Some(t + DENIED_LOG_INTERVAL));
+    assert_eq!(c.denied, 3);
+}
+
+#[test]
+fn written_bytes_are_taken_off_the_buffer_exactly() {
+    let now = Instant::now();
+    let (mut c, _w, _r) = pair_with_writer(Access::Full);
+    c.push(Chunk::Owned(vec![b'a'; 10]), now);
+    c.push(Chunk::Owned(vec![b'b'; 5]), now);
+    assert_eq!(c.out_bytes, 15);
+    c.advance(4);
+    assert_eq!((c.out.len(), c.out_off, c.out_bytes), (2, 4, 15));
+    c.advance(6);
+    assert_eq!((c.out.len(), c.out_off, c.out_bytes), (1, 0, 5));
+    c.advance(2);
+    assert_eq!((c.out.len(), c.out_off, c.out_bytes), (1, 2, 5));
+    c.advance(3);
+    assert_eq!((c.out.len(), c.out_off, c.out_bytes), (0, 0, 0));
+}
+
+#[test]
+fn poll_timeouts_keep_seconds_and_nanoseconds() {
+    let t = timespec(Duration::new(3, 250_000_000));
+    assert_eq!((t.tv_sec, t.tv_nsec), (3, 250_000_000));
+}
+
+/// A server on a socket in `dir`, as `ControlServer::start` makes it,
+/// for the agent user `euid` and the admin group `admin_gid`.
+fn server(fx: &Fixture, dir: &test_support::TempDir, euid: u32, admin_gid: Option<u32>) -> Server {
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    let socket = ControlSocket::bind(&dir.path().join("ctl.sock"), me, None).unwrap();
+    Server {
+        socket: Some(socket),
+        hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
+        status: fx.status.clone(),
+        limits: Limits::default(),
+        counters: Counters::default(),
+        clients: Vec::new(),
+        euid,
+        admin_gid,
+        stop: Arc::new(Mutex::new(None)),
+        accept_paused_until: None,
+        reject_logged: None,
+        beat: Arc::new(Heartbeat::new()),
+    }
+}
+
+fn connect(srv: &Server) -> UnixStream {
+    let path = srv.socket.as_ref().unwrap().path().to_path_buf();
+    UnixStream::connect(path).unwrap()
+}
+
+#[test]
+fn accepting_with_nothing_pending_is_no_failure() {
+    let fx = Fixture::new();
+    let dir = test_support::TempDir::new("server-accept");
+    let me = rustix::process::geteuid().as_raw();
+    let mut srv = server(&fx, &dir, me, None);
+    srv.accept(Instant::now());
+    assert!(srv.clients.is_empty());
+    assert_eq!(srv.accept_paused_until, None, "no pause");
+    let _client = connect(&srv);
+    srv.accept(Instant::now());
+    assert_eq!(srv.clients.len(), 1);
+    assert_eq!(srv.clients[0].access, Access::Full);
+    assert_eq!(srv.accept_paused_until, None);
+    assert_eq!(srv.counters.accepted.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_admin_group_cannot_take_the_slots_reserved_for_root() {
+    let me = rustix::process::geteuid().as_raw();
+    if me == 0 {
+        return; // uid 0 always gets full access: no admin-group peer to test
+    }
+    let fx = Fixture::new();
+    let dir = test_support::TempDir::new("server-reserve");
+    // The agent runs as another user; this process is in its admin group.
+    let gid = rustix::process::getegid().as_raw();
+    let mut srv = server(&fx, &dir, me.wrapping_add(1), Some(gid));
+    let now = Instant::now();
+    let shared = MAX_CLIENTS - PRIVILEGED_RESERVE;
+    let mut peers = Vec::new();
+    for _ in 0..shared {
+        let (c, w, r) = pair_with_writer(Access::ReadOnly);
+        srv.clients.push(c);
+        peers.push((w, r));
+    }
+    let refused = connect(&srv);
+    srv.accept(now);
+    assert_eq!(srv.clients.len(), shared, "a read-only peer is refused");
+    assert_eq!(srv.counters.rejected.load(Ordering::Relaxed), 1);
+    assert_eq!(srv.reject_logged, Some(now));
+    let mut line = String::new();
+    BufReader::new(refused).read_line(&mut line).unwrap();
+    assert!(line.contains("too many clients"), "{line}");
+    let _again = connect(&srv);
+    srv.accept(now + DENIED_LOG_INTERVAL / 2);
+    assert_eq!(srv.counters.rejected.load(Ordering::Relaxed), 2);
+    assert_eq!(srv.reject_logged, Some(now), "logged once per interval");
+
+    // Root's connections do not count against the admin group's share.
+    srv.clients[0].access = Access::Full;
+    let _admitted = connect(&srv);
+    srv.accept(now);
+    assert_eq!(srv.clients.len(), shared + 1);
+    assert_eq!(srv.clients[shared].access, Access::ReadOnly);
+
+    // The agent's own user still gets in, up to the hard limit.
+    srv.euid = me;
+    let mut held = Vec::new();
+    while srv.clients.len() < MAX_CLIENTS {
+        held.push(connect(&srv));
+        srv.accept(now);
+    }
+    let _over = connect(&srv);
+    srv.accept(now);
+    assert_eq!(srv.clients.len(), MAX_CLIENTS);
+    assert_eq!(srv.counters.rejected.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn shutdown_flushes_pending_answers_and_ends_when_done() {
+    let fx = Fixture::new();
+    let dir = test_support::TempDir::new("server-shutdown");
+    let me = rustix::process::geteuid().as_raw();
+    let mut srv = server(&fx, &dir, me, None);
+    let big = 1 << 20;
+    let mut readers = Vec::new();
+    for pending in [big, 0] {
+        let (mut c, w, mut r) = pair_with_writer(Access::Full);
+        drop(w);
+        if pending > 0 {
+            c.push(Chunk::Owned(vec![b'x'; pending]), Instant::now());
+        }
+        srv.clients.push(c);
+        readers.push(std::thread::spawn(move || {
+            let mut all = Vec::new();
+            r.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let _ = r.read_to_end(&mut all);
+            all.len()
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    srv.shutdown(deadline);
+    assert!(
+        Instant::now() + Duration::from_secs(1) < deadline,
+        "ended when every answer was written, not at the deadline"
+    );
+    let got: Vec<usize> = readers.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(got, [big, 0]);
+    assert!(srv.clients.is_empty());
+    assert!(!dir.path().join("ctl.sock").exists(), "socket removed");
+}
+
+#[test]
+fn an_idle_control_thread_sleeps_with_a_client_and_after_a_wake() {
+    let fx = Fixture::new();
+    let dir = test_support::TempDir::new("server-idle");
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    let path = dir.path().join("ctl.sock");
+    let socket = ControlSocket::bind(&path, me, None).unwrap();
+    let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    let server = ControlServer::start(
+        socket,
+        Arc::clone(&hub),
+        fx.status.clone(),
+        Limits::default(),
+        me,
+    )
+    .unwrap();
+    let watch = server.watch();
+    let beats = || {
+        let mut out = Vec::new();
+        watch.sample(&mut out);
+        out[0].progress
+    };
+    let quiet = || {
+        // No event for the thread: its count must stay put.
+        let before = beats();
+        std::thread::sleep(Duration::from_millis(100));
+        beats() == before
+    };
+    // An idle client has a deadline (60 s idle timeout): the thread
+    // sleeps until it, it does not spin.
+    let _client = UnixStream::connect(&path).unwrap();
+    assert!(test_support::wait_until(Duration::from_secs(10), quiet));
+    assert!(quiet(), "a connected idle client");
+    let before = beats();
+    hub.waker().wake();
+    assert!(test_support::wait_until(Duration::from_secs(30), || beats(
+    )
+        != before));
+    assert!(test_support::wait_until(Duration::from_secs(10), quiet));
+    assert!(quiet(), "the wake-up is consumed");
+    assert!(server.shutdown(Instant::now() + Duration::from_secs(30)));
 }
 
 #[test]

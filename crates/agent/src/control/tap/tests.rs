@@ -223,6 +223,31 @@ fn the_global_budget_bounds_all_subscribers() {
 }
 
 #[test]
+fn taking_everything_adds_lost_only_after_a_loss() {
+    let c = cost(1);
+    let hub = hub(2 * c);
+    let sub = hub.subscribe(RequestId::new(1), None);
+    hub.observe(&stamped(Priority::Normal, 0));
+    let items = hub.take_all(&sub);
+    assert!(matches!(items.as_slice(), [Item::Event(_)]), "{items:?}");
+    assert_eq!(hub.subscribers(), 0);
+
+    let sub = hub.subscribe(RequestId::new(2), None);
+    for n in 0..3 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    let items = hub.take_all(&sub);
+    assert!(
+        matches!(
+            items.as_slice(),
+            [Item::Event(_), Item::Event(_), Item::Lost(1)]
+        ),
+        "{items:?}"
+    );
+    assert_eq!(hub.buffered_bytes(), 0);
+}
+
+#[test]
 fn the_control_thread_is_woken_once_per_batch() {
     let hub = hub(1 << 20);
     let sub = hub.subscribe(RequestId::new(1), None);
