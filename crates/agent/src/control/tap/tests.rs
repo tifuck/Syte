@@ -119,6 +119,7 @@ fn a_full_buffer_drops_the_newest_counts_and_recovers() {
     let mut items = Vec::new();
     while let Some(item) = hub.pop(&sub) {
         items.push(item);
+        assert!(items.len() <= 100, "pop never runs dry");
     }
     assert!(matches!(
         items.as_slice(),
@@ -253,7 +254,11 @@ fn the_control_thread_is_woken_once_per_batch() {
         hub.observe(&stamped(Priority::Normal, n));
     }
     assert_eq!(signals(&hub), 1);
-    while hub.pop(&sub).is_some() {}
+    let mut popped = 0;
+    while hub.pop(&sub).is_some() {
+        popped += 1;
+        assert!(popped <= 100, "pop never runs dry");
+    }
     hub.observe(&stamped(Priority::Normal, 10));
     assert_eq!(signals(&hub), 1);
     assert_eq!(signals(&hub), 0);

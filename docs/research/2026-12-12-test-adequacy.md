@@ -988,3 +988,165 @@ tests 79, `tests/control.rs` 29, `tests/daemon.rs` 5, ctl
   the byte arithmetic of `make_room`), a `pop` that waits on an
   empty queue, a write error retried as `EINTR`, a runner that joins a
   hung sensor thread, the fill loop of `random_uuid`.
+
+### Fix
+
+- One constant per support module, `WAIT` = 10 s (agent
+  `src/test_support.rs`, agent `tests/support/mod.rs`, ctl
+  `tests/support/mod.rs`): a healthy agent needs milliseconds for any
+  of these waits, also with 8 copies of every test binary running at
+  once; 10 s leaves room for a loaded host and is well below the 30 s a
+  mutation run gives the whole test command (which runs every test
+  binary of both crates in turn). An exit after SIGTERM is awaited for
+  the agent's `SHUTDOWN_DEADLINE` (5 s) plus `WAIT`. No product
+  timeout was changed; no sleep was turned into an assertion.
+- Helpers, each failing with what it waited for: `wait_until` (a
+  condition), `recv_within`, `join_within` and `within` (code under
+  test on its own thread) for unit tests; `output` and `finish` (run a
+  child for at most `WAIT`, then kill it and show its stderr),
+  `lines_of` and `next_line` (a child's output through a channel),
+  `poll` (a `status` poll with the last counters seen),
+  `Agent::wait_for` and `Agent::wait_exit` (kills the agent and shows
+  its log when it does not exit) for the integration tests. Socket reads
+  have `WAIT` as their timeout and name what was expected.
+- Class ii, decided per case: the queue tests run on their own thread
+  (`within`), since a queue that loops while evicting or blocks in
+  `pop` breaks the agent's bound on memory and events; likewise the
+  runner's stop of a hung sensor (the shutdown deadline), the control
+  server's shutdown and a connection's end on a socket error (a control
+  thread that spins on a dead client). Left as inherent:
+  `identity.rs:146` (`random_uuid` filling 16 random bytes in a loop
+  that never advances under `*=`): not a security decision, and four
+  tests would need a thread each for one mutant.
+- Loops that drain `Hub::pop` in the tap tests are bounded at 100 items
+  (no baseline mutant hung there; added in the search for unbounded
+  waits, after the final run).
+- No assertion was removed or relaxed and nothing was ignored. Searched
+  in every agent and ctl test file for `loop`, `while`, `recv(`,
+  `read_line(`, `read_to_end(`, `read_to_string(`, `.wait()`,
+  `wait_with_output`, `.join()`, `Condvar`, `.accept()`,
+  `.output()` and `set_read_timeout` (138 matches reviewed). What is
+  left without a deadline never blocks a test: the fake agents' threads
+  in `tests/cli.rs` that nobody joins, a test sensor blocked on purpose
+  until the test releases it, `child.wait()` after `kill`, and the
+  mock sensors' loops that end when the runner asks them to stop.
+
+### Flaky tests
+
+- `another_processs_watchdog_sends_no_keep_alives` (one unexplained
+  failure in the P1.5.4 final run): not reproduced. 680 runs of the
+  unmutated daemon test binary (240 whole-binary runs 8 at a time and
+  120 more 8 at a time with the control binary, 320 runs of that test
+  alone 16 at a time), each with 8 busy loops at `nice 10`, load 20 to
+  48 on 16 cores: no failure. Candidates ruled out: environment races
+  (no test calls `set_var` or `remove_var`; every variable reaches
+  the agent through `Command::envs`, and the test sets all three of
+  `NOTIFY_SOCKET`, `WATCHDOG_USEC` and `WATCHDOG_PID`); a shared
+  notify socket (each test binds `notify.sock` in its own directory,
+  named by pid and a label no other test uses); datagrams from a
+  leftover agent of an earlier test process with the same pid (pids
+  had not wrapped: `pid_max` is 4194304 and about 650,000 were used
+  per hour); a log line containing `watchdog` (with `WATCHDOG_PID` of
+  another process the agent logs none, and no path or id in its lines
+  can contain the word); the mutant itself (`enabled` returning
+  `true` is equivalent: the `log` macros check the level first).
+  What remains is load: with 60 s waits the test could only fail on an
+  assertion, most likely an unclean exit when the shutdown passed its
+  5 s deadline on a host loaded as in that run. The READY=1 and
+  STOPPING=1 checks now print the message received, so a repeat says
+  which assertion failed.
+- Found instead, in the same stress runs:
+  `an_idle_connection_is_closed_after_the_timeout` failed 2 times in
+  540 runs of the control binary (`opened.elapsed() >= 500ms`). The
+  test took its start time after the connect returned, but the agent
+  starts the idle timeout when it accepts, which can come first when the
+  test thread is not scheduled at once. Fixed in the test (start taken
+  before the connect): 0 failures in 360 runs under the same load. The
+  agent measured correctly.
+
+### Final run
+
+On the final tree (before the tap bound above), `-j 4`, from a
+snapshot. Wall time: agent 1080 s, ctl 120 s. No mutant log shows a
+quota or space error; no agent was left running; 25 leftover test
+directories removed.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout |
+| --- | --- | --- | --- | --- | --- |
+| control.rs | 2 | 1 | 0 | 1 | 0 |
+| control/access.rs | 63 | 58 | 1 | 4 | 0 |
+| control/server.rs | 206 | 161 | 17 | 28 | 0 |
+| control/socket.rs | 46 | 36 | 6 | 4 | 0 |
+| control/tap.rs | 86 | 73 | 0 | 13 | 0 |
+| daemon.rs | 34 | 26 | 3 | 5 | 0 |
+| identity.rs | 53 | 36 | 11 | 5 | 1 |
+| lib.rs | 3 | 0 | 3 | 0 | 0 |
+| logger.rs | 13 | 10 | 2 | 1 | 0 |
+| main.rs | 1 | 1 | 0 | 0 | 0 |
+| pipeline.rs | 19 | 9 | 2 | 8 | 0 |
+| queue.rs | 108 | 90 | 4 | 13 | 1 |
+| reload.rs | 22 | 14 | 0 | 8 | 0 |
+| runner.rs | 33 | 17 | 3 | 11 | 2 |
+| service/notify.rs | 24 | 21 | 0 | 3 | 0 |
+| service/watchdog.rs | 29 | 23 | 3 | 3 | 0 |
+| stage.rs | 18 | 11 | 3 | 4 | 0 |
+| test_hooks.rs | 31 | 22 | 5 | 4 | 0 |
+| agent | 791 | 609 | 63 | 115 | 4 |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout |
+| --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 11 | 2 | 5 | 0 |
+| conn.rs | 24 | 12 | 1 | 11 | 0 |
+| main.rs | 25 | 25 | 0 | 0 | 0 |
+| output.rs | 43 | 43 | 0 | 0 | 0 |
+| ctl | 110 | 91 | 3 | 16 | 0 |
+
+The host was heavily loaded during part of the agent run (missed
+mutants took 10 to 22 s of tests instead of 3 s; the unmutated unit
+tests 5.8 s instead of 1.1 s). Seven outcomes of that window differ
+from the baseline and were re-run alone (`-j 1`, `-f`, `--re`) on
+the same snapshot: all seven are missed, as in the baseline. Three
+showed as timeouts (`queue.rs:567:16`, `runner.rs:360:33` twice: the
+whole command passed 30 s, `tests/daemon.rs` alone took 12 s) and four
+as caught (`queue.rs:580:54`, a time-window assertion;
+`runner.rs:152:9`, `:188:63` and `:324:28`, where the agent was not
+ready within 10 s). The module tables above are the raw outcomes; the
+table below counts the seven as missed.
+
+| Crate | Mutants | Caught | Missed | Unviable | Timeout |
+| --- | --- | --- | --- | --- | --- |
+| agent, before | 796 | 498 | 70 | 115 | 113 |
+| agent, after | 791 | 605 | 70 | 115 | 1 |
+| ctl, before | 110 | 84 | 3 | 16 | 7 |
+| ctl, after | 110 | 91 | 3 | 16 | 0 |
+
+- 119 mutants moved from timeout to caught by an assertion: agent 112
+  (107 by name, and 5 `logger.rs` mutants whose lines moved when the
+  escape rule left the file), ctl 7, among them the access-control
+  mutant `is_member` returning `true` and every mutant that keeps
+  the agent from becoming ready, from stopping on SIGTERM or from
+  sending its notifications.
+- No mutant moved from caught to missed or to timeout. The 5 mutants of
+  the logger's escape copy left the agent with it; the 6 mutants of the
+  one rule in `trusted-files/src/escape.rs` are all caught.
+- The one timeout left is `identity.rs:146:29`, class ii, inherent
+  (above). None of class i or iii is left.
+- Stability on the final tree: the agent, ctl and trusted-files suites
+  10 times in a row, and every test binary 8 copies at a time in 3
+  rounds (216 binary runs): no failure. `cargo test -p
+  antimalware-agent -p antimalware-ctl` took 3.33, 3.37 and 3.48 s
+  before and 3.55, 3.50 and 3.49 s after (load 16 and 22): the
+  deadlines cost nothing while tests pass.
+- Raw reports (outcomes, lists, the waiting test per timeout, the
+  moves between runs and the re-runs) were kept in the worker's scratch
+  area, not in the repository.
+
+### Guideline for new tests
+
+Every wait in a test has a deadline and says what it waited for. Use
+the support helpers and their `WAIT`, never a bare `recv`, `join`,
+`wait`, `read_line`, `output` or loop on a socket or pipe; set a
+read timeout on every socket a test reads. When the code under test can
+itself loop or block in the test thread and guards a limit, a timeout
+or an access decision, run it with `within`. Take a start time before
+the action whose timing the agent measures, not after it.
