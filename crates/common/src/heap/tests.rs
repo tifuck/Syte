@@ -326,16 +326,39 @@ fn an_alert_counts_its_lists_and_their_items() {
                 local: None,
                 remote: None,
             }]),
+            target: Some(Box::new(ProcessEvidence {
+                key: key(),
+                snapshot: None,
+                argv: None,
+                provenance: Some(BinaryProvenance {
+                    label: Provenance::Unknown,
+                    package: Some(text(8)),
+                }),
+            })),
+            first_seen: Some(WallTime::from_unix_nanos(1)),
+            last_seen: Some(WallTime::from_unix_nanos(2)),
+            dedupe: Some(Box::new(DedupeKey {
+                process: Some(key()),
+                object: List::from_items([KeyPart {
+                    field: crate::Ident::new("file.id").unwrap(),
+                    value: text(9),
+                }]),
+            })),
         },
     };
     let evidence = &alert.evidence;
+    let object = &evidence.dedupe.as_ref().unwrap().object;
     let slots = alert.attack.capacity() * size_of::<TechniqueId>()
         + evidence.events.capacity() * size_of::<EventKey>()
         + evidence.processes.capacity() * size_of::<ProcessEvidence>()
         + evidence.files.capacity() * size_of::<FileEvidence>()
-        + evidence.connections.capacity() * size_of::<Connection>();
+        + evidence.connections.capacity() * size_of::<Connection>()
+        + object.capacity() * size_of::<KeyPart>()
+        + size_of::<ProcessEvidence>()
+        + size_of::<DedupeKey>();
     assert_eq!(alert.attack.capacity(), 2);
-    let texts = 3 + 4 + (SNAPSHOT + 39) + argv_heap + 5 + 6 + 7 + 4;
+    // "quic" is 4 bytes, "file.id" 7.
+    let texts = 3 + 4 + (SNAPSHOT + 39) + argv_heap + 5 + 6 + 7 + 4 + 8 + 7 + 9;
     assert_eq!(heap(EventPayload::AlertRaise(alert)), slots + texts);
 }
 

@@ -48,6 +48,11 @@ pub const ALERT_FILES_MAX: usize = 16;
 /// Most connections in one alert's evidence.
 pub const ALERT_CONNECTIONS_MAX: usize = 16;
 
+/// Most parts in an alert's dedupe object: a threshold rule's `by` has at
+/// most 4 fields (RULES.md 7.2); the object of an event kind has at most 2
+/// (RULES.md 8.3).
+pub const ALERT_KEY_PARTS_MAX: usize = 4;
+
 /// Longest name an open enum (for example `Protocol`) keeps for a value it
 /// does not know, and longest [`Ident`](crate::Ident). Longer names are
 /// rejected, not truncated: a cut name would be a different name.
@@ -56,7 +61,7 @@ pub const OTHER_NAME_MAX_BYTES: usize = 64;
 /// Longest line a reader accepts, in bytes, without its `\n` or `\r\n`
 /// terminator: every line from the agent (responses, stream messages) and
 /// every line of a JSON lines file. One line holds at most one event; the
-/// largest alert event the limits above allow is about 0.6 MiB.
+/// largest alert event the limits above allow is about 0.7 MiB.
 pub const LINE_MAX_BYTES: usize = 1 << 20;
 
 /// Longest request line the agent accepts, in bytes, without its

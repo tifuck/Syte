@@ -150,7 +150,8 @@ mod net;
 mod process;
 
 pub use alert::{
-    Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
+    Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,
+    Severity, TechniqueId,
 };
 pub use auth::{AuthEvent, AuthService, Outcome};
 pub use file::{FileEvent, FileMeta, FileRename, SensitiveRead, Sha256};

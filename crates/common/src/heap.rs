@@ -11,6 +11,7 @@
 //! - An `Option` owns what its value owns. A `Copy` type owns nothing: it
 //!   cannot hold a `Box` or a `Vec` (`copy_types!` checks that it is
 //!   `Copy`).
+//! - A `Box` owns its value's inline size plus what the value owns.
 //! - An `Arc` is counted in full at every place that holds it: the
 //!   allocation (two reference counts and the value) plus what the value
 //!   owns. A process snapshot is shared by many events of one process, so
@@ -36,10 +37,11 @@
 use std::sync::Arc;
 
 use crate::{
-    Alert, AuthEvent, BinaryProvenance, BpfLoad, Connection, Container, CredChange, EventKey,
-    Evidence, Exec, ExecEnv, Exit, FileEvent, FileEvidence, FileRename, Fork, KernelModule,
-    KexecLoad, MemfdCreate, Mount, ProcessAccess, ProcessEvidence, ProcessRef, ProcessSnapshot,
-    Promisc, RawSocket, Rename, SensitiveRead, SensorEvent, TechniqueId, User,
+    Alert, AuthEvent, BinaryProvenance, BpfLoad, Connection, Container, CredChange, DedupeKey,
+    EventKey, Evidence, Exec, ExecEnv, Exit, FileEvent, FileEvidence, FileRename, Fork, Ident,
+    KernelModule, KexecLoad, KeyPart, MemfdCreate, Mount, ProcessAccess, ProcessEvidence,
+    ProcessRef, ProcessSnapshot, Promisc, RawSocket, Rename, SensitiveRead, SensorEvent,
+    TechniqueId, User,
 };
 
 /// The heap memory a value owns, in bytes, by the rules in the module
@@ -57,6 +59,12 @@ pub(crate) fn total<const N: usize>(parts: [usize; N]) -> usize {
 impl<T: HeapSize> HeapSize for Option<T> {
     fn heap_size(&self) -> usize {
         self.as_ref().map_or(0, HeapSize::heap_size)
+    }
+}
+
+impl<T: HeapSize> HeapSize for Box<T> {
+    fn heap_size(&self) -> usize {
+        size_of::<T>().saturating_add(T::heap_size(self))
     }
 }
 
@@ -339,6 +347,10 @@ impl HeapSize for Evidence {
             login_ip: _,
             files,
             connections,
+            target,
+            first_seen: _,
+            last_seen: _,
+            dedupe,
         } = self;
         total([
             events.heap_size(),
@@ -346,7 +358,30 @@ impl HeapSize for Evidence {
             user.heap_size(),
             files.heap_size(),
             connections.heap_size(),
+            target.heap_size(),
+            dedupe.heap_size(),
         ])
+    }
+}
+
+impl HeapSize for DedupeKey {
+    fn heap_size(&self) -> usize {
+        let Self { process: _, object } = self;
+        object.heap_size()
+    }
+}
+
+impl HeapSize for KeyPart {
+    fn heap_size(&self) -> usize {
+        let Self { field, value } = self;
+        total([field.heap_size(), value.heap_size()])
+    }
+}
+
+impl HeapSize for Ident {
+    fn heap_size(&self) -> usize {
+        // A boxed `str` of exactly the name.
+        self.as_str().len()
     }
 }
 
