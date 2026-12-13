@@ -221,3 +221,75 @@ None. No product code was changed.
 - Raw reports (baseline and final `missed.txt`, `caught.txt`,
   `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
   worker's temp area, not in the repository.
+
+## Update 2026-12-13: engine (P1.5.3)
+
+The same pass for `crates/engine`: the rule parser (`src/rules/`,
+P3.1.2) and the IOC lists, hashing and verdict cache (`src/ioc/`,
+P3.3.1). Both read hostile input; the IOC code also opens and hashes
+attacker-controlled files and caches by file identity. Appendix:
+[2026-12-13-test-adequacy-mutants-engine.md](2026-12-13-test-adequacy-mutants-engine.md)
+(every missed mutant and its class).
+
+### Method and commands
+
+As above, per crate, cargo-mutants 27.1.0, every generated mutant
+(1494), nothing sampled or excluded, `--in-place` not used:
+
+```sh
+export TMPDIR=<scratch dir>    # the per-job tree copies go here
+unset CARGO_TARGET_DIR
+ulimit -v 4194304
+cargo mutants -p antimalware-engine -j 4 --no-shuffle --timeout 150 -o "$OUT/baseline"
+```
+
+- Timeout: the unmutated tree built in 6 s and tested in 34 s (debug
+  build; `tests/hostile.rs` takes 14 s and `tests/ioc_scale.rs` 11 s of
+  it). 150 s is about 4.4 times that, enough under a load of 15 to 28 on
+  16 shared cores.
+- Memory cap: the 4 GiB cap of `tests/README.md` was kept. The largest
+  unmutated test binary peaks at 471 MB resident (`ioc_hostile`;
+  `ioc_scale` 328 MB, `hostile` 302 MB), so the cap never touched a
+  legitimate test. The ignored `measurements` test is not run by
+  cargo-mutants.
+- Disk: each job copies the tree and builds its own target directory,
+  about 1.1 GB per job. `/tmp` is a tmpfs with a per-user quota shared
+  with other workers. The quota ran out twice during the baseline run
+  (once while another build wrote to it, once at the very end). The
+  affected mutants were found by searching every mutant log for
+  `os error 122`, `Disk quota exceeded`, `No space left`, `failed to
+  write` and linker failures: three logs, all of `trim_bytes` in
+  `ioc/parse.rs` (two recorded as unviable, one not recorded at all).
+  All six `trim_bytes` mutants were re-run on an unchanged copy of the
+  baseline tree with `-f crates/engine/src/ioc/parse.rs --re trim_bytes`;
+  the table below uses the re-run's outcomes for them.
+
+### Baseline
+
+Code as on `main` at the start of P1.5.3. Wall time 6041 s with
+`-j 4` (plus 97 s for the re-run). Score is caught / (caught + missed);
+`check.rs` has two mutants, both unviable.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| ioc/cache.rs | 50 | 31 | 13 | 6 | 0 | 70.5 % |
+| ioc/check.rs | 2 | 0 | 0 | 2 | 0 | n/a |
+| ioc/diag.rs | 33 | 25 | 0 | 8 | 0 | 100.0 % |
+| ioc/hash.rs | 67 | 35 | 18 | 12 | 2 | 66.0 % |
+| ioc/limits.rs | 12 | 10 | 1 | 1 | 0 | 90.9 % |
+| ioc/parse.rs | 295 | 251 | 25 | 19 | 0 | 90.9 % |
+| ioc/set.rs | 126 | 84 | 19 | 23 | 0 | 81.6 % |
+| rules/diag.rs | 50 | 43 | 1 | 5 | 1 | 97.7 % |
+| rules/fields.rs | 35 | 33 | 2 | 0 | 0 | 94.3 % |
+| rules/glob.rs | 79 | 71 | 4 | 4 | 0 | 94.7 % |
+| rules/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
+| rules/literal.rs | 33 | 29 | 1 | 3 | 0 | 96.7 % |
+| rules/mod.rs | 12 | 9 | 0 | 3 | 0 | 100.0 % |
+| rules/model.rs | 165 | 86 | 23 | 56 | 0 | 78.9 % |
+| rules/parse.rs | 370 | 288 | 32 | 50 | 0 | 90.0 % |
+| rules/pattern.rs | 8 | 4 | 2 | 2 | 0 | 66.7 % |
+| rules/set.rs | 56 | 45 | 3 | 8 | 0 | 93.8 % |
+| rules/yaml.rs | 89 | 74 | 10 | 5 | 0 | 88.1 % |
+| rules (all) | 909 | 693 | 78 | 137 | 1 | 89.9 % |
+| ioc (all) | 585 | 436 | 76 | 71 | 2 | 85.2 % |
+| engine | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
