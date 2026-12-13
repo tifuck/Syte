@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -22,6 +22,15 @@ root:
 - (d) `antimalware-ctl status` as root prints the host id;
 - (e) memory, tasks, watchdog, restart, descriptor and OOM settings are
   applied;
+- (r) `systemctl reload` (P1.4.6): with a valid file it applies the new
+  log level, the main pid and `NRestarts` stay, the unit stays active,
+  the journal has the reload lines and `ctl status` counts the reload;
+  with an invalid file `ctl config check` exits 8, `systemctl reload`
+  still exits 0 (`ExecReload` only sends SIGHUP, so systemd cannot know
+  the agent refused the file), the journal names the key and line, the
+  status text says the reload failed, `ctl status` counts the failure
+  and the agent keeps running on the old configuration; then the
+  original file reloads;
 - (f) after `kill -9` systemd restarts the agent and the new socket
   answers;
 - (g) after `kill -STOP` the watchdog kills and restarts it;
@@ -54,4 +63,6 @@ About 110 s per entry with KVM, boot included. The binary needs glibc
 2.34, so it runs on every matrix entry. Results of the first run
 (2026-12-13): 13 PASS on all six entries, systemd 249 (Ubuntu 22.04) to
 262 (Fedora 45); the watchdog restarted a stopped agent after 12 to 13 s
-(10 s timeout plus the 2 s restart delay).
+(10 s timeout plus the 2 s restart delay). With the reload checks
+(P1.4.6, 2026-12-13): 16 PASS on rocky9 (systemd 252), ubuntu2204
+(systemd 249) and fedora (systemd 262).

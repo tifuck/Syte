@@ -96,6 +96,13 @@ fn directories_are_the_defaults_with_the_modes_the_agent_accepts() {
 }
 
 #[test]
+fn reload_sends_sighup_and_works_from_systemd_249() {
+    // Type=notify-reload needs systemd 253; the matrix starts at 249.
+    assert_eq!(value("Service", "Type"), "notify");
+    assert_eq!(value("Service", "ExecReload"), "/bin/kill -HUP $MAINPID");
+}
+
+#[test]
 fn the_binary_runs_with_its_default_configuration_path() {
     assert_eq!(value("Service", "ExecStart"), "/usr/bin/antimalware-agent");
     assert_eq!(value("Install", "WantedBy"), "multi-user.target");

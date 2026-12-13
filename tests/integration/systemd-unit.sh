@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installs the agent and its systemd unit by hand and checks the unit's
-# behaviour as root (P5.3.1). Disposable VMs only (tests/README.md):
+# behaviour as root (P5.3.1), including `systemctl reload` (P1.4.6).
+# Disposable VMs only (tests/README.md):
 #
 #   sh scripts/vm-test.sh <entry> <agent> <ctl> <unit> <agent.toml> \
 #       tests/integration/systemd-unit.sh -- sh systemd-unit.sh
@@ -166,6 +167,70 @@ printf '%s\n' "$props" | show
 pid=$(prop MainPID)
 grep -E '^(VmRSS|Threads)' "/proc/$pid/status" | show
 echo "oom_score_adj=$(cat "/proc/$pid/oom_score_adj")" | show
+
+# (r) systemctl reload (P1.4.6): a valid file applies without a restart; an
+# invalid one changes nothing. ExecReload only sends SIGHUP, so systemctl
+# reload succeeds in both cases; the journal, the status text and the
+# config.* counters of ctl status tell them apart.
+counter() {
+	antimalware-ctl status | awk -v n="$1" '$1 == n { print $2 }'
+}
+journal_has() {
+	journal_since "$t" | grep -q -e "$1"
+}
+same_process() {
+	[ "$(prop MainPID)" = "$1" ] && [ "$(prop NRestarts)" = "$2" ] && is_active
+}
+pid=$(prop MainPID)
+restarts=$(prop NRestarts)
+cp "$CONF" "$CONF.orig"
+printf '[agent]\nlog_level = "debug"\n' >"$CONF"
+t=$(date +%s)
+if antimalware-ctl config check >/dev/null && systemctl reload "$UNIT" &&
+	wait_for 10 journal_has 'reload: agent.log_level changed from info to debug' &&
+	wait_for 10 journal_has 'configuration reloaded from' &&
+	same_process "$pid" "$restarts" &&
+	prop StatusText | grep -q 'configuration reloaded' &&
+	[ "$(counter config.reloads)" = 1 ] && [ "$(counter config.last_reload_failed)" = 0 ]; then
+	pass "(r) systemctl reload applies a valid file: same pid $pid, NRestarts $restarts, active"
+else
+	fail "(r) reload of a valid file"
+fi
+systemctl show -p MainPID -p NRestarts -p ActiveState -p StatusText "$UNIT" | show
+journal_since "$t" | grep -e reload -e RELOAD | show
+
+echo 'bogus = 1' >>"$CONF"
+line=$(wc -l <"$CONF")
+check=$(antimalware-ctl config check 2>&1)
+check_status=$?
+t=$(date +%s)
+systemctl reload "$UNIT"
+reload_status=$?
+if [ "$check_status" = 8 ] && [ "$reload_status" = 0 ] &&
+	wait_for 10 journal_has "reload: configuration refused: $CONF: line $line, key \`agent.bogus\`" &&
+	same_process "$pid" "$restarts" &&
+	prop StatusText | grep -q 'reload failed' &&
+	[ "$(counter config.reload_failures)" = 1 ] && [ "$(counter config.last_reload_failed)" = 1 ] &&
+	[ "$(counter config.reloads)" = 1 ]; then
+	pass "(r) invalid file: ctl config check exits 8, systemctl reload exits 0, agent keeps running on the old configuration"
+else
+	fail "(r) reload of an invalid file"
+fi
+echo "ctl config check exit $check_status: $check" | show
+echo "systemctl reload exit $reload_status" | show
+systemctl show -p MainPID -p NRestarts -p ActiveState -p StatusText "$UNIT" | show
+journal_since "$t" | grep -e reload -e RELOAD | show
+antimalware-ctl status | grep 'config\.' | show
+
+mv "$CONF.orig" "$CONF"
+t=$(date +%s)
+systemctl reload "$UNIT"
+if wait_for 10 journal_has 'reload: agent.log_level changed from debug to info' &&
+	same_process "$pid" "$restarts" && [ "$(counter config.last_reload_failed)" = 0 ]; then
+	pass "(r) original file reloaded"
+else
+	fail "(r) reload of the original file"
+fi
 
 # (f) kill -9: restarted, the socket works again
 pid1=$(prop MainPID)
