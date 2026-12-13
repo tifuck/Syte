@@ -17,7 +17,7 @@
 //!    file, key and line with the text `--check-config` prints, and the
 //!    counters record the failure.
 //! 3. Otherwise compute the new running configuration: the reloadable
-//!    keys ([`RELOAD`](antimalware_common::RELOAD)) from the file, every
+//!    keys ([`RELOAD`]) from the file, every
 //!    other key as it was at start. Log each changed reloadable key at
 //!    info with its old and new value, and each changed restart-only key
 //!    at warn with the value still in use. Values of secret keys are never
