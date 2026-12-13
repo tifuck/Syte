@@ -302,12 +302,19 @@ impl Hub {
     /// Hands `event` to every subscriber that selects its kind and starts
     /// at or before it. Events come in id order (module docs).
     pub fn observe(&self, event: &Event) {
+        self.observe_with(event, || {});
+    }
+
+    /// [`Hub::observe`], calling `between` after the lock-free check for
+    /// subscribers (tests attach one there to force the race).
+    fn observe_with(&self, event: &Event, between: impl FnOnce()) {
         // shortcut: the 2^64th event leaves the position at u64::MAX; the
         // stamper stops there (a new boot id is needed), so no later event
         // could be misplaced.
         let next = event.event_id.get().saturating_add(1);
         let mut raced = false;
         if self.active.load(Ordering::SeqCst) == 0 {
+            between();
             self.next_id.store(next, Ordering::SeqCst);
             if self.active.load(Ordering::SeqCst) == 0 {
                 return;

@@ -365,6 +365,25 @@ fn a_subscriber_that_saw_the_position_skips_the_raced_event() {
 }
 
 #[test]
+fn a_subscriber_that_attached_during_the_check_gets_the_event() {
+    let hub = hub(1 << 20);
+    let evs = events(0, 6);
+    for event in &evs[..5] {
+        hub.observe(event);
+    }
+    // The consumer found no subscriber; one attaches before the consumer
+    // stores the position, so it starts at event 5 and must get it.
+    let mut sub = None;
+    hub.observe_with(&evs[5], || {
+        sub = Some(hub.subscribe(RequestId::new(1), None))
+    });
+    let sub = sub.unwrap();
+    assert_eq!(sub.next_event_id(), EventId::new(5));
+    assert_eq!(first_event_id(&hub, &sub), Some(5));
+    assert_eq!(hub.next_id.load(Ordering::SeqCst), 6);
+}
+
+#[test]
 fn the_position_holds_while_events_flow() {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -390,7 +409,8 @@ fn the_position_holds_while_events_flow() {
     };
     for round in 0..100u64 {
         let sub = hub.subscribe(RequestId::new(round), None);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // Short: a missing event must fail here, not hang the run.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let first = loop {
             if let Some(id) = first_event_id(&hub, &sub) {
                 break id;
