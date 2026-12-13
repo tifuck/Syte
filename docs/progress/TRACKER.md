@@ -101,7 +101,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P1.6 First alert end to end
 
-- [ ] P1.6.1 Vertical slice: exec event, one built-in rule, alert stored locally and visible through `ctl` (`ctl events tail`); proves the pipeline before sensor breadth. Acceptance: a scripted exec in the VM yields one stored alert with its process tree, shown by `ctl`. From P1.4.4: serves the three alert requests (they answer `internal` "not available yet" today) and maps the store sequence to the list cursor; the engine joins the consumer composition next to the events tap. Needs: P1.3.1, P1.4.4, P1.4.5.
+- [ ] P1.6.1 Vertical slice: exec event, one built-in rule, alert stored locally and visible through `ctl` (`ctl events tail`); proves the pipeline before sensor breadth. Acceptance: a scripted exec in the VM yields one stored alert with its process tree, shown by `ctl`. From P1.4.4: serves the three alert requests (they answer `internal` "not available yet" today) and maps the store sequence to the list cursor; the engine joins the consumer composition next to the events tap. From P3.2.1: drive the `Alerter` (stamp, `bind` or `abandon`, `store_alert`, apply updates, `forget` on store errors), raise `AgentAlert::QueueLoss` from `Queue::note_loss`, map the store's change position to the protocol cursor (`list_alert_changes`), send every alert write on `alerts.tail`, show the dedupe counters in `ctl status`. Needs: P1.3.1, P1.4.4, P1.4.5.
 
 ## P2 Linux sensor coverage
 
@@ -147,8 +147,8 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P3.1.1 Rule format v1 spec in DETECTION.md. Fixes the rule field mapping (`process.*` to the snapshot, `file.*` to payload fields; from P1.2.2). → [task](tasks/P3.1.1.md) (done 2026-12-12)
 - [x] P3.1.2 Rule parser with line-numbered validation errors. → [task](tasks/P3.1.2.md) (done 2026-12-12)
-- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Receives the validated model from P3.1.2; left to compile: `~` expansion with the home cap, matchers, the literal byte total after expansion, effective modes. From P3.3.1: `net.remote.ioc` can be unreserved (`IocSet::lookup_ip`). From P1.2.5: the RULES.md 4.5 intro still says snapshot-seeded processes have no stdio; `enum_names` still hard-codes the open enums' names. Needs: P3.1.2, P1.3.4.
-- [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. Needs: P3.1.3.
+- [ ] P3.1.3 Evaluator: event-type-indexed dispatch, compiled multi-pattern matchers (Aho-Corasick / RegexSet), single-event and process-lineage conditions. RULES.md B.3: `~` covers only `/etc/passwd` accounts, not LDAP, sssd or systemd-homed users. RULES.md 5.6 defect (found in P2.1.3): home directories are not canonicalized, so homes behind symlinks give patterns that never match. Receives the validated model from P3.1.2; left to compile: `~` expansion with the home cap, matchers, the literal byte total after expansion, effective modes. From P3.3.1: `net.remote.ioc` can be unreserved (`IocSet::lookup_ip`). From P1.2.5: the RULES.md 4.5 intro still says snapshot-seeded processes have no stdio; `enum_names` still hard-codes the open enums' names. From P3.2.1: fill `RuleMatch` for the alert builder (effective severity, cited events, lineage chain). Needs: P3.1.2, P1.3.4.
+- [ ] P3.1.4 Evaluator: sequences and thresholds in time windows. RULES.md B.3: decide on a reorder buffer for sequences whose events arrive out of order. From P3.2.1: threshold group values go to the alert builder through `key_part`. Needs: P3.1.3.
 - [ ] P3.1.5 Feed the directory prefixes of loaded rules' `file.path` patterns into the file sensor's watch set, so file rules on unwatched paths can fire (RULES.md B.2, found in P3.1.1). Needs: P3.1.3, P2.1.1, P2.1.3.
 - [ ] P3.1.6 Agent rule loader: read the rule directories under the source rules of RULES.md 2.3, report symlinks and unreadable files, hand files to the parser's rule-set assembly, raise a health signal on pack failure or skipped local files (found in P3.1.2: the parser does no file I/O). From P1.4.6: on reload, re-read the rule directories into a complete new rule set and swap it, failing as a whole; hook into the reloader. Needs: P3.1.2, P1.4.4.
 - [x] P3.1.7 Fix rule-set assembly for late-rejected local files: a local file rejected by the override check (R033) keeps its rule ids reserved and its counts in the totals, so a later valid local file with the same id is skipped with R014 and neither loads; RULES.md 11.3 says the other files still load (found by the P1.5.3 audit, reproduction in the test adequacy note). → [task](tasks/P3.1.7.md) (done 2026-12-13)
@@ -156,14 +156,14 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P3.2 Alerts
 
 - [x] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. → [task](tasks/P3.2.1.md) (done 2026-12-13)
-- [ ] P3.2.2 Incident grouping per process tree or session. Needs: P3.2.1.
-- [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). Needs: P3.2.1.
+- [ ] P3.2.2 Incident grouping per process tree or session. From P3.2.1: hook into the alerter's `Raise` and `Update`; escalating severity needs a store update that does not exist yet. Needs: P3.2.1.
+- [ ] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). From P3.2.1: decide whether the allowlist check runs before dedupe. Needs: P3.2.1.
 
 ### P3.3 Content scanning
 
 - [x] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity. RULES.md B.2: IP IOC lists for `net.remote.ioc`, needed by P3.5.5. → [task](tasks/P3.3.1.md) (done 2026-12-12)
 - [ ] P3.3.2 YARA-X scanning engine (yara-x 1.19.0 or later) and on-demand `ctl scan`, targeting executables, scripts and libraries, skipping large media, with size and time limits and measured memory. From P3.3.1: reuse `open_regular` and `FileHasher`; YARA-X verdicts need their own rule-set generation if cached. Needs: P1.4.4, P1.4.5.
-- [ ] P3.3.3 Scan on write-close and on exec (SHA-256 IOC and YARA-X); clean verdicts set ignore marks on the permission group. Needs: P3.3.1, P3.3.2, P2.1.1, P2.1.6, P2.1.7.
+- [ ] P3.3.3 Scan on write-close and on exec (SHA-256 IOC and YARA-X); clean verdicts set ignore marks on the permission group. From P3.2.1: call `build_known_bad_alert` (rule id `ioc:<list id>`). Needs: P3.3.1, P3.3.2, P2.1.1, P2.1.6, P2.1.7.
 - [ ] P3.3.4 Scan profiles: quick (persistence locations, running binaries, `/tmp`, `/dev/shm`, Downloads), full, and custom. Needs: P3.3.2.
 - [ ] P3.3.5 Install and boot scan of every running binary and loaded shared library. Needs: P1.3.3, P3.3.2.
 - [ ] P3.3.6 Low-priority background scan scheduler: idle CPU and I/O priority (`nice`/`ionice`), throttling or pausing on battery or high host load. Needs: P3.3.2.
@@ -171,7 +171,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P3.4 Integrity
 
-- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). From P2.1.3: write the watchlist parser on the rule parser's YAML reader (codes F001 and up), the ownership table, writer check and built-in `agent` list; turn the `rules/fim/README.md` checks into tests; the baseline needs a symlink's target text, which SCHEMA.md lacks; settle the open points of FIM-WATCHLISTS.md section 15. Needs: P2.1.2, P2.1.3, P1.4.5.
+- [ ] P3.4.1 FIM baseline database and real-time diff, including a timestomp signal (mtime moved backwards). Fixes the `xattrs` JSON shape of the FIM baseline table (from P1.4.5). RULES.md B.2: FIM content-change signals (user added, PATH changed). From P2.1.3: write the watchlist parser on the rule parser's YAML reader (codes F001 and up), the ownership table, writer check and built-in `agent` list; turn the `rules/fim/README.md` checks into tests; the baseline needs a symlink's target text, which SCHEMA.md lacks; settle the open points of FIM-WATCHLISTS.md section 15. From P3.2.1: `fim:` alerts need an input type in the alert builder. Needs: P2.1.2, P2.1.3, P1.4.5.
 - [ ] P3.4.2 Metadata-first scheduled verification (compare size, mode, owner, mtime, ctime; hash only on change); classes sensitive, system, custom. Needs: P3.4.1.
 - [ ] P3.4.3 Package integrity verification (dpkg, rpm), trusting unmodified package DB checksums to avoid redundant hashing; package-transaction detection from the package manager's process tree, lock and log files. RULES.md B.2: expose `process.pkg_transaction` per process, not only to FIM. From P2.1.3: expose the package manager's executable path so the provenance check applies to transaction downgrades. Needs: P3.4.1.
 
@@ -219,7 +219,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.1 CLI
 
-- [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). Needs: P1.4.4, P3.2.1.
+- [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). From P3.2.1: show count, first and last seen, the reopened state and audit history. Needs: P1.4.4, P3.2.1.
 - [ ] P5.1.2 `ctl` scan (profiles) and quarantine commands. Needs: P5.1.1, P3.3.4, P4.2.2.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.

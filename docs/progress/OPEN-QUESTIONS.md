@@ -7,6 +7,19 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q21 Alert model choices.** Raised 2026-12-13 (P3.2.1). Implemented with
+  these defaults; confirm or change:
+  1. Dedupe window: 10 minutes, fixed from the first match, one constant for
+     every rule (a continuing condition raises a new alert at most every
+     10 minutes per rule, process and object). A per-rule knob would need a
+     new rule key.
+  2. An acknowledged alert that receives a repeat becomes unacknowledged
+     again, with an audit record.
+  3. Health alerts from the agent itself (for example lost events) use the
+     category `anomaly`; a dedicated `health` category is possible.
+  4. Repeats change only the count and last-seen time; they add nothing to
+     the evidence.
+
 - **Q20 Follow-ups from the test adequacy audit.** Raised 2026-12-12
   (P1.5.2, research note `2026-12-12-test-adequacy.md`). Three choices:
   1. Four tests return early when run as root and still pass, so their
