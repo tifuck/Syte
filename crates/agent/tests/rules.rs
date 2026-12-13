@@ -1,0 +1,244 @@
+//! Runs the built agent with real rule directories in a temp directory:
+//! the rule set loaded at start, swapped on SIGHUP when the new pack
+//! loads, kept when it does not, and visible in `status`. Unprivileged;
+//! every wait ends after `support::WAIT`.
+#![cfg(test)]
+
+mod support;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use antimalware_agent::daemon::READY;
+use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
+use antimalware_common::{Decoded, Response, ResponseLine, Status};
+use rustix::process::Signal;
+use support::{Agent, TempDir, WAIT, put, write_pack};
+
+const RELOADED: &str = "configuration reloaded from";
+const REFUSED: &str = "reload: configuration refused:";
+
+fn pack_rule(id: &str) -> String {
+    format!(
+        "format: 1\nid: {id}\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
+         severity: low\nconfidence: low\nevent: process.exec\n"
+    )
+}
+
+/// The pack at `version` with one behavior rule and one watchlist.
+fn pack(tmp: &TempDir, version: u64) {
+    let rule = pack_rule("LNX-EXEC-0001");
+    write_pack(
+        &tmp.pack(),
+        version,
+        &[
+            ("behavior/execution/LNX-EXEC-0001.yaml", rule.as_bytes()),
+            ("fim/demo.yaml", b"verified, not parsed\n"),
+        ],
+    );
+}
+
+/// `status` over a raw connection, as `ctl status` sends it.
+fn status(socket: &Path) -> Status {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream
+        .write_all(b"{\"v\":1,\"id\":\"1\",\"type\":\"status\",\"body\":{}}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .unwrap_or_else(|e| panic!("no status answer within {WAIT:?}: {e}"));
+    match ResponseLine::decode(line.trim_end().as_bytes()) {
+        Ok(Decoded::Message(ResponseLine {
+            response: Response::Status(status),
+            ..
+        })) => status,
+        other => panic!("{other:?}: {line}"),
+    }
+}
+
+fn counter(status: &Status, name: &str) -> Option<u64> {
+    status
+        .pipeline
+        .items()
+        .iter()
+        .find(|c| c.name.as_str() == name)
+        .map(|c| c.value)
+}
+
+/// The rule counters of `status`: loaded, local skipped, pack version,
+/// refusals, last refused.
+fn rules(status: &Status) -> [Option<u64>; 5] {
+    [
+        "rules.loaded",
+        "rules.local_skipped",
+        "rules.pack.default.version",
+        "rules.pack_refusals",
+        "rules.last_pack_refused",
+    ]
+    .map(|name| counter(status, name))
+}
+
+fn start(config: &Path) -> Agent {
+    let mut agent = Agent::start(config);
+    agent.wait_for(READY);
+    agent
+}
+
+fn stop(agent: Agent) -> Vec<String> {
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    lines
+}
+
+#[test]
+fn reload_swaps_the_rules_on_success_and_keeps_them_on_failure() {
+    let tmp = TempDir::new("rules-reload");
+    let config = tmp.config("", 0o600);
+    pack(&tmp, 1);
+    put(
+        &tmp.local(),
+        "a.rules.yaml",
+        pack_rule("LOCAL-A").as_bytes(),
+    );
+    let mut agent = start(&config);
+    assert!(
+        agent.seen.iter().any(|l| l.starts_with("<6>info")
+            && l.contains("rules loaded: pack default version 1 (manifest SHA-256 ")
+            && l.contains("1 rules), 1 local rules, 0 overrides, 0 local files skipped")),
+        "{:#?}",
+        agent.seen
+    );
+    let socket = tmp.socket();
+    assert_eq!(
+        rules(&status(&socket)),
+        [Some(2), Some(0), Some(1), Some(0), Some(0)]
+    );
+
+    // A newer pack and one more local rule: swapped.
+    pack(&tmp, 2);
+    put(
+        &tmp.local(),
+        "b.rules.yaml",
+        pack_rule("LOCAL-B").as_bytes(),
+    );
+    agent.signal(Signal::HUP);
+    agent.wait_for("rules loaded: pack default version 2");
+    agent.wait_for(RELOADED);
+    assert_eq!(
+        rules(&status(&socket)),
+        [Some(3), Some(0), Some(2), Some(0), Some(0)]
+    );
+
+    // An altered pack file and a configuration change: both refused.
+    fs::write(tmp.pack().join("fim/demo.yaml"), b"tampered\n").unwrap();
+    fs::write(
+        &config,
+        fs::read_to_string(&config).unwrap() + "[response]\nmode = \"off\"\n",
+    )
+    .unwrap();
+    put(
+        &tmp.local(),
+        "c.rules.yaml",
+        pack_rule("LOCAL-C").as_bytes(),
+    );
+    agent.signal(Signal::HUP);
+    agent.wait_for(REFUSED);
+    let line = agent.seen.last().unwrap().clone();
+    assert!(line.starts_with("<3>error "), "{line}");
+    assert!(
+        line.contains("rule pack ") && line.contains("refused: pack refused"),
+        "{line}"
+    );
+    assert!(
+        agent
+            .seen
+            .iter()
+            .any(|l| l.starts_with("<3>error") && l.contains("error P016")),
+        "{:#?}",
+        agent.seen
+    );
+    let after = status(&socket);
+    assert_eq!(rules(&after), [Some(3), Some(0), Some(2), Some(1), Some(1)]);
+    assert_eq!(counter(&after, "config.reloads"), Some(1));
+    assert_eq!(counter(&after, "config.reload_failures"), Some(1));
+    assert!(
+        !agent
+            .seen
+            .iter()
+            .any(|l| l.contains("response.mode changed")),
+        "the refused reload applied nothing: {:#?}",
+        agent.seen
+    );
+
+    // Fixed: everything applies.
+    pack(&tmp, 3);
+    agent.signal(Signal::HUP);
+    agent.wait_for("reload: response.mode changed from audit to off");
+    agent.wait_for(RELOADED);
+    assert_eq!(
+        rules(&status(&socket)),
+        [Some(4), Some(0), Some(3), Some(1), Some(0)]
+    );
+    stop(agent);
+}
+
+#[test]
+fn a_refused_pack_at_start_runs_the_local_rules_and_reports_skipped_files() {
+    let tmp = TempDir::new("rules-start");
+    let config = tmp.config("", 0o600);
+    // An extra file in the pack and a hostile name in rules.d.
+    put(&tmp.pack(), "fim/extra.yaml", b"not listed\n");
+    put(
+        &tmp.local(),
+        "a.rules.yaml",
+        pack_rule("LOCAL-A").as_bytes(),
+    );
+    symlink(
+        tmp.pack().join("pack.manifest"),
+        tmp.local().join("x\n<3>forged.rules.yaml"),
+    )
+    .unwrap();
+    let mut agent = start(&config);
+    let seen = agent.seen.clone();
+    assert!(
+        seen.iter().any(|l| l.starts_with("<3>error")
+            && l.contains("error P015")
+            && l.contains("fim/extra.yaml")),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|l| l.starts_with("<3>error")
+            && l.contains("refused: pack refused")
+            && l.contains("running with the local rules only")),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|l| l.starts_with("<4>warn")
+            && l.contains("x\\n<3>forged.rules.yaml: a symbolic link; not followed; skipped")),
+        "{seen:#?}"
+    );
+    assert!(
+        !seen.iter().any(|l| l.starts_with("<3>forged")),
+        "{seen:#?}"
+    );
+    assert_eq!(
+        rules(&status(&tmp.socket())),
+        [Some(1), Some(1), None, Some(1), Some(1)]
+    );
+
+    // Repaired: a reload activates the pack.
+    fs::remove_file(tmp.pack().join("fim/extra.yaml")).unwrap();
+    agent.signal(Signal::HUP);
+    agent.wait_for(RELOADED);
+    assert_eq!(
+        rules(&status(&tmp.socket())),
+        [Some(1), Some(1), Some(1), Some(1), Some(0)]
+    );
+    stop(agent);
+}
