@@ -206,6 +206,10 @@ mod tests {
         assert!(parse_cidr("2001:db8::/32").is_ok());
         assert!(parse_cidr("::/0").is_ok());
         assert!(parse_cidr("2001:db8::1/128").is_ok());
+        // The lowest network bit may be set.
+        assert!(parse_cidr("192.0.3.0/24").is_ok());
+        assert!(parse_cidr("10.0.0.1/32").is_ok());
+        assert!(parse_cidr("2001:db8:1::/48").is_ok());
         assert_eq!(parse_cidr("192.0.2.1/24"), Err(CidrError::HostBits));
         assert_eq!(parse_cidr("2001:db8::1/64"), Err(CidrError::HostBits));
         for bad in [

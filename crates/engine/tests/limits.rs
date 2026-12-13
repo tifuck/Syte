@@ -228,6 +228,16 @@ fn per_rule_condition_limits() {
         ))
     };
     boundary(&texts(512), &texts(513), Code::R027, Limit::TextPatterns);
+    // Regexes count as text patterns too.
+    let mixed = |n: usize| {
+        exec_rule(&format!(
+            "match:\n  process.name: {}\n  process.exe: {}\n  process.cmdline: {{regex: {}}}\n",
+            list("n", 256),
+            list("/e", n - 256 - 32),
+            list("r", 32)
+        ))
+    };
+    boundary(&mixed(512), &mixed(513), Code::R027, Limit::TextPatterns);
 
     let globs = |n: usize| {
         exec_rule(&format!(

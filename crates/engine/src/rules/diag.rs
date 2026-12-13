@@ -320,6 +320,7 @@ mod tests {
     #[test]
     fn escape_bounds_and_escapes() {
         assert_eq!(escape("ab", 64), "ab");
+        assert_eq!(escape("it's", 64), "it's");
         assert_eq!(escape("a\u{1b}[31m\"\\", 64), "a\\u{1b}[31m\\\"\\\\");
         assert_eq!(
             escape(&"x".repeat(100), 64),
