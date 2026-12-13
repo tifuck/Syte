@@ -164,7 +164,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P3.3 Content scanning
 
 - [x] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity. RULES.md B.2: IP IOC lists for `net.remote.ioc`, needed by P3.5.5. → [task](tasks/P3.3.1.md) (done 2026-12-12)
-- [ ] P3.3.2 YARA-X scanning engine (yara-x 1.19.0 or later) (the on-demand `ctl scan` request is split off as P3.3.8), targeting executables, scripts and libraries, skipping large media, with size and time limits and measured memory. From P3.3.1: reuse `open_regular` and `FileHasher`; YARA-X verdicts need their own rule-set generation if cached. From P3.5.6: set `ContentKind::Yara.supported_format()` and the YARA content format version. Needs: P1.4.4, P1.4.5.
+- [~] P3.3.2 YARA-X scanning engine (yara-x 1.19.0 or later) (the on-demand `ctl scan` request is split off as P3.3.8), targeting executables, scripts and libraries, skipping large media, with size and time limits and measured memory. From P3.3.1: reuse `open_regular` and `FileHasher`; YARA-X verdicts need their own rule-set generation if cached. From P3.5.6: set `ContentKind::Yara.supported_format()` and the YARA content format version. Needs: P1.4.4, P1.4.5. → [task](tasks/P3.3.2.md)
 - [ ] P3.3.3 Scan on write-close and on exec (SHA-256 IOC and YARA-X); clean verdicts set ignore marks on the permission group. From P3.2.1: call `build_known_bad_alert` (rule id `ioc:<list id>`). Needs: P3.3.1, P3.3.2, P2.1.1, P2.1.6, P2.1.7.
 - [ ] P3.3.4 Scan profiles: quick (persistence locations, running binaries, `/tmp`, `/dev/shm`, Downloads), full, and custom. Needs: P3.3.2.
 - [ ] P3.3.5 Install and boot scan of every running binary and loaded shared library. Needs: P1.3.3, P3.3.2.
