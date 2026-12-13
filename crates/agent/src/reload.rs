@@ -6,10 +6,10 @@
 //! only forwards the request, `daemon` module docs):
 //!
 //! 1. Read the file with the startup reader
-//!    ([`config_file::load`](crate::config_file::load): the same path,
-//!    the same owner, mode and size checks, the same parser). The read is
-//!    bounded by the size limit; the main thread is not watched by the
-//!    watchdog, and no other thread waits for it.
+//!    ([`config_file::load`](antimalware_trusted_files::config_file::load):
+//!    the same path, the same owner, mode and size checks, the same
+//!    parser). The read is bounded by the size limit; the main thread is
+//!    not watched by the watchdog, and no other thread waits for it.
 //! 2. Refuse, changing nothing, when the file cannot be read or is
 //!    invalid, when it was removed since the agent read it (below), or
 //!    when its reloadable paths overlap the running value of a
@@ -53,8 +53,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload};
+use antimalware_trusted_files::config_file::{LoadError, Origin};
 
-use crate::config_file::{LoadError, Origin};
 use crate::logger;
 
 /// The running configuration as later consumers read it, and the reload

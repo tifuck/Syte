@@ -19,11 +19,11 @@ use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use antimalware_agent::config_file::{self, LoadError, Origin};
 use antimalware_common::{
     CONFIG_PATH, EndReason, EventsTailParams, KindFilter, NAME, Request, Response, SCHEMA_VERSION,
     StatusParams,
 };
+use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
 use args::{Command, Options};
 use conn::{Conn, Failure};
@@ -267,12 +267,13 @@ fn tail(
 }
 
 /// Checks `file` (the default path when `None`) with the agent's own
-/// reader (`antimalware_agent::config_file::load`): the same owner, mode
-/// and size checks, parser and messages as the agent at start, on reload
-/// and with `--check-config`. In-process, so it needs neither a running
-/// agent nor a child process. Without `--file` a missing file means the
-/// defaults, as for the agent started by the unit; with `--file` a
-/// missing file is an error, as with the agent's `--config`.
+/// reader (`antimalware_trusted_files::config_file::load`): the same
+/// owner, mode and size checks, parser and messages as the agent at
+/// start, on reload and with `--check-config`. In-process, so it needs
+/// neither a running agent nor a child process. Without `--file` a
+/// missing file means the defaults, as for the agent started by the unit;
+/// with `--file` a missing file is an error, as with the agent's
+/// `--config`.
 fn config_check(file: Option<&std::path::Path>) -> Result<u8, Failure> {
     let path = file.unwrap_or(std::path::Path::new(CONFIG_PATH));
     let shown = output::escape(&path.to_string_lossy());

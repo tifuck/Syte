@@ -34,13 +34,13 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 .
 ├── AGENTS.md, CLAUDE.md      this file (map and rules); pointer to it
 ├── README.md, CONTRIBUTING.md  public overview; human contributor guide (same workflow)
-├── LICENSE-{MIT,APACHE}      MIT OR Apache-2.0 (ADR-0009)
-├── SECURITY.md, CODE_OF_CONDUCT.md  vulnerability reporting; conduct rules
+├── LICENSE-{MIT,APACHE}, SECURITY.md, CODE_OF_CONDUCT.md  MIT OR Apache-2.0 (ADR-0009); vulnerability reporting; conduct rules
 ├── .gitignore; .github/workflows/, deny.toml  CI and dependency policy (arriving with P0.2.3)
 ├── Cargo.toml, Cargo.lock    Rust workspace manifest (members, shared lints); lockfile
 ├── rust-toolchain.toml       pinned toolchain; rustfmt.toml, clippy.toml: format, lint config
 ├── crates/                   Rust workspace members
 │   ├── common/               event schema, IPC messages, config types, ids, errors
+│   ├── trusted-files/        Unix files the agent trusts: the agent.toml reader for agent and ctl
 │   ├── sensor-linux/         userspace Linux sensors: eBPF loader, fanotify, netlink, procfs
 │   ├── sensor-linux-ebpf/    kernel-side eBPF programs (aya-ebpf; MIT OR GPL-2.0-only, own LICENSE-*)
 │   ├── engine/               detection: process tree, rules, IOC, YARA-X, FIM, scoring

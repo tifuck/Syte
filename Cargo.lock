@@ -17,6 +17,7 @@ version = "0.0.0"
 dependencies = [
  "antimalware-agent",
  "antimalware-common",
+ "antimalware-trusted-files",
  "log",
  "rustix",
  "signal-hook",
@@ -35,8 +36,8 @@ dependencies = [
 name = "antimalware-ctl"
 version = "0.0.0"
 dependencies = [
- "antimalware-agent",
  "antimalware-common",
+ "antimalware-trusted-files",
  "rustix",
  "serde_json",
 ]
@@ -78,6 +79,14 @@ dependencies = [
  "rusqlite",
  "rustix",
  "serde_json",
+]
+
+[[package]]
+name = "antimalware-trusted-files"
+version = "0.0.0"
+dependencies = [
+ "antimalware-common",
+ "rustix",
 ]
 
 [[package]]

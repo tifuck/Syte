@@ -66,10 +66,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, Sensor};
+use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::config_file::{self, LoadError, Origin};
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
 use crate::control::tap::{EventTap, Hub};

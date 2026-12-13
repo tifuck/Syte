@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 antimalware-common.workspace = true
+antimalware-trusted-files.workspace = true
 log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
 # `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
