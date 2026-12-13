@@ -43,6 +43,13 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   on every supported distribution (Fedora merged sbin into bin), and
   admins run `--check-config` and `--version` by hand. `ctl` goes to
   `/usr/bin` as well.
+- Reload: `ExecReload=/bin/kill -HUP $MAINPID`; the agent re-reads
+  `agent.toml` and sends `RELOADING=1` and `READY=1` around it
+  (below, "Changing the configuration"). `Type=notify-reload`, which
+  sends the signal itself and waits for `READY=1`, needs systemd 253;
+  the matrix starts at 249. `/bin/kill` exists on every matrix system
+  (a link into `/usr/bin` on merged `/usr`; Debian's procps installs it
+  in `/bin`).
 - Restarts: `Restart=always` (ADR-0016), also after exit 0, with
   `RestartSec=2s`. Exit codes 2 (usage) and 3 (configuration refused) are
   excluded (`RestartPreventExitStatus=2 3`): the unit shows
@@ -118,10 +125,6 @@ Deliberately not set, each with the reason in the unit:
   `MemoryDenyWriteExecute` (YARA-X runs a JIT), `ProtectClock` (implies
   a device policy), `UMask` (would silently narrow files a later task
   means to share).
-- `ExecReload`: reload on SIGHUP arrives with P1.4.6 (and
-  `Type=notify-reload` needs systemd 253). Until then
-  `systemctl reload` reports that the unit cannot reload instead of a
-  reload that did not happen.
 
 `systemd-analyze security` rates the unit 9.0 ("UNSAFE"); for a root
 security agent with this feature set that is expected, and the score is
@@ -145,6 +148,36 @@ On SELinux systems run `restorecon` on the installed files. The release
 binary needs glibc 2.34 or later (every supported distribution has it).
 Local changes go in a drop-in: `systemctl edit antimalware-agent`.
 
+## Changing the configuration
+
+`/etc/antimalware/agent.toml` must stay owned by root and not writable by
+group or others (the packages install it `0600`); the agent refuses it
+otherwise. After an edit, as root:
+
+```sh
+antimalware-ctl config check          # exit 0: valid; 8: refused; 9: unreadable
+systemctl reload antimalware-agent
+journalctl -u antimalware-agent -n 20 # what changed, what needs a restart
+```
+
+`ctl config check` reads the file with the agent's own reader, so its
+verdict and message are the agent's. `systemctl reload` only sends SIGHUP: it
+succeeds even when the agent refuses the file. A refused file changes
+nothing; the journal has one error line with the key and line, the status
+text (`systemctl status`) says the reload failed, and
+`antimalware-ctl status` counts it (`config.reload_failures`,
+`config.last_reload_failed` 1 until a reload succeeds).
+
+A reload applies `agent.log_level`, `response.mode`, the `rules.*`
+directories and `control.client_buffer_bytes` (for clients that attach
+later). `agent.state_dir`, `pipeline.*`, `control.socket_path` and
+`control.admin_group` need `systemctl restart antimalware-agent`; a
+reload logs a warning for each one that differs and keeps the old value.
+The table in docs/architecture/OVERVIEW.md, section "Configuration",
+lists every key. Deleting the file does not reset to the defaults: the
+running agent keeps its configuration (write an empty file for the
+defaults). Sensors and connected clients keep running during a reload.
+
 ## Reading its status
 
 - `systemctl status antimalware-agent`: state, main pid, the status text
@@ -157,4 +190,4 @@ Local changes go in a drop-in: `systemctl edit antimalware-agent`.
   automatic restarts since the last manual start, the last exit status
   and why it ended.
 - `antimalware-ctl status`: the agent's own view (identity, sensors,
-  counters).
+  counters, `config.*` reload counters).
