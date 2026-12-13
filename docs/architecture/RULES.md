@@ -96,8 +96,17 @@ rule (2.3).
 
 - Precedence follows OVERVIEW.md: packaged packs, then updated packs, then
   local overrides. An updated pack replaces the packaged pack as a whole
-  (the newer pack version is active); rules are not merged across packs.
-  Local overrides change pack rules (9.4); local rules add rules.
+  (the newer pack version is active, PACKS.md 6.3); rules are not merged
+  across packs. Local overrides change pack rules (9.4); local rules add
+  rules.
+- A pack holds behavior rules beside other content kinds and is verified
+  as a whole against its manifest before any rule is parsed
+  ([PACKS.md](PACKS.md)). The manifest decides which files a pack holds:
+  every rule file is listed in its inventory, and an unlisted file other
+  than documentation (`*.md`) fails the pack (P015). So no file of a
+  pack is ever skipped, and a pack needs no warning for skipped files;
+  the rule parser reads the files under `behavior/`, with paths relative
+  to that directory.
 - Pack layout, also used in this repository under `rules/behavior/`:
   `<tactic-dir>/<ID>.yaml`, one rule per file, the file stem equal to the
   rule id and the directory equal to the id's tactic (2.4). The parser
@@ -107,10 +116,11 @@ rule (2.3).
 - In `rules.d`, rule and override documents live in files named
   `*.rules.yaml`. Other files there belong to other formats (allowlists,
   P3.2.3) and the rule parser does not read them.
-- The loader reads regular files only, in byte order of their paths.
-  Symlinks, directories inside `rules.d`, hidden files (name starting with
-  `.`) and files without the expected suffix are skipped; a skipped symlink
-  is a warning.
+- In `rules.d` the loader reads regular files only, in byte order of
+  their paths. Symlinks, directories inside `rules.d`, hidden files (name
+  starting with `.`) and files without the expected suffix are skipped; a
+  skipped symlink is a warning. In a pack, symlinks and unlisted files
+  fail the pack (PACKS.md 2.3).
 
 ### 2.4 Rule ids
 
@@ -480,7 +490,7 @@ the design docs and arrive with the task named. Until then the parser
 rejects them with "field not available in this agent build" (11.1): a rule
 that silently never matches would be a hidden gap. When the task lands,
 the field becomes valid without a format change; a pack that uses it
-declares the minimum agent version in its manifest (ADR-0012).
+declares the minimum agent version in its manifest (PACKS.md 4.3).
 
 Engine signals reach rules as fields, never as extra event kinds: the
 engine component that computes a signal sets it on the event before rule
@@ -1102,14 +1112,54 @@ no rule can turn on by itself.
 
 Modes are operator data, never rule content: a pack must not be able to
 raise its own mode (ADR-0006: `audit` by default for every rule). A rule
-document has no `mode` key (R035). The effective mode of a rule is:
+document has no `mode` key (R035). The effective mode of a rule is the
+first of these that applies:
 
-1. the `mode` of a local override naming the rule, if any;
-2. else `off` for `status: disabled` or `deprecated`;
-3. else, for `status: experimental`, the global mode capped at `audit`;
-4. else the global mode (`agent.toml`, default `audit`).
+1. `off` for `status: deprecated`, whatever an override says;
+2. the `mode` of a local override naming the rule;
+3. `off` for `status: disabled`;
+4. for `status: experimental`, the global mode capped at `audit`;
+5. the global mode (`agent.toml`, default `audit`).
 
-A rule with effective mode `off` is not evaluated and keeps no state.
+| Status | No override mode | Override `off` | Override `audit` | Override `protect` |
+|---|---|---|---|---|
+| `stable` | global | `off` | `audit` | `protect` |
+| `experimental` | global capped at `audit` | `off` | `audit` | `protect` |
+| `disabled` | `off` | `off` | `audit` | `protect` |
+| `deprecated` | `off` | `off` | `off` | `off` |
+
+"Capped at `audit`": `off` stays `off`, `audit` and `protect` give
+`audit`. An override without `mode` (only `severity`, `min_confidence`
+or `response`) leaves the status rows 3 to 5 in force.
+
+- An override's mode wins over the status and over the global mode,
+  including a global `off`. So an operator may enable a rule shipped
+  `disabled` (`mode: audit` or `protect`: an opt-in), and may run an
+  `experimental` rule in `protect`. Both are deliberate acts in a local
+  file that a pack cannot perform: ADR-0006 forbids a pack, not the
+  operator, to raise a mode.
+- A `deprecated` rule stays off even under an override (W004): its
+  condition is no longer maintained and its id is kept only so overrides
+  that name it stay valid (2.4). An override of a rule that a newer pack
+  deprecated therefore turns into W004, and one of a rule the pack no
+  longer has into W003; neither breaks local configuration.
+- `RuleSet::effective_mode(rule, global)` computes this from the loaded
+  set; the evaluator passes the global mode from the configuration when it
+  compiles the set (P3.1.3).
+
+What `off` means for loading and evaluation:
+
+- A rule whose effective mode is `off` is still parsed and validated: an
+  invalid disabled or deprecated rule fails its pack (11.3) or its local
+  file. Why: a pack is tested as a unit, so an invalid rule in it means
+  corruption whatever its status, and a rule an operator enables later
+  must not turn out to be broken then.
+- It holds its id (R014) and counts toward every total of section 10.
+  Totals then do not depend on the global mode or on overrides, which an
+  operator changes without changing the pack.
+- The evaluator leaves it out of dispatch: it is not evaluated, gets no
+  matcher and keeps no state. A change of the global mode or of an
+  override takes effect on the next reload, which compiles a new set.
 
 ### 9.4 Override documents
 
@@ -1136,14 +1186,56 @@ comment: change ticket 42
 
 - At least one of `mode`, `severity`, `min_confidence`, `response` must be
   present.
+- Overrides are operator data: an override document in a pack is an
+  error (R006, the code for a document of the wrong kind) and fails the
+  pack.
 - At most one override per rule id across all local files. A second one is
   an error (R036) and its file is skipped.
 - An override naming an unknown id is a warning (W003), not an error: a
   pack update may retire a rule, and that must not break local config.
-- `mode: off` is the per-rule disable of DETECTION.md and P3.5.6.
-- Boundary with P3.5.6: this document fixes the override shape. P3.5.6
-  owns the pack manifest and version, the `ctl` commands that write
-  override files, and rollback. Allowlists are P3.2.3.
+- `mode: off` is the per-rule disable of DETECTION.md; 9.5 says how
+  `ctl` writes it.
+- The pack manifest, pack versions and rollback are in
+  [PACKS.md](PACKS.md). Allowlists are P3.2.3.
+
+### 9.5 Enable and disable with `ctl`
+
+`ctl rules disable <id>` and `ctl rules enable <id>` (P5.1.5) ask the
+agent, which writes override files in `rules.d`. Operators may also write
+overrides by hand; the agent never edits those.
+
+The agent manages one file per rule id, `ctl-<id>.rules.yaml`, for
+example `ctl-LNX-PERSIST-0004.rules.yaml`, holding exactly one document:
+
+```yaml
+# Managed by ctl rules enable and disable; do not edit.
+format: 1
+override: LNX-PERSIST-0004
+mode: off
+comment: "disabled with ctl"
+```
+
+- The agent writes, rewrites and removes only files of exactly this name
+  form. `mode` is `off` or `audit`; `comment` is the operator's
+  `--comment` text (one line, at most 512 bytes, written as a
+  double-quoted YAML scalar), else `disabled with ctl` or `enabled with
+  ctl`.
+- `disable <id>`: refused for an id the loaded set does not have and for a
+  `deprecated` rule (already off). Refused, naming the file, when another
+  local file already overrides the id: a second override would be R036,
+  and which of the two files loads would depend on their names. Otherwise
+  the managed file is written with `mode: off`.
+- `enable <id>`: refused for an unknown id and a `deprecated` rule, and,
+  naming the file, when a hand-written override sets `mode: off`. For a
+  rule of status `disabled` the managed file is written with
+  `mode: audit` (an opt-in; `protect` needs a hand-written override). For
+  any other rule the managed file is removed if it exists, and the rule
+  returns to the mode of its status.
+- Every change is checked first: the agent validates the local files as
+  they would be after the change with the rule loader (as
+  `ctl config check`), then writes a temporary file in `rules.d` and
+  renames it over the managed name (or removes the managed file), then
+  reloads. A change that would not load leaves the files as they were.
 
 ## 10. Limits
 
@@ -1251,6 +1343,9 @@ Warnings (the document still loads):
 
 ### 11.3 Failure policy
 
+- Before any rule is parsed, the whole pack (every content kind) is
+  verified against its manifest; a pack refused there parses nothing
+  (PACKS.md 7.4, 8).
 - Pack sources load all or nothing. One invalid rule fails the whole pack.
   Why: a pack is tested and signed as a unit, so an invalid rule means
   corruption or a version mismatch, and loading the rest would hide a
@@ -1274,14 +1369,22 @@ Warnings (the document still loads):
 ### 11.4 Format versions
 
 - Every document declares `format`. This parser accepts exactly `1`.
-- A newer `format` is error R008: in a pack the pack fails (the pack
-  manifest's minimum agent version, ADR-0012, should prevent this); in
-  `rules.d` the file is skipped.
+- A newer `format` is error R008: in a pack the pack fails; in `rules.d`
+  the file is skipped. A pack declares its rule format version in its
+  manifest (`format_behavior`, PACKS.md 4.2), so an agent that does not
+  read it refuses the pack with P008 before it parses any rule.
 - Any change a v1 parser would reject or read differently (a new key,
   operator, combinator or semantics) is a new format version. New event
   kinds and the activation of reserved fields are not: they come with an
   agent release and its field table, and packs that use them declare the
   minimum agent version.
+- New values of an enum a rule can name (the `enum` fields of section 4,
+  `event.kind` included) are treated like new event kinds: no format
+  version bump. An older agent rejects such a value (R012, or R017 for an
+  event kind). A pack that uses one declares in its manifest the minimum
+  agent version that knows it (`min_agent`, PACKS.md 4.3), so an older
+  agent refuses the whole pack with P009, which names the version it
+  needs, before any rule is parsed.
 - A later parser either reads `format: 1` documents with exactly these
   semantics or rejects them with R008; it never reinterprets them.
 

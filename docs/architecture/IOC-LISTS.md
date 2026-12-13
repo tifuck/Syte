@@ -80,7 +80,10 @@ per-entry field is the label.
   whole. Local lists add indicators; they cannot remove pack indicators
   (section 4.5).
 - Pack layout, also used in this repository under `rules/ioc/`: one list
-  per file, named `<id>.ioc.txt` (I007).
+  per file, named `<id>.ioc.txt` (I007). Every pack list is in the pack
+  manifest's inventory and is verified with the rest of the pack before
+  any list is parsed ([PACKS.md](PACKS.md); `format_ioc` declares this
+  format's version).
 - Local files are named `*.ioc.txt`, one list per file, any file name.
   Rule files (`*.rules.yaml`) and FIM files (`*.fim.yaml`) share the
   directory; each loader ignores the others' files.

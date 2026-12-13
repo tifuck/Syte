@@ -2,8 +2,8 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
-Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md
+Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md
 
 ## Rule parser (`src/rules/`)
 
@@ -19,6 +19,9 @@ I/O; the agent reads the directories.
   under the 11.3 failure policy: the pack loads all or nothing, a local file
   with an error is skipped. Checks ids across files, one override per id,
   overrides against their rules (W003, W004, R033) and the totals (R037).
+- `RuleSet::effective_mode(rule, global)` and `effective_mode(override
+  mode, status, global)`: the 9.3 mode of a rule (deprecated stays off,
+  then the override's mode, then the status); `RuleSet::override_for`.
 - The model (`Rule`, `Form`, `Condition`, `Op`, `Action`, `Override`)
   has private fields and no public constructor. Fields are the `Field`
   enum (one variant per name of RULES.md section 4, with class, kinds and
@@ -49,6 +52,38 @@ with RULES.md.
 - `regex` 1.13 (byte API, Unicode on), `regex-syntax` 0.8 (end-anchor
   analysis, 5.9) and `regex-automata` 0.4 (compiled NFA size for the
   totals), all MIT OR Apache-2.0 and one family.
+
+## Content packs (`src/pack/`)
+
+Verifies a detection content pack against its manifest (PACKS.md) before
+any content is parsed, and decides whether a pack may replace the active
+one. Pure: the loader reads the manifest and the entries; no clock.
+
+- `verify_pack(manifest bytes, entries, AgentVersion)`: the line-format
+  manifest (header, content format versions, `min_agent`, inventory with
+  SHA-256 and size, path rules) checked against the entries the loader
+  read: missing, extra, changed and irregular files. Returns a
+  `VerifiedPack` (manifest, manifest digest, content files in inventory
+  order with their kind) or a `PackError` with every finding (codes P001
+  to P018, at most 100, quoting at most 64 escaped bytes). Each listed
+  file is hashed once, only when its size matches; unlisted files never.
+- Glue: `VerifiedPack::rule_files(source)` gives `RuleFile`s for
+  `load_rule_set`, `files_of(kind)` the IOC and watchlist files with
+  paths relative to their kind directory.
+- `decide(active, candidate, Request)`: replace, same, or refuse (other
+  pack, older, conflict, not the previous pack). Older packs pass only as
+  `Request::Rollback { previous }` with the stored record of the
+  previous pack.
+- `AgentVersion`: the agent's `CARGO_PKG_VERSION` against `min_agent`
+  (a pre-release is older than its release).
+
+Files: `limits.rs`, `diag.rs` (codes, `PackError`), `manifest.rs`
+(parser, `ContentKind` with the supported format versions),
+`verify.rs`, `version.rs`. Tests in `tests/pack_*.rs`: each code at
+its position, inventory checks, hostile manifests, version boundaries and
+every row of `decide`, drift against PACKS.md and the content parsers,
+and `pack_repository`, which verifies the repository's `rules/`.
+`tests/modes.rs` covers the effective modes.
 
 ## Alerts (`src/alert/`)
 

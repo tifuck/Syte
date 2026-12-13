@@ -429,7 +429,7 @@ boundary; its crate docs have the details.
   first-seen tables (P3.6.1).
 - **Updates:** in the MVP, rule packs ship with the package. Automatic
   updates (v1, P6.7.3, ADR-0012): scheduled fetch of signed rule and signature packs,
-  signature and monotonic version check before load, atomic directory
+  signature and monotonic version check before load (PACKS.md), atomic directory
   swap, automatic rollback if validation or reload fails.
 
 ## Local storage
@@ -484,7 +484,9 @@ the redaction can be turned off per output. Local outputs keep full data.
 `<name>` is the final project name (OPEN-QUESTIONS Q1).
 
 - `/etc/<name>/agent.toml`: configuration.
-- `/usr/share/<name>/rules/`: rule packs shipped with the package.
+- `/usr/share/<name>/rules/`: rule packs shipped with the package, each
+  verified against its manifest `pack.manifest` before loading
+  ([PACKS.md](PACKS.md)).
 - `/var/lib/<name>/`: state database, updated rule packs (v1: active +
   previous for rollback), quarantine vault.
 - `/etc/<name>/rules.d/`: local rule overrides and allowlists.

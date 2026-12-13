@@ -62,6 +62,9 @@ watchlist (section 3); a document with the key `override` is an override
 - Pack layout, also used in this repository under `rules/fim/`:
   `<list id>.yaml`, exactly one watchlist document per file, the file stem
   equal to the list id (F006, F013). A pack holds no override documents.
+  Every pack watchlist is in the pack manifest's inventory and is
+  verified with the rest of the pack before any list is parsed
+  ([PACKS.md](PACKS.md); `format_fim` declares this format's version).
 - Local files are named `*.fim.yaml` and may hold several watchlists and
   overrides. The rule parser reads `*.rules.yaml` in the same directory;
   each loader ignores the other's files.
