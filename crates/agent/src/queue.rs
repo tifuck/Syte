@@ -90,6 +90,8 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::{Counter, EventSink, Ident, Priority, SendError, SensorEvent};
 
+use crate::service::watchdog::Heartbeat;
+
 /// How long one lost event keeps the queue in the losing state, and the
 /// shortest time between two loss warnings.
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(10);
@@ -153,6 +155,7 @@ impl Inner {
 pub struct Queue {
     inner: Mutex<Inner>,
     ready: Condvar,
+    consumer: Heartbeat,
     capacity: usize,
     evicted_by_source: Box<[AtomicU64]>,
     length: AtomicUsize,
@@ -185,6 +188,7 @@ impl Queue {
                 closed: false,
             }),
             ready: Condvar::new(),
+            consumer: Heartbeat::new(),
             capacity: capacity.max(1),
             evicted_by_source: (0..sources).map(|_| AtomicU64::new(0)).collect(),
             length: AtomicUsize::new(0),
@@ -266,7 +270,8 @@ impl Queue {
 
     /// Takes the oldest event and the index of the sensor that sent it,
     /// waiting on a condition variable while the queue is empty. Returns
-    /// `None` once the queue is closed and empty.
+    /// `None` once the queue is closed and empty. Every event and every
+    /// wake-up beats the consumer's heartbeat ([`Queue::consumer`]).
     pub fn pop(&self) -> Option<(usize, SensorEvent)> {
         let mut inner = self.lock();
         loop {
@@ -274,6 +279,7 @@ impl Queue {
                 self.length.store(inner.len, Ordering::Relaxed);
                 drop(inner);
                 self.consumed.fetch_add(1, Ordering::Relaxed);
+                self.consumer.beat();
                 return Some((entry.source, entry.event));
             }
             if inner.closed {
@@ -283,7 +289,23 @@ impl Queue {
                 .ready
                 .wait(inner)
                 .unwrap_or_else(PoisonError::into_inner);
+            self.consumer.beat();
         }
+    }
+
+    /// Wakes a consumer waiting in [`pop`](Queue::pop), so an idle but
+    /// healthy consumer beats its heartbeat (the watchdog's poke). Taking
+    /// the lock first means the consumer is either waiting or has not yet
+    /// checked the queue, so the notification is not lost.
+    pub fn probe(&self) {
+        drop(self.lock());
+        self.ready.notify_one();
+    }
+
+    /// The consumer's heartbeat: beaten by [`pop`](Queue::pop), ended by
+    /// the consumer stage when its thread ends.
+    pub fn consumer(&self) -> &Heartbeat {
+        &self.consumer
     }
 
     /// Closes the queue: senders get [`SendError::Closed`] from now on, and

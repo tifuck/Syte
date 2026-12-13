@@ -64,3 +64,10 @@ undocumented_unsafe_blocks = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+
+# Cargo's default, stated so it is not changed by accident: the agent catches
+# sensor, consumer and control-thread panics at the thread boundary (P1.4.2),
+# which needs unwinding. `panic = "abort"` would turn any of them into a crash
+# of the whole daemon; `crates/agent/src/lib.rs` refuses to build with it.
+[profile.release]
+panic = "unwind"

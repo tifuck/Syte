@@ -196,6 +196,7 @@ impl ConsumerStage {
                         }
                     }
                 }));
+                queue.consumer().end();
                 if let Err(payload) = run {
                     let message = payload
                         .downcast_ref::<&str>()
