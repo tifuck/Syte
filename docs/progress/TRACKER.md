@@ -159,7 +159,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. → [task](tasks/P3.2.1.md) (done 2026-12-13)
 - [x] P3.2.2 Incident grouping per process tree or session. From P3.2.1: hook into the alerter's `Raise` and `Update`; escalating severity needs a store update that does not exist yet. → [task](tasks/P3.2.2.md) (done 2026-12-13)
 - [x] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). From P3.2.1: decide whether the allowlist check runs before dedupe. → [task](tasks/P3.2.3.md) (done 2026-12-13)
-- [ ] P3.2.4 Docs follow-up to P3.2.3: `OVERVIEW.md` still says `rules.d` holds allowlists; `IOC-LISTS.md` and `DETECTION.md` point to task P3.2.3 where they should point to `ALLOWLISTS.md`. Needs: P3.2.3.
+- [~] P3.2.4 Docs follow-up to P3.2.3: `OVERVIEW.md` still says `rules.d` holds allowlists; `IOC-LISTS.md` and `DETECTION.md` point to task P3.2.3 where they should point to `ALLOWLISTS.md`. Needs: P3.2.3. → [task](tasks/P3.2.4.md)
 
 ### P3.3 Content scanning
 
