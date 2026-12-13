@@ -3,9 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use antimalware_common::Priority;
 
 use super::*;
-use crate::test_support::{MockSensor, Then, event, ident, tag, wait_until};
-
-const LONG: Duration = Duration::from_secs(30);
+use crate::test_support::{MockSensor, Then, WAIT, event, ident, tag, wait_until, within};
 
 fn start(queue: &Arc<Queue>, sensors: Vec<MockSensor>) -> SensorRunner {
     let sensors: Vec<Box<dyn Sensor>> = sensors
@@ -29,12 +27,12 @@ fn sensors_stop_cleanly_within_the_deadline() {
             MockSensor::new("file", vec![event(Priority::Normal, 2)], Then::WaitForStop),
         ],
     );
-    assert!(wait_until(LONG, || queue.len() == 2));
+    wait_until("both events queued", || queue.len() == 2);
     let snapshot = runner.snapshot();
     assert!(snapshot.iter().all(SensorSnapshot::covers));
     let stats = runner.stats();
     let started = Instant::now();
-    let hung = runner.stop(Instant::now() + LONG);
+    let hung = runner.stop(Instant::now() + WAIT);
     assert!(hung.is_empty());
     assert!(started.elapsed() < Duration::from_secs(10));
     let after = stats.snapshot();
@@ -61,10 +59,10 @@ fn failed_and_panicking_sensors_are_recorded_and_others_keep_running() {
             MockSensor::new("process", vec![], Then::WaitForStop),
         ],
     );
-    assert!(wait_until(LONG, || {
+    wait_until("the failing and the panicking sensor ended", || {
         let s = runner.snapshot();
         s[0].state != SensorState::Running && s[1].state != SensorState::Running
-    }));
+    });
     let snapshot = runner.snapshot();
     assert_eq!(
         snapshot[0].state,
@@ -80,11 +78,14 @@ fn failed_and_panicking_sensors_are_recorded_and_others_keep_running() {
     assert!(snapshot[2].covers());
 
     // Their events still reach the queue, and the survivor still runs.
-    let mut got = vec![tag(&queue.pop().unwrap().1), tag(&queue.pop().unwrap().1)];
+    let popped = Arc::clone(&queue);
+    let mut got = within("their two events in the queue", move || {
+        vec![tag(&popped.pop().unwrap().1), tag(&popped.pop().unwrap().1)]
+    });
     got.sort();
     assert_eq!(got, [(Priority::Normal, 1), (Priority::High, 2)]);
     let stats = runner.stats();
-    assert!(runner.stop(Instant::now() + LONG).is_empty());
+    assert!(runner.stop(Instant::now() + WAIT).is_empty());
     let after = stats.snapshot();
     assert_eq!(after[2].state, SensorState::Stopped);
     assert!(matches!(after[0].state, SensorState::Failed(_)));
@@ -104,11 +105,13 @@ fn a_sensor_that_ignores_stop_is_reported_after_the_deadline() {
     let stats = runner.stats();
     let wait = Duration::from_millis(300);
     let started = Instant::now();
-    let hung = runner.stop(started + wait);
+    let hung = within("the stop of a sensor that ignores it", move || {
+        runner.stop(started + wait)
+    });
     let took = started.elapsed();
     assert_eq!(hung, [ident("stuck")]);
     assert!(took >= wait, "{took:?}");
-    assert!(took < LONG, "{took:?}");
+    assert!(took < WAIT, "{took:?}");
     let after = stats.snapshot();
     assert_eq!(after[0].state, SensorState::Hung);
     assert_eq!(after[1].state, SensorState::Stopped);
@@ -119,9 +122,11 @@ fn a_sensor_that_ignores_stop_is_reported_after_the_deadline() {
 fn a_sensor_returning_on_its_own_is_recorded_as_stopped() {
     let queue = Arc::new(Queue::new(64, 1));
     let runner = start(&queue, vec![MockSensor::new("once", vec![], Then::Return)]);
-    assert!(wait_until(LONG, || runner.snapshot()[0].state == SensorState::Stopped));
+    wait_until("the sensor stopped on its own", || {
+        runner.snapshot()[0].state == SensorState::Stopped
+    });
     assert!(!runner.snapshot()[0].covers());
-    assert!(runner.stop(Instant::now() + LONG).is_empty());
+    assert!(runner.stop(Instant::now() + WAIT).is_empty());
 }
 
 #[test]
@@ -132,13 +137,15 @@ fn evictions_are_attributed_to_the_sensor_and_folded_into_dropped() {
     let a = MockSensor::new("low", lows, Then::WaitForStop);
     let emitted = Arc::clone(&a.emitted);
     let runner = start(&queue, vec![a]);
-    assert!(wait_until(LONG, || emitted.load(Ordering::Relaxed) == 5));
+    wait_until("five events emitted", || {
+        emitted.load(Ordering::Relaxed) == 5
+    });
     let snapshot = runner.snapshot();
     // Five sent into a queue of two: three evicted by the tie rule.
     assert_eq!((snapshot[0].counters.sent, snapshot[0].evicted), (5, 3));
     let status = snapshot[0].status();
     assert_eq!((status.sent, status.dropped), (5, 3));
-    assert!(runner.stop(Instant::now() + LONG).is_empty());
+    assert!(runner.stop(Instant::now() + WAIT).is_empty());
 
     // A sensor whose index the queue does not know cannot start.
     let small = Arc::new(Queue::new(2, 0));
@@ -229,7 +236,7 @@ fn each_event_counter_alone_shows_a_busy_sensor_alive() {
         ))];
         let runner = SensorRunner::start(&queue, sensors).unwrap();
         let stats = runner.stats();
-        assert!(wait_until(LONG, || running.load(Ordering::Relaxed)));
+        wait_until("the sensor runs", || running.load(Ordering::Relaxed));
         let sample = || {
             let mut out = Vec::new();
             stats.sample(&mut out);
@@ -237,10 +244,7 @@ fn each_event_counter_alone_shows_a_busy_sensor_alive() {
         };
         let first = sample();
         assert!(matches!(first, Progress::Count(_)), "{moves:?}: {first:?}");
-        assert!(
-            wait_until(Duration::from_secs(10), || sample() != first),
-            "{moves:?}: no progress"
-        );
+        wait_until(&format!("{moves:?}: progress"), || sample() != first);
         let c = runner.snapshot()[0].counters.clone();
         let moved = [c.seen > 0, c.filtered > 0, c.sent > 0, c.dropped > 0];
         let expected = [
@@ -250,7 +254,7 @@ fn each_event_counter_alone_shows_a_busy_sensor_alive() {
             moves == Moves::Dropped,
         ];
         assert_eq!(moved, expected, "{moves:?}: {c:?}");
-        assert!(runner.stop(Instant::now() + LONG).is_empty());
+        assert!(runner.stop(Instant::now() + WAIT).is_empty());
     }
 }
 
@@ -264,7 +268,7 @@ fn a_busy_sensor_that_never_sleeps_progresses_through_its_counters() {
         vec![Box::new(Spinning(ident("busy"), Arc::clone(&running)))];
     let runner = SensorRunner::start(&queue, sensors).unwrap();
     let stats = runner.stats();
-    assert!(wait_until(LONG, || running.load(Ordering::Relaxed)));
+    wait_until("the sensor runs", || running.load(Ordering::Relaxed));
     let sample = || {
         let mut out = Vec::new();
         stats.sample(&mut out);
@@ -274,7 +278,7 @@ fn a_busy_sensor_that_never_sleeps_progresses_through_its_counters() {
     };
     let first = sample();
     assert!(matches!(first, Progress::Count(_)), "{first:?}");
-    assert!(wait_until(LONG, || sample() != first));
-    assert!(runner.stop(Instant::now() + LONG).is_empty());
+    wait_until("progress of the busy sensor", || sample() != first);
+    assert!(runner.stop(Instant::now() + WAIT).is_empty());
     assert_eq!(sample(), Progress::Ended);
 }

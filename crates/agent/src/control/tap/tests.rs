@@ -422,5 +422,5 @@ fn the_position_holds_while_events_flow() {
         hub.unsubscribe(&sub);
     }
     stop.store(true, Ordering::Relaxed);
-    consumer.join().unwrap();
+    test_support::join_within(consumer, "the consumer");
 }

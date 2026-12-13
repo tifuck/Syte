@@ -7,7 +7,7 @@ use antimalware_common::{Decoded, EventStamper, Priority};
 use super::*;
 use crate::pipeline::Pipeline;
 use crate::stage::CountingConsumer;
-use crate::test_support;
+use crate::test_support::{self, WAIT, join_within};
 
 struct Fixture {
     _pipeline: Pipeline,
@@ -36,7 +36,7 @@ impl Fixture {
             started: Instant::now(),
             config: std::sync::Arc::new(crate::reload::ConfigState::new(
                 antimalware_common::Config::default(),
-                crate::config_file::Origin::File,
+                antimalware_trusted_files::config_file::Origin::File,
             )),
         };
         Self {
@@ -61,7 +61,9 @@ impl Fixture {
 
 fn read_line(reader: &mut BufReader<UnixStream>) -> ResponseLine {
     let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
+    reader
+        .read_line(&mut line)
+        .unwrap_or_else(|e| panic!("no answer line from the server within {WAIT:?}: {e}"));
     assert!(line.ends_with('\n'), "{line:?}");
     match ResponseLine::decode(line.trim_end().as_bytes()) {
         Ok(Decoded::Message(message)) => message,
@@ -85,9 +87,7 @@ fn error_code(line: &ResponseLine) -> ErrorCode {
 fn pair_with_writer(access: Access) -> (Client, UnixStream, BufReader<UnixStream>) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     ours.set_nonblocking(true).unwrap();
-    theirs
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    theirs.set_read_timeout(Some(WAIT)).unwrap();
     let writer = theirs.try_clone().unwrap();
     let peer = Peer {
         pid: 77,
@@ -310,19 +310,22 @@ fn malformed_and_over_long_lines_close_the_connection() {
         later.extend_from_slice(request(2, "status", "{}").as_bytes());
         let writer = w.try_clone().unwrap();
         let feeder = std::thread::spawn(move || (&writer).write_all(&later));
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + WAIT;
         while !c.done && Instant::now() < deadline {
             c.service(PollFlags::IN, &fx.ctx(), Instant::now());
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(c.done, "closed after the error");
         drop(c);
-        let _ = feeder.join().unwrap();
+        let _ = join_within(feeder, "the request writer");
         let line = read_line(&mut r);
         assert_eq!(line.id, None);
         assert_eq!(error_code(&line), ErrorCode::Malformed);
         let mut rest = String::new();
-        assert_eq!(r.read_line(&mut rest).unwrap(), 0, "nothing after: {rest}");
+        let end = r
+            .read_line(&mut rest)
+            .unwrap_or_else(|e| panic!("no end of the connection within {WAIT:?}: {e}"));
+        assert_eq!(end, 0, "nothing after: {rest}");
     }
 }
 
@@ -418,7 +421,7 @@ fn a_client_that_never_reads_is_bounded() {
     let feeder = std::thread::spawn(move || {
         let _ = (&writer).write_all(requests.as_bytes());
     });
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + WAIT;
     while c.out_bytes < OUT_SOFT_MAX_BYTES && Instant::now() < deadline {
         c.service(PollFlags::IN, &fx.ctx(), Instant::now());
         std::thread::sleep(Duration::from_millis(1));
@@ -440,7 +443,7 @@ fn a_client_that_never_reads_is_bounded() {
     assert!(c.done);
     drop(c);
     drop(w);
-    let _ = feeder.join();
+    join_within(feeder, "the request writer");
 }
 
 #[test]
@@ -591,28 +594,31 @@ fn each_deadline_is_its_own_timeout_after_its_start() {
 
 #[test]
 fn socket_errors_end_the_connection() {
-    let fx = Fixture::new();
-    for flags in [PollFlags::ERR, PollFlags::NVAL] {
-        let (mut c, _w, _r) = pair_with_writer(Access::Full);
-        c.service(flags, &fx.ctx(), Instant::now());
-        assert!(c.done, "{flags:?}");
-    }
+    // On its own thread: a write error taken for EINTR is retried forever.
+    test_support::within("the connection's end on a socket error", || {
+        let fx = Fixture::new();
+        for flags in [PollFlags::ERR, PollFlags::NVAL] {
+            let (mut c, _w, _r) = pair_with_writer(Access::Full);
+            c.service(flags, &fx.ctx(), Instant::now());
+            assert!(c.done, "{flags:?}");
+        }
 
-    // The client went away without reading: the write fails at once.
-    let (mut c, w, r) = pair_with_writer(Access::Full);
-    drop((w, r));
-    c.push(Chunk::Owned(b"x\n".to_vec()), Instant::now());
-    c.flush(Instant::now());
-    assert!(c.done, "a broken pipe is not a full buffer");
+        // The client went away without reading: the write fails at once.
+        let (mut c, w, r) = pair_with_writer(Access::Full);
+        drop((w, r));
+        c.push(Chunk::Owned(b"x\n".to_vec()), Instant::now());
+        c.flush(Instant::now());
+        assert!(c.done, "a broken pipe is not a full buffer");
 
-    // ...and a read of a connection reset by the client ends it too.
-    let (mut c, w, r) = pair_with_writer(Access::Full);
-    c.push(Chunk::Owned(b"never read\n".to_vec()), Instant::now());
-    c.flush(Instant::now());
-    assert!(!c.done && c.out.is_empty());
-    drop((w, r));
-    c.read(Instant::now());
-    assert!(c.done, "reset by the peer");
+        // ...and a read of a connection reset by the client ends it too.
+        let (mut c, w, r) = pair_with_writer(Access::Full);
+        c.push(Chunk::Owned(b"never read\n".to_vec()), Instant::now());
+        c.flush(Instant::now());
+        assert!(!c.done && c.out.is_empty());
+        drop((w, r));
+        c.read(Instant::now());
+        assert!(c.done, "reset by the peer");
+    });
 }
 
 #[test]
@@ -694,7 +700,9 @@ fn server(fx: &Fixture, dir: &test_support::TempDir, euid: u32, admin_gid: Optio
 
 fn connect(srv: &Server) -> UnixStream {
     let path = srv.socket.as_ref().unwrap().path().to_path_buf();
-    UnixStream::connect(path).unwrap()
+    let stream = UnixStream::connect(path).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream
 }
 
 #[test]
@@ -739,7 +747,9 @@ fn the_admin_group_cannot_take_the_slots_reserved_for_root() {
     assert_eq!(srv.counters.rejected.load(Ordering::Relaxed), 1);
     assert_eq!(srv.reject_logged, Some(now));
     let mut line = String::new();
-    BufReader::new(refused).read_line(&mut line).unwrap();
+    BufReader::new(refused)
+        .read_line(&mut line)
+        .unwrap_or_else(|e| panic!("no refusal within {WAIT:?}: {e}"));
     assert!(line.contains("too many clients"), "{line}");
     let _again = connect(&srv);
     srv.accept(now + DENIED_LOG_INTERVAL / 2);
@@ -756,10 +766,11 @@ fn the_admin_group_cannot_take_the_slots_reserved_for_root() {
     // The agent's own user still gets in, up to the hard limit.
     srv.euid = me;
     let mut held = Vec::new();
-    while srv.clients.len() < MAX_CLIENTS {
+    for _ in srv.clients.len()..MAX_CLIENTS {
         held.push(connect(&srv));
         srv.accept(now);
     }
+    assert_eq!(srv.clients.len(), MAX_CLIENTS, "the agent's user admitted");
     let _over = connect(&srv);
     srv.accept(now);
     assert_eq!(srv.clients.len(), MAX_CLIENTS);
@@ -783,20 +794,24 @@ fn shutdown_flushes_pending_answers_and_ends_when_done() {
         srv.clients.push(c);
         readers.push(std::thread::spawn(move || {
             let mut all = Vec::new();
-            r.get_mut()
-                .set_read_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
+            r.get_mut().set_read_timeout(Some(WAIT)).unwrap();
             let _ = r.read_to_end(&mut all);
             all.len()
         }));
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    srv.shutdown(deadline);
+    let srv = test_support::within("the shutdown with pending answers", move || {
+        srv.shutdown(deadline);
+        srv
+    });
     assert!(
         Instant::now() + Duration::from_secs(1) < deadline,
         "ended when every answer was written, not at the deadline"
     );
-    let got: Vec<usize> = readers.into_iter().map(|t| t.join().unwrap()).collect();
+    let got: Vec<usize> = readers
+        .into_iter()
+        .map(|t| join_within(t, "a client reading to the end"))
+        .collect();
     assert_eq!(got, [big, 0]);
     assert!(srv.clients.is_empty());
     assert!(!dir.path().join("ctl.sock").exists(), "socket removed");
@@ -838,16 +853,14 @@ fn an_idle_control_thread_sleeps_with_a_client_and_after_a_wake() {
     // An idle client has a deadline (60 s idle timeout): the thread
     // sleeps until it, it does not spin.
     let _client = UnixStream::connect(&path).unwrap();
-    assert!(test_support::wait_until(Duration::from_secs(10), quiet));
+    test_support::wait_until("the control thread idle with a client", quiet);
     assert!(quiet(), "a connected idle client");
     let before = beats();
     hub.waker().wake();
-    assert!(test_support::wait_until(Duration::from_secs(30), || beats(
-    )
-        != before));
-    assert!(test_support::wait_until(Duration::from_secs(10), quiet));
+    test_support::wait_until("a beat after the wake-up", || beats() != before);
+    test_support::wait_until("the control thread idle after the wake-up", quiet);
     assert!(quiet(), "the wake-up is consumed");
-    assert!(server.shutdown(Instant::now() + Duration::from_secs(30)));
+    assert!(server.shutdown(Instant::now() + WAIT));
 }
 
 #[test]
@@ -895,7 +908,7 @@ fn a_line_without_an_id_ends_the_connection_after_the_answers_before_it() {
     ]
     .concat();
     (&w).write_all(input.as_bytes()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + WAIT;
     while !c.done && Instant::now() < deadline {
         c.service(PollFlags::IN, &fx.ctx(), Instant::now());
         std::thread::sleep(Duration::from_millis(1));
@@ -912,9 +925,8 @@ fn a_line_without_an_id_ends_the_connection_after_the_answers_before_it() {
     assert_eq!(last.id, None);
     assert_eq!(error_code(&last), ErrorCode::Malformed);
     let mut rest = String::new();
-    assert_eq!(
-        r.read_line(&mut rest).unwrap(),
-        0,
-        "request 4 not served: {rest}"
-    );
+    let end = r
+        .read_line(&mut rest)
+        .unwrap_or_else(|e| panic!("no end of the connection within {WAIT:?}: {e}"));
+    assert_eq!(end, 0, "request 4 not served: {rest}");
 }

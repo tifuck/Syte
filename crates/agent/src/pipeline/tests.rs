@@ -6,9 +6,8 @@ use antimalware_common::{BootId, Event, HostId, Priority};
 
 use super::*;
 use crate::stage::CountingConsumer;
-use crate::test_support::{MockSensor, Then, event, wait_until};
+use crate::test_support::{MockSensor, Then, WAIT, event, recv_within, wait_until};
 
-const LONG: Duration = Duration::from_secs(30);
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 const HOST: HostId = HostId::from_bytes([9; 16]);
 
@@ -47,7 +46,9 @@ fn events_are_stamped_in_consumer_order_with_both_ids() {
         no_failure(),
     )
     .unwrap();
-    let events: Vec<Event> = (0..100).map(|_| rx.recv_timeout(LONG).unwrap()).collect();
+    let events: Vec<Event> = (0..100)
+        .map(|n| recv_within(&rx, &format!("consumed event {n}")))
+        .collect();
     let ids: Vec<u64> = events.iter().map(|e| e.event_id.get()).collect();
     assert_eq!(ids, (0..100).collect::<Vec<_>>());
     assert!(
@@ -63,7 +64,7 @@ fn events_are_stamped_in_consumer_order_with_both_ids() {
         .collect();
     assert_eq!(process, (0..50).collect::<Vec<_>>());
 
-    let report = pipeline.shutdown(Instant::now() + LONG);
+    let report = pipeline.shutdown(Instant::now() + WAIT);
     assert!(report.is_clean(), "{report:?}");
     let statuses = report.snapshot.sensor_statuses();
     assert_eq!(statuses.iter().map(|s| s.sent).sum::<u64>(), 100);
@@ -102,10 +103,10 @@ fn shutdown_drains_what_is_queued() {
         no_failure(),
     )
     .unwrap();
-    assert!(wait_until(LONG, || emitted
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == 200));
-    let report = pipeline.shutdown(Instant::now() + LONG);
+    wait_until("200 events emitted", || {
+        emitted.load(std::sync::atomic::Ordering::Relaxed) == 200
+    });
+    let report = pipeline.shutdown(Instant::now() + WAIT);
     assert!(report.is_clean(), "{report:?}");
     assert_eq!(consumer.count(), 200);
     assert_eq!(report.snapshot.queue.length, 0);
@@ -128,10 +129,10 @@ fn a_panicking_consumer_is_reported_and_never_blocks_sensors() {
         Box::new(move || failed_tx.send(()).unwrap()),
     )
     .unwrap();
-    failed.recv_timeout(LONG).unwrap();
-    assert!(wait_until(LONG, || emitted
-        .load(std::sync::atomic::Ordering::Relaxed)
-        == 5000));
+    recv_within(&failed, "the consumer's failure");
+    wait_until("5000 events emitted", || {
+        emitted.load(std::sync::atomic::Ordering::Relaxed) == 5000
+    });
     let stats = pipeline.stats();
     let queue = stats.snapshot().queue;
     assert_eq!(queue.consumed, 1, "the consumer died on its first event");
@@ -140,7 +141,7 @@ fn a_panicking_consumer_is_reported_and_never_blocks_sensors() {
         queue.consumed + queue.evicted + queue.length as u64
     );
     assert!(queue.length <= 1024);
-    let report = pipeline.shutdown(Instant::now() + LONG);
+    let report = pipeline.shutdown(Instant::now() + WAIT);
     assert!(report.consumer_failed && !report.is_clean());
     assert!(report.hung_sensors.is_empty());
     let failed_counter = report
@@ -196,7 +197,7 @@ fn the_byte_budget_reaches_the_queue() {
             .find(|c| c.name.as_str() == "queue.bytes_budget")
             .unwrap();
         assert_eq!(budget.value, to_u64(expected));
-        assert!(pipeline.shutdown(Instant::now() + LONG).is_clean());
+        assert!(pipeline.shutdown(Instant::now() + WAIT).is_clean());
     }
 }
 

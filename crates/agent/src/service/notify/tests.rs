@@ -1,22 +1,21 @@
 use std::ffi::OsString;
-use std::time::Duration;
 
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, WAIT};
 
 /// A datagram socket the test listens on, as the service manager would.
 fn listener(dir: &TempDir) -> (UnixDatagram, OsString) {
     let path = dir.path().join("notify.sock");
     let socket = UnixDatagram::bind(&path).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     (socket, path.into_os_string())
 }
 
 fn receive(socket: &UnixDatagram) -> String {
     let mut buf = [0u8; 4096];
-    let n = socket.recv(&mut buf).unwrap();
+    let n = socket
+        .recv(&mut buf)
+        .unwrap_or_else(|e| panic!("no notification within {WAIT:?}: {e}"));
     String::from_utf8(buf[..n].to_vec()).unwrap()
 }
 
@@ -65,9 +64,7 @@ fn abstract_socket_names_work() {
     let name = format!("antimalware-agent-test-notify-{}", std::process::id());
     let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
     let socket = UnixDatagram::bind_addr(&addr).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     let notifier = Notifier::new(Some(OsStr::new(&format!("@{name}"))));
     assert!(notifier.is_enabled());
     notifier.ready("x");

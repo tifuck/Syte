@@ -17,9 +17,7 @@ use crate::pipeline::Pipeline;
 use crate::queue::Queue;
 use crate::runner::SensorRunner;
 use crate::stage::CountingConsumer;
-use crate::test_support::{MockSensor, TempDir, Then, ident, wait_until};
-
-const LONG: Duration = Duration::from_secs(30);
+use crate::test_support::{MockSensor, TempDir, Then, WAIT, ident, wait_until, within};
 
 fn os(s: &str) -> &OsStr {
     OsStr::new(s)
@@ -203,7 +201,9 @@ fn an_idle_consumer_beats_only_when_probed() {
         "idle: no CPU, no beat"
     );
     stats.poke();
-    assert!(wait_until(LONG, || progress_of(&stats, "consumer") != before));
+    wait_until("a beat of the poked consumer", || {
+        progress_of(&stats, "consumer") != before
+    });
     let mut checker = Checker::new();
     for _ in 0..3 {
         let mut samples = Vec::new();
@@ -212,7 +212,7 @@ fn an_idle_consumer_beats_only_when_probed() {
         stats.poke();
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(pipeline.shutdown(Instant::now() + LONG).is_clean());
+    assert!(pipeline.shutdown(Instant::now() + WAIT).is_clean());
     assert_eq!(progress_of(&stats, "consumer"), Progress::Ended);
 }
 
@@ -260,12 +260,14 @@ fn sensors_progress_by_their_waits_unless_blocked_or_ended() {
     ];
     let runner = SensorRunner::start(&queue, sensors).unwrap();
     let stats = runner.stats();
-    assert!(wait_until(LONG, || blocked.load(Ordering::Relaxed)));
-    assert!(wait_until(LONG, || {
+    wait_until("the blocked sensor blocks", || {
+        blocked.load(Ordering::Relaxed)
+    });
+    wait_until("the failed sensor ended", || {
         let mut out = Vec::new();
         stats.sample(&mut out);
         out[2].progress == Progress::Ended
-    }));
+    });
     thread::sleep(Duration::from_millis(50));
     let mut checker = Checker::new();
     let mut first = Vec::new();
@@ -282,7 +284,7 @@ fn sensors_progress_by_their_waits_unless_blocked_or_ended() {
     );
     assert_eq!(checker.check(&second), ["sensor-blocked"]);
     drop(release);
-    assert!(runner.stop(Instant::now() + LONG).is_empty());
+    assert!(runner.stop(Instant::now() + WAIT).is_empty());
 }
 
 #[test]
@@ -319,7 +321,7 @@ fn the_control_thread_beats_when_poked() {
         started: Instant::now(),
         config: std::sync::Arc::new(crate::reload::ConfigState::new(
             antimalware_common::Config::default(),
-            crate::config_file::Origin::File,
+            antimalware_trusted_files::config_file::Origin::File,
         )),
     };
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
@@ -330,10 +332,12 @@ fn the_control_thread_beats_when_poked() {
     thread::sleep(Duration::from_millis(50));
     assert_eq!(progress_of(&watch, "control"), before, "idle in poll");
     watch.poke();
-    assert!(wait_until(LONG, || progress_of(&watch, "control") != before));
-    assert!(server.shutdown(Instant::now() + LONG));
+    wait_until("a beat of the poked control thread", || {
+        progress_of(&watch, "control") != before
+    });
+    assert!(server.shutdown(Instant::now() + WAIT));
     assert_eq!(progress_of(&watch, "control"), Progress::Ended);
-    assert!(pipeline.shutdown(Instant::now() + LONG).is_clean());
+    assert!(pipeline.shutdown(Instant::now() + WAIT).is_clean());
 }
 
 /// A watched thread the test can stall: the poke beats unless stalled.
@@ -368,15 +372,19 @@ fn the_first_keep_alive_is_at_once_and_the_next_after_a_tick() {
     let started = Instant::now();
     let watchdog =
         Watchdog::start(notifier, Duration::from_secs(40), vec![Box::new(fake)]).unwrap();
-    socket.set_read_timeout(Some(LONG)).unwrap();
-    assert_eq!(next(&socket).as_deref(), Some("WATCHDOG=1"));
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    assert_eq!(
+        next(&socket).as_deref(),
+        Some("WATCHDOG=1"),
+        "the first keep-alive within {WAIT:?}"
+    );
     assert!(started.elapsed() < Duration::from_secs(5), "at once");
     socket
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     assert_eq!(next(&socket), None, "not before the tick");
     let stopping = Instant::now();
-    watchdog.stop();
+    within("the watchdog thread stops", move || watchdog.stop());
     assert!(
         stopping.elapsed() < Duration::from_secs(5),
         "a stop does not wait for the tick"
@@ -387,8 +395,13 @@ fn drain(socket: &UnixDatagram) -> usize {
     socket.set_nonblocking(true).unwrap();
     let mut buf = [0u8; 64];
     let mut n = 0;
+    let deadline = Instant::now() + WAIT;
     while socket.recv(&mut buf).is_ok() {
         n += 1;
+        assert!(
+            Instant::now() < deadline,
+            "datagrams still arriving after {WAIT:?}: {n}"
+        );
     }
     socket.set_nonblocking(false).unwrap();
     n
@@ -405,7 +418,7 @@ fn the_watchdog_thread_sends_keep_alives_only_while_threads_progress() {
     let dir = TempDir::new("watchdog-thread");
     let path = dir.path().join("notify.sock");
     let socket = UnixDatagram::bind(&path).unwrap();
-    socket.set_read_timeout(Some(LONG)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     let notifier = Arc::new(Notifier::new(Some(path.as_os_str())));
     let stalled = Arc::new(AtomicBool::new(false));
     let fake = Fake {
@@ -414,8 +427,12 @@ fn the_watchdog_thread_sends_keep_alives_only_while_threads_progress() {
     };
     let interval = Duration::from_millis(200);
     let watchdog = Watchdog::start(notifier, interval, vec![Box::new(fake)]).unwrap();
-    for _ in 0..3 {
-        assert_eq!(next(&socket).as_deref(), Some("WATCHDOG=1"));
+    for n in 0..3 {
+        assert_eq!(
+            next(&socket).as_deref(),
+            Some("WATCHDOG=1"),
+            "keep-alive {n} within {WAIT:?}"
+        );
     }
 
     stalled.store(true, Ordering::Relaxed);
@@ -426,12 +443,12 @@ fn the_watchdog_thread_sends_keep_alives_only_while_threads_progress() {
     assert_eq!(next(&socket), None, "no keep-alive while stalled");
 
     stalled.store(false, Ordering::Relaxed);
-    socket.set_read_timeout(Some(LONG)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     assert_eq!(next(&socket).as_deref(), Some("WATCHDOG=1"), "resumed");
 
     let started = Instant::now();
-    watchdog.stop();
-    assert!(started.elapsed() < LONG);
+    within("the watchdog thread stops", move || watchdog.stop());
+    assert!(started.elapsed() < WAIT);
     drain(&socket);
     socket.set_read_timeout(Some(tick(interval) * 3)).unwrap();
     assert_eq!(next(&socket), None, "nothing after stop");
