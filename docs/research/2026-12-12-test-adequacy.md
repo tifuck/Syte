@@ -614,3 +614,136 @@ re-run part, `-j 3`. Paths relative to each crate's `src/`.
 | main.rs | 20 | 18 | 1 | 0 | 1 | 94.7 % |
 | output.rs | 43 | 41 | 2 | 0 | 0 | 95.3 % |
 | ctl | 104 | 78 | 6 | 15 | 5 | 92.9 % |
+
+### Classes of the missed mutants
+
+Of the 156 mutants missed in the baseline, 76 were real behaviour no
+test checked (class a: agent 72, ctl 4), 19 equivalent (b: 18, 1), 36
+unreachable in a test or defensive (c: 35, 1) and 25 display or log text
+only (d: all agent). Class a per file: agent `control/server.rs` 44,
+`identity.rs` 5, `control/socket.rs` 5, `queue.rs` 4,
+`control/access.rs` 4, `service/notify.rs` 3, `daemon.rs` 2,
+`control/tap.rs` 2, `test_hooks.rs` 2, `config_file.rs` 1; ctl
+`output.rs` 2, `main.rs` 1, `conn.rs` 1. Grouped by what was
+untested (full list in the appendix):
+
+- **control server, the loop**: the request-rate bound
+  (`MAX_REQUESTS_PER_SECOND`) had no test at all: `rate_paused`
+  could always say no. When the loop comes back at once (`busy`), what
+  it polls for (`interest`), each client deadline, the bookkeeping of
+  partially written answers, `POLLERR` and `POLLNVAL`, a reset or
+  broken connection, reading on while lines wait, and the rate limit of
+  the "denied" and "refused" warnings were not checked. Several of these
+  mutants make the control thread spin (a zero poll timeout, an
+  `eventfd` never cleared, "nothing to accept" taken for an error),
+  which no test noticed: the existing idle test had no client attached.
+- **control server, admission and shutdown**: the slots reserved for root
+  were tested only in `admits`; the server's count of unprivileged
+  clients could count the wrong ones. Shutdown could cut off pending
+  answers or spin until its deadline.
+- **control socket**: another agent's socket at the path could be
+  removed on stop; a live socket that refuses the probe for another
+  reason than "refused" (here permission) could be taken for stale and
+  removed; `is_in_use` was only ever asserted true, so "every socket
+  problem stops the start" passed (and so did the daemon's guard, against
+  ADR-0016); a failed `mkdir` was reported as the later `stat`.
+- **identity**: `IdentityError::source`; a variant-bit mask checked on
+  one random id (it passes half the time); the causes of a failed
+  `mkdir` and of a leftover `host-id.tmp` that cannot be removed.
+- **queue**: one event sent to an idle consumer (the test raced the
+  consumer's start, so a missing notification passed); a ring
+  reallocated on every pop instead of once empty; `queue.losing` that
+  never clears (the clock is not injectable; the new test builds the
+  health state with an earlier start); `capacity()`.
+- **access, configuration, daemon, notify, tap**: user and group ids of
+  11 digits with leading zeros were accepted; `is_member_on_host` was
+  never called; a missing default configuration file was never tested at
+  the real default path; a second `--config` gave the wrong message;
+  `MONOTONIC_USEC` was compared with the same function; a `lost`
+  line with count 0 before `end`.
+- **ctl**: an output error other than a closed pipe (exit 1); `EINTR`
+  after SIGSTOP and SIGCONT while `status` waits (signal(7): a socket
+  with a receive timeout) ended `ctl` with exit 5 under the mutant;
+  the child pid of `process.fork` in the text form.
+- **test hooks**: the `request` and `write` overrides could be ignored
+  (the integration tests only checked a lower bound); fixed with an upper
+  bound well below the 10 s defaults.
+
+The 19 class b mutants are `|` against `^` on disjoint bits (open and
+poll flags, UUID bits, 13), two branches with equal outcomes
+(`Chunk::slices` at the head's end, `lines_pending` outside request
+mode), `shrink_to` at the capacity it already has, the `log` facade's
+own level check, std's unbuffered stderr, a refused `--kind` count that
+deduplication makes unreachable, and two error paths that end in the
+same error. The 36 class c mutants are races (another writer linking
+`host-id`, a file swapped after `bind(2)`, the last turn of the
+watchdog), errors a test cannot cause (`EINTR` from non-blocking calls,
+`accept(2)` running out of descriptors, a sensor thread that cannot be
+spawned, a send that fills the socket buffer), the build without test
+hooks, nanosecond boundaries of the queue's health clock, a hung sensor
+in the binary, `O_CLOEXEC` and `O_NOCTTY` on descriptors closed at
+once, an event within 2 bytes of the 1 MiB line limit, and debug-only
+test data. The 25 class d mutants are `Debug` and `Display` output,
+the text of one message and log lines, among them the P5.3.1
+predictions: the procfs-unreadable warning, the stall line and the
+recovery line.
+
+### Review of what the tests assert
+
+- Watchdog (P5.3.1 predictions): cargo-mutants does not mutate method
+  calls, so the predicted mutants of the sensor progress count (one
+  counter term left out, `wrapping_add`) were not generated. Made by
+  hand: leaving out any one of `seen`, `filtered`, `sent` or
+  `dropped` passed every test (the busy sensors of the tests move two
+  counters at once). Added `each_event_counter_alone_shows_a_busy_sensor_alive`
+  (one spinning sensor per counter, each moving only that counter); each
+  of the four hand mutants now fails it. `wrapping_add` against `+`
+  differs only past 2^64. The three predicted log mutants survived
+  (class d); the unit tests do not capture log records.
+- `permission_denied`: every request type is `Role::Read`, and a
+  second user cannot connect without root. What a unit test can pin was
+  already there (the server answers `permission_denied` to an
+  `Access::None` peer for `status` and `events.tail`, serves an
+  `Access::ReadOnly` peer, and `Access::ReadOnly` does not allow
+  `Role::Change`); the message text is now asserted as well. The
+  admission count is now tested at the server with the server's agent uid
+  set to another uid and this process's group as the admin group, so the
+  test process is an admin-group peer (skipped as root).
+- Exit codes of ctl: codes 0 to 9 each have a test now. A line for
+  another request id, a line cut off by the end of the connection, a
+  stream closed without `end`, and an `end` reason this ctl does not
+  know had none (no mutant showed it: deleting a whole check is not a
+  mutation); added as cases of
+  `protocol_errors_from_the_agent_have_their_own_exit_codes`.
+- Escaping: ctl's tests cover every class (C0, DEL, C1, U+2028 and
+  U+2029, the bidi controls, bytes that are not UTF-8). The logger test
+  lacked U+2029 and DEL; added.
+- Timeouts at their boundary: the server's unit tests check each timeout
+  1 ms after its deadline and the new test checks each deadline's exact
+  value with distinct limits; the integration tests now also bound the
+  shortened timeouts from above.
+- Tests that cannot fail in some environments: the new tests for the
+  admin-group reserve, an unreadable parent directory and a socket that
+  refuses the probe return early as root, like the earlier ones;
+  `only_a_missing_default_file_without_config_means_the_defaults` prints
+  a notice and passes when `/etc/antimalware/agent.toml` exists, and
+  `membership_on_the_host_reads_the_system_files` when the user is not
+  in `/etc/passwd`. Both ran here.
+- Timing: the new tests wait on states with deadlines; three compare a
+  count over 100 ms to show that a thread sleeps (as the existing idle
+  tests do) and two check an upper bound far above the expected time.
+  The suites passed five times in a row (below).
+
+Requirements with no test that mutation cannot see:
+
+- The bind sequence (mode `0600` or `0660` before `listen(2)`): no
+  test can observe the socket between `bind` and `listen` without a
+  hook in that code. The module's argument (a connect fails before
+  `listen` whatever the mode) holds; not tested.
+- `is_member_on_host` failing closed for an unreadable or oversized
+  `/etc/passwd` or `/etc/group`: `read_db` is tested on temp files;
+  the system files cannot be made unreadable without root.
+- Exit code 1 for a sensor that does not stop at shutdown, and the
+  rate-limited log lines (warn once, at most once per interval) where no
+  state records them: no hook makes a sensor hang in the binary, and the
+  tests do not capture logs.
