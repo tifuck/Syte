@@ -4,7 +4,7 @@
 
 mod common;
 
-use antimalware_common::{EventKind, Protocol};
+use antimalware_common::{EventKind, Protocol, StdioKind};
 use antimalware_engine::rules::{
     Code, Entry, EnumValue, Form, GlobToken, Op, Rule, TextMatch, Values,
 };
@@ -247,6 +247,42 @@ fn literals_are_typed_by_the_schema() {
         errors("process.exec", "event.kind: alert.raise"),
         [Code::R012]
     );
+}
+
+#[test]
+fn standard_streams_take_the_three_socket_values() {
+    for (name, kind) in [
+        ("net_socket", StdioKind::NetSocket),
+        ("unix_socket", StdioKind::UnixSocket),
+        ("socket", StdioKind::Socket),
+    ] {
+        for field in ["process.stdin", "process.stdout", "process.stderr"] {
+            assert_eq!(
+                first_op("process.exec", &format!("{field}: {name}")),
+                Op::Eq(Values::Enum(vec![EnumValue::Stdio(kind)])),
+                "{field}: {name}"
+            );
+        }
+    }
+    assert_eq!(
+        first_op("process.exec", "process.stdin: [net_socket, socket]"),
+        Op::Eq(Values::Enum(vec![
+            EnumValue::Stdio(StdioKind::NetSocket),
+            EnumValue::Stdio(StdioKind::Socket)
+        ]))
+    );
+    // An unknown name: R012 at the value, listing every name.
+    for bad in ["inet_socket", "Net_socket", "net-socket", "sockets"] {
+        let parsed = local(&on("process.exec", &format!("process.stdin: {bad}")));
+        assert_eq!(codes(&parsed), [(Code::R012, 10, 18)], "{bad}");
+        assert_eq!(
+            parsed.diagnostics()[0].message(),
+            format!(
+                "\"{bad}\" is not a name of field `process.stdin`: closed, tty, pipe, socket, \
+                 file, other, net_socket, unix_socket"
+            )
+        );
+    }
 }
 
 #[test]
