@@ -272,7 +272,8 @@ impl Report {
     }
 
     fn end(self) {
-        if let Some(more) = self.lines.checked_sub(LOG_LINES_MAX).filter(|&n| n > 0) {
+        if self.lines > LOG_LINES_MAX {
+            let more = self.lines - LOG_LINES_MAX;
             log::warn!("rules: {more} more findings not logged");
         }
     }

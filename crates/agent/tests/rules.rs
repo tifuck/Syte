@@ -188,6 +188,106 @@ fn reload_swaps_the_rules_on_success_and_keeps_them_on_failure() {
     stop(agent);
 }
 
+/// Lines of `seen` from index `from` on that contain `needle`.
+fn count(seen: &[String], from: usize, needle: &str) -> usize {
+    seen[from..].iter().filter(|l| l.contains(needle)).count()
+}
+
+#[test]
+fn findings_are_logged_with_their_directory_and_capped() {
+    let tmp = TempDir::new("rules-log");
+    let config = tmp.config("", 0o600);
+    let bad = pack_rule("LNX-EXEC-0001").replace("severity: low", "severity: loud");
+    fs::remove_dir_all(tmp.pack()).unwrap();
+    write_pack(
+        &tmp.pack(),
+        1,
+        &[("behavior/execution/LNX-EXEC-0001.yaml", bad.as_bytes())],
+    );
+    put(
+        &tmp.local(),
+        "a.rules.yaml",
+        pack_rule("LOCAL-A").as_bytes(),
+    );
+    put(
+        &tmp.local(),
+        "b.rules.yaml",
+        pack_rule("LOCAL-B").as_bytes(),
+    );
+    put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
+    let mut agent = start(&config);
+    let (pack_dir, local_dir) = (
+        tmp.pack().display().to_string(),
+        tmp.local().display().to_string(),
+    );
+    let seen = agent.seen.clone();
+    let rule_error = format!("rule pack {pack_dir}/behavior: execution/LNX-EXEC-0001.yaml:");
+    assert_eq!(count(&seen, 0, &rule_error), 1, "{seen:#?}");
+    assert!(
+        seen.iter()
+            .any(|l| l.starts_with("<3>error") && l.contains(&rule_error))
+    );
+    let local_error =
+        format!("<4>warn antimalware_agent::rules: local rules {local_dir}: bad.rules.yaml:");
+    assert_eq!(count(&seen, 0, &local_error), 1, "{seen:#?}");
+    assert!(
+        seen.iter()
+            .any(|l| l.contains(&format!("rule pack {pack_dir}: refused: pack default"))),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|l| l
+            .contains("rules loaded: no pack, 2 local rules, 0 overrides, 1 local files skipped")),
+        "{seen:#?}"
+    );
+    assert_eq!(count(&seen, 0, "more findings not logged"), 0);
+
+    // Exactly the cap: every finding logged, no count line.
+    fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
+    pack(&tmp, 1);
+    for i in 0..100 {
+        symlink("/nonexistent", tmp.local().join(format!("l{i:03}"))).unwrap();
+    }
+    let from = agent.seen.len();
+    agent.signal(Signal::HUP);
+    agent.wait_for(RELOADED);
+    assert_eq!(
+        count(&agent.seen, from, "a symbolic link; not followed"),
+        100
+    );
+    assert_eq!(count(&agent.seen, from, "more findings not logged"), 0);
+    assert_eq!(count(&agent.seen, from, "(manifest SHA-256 "), 1);
+    assert_eq!(
+        count(
+            &agent.seen,
+            from,
+            "1 rules), 2 local rules, 0 overrides, 100 local"
+        ),
+        1
+    );
+
+    // Over it: 100 lines and a count of the rest.
+    for i in 100..120 {
+        symlink("/nonexistent", tmp.local().join(format!("l{i:03}"))).unwrap();
+    }
+    let from = agent.seen.len();
+    agent.signal(Signal::HUP);
+    agent.wait_for(RELOADED);
+    assert_eq!(
+        count(&agent.seen, from, "a symbolic link; not followed"),
+        100
+    );
+    assert_eq!(
+        count(
+            &agent.seen,
+            from,
+            "<4>warn antimalware_agent::rules: rules: 20 more findings not logged"
+        ),
+        1
+    );
+    stop(agent);
+}
+
 #[test]
 fn a_refused_pack_at_start_runs_the_local_rules_and_reports_skipped_files() {
     let tmp = TempDir::new("rules-start");

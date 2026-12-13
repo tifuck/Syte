@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use antimalware_common::{AbsPath, Sha256};
 use sha2::Digest;
 
-use super::walk::{Bounds, Problem, walk};
+use super::walk::{Bounds, Problem, open_dir, open_file, walk};
 use super::*;
 use crate::test_support::TempDir;
 
@@ -442,6 +442,26 @@ fn a_missing_local_directory_is_no_finding() {
             ..
         }]
     ));
+
+    // A root the agent may not read is a read error.
+    if !rustix::process::geteuid().is_root() {
+        fs::remove_file(dirs.local()).unwrap();
+        mkdirs(dirs.tmp.path(), "rules.d");
+        fs::set_permissions(dirs.local(), Permissions::from_mode(0o000)).unwrap();
+        let tree = walk(&dirs.local(), LOCAL_BOUNDS, &local_want);
+        fs::set_permissions(dirs.local(), Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(
+                tree.findings[..],
+                [walk::Finding {
+                    problem: Problem::Io(_),
+                    ..
+                }]
+            ),
+            "{:?}",
+            tree.findings
+        );
+    }
 }
 
 #[test]
@@ -627,6 +647,62 @@ fn owners_and_modes_follow_the_configuration_rule() {
         Problem::Writable(0o664).to_string(),
         "mode 0664 is writable by group or others"
     );
+}
+
+#[test]
+fn opens_never_follow_block_or_leak_a_descriptor() {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::FdFlags;
+    use std::os::fd::AsFd;
+    let tmp = TempDir::new("open");
+    put(tmp.path(), "f", b"x");
+    mkdirs(tmp.path(), "d");
+    symlink(tmp.path().join("f"), tmp.path().join("lf")).unwrap();
+    symlink(tmp.path().join("d"), tmp.path().join("ld")).unwrap();
+    let root = rustix::fs::open(
+        tmp.path(),
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .unwrap();
+    rustix::fs::mknodat(
+        &root,
+        "p",
+        rustix::fs::FileType::Fifo,
+        Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    assert!(matches!(
+        open_file(root.as_fd(), c"lf"),
+        Err(Problem::Symlink)
+    ));
+    assert!(matches!(
+        open_dir(root.as_fd(), c"ld"),
+        Err(Problem::Symlink)
+    ));
+    assert!(matches!(open_dir(root.as_fd(), c"f"), Err(Problem::Io(_))));
+    let dir = open_dir(root.as_fd(), c"d").unwrap();
+    let file = open_file(root.as_fd(), c"f").unwrap();
+    for fd in [&dir, &file] {
+        assert!(
+            rustix::io::fcntl_getfd(fd)
+                .unwrap()
+                .contains(FdFlags::CLOEXEC)
+        );
+    }
+    // A FIFO opens without blocking and is refused on its descriptor.
+    let fifo = crate::test_support::within("open a FIFO", move || {
+        matches!(open_file(root.as_fd(), c"p"), Err(Problem::NotRegular))
+    });
+    assert!(fifo);
+}
+
+#[test]
+fn bounds_are_the_documented_ones() {
+    let bounds = |b: Bounds| (b.depth, b.entries, b.total_bytes, b.list_irregular);
+    assert_eq!(bounds(PACK_BOUNDS), (3, 16384, 256 << 20, true));
+    assert_eq!(bounds(LOCAL_BOUNDS), (1, 8192, 64 << 20, false));
 }
 
 #[test]

@@ -10,14 +10,14 @@
 //! owner and mode are checked on the descriptor. Directories are checked
 //! the same way. Each read stops one byte past its cap.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 
 /// What the walk does with a name, given its path relative to the root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,16 +171,10 @@ pub(crate) fn walk(root: &Path, bounds: Bounds, want: &dyn Fn(&str) -> Want) -> 
         Err(e) => {
             let problem = match e {
                 rustix::io::Errno::NOENT => Problem::Missing,
-                // `O_NOFOLLOW` on a symlink: `ELOOP`; `O_DIRECTORY` on
-                // anything else that is no directory: `ENOTDIR`.
-                rustix::io::Errno::LOOP => Problem::Symlink,
-                rustix::io::Errno::NOTDIR => match rustix::fs::lstat(root) {
-                    Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
-                        Problem::Symlink
-                    }
-                    _ => Problem::NotADirectory,
+                e => match open_problem(e, || rustix::fs::lstat(root)) {
+                    Problem::Io(_) if e == rustix::io::Errno::NOTDIR => Problem::NotADirectory,
+                    problem => problem,
                 },
-                e => Problem::Io(e.into()),
             };
             walk.finding("", problem);
         }
@@ -292,13 +286,10 @@ impl Walk<'_> {
                 }),
                 Want::Skip | Want::Hidden => {}
             },
-            FileType::Directory if level < self.bounds.depth => {
-                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                match rustix::fs::openat(parent, name.as_c_str(), flags, Mode::empty()) {
-                    Ok(fd) => self.directory(fd, &format!("{path}/"), level + 1),
-                    Err(e) => self.finding(&path, open_problem(e)),
-                }
-            }
+            FileType::Directory if level < self.bounds.depth => match open_dir(parent, name) {
+                Ok(fd) => self.directory(fd, &format!("{path}/"), level + 1),
+                Err(problem) => self.finding(&path, problem),
+            },
             FileType::Directory => self.irregular(&path, Problem::Directory),
             FileType::Symlink => self.irregular(&path, Problem::Symlink),
             _ => self.irregular(&path, Problem::NotRegular),
@@ -308,19 +299,11 @@ impl Walk<'_> {
     /// Reads the regular file `name` of `parent` (at `path`), at most `cap`
     /// plus one bytes and no more than the walk's byte bound allows.
     fn file(&mut self, parent: BorrowedFd<'_>, path: &str, name: &CString, cap: u64) {
-        let flags =
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
-        let fd = match rustix::fs::openat(parent, name.as_c_str(), flags, Mode::empty()) {
+        let fd = match open_file(parent, name) {
             Ok(fd) => fd,
-            Err(e) => return self.finding(path, open_problem(e)),
+            Err(Problem::NotRegular) => return self.irregular(path, Problem::NotRegular),
+            Err(problem) => return self.finding(path, problem),
         };
-        match rustix::fs::fstat(&fd) {
-            Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
-                return self.irregular(path, Problem::NotRegular);
-            }
-            Ok(_) => {}
-            Err(e) => return self.finding(path, Problem::Io(e.into())),
-        }
         if let Err(problem) = self.access(fd.as_fd()) {
             return self.finding(path, problem);
         }
@@ -350,10 +333,42 @@ impl Walk<'_> {
     }
 }
 
-/// The problem of a failed `openat` with `O_NOFOLLOW`.
-fn open_problem(e: rustix::io::Errno) -> Problem {
+/// Opens the directory `name` of `parent` without following a symlink.
+pub(crate) fn open_dir(parent: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, Problem> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::openat(parent, name, flags, Mode::empty()).map_err(|e| {
+        open_problem(e, || {
+            rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        })
+    })
+}
+
+/// Opens `name` of `parent` for reading without following a symlink,
+/// blocking on a FIFO or acquiring a terminal; anything but a regular
+/// file on the descriptor is [`Problem::NotRegular`].
+pub(crate) fn open_file(parent: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd, Problem> {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let fd = rustix::fs::openat(parent, name, flags, Mode::empty()).map_err(|e| {
+        open_problem(e, || {
+            rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        })
+    })?;
+    let stat = rustix::fs::fstat(&fd).map_err(|e| Problem::Io(e.into()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(Problem::NotRegular);
+    }
+    Ok(fd)
+}
+
+/// The problem of a failed open with `O_NOFOLLOW`. A symlink gives
+/// `ELOOP`, or `ENOTDIR` with `O_DIRECTORY`; `stat` tells the entry's
+/// type without following it for the second case.
+fn open_problem(e: rustix::io::Errno, stat: impl FnOnce() -> rustix::io::Result<Stat>) -> Problem {
+    let symlink = || stat().is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Symlink);
     match e {
         rustix::io::Errno::LOOP => Problem::Symlink,
+        rustix::io::Errno::NOTDIR if symlink() => Problem::Symlink,
         e => Problem::Io(e.into()),
     }
 }
