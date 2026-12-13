@@ -63,7 +63,10 @@ pub struct ProcessRecord {
     /// standard streams. `env` is not read (`None`).
     ///
     /// `stdio` is set only when descriptors 0, 1 and 2 were all classified
-    /// (a closed one is [`StdioKind::Closed`]); it is `None` for kernel
+    /// (a closed one is [`StdioKind::Closed`]). A socket is
+    /// [`StdioKind::NetSocket`] or [`StdioKind::UnixSocket`] when its inode
+    /// is in the `/proc/net` tables of the agent's network namespace, else
+    /// [`StdioKind::Socket`] ([`stdio::socket_kind`]). It is `None` for kernel
     /// threads, for processes that were exiting (zombies included) at either
     /// `stat` read, and when a descriptor could not be read or classified
     /// ([`Counters::stdio_denied`], [`Counters::stdio_unknown`]).
@@ -135,13 +138,21 @@ pub struct Counters {
     /// tables: unix, raw, packet and netlink sockets, sockets of another
     /// network namespace, or sockets closed since.
     pub sockets_unmatched: u64,
-    /// `/proc/net` table lines skipped as malformed or over-long.
+    /// `/proc/net` table lines (`unix` included) skipped as malformed or
+    /// over-long.
     pub net_lines_skipped: u64,
-    /// `/proc/net` tables not read to the end (line cap or read error).
+    /// `/proc/net` tables (`unix` included) not read to the end (line cap
+    /// or read error).
     pub net_tables_cut: u64,
     /// Standard descriptors (0, 1, 2) reported as closed, over all records
     /// with `stdio`.
     pub stdio_closed: u64,
+    /// Standard descriptors of records with `stdio` that are sockets in
+    /// none of the `/proc/net` tables read (`tcp`, `tcp6`, `udp`,
+    /// `udp6`, `unix`), so their kind stays [`StdioKind::Socket`]: a
+    /// socket of another network namespace or another family, one closed
+    /// since its link was read, or one cut by a table's read limit.
+    pub stdio_sockets_unknown: u64,
     /// Records without `stdio` because `fd`, a standard descriptor's link or
     /// its file was not readable. Expected for other users' processes when
     /// the agent is not root.
@@ -231,7 +242,12 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
 
     let wanted: HashSet<u64> = found
         .iter()
-        .flat_map(|read| read.sockets.iter().copied())
+        .flat_map(|read| {
+            read.sockets
+                .iter()
+                .chain(read.stdio_sockets.iter().flatten())
+        })
+        .copied()
         .collect();
     let tables = if wanted.is_empty() {
         HashMap::new()
@@ -250,6 +266,8 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
         }
     }
 
+    stdio_families(proc_root, &mut found, &tables, &mut counters);
+
     let processes: Vec<_> = found.into_iter().map(|read| read.record).collect();
     counters.read = u64::try_from(processes.len()).unwrap_or(u64::MAX);
     Ok(Snapshot {
@@ -265,6 +283,70 @@ struct ReadProcess {
     ppid: Option<u32>,
     /// Socket inodes from `fd`, distinct, in the order found.
     sockets: Vec<u64>,
+    /// The socket inode of descriptors 0, 1 and 2, for those whose link
+    /// text is `socket:[<inode>]`.
+    stdio_sockets: [Option<u64>; 3],
+}
+
+/// Sets the family of every standard descriptor that is a socket
+/// ([`stdio::socket_kind`]): network when its inode is in `tables` (the
+/// TCP and UDP rows), unix when it is in `/proc/net/unix`, read only when
+/// some inode is in neither. The tables are read after the descriptors, so
+/// a socket closed in between is found in none and stays
+/// [`StdioKind::Socket`].
+fn stdio_families(
+    proc_root: &Path,
+    found: &mut [ReadProcess],
+    tables: &HashMap<u64, (Protocol, NetEntry)>,
+    counters: &mut Counters,
+) {
+    let unix_wanted: HashSet<u64> = found
+        .iter()
+        .filter_map(|read| read.record.exec.stdio.map(|s| (s, read.stdio_sockets)))
+        .flat_map(|(s, inodes)| [s.stdin, s.stdout, s.stderr].into_iter().zip(inodes))
+        .filter_map(|(kind, inode)| inode.filter(|_| kind == StdioKind::Socket))
+        .filter(|inode| !tables.contains_key(inode))
+        .collect();
+    let unix = if unix_wanted.is_empty() {
+        HashSet::new()
+    } else {
+        unix_table(proc_root, &unix_wanted, counters)
+    };
+    for read in found {
+        let Some(stdio) = &mut read.record.exec.stdio else {
+            continue;
+        };
+        let kinds = [&mut stdio.stdin, &mut stdio.stdout, &mut stdio.stderr];
+        for (kind, inode) in kinds.into_iter().zip(read.stdio_sockets) {
+            let Some(inode) = inode.filter(|_| *kind == StdioKind::Socket) else {
+                continue;
+            };
+            *kind = stdio::socket_kind(tables.contains_key(&inode), unix.contains(&inode));
+            if *kind == StdioKind::Socket {
+                counters.stdio_sockets_unknown += 1;
+            }
+        }
+    }
+}
+
+/// The inodes of `<proc_root>/net/unix` that are in `wanted`.
+fn unix_table(proc_root: &Path, wanted: &HashSet<u64>, counters: &mut Counters) -> HashSet<u64> {
+    let file = match File::open(proc_root.join("net/unix")) {
+        Ok(file) => file,
+        Err(e) => {
+            match failure(&e) {
+                // No unix sockets support, or no such table in a test tree.
+                Failure::Gone => {}
+                Failure::Denied => counters.files_denied += 1,
+                Failure::Other => counters.files_failed += 1,
+            }
+            return HashSet::new();
+        }
+    };
+    let table = net::parse_unix_table(BufReader::new(file), wanted);
+    counters.net_lines_skipped += table.skipped_lines;
+    counters.net_tables_cut += u64::from(table.truncated);
+    table.inodes
 }
 
 /// The rows of the four `/proc/net` tables whose inode is in `wanted`, by
@@ -412,6 +494,10 @@ impl Reader<'_> {
             standard,
             complete,
         } = self.fds();
+        let stdio_sockets = standard.each_ref().map(|found| match found {
+            Standard::Link(text) => net::parse_socket_link(text),
+            _ => None,
+        });
         let stdio = (!stat.kernel_thread && !stat.exiting && stat.state != b'Z')
             .then(|| self.stdio(standard, complete, stat.tty_nr));
 
@@ -473,6 +559,7 @@ impl Reader<'_> {
             record,
             ppid: stat.ppid,
             sockets,
+            stdio_sockets,
         })
     }
 
@@ -1066,11 +1153,154 @@ mod tests {
             (2, 0, 0),
             "{c:?}"
         );
+        // No `/proc/net` tables in this tree: the family is unknown.
+        assert_eq!(c.stdio_sockets_unknown, 3, "{c:?}");
         assert_eq!(
             c.files_denied + c.files_failed + c.files_malformed,
             0,
             "{c:?}"
         );
+    }
+
+    /// A `/proc/net/unix` row for `inode`, as the kernel writes it.
+    fn unix_row(inode: u64, path: &str) -> String {
+        format!("0000000000000000: 00000002 00000000 00000000 0001 03 {inode} {path}\n")
+    }
+
+    #[test]
+    fn standard_socket_families_come_from_the_net_tables() {
+        use StdioKind::{NetSocket, Pipe, Socket, UnixSocket};
+
+        let tree = ProcTree::new();
+        // A network socket, a unix socket and one in no table.
+        with_fds(
+            &tree,
+            140,
+            &[
+                ("0", Path::new("socket:[41]")),
+                ("1", Path::new("socket:[42]")),
+                ("2", Path::new("socket:[43]")),
+            ],
+        );
+        // In both a UDP table and the unix table (a forged unix row): the
+        // UDP table wins.
+        with_fds(
+            &tree,
+            141,
+            &[
+                ("0", Path::new("socket:[44]")),
+                ("1", Path::new("socket:[42]")),
+                ("2", Path::new("pipe:[1]")),
+            ],
+        );
+        // A listening TCP socket that is not a standard stream.
+        with_fds(
+            &tree,
+            142,
+            &[
+                ("0", Path::new("pipe:[2]")),
+                ("1", Path::new("pipe:[2]")),
+                ("2", Path::new("pipe:[2]")),
+                ("3", Path::new("socket:[45]")),
+            ],
+        );
+        let net = tree.root.join("net");
+        fs::create_dir_all(&net).unwrap();
+        let addr = |a: &str| crate::procfs::net::tests::addr_field(a.parse().unwrap());
+        let tcp_row = |local: &str, remote: &str, st: &str, inode: u64| {
+            format!(
+                "   0: {} {} {st} 0:0 0:0 0 0 0 {inode} 1\n",
+                addr(local),
+                addr(remote)
+            )
+        };
+        fs::write(
+            net.join("tcp"),
+            format!(
+                "  sl  local_address\n{}{}",
+                tcp_row("192.0.2.1:40000", "198.51.100.7:4444", "01", 41),
+                tcp_row("127.0.0.1:8080", "0.0.0.0:0", "0A", 45),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            net.join("udp6"),
+            format!(
+                "  sl  local_address\n   0: {} {} 07 0:0 0:0 0 0 0 44 1\n",
+                addr("[2001:db8::1]:53"),
+                addr("[::]:0")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            net.join("unix"),
+            format!(
+                "Num       RefCount Protocol Flags    Type St Inode Path\n{}{}{}",
+                unix_row(42, "/run/a b.sock"),
+                unix_row(44, "@forged"),
+                unix_row(46, ""),
+            ),
+        )
+        .unwrap();
+
+        let snapshot = walk(&tree.root).unwrap();
+        assert_eq!(
+            record(&snapshot, 140).exec.stdio,
+            stdio(NetSocket, UnixSocket, Socket)
+        );
+        assert_eq!(
+            record(&snapshot, 141).exec.stdio,
+            stdio(NetSocket, UnixSocket, Pipe)
+        );
+        assert_eq!(record(&snapshot, 142).exec.stdio, stdio(Pipe, Pipe, Pipe));
+        // Socket records stay TCP and UDP only.
+        let mut inodes: Vec<_> = snapshot.sockets.iter().map(|s| s.inode).collect();
+        inodes.sort_unstable();
+        assert_eq!(inodes, [41, 44, 45]);
+        let c = snapshot.counters;
+        assert_eq!(c.stdio_sockets_unknown, 1, "{c:?}");
+        assert_eq!((c.sockets_unmatched, c.net_lines_skipped), (3, 0), "{c:?}");
+        assert_eq!(c.files_failed + c.net_tables_cut, 0, "{c:?}");
+    }
+
+    #[test]
+    fn the_unix_table_is_read_only_for_sockets_the_net_tables_miss() {
+        let tree = ProcTree::new();
+        let fds = [
+            ("0", Path::new("socket:[41]")),
+            ("1", Path::new("socket:[41]")),
+            ("2", Path::new("socket:[41]")),
+        ];
+        with_fds(&tree, 150, &fds);
+        let net = tree.root.join("net");
+        fs::create_dir_all(&net).unwrap();
+        let local = crate::procfs::net::tests::addr_field("127.0.0.1:1".parse().unwrap());
+        fs::write(
+            net.join("tcp"),
+            format!("  sl\n   0: {local} 00000000:0000 01 0:0 0:0 0 0 0 41 1\n"),
+        )
+        .unwrap();
+        // A `unix` table that cannot be read: a directory.
+        fs::create_dir(net.join("unix")).unwrap();
+        let snapshot = walk(&tree.root).unwrap();
+        use StdioKind::NetSocket;
+        assert_eq!(
+            record(&snapshot, 150).exec.stdio,
+            stdio(NetSocket, NetSocket, NetSocket)
+        );
+        let c = snapshot.counters;
+        assert_eq!((c.net_tables_cut, c.stdio_sockets_unknown), (0, 0), "{c:?}");
+
+        // A socket the TCP table misses: now the unix table is read, and
+        // its failure is counted.
+        with_fds(&tree, 151, &[("0", Path::new("socket:[50]"))]);
+        let snapshot = walk(&tree.root).unwrap();
+        assert_eq!(
+            record(&snapshot, 151).exec.stdio,
+            stdio(StdioKind::Socket, StdioKind::Closed, StdioKind::Closed)
+        );
+        let c = snapshot.counters;
+        assert_eq!((c.net_tables_cut, c.stdio_sockets_unknown), (1, 1), "{c:?}");
     }
 
     #[test]

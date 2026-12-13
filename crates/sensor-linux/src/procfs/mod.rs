@@ -5,7 +5,8 @@
 //! - [`walk`]: one pass over `/proc`, giving a [`Snapshot`] of
 //!   [`ProcessRecord`]s and [`Counters`].
 //! - [`parse`]: pure parsers, bytes in and typed values out.
-//! - [`parse_fd_link`] and [`path_kind`]: the standard-stream rule.
+//! - [`parse_fd_link`], [`path_kind`] and [`socket_kind`]: the
+//!   standard-stream rule.
 //! - [`limits`]: every read limit.
 //!
 //! The process-key start time follows one rule for `/proc` and eBPF
@@ -22,8 +23,8 @@ mod stdio;
 mod walk;
 
 pub use maps::{Mapping, MappingKind, Maps, parse_maps, parse_maps_line};
-pub use net::{NetEntry, SocketRecord, parse_net_line, parse_socket_link};
-pub use stdio::{FdLink, parse_fd_link, path_kind};
+pub use net::{NetEntry, SocketRecord, parse_net_line, parse_socket_link, parse_unix_line};
+pub use stdio::{FdLink, parse_fd_link, path_kind, socket_kind};
 pub use walk::{Counters, ProcessRecord, Snapshot, walk};
 
 /// The kernel's `USER_HZ`: the clock ticks per second of every `/proc` time

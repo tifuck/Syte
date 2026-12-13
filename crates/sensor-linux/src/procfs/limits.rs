@@ -65,6 +65,11 @@ pub const SOCKETS_MAX: usize = 4096;
 /// 150 bytes per IPv4 line and 180 per IPv6 line).
 pub const NET_MAX_LINE: usize = 512;
 
+/// Longest `/proc/net/unix` line kept: the fixed columns (about 60 bytes)
+/// plus a path of at most 108 bytes (`sun_path`); a longer line is not
+/// one the kernel wrote.
+pub const UNIX_MAX_LINE: usize = 512;
+
 /// Most lines read per `/proc/net` table.
 pub const NET_MAX_LINES: usize = 1 << 20;
 
