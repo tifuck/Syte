@@ -156,6 +156,7 @@ mod tests {
         assert_eq!(got.matches('\n').count(), 1);
         assert!(!got.trim_end().chars().any(char::is_control));
         assert_eq!(escape("é ok"), "é ok");
+        assert_eq!(escape("a\u{2029}b\u{7f}"), "a\\u{2029}b\\u{7f}");
     }
 
     #[test]

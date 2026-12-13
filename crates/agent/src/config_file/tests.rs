@@ -52,6 +52,27 @@ fn a_missing_file_is_the_defaults_only_at_the_default_path() {
 }
 
 #[test]
+fn only_a_missing_default_file_without_config_means_the_defaults() {
+    let path = Path::new(CONFIG_PATH);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        _ => {
+            eprintln!("{CONFIG_PATH} exists or is unreadable on this host: not tested");
+            return;
+        }
+    }
+    assert_eq!(
+        load(path, false).unwrap(),
+        (Config::default(), Origin::Defaults)
+    );
+    let err = load(path, true).unwrap_err();
+    assert!(
+        matches!(&err, LoadError::Io(_, e) if e.kind() == io::ErrorKind::NotFound),
+        "an explicit --config must exist: {err}"
+    );
+}
+
+#[test]
 fn a_file_over_the_size_limit_is_refused() {
     let dir = TempDir::new("cfg-size");
     let mut text = vec![b'#'; CONFIG_MAX_BYTES];

@@ -532,7 +532,10 @@ mod tests {
         assert_eq!(all.config, PathBuf::from("/root/a.toml"));
         assert!(all.explicit_config && all.check_config && all.version);
         assert_eq!(parse(&["--config"]).unwrap_err(), "--config needs a path");
-        assert!(parse(&["--config", "/a", "--config", "/b"]).is_err());
+        assert_eq!(
+            parse(&["--config", "/a", "--config", "/b"]).unwrap_err(),
+            "--config given twice"
+        );
         assert_eq!(
             parse(&["--bogus\n"]).unwrap_err(),
             "unknown argument --bogus\\n"

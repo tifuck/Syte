@@ -171,6 +171,89 @@ impl Sensor for Spinning {
     }
 }
 
+/// Which counter a [`OneCounter`] sensor moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    Seen,
+    Filtered,
+    Sent,
+    Dropped,
+}
+
+/// Spins without sleeping and moves exactly one of its counters.
+struct OneCounter(Ident, Moves, Arc<AtomicBool>);
+
+impl Sensor for OneCounter {
+    fn name(&self) -> &Ident {
+        &self.0
+    }
+
+    fn kinds(&self) -> &[EventKind] {
+        &[EventKind::ProcessFork]
+    }
+
+    fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        self.2.store(true, Ordering::Relaxed);
+        let mut n = 0;
+        while !ctx.stop_requested() {
+            match self.1 {
+                Moves::Seen => ctx.seen(1),
+                Moves::Filtered => ctx.filtered(1),
+                // A low event always fits (the tie rule evicts the oldest).
+                Moves::Sent => {
+                    ctx.emit(event(Priority::Low, n));
+                }
+                // The queue holds an alert and refuses every other one.
+                Moves::Dropped => {
+                    ctx.emit(event(Priority::Alert, n));
+                }
+            }
+            n = n.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn each_event_counter_alone_shows_a_busy_sensor_alive() {
+    for moves in [Moves::Seen, Moves::Filtered, Moves::Sent, Moves::Dropped] {
+        let queue = Arc::new(Queue::new(1, 1));
+        if moves == Moves::Dropped {
+            queue.try_send(0, event(Priority::Alert, 0)).unwrap();
+        }
+        let running = Arc::new(AtomicBool::new(false));
+        let sensors: Vec<Box<dyn Sensor>> = vec![Box::new(OneCounter(
+            ident("one"),
+            moves,
+            Arc::clone(&running),
+        ))];
+        let runner = SensorRunner::start(&queue, sensors).unwrap();
+        let stats = runner.stats();
+        assert!(wait_until(LONG, || running.load(Ordering::Relaxed)));
+        let sample = || {
+            let mut out = Vec::new();
+            stats.sample(&mut out);
+            out[0].progress
+        };
+        let first = sample();
+        assert!(matches!(first, Progress::Count(_)), "{moves:?}: {first:?}");
+        assert!(
+            wait_until(Duration::from_secs(10), || sample() != first),
+            "{moves:?}: no progress"
+        );
+        let c = runner.snapshot()[0].counters.clone();
+        let moved = [c.seen > 0, c.filtered > 0, c.sent > 0, c.dropped > 0];
+        let expected = [
+            moves == Moves::Seen,
+            moves == Moves::Filtered,
+            moves == Moves::Sent,
+            moves == Moves::Dropped,
+        ];
+        assert_eq!(moved, expected, "{moves:?}: {c:?}");
+        assert!(runner.stop(Instant::now() + LONG).is_empty());
+    }
+}
+
 #[test]
 fn a_busy_sensor_that_never_sleeps_progresses_through_its_counters() {
     // No consumer: the queue never blocks the sender, so the sensor thread
