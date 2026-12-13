@@ -1,0 +1,262 @@
+//! Configuration reload (P1.4.6): SIGHUP or `systemctl reload`.
+//!
+//! # What a reload does
+//!
+//! On the main thread, never in the signal handler (the `signals` thread
+//! only forwards the request, `daemon` module docs):
+//!
+//! 1. Read the file with the startup reader
+//!    ([`config_file::load`](crate::config_file::load): the same path,
+//!    the same owner, mode and size checks, the same parser). The read is
+//!    bounded by the size limit; the main thread is not watched by the
+//!    watchdog, and no other thread waits for it.
+//! 2. Refuse, changing nothing, when the file cannot be read or is
+//!    invalid, when it was removed since the agent read it (below), or
+//!    when its reloadable paths overlap the running value of a
+//!    restart-only path ([`Config::reloaded`]). One error line names the
+//!    file, key and line with the text `--check-config` prints, and the
+//!    counters record the failure.
+//! 3. Otherwise compute the new running configuration: the reloadable
+//!    keys ([`RELOAD`](antimalware_common::RELOAD)) from the file, every
+//!    other key as it was at start. Log each changed reloadable key at
+//!    info with its old and new value, and each changed restart-only key
+//!    at warn with the value still in use. Values of secret keys are never
+//!    shown ([`Config::changes`]).
+//! 4. Apply: every step is an infallible in-memory store (the log filter,
+//!    the client buffer limit for new subscribers), then the shared handle
+//!    ([`ConfigState::current`]) is swapped to the new configuration in one
+//!    step. So the running configuration is always the last valid file's
+//!    reloadable keys plus the startup values of the restart-only keys,
+//!    and a reload applies all of its changes or none.
+//!
+//! Sensors, the queue, the consumer and the control thread keep running
+//! throughout: a reload touches none of them.
+//!
+//! # A removed file
+//!
+//! An agent that read a file keeps its configuration when the file is
+//! gone at reload time, and reports a failure: a deleted configuration is
+//! more likely an accident or tampering than a request for the defaults
+//! (write an empty file for those). An agent that started on the defaults
+//! (no file at the default path) stays on them while there is still no
+//! file. With `--config` a missing file is an error anyway, as at start.
+//!
+//! # Coalescing
+//!
+//! [`Requests`] holds at most one pending request: signals that arrive
+//! while one is pending are merged into it, and one that arrives during a
+//! reload causes exactly one more reload afterwards.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload};
+
+use crate::config_file::{LoadError, Origin};
+use crate::logger;
+
+/// The running configuration as later consumers read it, and the reload
+/// counters for `status`.
+#[derive(Debug)]
+pub struct ConfigState {
+    running: Mutex<Running>,
+    reloads: AtomicU64,
+    failures: AtomicU64,
+    last_failed: AtomicBool,
+    loaded_unix_s: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Running {
+    config: Arc<Config>,
+    origin: Origin,
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl ConfigState {
+    /// The state after startup read `config` from `origin`.
+    pub fn new(config: Config, origin: Origin) -> Self {
+        Self {
+            running: Mutex::new(Running {
+                config: Arc::new(config),
+                origin,
+            }),
+            reloads: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            last_failed: AtomicBool::new(false),
+            loaded_unix_s: AtomicU64::new(now_unix_s()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Running> {
+        // Only whole values are stored under the lock.
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The running configuration. The response policy (`response.mode`,
+    /// P4.1.1) and the rule loader (`rules.*`, P3.1.6) read it here; a
+    /// value taken stays valid and whole, the next call sees the latest
+    /// reload.
+    pub fn current(&self) -> Arc<Config> {
+        Arc::clone(&self.lock().config)
+    }
+
+    /// The counters `status` lists: `config.reloads` (reloads that
+    /// applied a file), `config.reload_failures` (reloads refused),
+    /// `config.last_reload_failed` (1 if the latest reload was refused, so
+    /// the running configuration is not the file on disk) and
+    /// `config.loaded_unix_s` (when the running configuration was last
+    /// read, start included, in seconds since the Unix epoch).
+    pub fn counters(&self) -> Vec<Counter> {
+        [
+            ("config.reloads", self.reloads.load(Ordering::Relaxed)),
+            (
+                "config.reload_failures",
+                self.failures.load(Ordering::Relaxed),
+            ),
+            (
+                "config.last_reload_failed",
+                u64::from(self.last_failed.load(Ordering::Relaxed)),
+            ),
+            (
+                "config.loaded_unix_s",
+                self.loaded_unix_s.load(Ordering::Relaxed),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(Counter {
+                name: Ident::new(name).ok()?,
+                value,
+            })
+        })
+        .collect()
+    }
+}
+
+/// What a reload did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The file was taken. `changes` lists every key that differs from the
+    /// running configuration, applied or not.
+    Reloaded {
+        /// The keys that differed.
+        changes: Vec<Change>,
+    },
+    /// Refused; nothing changed. The text was logged at error level.
+    Refused(String),
+}
+
+/// The log record of one changed key: info for an applied change, warn
+/// for one that needs a restart.
+pub fn describe(change: &Change) -> (log::Level, String) {
+    match change.reload {
+        Reload::Applied => (
+            log::Level::Info,
+            format!(
+                "reload: {} changed from {} to {}",
+                change.key, change.old, change.new
+            ),
+        ),
+        Reload::Restart => {
+            let reason = RELOAD
+                .iter()
+                .find(|row| row.key == change.key)
+                .map_or("", |row: &KeyReload| row.reason);
+            (
+                log::Level::Warn,
+                format!(
+                    "reload: change of {} needs a restart ({reason}); still using {}",
+                    change.key, change.old
+                ),
+            )
+        }
+    }
+}
+
+/// Reloads the configuration of `state` from `loaded`, the result of
+/// reading `path` now (module docs). `apply` makes the reloadable values
+/// of the new configuration take effect; it must not fail.
+pub fn reload(
+    state: &ConfigState,
+    path: &Path,
+    loaded: Result<(Config, Origin), LoadError>,
+    apply: impl FnOnce(&Config),
+) -> Outcome {
+    let (running, running_origin) = {
+        let running = state.lock();
+        (Arc::clone(&running.config), running.origin)
+    };
+    let refuse = |why: String| {
+        log::error!("reload: configuration refused: {why}; keeping the running configuration");
+        state.failures.fetch_add(1, Ordering::Relaxed);
+        state.last_failed.store(true, Ordering::Relaxed);
+        Outcome::Refused(why)
+    };
+    let shown = logger::escape(&path.to_string_lossy());
+    let (file, origin) = match loaded {
+        Ok(loaded) => loaded,
+        Err(e) => return refuse(e.to_string()),
+    };
+    if origin == Origin::Defaults && running_origin == Origin::File {
+        return refuse(format!(
+            "{shown}: the file was removed since it was read; restore it, or write an empty \
+             file for the defaults"
+        ));
+    }
+    let next = match running.reloaded(&file) {
+        Ok(next) => next,
+        Err(e) => return refuse(format!("{shown}: {e}")),
+    };
+    let changes = running.changes(&file);
+    for change in &changes {
+        let (level, line) = describe(change);
+        log::log!(level, "{line}");
+    }
+    apply(&next);
+    *state.lock() = Running {
+        config: Arc::new(next),
+        origin,
+    };
+    state.reloads.fetch_add(1, Ordering::Relaxed);
+    state.last_failed.store(false, Ordering::Relaxed);
+    state.loaded_unix_s.store(now_unix_s(), Ordering::Relaxed);
+    let restart = changes
+        .iter()
+        .filter(|c| c.reload == Reload::Restart)
+        .count();
+    log::info!(
+        "configuration reloaded from {shown}: {} change(s) applied, {restart} need a restart",
+        changes.len() - restart
+    );
+    Outcome::Reloaded { changes }
+}
+
+/// Reload requests between the `signals` thread and the main thread: at
+/// most one pending (module docs, coalescing).
+#[derive(Debug, Default)]
+pub struct Requests(AtomicBool);
+
+impl Requests {
+    /// Notes a request. Returns whether none was pending, so the caller
+    /// must wake the main thread; otherwise the pending one covers it.
+    pub fn request(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// Takes the pending request, right before a reload starts. Returns
+    /// whether there was one.
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(test)]
+mod tests;

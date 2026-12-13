@@ -28,11 +28,15 @@
 //!
 //! # Signals
 //!
-//! SIGTERM and SIGINT request a shutdown. SIGHUP is reserved for reload
-//! (P1.4.6): for now it is logged and the agent keeps running. A dedicated
-//! thread waits for the signals (`signal-hook`'s iterator: the handler
-//! only writes to a pipe, the thread blocks reading it). A second SIGTERM
-//! during shutdown changes nothing; the shutdown is bounded anyway.
+//! SIGTERM and SIGINT request a shutdown. SIGHUP requests a configuration
+//! reload (`systemctl reload` sends it): the main thread re-reads the file
+//! the agent started with and applies what can change at runtime
+//! (`reload` module docs); requests that arrive during a reload are
+//! merged into one more. A dedicated thread waits for the signals
+//! (`signal-hook`'s iterator: the handler only writes to a pipe, the
+//! thread blocks reading it) and forwards them to the main thread. A
+//! second SIGTERM during shutdown changes nothing; the shutdown is bounded
+//! anyway.
 //!
 //! # Readiness
 //!
@@ -40,6 +44,8 @@
 //! wait for that line. Under systemd it also sends `READY=1` at that
 //! point, starts the watchdog thread if the unit has `WatchdogSec=`, and
 //! sends `STOPPING=1` when the shutdown begins (`service` module docs).
+//! A reload is framed by `RELOADING=1` (with `MONOTONIC_USEC=`) and
+//! `READY=1`, whose status text says whether it applied or was refused.
 //!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
@@ -67,6 +73,7 @@ use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
 use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::{CountingConsumer, Observed};
@@ -136,6 +143,8 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, S
 enum Wake {
     /// SIGTERM or SIGINT.
     Signal(&'static str),
+    /// SIGHUP: reload the configuration.
+    Reload,
     /// The consumer panicked.
     ConsumerFailed,
 }
@@ -245,12 +254,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
     }
 
     logger::init(LogLevel::Info);
-    let config = match config_file::load(&options.config, options.explicit_config) {
+    let (config, origin) = match config_file::load(&options.config, options.explicit_config) {
         Ok((config, origin)) => {
             if origin == Origin::Defaults {
                 log::info!("no configuration file at {CONFIG_PATH}; using the defaults");
             }
-            config
+            (config, origin)
         }
         Err(e) => {
             log::error!("configuration refused: {e}");
@@ -258,11 +267,11 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         }
     };
     logger::set_level(config.agent().log_level);
-    serve(&config)
+    serve(&options, Arc::new(ConfigState::new(config, origin)))
 }
 
 /// Starts everything, waits for a signal and shuts down.
-fn serve(config: &Config) -> u8 {
+fn serve(options: &Options, state: Arc<ConfigState>) -> u8 {
     if !rustix::process::geteuid().is_root() {
         log::warn!("not running as root; sensors that need root will fail");
     }
@@ -276,15 +285,18 @@ fn serve(config: &Config) -> u8 {
     };
     let signal_handle = signals.handle();
     let signal_tx = wake_tx.clone();
+    let requests = Arc::new(Requests::default());
+    let signal_requests = Arc::clone(&requests);
     let signal_thread = thread::Builder::new()
         .name("signals".to_owned())
         .spawn(move || {
             for signal in signals.forever() {
                 match signal {
-                    SIGHUP => log::info!(
-                        "SIGHUP: reload is not implemented yet (P1.4.6); keeping the \
-                         current configuration"
-                    ),
+                    SIGHUP => {
+                        if signal_requests.request() {
+                            let _ = signal_tx.send(Wake::Reload);
+                        }
+                    }
                     SIGTERM | SIGINT => {
                         let name = if signal == SIGTERM {
                             "SIGTERM"
@@ -305,19 +317,59 @@ fn serve(config: &Config) -> u8 {
         }
     };
     let notifier = Arc::new(Notifier::from_env());
-    let code = run_pipeline(config, &wake_tx, &wake, &notifier);
+    let reloader = Reloader {
+        options,
+        state: &state,
+        requests: &requests,
+    };
+    let code = run_pipeline(&reloader, &wake_tx, &wake, &notifier);
     signal_handle.close();
     let _ = signal_thread.join();
     code
 }
 
+/// What the main thread needs to reload.
+struct Reloader<'a> {
+    options: &'a Options,
+    state: &'a Arc<ConfigState>,
+    requests: &'a Requests,
+}
+
+impl Reloader<'_> {
+    /// Runs one reload if one is pending (`reload` module docs);
+    /// `status` is the service status text without it.
+    fn run(&self, hub: &Hub, notifier: &Notifier, status: &str) {
+        if !self.requests.take() {
+            return;
+        }
+        log::info!("SIGHUP: reloading the configuration");
+        notifier.reloading(&format!("{status}; reloading the configuration"));
+        let path = &self.options.config;
+        let loaded = config_file::load(path, self.options.explicit_config);
+        let outcome = reload::reload(self.state, path, loaded, |config| {
+            logger::set_level(config.agent().log_level);
+            let buffer = config.control().client_buffer_bytes.get();
+            hub.set_limit(usize::try_from(buffer).unwrap_or(usize::MAX));
+        });
+        let text = match outcome {
+            Outcome::Reloaded { .. } => format!("{status}; configuration reloaded"),
+            Outcome::Refused(_) => format!(
+                "{status}; configuration reload failed, previous configuration kept (see the \
+                 journal)"
+            ),
+        };
+        notifier.ready(&text);
+    }
+}
+
 fn run_pipeline(
-    config: &Config,
+    reloader: &Reloader<'_>,
     wake_tx: &mpsc::Sender<Wake>,
     wake: &mpsc::Receiver<Wake>,
     notifier: &Arc<Notifier>,
 ) -> u8 {
     let started = Instant::now();
+    let config = &*reloader.state.current();
     let euid = rustix::process::geteuid().as_raw();
     let state_dir = config.agent().state_dir.as_path();
     let ids = identity::load_or_create_host_id(state_dir)
@@ -386,6 +438,7 @@ fn run_pipeline(
         host_id,
         boot_id,
         started,
+        config: Arc::clone(reloader.state),
     };
     let limits = test_hooks::control_limits(Limits::default());
     let control = socket.and_then(|socket| {
@@ -403,17 +456,30 @@ fn run_pipeline(
         env!("CARGO_PKG_VERSION")
     );
 
-    notifier.ready(&format!("running, {sensor_count} sensors"));
+    let running = format!("running, {sensor_count} sensors");
+    notifier.ready(&running);
     let mut watches: Vec<Box<dyn Watch>> = vec![Box::new(pipeline.stats())];
     if let Some(control) = &control {
         watches.push(Box::new(control.watch()));
     }
     let watchdog = start_watchdog(notifier, watches);
 
-    match wake.recv() {
-        Ok(Wake::Signal(name)) => log::info!("{name}: shutting down"),
-        Ok(Wake::ConsumerFailed) => log::error!("consumer failed: shutting down"),
-        Err(_) => log::error!("wake channel closed: shutting down"),
+    loop {
+        match wake.recv() {
+            Ok(Wake::Reload) => reloader.run(&hub, notifier, &running),
+            Ok(Wake::Signal(name)) => {
+                log::info!("{name}: shutting down");
+                break;
+            }
+            Ok(Wake::ConsumerFailed) => {
+                log::error!("consumer failed: shutting down");
+                break;
+            }
+            Err(_) => {
+                log::error!("wake channel closed: shutting down");
+                break;
+            }
+        }
     }
     if let Some(watchdog) = watchdog {
         watchdog.stop();

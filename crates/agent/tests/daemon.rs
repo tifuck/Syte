@@ -23,7 +23,7 @@ fn the_agent_starts_idles_and_stops_on_sigterm() {
     let mut agent = Agent::start(&config);
     agent.wait_for(READY);
     agent.signal(Signal::HUP);
-    agent.wait_for("reload is not implemented");
+    agent.wait_for("configuration reloaded from");
     agent.signal(Signal::TERM);
     let (code, lines, took) = agent.wait_exit(SHUTDOWN_DEADLINE + Duration::from_secs(10));
     assert_eq!(code, Some(0), "{lines:#?}");

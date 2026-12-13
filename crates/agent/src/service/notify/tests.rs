@@ -38,6 +38,16 @@ fn each_message_is_one_datagram_with_its_assignments() {
     assert_eq!(receive(&socket), "READY=1\nSTATUS=running, 0 sensors");
     notifier.watchdog();
     assert_eq!(receive(&socket), "WATCHDOG=1");
+    let before = monotonic_usec();
+    notifier.reloading("reloading\nnow");
+    let message = receive(&socket);
+    let usec: u64 = message
+        .strip_prefix("RELOADING=1\nMONOTONIC_USEC=")
+        .and_then(|rest| rest.strip_suffix("\nSTATUS=reloading now"))
+        .unwrap_or_else(|| panic!("{message:?}"))
+        .parse()
+        .unwrap();
+    assert!(before <= usec && usec <= monotonic_usec(), "{usec}");
     notifier.status("a\nREADY=1\rb");
     assert_eq!(
         receive(&socket),
@@ -105,4 +115,12 @@ fn unusable_values_disable_notifications() {
     }
     let err = address(OsStr::new("vsock:2:1\n<3>x")).unwrap_err();
     assert!(err.contains("vsock:2:1\\n<3>x"), "{err}");
+}
+
+#[test]
+fn the_reloading_message_has_the_documented_form() {
+    assert_eq!(
+        reloading_message(1_234_567, "a\rb"),
+        "RELOADING=1\nMONOTONIC_USEC=1234567\nSTATUS=a b"
+    );
 }

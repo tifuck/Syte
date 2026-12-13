@@ -34,6 +34,10 @@ impl Fixture {
             host_id: host,
             boot_id: boot,
             started: Instant::now(),
+            config: std::sync::Arc::new(crate::reload::ConfigState::new(
+                antimalware_common::Config::default(),
+                crate::config_file::Origin::File,
+            )),
         };
         Self {
             _pipeline: pipeline,
@@ -206,6 +210,32 @@ fn control_counter_names_are_valid_unique_and_fit() {
     let all = fx.status.status(&fx.hub, &fx.counters, 0);
     assert!(all.pipeline.items().len() <= STATUS_COUNTERS_MAX);
     assert!(!all.pipeline.is_truncated());
+    let config: Vec<&str> = all
+        .pipeline
+        .items()
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|name| name.starts_with("config."))
+        .collect();
+    assert_eq!(
+        config,
+        [
+            "config.reloads",
+            "config.reload_failures",
+            "config.last_reload_failed",
+            "config.loaded_unix_s"
+        ]
+    );
+    let all: Vec<&str> = all
+        .pipeline
+        .items()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut unique = all.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), all.len(), "{all:?}");
 }
 
 #[test]

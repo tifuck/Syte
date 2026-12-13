@@ -13,8 +13,9 @@
 //!   and pid (at most once per [`DENIED_LOG_INTERVAL`] per connection) and
 //!   the connection stays usable.
 //! - `status` is answered from the pipeline's counters
-//!   ([`PipelineStats::snapshot`]) plus the control socket's own
-//!   ([`control_counters`]).
+//!   ([`PipelineStats::snapshot`]), the control socket's own
+//!   ([`control_counters`]) and the reload counters
+//!   ([`ConfigState::counters`]).
 //! - `events.tail` takes the connection over: lines the client sent after
 //!   it are discarded, and so is anything it sends later.
 //! - `alerts.list`, `alerts.get` and `alerts.tail` need the alert store,
@@ -49,6 +50,7 @@ use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
 use crate::pipeline::PipelineStats;
+use crate::reload::ConfigState;
 use crate::service::watchdog::{Heartbeat, Watch, Watched};
 
 /// The shortest time between two warnings about denied requests on one
@@ -150,6 +152,8 @@ pub struct StatusSource {
     pub boot_id: BootId,
     /// When the agent started, on the monotonic clock.
     pub started: Instant,
+    /// The running configuration and its reload counters.
+    pub config: Arc<ConfigState>,
 }
 
 impl StatusSource {
@@ -159,6 +163,7 @@ impl StatusSource {
         let snapshot = self.stats.snapshot();
         let mut pipeline = snapshot.counters();
         pipeline.extend(control_counters(hub, counters, clients));
+        pipeline.extend(self.config.counters());
         Status {
             agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
             schema_version: SCHEMA_VERSION,
