@@ -144,9 +144,9 @@ The store holds the incident's severity and updates it when it rises
 | Rules counted for escalation | `INCIDENT_ESCALATION_RULES` 3 per incident | further rules are not stored |
 
 Each open incident holds at most 64 alert keys, 64 process keys and 64
-session keys, so the tracker holds at most about 16384 of each, under
-2 MiB. Every map is bounded by those numbers; nothing grows with the
-input.
+session keys, so the tracker holds at most 16384 of each, about 4 MiB
+with the maps. Every map is bounded by those numbers; nothing grows with
+the input.
 
 At every limit the alert still opens an incident of its own: an attacker
 who floods distinct trees or sessions fills the table and makes new

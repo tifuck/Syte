@@ -1,6 +1,6 @@
-//! Local SQLite storage: alerts with their event context, incidents, FIM baseline,
-//! first-seen records, scan history, quarantine index, allowlists and the
-//! action audit.
+//! Local SQLite storage: alerts with their event context, incidents, FIM
+//! baseline, first-seen records, scan history, quarantine index, allowlists
+//! and the action audit.
 //!
 //! One [`Store`] owns one SQLite connection to `store.db` in the agent's
 //! state directory. The API is synchronous: every call blocks the calling

@@ -450,6 +450,10 @@ the process chain from the session leader down inside its evidence.
   never reused), so a client that catches up by change position sees an
   updated alert again, once, with its new state; P1.6.1 makes that
   position the `alerts.list` cursor.
+- `incidents`, `incident_alerts`: alerts grouped by process tree or
+  login session, with severity and time span; incident writes take their
+  change position from the same counter, so one cursor catches up on both
+  ([INCIDENTS.md](INCIDENTS.md), P3.2.2).
 - `fim_baseline`: path, hash, size, mode, owner, group, xattrs, mtime,
   ctime, package owner, class.
 - `first_seen`: seen binaries, parent-child pairs, process destinations, SSH
