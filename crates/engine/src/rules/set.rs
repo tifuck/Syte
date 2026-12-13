@@ -1,6 +1,10 @@
 //! The rule set: every file of the active pack and of `rules.d`, checked
 //! together under the failure policy of RULES.md 11.3.
 //!
+//! Local files are checked in passes until every loaded override fits its
+//! rule, so a file rejected late holds no id or total (order rule and
+//! bound: [`load_rule_set`]).
+//!
 //! A pure function over files the caller has read: this crate does no file
 //! I/O. The caller (the agent) lists the directories, skips symlinks and
 //! directories with W001, and passes the regular files.
@@ -9,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::rules::diag::{Code, Diagnostic, Diagnostics, excerpt};
 use crate::rules::limits::{
-    LITERAL_BYTES_TOTAL_MAX, LOADED_RULES_MAX, LOCAL_DOCUMENTS_MAX, Limit, PACK_RULES_MAX,
-    REGEX_COMPILED_TOTAL_MAX_BYTES,
+    FINDINGS_PER_FILE_MAX, LITERAL_BYTES_TOTAL_MAX, LOADED_RULES_MAX, LOCAL_DOCUMENTS_MAX, Limit,
+    PACK_RULES_MAX, REGEX_COMPILED_TOTAL_MAX_BYTES,
 };
 use crate::rules::model::{Document, Override, Rule, Source, Status};
 use crate::rules::parse::{check_action, parse_documents};
@@ -138,13 +142,187 @@ fn global_limit(diags: &mut Diagnostics, limit: Limit, what: &str) {
     );
 }
 
-/// A local file that parsed without errors, waiting for the cross-file
-/// checks.
-struct Local<'a> {
-    path: &'a str,
-    rules: Vec<Rule>,
-    overrides: Vec<Override>,
-    diags: Diagnostics,
+/// A local file parsed with the regex budget it was given.
+struct Parsed {
+    budget: usize,
+    documents: Vec<Document>,
+    diags: Vec<Diagnostic>,
+    errors: usize,
+}
+
+impl Parsed {
+    fn new(file: &RuleFile<'_>, budget: usize) -> Self {
+        let mut diags = Diagnostics::new(file.path);
+        let documents = parse_documents(file.source, file.path, file.bytes, budget, &mut diags);
+        let errors = diags.errors();
+        Self {
+            budget,
+            documents,
+            diags: diags.into_parts().0,
+            errors,
+        }
+    }
+}
+
+/// The parse findings of a file followed by `more`, capped as if both
+/// were one list.
+fn findings(parse: Vec<Diagnostic>, more: Option<Diagnostics>) -> impl Iterator<Item = Diagnostic> {
+    parse
+        .into_iter()
+        .chain(more.into_iter().flat_map(|d| d.into_parts().0))
+        .take(FINDINGS_PER_FILE_MAX)
+}
+
+/// What a pass decided for a local file.
+enum Outcome {
+    /// A path with a directory: W001, not read.
+    Directory,
+    /// An error of its own or of a check against the files before it,
+    /// with the findings of those checks.
+    Skipped(Diagnostics),
+    /// Loads, unless its overrides do not fit their rules.
+    Loaded,
+    /// Rejected in an earlier pass for an override that does not fit its
+    /// rule (R033).
+    Rejected,
+}
+
+/// One pass over the local files in path order, on top of the pack: each
+/// file is checked on its own, then its ids, overrides and totals against
+/// the files this pass loaded before it. Files with findings in `rejected`
+/// are left out. Returns each file's outcome and the R033 findings of the
+/// loaded files whose overrides do not fit the rules this pass loads.
+fn local_pass<'a>(
+    files: &[&RuleFile<'_>],
+    parsed: &'a mut [Option<Parsed>],
+    rejected: &[Option<Diagnostics>],
+    pack_ids: &HashMap<&str, &Rule>,
+    pack_totals: Totals,
+) -> (Vec<Outcome>, Vec<(usize, Diagnostics)>) {
+    let mut outcomes = Vec::with_capacity(files.len());
+    let mut loaded: Vec<(usize, &'a Parsed)> = Vec::new();
+    let mut ids: HashMap<&'a str, &'a Rule> = HashMap::new();
+    let mut override_ids: HashSet<&'a str> = HashSet::new();
+    let mut totals = pack_totals;
+    let mut local_documents = 0usize;
+    for (index, (file, slot)) in files.iter().zip(parsed.iter_mut()).enumerate() {
+        if file.path.contains('/') {
+            outcomes.push(Outcome::Directory);
+            continue;
+        }
+        if rejected[index].is_some() {
+            outcomes.push(Outcome::Rejected);
+            continue;
+        }
+        let budget = REGEX_COMPILED_TOTAL_MAX_BYTES.saturating_sub(totals.regex_bytes);
+        slot.take_if(|p| p.budget != budget);
+        let parsed: &'a Parsed = slot.get_or_insert_with(|| Parsed::new(file, budget));
+        let mut diags = Diagnostics::new(file.path);
+        let mut ok = parsed.errors == 0;
+        let mut file_ids: HashSet<&str> = HashSet::new();
+        let mut file_overrides: HashSet<&str> = HashSet::new();
+        let mut file_totals = totals;
+        for document in &parsed.documents {
+            match document {
+                Document::Rule(rule) => {
+                    let id = rule.id().as_str();
+                    if pack_ids.contains_key(id) || ids.contains_key(id) || !file_ids.insert(id) {
+                        diags.push(
+                            Code::R014,
+                            Some(rule.position()),
+                            Some(id),
+                            "id",
+                            format!(
+                                "duplicate id {}: ids are unique across all sources",
+                                excerpt(id)
+                            ),
+                        );
+                        ok = false;
+                    }
+                    file_totals = file_totals.add(rule);
+                }
+                Document::Override(item) => {
+                    let id = item.rule_id().as_str();
+                    if override_ids.contains(id) || !file_overrides.insert(id) {
+                        diags.push(
+                            Code::R036,
+                            Some(item.position()),
+                            Some(id),
+                            "override",
+                            format!(
+                                "a second override for {}: at most one per rule",
+                                excerpt(id)
+                            ),
+                        );
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if ok {
+            if local_documents + parsed.documents.len() > LOCAL_DOCUMENTS_MAX {
+                global_limit(
+                    &mut diags,
+                    Limit::LocalDocuments,
+                    "local rules plus overrides are",
+                );
+                ok = false;
+            } else if let Some(limit) = file_totals.exceeded(LOADED_RULES_MAX, Limit::LoadedRules) {
+                global_limit(&mut diags, limit, "the loaded rules are");
+                ok = false;
+            }
+        }
+        if !ok {
+            outcomes.push(Outcome::Skipped(diags));
+            continue;
+        }
+        local_documents += parsed.documents.len();
+        totals = file_totals;
+        for document in &parsed.documents {
+            match document {
+                Document::Rule(rule) => {
+                    ids.insert(rule.id().as_str(), rule);
+                }
+                Document::Override(item) => {
+                    override_ids.insert(item.rule_id().as_str());
+                }
+            }
+        }
+        loaded.push((index, parsed));
+        outcomes.push(Outcome::Loaded);
+    }
+
+    // Overrides against the rules they name: their actions must fit the
+    // rule (9.1). An unknown rule is a warning, given at the end.
+    let mut bad = Vec::new();
+    for (index, file) in loaded {
+        let mut diags = Diagnostics::new(files[index].path);
+        for document in &file.documents {
+            let Document::Override(item) = document else {
+                continue;
+            };
+            let id = item.rule_id().as_str();
+            let rule = ids.get(id).or_else(|| pack_ids.get(id));
+            let (Some(rule), Some(actions)) = (rule, item.response()) else {
+                continue;
+            };
+            for (n, action) in actions.iter().enumerate() {
+                if let Err(message) = check_action(action, rule.form()) {
+                    diags.push(
+                        Code::R033,
+                        Some(item.position()),
+                        Some(id),
+                        &format!("response[{n}]"),
+                        message,
+                    );
+                }
+            }
+        }
+        if diags.errors() > 0 {
+            bad.push((index, diags));
+        }
+    }
+    (outcomes, bad)
 }
 
 /// Loads a rule set from files under the failure policy of RULES.md 11.3:
@@ -157,6 +335,18 @@ struct Local<'a> {
 /// source's suffix (`.yaml`, `.rules.yaml`) or with a hidden path
 /// component are skipped. A local path with a directory is skipped with
 /// W001 (2.3: directories inside `rules.d` are skipped).
+///
+/// Local files are checked in passes. A pass reads them in path order on
+/// top of the pack and skips a file with an error of its own, an id or
+/// override that a file before it already loaded (R014, R036), or a total
+/// over its limit (R037). It then checks the overrides of the loaded files
+/// against the rules it loaded (R033). A file that fails that check is
+/// rejected for good and the pass runs again without it, so a rejected
+/// file holds no id, override, total or regex budget. Files that fail in
+/// the same pass are rejected together, whichever is found first. Each
+/// further pass rejects at least one more file: there is at most one
+/// pass more than there are local files. A pass is linear in the documents; a file
+/// is parsed again only when the regex budget left for it changed.
 pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
     let has_update = files.iter().any(|f| f.source == Source::UpdatedPack);
     let pack_source = if has_update {
@@ -224,17 +414,34 @@ pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
     };
     if pack_failed {
         pack_rules.clear();
-        ids.clear();
         totals = Totals::default();
     }
 
-    // Local files: each on its own, in path order.
+    // Local files: each on its own, in passes until no override fails.
+    let mut parsed: Vec<Option<Parsed>> = local_files.iter().map(|_| None).collect();
+    let mut rejected: Vec<Option<Diagnostics>> = local_files.iter().map(|_| None).collect();
+    let pack_ids: HashMap<&str, &Rule> = pack_rules
+        .iter()
+        .map(|rule| (rule.id().as_str(), rule))
+        .collect();
+    let outcomes = loop {
+        let (outcomes, bad) = local_pass(&local_files, &mut parsed, &rejected, &pack_ids, totals);
+        if bad.is_empty() {
+            break outcomes;
+        }
+        for (index, diags) in bad {
+            rejected[index] = Some(diags);
+        }
+    };
+
+    let mut rules = pack_rules;
+    let mut overrides = Vec::new();
     let mut skipped: Vec<Box<str>> = Vec::new();
-    let mut accepted: Vec<Local<'_>> = Vec::new();
-    let mut override_ids: HashSet<Box<str>> = HashSet::new();
-    let mut local_documents = 0usize;
-    for file in &local_files {
-        if file.path.contains('/') {
+    let mut late_skipped: Vec<Box<str>> = Vec::new();
+    let mut local_diags = Vec::new();
+    let files = local_files.iter().zip(parsed).zip(outcomes).zip(rejected);
+    for (((file, slot), outcome), late) in files {
+        if let Outcome::Directory = outcome {
             let mut diags = Diagnostics::new(file.path);
             diags.push(
                 Code::W001,
@@ -246,134 +453,33 @@ pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
             diagnostics.extend(diags.into_parts().0);
             continue;
         }
-        let mut diags = Diagnostics::new(file.path);
-        let budget = REGEX_COMPILED_TOTAL_MAX_BYTES.saturating_sub(totals.regex_bytes);
-        let documents = parse_documents(file.source, file.path, file.bytes, budget, &mut diags);
-        let mut ok = diags.errors() == 0;
-        let mut rules = Vec::new();
-        let mut overrides = Vec::new();
-        let mut file_ids: HashSet<&str> = HashSet::new();
-        let mut file_overrides: HashSet<Box<str>> = HashSet::new();
-        let mut file_totals = totals;
-        for document in &documents {
-            match document {
-                Document::Rule(rule) => {
-                    let id = rule.id().as_str();
-                    if ids.contains(id) || !file_ids.insert(id) {
-                        diags.push(
-                            Code::R014,
-                            Some(rule.position()),
-                            Some(id),
-                            "id",
-                            format!(
-                                "duplicate id {}: ids are unique across all sources",
-                                excerpt(id)
-                            ),
-                        );
-                        ok = false;
-                    }
-                    file_totals = file_totals.add(rule);
-                }
-                Document::Override(item) => {
-                    let id = item.rule_id().as_str();
-                    if override_ids.contains(id) || !file_overrides.insert(id.into()) {
-                        diags.push(
-                            Code::R036,
-                            Some(item.position()),
-                            Some(id),
-                            "override",
-                            format!(
-                                "a second override for {}: at most one per rule",
-                                excerpt(id)
-                            ),
-                        );
-                        ok = false;
-                    }
-                }
-            }
-        }
-        if ok {
-            if local_documents + documents.len() > LOCAL_DOCUMENTS_MAX {
-                global_limit(
-                    &mut diags,
-                    Limit::LocalDocuments,
-                    "local rules plus overrides are",
-                );
-                ok = false;
-            } else if let Some(limit) = file_totals.exceeded(LOADED_RULES_MAX, Limit::LoadedRules) {
-                global_limit(&mut diags, limit, "the loaded rules are");
-                ok = false;
-            }
-        }
-        if !ok {
-            skipped.push(file.path.into());
-            diagnostics.extend(diags.into_parts().0);
+        // Every file but a directory was parsed before its outcome.
+        let Some(parsed) = slot else {
             continue;
-        }
-        local_documents += documents.len();
-        totals = file_totals;
-        for document in documents {
-            match document {
-                Document::Rule(rule) => {
-                    ids.insert(rule.id().as_str().into());
-                    rules.push(rule);
-                }
-                Document::Override(item) => {
-                    override_ids.insert(item.rule_id().as_str().into());
-                    overrides.push(item);
-                }
+        };
+        match outcome {
+            Outcome::Skipped(more) => {
+                skipped.push(file.path.into());
+                diagnostics.extend(findings(parsed.diags, Some(more)));
             }
-        }
-        accepted.push(Local {
-            path: file.path,
-            rules,
-            overrides,
-            diags,
-        });
-    }
-
-    // Overrides against the rules they name: their actions must fit the
-    // rule (9.1); an unknown or deprecated rule is a warning.
-    let by_id: HashMap<String, Rule> = pack_rules
-        .iter()
-        .chain(accepted.iter().flat_map(|l| l.rules.iter()))
-        .map(|rule| (rule.id().as_str().to_owned(), rule.clone()))
-        .collect();
-    let mut rejected: HashSet<usize> = HashSet::new();
-    for (index, local) in accepted.iter_mut().enumerate() {
-        for item in &local.overrides {
-            let (Some(rule), Some(actions)) = (by_id.get(item.rule_id().as_str()), item.response())
-            else {
-                continue;
-            };
-            for (n, action) in actions.iter().enumerate() {
-                if let Err(message) = check_action(action, rule.form()) {
-                    local.diags.push(
-                        Code::R033,
-                        Some(item.position()),
-                        Some(item.rule_id().as_str()),
-                        &format!("response[{n}]"),
-                        message,
-                    );
-                    rejected.insert(index);
+            Outcome::Rejected => {
+                late_skipped.push(file.path.into());
+                local_diags.push(findings(parsed.diags, late));
+            }
+            Outcome::Loaded | Outcome::Directory => {
+                for document in parsed.documents {
+                    match document {
+                        Document::Rule(rule) => rules.push(rule),
+                        Document::Override(item) => overrides.push((item, file.path)),
+                    }
                 }
+                local_diags.push(findings(parsed.diags, None));
             }
         }
     }
-    let mut rules = pack_rules;
-    let mut overrides = Vec::new();
-    let mut local_diags = Vec::new();
-    for (index, local) in accepted.into_iter().enumerate() {
-        if rejected.contains(&index) {
-            skipped.push(local.path.into());
-        } else {
-            rules.extend(local.rules);
-            overrides.extend(local.overrides.into_iter().map(|o| (o, local.path)));
-        }
-        local_diags.push(local.diags);
-    }
+    skipped.extend(late_skipped);
     for diags in local_diags {
-        diagnostics.extend(diags.into_parts().0);
+        diagnostics.extend(diags);
     }
     let status: HashMap<&str, Status> = rules
         .iter()

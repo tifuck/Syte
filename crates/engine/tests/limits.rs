@@ -457,6 +457,94 @@ fn compiled_regex_total() {
     assert!(finding.message().contains("Compiled regex size, all rules"));
 }
 
+/// An override of the pack rule `LNX-EXEC-0000` that puts a file target
+/// on an exec rule: R033 once checked against that rule.
+const BAD_OVERRIDE: &str =
+    "format: 1\noverride: LNX-EXEC-0000\nresponse: [{action: quarantine, target: file}]\n";
+
+#[test]
+fn a_file_skipped_for_its_overrides_counts_toward_no_total() {
+    // 255 rules and a bad override, 15 files of 256 rules and one more
+    // rule: 4097 local documents with the skipped file, 3841 without.
+    let rules = |prefix: &str, n: usize| -> String {
+        (0..n)
+            .map(|i| exec_rule("").replace("LOCAL-T", &format!("LOCAL-{prefix}-{i}")) + "---\n")
+            .collect()
+    };
+    let pack = [pack_rule(0, "")];
+    let mut locals = vec![("a.rules.yaml".to_owned(), rules("A", 255) + BAD_OVERRIDE)];
+    locals.extend((0..15).map(|f| {
+        (
+            format!("f{f:02}.rules.yaml"),
+            rules(&format!("F{f}"), 256)
+                .trim_end_matches("---\n")
+                .to_owned(),
+        )
+    }));
+    locals.push((
+        "z.rules.yaml".to_owned(),
+        exec_rule("").replace("LOCAL-T", "LOCAL-Z"),
+    ));
+    let mut all = files(Source::PackagedPack, &pack);
+    all.extend(files(Source::Local, &locals));
+    let set = load_rule_set(&all);
+    let found: Vec<(&str, Code)> = set
+        .diagnostics()
+        .iter()
+        .map(|d| (d.path(), d.code()))
+        .collect();
+    assert_eq!(found, [("a.rules.yaml", Code::R033)]);
+    assert_eq!(set.skipped_files(), [Box::from("a.rules.yaml")]);
+    assert_eq!(set.rules().len(), 1 + 15 * 256 + 1);
+}
+
+#[test]
+fn a_file_skipped_for_its_overrides_leaves_its_regex_budget() {
+    let big = "'\\w{4}'";
+    let regexes = format!(
+        "match:\n  process.cmdline: {{regex: [{}]}}\n",
+        vec![big; 32].join(", ")
+    );
+    let per_rule = common::rule(&exec_rule(&regexes)).regex_bytes();
+    let fit = limits::REGEX_COMPILED_TOTAL_MAX_BYTES / per_rule;
+    // The pack leaves room for two such rules and less than a third.
+    let pack: Vec<(String, String)> = (0..fit - 2).map(|n| pack_rule(n, &regexes)).collect();
+    let rule = |id: &str| exec_rule(&regexes).replace("LOCAL-T", id);
+    let a = format!("{}---\n{}", rule("LOCAL-A1"), rule("LOCAL-A2"));
+    let rejected = format!("{a}---\n{BAD_OVERRIDE}");
+    let b = rule("LOCAL-B");
+    let load = |a: &str| {
+        let locals = [
+            ("a.rules.yaml".to_owned(), a.to_owned()),
+            ("b.rules.yaml".to_owned(), b.clone()),
+        ];
+        let mut all = files(Source::PackagedPack, &pack);
+        all.extend(files(Source::Local, &locals));
+        load_rule_set(&all)
+    };
+
+    // With `a` loaded, `b` stops compiling at what is left of the budget.
+    let set = load(&a);
+    assert_eq!(set.skipped_files(), [Box::from("b.rules.yaml")]);
+    let [finding] = set.diagnostics() else {
+        panic!("{:#?}", set.diagnostics())
+    };
+    assert_eq!(finding.code(), Code::R037);
+    assert!(finding.position().is_some(), "{finding:#?}");
+
+    // With `a` skipped for its override, `b` has the budget `a` left.
+    let set = load(&rejected);
+    let found: Vec<(&str, Code)> = set
+        .diagnostics()
+        .iter()
+        .map(|d| (d.path(), d.code()))
+        .collect();
+    assert_eq!(found, [("a.rules.yaml", Code::R033)]);
+    assert_eq!(set.skipped_files(), [Box::from("a.rules.yaml")]);
+    assert_eq!(set.rules().len(), fit - 1);
+    assert_eq!(set.rules()[fit - 2].id().as_str(), "LOCAL-B");
+}
+
 #[test]
 fn literal_bytes_total() {
     // Rules of about 1 MiB of path prefixes each.
