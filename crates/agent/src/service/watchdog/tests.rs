@@ -317,6 +317,10 @@ fn the_control_thread_beats_when_poked() {
         host_id: HostId::from_bytes([2; 16]),
         boot_id: BootId::from_bytes([1; 16]),
         started: Instant::now(),
+        config: std::sync::Arc::new(crate::reload::ConfigState::new(
+            antimalware_common::Config::default(),
+            crate::config_file::Origin::File,
+        )),
     };
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
     let server = ControlServer::start(socket, hub, status, Limits::default(), euid).unwrap();

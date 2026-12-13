@@ -12,8 +12,9 @@ log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
 # `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
 # `net`: control socket setup and SO_PEERCRED; `event`: poll(2) and
-# eventfd for the control thread (ADR-0020).
-rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event"] }
+# eventfd for the control thread (ADR-0020); `time`: CLOCK_MONOTONIC for
+# the reload notification (`MONOTONIC_USEC=`).
+rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event", "time"] }
 signal-hook.workspace = true
 
 [features]

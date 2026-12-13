@@ -152,6 +152,27 @@ fn a_full_buffer_drops_the_newest_counts_and_recovers() {
 }
 
 #[test]
+fn a_new_limit_applies_to_subscribers_that_attach_later() {
+    let c = cost(5);
+    let hub = hub(2 * c);
+    let old = hub.subscribe(RequestId::new(5), None);
+    hub.set_limit(4 * c);
+    let new = hub.subscribe(RequestId::new(6), None);
+    for n in 0..5 {
+        hub.observe(&stamped(Priority::Normal, n));
+    }
+    let events = |sub: &Subscription| {
+        std::iter::from_fn(|| hub.pop(sub))
+            .filter(|item| matches!(item, Item::Event(_)))
+            .count()
+    };
+    // The old subscriber keeps its limit.
+    assert_eq!(events(&old), 2);
+    assert_eq!(events(&new), 4);
+    assert_eq!(hub.counters().lost.load(Ordering::Relaxed), 3 + 1);
+}
+
+#[test]
 fn lost_is_reported_when_the_buffer_empties_without_new_events() {
     let c = cost(5);
     let hub = hub(2 * c);

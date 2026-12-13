@@ -468,22 +468,26 @@ sensors (P1.4.6).
 `Config` in `crates/common` (`config.rs`, P1.4.1) holds the types, the
 parser and the validation; it does no I/O. The packages install
 `packaging/agent.toml` with every key commented out at its default; a test
-keeps the file and the defaults equal. A key exists only once a task reads it:
+keeps the file and the defaults equal. A key exists only once a task reads it.
+"Reload" says whether a change applies on reload or needs a restart (the
+`RELOAD` table in `config.rs`, kept in step with the keys by a test):
 
-| Key | Default | Allowed | Read by |
-|---|---|---|---|
-| `agent.state_dir` | `/var/lib/<name>` | path | store (P1.4.2, P1.6.1) |
-| `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) |
-| `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) |
-| `control.socket_path` | `/run/<name>/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) |
-| `control.admin_group` | `<name>` | group name, 1 to 32 bytes | control socket (P1.4.4) |
-| `control.client_buffer_bytes` | `2097152` (2 MiB) | 1 MiB to 16 MiB | clients (P1.4.4, P1.4.7) |
-| `response.mode` | `audit` (ADR-0006) | `off`, `audit`, `protect` | response policy (P4.1.2) |
-| `rules.packaged_dir` | `/usr/share/<name>/rules` | path | rule loader (P3.1.2) |
-| `rules.local_dir` | `/etc/<name>/rules.d` | path | rule loader (P3.1.2) |
+| Key | Default | Allowed | Read by | Reload |
+|---|---|---|---|---|
+| `agent.state_dir` | `/var/lib/<name>` | path | store (P1.4.2, P1.6.1) | restart: the store and host id stay open in it |
+| `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) | applied |
+| `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) | restart: the queue is built once |
+| `pipeline.queue_bytes` | `25165824` (24 MiB) | 4 MiB to 256 MiB | pipeline (P1.4.8) | restart: the queue is built once |
+| `control.socket_path` | `/run/<name>/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) | restart: bound once |
+| `control.admin_group` | `<name>` | group name, 1 to 32 bytes | control socket (P1.4.4) | restart: set on the socket when it is bound |
+| `control.client_buffer_bytes` | `2097152` (2 MiB) | 1 MiB to 16 MiB | clients (P1.4.4, P1.4.7) | applied to subscribers that attach later |
+| `response.mode` | `audit` (ADR-0006) | `off`, `audit`, `protect` | response policy (P4.1.1, P4.1.2) | applied |
+| `rules.packaged_dir` | `/usr/share/<name>/rules` | path | rule loader (P3.1.6) | applied: re-read on reload |
+| `rules.local_dir` | `/etc/<name>/rules.d` | path | rule loader (P3.1.6) | applied: re-read on reload |
 
 The queue default holds about 16 MiB at about 1 KiB per queued event, a
-tenth of the memory budget (PLAN.md section 8); a client buffer holds at
+tenth of the memory budget (PLAN.md section 8); the byte bound binds only
+when queued events average more than 1.5 KiB. A client buffer holds at
 least one line of the longest size (1 MiB).
 
 - **Errors:** an unknown key or section, a wrong type (a section that is not
@@ -498,14 +502,36 @@ least one line of the longest size (1 MiB).
   durations integer milliseconds, with the unit in the key name
   (`_bytes`, `_ms`). Booleans are `true` or `false`. Names from a closed
   set are lowercase; an error lists the valid ones.
-- **Reading the file** (agent, `ctl config check`): check the opened file,
-  not the path: a regular file owned by root, not writable by group or
-  others, at most 64 KiB, UTF-8. Packages install it `0600`, because output
-  sections will hold secrets.
+- **Reading the file** (agent at start and on reload, `ctl config check`
+  with the agent's reader): check the opened file, not the
+  path: a regular file, not a symlink, owned by root or by the reader's own
+  effective uid, not writable by group or others, at most 64 KiB, UTF-8.
+  The agent runs as root, so in production the file must be owned by root;
+  the effective uid is accepted so tests and checks run unprivileged on a
+  user's own file. Packages install it `0600`, because output sections
+  will hold secrets.
 - **New keys** arrive with the task that reads them: a new section struct
   with `#[serde(default, deny_unknown_fields)]` and defaults, or a field in
-  an existing one, plus a line in `packaging/agent.toml`. Adding keys keeps
-  old files valid. Outputs (P5.2.x), FIM, scanning and update settings come
-  that way.
-- **Reload:** which keys apply on SIGHUP and which need a restart is decided
-  in P1.4.6.
+  an existing one, a line in `packaging/agent.toml` and a row in
+  `RELOAD`. Adding keys keeps old files valid. Outputs (P5.2.x), FIM,
+  scanning and update settings come that way.
+- **Reload** (SIGHUP; `systemctl reload` sends it): the main thread reads
+  the file again with the start-up checks and parser. A file that cannot
+  be read, is invalid or unsafe, was removed since the agent read it, or
+  whose reloadable paths overlap the running value of a restart-only path
+  changes nothing: one error line names the file, key and line (the text
+  `--check-config` prints), and `ctl status` counts it
+  (`config.reload_failures`, `config.last_reload_failed`). Otherwise
+  every reloadable key takes the file's value at once, each change logged
+  with old and new value, and every restart-only key keeps its start-up
+  value with a warning that names it. The running configuration is always
+  the last valid file's reloadable keys plus the start-up values of the
+  others, held in one shared handle later consumers read. Values of secret
+  keys are never logged. Sensors, the queue, the consumer and the control
+  thread keep running; signals during a reload cause one more reload at
+  most. A removed file keeps the configuration the agent has (more likely
+  an accident or tampering than a wish for defaults; an empty file gives
+  the defaults); an agent that started without a file stays on the
+  defaults. The agent sends `RELOADING=1` (with `MONOTONIC_USEC=`) and
+  `READY=1` with a status text saying whether the reload applied.
+  `ctl status` also shows `config.reloads` and `config.loaded_unix_s`.

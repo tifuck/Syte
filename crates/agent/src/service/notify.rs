@@ -95,6 +95,16 @@ impl Notifier {
         self.notify(&format!("READY=1\nSTATUS={}", one_line(status)));
     }
 
+    /// `RELOADING=1` with `MONOTONIC_USEC=` (now, on `CLOCK_MONOTONIC`)
+    /// and `status` as the status text: a reload begins. The service
+    /// manager shows the unit as reloading until the next `READY=1`
+    /// ([`ready`](Self::ready)), which must follow. `RELOADING=1` exists
+    /// since systemd 217; `MONOTONIC_USEC=` since 253, and older versions
+    /// ignore the unknown assignment (sd_notify(3)).
+    pub fn reloading(&self, status: &str) {
+        self.notify(&reloading_message(monotonic_usec(), status));
+    }
+
     /// `STOPPING=1` with `status` as the status text.
     pub fn stopping(&self, status: &str) {
         self.notify(&format!("STOPPING=1\nSTATUS={}", one_line(status)));
@@ -150,6 +160,22 @@ fn address(value: &OsStr) -> Result<SocketAddr, String> {
         }
     };
     made.map_err(|e| format!("{}: {e}", shown()))
+}
+
+/// The message of [`Notifier::reloading`] at `usec` microseconds.
+fn reloading_message(usec: u64, status: &str) -> String {
+    format!(
+        "RELOADING=1\nMONOTONIC_USEC={usec}\nSTATUS={}",
+        one_line(status)
+    )
+}
+
+/// `CLOCK_MONOTONIC` now, in microseconds.
+fn monotonic_usec() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+    let micros = u64::try_from(now.tv_nsec).unwrap_or(0) / 1000;
+    secs.saturating_mul(1_000_000).saturating_add(micros)
 }
 
 /// `text` with line breaks replaced, so it stays one assignment.

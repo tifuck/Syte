@@ -57,7 +57,9 @@ What exists (P1.2.1 to P1.2.4):
   keys) and `ConfigError` (key path, line, bounded message; never the
   value of a secret key). Value types: `AbsPath`, `SocketPath`,
   `GroupName`, `QueueCapacity`, `QueueBytes`, `ClientBufferBytes`,
-  `LogLevel`. `NAME`
+  `LogLevel`. `RELOAD` says per key whether a change applies on reload
+  or needs a restart; `Config::reloaded` and `Config::changes` compute a
+  reload's result and its differences (secret values hidden). `NAME`
   is the working name in one place; `CONFIG_PATH` the file. The module
   docs give the conventions for new keys and what a reader of the file
   must check.
@@ -78,5 +80,6 @@ Status: envelope, ids, timestamps and kinds (P1.2.1); payload types and the
 process snapshot (P1.2.2); JSON lines with a schema version and the
 control-socket messages (P1.2.3); platform-neutral boundaries: sensor and
 response traits, provenance, neutral identity helpers (P1.2.4); the TOML
-configuration with defaults and validation (P1.4.1).
+configuration with defaults and validation (P1.4.1); the reload
+classification (P1.4.6).
 Design: docs/architecture/OVERVIEW.md

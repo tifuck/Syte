@@ -142,7 +142,8 @@
 //!
 //! [`Config`] is `agent.toml`: TOML, one section per component, every key
 //! with a default, unknown keys an error. [`Config::from_toml_str`] parses
-//! and validates the text; reading the file is the agent's job. The
+//! and validates the text; reading the file is the agent's job. [`RELOAD`]
+//! says which keys a reload applies and which need a restart. The
 //! module docs of `config.rs` give the conventions every key follows and
 //! what a reader of the file must check.
 #![warn(missing_docs)]
@@ -167,9 +168,9 @@ mod wire;
 
 pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
 pub use config::{
-    AbsPath, AgentConfig, CONFIG_PATH, ClientBufferBytes, Config, ConfigError, ControlConfig,
-    GroupName, LogLevel, NAME, PipelineConfig, QueueBytes, QueueCapacity, ResponseConfig,
-    RulesConfig, SocketPath, ValueError,
+    AbsPath, AgentConfig, CONFIG_PATH, Change, ClientBufferBytes, Config, ConfigError,
+    ControlConfig, GroupName, KeyReload, LogLevel, NAME, PipelineConfig, QueueBytes, QueueCapacity,
+    RELOAD, Reload, ResponseConfig, RulesConfig, SECRET_VALUE, SocketPath, ValueError,
 };
 pub use control::{
     AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,

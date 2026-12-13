@@ -8,23 +8,30 @@
 # Paths are absolute. Sizes are in bytes and durations in milliseconds,
 # with the unit in the key name. The file must be owned by root and not
 # writable by group or others; it is installed with mode 0600.
+#
+# After a change: "antimalware-ctl config check", then
+# "systemctl reload antimalware-agent". Keys marked "restart" apply only
+# after "systemctl restart antimalware-agent"; a reload keeps their old
+# value and logs a warning.
 
 [agent]
-# Directory of the local store and other state; root-only (0700).
+# Directory of the local store and other state; root-only (0700). Restart.
 #state_dir = "/var/lib/antimalware"
 # Least severe log record written: error, warn, info, debug or trace.
 #log_level = "info"
 
 [pipeline]
 # Most events waiting between the sensors and the engine (1024 to 262144).
+# Restart.
 #queue_capacity = 16384
 # Most bytes of queued events, by their size estimate (4194304 to 268435456).
+# Restart.
 #queue_bytes = 25165824
 
 [control]
-# Control socket for ctl and other clients (at most 107 bytes).
+# Control socket for ctl and other clients (at most 107 bytes). Restart.
 #socket_path = "/run/antimalware/ctl.sock"
-# Group allowed read-only ctl commands; changes need root.
+# Group allowed read-only ctl commands; changes need root. Restart.
 #admin_group = "antimalware"
 # Bytes buffered per client before its items are dropped (1048576 to 16777216).
 #client_buffer_bytes = 2097152

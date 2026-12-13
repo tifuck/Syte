@@ -1,0 +1,260 @@
+use std::cell::Cell;
+use std::path::PathBuf;
+
+use antimalware_common::{LogLevel, Mode, SECRET_VALUE};
+
+use super::*;
+
+fn path() -> PathBuf {
+    PathBuf::from("/root/agent.toml")
+}
+
+fn parse(text: &str) -> Config {
+    Config::from_toml_str(text).unwrap()
+}
+
+fn file(text: &str) -> Result<(Config, Origin), LoadError> {
+    Ok((parse(text), Origin::File))
+}
+
+fn counter(state: &ConfigState, name: &str) -> u64 {
+    state
+        .counters()
+        .iter()
+        .find(|c| c.name.as_str() == name)
+        .unwrap_or_else(|| panic!("no {name}"))
+        .value
+}
+
+/// Reloads and returns the outcome and the configuration `apply` got.
+fn run(
+    state: &ConfigState,
+    loaded: Result<(Config, Origin), LoadError>,
+) -> (Outcome, Option<Config>) {
+    let applied = Cell::new(None);
+    let outcome = reload(state, &path(), loaded, |c| applied.set(Some(c.clone())));
+    (outcome, applied.take())
+}
+
+fn assert_counts(state: &ConfigState, reloads: u64, failures: u64, last_failed: u64) {
+    assert_eq!(
+        (
+            counter(state, "config.reloads"),
+            counter(state, "config.reload_failures"),
+            counter(state, "config.last_reload_failed"),
+        ),
+        (reloads, failures, last_failed)
+    );
+}
+
+#[test]
+fn an_unchanged_file_reloads_with_no_changes() {
+    let state = ConfigState::new(Config::default(), Origin::File);
+    let before = state.current();
+    assert_counts(&state, 0, 0, 0);
+    assert!(counter(&state, "config.loaded_unix_s") > 1_700_000_000);
+    let (outcome, applied) = run(&state, file(""));
+    assert_eq!(outcome, Outcome::Reloaded { changes: vec![] });
+    assert_eq!(applied.as_ref(), Some(&*before));
+    assert_eq!(*state.current(), *before);
+    assert_counts(&state, 1, 0, 0);
+}
+
+#[test]
+fn a_reloadable_key_is_applied_and_published() {
+    let state = ConfigState::new(Config::default(), Origin::File);
+    let held = state.current();
+    let (outcome, applied) = run(&state, file("[agent]\nlog_level = \"debug\"\n"));
+    let Outcome::Reloaded { changes } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        (
+            changes[0].key,
+            changes[0].reload,
+            changes[0].old.as_str(),
+            changes[0].new.as_str()
+        ),
+        ("agent.log_level", Reload::Applied, "info", "debug")
+    );
+    assert_eq!(applied.unwrap().agent().log_level, LogLevel::Debug);
+    assert_eq!(state.current().agent().log_level, LogLevel::Debug);
+    // A value taken before the reload stays whole.
+    assert_eq!(held.agent().log_level, LogLevel::Info);
+    assert_counts(&state, 1, 0, 0);
+
+    let (_, _) = run(&state, file("[response]\nmode = \"protect\"\n"));
+    let current = state.current();
+    assert_eq!(current.response().mode, Mode::Protect);
+    // The key not in this file is back to its default: the file is the
+    // whole truth for reloadable keys.
+    assert_eq!(current.agent().log_level, LogLevel::Info);
+}
+
+#[test]
+fn a_restart_only_key_is_reported_and_not_applied() {
+    let state = ConfigState::new(Config::default(), Origin::File);
+    let (outcome, applied) = run(&state, file("[pipeline]\nqueue_capacity = 2048\n"));
+    let Outcome::Reloaded { changes } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        (changes[0].key, changes[0].reload, changes[0].old.as_str()),
+        ("pipeline.queue_capacity", Reload::Restart, "16384")
+    );
+    assert_eq!(applied.unwrap(), Config::default());
+    assert_eq!(state.current().pipeline().queue_capacity.get(), 16384);
+    assert_counts(&state, 1, 0, 0);
+    let (level, line) = describe(&changes[0]);
+    assert_eq!(level, log::Level::Warn);
+    assert_eq!(
+        line,
+        "reload: change of pipeline.queue_capacity needs a restart (the queue is built once at \
+         start); still using 16384"
+    );
+}
+
+#[test]
+fn reloadable_and_restart_only_changes_together() {
+    let state = ConfigState::new(Config::default(), Origin::File);
+    let text = "[agent]\nlog_level = \"warn\"\n[control]\nsocket_path = \"/run/x/ctl.sock\"\n\
+                client_buffer_bytes = 1048576\n";
+    let (outcome, applied) = run(&state, file(text));
+    let Outcome::Reloaded { changes } = outcome else {
+        panic!("{outcome:?}")
+    };
+    let keys: Vec<(&str, Reload)> = changes.iter().map(|c| (c.key, c.reload)).collect();
+    assert_eq!(
+        keys,
+        [
+            ("agent.log_level", Reload::Applied),
+            ("control.socket_path", Reload::Restart),
+            ("control.client_buffer_bytes", Reload::Applied),
+        ]
+    );
+    let applied = applied.unwrap();
+    assert_eq!(applied.agent().log_level, LogLevel::Warn);
+    assert_eq!(applied.control().client_buffer_bytes.get(), 1 << 20);
+    assert_eq!(
+        applied.control().socket_path,
+        Config::default().control().socket_path
+    );
+    assert_eq!(*state.current(), applied);
+}
+
+#[test]
+fn an_invalid_or_unsafe_file_changes_nothing() {
+    let start = parse("[agent]\nlog_level = \"debug\"\n");
+    let state = ConfigState::new(start.clone(), Origin::File);
+    let error = Config::from_toml_str("[agent]\nlog_level = \"loud\"\n").unwrap_err();
+    let (outcome, applied) = run(&state, Err(LoadError::Invalid(path(), error)));
+    let Outcome::Refused(why) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(
+        why.starts_with("/root/agent.toml: line 2, key `agent.log_level`: unknown name"),
+        "{why}"
+    );
+    assert_eq!(applied, None);
+    assert_eq!(*state.current(), start);
+    assert_counts(&state, 0, 1, 1);
+
+    let unsafe_file = LoadError::Permissions {
+        path: path(),
+        mode: 0o666,
+    };
+    let (outcome, applied) = run(&state, Err(unsafe_file));
+    assert_eq!(
+        outcome,
+        Outcome::Refused("/root/agent.toml: mode 0666 is writable by group or others".to_owned())
+    );
+    assert_eq!(applied, None);
+    assert_eq!(*state.current(), start);
+    assert_counts(&state, 0, 2, 1);
+
+    // The next valid file reloads and clears the failure flag.
+    let (outcome, _) = run(&state, file(""));
+    assert!(matches!(outcome, Outcome::Reloaded { .. }));
+    assert_eq!(state.current().agent().log_level, LogLevel::Info);
+    assert_counts(&state, 1, 2, 0);
+}
+
+#[test]
+fn a_reloaded_path_overlapping_a_running_path_changes_nothing() {
+    let state = ConfigState::new(Config::default(), Origin::File);
+    let text = "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/antimalware/r\"\n\
+                [response]\nmode = \"off\"\n";
+    let (outcome, applied) = run(&state, file(text));
+    let Outcome::Refused(why) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(
+        why.starts_with("/root/agent.toml: key `rules.local_dir`: must not be"),
+        "{why}"
+    );
+    assert_eq!(applied, None);
+    assert_eq!(*state.current(), Config::default());
+    assert_counts(&state, 0, 1, 1);
+}
+
+#[test]
+fn a_removed_file_keeps_the_configuration_it_had() {
+    let start = parse("[response]\nmode = \"protect\"\n");
+    let state = ConfigState::new(start.clone(), Origin::File);
+    let (outcome, applied) = run(&state, Ok((Config::default(), Origin::Defaults)));
+    let Outcome::Refused(why) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(
+        why.contains("the file was removed since it was read"),
+        "{why}"
+    );
+    assert_eq!(applied, None);
+    assert_eq!(state.current().response().mode, Mode::Protect);
+    assert_counts(&state, 0, 1, 1);
+
+    // Started on the defaults: still no file is no change.
+    let state = ConfigState::new(Config::default(), Origin::Defaults);
+    let (outcome, applied) = run(&state, Ok((Config::default(), Origin::Defaults)));
+    assert_eq!(outcome, Outcome::Reloaded { changes: vec![] });
+    assert_eq!(applied, Some(Config::default()));
+    // A file that appears later is read, and its removal is then refused.
+    run(&state, file("[response]\nmode = \"off\"\n"));
+    assert_eq!(state.current().response().mode, Mode::Off);
+    let (outcome, _) = run(&state, Ok((Config::default(), Origin::Defaults)));
+    assert!(matches!(outcome, Outcome::Refused(_)));
+    assert_eq!(state.current().response().mode, Mode::Off);
+}
+
+#[test]
+fn applied_changes_are_described_with_their_text_values_only() {
+    let change = Change {
+        key: "outputs.webhook.url",
+        reload: Reload::Applied,
+        old: SECRET_VALUE.to_owned(),
+        new: SECRET_VALUE.to_owned(),
+    };
+    assert_eq!(
+        describe(&change),
+        (
+            log::Level::Info,
+            format!("reload: outputs.webhook.url changed from {SECRET_VALUE} to {SECRET_VALUE}")
+        )
+    );
+}
+
+#[test]
+fn requests_coalesce_to_at_most_one_more_reload() {
+    let requests = Requests::default();
+    assert!(!requests.take(), "nothing pending at first");
+    assert!(requests.request(), "the first request wakes");
+    assert!(!requests.request(), "a burst adds nothing");
+    assert!(!requests.request());
+    assert!(requests.take(), "one reload for the burst");
+    // During that reload: one more, however many signals.
+    assert!(requests.request());
+    assert!(!requests.request());
+    assert!(requests.take());
+    assert!(!requests.take(), "then nothing");
+}

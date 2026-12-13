@@ -15,6 +15,8 @@
 //! - [`identity`]: boot id and the persisted host id.
 //! - [`config_file`]: reading `agent.toml` with owner and mode checks.
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
+//! - [`reload`]: configuration reload on SIGHUP, the shared running
+//!   configuration and its counters.
 //! - [`control`]: the control socket: socket file, peer credentials and
 //!   roles, the `events.tail` tap, the `control` thread.
 //! - [`service`]: systemd readiness, stopping and watchdog notifications.
@@ -36,6 +38,7 @@ pub mod identity;
 pub mod logger;
 pub mod pipeline;
 pub mod queue;
+pub mod reload;
 pub mod runner;
 pub mod service;
 pub mod stage;

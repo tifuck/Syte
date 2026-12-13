@@ -121,6 +121,8 @@ pub struct Subscription {
     id: RequestId,
     head: Arc<[u8]>,
     kinds: Option<KindFilter>,
+    /// The most bytes its buffer holds: the hub's limit when it attached.
+    limit: usize,
     state: Mutex<State>,
 }
 
@@ -152,7 +154,9 @@ pub struct Hub {
     subs: Mutex<Vec<Arc<Subscription>>>,
     active: AtomicUsize,
     total: AtomicUsize,
-    limit: usize,
+    /// For new subscribers: `control.client_buffer_bytes`, changed on
+    /// reload ([`Hub::set_limit`]).
+    limit: AtomicUsize,
     total_limit: usize,
     /// `{"v":1,`: what [`encode_event_line`] starts with.
     file_head: Box<[u8]>,
@@ -168,7 +172,7 @@ impl Hub {
             subs: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
-            limit,
+            limit: AtomicUsize::new(limit),
             total_limit,
             file_head: format!("{{\"v\":{SCHEMA_VERSION},").into_bytes().into(),
             waker: Waker::new()?,
@@ -196,8 +200,14 @@ impl Hub {
         self.total.load(Ordering::Relaxed)
     }
 
+    /// The per-subscriber limit for subscribers that attach from now on;
+    /// those attached keep theirs. The total limit stays.
+    pub fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
     /// Adds a subscriber for request `id`, selecting `kinds` (all when
-    /// `None`).
+    /// `None`), with the current per-subscriber limit.
     pub fn subscribe(&self, id: RequestId, kinds: Option<KindFilter>) -> Arc<Subscription> {
         let sub = Arc::new(Subscription {
             id,
@@ -205,6 +215,7 @@ impl Hub {
                 .into_bytes()
                 .into(),
             kinds,
+            limit: self.limit.load(Ordering::Relaxed),
             state: Mutex::new(State::default()),
         });
         let mut subs = lock(&self.subs);
@@ -313,7 +324,7 @@ impl Hub {
         if let Some(body) = fits {
             let lost = if state.lost > 0 { LOST_LINE_BYTES } else { 0 };
             let cost = sub.cost(body) + lost;
-            if self.reserve(&mut state, cost) {
+            if self.reserve(sub.limit, &mut state, cost) {
                 if lost > 0 {
                     let count = std::mem::take(&mut state.lost);
                     state.items.push_back(Item::Lost(count));
@@ -329,10 +340,10 @@ impl Hub {
         false
     }
 
-    /// Takes `cost` bytes of `state`'s and the global budget, if both
-    /// have room.
-    fn reserve(&self, state: &mut State, cost: usize) -> bool {
-        if state.bytes + cost > self.limit {
+    /// Takes `cost` bytes of `state`'s budget (`limit`) and the global
+    /// budget, if both have room.
+    fn reserve(&self, limit: usize, state: &mut State, cost: usize) -> bool {
+        if state.bytes + cost > limit {
             return false;
         }
         let total = self

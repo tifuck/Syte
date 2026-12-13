@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
-use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_USAGE, READY};
+use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use rustix::process::Signal;
 use support::{Agent, LONG, TempDir, run, text};
@@ -23,7 +23,7 @@ fn the_agent_starts_idles_and_stops_on_sigterm() {
     let mut agent = Agent::start(&config);
     agent.wait_for(READY);
     agent.signal(Signal::HUP);
-    agent.wait_for("reload is not implemented");
+    agent.wait_for("configuration reloaded from");
     agent.signal(Signal::TERM);
     let (code, lines, took) = agent.wait_exit(SHUTDOWN_DEADLINE + Duration::from_secs(10));
     assert_eq!(code, Some(0), "{lines:#?}");
@@ -71,7 +71,18 @@ fn check_config_reports_good_and_bad_files() {
 
     let missing = tmp.0.join("missing.toml");
     let out = run(&["--check-config", "--config", missing.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(i32::from(EXIT_UNREADABLE)));
+    assert!(text(&out.stderr).contains("No such file"));
+    // At startup an unreadable file is a refusal like any other.
+    let out = run(&["--config", missing.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(i32::from(EXIT_CONFIG)));
+    if !rustix::process::geteuid().is_root() {
+        let unreadable = tmp.config("", 0o000);
+        let out = run(&["--check-config", "--config", unreadable.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(i32::from(EXIT_UNREADABLE)));
+        assert!(text(&out.stderr).contains("Permission denied"));
+        fs::set_permissions(&unreadable, Permissions::from_mode(0o600)).unwrap();
+    }
 
     let writable = tmp.config("", 0o620);
     let out = run(&["--check-config", "--config", writable.to_str().unwrap()]);

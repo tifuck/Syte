@@ -7,6 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# `config check` reads agent.toml with the agent's own reader
+# (`config_file`), so the checks and messages cannot drift. A child
+# process running `antimalware-agent --check-config` would link std's
+# process spawning, whose weak references to glibc 2.39 symbols make the
+# loader warn on every run on older distributions (Ubuntu 22.04, Rocky 9).
+antimalware-agent = { path = "../agent" }
 antimalware-common.workspace = true
 serde_json.workspace = true
 

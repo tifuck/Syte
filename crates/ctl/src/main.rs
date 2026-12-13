@@ -1,7 +1,8 @@
 //! Admin CLI: talks to the local agent over its unix control socket.
 //!
 //! A small synchronous client: one connection per run, one request, the
-//! answer read with a timeout (a stream without one). `USAGE` lists the
+//! answer read with a timeout (a stream without one). `config check`
+//! needs no connection: it reads the file with the agent's own reader. `USAGE` lists the
 //! commands and the exit codes; `crates/ctl/README.md` repeats them.
 //!
 //! Signals: Rust ignores SIGPIPE, so a closed stdout (`ctl events tail |
@@ -18,8 +19,10 @@ use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use antimalware_agent::config_file::{self, LoadError, Origin};
 use antimalware_common::{
-    EndReason, EventsTailParams, KindFilter, NAME, Request, Response, SCHEMA_VERSION, StatusParams,
+    CONFIG_PATH, EndReason, EventsTailParams, KindFilter, NAME, Request, Response, SCHEMA_VERSION,
+    StatusParams,
 };
 
 use args::{Command, Options};
@@ -44,6 +47,11 @@ pub const EXIT_TIMEOUT: u8 = 6;
 /// The agent ended the stream because this client read too slowly (or
 /// for a reason this `ctl` does not know).
 pub const EXIT_STREAM_ENDED: u8 = 7;
+/// `config check`: the agent would refuse the file (invalid or unsafe).
+pub const EXIT_CONFIG_INVALID: u8 = 8;
+/// `config check`: the file could not be read (missing, permission
+/// denied), so it could not be judged.
+pub const EXIT_CONFIG_UNREADABLE: u8 = 9;
 
 /// How long `status` waits for its answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,6 +83,10 @@ commands:
                                   stops or ctl is interrupted; --kind selects
                                   kinds (process.exec, file.create, ...);
                                   --json prints each event line as received
+  config check [--file <path>]    check agent.toml as the agent reads it at
+                                  start and on reload (default
+                                  /etc/antimalware/agent.toml); works with
+                                  the agent stopped; run as root
   help                            this text
 
 options:
@@ -91,6 +103,8 @@ exit codes:
   5  protocol error (version mismatch, malformed or unexpected answer)
   6  no answer from the agent in time
   7  the agent ended the stream: this client read too slowly
+  8  config check: the agent would refuse the file
+  9  config check: the file could not be read (missing, permission denied)
 
 Text from the agent is printed with control characters escaped.
 ";
@@ -115,6 +129,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         )),
         Command::Status { json } => status(&options, *json),
         Command::EventsTail { kinds, json } => tail(&options, kinds, *json),
+        Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
     match result {
         Ok(code) => code,
@@ -222,6 +237,42 @@ fn tail(
             }
             other => return Err(Failure::unexpected(&other)),
         }
+    }
+}
+
+/// Checks `file` (the default path when `None`) with the agent's own
+/// reader (`antimalware_agent::config_file::load`): the same owner, mode
+/// and size checks, parser and messages as the agent at start, on reload
+/// and with `--check-config`. In-process, so it needs neither a running
+/// agent nor a child process. Without `--file` a missing file means the
+/// defaults, as for the agent started by the unit; with `--file` a
+/// missing file is an error, as with the agent's `--config`.
+fn config_check(file: Option<&std::path::Path>) -> Result<u8, Failure> {
+    let path = file.unwrap_or(std::path::Path::new(CONFIG_PATH));
+    let shown = output::escape(&path.to_string_lossy());
+    match config_file::load(path, file.is_some()) {
+        Ok((_, Origin::File)) => print(&format!("{shown}: configuration is valid\n")),
+        Ok((_, Origin::Defaults)) => print(&format!("{shown}: no file; the defaults apply\n")),
+        Err(LoadError::Io(path, e)) => {
+            let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "; agent.toml is root-only (0600): run the check as root"
+            } else {
+                ""
+            };
+            let error = LoadError::Io(path, e);
+            Err(Failure::new(
+                EXIT_CONFIG_UNREADABLE,
+                format!(
+                    "configuration refused: {}\nantimalware-ctl: cannot read the file, so it was \
+                     not checked{hint}",
+                    output::escape(&error.to_string())
+                ),
+            ))
+        }
+        Err(e) => Err(Failure::new(
+            EXIT_CONFIG_INVALID,
+            format!("configuration refused: {}", output::escape(&e.to_string())),
+        )),
     }
 }
 
