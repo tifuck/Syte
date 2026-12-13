@@ -1,0 +1,17 @@
+[package]
+name = "antimalware-trusted-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+antimalware-common.workspace = true
+# `fs`: open without following symlinks, `fstat`; `std`: `OwnedFd` and
+# `std::io::Error` interoperate with std; `process` (workspace default):
+# the effective uid.
+rustix = { workspace = true, features = ["std", "fs"] }
+
+[lints]
+workspace = true

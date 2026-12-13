@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/common",
+    "crates/trusted-files",
     "crates/sensor-linux",
     "crates/sensor-linux-ebpf",
     "crates/engine",
@@ -14,6 +15,7 @@ members = [
 # so a plain `cargo build` leaves it out. `--workspace` still includes it.
 default-members = [
     "crates/common",
+    "crates/trusted-files",
     "crates/sensor-linux",
     "crates/engine",
     "crates/response",
@@ -34,6 +36,7 @@ publish = false
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
 antimalware-common = { path = "crates/common" }
+antimalware-trusted-files = { path = "crates/trusted-files" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 saphyr-parser = { version = "0.4.1", default-features = false }
