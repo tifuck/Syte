@@ -13,8 +13,6 @@
 //! - [`pipeline`]: the three together, start and bounded shutdown,
 //!   counters for `ctl status`.
 //! - [`identity`]: boot id and the persisted host id.
-//! - [`config_file`]: reading `agent.toml` with owner and mode checks
-//!   (re-exported from `antimalware-trusted-files`, shared with `ctl`).
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
 //! - [`reload`]: configuration reload on SIGHUP, the shared running
 //!   configuration and its counters.
@@ -32,7 +30,6 @@
 //! consumer stage ([`stage::Observer`]).
 #![warn(missing_docs)]
 
-pub mod config_file;
 pub mod control;
 pub mod daemon;
 pub mod identity;

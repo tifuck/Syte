@@ -33,8 +33,6 @@ A library plus a thin binary, so the pipeline is unit-tested:
   `Observer` and `Observed` (composition for the tap and the engine).
 - `pipeline`: the three together; counters for `ctl status`.
 - `identity`: boot id, host id file in `agent.state_dir`.
-- `config_file`: reading `agent.toml` with owner and mode checks; a
-  re-export of `crates/trusted-files`, which `ctl` shares (P1.4.9).
 - `reload`: SIGHUP reload: refuse or apply all at once, the shared
   running configuration (`ConfigState::current`) and its counters.
 - `logger`: one line per record with sd-daemon priority prefixes.
