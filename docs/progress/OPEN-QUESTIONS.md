@@ -7,6 +7,19 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q24 Incident grouping defaults.** Raised 2026-12-13 (P3.2.2,
+  `docs/architecture/INCIDENTS.md` section 9). Implemented as named
+  constants; confirm or change:
+  1. An incident closes after 30 minutes without an alert, or 24 hours
+     after it opened.
+  2. At most 256 open incidents and 64 alerts per incident; past a limit an
+     alert opens an incident of its own (no alert is dropped).
+  3. Severity rises one level, at most to `high`, once 3 distinct rules of
+     at least `low` fired in the incident. The alternative: no escalation.
+  4. Agent health alerts join no incident.
+  5. Graphical sessions with no tty and no login address group by process
+     tree only.
+
 - **Q23 Allowlist policy.** Raised 2026-12-13 (P3.2.3,
   `docs/architecture/ALLOWLISTS.md`). Implemented with the safest default
   for each; confirm or change:
