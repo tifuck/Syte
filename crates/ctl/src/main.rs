@@ -2,7 +2,7 @@
 //!
 //! A small synchronous client: one connection per run, one request, the
 //! answer read with a timeout (a stream without one). `config check`
-//! needs no connection: it runs the agent binary's `--check-config`. `USAGE` lists the
+//! needs no connection: it reads the file with the agent's own reader. `USAGE` lists the
 //! commands and the exit codes; `crates/ctl/README.md` repeats them.
 //!
 //! Signals: Rust ignores SIGPIPE, so a closed stdout (`ctl events tail |
@@ -19,8 +19,10 @@ use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use antimalware_agent::config_file::{self, LoadError, Origin};
 use antimalware_common::{
-    EndReason, EventsTailParams, KindFilter, NAME, Request, Response, SCHEMA_VERSION, StatusParams,
+    CONFIG_PATH, EndReason, EventsTailParams, KindFilter, NAME, Request, Response, SCHEMA_VERSION,
+    StatusParams,
 };
 
 use args::{Command, Options};
@@ -50,15 +52,6 @@ pub const EXIT_CONFIG_INVALID: u8 = 8;
 /// `config check`: the file could not be read (missing, permission
 /// denied), so it could not be judged.
 pub const EXIT_CONFIG_UNREADABLE: u8 = 9;
-
-/// The agent binary `config check` runs: the one installed next to `ctl`.
-pub const AGENT_BIN: &str = "antimalware-agent";
-
-/// Exit codes of the agent's `--check-config` (its `daemon` module):
-/// valid, refused, unreadable.
-const AGENT_CHECK_OK: i32 = 0;
-const AGENT_CHECK_REFUSED: i32 = 3;
-const AGENT_CHECK_UNREADABLE: i32 = 5;
 
 /// How long `status` waits for its answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -247,63 +240,38 @@ fn tail(
     }
 }
 
-/// Runs the agent's own `--check-config` on `file` (the default path
-/// when `None`): the same reader checks, parser and messages as the
-/// agent at start and on reload, with no second implementation. Without
-/// `--file` a missing file means the defaults, as for the agent started
-/// by the unit; with `--file` a missing file is an error, as with the
-/// agent's `--config`.
+/// Checks `file` (the default path when `None`) with the agent's own
+/// reader (`antimalware_agent::config_file::load`): the same owner, mode
+/// and size checks, parser and messages as the agent at start, on reload
+/// and with `--check-config`. In-process, so it needs neither a running
+/// agent nor a child process. Without `--file` a missing file means the
+/// defaults, as for the agent started by the unit; with `--file` a
+/// missing file is an error, as with the agent's `--config`.
 fn config_check(file: Option<&std::path::Path>) -> Result<u8, Failure> {
-    let agent = std::env::current_exe()
-        .map(|exe| exe.with_file_name(AGENT_BIN))
-        .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot find {AGENT_BIN}: {e}")))?;
-    let mut command = std::process::Command::new(&agent);
-    command.arg("--check-config");
-    if let Some(file) = file {
-        command.arg("--config").arg(file);
-    }
-    let out = command
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            Failure::new(
-                EXIT_ERROR,
+    let path = file.unwrap_or(std::path::Path::new(CONFIG_PATH));
+    let shown = output::escape(&path.to_string_lossy());
+    match config_file::load(path, file.is_some()) {
+        Ok((_, Origin::File)) => print(&format!("{shown}: configuration is valid\n")),
+        Ok((_, Origin::Defaults)) => print(&format!("{shown}: no file; the defaults apply\n")),
+        Err(LoadError::Io(path, e)) => {
+            let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "; agent.toml is root-only (0600): run the check as root"
+            } else {
+                ""
+            };
+            let error = LoadError::Io(path, e);
+            Err(Failure::new(
+                EXIT_CONFIG_UNREADABLE,
                 format!(
-                    "cannot run the check: {}: {e}; config check uses the {AGENT_BIN} \
-                     installed next to ctl",
-                    output::escape(&agent.to_string_lossy())
+                    "configuration refused: {}\nantimalware-ctl: cannot read the file, so it was \
+                     not checked{hint}",
+                    output::escape(&error.to_string())
                 ),
-            )
-        })?;
-    let lines = |bytes: &[u8]| -> String {
-        bytes
-            .split(|&b| b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| format!("{}\n", output::escape_bytes(line)))
-            .collect()
-    };
-    match out.status.code() {
-        Some(AGENT_CHECK_OK) => print(&lines(&out.stdout)),
-        Some(AGENT_CHECK_REFUSED) => Err(Failure::new(
+            ))
+        }
+        Err(e) => Err(Failure::new(
             EXIT_CONFIG_INVALID,
-            lines(&out.stderr).trim_end().to_owned(),
-        )),
-        Some(AGENT_CHECK_UNREADABLE) => Err(Failure::new(
-            EXIT_CONFIG_UNREADABLE,
-            format!(
-                "{}\nantimalware-ctl: cannot read the file, so it was not checked; agent.toml is \
-                 root-only (0600): run the check as root",
-                lines(&out.stderr).trim_end()
-            ),
-        )),
-        _ => Err(Failure::new(
-            EXIT_ERROR,
-            format!(
-                "the check failed: {} exited with {}: {}",
-                output::escape(&agent.to_string_lossy()),
-                out.status,
-                lines(&out.stderr).trim_end()
-            ),
+            format!("configuration refused: {}", output::escape(&e.to_string())),
         )),
     }
 }

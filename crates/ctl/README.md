@@ -2,7 +2,7 @@
 
 Admin CLI. Talks to the local agent over its unix control socket (JSON lines): status, alerts, scan profiles, reports, quarantine, rules, updates, allowlist, mode, resume, unblock, config check, event tail, process tree. Read-only commands for an admin group; changes need root.
 
-Status: `status` and `events tail` (P1.4.4). Later commands: P1.4.6 (`config check`), P5.1.x. See docs/progress/TRACKER.md.
+Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6). Later commands: P5.1.x. See docs/progress/TRACKER.md.
 Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 
 ## Usage
@@ -10,12 +10,26 @@ Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 ```sh
 antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json]
+antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
 
 `--socket` defaults to `/run/antimalware/ctl.sock`, the agent's default.
 `ctl` does not read `agent.toml` (root-only, `0600`); give `--socket`
 when the agent uses another path.
+
+`config check` checks `agent.toml` (or `--file`) before a reload or a
+start. It reads the file with the agent's own reader (the
+`antimalware-agent` library's `config_file`), so the owner and mode
+checks, the parser and every message are the agent's, and it works with
+the agent stopped. No child process: std's process spawning would make
+the loader warn about glibc 2.39 symbols on every run on Ubuntu 22.04
+and Rocky 9. Run it
+as root: as an admin-group user it cannot read the `0600` file and says
+so (exit 9). Without `--file` a missing default file means the defaults,
+as at the agent's start; a running agent that read a file keeps its
+configuration when the file is removed. It does not compare the file
+with the running configuration (the journal lines of the reload do).
 
 ## Output
 
@@ -46,6 +60,8 @@ when the agent uses another path.
 | 5 | protocol error: version mismatch (both versions printed), malformed or unexpected line, connection closed early |
 | 6 | no answer in time (`status`: 10 s) |
 | 7 | the agent ended the stream because `ctl` read too slowly |
+| 8 | `config check`: the agent would refuse the file (invalid or unsafe); the agent's message names file, line and key |
+| 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
 
 ## Layout
 
@@ -58,7 +74,8 @@ when the agent uses another path.
 ## Tests
 
 Unit tests per module. `tests/cli.rs` runs the real `ctl` against the
-real agent built next to it (with its `test-hooks` feature, enabled by
+real agent built next to it (`config check` compares its output with
+the agent's `--check-config` on the same files) (with its `test-hooks` feature, enabled by
 the agent's own tests: run `cargo test --workspace`) and against fake
 agents for the error paths. Debug builds read
 `ANTIMALWARE_CTL_TEST_TIMEOUT_MS` to shorten the `status` timeout for
@@ -66,5 +83,6 @@ the timeout test; release builds never read it.
 
 ## Dependencies
 
-`antimalware-common` (protocol types) and `serde_json` (`status --json`),
-both already in the workspace. Tests: `rustix` (signals).
+`antimalware-common` (protocol types), `antimalware-agent` (its
+configuration reader, for `config check`) and `serde_json`
+(`status --json`), all already in the workspace. Tests: `rustix` (signals).
