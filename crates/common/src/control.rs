@@ -3,6 +3,7 @@
 //! (section "Control socket") describe the conversation.
 
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -16,8 +17,8 @@ use crate::line::{
 };
 use crate::payload::{is_name, open_enum};
 use crate::{
-    BootId, Event, EventKey, EventKind, HostId, LineError, List, MessageText, NameText, ParseError,
-    RequestId, wire,
+    BootId, Event, EventId, EventKey, EventKind, HostId, LineError, List, MessageText, NameText,
+    ParseError, RequestId, SCHEMA_VERSION, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -121,15 +122,16 @@ pub enum Role {
 
 /// How the agent answers a request. Every line of the answer carries the
 /// request's `id`; any request can instead be answered with one `error`
-/// line.
+/// line. Only a [`ConnectionError`] is sent without an `id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reply {
     /// One line with the result.
     One,
     /// Item lines, then `end` with reason `complete`.
     Finite,
-    /// Item and `lost` lines until the client closes the connection or the
-    /// agent sends `end`. Takes the connection over.
+    /// `subscribed` first, then item and `lost` lines until the client
+    /// closes the connection or the agent sends `end`. Takes the
+    /// connection over.
     Subscription,
 }
 
@@ -430,9 +432,12 @@ pub struct RequestError {
 impl RequestError {
     /// The error code to answer with: `unsupported_version`,
     /// `unknown_request`, `invalid_request` (the body), or `malformed`
-    /// (anything else, without an id; the agent then closes the
-    /// connection).
+    /// (a line without a readable `id`, whatever else is wrong with it,
+    /// and anything else; the agent then closes the connection).
     pub fn code(&self) -> ErrorCode {
+        if self.id.is_none() {
+            return ErrorCode::Malformed;
+        }
         match self.error {
             LineError::UnsupportedVersion { .. } => ErrorCode::UnsupportedVersion,
             LineError::UnknownRequest => ErrorCode::UnknownRequest,
@@ -441,10 +446,15 @@ impl RequestError {
         }
     }
 
-    /// The `error` line that answers the request.
+    /// The `error` line that answers the request: with its id, or without
+    /// one ([`ConnectionError::Malformed`]) when the line had no readable
+    /// id.
     pub fn response(&self) -> ResponseLine {
+        let Some(id) = self.id else {
+            return ConnectionError::Malformed(self.error).response();
+        };
         ResponseLine {
-            id: self.id,
+            id: Some(id),
             response: Response::Error(ErrorBody {
                 code: self.code(),
                 message: MessageText::from(self.error.to_string().as_str()),
@@ -460,6 +470,70 @@ impl fmt::Display for RequestError {
 }
 
 impl std::error::Error for RequestError {}
+
+/// A condition of the connection, not of one request: the only kind of
+/// line the agent sends without an `id`. The agent sends one `error` line
+/// with [`ConnectionError::code`] and closes the connection.
+///
+/// A client that pipelined requests matches answers by `id`: every
+/// request whose last line arrived before the id-less line was answered
+/// in full; no request after it was served (the agent reads requests in
+/// order and answers each before it reads the next). After `busy` the
+/// client may send those requests again on a new connection; after
+/// `malformed` it must fix the line first.
+///
+/// The connection may end with a reset instead of a clean end of stream
+/// when the client sent bytes the agent did not read; the error line is
+/// still read first. Idle, request and write timeouts close the
+/// connection without a line, as does a shutdown for a connection that is
+/// not subscribed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionError {
+    /// A line without a readable header or `id`, or longer than
+    /// [`REQUEST_LINE_MAX_BYTES`]: code `malformed`.
+    Malformed(LineError),
+    /// The agent already serves its most connections, `max`: code
+    /// `busy`, before any request is read.
+    TooManyClients {
+        /// The agent's connection limit.
+        max: usize,
+    },
+}
+
+impl ConnectionError {
+    /// The error code: `malformed` or `busy`.
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::Malformed(_) => ErrorCode::Malformed,
+            Self::TooManyClients { .. } => ErrorCode::Busy,
+        }
+    }
+
+    /// The `error` line, without an `id`.
+    pub fn response(&self) -> ResponseLine {
+        ResponseLine {
+            id: None,
+            response: Response::Error(ErrorBody {
+                code: self.code(),
+                message: MessageText::from(self.to_string().as_str()),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(error) => fmt::Display::fmt(error, f),
+            Self::TooManyClients { max } => write!(
+                f,
+                "too many clients: at most {max} connections at once; try again later"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConnectionError {}
 
 /// What the agent sends: a result, an error or a stream message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,6 +552,9 @@ pub enum Response {
     Lost(Lost),
     /// Wire type `end`: the stream is over; the last line for the request.
     End(End),
+    /// Wire type `subscribed`: the subscription is accepted and live; the
+    /// first line of every subscription, before any item.
+    Subscribed(Subscribed),
 }
 
 impl Response {
@@ -487,12 +564,16 @@ impl Response {
             Self::Status(_) => "status",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
-            Self::Alert(_) => "alert",
+            Self::Alert(_) => ALERT,
             Self::Lost(_) => "lost",
             Self::End(_) => "end",
+            Self::Subscribed(_) => "subscribed",
         }
     }
 }
+
+/// The type name of a line that carries one stored alert.
+const ALERT: &str = "alert";
 
 struct ResponseBody<'a>(&'a Response);
 
@@ -505,6 +586,7 @@ impl Serialize for ResponseBody<'_> {
             Response::Alert(body) => body.serialize(s),
             Response::Lost(body) => body.serialize(s),
             Response::End(body) => body.serialize(s),
+            Response::Subscribed(body) => body.serialize(s),
         }
     }
 }
@@ -513,8 +595,8 @@ impl Serialize for ResponseBody<'_> {
 /// "body":<body>}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseLine {
-    /// The request this line answers. `None` only on a `malformed` error
-    /// for a line without a readable header.
+    /// The request this line answers. `None` only on the `error` line of a
+    /// [`ConnectionError`].
     pub id: Option<RequestId>,
     /// The message.
     pub response: Response,
@@ -548,17 +630,112 @@ impl ResponseLine {
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
+            "subscribed" => Response::Subscribed(read_body(text).map_err(invalid)?),
             EVENT => match read_event_body(text)? {
                 Ok(event) => Response::Event(Box::new(event)),
                 Err(reason) => return skipped(reason),
             },
-            "alert" => match read_event_body(text)? {
+            ALERT => match read_event_body(text)? {
                 Ok(item) => Response::Alert(Box::new(item)),
                 Err(reason) => return skipped(reason),
             },
             _ => return skipped(SkipReason::UnknownType),
         };
         Ok(Decoded::Message(Self { id, response }))
+    }
+}
+
+/// The start of every line the agent sends for one request:
+/// `{"v":1,"id":"<id>",`. Made once per request and shared by reference
+/// counting; [`SharedBody::line`] completes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineHead {
+    id: RequestId,
+    bytes: Arc<[u8]>,
+}
+
+impl LineHead {
+    /// The head of the lines for request `id`.
+    pub fn new(id: RequestId) -> Self {
+        Self {
+            id,
+            bytes: format!("{{\"v\":{SCHEMA_VERSION},\"id\":\"{id}\",")
+                .into_bytes()
+                .into(),
+        }
+    }
+
+    /// The request id.
+    pub fn id(&self) -> RequestId {
+        self.id
+    }
+
+    /// The head's bytes.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+}
+
+/// One `event` or `alert` message encoded once, for the lines of any
+/// number of requests: `"type":"<type>","body":<body>}` and `\n`, the
+/// part of the line after its [`LineHead`].
+///
+/// [`SharedBody::line`] joins a head and the body into exactly the bytes
+/// [`ResponseLine::encode`] makes for that request, without serializing
+/// the message again; the bytes are an `Arc<[u8]>`, so threads share one
+/// copy. The body holds no line break but its final `\n` (the encoder
+/// escapes every other one), and a line is made only if it fits in
+/// [`LINE_MAX_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedBody(Arc<[u8]>);
+
+impl SharedBody {
+    /// The body of an `event` line. Fails only if the event does not fit
+    /// in one line, which the limits on event values rule out.
+    pub fn event(event: &Event) -> Result<Self, LineError> {
+        Self::encode(EVENT, event)
+    }
+
+    /// The body of an `alert` line. Fails only if the item does not fit in
+    /// one line, which the limits on alert values rule out.
+    pub fn alert(item: &AlertItem) -> Result<Self, LineError> {
+        Self::encode(ALERT, item)
+    }
+
+    /// Encodes the line without an id, the shortest form, and keeps what
+    /// follows `{"v":1,`.
+    fn encode<B: Serialize>(ty: &str, body: &B) -> Result<Self, LineError> {
+        let line = line::encode(&Line { id: None, ty, body }, LINE_MAX_BYTES)?;
+        let start = format!("{{\"v\":{SCHEMA_VERSION},");
+        let rest = line
+            .strip_prefix(start.as_bytes())
+            .ok_or(LineError::InvalidBody)?;
+        Ok(Self(rest.into()))
+    }
+
+    /// The body's bytes.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.0
+    }
+
+    /// The length of the line with `head`, its `\n` included.
+    pub fn line_len(&self, head: &LineHead) -> usize {
+        head.bytes.len() + self.0.len()
+    }
+
+    /// Whether the line with `head` is at most [`LINE_MAX_BYTES`] without
+    /// its `\n`. A writer must not send a longer one.
+    pub fn fits(&self, head: &LineHead) -> bool {
+        self.line_len(head) <= LINE_MAX_BYTES + 1
+    }
+
+    /// The complete line for `head`'s request, `\n` included, or
+    /// [`LineError::TooLong`] if it does not [fit](Self::fits).
+    pub fn line(&self, head: &LineHead) -> Result<Vec<u8>, LineError> {
+        if !self.fits(head) {
+            return Err(LineError::TooLong);
+        }
+        Ok([&head.bytes[..], &self.0[..]].concat())
     }
 }
 
@@ -643,8 +820,9 @@ open_enum! {
     /// Wire form: the lowercase name. Open set: a client that does not know
     /// a code keeps it in [`ErrorCode::Other`] and shows the message.
     ErrorCode {
-        /// The line had no readable header; it carries no `id` and the
-        /// agent closes the connection.
+        /// The line had no readable header or `id`, or was over the limit:
+        /// a [`ConnectionError`], sent without an `id`; the agent closes the
+        /// connection.
         Malformed => "malformed",
         /// The line's schema version is not the agent's.
         UnsupportedVersion => "unsupported_version",
@@ -657,8 +835,19 @@ open_enum! {
         PermissionDenied => "permission_denied",
         /// The request names something that does not exist.
         NotFound => "not_found",
-        /// The agent failed to serve a valid request.
+        /// An unexpected failure inside the agent while it served a valid
+        /// request. Report it; retrying may not help.
         Internal => "internal",
+        /// The agent knows the request but cannot serve it in this build or
+        /// state, for example the alert requests before the alert store is
+        /// wired in. Retrying the same agent does not help; another agent
+        /// version or configuration may. The id is kept and the connection
+        /// stays usable.
+        Unavailable => "unavailable",
+        /// The agent is at a limit for now, for example its connection
+        /// limit. Transient: retry later, on a new connection when the
+        /// agent closed this one.
+        Busy => "busy",
     }
 }
 
@@ -741,6 +930,35 @@ pub struct End {
     pub cursor: Option<Cursor>,
 }
 
+/// Body of `subscribed`: the first line of every accepted subscription,
+/// sent before any item, `lost` or `end` line of it. From this line on the
+/// stream is live. A refused subscription gets one `error` line instead.
+///
+/// Wire form: `{"boot_id":"<uuid>","next_event_id":"<decimal>"}` for
+/// `events.tail`; `{"boot_id":"<uuid>","cursor":"<cursor>"}` for
+/// `alerts.tail` (P1.6.1). Unknown fields are ignored.
+///
+/// The guarantee for `events.tail`: every event of this boot with an id
+/// of at least `next_event_id` that the kind filter selects is sent on the
+/// stream, in id order, or counted in a `lost` line, until the stream
+/// ends; no event with a smaller id is sent. Without a kind filter and
+/// without `lost`, the first event sent has exactly this id. Events with
+/// smaller ids were stamped before the subscription took effect and are
+/// not replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscribed {
+    /// The agent run that serves the stream; event ids count per boot.
+    pub boot_id: BootId,
+    /// `events.tail`: the id of the first event the stream may carry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_event_id: Option<EventId>,
+    /// `alerts.tail` (P1.6.1): the store position the live part of the
+    /// stream continues from; alerts after it are sent or counted in
+    /// `lost`, as `since` would list them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -748,6 +966,7 @@ mod tests {
 
     use super::*;
     use crate::line::tests::{SAMPLE_EVENT, sample_event};
+    use crate::line::{json_error, read_body, read_event_body, read_header};
     use crate::{EventId, EventPayload, ProcessKey, ProcessRef};
 
     const BOOT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
@@ -1683,5 +1902,377 @@ mod tests {
                 Ok(Decoded::Message(answer.clone()))
             );
         }
+    }
+    #[test]
+    fn the_additions_have_pinned_wire_forms() {
+        let line = |n, response| ResponseLine {
+            id: Some(id(n)),
+            response,
+        };
+        let error = |code, message: &str| {
+            Response::Error(ErrorBody {
+                code,
+                message: MessageText::from(message),
+            })
+        };
+        let cases = [
+            (
+                line(
+                    2,
+                    Response::Subscribed(Subscribed {
+                        boot_id: BOOT.parse().unwrap(),
+                        next_event_id: Some(EventId::new(u64::MAX)),
+                        cursor: None,
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"2","type":"subscribed","body":{{"boot_id":"{BOOT}","next_event_id":"18446744073709551615"}}}}"#
+                ),
+            ),
+            (
+                line(
+                    7,
+                    Response::Subscribed(Subscribed {
+                        boot_id: BOOT.parse().unwrap(),
+                        next_event_id: None,
+                        cursor: Some(cursor("c-41")),
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"7","type":"subscribed","body":{{"boot_id":"{BOOT}","cursor":"c-41"}}}}"#
+                ),
+            ),
+            (
+                line(4, error(ErrorCode::Unavailable, "not available yet")),
+                r#"{"v":1,"id":"4","type":"error","body":{"code":"unavailable","message":"not available yet"}}"#
+                    .to_owned(),
+            ),
+            (
+                line(5, error(ErrorCode::Busy, "later")),
+                r#"{"v":1,"id":"5","type":"error","body":{"code":"busy","message":"later"}}"#
+                    .to_owned(),
+            ),
+            (
+                ConnectionError::TooManyClients { max: 16 }.response(),
+                concat!(
+                    r#"{"v":1,"type":"error","body":{"code":"busy","#,
+                    r#""message":"too many clients: at most 16 connections at once; try again later"}}"#
+                )
+                .to_owned(),
+            ),
+            (
+                ConnectionError::Malformed(LineError::TooLong).response(),
+                r#"{"v":1,"type":"error","body":{"code":"malformed","message":"line too long"}}"#
+                    .to_owned(),
+            ),
+        ];
+        for (line, json) in cases {
+            let encoded = line.encode().unwrap();
+            assert_eq!(String::from_utf8(encoded).unwrap(), format!("{json}\n"));
+            assert_eq!(
+                ResponseLine::decode(json.as_bytes()),
+                Ok(Decoded::Message(line))
+            );
+        }
+        assert_eq!(
+            ErrorCode::from_name("unavailable"),
+            Ok(ErrorCode::Unavailable)
+        );
+        assert_eq!(ErrorCode::from_name("busy"), Ok(ErrorCode::Busy));
+        // The acknowledgement ignores unknown fields; `boot_id` is required.
+        let line = format!(
+            r#"{{"v":1,"id":"2","type":"subscribed","body":{{"boot_id":"{BOOT}","next_event_id":"0","later":[1]}}}}"#
+        );
+        let Ok(Decoded::Message(ResponseLine {
+            response: Response::Subscribed(body),
+            ..
+        })) = ResponseLine::decode(line.as_bytes())
+        else {
+            panic!("{line}");
+        };
+        assert_eq!(body.next_event_id, Some(EventId::new(0)));
+        for body in [
+            r#"{}"#.to_owned(),
+            r#"{"boot_id":"x"}"#.to_owned(),
+            format!(r#"{{"boot_id":"{BOOT}","next_event_id":0}}"#),
+            format!(r#"{{"boot_id":"{BOOT}","cursor":""}}"#),
+        ] {
+            let line = format!(r#"{{"v":1,"id":"2","type":"subscribed","body":{body}}}"#);
+            assert_eq!(
+                ResponseLine::decode(line.as_bytes()),
+                Err(LineError::InvalidBody),
+                "{line}"
+            );
+        }
+    }
+
+    /// `ResponseLine::decode` as P1.4.4 released it, before `subscribed`:
+    /// the reader a client built without the additions has.
+    fn decode_before_the_additions(line: &[u8]) -> Result<Decoded<&'static str>, LineError> {
+        let (text, header) = read_header(line, LINE_MAX_BYTES)?;
+        header.check_version()?;
+        let skipped = |reason| {
+            Ok(Decoded::Skipped(Skipped {
+                id: header.id,
+                reason,
+            }))
+        };
+        let invalid = |e: serde_json::Error| json_error(&e, LineError::InvalidBody);
+        let known = match &*header.ty {
+            "status" => read_body::<Status>(text).map(|_| "status"),
+            "error" => read_body::<OldErrorBody>(text).map(|_| "error"),
+            "lost" => read_body::<Lost>(text).map(|_| "lost"),
+            "end" => read_body::<End>(text).map(|_| "end"),
+            EVENT => match read_event_body::<Event>(text)? {
+                Ok(_) => Ok(EVENT),
+                Err(reason) => return skipped(reason),
+            },
+            "alert" => match read_event_body::<AlertItem>(text)? {
+                Ok(_) => Ok("alert"),
+                Err(reason) => return skipped(reason),
+            },
+            _ => return skipped(SkipReason::UnknownType),
+        };
+        known.map(Decoded::Message).map_err(invalid)
+    }
+
+    crate::payload::open_enum! {
+        /// `ErrorCode` as P1.4.4 released it.
+        OldErrorCode {
+            /// -
+            Malformed => "malformed",
+            /// -
+            UnsupportedVersion => "unsupported_version",
+            /// -
+            UnknownRequest => "unknown_request",
+            /// -
+            InvalidRequest => "invalid_request",
+            /// -
+            PermissionDenied => "permission_denied",
+            /// -
+            NotFound => "not_found",
+            /// -
+            Internal => "internal",
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct OldErrorBody {
+        code: OldErrorCode,
+        message: MessageText,
+    }
+
+    #[test]
+    fn older_readers_tolerate_the_additions() {
+        // New line type: an older reader skips and counts it, with its id
+        // (SCHEMA_VERSION: "a new line type").
+        let ack = ResponseLine {
+            id: Some(id(2)),
+            response: Response::Subscribed(Subscribed {
+                boot_id: BOOT.parse().unwrap(),
+                next_event_id: Some(EventId::new(5)),
+                cursor: Some(cursor("c-1")),
+            }),
+        };
+        let encoded = ack.encode().unwrap();
+        assert_eq!(
+            decode_before_the_additions(&encoded),
+            Ok(Decoded::Skipped(Skipped {
+                id: Some(id(2)),
+                reason: SkipReason::UnknownType,
+            }))
+        );
+        // A file reader skips it too.
+        assert!(matches!(
+            crate::decode_event_line(&encoded),
+            Ok(Decoded::Skipped(Skipped {
+                reason: SkipReason::UnknownType,
+                ..
+            }))
+        ));
+        // The lines it knows still decode in the old reader.
+        for (line, _) in responses() {
+            assert!(matches!(
+                decode_before_the_additions(&line.encode().unwrap()),
+                Ok(Decoded::Message(_))
+            ));
+        }
+
+        // New values of the open error code: kept as `Other` with the name
+        // and the message (SCHEMA_VERSION: "a new value of an open enum").
+        let lines = [
+            ResponseLine {
+                id: Some(id(4)),
+                response: Response::Error(ErrorBody {
+                    code: ErrorCode::Unavailable,
+                    message: MessageText::from("not available yet"),
+                }),
+            },
+            ConnectionError::TooManyClients { max: 16 }.response(),
+        ];
+        for (line, name) in lines.iter().zip(["unavailable", "busy"]) {
+            let encoded = line.encode().unwrap();
+            assert_eq!(
+                decode_before_the_additions(&encoded),
+                Ok(Decoded::Message("error"))
+            );
+            let text = std::str::from_utf8(&encoded).unwrap();
+            let old: OldErrorBody = read_body(text).unwrap();
+            assert!(matches!(&old.code, OldErrorCode::Other(other) if other.as_str() == name));
+            assert_eq!(old.code.as_str(), name);
+            assert!(!old.message.is_empty());
+        }
+        // The id-less busy line has no id, like the malformed one.
+        let encoded = lines[1].encode().unwrap();
+        let (_, header) = read_header(&encoded, LINE_MAX_BYTES).unwrap();
+        assert_eq!(header.id, None);
+    }
+
+    #[test]
+    fn only_connection_errors_lack_an_id() {
+        // A wrong version without an id: no request to answer, so it is a
+        // connection error (malformed, closed), not an id-less
+        // unsupported_version.
+        let error = request_error(r#"{"v":2,"type":"status","body":{}}"#);
+        assert_eq!(
+            error,
+            RequestError {
+                id: None,
+                error: LineError::UnsupportedVersion { found: 2 },
+            }
+        );
+        assert_eq!(error.code(), ErrorCode::Malformed);
+        assert_eq!(
+            error.response(),
+            ConnectionError::Malformed(LineError::UnsupportedVersion { found: 2 }).response()
+        );
+        for error in [
+            LineError::TooLong,
+            LineError::Syntax,
+            LineError::InvalidHeader,
+            LineError::UnsupportedVersion { found: 0 },
+        ] {
+            let connection = ConnectionError::Malformed(error);
+            assert_eq!(connection.code(), ErrorCode::Malformed);
+            assert_eq!(connection.to_string(), error.to_string());
+            let answer = connection.response();
+            assert_eq!(answer.id, None);
+            assert_eq!(
+                answer,
+                RequestError { id: None, error }.response(),
+                "{error}"
+            );
+        }
+        let busy = ConnectionError::TooManyClients { max: 3 };
+        assert_eq!(busy.code(), ErrorCode::Busy);
+        let answer = busy.response();
+        assert_eq!(answer.id, None);
+        let Response::Error(body) = &answer.response else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(body.code, ErrorCode::Busy);
+        assert_eq!(
+            body.message.as_str(),
+            Some("too many clients: at most 3 connections at once; try again later")
+        );
+        // Request-scoped errors keep their id.
+        for error in [
+            LineError::UnsupportedVersion { found: 2 },
+            LineError::UnknownRequest,
+            LineError::InvalidBody,
+        ] {
+            let answer = RequestError {
+                id: Some(id(9)),
+                error,
+            }
+            .response();
+            assert_eq!(answer.id, Some(id(9)), "{error}");
+        }
+    }
+
+    fn smallest_event() -> Event {
+        Event {
+            proc: None,
+            payload: EventPayload::ProcessExit(crate::Exit {
+                code: None,
+                signal: None,
+            }),
+            ..sample_event("/")
+        }
+    }
+
+    fn largest_event() -> Event {
+        let (alert, snapshot) = crate::payload::largest_alert();
+        Event {
+            proc: Some(ProcessRef::with_snapshot(
+                ProcessKey::new(u32::MAX, u64::MAX),
+                snapshot,
+            )),
+            payload: EventPayload::AlertRaise(alert),
+            ..sample_event("/tmp/x")
+        }
+    }
+
+    #[test]
+    fn shared_bodies_make_the_protocol_lines() {
+        let ids = [0, 1, 7, 1 << 53, u64::MAX];
+        let nasty = sample_event("/tmp/a\nb\u{2028}c\u{85}d");
+        for event in [smallest_event(), nasty, largest_event()] {
+            let body = SharedBody::event(&event).unwrap();
+            for n in ids {
+                let head = LineHead::new(id(n));
+                assert_eq!(head.id(), id(n));
+                let line = body.line(&head).unwrap();
+                let expected = ResponseLine {
+                    id: Some(id(n)),
+                    response: Response::Event(Box::new(event.clone())),
+                }
+                .encode()
+                .unwrap();
+                assert_eq!(line, expected, "id {n}");
+                assert_eq!(line.len(), body.line_len(&head));
+                assert!(body.fits(&head));
+                assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
+                assert_eq!(line.last(), Some(&b'\n'));
+            }
+        }
+        let item = AlertItem {
+            cursor: cursor(&"~".repeat(CURSOR_MAX_BYTES)),
+            alert: largest_event(),
+        };
+        let body = SharedBody::alert(&item).unwrap();
+        for n in ids {
+            let expected = ResponseLine {
+                id: Some(id(n)),
+                response: Response::Alert(Box::new(item.clone())),
+            };
+            let line = body.line(&LineHead::new(id(n))).unwrap();
+            assert_eq!(line, expected.encode().unwrap(), "id {n}");
+            assert_eq!(
+                ResponseLine::decode(&line[..line.len() - 1]),
+                Ok(Decoded::Message(expected))
+            );
+        }
+        // Encoded once: every line shares the same bytes.
+        let copy = body.clone();
+        assert!(Arc::ptr_eq(copy.bytes(), body.bytes()));
+    }
+
+    #[test]
+    fn shared_bodies_enforce_the_line_limit() {
+        let head = LineHead::new(id(u64::MAX));
+        let room = LINE_MAX_BYTES + 1 - head.bytes().len();
+        let at_limit = SharedBody(vec![b'x'; room].into());
+        assert!(at_limit.fits(&head));
+        assert_eq!(
+            at_limit.line(&head).map(|l| l.len()),
+            Ok(LINE_MAX_BYTES + 1)
+        );
+        let over = SharedBody(vec![b'x'; room + 1].into());
+        assert!(!over.fits(&head));
+        assert_eq!(over.line_len(&head), LINE_MAX_BYTES + 2);
+        assert_eq!(over.line(&head), Err(LineError::TooLong));
+        // A shorter id still fits the same body.
+        assert!(over.fits(&LineHead::new(id(1))));
     }
 }

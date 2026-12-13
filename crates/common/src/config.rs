@@ -126,6 +126,11 @@ pub const NAME: &str = name!();
 /// (OVERVIEW.md, filesystem layout).
 pub const CONFIG_PATH: &str = concat!("/etc/", name!(), "/agent.toml");
 
+/// The default control socket path, `/run/<name>/ctl.sock`: where the
+/// agent creates the socket unless `control.socket_path` says otherwise,
+/// and where clients connect without an explicit path.
+pub const SOCKET_PATH: &str = concat!("/run/", name!(), "/ctl.sock");
+
 closed_enum! {
     /// The least severe log record the agent writes (P1.4.2).
     ///
@@ -970,7 +975,7 @@ pub struct PipelineConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ControlConfig {
     /// `socket_path`: where the agent creates the socket (P1.4.4). Default
-    /// `/run/<name>/ctl.sock`.
+    /// [`SOCKET_PATH`].
     pub socket_path: SocketPath,
     /// `admin_group`: the group that owns the socket with root and may send
     /// read-only requests (P1.4.4). Default `<name>`.
@@ -982,7 +987,7 @@ pub struct ControlConfig {
 impl Default for ControlConfig {
     fn default() -> Self {
         Self {
-            socket_path: SocketPath(AbsPath::known(concat!("/run/", name!(), "/ctl.sock"))),
+            socket_path: SocketPath(AbsPath::known(SOCKET_PATH)),
             admin_group: GroupName(Cow::Borrowed(name!())),
             client_buffer_bytes: ClientBufferBytes::default(),
         }
