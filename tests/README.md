@@ -296,6 +296,12 @@ cargo mutants --list -p antimalware-store            # what would be tried
 - `ulimit -v` caps each process at 4 GiB: some mutants make a test
   allocate in an endless loop, and without the cap they can exhaust the
   host's memory before their timeout.
+- `antimalware-engine` needs `--timeout 150`: its unmutated tests take
+  about 35 s in a debug build (the hostile-input and scale tests), so with
+  20 s every mutant the tests do not catch early is a timeout, not a miss. A full run is about 100 minutes with
+  `-j 4`. Keep 5 GB free for the job copies, and search the mutant logs
+  for `os error 122` or `No space left` afterwards: a build that runs out
+  of space is recorded as an unviable mutant.
 - Results: `$OUT/<package>/mutants.out/missed.txt` (mutants no test
   caught), `caught.txt`, `timeout.txt`, `unviable.txt` (did not
   compile) and `outcomes.json`. Score: caught / (caught + missed).

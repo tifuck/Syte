@@ -405,3 +405,102 @@ Requirements with no test that mutation cannot see:
   server's timestamps. A test needs those file systems mounted.
 - `open_regular`'s check that the reopened descriptor names the same
   inode cannot be reached without a kernel race.
+
+### Final run
+
+On the final tree: wall time 4442 s with `-j 4`, plus 110 s for a
+re-run of the 7 mutants of `Parser::action_kind` after one assertion
+was added (the final run showed `text == "isolate"` replaced with
+`true` missed; the re-run shows it caught). No log of either run shows
+a disk or quota error.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| ioc/cache.rs | 50 | 42 | 2 | 6 | 0 | 95.5 % |
+| ioc/check.rs | 2 | 0 | 0 | 2 | 0 | n/a |
+| ioc/diag.rs | 33 | 25 | 0 | 8 | 0 | 100.0 % |
+| ioc/hash.rs | 67 | 39 | 10 | 12 | 6 | 79.6 % |
+| ioc/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
+| ioc/parse.rs | 295 | 268 | 8 | 19 | 0 | 97.1 % |
+| ioc/set.rs | 126 | 103 | 0 | 23 | 0 | 100.0 % |
+| rules/diag.rs | 50 | 44 | 0 | 5 | 1 | 100.0 % |
+| rules/fields.rs | 35 | 34 | 1 | 0 | 0 | 97.1 % |
+| rules/glob.rs | 79 | 75 | 0 | 4 | 0 | 100.0 % |
+| rules/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
+| rules/literal.rs | 33 | 30 | 0 | 3 | 0 | 100.0 % |
+| rules/mod.rs | 12 | 9 | 0 | 3 | 0 | 100.0 % |
+| rules/model.rs | 165 | 108 | 1 | 56 | 0 | 99.1 % |
+| rules/parse.rs | 370 | 319 | 1 | 50 | 0 | 99.7 % |
+| rules/pattern.rs | 8 | 6 | 0 | 2 | 0 | 100.0 % |
+| rules/set.rs | 56 | 48 | 0 | 8 | 0 | 100.0 % |
+| rules/yaml.rs | 89 | 81 | 3 | 5 | 0 | 96.4 % |
+| rules (all) | 909 | 765 | 6 | 137 | 1 | 99.2 % |
+| ioc (all) | 585 | 488 | 20 | 71 | 6 | 96.1 % |
+| engine | 1494 | 1253 | 26 | 208 | 7 | 98.0 % |
+
+Before and after:
+
+| Part | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| rules, before | 909 | 693 | 78 | 137 | 1 | 89.9 % |
+| rules, after | 909 | 765 | 6 | 137 | 1 | 99.2 % |
+| ioc, before | 585 | 436 | 76 | 71 | 2 | 85.2 % |
+| ioc, after | 585 | 488 | 20 | 71 | 6 | 96.1 % |
+| engine, before | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
+| engine, after | 1494 | 1253 | 26 | 208 | 7 | 98.0 % |
+
+- Classes after: 0 a, 22 b, 2 c, 2 d. Every class a mutant now has a
+  test: 124 are caught and 4 time out (`ioc/hash.rs:433` and `:443`,
+  where the new test turns a hasher that retries every read error into
+  an endless loop).
+- 30 tests added (146 to 176, the ignored `measurements` test included
+  in both), and six existing tests given more assertions
+  (`escape_bounds_and_escapes`, `networks_reject_host_bits`,
+  `accepts_the_dialect`, `positions_count_characters`,
+  `per_rule_condition_limits`, `totals_at_the_boundary_and_one_past`).
+  New file `tests/model.rs` for the values of the parsed model. No test
+  was weakened, ignored or removed; no exclusion or configuration was
+  added. The new tests use injected times and deadlines, create files
+  only under the temp dir and need no root.
+- The hostile-input test that pins first codes adds about 6 s to the
+  unmutated debug test time.
+
+### Bugs
+
+No product code was changed. Every new test passed against the code as
+it was. One deviation from RULES.md 11.3 was found and is reported, not
+fixed:
+
+- `rules/set.rs`, `load_rule_set`: a local file is accepted, its ids
+  reserved and its documents counted against the totals before the
+  overrides of all accepted files are checked against their rules
+  (R033). A file rejected by that late check is skipped, but its ids and
+  counts stay. So a later local file that defines one of its ids is
+  skipped with R014 ("duplicate id"), although the first file is not
+  loaded and 11.3 says other files still load; reproduced with a pack
+  rule, `a.rules.yaml` (`LOCAL-X` and an override with a `file` target
+  on the exec rule) and `b.rules.yaml` (`LOCAL-X`): neither loads. The
+  same leftover counts can make a later file cross the local totals.
+  Impact: a valid local file is not loaded (the agent detects less) when
+  two local files share an id and the first has a bad override, both
+  operator errors. A fix needs the override check before the file is
+  accepted, which depends on rules of later files: a design change, not a
+  minimal fix. Proposed as a task.
+- `R014` for a duplicate local id is placed at the rule's document start
+  (line 1, column 1), not at its `id` key; 11.1 asks for a line and
+  column, which this satisfies, but the `id` key would be more useful.
+  Noted only.
+
+### Implications
+
+- The engine's tests were good where they were written per code and per
+  limit (codes, limits, drift, NIST vectors), and weak where the parser
+  produces values for later code: nothing read the parsed model back.
+  The evaluator (P3.1.3) should keep `tests/model.rs` up to date as it
+  starts to use more of the model.
+- A full engine run takes about 75 to 100 minutes with `-j 4` and needs
+  about 5 GB of scratch; `tests/README.md` now says so. The CI proposal
+  above (weekly run, `--in-diff` on pull requests) applies unchanged.
+- Raw reports (baseline, re-run and final `missed.txt`, `caught.txt`,
+  `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
+  worker's temp area, not in the repository.

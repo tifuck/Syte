@@ -145,7 +145,7 @@ are relative to `crates/engine/src/`.
 | `rules/parse.rs:1991:17: replace == with != in Parser<'_>::action` | a | fixed: actions_keep_their_target_tree_and_expiry (the 1 h default expiry of block_ip) |
 | `rules/parse.rs:1991:40: replace && with \|\| in Parser<'_>::action` | a | fixed: actions_keep_their_target_tree_and_expiry |
 | `rules/parse.rs:2044:23: replace match guard text == "isolate" with false in Parser<'_>::action_kind` | a | fixed: actions_keep_their_target_tree_and_expiry (the R033 message for isolate) |
-| `rules/parse.rs:2044:23: replace match guard text == "isolate" with true in Parser<'_>::action_kind` | a | fixed: actions_keep_their_target_tree_and_expiry |
+| `rules/parse.rs:2044:23: replace match guard text == "isolate" with true in Parser<'_>::action_kind` | a | fixed: actions_keep_their_target_tree_and_expiry (the unknown-action message; added after the final run showed this mutant missed, then caught in the re-run of `action_kind`) |
 | `rules/parse.rs:2044:28: replace == with != in Parser<'_>::action_kind` | a | fixed: actions_keep_their_target_tree_and_expiry |
 | `rules/parse.rs:2072:51: replace <= with > in Parser<'_>::action_step` | a | fixed: overrides_keep_their_values (step aliases in overrides were untested) |
 | `rules/parse.rs:2072:57: replace && with \|\| in Parser<'_>::action_step` | a | fixed: overrides_keep_their_values |
@@ -177,3 +177,19 @@ are relative to `crates/engine/src/`.
 | `rules/yaml.rs:473:32: replace > with >= in Reader<'a>::gap_lines` | b | the first gap line starts mid-line only after a node, where nothing but spaces or a comment can follow before a document start, so it never starts with % |
 | `rules/yaml.rs:55:9: replace Node::kind_name -> &'static str with ""` | a | fixed: messages_name_what_is_allowed (R011 names the type found) |
 | `rules/yaml.rs:55:9: replace Node::kind_name -> &'static str with "xyzzy"` | a | fixed: messages_name_what_is_allowed |
+
+## Mutants left after the final run
+
+Final run on the final tree (all 1494 mutants), plus a re-run of the 7
+mutants of `Parser::action_kind` after one more assertion was added
+(see the row above): 26 missed, every one of class b, c or d above. No
+class a mutant is left: of the 128, 124 are caught and 4 time out.
+
+Timeouts (a test hung and was killed after 150 s: the mutant was
+detected but is not counted as caught): `ioc/hash.rs:433` and
+`ioc/hash.rs:443`, where `read_errors_are_io_outcomes` turns a hasher
+that retries every read error into an endless loop (4, class a above);
+`ioc/hash.rs:255:26` (`|` to `&`: a plain open blocks on the test's
+FIFO); `ioc/hash.rs:431:28` (the offset never advances); and
+`rules/diag.rs:239:13` (`-=` to `/=`: the cut never moves off a
+character boundary). The last three timed out in the baseline as well.
