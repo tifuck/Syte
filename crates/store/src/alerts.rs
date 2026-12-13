@@ -1,6 +1,8 @@
 //! Alerts with the events they cite.
 
-use antimalware_common::{Alert, Event, EventKey, Severity, User, WallTime};
+use std::num::NonZeroU32;
+
+use antimalware_common::{Alert, Event, EventKey, EventPayload, Severity, User, WallTime};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::sql::{confidence_rank, severity_rank, u64_from_sql, u64_to_sql};
@@ -37,12 +39,51 @@ impl AlertSeq {
     }
 }
 
+/// The position of an alert's latest change: every write to an alert
+/// (stored, updated by dedupe, acknowledged) takes the next value of one
+/// counter, larger than every value before it, never reused (also after
+/// alerts are deleted or the store is reopened). Use it as the cursor for
+/// catching up with [`Store::list_alert_changes`]: an alert that changed
+/// after the cursor is listed again, once, with its current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangeSeq(u64);
+
+impl ChangeSeq {
+    /// Wraps a change position, for example one a client sent back.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The change position.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// As bound to SQL; as for [`AlertSeq`], a value above `i64::MAX`
+    /// becomes `i64::MAX`.
+    fn to_sql(self) -> i64 {
+        i64::try_from(self.0).unwrap_or(i64::MAX)
+    }
+}
+
+/// What [`Store::update_alert`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AlertChange {
+    /// The alert's new change position.
+    pub changed: ChangeSeq,
+    /// Whether the alert was acknowledged and is open again: a repeat after
+    /// an acknowledgement is new activity.
+    pub reopened: bool,
+}
+
 /// What [`Store::list_alerts`] returns: alerts newest first (highest
 /// [`AlertSeq`] first), at most `limit` of them.
 ///
 /// To page backwards, pass the smallest seq of the last page as `before`.
 /// To catch up after a disconnect, pass the largest seq already seen as
-/// `after` and page with `before` until a page is empty.
+/// `after` and page with `before` until a page is empty. That finds new
+/// alerts only; [`Store::list_alert_changes`] also finds older alerts
+/// whose count grew or that were acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertQuery {
     /// Only alerts with a seq above this one.
@@ -77,14 +118,17 @@ impl Default for AlertQuery {
 pub struct StoredAlert {
     /// Its position in store order.
     pub seq: AlertSeq,
+    /// The position of its latest change.
+    pub changed: ChangeSeq,
     /// The `alert.raise` event, exactly as stored. Its key identifies the
     /// alert.
     pub event: Event,
-    /// When the alert first matched (wall clock). Today the event's
-    /// `ts_wall`; dedupe (P3.2.1) keeps it.
+    /// When the alert first matched (wall clock): the evidence's
+    /// `first_seen`, else the event's `ts_wall`.
     pub first_seen: WallTime,
-    /// When the alert last matched (wall clock). Today the event's
-    /// `ts_wall`; dedupe (P3.2.1) moves it.
+    /// When the alert last matched (wall clock): the evidence's
+    /// `last_seen`, else the event's `ts_wall`; [`Store::update_alert`]
+    /// moves it.
     pub last_seen: WallTime,
     /// Who acknowledged the alert and when; `None` while unacknowledged.
     pub acknowledged: Option<Acknowledgement>,
@@ -122,8 +166,8 @@ pub struct AlertDetail {
 const ALERT_EXISTS: &str = "SELECT seq FROM alerts WHERE boot_id = ?1 AND event_id = ?2";
 
 const INSERT_ALERT: &str = "INSERT INTO alerts (boot_id, event_id, rule_id, title, category, \
-     severity, confidence, count, pid, proc_start_ns, first_seen_ns, last_seen_ns, event) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
+     severity, confidence, count, pid, proc_start_ns, first_seen_ns, last_seen_ns, event, \
+     changed_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
 
 const INSERT_EVENT: &str = "INSERT INTO events (boot_id, event_id, kind, ts_mono_ns, \
      ts_wall_ns, pid, proc_start_ns, event) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
@@ -133,18 +177,35 @@ const INSERT_LINK: &str =
     "INSERT INTO alert_events (alert_seq, boot_id, event_id, position) VALUES (?1, ?2, ?3, ?4)";
 
 const LIST_ALERTS: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acked_at_ns, \
-     acked_by FROM alerts WHERE seq > ?1 AND seq < ?2 \
+     acked_by, changed_seq FROM alerts WHERE seq > ?1 AND seq < ?2 \
      AND (?3 IS NULL OR (acked_at_ns IS NOT NULL) = ?3) AND severity >= ?4 \
      ORDER BY seq DESC LIMIT ?5";
 
+const LIST_CHANGES: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acked_at_ns, \
+     acked_by, changed_seq FROM alerts WHERE changed_seq > ?1 ORDER BY changed_seq LIMIT ?2";
+
 const GET_ALERT: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acked_at_ns, \
-     acked_by FROM alerts WHERE boot_id = ?1 AND event_id = ?2";
+     acked_by, changed_seq FROM alerts WHERE boot_id = ?1 AND event_id = ?2";
+
+const NEXT_CHANGE: &str =
+    "UPDATE alert_change_counter SET last_seq = last_seq + 1 WHERE id = 1 RETURNING last_seq";
+
+const GET_FOR_UPDATE: &str = "SELECT count, first_seen_ns, acked_at_ns, event FROM alerts \
+     WHERE boot_id = ?1 AND event_id = ?2";
+
+const UPDATE_ALERT: &str = "UPDATE alerts SET count = ?3, last_seen_ns = ?4, event = ?5, \
+     changed_seq = ?6, acked_at_ns = NULL, acked_by = NULL \
+     WHERE boot_id = ?1 AND event_id = ?2";
+
+const AUDIT_REOPEN: &str = "INSERT INTO action_audit (at_ns, action, alert_boot_id, \
+     alert_event_id, actor_kind, outcome, dry_run) \
+     VALUES (?1, 'alert.reopen', ?2, ?3, 'agent', 'ok', 0)";
 
 const GET_EVENTS: &str = "SELECT e.event FROM alert_events AS l JOIN events AS e \
      ON e.boot_id = l.boot_id AND e.event_id = l.event_id \
      WHERE l.alert_seq = ?1 ORDER BY l.position";
 
-const ACKNOWLEDGE: &str = "UPDATE alerts SET acked_at_ns = ?3, acked_by = ?4 \
+const ACKNOWLEDGE: &str = "UPDATE alerts SET acked_at_ns = ?3, acked_by = ?4, changed_seq = ?5 \
      WHERE boot_id = ?1 AND event_id = ?2 AND acked_at_ns IS NULL";
 
 const AUDIT_ACKNOWLEDGE: &str = "INSERT INTO action_audit (at_ns, action, alert_boot_id, \
@@ -159,6 +220,7 @@ struct AlertRow {
     last_seen: i64,
     acked_at: Option<i64>,
     acked_by: Option<String>,
+    changed: i64,
 }
 
 impl AlertRow {
@@ -170,6 +232,7 @@ impl AlertRow {
             last_seen: row.get(3)?,
             acked_at: row.get(4)?,
             acked_by: row.get(5)?,
+            changed: row.get(6)?,
         })
     }
 
@@ -188,6 +251,9 @@ impl AlertRow {
         };
         Ok(StoredAlert {
             seq: AlertSeq(u64::try_from(self.seq).map_err(|_| Error::Malformed("alerts.seq"))?),
+            changed: ChangeSeq(
+                u64::try_from(self.changed).map_err(|_| Error::Malformed("alerts.changed_seq"))?,
+            ),
             event,
             first_seen: WallTime::from_unix_nanos(u64_from_sql(self.first_seen)),
             last_seen: WallTime::from_unix_nanos(u64_from_sql(self.last_seen)),
@@ -215,6 +281,14 @@ fn process_columns(event: &Event) -> (Option<i64>, Option<i64>) {
     }
 }
 
+/// Takes the next change position, inside the caller's transaction: a
+/// rolled back write does not use it up.
+fn next_change(tx: &Transaction<'_>) -> Result<i64> {
+    Ok(tx
+        .prepare_cached(NEXT_CHANGE)?
+        .query_row([], |row| row.get(0))?)
+}
+
 fn alert_seq(tx: &Transaction<'_>, key: EventKey) -> Result<Option<i64>> {
     Ok(tx
         .prepare_cached(ALERT_EXISTS)?
@@ -237,8 +311,13 @@ impl Store {
     ///
     /// A second call with the key of a stored alert fails with
     /// [`Error::DuplicateAlert`] and changes nothing, so a retried call
-    /// cannot store an alert twice. Dedupe (P3.2.1) raises the count of an
-    /// existing alert through its own update, not through this call.
+    /// cannot store an alert twice. Dedupe raises the count of an existing
+    /// alert through [`update_alert`](Store::update_alert), not through
+    /// this call.
+    ///
+    /// First and last seen are the evidence's `first_seen` and
+    /// `last_seen`, each the event's `ts_wall` when absent. The alert
+    /// takes the next change position.
     pub fn store_alert(&mut self, alert: &Event, events: &[Event]) -> Result<AlertSeq> {
         let Some(payload) = alert.alert() else {
             return Err(Error::NotAnAlert);
@@ -257,7 +336,9 @@ impl Store {
         }
         let alert_json = encode_event(alert)?;
         let (pid, start) = process_columns(alert);
-        let seen = u64_to_sql(alert.ts_wall.as_unix_nanos());
+        let evidence = &payload.evidence;
+        let first_seen = u64_to_sql(evidence.first_seen.unwrap_or(alert.ts_wall).as_unix_nanos());
+        let last_seen = u64_to_sql(evidence.last_seen.unwrap_or(alert.ts_wall).as_unix_nanos());
 
         let tx = self
             .conn
@@ -265,6 +346,7 @@ impl Store {
         if alert_seq(&tx, key)?.is_some() {
             return Err(Error::DuplicateAlert(key));
         }
+        let changed = next_change(&tx)?;
         tx.prepare_cached(INSERT_ALERT)?.execute(params![
             &key.boot_id.as_bytes()[..],
             u64_to_sql(key.event_id.get()),
@@ -276,9 +358,10 @@ impl Store {
             i64::from(payload.count.get()),
             pid,
             start,
-            seen,
-            seen,
+            first_seen,
+            last_seen,
             alert_json,
+            changed,
         ])?;
         let seq = tx.last_insert_rowid();
         for (event, event_key, position, json) in rows {
@@ -325,6 +408,102 @@ impl Store {
         rows.map(|row| row?.decode()).collect()
     }
 
+    /// Lists alerts whose latest change is after `after` (all alerts
+    /// without it), oldest change first, at most `limit` (lowered to
+    /// [`ALERT_PAGE_MAX`]).
+    ///
+    /// For clients catching up: pass the largest [`ChangeSeq`] already
+    /// seen and page until a page is empty. An alert appears once, at its
+    /// latest change, with its current count, last seen and
+    /// acknowledgement; a client that has it already replaces its copy by
+    /// alert key.
+    pub fn list_alert_changes(
+        &self,
+        after: Option<ChangeSeq>,
+        limit: usize,
+    ) -> Result<Vec<StoredAlert>> {
+        let limit = limit.min(ALERT_PAGE_MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).map_err(|_| Error::Encode)?;
+        let mut stmt = self.conn.prepare_cached(LIST_CHANGES)?;
+        let rows = stmt.query_map(
+            params![after.map_or(i64::MIN, ChangeSeq::to_sql), limit],
+            AlertRow::read,
+        )?;
+        rows.map(|row| row?.decode()).collect()
+    }
+
+    /// Records repeats of a stored alert (dedupe): sets its count and last
+    /// seen in the stored event and in the columns, in one transaction, and
+    /// gives it the next change position.
+    ///
+    /// Applied only if `count` is above the stored count; otherwise nothing
+    /// changes and the result is `None`, so an update that is retried or
+    /// arrives after a newer one is harmless. An acknowledged alert becomes
+    /// unacknowledged again (a repeat after an acknowledgement is new
+    /// activity) and an `alert.reopen` record by the agent at `last_seen`
+    /// goes to the action audit; the acknowledgement stays in the audit.
+    /// [`Error::NotFound`] if no alert has this key.
+    pub fn update_alert(
+        &mut self,
+        key: EventKey,
+        count: NonZeroU32,
+        last_seen: WallTime,
+    ) -> Result<Option<AlertChange>> {
+        let boot = &key.boot_id.as_bytes()[..];
+        let id = u64_to_sql(key.event_id.get());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, i64, Option<i64>, String)> = tx
+            .prepare_cached(GET_FOR_UPDATE)?
+            .query_row(params![boot, id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let Some((stored, first_seen, acked_at, json)) = row else {
+            return Err(Error::NotFound(key));
+        };
+        if i64::from(count.get()) <= stored {
+            return Ok(None);
+        }
+        let mut event = decode_event(&json, "alerts.event")?;
+        let EventPayload::AlertRaise(alert) = &mut event.payload else {
+            return Err(Error::Malformed("alerts.event"));
+        };
+        alert.count = count;
+        let evidence = &mut alert.evidence;
+        evidence
+            .first_seen
+            .get_or_insert(WallTime::from_unix_nanos(u64_from_sql(first_seen)));
+        evidence.last_seen = Some(last_seen);
+        let json = encode_event(&event)?;
+        let changed = next_change(&tx)?;
+        let last_seen = u64_to_sql(last_seen.as_unix_nanos());
+        tx.prepare_cached(UPDATE_ALERT)?.execute(params![
+            boot,
+            id,
+            i64::from(count.get()),
+            last_seen,
+            json,
+            changed,
+        ])?;
+        let reopened = acked_at.is_some();
+        if reopened {
+            tx.prepare_cached(AUDIT_REOPEN)?
+                .execute(params![last_seen, boot, id])?;
+        }
+        tx.commit()?;
+        Ok(Some(AlertChange {
+            changed: ChangeSeq(
+                u64::try_from(changed).map_err(|_| Error::Malformed("alerts.changed_seq"))?,
+            ),
+            reopened,
+        }))
+    }
+
     /// One alert with the cited events the store holds, or `None` if no
     /// alert has this key.
     pub fn get_alert(&self, key: EventKey) -> Result<Option<AlertDetail>> {
@@ -357,6 +536,7 @@ impl Store {
     /// Idempotent: returns `true` if this call acknowledged the alert and
     /// `false` if it already was, in which case nothing changes and no audit
     /// record is written. [`Error::NotFound`] if no alert has this key.
+    /// Acknowledging gives the alert the next change position.
     pub fn acknowledge_alert(&mut self, key: EventKey, by: &User, at: WallTime) -> Result<bool> {
         let by = serde_json::to_string(by).map_err(|_| Error::Encode)?;
         let boot = &key.boot_id.as_bytes()[..];
@@ -365,9 +545,10 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let position = next_change(&tx)?;
         let changed = tx
             .prepare_cached(ACKNOWLEDGE)?
-            .execute(params![boot, id, at, by])?;
+            .execute(params![boot, id, at, by, position])?;
         if changed == 0 {
             return match alert_seq(&tx, key)? {
                 Some(_) => Ok(false),

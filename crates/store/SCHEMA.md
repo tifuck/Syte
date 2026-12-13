@@ -1,7 +1,7 @@
 # Store schema
 
-The tables of `store.db`, as migration 1 (`migrations/0001_initial.sql`)
-creates them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
+The tables of `store.db`, as migrations 1 (`migrations/0001_initial.sql`)
+and 2 (`migrations/0002_alert_changes.sql`, P3.2.1) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
 compares this file with the database: every table, column (name, order,
 type) and explicit index listed here must exist, and nothing else. A new
 migration updates this file in the same commit.
@@ -44,18 +44,37 @@ stay until acknowledged and then until retention (P5.3.3) removes them.
 - `pid` INTEGER: pid of the alert's process; NULL when the event has none.
 - `proc_start_ns` INTEGER: start time of that process (u64); NULL with
   `pid`. With `pid` the process key, for dedupe lookups (P3.2.1).
-- `first_seen_ns` INTEGER: first match (u64, wall clock).
-- `last_seen_ns` INTEGER: last match (u64, wall clock).
+- `first_seen_ns` INTEGER: first match (u64, wall clock): the alert
+  evidence's `first_seen`, else the event's `ts_wall`.
+- `last_seen_ns` INTEGER: last match (u64, wall clock): the evidence's
+  `last_seen`, else the event's `ts_wall`; a dedupe update moves it.
 - `acked_at_ns` INTEGER: when acknowledged (u64); NULL while open.
 - `acked_by` TEXT: who acknowledged (json, `User`); NULL with
   `acked_at_ns`.
 - `event` TEXT: the full `alert.raise` event (json): payload, envelope and
   process reference. The source of truth; the other columns are copies for
-  queries.
+  queries. A dedupe update rewrites its count and last seen in the same
+  statement as the columns.
+- `changed_seq` INTEGER: position of the alert's latest change (insert,
+  dedupe update, acknowledgement), from `alert_change_counter`; unique,
+  never reused. Migration 2 set it to `seq` for existing rows.
+- Index `alerts_by_change` on `(changed_seq)`, unique: catching up by
+  change (`changed_seq > ?`, oldest first).
 
 Queries: list newest first (`seq` range, `ORDER BY seq DESC`) uses the
-primary key; get and acknowledge by key use the unique index on
-`(boot_id, event_id)`.
+primary key; list changes uses `alerts_by_change`; get, update and
+acknowledge by key use the unique index on `(boot_id, event_id)`.
+
+## `alert_change_counter`
+
+One row: the last change position handed out. A row of its own, not
+`max(alerts.changed_seq)`, so deleting the most recently changed alert
+cannot make a position repeat. Migration 2 started it at the highest
+`alerts.seq` ever assigned.
+
+- `id` INTEGER, primary key: always 1.
+- `last_seq` INTEGER: the last position taken; each alert write adds 1
+  in its own transaction.
 
 ## `events`
 
@@ -94,8 +113,9 @@ alert retention.
 
 - `seq` INTEGER, primary key, `AUTOINCREMENT`: record order.
 - `at_ns` INTEGER: when (u64, wall clock).
-- `action` TEXT: what, a dotted name. Used today: `alert.acknowledge`.
-  P4.1.3 adds the response actions.
+- `action` TEXT: what, a dotted name. Used today: `alert.acknowledge`
+  (by an operator) and `alert.reopen` (by the agent, when a dedupe update
+  reaches an acknowledged alert). P4.1.3 adds the response actions.
 - `alert_boot_id` BLOB: why: the alert's boot id; NULL for an action no
   alert caused.
 - `alert_event_id` INTEGER: the alert's event id (u64); NULL with
