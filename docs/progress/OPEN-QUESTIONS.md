@@ -7,6 +7,18 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q22 Rule modes and pack versions.** Raised 2026-12-13 (P3.5.6,
+  `docs/architecture/PACKS.md`, RULES.md 9.3). Implemented with these
+  defaults; confirm or change:
+  1. A local override that names a mode wins over the global mode, so a
+     global `off` does not switch off a rule with such an override, and an
+     `experimental` rule with an override `protect` runs in `protect`.
+     The alternative: the global mode is an upper bound for every rule.
+  2. Every change to the pack inventory raises the pack `version` in the
+     same commit. Parallel content tasks will then conflict on that line
+     (resolved by taking the higher number plus one). The alternative: raise
+     the version only at release.
+
 - **Q21 Alert model choices.** Raised 2026-12-13 (P3.2.1). Implemented with
   these defaults; confirm or change:
   1. Dedupe window: 10 minutes, fixed from the first match, one constant for
