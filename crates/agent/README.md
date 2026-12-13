@@ -13,8 +13,10 @@ Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
 configuration reload (P1.4.6). No sensor is wired yet: the agent runs the
 pipeline idle until P1.3.1 registers the process sensor in
-`daemon::sensors`. The alert requests answer "not available yet" until
-P1.6.1.
+`daemon::sensors`. The alert requests answer `unavailable` ("not
+available yet") until P1.6.1. Every accepted `events.tail` starts with a
+`subscribed` line that names the first event id the stream may carry;
+a connection over the limit gets `busy` without an id (P1.2.6).
 Design: docs/architecture/OVERVIEW.md (process and thread model, local
 IPC, pipeline and efficiency rules), ADR-0020 (I/O model). Each module's
 docs state its rules.
@@ -37,8 +39,8 @@ A library plus a thin binary, so the pipeline is unit-tested:
 - `logger`: one line per record with sd-daemon priority prefixes.
 - `control`: the control socket: `socket` (file, mode, stale socket),
   `access` (peer credentials, roles, group database), `tap`
-  (`events.tail` fan-out, subscriber buffers), `server` (the `control`
-  thread, requests, `status`, limits).
+  (`events.tail` fan-out, subscriber buffers, where a subscription
+  starts), `server` (the `control` thread, requests, `status`, limits).
 - `service`: systemd integration: `notify` (the `sd_notify` protocol)
   and `watchdog` (liveness check and keep-alives).
 - `daemon`: command line, signals, exit codes.
