@@ -486,6 +486,7 @@ fixed:
   operator errors. A fix needs the override check before the file is
   accepted, which depends on rules of later files: a design change, not a
   minimal fix. Proposed as a task.
+  Update 2026-12-13: fixed in P3.1.7 (local files checked in passes).
 - `R014` for a duplicate local id is placed at the rule's document start
   (line 1, column 1), not at its `id` key; 11.1 asks for a line and
   column, which this satisfies, but the `id` key would be more useful.
