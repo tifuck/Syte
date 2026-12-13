@@ -18,6 +18,13 @@
 //! - [`AlertOutcome::Suppressed`]: an allowlist entry exempts the match;
 //!   nothing is stored or sent.
 //!
+//! Then incidents (INCIDENTS.md section 6): after an alert is stored, pass
+//! the stamped event to [`Incidents::raised`]; after an update is applied,
+//! pass it to [`Incidents::repeated`]; store the changes either returns.
+//!
+//! [`Incidents::raised`]: crate::incident::Incidents::raised
+//! [`Incidents::repeated`]: crate::incident::Incidents::repeated
+//!
 //! Every match is checked against the allowlist set with
 //! [`Alerter::set_allowlist`] before dedupe (ALLOWLISTS.md section 5): a
 //! suppressed match takes no dedupe entry and updates no stored alert, so
