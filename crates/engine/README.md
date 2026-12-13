@@ -2,7 +2,7 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
 Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md
 
 ## Rule parser (`src/rules/`)
@@ -49,6 +49,41 @@ with RULES.md.
 - `regex` 1.13 (byte API, Unicode on), `regex-syntax` 0.8 (end-anchor
   analysis, 5.9) and `regex-automata` 0.4 (compiled NFA size for the
   totals), all MIT OR Apache-2.0 and one family.
+
+## Alerts (`src/alert/`)
+
+How a match becomes an `alert.raise` event (DETECTION.md, alert model;
+RULES.md section 8), and how repeats merge into it. Pure: no clock, no
+I/O, no lookups; no dependency on the store.
+
+- Builders: `build_rule_alert(&RuleMatch)` for a behavior rule match
+  (`Matched::Single`, `Sequence` or `Threshold` with the cited events,
+  the rule, the override's severity and a `Context` of facts the caller
+  resolved: lineage chain, target process, account name, digests);
+  `build_known_bad_alert(&KnownBad)` for an IOC hash match (rule id
+  `ioc:<list id>`); `build_agent_alert(AgentAlert, ..)` for health alerts
+  (`agent:queue-loss`). Each returns a `SensorEvent` the pipeline stamps.
+- `Alerter`: the builders behind a bounded dedupe table (`Deduper`):
+  key = rule id, process key, object (RULES.md 8.3); window 10 minutes
+  fixed from the first match; at most 1024 keys, expired first evicted, a
+  full table raises full alerts and counts them. Returns `Raise` (stamp,
+  `bind` the ticket to the stamped key, store), `Update` (apply to the
+  stored alert) or `Merged` (`bind` returns the update). `forget` after a
+  failed store; `abandon` if the alert was never emitted. Counters:
+  raised, merged, evicted, table full.
+- What callers pass: the evaluator (P3.1.3, P3.1.4) a `RuleMatch` with
+  the effective override severity, the step or group events it still
+  holds (`Cited::Event`) or their keys (`Cited::Key`), a threshold's
+  `by` values as `key_part`s and the lineage from its process tree; the
+  scanner (P3.3.3) a `KnownBad`; the agent (P1.6.1) wires `Raise`,
+  `Update` and `Merged` to the store and raises `AgentAlert::QueueLoss`
+  from `Queue::note_loss`.
+
+Files: `mod.rs` (`Alerter`, outcomes), `build.rs` (inputs and
+builders), `object.rs` (the dedupe object per kind), `dedupe.rs` (the
+table). Tests: `src/alert/tests.rs` (pinned wire forms, each object kind,
+window edges, bounds, identity) and `tests/alert_flow.rs` (stamping out
+of order, a failed store, a full table).
 
 ## IOC matching (`src/ioc/`)
 

@@ -5,7 +5,8 @@ and the schema for the FIM baseline, first-seen records, scan history,
 quarantine index and allowlists. The rolling event window stays in memory
 and is never stored.
 
-Status: schema (migration 1) and the alert API (P1.4.5). The typed APIs
+Status: schema (migrations 1 and 2) and the alert API (P1.4.5), with
+dedupe updates and catch-up by change (P3.2.1). The typed APIs
 for the other tables come with their tasks: FIM baseline P3.4.1,
 first-seen P3.6.1, scan history P3.3.2 and P5.1.4, quarantine P4.2.2,
 allowlists P3.2.3, response actions in the audit P4.1.3. Retention and
@@ -95,12 +96,32 @@ grows with the database size (retention keeps that bounded, P5.3.3).
   be in the alert's `evidence.events`. Events are stored once each and
   linked; the first stored copy of an event is kept.
 - Storing a key twice is `Error::DuplicateAlert` and changes nothing.
-  Dedupe (P3.2.1) updates the existing alert through an API it adds.
+  First and last seen are the evidence's `first_seen` and `last_seen`,
+  else the event's `ts_wall`.
+- `update_alert(key, count, last_seen)` records dedupe repeats: count and
+  last seen in the stored event JSON and in the columns, in one
+  transaction. Applied only if `count` is above the stored count (a
+  retried or late update is a no-op, `Ok(None)`); `Error::NotFound` for
+  an unknown key. An acknowledged alert becomes unacknowledged again and
+  an `alert.reopen` record (actor `agent`) goes to `action_audit`.
+- Every alert write (store, update, acknowledge) takes the next
+  `ChangeSeq` from `alert_change_counter`: strictly increasing, never
+  reused, also after deletes and reopening. `list_alert_changes(after,
+  limit)` lists alerts whose latest change is after `after`, oldest
+  first: an updated alert appears once, at its new position, with its
+  current state.
+- Catch-up contract for P1.6.1: the `alerts.list` cursor is the
+  `ChangeSeq` of the last item sent; `alerts.list` after a cursor is
+  `list_alert_changes(after)`; `alerts.tail` sends every alert write as an
+  `alert` item with its new cursor, so a client replaces its copy by alert
+  key and never misses a count update. A client that got `lost` lists
+  again from its last cursor.
 - "Process tree" today is the alert's `evidence.processes`, the bounded
   chain from the session leader down, kept inside the alert's JSON.
 - `list_alerts` returns newest first by `AlertSeq`, the store order (never
   reused), with `after` and `before` cursors, an acknowledged filter, a
-  minimum severity and a page of at most `ALERT_PAGE_MAX` (500).
+  minimum severity and a page of at most `ALERT_PAGE_MAX` (500). It finds
+  new alerts, not updates of older ones.
 - `acknowledge_alert` is idempotent: the first call sets who and when and
   writes one `alert.acknowledge` record to `action_audit`; later calls
   change nothing.

@@ -188,7 +188,8 @@ pub use line::{
     encode_event_line,
 };
 pub use payload::{
-    Alert, Category, Confidence, Evidence, FileEvidence, ProcessEvidence, Severity, TechniqueId,
+    Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,
+    Severity, TechniqueId,
 };
 pub use payload::{
     AuthEvent, AuthService, BpfLoad, Capabilities, Connection, Container, CredChange, Credentials,

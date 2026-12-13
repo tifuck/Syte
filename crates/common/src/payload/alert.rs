@@ -9,11 +9,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::limits::{
-    ALERT_ATTACK_MAX, ALERT_CONNECTIONS_MAX, ALERT_EVENTS_MAX, ALERT_FILES_MAX, ALERT_PROCESSES_MAX,
+    ALERT_ATTACK_MAX, ALERT_CONNECTIONS_MAX, ALERT_EVENTS_MAX, ALERT_FILES_MAX,
+    ALERT_KEY_PARTS_MAX, ALERT_PROCESSES_MAX,
 };
 use crate::{
-    Argv, BinaryProvenance, Connection, EventKey, FileId, List, NameText, ParseError, PathText,
-    ProcessKey, ProcessSnapshot, Sha256, TitleText, User, wire,
+    Argv, BinaryProvenance, Connection, EventKey, FileId, Ident, List, NameText, ParseError,
+    PathText, ProcessKey, ProcessSnapshot, Sha256, TitleText, User, WallTime, wire,
 };
 
 closed_enum! {
@@ -197,13 +198,19 @@ pub struct Alert {
 
 /// What an alert cites (DETECTION.md, alert model: event ids, the process
 /// tree from the session leader down, user and login origin, files,
-/// connections). Every list is bounded; binary provenance is on each
-/// process.
+/// connections), plus what dedupe keeps current: when the alert first and
+/// last matched and the key repeats merge on (RULES.md 8.3). Every list is
+/// bounded; binary provenance is on each process.
 ///
 /// Wire form: `{"events":[<EventKey>,...],"processes":[...],"user":<User>,
-/// "login_ip":"<ip>","files":[...],"connections":[<Connection>,...]}`.
-/// Lists are always written and a missing list decodes as empty; `user` and
-/// `login_ip` are omitted when not known.
+/// "login_ip":"<ip>","files":[...],"connections":[<Connection>,...],
+/// "target":<ProcessEvidence>,"first_seen":"<ns>","last_seen":"<ns>",
+/// "dedupe":<DedupeKey>}`. Lists are always written and a missing list
+/// decodes as empty; the other fields are omitted when not known. The last
+/// four were added after the first release of this form (P3.2.1): a reader
+/// that ignores unknown fields reads the rest unchanged, and an alert
+/// written without `first_seen` and `last_seen` first and last matched
+/// at its event's `ts_wall`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     /// The events that matched, in order.
@@ -225,6 +232,23 @@ pub struct Evidence {
     /// Connections involved.
     #[serde(default)]
     pub connections: List<Connection, ALERT_CONNECTIONS_MAX>,
+    /// The second process of the alert's event, when it has one: the
+    /// target of `process.ptrace` or `process.vm_write`, the child of
+    /// `process.fork`, the target of `file.sensitive_read`. Not part of
+    /// `processes`, which is the chain of the acting process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Box<ProcessEvidence>>,
+    /// When the alert first matched (wall clock). `None` in alerts written
+    /// before dedupe existed: their event's `ts_wall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen: Option<WallTime>,
+    /// When the alert last matched (wall clock); dedupe moves it with each
+    /// repeat. `None` as for `first_seen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<WallTime>,
+    /// The key repeats of this alert merge on, besides the rule id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe: Option<Box<DedupeKey>>,
 }
 
 /// One process in an alert's evidence: its key, its snapshot, its command
@@ -266,6 +290,47 @@ pub struct FileEvidence {
     /// The content hash, when one was computed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Sha256>,
+}
+
+/// The dedupe key of an alert besides its rule id (RULES.md 8.3): repeats
+/// of the same rule with an equal key inside the dedupe window are one
+/// alert with a count. It also tells a reader what the alert is about.
+///
+/// `process` is the acting process for single-event and sequence matches
+/// and `None` where the process is not part of the key (threshold
+/// matches, alerts without a process). `object` holds the parts of the
+/// object RULES.md 8.3 names for the event's kind, or a threshold's `by`
+/// values; an absent part is left out, so it may be empty.
+///
+/// Wire form: `{"process":<ProcessKey>,"object":[<KeyPart>,...]}`;
+/// `process` omitted when `None`, `object` always written and empty when
+/// missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DedupeKey {
+    /// The acting process, when it is part of the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessKey>,
+    /// The object, at most [`ALERT_KEY_PARTS_MAX`] parts.
+    #[serde(default)]
+    pub object: List<KeyPart, ALERT_KEY_PARTS_MAX>,
+}
+
+/// One part of a dedupe object: a field name of RULES.md section 4 and the
+/// field's value as text.
+///
+/// The value is the field's wire form without JSON quoting: decimal
+/// integers, ports and user ids, a file id as `<volume>:<object>`, an IP
+/// address in its text form, an enum name, a process key as
+/// `<pid>@<start_ns>`, and text values with their exact bytes. Keys compare
+/// by these bytes, so every producer must use this form.
+///
+/// Wire form: `{"field":"file.id","value":<Text>}`, both required.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KeyPart {
+    /// The field, for example `net.remote.ip`.
+    pub field: Ident,
+    /// Its value.
+    pub value: PathText,
 }
 
 #[cfg(test)]
@@ -430,8 +495,129 @@ pub(crate) mod tests {
                     local: None,
                     remote: Some("203.0.113.9:80".parse().unwrap()),
                 }]),
+                target: None,
+                first_seen: None,
+                last_seen: None,
+                dedupe: None,
             },
         }
+    }
+
+    fn dedupe_sample() -> DedupeKey {
+        DedupeKey {
+            process: Some(ProcessKey::new(10, 11)),
+            object: List::from_items([
+                KeyPart {
+                    field: Ident::new("net.remote.ip").unwrap(),
+                    value: PathText::from("203.0.113.9"),
+                },
+                KeyPart {
+                    field: Ident::new("net.remote.port").unwrap(),
+                    value: PathText::from("80"),
+                },
+            ]),
+        }
+    }
+
+    #[test]
+    fn evidence_additions_have_the_pinned_wire_form() {
+        let mut alert = sample();
+        alert.count = NonZeroU32::new(7).unwrap();
+        alert.evidence.target = Some(Box::new(ProcessEvidence {
+            key: ProcessKey::new(20, 21),
+            snapshot: None,
+            argv: None,
+            provenance: None,
+        }));
+        alert.evidence.first_seen = Some(WallTime::from_unix_nanos(1_000));
+        alert.evidence.last_seen = Some(WallTime::from_unix_nanos(u64::MAX));
+        alert.evidence.dedupe = Some(Box::new(dedupe_sample()));
+        let old = serde_json::to_string(&sample()).unwrap();
+        let tail = concat!(
+            r#","target":{"key":{"pid":20,"start_ns":"21"}},"#,
+            r#""first_seen":"1000","last_seen":"18446744073709551615","#,
+            r#""dedupe":{"process":{"pid":10,"start_ns":"11"},"object":["#,
+            r#"{"field":"net.remote.ip","value":"203.0.113.9"},"#,
+            r#"{"field":"net.remote.port","value":"80"}]}}}"#
+        );
+        let json = old
+            .replace(r#""count":1"#, r#""count":7"#)
+            .strip_suffix("}}")
+            .unwrap()
+            .to_owned()
+            + tail;
+        assert_eq!(serde_json::to_string(&alert).unwrap(), json);
+        assert_eq!(serde_json::from_str::<Alert>(&json).unwrap(), alert);
+
+        // The form written before the additions decodes with none of them,
+        // and a reader that does not know them still reads the rest.
+        let back: Alert = serde_json::from_str(&old).unwrap();
+        assert_eq!(back, sample());
+        assert_eq!(
+            (back.evidence.target, back.evidence.first_seen),
+            (None, None)
+        );
+        assert_eq!(
+            (back.evidence.last_seen, back.evidence.dedupe),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_dedupe_key_without_process_or_object_is_explicit() {
+        let empty = DedupeKey::default();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), r#"{"object":[]}"#);
+        assert_eq!(serde_json::from_str::<DedupeKey>("{}").unwrap(), empty);
+        assert_ne!(empty, dedupe_sample());
+        let mut other_port = dedupe_sample();
+        other_port.object = List::from_items([dedupe_sample().object.items()[0].clone()]);
+        assert_ne!(
+            other_port,
+            dedupe_sample(),
+            "an absent part is a different key"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_evidence_additions() {
+        let mut alert = sample();
+        alert.evidence.first_seen = Some(WallTime::from_unix_nanos(5));
+        alert.evidence.dedupe = Some(Box::new(dedupe_sample()));
+        let good = serde_json::to_string(&alert).unwrap();
+        assert!(serde_json::from_str::<Alert>(&good).is_ok());
+        for bad in [
+            good.replace(r#""first_seen":"5""#, r#""first_seen":5"#),
+            good.replace(r#""first_seen":"5""#, r#""first_seen":"-5""#),
+            good.replace(r#""field":"net.remote.ip""#, r#""field":"Net.Remote""#),
+            good.replace(r#""field":"net.remote.ip""#, r#""field":"""#),
+            good.replace(r#""field":"net.remote.ip","#, ""),
+            good.replace(r#","value":"80""#, ""),
+            good.replace(r#""value":"80""#, r#""value":80"#),
+            good.replace(
+                r#""process":{"pid":10,"start_ns":"11"},"#,
+                r#""process":7,"#,
+            ),
+            good.replace(r#""dedupe":{"#, r#""dedupe":"x","y":{"#),
+        ] {
+            assert!(serde_json::from_str::<Alert>(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dedupe_objects_are_bounded() {
+        let part = KeyPart {
+            field: Ident::new("auth.source").unwrap(),
+            value: PathText::from("192.0.2.1"),
+        };
+        let key = DedupeKey {
+            process: None,
+            object: List::from_items(vec![part; ALERT_KEY_PARTS_MAX + 1]),
+        };
+        assert_eq!(key.object.items().len(), ALERT_KEY_PARTS_MAX);
+        assert!(key.object.is_truncated());
+        let json = serde_json::to_string(&key).unwrap();
+        assert!(json.starts_with(r#"{"object":{"items":["#), "{json}");
+        assert_eq!(serde_json::from_str::<DedupeKey>(&json).unwrap(), key);
     }
 
     #[test]
@@ -553,6 +739,16 @@ pub(crate) mod tests {
         }));
         alert.evidence.connections =
             List::from_items(vec![alert.evidence.connections.items()[0].clone(); 99]);
+        alert.evidence.target = Some(Box::new(alert.evidence.processes.items()[0].clone()));
+        alert.evidence.first_seen = Some(WallTime::from_unix_nanos(u64::MAX));
+        alert.evidence.last_seen = Some(WallTime::from_unix_nanos(u64::MAX));
+        alert.evidence.dedupe = Some(Box::new(DedupeKey {
+            process: Some(ProcessKey::new(u32::MAX, u64::MAX)),
+            object: List::from_items((0..99).map(|_| KeyPart {
+                field: Ident::new(&"a".repeat(crate::limits::OTHER_NAME_MAX_BYTES)).unwrap(),
+                value: bad_text::<PATH_MAX_BYTES>(),
+            })),
+        }));
         (alert, snapshot)
     }
 

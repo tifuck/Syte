@@ -33,7 +33,10 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-pub use alerts::{ALERT_PAGE_MAX, Acknowledgement, AlertDetail, AlertQuery, AlertSeq, StoredAlert};
+pub use alerts::{
+    ALERT_PAGE_MAX, Acknowledgement, AlertChange, AlertDetail, AlertQuery, AlertSeq, ChangeSeq,
+    StoredAlert,
+};
 pub use error::{Error, Result};
 
 /// The local store: one connection to the database in the state directory.

@@ -33,7 +33,10 @@ use crate::{Error, Result};
 pub(crate) const APPLICATION_ID: i32 = 0x616d_7374;
 
 /// The migrations, oldest first. Append-only.
-pub(crate) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_alert_changes.sql"),
+];
 
 /// The schema version of the database. Refuses a file that is not a store
 /// database and one newer than `known` migrations. Only reads.
@@ -191,6 +194,212 @@ mod tests {
         assert_eq!(pragma(&dir, "user_version"), 0);
         assert_eq!(pragma(&dir, "application_id"), 0);
         assert!(tables(&dir).is_empty());
+    }
+
+    mod real {
+        use std::num::NonZeroU32;
+
+        use antimalware_common::{
+            Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence,
+            HostId, List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User,
+            WallTime,
+        };
+
+        use super::*;
+        use crate::sql::u64_to_sql;
+        use crate::{ChangeSeq, Store};
+
+        const BOOT: BootId = BootId::from_bytes([5; 16]);
+
+        fn key(id: u64) -> EventKey {
+            EventKey {
+                boot_id: BOOT,
+                event_id: EventId::new(id),
+            }
+        }
+
+        fn alert(id: u64) -> Event {
+            Event {
+                event_id: EventId::new(id),
+                boot_id: BOOT,
+                host_id: HostId::from_bytes([6; 16]),
+                ts_mono_ns: MonoTime::from_nanos(id),
+                ts_wall: WallTime::from_unix_nanos(100 + id),
+                proc: Some(ProcessRef::new(ProcessKey::new(1, id))),
+                payload: EventPayload::AlertRaise(Alert {
+                    rule_id: NameText::from("LNX-TEST-0001"),
+                    title: TitleText::from("t"),
+                    category: Category::Behavior,
+                    severity: Severity::Low,
+                    confidence: Confidence::Low,
+                    attack: List::new(),
+                    count: NonZeroU32::MIN,
+                    evidence: Evidence::default(),
+                }),
+            }
+        }
+
+        /// Writes an alert row as the version 1 store did.
+        fn insert_v1(dir: &Path, id: u64) {
+            let json = serde_json::to_string(&alert(id)).unwrap();
+            let seen = u64_to_sql(100 + id);
+            raw(dir)
+                .execute(
+                    "INSERT INTO alerts (boot_id, event_id, rule_id, title, category, severity, \
+                     confidence, count, pid, proc_start_ns, first_seen_ns, last_seen_ns, event) \
+                     VALUES (?1, ?2, CAST('LNX-TEST-0001' AS BLOB), CAST('t' AS BLOB), 'behavior', 1, 0, 1, 1, ?3, ?4, ?4, ?5)",
+                    rusqlite::params![
+                        &BOOT.as_bytes()[..],
+                        u64_to_sql(id),
+                        u64_to_sql(id),
+                        seen,
+                        json
+                    ],
+                )
+                .unwrap();
+        }
+
+        /// A version 1 database made by the real migration 1, with alerts
+        /// 1 and 2 and a deleted alert 3.
+        fn version_1(dir: &Path) {
+            drop(Store::open_with(dir, &MIGRATIONS[..1]).unwrap());
+            for id in 1..=3 {
+                insert_v1(dir, id);
+            }
+            raw(dir)
+                .execute("DELETE FROM alerts WHERE event_id = ?1", [u64_to_sql(3)])
+                .unwrap();
+            assert_eq!(pragma(dir, "user_version"), 1);
+        }
+
+        fn counter(dir: &Path) -> i64 {
+            raw(dir)
+                .query_row("SELECT last_seq FROM alert_change_counter", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        }
+
+        fn columns(dir: &Path) -> Vec<String> {
+            let conn = raw(dir);
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info('alerts') ORDER BY cid")
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|name| name.unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn a_version_1_database_with_alerts_migrates_to_2() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            version_1(&dir);
+            let mut store = Store::open(&dir).unwrap();
+            assert_eq!(pragma(&dir, "user_version"), 2);
+            assert_eq!(counter(&dir), 3, "above the deleted alert's seq");
+
+            let listed = store.list_alert_changes(None, 10).unwrap();
+            let rows: Vec<(u64, u64, u64)> = listed
+                .iter()
+                .map(|a| (a.seq.get(), a.changed.get(), a.event.event_id.get()))
+                .collect();
+            assert_eq!(
+                rows,
+                [(1, 1, 1), (2, 2, 2)],
+                "changed_seq backfilled from seq"
+            );
+            for (stored, id) in listed.iter().zip(1..) {
+                assert_eq!(stored.event, alert(id));
+                assert_eq!(stored.first_seen, WallTime::from_unix_nanos(100 + id));
+                assert_eq!(stored.last_seen, WallTime::from_unix_nanos(100 + id));
+            }
+
+            // New writes continue above every old position.
+            store.store_alert(&alert(4), &[]).unwrap();
+            let new = store.get_alert(key(4)).unwrap().unwrap().alert;
+            assert_eq!((new.seq.get(), new.changed.get()), (4, 4));
+            let change = store
+                .update_alert(
+                    key(1),
+                    NonZeroU32::new(2).unwrap(),
+                    WallTime::from_unix_nanos(500),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(change.changed, ChangeSeq::new(5));
+            let by = User {
+                id: None,
+                name: Some(NameText::from("root")),
+            };
+            assert!(
+                store
+                    .acknowledge_alert(key(2), &by, WallTime::from_unix_nanos(600))
+                    .unwrap()
+            );
+            assert_eq!(
+                store.get_alert(key(2)).unwrap().unwrap().alert.changed,
+                ChangeSeq::new(6)
+            );
+            drop(store);
+
+            // Reopening applies nothing.
+            drop(Store::open(&dir).unwrap());
+            assert_eq!(pragma(&dir, "user_version"), 2);
+            assert_eq!(counter(&dir), 6);
+        }
+
+        #[test]
+        fn an_empty_version_1_database_starts_changes_at_1() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            drop(Store::open_with(&dir, &MIGRATIONS[..1]).unwrap());
+            let mut store = Store::open(&dir).unwrap();
+            assert_eq!(counter(&dir), 0);
+            store.store_alert(&alert(1), &[]).unwrap();
+            assert_eq!(
+                store.get_alert(key(1)).unwrap().unwrap().alert.changed,
+                ChangeSeq::new(1)
+            );
+        }
+
+        #[test]
+        fn a_version_3_database_is_refused_and_not_modified() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            let future = [
+                MIGRATIONS[0],
+                MIGRATIONS[1],
+                "CREATE TABLE t3 (x INTEGER) STRICT;",
+            ];
+            drop(Store::open_with(&dir, &future).unwrap());
+            let before = fs::read(dir.join("store.db")).unwrap();
+            let err = Store::open(&dir).unwrap_err();
+            assert!(matches!(err, Error::TooNew { found: 3, known: 2 }), "{err}");
+            assert_eq!(fs::read(dir.join("store.db")).unwrap(), before);
+        }
+
+        #[test]
+        fn an_interrupted_migration_2_leaves_version_1_intact() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            version_1(&dir);
+            let failing = format!("{}\nINSERT INTO missing VALUES (1);", MIGRATIONS[1]);
+            let err = Store::open_with(&dir, &[MIGRATIONS[0], failing.as_str()]).unwrap_err();
+            assert!(matches!(err, Error::Migration { version: 2, .. }), "{err}");
+            assert_eq!(pragma(&dir, "user_version"), 1);
+            assert!(!columns(&dir).contains(&"changed_seq".to_owned()));
+            assert!(!tables(&dir).contains(&"alert_change_counter".to_owned()));
+            let alerts: i64 = raw(&dir)
+                .query_row("SELECT count(*) FROM alerts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(alerts, 2);
+            // The real migration still applies afterwards.
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(pragma(&dir, "user_version"), 2);
+            assert_eq!(store.list_alert_changes(None, 10).unwrap().len(), 2);
+        }
     }
 
     #[test]

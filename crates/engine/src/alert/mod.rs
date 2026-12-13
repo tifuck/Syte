@@ -1,0 +1,164 @@
+//! The alert model (DETECTION.md, alert model; RULES.md section 8): how a
+//! match becomes an `alert.raise` event, and how repeats merge into it.
+//!
+//! The engine builds and deduplicates alerts and knows nothing about
+//! storage; the store (`antimalware-store`) persists them and knows
+//! nothing about rules. The agent (P1.6.1) connects the two from the
+//! [`AlertOutcome`] of each match:
+//!
+//! - [`AlertOutcome::Raise`]: stamp the event with the pipeline's
+//!   `EventStamper`, then at once [`Alerter::bind`] the ticket to the
+//!   stamped key (or [`Alerter::abandon`] it if the event could not be
+//!   stamped). Store the alert with the cited events still held
+//!   (`Store::store_alert`); if `bind` returned an update, apply it after
+//!   the alert is stored.
+//! - [`AlertOutcome::Update`]: apply it to the stored alert
+//!   (`Store::update_alert`).
+//! - [`AlertOutcome::Merged`]: nothing yet; `bind` returns the update.
+//!
+//! If storing or updating fails for an alert, the caller calls
+//! [`Alerter::forget`] with its key, so the next match raises a full alert.
+//! Updates are applied in the order they were produced; the store ignores
+//! one that would not raise the count, so a retried or late update is
+//! harmless.
+//!
+//! Builders are pure: no clock reads, no I/O, no lookups. Times come from
+//! the triggering event; process facts the event lacks come from the
+//! caller ([`Context`]). The dedupe rules (window, repeats, bounds) are in
+//! the docs of [`Deduper`].
+
+mod build;
+mod dedupe;
+mod object;
+
+use antimalware_common::{DedupeKey, EventKey, MonoTime, NameText, SensorEvent, WallTime};
+
+pub use build::{
+    AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad, Matched, RuleMatch,
+    Trigger, build_agent_alert, build_known_bad_alert, build_rule_alert,
+};
+pub use dedupe::{
+    Admission, AlertUpdate, DEDUPE_ENTRIES_MAX, DEDUPE_WINDOW, DedupeCounters, Deduper, Ticket,
+};
+pub use object::key_part;
+
+/// What the caller does with a match (module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertOutcome {
+    /// A new alert.
+    Raise(Box<Raise>),
+    /// A repeat of a stored alert.
+    Update(AlertUpdate),
+    /// A repeat of an alert raised but not bound yet.
+    Merged,
+}
+
+/// A new alert to emit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raise {
+    /// The `alert.raise` event, to stamp and store.
+    pub event: SensorEvent,
+    /// For [`Alerter::bind`] after stamping; `None` when the dedupe table
+    /// was full (the alert stands alone and nothing merges into it).
+    pub ticket: Option<Ticket>,
+}
+
+/// Builds alerts and merges their repeats: the [`Deduper`] plus the
+/// builders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Alerter {
+    dedupe: Deduper,
+}
+
+impl Alerter {
+    /// An alerter with an empty dedupe table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An alerter whose table holds at most `capacity` entries (tests).
+    #[cfg(test)]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            dedupe: Deduper::with_capacity(capacity),
+        }
+    }
+
+    /// A behavior rule matched.
+    pub fn rule_match(&mut self, m: &RuleMatch<'_>) -> AlertOutcome {
+        let last = m.matched.last();
+        let (rule_id, key) = build::rule_key(m);
+        self.admit(rule_id, key, last.ts_mono_ns, last.ts_wall, || {
+            build_rule_alert(m)
+        })
+    }
+
+    /// A file matched a SHA-256 IOC list.
+    pub fn known_bad(&mut self, m: &KnownBad<'_>) -> AlertOutcome {
+        let (mono, wall) = match m.trigger {
+            Trigger::Event(event) => (event.ts_mono_ns, event.ts_wall),
+            Trigger::Scan { mono, wall } => (mono, wall),
+        };
+        let (rule_id, key) = build::known_bad_key(m);
+        self.admit(rule_id, key, mono, wall, || build_known_bad_alert(m))
+    }
+
+    /// The agent raises `alert` about itself at `mono` and `wall`.
+    pub fn agent(&mut self, alert: AgentAlert, mono: MonoTime, wall: WallTime) -> AlertOutcome {
+        let (rule_id, key) = build::agent_key(alert);
+        self.admit(rule_id, key, mono, wall, || {
+            build_agent_alert(alert, mono, wall)
+        })
+    }
+
+    fn admit(
+        &mut self,
+        rule_id: NameText,
+        key: DedupeKey,
+        mono: MonoTime,
+        wall: WallTime,
+        build: impl FnOnce() -> SensorEvent,
+    ) -> AlertOutcome {
+        match self.dedupe.admit(rule_id, key, mono, wall) {
+            Admission::New(ticket) => AlertOutcome::Raise(Box::new(Raise {
+                event: build(),
+                ticket,
+            })),
+            Admission::Repeat(update) => AlertOutcome::Update(update),
+            Admission::Pending => AlertOutcome::Merged,
+        }
+    }
+
+    /// See [`Deduper::bind`].
+    pub fn bind(&mut self, ticket: Ticket, alert: EventKey) -> Option<AlertUpdate> {
+        self.dedupe.bind(ticket, alert)
+    }
+
+    /// See [`Deduper::abandon`].
+    pub fn abandon(&mut self, ticket: Ticket) {
+        self.dedupe.abandon(ticket);
+    }
+
+    /// See [`Deduper::forget`].
+    pub fn forget(&mut self, alert: EventKey) {
+        self.dedupe.forget(alert);
+    }
+
+    /// The dedupe counters, for `ctl status`.
+    pub const fn counters(&self) -> DedupeCounters {
+        self.dedupe.counters()
+    }
+
+    /// Dedupe entries held now.
+    pub fn len(&self) -> usize {
+        self.dedupe.len()
+    }
+
+    /// Whether no dedupe entry is held.
+    pub fn is_empty(&self) -> bool {
+        self.dedupe.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests;
