@@ -73,11 +73,20 @@ fn top_fields(form: &Form) -> Vec<&'static str> {
 #[test]
 fn every_rules_md_example_parses() {
     let blocks = yaml_blocks(&read_doc("RULES.md"));
-    assert_eq!(blocks.len(), 10, "RULES.md yaml examples");
+    assert_eq!(blocks.len(), 11, "RULES.md yaml examples");
     let mut seen = Vec::new();
     for (line, text) in &blocks {
         let document = parse_example(text);
         let rule = match document {
+            Document::Override(o) if o.comment() == Some("disabled with ctl") => {
+                // 9.5: the file `ctl rules disable` writes.
+                assert_eq!(o.rule_id().as_str(), "LNX-PERSIST-0004", "line {line}");
+                assert_eq!(o.mode(), Some(Mode::Off));
+                assert!(o.severity().is_none() && o.response().is_none());
+                assert!(o.min_confidence().is_none());
+                seen.push("ctl override".to_owned());
+                continue;
+            }
             Document::Override(o) => {
                 assert_eq!(o.rule_id().as_str(), "LNX-PERSIST-0004", "line {line}");
                 assert_eq!(o.mode(), Some(Mode::Protect));
@@ -187,7 +196,7 @@ fn every_rules_md_example_parses() {
     }
     seen.sort();
     seen.dedup();
-    assert_eq!(seen.len(), 10);
+    assert_eq!(seen.len(), 11);
 }
 
 #[test]

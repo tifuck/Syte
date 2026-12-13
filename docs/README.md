@@ -20,6 +20,7 @@ main checkout, not in a worktree.
 - [architecture/RULES.md](architecture/RULES.md): behavior rule format v1 specification (fields, operators, sequences, limits).
 - [architecture/FIM-WATCHLISTS.md](architecture/FIM-WATCHLISTS.md): FIM watchlist format v1 (entries, classes, path patterns, writers, watch roots, overrides, limits).
 - [architecture/IOC-LISTS.md](architecture/IOC-LISTS.md): IOC list format v1 (SHA-256 and IP lists, header, licences, limits, matching).
+- [architecture/PACKS.md](architecture/PACKS.md): detection content pack format v1 (manifest, inventory, pack versions, replace or refuse, loading sequence).
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, safety guards.
 - [architecture/THREAT-MODEL.md](architecture/THREAT-MODEL.md): attacks on the agent itself.
 
