@@ -560,6 +560,28 @@ ranged_int! {
 }
 
 ranged_int! {
+    /// Most bytes of events waiting in the queue between the sensors and the
+    /// engine, summed over their size estimates
+    /// ([`SensorEvent::size_estimate`](crate::SensorEvent::size_estimate):
+    /// inline size plus owned heap, a shared process snapshot counted per
+    /// event, allocator overhead not included) (P1.4.8). Enforced next to
+    /// [`QueueCapacity`] with the same drop policy, so a flood of large
+    /// events (long command lines) cannot exceed the memory budget.
+    ///
+    /// Default 24 MiB, a sixth of the 150 MB budget (PLAN.md section 8): a
+    /// typical event is estimated at 0.7 to 1.2 KiB, so 16384 of them take
+    /// 11 to 20 MiB and the count bound binds first under normal load; the
+    /// byte bound binds only when the average queued event exceeds 1.5
+    /// KiB, as in a flood of large events (about 650 maximal exec events of
+    /// 38 KiB each). Allocator overhead can add up to about as much again for
+    /// events made of many tiny allocations. Minimum 4 MiB: a hundred
+    /// maximal exec events, nine of the largest alerts. Maximum 256 MiB, the
+    /// most [`QueueCapacity`] holds at about 1 KiB per event. Any pair of
+    /// the two keys is valid: whichever bound is reached first applies.
+    QueueBytes(u32): 4 << 20, default 24 << 20, max 256 << 20;
+}
+
+ranged_int! {
     /// Most bytes the agent buffers for one control-socket client before it
     /// drops that client's items (P1.4.4, P1.4.7; OVERVIEW.md, service and
     /// clients).
@@ -929,6 +951,8 @@ impl Default for AgentConfig {
 pub struct PipelineConfig {
     /// `queue_capacity`: [`QueueCapacity`], in events. Default 16384.
     pub queue_capacity: QueueCapacity,
+    /// `queue_bytes`: [`QueueBytes`], in estimated bytes. Default 24 MiB.
+    pub queue_bytes: QueueBytes,
 }
 
 /// `[control]`: the control socket (OVERVIEW.md, local IPC; P1.4.4).
@@ -1090,6 +1114,7 @@ log_level = "debug"
 
 [pipeline]
 queue_capacity = 4_096
+queue_bytes = 8_388_608
 
 [control]
 socket_path = "/run/am/ctl.sock"
@@ -1120,6 +1145,7 @@ local_dir = "/etc/am/rules.d"
         assert_eq!(agent.state_dir.as_str(), "/srv/state");
         assert_eq!(agent.log_level, LogLevel::Debug);
         assert_eq!(config.pipeline().queue_capacity.get(), 4096);
+        assert_eq!(config.pipeline().queue_bytes.get(), 8 << 20);
         let control = config.control();
         assert_eq!(control.socket_path.path().as_str(), "/run/am/ctl.sock");
         assert_eq!(control.admin_group.as_str(), "secops");
@@ -1222,6 +1248,16 @@ local_dir = "/etc/am/rules.d"
             (
                 "[pipeline]\nqueue_capacity = \"4096\"",
                 "pipeline.queue_capacity",
+                "an integer",
+            ),
+            (
+                "[pipeline]\nqueue_bytes = \"8 MiB\"",
+                "pipeline.queue_bytes",
+                "an integer",
+            ),
+            (
+                "[pipeline]\nqueue_bytes = 8388608.0",
+                "pipeline.queue_bytes",
                 "an integer",
             ),
             (
@@ -1476,6 +1512,7 @@ local_dir = "/etc/am/rules.d"
         assert_eq!(agent.state_dir.as_str(), "/var/lib/antimalware");
         assert_eq!(agent.log_level, LogLevel::Info);
         assert_eq!(config.pipeline().queue_capacity.get(), 16384);
+        assert_eq!(config.pipeline().queue_bytes.get(), 24 * 1024 * 1024);
         let control = config.control();
         assert_eq!(
             control.socket_path.path().as_str(),
@@ -1595,6 +1632,18 @@ local_dir = "/etc/am/rules.d"
         assert_eq!(QueueCapacity::new(1023), Err(range));
         assert_eq!(QueueCapacity::new(262_145), Err(range));
         assert_eq!(QueueCapacity::default(), QueueCapacity::DEFAULT);
+        assert_eq!(QueueBytes::new(4 << 20).map(QueueBytes::get), Ok(4 << 20));
+        assert_eq!(
+            QueueBytes::new(256 << 20).map(QueueBytes::get),
+            Ok(256 << 20)
+        );
+        let range = ValueError::OutOfRange {
+            min: 4 << 20,
+            max: 256 << 20,
+        };
+        assert_eq!(QueueBytes::new((4 << 20) - 1), Err(range));
+        assert_eq!(QueueBytes::new((256 << 20) + 1), Err(range));
+        assert_eq!(QueueBytes::default().get(), 24 << 20);
         assert!(ClientBufferBytes::new(1 << 20).is_ok());
         assert!(ClientBufferBytes::new(16 << 20).is_ok());
         assert!(ClientBufferBytes::new((1 << 20) - 1).is_err());
@@ -1609,6 +1658,7 @@ local_dir = "/etc/am/rules.d"
     fn integers_are_checked_at_their_bounds() {
         for (section, key, min, max) in [
             ("pipeline", "queue_capacity", 1024_i64, 262_144_i64),
+            ("pipeline", "queue_bytes", 4 << 20, 256 << 20),
             ("control", "client_buffer_bytes", 1 << 20, 16 << 20),
         ] {
             let text = |value: i64| format!("[{section}]\n{key} = {value}\n");
