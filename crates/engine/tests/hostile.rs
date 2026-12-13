@@ -194,6 +194,60 @@ fn hostile_inputs_end_with_findings_in_bounded_time() {
 }
 
 #[test]
+fn hostile_inputs_fail_with_the_expected_first_code() {
+    // The first finding says what is wrong with each input, so a parser
+    // that rejects it for another reason fails here.
+    let expected = [
+        ("garbage", Code::R002),
+        ("random bytes", Code::R001),
+        ("printable noise", Code::R011),
+        ("deep flow [", Code::R002),
+        ("deep flow {", Code::R002),
+        ("deep block seq", Code::R005),
+        ("deep block map", Code::R005),
+        ("long scalars", Code::R004),
+        ("long values in a rule", Code::R022),
+        ("duplicate keys", Code::R004),
+        ("many unique keys", Code::R009),
+        ("flow map of 100k keys", Code::R006),
+        ("alias bomb", Code::R003),
+        ("anchors", Code::R003),
+        ("aliases", Code::R002),
+        ("tags", Code::R003),
+        ("local tags", Code::R003),
+        ("directives", Code::R003),
+        ("complex keys", Code::R003),
+        ("merge keys", Code::R003),
+        ("nulls", Code::R003),
+        ("empty documents", Code::R006),
+        ("documents over the limit", Code::R005),
+        ("nul at the end", Code::R001),
+        ("bom", Code::R001),
+        ("regexes near the size limit", Code::R025),
+        ("regexes over the size limit", Code::R025),
+        ("deep combinators", Code::R026),
+        ("long lines of indicators", Code::R003),
+        ("unterminated quotes", Code::R002),
+        ("escapes", Code::R004),
+        ("over the size limit", Code::R001),
+    ];
+    let inputs = inputs();
+    assert_eq!(inputs.len(), expected.len() + 3);
+    for (name, bytes) in inputs {
+        let Some(&(_, code)) = expected.iter().find(|(n, _)| *n == name) else {
+            assert!(matches!(name, "crlf" | "lone cr" | "wide rules"), "{name}");
+            continue;
+        };
+        let parsed = parse_file(Source::Local, "t.rules.yaml", &bytes);
+        assert_eq!(
+            parsed.diagnostics().first().map(|d| d.code()),
+            Some(code),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn hostile_inputs_are_errors_except_the_line_end_cases() {
     for (name, bytes) in inputs() {
         let parsed = parse_file(Source::Local, "t.rules.yaml", &bytes);

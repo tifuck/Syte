@@ -252,6 +252,21 @@ mod tests {
                 ranges: [(b']', b']'), (b'a', b'a'), (b'-', b'-')].into()
             }]
         );
+        // Escapes inside a set, and a range of one byte.
+        assert_eq!(
+            parse_glob("[\\*\\]\\\\a-ax]", TEXT).unwrap().tokens(),
+            [GlobToken::Set {
+                negated: false,
+                ranges: [
+                    (b'*', b'*'),
+                    (b']', b']'),
+                    (b'\\', b'\\'),
+                    (b'a', b'a'),
+                    (b'x', b'x')
+                ]
+                .into()
+            }]
+        );
         assert_eq!(
             parse_glob("[!]]", TEXT).unwrap().tokens(),
             [GlobToken::Set {

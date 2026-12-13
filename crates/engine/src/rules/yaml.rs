@@ -597,6 +597,39 @@ mod tests {
     }
 
     #[test]
+    fn forbidden_features_are_found_in_every_position() {
+        // Anchors and tags on collections, keys and list items; aliases as
+        // keys; nulls in lists and flow maps; merge keys inside lists.
+        for (text, expected) in [
+            ("a: &x [1]\n", vec![(1, 4)]),
+            ("a: &x {b: 1}\n", vec![(1, 4)]),
+            ("a: !!seq [1]\n", vec![(1, 4)]),
+            ("a: !!map\n  b: 1\n", vec![(1, 4)]),
+            ("a:\n  &x b: 1\n", vec![(2, 3)]),
+            ("&x a: 1\n", vec![(1, 1)]),
+            ("!!str a: 1\n", vec![(1, 1)]),
+            ("a: &x 1\n*x : 2\n", vec![(1, 4), (2, 1)]),
+            ("a:\n  - &x 1\n", vec![(2, 5)]),
+            ("a:\n  - !t 1\n", vec![(2, 5)]),
+            ("- \n- a\n", vec![(1, 3)]),
+            ("{a, b: 1}\n", vec![(1, 3)]),
+            ("a: [~]\n", vec![(1, 5)]),
+            ("a: {b: null}\n", vec![(1, 8)]),
+            ("- - ~\n", vec![(1, 5)]),
+            ("- <<: {a: 1}\n", vec![(1, 3)]),
+            ("a: &x {b: 1}\nc:\n  <<: *x\n", vec![(1, 4), (3, 3), (3, 7)]),
+            ("a: {? [x] : 1}\n", vec![(1, 7)]),
+        ] {
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(line, column)| (Code::R003, line, column))
+                .collect();
+            assert_eq!(codes(text), expected, "{text:?}");
+            assert!(read_str(text).0.is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn quoted_nulls_and_merge_keys_are_text() {
         let (read, diags) = read_str("a: \"null\"\n'<<': '~'\nb: '' \n");
         assert!(diags.is_empty(), "{diags:?}");
@@ -608,6 +641,15 @@ mod tests {
         let (read, diags) = read_str("a: what?\nb: \"? x\"\nc: [?x]\n# ? comment\nd: 1 # ?\n");
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(read.len(), 1);
+    }
+
+    #[test]
+    fn directives_are_found_on_any_line_before_a_document() {
+        assert_eq!(codes("# c\n%YAML 1.2\n---\na: 1\n"), [(Code::R003, 2, 1)]);
+        assert_eq!(
+            codes("a: 1\n...\n%YAML 1.2\n---\nb: 1\n"),
+            [(Code::R003, 3, 1)]
+        );
     }
 
     #[test]
@@ -648,6 +690,7 @@ mod tests {
 
     #[test]
     fn positions_count_characters() {
+        assert_eq!(codes("\u{e9}: x\0\n"), [(Code::R001, 1, 5)]);
         assert_eq!(codes("\u{e9}: 1\nb: &x 2\n"), [(Code::R003, 2, 4)]);
         assert_eq!(codes("\u{e9}\u{e9}: &x 2\n"), [(Code::R003, 1, 5)]);
     }

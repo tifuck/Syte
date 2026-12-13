@@ -2263,3 +2263,48 @@ pub(crate) fn check_action(action: &Action, form: &Form) -> Result<(), String> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::pattern::compile_regex;
+
+    fn rule(regexes: &str) -> String {
+        format!(
+            "format: 1\nid: LOCAL-T\ntitle: T\ndescription: D\nfalse_positives: [none]\nseverity: low\nconfidence: low\nevent: process.exec\nmatch:\n  process.cmdline: {{regex: {regexes}}}\n"
+        )
+    }
+
+    /// The findings of parsing `text` with a regex budget of `budget`.
+    fn findings(text: &str, budget: usize) -> Vec<(Code, u32, u32)> {
+        let mut diags = Diagnostics::new("t.rules.yaml");
+        parse_documents(
+            Source::Local,
+            "t.rules.yaml",
+            text.as_bytes(),
+            budget,
+            &mut diags,
+        );
+        diags
+            .into_parts()
+            .0
+            .iter()
+            .map(|d| {
+                let p = d.position().unwrap_or(Position::new(0, 0));
+                (d.code(), p.line(), p.column())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_regex_budget_stops_compiling_only_once_exceeded() {
+        let one = compile_regex("a").unwrap().compiled_bytes();
+        assert_eq!(compile_regex("b").unwrap().compiled_bytes(), one);
+        let text = rule("[a, b, c]");
+        // Exactly used up before the last pattern: it still compiles.
+        assert_eq!(findings(&text, 2 * one), []);
+        // Exceeded before the last pattern: R037 at that pattern, once.
+        assert_eq!(findings(&text, 2 * one - 1), [(Code::R037, 10, 35)]);
+        assert_eq!(findings(&text, one - 1), [(Code::R037, 10, 32)]);
+    }
+}

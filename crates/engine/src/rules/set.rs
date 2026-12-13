@@ -405,3 +405,44 @@ pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
         skipped,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_fail_only_over_their_limits() {
+        let at = Totals {
+            rules: LOADED_RULES_MAX,
+            regex_bytes: REGEX_COMPILED_TOTAL_MAX_BYTES,
+            literal_bytes: LITERAL_BYTES_TOTAL_MAX,
+        };
+        assert_eq!(at.exceeded(LOADED_RULES_MAX, Limit::LoadedRules), None);
+        let over = |t: Totals| t.exceeded(LOADED_RULES_MAX, Limit::LoadedRules);
+        assert_eq!(
+            over(Totals {
+                rules: LOADED_RULES_MAX + 1,
+                ..at
+            }),
+            Some(Limit::LoadedRules)
+        );
+        assert_eq!(
+            over(Totals {
+                regex_bytes: REGEX_COMPILED_TOTAL_MAX_BYTES + 1,
+                ..at
+            }),
+            Some(Limit::RegexCompiledTotal)
+        );
+        assert_eq!(
+            over(Totals {
+                literal_bytes: LITERAL_BYTES_TOTAL_MAX + 1,
+                ..at
+            }),
+            Some(Limit::LiteralBytesTotal)
+        );
+        assert_eq!(
+            at.exceeded(PACK_RULES_MAX, Limit::RulesPerPack),
+            Some(Limit::RulesPerPack)
+        );
+    }
+}

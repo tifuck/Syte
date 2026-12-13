@@ -221,3 +221,286 @@ None. No product code was changed.
 - Raw reports (baseline and final `missed.txt`, `caught.txt`,
   `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
   worker's temp area, not in the repository.
+
+## Update 2026-12-13: engine (P1.5.3)
+
+The same pass for `crates/engine`: the rule parser (`src/rules/`,
+P3.1.2) and the IOC lists, hashing and verdict cache (`src/ioc/`,
+P3.3.1). Both read hostile input; the IOC code also opens and hashes
+attacker-controlled files and caches by file identity. Appendix:
+[2026-12-13-test-adequacy-mutants-engine.md](2026-12-13-test-adequacy-mutants-engine.md)
+(every missed mutant and its class).
+
+### Method and commands
+
+As above, per crate, cargo-mutants 27.1.0, every generated mutant
+(1494), nothing sampled or excluded, `--in-place` not used:
+
+```sh
+export TMPDIR=<scratch dir>    # the per-job tree copies go here
+unset CARGO_TARGET_DIR
+ulimit -v 4194304
+cargo mutants -p antimalware-engine -j 4 --no-shuffle --timeout 150 -o "$OUT/baseline"
+```
+
+- Timeout: the unmutated tree built in 6 s and tested in 34 s (debug
+  build; `tests/hostile.rs` takes 14 s and `tests/ioc_scale.rs` 11 s of
+  it). 150 s is about 4.4 times that, enough under a load of 15 to 28 on
+  16 shared cores.
+- Memory cap: the 4 GiB cap of `tests/README.md` was kept. The largest
+  unmutated test binary peaks at 471 MB resident (`ioc_hostile`;
+  `ioc_scale` 328 MB, `hostile` 302 MB), so the cap never touched a
+  legitimate test. The ignored `measurements` test is not run by
+  cargo-mutants.
+- Disk: each job copies the tree and builds its own target directory,
+  about 1.1 GB per job. `/tmp` is a tmpfs with a per-user quota shared
+  with other workers. The quota ran out twice during the baseline run
+  (once while another build wrote to it, once at the very end). The
+  affected mutants were found by searching every mutant log for
+  `os error 122`, `Disk quota exceeded`, `No space left`, `failed to
+  write` and linker failures: three logs, all of `trim_bytes` in
+  `ioc/parse.rs` (two recorded as unviable, one not recorded at all).
+  All six `trim_bytes` mutants were re-run on an unchanged copy of the
+  baseline tree with `-f crates/engine/src/ioc/parse.rs --re trim_bytes`;
+  the table below uses the re-run's outcomes for them.
+
+### Baseline
+
+Code as on `main` at the start of P1.5.3. Wall time 6041 s with
+`-j 4` (plus 97 s for the re-run). Score is caught / (caught + missed);
+`check.rs` has two mutants, both unviable.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| ioc/cache.rs | 50 | 31 | 13 | 6 | 0 | 70.5 % |
+| ioc/check.rs | 2 | 0 | 0 | 2 | 0 | n/a |
+| ioc/diag.rs | 33 | 25 | 0 | 8 | 0 | 100.0 % |
+| ioc/hash.rs | 67 | 35 | 18 | 12 | 2 | 66.0 % |
+| ioc/limits.rs | 12 | 10 | 1 | 1 | 0 | 90.9 % |
+| ioc/parse.rs | 295 | 251 | 25 | 19 | 0 | 90.9 % |
+| ioc/set.rs | 126 | 84 | 19 | 23 | 0 | 81.6 % |
+| rules/diag.rs | 50 | 43 | 1 | 5 | 1 | 97.7 % |
+| rules/fields.rs | 35 | 33 | 2 | 0 | 0 | 94.3 % |
+| rules/glob.rs | 79 | 71 | 4 | 4 | 0 | 94.7 % |
+| rules/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
+| rules/literal.rs | 33 | 29 | 1 | 3 | 0 | 96.7 % |
+| rules/mod.rs | 12 | 9 | 0 | 3 | 0 | 100.0 % |
+| rules/model.rs | 165 | 86 | 23 | 56 | 0 | 78.9 % |
+| rules/parse.rs | 370 | 288 | 32 | 50 | 0 | 90.0 % |
+| rules/pattern.rs | 8 | 4 | 2 | 2 | 0 | 66.7 % |
+| rules/set.rs | 56 | 45 | 3 | 8 | 0 | 93.8 % |
+| rules/yaml.rs | 89 | 74 | 10 | 5 | 0 | 88.1 % |
+| rules (all) | 909 | 693 | 78 | 137 | 1 | 89.9 % |
+| ioc (all) | 585 | 436 | 76 | 71 | 2 | 85.2 % |
+| engine | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
+
+### Classes of the missed mutants
+
+Of the 154 mutants missed in the baseline, 128 were real behaviour no
+test checked (class a), 22 equivalent (b), 2 unreachable in a unit test
+(c) and 2 display text only (d). Class a per file: rules `parse.rs` 31,
+`model.rs` 22, `yaml.rs` 7, `glob.rs` 4, `set.rs` 3, `pattern.rs` 2,
+`diag.rs`, `fields.rs` and `literal.rs` 1 each; ioc `set.rs` 19,
+`parse.rs` 17, `cache.rs` 11, `hash.rs` 8, `limits.rs` 1. Grouped by
+what was untested (full list in the appendix):
+
+- **rules, the parsed model**: most accessors of the model were
+  never read by a test, and several parser branches only fed them:
+  `lt`, `le` and `gt` could all become `ge`, `all` could become
+  `none`, `nocase` could be always on, the `ref` step index could be
+  always 0, `kill` could be `tree: true` by default, explicit action
+  targets could be dropped, `block_ip`'s default expiry of 1 h could be
+  missing or given to every action, and `false` for a bool field could
+  be refused. The evaluator (P3.1.3) will read exactly these values.
+- **rules, validation**: pack ids with 5 digits or a letter
+  (`LNX-EXEC-12a4`) passed; escape, BEL and other control characters
+  were allowed in a multi-line description; a reference of just
+  `https://` passed; steps of the same kind cancelled out in the kind set
+  of a sequence, so a `by` field missing on one step escaped R030; an
+  `int` field could `ref` a `uid`; regexes did not count as text
+  patterns; the per-file regex budget and the global regex and literal
+  totals were never tested at their limit; a CIDR literal whose lowest
+  network bit is set was refused under a mutant; escapes inside a glob
+  set and one-byte ranges (`[a-a]`) were untested; override step aliases
+  had no test; R001 columns after non-ASCII text, directives after the
+  first line, and the messages of R011, R012, R025 and R033 (`isolate`).
+- **ioc, hashing and open**: `O_NONBLOCK` and `O_CLOEXEC` on the
+  reopened descriptor could be dropped; a read error (not `EINTR`) was
+  never produced, so a hasher that retries every error forever passed;
+  the 256 KiB chunk size; `OpenError::source`.
+- **ioc, cache**: a wall clock before 1970 turned into one after it
+  (the racy-timestamp guard then accepts files changed "in the future");
+  `memory_bytes` was never checked against its layout.
+- **ioc, lists and set**: `memory_bytes` of the set; the I015
+  message naming the total; the I104 warning at exactly /8 and /16;
+  indented header lines (IOC-LISTS.md 2.1); the order of a control
+  character and bad UTF-8 on one line; versions like `1a`; the CSV hint,
+  the parentheses and `WITH` message and the GPL message for `LGPL-` and
+  `AGPL-` ids; `path`, `is_empty`, `dropped_findings` and
+  `ListType::as_str`.
+
+The 22 class b mutants are `|` against `^` on bits that never overlap
+(7), `ok &= ...` flags whose error is already reported (4), counters of
+a list the set builder no longer reads (2), comparisons whose operands
+cannot be equal or agree at equality (4), the CLOCK sweep bound and hand
+arithmetic (2), a match arm whose fallback gives the same value, an
+empty root already reported as R006, and a read past the expected end
+that ends as `Changed` either way.
+The 2 class c mutants are the `EINTR` retries of `pread`, which a test
+cannot provoke on a regular file; the 2 class d mutants are `Display`
+of `OpenError` and `NotChecked`.
+
+### Review of what the tests assert
+
+- Hostile-input tests (`tests/hostile.rs`, `tests/ioc_hostile.rs`)
+  checked bounds (time, findings, message length) and "is an error" but
+  not which error. Several inputs do not test what their names say: the
+  IOC inputs `nuls` and `lone crs` are each one 1 MiB line, so only
+  I002 is reached (NUL and lone CR are covered at their position in
+  `ioc_codes.rs`); `aliases` fails as a YAML syntax error (undefined
+  alias, R002), not as R003; `long scalars` fails on its duplicate keys
+  (R004). Added `hostile_inputs_fail_with_the_expected_first_code` to
+  both files, which pins the first code of every input.
+- Forbidden YAML features were tested on scalars in block maps only.
+  Added `forbidden_features_are_found_in_every_position`: anchors and
+  tags on flow and block collections, keys and list items, aliases as
+  keys, nulls in lists and flow maps, merge keys in nested maps; each
+  with code and position.
+- Tests that accept any error: `open_regular` of a missing path matched
+  any `OpenError::Io`; now the cause (`NotFound`) is checked. The I015
+  totals test checked only which file was skipped; now the finding and
+  the limit it names.
+- Boundary tests not at the boundary: I104 used /7 and /15, never /8 and
+  /16; the regex and literal totals stop one rule past a total that the
+  rule sizes do not divide, so equality was never reached. Fixed with
+  direct tests at the limit.
+- The cache's racy-timestamp guard is tested at the edge of its window
+  (`now - 2 s` stored, one nanosecond later refused) with an injected
+  `now`: no gap. CLOCK eviction is tested to keep its bound and spare
+  referenced entries: no gap.
+- Non-local file systems bypass the cache (`check_file`), but no test
+  checked it (the condition is a variable, which cargo-mutants does not
+  mutate). Added `files_on_non_local_file_systems_bypass_the_cache`
+  with `/sys/kernel/btf/vmlinux` (sysfs, a real size, old times; ADR-0011
+  requires BTF). It prints a notice and passes when that file is not
+  readable, as in a container without `/sys`; it then tests nothing.
+- Timing: `a_rewrite_between_chunks_is_a_change`,
+  `the_budget_stops_between_chunks` and
+  `the_budget_stops_a_large_file_mid_way` sleep or use a 1 ms budget,
+  and `end_to_end` waits 2.2 s for the racy window. They passed in every
+  run here; the new tests use injected deadlines and times only.
+- Drift tests: one entry of each table was changed by hand in a scratch
+  copy (RULES.md section 10 limit value, an 11.2 condition, a field's
+  class and a field's name in section 4; IOC-LISTS.md section 6 limit and
+  a 7.2 condition; the constants `REGEXES_MAX` and `LABEL_MAX_BYTES`).
+  Every one of the six drift tests failed on its change. They compare the
+  whole tables, so they catch a drift in either direction.
+
+Requirements with no test that mutation cannot see:
+
+- The list of local file systems (`LOCAL_TIMESTAMP_FS`) is tested only
+  for tmpfs (in) and procfs and sysfs (out). A wrong magic number for
+  ext4, xfs or btrfs would only make those files uncached (slower, not
+  wrong); a non-local file system added by mistake would trust a
+  server's timestamps. A test needs those file systems mounted.
+- `open_regular`'s check that the reopened descriptor names the same
+  inode cannot be reached without a kernel race.
+
+### Final run
+
+On the final tree: wall time 4442 s with `-j 4`, plus 110 s for a
+re-run of the 7 mutants of `Parser::action_kind` after one assertion
+was added (the final run showed `text == "isolate"` replaced with
+`true` missed; the re-run shows it caught). No log of either run shows
+a disk or quota error.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| ioc/cache.rs | 50 | 42 | 2 | 6 | 0 | 95.5 % |
+| ioc/check.rs | 2 | 0 | 0 | 2 | 0 | n/a |
+| ioc/diag.rs | 33 | 25 | 0 | 8 | 0 | 100.0 % |
+| ioc/hash.rs | 67 | 39 | 10 | 12 | 6 | 79.6 % |
+| ioc/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
+| ioc/parse.rs | 295 | 268 | 8 | 19 | 0 | 97.1 % |
+| ioc/set.rs | 126 | 103 | 0 | 23 | 0 | 100.0 % |
+| rules/diag.rs | 50 | 44 | 0 | 5 | 1 | 100.0 % |
+| rules/fields.rs | 35 | 34 | 1 | 0 | 0 | 97.1 % |
+| rules/glob.rs | 79 | 75 | 0 | 4 | 0 | 100.0 % |
+| rules/limits.rs | 12 | 11 | 0 | 1 | 0 | 100.0 % |
+| rules/literal.rs | 33 | 30 | 0 | 3 | 0 | 100.0 % |
+| rules/mod.rs | 12 | 9 | 0 | 3 | 0 | 100.0 % |
+| rules/model.rs | 165 | 108 | 1 | 56 | 0 | 99.1 % |
+| rules/parse.rs | 370 | 319 | 1 | 50 | 0 | 99.7 % |
+| rules/pattern.rs | 8 | 6 | 0 | 2 | 0 | 100.0 % |
+| rules/set.rs | 56 | 48 | 0 | 8 | 0 | 100.0 % |
+| rules/yaml.rs | 89 | 81 | 3 | 5 | 0 | 96.4 % |
+| rules (all) | 909 | 765 | 6 | 137 | 1 | 99.2 % |
+| ioc (all) | 585 | 488 | 20 | 71 | 6 | 96.1 % |
+| engine | 1494 | 1253 | 26 | 208 | 7 | 98.0 % |
+
+Before and after:
+
+| Part | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| rules, before | 909 | 693 | 78 | 137 | 1 | 89.9 % |
+| rules, after | 909 | 765 | 6 | 137 | 1 | 99.2 % |
+| ioc, before | 585 | 436 | 76 | 71 | 2 | 85.2 % |
+| ioc, after | 585 | 488 | 20 | 71 | 6 | 96.1 % |
+| engine, before | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
+| engine, after | 1494 | 1253 | 26 | 208 | 7 | 98.0 % |
+
+- Classes after: 0 a, 22 b, 2 c, 2 d. Every class a mutant now has a
+  test: 124 are caught and 4 time out (`ioc/hash.rs:433` and `:443`,
+  where the new test turns a hasher that retries every read error into
+  an endless loop).
+- 30 tests added (146 to 176, the ignored `measurements` test included
+  in both), and six existing tests given more assertions
+  (`escape_bounds_and_escapes`, `networks_reject_host_bits`,
+  `accepts_the_dialect`, `positions_count_characters`,
+  `per_rule_condition_limits`, `totals_at_the_boundary_and_one_past`).
+  New file `tests/model.rs` for the values of the parsed model. No test
+  was weakened, ignored or removed; no exclusion or configuration was
+  added. The new tests use injected times and deadlines, create files
+  only under the temp dir and need no root.
+- The hostile-input test that pins first codes adds about 6 s to the
+  unmutated debug test time.
+
+### Bugs
+
+No product code was changed. Every new test passed against the code as
+it was. One deviation from RULES.md 11.3 was found and is reported, not
+fixed:
+
+- `rules/set.rs`, `load_rule_set`: a local file is accepted, its ids
+  reserved and its documents counted against the totals before the
+  overrides of all accepted files are checked against their rules
+  (R033). A file rejected by that late check is skipped, but its ids and
+  counts stay. So a later local file that defines one of its ids is
+  skipped with R014 ("duplicate id"), although the first file is not
+  loaded and 11.3 says other files still load; reproduced with a pack
+  rule, `a.rules.yaml` (`LOCAL-X` and an override with a `file` target
+  on the exec rule) and `b.rules.yaml` (`LOCAL-X`): neither loads. The
+  same leftover counts can make a later file cross the local totals.
+  Impact: a valid local file is not loaded (the agent detects less) when
+  two local files share an id and the first has a bad override, both
+  operator errors. A fix needs the override check before the file is
+  accepted, which depends on rules of later files: a design change, not a
+  minimal fix. Proposed as a task.
+- `R014` for a duplicate local id is placed at the rule's document start
+  (line 1, column 1), not at its `id` key; 11.1 asks for a line and
+  column, which this satisfies, but the `id` key would be more useful.
+  Noted only.
+
+### Implications
+
+- The engine's tests were good where they were written per code and per
+  limit (codes, limits, drift, NIST vectors), and weak where the parser
+  produces values for later code: nothing read the parsed model back.
+  The evaluator (P3.1.3) should keep `tests/model.rs` up to date as it
+  starts to use more of the model.
+- A full engine run takes about 75 to 100 minutes with `-j 4` and needs
+  about 5 GB of scratch; `tests/README.md` now says so. The CI proposal
+  above (weekly run, `--in-diff` on pull requests) applies unchanged.
+- Raw reports (baseline, re-run and final `missed.txt`, `caught.txt`,
+  `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
+  worker's temp area, not in the repository.

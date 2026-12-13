@@ -326,4 +326,33 @@ mod tests {
         assert_eq!(stats.inserts, stats.misses);
         assert!(VerdictCache::memory_bytes(1) > 0);
     }
+
+    #[test]
+    fn a_clock_before_the_epoch_still_refuses_recent_files() {
+        // The wall clock 10 s before the epoch: a file changed 5 s before
+        // the epoch is in the future, one changed 20 s before is old.
+        let cache = VerdictCache::new(4);
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(10);
+        let future = FileIdentity::new(1, 1, 1, -5 * SEC, -5 * SEC);
+        assert_eq!(
+            cache.insert(future, digest(1), before_epoch),
+            Insert::TooRecent
+        );
+        let old = FileIdentity::new(1, 2, 1, -20 * SEC, -20 * SEC);
+        assert_eq!(cache.insert(old, digest(1), before_epoch), Insert::Stored);
+        assert_eq!(cache.stats().refused_recent, 1);
+    }
+
+    #[test]
+    fn memory_is_a_slot_and_an_index_bucket_per_entry() {
+        // Per entry: the slot, and one hash table bucket (key, index and a
+        // control byte) at a load factor of 7/8.
+        let bucket = size_of::<(FileIdentity, usize)>() + 1;
+        let per_entry = size_of::<Slot>() + bucket * 8 / 7;
+        assert_eq!(VerdictCache::memory_bytes(0), 0);
+        assert_eq!(VerdictCache::memory_bytes(1), per_entry);
+        assert_eq!(VerdictCache::memory_bytes(1000), 1000 * per_entry);
+        // "About 200 bytes each with the index" (the type's docs).
+        assert!((150..=260).contains(&per_entry), "{per_entry}");
+    }
 }
