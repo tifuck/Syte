@@ -93,7 +93,9 @@ fn status(path: &Path) -> Status {
 /// limit).
 fn try_status(path: &Path) -> Option<Status> {
     let mut raw = Raw::connect(path);
-    raw.send(request(1, "status", "{}").as_bytes());
+    // Over the limit the agent may have written its refusal and closed
+    // before the request goes out; the refusal is still there to read.
+    let _ = raw.stream.write_all(request(1, "status", "{}").as_bytes());
     match raw.response().response {
         Response::Status(status) => Some(status),
         Response::Error(e) if e.message.to_string().contains("too many clients") => None,
@@ -216,6 +218,24 @@ fn a_second_agent_on_the_same_socket_refuses_to_start() {
 }
 
 #[test]
+fn a_socket_problem_other_than_another_agent_leaves_the_agent_running() {
+    let tmp = TempDir::new("ctl-nosocket");
+    // A file where the socket's directory should be (ADR-0016: protection
+    // does not depend on a client).
+    fs::write(tmp.0.join("run"), b"").unwrap();
+    let mut agent = Agent::start(&tmp.config("", 0o600));
+    agent.wait_for("control socket unavailable");
+    agent.wait_for(READY);
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    assert!(
+        fs::metadata(tmp.0.join("run")).unwrap().is_file(),
+        "left alone"
+    );
+}
+
+#[test]
 fn a_stale_socket_from_a_killed_agent_is_replaced() {
     let tmp = TempDir::new("ctl-stale");
     let agent1 = start(&tmp, "", &[]);
@@ -304,6 +324,12 @@ fn a_half_written_request_is_closed_after_the_timeout() {
         "{:?}",
         sent.elapsed()
     );
+    // The shortened timeout applies, not the 10 s default.
+    assert!(
+        sent.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        sent.elapsed()
+    );
     let status = status(&tmp.socket());
     assert_eq!(counter(&status, "control.timeouts"), 1);
 }
@@ -348,6 +374,7 @@ fn a_client_that_never_reads_its_answers_is_closed() {
     let tmp = TempDir::new("ctl-noread");
     let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "write=300")]);
     let mut raw = Raw::connect(&tmp.socket());
+    let started = Instant::now();
     let requests = request(1, "status", "{}").repeat(20_000);
     let writer = thread::spawn(move || {
         // Fails once the agent closes the connection.
@@ -355,6 +382,12 @@ fn a_client_that_never_reads_its_answers_is_closed() {
         raw
     });
     let status = wait_status(&tmp.socket(), |s| counter(s, "control.timeouts") >= 1);
+    // The shortened timeout applies, not the 10 s default.
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(
         counter(&status, "control.clients"),
         1,

@@ -95,6 +95,9 @@ fn group_names_resolve_to_the_first_entry() {
     assert_eq!(group_gid(b"x:x:4294967296:\n", "x"), None);
     assert_eq!(group_gid(b"x:x:-1:\n", "x"), None);
     assert_eq!(group_gid(b"x:x:+5:\n", "x"), None);
+    assert_eq!(group_gid(b"x:x:00000000005:\n", "x"), None, "11 digits");
+    assert_eq!(group_gid(b"x:x:0000000005:\n", "x"), Some(5), "10 digits");
+    assert_eq!(user_by_uid(b"x:x:00000001000:5::/:/bin/sh\n", 1000), None);
     assert_eq!(group_gid(b"x:x:5\n", "x"), None, "too few fields");
     assert_eq!(group_gid(b"x:x:4294967295:\r\n", "x"), Some(u32::MAX));
 }
@@ -159,6 +162,26 @@ fn hostile_database_content_is_skipped() {
     let binary: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
     assert!(!is_member(&binary, &binary, 1000, ADMIN));
     assert_eq!(group_gid(&binary, "antimalware"), None);
+}
+
+#[test]
+fn membership_on_the_host_reads_the_system_files() {
+    let uid = rustix::process::geteuid().as_raw();
+    let Ok(passwd) = read_db(Path::new(PASSWD_FILE)) else {
+        eprintln!("{PASSWD_FILE} not readable: not tested");
+        return;
+    };
+    let Some((_, primary)) = user_by_uid(&passwd, uid) else {
+        eprintln!("uid {uid} not in {PASSWD_FILE}: not tested");
+        return;
+    };
+    assert!(is_member_on_host(uid, primary), "the primary group");
+    let group = read_db(Path::new(GROUP_FILE)).unwrap_or_default();
+    let unused = (1..u32::MAX)
+        .map(|g| u32::MAX - g)
+        .find(|&g| g != primary && !is_member(&passwd, &group, uid, g))
+        .unwrap();
+    assert!(!is_member_on_host(uid, unused));
 }
 
 #[test]

@@ -18,7 +18,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::{Decoded, EventKind, Response, ResponseLine, Status};
+use antimalware_common::{
+    Decoded, EventKind, List, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION, Status,
+};
 use rustix::process::{Pid, Signal};
 
 const CTL: &str = env!("CARGO_BIN_EXE_antimalware-ctl");
@@ -411,7 +413,7 @@ fn fake_agent(tmp: &TempDir, reply: &'static str, hold: Duration) -> PathBuf {
 
 #[test]
 fn protocol_errors_from_the_agent_have_their_own_exit_codes() {
-    let cases: [(&str, &[&str], &str, i32, &str); 6] = [
+    let cases: [(&str, &[&str], &str, i32, &str); 10] = [
         (
             "version",
             &["status"],
@@ -454,6 +456,34 @@ fn protocol_errors_from_the_agent_have_their_own_exit_codes() {
             5,
             "closed the connection without an answer",
         ),
+        (
+            "other-id",
+            &["status"],
+            "{\"v\":1,\"id\":\"2\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n",
+            5,
+            "a line from the agent for another request",
+        ),
+        (
+            "half-line",
+            &["status"],
+            "{\"v\":1,\"id\":\"1\",",
+            5,
+            "closed the connection in the middle of a line",
+        ),
+        (
+            "unended",
+            &["events", "tail"],
+            "",
+            5,
+            "closed the stream without ending it",
+        ),
+        (
+            "other-end",
+            &["events", "tail"],
+            "{\"v\":1,\"id\":\"1\",\"type\":\"end\",\"body\":{\"reason\":\"maintenance\"}}\n",
+            7,
+            "the agent ended the stream: maintenance",
+        ),
     ];
     for (label, args, reply, code, message) in cases {
         let tmp = TempDir::new(&format!("fake-{label}"));
@@ -478,6 +508,102 @@ fn a_silent_agent_times_out() {
         .unwrap();
     assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("no answer from the agent in time"));
+}
+
+#[test]
+fn output_that_cannot_be_written_is_an_error() {
+    // A full disk, not a closed pipe: exit 1 with the reason.
+    let out = Command::new(CTL)
+        .arg("--help")
+        .stdout(fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.starts_with("antimalware-ctl: cannot write output: "),
+        "{err}"
+    );
+}
+
+/// The state letter of process `pid` (`R`, `S`, `T`, ...) from
+/// `/proc/<pid>/stat`.
+fn proc_state(pid: u32) -> char {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after = stat.rsplit_once(") ").unwrap().1;
+    after.chars().next().unwrap()
+}
+
+fn wait_state(pid: u32, done: impl Fn(char) -> bool) {
+    let deadline = Instant::now() + LONG;
+    while !done(proc_state(pid)) {
+        assert!(Instant::now() < deadline, "state {}", proc_state(pid));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_status_wait_survives_a_stop_and_continue() {
+    // Ctrl-Z and `fg` while ctl waits: after SIGCONT the kernel ends the
+    // wait for the answer with EINTR (signal(7): a socket with a receive
+    // timeout). ctl must go on waiting, not report a broken connection.
+    let tmp = TempDir::new("stopcont");
+    let path = tmp.0.join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (got_request, request_seen) = mpsc::channel();
+    let (answer, answer_now) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        got_request.send(()).unwrap();
+        answer_now.recv_timeout(LONG).unwrap();
+        let status = Status {
+            agent_version: NameText::from("0.0.0-fake"),
+            schema_version: SCHEMA_VERSION,
+            host_id: "01234567-89ab-cdef-0123-456789abcdef".parse().unwrap(),
+            boot_id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".parse().unwrap(),
+            uptime_ns: 0,
+            sensors: List::new(),
+            pipeline: List::new(),
+            capabilities: List::new(),
+        };
+        let line = ResponseLine {
+            id: Some(RequestId::new(1)),
+            response: Response::Status(status),
+        };
+        let mut stream = stream;
+        // Fails if ctl already gave up; the exit code says why.
+        let _ = stream.write_all(&line.encode().unwrap());
+    });
+    let mut child = Command::new(CTL)
+        .arg("--socket")
+        .arg(&path)
+        .arg("status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let raw = child.id();
+    let pid = Pid::from_child(&child);
+    let stopped = (|| {
+        request_seen.recv_timeout(LONG).ok()?;
+        wait_state(raw, |s| s == 'S');
+        rustix::process::kill_process(pid, Signal::STOP).ok()?;
+        wait_state(raw, |s| s == 'T');
+        rustix::process::kill_process(pid, Signal::CONT).ok()?;
+        wait_state(raw, |s| s != 'T');
+        answer.send(()).ok()
+    })();
+    if stopped.is_none() {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("agent version   0.0.0-fake\n"));
 }
 
 #[test]

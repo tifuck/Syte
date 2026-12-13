@@ -105,6 +105,7 @@ fn never_removes_other_files() {
     fs::write(&path, b"precious").unwrap();
     let err = ControlSocket::bind(&path, euid(), None).unwrap_err();
     assert!(matches!(err, SocketError::NotASocket(_)), "{err}");
+    assert!(!err.is_in_use(), "not a reason to refuse the start");
     assert_eq!(fs::read(&path).unwrap(), b"precious");
 
     let dir = tmp.path().join("dir.sock");
@@ -174,6 +175,60 @@ fn removal_spares_a_replaced_file() {
     fs::write(&path, b"someone else's").unwrap();
     socket.remove();
     assert_eq!(fs::read(&path).unwrap(), b"someone else's");
+}
+
+#[test]
+fn removal_spares_another_socket_at_the_path() {
+    let tmp = private_dir("sock-replaced-socket");
+    let path = tmp.path().join("ctl.sock");
+    let socket = ControlSocket::bind(&path, euid(), None).unwrap();
+    fs::remove_file(&path).unwrap();
+    let other = UnixListener::bind(&path).unwrap();
+    socket.remove();
+    assert!(
+        fs::symlink_metadata(&path).unwrap().file_type().is_socket(),
+        "another agent's socket stays"
+    );
+    UnixStream::connect(&path).unwrap();
+    drop(other);
+}
+
+#[test]
+fn a_socket_it_cannot_probe_is_not_taken_for_stale() {
+    if euid() == 0 {
+        return; // root connects whatever the mode
+    }
+    let tmp = private_dir("sock-noprobe");
+    let path = tmp.path().join("ctl.sock");
+    let live = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
+    let err = ControlSocket::bind(&path, euid(), None).unwrap_err();
+    assert!(
+        matches!(&err, SocketError::Io { source, .. } if source.kind() == ErrorKind::PermissionDenied),
+        "{err}"
+    );
+    assert!(!err.is_in_use());
+    assert!(fs::symlink_metadata(&path).is_ok(), "never removed");
+    drop(live);
+}
+
+#[test]
+fn a_directory_that_cannot_be_made_names_the_cause() {
+    if euid() == 0 {
+        return; // root may create it anyway
+    }
+    let tmp = TempDir::new("sock-parent-ro");
+    let ro = tmp.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::set_permissions(&ro, Permissions::from_mode(0o500)).unwrap();
+    let dir = ro.join("run");
+    let err = prepare_parent(&dir, euid()).unwrap_err();
+    fs::set_permissions(&ro, Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(&err, SocketError::Io { path, source }
+            if *path == dir && source.kind() == ErrorKind::PermissionDenied),
+        "{err}"
+    );
 }
 
 #[test]
