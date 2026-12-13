@@ -1,6 +1,6 @@
-//! Local SQLite storage: alerts with their event context, FIM baseline,
-//! first-seen records, scan history, quarantine index, allowlists and the
-//! action audit.
+//! Local SQLite storage: alerts with their event context, incidents, FIM
+//! baseline, first-seen records, scan history, quarantine index, allowlists
+//! and the action audit.
 //!
 //! One [`Store`] owns one SQLite connection to `store.db` in the agent's
 //! state directory. The API is synchronous: every call blocks the calling
@@ -23,6 +23,7 @@
 mod alerts;
 mod allowlists;
 mod error;
+mod incidents;
 mod migrate;
 mod open;
 mod sql;
@@ -43,6 +44,9 @@ pub use allowlists::{
     ALLOWLIST_VALUE_MAX_BYTES, AllowlistId, NewAllowlistEntry, StoredAllowlistEntry,
 };
 pub use error::{Error, Result};
+pub use incidents::{
+    INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RESTART_REASON, StoredIncident,
+};
 
 /// The local store: one connection to the database in the state directory.
 #[derive(Debug)]

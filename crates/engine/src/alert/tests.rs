@@ -1223,6 +1223,7 @@ fn update(alert: u64, count: u32, last: u64) -> AlertUpdate {
         alert: key(alert),
         count: NonZeroU32::new(count).unwrap(),
         last_seen: WallTime::from_unix_nanos(last.wrapping_add(7)),
+        last_mono: MonoTime::from_nanos(last),
     }
 }
 
@@ -1312,6 +1313,7 @@ fn out_of_order_repeats_count_without_moving_times() {
             alert: key(1),
             count: NonZeroU32::new(6).unwrap(),
             last_seen: WallTime::from_unix_nanos(1),
+            last_mono: m,
         })
     );
 }
@@ -1488,7 +1490,12 @@ fn the_alerter_builds_only_new_alerts_and_merges_repeats() {
     let ticket = raise.ticket.unwrap();
     assert_eq!(
         alerter.bind(ticket, key(50)),
-        Some(update(50, 2, 20 + 1_000 - 7))
+        Some(AlertUpdate {
+            alert: key(50),
+            count: NonZeroU32::new(2).unwrap(),
+            last_seen: again.ts_wall,
+            last_mono: again.ts_mono_ns,
+        })
     );
     let third = exec_event(3, 30);
     assert_eq!(
@@ -1497,6 +1504,7 @@ fn the_alerter_builds_only_new_alerts_and_merges_repeats() {
             alert: key(50),
             count: NonZeroU32::new(3).unwrap(),
             last_seen: third.ts_wall,
+            last_mono: third.ts_mono_ns,
         })
     );
     assert_eq!(alerter.counters().raised, 1);
@@ -1557,6 +1565,7 @@ fn the_alerter_dedupes_known_bad_and_agent_alerts() {
             alert: key(7),
             count: NonZeroU32::new(2).unwrap(),
             last_seen: WallTime::from_unix_nanos(201),
+            last_mono: later,
         })
     );
     assert_eq!(alerter.counters().raised, 3);
