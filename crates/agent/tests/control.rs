@@ -388,11 +388,9 @@ fn a_client_that_never_reads_its_answers_is_closed() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(
-        counter(&status, "control.clients"),
-        1,
-        "only this status client"
-    );
+    assert_eq!(counter(&status, "control.timeouts"), 1);
+    // Earlier probes may still be counted until the agent sees them close.
+    wait_status(&tmp.socket(), |s| counter(s, "control.clients") == 1);
     drop(writer.join().unwrap());
 }
 

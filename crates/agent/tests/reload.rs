@@ -356,13 +356,17 @@ fn a_burst_of_signals_is_merged_and_nothing_stops() {
     };
     assert!((1..=20).contains(&reloads), "{reloads}");
     tail.expect_consecutive(10);
+    // Read the burst's own lines first, so the next one is the marker's.
+    let count = |agent: &Agent| agent.seen.iter().filter(|l| l.contains(RELOADED)).count();
+    while u64::try_from(count(&agent)).unwrap() < reloads {
+        agent.wait_for(RELOADED);
+    }
     let marker = reload(&mut agent, RELOADED);
     assert!(marker.contains("0 change(s) applied"), "{marker}");
     let after = status(&tmp.socket());
     assert_eq!(counter(&after, "config.reloads"), reloads + 1);
     assert_eq!(counter(&after, "config.reload_failures"), 0);
-    let reloaded = agent.seen.iter().filter(|l| l.contains(RELOADED)).count();
-    assert_eq!(u64::try_from(reloaded).unwrap(), reloads + 1);
+    assert_eq!(u64::try_from(count(&agent)).unwrap(), reloads + 1);
     agent.signal(Signal::TERM);
     let (code, lines, _) = agent.wait_exit(LONG);
     assert_eq!(code, Some(0), "{lines:#?}");

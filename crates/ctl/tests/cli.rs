@@ -222,6 +222,16 @@ fn no_agent_is_reported_with_the_path() {
 
     let stale = tmp.0.join("stale.sock");
     drop(UnixListener::bind(&stale).unwrap());
+    // A process another test spawns at this moment may hold a copy of
+    // the listener until its exec; wait until nothing listens for sure.
+    let deadline = Instant::now() + LONG;
+    while std::os::unix::net::UnixStream::connect(&stale).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the closed listener still accepts"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
     let out = ctl(&stale, &["events", "tail"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(text(&out.stderr).contains("nothing listens"));
