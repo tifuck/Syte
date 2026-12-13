@@ -56,9 +56,12 @@
 //!
 //! - Check the opened descriptor (`fstat`), not the path, so the file
 //!   checked is the file read.
-//! - Refuse a file that is not a regular file, not owned by uid 0, or
-//!   writable by group or others. Output sections (P5.2.x) will hold
-//!   secrets, so packages install it `0600`.
+//! - Refuse a file that is not a regular file, is owned by a user other
+//!   than root (uid 0) or the reader's own effective uid, or is writable
+//!   by group or others. The agent runs as root, so in production both
+//!   rules mean "owned by root"; the effective uid is accepted so tests
+//!   and checks run unprivileged on a user's own file. Output sections
+//!   (P5.2.x) will hold secrets, so packages install it `0600`.
 //! - Read at most [`CONFIG_MAX_BYTES`] plus one byte and refuse a longer
 //!   file, then refuse text that is not UTF-8.
 //! - Log a refused file's error with [`ConfigError`]'s `Display`, never the
@@ -79,8 +82,15 @@
 //!
 //! # Reload
 //!
-//! Which keys can change on reload (SIGHUP) and which need a restart is
-//! decided with reload, in P1.4.6; nothing here marks it yet.
+//! [`RELOAD`] says for every key whether a change applies on reload
+//! (SIGHUP, `systemctl reload`) or needs a restart, and why; a test keeps
+//! it in step with the keys. [`Config::reloaded`] is the configuration a
+//! reload leads to: the reloadable keys from the new file, the others from
+//! the running configuration, checked across keys again.
+//! [`Config::changes`] lists what differs, with values as text; values of
+//! secret keys are never shown. A task that adds a key adds its row to
+//! [`RELOAD`] and, if it applies on reload, its line to
+//! [`Config::reloaded`] and the code that applies it in the agent.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -1014,6 +1024,194 @@ impl Default for RulesConfig {
     }
 }
 
+/// When a change of a key takes effect (P1.4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reload {
+    /// On reload (SIGHUP, `systemctl reload`).
+    Applied,
+    /// At the next start only; a reload keeps the running value and logs
+    /// a warning that names the key.
+    Restart,
+}
+
+/// One row of [`RELOAD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyReload {
+    /// The key as a dotted path (`agent.log_level`).
+    pub key: &'static str,
+    /// When a change takes effect.
+    pub reload: Reload,
+    /// Why, in a few words.
+    pub reason: &'static str,
+}
+
+/// Every key, in file order, with when a change takes effect and why. A
+/// test fails when a key has no row or a row names no key.
+pub const RELOAD: &[KeyReload] = &[
+    KeyReload {
+        key: "agent.state_dir",
+        reload: Reload::Restart,
+        reason: "the store and the host id stay open in it",
+    },
+    KeyReload {
+        key: "agent.log_level",
+        reload: Reload::Applied,
+        reason: "the log filter is one atomic value",
+    },
+    KeyReload {
+        key: "pipeline.queue_capacity",
+        reload: Reload::Restart,
+        reason: "the queue is built once at start",
+    },
+    KeyReload {
+        key: "pipeline.queue_bytes",
+        reload: Reload::Restart,
+        reason: "the queue is built once at start",
+    },
+    KeyReload {
+        key: "control.socket_path",
+        reload: Reload::Restart,
+        reason: "the socket is bound once at start",
+    },
+    KeyReload {
+        key: "control.admin_group",
+        reload: Reload::Restart,
+        reason: "the socket's group and the access decisions are set when it is bound",
+    },
+    KeyReload {
+        key: "control.client_buffer_bytes",
+        reload: Reload::Applied,
+        reason: "applies to subscribers that attach after the reload",
+    },
+    KeyReload {
+        key: "response.mode",
+        reload: Reload::Applied,
+        reason: "the response policy (P4.1.1) reads the current configuration",
+    },
+    KeyReload {
+        key: "rules.packaged_dir",
+        reload: Reload::Applied,
+        reason: "the rule loader (P3.1.6) reads the rule directories again on reload",
+    },
+    KeyReload {
+        key: "rules.local_dir",
+        reload: Reload::Applied,
+        reason: "the rule loader (P3.1.6) reads the rule directories again on reload",
+    },
+];
+
+/// What [`Change`] shows instead of the value of a secret key.
+pub const SECRET_VALUE: &str = "(secret, not shown)";
+
+/// A key whose value differs between two configurations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The key as a dotted path.
+    pub key: &'static str,
+    /// When the change takes effect.
+    pub reload: Reload,
+    /// The value in the first configuration, as text; [`SECRET_VALUE`]
+    /// for a secret key.
+    pub old: String,
+    /// The value in the second configuration, the same way.
+    pub new: String,
+}
+
+impl Config {
+    /// When a change of `key` (a dotted path) takes effect; `None` for a
+    /// name that is not a key.
+    pub fn reload_of(key: &str) -> Option<Reload> {
+        RELOAD
+            .iter()
+            .find(|row| row.key == key)
+            .map(|row| row.reload)
+    }
+
+    /// Every key and its value as text, in file order.
+    fn values(&self) -> [(&'static str, String); 10] {
+        let (agent, pipeline, control) = (&self.agent, &self.pipeline, &self.control);
+        [
+            ("agent.state_dir", agent.state_dir.to_string()),
+            ("agent.log_level", agent.log_level.to_string()),
+            (
+                "pipeline.queue_capacity",
+                pipeline.queue_capacity.get().to_string(),
+            ),
+            (
+                "pipeline.queue_bytes",
+                pipeline.queue_bytes.get().to_string(),
+            ),
+            (
+                "control.socket_path",
+                control.socket_path.path().to_string(),
+            ),
+            ("control.admin_group", control.admin_group.to_string()),
+            (
+                "control.client_buffer_bytes",
+                control.client_buffer_bytes.get().to_string(),
+            ),
+            ("response.mode", self.response.mode.to_string()),
+            ("rules.packaged_dir", self.rules.packaged_dir.to_string()),
+            ("rules.local_dir", self.rules.local_dir.to_string()),
+        ]
+    }
+
+    /// The keys whose values differ from `self` to `other`, in file order,
+    /// with both values as text. Values of secret keys are never shown.
+    pub fn changes(&self, other: &Config) -> Vec<Change> {
+        self.changes_with(other, SECRET_KEYS)
+    }
+
+    fn changes_with(&self, other: &Config, secrets: &[&str]) -> Vec<Change> {
+        self.values()
+            .into_iter()
+            .zip(other.values())
+            .filter(|((_, old), (_, new))| old != new)
+            .map(|((key, old), (_, new))| {
+                let path: Vec<Segment> =
+                    key.split('.').map(|k| Segment::Key(k.to_owned())).collect();
+                let (old, new) = if is_secret(&path, secrets) {
+                    (SECRET_VALUE.to_owned(), SECRET_VALUE.to_owned())
+                } else {
+                    (old, new)
+                };
+                Change {
+                    key,
+                    reload: Self::reload_of(key).unwrap_or(Reload::Restart),
+                    old,
+                    new,
+                }
+            })
+            .collect()
+    }
+
+    /// The configuration a reload with `file` leads to, with `self` the
+    /// running configuration: the keys [`RELOAD`] marks
+    /// [`Reload::Applied`] from `file`, every other key from `self`. The
+    /// mix is checked across keys again: a reloadable path that overlaps
+    /// the running value of a restart-only path is an error at the
+    /// reloadable key, and nothing applies.
+    pub fn reloaded(&self, file: &Config) -> Result<Config, ConfigError> {
+        let mut next = self.clone();
+        next.agent.log_level = file.agent.log_level;
+        next.control.client_buffer_bytes = file.control.client_buffer_bytes;
+        next.response.mode = file.response.mode;
+        next.rules = file.rules.clone();
+        if let Some((first, second)) = next.overlap() {
+            let message = format!(
+                "{}; `{first}` keeps its running value until the agent restarts",
+                ValueError::Overlaps { other: first }
+            );
+            return Err(ConfigError {
+                key: Some(second.into()),
+                line: None,
+                message: Some(bounded(&message, MESSAGE_MAX_BYTES)),
+            });
+        }
+        Ok(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1926,5 +2124,172 @@ local_dir = "/etc/am/rules.d"
             .collect();
         let sections: Vec<&str> = schema().into_iter().map(|(s, _)| s).collect();
         assert_eq!(headers, sections);
+    }
+
+    /// Every key as a dotted path, in file order, from the types.
+    fn dotted_keys() -> Vec<String> {
+        schema()
+            .into_iter()
+            .flat_map(|(section, keys)| keys.iter().map(move |k| format!("{section}.{k}")))
+            .collect()
+    }
+
+    #[test]
+    fn every_key_has_exactly_one_reload_rule() {
+        let rows: Vec<String> = RELOAD.iter().map(|row| row.key.to_owned()).collect();
+        assert_eq!(rows, dotted_keys());
+        assert!(RELOAD.iter().all(|row| !row.reason.is_empty()));
+        let values: Vec<String> = Config::default()
+            .values()
+            .iter()
+            .map(|(key, _)| (*key).to_owned())
+            .collect();
+        assert_eq!(values, dotted_keys());
+        assert_eq!(Config::reload_of("agent.log_level"), Some(Reload::Applied));
+        assert_eq!(
+            Config::reload_of("pipeline.queue_capacity"),
+            Some(Reload::Restart)
+        );
+        assert_eq!(Config::reload_of("agent"), None);
+        assert_eq!(Config::reload_of("bogus.key"), None);
+    }
+
+    #[test]
+    fn the_reload_classification_is_the_decided_one() {
+        let applied: Vec<&str> = RELOAD
+            .iter()
+            .filter(|row| row.reload == Reload::Applied)
+            .map(|row| row.key)
+            .collect();
+        assert_eq!(
+            applied,
+            [
+                "agent.log_level",
+                "control.client_buffer_bytes",
+                "response.mode",
+                "rules.packaged_dir",
+                "rules.local_dir",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reload_takes_exactly_the_reloadable_keys_from_the_file() {
+        let running = Config::default();
+        for line in ALL_SET.lines().filter(|l| l.contains(" = ")) {
+            let (section, _) = schema()
+                .into_iter()
+                .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
+                .unwrap();
+            let file = parse_ok(&format!("[{section}]\n{line}\n"));
+            let key = format!("{section}.{}", line.split(" = ").next().unwrap());
+            let changes = running.changes(&file);
+            assert_eq!(changes.len(), 1, "{line}: {changes:?}");
+            assert_eq!(changes[0].key, key);
+            assert_ne!(changes[0].old, changes[0].new);
+            let next = running.reloaded(&file).unwrap();
+            match Config::reload_of(&key).unwrap() {
+                Reload::Applied => {
+                    assert_eq!(changes[0].reload, Reload::Applied);
+                    assert_eq!(next, file, "{line}");
+                }
+                Reload::Restart => {
+                    assert_eq!(changes[0].reload, Reload::Restart);
+                    assert_eq!(next, running, "{line}");
+                }
+            }
+        }
+
+        let file = parse_ok(ALL_SET);
+        let next = running.reloaded(&file).unwrap();
+        assert_eq!(next.agent().log_level, LogLevel::Debug);
+        assert_eq!(next.control().client_buffer_bytes.get(), 8 << 20);
+        assert_eq!(next.response().mode, Mode::Protect);
+        assert_eq!(next.rules(), file.rules());
+        assert_eq!(next.agent().state_dir, running.agent().state_dir);
+        assert_eq!(next.pipeline(), running.pipeline());
+        assert_eq!(next.control().socket_path, running.control().socket_path);
+        assert_eq!(next.control().admin_group, running.control().admin_group);
+        // A reload of the same file changes nothing.
+        assert_eq!(running.reloaded(&running).unwrap(), running);
+        assert_eq!(running.changes(&running), []);
+    }
+
+    #[test]
+    fn changes_show_both_values_in_file_order() {
+        let changes = Config::default().changes(&parse_ok(ALL_SET));
+        let keys: Vec<&str> = changes.iter().map(|c| c.key).collect();
+        assert_eq!(keys, RELOAD.iter().map(|r| r.key).collect::<Vec<_>>());
+        let find = |key: &str| changes.iter().find(|c| c.key == key).unwrap().clone();
+        assert_eq!(
+            find("agent.log_level"),
+            Change {
+                key: "agent.log_level",
+                reload: Reload::Applied,
+                old: "info".to_owned(),
+                new: "debug".to_owned(),
+            }
+        );
+        assert_eq!(
+            find("pipeline.queue_capacity"),
+            Change {
+                key: "pipeline.queue_capacity",
+                reload: Reload::Restart,
+                old: "16384".to_owned(),
+                new: "4096".to_owned(),
+            }
+        );
+        let socket = find("control.socket_path");
+        assert_eq!(
+            (socket.old.as_str(), socket.new.as_str()),
+            ("/run/antimalware/ctl.sock", "/run/am/ctl.sock")
+        );
+    }
+
+    #[test]
+    fn changes_never_show_the_value_of_a_secret_key() {
+        let running = Config::default();
+        let file = parse_ok("[agent]\nlog_level = \"debug\"\n[response]\nmode = \"off\"\n");
+        for secrets in [&["agent.log_level"][..], &["agent"][..]] {
+            let changes = running.changes_with(&file, secrets);
+            assert_eq!(changes.len(), 2);
+            assert_eq!(changes[0].key, "agent.log_level");
+            assert_eq!(changes[0].old, SECRET_VALUE);
+            assert_eq!(changes[0].new, SECRET_VALUE);
+            assert!(!format!("{changes:?}").contains("debug"), "{changes:?}");
+            assert_eq!(
+                (changes[1].old.as_str(), changes[1].new.as_str()),
+                ("audit", "off")
+            );
+        }
+        let shown = running.changes_with(&file, &["agent.state_dir"]);
+        assert_eq!(shown[0].new, "debug");
+    }
+
+    #[test]
+    fn a_reloaded_path_must_not_overlap_a_running_restart_only_path() {
+        let running = Config::default();
+        // Valid alone: the file moves the state directory away, but the
+        // state directory changes only on restart.
+        let file = parse_ok(
+            "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/antimalware/rules\"\n",
+        );
+        let e = running.reloaded(&file).unwrap_err();
+        assert_eq!((e.key(), e.line()), (Some("rules.local_dir"), None));
+        let text = e.to_string();
+        assert!(
+            text.starts_with("key `rules.local_dir`: must not be"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`agent.state_dir` keeps its running value"),
+            "{text}"
+        );
+        let file = parse_ok(
+            "[control]\nsocket_path = \"/run/am/ctl.sock\"\n[rules]\npackaged_dir = \"/run/antimalware\"\n",
+        );
+        let e = running.reloaded(&file).unwrap_err();
+        assert_eq!(e.key(), Some("rules.packaged_dir"));
+        assert!(e.to_string().contains("`control.socket_path`"), "{e}");
     }
 }
