@@ -4,4 +4,5 @@
 
 pub mod alert;
 pub mod ioc;
+pub mod pack;
 pub mod rules;

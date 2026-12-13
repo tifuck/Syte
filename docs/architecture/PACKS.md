@@ -175,7 +175,7 @@ not one R008 per rule.
 ### 4.3 Minimum agent version
 
 `min_agent` is three decimal numbers separated by `.`, each 0 to
-4294967295 without leading zeros. It has no pre-release or build suffix
+18446744073709551615 without leading zeros. It has no pre-release or build suffix
 (P006).
 
 The agent's own version is its `CARGO_PKG_VERSION`: `MAJOR.MINOR.PATCH`,
