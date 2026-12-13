@@ -12,6 +12,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Response | `crates/response` | inside agent | Enforce actions under mode and guard checks |
 | Local store | `crates/store` | inside agent | SQLite: alerts with event context, FIM baseline, first-seen, scan history, quarantine index |
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors; the platform boundary: sensor and response traits and types, provenance (P1.2.4) |
+| Trusted files | `crates/trusted-files` | library, in agent and ctl | Unix files the agent trusts, read with owner, mode and type checks: the `agent.toml` reader (P1.4.9) |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
 | Session helper | v1 (P6.7.6) | each graphical user, systemd user unit | Desktop notifications and tray state; client of the control socket |
 | Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional; its one install also installs and starts the agent (ADR-0017) |
@@ -60,10 +61,12 @@ Status: design draft (P0). Update this file when the implementation diverges.
   `consumer` thread, which blocks on the queue's condition variable while
   the queue is empty; one `signals` thread, blocked reading signal-hook's
   pipe; the `control` thread (P1.4.4), blocked in `poll`; the main
-  thread, blocked on a channel until a shutdown request. No thread polls
-  or sleeps in a loop, so an idle agent uses no CPU.
-- Signals: SIGTERM and SIGINT shut down; SIGHUP is reserved for reload
-  (P1.4.6). Shutdown stops the sensors, closes the queue and lets the
+  thread, blocked on a channel until a shutdown or reload request. No
+  thread polls or sleeps in a loop, so an idle agent uses no CPU.
+- Signals: SIGTERM and SIGINT shut down; SIGHUP reloads the
+  configuration (P1.4.6): the `signals` thread only forwards the request,
+  the main thread performs the reload (section "Configuration") and goes
+  back to waiting. Shutdown stops the sensors, closes the queue and lets the
   consumer drain it, then removes the control socket, sends subscribers
   `end` (`shutdown`) and closes every connection, all within
   `SHUTDOWN_DEADLINE` (5 s); a thread still
@@ -534,10 +537,11 @@ least one line of the longest size (1 MiB).
   durations integer milliseconds, with the unit in the key name
   (`_bytes`, `_ms`). Booleans are `true` or `false`. Names from a closed
   set are lowercase; an error lists the valid ones.
-- **Reading the file** (agent at start and on reload, `ctl config check`
-  with the agent's reader): check the opened file, not the
-  path: a regular file, not a symlink, owned by root or by the reader's own
-  effective uid, not writable by group or others, at most 64 KiB, UTF-8.
+- **Reading the file** (agent at start and on reload, `ctl config check`;
+  one reader for both, `crates/trusted-files`, P1.4.9): check the opened
+  file, not the path: a regular file, not a symlink, owned by root or by
+  the reader's own effective uid, not writable by group or others, at
+  most 64 KiB, UTF-8.
   The agent runs as root, so in production the file must be owned by root;
   the effective uid is accepted so tests and checks run unprivileged on a
   user's own file. Packages install it `0600`, because output sections

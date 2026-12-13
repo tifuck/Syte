@@ -21,12 +21,12 @@ uses too).
 when the agent uses another path.
 
 `config check` checks `agent.toml` (or `--file`) before a reload or a
-start. It reads the file with the agent's own reader (the
-`antimalware-agent` library's `config_file`), so the owner and mode
-checks, the parser and every message are the agent's, and it works with
-the agent stopped. No child process: std's process spawning would make
-the loader warn about glibc 2.39 symbols on every run on Ubuntu 22.04
-and Rocky 9. Run it
+start. It reads the file with the agent's own reader (`config_file` of
+`crates/trusted-files`, which the agent uses too; `ctl` does not link
+the agent), so the owner and mode checks, the parser and every message
+are the agent's, and it works with the agent stopped. No child process:
+std's process spawning would make the loader warn about glibc 2.39
+symbols on every run on Ubuntu 22.04 and Rocky 9. Run it
 as root: as an admin-group user it cannot read the `0600` file and says
 so (exit 9). Without `--file` a missing default file means the defaults,
 as at the agent's start; a running agent that read a file keeps its
@@ -102,6 +102,8 @@ the timeout test; release builds never read it.
 
 ## Dependencies
 
-`antimalware-common` (protocol types), `antimalware-agent` (its
-configuration reader, for `config check`) and `serde_json`
-(`status --json`), all already in the workspace. Tests: `rustix` (signals).
+`antimalware-common` (protocol types), `antimalware-trusted-files` (the
+agent's configuration reader, for `config check`; it brings `rustix`)
+and `serde_json` (`status --json`), all already in the workspace.
+Tests: `rustix` (signals) and the agent binary that `cargo test
+--workspace` builds.

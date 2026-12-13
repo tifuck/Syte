@@ -33,7 +33,8 @@ A library plus a thin binary, so the pipeline is unit-tested:
   `Observer` and `Observed` (composition for the tap and the engine).
 - `pipeline`: the three together; counters for `ctl status`.
 - `identity`: boot id, host id file in `agent.state_dir`.
-- `config_file`: reading `agent.toml` with owner and mode checks.
+- `config_file`: reading `agent.toml` with owner and mode checks; a
+  re-export of `crates/trusted-files`, which `ctl` shares (P1.4.9).
 - `reload`: SIGHUP reload: refuse or apply all at once, the shared
   running configuration (`ConfigState::current`) and its counters.
 - `logger`: one line per record with sd-daemon priority prefixes.
@@ -144,6 +145,7 @@ timeouts. Release builds and builds without the feature have neither.
 
 ## Dependencies
 
+- `antimalware-trusted-files` (workspace): the `agent.toml` reader.
 - `log` (MIT OR Apache-2.0, no dependencies): the logging facade, so
   other crates log through the agent's logger.
 - `signal-hook` (MIT OR Apache-2.0; `libc`, `signal-hook-registry`):
