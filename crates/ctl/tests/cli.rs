@@ -506,6 +506,28 @@ fn protocol_errors_from_the_agent_have_their_own_exit_codes() {
 }
 
 #[test]
+fn a_connection_reset_is_a_protocol_error_not_a_timeout() {
+    // The agent closes with ctl's request unread: ctl's read fails with
+    // ECONNRESET, which is a broken connection (5), not a timeout (6).
+    let tmp = TempDir::new("reset");
+    let path = tmp.0.join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(LONG)).unwrap();
+        // Take one byte of the request, so the rest is left unread.
+        let mut one = [0u8; 1];
+        (&stream).read_exact(&mut one).unwrap();
+        drop(stream);
+    });
+    let out = ctl(&path, &["status"]);
+    server.join().unwrap();
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains("reading from the agent failed"), "{err}");
+}
+
+#[test]
 fn a_silent_agent_times_out() {
     let tmp = TempDir::new("silent");
     let path = fake_agent(&tmp, "", LONG);
