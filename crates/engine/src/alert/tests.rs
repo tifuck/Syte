@@ -241,12 +241,16 @@ fn a_sequence_cites_every_step_in_order_and_merges_their_files() {
         Some(actor()),
     );
     let other = file_event(3, 25, "/tmp/y", None);
+    let same_id = file_event(5, 26, "/tmp/z", Some(FileId::new(1, 2)));
+    let same_path = file_event(6, 27, "/tmp/y", Some(FileId::new(7, 7)));
     let last = exec_event(4, 30);
     let earlier = [
         Cited::Event(&write),
         Cited::Key(key(99)),
         Cited::Event(&conn),
         Cited::Event(&other),
+        Cited::Event(&same_id),
+        Cited::Event(&same_path),
     ];
     let m = RuleMatch {
         rule: &rule,
@@ -262,9 +266,10 @@ fn a_sequence_cites_every_step_in_order_and_merges_their_files() {
     let evidence = &alert_of(&built).evidence;
     assert_eq!(
         evidence.events.items(),
-        [key(1), key(99), key(2), key(3), key(4)]
+        [key(1), key(99), key(2), key(3), key(5), key(6), key(4)]
     );
-    // The write and the exec name the same file: one entry.
+    // The write and the exec name the same file: one entry. The same id
+    // under another path, or the same path with another id, is another.
     let files: Vec<_> = evidence
         .files
         .items()
@@ -275,7 +280,9 @@ fn a_sequence_cites_every_step_in_order_and_merges_their_files() {
         files,
         [
             ("/tmp/x".to_owned(), Some(FileId::new(1, 2))),
-            ("/tmp/y".to_owned(), None)
+            ("/tmp/y".to_owned(), None),
+            ("/tmp/z".to_owned(), Some(FileId::new(1, 2))),
+            ("/tmp/y".to_owned(), Some(FileId::new(7, 7))),
         ]
     );
     assert_eq!(evidence.connections.items(), [connect("203.0.113.5:443")]);
@@ -462,6 +469,10 @@ fn the_second_process_is_the_target_with_what_the_caller_knows() {
     assert_eq!(
         alert_of(&built).evidence.target.as_ref().unwrap().key,
         target_key
+    );
+    assert_eq!(
+        alert_of(&built).evidence.files.items()[0].path.to_string(),
+        "/proc/200/mem"
     );
     let read_alone = ev(
         3,
@@ -772,6 +783,12 @@ fn a_known_bad_file_is_a_malware_alert_with_its_digest() {
     );
     assert!(alert.evidence.events.items().is_empty());
     assert!(alert.evidence.processes.items().is_empty());
+    let files = alert.evidence.files.items();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].path.to_string(), files[0].id, files[0].sha256),
+        ("/tmp/dropper".to_owned(), None, Some(digest))
+    );
     let dedupe = alert.evidence.dedupe.as_deref().unwrap();
     assert_eq!(dedupe.process, None);
     assert_eq!(
@@ -1381,7 +1398,8 @@ fn a_sweep_waits_for_the_earliest_end() {
         Admission::New(None)
     );
     assert_eq!(d.counters().evicted, 0);
-    let _ = ticket(admit(&mut d, "R", "/b", 10 + WINDOW));
+    // Strictly past it (the exact end is in expired_entries_are_evicted_first).
+    let _ = ticket(admit(&mut d, "R", "/b", 10 + WINDOW + 1));
     assert_eq!(d.counters().evicted, 1);
     // A late repeat of /a, inside its old window, now raises anew.
     assert_eq!(admit(&mut d, "R", "/a", 20), Admission::New(None));
@@ -1484,6 +1502,7 @@ fn the_alerter_builds_only_new_alerts_and_merges_repeats() {
     assert_eq!(alerter.counters().raised, 1);
     assert_eq!(alerter.counters().merged, 2);
     assert_eq!(alerter.len(), 1);
+    assert!(!alerter.is_empty());
     alerter.forget(key(50));
     assert!(alerter.is_empty());
 }
