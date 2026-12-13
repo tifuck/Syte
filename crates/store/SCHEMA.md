@@ -1,8 +1,9 @@
 # Store schema
 
 The tables of `store.db`, as migrations 1 (`migrations/0001_initial.sql`),
-2 (`migrations/0002_alert_changes.sql`, P3.2.1) and 3
-(`migrations/0003_allowlist_rule.sql`, P3.2.3) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
+2 (`migrations/0002_alert_changes.sql`, P3.2.1), 3
+(`migrations/0003_allowlist_rule.sql`, P3.2.3) and 4
+(`migrations/0004_incidents.sql`, P3.2.2) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
 compares this file with the database: every table, column (name, order,
 type) and explicit index listed here must exist, and nothing else. A new
 migration updates this file in the same commit.
@@ -71,11 +72,58 @@ acknowledge by key use the unique index on `(boot_id, event_id)`.
 One row: the last change position handed out. A row of its own, not
 `max(alerts.changed_seq)`, so deleting the most recently changed alert
 cannot make a position repeat. Migration 2 started it at the highest
-`alerts.seq` ever assigned.
+`alerts.seq` ever assigned. Incident writes (migration 4) take their
+positions from it too, so one cursor catches up on alerts and incidents.
 
 - `id` INTEGER, primary key: always 1.
-- `last_seq` INTEGER: the last position taken; each alert write adds 1
-  in its own transaction.
+- `last_seq` INTEGER: the last position taken; each alert or incident
+  write adds 1 in its own transaction.
+
+## `incidents`
+
+Groups of alerts of one activity (docs/architecture/INCIDENTS.md). API in
+`src/incidents.rs` (P3.2.2). The engine reports the whole state with each
+change; the store merges it so values only move one way.
+
+- `seq` INTEGER, primary key, `AUTOINCREMENT`: store order, never
+  reused.
+- `boot_id` BLOB: incident id, the boot id of the alert that opened it
+  (16 bytes).
+- `event_id` INTEGER: incident id, that alert's event id (u64). Unique
+  with `boot_id`. No foreign key: the incident outlives the alert's
+  retention.
+- `severity` INTEGER: rank, `info` 0 to `critical` 4; only rises.
+- `first_seen_ns` INTEGER: earliest first seen of its alerts (u64, wall
+  clock); only falls.
+- `last_seen_ns` INTEGER: latest last seen of its alerts and their
+  repeats (u64, wall clock); only rises.
+- `root_pid` INTEGER: pid of the opening alert's process; NULL when it
+  had none.
+- `root_start_ns` INTEGER: that process's start time (u64); NULL with
+  `root_pid`.
+- `session_pid` INTEGER: pid of the login session leader; NULL when
+  there is no login session.
+- `session_start_ns` INTEGER: the leader's start time (u64); NULL with
+  `session_pid`.
+- `closed_ns` INTEGER: when closed (u64); NULL while open. Final once
+  set.
+- `close_reason` TEXT: `idle`, `span`, `full`, `overflow` or
+  `restart`; NULL with `closed_ns`.
+- `changed_seq` INTEGER: position of the latest change (insert, state
+  change, a new alert link, close), from `alert_change_counter`.
+- Index `incidents_by_change` on `(changed_seq)`, unique: catching up
+  by change.
+
+## `incident_alerts`
+
+Which incident an alert belongs to: at most one, for good.
+
+- `alert_seq` INTEGER, primary key: the alert (`alerts.seq`); deleting
+  the alert deletes its link.
+- `incident_seq` INTEGER: the incident (`incidents.seq`); deleting the
+  incident deletes its links.
+- Index `incident_alerts_by_incident` on `(incident_seq)`: the alerts of
+  one incident.
 
 ## `events`
 

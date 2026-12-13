@@ -42,6 +42,11 @@ pub(crate) const fn severity_rank(severity: Severity) -> i64 {
     severity as i64
 }
 
+/// The severity of a rank; `None` for a rank no severity has.
+pub(crate) fn severity_from_rank(rank: i64) -> Option<Severity> {
+    Severity::ALL.get(usize::try_from(rank).ok()?).copied()
+}
+
 /// Confidence as a rank, its position in `Confidence::ALL`: `low` 0 to
 /// `high` 2.
 pub(crate) const fn confidence_rank(confidence: Confidence) -> i64 {

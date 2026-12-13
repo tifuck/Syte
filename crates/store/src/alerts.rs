@@ -61,7 +61,7 @@ impl ChangeSeq {
 
     /// As bound to SQL; as for [`AlertSeq`], a value above `i64::MAX`
     /// becomes `i64::MAX`.
-    fn to_sql(self) -> i64 {
+    pub(crate) fn to_sql(self) -> i64 {
         i64::try_from(self.0).unwrap_or(i64::MAX)
     }
 }
@@ -283,13 +283,13 @@ fn process_columns(event: &Event) -> (Option<i64>, Option<i64>) {
 
 /// Takes the next change position, inside the caller's transaction: a
 /// rolled back write does not use it up.
-fn next_change(tx: &Transaction<'_>) -> Result<i64> {
+pub(crate) fn next_change(tx: &Transaction<'_>) -> Result<i64> {
     Ok(tx
         .prepare_cached(NEXT_CHANGE)?
         .query_row([], |row| row.get(0))?)
 }
 
-fn alert_seq(tx: &Transaction<'_>, key: EventKey) -> Result<Option<i64>> {
+pub(crate) fn alert_seq(tx: &Transaction<'_>, key: EventKey) -> Result<Option<i64>> {
     Ok(tx
         .prepare_cached(ALERT_EXISTS)?
         .query_row(
