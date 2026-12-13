@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use rustix::process::Signal;
-use support::{Agent, LONG, TempDir, run, text};
+use support::{Agent, TempDir, WAIT, run, text};
 
 #[test]
 fn the_agent_starts_idles_and_stops_on_sigterm() {
@@ -25,7 +25,7 @@ fn the_agent_starts_idles_and_stops_on_sigterm() {
     agent.signal(Signal::HUP);
     agent.wait_for("configuration reloaded from");
     agent.signal(Signal::TERM);
-    let (code, lines, took) = agent.wait_exit(SHUTDOWN_DEADLINE + Duration::from_secs(10));
+    let (code, lines, took) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(took < SHUTDOWN_DEADLINE, "{took:?}");
     assert!(lines.iter().all(|l| l.starts_with('<')), "{lines:#?}");
@@ -47,7 +47,7 @@ fn the_agent_starts_idles_and_stops_on_sigterm() {
     again.wait_for(READY);
     assert!(again.seen.last().unwrap().contains(host_id.trim()));
     again.signal(Signal::INT);
-    let (code, lines, _) = again.wait_exit(SHUTDOWN_DEADLINE + Duration::from_secs(10));
+    let (code, lines, _) = again.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(lines.iter().any(|l| l.contains("SIGINT: shutting down")));
 }
@@ -135,7 +135,7 @@ fn version_and_usage() {
 fn manager(tmp: &TempDir) -> (UnixDatagram, String) {
     let path = tmp.0.join("notify.sock");
     let socket = UnixDatagram::bind(&path).unwrap();
-    socket.set_read_timeout(Some(LONG)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
     (socket, path.to_str().unwrap().to_owned())
 }
 
@@ -143,6 +143,12 @@ fn next(socket: &UnixDatagram) -> Option<String> {
     let mut buf = [0u8; 4096];
     let n = socket.recv(&mut buf).ok()?;
     Some(String::from_utf8(buf[..n].to_vec()).unwrap())
+}
+
+/// The next notification; fails naming `what` was expected if none
+/// arrives within [`WAIT`].
+fn expect_next(socket: &UnixDatagram, what: &str) -> String {
+    next(socket).unwrap_or_else(|| panic!("no {what} notification within {WAIT:?}"))
 }
 
 #[test]
@@ -161,27 +167,29 @@ fn ready_then_keep_alives_then_stopping() {
             ("ANTIMALWARE_TEST_SENSOR", "tick"),
         ],
     );
-    let ready = next(&socket).expect("READY=1");
+    let ready = expect_next(&socket, "READY=1");
     assert_eq!(ready, "READY=1\nSTATUS=running, 1 sensors");
     agent.wait_for(READY);
     agent.wait_for("watchdog: keep-alive every 50ms");
 
     let started = Instant::now();
     for _ in 0..20 {
-        assert_eq!(next(&socket).as_deref(), Some("WATCHDOG=1"));
+        assert_eq!(expect_next(&socket, "WATCHDOG=1"), "WATCHDOG=1");
     }
     // Twenty keep-alives at 50 ms each, with no stall in between.
     assert!(started.elapsed() < Duration::from_secs(10));
 
     agent.signal(Signal::TERM);
+    let deadline = Instant::now() + WAIT;
     let stopping = loop {
-        let message = next(&socket).expect("STOPPING=1");
+        assert!(Instant::now() < deadline, "no STOPPING=1 within {WAIT:?}");
+        let message = expect_next(&socket, "STOPPING=1");
         if message != "WATCHDOG=1" {
             break message;
         }
     };
     assert_eq!(stopping, "STOPPING=1\nSTATUS=shutting down");
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(
         !lines.iter().any(|l| l.contains("no progress from")),
@@ -204,11 +212,13 @@ fn another_processs_watchdog_sends_no_keep_alives() {
             ("WATCHDOG_PID", "1"),
         ],
     );
-    assert!(next(&socket).unwrap().starts_with("READY=1\n"));
+    let ready = expect_next(&socket, "READY=1");
+    assert!(ready.starts_with("READY=1\n"), "{ready:?}");
     agent.wait_for(READY);
     agent.signal(Signal::TERM);
-    assert!(next(&socket).unwrap().starts_with("STOPPING=1\n"));
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let stopping = expect_next(&socket, "STOPPING=1");
+    assert!(stopping.starts_with("STOPPING=1\n"), "{stopping:?}");
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains("watchdog")), "{lines:#?}");
 }
@@ -227,7 +237,7 @@ fn a_missing_notify_socket_never_stops_the_agent() {
     );
     agent.wait_for("service notification failed");
     agent.signal(Signal::TERM);
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     let failures = lines
         .iter()
@@ -245,16 +255,18 @@ fn no_watchdog_without_a_socket_or_with_a_bad_interval() {
     let mut agent = Agent::start_with(&config, &[("WATCHDOG_USEC", "200000")]);
     agent.wait_for(READY);
     agent.signal(Signal::TERM);
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains("watchdog")), "{lines:#?}");
 
     let (socket, path) = manager(&tmp);
     let mut agent = Agent::start_with(&config, &[("NOTIFY_SOCKET", &path), ("WATCHDOG_USEC", "0")]);
     agent.wait_for("WATCHDOG_USEC=0 is not a usable interval; no watchdog keep-alives");
-    assert!(next(&socket).unwrap().starts_with("READY=1\n"));
+    let ready = expect_next(&socket, "READY=1");
+    assert!(ready.starts_with("READY=1\n"), "{ready:?}");
     agent.signal(Signal::TERM);
-    assert!(next(&socket).unwrap().starts_with("STOPPING=1\n"));
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let stopping = expect_next(&socket, "STOPPING=1");
+    assert!(stopping.starts_with("STOPPING=1\n"), "{stopping:?}");
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
 }

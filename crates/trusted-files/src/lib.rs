@@ -6,6 +6,8 @@
 //!
 //! - [`config_file`]: reading `agent.toml` (the agent at start, on reload
 //!   and with `--check-config`; `ctl config check`).
+//! - [`escape`]: the escape rule for text in log lines and error
+//!   messages, shared with the agent's logger.
 //!
 //! # Why a crate of its own
 //!
@@ -21,11 +23,11 @@
 //! checks. The same style of check exists for the host id file
 //! (`crates/agent`, `identity.rs`) and the store's directory and database
 //! (`crates/store`, `open.rs`); they may move here later without a
-//! rename. Only what both the agent and `ctl` need is public.
+//! rename. Only what the agent or `ctl` needs is public.
 #![warn(missing_docs)]
 
 pub mod config_file;
-mod escape;
+pub mod escape;
 
 #[cfg(test)]
 mod test_support;

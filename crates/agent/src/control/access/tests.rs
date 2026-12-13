@@ -177,10 +177,12 @@ fn membership_on_the_host_reads_the_system_files() {
     };
     assert!(is_member_on_host(uid, primary), "the primary group");
     let group = read_db(Path::new(GROUP_FILE)).unwrap_or_default();
-    let unused = (1..u32::MAX)
+    // Bounded: a membership check that is always true must fail here,
+    // not search four billion ids.
+    let unused = (1..=1000)
         .map(|g| u32::MAX - g)
         .find(|&g| g != primary && !is_member(&passwd, &group, uid, g))
-        .unwrap();
+        .expect("a group this user is not in among the 1000 highest gids");
     assert!(!is_member_on_host(uid, unused));
 }
 

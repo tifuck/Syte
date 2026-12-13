@@ -5,7 +5,8 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
+use std::sync::mpsc::Receiver;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use antimalware_common::{
@@ -62,17 +63,53 @@ pub fn tag_of(event: &antimalware_common::Event) -> u32 {
     u32::try_from(event.ts_mono_ns.as_nanos()).unwrap()
 }
 
-/// Polls `done` until it holds or `limit` passes. For states only
-/// observable through snapshots; the outcome does not depend on timing.
-pub fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if done() {
-            return true;
-        }
+/// How long a test waits for something a healthy agent does at once: a
+/// state, a message, a thread to finish. It takes milliseconds, also with
+/// eight copies of the suites running at once; 10 s is far above that and
+/// well below the 30 s a mutation run gives a whole test run, so wrong
+/// code fails a test with a message instead of hanging it.
+pub const WAIT: Duration = Duration::from_secs(10);
+
+/// Polls `done` until it holds; panics naming `what` after [`WAIT`]. For
+/// states only observable through snapshots; the outcome does not depend
+/// on timing.
+pub fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}: not within {WAIT:?}");
         thread::sleep(Duration::from_millis(1));
     }
-    done()
+}
+
+/// The next message on `rx`; panics naming `what` after [`WAIT`] or if
+/// every sender is gone.
+pub fn recv_within<T>(rx: &Receiver<T>, what: &str) -> T {
+    rx.recv_timeout(WAIT)
+        .unwrap_or_else(|e| panic!("{what}: nothing received within {WAIT:?} ({e})"))
+}
+
+/// Joins `thread`, passing on its panic; panics naming `what` if it has
+/// not finished after [`WAIT`] (the thread is left running).
+pub fn join_within<T>(handle: JoinHandle<T>, what: &str) -> T {
+    let deadline = Instant::now() + WAIT;
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not finished within {WAIT:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Runs `f` on its own thread and returns its result, passing on its
+/// panic; panics naming `what` if it has not returned after [`WAIT`]. For
+/// code under test that would otherwise block or loop forever in the test
+/// thread when it is wrong.
+pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    join_within(thread::spawn(f), what)
 }
 
 /// What a mock sensor does after emitting its events.

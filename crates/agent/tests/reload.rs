@@ -3,7 +3,8 @@
 //! stream: the stream goes on without a gap, reloadable keys apply,
 //! restart-only keys are reported and kept, bad files change nothing.
 //! Unprivileged; every file lives in a fresh temp directory. Every wait
-//! ends on the state it waits for, with a generous deadline.
+//! ends on the state it waits for and fails the test after
+//! `support::WAIT`.
 //!
 //! The `ctl` binary is the one `cargo test --workspace` builds next to the
 //! agent.
@@ -16,14 +17,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_agent::daemon::READY;
+use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::{Decoded, Response, ResponseLine, Status};
 use rustix::process::Signal;
-use support::{Agent, BIN, LONG, TempDir, run, text};
+use support::{Agent, BIN, TempDir, WAIT, lines_of, run, text};
 
 fn ctl_bin() -> PathBuf {
     let path = Path::new(BIN).with_file_name("antimalware-ctl");
@@ -58,12 +61,14 @@ fn start(config: &Path) -> Agent {
 /// `status` over a raw connection, as `ctl status` sends it.
 fn status(socket: &Path) -> Status {
     let mut stream = UnixStream::connect(socket).unwrap();
-    stream.set_read_timeout(Some(LONG)).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
     stream
         .write_all(b"{\"v\":1,\"id\":\"1\",\"type\":\"status\",\"body\":{}}\n")
         .unwrap();
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .unwrap_or_else(|e| panic!("no status answer within {WAIT:?}: {e}"));
     match ResponseLine::decode(line.trim_end().as_bytes()) {
         Ok(Decoded::Message(ResponseLine {
             response: Response::Status(status),
@@ -86,7 +91,7 @@ fn counter(status: &Status, name: &str) -> u64 {
 /// `ctl events tail --json`, read line by line.
 struct Tail {
     child: Child,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<String>,
     last: Option<u64>,
 }
 
@@ -101,19 +106,23 @@ impl Tail {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let lines = lines_of(child.stdout.take().unwrap());
         Self {
             child,
-            stdout,
+            lines,
             last: None,
         }
     }
 
     /// Reads `n` events and checks every id follows the previous one.
     fn expect_consecutive(&mut self, n: usize) {
-        for _ in 0..n {
-            let mut line = String::new();
-            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "tail ended");
+        for i in 0..n {
+            let line = self.lines.recv_timeout(WAIT).unwrap_or_else(|e| {
+                panic!(
+                    "tail ended or silent: no event {i} of {n} within {WAIT:?} ({e}); last id {:?}",
+                    self.last
+                )
+            });
             let event = match ResponseLine::decode(line.trim_end().as_bytes()) {
                 Ok(Decoded::Message(ResponseLine {
                     response: Response::Event(event),
@@ -196,7 +205,7 @@ fn a_reload_keeps_the_stream_and_applies_the_log_level() {
     status(&tmp.socket());
     tail.expect_consecutive(5);
     agent.signal(Signal::TERM);
-    let (code, lines, _) = agent.wait_exit(LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(
         !lines[seen..].iter().any(|l| l.starts_with("<7>")),
@@ -344,7 +353,7 @@ fn a_burst_of_signals_is_merged_and_nothing_stops() {
     agent.wait_for(RELOADED);
     // The burst ends with at most one reload after the one running; wait
     // until the counter stops moving across a fresh, separate reload.
-    let deadline = Instant::now() + LONG;
+    let deadline = Instant::now() + WAIT;
     let reloads = loop {
         let first = counter(&status(&tmp.socket()), "config.reloads");
         thread::sleep(Duration::from_millis(200));
@@ -352,7 +361,10 @@ fn a_burst_of_signals_is_merged_and_nothing_stops() {
         if first == second {
             break second;
         }
-        assert!(Instant::now() < deadline);
+        assert!(
+            Instant::now() < deadline,
+            "reloads still counting after {WAIT:?}: {second}"
+        );
     };
     assert!((1..=20).contains(&reloads), "{reloads}");
     tail.expect_consecutive(10);
@@ -368,7 +380,7 @@ fn a_burst_of_signals_is_merged_and_nothing_stops() {
     assert_eq!(counter(&after, "config.reload_failures"), 0);
     assert_eq!(u64::try_from(count(&agent)).unwrap(), reloads + 1);
     agent.signal(Signal::TERM);
-    let (code, lines, _) = agent.wait_exit(LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
 }
 

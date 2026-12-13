@@ -20,6 +20,8 @@
 //! backslash becomes `\\`, so text from the monitored system (paths,
 //! names) cannot break the line, forge another record or move a terminal
 //! cursor. Never log secrets or raw event payloads at info level or above.
+//! The rule is [`antimalware_trusted_files::escape`], which the
+//! configuration reader's messages use too.
 //!
 //! # Why the `log` facade
 //!
@@ -37,6 +39,8 @@ use std::fmt::{self, Write as _};
 use std::io::Write as _;
 
 use antimalware_common::LogLevel;
+pub use antimalware_trusted_files::escape::escape;
+use antimalware_trusted_files::escape::escape_into;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// The logger the agent installs.
@@ -102,27 +106,12 @@ pub fn format_line(level: Level, target: &str, args: &fmt::Arguments<'_>) -> Str
     line
 }
 
-/// `text` escaped as log messages are.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let _ = Escaper(&mut out).write_str(text);
-    out
-}
-
 /// Escapes what it writes into the string.
 struct Escaper<'a>(&'a mut String);
 
 impl fmt::Write for Escaper<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for c in s.chars() {
-            match c {
-                '\\' => self.0.push_str("\\\\"),
-                c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
-                    self.0.extend(c.escape_default());
-                }
-                c => self.0.push(c),
-            }
-        }
+        escape_into(self.0, s);
         Ok(())
     }
 }

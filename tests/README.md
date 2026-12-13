@@ -314,6 +314,12 @@ cargo mutants --list -p antimalware-store            # what would be tried
   `antimalware-agent-*` and `antimalware-ctl-*` directories there:
   mutants that break the agent's signal handling or make a test time out
   skip the tests' cleanup.
+- Every wait in the agent and ctl tests gives up after 10 s (`WAIT` in
+  their support code), so a wrong build fails with a message before the
+  30 s limit. On a host so loaded that the unmutated tests take several
+  times their usual 3 s, a wait can expire under a harmless mutant (a
+  false catch) or the whole run can pass 30 s (a false timeout): re-run
+  doubtful mutants alone with `-f <file> --re <name>` and `-j 1`.
 - `ulimit -v` caps each process at 4 GiB: some mutants make a test
   allocate in an endless loop, and without the cap they can exhaust the
   host's memory before their timeout.

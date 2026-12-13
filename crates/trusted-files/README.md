@@ -14,8 +14,9 @@ What exists (P1.4.9):
   on reload and with `--check-config`; `ctl config check` uses the same
   function, so the checks and messages are the agent's. Moved unchanged
   from `crates/agent` (P1.4.2, P1.4.6).
-- `escape.rs`: paths in messages escaped as the agent's logger escapes
-  log lines (a copy of its rule, pinned by a test).
+- `escape.rs`: the escape rule for log lines and error messages, used
+  for the paths in this crate's messages and by the agent's logger (one
+  implementation, P1.5.5).
 
 Why not `crates/common`: that crate does no I/O and stays
 platform-neutral for later Windows and macOS sensors; this reader is

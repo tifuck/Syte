@@ -3,8 +3,8 @@
 //! limits, slow subscribers. Unprivileged; every file lives in a fresh
 //! temp directory. Timeouts under test are shortened through the test
 //! hooks (`ANTIMALWARE_TEST_CONTROL`, debug builds with the `test-hooks`
-//! feature only); every wait has a generous deadline and ends on the
-//! state it waits for, not on a sleep.
+//! feature only); every wait ends on the state it waits for, not on a
+//! sleep, and fails the test after `support::WAIT`.
 #![cfg(test)]
 
 mod support;
@@ -26,7 +26,7 @@ use antimalware_common::{
     Decoded, EndReason, ErrorCode, LineSplitter, Response, ResponseLine, Status, Subscribed,
 };
 use rustix::process::Signal;
-use support::{Agent, LONG, TempDir, run, text};
+use support::{Agent, TempDir, WAIT, join_within, poll, run, text};
 
 /// A raw connection to the agent.
 struct Raw {
@@ -37,7 +37,7 @@ struct Raw {
 impl Raw {
     fn connect(path: &Path) -> Self {
         let stream = UnixStream::connect(path).unwrap();
-        stream.set_read_timeout(Some(LONG)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
         Self {
             stream,
             splitter: LineSplitter::new(LINE_MAX_BYTES),
@@ -60,6 +60,9 @@ impl Raw {
                 Ok(n) => self.splitter.push(&buf[..n]),
                 // Closed with requests of ours still unread on its side.
                 Err(e) if e.kind() == ErrorKind::ConnectionReset => return None,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    panic!("no line and no end from the agent within {WAIT:?}")
+                }
                 Err(e) => panic!("read: {e}"),
             }
         }
@@ -124,17 +127,14 @@ fn counter(status: &Status, name: &str) -> u64 {
 }
 
 /// Polls `status` until `done` holds; the outcome does not depend on
-/// timing, only how long it takes.
-fn wait_status(path: &Path, done: impl Fn(&Status) -> bool) -> Status {
-    let deadline = Instant::now() + LONG;
-    loop {
-        let status = try_status(path);
-        if let Some(status) = status.filter(&done) {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "never reached");
-        thread::sleep(Duration::from_millis(20));
-    }
+/// timing, only how long it takes. Fails naming `what` and the last
+/// counters seen after [`WAIT`].
+fn wait_status(path: &Path, what: &str, done: impl Fn(&Status) -> bool) -> Status {
+    poll(what, || match try_status(path) {
+        Some(status) if done(&status) => Ok(status),
+        Some(status) => Err(format!("{:?}", status.pipeline.items())),
+        None => Err("too many clients".to_owned()),
+    })
 }
 
 /// Starts an agent with a config in `tmp` and the given test hooks.
@@ -171,7 +171,7 @@ fn the_socket_has_its_owner_and_mode_and_is_removed_on_stop() {
             .any(|l| l.contains("not found in /etc/group"))
     );
     agent.signal(Signal::TERM);
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(!tmp.socket().exists(), "removed on a clean stop");
 
@@ -237,7 +237,7 @@ fn a_socket_problem_other_than_another_agent_leaves_the_agent_running() {
     agent.wait_for("control socket unavailable");
     agent.wait_for(READY);
     agent.signal(Signal::TERM);
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
     assert!(
         fs::metadata(tmp.0.join("run")).unwrap().is_file(),
@@ -250,7 +250,7 @@ fn a_stale_socket_from_a_killed_agent_is_replaced() {
     let tmp = TempDir::new("ctl-stale");
     let agent1 = start(&tmp, "", &[]);
     agent1.signal(Signal::KILL);
-    let (code, _, _) = agent1.wait_exit(LONG);
+    let (code, _, _) = agent1.wait_exit(WAIT);
     assert_eq!(code, None, "killed");
     assert!(fs::symlink_metadata(tmp.socket()).is_ok(), "left behind");
     let mut agent2 = Agent::start(&tmp.0.join("agent.toml"));
@@ -348,8 +348,10 @@ fn a_half_written_request_is_closed_after_the_timeout() {
 fn an_idle_connection_is_closed_after_the_timeout() {
     let tmp = TempDir::new("ctl-idle");
     let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "idle=500")]);
-    let mut raw = Raw::connect(&tmp.socket());
+    // Before the connect: the agent starts the timeout when it accepts,
+    // which can be before this thread runs again after its connect.
     let opened = Instant::now();
+    let mut raw = Raw::connect(&tmp.socket());
     assert_eq!(raw.line(), None);
     assert!(opened.elapsed() >= Duration::from_millis(500));
 }
@@ -380,7 +382,7 @@ fn connections_over_the_limit_are_told_and_closed() {
     assert!(message.contains("too many clients"), "{message}");
     assert_eq!(extra.line(), None);
     held.pop();
-    let status = wait_status(&tmp.socket(), |s| {
+    let status = wait_status(&tmp.socket(), "a slot freed", |s| {
         counter(s, "control.clients") == MAX_CLIENTS as u64
     });
     assert!(counter(&status, "control.rejected") >= 1);
@@ -398,7 +400,9 @@ fn a_client_that_never_reads_its_answers_is_closed() {
         let _ = raw.stream.write_all(requests.as_bytes());
         raw
     });
-    let status = wait_status(&tmp.socket(), |s| counter(s, "control.timeouts") >= 1);
+    let status = wait_status(&tmp.socket(), "the write timeout", |s| {
+        counter(s, "control.timeouts") >= 1
+    });
     // The shortened timeout applies, not the 10 s default.
     assert!(
         started.elapsed() < Duration::from_secs(8),
@@ -407,8 +411,10 @@ fn a_client_that_never_reads_its_answers_is_closed() {
     );
     assert_eq!(counter(&status, "control.timeouts"), 1);
     // Earlier probes may still be counted until the agent sees them close.
-    wait_status(&tmp.socket(), |s| counter(s, "control.clients") == 1);
-    drop(writer.join().unwrap());
+    wait_status(&tmp.socket(), "the probes closed", |s| {
+        counter(s, "control.clients") == 1
+    });
+    drop(join_within(writer, "the writer"));
 }
 
 #[test]
@@ -425,8 +431,10 @@ fn a_frozen_subscriber_never_stalls_the_pipeline() {
     let mut frozen = Raw::connect(&tmp.socket());
     frozen.send(request(5, "events.tail", "{}").as_bytes());
     acknowledged(&mut frozen, 5);
-    let before = wait_status(&tmp.socket(), |s| counter(s, "control.events.lost") > 0);
-    let after = wait_status(&tmp.socket(), |s| {
+    let before = wait_status(&tmp.socket(), "events lost", |s| {
+        counter(s, "control.events.lost") > 0
+    });
+    let after = wait_status(&tmp.socket(), "more events consumed and lost", |s| {
         counter(s, "queue.consumed") > counter(&before, "queue.consumed")
             && counter(s, "control.events.lost") > counter(&before, "control.events.lost")
     });
@@ -436,7 +444,7 @@ fn a_frozen_subscriber_never_stalls_the_pipeline() {
         assert_eq!(counter(status, "control.subscribers"), 1);
     }
     // The frozen client wakes up: it gets what was buffered, then `lost`.
-    let deadline = Instant::now() + LONG;
+    let deadline = Instant::now() + WAIT;
     loop {
         let line = frozen.response();
         assert_eq!(line.id.unwrap().get(), 5);
@@ -466,11 +474,13 @@ fn a_subscriber_full_for_too_long_is_ended_too_slow() {
     let mut slow = Raw::connect(&tmp.socket());
     slow.send(request(6, "events.tail", "{}").as_bytes());
     acknowledged(&mut slow, 6);
-    let status = wait_status(&tmp.socket(), |s| {
+    let status = wait_status(&tmp.socket(), "a subscriber ended too slow", |s| {
         counter(s, "control.subscribers.too_slow") >= 1
     });
     assert_eq!(counter(&status, "control.subscribers"), 0);
+    let deadline = Instant::now() + WAIT;
     loop {
+        assert!(Instant::now() < deadline, "no end line within {WAIT:?}");
         let line = slow.response();
         match line.response {
             Response::Event(_) => {}
@@ -493,7 +503,9 @@ fn a_subscriber_gets_end_shutdown_on_sigterm() {
     acknowledged(&mut sub, 3);
     assert!(matches!(sub.response().response, Response::Event(_)));
     agent.signal(Signal::TERM);
+    let deadline = Instant::now() + WAIT;
     let end = loop {
+        assert!(Instant::now() < deadline, "no end line within {WAIT:?}");
         let line = sub.response();
         if let Response::End(end) = line.response {
             break end;
@@ -501,7 +513,7 @@ fn a_subscriber_gets_end_shutdown_on_sigterm() {
     };
     assert_eq!(end.reason, EndReason::Shutdown);
     assert_eq!(sub.line(), None);
-    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
 }
 
