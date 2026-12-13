@@ -504,3 +504,113 @@ fixed:
 - Raw reports (baseline, re-run and final `missed.txt`, `caught.txt`,
   `timeout.txt`, `unviable.txt`, `outcomes.json`) were kept in the
   worker's temp area, not in the repository.
+
+## Update 2026-12-13: agent and ctl (P1.5.4)
+
+The same pass for `crates/agent` (the daemon: queue, sensor runner,
+consumer stage, identity, configuration reader, reload, logger, systemd
+notifications and watchdog, and the control socket with its access
+decision, server and event tap) and `crates/ctl` (arguments,
+connection, output escaping, exit codes, `config check`). Appendix:
+[2026-12-13-test-adequacy-mutants-agent-ctl.md](2026-12-13-test-adequacy-mutants-agent-ctl.md)
+(every missed mutant and its class).
+
+### Method and commands
+
+As above, per crate, cargo-mutants 27.1.0, every generated mutant (agent
+824, ctl 104), nothing sampled or excluded, `--in-place` not used:
+
+```sh
+export TMPDIR=<scratch dir on disk>   # job copies and the tests' temp dirs
+unset CARGO_TARGET_DIR
+ulimit -v 4194304
+cargo mutants -p antimalware-agent --cargo-arg=--package=antimalware-ctl \
+  -j 3 --no-shuffle --timeout 30 -o "$OUT/agent"
+cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
+  -j 3 --no-shuffle --timeout 30 -o "$OUT/ctl"
+```
+
+- Both crates need the other's binary: `tests/reload.rs` of the agent
+  runs `antimalware-ctl`, and `tests/cli.rs` of ctl runs the agent
+  built with its test hooks. With `-p` alone the unmutated baseline
+  fails (the binary is missing), and `--test-package` was ignored by
+  27.1.0 next to `-p` (same failure). `--cargo-arg=--package=...`
+  adds the other package to both the build and the test command, so
+  every mutant runs the tests of both crates (`cargo test` stops at
+  the first failing test binary). Checked in the ctl run: the `cli`
+  test binary ran in all 90 logs that reached the tests (the baseline
+  and every viable mutant), and 17 mutants failed inside `tests/cli.rs`.
+- Timeout: the unmutated test binaries of both crates take 3.2 to 3.5 s,
+  also with 8 copies running at once; the build adds 5 to 7 s. 30 s is
+  about 9 times the test time. The integration tests wait up to 60 s
+  for a state, so a mutant that keeps the agent from becoming ready, or
+  turns a wait into a loop, shows as a timeout (detected, not scored).
+- Memory cap: the 4 GiB cap was kept; no unmutated test needed more
+  (child agents inherit the cap).
+- Flaky tests: the unmutated binaries were run 3 copies at a time 6
+  times (no failure) and 8 copies at a time 5 times: one failure of
+  `connections_over_the_limit_are_told_and_closed` (`tests/control.rs`):
+  its status probe after freeing a slot can reach the agent before the
+  agent has seen the slot free; the agent writes its refusal and closes,
+  and the probe's write failed with a broken pipe before it read the
+  refusal. Fixed in the test (the probe ignores the write error and
+  reads the refusal); 200 runs, 8 at a time, then passed. In the
+  baseline one ctl mutant (`args.rs:205`, `unknown` returning
+  `"xyzzy"`) was caught only by that test; re-run alone (`-j 1`) on
+  an unchanged copy of the baseline tree it is caught by
+  `bad_command_lines_are_errors`. No other caught mutant depended on
+  it.
+- Interrupted run: the agent baseline was stopped at 538 of 824 mutants
+  by the worker's own 30-minute limit on background commands, not by
+  the tool or the host. The files whose mutants were all done kept their
+  outcomes; `logger.rs` (one outcome missing), `control/server.rs`,
+  `control/socket.rs`, `control/tap.rs`, `service/notify.rs` and
+  `service/watchdog.rs` were re-run in full (408 mutants, one `-f`
+  per file) on the same tree. Later runs were started detached.
+- Leftovers: mutants that break the agent's SIGTERM handling or make a
+  test time out leave the agents those tests started running (the test
+  process is killed before its cleanup) and their temp directories. After
+  each pass the processes started from the scratch directory were
+  listed and killed (ctl baseline 0, agent first part 6, second part 0)
+  and the leftover `antimalware-agent-*` and `antimalware-ctl-*`
+  directories removed (361 after the baseline).
+- Disk: no mutant log shows a quota, space or linker error. The
+  baseline ran in the RAM-backed `/tmp`; later passes used a scratch
+  directory on disk.
+
+### Baseline
+
+Code as on `main` at the start of P1.5.4. Wall time: ctl 160 s with
+`-j 3`; agent 1800 s for the first 538 mutants plus 905 s for the
+re-run part, `-j 3`. Paths relative to each crate's `src/`.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| config_file.rs | 29 | 21 | 5 | 2 | 1 | 80.8 % |
+| control.rs | 2 | 0 | 0 | 0 | 2 | n/a |
+| control/access.rs | 63 | 54 | 5 | 4 | 0 | 91.5 % |
+| control/server.rs | 206 | 74 | 64 | 28 | 40 | 53.6 % |
+| control/socket.rs | 46 | 31 | 11 | 4 | 0 | 73.8 % |
+| control/tap.rs | 85 | 64 | 3 | 17 | 1 | 95.5 % |
+| daemon.rs | 34 | 16 | 5 | 5 | 8 | 76.2 % |
+| identity.rs | 53 | 31 | 16 | 5 | 1 | 66.0 % |
+| lib.rs | 3 | 0 | 3 | 0 | 0 | 0.0 % |
+| logger.rs | 18 | 10 | 2 | 1 | 5 | 83.3 % |
+| main.rs | 1 | 1 | 0 | 0 | 0 | 100.0 % |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 | 80.0 % |
+| queue.rs | 108 | 53 | 10 | 13 | 32 | 84.1 % |
+| reload.rs | 22 | 14 | 0 | 8 | 0 | 100.0 % |
+| runner.rs | 33 | 10 | 8 | 11 | 4 | 55.6 % |
+| service/notify.rs | 24 | 14 | 3 | 3 | 4 | 82.4 % |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 | 85.7 % |
+| stage.rs | 18 | 10 | 3 | 4 | 1 | 76.9 % |
+| test_hooks.rs | 31 | 7 | 7 | 4 | 13 | 50.0 % |
+| agent | 824 | 436 | 150 | 120 | 118 | 74.4 % |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout | Score |
+| --- | --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 12 | 1 | 5 | 0 | 92.3 % |
+| conn.rs | 23 | 7 | 2 | 10 | 4 | 77.8 % |
+| main.rs | 20 | 18 | 1 | 0 | 1 | 94.7 % |
+| output.rs | 43 | 41 | 2 | 0 | 0 | 95.3 % |
+| ctl | 104 | 78 | 6 | 15 | 5 | 92.9 % |
