@@ -33,7 +33,7 @@ fn signals(hub: &Hub) -> u64 {
 
 fn line(sub: &Subscription, item: Item) -> Vec<u8> {
     match item {
-        Item::Event(body) => [&sub.head()[..], &body[..]].concat(),
+        Item::Event(body) => body.line(sub.head()).unwrap(),
         Item::Lost(count) => ResponseLine {
             id: Some(sub.id()),
             response: Response::Lost(Lost { count }),
@@ -76,7 +76,7 @@ fn the_kind_filter_applies_before_encoding() {
 }
 
 #[test]
-fn shared_lines_equal_the_protocol_encoding() {
+fn one_encoding_is_shared_by_every_subscriber() {
     let hub = hub(1 << 20);
     let a = hub.subscribe(RequestId::new(7), None);
     let b = hub.subscribe(RequestId::new(u64::MAX), None);
@@ -85,18 +85,16 @@ fn shared_lines_equal_the_protocol_encoding() {
     let (Some(Item::Event(x)), Some(Item::Event(y))) = (hub.pop(&a), hub.pop(&b)) else {
         panic!("one event each");
     };
-    assert!(Arc::ptr_eq(&x, &y), "encoded once, shared");
+    assert!(Arc::ptr_eq(x.bytes(), y.bytes()), "encoded once, shared");
     assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 1);
     for (sub, body, id) in [(&a, x, 7), (&b, y, u64::MAX)] {
-        let expected = ResponseLine {
-            id: Some(RequestId::new(id)),
-            response: Response::Event(Box::new(event.clone())),
-        };
         let got = line(sub, Item::Event(body));
-        assert_eq!(got, expected.encode().unwrap());
         assert_eq!(
             ResponseLine::decode(&got[..got.len() - 1]),
-            Ok(Decoded::Message(expected))
+            Ok(Decoded::Message(ResponseLine {
+                id: Some(RequestId::new(id)),
+                response: Response::Event(Box::new(event.clone())),
+            }))
         );
     }
 }
@@ -134,7 +132,7 @@ fn a_full_buffer_drops_the_newest_counts_and_recovers() {
     let Item::Event(last) = &items[3] else {
         panic!()
     };
-    let last = line(&sub, Item::Event(Arc::clone(last)));
+    let last = line(&sub, Item::Event(last.clone()));
     let Ok(Decoded::Message(ResponseLine {
         response: Response::Event(event),
         ..
@@ -278,4 +276,131 @@ fn the_tap_is_an_observer() {
     let mut tap = EventTap::new(Arc::clone(&hub));
     tap.observe(&stamped(Priority::Normal, 1));
     assert!(matches!(hub.pop(&sub), Some(Item::Event(_))));
+}
+
+/// Events with ids `from..to` of one boot, as the consumer stamps them.
+fn events(from: u64, to: u64) -> Vec<Event> {
+    let mut stamper = EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
+    (0..to)
+        .map(|n| {
+            let priority = if n % 2 == 0 {
+                Priority::Normal
+            } else {
+                Priority::Low
+            };
+            stamper
+                .stamp(test_support::event(priority, u32::try_from(n).unwrap()))
+                .unwrap()
+        })
+        .skip(usize::try_from(from).unwrap())
+        .collect()
+}
+
+fn first_event_id(hub: &Hub, sub: &Subscription) -> Option<u64> {
+    match hub.pop(sub)? {
+        Item::Event(body) => match ResponseLine::decode(&line(sub, Item::Event(body))) {
+            Ok(Decoded::Message(ResponseLine {
+                response: Response::Event(event),
+                ..
+            })) => Some(event.event_id.get()),
+            other => panic!("{other:?}"),
+        },
+        Item::Lost(n) => panic!("lost {n}"),
+    }
+}
+
+#[test]
+fn a_subscription_starts_at_the_next_event_id() {
+    let hub = hub(1 << 20);
+    let sub = hub.subscribe(RequestId::new(1), None);
+    assert_eq!(sub.next_event_id(), EventId::new(0), "nothing stamped yet");
+    hub.unsubscribe(&sub);
+    // Without subscribers: nothing encoded, the position moves on.
+    for event in events(0, 5) {
+        hub.observe(&event);
+    }
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 0);
+    let all = hub.subscribe(RequestId::new(2), None);
+    let exits = hub.subscribe(RequestId::new(3), KindFilter::new([EventKind::ProcessExit]));
+    assert_eq!(all.next_event_id(), EventId::new(5));
+    assert_eq!(exits.next_event_id(), EventId::new(5));
+    // With subscribers: the position moves on under the lock.
+    for event in events(5, 9) {
+        hub.observe(&event);
+    }
+    let late = hub.subscribe(RequestId::new(4), None);
+    assert_eq!(late.next_event_id(), EventId::new(9));
+    assert_eq!(
+        first_event_id(&hub, &all),
+        Some(5),
+        "exactly the acknowledged id"
+    );
+    // The filtered one starts at the first selected event at or after it.
+    assert_eq!(first_event_id(&hub, &exits), Some(6));
+    assert_eq!(first_event_id(&hub, &late), None);
+    for event in events(9, 10) {
+        hub.observe(&event);
+    }
+    assert_eq!(first_event_id(&hub, &late), Some(9));
+}
+
+#[test]
+fn a_subscriber_that_saw_the_position_skips_the_raced_event() {
+    let hub = hub(1 << 20);
+    let evs = events(0, 7);
+    // The consumer stored the position after event 5 before it found the
+    // subscriber (module docs): the subscriber starts at 6.
+    hub.next_id.store(6, Ordering::SeqCst);
+    let sub = hub.subscribe(RequestId::new(1), None);
+    assert_eq!(sub.next_event_id(), EventId::new(6));
+    let subs = lock(&hub.subs).clone();
+    hub.deliver(&evs[5], &subs, true);
+    assert_eq!(hub.pop(&sub), None, "acknowledged as before the start");
+    assert_eq!(hub.counters().encoded.load(Ordering::Relaxed), 0);
+    hub.deliver(&evs[6], &subs, true);
+    assert_eq!(first_event_id(&hub, &sub), Some(6));
+    // Without the race every subscriber in the list takes the event.
+    hub.deliver(&evs[5], &subs, false);
+    assert_eq!(first_event_id(&hub, &sub), Some(5));
+}
+
+#[test]
+fn the_position_holds_while_events_flow() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let hub = Arc::new(hub(64 << 20));
+    let stop = Arc::new(AtomicBool::new(false));
+    let consumer = {
+        let hub = Arc::clone(&hub);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut stamper =
+                EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
+            let mut n = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let event = stamper
+                    .stamp(test_support::event(Priority::Normal, n))
+                    .unwrap();
+                hub.observe(&event);
+                n = n.wrapping_add(1);
+                std::thread::yield_now();
+            }
+        })
+    };
+    for round in 0..100u64 {
+        let sub = hub.subscribe(RequestId::new(round), None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first = loop {
+            if let Some(id) = first_event_id(&hub, &sub) {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "round {round}: no event");
+            std::thread::yield_now();
+        };
+        assert_eq!(first, sub.next_event_id().get(), "round {round}");
+        hub.unsubscribe(&sub);
+    }
+    stop.store(true, Ordering::Relaxed);
+    consumer.join().unwrap();
 }

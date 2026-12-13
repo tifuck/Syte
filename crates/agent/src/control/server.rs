@@ -16,11 +16,17 @@
 //!   ([`PipelineStats::snapshot`]), the control socket's own
 //!   ([`control_counters`]) and the reload counters
 //!   ([`ConfigState::counters`]).
-//! - `events.tail` takes the connection over: lines the client sent after
-//!   it are discarded, and so is anything it sends later.
+//! - `events.tail` takes the connection over: its first line is
+//!   `subscribed` with the agent's boot id and the subscription's first
+//!   event id ([`Subscription::next_event_id`]); lines the client sent
+//!   after it are discarded, and so is anything it sends later.
 //! - `alerts.list`, `alerts.get` and `alerts.tail` need the alert store,
-//!   which is not wired into the agent yet (P1.6.1): they get `internal`
-//!   with a message that says so, and the connection stays usable.
+//!   which is not wired into the agent yet (P1.6.1): they get
+//!   `unavailable` with a message that says so, and the connection stays
+//!   usable.
+//! - Lines without an id are [`ConnectionError`]s only: `malformed` for a
+//!   line without a readable header or id, `busy` for a connection over
+//!   the limit. Every other line carries its request's id.
 //!
 //! Requests on one connection are answered in order: each answer is
 //! appended to the connection's buffer before the next line is read, and a
@@ -39,9 +45,9 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::limits::REQUEST_LINE_MAX_BYTES;
 use antimalware_common::{
-    BootId, Counter, End, EndReason, ErrorBody, ErrorCode, HostId, Ident, LineSplitter, List, Lost,
-    MessageText, NameText, Request, RequestError, RequestId, RequestLine, RequestType, Response,
-    ResponseLine, Role, SCHEMA_VERSION, Status,
+    BootId, ConnectionError, Counter, End, EndReason, ErrorBody, ErrorCode, HostId, Ident,
+    LineSplitter, List, Lost, MessageText, NameText, Request, RequestError, RequestId, RequestLine,
+    RequestType, Response, ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -74,7 +80,7 @@ const ACCEPTS_PER_TURN: usize = 16;
 /// connection the kernel keeps pending cannot make the loop spin.
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
-/// The message of `internal` for the alert requests until P1.6.1.
+/// The message of `unavailable` for the alert requests until P1.6.1.
 pub const ALERTS_UNAVAILABLE: &str =
     "not available yet: this agent does not serve stored alerts over the socket";
 
@@ -294,9 +300,10 @@ impl Client {
     }
 
     fn respond(&mut self, line: &ResponseLine, now: Instant) {
-        let bytes = line.encode().or_else(|_| {
+        let bytes = line.encode().or_else(|e| {
+            let id = line.id.ok_or(e)?;
             error_line(
-                line.id,
+                id,
                 ErrorCode::Internal,
                 "the answer does not fit in one line",
             )
@@ -447,7 +454,7 @@ impl Client {
                 role_text(ty.role())
             );
             self.respond(
-                &error_line(Some(line.id), ErrorCode::PermissionDenied, &message),
+                &error_line(line.id, ErrorCode::PermissionDenied, &message),
                 now,
             );
             return;
@@ -467,6 +474,18 @@ impl Client {
             Request::EventsTail(params) => {
                 bump(&ctx.counters.served);
                 let sub = ctx.hub.subscribe(line.id, params.kinds);
+                let ack = Subscribed {
+                    boot_id: ctx.status.boot_id,
+                    next_event_id: Some(sub.next_event_id()),
+                    cursor: None,
+                };
+                self.respond(
+                    &ResponseLine {
+                        id: Some(line.id),
+                        response: Response::Subscribed(ack),
+                    },
+                    now,
+                );
                 self.mode = Mode::Subscribed(sub);
                 self.splitter = LineSplitter::new(REQUEST_LINE_MAX_BYTES);
                 self.lines_pending = false;
@@ -475,7 +494,7 @@ impl Client {
             Request::AlertsList(_) | Request::AlertsGet(_) | Request::AlertsTail(_) => {
                 bump(&ctx.counters.unavailable);
                 self.respond(
-                    &error_line(Some(line.id), ErrorCode::Internal, ALERTS_UNAVAILABLE),
+                    &error_line(line.id, ErrorCode::Unavailable, ALERTS_UNAVAILABLE),
                     now,
                 );
             }
@@ -532,7 +551,10 @@ impl Client {
 
     fn push_item(&mut self, sub: &Subscription, item: Item, now: Instant) {
         match item {
-            Item::Event(body) => self.push(Chunk::Shared(Arc::clone(sub.head()), body), now),
+            Item::Event(body) => self.push(
+                Chunk::Shared(Arc::clone(sub.head().bytes()), Arc::clone(body.bytes())),
+                now,
+            ),
             Item::Lost(count) => self.respond(
                 &ResponseLine {
                     id: Some(sub.id()),
@@ -658,9 +680,11 @@ fn role_text(role: Role) -> &'static str {
     }
 }
 
-fn error_line(id: Option<RequestId>, code: ErrorCode, message: &str) -> ResponseLine {
+/// An `error` line for request `id`; id-less lines are
+/// [`ConnectionError`]s.
+fn error_line(id: RequestId, code: ErrorCode, message: &str) -> ResponseLine {
     ResponseLine {
-        id,
+        id: Some(id),
         response: Response::Error(ErrorBody {
             code,
             message: MessageText::from(message),
@@ -678,13 +702,10 @@ fn end_line(id: RequestId, reason: EndReason) -> ResponseLine {
     }
 }
 
-/// The line a connection over the client limit gets before it is closed.
+/// The line a connection over the client limit gets before it is closed:
+/// `busy`, without an id.
 pub fn busy_line() -> ResponseLine {
-    error_line(
-        None,
-        ErrorCode::Internal,
-        &format!("too many clients: at most {MAX_CLIENTS} connections at once; try again later"),
-    )
+    ConnectionError::TooManyClients { max: MAX_CLIENTS }.response()
 }
 
 /// Whether a new connection fits: [`MAX_CLIENTS`] in all, of which

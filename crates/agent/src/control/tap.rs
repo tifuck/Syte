@@ -4,21 +4,31 @@
 //! # Cost
 //!
 //! [`EventTap::observe`] runs on the consumer thread for every event.
-//! With no subscriber it reads one atomic and returns: nothing is encoded
-//! (`control.events.encoded` stays 0). Otherwise it takes the hub's lock,
-//! skips the event if no subscriber's kind filter selects it, encodes it
-//! once and shares the bytes: every subscriber's buffer holds an
-//! `Arc<[u8]>` of the same encoded body.
+//! With no subscriber it stores the event's position, reads one atomic and
+//! returns: nothing is encoded (`control.events.encoded` stays 0).
+//! Otherwise it takes the hub's lock, skips the event if no subscriber's
+//! kind filter selects it, encodes it once and shares the bytes: every
+//! subscriber's buffer holds the same [`SharedBody`], and the server
+//! writes it after the subscriber's [`LineHead`] (`{"v":1,"id":"<id>",`),
+//! which makes exactly the protocol's line (`antimalware-common` tests it).
 //!
-//! # Shared encoding
+//! # Where a subscription starts
 //!
-//! Every line for a subscriber carries its request id, so the lines differ
-//! between subscribers in the header only. The event is encoded once with
-//! [`encode_event_line`] (`{"v":1,"type":"event","body":...}`); the part
-//! after `{"v":1,` is shared, and each subscriber writes its own head
-//! `{"v":1,"id":"<id>",` before it. The result is byte for byte the line
-//! [`ResponseLine::encode`](antimalware_common::ResponseLine::encode) makes
-//! (a test checks it).
+//! The consumer thread hands events to the tap in id order. The hub keeps
+//! the next event id to expect; [`Hub::subscribe`] reads it under the
+//! subscriber lock as the subscription's [`Subscription::next_event_id`],
+//! which the server sends in the `subscribed` line. Every event with that
+//! id or a larger one that the filter selects reaches the subscriber's
+//! buffer or its `lost` count; no event with a smaller id does.
+//!
+//! The consumer side with subscribers attached updates the position under
+//! the lock, so it orders with `subscribe` by the lock. Without
+//! subscribers it takes no lock: it stores the position, then checks for
+//! subscribers, while `subscribe` announces itself, then reads the
+//! position (both sequentially consistent). Either the consumer sees the
+//! new subscriber, or `subscribe` sees the stored position, or both; in
+//! the last case the consumer goes on under the lock and skips the
+//! subscribers whose position already lies past the event.
 //!
 //! # Buffer policy
 //!
@@ -36,10 +46,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use antimalware_common::limits::LINE_MAX_BYTES;
-use antimalware_common::{
-    Event, EventKind, KindFilter, RequestId, SCHEMA_VERSION, encode_event_line,
-};
+use antimalware_common::{Event, EventId, EventKind, KindFilter, LineHead, RequestId, SharedBody};
 use rustix::event::{EventfdFlags, eventfd};
 
 use crate::stage::Observer;
@@ -87,7 +94,7 @@ impl AsFd for Waker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     /// An encoded event, without the subscriber's head (module docs).
-    Event(Arc<[u8]>),
+    Event(SharedBody),
     /// Events dropped for this subscriber since the previous `lost`.
     Lost(u64),
 }
@@ -118,8 +125,8 @@ struct State {
 /// One `events.tail` subscription.
 #[derive(Debug)]
 pub struct Subscription {
-    id: RequestId,
-    head: Arc<[u8]>,
+    head: LineHead,
+    next: EventId,
     kinds: Option<KindFilter>,
     /// The most bytes its buffer holds: the hub's limit when it attached.
     limit: usize,
@@ -129,21 +136,26 @@ pub struct Subscription {
 impl Subscription {
     /// The request id every line carries.
     pub fn id(&self) -> RequestId {
-        self.id
+        self.head.id()
     }
 
-    /// The head written before every shared event body:
-    /// `{"v":1,"id":"<id>",`.
-    pub fn head(&self) -> &Arc<[u8]> {
+    /// The head written before every shared event body.
+    pub fn head(&self) -> &LineHead {
         &self.head
+    }
+
+    /// The id of the first event the subscription may receive (module
+    /// docs).
+    pub fn next_event_id(&self) -> EventId {
+        self.next
     }
 
     fn wants(&self, kind: EventKind) -> bool {
         self.kinds.as_ref().is_none_or(|kinds| kinds.contains(kind))
     }
 
-    fn cost(&self, body: &[u8]) -> usize {
-        self.head.len() + body.len()
+    fn cost(&self, body: &SharedBody) -> usize {
+        body.line_len(&self.head)
     }
 }
 
@@ -158,8 +170,8 @@ pub struct Hub {
     /// reload ([`Hub::set_limit`]).
     limit: AtomicUsize,
     total_limit: usize,
-    /// `{"v":1,`: what [`encode_event_line`] starts with.
-    file_head: Box<[u8]>,
+    /// The id of the next event to expect: one past the last event seen.
+    next_id: AtomicU64,
     waker: Waker,
     counters: TapCounters,
 }
@@ -174,7 +186,7 @@ impl Hub {
             total: AtomicUsize::new(0),
             limit: AtomicUsize::new(limit),
             total_limit,
-            file_head: format!("{{\"v\":{SCHEMA_VERSION},").into_bytes().into(),
+            next_id: AtomicU64::new(0),
             waker: Waker::new()?,
             counters: TapCounters::default(),
         })
@@ -207,20 +219,20 @@ impl Hub {
     }
 
     /// Adds a subscriber for request `id`, selecting `kinds` (all when
-    /// `None`), with the current per-subscriber limit.
+    /// `None`), with the current per-subscriber limit. Its
+    /// [`Subscription::next_event_id`] is where it starts (module docs).
     pub fn subscribe(&self, id: RequestId, kinds: Option<KindFilter>) -> Arc<Subscription> {
+        let mut subs = lock(&self.subs);
+        self.active.store(subs.len() + 1, Ordering::SeqCst);
+        let next = self.next_id.load(Ordering::SeqCst);
         let sub = Arc::new(Subscription {
-            id,
-            head: format!("{{\"v\":{SCHEMA_VERSION},\"id\":\"{id}\",")
-                .into_bytes()
-                .into(),
+            head: LineHead::new(id),
+            next: EventId::new(next),
             kinds,
             limit: self.limit.load(Ordering::Relaxed),
             state: Mutex::new(State::default()),
         });
-        let mut subs = lock(&self.subs);
         subs.push(Arc::clone(&sub));
-        self.active.store(subs.len(), Ordering::Relaxed);
         sub
     }
 
@@ -234,7 +246,7 @@ impl Hub {
     pub fn take_all(&self, sub: &Arc<Subscription>) -> Vec<Item> {
         let mut subs = lock(&self.subs);
         subs.retain(|s| !Arc::ptr_eq(s, sub));
-        self.active.store(subs.len(), Ordering::Relaxed);
+        self.active.store(subs.len(), Ordering::SeqCst);
         drop(subs);
         let mut state = lock(&sub.state);
         state.closed = true;
@@ -250,7 +262,7 @@ impl Hub {
     /// Removes every subscriber (the control thread ended).
     pub fn close_all(&self) {
         let subs: Vec<_> = std::mem::take(&mut *lock(&self.subs));
-        self.active.store(0, Ordering::Relaxed);
+        self.active.store(0, Ordering::SeqCst);
         for sub in &subs {
             self.unsubscribe(sub);
         }
@@ -287,40 +299,64 @@ impl Hub {
         lock(&sub.state).overflow_since
     }
 
-    /// Hands `event` to every subscriber that selects its kind.
+    /// Hands `event` to every subscriber that selects its kind and starts
+    /// at or before it. Events come in id order (module docs).
     pub fn observe(&self, event: &Event) {
-        if self.active.load(Ordering::Relaxed) == 0 {
-            return;
+        // shortcut: the 2^64th event leaves the position at u64::MAX; the
+        // stamper stops there (a new boot id is needed), so no later event
+        // could be misplaced.
+        let next = event.event_id.get().saturating_add(1);
+        let mut raced = false;
+        if self.active.load(Ordering::SeqCst) == 0 {
+            self.next_id.store(next, Ordering::SeqCst);
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            raced = true;
         }
-        let kind = event.kind();
         let subs = lock(&self.subs);
-        if !subs.iter().any(|sub| sub.wants(kind)) {
-            return;
+        if !raced {
+            self.next_id.store(next, Ordering::SeqCst);
         }
-        let body = encode_body(event, &self.file_head);
-        if body.is_some() {
-            self.counters.encoded.fetch_add(1, Ordering::Relaxed);
-        }
-        let now = Instant::now();
-        let mut wake = false;
-        for sub in subs.iter().filter(|sub| sub.wants(kind)) {
-            wake |= self.push(sub, body.as_ref(), now);
-        }
+        let wake = self.deliver(event, &subs, raced);
         drop(subs);
         if wake {
             self.waker.wake();
         }
     }
 
+    /// The part of [`Hub::observe`] under the subscriber lock. `raced`: the
+    /// position was stored before the lock, so a subscriber may already
+    /// start after this event. Returns whether the control thread must be
+    /// woken.
+    fn deliver(&self, event: &Event, subs: &[Arc<Subscription>], raced: bool) -> bool {
+        let kind = event.kind();
+        let wants =
+            |sub: &&Arc<Subscription>| sub.wants(kind) && (!raced || sub.next <= event.event_id);
+        if !subs.iter().any(|sub| wants(&sub)) {
+            return false;
+        }
+        let body = SharedBody::event(event).ok();
+        if body.is_some() {
+            self.counters.encoded.fetch_add(1, Ordering::Relaxed);
+        }
+        let now = Instant::now();
+        let mut wake = false;
+        for sub in subs.iter().filter(wants) {
+            wake |= self.push(sub, body.as_ref(), now);
+        }
+        wake
+    }
+
     /// Buffers `body` for `sub`, or drops and counts it (`None`: the event
     /// could not be encoded within the line limit). Returns whether the
     /// control thread must be woken.
-    fn push(&self, sub: &Subscription, body: Option<&Arc<[u8]>>, now: Instant) -> bool {
+    fn push(&self, sub: &Subscription, body: Option<&SharedBody>, now: Instant) -> bool {
         let mut state = lock(&sub.state);
         if state.closed {
             return false;
         }
-        let fits = body.filter(|body| sub.cost(body) <= LINE_MAX_BYTES + 1);
+        let fits = body.filter(|body| body.fits(&sub.head));
         if let Some(body) = fits {
             let lost = if state.lost > 0 { LOST_LINE_BYTES } else { 0 };
             let cost = sub.cost(body) + lost;
@@ -329,7 +365,7 @@ impl Hub {
                     let count = std::mem::take(&mut state.lost);
                     state.items.push_back(Item::Lost(count));
                 }
-                state.items.push_back(Item::Event(Arc::clone(body)));
+                state.items.push_back(Item::Event(body.clone()));
                 state.overflow_since = None;
                 return !std::mem::replace(&mut state.notified, true);
             }
@@ -360,14 +396,6 @@ impl Hub {
             .fetch_max(before + cost, Ordering::Relaxed);
         true
     }
-}
-
-/// The encoded event without its first `{"v":1,` (`file_head`), or
-/// `None` if it does not encode within the line limit (the common limits
-/// rule that out).
-fn encode_body(event: &Event, file_head: &[u8]) -> Option<Arc<[u8]>> {
-    let line = encode_event_line(event).ok()?;
-    line.strip_prefix(file_head).map(Arc::from)
 }
 
 /// The tap the pipeline's consumer stage calls ([`Observer`]).

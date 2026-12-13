@@ -27,9 +27,10 @@
 //! - At most [`MAX_CLIENTS`] connections at once, of which
 //!   [`PRIVILEGED_RESERVE`] only for uid 0 (and the agent's own user), so
 //!   members of the admin group cannot lock root's `ctl` out. A connection
-//!   over the limit is accepted, gets one `error` line (code `internal`,
-//!   no id, "too many clients") and is closed: the client learns why
-//!   instead of seeing a bare reset, and the slot is free again at once.
+//!   over the limit is accepted, gets one `error` line (code `busy`, no
+//!   id, "too many clients") and is closed: the client learns why and that
+//!   it may retry, instead of seeing a bare reset, and the slot is free
+//!   again at once.
 //! - Request lines go through a `LineSplitter` of
 //!   [`REQUEST_LINE_MAX_BYTES`](antimalware_common::limits::REQUEST_LINE_MAX_BYTES);
 //!   an over-long line is `malformed` (no id) and closes the connection, as
