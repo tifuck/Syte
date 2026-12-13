@@ -78,6 +78,7 @@ use crate::identity;
 use crate::logger;
 use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
 use crate::reload::{self, ConfigState, Outcome, Requests};
+use crate::rules;
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::{CountingConsumer, Observed};
@@ -276,7 +277,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         }
     };
     logger::set_level(config.agent().log_level);
-    serve(&options, Arc::new(ConfigState::new(config, origin)))
+    let rules = rules::load_at_start(config.rules());
+    serve(&options, Arc::new(ConfigState::new(config, origin, rules)))
 }
 
 /// Starts everything, waits for a signal and shuts down.
@@ -355,7 +357,9 @@ impl Reloader<'_> {
         notifier.reloading(&format!("{status}; reloading the configuration"));
         let path = &self.options.config;
         let loaded = config_file::load(path, self.options.explicit_config);
-        let outcome = reload::reload(self.state, path, loaded, |config| {
+        let load_rules =
+            |config: &Config, running: &rules::Rules| rules::reload(config.rules(), running);
+        let outcome = reload::reload(self.state, path, loaded, load_rules, |config| {
             logger::set_level(config.agent().log_level);
             let buffer = config.control().client_buffer_bytes.get();
             hub.set_limit(usize::try_from(buffer).unwrap_or(usize::MAX));

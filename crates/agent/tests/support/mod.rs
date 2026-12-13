@@ -40,14 +40,24 @@ impl TempDir {
         Self(path)
     }
 
-    /// A configuration file with the state directory and the control
-    /// socket inside this directory, plus `extra` lines.
+    /// A configuration file with the state directory, the control socket
+    /// and the rule directories inside this directory, plus `extra` lines
+    /// (before the `[rules]` section). Writes a valid rule pack
+    /// ([`write_pack`]) at [`pack`](Self::pack).
     pub fn config(&self, extra: &str, mode: u32) -> PathBuf {
+        write_pack(
+            &self.pack(),
+            1,
+            &[("fim/demo.yaml", b"verified, not parsed\n")],
+        );
         let path = self.0.join("agent.toml");
         let text = format!(
-            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n{extra}",
+            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n{extra}\n\
+             [rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
             self.0.join("state").display(),
-            self.socket().display()
+            self.socket().display(),
+            self.pack().display(),
+            self.local().display()
         );
         fs::write(&path, text).unwrap();
         fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
@@ -60,6 +70,63 @@ impl TempDir {
     pub fn socket(&self) -> PathBuf {
         self.0.join("run/ctl.sock")
     }
+
+    /// The packaged rule directory of [`config`](Self::config).
+    pub fn pack(&self) -> PathBuf {
+        self.0.join("pack")
+    }
+
+    /// The local rule directory of [`config`](Self::config); not created.
+    pub fn local(&self) -> PathBuf {
+        self.0.join("rules.d")
+    }
+}
+
+/// Writes `bytes` at `rel` below `root` (mode `0644`), creating the
+/// directories on the way (mode `0755`, `root` included): the modes the
+/// rule loader accepts whatever the umask.
+pub fn put(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
+    let path = root.join(rel);
+    let mut dir = root.to_path_buf();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+    for part in Path::new(rel).parent().into_iter().flat_map(Path::iter) {
+        dir.push(part);
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+    path
+}
+
+/// Writes a rule pack (PACKS.md) at `root`: `files` (path, content) and
+/// a manifest of pack `default` at `version` listing them.
+pub fn write_pack(root: &Path, version: u64, files: &[(&str, &[u8])]) {
+    use sha2::Digest;
+    let mut listed: Vec<&(&str, &[u8])> = files.iter().collect();
+    listed.sort_by_key(|(path, _)| *path);
+    let mut manifest = format!(
+        "#pack-manifest 1\n#pack: default\n#version: {version}\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n"
+    );
+    for kind in ["behavior", "fim"] {
+        if listed
+            .iter()
+            .any(|(p, _)| p.starts_with(&format!("{kind}/")))
+        {
+            manifest.push_str(&format!("#format_{kind}: 1\n"));
+        }
+    }
+    manifest.push('\n');
+    for (path, bytes) in listed {
+        put(root, path, bytes);
+        let digest: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        manifest.push_str(&format!("{digest} {} {path}\n", bytes.len()));
+    }
+    put(root, "pack.manifest", manifest.as_bytes());
 }
 
 impl Drop for TempDir {
@@ -69,12 +136,20 @@ impl Drop for TempDir {
 }
 
 /// Runs the agent with `args` to its end ([`output`]).
+#[allow(
+    dead_code,
+    reason = "not every test file that includes this module runs commands"
+)]
 pub fn run(args: &[&str]) -> Output {
     output(Command::new(BIN).args(args))
 }
 
 /// Runs `command` with stdin closed and stdout and stderr collected, as
 /// `Command::output` does, for at most [`WAIT`] ([`finish`]).
+#[allow(
+    dead_code,
+    reason = "not every test file that includes this module runs commands"
+)]
 pub fn output(command: &mut Command) -> Output {
     let child = command
         .stdin(Stdio::null())
@@ -88,6 +163,10 @@ pub fn output(command: &mut Command) -> Output {
 /// Waits for `child` (`what`, for the message) to exit and collects its
 /// piped stdout and stderr. After [`WAIT`] kills it and panics with what
 /// it wrote to stderr so far.
+#[allow(
+    dead_code,
+    reason = "not every test file that includes this module runs commands"
+)]
 pub fn finish(mut child: Child, what: &str) -> Output {
     let stdout = child.stdout.take().map(read_to_end);
     let stderr = child.stderr.take().map(read_to_end);
@@ -192,6 +271,10 @@ pub fn poll<T>(what: &str, mut probe: impl FnMut() -> Result<T, String>) -> T {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "not every test file that includes this module runs commands"
+)]
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }

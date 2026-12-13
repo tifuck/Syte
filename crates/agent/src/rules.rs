@@ -321,10 +321,8 @@ fn load(dirs: &RulesConfig, active: Option<&PackRecord>) -> (Rules, Option<Strin
         report.line(
             log::Level::Warn,
             format_args!(
-                "local rules {}: {}: {}; skipped",
-                shown(dirs.local_dir.as_path()),
-                finding.path,
-                finding.problem
+                "local rules {}: {finding}; skipped",
+                shown(dirs.local_dir.as_path())
             ),
         );
     }
@@ -374,7 +372,7 @@ fn verify_and_build(
     for finding in &pack.findings {
         report.line(
             log::Level::Error,
-            format_args!("rule pack {dir}: {}: {}", finding.path, finding.problem),
+            format_args!("rule pack {dir}: {finding}"),
         );
     }
     let manifest = pack

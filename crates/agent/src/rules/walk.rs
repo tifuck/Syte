@@ -120,6 +120,16 @@ pub(crate) struct Finding {
     pub problem: Problem,
 }
 
+impl fmt::Display for Finding {
+    /// `<path>: <problem>`, or the problem alone for the root.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.path.is_empty() {
+            write!(f, "{}: ", self.path)?;
+        }
+        write!(f, "{}", self.problem)
+    }
+}
+
 /// What a walk found: listed entries in byte order of their paths per
 /// directory, and findings.
 #[derive(Debug, Default)]
