@@ -179,7 +179,7 @@ pub(crate) struct Item<'m> {
     pub(crate) kind: ContentKind,
 }
 
-/// What the parser read: the manifest when the header is valid, the
+/// What the parser read: the manifest when the header's keys are valid, the
 /// well-formed inventory lines, and every path the inventory names.
 pub(crate) struct Parsed<'m> {
     pub(crate) manifest: Option<Manifest>,
@@ -243,7 +243,6 @@ pub(crate) fn parse<'m>(
         read_header_line(number, line, &mut values, diags);
     }
     let get = |key: &str| KEYS.iter().position(|k| *k == key).and_then(|i| values[i]);
-    let header_errors = diags.errors();
     let header = check_header(&get, agent, diags);
 
     // The inventory.
@@ -278,19 +277,15 @@ pub(crate) fn parse<'m>(
     }
     let formats = check_formats(&get, &inventory.first_of_kind, diags);
 
-    let manifest = match header {
-        Some((pack, version, min_agent, created)) if diags.errors() == header_errors => {
-            Some(Manifest {
-                pack: pack.into(),
-                channel: get("channel").map(|v| v.text.into()),
-                version,
-                min_agent,
-                created: created.into(),
-                formats,
-            })
-        }
-        _ => None,
-    };
+    // The caller uses the manifest only when there is no finding at all.
+    let manifest = header.map(|(pack, version, min_agent, created)| Manifest {
+        pack: pack.into(),
+        channel: get("channel").map(|v| v.text.into()),
+        version,
+        min_agent,
+        created: created.into(),
+        formats,
+    });
     Some(Parsed {
         manifest,
         items: inventory.items,
@@ -759,7 +754,9 @@ fn check_path(path: &str) -> Result<ContentKind, String> {
         ));
     }
     let name = path.rsplit('/').next().unwrap_or_default();
-    if name.len() <= kind.suffix().len() || !name.ends_with(kind.suffix()) {
+    // Every suffix starts with `.`, so a name that is only the suffix is
+    // already refused as hidden.
+    if !name.ends_with(kind.suffix()) {
         return Err(format!(
             "a `{}` file name ends in `{}`",
             kind.name(),

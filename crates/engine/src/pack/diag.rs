@@ -253,5 +253,12 @@ mod tests {
             excerpt(&"a".repeat(70)),
             format!("\"{}...\"", "a".repeat(64))
         );
+
+        let mut one = Diagnostics::default();
+        one.push(Code::P014, "pack.manifest", None, "gone".to_owned());
+        assert_eq!(
+            PackError::new(one).to_string(),
+            "pack refused: pack.manifest: error P014: gone"
+        );
     }
 }

@@ -25,6 +25,11 @@ fn a_manifest_at_its_size_limit_is_read() {
     assert!(pack.verify_with(&text).is_ok());
     text.push('\n');
     assert_eq!(findings(pack.verify_with(&text)), [(Code::P001, 0, 0)]);
+    let error = pack.verify_with(&text).unwrap_err();
+    assert_eq!(
+        error.diagnostics()[0].message(),
+        "the manifest is 1048577 bytes, over the limit `Manifest file size` (1 MiB)"
+    );
 }
 
 fn many_lists(count: usize) -> Pack {
@@ -33,6 +38,16 @@ fn many_lists(count: usize) -> Pack {
         .map(|n| (format!("ioc/l{n:05}.ioc.txt"), b"x".to_vec()))
         .collect();
     pack
+}
+
+#[test]
+fn a_line_at_its_length_limit_is_read() {
+    let pack = Pack::new();
+    let text = pack.manifest();
+    let at = format!("{text}# {}\n", "x".repeat(510));
+    assert!(pack.verify_with(&at).is_ok());
+    let over = format!("{text}# {}\n", "x".repeat(511));
+    assert_eq!(findings(pack.verify_with(&over)), [(Code::P001, 11, 513)]);
 }
 
 #[test]
