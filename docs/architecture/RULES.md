@@ -121,7 +121,8 @@ rule (2.3).
   their paths. Symlinks, directories inside `rules.d`, hidden files (name
   starting with `.`) and files without the expected suffix are skipped; a
   skipped symlink is a warning. In a pack, symlinks and unlisted files
-  fail the pack (PACKS.md 2.3).
+  fail the pack (PACKS.md 2.3). The agent's loader (P3.1.6) and its
+  bounds: [OVERVIEW.md](OVERVIEW.md), "Loading detection content".
 
 ### 2.4 Rule ids
 
@@ -1368,7 +1369,9 @@ Warnings (the document still loads):
 - Reload (SIGHUP, `ctl`): the new rule set is compiled completely before
   it replaces the running one. If the new pack fails, the running set
   stays. `ctl config check` (P1.4.6) runs the same validation without
-  loading.
+  loading. The agent refuses the whole reload then, configuration
+  included; skipped local files do not refuse it (OVERVIEW.md, "Loading
+  detection content").
 
 ### 11.4 Format versions
 

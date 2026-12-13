@@ -382,6 +382,9 @@ packaged pack refused at startup with no other pack loads no pack content
 
 ## 8. Loading sequence
 
+The agent's rule loader implements it (P3.1.6); its bounds, start and
+reload behavior: [OVERVIEW.md](OVERVIEW.md), "Loading detection content".
+
 1. The loader reads `pack.manifest` (at most its size limit plus one
    byte) and every entry under the pack root: regular files as bytes
    (7.1 caps), anything else as an entry that is not a regular file. It
