@@ -219,40 +219,44 @@ pub struct Stdio {
     pub stderr: StdioKind,
 }
 
-/// What one standard stream is connected to.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error (the set covers every kind of file descriptor through `other`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StdioKind {
-    /// Not open.
-    Closed,
-    /// A terminal.
-    Tty,
-    /// A pipe or FIFO.
-    Pipe,
-    /// A socket.
-    Socket,
-    /// A regular file.
-    File,
-    /// Anything else (a device other than a terminal, an anonymous inode).
-    Other,
+closed_enum! {
+    /// What one standard stream is connected to.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a
+    /// decode error (the set covers every kind of file descriptor through
+    /// `other`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    StdioKind {
+        /// Not open.
+        Closed => "closed",
+        /// A terminal.
+        Tty => "tty",
+        /// A pipe or FIFO.
+        Pipe => "pipe",
+        /// A socket.
+        Socket => "socket",
+        /// A regular file.
+        File => "file",
+        /// Anything else (a device other than a terminal, an anonymous
+        /// inode).
+        Other => "other",
+    }
 }
 
-/// How an executable that is not a regular file on disk was run.
-///
-/// The values name Linux mechanisms; another platform's mechanism would be
-/// a new value. Wire form: the lowercase name. Closed set: an unknown name
-/// is a decode error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Fileless {
-    /// The executable is a memory file (`memfd_create`, then `execveat` or
-    /// exec of `/proc/self/fd/<n>`).
-    Memfd,
-    /// The executable file was deleted (it has no name left on disk).
-    Deleted,
+closed_enum! {
+    /// How an executable that is not a regular file on disk was run.
+    ///
+    /// The values name Linux mechanisms; another platform's mechanism would
+    /// be a new value. Wire form: the lowercase name. Closed set: an unknown
+    /// name is a decode error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    Fileless {
+        /// The executable is a memory file (`memfd_create`, then
+        /// `execveat` or exec of `/proc/self/fd/<n>`).
+        Memfd => "memfd",
+        /// The executable file was deleted (it has no name left on disk).
+        Deleted => "deleted",
+    }
 }
 
 /// Payload of `process.fork`: the event's process created `child`.

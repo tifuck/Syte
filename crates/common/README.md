@@ -17,8 +17,12 @@ What exists (P1.2.1 to P1.2.4):
 - `payload/`: `EventPayload` (one variant per kind, one table defines the
   pairing) and `Event` (`Event::alert` reads an alert); one module per
   domain: `process.rs` (snapshot, exec, fork, exit, credential change,
-  rename, ptrace, memfd), `file.rs`, `net.rs`, `auth.rs`, `kernel.rs`, `alert.rs` (severity, confidence,
-  category, each with `as_str` and `ALL`; ATT&CK ids, evidence).
+  rename, ptrace, memfd; `StdioKind`, `Fileless`), `file.rs`, `net.rs`
+  (`Direction`, `SocketFamily`), `auth.rs` (`Outcome`), `kernel.rs`,
+  `alert.rs` (severity, confidence, category; ATT&CK ids, evidence). Every
+  closed enum comes from one `closed_enum!` table: `as_str`, `ALL`,
+  `from_name` and the wire form, so the rule parser and other readers use
+  the same names.
 - `bounded.rs`: `Text` (paths, names, arguments: bounded, truncation flag,
   exact bytes with non-UTF-8 as hex), `Argv` and `List`.
 - `limits.rs`: every size limit, in one place.

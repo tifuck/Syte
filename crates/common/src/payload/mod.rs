@@ -365,6 +365,89 @@ mod tests {
         assert!(serde_json::from_str::<Protocol>(&format!("\"{too_long}\"")).is_err());
     }
 
+    /// Checks a closed enum's name table against `names`, the expected
+    /// values and wire names in `ALL` order: names, parsing, serde, and
+    /// rejection of other names and of serde's externally tagged map form.
+    fn check_names<T>(
+        all: &[T],
+        names: &[(T, &str)],
+        as_str: fn(T) -> &'static str,
+        from_name: fn(&str) -> Result<T, ParseError>,
+    ) where
+        T: Copy + PartialEq + fmt::Debug + fmt::Display + Serialize + for<'de> Deserialize<'de>,
+    {
+        let values: Vec<T> = names.iter().map(|&(value, _)| value).collect();
+        assert_eq!(all, values.as_slice());
+        for &(value, name) in names {
+            assert_eq!(as_str(value), name);
+            assert_eq!(value.to_string(), name);
+            assert_eq!(from_name(name), Ok(value));
+            let json = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&value).unwrap(), json);
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), value);
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(from_name(&upper), Err(ParseError::UnknownName), "{upper}");
+            assert!(serde_json::from_str::<T>(&format!("{{{json}:null}}")).is_err());
+        }
+        for bad in ["", "x", " socket", "socket ", "unknown", "0"] {
+            assert_eq!(from_name(bad), Err(ParseError::UnknownName), "{bad:?}");
+        }
+        for bad in ["\"x\"", "0", "null", "[]", "{}"] {
+            assert!(serde_json::from_str::<T>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn closed_payload_enums_have_stable_name_tables() {
+        check_names(
+            StdioKind::ALL,
+            &[
+                (StdioKind::Closed, "closed"),
+                (StdioKind::Tty, "tty"),
+                (StdioKind::Pipe, "pipe"),
+                (StdioKind::Socket, "socket"),
+                (StdioKind::File, "file"),
+                (StdioKind::Other, "other"),
+            ],
+            StdioKind::as_str,
+            StdioKind::from_name,
+        );
+        check_names(
+            Fileless::ALL,
+            &[(Fileless::Memfd, "memfd"), (Fileless::Deleted, "deleted")],
+            Fileless::as_str,
+            Fileless::from_name,
+        );
+        check_names(
+            Direction::ALL,
+            &[
+                (Direction::Outbound, "outbound"),
+                (Direction::Inbound, "inbound"),
+            ],
+            Direction::as_str,
+            Direction::from_name,
+        );
+        check_names(
+            SocketFamily::ALL,
+            &[
+                (SocketFamily::Inet, "inet"),
+                (SocketFamily::Inet6, "inet6"),
+                (SocketFamily::Packet, "packet"),
+            ],
+            SocketFamily::as_str,
+            SocketFamily::from_name,
+        );
+        check_names(
+            Outcome::ALL,
+            &[(Outcome::Success, "success"), (Outcome::Failure, "failure")],
+            Outcome::as_str,
+            Outcome::from_name,
+        );
+        // Names of one enum are not names of another.
+        assert_eq!(Fileless::from_name("socket"), Err(ParseError::UnknownName));
+        assert_eq!(StdioKind::from_name("inet"), Err(ParseError::UnknownName));
+    }
+
     fn creds(id: u32) -> Credentials {
         Credentials {
             uid: UserId::from_uid(id),
