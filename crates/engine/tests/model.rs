@@ -290,6 +290,15 @@ fn actions_keep_their_target_tree_and_expiry() {
         "{}",
         isolate.diagnostics()[0].message()
     );
+    let unknown = local(&exec_rule("response: [{action: explode}]\n"));
+    assert_eq!(codes(&unknown), [(Code::R033, 9, 21)]);
+    assert!(
+        unknown.diagnostics()[0]
+            .message()
+            .starts_with("unknown action \"explode\""),
+        "{}",
+        unknown.diagnostics()[0].message()
+    );
 }
 
 #[test]
