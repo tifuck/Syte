@@ -977,18 +977,27 @@ for a threshold, of the event that reached `count`.
 | `Evidence.login_ip` | auth kinds: `auth.source`; others: `process.login_ip` | same, last step | same, last event |
 | `Evidence.files` | file kinds: `file.path` and `file.id`; `process.exec`: `process.exe` and `process.exe_id`; module and kexec loads: their path and id | the files of every step, without duplicates | the files of the events in `events` |
 | `Evidence.connections` | `net.connect`, `net.accept`, `net.listen`, `net.close`: the `Connection` | the connections of every step | the connections of the events in `events` |
+| `Evidence.target` | `process.ptrace`, `process.vm_write`: `target.key`; `process.fork`: the child; `file.sensitive_read`: its target process | the latest step that has one | the last event's |
 
 Lists are cut at the `limits.rs` bounds (`ALERT_EVENTS_MAX`,
 `ALERT_PROCESSES_MAX`, `ALERT_FILES_MAX`, `ALERT_CONNECTIONS_MAX`) and
-flagged truncated. To fill `events` for thresholds, each threshold entry
-keeps the event id with its time (7.6). The store keeps the full cited
-events and tree (OVERVIEW.md).
+flagged truncated; a process chain that is too long keeps its newest
+entries (the alert's process and its nearest ancestors). To fill
+`events` for thresholds, each threshold entry keeps the event id with its
+time (7.6). Files and connections come only from events the evaluator
+still holds when the match completes: for a threshold that is the last
+event, since a group entry keeps no other facts (7.6); a step or entry
+known only by id is cited in `events` without them. The store keeps the
+full cited events and tree (OVERVIEW.md).
+
+`Evidence.first_seen` and `Evidence.last_seen` start at the alert
+event's `ts_wall`; `Evidence.dedupe` holds the key of 8.3.
 
 ### 8.3 Dedupe key
 
 DETECTION.md: "same rule + same process key + same object within a window
-is one alert with a count". The window and the merge are P3.2.1; this
-table fixes the object per kind.
+is one alert with a count". The window and what a repeat changes are in
+DETECTION.md (alert model); this table fixes the object per kind.
 
 | Kinds | Object |
 |---|---|
@@ -1015,6 +1024,11 @@ table fixes the object per kind.
   events of a group (one `sshd` per connection), so it is not part of the
   key.
 - An absent part of the object is left out of the key.
+- File kinds include `file.rename_to` (its destination) and
+  `file.sensitive_read`. Each part is compared as text in its wire form
+  (the common crate's `KeyPart`): IP addresses in canonical form, an
+  IPv4-mapped address as IPv4 (5.7); a truncated text value differs from
+  the same bytes untruncated.
 
 ### 8.4 No templating
 
@@ -1022,6 +1036,24 @@ Titles and descriptions are fixed text in v1. Event values reach outputs
 only through evidence, which is bounded and redacted for remote outputs
 (OVERVIEW.md, outputs). A templating feature, if ever needed, is a format
 revision.
+
+### 8.5 Alerts without a rule
+
+Some alerts come from no rule file. Their rule ids use a namespace with a
+`:`, which no rule id of 2.4 can contain, so they can never collide with
+a rule or be named by an override:
+
+| Rule id | Raised by | Category | Dedupe object |
+|---|---|---|---|
+| `fim:<entry>` | FIM (FIM-WATCHLISTS.md 5.1) | `integrity` | set by P3.4.1 |
+| `ioc:<list id>` | a SHA-256 IOC match (IOC-LISTS.md 1) | `malware` | `file.id`, else `file.path`, with the process of the triggering event |
+| `agent:<name>` | the agent about itself (health) | `anomaly` | none |
+
+Known-bad alerts take the list's `severity` and `confidence` hints, the
+title `Known bad file content` followed by `: <label>` when the entry
+has a label (list content, never text from the monitored system) and no
+ATT&CK ids. Health alerts have fixed titles; the first is
+`agent:queue-loss` (DETECTION.md, alert model).
 
 ## 9. Response, modes and overrides
 

@@ -196,7 +196,13 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
   name as written.
 - An alert carries references to the events and processes it cites plus a
   bounded copy of the facts outputs need (process chain, user, login IP,
-  files, connections); the store keeps the full cited events and tree.
+  files, connections, the second process of the event); the store keeps
+  the full cited events and tree. It also carries its first and last seen
+  times and its dedupe key: repeats inside the dedupe window raise the
+  stored alert's count and move its last seen instead of raising a new
+  alert (DETECTION.md, alert model). An alert is an `alert.raise` event,
+  so the pipeline's stamp gives it its identity; the engine's dedupe table
+  learns that key right after stamping (P3.2.1).
 
 ## Platform boundary (P1.2.4)
 
@@ -414,7 +420,13 @@ activity causes no disk writes; an alert stores the events it cites, and
 the process chain from the session leader down inside its evidence.
 
 - `alerts`, `events`, `alert_events`: alerts with their event context,
-  kept until acknowledged plus retention period.
+  kept until acknowledged plus retention period. A dedupe update sets an
+  alert's count and last seen in its stored event and its columns in one
+  transaction. Every alert write (insert, update, acknowledgement) takes
+  the next change position from one counter (`alert_change_counter`,
+  never reused), so a client that catches up by change position sees an
+  updated alert again, once, with its new state; P1.6.1 makes that
+  position the `alerts.list` cursor.
 - `fim_baseline`: path, hash, size, mode, owner, group, xattrs, mtime,
   ctime, package owner, class.
 - `first_seen`: seen binaries, parent-child pairs, process destinations, SSH

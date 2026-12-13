@@ -19,7 +19,9 @@ What exists (P1.2.1 to P1.2.4):
   domain: `process.rs` (snapshot, exec, fork, exit, credential change,
   rename, ptrace, memfd; `StdioKind`, `Fileless`), `file.rs`, `net.rs`
   (`Direction`, `SocketFamily`), `auth.rs` (`Outcome`), `kernel.rs`,
-  `alert.rs` (severity, confidence, category; ATT&CK ids, evidence). Every
+  `alert.rs` (severity, confidence, category; ATT&CK ids, evidence with
+  the second process, first and last seen and the `DedupeKey` of
+  `KeyPart`s, P3.2.1). Every
   closed enum comes from one `closed_enum!` table: `as_str`, `ALL`,
   `from_name` and the wire form, so the rule parser and other readers use
   the same names.
@@ -81,5 +83,5 @@ process snapshot (P1.2.2); JSON lines with a schema version and the
 control-socket messages (P1.2.3); platform-neutral boundaries: sensor and
 response traits, provenance, neutral identity helpers (P1.2.4); the TOML
 configuration with defaults and validation (P1.4.1); the reload
-classification (P1.4.6).
+classification (P1.4.6); alert evidence for dedupe (P3.2.1).
 Design: docs/architecture/OVERVIEW.md

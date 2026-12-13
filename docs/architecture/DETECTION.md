@@ -31,9 +31,45 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
   `pua` in v1), severity (`info`, `low`, `medium`, `high`, `critical`),
   confidence (`low`, `medium`, `high`), ATT&CK technique ids.
 - Evidence: event ids, the process tree from the session leader down, binary
-  provenance, user and login origin, files, connections.
+  provenance, user and login origin, files, connections, and the second
+  process of the event (the ptrace or `vm_write` target, the fork child)
+  apart from the chain. RULES.md 8.1 and 8.2 map rule matches to these
+  fields; the builders are in `crates/engine/src/alert/` (P3.2.1).
+- Alerts without a behavior rule have rule ids in namespaces no rule file
+  can use: `fim:<entry>` (FIM-WATCHLISTS.md 5.1), `ioc:<list id>` for
+  known-bad content and `agent:<name>` for health alerts the agent raises
+  about itself (RULES.md 8.5).
 - Dedupe: same rule + same process key + same object within a window is one
-  alert with a count.
+  alert with a count. The key is the rule id plus the alert's dedupe key
+  (RULES.md 8.3), which the alert carries with its first and last seen
+  times. The window is 10 minutes, fixed from the first match: a repeat
+  inside it adds to the count and moves last seen; evidence, category and
+  severity stay as first raised. The first match after the window raises a
+  new alert with fresh evidence, so a condition that goes on resurfaces at
+  least every 10 minutes, and a steady drip cannot hide behind one old
+  alert. A repeat timestamped before the first match (events arrive
+  slightly out of order) counts and moves neither time.
+- Dedupe state is in memory and bounded: at most 1024 keys, expired ones
+  evicted first. When every key is live, a match is raised as a full alert
+  and counted: a flood of distinct objects causes noise, never silence;
+  incidents and output rate limits (P5.2) handle the noise. Counters for
+  `ctl status`: raised, merged, evicted, table full. An agent restart
+  clears the state; the next match raises a new alert.
+- The store keeps a deduplicated alert current: a repeat updates its count
+  and last seen, and every change gives the alert a new change position,
+  so a client catching up sees it again with its new count. A repeat of an
+  acknowledged alert is new activity after the operator accepted it: the
+  alert becomes unacknowledged again and the agent writes an
+  `alert.reopen` record to the action audit, next to the operator's
+  `alert.acknowledge`. `ctl` shows it as open, with its count, first and
+  last seen; to stop repeats, the operator adds an allowlist entry
+  (P3.2.3).
+- Health alerts: `agent:queue-loss` (category `anomaly`, severity
+  `medium`, confidence `high`) when the event queue loses events; P1.6.1
+  raises it from `Queue::note_loss`, and dedupe folds the repeats of one
+  loss episode into one alert. The other health signals (skipped rule or
+  list files, state evictions) get their `agent:` names when they are
+  wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
 - Incidents: several alerts on the same process tree or session within a
   window are grouped, and the group severity can escalate.
 
