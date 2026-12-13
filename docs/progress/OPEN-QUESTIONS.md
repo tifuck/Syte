@@ -7,6 +7,19 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q25 Rule loading policy.** Raised 2026-12-13 (P3.1.6,
+  `docs/architecture/OVERVIEW.md` "Loading detection content"). Implemented
+  as stated; confirm or change:
+  1. When the packaged pack is refused at start, the agent starts with
+     local rules only and logs an error (RULES.md 11.3). The alternative:
+     refuse to start.
+  2. When the pack is refused at reload while a pack is active, the whole
+     reload is refused, configuration changes included.
+  3. Rule directories and files must be owned by root or the agent's user
+     and not writable by group or others; a violation refuses the pack or
+     skips the local file.
+  4. `rules.d` bounds: 8192 entries and 64 MiB in all.
+
 - **Q24 Incident grouping defaults.** Raised 2026-12-13 (P3.2.2,
   `docs/architecture/INCIDENTS.md` section 9). Implemented as named
   constants; confirm or change:
