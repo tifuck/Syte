@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use antimalware_common::ActionKind;
 use antimalware_engine::rules::{
     Code, PackStatus, RuleFile, RuleSet, Source, Target, load_rule_set, parse_file,
@@ -399,4 +401,178 @@ fn local_files_load_in_byte_order() {
     ]);
     // `B` (0x42) sorts before `b` (0x62).
     assert_eq!(ids(&set), ["LOCAL-A", "LOCAL-B"]);
+}
+
+/// An override of the pack rule `LNX-EXEC-0001` that puts a file target
+/// on an exec rule: R033 once checked against that rule.
+const BAD_OVERRIDE: &str =
+    "format: 1\noverride: LNX-EXEC-0001\nresponse: [{action: quarantine, target: file}]\n";
+
+fn exec_pack() -> String {
+    pack_text("LNX-EXEC-0001", "")
+}
+
+fn local_rule(id: &str, rest: &str) -> String {
+    exec_rule(rest).replace("LOCAL-T", id)
+}
+
+/// The findings as (path, code, line).
+fn findings(set: &RuleSet) -> Vec<(&str, Code, u32)> {
+    set.diagnostics()
+        .iter()
+        .map(|d| (d.path(), d.code(), d.position().map_or(0, |p| p.line())))
+        .collect()
+}
+
+#[test]
+fn a_file_skipped_for_its_overrides_reserves_no_id() {
+    let pack = exec_pack();
+    let valid = local_rule("LOCAL-X", "");
+    let rejected = format!("{valid}---\n{BAD_OVERRIDE}");
+    let pack_file = file(Source::PackagedPack, "execution/LNX-EXEC-0001.yaml", &pack);
+
+    // The rejected file first in path order: the second file loads.
+    let a = file(Source::Local, "a.rules.yaml", &rejected);
+    let b = file(Source::Local, "b.rules.yaml", &valid);
+    for files in [[pack_file, a, b], [b, a, pack_file]] {
+        let set = load_rule_set(&files);
+        assert_eq!(ids(&set), ["LNX-EXEC-0001", "LOCAL-X"]);
+        assert_eq!(set.rules()[1].path(), "b.rules.yaml");
+        assert_eq!(set.skipped_files(), [Box::from("a.rules.yaml")]);
+        assert_eq!(findings(&set), [("a.rules.yaml", Code::R033, 9)]);
+    }
+
+    // The rejected file second: the first loads, the second is skipped
+    // for its duplicate id before its overrides are checked.
+    let a = file(Source::Local, "a.rules.yaml", &valid);
+    let b = file(Source::Local, "b.rules.yaml", &rejected);
+    for files in [[pack_file, a, b], [b, a, pack_file]] {
+        let set = load_rule_set(&files);
+        assert_eq!(ids(&set), ["LNX-EXEC-0001", "LOCAL-X"]);
+        assert_eq!(set.rules()[1].path(), "a.rules.yaml");
+        assert_eq!(set.skipped_files(), [Box::from("b.rules.yaml")]);
+        assert_eq!(findings(&set), [("b.rules.yaml", Code::R014, 1)]);
+    }
+}
+
+#[test]
+fn a_file_skipped_for_its_overrides_holds_no_override() {
+    let pack = exec_pack();
+    let rejected = format!("format: 1\noverride: LOCAL-V\nmode: off\n---\n{BAD_OVERRIDE}");
+    let second = "format: 1\noverride: LOCAL-V\nmode: protect\n";
+    let rule = local_rule("LOCAL-V", "");
+    let set = load_rule_set(&[
+        file(Source::PackagedPack, "execution/LNX-EXEC-0001.yaml", &pack),
+        file(Source::Local, "a.rules.yaml", &rejected),
+        file(Source::Local, "b.rules.yaml", second),
+        file(Source::Local, "c.rules.yaml", &rule),
+    ]);
+    assert_eq!(ids(&set), ["LNX-EXEC-0001", "LOCAL-V"]);
+    let [over] = set.overrides() else {
+        panic!("{:#?}", set.overrides())
+    };
+    assert_eq!(
+        (over.path(), over.rule_id().as_str()),
+        ("b.rules.yaml", "LOCAL-V")
+    );
+    assert_eq!(set.skipped_files(), [Box::from("a.rules.yaml")]);
+    assert_eq!(findings(&set), [("a.rules.yaml", Code::R033, 4)]);
+}
+
+#[test]
+fn ids_only_a_skipped_file_defined_are_unknown() {
+    // RULES.md 11.3: a skipped file loads none of its documents, so an
+    // override of its rule names an unknown id (W003, 9.4), even when
+    // that rule was deprecated (no W004).
+    let pack = exec_pack();
+    let rejected = format!(
+        "{}---\n{BAD_OVERRIDE}",
+        local_rule("LOCAL-Y", "status: deprecated\n")
+    );
+    let set = load_rule_set(&[
+        file(Source::PackagedPack, "execution/LNX-EXEC-0001.yaml", &pack),
+        file(Source::Local, "a.rules.yaml", &rejected),
+        file(
+            Source::Local,
+            "b.rules.yaml",
+            "format: 1\noverride: LOCAL-Y\nmode: off\n",
+        ),
+    ]);
+    assert_eq!(ids(&set), ["LNX-EXEC-0001"]);
+    assert_eq!(set.overrides().len(), 1);
+    assert_eq!(set.skipped_files(), [Box::from("a.rules.yaml")]);
+    assert_eq!(
+        findings(&set),
+        [
+            ("a.rules.yaml", Code::R033, 10),
+            ("b.rules.yaml", Code::W003, 1)
+        ]
+    );
+}
+
+#[test]
+fn overrides_rejected_in_one_pass_stay_rejected() {
+    // Both files fail the override check in the same pass: `b` against
+    // the rule of `a`. Removing `a` does not bring `b` back.
+    let pack = exec_pack();
+    let rejected = format!("{}---\n{BAD_OVERRIDE}", local_rule("LOCAL-Y", ""));
+    let set = load_rule_set(&[
+        file(Source::PackagedPack, "execution/LNX-EXEC-0001.yaml", &pack),
+        file(Source::Local, "a.rules.yaml", &rejected),
+        file(
+            Source::Local,
+            "b.rules.yaml",
+            "format: 1\noverride: LOCAL-Y\nresponse: [{action: quarantine, target: file}]\n",
+        ),
+    ]);
+    assert_eq!(ids(&set), ["LNX-EXEC-0001"]);
+    assert!(set.overrides().is_empty());
+    assert_eq!(
+        set.skipped_files(),
+        [Box::from("a.rules.yaml"), Box::from("b.rules.yaml")]
+    );
+    assert_eq!(
+        findings(&set),
+        [
+            ("a.rules.yaml", Code::R033, 9),
+            ("b.rules.yaml", Code::R033, 1)
+        ]
+    );
+}
+
+#[test]
+fn a_chain_of_files_skipped_for_their_overrides_ends() {
+    // Every file defines `LOCAL-X` and overrides the pack rule, all but
+    // the last with a bad response. Each pass loads the first file left,
+    // rejects it and frees the id for the next: one pass per file.
+    const FILES: usize = 1024;
+    let pack = exec_pack();
+    let rule = local_rule("LOCAL-X", "");
+    let rejected = format!("{rule}---\n{BAD_OVERRIDE}");
+    let last = format!("{rule}---\nformat: 1\noverride: LNX-EXEC-0001\nmode: protect\n");
+    let paths: Vec<String> = (0..FILES).map(|i| format!("c{i:04}.rules.yaml")).collect();
+    let mut files = vec![file(
+        Source::PackagedPack,
+        "execution/LNX-EXEC-0001.yaml",
+        &pack,
+    )];
+    files.extend(paths.iter().enumerate().map(|(i, path)| {
+        let text = if i + 1 < FILES { &rejected } else { &last };
+        file(Source::Local, path, text)
+    }));
+    let started = Instant::now();
+    let set = load_rule_set(&files);
+    let elapsed = started.elapsed();
+    println!("{FILES} files in a chain: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    assert_eq!(ids(&set), ["LNX-EXEC-0001", "LOCAL-X"]);
+    assert_eq!(set.rules()[1].path(), paths[FILES - 1]);
+    assert_eq!(set.overrides().len(), 1);
+    let skipped: Vec<&str> = set.skipped_files().iter().map(AsRef::as_ref).collect();
+    assert_eq!(skipped, paths[..FILES - 1]);
+    let expected: Vec<(&str, Code, u32)> = paths[..FILES - 1]
+        .iter()
+        .map(|path| (path.as_str(), Code::R033, 9))
+        .collect();
+    assert_eq!(findings(&set), expected);
 }

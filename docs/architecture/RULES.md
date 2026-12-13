@@ -1229,6 +1229,11 @@ Warnings (the document still loads):
   documents and raises a health alert; other files and the pack still
   load. Why: a typo in a local override must not disable the pack. A
   skipped override can only make the agent detect more or act less.
+  Files are checked in byte order of their paths (2.3): a file that
+  repeats an id or an override of an earlier loaded file is skipped
+  (R014, R036). Overrides are then checked against the rules that load
+  (R033); the files that fail are skipped together and the rest is checked
+  again without them. A skipped file holds no id, override or total.
 - Reload (SIGHUP, `ctl`): the new rule set is compiled completely before
   it replaces the running one. If the new pack fails, the running set
   stays. `ctl config check` (P1.4.6) runs the same validation without
