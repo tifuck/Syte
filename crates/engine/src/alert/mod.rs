@@ -34,8 +34,8 @@ mod object;
 use antimalware_common::{DedupeKey, EventKey, MonoTime, NameText, SensorEvent, WallTime};
 
 pub use build::{
-    AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad, Matched, RuleMatch,
-    Trigger, build_agent_alert, build_known_bad_alert, build_rule_alert,
+    AGENT_RULE_PREFIX, AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad,
+    Matched, RuleMatch, Trigger, build_agent_alert, build_known_bad_alert, build_rule_alert,
 };
 pub use dedupe::{
     Admission, AlertUpdate, DEDUPE_ENTRIES_MAX, DEDUPE_WINDOW, DedupeCounters, Deduper, Ticket,
