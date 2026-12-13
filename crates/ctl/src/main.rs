@@ -52,8 +52,12 @@ pub const EXIT_CONFIG_INVALID: u8 = 8;
 /// `config check`: the file could not be read (missing, permission
 /// denied), so it could not be judged.
 pub const EXIT_CONFIG_UNREADABLE: u8 = 9;
+/// The agent is busy (error code `busy`, for example too many clients):
+/// try again later.
+pub const EXIT_BUSY: u8 = 10;
 
-/// How long `status` waits for its answer.
+/// How long `status` waits for its answer, and `events tail` for the
+/// acknowledgement of its subscription.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Debug builds only: replaces [`STATUS_TIMEOUT`] (milliseconds), so the
@@ -83,6 +87,7 @@ commands:
                                   stops or ctl is interrupted; --kind selects
                                   kinds (process.exec, file.create, ...);
                                   --json prints each event line as received
+                                  (not the subscription's acknowledgement)
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
                                   /etc/antimalware/agent.toml); works with
@@ -105,6 +110,7 @@ exit codes:
   7  the agent ended the stream: this client read too slowly
   8  config check: the agent would refuse the file
   9  config check: the file could not be read (missing, permission denied)
+  10 the agent is busy (too many clients): try again later
 
 Text from the agent is printed with control characters escaped.
 ";
@@ -191,17 +197,37 @@ fn tail(
         kinds: KindFilter::new(kinds.iter().copied()),
     };
     conn.send(Request::EventsTail(params))?;
+    // An agent that acknowledges subscriptions does so at once; an older
+    // one sends nothing before the first event (README, `events tail`).
+    let mut pending = match conn.next() {
+        Ok(first) => Some(first),
+        Err(failure) if failure.code == EXIT_TIMEOUT => {
+            eprintln!(
+                "antimalware-ctl: the agent did not acknowledge the subscription in time \
+                 (an agent older than this ctl does not); waiting for events"
+            );
+            None
+        }
+        Err(failure) => return Err(failure),
+    };
     // A stream may stay quiet for as long as nothing happens.
     conn.set_timeout(None)?;
     let mut out = io::stdout().lock();
+    let mut first = true;
     loop {
-        let Some((raw, line)) = conn.next()? else {
+        let next = match pending.take() {
+            Some(line) => line,
+            None => conn.next()?,
+        };
+        let Some((raw, line)) = next else {
             return Err(Failure::new(
                 EXIT_PROTOCOL,
                 "the agent closed the stream without ending it".to_owned(),
             ));
         };
+        let at_start = std::mem::replace(&mut first, false);
         match line.response {
+            Response::Subscribed(_) if at_start => {}
             Response::Event(event) => {
                 let mut bytes = if json {
                     raw

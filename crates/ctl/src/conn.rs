@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use antimalware_common::limits::LINE_MAX_BYTES;
 use antimalware_common::{
-    Decoded, LineError, LineSplitter, Request, RequestId, RequestLine, Response, ResponseLine,
-    SCHEMA_VERSION,
+    Decoded, ErrorBody, ErrorCode, LineError, LineSplitter, Request, RequestId, RequestLine,
+    Response, ResponseLine, SCHEMA_VERSION,
 };
 
 use crate::output::escape;
 use crate::{
-    EXIT_ERROR, EXIT_PERMISSION, EXIT_PROTOCOL, EXIT_TIMEOUT, EXIT_UNREACHABLE, permission_message,
+    EXIT_BUSY, EXIT_ERROR, EXIT_PERMISSION, EXIT_PROTOCOL, EXIT_TIMEOUT, EXIT_UNREACHABLE,
+    permission_message,
 };
 
 /// The id of the one request `ctl` sends per connection.
@@ -108,7 +109,7 @@ impl Conn {
     /// The next line the agent sent for this request, raw (without its
     /// newline) and decoded; `None` at the end of the connection. Lines
     /// this `ctl` cannot interpret are skipped; an `error` line ends `ctl`
-    /// with [`EXIT_ERROR`].
+    /// ([`agent_error`]).
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, ResponseLine)>, Failure> {
         loop {
             while let Some(line) = self.splitter.pop() {
@@ -150,6 +151,28 @@ impl Conn {
     }
 }
 
+/// An `error` line from the agent, for this request or (without an id)
+/// for the connection; `ctl` sends one request per connection, so both
+/// end it. `busy` exits with [`EXIT_BUSY`] (retry later), every other code
+/// with [`EXIT_ERROR`]; `unavailable` says this agent cannot do it.
+fn agent_error(error: &ErrorBody) -> Failure {
+    let message = crate::output::text(&error.message);
+    match &error.code {
+        ErrorCode::Busy => Failure::new(
+            EXIT_BUSY,
+            format!("the agent is busy, try again later: {message}"),
+        ),
+        ErrorCode::Unavailable => Failure::new(
+            EXIT_ERROR,
+            format!("this agent cannot serve the request: {message}"),
+        ),
+        code => Failure::new(
+            EXIT_ERROR,
+            format!("the agent answered {}: {message}", escape(code.as_str())),
+        ),
+    }
+}
+
 fn timeout() -> Failure {
     Failure::new(EXIT_TIMEOUT, "no answer from the agent in time".to_owned())
 }
@@ -173,14 +196,7 @@ fn protocol(error: &LineError) -> Failure {
 /// Accepts lines for this request; turns `error` lines into failures.
 fn check(line: ResponseLine) -> Result<ResponseLine, Failure> {
     if let Response::Error(error) = &line.response {
-        return Err(Failure::new(
-            EXIT_ERROR,
-            format!(
-                "the agent answered {}: {}",
-                escape(error.code.as_str()),
-                crate::output::text(&error.message)
-            ),
-        ));
+        return Err(agent_error(error));
     }
     if line.id != Some(ID) {
         return Err(Failure::new(
