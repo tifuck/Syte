@@ -76,16 +76,17 @@ impl ShutdownReport {
 
 impl Pipeline {
     /// Starts the consumer stage and then `sensors` over one queue of
-    /// `capacity` events. `on_consumer_failure` is called if the consumer
-    /// panics.
-    pub fn start(
+    /// `capacity` events and `budget` bytes of size estimates.
+    /// `on_consumer_failure` is called if the consumer panics.
+    pub fn start_with_budget(
         capacity: usize,
+        budget: usize,
         sensors: Vec<Box<dyn Sensor>>,
         stamper: EventStamper,
         consumer: Box<dyn Consumer>,
         on_consumer_failure: Box<dyn FnOnce() + Send>,
     ) -> io::Result<Self> {
-        let queue = Arc::new(Queue::new(capacity, sensors.len()));
+        let queue = Arc::new(Queue::with_budget(capacity, budget, sensors.len()));
         let stage = ConsumerStage::start(&queue, stamper, consumer, on_consumer_failure)?;
         let runner = match SensorRunner::start(&queue, sensors) {
             Ok(runner) => runner,
@@ -100,6 +101,26 @@ impl Pipeline {
             runner,
             stage,
         })
+    }
+
+    /// [`start_with_budget`](Self::start_with_budget) with the default
+    /// byte budget ([`QueueBytes::DEFAULT`](antimalware_common::QueueBytes::DEFAULT)).
+    pub fn start(
+        capacity: usize,
+        sensors: Vec<Box<dyn Sensor>>,
+        stamper: EventStamper,
+        consumer: Box<dyn Consumer>,
+        on_consumer_failure: Box<dyn FnOnce() + Send>,
+    ) -> io::Result<Self> {
+        let budget = crate::queue::default_budget();
+        Self::start_with_budget(
+            capacity,
+            budget,
+            sensors,
+            stamper,
+            consumer,
+            on_consumer_failure,
+        )
     }
 
     /// A handle that reads the counters from any thread (P1.4.4).

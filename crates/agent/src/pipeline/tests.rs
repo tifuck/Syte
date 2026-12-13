@@ -168,3 +168,38 @@ fn an_idle_pipeline_with_no_sensors_stops_cleanly() {
     assert!(started.elapsed() < SHUTDOWN_DEADLINE);
     assert!(report.snapshot.sensors.is_empty());
 }
+
+#[test]
+fn the_byte_budget_reaches_the_queue() {
+    let start = |budget: Option<usize>| {
+        let (stamper, consumer) = (EventStamper::new(BOOT, HOST), CountingConsumer::new());
+        match budget {
+            Some(budget) => Pipeline::start_with_budget(
+                2048,
+                budget,
+                Vec::new(),
+                stamper,
+                Box::new(consumer),
+                no_failure(),
+            ),
+            None => Pipeline::start(2048, Vec::new(), stamper, Box::new(consumer), no_failure()),
+        }
+        .unwrap()
+    };
+    for (budget, expected) in [(Some(5 << 20), 5 << 20), (None, 24 << 20)] {
+        let pipeline = start(budget);
+        let queue = pipeline.stats().snapshot().queue;
+        assert_eq!((queue.capacity, queue.budget), (2048, expected));
+        let counters = pipeline.stats().snapshot().counters();
+        let budget = counters
+            .iter()
+            .find(|c| c.name.as_str() == "queue.bytes_budget")
+            .unwrap();
+        assert_eq!(budget.value, to_u64(expected));
+        assert!(pipeline.shutdown(Instant::now() + LONG).is_clean());
+    }
+}
+
+fn to_u64(n: usize) -> u64 {
+    u64::try_from(n).unwrap()
+}
