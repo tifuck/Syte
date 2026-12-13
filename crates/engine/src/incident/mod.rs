@@ -363,6 +363,8 @@ impl Incidents {
             open.sessions.push(session);
         }
         open.highest = open.highest.max(member.severity);
+        // Rules past the escalation count change nothing; the cap only
+        // bounds what an incident holds.
         if member.severity >= Severity::Low
             && open.rules.len() < INCIDENT_ESCALATION_RULES
             && !open.rules.contains(member.rule)
