@@ -293,3 +293,115 @@ Code as on `main` at the start of P1.5.3. Wall time 6041 s with
 | rules (all) | 909 | 693 | 78 | 137 | 1 | 89.9 % |
 | ioc (all) | 585 | 436 | 76 | 71 | 2 | 85.2 % |
 | engine | 1494 | 1129 | 154 | 208 | 3 | 88.0 % |
+
+### Classes of the missed mutants
+
+Of the 154 mutants missed in the baseline, 128 were real behaviour no
+test checked (class a), 22 equivalent (b), 2 unreachable in a unit test
+(c) and 2 display text only (d). Class a per file: rules `parse.rs` 31,
+`model.rs` 22, `yaml.rs` 7, `glob.rs` 4, `set.rs` 3, `pattern.rs` 2,
+`diag.rs`, `fields.rs` and `literal.rs` 1 each; ioc `set.rs` 19,
+`parse.rs` 17, `cache.rs` 11, `hash.rs` 8, `limits.rs` 1. Grouped by
+what was untested (full list in the appendix):
+
+- **rules, the parsed model**: most accessors of the model were
+  never read by a test, and several parser branches only fed them:
+  `lt`, `le` and `gt` could all become `ge`, `all` could become
+  `none`, `nocase` could be always on, the `ref` step index could be
+  always 0, `kill` could be `tree: true` by default, explicit action
+  targets could be dropped, `block_ip`'s default expiry of 1 h could be
+  missing or given to every action, and `false` for a bool field could
+  be refused. The evaluator (P3.1.3) will read exactly these values.
+- **rules, validation**: pack ids with 5 digits or a letter
+  (`LNX-EXEC-12a4`) passed; escape, BEL and other control characters
+  were allowed in a multi-line description; a reference of just
+  `https://` passed; steps of the same kind cancelled out in the kind set
+  of a sequence, so a `by` field missing on one step escaped R030; an
+  `int` field could `ref` a `uid`; regexes did not count as text
+  patterns; the per-file regex budget and the global regex and literal
+  totals were never tested at their limit; a CIDR literal whose lowest
+  network bit is set was refused under a mutant; escapes inside a glob
+  set and one-byte ranges (`[a-a]`) were untested; override step aliases
+  had no test; R001 columns after non-ASCII text, directives after the
+  first line, and the messages of R011, R012, R025 and R033 (`isolate`).
+- **ioc, hashing and open**: `O_NONBLOCK` and `O_CLOEXEC` on the
+  reopened descriptor could be dropped; a read error (not `EINTR`) was
+  never produced, so a hasher that retries every error forever passed;
+  the 256 KiB chunk size; `OpenError::source`.
+- **ioc, cache**: a wall clock before 1970 turned into one after it
+  (the racy-timestamp guard then accepts files changed "in the future");
+  `memory_bytes` was never checked against its layout.
+- **ioc, lists and set**: `memory_bytes` of the set; the I015
+  message naming the total; the I104 warning at exactly /8 and /16;
+  indented header lines (IOC-LISTS.md 2.1); the order of a control
+  character and bad UTF-8 on one line; versions like `1a`; the CSV hint,
+  the parentheses and `WITH` message and the GPL message for `LGPL-` and
+  `AGPL-` ids; `path`, `is_empty`, `dropped_findings` and
+  `ListType::as_str`.
+
+The 22 class b mutants are `|` against `^` on bits that never overlap
+(7), `ok &= ...` flags whose error is already reported (4), counters of
+a list the set builder no longer reads (2), comparisons whose operands
+cannot be equal or agree at equality (4), the CLOCK sweep bound and hand
+arithmetic (2), a match arm whose fallback gives the same value, an
+empty root already reported as R006, and a read past the expected end
+that ends as `Changed` either way.
+The 2 class c mutants are the `EINTR` retries of `pread`, which a test
+cannot provoke on a regular file; the 2 class d mutants are `Display`
+of `OpenError` and `NotChecked`.
+
+### Review of what the tests assert
+
+- Hostile-input tests (`tests/hostile.rs`, `tests/ioc_hostile.rs`)
+  checked bounds (time, findings, message length) and "is an error" but
+  not which error. Several inputs do not test what their names say: the
+  IOC inputs `nuls` and `lone crs` are each one 1 MiB line, so only
+  I002 is reached (NUL and lone CR are covered at their position in
+  `ioc_codes.rs`); `aliases` fails as a YAML syntax error (undefined
+  alias, R002), not as R003; `long scalars` fails on its duplicate keys
+  (R004). Added `hostile_inputs_fail_with_the_expected_first_code` to
+  both files, which pins the first code of every input.
+- Forbidden YAML features were tested on scalars in block maps only.
+  Added `forbidden_features_are_found_in_every_position`: anchors and
+  tags on flow and block collections, keys and list items, aliases as
+  keys, nulls in lists and flow maps, merge keys in nested maps; each
+  with code and position.
+- Tests that accept any error: `open_regular` of a missing path matched
+  any `OpenError::Io`; now the cause (`NotFound`) is checked. The I015
+  totals test checked only which file was skipped; now the finding and
+  the limit it names.
+- Boundary tests not at the boundary: I104 used /7 and /15, never /8 and
+  /16; the regex and literal totals stop one rule past a total that the
+  rule sizes do not divide, so equality was never reached. Fixed with
+  direct tests at the limit.
+- The cache's racy-timestamp guard is tested at the edge of its window
+  (`now - 2 s` stored, one nanosecond later refused) with an injected
+  `now`: no gap. CLOCK eviction is tested to keep its bound and spare
+  referenced entries: no gap.
+- Non-local file systems bypass the cache (`check_file`), but no test
+  checked it (the condition is a variable, which cargo-mutants does not
+  mutate). Added `files_on_non_local_file_systems_bypass_the_cache`
+  with `/sys/kernel/btf/vmlinux` (sysfs, a real size, old times; ADR-0011
+  requires BTF). It prints a notice and passes when that file is not
+  readable, as in a container without `/sys`; it then tests nothing.
+- Timing: `a_rewrite_between_chunks_is_a_change`,
+  `the_budget_stops_between_chunks` and
+  `the_budget_stops_a_large_file_mid_way` sleep or use a 1 ms budget,
+  and `end_to_end` waits 2.2 s for the racy window. They passed in every
+  run here; the new tests use injected deadlines and times only.
+- Drift tests: one entry of each table was changed by hand in a scratch
+  copy (RULES.md section 10 limit value, an 11.2 condition, a field's
+  class and a field's name in section 4; IOC-LISTS.md section 6 limit and
+  a 7.2 condition; the constants `REGEXES_MAX` and `LABEL_MAX_BYTES`).
+  Every one of the six drift tests failed on its change. They compare the
+  whole tables, so they catch a drift in either direction.
+
+Requirements with no test that mutation cannot see:
+
+- The list of local file systems (`LOCAL_TIMESTAMP_FS`) is tested only
+  for tmpfs (in) and procfs and sysfs (out). A wrong magic number for
+  ext4, xfs or btrfs would only make those files uncached (slower, not
+  wrong); a non-local file system added by mistake would trust a
+  server's timestamps. A test needs those file systems mounted.
+- `open_regular`'s check that the reopened descriptor names the same
+  inode cannot be reached without a kernel race.
