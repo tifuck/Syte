@@ -453,9 +453,11 @@ shape (digests shortened here):
 #created: 2026-12-13
 #format_fim: 1
 
-# Inventory: SHA-256, size in bytes, path. Regenerate: rules/README.md.
-1f0c...e9a3 12320 fim/sensitive.yaml
-77b2...04d1 2445 fim/system.yaml
+# Format: docs/architecture/PACKS.md. Inventory: SHA-256, size in bytes,
+# path, sorted by path. Regenerate it as rules/README.md says, and raise
+# #version with every change to it.
+76546d6f...83e4f319 12320 fim/sensitive.yaml
+a6aba9da...8a007aaa 2445 fim/system.yaml
 ```
 
 ## 12. Open points

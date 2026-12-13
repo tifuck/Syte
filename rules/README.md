@@ -9,6 +9,37 @@ Detection content. Data, not code; shipped as versioned rule packs (ADR-0004); p
 
 Third-party content: record source URL and license in the subdirectory README before adding it; allowed licenses and the separate-pack rule are in ADR-0009. Never add malware samples.
 
-Status: default FIM watchlists in `fim/` (P2.1.3); behavior, YARA and IOC
-content not started. See docs/progress/TRACKER.md (P3.5).
-Design: docs/architecture/DETECTION.md
+## Pack manifest
+
+This directory is the default pack (pack id `default`). `pack.manifest`
+lists every content file with its SHA-256 and size; the agent refuses the
+whole pack if a file is missing, extra or changed, or if the manifest asks
+for a newer agent or format (docs/architecture/PACKS.md). Documentation
+files (`*.md`) are not listed.
+
+Every change to a content file (a rule, list or watchlist added, removed
+or edited) updates the manifest in the same commit:
+
+1. Regenerate the inventory, from this directory:
+
+   ```sh
+   find behavior fim ioc yara -type f ! -name '*.md' | LC_ALL=C sort |
+     while read -r p; do
+       printf '%s %s %s\n' "$(sha256sum < "$p" | cut -d' ' -f1)" "$(stat -c %s "$p")" "$p"
+     done
+   ```
+
+   and replace the inventory lines (everything after the comment block)
+   with its output. The output is reproducible byte for byte.
+2. Raise `#version` by 1: two different packs never share a version.
+3. Add a `#format_<kind>` line when the first file of a kind arrives
+   (`format_behavior: 1`, `format_ioc: 1`), and raise `#min_agent` when
+   the content needs a newer agent (a new event kind, enum value or
+   reserved field).
+4. Run `cargo test -p antimalware-engine --test pack_repository`. It
+   fails while the manifest and the files differ, and its message prints
+   the inventory of the files present.
+
+Status: default FIM watchlists in `fim/` (P2.1.3); pack manifest
+`pack.manifest` (P3.5.6); behavior, YARA and IOC content not started. See docs/progress/TRACKER.md (P3.5).
+Design: docs/architecture/DETECTION.md, docs/architecture/PACKS.md
