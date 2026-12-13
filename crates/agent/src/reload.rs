@@ -194,10 +194,12 @@ pub fn reload(
         let running = state.lock();
         (Arc::clone(&running.config), running.origin)
     };
+    // Counters first, the log line last: whoever sees the line sees the
+    // counters that go with it.
     let refuse = |why: String| {
-        log::error!("reload: configuration refused: {why}; keeping the running configuration");
         state.failures.fetch_add(1, Ordering::Relaxed);
         state.last_failed.store(true, Ordering::Relaxed);
+        log::error!("reload: configuration refused: {why}; keeping the running configuration");
         Outcome::Refused(why)
     };
     let shown = logger::escape(&path.to_string_lossy());
