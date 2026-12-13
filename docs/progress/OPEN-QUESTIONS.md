@@ -7,6 +7,17 @@ the entry to "Answered". Question numbers are permanent.
 
 ## Open
 
+- **Q23 Allowlist policy.** Raised 2026-12-13 (P3.2.3,
+  `docs/architecture/ALLOWLISTS.md`). Implemented with the safest default
+  for each; confirm or change:
+  1. Default expiry for `ctl allowlist add` (P5.1.5): the store allows an
+     entry with no expiry. Suggested default: 30 days.
+  2. An entry never suppresses a `critical` alert, so a false positive on a
+     critical IOC list is handled only by a rule override.
+  3. A `user` entry cannot name uid 0.
+  4. Entries live only in the store; there are no allowlist files in
+     `rules.d` for configuration management.
+
 - **Q22 Rule modes and pack versions.** Raised 2026-12-13 (P3.5.6,
   `docs/architecture/PACKS.md`, RULES.md 9.3). Implemented with these
   defaults; confirm or change:
