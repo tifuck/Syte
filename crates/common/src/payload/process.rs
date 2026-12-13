@@ -205,7 +205,7 @@ pub struct ExecEnv {
 }
 
 /// What the standard streams of a process are connected to (a shell whose
-/// stdin and stdout are sockets is a reverse shell).
+/// stdin and stdout are network sockets is a reverse shell).
 ///
 /// Wire form: `{"stdin":<kind>,"stdout":<kind>,"stderr":<kind>}`, all
 /// required.
@@ -219,40 +219,62 @@ pub struct Stdio {
     pub stderr: StdioKind,
 }
 
-/// What one standard stream is connected to.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error (the set covers every kind of file descriptor through `other`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StdioKind {
-    /// Not open.
-    Closed,
-    /// A terminal.
-    Tty,
-    /// A pipe or FIFO.
-    Pipe,
-    /// A socket.
-    Socket,
-    /// A regular file.
-    File,
-    /// Anything else (a device other than a terminal, an anonymous inode).
-    Other,
+closed_enum! {
+    /// What one standard stream is connected to.
+    ///
+    /// A socket has three values. A sensor reports `net_socket` or
+    /// `unix_socket` only when it knows the socket's address family, and
+    /// `socket` otherwise: it never guesses. So `socket` makes no claim
+    /// about the family, and a network socket can show as `socket` (in the
+    /// startup snapshot, one of another network namespace). A check for any
+    /// network socket tests `net_socket` or `socket`.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a
+    /// decode error (the set covers every kind of file descriptor through
+    /// `other`). [`StdioKind::ALL`] is in declaration order; new values
+    /// are added at the end. `net_socket` and `unix_socket` were added
+    /// after `socket` (P1.2.5): new values of a closed enum, which readers
+    /// built without them skip and count; `socket` keeps its meaning (a
+    /// socket), only no longer the most precise value a sensor can give.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    StdioKind {
+        /// Not open.
+        Closed => "closed",
+        /// A terminal.
+        Tty => "tty",
+        /// A pipe or FIFO.
+        Pipe => "pipe",
+        /// A socket whose address family the sensor does not report: not
+        /// known, or another family than the two below (netlink, packet).
+        Socket => "socket",
+        /// A regular file.
+        File => "file",
+        /// Anything else (a device other than a terminal, an anonymous
+        /// inode).
+        Other => "other",
+        /// A network socket: IPv4 or IPv6 (`AF_INET`, `AF_INET6`), the
+        /// standard streams of a reverse shell.
+        NetSocket => "net_socket",
+        /// A unix domain socket (`AF_UNIX`): local IPC, such as a
+        /// terminal multiplexer, a container runtime or a service manager.
+        UnixSocket => "unix_socket",
+    }
 }
 
-/// How an executable that is not a regular file on disk was run.
-///
-/// The values name Linux mechanisms; another platform's mechanism would be
-/// a new value. Wire form: the lowercase name. Closed set: an unknown name
-/// is a decode error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Fileless {
-    /// The executable is a memory file (`memfd_create`, then `execveat` or
-    /// exec of `/proc/self/fd/<n>`).
-    Memfd,
-    /// The executable file was deleted (it has no name left on disk).
-    Deleted,
+closed_enum! {
+    /// How an executable that is not a regular file on disk was run.
+    ///
+    /// The values name Linux mechanisms; another platform's mechanism would
+    /// be a new value. Wire form: the lowercase name. Closed set: an unknown
+    /// name is a decode error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    Fileless {
+        /// The executable is a memory file (`memfd_create`, then
+        /// `execveat` or exec of `/proc/self/fd/<n>`).
+        Memfd => "memfd",
+        /// The executable file was deleted (it has no name left on disk).
+        Deleted => "deleted",
+    }
 }
 
 /// Payload of `process.fork`: the event's process created `child`.
@@ -444,7 +466,7 @@ mod tests {
                     path: Some(EnvText::from("/usr/bin")),
                 }),
                 stdio: Some(Stdio {
-                    stdin: StdioKind::Socket,
+                    stdin: StdioKind::NetSocket,
                     stdout: StdioKind::Socket,
                     stderr: StdioKind::Closed,
                 }),
@@ -459,7 +481,7 @@ mod tests {
             concat!(
                 r#"{"argv":["/proc/self/fd/3","-x"],"cwd":"/tmp","#,
                 r#""env":{"ld_preload":"/tmp/x.so","path":"/usr/bin"},"#,
-                r#""stdio":{"stdin":"socket","stdout":"socket","stderr":"closed"},"#,
+                r#""stdio":{"stdin":"net_socket","stdout":"socket","stderr":"closed"},"#,
                 r#""fileless":"memfd","caps":{"effective":"0","permitted":"2097152","#,
                 r#""inheritable":"0","ambient":"0"}}"#
             ),
@@ -527,6 +549,8 @@ mod tests {
             r#"{"argv":["ls"],"fileless":"Memfd"}"#,
             r#"{"argv":["ls"],"stdio":{"stdin":"socket","stdout":"pipe"}}"#,
             r#"{"argv":["ls"],"stdio":{"stdin":"socket","stdout":"pipe","stderr":"usb"}}"#,
+            r#"{"argv":["ls"],"stdio":{"stdin":"inet","stdout":"pipe","stderr":"pipe"}}"#,
+            r#"{"argv":["ls"],"stdio":{"stdin":"net-socket","stdout":"pipe","stderr":"pipe"}}"#,
             r#"{"argv":["ls"],"caps":{"effective":0,"permitted":"0","inheritable":"0","ambient":"0"}}"#,
             r#"{"argv":["ls"],"cwd":7}"#,
         ] {

@@ -315,7 +315,7 @@ environment and stdio are not read).
 | `process.env.ld_preload` | `ExecEnv.ld_preload` (`Exec.env`) | `text` (4096) | not set, or environment not read |
 | `process.env.ld_library_path` | `ExecEnv.ld_library_path` | `text` (4096) | same |
 | `process.env.path` | `ExecEnv.path` | `text` (4096) | same |
-| `process.stdin` | `Stdio.stdin` (`Exec.stdio`) | `enum`: `closed`, `tty`, `pipe`, `socket`, `file`, `other` | not read |
+| `process.stdin` | `Stdio.stdin` (`Exec.stdio`) | `enum`: `closed`, `tty`, `pipe`, `socket`, `file`, `other`, `net_socket`, `unix_socket` | not read |
 | `process.stdout` | `Stdio.stdout` | same | not read |
 | `process.stderr` | `Stdio.stderr` | same | not read |
 | `process.fileless` | `Exec.fileless` | `enum`: `memfd`, `deleted` | the exe is a regular file, or not known |
@@ -326,6 +326,16 @@ environment and stdio are not read).
 
 The `process.env.*` values are colon- or space-separated lists, so they are
 `text`, not `path`: `~` does not expand in them.
+
+A standard stream that is a socket has one of three values: `net_socket`
+(IPv4 or IPv6), `unix_socket` (a unix domain socket: local IPC) or
+`socket` (a socket whose family the sensor does not report: not known, or
+another family such as netlink). A sensor never guesses the family, so a
+network socket can show as `socket`: the startup snapshot gives `socket`
+for a socket of another network namespace (a container with its own
+network) until the socket snapshot (P2.2.5) or the live exec sensor
+(P1.3.1) covers it. `net_socket` alone is precise; `[net_socket, socket]`
+trades precision for coverage.
 
 ### 4.6 Lineage and target processes
 
@@ -1391,10 +1401,10 @@ Exec fields, reverse shell:
 ```yaml
 format: 1
 id: LNX-EXEC-0001
-title: Shell with sockets as standard input and output
+title: Shell with network sockets as standard input and output
 description: >
-  A shell started with stdin and stdout connected to sockets, the shape of
-  a reverse shell.
+  A shell started with stdin and stdout connected to network sockets, the
+  shape of a reverse shell.
 false_positives:
   - Remote administration tools that run shells over their own sockets.
 attack: [T1059.004]
@@ -1403,9 +1413,14 @@ confidence: medium
 event: process.exec
 match:
   process.name: [sh, bash, dash, zsh, ksh, ash, busybox]
-  process.stdin: socket
-  process.stdout: socket
+  process.stdin: net_socket
+  process.stdout: net_socket
 ```
+
+This is the precise form: shells started over local IPC (`unix_socket`)
+do not match. It misses a network socket whose family the sensor could not
+tell (`socket`, 4.5); the cautious form lists both values,
+`process.stdin: [net_socket, socket]`. The packaged rule (P3.5.1) chooses.
 
 Exec fields, fileless execution:
 
@@ -1555,7 +1570,7 @@ File rules assume the file sensor watches the paths they name (B.2, item
 
 | Catalog line | Task | Verdict | How, or what is missing |
 |---|---|---|---|
-| Shell with socket stdin/stdout | P3.5.1 | partial | `process.stdin`, `process.stdout`: `socket` (14); `socket` includes unix sockets (B.2-1) |
+| Shell with socket stdin/stdout | P3.5.1 | now | `process.stdin`, `process.stdout`: `net_socket` (14); add `socket` to also match sockets of unknown family (4.5) |
 | Interpreter one-liners opening sockets | P3.5.1 | now | `process.exec` with `process.cmdline` `contains`/`regex` (`/dev/tcp/`, `socket.socket`, `nc -e`); or a sequence exec then `net.connect`, `by: [process.key]` |
 | Download piped into a shell | P3.5.1 | partial | sequence `by: [process.parent.key]`: downloader exec with URL args, then shell exec with `process.stdin: pipe`; pipeline members exec in either order and the pipe peer is unknown (B.3) |
 | Exec from `/tmp`, `/var/tmp`, `/dev/shm`, hidden directory | P3.5.1 | now | `process.exe` glob `/tmp/**`, `/dev/shm/**`, `/**/.*/**`; scripts run by an interpreter via `process.args` glob |
@@ -1612,9 +1627,8 @@ all-or-nothing packs and per-file local loading, and no `mode` in rules.
 
 ### B.2 Proposed tracker changes
 
-1. Standard streams: `StdioKind::Socket` does not tell an internet socket
-   from a unix socket, so the reverse-shell rule also sees services whose
-   streams are unix sockets. Split the kind (P1.3.1, P1.3.5).
+1. Standard streams: done in P1.2.5. `StdioKind` tells `net_socket` from
+   `unix_socket`; `socket` remains for a socket of unknown family (4.5).
 2. File capabilities: `FileMeta` has no file-capability field; add a flag
    so `file.has_caps` can exist (P3.5.3 notes it; needs a payload task in
    P1.2 or P2.1.1).

@@ -1,8 +1,9 @@
 //! Walks the real `/proc` of the build host, unprivileged. Needs only `/proc`
 //! mounted; makes no assumption about the distribution.
+#![cfg(test)]
 
 use std::fs;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -146,16 +147,14 @@ impl Drop for Reaped {
     }
 }
 
-#[test]
-fn walk_classifies_the_standard_streams_of_a_child() {
-    // Stdin from a pipe, stdout to a connected socket: the shape of a
-    // reverse shell. Stderr to /dev/null.
-    let (ours, theirs) = UnixStream::pair().unwrap();
+/// The standard streams of a `sleep` child with stdin from a pipe, stdout
+/// to `stdout` and stderr to /dev/null, from a live walk.
+fn child_stdio(stdout: OwnedFd) -> antimalware_common::Stdio {
     let child = Reaped(
         Command::new("sleep")
             .arg("600")
             .stdin(Stdio::piped())
-            .stdout(OwnedFd::from(theirs))
+            .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
@@ -167,15 +166,34 @@ fn walk_classifies_the_standard_streams_of_a_child() {
         .iter()
         .find(|r| r.key.pid() == pid)
         .unwrap_or_else(|| panic!("child {pid} not found: {:?}", snapshot.counters));
-    let stdio = record
+    record
         .exec
         .stdio
-        .unwrap_or_else(|| panic!("no stdio: {:?}", snapshot.counters));
+        .unwrap_or_else(|| panic!("no stdio: {:?}", snapshot.counters))
+}
+
+#[test]
+fn walk_classifies_the_standard_streams_of_a_child() {
+    // Stdout to one end of a unix socket pair: local IPC.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let stdio = child_stdio(OwnedFd::from(theirs));
     assert_eq!(stdio.stdin, StdioKind::Pipe);
-    assert_eq!(stdio.stdout, StdioKind::Socket);
+    assert_eq!(stdio.stdout, StdioKind::UnixSocket);
     assert_eq!(stdio.stderr, StdioKind::Other);
-    drop(child);
     drop(ours);
+}
+
+#[test]
+fn walk_sees_a_network_socket_as_the_stdout_of_a_child() {
+    // Stdout to a connected TCP socket: the shape of a reverse shell.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let stdio = child_stdio(OwnedFd::from(client));
+    assert_eq!(stdio.stdin, StdioKind::Pipe);
+    assert_eq!(stdio.stdout, StdioKind::NetSocket);
+    assert_eq!(stdio.stderr, StdioKind::Other);
+    drop(server);
 }
 
 #[test]

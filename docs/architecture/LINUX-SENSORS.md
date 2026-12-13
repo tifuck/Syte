@@ -195,17 +195,50 @@ walk panic or allocate without bound.
   at most `NAME_MAX` bytes; every other file gets its path from the root,
   which always starts with `/` (plus ` (deleted)` when unlinked). A file
   named `socket:[1]` therefore shows as `/<dir>/socket:[1]` and cannot
-  pass for a socket. Sockets and pipes are classified from the text,
-  `anon_inode` and other names are `other`, and text of any other form is
-  malformed. A path does not say whether the file is regular, a FIFO or a
-  device, so the walk stats it through the `fd` link (at most three stats
-  per process): a FIFO is `pipe`, a regular file `file`, a character
+  pass for a socket. Sockets (family below) and pipes are classified from
+  the text, `anon_inode` and other names are `other`, and text of any
+  other form is malformed. A path does not say whether the file is
+  regular, a FIFO or a device, so the walk stats it through the `fd`
+  link (at most three stats per process): a FIFO is `pipe`, a regular
+  file `file`, a character
   device `tty` when its major is a terminal's (3, 4, 136 to 143, 5:0,
   5:1), when it is the controlling terminal from `stat` (any name, as in
   containers), or when its name is `/dev/pts/<n>`, `/dev/tty*` or
   `/dev/console`; anything else (`/dev/null`, directories) is `other`.
   On a development host the unprivileged live walk of 590 processes took
   about 180 ms with these stats, against about 175 ms before.
+- **Socket families (P1.2.5).** A standard descriptor that is a socket is
+  `net_socket` when its inode is in `/proc/net/{tcp,tcp6,udp,udp6}` (read
+  anyway for the socket records), `unix_socket` when it is in
+  `/proc/net/unix`
+  ([proc_net(5)](https://man7.org/linux/man-pages/man5/proc_net.5.html)),
+  and `socket` (family unknown) otherwise, counted in
+  `stdio_sockets_unknown`. The family is never guessed. The unix table is
+  read once per walk, only when a standard socket is in no TCP or UDP
+  table, and keeps only the inodes asked about; lines are bounded
+  (`UNIX_MAX_LINE`) and the path column is never split. A stat of the
+  descriptor does not give the family, and `getsockopt(SO_DOMAIN)` needs
+  the socket itself (`pidfd_getfd`, ptrace-level access): not used.
+  `getxattr(system.sockprotoname)` on the `fd` link names the protocol
+  of a socket in any namespace, but needs `getxattr`, which std lacks.
+  The live walk of 587 processes took about 182 ms, against about 172 ms
+  before (release build, unprivileged, same host).
+- **Family limits.** The tables list the agent's network namespace only:
+  a reverse shell inside a container with its own network namespace shows
+  `socket`, not `net_socket`, until the socket snapshot through
+  `sock_diag` (P2.2.5) or the live exec sensor (P1.3.1) covers it. Rules
+  that want coverage over precision list both values (RULES.md 4.5). The
+  tables are read after the descriptors, so a socket closed in between is
+  in no table and stays `socket`. Sockfs inode numbers come from a 32-bit
+  counter (`get_next_ino`); after it wraps, two open sockets can share a
+  number, and a unix descriptor whose number a TCP or UDP socket also has
+  shows `net_socket`: rare, a residual risk of a snapshot. A unix socket
+  path can hold a newline and so forge a `/proc/net/unix` row
+  (`unix_seq_show` writes the path raw). TCP and UDP rows hold no text a
+  process chooses and win over the unix table, so a forged row cannot
+  turn a listed network socket into `unix_socket`; a process in the
+  agent's network namespace can still make an unlisted socket (another
+  namespace's) show `unix_socket`.
 - **Stdio gaps.** `Stdio` has no unknown kind, so it is filled only when
   all three descriptors are known. A descriptor missing from a complete
   listing, or gone when read, is `closed` (`stdio_closed`). An unreadable
@@ -229,7 +262,8 @@ walk panic or allocate without bound.
   the common `Connection` (protocol, local, remote) plus the owner key and a
   listening flag. Covered: TCP and UDP of the agent's network namespace.
   Not covered: other network namespaces, raw, packet, unix and netlink
-  sockets (counted as unmatched). Netlink `sock_diag` would add namespaces
+  sockets (counted as unmatched; `/proc/net/unix` serves only the
+  standard-stream family). Netlink `sock_diag` would add namespaces
   and socket owners' uids; it is left for a later task. Consumers treat
   listening sockets like `net.listen` and the others like open
   connections of unknown direction; no new event kind is defined.

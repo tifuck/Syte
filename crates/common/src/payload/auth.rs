@@ -25,17 +25,18 @@ open_enum! {
     }
 }
 
-/// Whether an authentication attempt succeeded.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    /// Authentication succeeded.
-    Success,
-    /// Authentication failed or was refused.
-    Failure,
+closed_enum! {
+    /// Whether an authentication attempt succeeded.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a
+    /// decode error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    Outcome {
+        /// Authentication succeeded.
+        Success => "success",
+        /// Authentication failed or was refused.
+        Failure => "failure",
+    }
 }
 
 /// Payload of `auth.login`, `auth.sudo` and `auth.su`: one authentication

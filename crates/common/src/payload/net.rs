@@ -20,17 +20,18 @@ open_enum! {
     }
 }
 
-/// Which side opened a connection, seen from this host.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    /// This host connected out.
-    Outbound,
-    /// A remote host connected in.
-    Inbound,
+closed_enum! {
+    /// Which side opened a connection, seen from this host.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a
+    /// decode error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    Direction {
+        /// This host connected out.
+        Outbound => "outbound",
+        /// A remote host connected in.
+        Inbound => "inbound",
+    }
 }
 
 /// Payload of `net.connect`, `net.accept`, `net.listen` and `net.close`: a
@@ -60,19 +61,20 @@ pub struct Connection {
     pub remote: Option<SocketAddr>,
 }
 
-/// The address family of a raw or packet socket.
-///
-/// Wire form: the lowercase name. Closed set: an unknown name is a decode
-/// error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SocketFamily {
-    /// A raw IPv4 socket.
-    Inet,
-    /// A raw IPv6 socket.
-    Inet6,
-    /// A packet socket (link layer, `AF_PACKET`; Linux-only).
-    Packet,
+closed_enum! {
+    /// The address family of a raw or packet socket.
+    ///
+    /// Wire form: the lowercase name. Closed set: an unknown name is a
+    /// decode error.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    SocketFamily {
+        /// A raw IPv4 socket.
+        Inet => "inet",
+        /// A raw IPv6 socket.
+        Inet6 => "inet6",
+        /// A packet socket (link layer, `AF_PACKET`; Linux-only).
+        Packet => "packet",
+    }
 }
 
 /// Payload of `net.raw_socket`: the event's process created a raw or packet

@@ -1,11 +1,12 @@
 //! Open sockets: socket inodes from `/proc/<pid>/fd` joined with the
-//! `/proc/net/{tcp,tcp6,udp,udp6}` tables.
+//! `/proc/net/{tcp,tcp6,udp,udp6}` tables, and the unix sockets of
+//! `/proc/net/unix` for the family of standard streams.
 //!
 //! First version without netlink `sock_diag`: the tables list the sockets
 //! of the reader's network namespace (the host's) with their inode, and the
 //! fd links (`socket:[<inode>]`) say which process holds which inode.
-//! Sockets of other network namespaces, raw, packet and unix sockets are
-//! not listed.
+//! Sockets of other network namespaces, raw and packet sockets are not
+//! listed; unix sockets are listed only in `/proc/net/unix`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -13,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use antimalware_common::{Connection, ProcessKey, Protocol};
 
-use super::limits::{NET_MAX_LINE, NET_MAX_LINES};
+use super::limits::{NET_MAX_LINE, NET_MAX_LINES, UNIX_MAX_LINE};
 use super::parse::{Line, Lines, Malformed, parse_hex_u64, parse_u64};
 
 /// One open TCP or UDP socket and the process that holds it.
@@ -148,6 +149,70 @@ fn parse_addr(field: &[u8], v6: bool) -> Result<SocketAddr, Malformed> {
     Ok(SocketAddr::new(ip, port))
 }
 
+/// Parses one data row of `/proc/net/unix` and returns the socket inode:
+/// `Num: RefCount Protocol Flags Type St Inode [Path]`
+/// ([proc_net(5)](https://man7.org/linux/man-pages/man5/proc_net.5.html)).
+/// `Num` is hex digits and `:` (a slot number, or a kernel address shown
+/// as zeros), the next five columns are hex, `Inode` is decimal. The path
+/// of a bound socket follows and is not read: the kernel writes its bytes
+/// raw (`unix_seq_show` in net/unix/af_unix.c), abstract names start with
+/// `@`, and a path may contain spaces, so it is never split into columns.
+///
+/// A path may also contain a newline, so a process can write text that
+/// looks like a row of its own. The walk therefore never lets this table
+/// override the TCP and UDP tables, whose rows hold no text a process
+/// chooses ([`socket_kind`](super::socket_kind)).
+pub fn parse_unix_line(line: &[u8]) -> Result<u64, Malformed> {
+    let mut fields = line.split(|&b| b == b' ').filter(|f| !f.is_empty());
+    let mut next = || fields.next().ok_or(Malformed::MissingField);
+    let num = next()?.strip_suffix(b":").ok_or(Malformed::InvalidFormat)?;
+    parse_hex_u64(num)?;
+    for _ in 0..5 {
+        parse_hex_u64(next()?)?; // RefCount, Protocol, Flags, Type, St
+    }
+    parse_u64(next()?)
+}
+
+/// What reading one table found besides its rows.
+#[derive(Debug, Default)]
+struct Scan {
+    skipped_lines: u64,
+    truncated: bool,
+}
+
+/// Reads a table stream: the header line, then at most [`NET_MAX_LINES`]
+/// rows of at most `max_line` bytes, each handed to `row`. Over-long rows
+/// and rows `row` rejects are skipped and counted.
+fn scan_table(
+    input: impl BufRead,
+    max_line: usize,
+    mut row: impl FnMut(&[u8]) -> Result<(), Malformed>,
+) -> Scan {
+    let mut lines = Lines::new(input, max_line);
+    let mut scan = Scan::default();
+    if lines.next_line().is_err() {
+        scan.truncated = true;
+        return scan;
+    }
+    for _ in 0..NET_MAX_LINES {
+        match lines.next_line() {
+            Ok(Some(Line::Text(line))) => {
+                if row(line).is_err() {
+                    scan.skipped_lines += 1;
+                }
+            }
+            Ok(Some(Line::TooLong)) => scan.skipped_lines += 1,
+            Ok(None) => return scan,
+            Err(_) => {
+                scan.truncated = true;
+                return scan;
+            }
+        }
+    }
+    scan.truncated = lines.next_line().is_ok_and(|line| line.is_some());
+    scan
+}
+
 /// The rows of one table whose inode is in `wanted`.
 #[derive(Debug, Default)]
 pub(crate) struct NetTable {
@@ -163,31 +228,49 @@ pub(crate) struct NetTable {
 /// memory stays bounded by the sockets the walk found, not by the table.
 /// The first line is the header.
 pub(crate) fn parse_net_table(input: impl BufRead, v6: bool, wanted: &HashSet<u64>) -> NetTable {
-    let mut lines = Lines::new(input, NET_MAX_LINE);
-    let mut table = NetTable::default();
-    if lines.next_line().is_err() {
-        table.truncated = true;
-        return table;
-    }
-    for _ in 0..NET_MAX_LINES {
-        match lines.next_line() {
-            Ok(Some(Line::Text(line))) => match parse_net_line(line, v6) {
-                Ok(entry) if entry.inode != 0 && wanted.contains(&entry.inode) => {
-                    table.entries.insert(entry.inode, entry);
-                }
-                Ok(_) => {}
-                Err(_) => table.skipped_lines += 1,
-            },
-            Ok(Some(Line::TooLong)) => table.skipped_lines += 1,
-            Ok(None) => return table,
-            Err(_) => {
-                table.truncated = true;
-                return table;
-            }
+    let mut entries = HashMap::new();
+    let scan = scan_table(input, NET_MAX_LINE, |line| {
+        let entry = parse_net_line(line, v6)?;
+        if entry.inode != 0 && wanted.contains(&entry.inode) {
+            entries.insert(entry.inode, entry);
         }
+        Ok(())
+    });
+    NetTable {
+        entries,
+        skipped_lines: scan.skipped_lines,
+        truncated: scan.truncated,
     }
-    table.truncated = lines.next_line().is_ok_and(|line| line.is_some());
-    table
+}
+
+/// The inodes of `/proc/net/unix` that are in `wanted`.
+#[derive(Debug, Default)]
+pub(crate) struct UnixTable {
+    /// Unix socket inodes found.
+    pub(crate) inodes: HashSet<u64>,
+    /// Rows skipped as malformed or over-long.
+    pub(crate) skipped_lines: u64,
+    /// Whether reading stopped early (line cap or read error).
+    pub(crate) truncated: bool,
+}
+
+/// Reads a `/proc/net/unix` stream, keeping only inodes in `wanted`, so
+/// memory stays bounded by the descriptors asked about, not by the table.
+/// The first line is the header.
+pub(crate) fn parse_unix_table(input: impl BufRead, wanted: &HashSet<u64>) -> UnixTable {
+    let mut inodes = HashSet::new();
+    let scan = scan_table(input, UNIX_MAX_LINE, |line| {
+        let inode = parse_unix_line(line)?;
+        if wanted.contains(&inode) {
+            inodes.insert(inode);
+        }
+        Ok(())
+    });
+    UnixTable {
+        inodes,
+        skipped_lines: scan.skipped_lines,
+        truncated: scan.truncated,
+    }
 }
 
 #[cfg(test)]
@@ -310,6 +393,109 @@ pub(crate) mod tests {
         ] {
             assert_eq!(parse_socket_link(other), None);
         }
+    }
+
+    /// A `/proc/net/unix` row as the kernel writes it, with `path` (empty
+    /// for an unbound socket).
+    fn unix_row(num: &str, inode: u64, path: &str) -> String {
+        let path = if path.is_empty() {
+            String::new()
+        } else {
+            format!(" {path}")
+        };
+        format!("{num}: 00000002 00000000 00010000 0001 01 {inode:>5}{path}")
+    }
+
+    #[test]
+    fn unix_rows_give_their_inode() {
+        for (num, inode, path) in [
+            ("0000000000000000", 42, ""),
+            ("00000000", 7, "/run/example/control.sock"),
+            (
+                "ffff8880a1b2c3d4",
+                18_446_744_073_709_551_615,
+                "@/tmp/.X11-unix/X0",
+            ),
+            ("0000000000000000", 99, "@abstract@with@nuls"),
+            ("0000000000000000", 100, "/tmp/a path with  spaces 1 2 3"),
+            ("0000000000000000", 101, "/tmp/x 0000: 1 2 3 4 5 777"),
+        ] {
+            let row = unix_row(num, inode, path);
+            assert_eq!(parse_unix_line(row.as_bytes()), Ok(inode), "{row}");
+        }
+        // The kernel pads the inode to five columns.
+        assert_eq!(
+            parse_unix_line(b"0000000000000000: 00000002 00000000 00000000 0002 01    12"),
+            Ok(12)
+        );
+    }
+
+    #[test]
+    fn malformed_unix_rows_are_errors() {
+        let good = unix_row("0000000000000000", 42, "/run/x");
+        assert!(parse_unix_line(good.as_bytes()).is_ok());
+        for bad in [
+            String::new(),
+            "Num       RefCount Protocol Flags    Type St Inode Path".to_owned(),
+            good.replacen(": ", " ", 1),
+            good.replacen("0000000000000000:", "zz:", 1),
+            good.replacen("0000000000000000:", ":", 1),
+            good.replacen("0000000000000000:", "00000000000000000:", 1),
+            good.replacen("00000002", "0000000g", 1),
+            good.replacen(" 42 ", " 4x2 ", 1),
+            good.replacen(" 42 ", " -42 ", 1),
+            good.replacen(" 42 ", " 0x2a ", 1),
+            good.replacen(" 42 ", " 18446744073709551616 ", 1),
+            "0000000000000000: 00000002 00000000 00010000 0001 01".to_owned(),
+            "0000000000000000: 00000002".to_owned(),
+            "0000000000000000:".to_owned(),
+        ] {
+            assert!(parse_unix_line(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unix_tables_keep_only_wanted_inodes() {
+        let mut text = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+        for inode in 1..=50 {
+            text.push_str(&unix_row("0000000000000000", inode, "/run/s"));
+            text.push('\n');
+        }
+        // An abstract name, a path with spaces and an unbound socket.
+        text.push_str(&unix_row("0000000000000000", 60, "@name"));
+        text.push('\n');
+        text.push_str(&unix_row("0000000000000000", 61, "/tmp/a b"));
+        text.push('\n');
+        text.push_str(&unix_row("0000000000000000", 62, ""));
+        text.push('\n');
+        text.push_str("garbage\n");
+        text.push_str(&unix_row(
+            "0000000000000000",
+            63,
+            &"p".repeat(UNIX_MAX_LINE),
+        ));
+        text.push('\n');
+        let wanted = HashSet::from([3, 49, 60, 61, 62, 63, 999]);
+        let table = parse_unix_table(text.as_bytes(), &wanted);
+        let mut found: Vec<_> = table.inodes.iter().copied().collect();
+        found.sort_unstable();
+        assert_eq!(found, [3, 49, 60, 61, 62]);
+        assert_eq!((table.skipped_lines, table.truncated), (2, false));
+        // A path with a newline writes a second line, which reads as a row.
+        let forged = format!(
+            "Num\n{}\n",
+            unix_row(
+                "0000000000000000",
+                5,
+                "/tmp/x\n0000000000000000: 0 0 0 0 0 777"
+            )
+        );
+        let table = parse_unix_table(forged.as_bytes(), &HashSet::from([5, 777]));
+        assert_eq!(table.inodes, HashSet::from([5, 777]));
+        // Nothing after the header, or not even a header.
+        assert!(parse_unix_table(&b"Num\n"[..], &wanted).inodes.is_empty());
+        let empty = parse_unix_table(&b""[..], &wanted);
+        assert!(empty.inodes.is_empty() && !empty.truncated);
     }
 
     #[test]

@@ -19,6 +19,9 @@
 //! descriptor (through the `fd` link, which reaches the open file even when
 //! it was deleted or is outside the reader's mount namespace) and
 //! [`path_kind`] decides from the file type.
+//!
+//! A socket's link text does not say its family either: the walk looks its
+//! inode up in the `/proc/net` tables and [`socket_kind`] decides.
 
 use antimalware_common::StdioKind;
 
@@ -117,6 +120,29 @@ pub fn path_kind(path: &[u8], mode: u32, rdev: u64, ctty: u32) -> StdioKind {
         S_IFCHR if tty_device(rdev) || (ctty != 0 && u64::from(ctty) == rdev) => StdioKind::Tty,
         S_IFCHR if tty_path(path) => StdioKind::Tty,
         _ => StdioKind::Other,
+    }
+}
+
+/// The kind of a standard descriptor whose link text is `socket:[<inode>]`,
+/// from the tables of the reader's network namespace: whether the inode is
+/// in `/proc/net/{tcp,tcp6,udp,udp6}` (`in_net`) and whether it is in
+/// `/proc/net/unix` (`in_unix`).
+///
+/// - In a TCP or UDP table: [`StdioKind::NetSocket`], also when the unix
+///   table lists the inode too. A consistent snapshot never lists one
+///   inode in both, but the unix table can hold rows a process forged
+///   through a socket path with a newline ([`super::parse_unix_line`]),
+///   while the TCP and UDP rows hold no text a process chooses.
+/// - Only in the unix table: [`StdioKind::UnixSocket`].
+/// - In neither: [`StdioKind::Socket`], family unknown. That is a socket
+///   of another network namespace, of another family (netlink, packet,
+///   raw), one closed between the descriptor read and the table read, or
+///   one cut by a table's read limit. The kind is never guessed.
+pub const fn socket_kind(in_net: bool, in_unix: bool) -> StdioKind {
+    match (in_net, in_unix) {
+        (true, _) => StdioKind::NetSocket,
+        (false, true) => StdioKind::UnixSocket,
+        (false, false) => StdioKind::Socket,
     }
 }
 
@@ -223,6 +249,16 @@ mod tests {
         ] {
             assert_eq!(parse_fd_link(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn socket_families_come_from_the_tables() {
+        assert_eq!(socket_kind(true, false), StdioKind::NetSocket);
+        assert_eq!(socket_kind(false, true), StdioKind::UnixSocket);
+        assert_eq!(socket_kind(false, false), StdioKind::Socket);
+        // Never in both in a consistent snapshot: the TCP and UDP tables,
+        // which a process cannot forge, win.
+        assert_eq!(socket_kind(true, true), StdioKind::NetSocket);
     }
 
     #[test]

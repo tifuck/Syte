@@ -103,40 +103,14 @@ pub(crate) fn enum_names(domain: EnumDomain) -> Vec<&'static str> {
             .filter(|&&k| k != EventKind::AlertRaise)
             .map(|k| k.as_str())
             .collect(),
-        EnumDomain::StdioKind => STDIO.iter().map(|(n, _)| *n).collect(),
-        EnumDomain::Fileless => FILELESS.iter().map(|(n, _)| *n).collect(),
+        EnumDomain::StdioKind => StdioKind::ALL.iter().map(|k| k.as_str()).collect(),
+        EnumDomain::Fileless => Fileless::ALL.iter().map(|k| k.as_str()).collect(),
         EnumDomain::Protocol => vec!["tcp", "udp"],
-        EnumDomain::Direction => DIRECTION.iter().map(|(n, _)| *n).collect(),
-        EnumDomain::SocketFamily => FAMILY.iter().map(|(n, _)| *n).collect(),
+        EnumDomain::Direction => Direction::ALL.iter().map(|k| k.as_str()).collect(),
+        EnumDomain::SocketFamily => SocketFamily::ALL.iter().map(|k| k.as_str()).collect(),
         EnumDomain::AuthService => vec!["sshd", "sudo", "su", "login"],
-        EnumDomain::Outcome => OUTCOME.iter().map(|(n, _)| *n).collect(),
+        EnumDomain::Outcome => Outcome::ALL.iter().map(|k| k.as_str()).collect(),
     }
-}
-
-// The wire names of the common enums that have no name table of their own
-// (they use serde's `snake_case`); a test checks them against serde.
-const STDIO: &[(&str, StdioKind)] = &[
-    ("closed", StdioKind::Closed),
-    ("tty", StdioKind::Tty),
-    ("pipe", StdioKind::Pipe),
-    ("socket", StdioKind::Socket),
-    ("file", StdioKind::File),
-    ("other", StdioKind::Other),
-];
-const FILELESS: &[(&str, Fileless)] = &[("memfd", Fileless::Memfd), ("deleted", Fileless::Deleted)];
-const DIRECTION: &[(&str, Direction)] = &[
-    ("outbound", Direction::Outbound),
-    ("inbound", Direction::Inbound),
-];
-const FAMILY: &[(&str, SocketFamily)] = &[
-    ("inet", SocketFamily::Inet),
-    ("inet6", SocketFamily::Inet6),
-    ("packet", SocketFamily::Packet),
-];
-const OUTCOME: &[(&str, Outcome)] = &[("success", Outcome::Success), ("failure", Outcome::Failure)];
-
-fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
-    table.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
 }
 
 /// Parses a name of `domain`. Open domains also take any name valid for
@@ -148,13 +122,13 @@ pub(crate) fn parse_enum(domain: EnumDomain, name: &str) -> Option<EnumValue> {
             .ok()
             .filter(|&k| k != EventKind::AlertRaise)
             .map(EnumValue::Kind),
-        EnumDomain::StdioKind => lookup(STDIO, name).map(EnumValue::Stdio),
-        EnumDomain::Fileless => lookup(FILELESS, name).map(EnumValue::Fileless),
+        EnumDomain::StdioKind => StdioKind::from_name(name).ok().map(EnumValue::Stdio),
+        EnumDomain::Fileless => Fileless::from_name(name).ok().map(EnumValue::Fileless),
         EnumDomain::Protocol => Protocol::from_name(name).ok().map(EnumValue::Protocol),
-        EnumDomain::Direction => lookup(DIRECTION, name).map(EnumValue::Direction),
-        EnumDomain::SocketFamily => lookup(FAMILY, name).map(EnumValue::Family),
+        EnumDomain::Direction => Direction::from_name(name).ok().map(EnumValue::Direction),
+        EnumDomain::SocketFamily => SocketFamily::from_name(name).ok().map(EnumValue::Family),
         EnumDomain::AuthService => AuthService::from_name(name).ok().map(EnumValue::Service),
-        EnumDomain::Outcome => lookup(OUTCOME, name).map(EnumValue::Outcome),
+        EnumDomain::Outcome => Outcome::from_name(name).ok().map(EnumValue::Outcome),
     }
 }
 
@@ -284,23 +258,49 @@ mod tests {
     }
 
     #[test]
-    fn enum_names_match_the_wire_names() {
-        for (name, value) in STDIO {
-            assert_eq!(serde_json::to_string(value).unwrap(), format!("\"{name}\""));
-        }
-        for (name, value) in FILELESS {
-            assert_eq!(serde_json::to_string(value).unwrap(), format!("\"{name}\""));
-        }
-        for (name, value) in DIRECTION {
-            assert_eq!(serde_json::to_string(value).unwrap(), format!("\"{name}\""));
-        }
-        for (name, value) in FAMILY {
-            assert_eq!(serde_json::to_string(value).unwrap(), format!("\"{name}\""));
-        }
-        for (name, value) in OUTCOME {
-            assert_eq!(serde_json::to_string(value).unwrap(), format!("\"{name}\""));
-        }
-        assert_eq!(STDIO.len(), 6);
+    fn enum_names_are_the_common_names() {
+        assert_eq!(
+            enum_names(EnumDomain::StdioKind),
+            [
+                "closed",
+                "tty",
+                "pipe",
+                "socket",
+                "file",
+                "other",
+                "net_socket",
+                "unix_socket"
+            ]
+        );
+        assert_eq!(enum_names(EnumDomain::Fileless), ["memfd", "deleted"]);
+        assert_eq!(enum_names(EnumDomain::Direction), ["outbound", "inbound"]);
+        assert_eq!(
+            enum_names(EnumDomain::SocketFamily),
+            ["inet", "inet6", "packet"]
+        );
+        assert_eq!(enum_names(EnumDomain::Outcome), ["success", "failure"]);
+        assert_eq!(
+            parse_enum(EnumDomain::StdioKind, "pipe"),
+            Some(EnumValue::Stdio(StdioKind::Pipe))
+        );
+        assert_eq!(
+            parse_enum(EnumDomain::Fileless, "deleted"),
+            Some(EnumValue::Fileless(Fileless::Deleted))
+        );
+        assert_eq!(
+            parse_enum(EnumDomain::Direction, "inbound"),
+            Some(EnumValue::Direction(Direction::Inbound))
+        );
+        assert_eq!(
+            parse_enum(EnumDomain::SocketFamily, "inet6"),
+            Some(EnumValue::Family(SocketFamily::Inet6))
+        );
+        assert_eq!(
+            parse_enum(EnumDomain::Outcome, "failure"),
+            Some(EnumValue::Outcome(Outcome::Failure))
+        );
+        assert_eq!(parse_enum(EnumDomain::StdioKind, "Socket"), None);
+        assert_eq!(parse_enum(EnumDomain::Outcome, "memfd"), None);
         assert_eq!(
             enum_names(EnumDomain::EventKind).len(),
             EventKind::ALL.len() - 1
