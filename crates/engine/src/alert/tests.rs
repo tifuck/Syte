@@ -5,9 +5,9 @@ use std::sync::Arc;
 use antimalware_common::limits::{ALERT_EVENTS_MAX, ALERT_PROCESSES_MAX};
 use antimalware_common::{
     Alert, Argv, AuthEvent, AuthService, BinaryProvenance, BootId, BpfLoad, Connection, CredChange,
-    Credentials, Event, EventId, EventKey, EventPayload, Exec, Exit, FileEvent, FileId, FileRename,
-    Fork, GroupId, HostId, KernelModule, KexecLoad, KeyPart, MemfdCreate, MonoTime, Mount,
-    NameText, Outcome, PathText, ProcessAccess, ProcessEvidence, ProcessKey, ProcessRef,
+    Credentials, DedupeKey, Event, EventId, EventKey, EventPayload, Exec, Exit, FileEvent, FileId,
+    FileRename, Fork, GroupId, HostId, KernelModule, KexecLoad, KeyPart, MemfdCreate, MonoTime,
+    Mount, NameText, Outcome, PathText, ProcessAccess, ProcessEvidence, ProcessKey, ProcessRef,
     ProcessSnapshot, Promisc, Protocol, Provenance, RawSocket, Rename, SensitiveRead, SensorEvent,
     Severity, Sha256, SocketFamily, User, UserId, WallTime,
 };
@@ -19,6 +19,7 @@ use crate::rules::{Document, Field, Rule, Source, parse_file};
 
 const BOOT: BootId = BootId::from_bytes([3; 16]);
 const BOOT_TEXT: &str = "03030303-0303-0303-0303-030303030303";
+const WINDOW: u64 = 600_000_000_000;
 
 fn ev(id: u64, mono: u64, payload: EventPayload, proc: Option<ProcessRef>) -> Event {
     Event {
@@ -1166,4 +1167,401 @@ fn key_parts_need_a_valid_field_name() {
     assert!(key_part("", b"x").is_none());
     let long = vec![b'a'; 5000];
     assert!(key_part("file.path", &long).unwrap().value.is_truncated());
+}
+
+// ---- dedupe ----
+
+fn dk(object: &str) -> DedupeKey {
+    DedupeKey {
+        process: Some(ProcessKey::new(1, 1)),
+        object: antimalware_common::List::from_items(key_part("file.path", object.as_bytes())),
+    }
+}
+
+fn rid(id: &str) -> NameText {
+    NameText::from(id)
+}
+
+fn at(mono: u64) -> (MonoTime, WallTime) {
+    (
+        MonoTime::from_nanos(mono),
+        WallTime::from_unix_nanos(mono.wrapping_add(7)),
+    )
+}
+
+fn admit(d: &mut Deduper, rule: &str, object: &str, mono: u64) -> Admission {
+    let (m, w) = at(mono);
+    d.admit(rid(rule), dk(object), m, w)
+}
+
+fn ticket(a: Admission) -> Ticket {
+    match a {
+        Admission::New(Some(ticket)) => ticket,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn update(alert: u64, count: u32, last: u64) -> AlertUpdate {
+    AlertUpdate {
+        alert: key(alert),
+        count: NonZeroU32::new(count).unwrap(),
+        last_seen: WallTime::from_unix_nanos(last.wrapping_add(7)),
+    }
+}
+
+#[test]
+fn repeats_inside_the_window_merge_and_the_window_is_fixed() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", 100));
+    assert_eq!(d.bind(t, key(1)), None, "no repeats before the bind");
+    assert_eq!(
+        admit(&mut d, "R", "/a", 200),
+        Admission::Repeat(update(1, 2, 200))
+    );
+    // The last instant inside the window, counted from the first match.
+    assert_eq!(
+        admit(&mut d, "R", "/a", 100 + WINDOW - 1),
+        Admission::Repeat(update(1, 3, 100 + WINDOW - 1))
+    );
+    // The first instant outside: a new alert, though repeats kept coming.
+    let t = ticket(admit(&mut d, "R", "/a", 100 + WINDOW));
+    assert_eq!(d.bind(t, key(2)), None);
+    assert_eq!(
+        admit(&mut d, "R", "/a", 100 + WINDOW + 1),
+        Admission::Repeat(update(2, 2, 100 + WINDOW + 1))
+    );
+    assert_eq!(
+        d.counters(),
+        DedupeCounters {
+            raised: 2,
+            merged: 3,
+            evicted: 0,
+            table_full: 0
+        }
+    );
+    assert_eq!(d.len(), 1);
+    assert!(!d.is_empty());
+}
+
+#[test]
+fn other_rules_processes_and_objects_are_other_alerts() {
+    let mut d = Deduper::new();
+    let _ = ticket(admit(&mut d, "R", "/a", 1));
+    let _ = ticket(admit(&mut d, "S", "/a", 2));
+    let _ = ticket(admit(&mut d, "R", "/b", 3));
+    let (m, w) = at(4);
+    let other_process = DedupeKey {
+        process: Some(ProcessKey::new(2, 1)),
+        ..dk("/a")
+    };
+    let _ = ticket(d.admit(rid("R"), other_process, m, w));
+    let no_process = DedupeKey {
+        process: None,
+        ..dk("/a")
+    };
+    let _ = ticket(d.admit(rid("R"), no_process, m, w));
+    assert_eq!(d.len(), 5);
+    assert_eq!(admit(&mut d, "R", "/a", 5), Admission::Pending);
+}
+
+#[test]
+fn out_of_order_repeats_count_without_moving_times() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", 1_000));
+    assert_eq!(d.bind(t, key(1)), None);
+    // Before the first match: counts; last seen stays at the newest.
+    assert_eq!(
+        admit(&mut d, "R", "/a", 10),
+        Admission::Repeat(update(1, 2, 1_000))
+    );
+    assert_eq!(
+        admit(&mut d, "R", "/a", 0),
+        Admission::Repeat(update(1, 3, 1_000))
+    );
+    // Newer moves it; an older one after that does not.
+    assert_eq!(
+        admit(&mut d, "R", "/a", 2_000),
+        Admission::Repeat(update(1, 4, 2_000))
+    );
+    assert_eq!(
+        admit(&mut d, "R", "/a", 1_500),
+        Admission::Repeat(update(1, 5, 2_000))
+    );
+    // The same instant as the newest counts as newest.
+    let (m, _) = at(2_000);
+    assert_eq!(
+        d.admit(rid("R"), dk("/a"), m, WallTime::from_unix_nanos(1)),
+        Admission::Repeat(AlertUpdate {
+            alert: key(1),
+            count: NonZeroU32::new(6).unwrap(),
+            last_seen: WallTime::from_unix_nanos(1),
+        })
+    );
+}
+
+#[test]
+fn a_window_near_the_end_of_the_clock_does_not_overflow() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", u64::MAX - 5));
+    assert_eq!(d.bind(t, key(1)), None);
+    assert_eq!(
+        admit(&mut d, "R", "/a", u64::MAX - 1),
+        Admission::Repeat(update(1, 2, u64::MAX - 1))
+    );
+}
+
+#[test]
+fn the_count_saturates() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", 1));
+    assert_eq!(d.bind(t, key(1)), None);
+    d.set_counts(NonZeroU32::new(u32::MAX - 1).unwrap());
+    assert_eq!(
+        admit(&mut d, "R", "/a", 2),
+        Admission::Repeat(update(1, u32::MAX, 2))
+    );
+    assert_eq!(
+        admit(&mut d, "R", "/a", 3),
+        Admission::Repeat(update(1, u32::MAX, 3))
+    );
+}
+
+#[test]
+fn a_full_table_raises_full_alerts_and_counts_them() {
+    let mut d = Deduper::with_capacity(2);
+    let _ = ticket(admit(&mut d, "R", "/a", 1));
+    let _ = ticket(admit(&mut d, "R", "/b", 2));
+    // Every entry is live: no entry, but never no alert.
+    assert_eq!(admit(&mut d, "R", "/c", 3), Admission::New(None));
+    assert_eq!(admit(&mut d, "R", "/c", 4), Admission::New(None));
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        d.counters(),
+        DedupeCounters {
+            raised: 4,
+            merged: 0,
+            evicted: 0,
+            table_full: 2
+        }
+    );
+    // Existing keys still merge.
+    assert_eq!(admit(&mut d, "R", "/a", 5), Admission::Pending);
+    assert_eq!(d.counters().merged, 1);
+}
+
+#[test]
+fn expired_entries_are_evicted_first() {
+    let mut d = Deduper::with_capacity(2);
+    let a = ticket(admit(&mut d, "R", "/a", 0));
+    assert_eq!(d.bind(a, key(1)), None);
+    let b = ticket(admit(&mut d, "R", "/b", WINDOW / 2));
+    assert_eq!(d.bind(b, key(2)), None);
+    // At WINDOW, /a's window is over and /b's is not.
+    let _ = ticket(admit(&mut d, "R", "/c", WINDOW));
+    assert_eq!(d.counters().evicted, 1);
+    assert_eq!(d.counters().table_full, 0);
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        admit(&mut d, "R", "/b", WINDOW + 1),
+        Admission::Repeat(update(2, 2, WINDOW + 1))
+    );
+    assert_eq!(d.counters().raised, 3);
+    // /a is gone; with /b and /c live it gets no entry, but an alert.
+    assert_eq!(admit(&mut d, "R", "/a", WINDOW + 2), Admission::New(None));
+    assert_eq!(d.counters().table_full, 1);
+}
+
+#[test]
+fn a_sweep_waits_for_the_earliest_end() {
+    let mut d = Deduper::with_capacity(1);
+    let _ = ticket(admit(&mut d, "R", "/a", 10));
+    // One instant before /a ends: nothing to evict.
+    assert_eq!(
+        admit(&mut d, "R", "/b", 10 + WINDOW - 1),
+        Admission::New(None)
+    );
+    assert_eq!(d.counters().evicted, 0);
+    let _ = ticket(admit(&mut d, "R", "/b", 10 + WINDOW));
+    assert_eq!(d.counters().evicted, 1);
+    // A late repeat of /a, inside its old window, now raises anew.
+    assert_eq!(admit(&mut d, "R", "/a", 20), Admission::New(None));
+}
+
+#[test]
+fn repeats_before_the_bind_are_returned_by_it() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", 1));
+    assert_eq!(admit(&mut d, "R", "/a", 2), Admission::Pending);
+    assert_eq!(admit(&mut d, "R", "/a", 3), Admission::Pending);
+    assert_eq!(d.bind(t.clone(), key(9)), Some(update(9, 3, 3)));
+    // A second bind of the same ticket changes nothing.
+    assert_eq!(d.bind(t, key(10)), None);
+    assert_eq!(
+        admit(&mut d, "R", "/a", 4),
+        Admission::Repeat(update(9, 4, 4))
+    );
+}
+
+#[test]
+fn a_stale_ticket_binds_nothing() {
+    let mut d = Deduper::new();
+    let old = ticket(admit(&mut d, "R", "/a", 1));
+    // The window ends before the bind: the key starts a new alert.
+    let new = ticket(admit(&mut d, "R", "/a", 1 + WINDOW));
+    assert_eq!(d.bind(old.clone(), key(1)), None);
+    d.abandon(old);
+    assert_eq!(d.len(), 1, "a stale ticket abandons nothing");
+    assert_eq!(d.bind(new, key(2)), None);
+    assert_eq!(
+        admit(&mut d, "R", "/a", 2 + WINDOW),
+        Admission::Repeat(update(2, 2, 2 + WINDOW))
+    );
+    // A ticket of a key no longer held.
+    let gone = ticket(admit(&mut d, "R", "/z", 3));
+    d.abandon(gone.clone());
+    assert_eq!(d.bind(gone, key(3)), None);
+}
+
+#[test]
+fn abandon_drops_only_an_unbound_entry() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", 1));
+    assert_eq!(admit(&mut d, "R", "/a", 2), Admission::Pending);
+    d.abandon(t);
+    assert!(d.is_empty());
+    let t = ticket(admit(&mut d, "R", "/a", 3));
+    assert_eq!(d.bind(t.clone(), key(1)), None);
+    d.abandon(t);
+    assert_eq!(d.len(), 1, "a bound entry stays");
+}
+
+#[test]
+fn forget_drops_the_entry_of_an_alert_the_store_lacks() {
+    let mut d = Deduper::new();
+    let t = ticket(admit(&mut d, "R", "/a", 1));
+    assert_eq!(d.bind(t, key(1)), None);
+    let t = ticket(admit(&mut d, "R", "/b", 1));
+    assert_eq!(d.bind(t, key(2)), None);
+    d.forget(key(1));
+    assert_eq!(d.len(), 1);
+    let _ = ticket(admit(&mut d, "R", "/a", 2));
+    assert_eq!(
+        admit(&mut d, "R", "/b", 2),
+        Admission::Repeat(update(2, 2, 2))
+    );
+}
+
+// ---- the alerter ----
+
+#[test]
+fn the_alerter_builds_only_new_alerts_and_merges_repeats() {
+    let rule = rule("");
+    let first = exec_event(1, 10);
+    let mut alerter = Alerter::new();
+    let AlertOutcome::Raise(raise) = alerter.rule_match(&single(&rule, &first)) else {
+        panic!()
+    };
+    assert_eq!(raise.event, build_rule_alert(&single(&rule, &first)));
+    let again = exec_event(2, 20);
+    assert_eq!(
+        alerter.rule_match(&single(&rule, &again)),
+        AlertOutcome::Merged
+    );
+    let ticket = raise.ticket.unwrap();
+    assert_eq!(
+        alerter.bind(ticket, key(50)),
+        Some(update(50, 2, 20 + 1_000 - 7))
+    );
+    let third = exec_event(3, 30);
+    assert_eq!(
+        alerter.rule_match(&single(&rule, &third)),
+        AlertOutcome::Update(AlertUpdate {
+            alert: key(50),
+            count: NonZeroU32::new(3).unwrap(),
+            last_seen: third.ts_wall,
+        })
+    );
+    assert_eq!(alerter.counters().raised, 1);
+    assert_eq!(alerter.counters().merged, 2);
+    assert_eq!(alerter.len(), 1);
+    alerter.forget(key(50));
+    assert!(alerter.is_empty());
+}
+
+#[test]
+fn the_alerter_dedupes_known_bad_and_agent_alerts() {
+    let digest = Sha256::from_bytes([0x5a; 32]);
+    let set = ioc_set("", &"5a".repeat(32));
+    let hit = set.lookup_sha256(&digest).unwrap();
+    let path = PathText::from("/tmp/dropper");
+    let write = file_event(8, 80, "/tmp/dropper", None);
+    let m = KnownBad {
+        hit,
+        path: &path,
+        file_id: None,
+        trigger: Trigger::Event(&write),
+        context: Context::default(),
+    };
+    let mut alerter = Alerter::with_capacity(4);
+    let AlertOutcome::Raise(raise) = alerter.known_bad(&m) else {
+        panic!()
+    };
+    assert_eq!(raise.event, build_known_bad_alert(&m));
+    assert_eq!(alerter.known_bad(&m), AlertOutcome::Merged);
+    let scan = KnownBad {
+        trigger: Trigger::Scan {
+            mono: MonoTime::from_nanos(90),
+            wall: WallTime::from_unix_nanos(91),
+        },
+        ..m
+    };
+    let AlertOutcome::Raise(scanned) = alerter.known_bad(&scan) else {
+        panic!("no process: another key")
+    };
+    assert_eq!(scanned.event.ts_wall, WallTime::from_unix_nanos(91));
+    assert!(matches!(alerter.known_bad(&scan), AlertOutcome::Merged));
+
+    let (mono, wall) = (MonoTime::from_nanos(100), WallTime::from_unix_nanos(101));
+    let AlertOutcome::Raise(health) = alerter.agent(AgentAlert::QueueLoss, mono, wall) else {
+        panic!()
+    };
+    assert_eq!(
+        health.event,
+        build_agent_alert(AgentAlert::QueueLoss, mono, wall)
+    );
+    let ticket = health.ticket.unwrap();
+    assert_eq!(alerter.bind(ticket.clone(), key(7)), None);
+    let later = MonoTime::from_nanos(200);
+    assert_eq!(
+        alerter.agent(AgentAlert::QueueLoss, later, WallTime::from_unix_nanos(201)),
+        AlertOutcome::Update(AlertUpdate {
+            alert: key(7),
+            count: NonZeroU32::new(2).unwrap(),
+            last_seen: WallTime::from_unix_nanos(201),
+        })
+    );
+    assert_eq!(alerter.counters().raised, 3);
+    // abandon of a bound ticket keeps the entry.
+    alerter.abandon(ticket);
+    assert_eq!(alerter.len(), 3);
+}
+
+#[test]
+fn agent_alert_metadata() {
+    let a = AgentAlert::QueueLoss;
+    assert_eq!(a.rule_id(), "agent:queue-loss");
+    assert!(a.rule_id().starts_with("agent:"));
+    assert_eq!(a.severity(), Severity::Medium);
+    assert_eq!(a.confidence(), antimalware_common::Confidence::High);
+    assert_eq!(a.category(), antimalware_common::Category::Anomaly);
+    assert_eq!(IOC_RULE_PREFIX, "ioc:");
+}
+
+#[test]
+fn an_event_from_another_boot_is_cited_by_its_own_key() {
+    let rule = rule("");
+    let mut event = exec_event(1, 1);
+    event.boot_id = BootId::from_bytes([9; 16]);
+    let built = build_rule_alert(&single(&rule, &event));
+    assert_eq!(alert_of(&built).evidence.events.items(), [event.key()]);
 }
