@@ -17,6 +17,7 @@
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
 //! - [`control`]: the control socket: socket file, peer credentials and
 //!   roles, the `events.tail` tap, the `control` thread.
+//! - [`service`]: systemd readiness, stopping and watchdog notifications.
 //! - [`daemon`]: command line, signals, exit codes.
 //!
 //! # Threads, not async
@@ -36,7 +37,15 @@ pub mod logger;
 pub mod pipeline;
 pub mod queue;
 pub mod runner;
+pub mod service;
 pub mod stage;
+
+// Sensor, consumer and control-thread panics are caught at their thread
+// boundary (`runner`, `stage`, `control::server`); with `panic = "abort"`
+// any of them would end the process instead. The root `Cargo.toml` states
+// `panic = "unwind"` for release builds; this stops a build that changes it.
+#[cfg(panic = "abort")]
+compile_error!("the agent needs panic = \"unwind\": panics are caught at thread boundaries");
 
 #[cfg(test)]
 mod test_support;

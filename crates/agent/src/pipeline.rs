@@ -31,6 +31,7 @@ use antimalware_common::{Counter, EventStamper, Ident, Sensor, SensorStatus};
 
 use crate::queue::{Queue, QueueSnapshot};
 use crate::runner::{SensorRunner, SensorSnapshot, SensorStats};
+use crate::service::watchdog::{Watch, Watched};
 use crate::stage::{Consumer, ConsumerStage, StageStats};
 
 /// The longest a shutdown waits for the sensors to stop and the consumer
@@ -164,6 +165,19 @@ impl PipelineStats {
             queue: self.queue.snapshot(),
             stage: self.stage.counters(),
         }
+    }
+}
+
+/// The pipeline's threads for the watchdog: the consumer (poked through
+/// [`Queue::probe`]) and every sensor (`service::watchdog` module docs).
+impl Watch for PipelineStats {
+    fn poke(&self) {
+        self.queue.probe();
+    }
+
+    fn sample(&self, out: &mut Vec<Watched>) {
+        out.push(Watched::new("consumer", self.queue.consumer().progress()));
+        self.sensors.sample(out);
     }
 }
 

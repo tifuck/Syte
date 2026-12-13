@@ -49,6 +49,7 @@ use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
 use crate::pipeline::PipelineStats;
+use crate::service::watchdog::{Heartbeat, Watch, Watched};
 
 /// The shortest time between two warnings about denied requests on one
 /// connection, and about refused connections overall.
@@ -710,6 +711,7 @@ struct Server {
     stop: StopRequest,
     accept_paused_until: Option<Instant>,
     reject_logged: Option<Instant>,
+    beat: Arc<Heartbeat>,
 }
 
 impl Server {
@@ -739,6 +741,7 @@ impl Server {
                     return;
                 }
             };
+            self.beat.beat();
             if woken {
                 self.hub.waker().reset();
             }
@@ -958,6 +961,7 @@ pub struct ControlServer {
     ended: Receiver<()>,
     stop: StopRequest,
     hub: Arc<Hub>,
+    beat: Arc<Heartbeat>,
 }
 
 impl fmt::Debug for ControlServer {
@@ -978,6 +982,7 @@ impl ControlServer {
         euid: u32,
     ) -> io::Result<Self> {
         let stop: StopRequest = Arc::new(Mutex::new(None));
+        let beat = Arc::new(Heartbeat::new());
         let mut server = Server {
             admin_gid: socket.group(),
             socket: Some(socket),
@@ -990,6 +995,7 @@ impl ControlServer {
             stop: Arc::clone(&stop),
             accept_paused_until: None,
             reject_logged: None,
+            beat: Arc::clone(&beat),
         };
         let (ended_tx, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
@@ -1005,13 +1011,23 @@ impl ControlServer {
                     bump(&server.counters.panics);
                 }
                 server.abandon();
+                server.beat.end();
             })?;
         Ok(Self {
             thread,
             ended,
             stop,
             hub,
+            beat,
         })
+    }
+
+    /// The control thread for the watchdog.
+    pub fn watch(&self) -> ControlWatch {
+        ControlWatch {
+            hub: Arc::clone(&self.hub),
+            beat: Arc::clone(&self.beat),
+        }
     }
 
     /// Asks the thread to shut down (module docs of `control`) and waits
@@ -1030,6 +1046,26 @@ impl ControlServer {
                 false
             }
         }
+    }
+}
+
+/// The control thread as the watchdog sees it: it beats every time
+/// `poll(2)` returns, and the poke writes its `eventfd`. After a panic of
+/// its loop it has ended, which is not a stall: protection goes on without
+/// the socket (ADR-0016).
+#[derive(Debug)]
+pub struct ControlWatch {
+    hub: Arc<Hub>,
+    beat: Arc<Heartbeat>,
+}
+
+impl Watch for ControlWatch {
+    fn poke(&self) {
+        self.hub.waker().wake();
+    }
+
+    fn sample(&self, out: &mut Vec<Watched>) {
+        out.push(Watched::new("control", self.beat.progress()));
     }
 }
 

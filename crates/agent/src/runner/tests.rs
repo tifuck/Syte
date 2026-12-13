@@ -146,3 +146,52 @@ fn evictions_are_attributed_to_the_sensor_and_folded_into_dropped() {
         vec![Box::new(MockSensor::new("high", highs, Then::WaitForStop))];
     assert!(SensorRunner::start(&small, sensors).is_err());
 }
+
+/// Emits as fast as the queue takes events, never sleeping, until stopped.
+struct Spinning(Ident, Arc<AtomicBool>);
+
+impl Sensor for Spinning {
+    fn name(&self) -> &Ident {
+        &self.0
+    }
+
+    fn kinds(&self) -> &[EventKind] {
+        &[EventKind::ProcessExit]
+    }
+
+    fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        self.1.store(true, Ordering::Relaxed);
+        let mut n = 0;
+        while !ctx.stop_requested() {
+            ctx.seen(1);
+            ctx.emit(event(Priority::Normal, n));
+            n = n.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_busy_sensor_that_never_sleeps_progresses_through_its_counters() {
+    // No consumer: the queue never blocks the sender, so the sensor thread
+    // makes no voluntary context switch; only its counters move.
+    let queue = Arc::new(Queue::new(64, 1));
+    let running = Arc::new(AtomicBool::new(false));
+    let sensors: Vec<Box<dyn Sensor>> =
+        vec![Box::new(Spinning(ident("busy"), Arc::clone(&running)))];
+    let runner = SensorRunner::start(&queue, sensors).unwrap();
+    let stats = runner.stats();
+    assert!(wait_until(LONG, || running.load(Ordering::Relaxed)));
+    let sample = || {
+        let mut out = Vec::new();
+        stats.sample(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "sensor-busy");
+        out[0].progress
+    };
+    let first = sample();
+    assert!(matches!(first, Progress::Count(_)), "{first:?}");
+    assert!(wait_until(LONG, || sample() != first));
+    assert!(runner.stop(Instant::now() + LONG).is_empty());
+    assert_eq!(sample(), Progress::Ended);
+}

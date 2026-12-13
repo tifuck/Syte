@@ -38,8 +38,9 @@ use std::any::Any;
 use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,7 @@ use antimalware_common::{
 };
 
 use crate::queue::Queue;
+use crate::service::watchdog::{self, Progress, Watched};
 
 /// The longest a sensor may wait on its source before it checks the stop
 /// signal again. Sensor authors use it as their poll timeout.
@@ -87,6 +89,8 @@ struct Record {
     kinds: Box<[EventKind]>,
     counters: SensorCounters,
     state: Mutex<SensorState>,
+    /// The thread's kernel id, for the watchdog's progress check.
+    tid: OnceLock<u32>,
 }
 
 impl Record {
@@ -165,6 +169,7 @@ impl SensorRunner {
                     kinds: sensor.kinds().into(),
                     counters: SensorCounters::new(),
                     state: Mutex::new(SensorState::Running),
+                    tid: OnceLock::new(),
                 })
             })
             .collect();
@@ -201,6 +206,9 @@ impl SensorRunner {
         let thread = thread::Builder::new()
             .name(format!("sensor-{}", record.name))
             .spawn(move || {
+                if let Some(tid) = watchdog::current_tid() {
+                    let _ = record.tid.set(tid);
+                }
                 let ctx = SensorContext::new(&sink, &record.counters, &stop);
                 let result = panic::catch_unwind(AssertUnwindSafe(|| sensor.run(ctx)));
                 let state = match result {
@@ -283,6 +291,48 @@ impl SensorStats {
     /// As [`SensorRunner::snapshot`].
     pub fn snapshot(&self) -> Vec<SensorSnapshot> {
         snapshot(&self.records, &self.queue)
+    }
+
+    /// The watchdog's samples, one per sensor (`sensor-<name>`): a sensor
+    /// no longer running has ended; a running one counts its thread's
+    /// voluntary context switches plus its event counters (the
+    /// `service::watchdog` module docs). If the thread's procfs entry
+    /// cannot be read, the sample is unknown and a warning is logged once.
+    pub fn sample(&self, out: &mut Vec<Watched>) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        for record in self.records.iter() {
+            let name = format!("sensor-{}", record.name);
+            let progress = if record.state() != SensorState::Running {
+                Progress::Ended
+            } else {
+                let switches = record
+                    .tid
+                    .get()
+                    .and_then(|&tid| watchdog::voluntary_switches(tid));
+                match switches {
+                    Some(switches) => {
+                        let c = record.counters.status(record.name.clone());
+                        Progress::Count(
+                            switches
+                                .wrapping_add(c.seen)
+                                .wrapping_add(c.filtered)
+                                .wrapping_add(c.sent)
+                                .wrapping_add(c.dropped),
+                        )
+                    }
+                    None => {
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            log::warn!(
+                                "watchdog: cannot read the context switches of {name}; \
+                                 sensors count as alive"
+                            );
+                        }
+                        Progress::Unknown
+                    }
+                }
+            };
+            out.push(Watched::new(name, progress));
+        }
     }
 }
 

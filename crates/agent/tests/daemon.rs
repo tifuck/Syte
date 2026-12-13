@@ -1,16 +1,20 @@
-//! Runs the built binary: start, readiness, SIGHUP, SIGTERM, exit codes.
-//! Unprivileged; every file lives in a fresh temp directory.
+//! Runs the built binary: start, readiness, SIGHUP, SIGTERM, exit codes,
+//! and the service notifications with `NOTIFY_SOCKET` pointing at a socket
+//! the test listens on, as systemd's would. Unprivileged; every file lives
+//! in a fresh temp directory.
+#![cfg(test)]
 
 mod support;
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::os::unix::net::UnixDatagram;
+use std::time::{Duration, Instant};
 
 use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_USAGE, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use rustix::process::Signal;
-use support::{Agent, TempDir, run, text};
+use support::{Agent, LONG, TempDir, run, text};
 
 #[test]
 fn the_agent_starts_idles_and_stops_on_sigterm() {
@@ -114,4 +118,132 @@ fn version_and_usage() {
     let out = run(&["--frobnicate"]);
     assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
     assert!(text(&out.stderr).contains("usage:"));
+}
+
+/// Listens like the service manager: returns the socket and its path.
+fn manager(tmp: &TempDir) -> (UnixDatagram, String) {
+    let path = tmp.0.join("notify.sock");
+    let socket = UnixDatagram::bind(&path).unwrap();
+    socket.set_read_timeout(Some(LONG)).unwrap();
+    (socket, path.to_str().unwrap().to_owned())
+}
+
+fn next(socket: &UnixDatagram) -> Option<String> {
+    let mut buf = [0u8; 4096];
+    let n = socket.recv(&mut buf).ok()?;
+    Some(String::from_utf8(buf[..n].to_vec()).unwrap())
+}
+
+#[test]
+fn ready_then_keep_alives_then_stopping() {
+    let tmp = TempDir::new("notify");
+    let (socket, path) = manager(&tmp);
+    let config = tmp.config("", 0o600);
+    let mut agent = Agent::start_with(
+        &config,
+        &[
+            ("NOTIFY_SOCKET", &path),
+            // 200 ms: a keep-alive every 50 ms while every thread progresses.
+            ("WATCHDOG_USEC", "200000"),
+            // A running sensor thread, the consumer and the control thread
+            // must all show progress for the keep-alives to continue.
+            ("ANTIMALWARE_TEST_SENSOR", "tick"),
+        ],
+    );
+    let ready = next(&socket).expect("READY=1");
+    assert_eq!(ready, "READY=1\nSTATUS=running, 1 sensors");
+    agent.wait_for(READY);
+    agent.wait_for("watchdog: keep-alive every 50ms");
+
+    let started = Instant::now();
+    for _ in 0..20 {
+        assert_eq!(next(&socket).as_deref(), Some("WATCHDOG=1"));
+    }
+    // Twenty keep-alives at 50 ms each, with no stall in between.
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    agent.signal(Signal::TERM);
+    let stopping = loop {
+        let message = next(&socket).expect("STOPPING=1");
+        if message != "WATCHDOG=1" {
+            break message;
+        }
+    };
+    assert_eq!(stopping, "STOPPING=1\nSTATUS=shutting down");
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("no progress from")),
+        "{lines:#?}"
+    );
+    socket.set_nonblocking(true).unwrap();
+    assert_eq!(next(&socket), None, "nothing after STOPPING=1");
+}
+
+#[test]
+fn another_processs_watchdog_sends_no_keep_alives() {
+    let tmp = TempDir::new("notify-pid");
+    let (socket, path) = manager(&tmp);
+    let config = tmp.config("", 0o600);
+    let mut agent = Agent::start_with(
+        &config,
+        &[
+            ("NOTIFY_SOCKET", &path),
+            ("WATCHDOG_USEC", "200000"),
+            ("WATCHDOG_PID", "1"),
+        ],
+    );
+    assert!(next(&socket).unwrap().starts_with("READY=1\n"));
+    agent.wait_for(READY);
+    agent.signal(Signal::TERM);
+    assert!(next(&socket).unwrap().starts_with("STOPPING=1\n"));
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("watchdog")), "{lines:#?}");
+}
+
+#[test]
+fn a_missing_notify_socket_never_stops_the_agent() {
+    let tmp = TempDir::new("notify-missing");
+    let config = tmp.config("", 0o600);
+    let missing = tmp.0.join("absent.sock");
+    let mut agent = Agent::start_with(
+        &config,
+        &[
+            ("NOTIFY_SOCKET", missing.to_str().unwrap()),
+            ("WATCHDOG_USEC", "200000"),
+        ],
+    );
+    agent.wait_for("service notification failed");
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    let failures = lines
+        .iter()
+        .filter(|l| l.contains("service notification failed"))
+        .count();
+    assert_eq!(failures, 1, "logged once: {lines:#?}");
+    assert!(lines.iter().any(|l| l.contains(READY)));
+}
+
+#[test]
+fn no_watchdog_without_a_socket_or_with_a_bad_interval() {
+    let tmp = TempDir::new("notify-none");
+    let config = tmp.config("", 0o600);
+    // An interval but nowhere to send keep-alives: no watchdog thread.
+    let mut agent = Agent::start_with(&config, &[("WATCHDOG_USEC", "200000")]);
+    agent.wait_for(READY);
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("watchdog")), "{lines:#?}");
+
+    let (socket, path) = manager(&tmp);
+    let mut agent = Agent::start_with(&config, &[("NOTIFY_SOCKET", &path), ("WATCHDOG_USEC", "0")]);
+    agent.wait_for("WATCHDOG_USEC=0 is not a usable interval; no watchdog keep-alives");
+    assert!(next(&socket).unwrap().starts_with("READY=1\n"));
+    agent.signal(Signal::TERM);
+    assert!(next(&socket).unwrap().starts_with("STOPPING=1\n"));
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
+    assert_eq!(code, Some(0), "{lines:#?}");
 }

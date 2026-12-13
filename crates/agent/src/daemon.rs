@@ -37,8 +37,9 @@
 //! # Readiness
 //!
 //! When the pipeline runs, the agent logs [`READY`] at info level. Tests
-//! wait for that line; the systemd notification (`READY=1`, watchdog)
-//! comes with the unit (P5.3.1).
+//! wait for that line. Under systemd it also sends `READY=1` at that
+//! point, starts the watchdog thread if the unit has `WatchdogSec=`, and
+//! sends `STOPPING=1` when the shutdown begins (`service` module docs).
 //!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
@@ -66,6 +67,8 @@ use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
 use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+use crate::service::notify::Notifier;
+use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::{CountingConsumer, Observed};
 use crate::test_hooks;
 
@@ -175,6 +178,38 @@ fn control_socket(config: &Config, euid: u32) -> Result<ControlSocket, SocketErr
     Ok(socket)
 }
 
+/// Starts the watchdog thread if systemd asks for keep-alives
+/// (`WATCHDOG_USEC`) and there is a socket to send them to.
+fn start_watchdog(notifier: &Arc<Notifier>, watches: Vec<Box<dyn Watch>>) -> Option<Watchdog> {
+    let interval = watchdog::interval(
+        std::env::var_os(watchdog::WATCHDOG_USEC).as_deref(),
+        std::env::var_os(watchdog::WATCHDOG_PID).as_deref(),
+        std::process::id(),
+    );
+    let interval = match interval {
+        Ok(Some(interval)) if notifier.is_enabled() => interval,
+        Ok(_) => return None,
+        Err(e) => {
+            log::warn!("{e}; no watchdog keep-alives");
+            return None;
+        }
+    };
+    match Watchdog::start(Arc::clone(notifier), interval, watches) {
+        Ok(watchdog) => {
+            log::info!(
+                "watchdog: keep-alive every {:?} while every essential thread progresses \
+                 (systemd timeout {interval:?})",
+                watchdog::tick(interval)
+            );
+            Some(watchdog)
+        }
+        Err(e) => {
+            log::error!("cannot start the watchdog thread: {e}; systemd will restart the agent");
+            None
+        }
+    }
+}
+
 /// Runs the agent with the arguments after the program name.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     ExitCode::from(run(args))
@@ -269,13 +304,19 @@ fn serve(config: &Config) -> u8 {
             return EXIT_STARTUP;
         }
     };
-    let code = run_pipeline(config, &wake_tx, &wake);
+    let notifier = Arc::new(Notifier::from_env());
+    let code = run_pipeline(config, &wake_tx, &wake, &notifier);
     signal_handle.close();
     let _ = signal_thread.join();
     code
 }
 
-fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Receiver<Wake>) -> u8 {
+fn run_pipeline(
+    config: &Config,
+    wake_tx: &mpsc::Sender<Wake>,
+    wake: &mpsc::Receiver<Wake>,
+    notifier: &Arc<Notifier>,
+) -> u8 {
     let started = Instant::now();
     let euid = rustix::process::geteuid().as_raw();
     let state_dir = config.agent().state_dir.as_path();
@@ -362,11 +403,22 @@ fn run_pipeline(config: &Config, wake_tx: &mpsc::Sender<Wake>, wake: &mpsc::Rece
         env!("CARGO_PKG_VERSION")
     );
 
+    notifier.ready(&format!("running, {sensor_count} sensors"));
+    let mut watches: Vec<Box<dyn Watch>> = vec![Box::new(pipeline.stats())];
+    if let Some(control) = &control {
+        watches.push(Box::new(control.watch()));
+    }
+    let watchdog = start_watchdog(notifier, watches);
+
     match wake.recv() {
         Ok(Wake::Signal(name)) => log::info!("{name}: shutting down"),
         Ok(Wake::ConsumerFailed) => log::error!("consumer failed: shutting down"),
         Err(_) => log::error!("wake channel closed: shutting down"),
     }
+    if let Some(watchdog) = watchdog {
+        watchdog.stop();
+    }
+    notifier.stopping("shutting down");
     let deadline = Instant::now() + SHUTDOWN_DEADLINE;
     // The pipeline first, so subscribers get every event before `end`.
     let report = pipeline.shutdown(deadline);

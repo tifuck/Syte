@@ -6,4 +6,52 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: no tests yet (P1). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+
+## systemd-unit.sh
+
+Installs the release `antimalware-agent` and `antimalware-ctl`, the unit
+and the default `agent.toml` by hand (no package yet), then checks as
+root:
+
+- `systemd-analyze verify` accepts the unit;
+- (a) `systemctl start` returns after `READY=1` and the unit is active;
+- (b) the ready line is in the journal at priority info;
+- (c) state directory, host id, runtime directory and control socket
+  with their owners and modes;
+- (d) `antimalware-ctl status` as root prints the host id;
+- (e) memory, tasks, watchdog, restart, descriptor and OOM settings are
+  applied;
+- (f) after `kill -9` systemd restarts the agent and the new socket
+  answers;
+- (g) after `kill -STOP` the watchdog kills and restarts it;
+- (h) an unknown config key: exit status 3, the unit is failed and not
+  restarted, the journal names the key and line;
+- (i) `systemctl stop`: exit status 0 in time, socket gone, and systemd's
+  debug log shows `WATCHDOG=1` keep-alives and `STOPPING=1`;
+- (j) `systemctl enable` creates the `multi-user.target` wants link; the
+  unit is ordered after `basic.target`, before
+  `systemd-user-sessions.service`, with no network ordering;
+- (k) a minute idle with the watchdog active: no restart; CPU and memory
+  from the cgroup.
+
+Each check prints PASS or FAIL with its evidence; the script exits 1 if
+any failed and always ends with the last 50 journal lines of the unit.
+It does not reboot (the runner has one SSH session): a boot with nobody
+logged in is P5.3.6's acceptance.
+
+From the repository root, after a release build:
+
+```sh
+cargo build --release --locked -p antimalware-agent -p antimalware-ctl
+B="${CARGO_TARGET_DIR:-target}/release"
+sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    packaging/antimalware-agent.service packaging/agent.toml \
+    tests/integration/systemd-unit.sh -- sh systemd-unit.sh
+```
+
+About 110 s per entry with KVM, boot included. The binary needs glibc
+2.34, so it runs on every matrix entry. Results of the first run
+(2026-12-13): 13 PASS on all six entries, systemd 249 (Ubuntu 22.04) to
+262 (Fedora 45); the watchdog restarted a stopped agent after 12 to 13 s
+(10 s timeout plus the 2 s restart delay).
