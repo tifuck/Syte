@@ -32,7 +32,13 @@ fn run(
     loaded: Result<(Config, Origin), LoadError>,
 ) -> (Outcome, Option<Config>) {
     let applied = Cell::new(None);
-    let outcome = reload(state, &path(), loaded, |c| applied.set(Some(c.clone())));
+    let outcome = reload(
+        state,
+        &path(),
+        loaded,
+        |_, _| Ok(Rules::empty()),
+        |c| applied.set(Some(c.clone())),
+    );
     (outcome, applied.take())
 }
 
@@ -49,7 +55,7 @@ fn assert_counts(state: &ConfigState, reloads: u64, failures: u64, last_failed: 
 
 #[test]
 fn an_unchanged_file_reloads_with_no_changes() {
-    let state = ConfigState::new(Config::default(), Origin::File);
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let before = state.current();
     assert_counts(&state, 0, 0, 0);
     assert!(counter(&state, "config.loaded_unix_s") > 1_700_000_000);
@@ -62,7 +68,7 @@ fn an_unchanged_file_reloads_with_no_changes() {
 
 #[test]
 fn a_reloadable_key_is_applied_and_published() {
-    let state = ConfigState::new(Config::default(), Origin::File);
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let held = state.current();
     let (outcome, applied) = run(&state, file("[agent]\nlog_level = \"debug\"\n"));
     let Outcome::Reloaded { changes } = outcome else {
@@ -94,7 +100,7 @@ fn a_reloadable_key_is_applied_and_published() {
 
 #[test]
 fn a_restart_only_key_is_reported_and_not_applied() {
-    let state = ConfigState::new(Config::default(), Origin::File);
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let (outcome, applied) = run(&state, file("[pipeline]\nqueue_capacity = 2048\n"));
     let Outcome::Reloaded { changes } = outcome else {
         panic!("{outcome:?}")
@@ -117,7 +123,7 @@ fn a_restart_only_key_is_reported_and_not_applied() {
 
 #[test]
 fn reloadable_and_restart_only_changes_together() {
-    let state = ConfigState::new(Config::default(), Origin::File);
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let text = "[agent]\nlog_level = \"warn\"\n[control]\nsocket_path = \"/run/x/ctl.sock\"\n\
                 client_buffer_bytes = 1048576\n";
     let (outcome, applied) = run(&state, file(text));
@@ -146,7 +152,7 @@ fn reloadable_and_restart_only_changes_together() {
 #[test]
 fn an_invalid_or_unsafe_file_changes_nothing() {
     let start = parse("[agent]\nlog_level = \"debug\"\n");
-    let state = ConfigState::new(start.clone(), Origin::File);
+    let state = ConfigState::new(start.clone(), Origin::File, Rules::empty());
     let error = Config::from_toml_str("[agent]\nlog_level = \"loud\"\n").unwrap_err();
     let (outcome, applied) = run(&state, Err(LoadError::Invalid(path(), error)));
     let Outcome::Refused(why) = outcome else {
@@ -182,7 +188,7 @@ fn an_invalid_or_unsafe_file_changes_nothing() {
 
 #[test]
 fn a_reloaded_path_overlapping_a_running_path_changes_nothing() {
-    let state = ConfigState::new(Config::default(), Origin::File);
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let text = "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/antimalware/r\"\n\
                 [response]\nmode = \"off\"\n";
     let (outcome, applied) = run(&state, file(text));
@@ -201,7 +207,7 @@ fn a_reloaded_path_overlapping_a_running_path_changes_nothing() {
 #[test]
 fn a_removed_file_keeps_the_configuration_it_had() {
     let start = parse("[response]\nmode = \"protect\"\n");
-    let state = ConfigState::new(start.clone(), Origin::File);
+    let state = ConfigState::new(start.clone(), Origin::File, Rules::empty());
     let (outcome, applied) = run(&state, Ok((Config::default(), Origin::Defaults)));
     let Outcome::Refused(why) = outcome else {
         panic!("{outcome:?}")
@@ -215,7 +221,7 @@ fn a_removed_file_keeps_the_configuration_it_had() {
     assert_counts(&state, 0, 1, 1);
 
     // Started on the defaults: still no file is no change.
-    let state = ConfigState::new(Config::default(), Origin::Defaults);
+    let state = ConfigState::new(Config::default(), Origin::Defaults, Rules::empty());
     let (outcome, applied) = run(&state, Ok((Config::default(), Origin::Defaults)));
     assert_eq!(outcome, Outcome::Reloaded { changes: vec![] });
     assert_eq!(applied, Some(Config::default()));

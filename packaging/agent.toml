@@ -41,7 +41,10 @@
 #mode = "audit"
 
 [rules]
-# Rule packs shipped with the package; lowest precedence.
+# The rule pack shipped with the package (pack.manifest and its files);
+# lowest precedence. Re-read on reload.
 #packaged_dir = "/usr/share/antimalware/rules"
-# Local rule overrides and allowlists; highest precedence.
+# Local rules and overrides, *.rules.yaml; highest precedence. Re-read on
+# reload. Files and directories must be owned by root and not writable by
+# group or others; symlinks are skipped.
 #local_dir = "/etc/antimalware/rules.d"

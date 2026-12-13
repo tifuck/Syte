@@ -6,17 +6,20 @@ bounded queue to a consumer thread that stamps them, logs to stderr for
 journald, serves its control socket to `ctl` and other clients, and
 shuts down within a deadline on SIGTERM or SIGINT, and reloads its
 configuration on SIGHUP without stopping anything. Under systemd it
-reports readiness and stopping and feeds the watchdog. Later tasks add the
-engine and store (P1.6.1) and outputs.
+reports readiness and stopping and feeds the watchdog. It loads the
+detection rules (the packaged pack and `rules.d`) at start and on
+reload. Later tasks add the evaluator (P3.1.3), the store (P1.6.1) and
+outputs.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
-configuration reload (P1.4.6). No sensor is wired yet: the agent runs the
-pipeline idle until P1.3.1 registers the process sensor in
-`daemon::sensors`. The alert requests answer `unavailable` ("not
-available yet") until P1.6.1. Every accepted `events.tail` starts with a
-`subscribed` line that names the first event id the stream may carry;
-a connection over the limit gets `busy` without an id (P1.2.6).
+configuration reload (P1.4.6), rule loader (P3.1.6). No sensor is
+wired yet: the agent runs the pipeline idle until P1.3.1 registers the
+process sensor in `daemon::sensors`. The alert requests answer
+`unavailable` ("not available yet") until P1.6.1. Every accepted
+`events.tail` starts with a `subscribed` line that names the first event
+id the stream may carry; a connection over the limit gets `busy` without
+an id (P1.2.6).
 Design: docs/architecture/OVERVIEW.md (process and thread model, local
 IPC, pipeline and efficiency rules), ADR-0020 (I/O model). Each module's
 docs state its rules.
@@ -34,7 +37,11 @@ A library plus a thin binary, so the pipeline is unit-tested:
 - `pipeline`: the three together; counters for `ctl status`.
 - `identity`: boot id, host id file in `agent.state_dir`.
 - `reload`: SIGHUP reload: refuse or apply all at once, the shared
-  running configuration (`ConfigState::current`) and its counters.
+  running configuration (`ConfigState::current`) and rule set
+  (`ConfigState::rules`) and their counters.
+- `rules`: the rule loader: `walk` reads a rule directory without
+  following symlinks and within bounds; `rules` verifies the pack,
+  builds the rule set and logs what it found (below, "Rules").
 - `logger`: one line per record with sd-daemon priority prefixes.
 - `control`: the control socket: `socket` (file, mode, stale socket),
   `access` (peer credentials, roles, group database), `tap`
@@ -93,6 +100,37 @@ with a warning. Sensors, queue, consumer and control thread are not
 touched. The `RELOAD` table in `crates/common` says which key is which;
 the `reload` module docs give the full rule.
 
+## Rules
+
+At start and on every reload the agent reads `rules.packaged_dir` (the
+pack root, with `pack.manifest`) and `rules.local_dir` (`rules.d`,
+`*.rules.yaml`), verifies the pack against its manifest and builds one
+rule set (design: docs/architecture/OVERVIEW.md, "Loading detection
+content"; formats: PACKS.md, RULES.md).
+
+- No symlink is followed below the configured path; symlinks, nested
+  directories, special files, names that are not UTF-8, entries owned by
+  another user than root or the agent's, or writable by group or others,
+  and read errors are findings. Bounds: pack 3 levels, 16384 entries,
+  256 MiB, 64 MiB per file (manifest 1 MiB); `rules.d` 1 level, 8192
+  entries, 64 MiB, 1 MiB per file.
+- Any finding, a failed verification, an older or conflicting pack
+  (`decide`) or an invalid pack rule refuses the pack. At start the
+  agent then runs with the local rules only. On reload a refused pack
+  refuses the whole reload while a pack is active (configuration and
+  rules stay); with no active pack the reload goes on with the local
+  rules.
+- A local entry with a finding, or a local file the parser rejects, is
+  skipped; the rest loads.
+- Logged: one `rules loaded:` line with the pack id, version, manifest
+  digest and the rule counts; an error line for a refused pack; one line
+  per finding or rule diagnostic (escaped, at most 100 per load).
+- `ctl status` counters: `rules.loaded`, `rules.overrides`,
+  `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
+  `rules.pack_refusals` and `rules.last_pack_refused`. These and the
+  log lines are the health signal until P1.6.1 raises health alerts from
+  them.
+
 ## Service integration
 
 In production systemd runs the agent with `packaging/antimalware-agent.service`
@@ -130,8 +168,11 @@ none of this happens.
 
 ## Tests
 
-Unit tests per module; `tests/daemon.rs`, `tests/control.rs` and
-`tests/reload.rs` (SIGHUP with `ctl events tail` attached) run the
+Unit tests per module (`src/rules/tests.rs`: real pack and `rules.d`
+trees in a temp directory, each refusal class, symlinks, bounds,
+reload); `tests/daemon.rs`, `tests/control.rs`, `tests/reload.rs`
+(SIGHUP with `ctl events tail` attached) and `tests/rules.rs` (rules
+at start, swapped and kept on reload, status counters) run the
 built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in
@@ -144,6 +185,10 @@ timeouts. Release builds and builds without the feature have neither.
 ## Dependencies
 
 - `antimalware-trusted-files` (workspace): the `agent.toml` reader.
+- `antimalware-engine` (workspace): pack verification and the rule
+  parser for the rule loader.
+- `sha2` (workspace, dev-dependency only): manifest digests of the test
+  packs.
 - `log` (MIT OR Apache-2.0, no dependencies): the logging facade, so
   other crates log through the agent's logger.
 - `signal-hook` (MIT OR Apache-2.0; `libc`, `signal-hook-registry`):

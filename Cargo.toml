@@ -37,6 +37,7 @@ serde = { version = "1.0.228", default-features = false, features = ["std", "der
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
 antimalware-common = { path = "crates/common" }
 antimalware-trusted-files = { path = "crates/trusted-files" }
+antimalware-engine = { path = "crates/engine" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 saphyr-parser = { version = "0.4.1", default-features = false }

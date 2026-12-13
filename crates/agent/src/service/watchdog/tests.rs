@@ -322,6 +322,7 @@ fn the_control_thread_beats_when_poked() {
         config: std::sync::Arc::new(crate::reload::ConfigState::new(
             antimalware_common::Config::default(),
             antimalware_trusted_files::config_file::Origin::File,
+            crate::rules::Rules::empty(),
         )),
     };
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());

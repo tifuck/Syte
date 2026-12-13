@@ -432,6 +432,83 @@ boundary; its crate docs have the details.
   signature and monotonic version check before load (PACKS.md), atomic directory
   swap, automatic rollback if validation or reload fails.
 
+## Loading detection content (P3.1.6)
+
+The agent's rule loader (`crates/agent`, module `rules`) reads the
+packaged pack (`rules.packaged_dir`) and the local directory
+(`rules.local_dir`), verifies the pack with the engine (`verify_pack`,
+`decide`), builds one rule set with `load_rule_set` and publishes it
+together with the running configuration. The engine does no file I/O;
+the formats and the failure policy are [PACKS.md](PACKS.md) (section 8,
+the loading sequence) and [RULES.md](RULES.md) (2.3, 11.3).
+
+Reading. Both directories are hostile input: a local attacker may have
+written them. The loader opens the root with `O_DIRECTORY | O_NOFOLLOW`
+and every entry relative to its open parent (`openat`), never by a path
+it built, so no component is followed and a check cannot race into
+another file. Each entry is classified with `fstatat(AT_SYMLINK_NOFOLLOW)`
+first, so a device or FIFO is never opened; a file is then opened with
+`O_NOFOLLOW | O_NONBLOCK` and its type, owner and mode are checked on the
+open descriptor. Directories and files must be owned by root or by the
+agent's effective uid and not writable by group or others (the rule of
+`agent.toml`). Every read is capped:
+
+| Bound | Pack | `rules.d` |
+|---|---|---|
+| Levels read below the root | 3 (`behavior/<tactic>/<ID>.yaml`) | 1 (no subdirectories) |
+| Directory entries, all levels | 16384 (twice the inventory limit) | 8192 |
+| One file | manifest 1 MiB, content file 64 MiB (plus one byte) | 1 MiB (plus one byte) |
+| All bytes read | 256 MiB (the pack size limit) | 64 MiB |
+
+A bound that is hit stops the walk with a finding. The manifest is read
+once and the same bytes go to the verifier. Documentation files (`*.md`)
+of a pack are listed, never read.
+
+What is reported. Symbolic links, directories below the read depth,
+other entries that are not regular files, names that are not UTF-8,
+unsafe owners or modes, read errors and hit bounds are findings. In the
+pack, any finding refuses the pack (PACKS.md 2.3); symlinks and other
+irregular entries also reach the verifier as entries that are not
+regular files (P015). In `rules.d` an entry with a finding is skipped and
+the rest loads (RULES.md 2.3, 11.3); hidden names and regular files
+without the `.rules.yaml` suffix are skipped silently. Every finding and
+every rule diagnostic is logged with its path, escaped, at most 100 lines
+per load.
+
+Sequence (PACKS.md 8): walk both directories; verify the pack; `decide`
+it against the running pack with `Request::Install`; `load_rule_set` with
+the pack's behavior files (`VerifiedPack::rule_files`) and the local
+files, from the bytes already read. The pack counts as refused when the
+walk has a finding, verification fails, `decide` refuses it, or a rule of
+the pack is invalid (`PackStatus::Failed`). The IOC (P3.3.7) and FIM
+(P3.4.1) loaders plug into the same step: they take their files from the
+same `VerifiedPack`, and the pack activates only if every kind loads.
+
+Start. A refused pack never stops the agent: it starts with the local
+rules only, no pack, an error line naming the reason and every finding,
+and `rules.last_pack_refused` 1 in `ctl status` (RULES.md 11.3: a packaged
+pack that fails at startup loads no pack rules). A missing packaged
+directory is a refused pack.
+
+Reload (SIGHUP). The rule directories are read again from the reloaded
+configuration's `rules.*` keys, and the new set is published in the same
+step as the new configuration: both or neither. If the pack is refused
+while a pack is active, the whole reload is refused: the running
+configuration and rule set stay, the reload counts as a failure
+(`config.reload_failures`), and the error line names the pack's reason.
+If no pack is active (it was already refused before), the reload goes on
+with the local rules only, as at start. Skipped local files never refuse
+a reload. Readers take the published set with `ConfigState::rules()`; a
+set taken stays whole.
+
+Health signal. Until the alerter is wired into the agent (P1.6.1) the
+signal is the log and the status counters: an error line for a refused
+pack, a warning per skipped local entry or file, and the counters
+`rules.loaded`, `rules.overrides`, `rules.local_skipped`,
+`rules.pack.<id>.version` (the active pack), `rules.pack_refusals` and
+`rules.last_pack_refused`. P1.6.1 turns a refused pack into a critical
+`agent:` health alert and skipped local files into a health alert.
+
 ## Local storage
 
 SQLite (bundled in the binary) in WAL mode: `/var/lib/<name>/store.db`,

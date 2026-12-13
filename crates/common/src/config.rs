@@ -1011,12 +1011,13 @@ pub struct ResponseConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RulesConfig {
     /// `packaged_dir`: rule packs shipped with the package, lowest
-    /// precedence. Default `/usr/share/<name>/rules`. Read by the rule
-    /// loader (P3.1.2).
+    /// precedence. Default `/usr/share/<name>/rules`: the pack root, with
+    /// `pack.manifest`. Read by the rule loader (P3.1.6) at start and on
+    /// reload.
     pub packaged_dir: AbsPath,
     /// `local_dir`: local rule overrides and allowlists, highest
     /// precedence. Default `/etc/<name>/rules.d`. Read by the rule loader
-    /// (P3.1.2).
+    /// (P3.1.6) at start and on reload: `*.rules.yaml` files.
     pub local_dir: AbsPath,
 }
 

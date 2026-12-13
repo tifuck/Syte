@@ -37,6 +37,7 @@ impl Fixture {
             config: std::sync::Arc::new(crate::reload::ConfigState::new(
                 antimalware_common::Config::default(),
                 antimalware_trusted_files::config_file::Origin::File,
+                crate::rules::Rules::empty(),
             )),
         };
         Self {

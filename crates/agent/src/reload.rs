@@ -22,10 +22,14 @@
 //!    info with its old and new value, and each changed restart-only key
 //!    at warn with the value still in use. Values of secret keys are never
 //!    shown ([`Config::changes`]).
-//! 4. Apply: every step is an infallible in-memory store (the log filter,
+//! 4. Load the rule set from the new configuration's `rules.*`
+//!    directories (`rules` module docs). A pack refused while a pack is
+//!    active refuses the whole reload, as in step 2: the configuration and
+//!    the rule set stay as they were.
+//! 5. Apply: every step is an infallible in-memory store (the log filter,
 //!    the client buffer limit for new subscribers), then the shared handle
-//!    ([`ConfigState::current`]) is swapped to the new configuration in one
-//!    step. So the running configuration is always the last valid file's
+//!    ([`ConfigState::current`]) is swapped to the new configuration and
+//!    rule set ([`ConfigState::rules`]) in one step. So the running configuration is always the last valid file's
 //!    reloadable keys plus the startup values of the restart-only keys,
 //!    and a reload applies all of its changes or none.
 //!
@@ -56,6 +60,7 @@ use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Relo
 use antimalware_trusted_files::config_file::{LoadError, Origin};
 
 use crate::logger;
+use crate::rules::Rules;
 
 /// The running configuration as later consumers read it, and the reload
 /// counters for `status`.
@@ -66,12 +71,15 @@ pub struct ConfigState {
     failures: AtomicU64,
     last_failed: AtomicBool,
     loaded_unix_s: AtomicU64,
+    pack_refusals: AtomicU64,
+    last_pack_refused: AtomicBool,
 }
 
 #[derive(Debug)]
 struct Running {
     config: Arc<Config>,
     origin: Origin,
+    rules: Arc<Rules>,
 }
 
 fn now_unix_s() -> u64 {
@@ -81,18 +89,30 @@ fn now_unix_s() -> u64 {
 }
 
 impl ConfigState {
-    /// The state after startup read `config` from `origin`.
-    pub fn new(config: Config, origin: Origin) -> Self {
+    /// The state after startup read `config` from `origin` and loaded
+    /// `rules` with it.
+    pub fn new(config: Config, origin: Origin, rules: Rules) -> Self {
+        let refused = rules.pack_refused();
         Self {
             running: Mutex::new(Running {
                 config: Arc::new(config),
                 origin,
+                rules: Arc::new(rules),
             }),
             reloads: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             last_failed: AtomicBool::new(false),
             loaded_unix_s: AtomicU64::new(now_unix_s()),
+            pack_refusals: AtomicU64::new(u64::from(refused)),
+            last_pack_refused: AtomicBool::new(refused),
         }
+    }
+
+    /// Records whether the latest rule load refused the configured pack.
+    fn note_pack(&self, refused: bool) {
+        self.pack_refusals
+            .fetch_add(u64::from(refused), Ordering::Relaxed);
+        self.last_pack_refused.store(refused, Ordering::Relaxed);
     }
 
     fn lock(&self) -> MutexGuard<'_, Running> {
@@ -108,13 +128,25 @@ impl ConfigState {
         Arc::clone(&self.lock().config)
     }
 
+    /// The running rule set, published with the configuration it was
+    /// loaded with (`rules` module docs). The evaluator (P3.1.3) reads
+    /// it here; a set taken stays whole.
+    pub fn rules(&self) -> Arc<Rules> {
+        Arc::clone(&self.lock().rules)
+    }
+
     /// The counters `status` lists: `config.reloads` (reloads that
     /// applied a file), `config.reload_failures` (reloads refused),
     /// `config.last_reload_failed` (1 if the latest reload was refused, so
     /// the running configuration is not the file on disk) and
     /// `config.loaded_unix_s` (when the running configuration was last
-    /// read, start included, in seconds since the Unix epoch).
+    /// read, start included, in seconds since the Unix epoch); the running
+    /// rule set's ([`Rules::counters`]), `rules.pack_refusals` (loads,
+    /// start included, that refused the configured pack) and
+    /// `rules.last_pack_refused` (1 if the latest load refused it: the
+    /// agent does not run the configured pack).
     pub fn counters(&self) -> Vec<Counter> {
+        let rules = self.rules().counters();
         [
             ("config.reloads", self.reloads.load(Ordering::Relaxed)),
             (
@@ -129,6 +161,14 @@ impl ConfigState {
                 "config.loaded_unix_s",
                 self.loaded_unix_s.load(Ordering::Relaxed),
             ),
+            (
+                "rules.pack_refusals",
+                self.pack_refusals.load(Ordering::Relaxed),
+            ),
+            (
+                "rules.last_pack_refused",
+                u64::from(self.last_pack_refused.load(Ordering::Relaxed)),
+            ),
         ]
         .into_iter()
         .filter_map(|(name, value)| {
@@ -137,6 +177,7 @@ impl ConfigState {
                 value,
             })
         })
+        .chain(rules)
         .collect()
     }
 }
@@ -182,17 +223,24 @@ pub fn describe(change: &Change) -> (log::Level, String) {
 }
 
 /// Reloads the configuration of `state` from `loaded`, the result of
-/// reading `path` now (module docs). `apply` makes the reloadable values
-/// of the new configuration take effect; it must not fail.
+/// reading `path` now (module docs). `load_rules` loads the rule set for
+/// the new configuration, given the running set; its `Err` refuses the
+/// reload. `apply` makes the reloadable values of the new configuration
+/// take effect; it must not fail.
 pub fn reload(
     state: &ConfigState,
     path: &Path,
     loaded: Result<(Config, Origin), LoadError>,
+    load_rules: impl FnOnce(&Config, &Rules) -> Result<Rules, String>,
     apply: impl FnOnce(&Config),
 ) -> Outcome {
-    let (running, running_origin) = {
+    let (running, running_origin, running_rules) = {
         let running = state.lock();
-        (Arc::clone(&running.config), running.origin)
+        (
+            Arc::clone(&running.config),
+            running.origin,
+            Arc::clone(&running.rules),
+        )
     };
     // Counters first, the log line last: whoever sees the line sees the
     // counters that go with it.
@@ -217,6 +265,14 @@ pub fn reload(
         Ok(next) => next,
         Err(e) => return refuse(format!("{shown}: {e}")),
     };
+    let rules = match load_rules(&next, &running_rules) {
+        Ok(rules) => rules,
+        Err(why) => {
+            state.note_pack(true);
+            return refuse(why);
+        }
+    };
+    state.note_pack(rules.pack_refused());
     let changes = running.changes(&file);
     for change in &changes {
         let (level, line) = describe(change);
@@ -226,6 +282,7 @@ pub fn reload(
     *state.lock() = Running {
         config: Arc::new(next),
         origin,
+        rules: Arc::new(rules),
     };
     state.reloads.fetch_add(1, Ordering::Relaxed);
     state.last_failed.store(false, Ordering::Relaxed);

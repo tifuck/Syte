@@ -15,7 +15,9 @@
 //! - [`identity`]: boot id and the persisted host id.
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
 //! - [`reload`]: configuration reload on SIGHUP, the shared running
-//!   configuration and its counters.
+//!   configuration and rule set and their counters.
+//! - [`rules`]: the rule loader: the packaged pack and `rules.d` read
+//!   without following symlinks, verified and built into a rule set.
 //! - [`control`]: the control socket: socket file, peer credentials and
 //!   roles, the `events.tail` tap, the `control` thread.
 //! - [`service`]: systemd readiness, stopping and watchdog notifications.
@@ -37,6 +39,7 @@ pub mod logger;
 pub mod pipeline;
 pub mod queue;
 pub mod reload;
+pub mod rules;
 pub mod runner;
 pub mod service;
 pub mod stage;
