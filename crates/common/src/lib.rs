@@ -152,6 +152,7 @@ mod config;
 mod control;
 mod error;
 mod event;
+mod heap;
 mod identity;
 mod ids;
 mod kind;

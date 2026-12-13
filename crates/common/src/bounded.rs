@@ -25,6 +25,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 
+use crate::heap::HeapSize;
 use crate::limits::{
     ARGV_MAX_ARGS, ARGV_MAX_BYTES, ENV_MAX_BYTES, MESSAGE_MAX_BYTES, NAME_MAX_BYTES,
     PATH_MAX_BYTES, TITLE_MAX_BYTES,
@@ -354,6 +355,12 @@ impl<T, const MAX: usize> List<T, MAX> {
     pub const fn is_truncated(&self) -> bool {
         self.truncated
     }
+
+    /// The item slots allocated, for the size estimate's tests.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
 }
 
 impl<T, const MAX: usize> Default for List<T, MAX> {
@@ -545,6 +552,40 @@ impl Argv {
     /// Whether an argument was dropped or cut.
     pub const fn is_truncated(&self) -> bool {
         self.0.is_truncated()
+    }
+
+    /// The argument slots allocated, for the size estimate's tests.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl<const MAX: usize> HeapSize for Text<MAX> {
+    fn heap_size(&self) -> usize {
+        // A boxed `str` or byte slice of exactly the bytes kept.
+        self.len()
+    }
+}
+
+impl<T: HeapSize, const MAX: usize> HeapSize for List<T, MAX> {
+    fn heap_size(&self) -> usize {
+        let Self {
+            items,
+            truncated: _,
+        } = self;
+        let slots = items.capacity().saturating_mul(size_of::<T>());
+        items
+            .iter()
+            .map(HeapSize::heap_size)
+            .fold(slots, usize::saturating_add)
+    }
+}
+
+impl HeapSize for Argv {
+    fn heap_size(&self) -> usize {
+        let Self(list) = self;
+        list.heap_size()
     }
 }
 

@@ -59,6 +59,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::heap::HeapSize;
 use crate::{
     BootId, Event, EventId, EventKind, EventPayload, HostId, Ident, MessageText, MonoTime, Payload,
     ProcessRef, SensorStatus, WallTime,
@@ -83,6 +84,15 @@ impl SensorEvent {
     /// The event kind, taken from the payload.
     pub fn kind(&self) -> EventKind {
         self.payload.kind()
+    }
+
+    /// An upper-bound estimate, in bytes, of the memory this event keeps
+    /// alive: its inline size plus the heap it owns, a shared process
+    /// snapshot counted in full. Allocator overhead is not included. Cheap:
+    /// no allocation, one visit per field and list item; saturates instead
+    /// of overflowing. The rules are in `heap.rs`.
+    pub fn size_estimate(&self) -> usize {
+        size_of::<Self>().saturating_add(self.heap_size())
     }
 }
 
