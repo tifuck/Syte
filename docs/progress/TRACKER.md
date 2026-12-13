@@ -102,7 +102,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P1.6 First alert end to end
 
-- [ ] P1.6.1 Vertical slice: exec event, one built-in rule, alert stored locally and visible through `ctl` (`ctl events tail`); proves the pipeline before sensor breadth. Acceptance: a scripted exec in the VM yields one stored alert with its process tree, shown by `ctl`. From P1.4.4: serves the three alert requests (they answer `internal` "not available yet" today) and maps the store sequence to the list cursor; the engine joins the consumer composition next to the events tap. From P3.2.1: drive the `Alerter` (stamp, `bind` or `abandon`, `store_alert`, apply updates, `forget` on store errors), raise `AgentAlert::QueueLoss` from `Queue::note_loss`, map the store's change position to the protocol cursor (`list_alert_changes`), send every alert write on `alerts.tail`, show the dedupe counters in `ctl status`. From P1.2.6: send `subscribed` with `cursor` on `alerts.tail`, drop `unavailable` for the alert requests, use `SharedBody::alert` for the fan-out. From P3.2.3: build the allowlist set from the store (`Entry::parse`, skip and count invalid rows), call `Alerter::set_allowlist` after each change, run `expire_allowlist_entries` on a timer, count `Suppressed` outcomes. Needs: P1.3.1, P1.4.4, P1.4.5.
+- [ ] P1.6.1 Vertical slice: exec event, one built-in rule, alert stored locally and visible through `ctl` (`ctl events tail`); proves the pipeline before sensor breadth. Acceptance: a scripted exec in the VM yields one stored alert with its process tree, shown by `ctl`. From P1.4.4: serves the three alert requests (they answer `internal` "not available yet" today) and maps the store sequence to the list cursor; the engine joins the consumer composition next to the events tap. From P3.2.1: drive the `Alerter` (stamp, `bind` or `abandon`, `store_alert`, apply updates, `forget` on store errors), raise `AgentAlert::QueueLoss` from `Queue::note_loss`, map the store's change position to the protocol cursor (`list_alert_changes`), send every alert write on `alerts.tail`, show the dedupe counters in `ctl status`. From P1.2.6: send `subscribed` with `cursor` on `alerts.tail`, drop `unavailable` for the alert requests, use `SharedBody::alert` for the fan-out. From P3.2.3: build the allowlist set from the store (`Entry::parse`, skip and count invalid rows), call `Alerter::set_allowlist` after each change, run `expire_allowlist_entries` on a timer, count `Suppressed` outcomes. From P3.2.2: after `store_alert` call `Incidents::raised`, after an update `Incidents::repeated`, write each change with `record_incident`; call `close_open_incidents` at start and `Incidents::expire` on a timer; show `IncidentCounters` in status. Needs: P1.3.1, P1.4.4, P1.4.5.
 
 ## P2 Linux sensor coverage
 
@@ -157,19 +157,20 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P3.2 Alerts
 
 - [x] P3.2.1 Alert model: severity, confidence, category, ATT&CK ids, evidence, dedupe; stored locally. Adds what the P1.2.2 alert payload lacks: dedupe object key, first and last seen. Store side: a dedupe update call, and a way for clients catching up by sequence to see count updates (new migration; from P1.4.5). RULES.md B.2: a second process (for example the ptrace target) in alert evidence. From P1.4.2: raise the queue-loss health alert from `Queue::note_loss`. → [task](tasks/P3.2.1.md) (done 2026-12-13)
-- [~] P3.2.2 Incident grouping per process tree or session. From P3.2.1: hook into the alerter's `Raise` and `Update`; escalating severity needs a store update that does not exist yet. Needs: P3.2.1. → [task](tasks/P3.2.2.md)
+- [x] P3.2.2 Incident grouping per process tree or session. From P3.2.1: hook into the alerter's `Raise` and `Update`; escalating severity needs a store update that does not exist yet. → [task](tasks/P3.2.2.md) (done 2026-12-13)
 - [x] P3.2.3 Allowlists (path, hash, lineage, user, rule) with expiry and audit trail. Settles the value encoding per scope and how the store's allowlist table relates to allowlist files in `rules.d` (from P1.4.5). From P3.2.1: decide whether the allowlist check runs before dedupe. → [task](tasks/P3.2.3.md) (done 2026-12-13)
-- [ ] P3.2.4 Docs follow-up to P3.2.3: `OVERVIEW.md` still says `rules.d` holds allowlists; `IOC-LISTS.md` and `DETECTION.md` point to task P3.2.3 where they should point to `ALLOWLISTS.md`. Needs: P3.2.3.
+- [x] P3.2.4 Docs follow-up to P3.2.3: `OVERVIEW.md` still says `rules.d` holds allowlists; `IOC-LISTS.md` and `DETECTION.md` point to task P3.2.3 where they should point to `ALLOWLISTS.md`. → [task](tasks/P3.2.4.md) (done 2026-12-13)
 
 ### P3.3 Content scanning
 
 - [x] P3.3.1 SHA-256 IOC matching with a userspace verdict cache keyed by file identity. RULES.md B.2: IP IOC lists for `net.remote.ioc`, needed by P3.5.5. → [task](tasks/P3.3.1.md) (done 2026-12-12)
-- [ ] P3.3.2 YARA-X scanning engine (yara-x 1.19.0 or later) and on-demand `ctl scan`, targeting executables, scripts and libraries, skipping large media, with size and time limits and measured memory. From P3.3.1: reuse `open_regular` and `FileHasher`; YARA-X verdicts need their own rule-set generation if cached. From P3.5.6: set `ContentKind::Yara.supported_format()` and the YARA content format version. Needs: P1.4.4, P1.4.5.
+- [~] P3.3.2 YARA-X scanning engine (yara-x 1.19.0 or later) (the on-demand `ctl scan` request is split off as P3.3.8), targeting executables, scripts and libraries, skipping large media, with size and time limits and measured memory. From P3.3.1: reuse `open_regular` and `FileHasher`; YARA-X verdicts need their own rule-set generation if cached. From P3.5.6: set `ContentKind::Yara.supported_format()` and the YARA content format version. Needs: P1.4.4, P1.4.5. → [task](tasks/P3.3.2.md)
 - [ ] P3.3.3 Scan on write-close and on exec (SHA-256 IOC and YARA-X); clean verdicts set ignore marks on the permission group. From P3.2.1: call `build_known_bad_alert` (rule id `ioc:<list id>`). Needs: P3.3.1, P3.3.2, P2.1.1, P2.1.6, P2.1.7.
 - [ ] P3.3.4 Scan profiles: quick (persistence locations, running binaries, `/tmp`, `/dev/shm`, Downloads), full, and custom. Needs: P3.3.2.
 - [ ] P3.3.5 Install and boot scan of every running binary and loaded shared library. Needs: P1.3.3, P3.3.2.
 - [ ] P3.3.6 Low-priority background scan scheduler: idle CPU and I/O priority (`nice`/`ionice`), throttling or pausing on battery or high host load. Needs: P3.3.2.
 - [ ] P3.3.7 Agent IOC list loader: read the packaged and local `*.ioc.txt` files, report symlinks and unreadable files, feed the set builder, swap the set atomically and raise a health signal on failure; mirrors P3.1.6 for rules (found in P3.3.1). From P3.5.6: take the IOC files from `VerifiedPack::files_of`; all content kinds swap together. Needs: P3.3.1, P3.1.6.
+- [ ] P3.3.8 On-demand scan through the control socket: `ctl scan <path>` runs the YARA-X and SHA-256 IOC scan in the agent with the scanner's limits and reports findings (split from P3.3.2 on 2026-12-13 so the engine work does not overlap agent work in progress). Needs: P3.3.2, P3.1.6, P1.4.4.
 
 ### P3.4 Integrity
 
@@ -226,6 +227,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
 - [ ] P5.1.5 `ctl` rules, allowlist, mode, resume and unblock commands. From P3.5.6: implement RULES.md 9.5 (managed `ctl-<ID>.rules.yaml`, the refusals, validate then rename then reload). From P3.2.3: validate with `Entry::parse` before `add_allowlist_entry`. Needs: P5.1.1, P3.2.3, P3.5.6, P4.1.1, P4.2.1, P4.3.1.
+- [ ] P5.1.6 `ctl` incident list and show, and an incident cursor in the alert list and tail requests (found in P3.2.2; the store has `get_incident` and `list_incident_changes`, no lookup of the incident of an alert yet). Needs: P5.1.1, P3.2.2.
 
 ### P5.2 Outputs
 

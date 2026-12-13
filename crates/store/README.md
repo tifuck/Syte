@@ -5,9 +5,9 @@ and the schema for the FIM baseline, first-seen records, scan history,
 quarantine index and allowlists. The rolling event window stays in memory
 and is never stored.
 
-Status: schema (migrations 1 to 3) and the alert API (P1.4.5), with
+Status: schema (migrations 1 to 4) and the alert API (P1.4.5), with
 dedupe updates and catch-up by change (P3.2.1); the allowlist API with
-its audit trail (P3.2.3). The typed APIs for the other tables come with
+its audit trail (P3.2.3); incidents and their alert links (P3.2.2). The typed APIs for the other tables come with
 their tasks: FIM baseline P3.4.1, first-seen P3.6.1, scan history P3.3.2
 and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3. Retention and
 size caps: P5.3.3.
@@ -21,6 +21,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/migrate.rs`: the migration list and runner.
 - `src/alerts.rs`: the alert API.
 - `src/allowlists.rs`: the allowlist API.
+- `src/incidents.rs`: the incident API.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
 - `migrations/`: the SQL of each migration, embedded at build time.
@@ -148,6 +149,25 @@ Design: docs/architecture/ALLOWLISTS.md (section 8).
 - Each change writes `allowlist.add`, `allowlist.remove` (operator) or
   `allowlist.expire` (agent) to `action_audit` in its transaction, with
   the whole entry as `target`.
+
+## Incidents
+
+Design: docs/architecture/INCIDENTS.md (section 6).
+
+- `record_incident(&IncidentRecord, alert)`: inserts the incident or
+  merges the engine's state into it (severity and last seen only rise,
+  first seen only falls, root and session stay, a close is final) and
+  links `alert` (an alert keeps its first incident), in one transaction.
+  A change takes the next `ChangeSeq` from `alert_change_counter`; a
+  call that changes nothing returns `None` and takes none.
+  `Error::NotFound` for an alert that is not stored.
+- `close_open_incidents(at)`: closes every open incident with reason
+  `restart`; the agent calls it on start.
+- `get_incident(id)`, `list_incident_changes(after, limit)` (oldest
+  change first, at most `INCIDENT_PAGE_MAX`, 100): the incident with its
+  alert keys in store order. The cursor is the alert cursor: a client
+  lists alert changes and incident changes after the same `ChangeSeq`.
+- Deleting an alert deletes its link; the incident stays.
 
 ## Dependencies
 

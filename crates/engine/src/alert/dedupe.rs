@@ -101,6 +101,7 @@ impl Entry {
             alert,
             count: self.count,
             last_seen: self.last_wall,
+            last_mono: MonoTime::from_nanos(self.last_mono),
         }
     }
 }
@@ -115,6 +116,9 @@ pub struct AlertUpdate {
     pub count: NonZeroU32,
     /// The wall time of its newest match.
     pub last_seen: WallTime,
+    /// The monotonic time of its newest match: incidents measure activity
+    /// by it (INCIDENTS.md section 3).
+    pub last_mono: MonoTime,
 }
 
 /// Hands a new alert's table entry to [`Deduper::bind`] or

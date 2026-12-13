@@ -2,8 +2,8 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
-Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md
+Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md, docs/architecture/INCIDENTS.md
 
 ## Rule parser (`src/rules/`)
 
@@ -146,6 +146,34 @@ misses, the expiry instant, never-exempt alerts, the set) and
 `tests/allowlist_flow.rs` (the alerter: before dedupe, an entry added
 while an alert is open, expiry by event time, critical, health and
 known-bad alerts).
+
+## Incidents (`src/incident/`)
+
+Groups raised alerts of one activity (INCIDENTS.md): the same process
+tree, else the same login session. Pure: no clock, no I/O, no store.
+
+- `Incidents::raised(&Event)`: the stamped, stored `alert.raise`
+  event. Tree first (the nearest alerted ancestor in the alert's
+  `evidence.processes`, by process key), then the login session leader
+  (by process key, only with a tty or login address), else a new
+  incident. Health alerts (`agent:`) join none.
+- `Incidents::repeated(&AlertUpdate)`: a dedupe repeat moves its
+  incident's last seen and activity time. `AlertUpdate` carries the
+  newest match's `last_mono` for this.
+- `Incidents::expire(mono, wall)`: closes idle (30 min) and old (24 h)
+  incidents; the other calls do it first too.
+- Each call returns `IncidentChange`s (the whole `Incident` state and
+  the alert to link) for `Store::record_incident`. Id: the opening
+  alert's key. Severity: the highest alert, one level up (to `high` at
+  most) with 3 distinct rules of at least `low`.
+- Bounds: 256 open incidents (an alert past them opens one closed at once,
+  `overflow`), 64 alerts each (then `full`: closed, a new one opens).
+  Counters: opened, joined, closed, overflow.
+
+Files: `mod.rs` (tracker, limits), `keys.rs` (tree and session keys).
+Tests: `tests/incident.rs` (keys and precedence, pid reuse, sessions,
+missing evidence, severity, closing, limits) and `tests/incident_flow.rs`
+(the alerter, the allowlist and the tracker together).
 
 ## IOC matching (`src/ioc/`)
 

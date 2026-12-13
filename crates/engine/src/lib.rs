@@ -4,6 +4,7 @@
 
 pub mod alert;
 pub mod allowlist;
+pub mod incident;
 pub mod ioc;
 pub mod pack;
 pub mod rules;

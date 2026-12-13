@@ -63,15 +63,18 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
   `alert.reopen` record to the action audit, next to the operator's
   `alert.acknowledge`. `ctl` shows it as open, with its count, first and
   last seen; to stop repeats, the operator adds an allowlist entry
-  (P3.2.3).
+  ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - Health alerts: `agent:queue-loss` (category `anomaly`, severity
   `medium`, confidence `high`) when the event queue loses events; P1.6.1
   raises it from `Queue::note_loss`, and dedupe folds the repeats of one
   loss episode into one alert. The other health signals (skipped rule or
   list files, state evictions) get their `agent:` names when they are
   wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
-- Incidents: several alerts on the same process tree or session within a
-  window are grouped, and the group severity can escalate.
+- Incidents: alerts of the same process tree, or else the same login
+  session, are grouped into one incident with its own id, severity and
+  time span; it closes after 30 minutes without activity, and its
+  severity escalates one level when three rules fire in it.
+  Specification: [INCIDENTS.md](INCIDENTS.md) (P3.2.2).
 
 ## Behavior rule format (v1)
 

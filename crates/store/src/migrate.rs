@@ -37,6 +37,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_alert_changes.sql"),
     include_str!("../migrations/0003_allowlist_rule.sql"),
+    include_str!("../migrations/0004_incidents.sql"),
 ];
 
 /// The schema version of the database. Refuses a file that is not a store
@@ -298,7 +299,7 @@ mod tests {
             let dir = tmp.path().join("state");
             version_1(&dir);
             let mut store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 3);
+            assert_eq!(pragma(&dir, "user_version"), 4);
             assert_eq!(counter(&dir), 3, "above the deleted alert's seq");
 
             let listed = store.list_alert_changes(None, 10).unwrap();
@@ -347,7 +348,7 @@ mod tests {
 
             // Reopening applies nothing.
             drop(Store::open(&dir).unwrap());
-            assert_eq!(pragma(&dir, "user_version"), 3);
+            assert_eq!(pragma(&dir, "user_version"), 4);
             assert_eq!(counter(&dir), 6);
         }
 
@@ -366,20 +367,45 @@ mod tests {
         }
 
         #[test]
-        fn a_version_4_database_is_refused_and_not_modified() {
+        fn a_version_5_database_is_refused_and_not_modified() {
             let tmp = TempDir::new();
             let dir = tmp.path().join("state");
             let future = [
                 MIGRATIONS[0],
                 MIGRATIONS[1],
                 MIGRATIONS[2],
-                "CREATE TABLE t4 (x INTEGER) STRICT;",
+                MIGRATIONS[3],
+                "CREATE TABLE t5 (x INTEGER) STRICT;",
             ];
             drop(Store::open_with(&dir, &future).unwrap());
             let before = fs::read(dir.join("store.db")).unwrap();
             let err = Store::open(&dir).unwrap_err();
-            assert!(matches!(err, Error::TooNew { found: 4, known: 3 }), "{err}");
+            assert!(matches!(err, Error::TooNew { found: 5, known: 4 }), "{err}");
             assert_eq!(fs::read(dir.join("store.db")).unwrap(), before);
+        }
+
+        #[test]
+        fn a_version_3_database_gains_incidents_on_the_shared_counter() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            let mut old = Store::open_with(&dir, &MIGRATIONS[..3]).unwrap();
+            old.store_alert(&alert(1), &[]).unwrap();
+            drop(old);
+            let mut store = Store::open(&dir).unwrap();
+            assert_eq!(pragma(&dir, "user_version"), 4);
+            let incident = crate::IncidentRecord {
+                id: key(1),
+                severity: Severity::Low,
+                first_seen: WallTime::from_unix_nanos(101),
+                last_seen: WallTime::from_unix_nanos(101),
+                root: Some(ProcessKey::new(1, 1)),
+                session: None,
+                closed: None,
+            };
+            let changed = store.record_incident(&incident, Some(key(1))).unwrap();
+            assert_eq!(changed, Some(ChangeSeq::new(2)), "after the alert's 1");
+            let stored = store.get_incident(key(1)).unwrap().unwrap();
+            assert_eq!((stored.incident, stored.alerts), (incident, vec![key(1)]));
         }
 
         #[test]
@@ -395,7 +421,7 @@ mod tests {
                 )
                 .unwrap();
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 3);
+            assert_eq!(pragma(&dir, "user_version"), 4);
             let listed = store.list_allowlist_entries().unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].value, b"/opt/tool");
@@ -420,7 +446,7 @@ mod tests {
             assert_eq!(alerts, 2);
             // The real migration still applies afterwards.
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 3);
+            assert_eq!(pragma(&dir, "user_version"), 4);
             assert_eq!(store.list_alert_changes(None, 10).unwrap().len(), 2);
         }
     }

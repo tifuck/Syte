@@ -527,6 +527,10 @@ the process chain from the session leader down inside its evidence.
   never reused), so a client that catches up by change position sees an
   updated alert again, once, with its new state; P1.6.1 makes that
   position the `alerts.list` cursor.
+- `incidents`, `incident_alerts`: alerts grouped by process tree or
+  login session, with severity and time span; incident writes take their
+  change position from the same counter, so one cursor catches up on both
+  ([INCIDENTS.md](INCIDENTS.md), P3.2.2).
 - `fim_baseline`: path, hash, size, mode, owner, group, xattrs, mtime,
   ctime, package owner, class.
 - `first_seen`: seen binaries, parent-child pairs, process destinations, SSH
@@ -534,7 +538,8 @@ the process chain from the session leader down inside its evidence.
 - `scan_history`, `scan_findings`: scan runs, profiles, counts and
   findings for `ctl report` (P5.1.4).
 - `quarantine`: index of vault entries with original metadata.
-- `allowlists`: entries with scope, expiry and who added them (P3.2.3).
+- `allowlists`: entries with scope, expiry and who added them
+  ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - `action_audit`: every response action and operator change (P4.1.3).
 
 Commits are durable on power loss (`synchronous=FULL`), deleted rows are
@@ -566,7 +571,8 @@ the redaction can be turned off per output. Local outputs keep full data.
   ([PACKS.md](PACKS.md)).
 - `/var/lib/<name>/`: state database, updated rule packs (v1: active +
   previous for rollback), quarantine vault.
-- `/etc/<name>/rules.d/`: local rule overrides and allowlists.
+- `/etc/<name>/rules.d/`: local rules and rule overrides. Allowlist
+  entries live only in the store ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - Rule precedence, lowest first: packaged packs, updated packs, local
   overrides.
 - `/run/<name>/ctl.sock`: control socket.
