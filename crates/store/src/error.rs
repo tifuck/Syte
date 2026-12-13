@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use antimalware_common::EventKey;
 use rusqlite::ErrorCode;
 
+use crate::{ALLOWLIST_ENTRIES_MAX, AllowlistId};
+
 /// Everything a store operation can fail with.
 ///
 /// No variant carries a value read from the monitored system or from a
@@ -89,6 +91,13 @@ pub enum Error {
     DuplicateAlert(EventKey),
     /// No alert with this key is stored.
     NotFound(EventKey),
+    /// A new allowlist entry is out of bounds. Names the field (`scope`,
+    /// `value`, `rule`, `reason` or `expires`), never its value.
+    InvalidAllowlistEntry(&'static str),
+    /// An allowlist entry with the same scope, value and rule is stored.
+    DuplicateAllowlistEntry(AllowlistId),
+    /// The store holds the most allowlist entries it may.
+    AllowlistFull,
 }
 
 /// Result of store operations.
@@ -143,6 +152,20 @@ impl fmt::Display for Error {
             Self::EventNotCited(key) => write!(f, "event {key} is not cited by the alert"),
             Self::DuplicateAlert(key) => write!(f, "alert {key} is already stored"),
             Self::NotFound(key) => write!(f, "no alert {key}"),
+            Self::InvalidAllowlistEntry(field) => {
+                write!(f, "allowlist entry {field} is out of bounds")
+            }
+            Self::DuplicateAllowlistEntry(id) => {
+                write!(
+                    f,
+                    "allowlist entry {} has the same scope, value and rule",
+                    id.get()
+                )
+            }
+            Self::AllowlistFull => write!(
+                f,
+                "the allowlist holds {ALLOWLIST_ENTRIES_MAX} entries, the most it may"
+            ),
         }
     }
 }

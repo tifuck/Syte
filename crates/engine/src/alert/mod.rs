@@ -15,6 +15,14 @@
 //! - [`AlertOutcome::Update`]: apply it to the stored alert
 //!   (`Store::update_alert`).
 //! - [`AlertOutcome::Merged`]: nothing yet; `bind` returns the update.
+//! - [`AlertOutcome::Suppressed`]: an allowlist entry exempts the match;
+//!   nothing is stored or sent.
+//!
+//! Every match is checked against the allowlist set with
+//! [`Alerter::set_allowlist`] before dedupe (ALLOWLISTS.md section 5): a
+//! suppressed match takes no dedupe entry and updates no stored alert, so
+//! an entry added while an alert is open stops its repeats at once. Health
+//! alerts and `critical` alerts are never suppressed.
 //!
 //! If storing or updating fails for an alert, the caller calls
 //! [`Alerter::forget`] with its key, so the next match raises a full alert.
@@ -31,16 +39,22 @@ mod build;
 mod dedupe;
 mod object;
 
-use antimalware_common::{DedupeKey, EventKey, MonoTime, NameText, SensorEvent, WallTime};
+use std::sync::Arc;
+
+use antimalware_common::{
+    DedupeKey, EventKey, EventPayload, MonoTime, NameText, SensorEvent, WallTime,
+};
 
 pub use build::{
-    AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad, Matched, RuleMatch,
-    Trigger, build_agent_alert, build_known_bad_alert, build_rule_alert,
+    AGENT_RULE_PREFIX, AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad,
+    Matched, RuleMatch, Trigger, build_agent_alert, build_known_bad_alert, build_rule_alert,
 };
 pub use dedupe::{
     Admission, AlertUpdate, DEDUPE_ENTRIES_MAX, DEDUPE_WINDOW, DedupeCounters, Deduper, Ticket,
 };
 pub use object::key_part;
+
+use crate::allowlist::{Allowlist, EntryId};
 
 /// What the caller does with a match (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +65,8 @@ pub enum AlertOutcome {
     Update(AlertUpdate),
     /// A repeat of an alert raised but not bound yet.
     Merged,
+    /// The allowlist entry with this id exempts the match.
+    Suppressed(EntryId),
 }
 
 /// A new alert to emit.
@@ -63,11 +79,13 @@ pub struct Raise {
     pub ticket: Option<Ticket>,
 }
 
-/// Builds alerts and merges their repeats: the [`Deduper`] plus the
-/// builders.
+/// Builds alerts, drops those an allowlist entry exempts and merges the
+/// repeats of the rest: the builders, the [`Allowlist`] and the
+/// [`Deduper`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Alerter {
     dedupe: Deduper,
+    allowlist: Arc<Allowlist>,
 }
 
 impl Alerter {
@@ -81,16 +99,26 @@ impl Alerter {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             dedupe: Deduper::with_capacity(capacity),
+            allowlist: Arc::default(),
         }
+    }
+
+    /// Replaces the allowlist set; it applies from the next match.
+    pub fn set_allowlist(&mut self, allowlist: Arc<Allowlist>) {
+        self.allowlist = allowlist;
     }
 
     /// A behavior rule matched.
     pub fn rule_match(&mut self, m: &RuleMatch<'_>) -> AlertOutcome {
         let last = m.matched.last();
         let (rule_id, key) = build::rule_key(m);
-        self.admit(rule_id, key, last.ts_mono_ns, last.ts_wall, || {
-            build_rule_alert(m)
-        })
+        self.admit(
+            rule_id,
+            key,
+            last.ts_mono_ns,
+            last.ts_wall,
+            build_rule_alert(m),
+        )
     }
 
     /// A file matched a SHA-256 IOC list.
@@ -100,15 +128,19 @@ impl Alerter {
             Trigger::Scan { mono, wall } => (mono, wall),
         };
         let (rule_id, key) = build::known_bad_key(m);
-        self.admit(rule_id, key, mono, wall, || build_known_bad_alert(m))
+        self.admit(rule_id, key, mono, wall, build_known_bad_alert(m))
     }
 
     /// The agent raises `alert` about itself at `mono` and `wall`.
     pub fn agent(&mut self, alert: AgentAlert, mono: MonoTime, wall: WallTime) -> AlertOutcome {
         let (rule_id, key) = build::agent_key(alert);
-        self.admit(rule_id, key, mono, wall, || {
-            build_agent_alert(alert, mono, wall)
-        })
+        self.admit(
+            rule_id,
+            key,
+            mono,
+            wall,
+            build_agent_alert(alert, mono, wall),
+        )
     }
 
     fn admit(
@@ -117,13 +149,15 @@ impl Alerter {
         key: DedupeKey,
         mono: MonoTime,
         wall: WallTime,
-        build: impl FnOnce() -> SensorEvent,
+        event: SensorEvent,
     ) -> AlertOutcome {
+        if let EventPayload::AlertRaise(alert) = &event.payload
+            && let Some(entry) = self.allowlist.check(alert, wall)
+        {
+            return AlertOutcome::Suppressed(entry.id());
+        }
         match self.dedupe.admit(rule_id, key, mono, wall) {
-            Admission::New(ticket) => AlertOutcome::Raise(Box::new(Raise {
-                event: build(),
-                ticket,
-            })),
+            Admission::New(ticket) => AlertOutcome::Raise(Box::new(Raise { event, ticket })),
             Admission::Repeat(update) => AlertOutcome::Update(update),
             Admission::Pending => AlertOutcome::Merged,
         }

@@ -1,7 +1,8 @@
 # Store schema
 
-The tables of `store.db`, as migrations 1 (`migrations/0001_initial.sql`)
-and 2 (`migrations/0002_alert_changes.sql`, P3.2.1) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
+The tables of `store.db`, as migrations 1 (`migrations/0001_initial.sql`),
+2 (`migrations/0002_alert_changes.sql`, P3.2.1) and 3
+(`migrations/0003_allowlist_rule.sql`, P3.2.3) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
 compares this file with the database: every table, column (name, order,
 type) and explicit index listed here must exist, and nothing else. A new
 migration updates this file in the same commit.
@@ -114,8 +115,10 @@ alert retention.
 - `seq` INTEGER, primary key, `AUTOINCREMENT`: record order.
 - `at_ns` INTEGER: when (u64, wall clock).
 - `action` TEXT: what, a dotted name. Used today: `alert.acknowledge`
-  (by an operator) and `alert.reopen` (by the agent, when a dedupe update
-  reaches an acknowledged alert). P4.1.3 adds the response actions.
+  (by an operator), `alert.reopen` (by the agent, when a dedupe update
+  reaches an acknowledged alert), `allowlist.add` and `allowlist.remove`
+  (by an operator) and `allowlist.expire` (by the agent). P4.1.3 adds the
+  response actions.
 - `alert_boot_id` BLOB: why: the alert's boot id; NULL for an action no
   alert caused.
 - `alert_event_id` INTEGER: the alert's event id (u64); NULL with
@@ -125,7 +128,8 @@ alert retention.
 - `actor_rule` BLOB: for `rule`: the rule id (bytes).
 - `actor_user` TEXT: for `operator`: the user (json, `User`).
 - `target` TEXT: what the action acted on (json, shape per action): a
-  process key, path, address or allowlist entry. NULL for alert actions.
+  process key, path, address or allowlist entry (the whole entry, see
+  `allowlists`). NULL for alert actions.
 - `outcome` TEXT: result. Used today: `ok`. P4.1.3 adds the rest.
 - `dry_run` INTEGER: 1 if only simulated.
 - `detail` TEXT: extra facts per action (json); NULL if none.
@@ -236,16 +240,22 @@ The metadata columns are nullable so platforms without POSIX metadata fit.
 
 ## `allowlists`
 
-Allowlist entries added through the agent (DETECTION.md, false-positive
-management). Schema only; P3.2.3 adds the API. Additions and removals are
-audited in `action_audit`.
+Allowlist entries added through the agent
+(docs/architecture/ALLOWLISTS.md). API in `src/allowlists.rs` (P3.2.3).
+Additions, removals and expiries are audited in `action_audit` with the
+whole entry as `target`: `{"id":"<id>","scope":..,"value":<Text>,
+"rule":<Text>,"expires":"<ns>","reason":..,"added_by":<User>,"added":"<ns>"}`,
+fields not set omitted.
 
 - `id` INTEGER, primary key, `AUTOINCREMENT`: the entry.
 - `scope` TEXT: `path`, `hash`, `lineage`, `user` or `rule`.
-- `value` BLOB: what is allowed (bytes; encoding per scope set by P3.2.3).
+- `value` BLOB: what is allowed (bytes, encoded per scope as
+  ALLOWLISTS.md section 3 says).
 - `expires_ns` INTEGER: expiry (u64); NULL for none.
 - `added_ns` INTEGER: when added (u64).
 - `added_by` TEXT: who (json, `User`).
 - `reason` TEXT: why, as the operator wrote it.
-- Index `allowlists_by_value` on `(scope, value)`: whether a value is
-  allowlisted, for the engine check and duplicate detection (P3.2.3).
+- `rule_id` BLOB: the one rule the entry applies to (bytes, 1 to 256);
+  NULL for every rule. Added by migration 3; older rows are NULL.
+- Index `allowlists_by_value` on `(scope, value)`: duplicate detection
+  (same scope, value and rule) when an entry is added.

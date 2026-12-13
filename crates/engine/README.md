@@ -2,8 +2,8 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
-Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md
+Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md
 
 ## Rule parser (`src/rules/`)
 
@@ -103,7 +103,9 @@ I/O, no lookups; no dependency on the store.
   fixed from the first match; at most 1024 keys, expired first evicted, a
   full table raises full alerts and counts them. Returns `Raise` (stamp,
   `bind` the ticket to the stamped key, store), `Update` (apply to the
-  stored alert) or `Merged` (`bind` returns the update). `forget` after a
+  stored alert), `Merged` (`bind` returns the update) or `Suppressed`
+  (an allowlist entry exempts the match; checked before dedupe, see
+  below). `forget` after a
   failed store; `abandon` if the alert was never emitted. Counters:
   raised, merged, evicted, table full.
 - What callers pass: the evaluator (P3.1.3, P3.1.4) a `RuleMatch` with
@@ -119,6 +121,31 @@ builders), `object.rs` (the dedupe object per kind), `dedupe.rs` (the
 table). Tests: `src/alert/tests.rs` (pinned wire forms, each object kind,
 window edges, bounds, identity) and `tests/alert_flow.rs` (stamping out
 of order, a failed store, a full table).
+
+## Allowlists (`src/allowlist/`)
+
+Entries that exempt an alert by path, hash, lineage, user or rule, each
+optionally narrowed to one rule and with an optional expiry
+(ALLOWLISTS.md). Pure: the agent reads the store.
+
+- `Entry::parse(id, scope, value, rule, expires)`: validates the stored
+  parts as hostile input (`EntryError`): absolute normal paths, no `/`
+  and no directory of one component, lowercase SHA-256 hex, 2 to 4 lineage
+  paths, no superuser, printable rule ids, no `agent:` ids.
+- `Allowlist::new(entries)`: at most 4096, ordered by id.
+  `Allowlist::check(&Alert, now)` returns the lowest live matching entry;
+  `None` for `agent:` and `critical` alerts. An entry with expiry `E`
+  matches while `now < E`.
+- `Alerter::set_allowlist(Arc<Allowlist>)`: every match is built and
+  checked before dedupe, by the alert's wall time; a suppressed match
+  takes no dedupe entry. Response (P4.1.2) calls `check` itself.
+
+Files: `mod.rs` (limits, `Allowlist`), `entry.rs` (scopes, values,
+matching). Tests: `tests/allowlist.rs` (each scope at its bounds, near
+misses, the expiry instant, never-exempt alerts, the set) and
+`tests/allowlist_flow.rs` (the alerter: before dedupe, an entry added
+while an alert is open, expiry by event time, critical, health and
+known-bad alerts).
 
 ## IOC matching (`src/ioc/`)
 

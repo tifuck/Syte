@@ -21,6 +21,7 @@
 #![warn(missing_docs)]
 
 mod alerts;
+mod allowlists;
 mod error;
 mod migrate;
 mod open;
@@ -36,6 +37,10 @@ use rusqlite::Connection;
 pub use alerts::{
     ALERT_PAGE_MAX, Acknowledgement, AlertChange, AlertDetail, AlertQuery, AlertSeq, ChangeSeq,
     StoredAlert,
+};
+pub use allowlists::{
+    ALLOWLIST_ENTRIES_MAX, ALLOWLIST_REASON_MAX_BYTES, ALLOWLIST_RULE_MAX_BYTES, ALLOWLIST_SCOPES,
+    ALLOWLIST_VALUE_MAX_BYTES, AllowlistId, NewAllowlistEntry, StoredAllowlistEntry,
 };
 pub use error::{Error, Result};
 

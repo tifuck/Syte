@@ -114,8 +114,9 @@ rule (2.3).
   history, one review and one test per rule, and makes duplicate ids
   impossible within a directory.
 - In `rules.d`, rule and override documents live in files named
-  `*.rules.yaml`. Other files there belong to other formats (allowlists,
-  P3.2.3) and the rule parser does not read them.
+  `*.rules.yaml`. The rule parser reads no other file there. Allowlist
+  entries are not files: they live in the store ([ALLOWLISTS.md](ALLOWLISTS.md)
+  section 9).
 - In `rules.d` the loader reads regular files only, in byte order of
   their paths. Symlinks, directories inside `rules.d`, hidden files (name
   starting with `.`) and files without the expected suffix are skipped; a
@@ -214,7 +215,8 @@ error. Exactly one of `event`, `sequence` and `threshold` must be present.
 A rule cannot set its own mode: there is no `mode` key in a rule (9.3).
 There is no separate exceptions key either: conditions the author knows
 are benign are written into `match` with `none` (5.1); operator
-exceptions are allowlists (P3.2.3), which are data outside the rule.
+exceptions are allowlists ([ALLOWLISTS.md](ALLOWLISTS.md)), which are
+data outside the rule.
 
 ### 3.3 Event kinds
 
@@ -1099,8 +1101,10 @@ supplies the first three; the engine checks the rest at run time.
    (default `high`; lowered only by an override, 9.4).
 3. The category is eligible (`pua` and `anomaly` are not, by default;
    engine config).
-4. to 6. No allowlist entry matches, the target passes the
-   critical-process guard, and the action rate limit holds (P4.1.2).
+4. to 6. No allowlist entry matches ([ALLOWLISTS.md](ALLOWLISTS.md); a
+   match suppresses the alert before dedupe, so it never reaches
+   response), the target passes the critical-process guard, and the
+   action rate limit holds (P4.1.2).
 
 ADR-0006, no automatic kill in the built-in pack: `kill` in a rule from a
 pack source (packaged or updated) is a load error (R034). Only an operator
@@ -1196,7 +1200,7 @@ comment: change ticket 42
 - `mode: off` is the per-rule disable of DETECTION.md; 9.5 says how
   `ctl` writes it.
 - The pack manifest, pack versions and rollback are in
-  [PACKS.md](PACKS.md). Allowlists are P3.2.3.
+  [PACKS.md](PACKS.md). Allowlists: [ALLOWLISTS.md](ALLOWLISTS.md).
 
 ### 9.5 Enable and disable with `ctl`
 

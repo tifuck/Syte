@@ -1,0 +1,194 @@
+# Allowlists
+
+Status: v1 specification (P3.2.3). Code: `crates/engine/src/allowlist/`
+(model, validation, matching), `crates/store/src/allowlists.rs` (storage,
+expiry, audit). Earlier context: DETECTION.md (false-positive management),
+RESPONSE.md (condition 4), RULES.md 9.2.
+
+## 1. Overview
+
+An allowlist entry is an operator's statement that a known benign match
+must not raise an alert or trigger a response. It names one scope (path,
+hash, lineage, user or rule) with one value, may narrow itself to one rule,
+has an optional expiry, a required reason and the operator who added it.
+Every addition, removal and expiry is written to the action audit.
+
+Entries are an attacker's favourite target: one broad entry silences the
+agent. So every value is hostile input, bounded and validated; entries
+that would cover too much are refused; health alerts and `critical` alerts
+are never exempt; and a value the engine cannot validate never matches.
+
+## 2. Entry model
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | integer | yes | assigned by the store, never reused |
+| `scope` | enum | yes | `path`, `hash`, `lineage`, `user`, `rule` |
+| `value` | bytes | yes | what is allowed, encoded per scope (3) |
+| `rule` | rule id | no | only alerts of this rule; not with scope `rule` |
+| `expires` | wall time | no | the entry stops matching at this instant (6) |
+| `reason` | text | yes | why, as the operator wrote it, 1 to 512 bytes |
+| `added_by` | `User` | yes | who added it |
+| `added` | wall time | yes | when |
+
+The engine needs only `id`, `scope`, `value`, `rule` and `expires`
+(`allowlist::Entry`); the rest is for people and the audit.
+
+## 3. Scopes and value encoding
+
+The value has one byte form, used in the store's `value` column and by the
+engine; for every scope but `lineage` it is also the text an operator
+types.
+
+| Scope | Value | Valid when |
+|---|---|---|
+| `path` | an absolute path, exact bytes | starts with `/`; no NUL; no empty, `.` or `..` component; at most 4096 bytes; not `/` |
+| `path` (directory) | the same, ending with `/` | as above, and at least two components (`/opt/tool/`, not `/opt/`) |
+| `hash` | SHA-256 as 64 lowercase hex digits | exactly that; uppercase is refused, so one digest has one form |
+| `lineage` | 2 to 4 executable paths, oldest first, joined by one NUL byte | each element a valid exact `path` value (no directory form) |
+| `user` | a user id in its wire form (`1000`) | canonical decimal `UserId`; not the superuser (uid 0) |
+| `rule` | a rule id (`LNX-PERSIST-0004`, `LOCAL-X`, `ioc:<list>`, `fim:<entry>`) | 1 to 256 bytes of printable ASCII without space; not `agent:` |
+
+The `rule` field of an entry follows the `rule` scope's rules. Why one
+byte form: the store looks entries up and finds duplicates by exact bytes,
+so a value must have exactly one valid encoding.
+
+## 4. Matching
+
+The engine asks, for an alert candidate (the `alert.raise` payload the
+alerter built, RULES.md 8.1 and 8.2) and an instant `now`, whether a live
+entry suppresses it, and returns the first such entry by id
+(`Allowlist::check`). An entry matches when its value matches (table) and,
+if it names a `rule`, the alert's rule id is exactly that rule.
+
+| Scope | Matches when |
+|---|---|
+| `path` | the alert process's executable (`processes`' last entry, its snapshot's `exe`) matches; or the evidence has files, the file list is not truncated and every file's path matches |
+| `hash` | the evidence has files, the file list is not truncated and every file has a digest equal to the value |
+| `lineage` | the last n processes of `processes` (n the number of paths, the last one the alert's process) have exactly these executables, in this order |
+| `user` | `evidence.user.id` equals the value (the name is never compared) |
+| `rule` | the alert's rule id equals the value |
+
+Path rules: an exact value matches the same bytes; a directory value
+matches every longer path that starts with it. A path from the alert that
+is truncated, not absolute, or has an empty, `.` or `..` component never
+matches. A missing snapshot or executable never matches.
+
+How scopes combine: within an entry, the value and the optional `rule` must
+both match (AND). Across entries, any one live entry suppresses (OR).
+There is no entry that combines two value scopes; narrow a broad scope with
+`rule`, for example scope `path` `/opt/backup/run.sh` with rule
+`LNX-EXEC-0007`.
+
+"Every file" for `path` and `hash` is deliberate: an alert that cites an
+allowlisted file and another one is still about the other file.
+
+### 4.1 Never exempt
+
+- Health alerts: a rule id starting with `agent:` (RULES.md 8.5) is never
+  suppressed, whatever the entries, and an entry naming one (scope `rule`
+  or `rule` field) is refused. The agent's reports about itself (lost
+  events, skipped files) must not be silenced by data an attacker could
+  write.
+- Severity `critical`: never suppressed (an owner question, 11).
+- An entry the engine cannot validate (a damaged or tampered row) is left
+  out of the set and counted; it never matches.
+
+## 5. Where the check runs
+
+Before dedupe. The alerter builds the alert, checks it and only then
+admits it to the dedupe table:
+
+- A suppressed match creates no dedupe entry, takes no table slot and
+  updates no stored alert. So an entry added while an alert is open stops
+  its repeats at once (DETECTION.md, alert model), and a flood of
+  suppressed matches cannot fill the table.
+- The cost is one alert build per match, also for repeats that dedupe
+  would merge, plus a scan of at most 4096 entries. Matches are rule hits,
+  not raw events.
+- Response (P4.1.2) calls the same check on the alert it acts on
+  (RESPONSE.md condition 4). A suppressed match never reaches it.
+
+The outcome of a suppressed match is `AlertOutcome::Suppressed` with the
+entry's id; nothing is stored or sent. Counting suppressions per entry for
+`ctl` is the agent's job.
+
+## 6. Expiry
+
+- `now` is the wall time of the alert candidate (the triggering event's
+  `ts_wall`, or the scan time of a scan without an event): the check reads
+  no clock.
+- An entry with `expires = E` matches when `now < E`. At `now = E` it is
+  expired. An entry without `expires` never expires.
+- The store refuses an entry whose `expires` is not after its `added`.
+- The agent removes expired rows with `expire_allowlist_entries(now)`,
+  which deletes every row with `expires <= now` and writes one
+  `allowlist.expire` record each. Until then an expired row stays in the
+  store and the engine ignores it.
+
+## 7. Limits
+
+| Limit | Value | Reason |
+|---|---|---|
+| Entries | 4096 | the check scans them per match; far above any honest use |
+| Path value | 4096 bytes | `PATH_MAX_BYTES` |
+| Lineage | 2 to 4 paths | one path is the `path` scope; longer chains are fragile |
+| Value | 16387 bytes | 4 paths and 3 separators |
+| Rule id | 256 bytes | `NAME_MAX_BYTES` |
+| Reason | 1 to 512 bytes, no control character | prose, as RULES.md override `comment` |
+
+The store enforces the count, the byte bounds, the scope names, the
+reason and the expiry; the engine validates each value fully when it
+builds the set. Over the count, adding fails; a set built from more
+entries than the limit is refused whole.
+
+## 8. Storage and audit trail
+
+Table `allowlists` (`crates/store/SCHEMA.md`); migration 3 adds the
+nullable `rule_id` column. API: `add_allowlist_entry`,
+`list_allowlist_entries`, `remove_allowlist_entry`,
+`expire_allowlist_entries`. Every change writes one `action_audit` row in
+the same transaction:
+
+| `action` | `actor_kind` | When |
+|---|---|---|
+| `allowlist.add` | `operator` (`actor_user` set) | an entry is added |
+| `allowlist.remove` | `operator` (`actor_user` set) | an entry is removed |
+| `allowlist.expire` | `agent` | an expired entry is removed |
+
+`target` holds the whole entry as JSON (`id`, `scope`, `value`, `rule`,
+`expires`, `reason`, `added_by`, `added`), so the record survives the
+row. A duplicate (same scope, value and rule) is refused, naming the
+existing id. Removing an unknown id changes nothing and writes nothing.
+
+## 9. Relation to `rules.d` and packs
+
+- The store is the only source of allowlist entries in v1. `rules.d` holds
+  no allowlist documents: an entry needs a known author, a time and an
+  audit record, which a hand-edited file has not. `ctl allowlist` (P5.1.5)
+  asks the agent, which validates with the engine and writes the store.
+  RULES.md 2.3 and OVERVIEW.md mentioned allowlist files in `rules.d`;
+  that is superseded here (owner question, 11).
+- Packs never carry allowlist entries: an exemption is operator data, as
+  a mode is (RULES.md 9.3). A pack cannot silence its own or another
+  pack's detections.
+- After every change the agent rebuilds the engine's set from the store
+  and swaps it into the alerter (`Alerter::set_allowlist`).
+
+## 10. Points left by earlier tasks
+
+- Value encoding per scope (P1.4.5): section 3.
+- Store table and `rules.d` (P1.4.5): section 9.
+- Check before or after dedupe (P3.2.1): before, section 5.
+
+## 11. Open questions for the owner
+
+- Default expiry for `ctl allowlist add` (P5.1.5). The API allows none;
+  a default such as 30 days would make forgotten entries lapse.
+- May an entry suppress a `critical` alert? v1: no. A critical false
+  positive then needs a rule override (`mode: off`, which is broader) or
+  resurfaces at most once per dedupe window.
+- May an entry name the superuser? v1: no, a `user` entry for uid 0 would
+  exempt nearly everything an attacker with root does.
+- Allowlist files in `rules.d` for configuration management: v1 has none
+  (section 9).

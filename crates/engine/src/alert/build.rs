@@ -203,6 +203,10 @@ impl AgentAlert {
     }
 }
 
+/// The rule id prefix of the agent's health alerts: `agent:<name>`
+/// (RULES.md 8.5). Allowlists never exempt them.
+pub const AGENT_RULE_PREFIX: &str = "agent:";
+
 /// The rule id prefix of known-bad content alerts: `ioc:<list id>`.
 pub const IOC_RULE_PREFIX: &str = "ioc:";
 
