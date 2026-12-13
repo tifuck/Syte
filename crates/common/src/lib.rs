@@ -112,15 +112,26 @@
 //!   closes the connection or the agent sends `end`; it discards anything
 //!   else the client sends. One subscription per connection; a client opens
 //!   another connection for other requests.
-//! - Stream lines: `lost` says how many items were dropped for this client
-//!   because it read too slowly, and the stream goes on; `end` closes a
-//!   stream, with a reason (`complete`, `too_slow` when the agent dropped
-//!   the subscriber, `shutdown`).
+//! - Stream lines: `subscribed` ([`Subscribed`]) comes first, once the
+//!   subscription is live, and says from where (for events, the first event
+//!   id the stream may carry); `lost` says how many items were dropped for
+//!   this client because it read too slowly, and the stream goes on; `end`
+//!   closes a stream, with a reason (`complete`, `too_slow` when the agent
+//!   dropped the subscriber, `shutdown`). A refused subscription gets one
+//!   `error` line and no `subscribed`.
 //! - Errors: a request the agent cannot serve gets one `error` line with the
 //!   request's id and a stable [`ErrorCode`]; the connection stays usable.
-//!   [`RequestError::response`] builds it for lines that do not decode. A
-//!   line without a readable header is answered with `malformed` and no
-//!   `id`, and the agent closes the connection.
+//!   `unavailable` means this agent cannot serve the request (do not
+//!   retry), `busy` a transient limit (retry later), `internal` an
+//!   unexpected failure. [`RequestError::response`] builds the line for
+//!   lines that do not decode.
+//! - Lines without an `id` are [`ConnectionError`]s only: a line without a
+//!   readable header or id, or over the limit (`malformed`), and a
+//!   connection over the agent's limit (`busy`). The agent closes the
+//!   connection after one; a client that pipelined requests knows that
+//!   those not answered before it were not served.
+//! - [`SharedBody`] encodes one event or alert once for the lines of any
+//!   number of requests, each with its [`LineHead`].
 //!
 //! ## Roles
 //!
@@ -170,13 +181,13 @@ pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText,
 pub use config::{
     AbsPath, AgentConfig, CONFIG_PATH, Change, ClientBufferBytes, Config, ConfigError,
     ControlConfig, GroupName, KeyReload, LogLevel, NAME, PipelineConfig, QueueBytes, QueueCapacity,
-    RELOAD, Reload, ResponseConfig, RulesConfig, SECRET_VALUE, SocketPath, ValueError,
+    RELOAD, Reload, ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, ValueError,
 };
 pub use control::{
-    AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, Counter, Cursor,
-    End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter, Lost, PageSize,
-    Reply, Request, RequestError, RequestLine, RequestType, Response, ResponseLine, Role,
-    SensorStatus, Status, StatusParams,
+    AlertItem, AlertsGetParams, AlertsListParams, AlertsTailParams, Capability, ConnectionError,
+    Counter, Cursor, End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter,
+    LineHead, Lost, PageSize, Reply, Request, RequestError, RequestLine, RequestType, Response,
+    ResponseLine, Role, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};

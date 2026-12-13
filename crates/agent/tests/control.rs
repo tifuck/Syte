@@ -23,7 +23,7 @@ use antimalware_agent::daemon::{EXIT_STARTUP, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
 use antimalware_common::{
-    Decoded, EndReason, ErrorCode, LineSplitter, Response, ResponseLine, Status,
+    Decoded, EndReason, ErrorCode, LineSplitter, Response, ResponseLine, Status, Subscribed,
 };
 use rustix::process::Signal;
 use support::{Agent, LONG, TempDir, run, text};
@@ -82,6 +82,16 @@ fn error(line: &ResponseLine) -> (ErrorCode, String) {
     match &line.response {
         Response::Error(body) => (body.code.clone(), body.message.to_string()),
         other => panic!("not an error: {other:?}"),
+    }
+}
+
+/// Reads the first line of subscription `id`: its acknowledgement.
+fn acknowledged(raw: &mut Raw, id: u64) -> Subscribed {
+    let line = raw.response();
+    assert_eq!(line.id.map(|id| id.get()), Some(id));
+    match line.response {
+        Response::Subscribed(ack) => ack,
+        other => panic!("not an acknowledgement: {other:?}"),
     }
 }
 
@@ -300,7 +310,7 @@ fn alert_requests_get_the_not_yet_available_error() {
         assert_eq!(line.id.unwrap().get(), id);
         assert_eq!(
             error(&line),
-            (ErrorCode::Internal, ALERTS_UNAVAILABLE.to_owned())
+            (ErrorCode::Unavailable, ALERTS_UNAVAILABLE.to_owned())
         );
     }
     raw.send(request(4, "status", "{}").as_bytes());
@@ -355,11 +365,18 @@ fn connections_over_the_limit_are_told_and_closed() {
         raw.send(request(i as u64, "status", "{}").as_bytes());
         assert!(matches!(raw.response().response, Response::Status(_)));
     }
+    // Requests sent at once are not served: the refusal comes first, has
+    // no id and is retryable, and the connection ends.
     let mut extra = Raw::connect(&tmp.socket());
+    let _ = extra.stream.write_all(
+        [request(1, "status", "{}"), request(2, "status", "{}")]
+            .concat()
+            .as_bytes(),
+    );
     let line = extra.response();
     assert_eq!(line.id, None);
     let (code, message) = error(&line);
-    assert_eq!(code, ErrorCode::Internal);
+    assert_eq!(code, ErrorCode::Busy);
     assert!(message.contains("too many clients"), "{message}");
     assert_eq!(extra.line(), None);
     held.pop();
@@ -407,6 +424,7 @@ fn a_frozen_subscriber_never_stalls_the_pipeline() {
     );
     let mut frozen = Raw::connect(&tmp.socket());
     frozen.send(request(5, "events.tail", "{}").as_bytes());
+    acknowledged(&mut frozen, 5);
     let before = wait_status(&tmp.socket(), |s| counter(s, "control.events.lost") > 0);
     let after = wait_status(&tmp.socket(), |s| {
         counter(s, "queue.consumed") > counter(&before, "queue.consumed")
@@ -447,6 +465,7 @@ fn a_subscriber_full_for_too_long_is_ended_too_slow() {
     );
     let mut slow = Raw::connect(&tmp.socket());
     slow.send(request(6, "events.tail", "{}").as_bytes());
+    acknowledged(&mut slow, 6);
     let status = wait_status(&tmp.socket(), |s| {
         counter(s, "control.subscribers.too_slow") >= 1
     });
@@ -471,6 +490,7 @@ fn a_subscriber_gets_end_shutdown_on_sigterm() {
     let agent = start(&tmp, "", &[("ANTIMALWARE_TEST_SENSOR", "tick")]);
     let mut sub = Raw::connect(&tmp.socket());
     sub.send(request(3, "events.tail", "{}").as_bytes());
+    acknowledged(&mut sub, 3);
     assert!(matches!(sub.response().response, Response::Event(_)));
     agent.signal(Signal::TERM);
     let end = loop {
@@ -483,4 +503,103 @@ fn a_subscriber_gets_end_shutdown_on_sigterm() {
     assert_eq!(sub.line(), None);
     let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + LONG);
     assert_eq!(code, Some(0), "{lines:#?}");
+}
+
+#[test]
+fn every_line_of_a_request_has_its_id_and_connection_errors_none() {
+    let tmp = TempDir::new("ctl-ids");
+    let _agent = start(&tmp, "", &[]);
+    let mut raw = Raw::connect(&tmp.socket());
+    raw.send(
+        [
+            request(1, "status", "{}"),
+            request(2, "frobnicate", "{}"),
+            request(3, "alerts.list", "{}"),
+            "not json\n".to_owned(),
+            request(5, "status", "{}"),
+        ]
+        .concat()
+        .as_bytes(),
+    );
+    let first = raw.response();
+    assert_eq!(first.id.unwrap().get(), 1);
+    assert!(matches!(first.response, Response::Status(_)));
+    for (id, code) in [(2, ErrorCode::UnknownRequest), (3, ErrorCode::Unavailable)] {
+        let line = raw.response();
+        assert_eq!(line.id.unwrap().get(), id);
+        assert_eq!(error(&line).0, code);
+    }
+    let last = raw.response();
+    assert_eq!(last.id, None, "a connection error");
+    assert_eq!(error(&last).0, ErrorCode::Malformed);
+    assert_eq!(raw.line(), None, "closed; request 5 was not served");
+}
+
+/// Subscribes `rounds` times while the mock sensor runs and checks the
+/// acknowledgement's guarantee: no event before `next_event_id`, and
+/// without a filter and without `lost` the first event is exactly it.
+fn check_acknowledgements(sensor: &str, rounds: u64) -> u64 {
+    let tmp = TempDir::new(&format!("ctl-ack-{sensor}"));
+    let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_SENSOR", sensor)]);
+    let boot = status(&tmp.socket()).boot_id;
+    let mut exact = 0;
+    let mut last_next = 0;
+    for round in 0..rounds {
+        let filtered = round % 4 == 3;
+        let mut raw = Raw::connect(&tmp.socket());
+        let body = if filtered {
+            r#"{"kinds":["net.connect"]}"#
+        } else {
+            "{}"
+        };
+        let id = round + 10;
+        raw.send(request(id, "events.tail", body).as_bytes());
+        let ack = acknowledged(&mut raw, id);
+        assert_eq!(ack.boot_id, boot);
+        assert_eq!(ack.cursor, None);
+        let next = ack
+            .next_event_id
+            .expect("events.tail names its first id")
+            .get();
+        assert!(
+            next >= last_next,
+            "positions only grow: {next} < {last_next}"
+        );
+        last_next = next;
+        let line = raw.response();
+        assert_eq!(line.id.unwrap().get(), id);
+        match line.response {
+            Response::Event(event) => {
+                let got = event.event_id.get();
+                if filtered {
+                    assert!(got >= next, "round {round}: event {got} before {next}");
+                    assert_eq!(event.kind().as_str(), "net.connect");
+                } else {
+                    assert_eq!(got, next, "round {round}");
+                    exact += 1;
+                }
+                assert_eq!(event.boot_id, boot);
+            }
+            Response::Lost(_) => {}
+            other => panic!("round {round}: {other:?}"),
+        }
+    }
+    exact
+}
+
+#[test]
+fn every_subscription_starts_with_its_acknowledgement() {
+    let exact = check_acknowledgements("tick", 24);
+    assert_eq!(
+        exact, 18,
+        "every unfiltered round starts at the acknowledged id"
+    );
+}
+
+#[test]
+fn the_acknowledged_position_holds_under_a_flood() {
+    // Events stamped while the subscription attaches: the first one sent
+    // is still the acknowledged one, unless the buffer overflowed first.
+    let exact = check_acknowledgements("flood", 40);
+    assert!(exact > 0, "no round started with an event");
 }

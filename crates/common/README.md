@@ -62,15 +62,19 @@ What exists (P1.2.1 to P1.2.4):
   `LogLevel`. `RELOAD` says per key whether a change applies on reload
   or needs a restart; `Config::reloaded` and `Config::changes` compute a
   reload's result and its differences (secret values hidden). `NAME`
-  is the working name in one place; `CONFIG_PATH` the file. The module
+  is the working name in one place; `CONFIG_PATH` the file and
+  `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file
   must check.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
   (`status`, `events.tail`, `alerts.list`, `alerts.get`,
   `alerts.tail`), each with its `Role` and `Reply` from one table;
   `ResponseLine` and `Response` (results, `error` with an `ErrorCode`,
-  stream items, `lost`, `end`); `RequestError`, which turns a request
-  line that does not decode into the error to answer.
+  `subscribed` first on every subscription, stream items, `lost`,
+  `end`); `RequestError`, which turns a request line that does not
+  decode into the error to answer; `ConnectionError`, the only lines
+  without an id (`malformed`, `busy`); `LineHead` and `SharedBody`,
+  which encode one event or alert once for the lines of many requests.
 
 The crate docs (`cargo doc -p antimalware-common --no-deps`) give the exact
 wire form of each type.
@@ -83,5 +87,7 @@ process snapshot (P1.2.2); JSON lines with a schema version and the
 control-socket messages (P1.2.3); platform-neutral boundaries: sensor and
 response traits, provenance, neutral identity helpers (P1.2.4); the TOML
 configuration with defaults and validation (P1.4.1); the reload
-classification (P1.4.6); alert evidence for dedupe (P3.2.1).
+classification (P1.4.6); alert evidence for dedupe (P3.2.1); protocol
+additions from the first server: `unavailable` and `busy`, `subscribed`,
+connection errors, the socket path constant, shared encoding (P1.2.6).
 Design: docs/architecture/OVERVIEW.md

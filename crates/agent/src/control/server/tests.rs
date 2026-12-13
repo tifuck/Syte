@@ -265,7 +265,7 @@ fn alert_requests_are_not_available_yet() {
         let Response::Error(body) = &line.response else {
             panic!("{line:?}");
         };
-        assert_eq!(body.code, ErrorCode::Internal, "the type is known");
+        assert_eq!(body.code, ErrorCode::Unavailable, "the type is known");
         assert_eq!(body.message.as_str(), Some(ALERTS_UNAVAILABLE));
     }
     assert!(matches!(read_line(&mut r).response, Response::Status(_)));
@@ -338,6 +338,16 @@ fn a_subscription_takes_the_connection_over() {
     .concat();
     serve_input(&mut c, &w, &fx, input.as_bytes());
     assert!(matches!(read_line(&mut r).response, Response::Status(_)));
+    let ack = read_line(&mut r);
+    assert_eq!(ack.id, Some(RequestId::new(2)));
+    assert_eq!(
+        ack.response,
+        Response::Subscribed(Subscribed {
+            boot_id: fx.status.boot_id,
+            next_event_id: Some(antimalware_common::EventId::new(0)),
+            cursor: None,
+        })
+    );
     assert!(matches!(c.mode, Mode::Subscribed(_)));
     assert_eq!(fx.hub.subscribers(), 1);
 
@@ -869,6 +879,42 @@ fn the_busy_line_is_an_error_without_id() {
     assert_eq!(line.id, None);
     let bytes = line.encode().unwrap();
     let text = String::from_utf8(bytes).unwrap();
-    assert!(text.contains("\"code\":\"internal\""), "{text}");
+    assert!(text.contains("\"code\":\"busy\""), "{text}");
     assert!(text.contains("too many clients"), "{text}");
+}
+
+#[test]
+fn a_line_without_an_id_ends_the_connection_after_the_answers_before_it() {
+    let fx = Fixture::new();
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let input = [
+        request(1, "status", "{}"),
+        request(2, "frobnicate", "{}"),
+        "{\"v\":2,\"type\":\"status\",\"body\":{}}\n".to_owned(),
+        request(4, "status", "{}"),
+    ]
+    .concat();
+    (&w).write_all(input.as_bytes()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !c.done && Instant::now() < deadline {
+        c.service(PollFlags::IN, &fx.ctx(), Instant::now());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(c.done, "closed after the connection error");
+    drop(c);
+    let status = read_line(&mut r);
+    assert_eq!(status.id, Some(RequestId::new(1)));
+    assert!(matches!(status.response, Response::Status(_)));
+    let unknown = read_line(&mut r);
+    assert_eq!(unknown.id, Some(RequestId::new(2)));
+    assert_eq!(error_code(&unknown), ErrorCode::UnknownRequest);
+    let last = read_line(&mut r);
+    assert_eq!(last.id, None);
+    assert_eq!(error_code(&last), ErrorCode::Malformed);
+    let mut rest = String::new();
+    assert_eq!(
+        r.read_line(&mut rest).unwrap(),
+        0,
+        "request 4 not served: {rest}"
+    );
 }

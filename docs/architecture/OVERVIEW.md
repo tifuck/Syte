@@ -281,7 +281,9 @@ boundary; its crate docs have the details.
   the agent runs without the socket; a live socket means another agent,
   and this one refuses to start. The mode is set before `listen(2)`, so
   no connection is possible under a wider mode. The socket is removed on
-  a clean stop. (P1.4.4, `crates/agent/src/control/`.)
+  a clean stop. The default path is one constant (`SOCKET_PATH` in
+  `crates/common`), used by the agent's configuration and by `ctl`.
+  (P1.4.4, `crates/agent/src/control/`.)
 - Roles: the kernel records the peer's uid, gid and pid at `connect(2)`
   (`SO_PEERCRED`); the agent computes the role once per connection and
   checks it on every request against the request type's role, since the
@@ -297,8 +299,8 @@ boundary; its crate docs have the details.
 - JSON lines (types in `crates/common`, versioned with the event schema,
   ADR-0007): every line is `{"v":1,"id":"<request id>","type":"<name>",
   "body":{...}}`. The client picks the id; every line the agent sends for
-  a request carries it. Request lines are at most 64 KiB, agent lines at
-  most 1 MiB.
+  a request carries it. Only connection errors have no id (below).
+  Request lines are at most 64 KiB, agent lines at most 1 MiB.
 - Requests (MVP): `status` (agent version, schema version, host and boot
   id, uptime, per-sensor seen, filtered, sent and dropped counters,
   pipeline counters, capability probe results), `events.tail` (live
@@ -312,15 +314,33 @@ boundary; its crate docs have the details.
   stream (subscriptions); any request can instead get one `error` line
   with a stable code (`unknown_request`, `invalid_request`,
   `unsupported_version`, `permission_denied`, `not_found`,
-  `internal`, `malformed`). Requests on a connection are answered in
-  order, never interleaved; clients may pipeline. An unknown request type
-  gets `unknown_request` and the connection stays usable; a line with no
-  readable header gets `malformed` and the connection is closed.
-- A subscription takes its connection over (the last request on it). The
-  agent sends `lost` with a count when it dropped items for a slow
-  client, and `end` with a reason (`complete`, `too_slow`,
-  `shutdown`). After lost alerts, a client lists again from its last
-  cursor.
+  `unavailable`, `busy`, `internal`, `malformed`). `unavailable`: the
+  agent knows the request but cannot serve it in this build or state (a
+  client does not retry it on this agent); `busy`: a transient limit (a
+  client retries later); `internal`: an unexpected failure inside the
+  agent. Requests on a connection are answered in order, never
+  interleaved; clients may pipeline. An unknown request type gets
+  `unknown_request` and the connection stays usable.
+- Connection errors are the only lines without an id: `malformed` for a
+  line without a readable header or id, or over the limit, and `busy` for
+  a connection over the client limit (sent at accept, before any
+  request). The agent closes the connection after one. A client that
+  pipelined requests knows from the ids which were answered; none after
+  them was served. Timeouts and a shutdown of a connection that is not
+  subscribed close it without a line (P1.2.6).
+- A subscription takes its connection over (the last request on it). Its
+  first line is `subscribed`, sent once the stream is live, before any
+  item: the agent's boot id and, for `events.tail`, `next_event_id`:
+  every event from that id on that the filter selects is sent in id
+  order or counted in `lost`, and no earlier one is sent, so a client
+  knows exactly which events it may have missed around the subscription
+  (`alerts.tail` will carry the store position as `cursor`, P1.6.1). A
+  refused subscription gets an `error` line instead. The agent sends
+  `lost` with a count when it dropped items for a slow client, and `end`
+  with a reason (`complete`, `too_slow`, `shutdown`). After lost alerts,
+  a client lists again from its last cursor. Clients older than
+  `subscribed` skip it as an unknown line type; `ctl` also works with
+  agents that do not send it (P1.2.6).
 - Every request type declares its role in one table: read-only (admin
   group or root) or change (root). Requests are untrusted input: every
   field is bounded, request bodies reject unknown fields, agent lines
@@ -328,11 +348,11 @@ boundary; its crate docs have the details.
   and other clients escape control characters before printing it.
 - Limits (P1.4.4): at most 16 connections, 4 of them reserved for root,
   so the admin group cannot lock root out; a connection over the limit
-  gets one `internal` error line without an id ("too many clients") and
+  gets one `busy` error line without an id ("too many clients") and
   is closed. A request line unfinished after 10 s, a connection idle for
   60 s and answers unread for 10 s close the connection; at most 200
   requests per second per connection; answers beyond 64 KiB pause reading
-  of further requests. The alert requests answer `internal` ("not
+  of further requests. The alert requests answer `unavailable` ("not
   available yet") until the store is wired in (P1.6.1), which also maps
   the store's alert sequence to the opaque cursor.
 

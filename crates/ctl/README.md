@@ -14,7 +14,9 @@ antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
 
-`--socket` defaults to `/run/antimalware/ctl.sock`, the agent's default.
+`--socket` defaults to `/run/antimalware/ctl.sock`, the agent's default
+(`SOCKET_PATH` of `antimalware-common`, which the agent's configuration
+uses too).
 `ctl` does not read `agent.toml` (root-only, `0600`); give `--socket`
 when the agent uses another path.
 
@@ -39,8 +41,24 @@ with the running configuration (the journal lines of the reload do).
 - `events tail`: one line per event: wall time (UTC, milliseconds), kind,
   pid, process name and the main payload fields. For people; it may
   change. `--json` prints each event line exactly as the agent sent it,
-  which is the stable form. A `lost` line from the agent prints a notice
-  on stderr with the count; the stream goes on.
+  which is the stable form: event lines only, one per line, nothing else
+  on stdout. A `lost` line from the agent prints a notice on stderr with
+  the count; the stream goes on.
+- The subscription's acknowledgement (`subscribed`, the agent's first
+  line since P1.2.6) is read and not printed, also with `--json`, so the
+  first line a script reads is still the first event. `ctl` waits for it
+  as long as for a `status` answer (10 s). An agent older than this `ctl`
+  sends none: when the first line is an event, `lost` or `end`, `ctl`
+  takes it as the start of the stream; when nothing arrives in time it
+  says so on stderr and goes on waiting for events. A `subscribed` line
+  after the first line, or a known line that does not belong to a stream
+  (such as `status`) first, is a protocol error (exit 5); line types
+  `ctl` does not know are skipped.
+- `error` lines: `unavailable` (this agent cannot serve the request,
+  for example a feature not wired in yet) exits 1 with "this agent
+  cannot serve the request"; `busy` (a transient limit such as too many
+  clients, also sent without an id at connect time) exits 10; any other
+  code exits 1 with the code and message.
 - Every string from the agent (and through it from the monitored system)
   is escaped before printing: control characters and ESC as `\xNN`, C1,
   line-separator and bidi controls as `\u{NNNN}`, bytes that are not
@@ -62,6 +80,7 @@ with the running configuration (the journal lines of the reload do).
 | 7 | the agent ended the stream because `ctl` read too slowly |
 | 8 | `config check`: the agent would refuse the file (invalid or unsafe); the agent's message names file, line and key |
 | 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
+| 10 | the agent is busy (error code `busy`, for example too many clients): try again later |
 
 ## Layout
 

@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use antimalware_common::limits::KIND_FILTER_MAX;
-use antimalware_common::{ControlConfig, EventKind};
+use antimalware_common::{EventKind, SOCKET_PATH};
 
 /// What to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub struct Options {
 /// which is root-only (`0600`); a socket elsewhere is given with
 /// `--socket`.
 pub fn default_socket() -> PathBuf {
-    PathBuf::from(ControlConfig::default().socket_path.path().as_str())
+    PathBuf::from(SOCKET_PATH)
 }
 
 fn text(arg: &OsString) -> Result<&str, String> {
@@ -259,6 +259,18 @@ mod tests {
         assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["--version"]).unwrap().command, Command::Version);
+    }
+
+    #[test]
+    fn the_default_socket_is_the_agents_default() {
+        use antimalware_common::limits::SOCKET_PATH_MAX_BYTES;
+        use antimalware_common::{ControlConfig, SocketPath};
+
+        let agent = ControlConfig::default().socket_path;
+        assert_eq!(agent.path().as_str(), SOCKET_PATH);
+        assert_eq!(default_socket(), PathBuf::from(agent.path().as_str()));
+        assert!(SOCKET_PATH.len() <= SOCKET_PATH_MAX_BYTES);
+        assert_eq!(SocketPath::new(SOCKET_PATH).as_ref(), Ok(&agent));
     }
 
     #[test]

@@ -406,7 +406,8 @@ fn tail_into_a_closed_pipe_exits_quietly() {
 /// A fake agent: accepts one connection, reads the request line and
 /// answers with `reply` (nothing if empty), then holds the connection for
 /// `hold`.
-fn fake_agent(tmp: &TempDir, reply: &'static str, hold: Duration) -> PathBuf {
+fn fake_agent(tmp: &TempDir, reply: impl Into<String>, hold: Duration) -> PathBuf {
+    let reply = reply.into();
     let path = tmp.0.join("fake.sock");
     let listener = UnixListener::bind(&path).unwrap();
     thread::spawn(move || {
@@ -654,6 +655,7 @@ fn usage_and_help() {
         "  7  ",
         "  8  ",
         "  9  ",
+        "  10 ",
     ] {
         assert!(help.contains(needle), "{needle}");
     }
@@ -749,4 +751,241 @@ fn config_check_gives_the_agents_verdict_with_the_agent_stopped() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
+
+const BOOT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+
+/// An `event` line for request 1, as an agent sends it.
+fn sample_event_line(event_id: u64) -> String {
+    format!(
+        concat!(
+            r#"{{"v":1,"id":"1","type":"event","body":{{"event_id":"{}","#,
+            r#""boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","#,
+            r#""host_id":"01234567-89ab-cdef-0123-456789abcdef","#,
+            r#""ts_mono_ns":"100","ts_wall":"200","kind":"file.create","#,
+            r#""proc":{{"key":{{"pid":1,"start_ns":"1"}}}},"payload":{{"path":"/tmp/x"}}}}}}"#,
+            "\n"
+        ),
+        event_id
+    )
+}
+
+fn ack_line(next: u64) -> String {
+    format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"subscribed\",\"body\":{{\"boot_id\":\"{BOOT}\",\"next_event_id\":\"{next}\"}}}}\n"
+    )
+}
+
+const END_COMPLETE: &str =
+    "{\"v\":1,\"id\":\"1\",\"type\":\"end\",\"body\":{\"reason\":\"complete\"}}\n";
+
+#[test]
+fn tail_reads_the_acknowledgement_first_and_works_without_one() {
+    let event = sample_event_line(7);
+    let cases: [(&str, String, i32, &str, &str); 9] = [
+        // An agent with acknowledgements: --json prints the events only.
+        ("ack", [ack_line(7), event.clone(), END_COMPLETE.to_owned()].concat(), 0, &event, ""),
+        // An agent older than this ctl sends none: the first event is
+        // taken as the start of the stream.
+        ("no-ack", [event.clone(), END_COMPLETE.to_owned()].concat(), 0, &event, ""),
+        // A line type of a newer agent is skipped, wherever it comes.
+        (
+            "unknown-first",
+            [
+                "{\"v\":1,\"id\":\"1\",\"type\":\"progress\",\"body\":{}}\n".to_owned(),
+                ack_line(7),
+                event.clone(),
+                END_COMPLETE.to_owned(),
+            ]
+            .concat(),
+            0,
+            &event,
+            "",
+        ),
+        (
+            "wrong-first",
+            "{\"v\":1,\"id\":\"1\",\"type\":\"error\",\"body\":{\"code\":\"internal\",\"message\":\"m\"}}\n{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n".to_owned(),
+            1,
+            "",
+            "the agent answered internal: m",
+        ),
+        (
+            "status-first",
+            format!(
+                "{{\"v\":1,\"id\":\"1\",\"type\":\"status\",\"body\":{{\"agent_version\":\"0\",\"schema_version\":1,\"host_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"boot_id\":\"{BOOT}\",\"uptime_ns\":\"0\"}}}}\n"
+            ),
+            5,
+            "",
+            "unexpected `status` line from the agent",
+        ),
+        (
+            "ack-later",
+            [ack_line(7), event.clone(), ack_line(8)].concat(),
+            5,
+            &event,
+            "unexpected `subscribed` line from the agent",
+        ),
+        (
+            "unavailable",
+            "{\"v\":1,\"id\":\"1\",\"type\":\"error\",\"body\":{\"code\":\"unavailable\",\"message\":\"not yet\"}}\n".to_owned(),
+            1,
+            "",
+            "this agent cannot serve the request: not yet",
+        ),
+        (
+            "busy",
+            "{\"v\":1,\"id\":\"1\",\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"at a limit\"}}\n".to_owned(),
+            10,
+            "",
+            "the agent is busy, try again later: at a limit",
+        ),
+        // A connection-level error has no id: the request was not served.
+        (
+            "too-many",
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"too many clients\"}}\n".to_owned(),
+            10,
+            "",
+            "the agent is busy, try again later: too many clients",
+        ),
+    ];
+    for (label, reply, code, stdout, message) in cases {
+        let tmp = TempDir::new(&format!("ack-{label}"));
+        let path = fake_agent(&tmp, reply, Duration::ZERO);
+        let out = ctl(&path, &["events", "tail", "--json"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert_eq!(text(&out.stdout), stdout, "{label}");
+        if message.is_empty() {
+            assert_eq!(err, "", "{label}");
+        } else {
+            assert!(err.contains(message), "{label}: {err}");
+        }
+    }
+    // Text output: the acknowledgement prints nothing either.
+    let tmp = TempDir::new("ack-text");
+    let path = fake_agent(
+        &tmp,
+        [ack_line(7), event.clone(), END_COMPLETE.to_owned()].concat(),
+        Duration::ZERO,
+    );
+    let out = ctl(&path, &["events", "tail"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains(" file.create pid=1 "), "{stdout}");
+}
+
+#[test]
+fn connection_errors_without_an_id_have_their_exit_codes() {
+    for (label, reply, code, message) in [
+        (
+            "busy",
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"too many clients\"}}\n",
+            10,
+            "the agent is busy, try again later: too many clients",
+        ),
+        (
+            "malformed",
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"malformed\",\"message\":\"line too long\"}}\n",
+            1,
+            "the agent answered malformed: line too long",
+        ),
+        (
+            "older-agent",
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"internal\",\"message\":\"too many clients\"}}\n",
+            1,
+            "the agent answered internal: too many clients",
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("conn-{label}"));
+        let path = fake_agent(&tmp, reply, Duration::ZERO);
+        let out = ctl(&path, &["status"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert!(err.contains(message), "{label}: {err}");
+    }
+}
+
+/// A fake agent that reads the request, waits for `go`, then writes
+/// `reply` and holds the connection until the client closes it.
+fn fake_agent_on_cue(tmp: &TempDir, reply: String) -> (PathBuf, mpsc::Sender<()>) {
+    let path = tmp.0.join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (go, cue) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        if cue.recv_timeout(LONG).is_err() {
+            return;
+        }
+        let mut stream = stream;
+        let _ = stream.write_all(reply.as_bytes());
+        let mut rest = Vec::new();
+        let _ = reader.read_to_end(&mut rest);
+    });
+    (path, go)
+}
+
+#[test]
+fn tail_waits_past_a_missing_or_late_acknowledgement() {
+    let event = sample_event_line(3);
+    for (label, reply) in [
+        // A quiet agent older than this ctl: no acknowledgement, events later.
+        (
+            "quiet-old",
+            [event.clone(), END_COMPLETE.to_owned()].concat(),
+        ),
+        // A slow agent: the acknowledgement after the wait, still first.
+        (
+            "late-ack",
+            [ack_line(3), event.clone(), END_COMPLETE.to_owned()].concat(),
+        ),
+    ] {
+        let tmp = TempDir::new(label);
+        let (path, go) = fake_agent_on_cue(&tmp, reply);
+        let mut child = Command::new(CTL)
+            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "200")
+            .arg("--socket")
+            .arg(&path)
+            .args(["events", "tail", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stderr.lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let notice = lines.recv_timeout(LONG).unwrap_or_else(|e| {
+            let _ = child.kill();
+            panic!("{label}: no notice ({e})");
+        });
+        assert!(
+            notice.contains("did not acknowledge the subscription in time"),
+            "{label}: {notice}"
+        );
+        go.send(()).unwrap();
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        assert_eq!(wait_child(child), Some(0), "{label}");
+        assert_eq!(stdout, event, "{label}");
+        assert!(
+            lines.try_iter().next().is_none(),
+            "{label}: one notice only"
+        );
+    }
 }
