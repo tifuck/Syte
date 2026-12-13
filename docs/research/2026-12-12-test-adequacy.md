@@ -894,3 +894,97 @@ counters one at a time).
   `timeout.txt`, `unviable.txt`, `outcomes.json` and the failing test
   names per mutant) were kept in the worker's scratch area, not in the
   repository.
+
+## Update 2026-12-13: fail-fast tests (P1.5.5)
+
+The P1.5.4 runs recorded about 115 agent mutants as timeouts: a test
+waited until the mutation tool's 30 s limit instead of failing. Such a
+catch tells a developer nothing; in a plain `cargo test` the same bug
+hangs the suite without a message. This update gives every wait in the
+agent and ctl tests a deadline with a message, and measures the effect.
+
+### Method
+
+Same commands as P1.5.4, `-j 4`, `--timeout 30`, `TMPDIR` a short
+symlink to a scratch directory on disk, run from a snapshot of the tree
+(`git archive`) so edits in the worktree could not leak into a run:
+
+```sh
+cargo mutants -p antimalware-agent --cargo-arg=--package=antimalware-ctl \
+  --no-shuffle --timeout 30 -j 4 -o "$OUT/agent"
+cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
+  --no-shuffle --timeout 30 -j 4 -o "$OUT/ctl"
+```
+
+- Which test waited: a timed-out mutant's log ends inside one test
+  binary. libtest starts tests in name order, at most one per CPU (16
+  here), so the tests of that binary with no result line, in name order,
+  the first 16, were the ones running. A script compared them with
+  `--list` of the unmutated binaries.
+- After each pass the agents left running by killed test processes were
+  stopped (3 after the agent baseline, which ignored SIGTERM under their
+  mutant and needed SIGKILL) and the leftover `antimalware-*-it-*` and
+  `antimalware-agent-test-*` directories removed. No mutant log shows a
+  quota or space error.
+- The agent has 796 mutants now, not 824: the configuration reader moved
+  to `crates/trusted-files` in P1.4.9; ctl has 110 (`config check`).
+
+### Baseline
+
+Code as on `main` at the start of P1.5.5. Wall time: agent 1411 s, ctl
+144 s.
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout |
+| --- | --- | --- | --- | --- | --- |
+| control.rs | 2 | 0 | 0 | 1 | 1 |
+| control/access.rs | 63 | 56 | 1 | 4 | 2 |
+| control/server.rs | 206 | 127 | 17 | 28 | 34 |
+| control/socket.rs | 46 | 36 | 6 | 4 | 0 |
+| control/tap.rs | 86 | 72 | 0 | 13 | 1 |
+| daemon.rs | 34 | 18 | 3 | 5 | 8 |
+| identity.rs | 53 | 36 | 11 | 5 | 1 |
+| lib.rs | 3 | 0 | 3 | 0 | 0 |
+| logger.rs | 18 | 10 | 2 | 1 | 5 |
+| main.rs | 1 | 1 | 0 | 0 | 0 |
+| pipeline.rs | 19 | 8 | 2 | 8 | 1 |
+| queue.rs | 108 | 57 | 6 | 13 | 32 |
+| reload.rs | 22 | 14 | 0 | 8 | 0 |
+| runner.rs | 33 | 10 | 8 | 11 | 4 |
+| service/notify.rs | 24 | 17 | 0 | 3 | 4 |
+| service/watchdog.rs | 29 | 18 | 3 | 3 | 5 |
+| stage.rs | 18 | 10 | 3 | 4 | 1 |
+| test_hooks.rs | 31 | 8 | 5 | 4 | 14 |
+| agent | 796 | 498 | 70 | 115 | 113 |
+
+| Module | Mutants | Caught | Missed | Unviable | Timeout |
+| --- | --- | --- | --- | --- | --- |
+| args.rs | 18 | 11 | 2 | 5 | 0 |
+| conn.rs | 24 | 8 | 1 | 11 | 4 |
+| main.rs | 25 | 22 | 0 | 0 | 3 |
+| output.rs | 43 | 43 | 0 | 0 | 0 |
+| ctl | 110 | 84 | 3 | 16 | 7 |
+
+Where the 120 timeouts waited (binary of the hanging test): agent unit
+tests 79, `tests/control.rs` 29, `tests/daemon.rs` 5, ctl
+`tests/cli.rs` 5, `tests/reload.rs` 2. By construct:
+
+- Deadlines of 30 s or 60 s, at or above the tool's limit (class i):
+  `support::LONG` (60 s) for log lines, `status` polls, socket reads
+  and exits in the agent's integration tests and ctl's; 30 s loops,
+  `recv_timeout`, `wait_until` and socket timeouts in the unit tests.
+  Seven agent mutants were failed by an assertion, but only when such a
+  loop ended at 30 s, too late.
+- No deadline at all (class i and iii): `Command::output` and
+  `read_line` on a child's pipe in `tests/cli.rs` and
+  `tests/reload.rs` (a `ctl` that never exits or never prints),
+  `join` of threads, `recv` of a thread id, loops over response lines
+  that end only on an `end` line, and a test loop over all 2^32 group
+  ids (`membership_on_the_host_reads_the_system_files`), which a
+  membership check that is always true (`is_member` replaced with
+  `true`, the access-control mutant of the P1.5.4 spot run) turned
+  into a loop of hours.
+- Product code that loops or blocks inside the test thread (class ii):
+  queue evictions that free nothing (`pop_oldest` returning `None`,
+  the byte arithmetic of `make_room`), a `pop` that waits on an
+  empty queue, a write error retried as `EINTR`, a runner that joins a
+  hung sensor thread, the fill loop of `random_uuid`.
