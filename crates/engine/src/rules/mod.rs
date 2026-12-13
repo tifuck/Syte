@@ -55,7 +55,7 @@ pub use model::{
     Single, Source, Status, Step, StepRef, Target, TextMatch, TextOp, TextPattern, Threshold,
     Values,
 };
-pub use set::{PackStatus, RuleFile, RuleSet, load_rule_set};
+pub use set::{PackStatus, RuleFile, RuleSet, effective_mode, load_rule_set};
 
 /// The result of [`parse_file`]: the file's valid documents and every
 /// finding.

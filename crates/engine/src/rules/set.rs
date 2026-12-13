@@ -11,12 +11,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use antimalware_common::Mode;
+
 use crate::rules::diag::{Code, Diagnostic, Diagnostics, excerpt};
 use crate::rules::limits::{
     FINDINGS_PER_FILE_MAX, LITERAL_BYTES_TOTAL_MAX, LOADED_RULES_MAX, LOCAL_DOCUMENTS_MAX, Limit,
     PACK_RULES_MAX, REGEX_COMPILED_TOTAL_MAX_BYTES,
 };
-use crate::rules::model::{Document, Override, Rule, Source, Status};
+use crate::rules::model::{Document, Override, Rule, RuleId, Source, Status};
 use crate::rules::parse::{check_action, parse_documents};
 
 /// One rule file as read by the caller.
@@ -49,6 +51,7 @@ pub enum PackStatus {
 pub struct RuleSet {
     rules: Vec<Rule>,
     overrides: Vec<Override>,
+    override_index: HashMap<Box<str>, usize>,
     diagnostics: Vec<Diagnostic>,
     pack: PackStatus,
     skipped: Vec<Box<str>>,
@@ -67,6 +70,21 @@ impl RuleSet {
         &self.overrides
     }
 
+    /// The loaded override naming `id`, if any.
+    pub fn override_for(&self, id: &RuleId) -> Option<&Override> {
+        let index = *self.override_index.get(id.as_str())?;
+        self.overrides.get(index)
+    }
+
+    /// The effective mode of `rule` under the global mode `global`
+    /// (RULES.md 9.3): [`effective_mode`] with the mode of the override
+    /// naming the rule. A rule whose effective mode is `off` is not
+    /// evaluated and keeps no state.
+    pub fn effective_mode(&self, rule: &Rule, global: Mode) -> Mode {
+        let override_mode = self.override_for(rule.id()).and_then(Override::mode);
+        effective_mode(override_mode, rule.status(), global)
+    }
+
     /// Every finding of every file, in load order.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
@@ -81,6 +99,23 @@ impl RuleSet {
     /// of an error (each one is a health alert, 11.3).
     pub fn skipped_files(&self) -> &[Box<str>] {
         &self.skipped
+    }
+}
+
+/// The effective mode of a rule (RULES.md 9.3): `off` for a
+/// `deprecated` rule, else the override's mode if it names one, else
+/// `off` for `disabled`, the global mode capped at `audit` for
+/// `experimental`, and the global mode for `stable`.
+pub fn effective_mode(override_mode: Option<Mode>, status: Status, global: Mode) -> Mode {
+    match (status, override_mode) {
+        (Status::Deprecated, _) => Mode::Off,
+        (_, Some(mode)) => mode,
+        (Status::Disabled, None) => Mode::Off,
+        (Status::Experimental, None) => match global {
+            Mode::Protect => Mode::Audit,
+            other => other,
+        },
+        (Status::Stable, None) => global,
     }
 }
 
@@ -503,9 +538,16 @@ pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
         diagnostics.extend(diags.into_parts().0);
     }
 
+    let overrides: Vec<Override> = overrides.into_iter().map(|(o, _)| o).collect();
+    let override_index = overrides
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.rule_id().as_str().into(), index))
+        .collect();
     RuleSet {
         rules,
-        overrides: overrides.into_iter().map(|(o, _)| o).collect(),
+        overrides,
+        override_index,
         diagnostics,
         pack,
         skipped,
