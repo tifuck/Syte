@@ -1,13 +1,18 @@
 //! The bounded event queue between the sensor threads and the consumer
-//! thread: one queue for every sensor, holding at most `capacity` events.
+//! thread: one queue for every sensor, holding at most `capacity` events
+//! and at most `budget` bytes of their size estimates.
 //!
 //! # Structure
 //!
 //! One FIFO ring ([`VecDeque`]) per [`Priority`] class under one mutex,
-//! with one length bound shared by the four rings. Every event gets a
-//! sequence number when it is accepted. Both operations are O(1): taking
-//! the oldest event compares the heads of four rings, evicting takes the
-//! front of the lowest non-empty ring. Nothing scans the queue.
+//! with one length bound and one byte bound shared by the four rings.
+//! Every event gets a sequence number when it is accepted, and is charged
+//! its [`SensorEvent::size_estimate`], computed once before the lock is
+//! taken. Entries are boxed, so a ring slot is one pointer. Taking the
+//! oldest event compares the heads of four rings, evicting takes the front
+//! of the lowest non-empty ring: both O(1). A send that must make room for
+//! bytes may evict several events, one O(1) step each. Nothing scans the
+//! queue.
 //!
 //! # Order
 //!
@@ -29,18 +34,29 @@
 //!
 //! # Drop policy
 //!
-//! When the queue is full and an event of priority `p` arrives, let `q` be
-//! the lowest class that holds an event:
+//! An event fits when the queue holds fewer than `capacity` events and
+//! its size is at most the budget minus the bytes queued. When an event of
+//! priority `p` does not fit, let `q` be the lowest class that holds an
+//! event:
 //!
-//! - `q < p`: the oldest event of class `q` is evicted and the new event
-//!   is accepted.
+//! - `q < p`: the oldest event of class `q` is evicted.
 //! - `q == p` and `p` is not [`Priority::Alert`] (tie rule): the oldest
-//!   event of that class is evicted and the new event is accepted, so a
-//!   flood of one class keeps its newest events.
-//! - otherwise (`q > p`, or a queue full of alerts and another alert): the
-//!   new event is refused with [`SendError::Full`].
+//!   event of that class is evicted, so a flood of one class keeps its
+//!   newest events.
+//! - otherwise (`q > p`, or only alerts are left and another alert
+//!   arrives): the new event is refused with [`SendError::Full`].
 //!
-//! An [`Priority::Alert`] event is therefore never evicted.
+//! This repeats until the event fits; then it is accepted. For the count
+//! bound one eviction is always enough; for the byte bound several may be
+//! needed. Before evicting anything, the queue checks in O(1), from its
+//! per-class lengths and bytes, that evicting every event the rule allows
+//! would make room. If not, the event is refused and nothing is evicted:
+//! no event is given up for nothing. So an event larger than the whole
+//! budget is refused at once, and an event that needs the room of events
+//! it may not evict is refused with the queue untouched.
+//!
+//! An [`Priority::Alert`] event is therefore never evicted; alerts that
+//! fill either bound make the queue refuse further alerts.
 //!
 //! # Counters and attribution
 //!
@@ -50,9 +66,11 @@
 //! event carries the index of the sensor that emitted it, and the queue
 //! adds an eviction to that sensor's `evicted` counter. The queue's own
 //! counters (`accepted`, `refused`, `evicted`, `consumed`, the current and
-//! high-water length) are relaxed atomics, read without the lock by
-//! [`Queue::snapshot`]. They are statistics, not a consistent cut; once no
-//! thread sends or pops, `accepted == consumed + evicted + length`.
+//! high-water length, and the same in bytes, plus `bytes_full`: sends that
+//! found the byte budget exceeded) are relaxed atomics, read without the
+//! lock by [`Queue::snapshot`]. They are statistics, not a consistent cut;
+//! once no thread sends or pops, `accepted == consumed + evicted + length`
+//! and `bytes_accepted == bytes_consumed + bytes_evicted + bytes`.
 //!
 //! # Health
 //!
@@ -65,22 +83,35 @@
 //!
 //! # Memory
 //!
-//! The bound counts events, not bytes. A queued event is a ring slot (368
-//! bytes: a 352-byte [`SensorEvent`] plus sequence number and sensor index,
-//! measured on x86-64) and the heap its payload holds. Typical events are
-//! about 1 KiB in all, so the default capacity (16384) holds about 16 MiB, a
-//! tenth of the 150 MB budget (PLAN.md section 8).
+//! What the queue holds is bounded by both keys:
 //!
-//! Worst cases: rings grow on demand, doubling, and a ring that empties
-//! shrinks back to [`SHRINK_ABOVE`] slots; a ring that never empties keeps
-//! its largest size. Slots alone are then at most four rings of
-//! `capacity` (rounded up to a power of two) slots: 23 MiB at the default,
-//! 368 MiB at the maximum (262144). The payload heap is at most capacity
-//! times the largest event the common limits allow: an exec event with a
-//! full command line (8 KiB), environment values and paths (4 KiB each)
-//! holds tens of KiB, so a queue full of maximal events exceeds the budget
-//! even at the default. A byte bound needs a size estimate per event from
-//! `crates/common` (left open).
+//! - Event bytes: at most `budget` bytes of size estimates
+//!   (`pipeline.queue_bytes`, default 24 MiB, at most 256 MiB). The
+//!   estimate includes the event's inline size, which lives in its boxed
+//!   entry. It counts a shared process snapshot in full per event, so under
+//!   normal load a typical event is estimated at 0.7 to 1.2 KiB and the
+//!   count bound binds first (16384 such events take 11 to 20 MiB).
+//! - Entry headers (sequence number, sensor index, size: 24 bytes per
+//!   queued event), not estimated: 384 KiB at the default capacity, 6 MiB at
+//!   the maximum (262144).
+//! - Ring slots: one pointer each. A ring grows by doubling only when full,
+//!   and its length is at most `capacity`, so it has fewer than
+//!   `2 * capacity` slots; a ring that empties shrinks back to
+//!   [`SHRINK_ABOVE`] slots. At most 64 bytes per event of capacity: 1 MiB
+//!   at the default, 16 MiB at the maximum.
+//! - Allocator overhead, not in the estimate. Measured (release build,
+//!   glibc, four senders, consumer stalled, default keys): a flood of
+//!   maximal exec events (38 KiB estimate each) grew the process by 1.25
+//!   times the budget (30 MiB); a flood of events of 256 one-byte
+//!   arguments, the worst shape, by 2.1 times (50 MiB).
+//!
+//! At the defaults the queue's worst case is therefore about 52 MiB (24
+//! MiB times 2.1, plus 1.4 MiB of headers and slots), a third of the 150 MB
+//! budget (PLAN.md section 8), and about 32 MiB for floods of large events.
+//! Before the byte bound the same maximal-event flood took 602 MiB. At the
+//! maximum of both keys the worst case is about 560 MiB (256 MiB times
+//! 2.1, plus 22 MiB): beyond the typical budget, which an operator who
+//! raises both keys chooses.
 
 use std::collections::VecDeque;
 use std::fmt;
