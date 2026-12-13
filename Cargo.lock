@@ -17,9 +17,11 @@ version = "0.0.0"
 dependencies = [
  "antimalware-agent",
  "antimalware-common",
+ "antimalware-engine",
  "antimalware-trusted-files",
  "log",
  "rustix",
+ "sha2",
  "signal-hook",
 ]
 
