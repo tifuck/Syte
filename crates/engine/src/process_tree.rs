@@ -433,7 +433,9 @@ impl ProcessTree {
             {
                 at = Some(bound.min(snapshot));
             }
-            current = self.by_id(parent).filter(|p| at.is_none_or(|t| p.known_by(t)));
+            current = self
+                .by_id(parent)
+                .filter(|p| at.is_none_or(|t| p.known_by(t)));
             current
         })
     }

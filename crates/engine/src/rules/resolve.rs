@@ -123,7 +123,10 @@ impl<'a> EventFields<'a> {
             | F::TargetEuid
             | F::TargetTty
             | F::TargetArgs
-            | F::TargetCmdline => (self.target().and_then(|key| self.tree.get_at(key, at)), None),
+            | F::TargetCmdline => (
+                self.target().and_then(|key| self.tree.get_at(key, at)),
+                None,
+            ),
             _ => (None, None),
         };
         std::iter::once(first)
@@ -166,7 +169,11 @@ impl<'a> EventFields<'a> {
         let snapshot = actor.and_then(|p| p.snapshot.as_deref());
         let exec = || match &self.event.payload {
             P::ProcessExec(image) => Some(image),
-            _ => self.tree.get_at(actor?.key, self.event.ts_mono_ns)?.exec.as_ref(),
+            _ => self
+                .tree
+                .get_at(actor?.key, self.event.ts_mono_ns)?
+                .exec
+                .as_ref(),
         };
         let relative = record.and_then(|p| p.snapshot.as_deref());
         let image = record.and_then(|p| p.exec.as_ref());
@@ -308,9 +315,11 @@ impl<'a> EventFields<'a> {
             F::AuthTty => text(auth()?.tty.as_ref()?),
 
             F::KernelModuleName => text(&payload!(KernelModuleLoad | KernelModuleUnload).name),
-            F::KernelModulePath => {
-                text(payload!(KernelModuleLoad | KernelModuleUnload).path.as_ref()?)
-            }
+            F::KernelModulePath => text(
+                payload!(KernelModuleLoad | KernelModuleUnload)
+                    .path
+                    .as_ref()?,
+            ),
             F::KernelModuleId => V::FileId(payload!(KernelModuleLoad | KernelModuleUnload).id?),
             F::KernelBpfProgType => text(payload!(KernelBpfLoad).prog_type.as_ref()?),
             F::KernelBpfName => text(payload!(KernelBpfLoad).name.as_ref()?),

@@ -116,10 +116,16 @@ fn argv_keeps_boundaries_and_distinguishes_cut_arguments_from_a_cut_list() {
 fn snapshot_and_exec_payload_win_over_a_newer_tree_image() {
     let mut tree = ProcessTree::new(4, 64 * 1024);
     let mut newer = event(2, 7, P::ProcessExec(image("latest")));
-    newer.proc = Some(ProcessRef::with_snapshot(key(7), Arc::new(snapshot("new", None))));
+    newer.proc = Some(ProcessRef::with_snapshot(
+        key(7),
+        Arc::new(snapshot("new", None)),
+    ));
     tree.observe(&newer);
     let mut delayed = event(1, 7, P::ProcessExec(image("original")));
-    delayed.proc = Some(ProcessRef::with_snapshot(key(7), Arc::new(snapshot("old", None))));
+    delayed.proc = Some(ProcessRef::with_snapshot(
+        key(7),
+        Arc::new(snapshot("old", None)),
+    ));
     tree.observe(&delayed);
     let fields = EventFields::new(&delayed, &tree).unwrap();
     assert_eq!(one(fields, F::ProcessName), bytes(b"old", false));
@@ -296,7 +302,10 @@ fn snapshot_parent_walk_stops_at_pid_one_or_the_depth_cap() {
         assert!(chain.len() <= ALERT_PROCESSES_MAX);
         assert_eq!(chain.len(), usize::try_from(pid - last).unwrap());
         assert_eq!(chain.last(), Some(&Some(V::Int(last.into()))));
-        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(pid - 1))));
+        assert_eq!(
+            one(fields, F::ProcessParentKey),
+            Some(V::ProcKey(key(pid - 1)))
+        );
     }
 }
 
@@ -328,7 +337,10 @@ fn target_key_and_pid_need_no_record_but_the_image_needs_the_full_key() {
     assert_eq!(one(fields, F::TargetCmdline), bytes(b"current", false));
     assert_eq!(one(fields, F::FileMode), None);
     let fork = event(3, 8, P::ProcessFork(Fork { child: target }));
-    assert_eq!(one(EventFields::new(&fork, &tree).unwrap(), F::TargetKey), None);
+    assert_eq!(
+        one(EventFields::new(&fork, &tree).unwrap(), F::TargetKey),
+        None
+    );
 }
 
 fn creds(id: u32) -> Credentials {
@@ -419,16 +431,34 @@ fn addresses_and_open_enums_use_the_same_types_as_literals() {
     assert_eq!(one(fields, F::NetRemotePort), None);
     let connect = event(1, 2, P::NetConnect(conn.clone()));
     let fields = EventFields::new(&connect, &tree).unwrap();
-    assert_eq!(one(fields, F::NetDirection), Some(V::Enum(E::Direction(Direction::Inbound))));
-    assert_eq!(one(fields, F::NetRemoteIp), Some(V::Ip([192, 0, 2, 1].into())));
+    assert_eq!(
+        one(fields, F::NetDirection),
+        Some(V::Enum(E::Direction(Direction::Inbound)))
+    );
+    assert_eq!(
+        one(fields, F::NetRemoteIp),
+        Some(V::Ip([192, 0, 2, 1].into()))
+    );
     assert_eq!(one(fields, F::NetRemotePort), Some(V::Int(65535)));
 
     let net = event(1, 2, P::NetAccept(conn));
     let fields = EventFields::new(&net, &tree).unwrap();
-    assert_eq!(one(fields, F::EventKind), Some(V::Enum(E::Kind(EventKind::NetAccept))));
-    assert_eq!(one(fields, F::NetProtocol), Some(V::Enum(E::Protocol(protocol))));
-    assert_eq!(one(fields, F::NetLocalIp), Some(V::Ip("fe80::1".parse().unwrap())));
-    assert_eq!(one(fields, F::NetRemoteIp), Some(V::Ip([192, 0, 2, 1].into())));
+    assert_eq!(
+        one(fields, F::EventKind),
+        Some(V::Enum(E::Kind(EventKind::NetAccept)))
+    );
+    assert_eq!(
+        one(fields, F::NetProtocol),
+        Some(V::Enum(E::Protocol(protocol)))
+    );
+    assert_eq!(
+        one(fields, F::NetLocalIp),
+        Some(V::Ip("fe80::1".parse().unwrap()))
+    );
+    assert_eq!(
+        one(fields, F::NetRemoteIp),
+        Some(V::Ip([192, 0, 2, 1].into()))
+    );
     assert_eq!(one(fields, F::NetRemotePort), Some(V::Int(65535)));
 
     let service = AuthService::from_name("cron").unwrap();
@@ -455,10 +485,16 @@ fn addresses_and_open_enums_use_the_same_types_as_literals() {
     let fields = EventFields::new(&login, &tree).unwrap();
     assert_eq!(one(fields, F::AuthTargetUserId), None);
     assert_eq!(one(fields, F::AuthTargetUserName), None);
-    assert_eq!(one(fields, F::AuthService), Some(V::Enum(E::Service(service))));
+    assert_eq!(
+        one(fields, F::AuthService),
+        Some(V::Enum(E::Service(service)))
+    );
     assert_eq!(one(fields, F::AuthUserName), bytes(b"u\xff", false));
     assert_eq!(one(fields, F::AuthUserId), None);
-    assert_eq!(one(fields, F::AuthSource), Some(V::Ip([192, 0, 2, 1].into())));
+    assert_eq!(
+        one(fields, F::AuthSource),
+        Some(V::Ip([192, 0, 2, 1].into()))
+    );
 }
 
 #[test]
@@ -473,7 +509,10 @@ fn false_and_empty_values_are_present_but_other_namespaces_are_absent() {
     let fields = EventFields::new(&net, &tree).unwrap();
     assert_eq!(one(fields, F::NetPromiscEnabled), Some(V::Bool(false)));
     for &field in F::ALL {
-        if !matches!(field, F::EventKind | F::NetPromiscInterface | F::NetPromiscEnabled) {
+        if !matches!(
+            field,
+            F::EventKind | F::NetPromiscInterface | F::NetPromiscEnabled
+        ) {
             assert_eq!(one(fields, field), None, "{}", field.name());
         }
     }
@@ -496,8 +535,14 @@ fn false_and_empty_values_are_present_but_other_namespaces_are_absent() {
     };
     let load = event(3, 2, P::KernelBpfLoad(bpf));
     let fields = EventFields::new(&load, &tree).unwrap();
-    assert_eq!(one(fields, F::KernelBpfProgType), bytes(b"tracepoint", false));
+    assert_eq!(
+        one(fields, F::KernelBpfProgType),
+        bytes(b"tracepoint", false)
+    );
     assert_eq!(one(fields, F::KernelBpfName), None);
-    assert_eq!(one(fields, F::KernelBpfProgId), Some(V::Int(u32::MAX.into())));
+    assert_eq!(
+        one(fields, F::KernelBpfProgId),
+        Some(V::Int(u32::MAX.into()))
+    );
     assert_eq!(one(fields, F::KernelMountTarget), None);
 }
