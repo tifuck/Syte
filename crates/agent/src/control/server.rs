@@ -30,9 +30,14 @@
 //!   `alerts.list` asks for [`LIST_CHUNK_ROWS`] alerts at a time and asks
 //!   for the next chunk only once the last one is written and the
 //!   connection's buffer is below [`OUT_SOFT_MAX_BYTES`]; each chunk must
-//!   advance the change position or the answer ends with `internal`.
-//!   `alerts.ack` names the operator from the peer credentials and the
-//!   time from the agent's clock, never from the request. `alerts.tail`
+//!   advance the change position or the answer ends with `internal`. A
+//!   later chunk refused as `busy` is asked again after [`CHUNK_RETRY`]
+//!   (a loop deadline), with nothing written meanwhile, until
+//!   `Limits::store_timeout` after the first refusal. A peer gone
+//!   (`POLLHUP`) while its alert request waits closes the connection.
+//!   `alerts.ack` names the operator by the uid of the peer credentials
+//!   (no user database lookup in the loop) and the time from the agent's
+//!   clock, never from the request, and is never asked again. `alerts.tail`
 //!   gets `unavailable` until P1.6.3 ([`ALERTS_UNAVAILABLE`]).
 //! - Lines without an id are [`ConnectionError`]s only: `malformed` for a
 //!   line without a readable header or id, `busy` for a connection over
@@ -47,7 +52,6 @@ use std::fmt;
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -283,8 +287,18 @@ struct AlertOp {
     /// When `pending` was asked for: it expires [`Limits::store_timeout`]
     /// later. Writing to the client does not count.
     asked: Instant,
+    /// A later `alerts.list` chunk was refused as `busy` at this time:
+    /// the list waits (nothing for it is written meanwhile) and asks
+    /// again at `retry_at`, until [`Limits::store_timeout`] after this.
+    busy_since: Option<Instant>,
+    /// When to ask again for the refused chunk.
+    retry_at: Option<Instant>,
     work: AlertWork,
 }
+
+/// How long a list whose next chunk was refused as `busy` waits before it
+/// asks again: a deadline of the loop, not a spin.
+pub const CHUNK_RETRY: Duration = Duration::from_millis(25);
 
 enum AlertWork {
     List(ListOp),
@@ -408,7 +422,9 @@ impl Client {
                 self.lines_pending && self.out_bytes < OUT_SOFT_MAX_BYTES && !self.rate_paused(now)
             }
             Mode::Subscribed(_) => self.more_stream && self.out.is_empty(),
-            Mode::Alerts(op) => op.pending.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES,
+            Mode::Alerts(op) => {
+                op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
+            }
             Mode::Closing => false,
         }
     }
@@ -447,7 +463,8 @@ impl Client {
                 .map(|since| since + limits.too_slow_after),
             Mode::Alerts(op) => {
                 let store = op.pending.as_ref().map(|_| op.asked + limits.store_timeout);
-                [writing, store].into_iter().flatten().min()
+                let busy = op.busy_since.map(|since| since + limits.store_timeout);
+                [writing, store, op.retry_at, busy].into_iter().flatten().min()
             }
             Mode::Closing => writing,
         }
@@ -455,6 +472,15 @@ impl Client {
 
     fn service(&mut self, revents: PollFlags, ctx: &Ctx<'_>, now: Instant) {
         if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
+            self.done = true;
+            return;
+        }
+        // POLLHUP on a unix stream: the peer can neither send nor read any
+        // more (a half-close by the peer is EOF on read, not POLLHUP). An
+        // alert answer can no longer be delivered, and POLLHUP is reported
+        // without being asked for, so waiting on would make the loop spin:
+        // close, which drops the `Pending`.
+        if revents.contains(PollFlags::HUP) && matches!(self.mode, Mode::Alerts(_)) {
             self.done = true;
             return;
         }
@@ -752,7 +778,10 @@ impl Client {
             Mode::Alerts(op) => {
                 let id = op.id;
                 let ack = matches!(op.work, AlertWork::Ack);
-                let expired = op.pending.is_some() && now >= op.asked + limits.store_timeout;
+                let expired = (op.pending.is_some() && now >= op.asked + limits.store_timeout)
+                    || op
+                        .busy_since
+                        .is_some_and(|since| now >= since + limits.store_timeout);
                 if write_stalled {
                     self.time_out(ctx, "answers not read");
                 } else if expired {
@@ -777,6 +806,24 @@ impl Client {
             self.peer.pid
         );
         self.done = true;
+    }
+
+    /// At shutdown: a subscriber gets what is buffered and `end` with
+    /// reason `shutdown`, an alert answer is cut short with the same `end`
+    /// after its lines so far (its `Pending` is dropped); then the
+    /// connection only writes.
+    fn shut_down(&mut self, hub: &Hub, now: Instant) {
+        match std::mem::replace(&mut self.mode, Mode::Closing) {
+            Mode::Subscribed(sub) => {
+                for item in hub.take_all(&sub) {
+                    self.push_item(&sub, item, now);
+                }
+                self.respond(&end_line(sub.id(), EndReason::Shutdown), now);
+            }
+            Mode::Alerts(op) => self.respond(&end_line(op.id, EndReason::Shutdown), now),
+            Mode::Requests | Mode::Closing => {}
+        }
+        self.lines_pending = false;
     }
 
     /// Frees what the connection holds in the hub.
@@ -814,6 +861,8 @@ impl Client {
                     id,
                     pending: Some(pending),
                     asked: now,
+                    busy_since: None,
+                    retry_at: None,
                     work,
                 }));
             }
@@ -955,6 +1004,10 @@ impl Client {
     /// One step of `op`; `None` once its last line is buffered.
     fn advance(&mut self, mut op: Box<AlertOp>, ctx: &Ctx<'_>, now: Instant) -> Option<Box<AlertOp>> {
         let id = op.id;
+        if op.retry_at.is_some_and(|at| now < at) {
+            return Some(op);
+        }
+        op.retry_at = None;
         if let Some(pending) = op.pending.take() {
             let Some(answer) = pending.try_take() else {
                 op.pending = Some(pending);
@@ -1018,6 +1071,16 @@ impl Client {
                     Ok(pending) => {
                         op.pending = Some(pending);
                         op.asked = now;
+                        op.busy_since = None;
+                        Some(op)
+                    }
+                    // Lines were sent already: wait for room instead of
+                    // ending a partial list; `check` ends it with `busy`
+                    // if the room does not come in time. Only lists:
+                    // nothing is written meanwhile and nothing repeats.
+                    Err(Refused::Busy) => {
+                        op.busy_since.get_or_insert(now);
+                        op.retry_at = Some(now + CHUNK_RETRY);
                         Some(op)
                     }
                     Err(refused) => {
@@ -1165,17 +1228,13 @@ fn audit(record: &AlertAuditRecord) -> Option<AlertAudit> {
     })
 }
 
-/// The operator of an acknowledgement: the peer's uid from its
-/// credentials and its name from `/etc/passwd`, when listed there.
+/// The operator of an acknowledgement: the peer's uid from the kernel's
+/// credentials of the connection, nothing from the request. No name: the
+/// poll loop does not read the user database for it.
 fn operator(peer: &Peer) -> User {
-    let passwd = access::read_db(Path::new(access::PASSWD_FILE)).ok();
-    let name = passwd
-        .as_deref()
-        .and_then(|db| access::user_by_uid(db, peer.uid))
-        .map(|(name, _)| NameText::from_bytes(name));
     User {
         id: Some(UserId::from_uid(peer.uid)),
-        name,
+        name: None,
     }
 }
 
@@ -1437,18 +1496,7 @@ impl Server {
         }
         let now = Instant::now();
         for client in &mut self.clients {
-            match std::mem::replace(&mut client.mode, Mode::Closing) {
-                Mode::Subscribed(sub) => {
-                    for item in self.hub.take_all(&sub) {
-                        client.push_item(&sub, item, now);
-                    }
-                    client.respond(&end_line(sub.id(), EndReason::Shutdown), now);
-                }
-                // The answer is cut short; its `Pending` goes with `op`.
-                Mode::Alerts(op) => client.respond(&end_line(op.id, EndReason::Shutdown), now),
-                Mode::Requests | Mode::Closing => {}
-            }
-            client.lines_pending = false;
+            client.shut_down(&self.hub, now);
         }
         loop {
             for client in &mut self.clients {

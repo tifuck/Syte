@@ -337,13 +337,19 @@ boundary; its crate docs have the details.
   written and the connection's buffer is below its soft limit; a full
   chunk that does not advance the change position ends the answer with
   `internal`. Errors: `unavailable` when the store did not open or has
-  stopped, `busy` when the `alerts` queue is full, `not_found` for an
+  stopped, `busy` when the `alerts` queue is full (a later chunk of a
+  list already under way waits instead, asking again every 25 ms and
+  writing nothing meanwhile, within the same `store_timeout`; an
+  acknowledgement is never asked again), `not_found` for an
   unknown alert, `invalid_request` for a cursor this agent did not make,
   `internal` for a store failure. Each answer of the `alerts` thread is
   awaited at most `store_timeout` (5 s; time spent writing to a slow
   client does not count); then the request gets `busy` after the lines
   already sent, for an acknowledgement saying its outcome is unknown,
-  and the connection is closed. Nothing is retried.
+  and the connection is closed. A connection whose peer is gone
+  (`POLLHUP`) while it waits is closed at once and its answer place
+  given back; a peer that only shut down its sending side still gets
+  the answer.
 - Answers: one result line, or item lines then `end` (lists), or a
   stream (subscriptions); any request can instead get one `error` line
   with a stable code (`unknown_request`, `invalid_request`,

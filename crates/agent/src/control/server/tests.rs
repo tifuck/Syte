@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader};
+use std::net::Shutdown;
 use std::time::Instant;
 
 use antimalware_common::limits::STATUS_COUNTERS_MAX;
@@ -595,6 +596,162 @@ fn a_store_answer_not_taken_in_time_ends_the_request_and_frees_its_read() {
         started(&mut c, &request(1, "alerts.list", "{}"));
         waiting.push((c, w, reader));
     }
+}
+
+/// Starts `line` on `c` without a step: the request is queued and its
+/// answer is not taken.
+fn start_only(c: &mut Client, fx: &Fixture, line: &str) {
+    c.handle(
+        RequestLine::decode(line.trim_end().as_bytes()),
+        &fx.ctx(),
+        Instant::now(),
+    );
+}
+
+/// Takes the answer `c` waits for (at most [`WAIT`]) and applies it
+/// without writing; returns the request, out of `c`.
+fn first_chunk(c: &mut Client) -> Box<AlertOp> {
+    let Mode::Alerts(mut op) = std::mem::replace(&mut c.mode, Mode::Requests) else {
+        panic!("not waiting for the store");
+    };
+    let deadline = Instant::now() + WAIT;
+    let answer = loop {
+        if let Some(answer) = op.pending.as_ref().unwrap().try_take() {
+            break answer.unwrap();
+        }
+        assert!(Instant::now() < deadline, "no store answer within {WAIT:?}");
+        thread::yield_now();
+    };
+    op.pending = None;
+    assert!(c.take_answer(&mut op, answer, Instant::now()));
+    op
+}
+
+/// [`READS_MAX`] connections waiting for the store: no read place left.
+fn occupy_reads(fx: &Fixture) -> Vec<(Client, UnixStream, BufReader<UnixStream>)> {
+    (0..READS_MAX)
+        .map(|_| {
+            let (mut c, w, r) = pair_with_writer(Access::Full);
+            start_only(&mut c, fx, &request(1, "alerts.list", "{}"));
+            assert!(matches!(c.mode, Mode::Alerts(_)));
+            (c, w, r)
+        })
+        .collect()
+}
+
+#[test]
+fn a_list_whose_next_chunk_is_busy_waits_and_resumes_without_repeats() {
+    let (fx, keys) = Fixture::with_store("server-chunk-busy", 6);
+    let (mut a, w, mut r) = pair_with_writer(Access::Full);
+    start_only(&mut a, &fx, &request(1, "alerts.list", r#"{"limit":6}"#));
+    let op = first_chunk(&mut a);
+    let others = occupy_reads(&fx);
+    let t = Instant::now();
+    a.mode = Mode::Alerts(op);
+    a.step_alerts(&fx.ctx(), t);
+    a.flush(t);
+    for key in &keys[..LIST_CHUNK_ROWS] {
+        assert_eq!(alert_of(&read_line(&mut r)).alert.key(), *key);
+    }
+    let Mode::Alerts(op) = &a.mode else {
+        panic!("a partial list is not complete");
+    };
+    assert_eq!(op.busy_since, Some(t));
+    assert_eq!(op.retry_at, Some(t + CHUNK_RETRY));
+    assert!(op.pending.is_none());
+    assert!(!a.busy(t), "waits on a deadline, does not spin");
+    assert_eq!(a.deadline(&fx.hub, &fx.limits), Some(t + CHUNK_RETRY));
+
+    // Before the retry time nothing is asked; still no room at it.
+    a.step_alerts(&fx.ctx(), t + CHUNK_RETRY / 2);
+    a.step_alerts(&fx.ctx(), t + CHUNK_RETRY);
+    let Mode::Alerts(op) = &a.mode else {
+        panic!("still waiting");
+    };
+    assert_eq!(op.busy_since, Some(t), "the wait counts from the first refusal");
+    assert_eq!(op.retry_at, Some(t + CHUNK_RETRY * 2));
+    assert!(a.out.is_empty(), "nothing written meanwhile");
+
+    // Room again: the list goes on after the last line sent.
+    for (mut c, _, _) in others {
+        c.release(&fx.hub);
+    }
+    a.step_alerts(&fx.ctx(), t + CHUNK_RETRY * 2);
+    serve_until_answered(&mut a, &w, &fx, b"");
+    for key in &keys[LIST_CHUNK_ROWS..] {
+        assert_eq!(alert_of(&read_line(&mut r)).alert.key(), *key);
+    }
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+    assert_eq!(fx.counters.store_timeouts.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_list_that_stays_busy_ends_with_busy_after_its_lines() {
+    let (fx, keys) = Fixture::with_store("server-chunk-stuck", 6);
+    let (mut a, _w, mut r) = pair_with_writer(Access::Full);
+    start_only(&mut a, &fx, &request(2, "alerts.list", r#"{"limit":6}"#));
+    let op = first_chunk(&mut a);
+    let _others = occupy_reads(&fx);
+    let t = Instant::now();
+    a.mode = Mode::Alerts(op);
+    a.step_alerts(&fx.ctx(), t);
+    let limit = fx.limits.store_timeout;
+    a.check(&fx.ctx(), t + limit - Duration::from_millis(1));
+    assert!(matches!(a.mode, Mode::Alerts(_)));
+    a.check(&fx.ctx(), t + limit);
+    assert!(matches!(a.mode, Mode::Closing));
+    a.flush(Instant::now());
+    for key in &keys[..LIST_CHUNK_ROWS] {
+        assert_eq!(alert_of(&read_line(&mut r)).alert.key(), *key);
+    }
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(2)));
+    assert_eq!(error_code(&line), ErrorCode::Busy, "not a complete list");
+    assert_eq!(fx.counters.store_timeouts.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_peer_gone_while_its_alert_request_waits_is_closed_but_half_close_is_answered() {
+    let (fx, keys) = Fixture::with_store("server-hangup", 1);
+    let (mut gone, w, r) = pair_with_writer(Access::Full);
+    start_only(&mut gone, &fx, &request(1, "alerts.list", "{}"));
+    drop((w, r));
+    gone.service(PollFlags::HUP, &fx.ctx(), Instant::now());
+    assert!(gone.done, "closed at once: POLLHUP would wake the loop again and again");
+    gone.release(&fx.hub);
+    assert!(matches!(gone.mode, Mode::Closing), "its Pending is dropped");
+
+    // A peer that only shut down its sending side still gets the answer.
+    let (mut half, w, mut r) = pair_with_writer(Access::Full);
+    (&w).write_all(request(2, "alerts.list", "{}").as_bytes())
+        .unwrap();
+    w.shutdown(Shutdown::Write).unwrap();
+    serve_until_answered(&mut half, &w, &fx, b"");
+    assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
+    end_of(&read_line(&mut r));
+}
+
+#[test]
+fn shutdown_cuts_an_alert_answer_short_with_end_after_its_lines() {
+    let (fx, keys) = Fixture::with_store("server-shutdown", 6);
+    let (mut c, _w, mut r) = pair_with_writer(Access::Full);
+    start_only(&mut c, &fx, &request(3, "alerts.list", "{}"));
+    let op = first_chunk(&mut c);
+    c.mode = Mode::Alerts(op);
+    // Writes the first chunk and asks for the next one.
+    c.step_alerts(&fx.ctx(), Instant::now());
+    assert!(matches!(&c.mode, Mode::Alerts(op) if op.pending.is_some()));
+    c.shut_down(&fx.hub, Instant::now());
+    assert!(matches!(c.mode, Mode::Closing), "its Pending is dropped");
+    c.flush(Instant::now());
+    for key in &keys[..LIST_CHUNK_ROWS] {
+        assert_eq!(alert_of(&read_line(&mut r)).alert.key(), *key);
+    }
+    let end = read_line(&mut r);
+    assert_eq!(end.id, Some(RequestId::new(3)));
+    assert_eq!(end_of(&end).reason, EndReason::Shutdown);
+    // Every read place is back.
+    let _waiting = occupy_reads(&fx);
 }
 
 #[test]
