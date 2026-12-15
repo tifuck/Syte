@@ -170,7 +170,10 @@ pub fn control_counters(hub: &Hub, counters: &Counters, clients: usize) -> Vec<C
         ("control.requests.denied", load(&counters.denied)),
         ("control.requests.unavailable", load(&counters.unavailable)),
         ("control.timeouts", load(&counters.timeouts)),
-        ("control.alerts.store_timeouts", load(&counters.store_timeouts)),
+        (
+            "control.alerts.store_timeouts",
+            load(&counters.store_timeouts),
+        ),
         ("control.subscribers", size(hub.subscribers())),
         ("control.subscribers.too_slow", load(&counters.too_slow)),
         ("control.events.encoded", load(&tap.encoded)),
@@ -464,7 +467,10 @@ impl Client {
             Mode::Alerts(op) => {
                 let store = op.pending.as_ref().map(|_| op.asked + limits.store_timeout);
                 let busy = op.busy_since.map(|since| since + limits.store_timeout);
-                [writing, store, op.retry_at, busy].into_iter().flatten().min()
+                [writing, store, op.retry_at, busy]
+                    .into_iter()
+                    .flatten()
+                    .min()
             }
             Mode::Closing => writing,
         }
@@ -937,7 +943,8 @@ impl Client {
         );
         let message = if ack {
             "the alert store did not answer in time: whether the alert is acknowledged is \
-             unknown; check with alerts.get (acknowledging again is safe)"
+             unknown, and a repeat may have reopened it since; look at it with alerts.get \
+             (ctl alerts show) and review its state and history before deciding"
         } else {
             "the alert store did not answer in time; try again"
         };
@@ -996,13 +1003,18 @@ impl Client {
         let Mode::Alerts(op) = std::mem::replace(&mut self.mode, Mode::Requests) else {
             return;
         };
-        if let Some(op) = self.advance(op, ctx, now) {
+        if let Some(op) = self.advance_alerts(op, ctx, now) {
             self.mode = Mode::Alerts(op);
         }
     }
 
     /// One step of `op`; `None` once its last line is buffered.
-    fn advance(&mut self, mut op: Box<AlertOp>, ctx: &Ctx<'_>, now: Instant) -> Option<Box<AlertOp>> {
+    fn advance_alerts(
+        &mut self,
+        mut op: Box<AlertOp>,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) -> Option<Box<AlertOp>> {
         let id = op.id;
         if op.retry_at.is_some_and(|at| now < at) {
             return Some(op);
@@ -1132,8 +1144,8 @@ impl Client {
             }
             (ClientAnswer::Get(Ok(Some(state))), AlertWork::Get(events)) => {
                 let records: Option<Vec<AlertAudit>> = state.history.iter().map(audit).collect();
-                let history =
-                    records.and_then(|records| AlertHistory::latest(records, state.history_truncated));
+                let history = records
+                    .and_then(|records| AlertHistory::latest(records, state.history_truncated));
                 let Some(history) = history else {
                     self.internal(id, "the alert's audit records cannot be shown", now);
                     return false;

@@ -154,8 +154,7 @@ fn serve_until_answered(client: &mut Client, writer: &UnixStream, fx: &Fixture, 
     let deadline = Instant::now() + WAIT;
     loop {
         client.service(PollFlags::IN, &fx.ctx(), Instant::now());
-        if matches!(client.mode, Mode::Requests) && !client.lines_pending && client.out.is_empty()
-        {
+        if matches!(client.mode, Mode::Requests) && !client.lines_pending && client.out.is_empty() {
             return;
         }
         assert!(Instant::now() < deadline, "not answered within {WAIT:?}");
@@ -317,7 +316,7 @@ fn status_reports_identity_and_counters() {
 fn control_counter_names_are_valid_unique_and_fit() {
     let fx = Fixture::new();
     let counters = control_counters(&fx.hub, &fx.counters, 0);
-    assert_eq!(counters.len(), 15, "every name is a valid Ident");
+    assert_eq!(counters.len(), 16, "every name is a valid Ident");
     let mut names: Vec<&str> = counters.iter().map(|c| c.name.as_str()).collect();
     names.sort_unstable();
     names.dedup();
@@ -398,8 +397,10 @@ fn alert_cursors_are_change_positions() {
         let cursor = Cursor::new(other).unwrap();
         assert_eq!(change_seq(&cursor), None, "{other}");
     }
-    assert!(LIST_CHUNK_ROWS >= 1);
-    assert!(LIST_CHUNK_ROWS * LINE_MAX_BYTES <= LIST_CHUNK_BYTES);
+    const {
+        assert!(LIST_CHUNK_ROWS >= 1);
+        assert!(LIST_CHUNK_ROWS * LINE_MAX_BYTES <= LIST_CHUNK_BYTES);
+    }
 }
 
 #[test]
@@ -481,9 +482,26 @@ fn alerts_are_shown_and_acknowledged_as_the_peer() {
     assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
 
     let first = read_line(&mut r);
-    let ack = alert_of(&first).state.clone().unwrap().acknowledged.unwrap();
-    assert_eq!(ack.by.id, Some(UserId::from_uid(1000)), "the peer, not the request");
-    assert!(alert_of(&first).state.as_ref().unwrap().history.records().is_empty());
+    let ack = alert_of(&first)
+        .state
+        .clone()
+        .unwrap()
+        .acknowledged
+        .unwrap();
+    assert_eq!(
+        ack.by.id,
+        Some(UserId::from_uid(1000)),
+        "the peer, not the request"
+    );
+    assert!(
+        alert_of(&first)
+            .state
+            .as_ref()
+            .unwrap()
+            .history
+            .records()
+            .is_empty()
+    );
     end_of(&read_line(&mut r));
     let again = read_line(&mut r);
     assert_eq!(
@@ -519,7 +537,14 @@ fn the_admin_group_reads_alerts_but_cannot_acknowledge_them() {
     // Denied before the store is asked: no read was sent for it.
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
     let shown = read_line(&mut r);
-    assert!(alert_of(&shown).state.as_ref().unwrap().acknowledged.is_none());
+    assert!(
+        alert_of(&shown)
+            .state
+            .as_ref()
+            .unwrap()
+            .acknowledged
+            .is_none()
+    );
     end_of(&read_line(&mut r));
     let reads = fx
         ._service
@@ -549,15 +574,17 @@ fn a_store_answer_not_taken_in_time_ends_the_request_and_frees_its_read() {
     };
     // Never stepped: to this connection the store does not answer.
     let (mut stalled, _w, mut stalled_r) = pair_with_writer(Access::Full);
-    let asked = started(
-        &mut stalled,
-        &request(7, "alerts.ack", &key_body(keys[0])),
-    );
+    let asked = started(&mut stalled, &request(7, "alerts.ack", &key_body(keys[0])));
     assert_eq!(stalled.deadline(&fx.hub, &fx.limits), Some(asked + limit));
 
     // Another connection is served meanwhile.
     let (mut other, w, mut r) = pair_with_writer(Access::ReadOnly);
-    serve_until_answered(&mut other, &w, &fx, request(1, "alerts.list", "{}").as_bytes());
+    serve_until_answered(
+        &mut other,
+        &w,
+        &fx,
+        request(1, "alerts.list", "{}").as_bytes(),
+    );
     assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
     end_of(&read_line(&mut r));
 
@@ -575,7 +602,10 @@ fn a_store_answer_not_taken_in_time_ends_the_request_and_frees_its_read() {
     stalled.check(&fx.ctx(), asked + limit - Duration::from_millis(1));
     assert!(matches!(stalled.mode, Mode::Alerts(_)));
     stalled.check(&fx.ctx(), asked + limit);
-    assert!(matches!(stalled.mode, Mode::Closing), "the Pending is dropped");
+    assert!(
+        matches!(stalled.mode, Mode::Closing),
+        "the Pending is dropped"
+    );
     stalled.flush(Instant::now());
     let line = read_line(&mut stalled_r);
     assert_eq!(line.id, Some(RequestId::new(7)));
@@ -668,7 +698,11 @@ fn a_list_whose_next_chunk_is_busy_waits_and_resumes_without_repeats() {
     let Mode::Alerts(op) = &a.mode else {
         panic!("still waiting");
     };
-    assert_eq!(op.busy_since, Some(t), "the wait counts from the first refusal");
+    assert_eq!(
+        op.busy_since,
+        Some(t),
+        "the wait counts from the first refusal"
+    );
     assert_eq!(op.retry_at, Some(t + CHUNK_RETRY * 2));
     assert!(a.out.is_empty(), "nothing written meanwhile");
 
@@ -717,7 +751,10 @@ fn a_peer_gone_while_its_alert_request_waits_is_closed_but_half_close_is_answere
     start_only(&mut gone, &fx, &request(1, "alerts.list", "{}"));
     drop((w, r));
     gone.service(PollFlags::HUP, &fx.ctx(), Instant::now());
-    assert!(gone.done, "closed at once: POLLHUP would wake the loop again and again");
+    assert!(
+        gone.done,
+        "closed at once: POLLHUP would wake the loop again and again"
+    );
     gone.release(&fx.hub);
     assert!(matches!(gone.mode, Mode::Closing), "its Pending is dropped");
 
@@ -790,7 +827,10 @@ fn unknown_alerts_are_not_found_and_reads_are_bounded() {
     start(&mut c);
     c.flush(Instant::now());
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Busy);
-    assert!(matches!(c.mode, Mode::Requests), "the connection stays usable");
+    assert!(
+        matches!(c.mode, Mode::Requests),
+        "the connection stays usable"
+    );
     for (mut client, _, _) in waiting {
         client.release(&fx.hub);
     }
@@ -1213,6 +1253,7 @@ fn server(fx: &Fixture, dir: &test_support::TempDir, euid: u32, admin_gid: Optio
     Server {
         socket: Some(socket),
         hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
+        alerts: None,
         status: fx.status.clone(),
         limits: Limits::default(),
         counters: Counters::default(),

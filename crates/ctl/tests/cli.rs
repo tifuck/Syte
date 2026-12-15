@@ -1354,10 +1354,13 @@ fn alerts_list_keeps_a_repeated_alert_at_its_later_change() {
     assert!(lines[2].starts_with(&format!("{BOOT}/7 ")), "{out}");
     assert!(lines[2].contains(" count=3 "), "{out}");
 
-    let (code, out, _) =
-        against_fake("list-changed-json", &["alerts", "list", "--json"], &reply);
+    let (code, out, _) = against_fake("list-changed-json", &["alerts", "list", "--json"], &reply);
     assert_eq!(code, Some(0));
-    assert_eq!(out, format!("{first}{other}{later}"), "as received, in order");
+    assert_eq!(
+        out,
+        format!("{first}{other}{later}"),
+        "as received, in order"
+    );
 
     // A full page ending with the repeat: the next page starts after it.
     let (code, _, err) = against_fake(
@@ -1677,26 +1680,49 @@ fn alerts_against_the_real_agent_and_its_store() {
     let out = ctl(&socket, &["alerts", "show", id.as_str()]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let shown = text(&out.stdout);
-    assert!(shown.contains("rule            agent:local-rules-skipped\n"), "{shown}");
-    assert!(shown.contains("state           open: not acknowledged\n"), "{shown}");
+    assert!(
+        shown.contains("rule            agent:local-rules-skipped\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("state           open: not acknowledged\n"),
+        "{shown}"
+    );
     assert!(shown.contains("\nhistory\n  (none)\n"), "{shown}");
 
     let first = ctl(&socket, &["alerts", "ack", id.as_str()]);
     assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
     let acked = text(&first.stdout);
-    assert!(acked.starts_with(&format!("{id} acknowledged by ")), "{acked}");
+    assert!(
+        acked.starts_with(&format!("{id} acknowledged by ")),
+        "{acked}"
+    );
     let again = ctl(&socket, &["alerts", "ack", id.as_str()]);
     assert_eq!(again.status.code(), Some(0));
-    assert_eq!(text(&again.stdout), acked, "the first acknowledgement stays");
+    assert_eq!(
+        text(&again.stdout),
+        acked,
+        "the first acknowledgement stays"
+    );
 
     let out = ctl(&socket, &["alerts", "show", id.as_str()]);
     let shown = text(&out.stdout);
-    assert!(shown.contains("state           acknowledged by "), "{shown}");
-    assert_eq!(shown.matches("alert.acknowledge by operator").count(), 1, "{shown}");
+    assert!(
+        shown.contains("state           acknowledged by "),
+        "{shown}"
+    );
+    assert_eq!(
+        shown.matches("alert.acknowledge by operator").count(),
+        1,
+        "{shown}"
+    );
     let open = text(&ctl(&socket, &["alerts", "list", "--unacked"]).stdout);
     assert!(!open.contains(&id), "{open}");
     let all = text(&ctl(&socket, &["alerts", "list"]).stdout);
-    let line = all.lines().find(|l| l.starts_with(&id)).unwrap_or_else(|| panic!("{all}"));
+    let line = all
+        .lines()
+        .find(|l| l.starts_with(&id))
+        .unwrap_or_else(|| panic!("{all}"));
     assert!(line.contains(" acknowledged "), "{line}");
 
     let missing = format!("{BOOT}/7");
@@ -1825,7 +1851,7 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
             "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
                 .to_owned(),
             10,
-            "the agent is busy, try again later: full".to_owned(),
+            "the agent is busy: full".to_owned(),
         ),
         (
             "still-open",
@@ -1893,6 +1919,13 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         assert_eq!(got, Some(code), "{label}: {err}");
         assert_eq!(out, "", "{label}: nothing printed");
         assert!(err.contains(&message), "{label}: {err}");
+        // Unless the agent said it did not act, the outcome is unknown: no
+        // advice to try again, look at the alert first.
+        let known = matches!(label, "denied" | "not-found");
+        let hint =
+            format!("run `antimalware-ctl alerts show {id}` and review its state and history");
+        assert_eq!(err.contains(&hint), !known, "{label}: {err}");
+        assert!(!err.contains("try again"), "{label}: {err}");
     }
 
     // Bad ids never reach the agent.

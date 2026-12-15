@@ -282,11 +282,13 @@ fn end_cursor(line: &ResponseLine) -> Cursor {
 }
 
 fn error_code(lines: &[ResponseLine]) -> ErrorCode {
-    match &lines[..] {
-        [ResponseLine {
-            response: Response::Error(body),
-            ..
-        }] => body.code.clone(),
+    match lines {
+        [
+            ResponseLine {
+                response: Response::Error(body),
+                ..
+            },
+        ] => body.code.clone(),
         other => panic!("not one error: {other:#?}"),
     }
 }
@@ -330,13 +332,28 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     assert!(position(&first_end) >= position(&first.cursor));
     let nothing_new = ask(&socket, "alerts.list", &since(&first_end));
     assert_eq!(nothing_new.len(), 1, "{nothing_new:#?}");
-    assert_eq!(end_cursor(&nothing_new[0]), first_end, "no progress past the end");
-    assert_eq!(ask(&socket, "alerts.list", r#"{"acknowledged":true}"#).len(), 1);
+    assert_eq!(
+        end_cursor(&nothing_new[0]),
+        first_end,
+        "no progress past the end"
+    );
+    assert_eq!(
+        ask(&socket, "alerts.list", r#"{"acknowledged":true}"#).len(),
+        1
+    );
 
     let body = key_body(key);
     let shown = ask(&socket, "alerts.get", &body);
     assert_eq!(shown.len(), 2, "a health alert cites no events: {shown:#?}");
-    assert!(item(&shown[0]).state.as_ref().unwrap().history.records().is_empty());
+    assert!(
+        item(&shown[0])
+            .state
+            .as_ref()
+            .unwrap()
+            .history
+            .records()
+            .is_empty()
+    );
 
     let acked = ask(&socket, "alerts.ack", &body);
     assert_eq!(acked.len(), 2, "{acked:#?}");
@@ -345,13 +362,20 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     assert_eq!(ack.by.id, Some(me), "the peer's uid");
     let again = ask(&socket, "alerts.ack", &body);
     let kept = item(&again[0]).state.clone().unwrap().acknowledged;
-    assert_eq!(kept, Some(ack.clone()), "acknowledging again changes nothing");
+    assert_eq!(
+        kept,
+        Some(ack.clone()),
+        "acknowledging again changes nothing"
+    );
 
     let shown = ask(&socket, "alerts.get", &body);
     let history = item(&shown[0]).state.clone().unwrap().history;
     assert_eq!(history.records().len(), 1, "audited once: {history:?}");
     assert_eq!(history.records()[0].action, AuditAction::Acknowledge);
-    assert_eq!(history.records()[0].user.as_ref().and_then(|u| u.id), Some(me));
+    assert_eq!(
+        history.records()[0].user.as_ref().and_then(|u| u.id),
+        Some(me)
+    );
     assert!(!history.earlier_omitted());
 
     // The acknowledgement is a change: the alert comes again after the
@@ -360,16 +384,32 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     assert_eq!(later.len(), 2, "{later:#?}");
     assert_eq!(item(&later[0]).alert.key(), key);
     assert!(position(&item(&later[0]).cursor) > position(&first_end));
-    assert!(item(&later[0]).state.as_ref().unwrap().acknowledged.is_some());
-    assert_eq!(ask(&socket, "alerts.list", r#"{"acknowledged":false}"#).len(), 1);
+    assert!(
+        item(&later[0])
+            .state
+            .as_ref()
+            .unwrap()
+            .acknowledged
+            .is_some()
+    );
+    assert_eq!(
+        ask(&socket, "alerts.list", r#"{"acknowledged":false}"#).len(),
+        1
+    );
     let last_end = end_cursor(&later[1]);
 
     let missing = key_body(EventKey {
         event_id: EventId::new(key.event_id.get() + 1000),
         ..key
     });
-    assert_eq!(error_code(&ask(&socket, "alerts.get", &missing)), ErrorCode::NotFound);
-    assert_eq!(error_code(&ask(&socket, "alerts.ack", &missing)), ErrorCode::NotFound);
+    assert_eq!(
+        error_code(&ask(&socket, "alerts.get", &missing)),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        error_code(&ask(&socket, "alerts.ack", &missing)),
+        ErrorCode::NotFound
+    );
     let foreign = ask(&socket, "alerts.list", r#"{"since":"x1"}"#);
     assert_eq!(error_code(&foreign), ErrorCode::InvalidRequest);
     let tail = ask(&socket, "alerts.tail", "{}");

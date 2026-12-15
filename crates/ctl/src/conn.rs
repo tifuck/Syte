@@ -29,11 +29,21 @@ pub struct Failure {
     pub code: u8,
     /// The message, already escaped.
     pub message: String,
+    /// The agent's error code, when the failure is an `error` line.
+    pub agent: Option<ErrorCode>,
 }
+
+/// How a `busy` answer starts, for every command but `alerts ack`
+/// (`main.rs`, `ack_outcome_unknown`).
+pub const BUSY_PREFIX: &str = "the agent is busy, try again later: ";
 
 impl Failure {
     pub fn new(code: u8, message: String) -> Self {
-        Self { code, message }
+        Self {
+            code,
+            message,
+            agent: None,
+        }
     }
 
     pub fn quiet(code: u8) -> Self {
@@ -182,11 +192,8 @@ impl Conn {
 /// with [`EXIT_ERROR`]; `unavailable` says this agent cannot do it.
 fn agent_error(error: &ErrorBody) -> Failure {
     let message = crate::output::text(&error.message);
-    match &error.code {
-        ErrorCode::Busy => Failure::new(
-            EXIT_BUSY,
-            format!("the agent is busy, try again later: {message}"),
-        ),
+    let failure = match &error.code {
+        ErrorCode::Busy => Failure::new(EXIT_BUSY, format!("{BUSY_PREFIX}{message}")),
         ErrorCode::Unavailable => Failure::new(
             EXIT_ERROR,
             format!("this agent cannot serve the request: {message}"),
@@ -195,6 +202,10 @@ fn agent_error(error: &ErrorBody) -> Failure {
             EXIT_ERROR,
             format!("the agent answered {}: {message}", escape(code.as_str())),
         ),
+    };
+    Failure {
+        agent: Some(error.code.clone()),
+        ..failure
     }
 }
 

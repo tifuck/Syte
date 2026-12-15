@@ -22,8 +22,8 @@ use std::time::Duration;
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, CONFIG_PATH, EndReason,
-    EventKey, EventsTailParams, KindFilter, NAME, PageSize, Request, Response, SCHEMA_VERSION,
-    SkipReason, StatusParams,
+    ErrorCode, EventKey, EventsTailParams, KindFilter, NAME, PageSize, Request, Response,
+    SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -513,6 +513,51 @@ fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failu
 fn alerts_ack(options: &Options, key: EventKey, json: bool) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
     conn.set_timeout(Some(status_timeout()))?;
+    let (raw, item) = ack_answer(&mut conn, key).map_err(|f| ack_outcome_unknown(f, key))?;
+    let mut text = if json {
+        raw
+    } else {
+        output::acknowledged(&item).into_bytes()
+    };
+    text.push(b'\n');
+    write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
+}
+
+/// A failure once `alerts ack` may have reached the agent, unless the
+/// agent said it did not act (unknown alert, denied, invalid): the alert
+/// may be acknowledged, and a repeat may have reopened it since. No
+/// advice to try again: the operator looks at the alert first.
+fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
+    let not_done = matches!(
+        failure.agent,
+        Some(
+            ErrorCode::NotFound
+                | ErrorCode::PermissionDenied
+                | ErrorCode::InvalidRequest
+                | ErrorCode::UnknownRequest
+                | ErrorCode::UnsupportedVersion
+                | ErrorCode::Malformed
+        )
+    );
+    if not_done || failure.message.is_empty() {
+        return failure;
+    }
+    let message = match failure.message.strip_prefix(conn::BUSY_PREFIX) {
+        Some(rest) => format!("the agent is busy: {rest}"),
+        None => failure.message.clone(),
+    };
+    Failure {
+        message: format!(
+            "{message}\nantimalware-ctl: whether alert {key} is acknowledged is unknown, and a \
+             repeat may have reopened it: run `antimalware-ctl alerts show {key}` and review its \
+             state and history before you decide"
+        ),
+        ..failure
+    }
+}
+
+/// Sends `alerts.ack` and reads its answer: the alert, acknowledged.
+fn ack_answer(conn: &mut Conn, key: EventKey) -> Result<(Vec<u8>, Box<AlertItem>), Failure> {
     conn.send(Request::AlertsAck(AlertsAckParams { alert: key }))?;
     let mut answer = None;
     loop {
@@ -552,19 +597,12 @@ fn alerts_ack(options: &Options, key: EventKey, json: bool) -> Result<u8, Failur
             other => return Err(Failure::unexpected(&other)),
         }
     }
-    let (raw, item) = answer.ok_or_else(|| {
+    answer.ok_or_else(|| {
         Failure::new(
             EXIT_PROTOCOL,
             "the agent ended its answer without the alert".to_owned(),
         )
-    })?;
-    let mut text = if json {
-        raw
-    } else {
-        output::acknowledged(&item).into_bytes()
-    };
-    text.push(b'\n');
-    write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
+    })
 }
 
 /// Checks `file` (the default path when `None`) with the agent's own
