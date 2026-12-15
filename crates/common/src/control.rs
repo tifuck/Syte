@@ -246,8 +246,9 @@ requests! {
     /// reopened) as they are committed. With `since`, the changes after it
     /// first, then live ones, in increasing position with no gap and no
     /// duplicate ([`Subscribed`]). Answer: `subscribed`, then `alert` and
-    /// `lost` lines; after `lost`, list from the last cursor received to
-    /// get the changes dropped.
+    /// `lost` lines; after `lost`, list from the last cursor received
+    /// before the first `lost` to get the alerts whose changes were
+    /// dropped, in their latest state.
     AlertsTail(AlertsTailParams) => "alerts.tail", Read, Subscription;
     /// `alerts.ack`: acknowledge one stored alert as the connection's peer
     /// (the agent takes the operator from the peer credentials, never from
@@ -1224,8 +1225,9 @@ pub struct End {
 /// (incidents share the counter). Until a client has received the line at
 /// the boundary it resumes from `since` or from the last `alert` line it
 /// received, never from `cursor`; without `since` the stream starts at
-/// `cursor`. After `lost` it lists the dropped changes with `alerts.list`
-/// from the last cursor it received before the `lost` line.
+/// `cursor`. After `lost` it lists the alerts of the dropped changes, in
+/// their latest state, with `alerts.list` from the last cursor it received
+/// before the first `lost` line, and never resumes from a later one.
 ///
 /// The guarantee for `events.tail`: every event of this boot with an id
 /// of at least `next_event_id` that the kind filter selects is sent on the

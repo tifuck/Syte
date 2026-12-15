@@ -20,7 +20,10 @@ process sensor in `daemon::sensors`. `alerts.list`, `alerts.get` and
 `alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
 `control::server` module docs): lists in small chunks by change
 position, acknowledgements as the peer's uid at the agent's time.
-`alerts.tail` answers `unavailable` ("not available yet") until P1.6.3.
+`alerts.tail` (P1.6.3) sends `subscribed` with the live boundary the
+`alerts` thread read while attaching the subscriber, replays the changes
+after `since` up to it, then streams every committed change through the
+subscriber's bounded buffer (`lost`, `too_slow`).
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
 `alerts.store_available` 0 in `ctl status` and the alert requests

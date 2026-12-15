@@ -37,8 +37,18 @@
 //!   (`POLLHUP`) while its alert request waits closes the connection.
 //!   `alerts.ack` names the operator by the uid of the peer credentials
 //!   (no user database lookup in the loop) and the time from the agent's
-//!   clock, never from the request, and is never asked again. `alerts.tail`
-//!   gets `unavailable` until P1.6.3 ([`ALERTS_UNAVAILABLE`]).
+//!   clock, never from the request, and is never asked again.
+//! - `alerts.tail` (P1.6.3) asks the `alerts` thread to attach a
+//!   subscriber ([`ClientRequest::Subscribe`]), which reads the live
+//!   boundary in the same step, and sends `subscribed` with it. With
+//!   `since` it then replays the changes after `since` up to the boundary
+//!   in list chunks, under the rules of `alerts.list` (soft buffer limit,
+//!   `busy` retry, `store_timeout`); a row whose latest change is past
+//!   the boundary ends the replay, since the subscriber's buffer holds that
+//!   change or its `lost` count. Live changes wait in the subscriber's
+//!   bounded buffer meanwhile. Then the connection streams that buffer as
+//!   `events.tail` does, `lost` and `too_slow` included. Without an
+//!   alert store it gets `unavailable`.
 //! - Lines without an id are [`ConnectionError`]s only: `malformed` for a
 //!   line without a readable header or id, `busy` for a connection over
 //!   the limit. Every other line carries its request's id.
@@ -73,7 +83,9 @@ use super::access::{self, Access, Peer};
 use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
-use crate::alerts::{self, AlertClient, AlertStats, ClientAnswer, ClientRequest, Pending, Refused};
+use crate::alerts::{
+    self, AlertClient, AlertFeed, AlertStats, ClientAnswer, ClientRequest, Pending, Refused,
+};
 use crate::pipeline::PipelineStats;
 use crate::reload::ConfigState;
 use crate::service::watchdog::{Heartbeat, Watch, Watched};
@@ -98,10 +110,6 @@ const ACCEPTS_PER_TURN: usize = 16;
 /// than "nothing pending" (for example out of file descriptors), so a
 /// connection the kernel keeps pending cannot make the loop spin.
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
-
-/// The message of `unavailable` for `alerts.tail` until P1.6.3.
-pub const ALERTS_UNAVAILABLE: &str =
-    "not available yet: this agent does not serve stored alerts over the socket";
 
 /// The message of `unavailable` for `alerts.list`, `alerts.get` and
 /// `alerts.ack` when there is no alert store: it did not open at start,
@@ -149,12 +157,14 @@ fn bump(counter: &AtomicU64) {
 /// `control.requests.served`, `control.requests.invalid` (did not
 /// decode, or an unknown cursor), `control.requests.denied`,
 /// `control.requests.unavailable` (alert requests without an alert
-/// store, `alerts.tail` before P1.6.3), `control.timeouts` (connections
+/// store), `control.timeouts` (connections
 /// closed by a timeout), `control.alerts.store_timeouts` (alert requests
 /// the `alerts` thread did not answer within `store_timeout`; their
 /// connections are closed), `control.subscribers.too_slow` (dropped with
 /// `end` reason `too_slow`), `control.events.encoded`,
-/// `control.events.lost` (dropped for full subscribers),
+/// `control.events.lost` (events dropped for full subscribers),
+/// `control.alerts.lost` (alert changes dropped for `alerts.tail`
+/// subscribers),
 /// `control.buffered_bytes` (subscriber buffers now),
 /// `control.buffered_high_water` and `control.panics`.
 pub fn control_counters(hub: &Hub, counters: &Counters, clients: usize) -> Vec<Counter> {
@@ -178,6 +188,7 @@ pub fn control_counters(hub: &Hub, counters: &Counters, clients: usize) -> Vec<C
         ("control.subscribers.too_slow", load(&counters.too_slow)),
         ("control.events.encoded", load(&tap.encoded)),
         ("control.events.lost", load(&tap.lost)),
+        ("control.alerts.lost", load(&tap.alerts_lost)),
         ("control.buffered_bytes", size(hub.buffered_bytes())),
         (
             "control.buffered_high_water",
@@ -308,6 +319,24 @@ enum AlertWork {
     /// `alerts.get`: the cited events still to write after the alert.
     Get(VecDeque<Event>),
     Ack,
+    /// `alerts.tail` until it is live.
+    Tail(TailOp),
+}
+
+/// The state of one `alerts.tail` until it is live: its subscriber and
+/// the replay of the changes after `since` up to the live boundary.
+struct TailOp {
+    /// `since`, checked.
+    since: Option<ChangeSeq>,
+    /// The subscriber, once the `alerts` thread attached it; dropping it
+    /// detaches it.
+    feed: Option<AlertFeed>,
+    /// Where the next replay chunk starts.
+    after: ChangeSeq,
+    /// Changes still to send.
+    rows: VecDeque<ListedAlert>,
+    /// Every change up to the boundary is read.
+    done: bool,
 }
 
 /// The state of one `alerts.list` answer.
@@ -362,6 +391,9 @@ struct Client {
     /// is due for what it still holds: pull again once the write buffer
     /// is empty.
     more_stream: bool,
+    /// The `alerts.tail` subscriber of [`Mode::Subscribed`]; detached when
+    /// dropped with the connection.
+    feed: Option<AlertFeed>,
     done: bool,
 }
 
@@ -386,6 +418,7 @@ impl Client {
             denied: 0,
             denied_logged: None,
             more_stream: false,
+            feed: None,
             done: false,
         }
     }
@@ -627,12 +660,19 @@ impl Client {
                 };
                 self.start_alerts(line.id, AlertWork::Ack, request, ctx, now);
             }
-            Request::AlertsTail(_) => {
-                bump(&ctx.counters.unavailable);
-                self.respond(
-                    &error_line(line.id, ErrorCode::Unavailable, ALERTS_UNAVAILABLE),
-                    now,
-                );
+            Request::AlertsTail(params) => {
+                let Some(since) = self.since(line.id, params.since.as_ref(), ctx, now) else {
+                    return;
+                };
+                let tail = TailOp {
+                    since,
+                    feed: None,
+                    after: ChangeSeq::new(0),
+                    rows: VecDeque::new(),
+                    done: false,
+                };
+                let request = ClientRequest::Subscribe(line.id);
+                self.start_alerts(line.id, AlertWork::Tail(tail), request, ctx, now);
             }
         }
     }
@@ -876,24 +916,37 @@ impl Client {
         }
     }
 
+    /// The change position of `since`; `None`, with `invalid_request`
+    /// answered, for a cursor this agent did not make.
+    fn since(
+        &mut self,
+        id: RequestId,
+        since: Option<&Cursor>,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) -> Option<Option<ChangeSeq>> {
+        let Some(cursor) = since else {
+            return Some(None);
+        };
+        let seq = change_seq(cursor);
+        if seq.is_none() {
+            bump(&ctx.counters.invalid);
+            self.respond(
+                &error_line(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "unknown cursor: pass back a cursor this agent sent",
+                ),
+                now,
+            );
+            return None;
+        }
+        Some(seq)
+    }
+
     fn start_list(&mut self, id: RequestId, params: AlertsListParams, ctx: &Ctx<'_>, now: Instant) {
-        let after = match &params.since {
-            None => None,
-            Some(cursor) => {
-                let Some(seq) = change_seq(cursor) else {
-                    bump(&ctx.counters.invalid);
-                    self.respond(
-                        &error_line(
-                            id,
-                            ErrorCode::InvalidRequest,
-                            "unknown cursor: pass back a cursor this agent sent",
-                        ),
-                        now,
-                    );
-                    return;
-                };
-                Some(seq)
-            }
+        let Some(after) = self.since(id, params.since.as_ref(), ctx, now) else {
+            return;
         };
         let left = params.limit.map_or(PAGE_MAX_ITEMS, PageSize::get);
         let left = usize::try_from(left).unwrap_or(usize::MAX);
@@ -1034,7 +1087,7 @@ impl Client {
                     return None;
                 }
             };
-            if !self.take_answer(&mut op, answer, now) {
+            if !self.take_answer(&mut op, answer, ctx, now) {
                 return None;
             }
         }
@@ -1075,31 +1128,35 @@ impl Client {
                     acknowledged: list.acknowledged,
                     limit: list.left.min(LIST_CHUNK_ROWS),
                 };
-                let Some(client) = ctx.alerts else {
-                    self.refused(id, Refused::Stopped, ctx, now);
-                    return None;
-                };
-                match client.request(request) {
-                    Ok(pending) => {
-                        op.pending = Some(pending);
-                        op.asked = now;
-                        op.busy_since = None;
-                        Some(op)
-                    }
-                    // Lines were sent already: wait for room instead of
-                    // ending a partial list; `check` ends it with `busy`
-                    // if the room does not come in time. Only lists:
-                    // nothing is written meanwhile and nothing repeats.
-                    Err(Refused::Busy) => {
-                        op.busy_since.get_or_insert(now);
-                        op.retry_at = Some(now + CHUNK_RETRY);
-                        Some(op)
-                    }
-                    Err(refused) => {
-                        self.refused(id, refused, ctx, now);
-                        None
+                self.ask_next(op, request, ctx, now)
+            }
+            AlertWork::Tail(tail) => {
+                while self.out_bytes < OUT_SOFT_MAX_BYTES {
+                    let Some(ListedAlert { alert, reopened }) = tail.rows.pop_front() else {
+                        break;
+                    };
+                    let item = alert_item(alert, reopened, AlertHistory::default());
+                    if !self.emit_item(id, item, now) {
+                        return None;
                     }
                 }
+                if !tail.rows.is_empty() || self.out_bytes >= OUT_SOFT_MAX_BYTES {
+                    return Some(op);
+                }
+                if tail.done {
+                    let Some(feed) = tail.feed.take() else {
+                        self.internal(id, "the alert subscriber is not attached", now);
+                        return None;
+                    };
+                    self.go_live(feed);
+                    return None;
+                }
+                let request = ClientRequest::List {
+                    after: Some(tail.after),
+                    acknowledged: None,
+                    limit: LIST_CHUNK_ROWS,
+                };
+                self.ask_next(op, request, ctx, now)
             }
             AlertWork::Get(events) => {
                 while self.out_bytes < OUT_SOFT_MAX_BYTES {
@@ -1122,11 +1179,115 @@ impl Client {
         }
     }
 
+    /// Asks the `alerts` thread for the next chunk of a list or a replay.
+    fn ask_next(
+        &mut self,
+        mut op: Box<AlertOp>,
+        request: ClientRequest,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) -> Option<Box<AlertOp>> {
+        let id = op.id;
+        let Some(client) = ctx.alerts else {
+            self.refused(id, Refused::Stopped, ctx, now);
+            return None;
+        };
+        match client.request(request) {
+            Ok(pending) => {
+                op.pending = Some(pending);
+                op.asked = now;
+                op.busy_since = None;
+                Some(op)
+            }
+            // Lines were sent already: wait for room instead of ending a
+            // partial answer; `check` ends it with `busy` if the room does
+            // not come in time. Only chunks: nothing is written meanwhile
+            // and nothing repeats.
+            Err(Refused::Busy) => {
+                op.busy_since.get_or_insert(now);
+                op.retry_at = Some(now + CHUNK_RETRY);
+                Some(op)
+            }
+            Err(refused) => {
+                self.refused(id, refused, ctx, now);
+                None
+            }
+        }
+    }
+
+    /// The replay of `alerts.tail` is sent: from now on the connection
+    /// streams the subscriber's buffer, and lines the client sends are
+    /// discarded. `more_stream` makes the loop pull at once: changes
+    /// buffered during the replay woke it before.
+    fn go_live(&mut self, feed: AlertFeed) {
+        self.mode = Mode::Subscribed(Arc::clone(&feed.sub));
+        self.feed = Some(feed);
+        self.splitter = LineSplitter::new(REQUEST_LINE_MAX_BYTES);
+        self.lines_pending = false;
+        self.partial_since = None;
+        self.more_stream = true;
+    }
+
     /// Applies the `alerts` thread's answer to `op`; `false` once the
     /// answer is complete or failed.
-    fn take_answer(&mut self, op: &mut AlertOp, answer: ClientAnswer, now: Instant) -> bool {
+    fn take_answer(
+        &mut self,
+        op: &mut AlertOp,
+        answer: ClientAnswer,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) -> bool {
         let id = op.id;
         match (answer, &mut op.work) {
+            (ClientAnswer::Subscribe(Ok(Some(feed))), AlertWork::Tail(tail))
+                if tail.feed.is_none() =>
+            {
+                let Ok(cursor) = change_cursor(feed.live_after) else {
+                    self.internal(id, "the alert's change position has no cursor", now);
+                    return false;
+                };
+                let ack = Subscribed {
+                    boot_id: ctx.status.boot_id,
+                    next_event_id: None,
+                    cursor: Some(cursor),
+                };
+                self.respond(
+                    &ResponseLine {
+                        id: Some(id),
+                        response: Response::Subscribed(ack),
+                    },
+                    now,
+                );
+                tail.after = tail.since.unwrap_or(feed.live_after);
+                tail.done = tail.after >= feed.live_after;
+                tail.feed = Some(feed);
+                true
+            }
+            (ClientAnswer::List(Ok(page)), AlertWork::Tail(tail)) => {
+                let Some(live_after) = tail.feed.as_ref().map(|feed| feed.live_after) else {
+                    self.internal(id, "the alert store answered another request", now);
+                    return false;
+                };
+                if !page.exhausted && (page.next <= tail.after || page.alerts.is_empty()) {
+                    self.internal(id, "the alert replay did not advance", now);
+                    return false;
+                }
+                if page.alerts.len() > LIST_CHUNK_ROWS {
+                    self.internal(id, "the alert store sent more alerts than asked for", now);
+                    return false;
+                }
+                let mut rows = page.alerts;
+                // Changed again after the boundary: the subscriber's buffer
+                // holds that change or counts it lost.
+                if let Some(past) = rows.iter().position(|row| row.alert.changed > live_after) {
+                    rows.truncate(past);
+                    tail.done = true;
+                }
+                tail.done |= page.exhausted || page.next >= live_after;
+                tail.after = page.next;
+                tail.rows = rows.into();
+                true
+            }
             (ClientAnswer::List(Ok(page)), AlertWork::List(list)) => {
                 let advanced = list.after.is_none_or(|after| page.next > after);
                 if !page.exhausted && (!advanced || page.alerts.is_empty()) {
@@ -1180,7 +1341,8 @@ impl Client {
             (
                 ClientAnswer::List(Err(e))
                 | ClientAnswer::Get(Err(e))
-                | ClientAnswer::Acknowledge(Err(e)),
+                | ClientAnswer::Acknowledge(Err(e))
+                | ClientAnswer::Subscribe(Err(e)),
                 _,
             ) => {
                 log::error!("control socket: alert request failed: {e}");

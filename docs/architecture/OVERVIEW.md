@@ -381,7 +381,8 @@ boundary; its crate docs have the details.
   refused subscription gets an `error` line instead. The agent sends
   `lost` with a count when it dropped items for a slow client, and `end`
   with a reason (`complete`, `too_slow`, `shutdown`). After lost alerts,
-  a client lists again from its last cursor. Clients older than
+  a client lists again from its last cursor before the first loss (the
+  alerts' latest states). Clients older than
   `subscribed` skip it as an unknown line type; `ctl` also works with
   agents that do not send it (P1.2.6).
 - Every request type declares its role in one table: read-only (admin

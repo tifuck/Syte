@@ -13,7 +13,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use antimalware_agent::control::server::ALERTS_UNAVAILABLE;
 use antimalware_agent::daemon::READY;
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::{
@@ -412,12 +411,41 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     );
     let foreign = ask(&socket, "alerts.list", r#"{"since":"x1"}"#);
     assert_eq!(error_code(&foreign), ErrorCode::InvalidRequest);
-    let tail = ask(&socket, "alerts.tail", "{}");
-    assert_eq!(error_code(&tail), ErrorCode::Unavailable);
-    let Response::Error(body_of_tail) = &tail[0].response else {
-        unreachable!()
+    // `alerts.tail` after the first end: `subscribed` with the live
+    // boundary, the list's end, then the acknowledgement replayed.
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let request = format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.tail\",\"body\":{}}}\n",
+        since(&first_end)
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut tail = BufReader::new(stream);
+    let mut next = || {
+        let mut line = String::new();
+        tail.read_line(&mut line)
+            .unwrap_or_else(|e| panic!("alerts.tail: no line within {WAIT:?}: {e}"));
+        let Ok(Decoded::Message(message)) = ResponseLine::decode(line.trim_end().as_bytes()) else {
+            panic!("alerts.tail: {line}");
+        };
+        message
     };
-    assert_eq!(body_of_tail.message.as_str(), Some(ALERTS_UNAVAILABLE));
+    let Response::Subscribed(subscribed) = next().response else {
+        panic!("alerts.tail: not subscribed first");
+    };
+    assert_eq!(subscribed.cursor, Some(last_end.clone()));
+    let replayed = next();
+    assert_eq!(item(&replayed).alert.key(), key);
+    assert_eq!(item(&replayed).cursor, item(&later[0]).cursor);
+    assert!(
+        item(&replayed)
+            .state
+            .as_ref()
+            .unwrap()
+            .acknowledged
+            .is_some()
+    );
+    drop(tail);
     stop(agent);
 
     // Repaired and restarted: the acknowledgement and the positions stay.
