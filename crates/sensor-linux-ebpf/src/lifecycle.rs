@@ -24,6 +24,8 @@ use core::mem::{offset_of, size_of};
 /// word of every record; the decoder refuses any other value.
 pub const LIFECYCLE_ABI: u32 = (1 << 16) | 1;
 
+const _: () = assert!(LIFECYCLE_ABI >= 1 << 16 && crate::exec::EXEC_ABI < 1 << 16);
+
 /// Size of one record.
 pub const LIFECYCLE_RECORD_SIZE: usize = 88;
 
@@ -334,8 +336,6 @@ mod tests {
 
     #[test]
     fn the_tag_never_names_an_exec_layout() {
-        assert!(LIFECYCLE_ABI >= 1 << 16);
-        assert!(EXEC_ABI < 1 << 16);
         let b = fork().to_bytes();
         assert_eq!(first_word(&b), Some(LIFECYCLE_ABI));
         assert_eq!(first_word(&b[..3]), None);

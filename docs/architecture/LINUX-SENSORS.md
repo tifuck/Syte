@@ -367,8 +367,8 @@ check stay as they are.
 
 Status: record layout, decoder and conversion written with host unit
 tests (`crates/sensor-linux-ebpf/src/lifecycle.rs`,
-`crates/sensor-linux/src/lifecycle.rs`), not yet compiled or run. The
-kernel programs, the reader and the agent wiring below are the plan,
+`crates/sensor-linux/src/lifecycle.rs`), compiled and unit-tested on the
+host. The kernel programs, the reader and the agent wiring below are the plan,
 not code.
 
 - **Hooks (planned).** `sched_process_fork` as a raw tracepoint (its

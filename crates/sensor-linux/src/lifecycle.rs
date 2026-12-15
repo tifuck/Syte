@@ -54,7 +54,8 @@ pub struct ForkFacts {
     pub child: ProcessKey,
     /// The child's `real_parent` at creation, the parent `/proc` and the
     /// startup snapshot show. It is the creator unless the fork used
-    /// `CLONE_PARENT`; then it is the creator's own parent. `None` when not read or later than
+    /// `CLONE_PARENT`; then it is the creator's own parent. Not the event's
+    /// parent (that is the creator). `None` when not read or later than
     /// the child.
     pub child_parent: Option<ProcessKey>,
 }
@@ -227,8 +228,10 @@ pub fn exit_status(word: u32) -> Option<Exit> {
 
 impl ForkFacts {
     /// Whether the child's parent is known to be another process than its
-    /// creator (`CLONE_PARENT`). The `process.fork` payload names only the
-    /// child, so a consumer would take the creator as the parent.
+    /// creator (`CLONE_PARENT`). The `process.fork` event names the creator
+    /// as `proc` (RULES.md 6.2: parent means creator) and carries no
+    /// `real_parent`, so the `/proc` parent of such a child differs from
+    /// its creator from the start, not only after re-parenting.
     pub fn parent_differs(&self) -> bool {
         self.child_parent.is_some() && self.child_parent != self.creator
     }
@@ -279,10 +282,10 @@ impl RecentExits {
         if !self.seen.insert(id) {
             return false;
         }
-        if self.order.len() == RECENT_EXITS {
-            if let Some(old) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
+        if self.order.len() == RECENT_EXITS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.seen.remove(&old);
         }
         self.order.push_back(id);
         true
