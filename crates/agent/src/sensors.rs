@@ -25,8 +25,10 @@
 //!
 //! Packaging builds use the `require-exec-sensor` feature: without a
 //! verified object, or together with `test-hooks`, the build fails
-//! (`build.rs`), so a package cannot ship without the process sensor. The capability probe (P1.4.3) will choose
-//! backends.
+//! (`build.rs`), so a package cannot ship without the process sensor. The
+//! namespace gate below (P1.4.10) is the only startup check today; the
+//! capability probe (P1.4.3, not built yet) will choose backends and
+//! leave out sensors the host cannot run.
 //!
 //! # Namespaces (P1.4.10)
 //!
@@ -34,10 +36,12 @@
 //! (LINUX-SENSORS.md); they match only in the initial pid and time
 //! namespaces (`probe` module docs). The daemon probes them before it
 //! registers sensors. Unless both are initial (or not built), the process
-//! sensor is not registered at all, so neither its eBPF program nor its
-//! `/proc` snapshot runs: the start is logged at error level, `status`
-//! shows the namespace capabilities unavailable and `sensor.process.built_in`
-//! 0, and, since the build promised the coverage, the health alert
+//! sensor is not registered at all, so its eBPF program never loads (the
+//! startup `/proc` snapshot walk is not wired into the agent yet; it will
+//! sit behind the same gate). The start is logged at error level, `status`
+//! shows the namespace capabilities unavailable, `sensor.process.built_in`
+//! 1 (the build has the sensor) with `sensor.process.attached` 0, and,
+//! since the build promised the coverage, the health alert
 //! `agent:sensor-failed` is raised. Builds without the object and the
 //! test hooks' mock sensors do not depend on the namespaces and start as
 //! before.
@@ -190,7 +194,7 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
         health.sensor_failed();
         return Registered {
             sensors: Vec::new(),
-            counters: vec![Arc::new(ProcessCounters(None))],
+            counters: vec![Arc::new(ProcessCounters(Some(Arc::default())))],
             health,
         };
     }
@@ -221,7 +225,8 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
 }
 
 /// The process sensor's counters under `sensor.process.`; only
-/// `built_in` (0) when the sensor is not in this build.
+/// `built_in` (0) when the sensor is not in this build. A built-in sensor
+/// kept out at startup reports its counters all zero (`attached` 0).
 struct ProcessCounters(Option<Arc<ExecCounters>>);
 
 impl fmt::Debug for ProcessCounters {
@@ -410,10 +415,12 @@ mod tests {
             let namespaces = Namespaces { pid, time };
             let registered = register(Some((b"\x7fELF", "00")), &namespaces);
             assert!(registered.sensors.is_empty(), "{namespaces:?}");
-            assert_eq!(
-                names(registered.counters[0].as_ref()),
-                [("sensor.process.built_in".to_owned(), 0)]
-            );
+            assert_eq!(registered.counters.len(), 1);
+            let counters = names(registered.counters[0].as_ref());
+            assert_eq!(counters.len(), 17, "{namespaces:?}");
+            assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
+            assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
+            assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");
             assert!(
                 registered.health.pending.load(Ordering::Acquire),
                 "{namespaces:?}"
@@ -421,6 +428,10 @@ mod tests {
             // Nothing was promised without the object: no health signal.
             let without = register(None, &namespaces);
             assert!(without.sensors.is_empty());
+            assert_eq!(
+                names(without.counters[0].as_ref()),
+                [("sensor.process.built_in".to_owned(), 0)]
+            );
             assert!(!without.health.pending.load(Ordering::Acquire));
         }
     }

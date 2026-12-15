@@ -488,12 +488,14 @@ fn run_pipeline(
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
-    // Before any sensor: the process sensor and its /proc snapshot need
-    // the initial pid and time namespaces (module docs).
+    // Before any sensor: process keys need the initial pid and time
+    // namespaces (module docs). This P1.4.10 gate covers the process
+    // sensor only; the startup /proc snapshot walk is not wired yet.
     let namespaces = probe::startup(&probe::proc_root());
     // The sensors of this build (`sensors` module): the process sensor
-    // when its program is embedded. The capability probe (P1.4.3) will
-    // choose backends and leave out sensors the host cannot run.
+    // when its program is embedded. The capability probe (P1.4.3, not
+    // built yet) will choose backends and leave out sensors the host
+    // cannot run.
     let sensors::Registered {
         sensors,
         counters: sensor_counters,
