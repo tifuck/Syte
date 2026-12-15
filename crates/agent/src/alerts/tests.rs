@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 
 use antimalware_common::{BootId, EventId, EventStamper, HostId, NameText, Priority, UserId};
 use antimalware_engine::alert::build_agent_alert;
+use antimalware_store::AlertQuery;
 
 use super::*;
 use crate::test_support::{self, TempDir, WAIT};
@@ -57,6 +58,15 @@ fn rule_of(alert: &StoredAlert) -> Vec<u8> {
     alert.alert().unwrap().rule_id.as_bytes().to_vec()
 }
 
+/// The first page of every alert.
+fn list_all() -> ClientRequest {
+    ClientRequest::List {
+        after: None,
+        acknowledged: None,
+        limit: CLIENT_PAGE_MAX,
+    }
+}
+
 fn answer(pending: &Pending) -> ClientAnswer {
     pending
         .wait(WAIT)
@@ -109,17 +119,18 @@ impl Fixture {
         self.service.stats()
     }
 
-    /// Every stored alert, newest first. Requests are served in order, so
-    /// every write submitted before is done when this returns.
+    /// Every stored alert (one page holds all in these tests), newest
+    /// first. Requests are served in order, so every write submitted
+    /// before is done when this returns.
     fn alerts(&self) -> Vec<StoredAlert> {
-        let pending = self
-            .client()
-            .request(ClientRequest::List(AlertQuery::default()))
-            .unwrap();
-        match answer(&pending) {
-            ClientAnswer::List(alerts) => alerts.unwrap(),
-            other => panic!("unexpected answer {other:?}"),
-        }
+        let pending = self.client().request(list_all()).unwrap();
+        let ClientAnswer::List(Ok(page)) = answer(&pending) else {
+            panic!("list answer");
+        };
+        assert!(page.exhausted);
+        let mut alerts: Vec<StoredAlert> = page.alerts.into_iter().map(|l| l.alert).collect();
+        alerts.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        alerts
     }
 
     fn shutdown(self) -> (TempDir, PathBuf) {
@@ -541,48 +552,188 @@ fn the_alerts_thread_keeps_its_reserve_of_the_shutdown_deadline() {
     assert!(SHUTDOWN_RESERVE < crate::pipeline::SHUTDOWN_DEADLINE);
 }
 
+/// Runs `request` on `worker` as the `alerts` thread would and returns the
+/// answer.
+fn ask(worker: &mut Worker, request: ClientRequest) -> ClientAnswer {
+    let (answer, receiver) = mpsc::sync_channel(1);
+    worker.run(Request::Client(request, Reply { answer, wake: None }));
+    receiver.try_recv().unwrap()
+}
+
+fn page(
+    worker: &mut Worker,
+    after: Option<ChangeSeq>,
+    ack: Option<bool>,
+    limit: usize,
+) -> AlertPage {
+    let ClientAnswer::List(Ok(page)) = ask(
+        worker,
+        ClientRequest::List {
+            after,
+            acknowledged: ack,
+            limit,
+        },
+    ) else {
+        panic!("list answer");
+    };
+    page
+}
+
+fn store(worker: &mut Worker, alert: &Event) {
+    worker.run(Request::Store {
+        alert: Box::new(alert.clone()),
+        cited: Vec::new(),
+        then: None,
+        bytes: 0,
+    });
+}
+
+fn acknowledge(
+    worker: &mut Worker,
+    key: EventKey,
+    by: User,
+    at: WallTime,
+) -> Option<Box<Acknowledged>> {
+    let ClientAnswer::Acknowledge(Ok(done)) =
+        ask(worker, ClientRequest::Acknowledge { alert: key, by, at })
+    else {
+        panic!("acknowledge answer");
+    };
+    done
+}
+
+fn state(worker: &mut Worker, key: EventKey) -> Option<Box<AlertState>> {
+    let ClientAnswer::Get(Ok(state)) = ask(worker, ClientRequest::Get(key)) else {
+        panic!("get answer");
+    };
+    state
+}
+
 #[test]
-fn client_pages_are_capped() {
-    let (_path, client, receiver, _stats) = detached();
-    let _list = client
-        .request(ClientRequest::List(AlertQuery::default()))
-        .unwrap();
-    let _changes = client
-        .request(ClientRequest::Changes {
-            after: None,
-            limit: usize::MAX,
+fn pages_are_capped_filtered_and_say_when_they_are_exhausted() {
+    let tmp = TempDir::new("pages");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let empty = page(&mut worker, None, None, usize::MAX);
+    assert!(empty.alerts.is_empty() && empty.exhausted);
+    let mut ids = stamper();
+    let keys: Vec<EventKey> = [1, 700, 1400]
+        .map(|secs| {
+            let alert = health_event(&mut ids, secs);
+            store(&mut worker, &alert);
+            alert.key()
         })
-        .unwrap();
-    let limits: Vec<usize> = receiver
-        .try_iter()
-        .map(|r| match r {
-            Request::Client(ClientRequest::List(q), _) => q.limit,
-            Request::Client(ClientRequest::Changes { limit, .. }, _) => limit,
-            _ => panic!("only client requests were sent"),
-        })
-        .collect();
-    assert_eq!(limits, [CLIENT_PAGE_MAX, CLIENT_PAGE_MAX]);
+        .to_vec();
+
+    let first = page(&mut worker, None, None, 2);
+    assert_eq!(first.alerts.len(), 2);
+    assert!(!first.exhausted, "a full page says nothing");
+    assert_eq!(first.next, first.alerts[1].alert.changed);
+    let rest = page(&mut worker, Some(first.next), None, usize::MAX);
+    assert_eq!(rest.alerts.len(), 1, "a huge limit is capped, not refused");
+    assert!(rest.exhausted);
+    assert_eq!(rest.alerts[0].alert.event.key(), keys[2]);
+    let after = page(&mut worker, Some(rest.next), None, CLIENT_PAGE_MAX);
+    assert!(after.alerts.is_empty() && after.exhausted);
+    assert_eq!(after.next, rest.next);
+
+    // Filtered: the cursor moves past what the filter leaves out.
+    acknowledge(&mut worker, keys[0], operator(), wall(2)).unwrap();
+    let acked = page(&mut worker, None, Some(true), CLIENT_PAGE_MAX);
+    assert_eq!(acked.alerts.len(), 1);
+    assert_eq!(acked.alerts[0].alert.event.key(), keys[0]);
+    let open = page(&mut worker, None, Some(false), CLIENT_PAGE_MAX);
+    assert_eq!(open.alerts.len(), 2);
+    assert!(open.exhausted);
+    assert_eq!(open.next, acked.next, "both read up to the last change");
+    // A limit of 0 is raised to 1.
+    assert_eq!(page(&mut worker, None, None, 0).alerts.len(), 1);
+    // Unknown keys are `None`, not errors.
+    assert!(state(&mut worker, key(1_000)).is_none());
+    assert!(acknowledge(&mut worker, key(1_000), operator(), wall(2)).is_none());
+}
+
+#[test]
+fn an_acknowledgement_reads_back_its_own_state_whatever_is_queued_around_it() {
+    let tmp = TempDir::new("ack-readback");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let mut ids = stamper();
+    let alert = health_event(&mut ids, 1);
+    let key = alert.key();
+    store(&mut worker, &alert);
+
+    // A repeat queued before the acknowledgement: the read-back has it.
+    worker.run(Request::Update(update(key, 2)));
+    let done = acknowledge(&mut worker, key, operator(), wall(5)).unwrap();
+    assert!(done.now);
+    assert_eq!(done.state.alert.alert().unwrap().count.get(), 2);
+    let ack = done.state.alert.acknowledged.clone().unwrap();
+    assert_eq!((ack.by, ack.at), (operator(), wall(5)));
+    assert!(!done.state.reopened);
+    assert_eq!(done.state.history.len(), 1);
+    assert_eq!(done.state.history[0].action, "alert.acknowledge");
+
+    // Again, by someone else later: nothing changes, the original stays.
+    let other = User {
+        id: Some(UserId::from_uid(1000)),
+        name: Some(NameText::from("other")),
+    };
+    let again = acknowledge(&mut worker, key, other, wall(9)).unwrap();
+    assert!(!again.now);
+    assert_eq!(again.state, done.state);
+
+    // A repeat queued after it: the read-back came first and shows it
+    // acknowledged; the repeat then reopens it.
+    worker.run(Request::Update(update(key, 3)));
+    let after = state(&mut worker, key).unwrap();
+    assert!(after.reopened);
+    assert!(after.alert.acknowledged.is_none());
+    let actions: Vec<&str> = after.history.iter().map(|r| r.action.as_str()).collect();
+    assert_eq!(actions, ["alert.acknowledge", "alert.reopen"]);
+    assert!(after.history[0].seq < after.history[1].seq);
+    assert!(!after.history_truncated);
+}
+
+#[test]
+fn an_alert_state_carries_the_latest_audit_window_in_order() {
+    let tmp = TempDir::new("history");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let alert = health_event(&mut stamper(), 1);
+    let key = alert.key();
+    store(&mut worker, &alert);
+    // Nine acknowledge-and-reopen rounds: eighteen records.
+    for round in 0..9 {
+        assert!(
+            acknowledge(&mut worker, key, operator(), wall(10 + round))
+                .unwrap()
+                .now
+        );
+        worker.run(Request::Update(update(
+            key,
+            u32::try_from(round).unwrap() + 2,
+        )));
+    }
+    let state = state(&mut worker, key).unwrap();
+    assert_eq!(state.history.len(), CLIENT_AUDIT_MAX);
+    assert!(state.history_truncated);
+    assert!(state.history.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(state.history.last().unwrap().action, "alert.reopen");
+    assert!(state.reopened);
+    assert_eq!(state.alert.alert().unwrap().count.get(), 10);
 }
 
 #[test]
 fn a_gone_or_unread_client_does_not_hold_up_later_writes() {
     let mut fx = Fixture::new("client-gone");
     let client = fx.client();
-    let unread = client
-        .request(ClientRequest::List(AlertQuery::default()))
-        .unwrap();
-    drop(
-        client
-            .request(ClientRequest::List(AlertQuery::default()))
-            .unwrap(),
-    );
+    let unread = client.request(list_all()).unwrap();
+    drop(client.request(list_all()).unwrap());
     fx.health_at(AgentAlert::PackRefused, 1);
     assert_eq!(fx.alerts().len(), 1, "the write after both is stored");
     // Answered in order, before the write: an empty page, still held.
     let ClientAnswer::List(Ok(page)) = answer(&unread) else {
         panic!("list answer");
     };
-    assert!(page.is_empty());
+    assert!(page.alerts.is_empty() && page.exhausted);
     let (_tmp, state) = fx.shutdown();
     assert_eq!(reopened(&state).len(), 1, "durable");
 }
@@ -647,32 +798,35 @@ fn acknowledgement_goes_through_the_service() {
                 at: wall(2),
             })
             .unwrap();
-        match answer(&pending) {
-            ClientAnswer::Acknowledge(done) => done.unwrap(),
-            other => panic!("unexpected answer {other:?}"),
-        }
+        let ClientAnswer::Acknowledge(Ok(Some(done))) = answer(&pending) else {
+            panic!("acknowledge answer");
+        };
+        done
     };
-    assert!(ack());
-    assert!(!ack(), "idempotent");
+    let first = ack();
+    assert!(first.now);
+    assert!(!ack().now, "idempotent");
     let pending = client.request(ClientRequest::Get(key)).unwrap();
-    let ClientAnswer::Get(Ok(Some(detail))) = answer(&pending) else {
+    let ClientAnswer::Get(Ok(Some(state))) = answer(&pending) else {
         panic!("the alert is stored");
     };
-    assert_eq!(detail.alert.acknowledged.map(|a| a.by), Some(operator()));
+    assert_eq!(*state, first.state);
     // A repeat reopens it (Q21).
     fx.health_at(AgentAlert::QueueLoss, 3);
     assert!(fx.alerts()[0].acknowledged.is_none());
     let pending = client
-        .request(ClientRequest::Changes {
-            after: Some(detail.alert.changed),
+        .request(ClientRequest::List {
+            after: Some(state.alert.changed),
+            acknowledged: None,
             limit: 10,
         })
         .unwrap();
-    let ClientAnswer::Changes(Ok(changes)) = answer(&pending) else {
-        panic!("changes");
+    let ClientAnswer::List(Ok(page)) = answer(&pending) else {
+        panic!("list answer");
     };
-    assert_eq!(changes.len(), 1);
-    assert_eq!(count_of(&changes[0]), 2);
+    assert_eq!(page.alerts.len(), 1);
+    assert!(page.alerts[0].reopened);
+    assert_eq!(count_of(&page.alerts[0].alert), 2);
 }
 
 #[test]
@@ -681,12 +835,7 @@ fn shutdown_stores_queued_writes_and_refuses_later_requests() {
     let client = fx.client();
     fx.health_at(AgentAlert::QueueLoss, 1);
     let (_tmp, state) = fx.shutdown();
-    assert_eq!(
-        client
-            .request(ClientRequest::List(AlertQuery::default()))
-            .err(),
-        Some(Refused::Stopped)
-    );
+    assert_eq!(client.request(list_all()).err(), Some(Refused::Stopped));
     assert_eq!(
         reopened(&state).len(),
         1,

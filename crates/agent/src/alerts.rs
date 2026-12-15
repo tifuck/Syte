@@ -16,8 +16,9 @@
 //!   or abandon the ticket, then submit the alert with the update `bind`
 //!   returned. It never waits: a full channel refuses the request, which is
 //!   counted.
-//! - [`AlertClient`] is for the control thread (P5.1.1): list, catch up by
-//!   change, get one alert, acknowledge. [`AlertClient::request`] returns a
+//! - [`AlertClient`] is for the control thread (P5.1.1): page through
+//!   alerts by change position, get one alert with its state, acknowledge
+//!   one and read it back ([`ClientRequest`]). [`AlertClient::request`] returns a
 //!   [`Pending`] answer at once; the `alerts` thread fills it and wakes the
 //!   control thread through the control socket's `eventfd`
 //!   ([`Waker`](crate::control::tap::Waker)), and the control thread takes
@@ -103,7 +104,9 @@ use antimalware_common::{
     Counter, Event, EventKey, EventStamper, Ident, MonoTime, SensorEvent, User, WallTime,
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
-use antimalware_store::{AlertDetail, AlertQuery, ChangeSeq, Store, StoredAlert};
+use antimalware_store::{
+    AlertAuditRecord, AlertChangeQuery, ChangeSeq, ListedAlert, Store, StoredAlert,
+};
 
 use crate::control::tap::Hub;
 use crate::stage::Consumer;
@@ -127,9 +130,13 @@ pub const READS_MAX: usize = 4;
 /// [`others_deadline`], the `alerts` thread by the full deadline.
 pub const SHUTDOWN_RESERVE: Duration = Duration::from_secs(1);
 
-/// Most alerts one list or changes answer holds; a larger limit is
-/// lowered to it. Clients page with the cursor.
+/// Most alerts one list answer holds; a larger limit is lowered to it,
+/// a limit of 0 raised to 1. Clients page with [`AlertPage::next`].
 pub const CLIENT_PAGE_MAX: usize = 100;
+
+/// Most audit records an alert's state carries: the latest ones
+/// ([`AlertState::history_truncated`] says older ones exist).
+pub const CLIENT_AUDIT_MAX: usize = 16;
 
 /// Keys the `alerts` thread can hand back to the consumer for
 /// [`Alerter::forget`] before it drains them.
@@ -204,43 +211,92 @@ pub fn health_clock() -> (MonoTime, WallTime) {
     (MonoTime::from_nanos(mono), WallTime::from_unix_nanos(wall))
 }
 
-/// A request of the control socket (P5.1.1).
+/// A request of the control socket (P5.1.1). Each runs as one request
+/// on the `alerts` thread: nothing else touches the store between its
+/// steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientRequest {
-    /// [`Store::list_alerts`], at most [`CLIENT_PAGE_MAX`] alerts.
-    List(AlertQuery),
-    /// [`Store::list_alert_changes`], at most [`CLIENT_PAGE_MAX`] alerts.
-    Changes {
-        /// Only changes after this position.
+    /// One page of alerts by change position
+    /// ([`Store::list_alert_change_page`]): those whose latest change is
+    /// after `after` (all without it), oldest change first, optionally of
+    /// one acknowledgement state; at most `limit` (1 to
+    /// [`CLIENT_PAGE_MAX`]).
+    List {
+        /// The previous page's [`AlertPage::next`]; `None` to start.
         after: Option<ChangeSeq>,
+        /// Only acknowledged (`Some(true)`) or unacknowledged
+        /// (`Some(false)`, reopened ones included) alerts.
+        acknowledged: Option<bool>,
         /// Most alerts to return.
         limit: usize,
     },
-    /// [`Store::get_alert`].
+    /// One alert by its exact key, with its state ([`AlertState`]).
     Get(EventKey),
-    /// [`Store::acknowledge_alert`].
+    /// Acknowledges one alert by its exact key and reads its state back in
+    /// the same request, so no repeat can reopen it in between.
     Acknowledge {
         /// The alert.
         alert: EventKey,
-        /// The operator.
+        /// The operator: the control thread fills it from the peer
+        /// credentials of the connection, never from the request line.
         by: User,
-        /// When.
+        /// When, on the wall clock.
         at: WallTime,
     },
 }
 
-/// The store's answer to a [`ClientRequest`], in the same variant.
+/// One page of [`ClientRequest::List`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertPage {
+    /// The alerts, oldest change first, each with its reopened state.
+    pub alerts: Vec<ListedAlert>,
+    /// Where the next page starts ([`AlertChangePage::next`]): it moves
+    /// past alerts the filter left out and never falls below `after`.
+    pub next: ChangeSeq,
+    /// The page was not full: every change up to the moment it was read
+    /// is listed. A full page says nothing; ask again from `next`.
+    pub exhausted: bool,
+}
+
+/// One alert and its state, read in one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertState {
+    /// The alert: count, first and last seen, acknowledgement (the first
+    /// one stays: acknowledging again changes nothing).
+    pub alert: StoredAlert,
+    /// The cited events the store holds, in evidence order.
+    pub events: Vec<Event>,
+    /// Unacknowledged after a repeat reached it while acknowledged.
+    pub reopened: bool,
+    /// The latest acknowledgement and reopen records, at most
+    /// [`CLIENT_AUDIT_MAX`], oldest first by audit sequence.
+    pub history: Vec<AlertAuditRecord>,
+    /// Older records exist that `history` leaves out.
+    pub history_truncated: bool,
+}
+
+/// What [`ClientRequest::Acknowledge`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acknowledged {
+    /// This request acknowledged the alert; `false` if it already was
+    /// (then the state shows the original operator and time).
+    pub now: bool,
+    /// The state right after, before any later request.
+    pub state: AlertState,
+}
+
+/// The store's answer to a [`ClientRequest`], in the same variant. `Err`
+/// is a store failure (database, I/O, a damaged row); an unknown alert key
+/// is `Ok(None)`. Boxed where a whole event is held inline.
 #[derive(Debug)]
 pub enum ClientAnswer {
-    /// Alerts newest first.
-    List(antimalware_store::Result<Vec<StoredAlert>>),
-    /// Alerts oldest change first.
-    Changes(antimalware_store::Result<Vec<StoredAlert>>),
-    /// One alert with its cited events, or `None`; boxed, it holds a
-    /// whole event inline.
-    Get(antimalware_store::Result<Option<Box<AlertDetail>>>),
-    /// Whether this request acknowledged the alert.
-    Acknowledge(antimalware_store::Result<bool>),
+    /// The page.
+    List(antimalware_store::Result<AlertPage>),
+    /// The alert's state, or `None` for an unknown key.
+    Get(antimalware_store::Result<Option<Box<AlertState>>>),
+    /// The acknowledgement and the state after it, or `None` for an
+    /// unknown key.
+    Acknowledge(antimalware_store::Result<Option<Box<Acknowledged>>>),
 }
 
 /// Why a request was not taken or not answered.
@@ -650,7 +706,7 @@ impl fmt::Debug for AlertClient {
 impl AlertClient {
     /// Submits `request` without waiting. On `Ok`, the answer arrives in
     /// the [`Pending`] and the hub's waker fires; on `Err` nothing was
-    /// queued. List and change limits are lowered to [`CLIENT_PAGE_MAX`].
+    /// queued.
     pub fn request(&self, request: ClientRequest) -> Result<Pending, Refused> {
         let shared = &self.shared;
         if shared.stopping.load(Ordering::Acquire) {
@@ -671,17 +727,6 @@ impl AlertClient {
         let pending = Pending {
             answer: receiver,
             shared: Arc::clone(shared),
-        };
-        let request = match request {
-            ClientRequest::List(mut query) => {
-                query.limit = query.limit.min(CLIENT_PAGE_MAX);
-                ClientRequest::List(query)
-            }
-            ClientRequest::Changes { after, limit } => ClientRequest::Changes {
-                after,
-                limit: limit.min(CLIENT_PAGE_MAX),
-            },
-            other => other,
         };
         let reply = Reply {
             answer,
@@ -840,17 +885,64 @@ impl Worker {
 
     fn answer(&mut self, request: ClientRequest) -> ClientAnswer {
         match request {
-            ClientRequest::List(query) => ClientAnswer::List(self.store.list_alerts(&query)),
-            ClientRequest::Changes { after, limit } => {
-                ClientAnswer::Changes(self.store.list_alert_changes(after, limit))
+            ClientRequest::List {
+                after,
+                acknowledged,
+                limit,
+            } => {
+                let limit = limit.clamp(1, CLIENT_PAGE_MAX);
+                let query = AlertChangeQuery {
+                    after,
+                    acknowledged,
+                    limit,
+                };
+                ClientAnswer::List(self.store.list_alert_change_page(&query).map(|page| {
+                    AlertPage {
+                        exhausted: page.alerts.len() < limit,
+                        alerts: page.alerts,
+                        next: page.next,
+                    }
+                }))
             }
-            ClientRequest::Get(key) => {
-                ClientAnswer::Get(self.store.get_alert(key).map(|detail| detail.map(Box::new)))
-            }
+            ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
             ClientRequest::Acknowledge { alert, by, at } => {
-                ClientAnswer::Acknowledge(self.store.acknowledge_alert(alert, &by, at))
+                ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))
             }
         }
+    }
+
+    /// One alert's state: two reads with nothing in between, since this
+    /// thread is the store's only user.
+    fn state(&self, key: EventKey) -> antimalware_store::Result<Option<AlertState>> {
+        let Some(detail) = self.store.get_alert(key)? else {
+            return Ok(None);
+        };
+        let Some(history) = self.store.alert_history(key, CLIENT_AUDIT_MAX)? else {
+            return Ok(None);
+        };
+        Ok(Some(AlertState {
+            alert: detail.alert,
+            events: detail.events,
+            reopened: history.reopened,
+            history: history.records,
+            history_truncated: history.truncated,
+        }))
+    }
+
+    fn acknowledge(
+        &mut self,
+        key: EventKey,
+        by: &User,
+        at: WallTime,
+    ) -> antimalware_store::Result<Option<Box<Acknowledged>>> {
+        let now = match self.store.acknowledge_alert(key, by, at) {
+            Ok(now) => now,
+            Err(antimalware_store::Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(self
+            .state(key)?
+            .map(|state| Box::new(Acknowledged { now, state })))
     }
 
     fn failed(&mut self, what: &str, key: EventKey, error: &antimalware_store::Error) {

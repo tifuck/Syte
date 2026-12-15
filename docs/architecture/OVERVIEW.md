@@ -576,6 +576,16 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   stop request. A refused write is counted (`alerts.store_refused`) and
   its dedupe entry forgotten, so the next match raises a full alert; a
   refused update is counted only, the next one carries the whole count.
+- **Client requests** (for the P5.1.1 handlers): a page of alerts by
+  change position, optionally by acknowledgement state, with the next
+  position and whether the page reached the latest change; one alert by
+  its exact key with its cited events, reopened state and latest 16
+  acknowledge or reopen records (and whether older ones exist); an
+  acknowledgement that reads the alert back in the same request, so no
+  repeat can reopen it in between, and returns the original operator and
+  time when it was already acknowledged. The operator comes from the
+  connection's peer credentials. An unknown key is a distinct answer, not
+  a failure.
 - **Failures.** A failed write sends the alert's key back to the
   consumer, which drops its dedupe entry; the first failure after a
   success is logged, later ones counted until a write succeeds. Nothing
