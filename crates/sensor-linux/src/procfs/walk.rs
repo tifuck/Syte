@@ -539,6 +539,9 @@ impl Reader<'_> {
                 creds: status.and_then(|s| s.creds),
                 session_id: stat.session,
                 tty: parse::tty_name(stat.tty_nr),
+                // Not known for a process already exiting: its terminal
+                // may be released.
+                has_tty: (!stat.exiting && stat.state != b'Z').then_some(stat.tty_nr != 0),
                 cgroup_id,
                 ..ProcessSnapshot::default()
             },

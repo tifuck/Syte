@@ -62,6 +62,7 @@ fn snapshot() -> Arc<ProcessSnapshot> {
         creds: Some(creds()),
         session_id: Some(1),
         tty: Some(text(7)),
+        has_tty: Some(true),
         login_ip: Some("192.0.2.1".parse().unwrap()),
         cgroup_id: Some(1),
         container: Some(Container {

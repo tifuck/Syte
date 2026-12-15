@@ -237,8 +237,9 @@ check stay as they are.
   set-user-id exec shows real and effective ids apart.
 - **Terminal.** A has-terminal value (`signal->tty` present) separate from
   the name, which is set only where the kernel fixes it (`pts/<n>`,
-  `tty<n>`, `ttyS<n>`) as in the snapshot. The event model has no field
-  for the flag yet (RULES.md B.2, item 8).
+  `tty<n>`, `ttyS<n>`) as in the snapshot. The flag is
+  `ProcessSnapshot.has_tty`, absent when not read, so unknown stays apart
+  from false (RULES.md B.2, item 8).
 - **Standard streams.** From the open file of descriptors 0 to 2: the
   inode mode and device, and for a socket `sk->sk_family`, so the family
   holds in any network namespace (`net_socket` for IPv4 and IPv6,
@@ -312,6 +313,8 @@ walk panic or allocate without bound.
   to a prefix inside that delegated subtree. Container resolution is P2.5.2.
 - **Tty.** Named only where the kernel fixes the name: `pts/<n>` (136:n),
   `tty<n>` and `ttyS<n>` (major 4). Other terminals are left empty.
+  `has_tty` is set from `tty_nr` (nonzero means a controlling terminal),
+  and left absent for a process already exiting.
 - **Not in `/proc`.** Login origin (P2.4.2), container (P2.5.2), argv as
   executed (a process can rewrite its `cmdline`). The environment is in
   `/proc` but not read: `Exec.env` stays empty.

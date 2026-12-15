@@ -150,6 +150,7 @@ impl HeapSize for ProcessSnapshot {
             creds: _,
             session_id: _,
             tty,
+            has_tty: _,
             login_ip: _,
             cgroup_id: _,
             container,

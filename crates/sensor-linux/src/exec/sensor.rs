@@ -380,7 +380,6 @@ mod tests {
                 caps: None,
             },
             stdio_state: StdioState::NotInspected,
-            has_tty: None,
             filename: None,
         }
     }

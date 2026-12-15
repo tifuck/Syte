@@ -54,8 +54,8 @@ pub struct ExecFacts {
     /// When the exec happened, nanoseconds on `CLOCK_BOOTTIME`: the clock
     /// of `ts_mono_ns` on Linux (LINUX-SENSORS.md, timestamps).
     pub boot_ns: u64,
-    /// The process after the exec. `exe`, `login_ip` and `container` are
-    /// never set here. `parent` is the current `real_parent`, only when its
+    /// The process after the exec, with `has_tty` from the record. `exe`,
+    /// `login_ip` and `container` are never set here. `parent` is the current `real_parent`, only when its
     /// start time is no later than this process's.
     pub snapshot: ProcessSnapshot,
     /// The exec payload. `cwd`, `env` and `fileless` are never set here.
@@ -65,10 +65,6 @@ pub struct ExecFacts {
     pub exec: Exec,
     /// How far the standard descriptors were inspected.
     pub stdio_state: StdioState,
-    /// Whether the process has a controlling terminal; `None` when not
-    /// read. Unlike `snapshot.tty`, which is absent both for no terminal
-    /// and for a terminal without a known name.
-    pub has_tty: Option<bool>,
     /// The file name passed to exec, unresolved (relative, through
     /// symlinks or `/dev/fd/<n>`). Not the exe path. `None` when the
     /// program could not read it; the event is kept.
@@ -113,7 +109,6 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
     let parent =
         (has(flags::PARENT) && h.ppid != 0 && h.parent_start_boottime_ns <= h.start_boottime_ns)
             .then(|| ProcessKey::new(h.ppid, start_ns_from_boottime(h.parent_start_boottime_ns)));
-    let has_tty = has(flags::TTY_KNOWN).then(|| has(flags::HAS_TTY));
     let tty_nr = has(flags::TTY_DEV)
         .then(|| stat_dev(h.tty_dev))
         .and_then(|dev| u32::try_from(dev).ok());
@@ -124,6 +119,7 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
         creds: has(flags::CREDS).then(|| creds(h)),
         session_id: has(flags::SID).then_some(h.sid),
         tty: tty_nr.and_then(tty_name),
+        has_tty: has(flags::TTY_KNOWN).then(|| has(flags::HAS_TTY)),
         cgroup_id: has(flags::CGROUP).then_some(h.cgroup_id),
         ..ProcessSnapshot::default()
     };
@@ -159,7 +155,6 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
         snapshot,
         exec,
         stdio_state,
-        has_tty,
         filename,
     })
 }
@@ -412,7 +407,7 @@ mod tests {
         assert_eq!(s.session_id, Some(4000));
         assert_eq!(s.tty, Some(NameText::from("pts/3")));
         assert_eq!(s.cgroup_id, Some(7));
-        assert_eq!(facts.has_tty, Some(true));
+        assert_eq!(facts.snapshot.has_tty, Some(true));
         assert_eq!(facts.exec.argv, Argv::from_args(["bash", "-l"]));
         assert_eq!(facts.stdio_state, StdioState::Complete);
         assert_eq!(
@@ -462,7 +457,7 @@ mod tests {
         let facts = convert(&record(with(flags::START), b"", b"")).unwrap();
         assert_eq!(facts.snapshot, ProcessSnapshot::default());
         assert_eq!(facts.filename, None);
-        assert_eq!(facts.has_tty, None);
+        assert_eq!(facts.snapshot.has_tty, None);
         assert!(facts.exec.argv.args().is_empty());
         assert!(
             facts.exec.argv.is_truncated(),
@@ -554,18 +549,27 @@ mod tests {
     fn no_terminal_is_not_an_unknown_terminal() {
         let none = with(flags::START | flags::TTY_KNOWN);
         let facts = convert(&record(none, b"", b"")).unwrap();
-        assert_eq!((facts.has_tty, facts.snapshot.tty), (Some(false), None));
+        assert_eq!(
+            (facts.snapshot.has_tty, facts.snapshot.tty),
+            (Some(false), None)
+        );
         // A terminal of a driver without a fixed name: present, no name.
         let hvc = ExecHeader {
             tty_dev: kdev(229, 0),
             ..with(flags::START | flags::TTY_KNOWN | flags::HAS_TTY | flags::TTY_DEV)
         };
         let facts = convert(&record(hvc, b"", b"")).unwrap();
-        assert_eq!((facts.has_tty, facts.snapshot.tty), (Some(true), None));
+        assert_eq!(
+            (facts.snapshot.has_tty, facts.snapshot.tty),
+            (Some(true), None)
+        );
         // Present, device not read: still present.
         let present = with(flags::START | flags::TTY_KNOWN | flags::HAS_TTY);
         let facts = convert(&record(present, b"", b"")).unwrap();
-        assert_eq!((facts.has_tty, facts.snapshot.tty), (Some(true), None));
+        assert_eq!(
+            (facts.snapshot.has_tty, facts.snapshot.tty),
+            (Some(true), None)
+        );
         // A device of 0 claimed as read is refused.
         let zero = ExecHeader {
             tty_dev: 0,
