@@ -1,0 +1,552 @@
+//! One process tree per agent boot. Feed [`ProcessTree::observe`] in queue
+//! order before evaluating each event. Interleave startup [`ProcessTree::seed`]
+//! calls with live events, then call [`ProcessTree::finish_seeding`].
+//! No I/O or clock: expiry uses the largest monotonic timestamp supplied.
+//!
+//! An exit remains visible through the maximum legal rule window, even
+//! across a rule reload. Under pressure, evict the earliest exit first,
+//! then the oldest live record. Seeds never evict live observations.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use antimalware_common::limits::ALERT_PROCESSES_MAX;
+use antimalware_common::{
+    Event, EventPayload, Exec, Exit, MonoTime, ProcessKey, ProcessRef, ProcessSnapshot,
+    SensorEvent, WallTime,
+};
+
+use crate::rules::limits::WINDOW_MAX;
+
+const EXPIRY_BATCH: usize = 64;
+
+/// Loss and expiry totals since construction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TreeCounters {
+    /// Records removed after their retention window.
+    pub expired: u64,
+    /// Records evicted before expiry for count or byte pressure.
+    pub evicted: u64,
+    /// Live updates too large to keep, including loss of any previous image.
+    pub refused: u64,
+    /// Startup records rejected for space, precedence or closed seeding.
+    pub seeds_rejected: u64,
+    /// The live-key guard filled and closed seeding early.
+    pub guard_overflow: u64,
+}
+
+// The same key can be reused within one sensor clock tick. Bind a link
+// to one lifetime, not to whatever process the key names at lookup time.
+// There are only a few new ids per u64 event id, plus the startup walk.
+type Id = u128;
+
+#[derive(Clone, Copy)]
+struct Link {
+    key: ProcessKey,
+    id: Id,
+}
+
+// A saved fallback is a weak reference to the original lifetime. It
+// cannot reserve another forward slot or resolve to a later reuse.
+struct SavedSnapshot {
+    snapshot: Arc<ProcessSnapshot>,
+    at: Option<MonoTime>,
+    parent: Option<Link>,
+}
+
+struct Slot {
+    id: Id,
+    // Also bounds forward references: a child may be seeded before its
+    // parent. Drop an unresolved slot with its last referring child.
+    children: usize,
+    // The record might be temporarily detached for an update.
+    occupied: bool,
+}
+
+/// The latest known facts of one lifetime. For lineage use
+/// [`ProcessTree::ancestors`], not the raw snapshot's current parent.
+pub struct Process {
+    /// Full sensor identity, including start time.
+    pub key: ProcessKey,
+    /// Latest image's snapshot, if supplied.
+    pub snapshot: Option<Arc<ProcessSnapshot>>,
+    /// Latest exec-only facts, absent for a fork without an observed image.
+    pub exec: Option<Exec>,
+    /// Event time of the exit, or `None` while live.
+    pub exited_at: Option<MonoTime>,
+    id: Id,
+    creator: Option<Id>,
+    parent: Option<Link>,
+    // Keep the first snapshot of the current image across a burst of
+    // observations, plus the one immediately preceding the latest.
+    image: Option<SavedSnapshot>,
+    previous: Option<SavedSnapshot>,
+    // Exec changes the image, not the lifetime. Another sensor can
+    // supply a later snapshot before the exec arrives.
+    lifetime_since: MonoTime,
+    exec_at: Option<MonoTime>,
+    snapshot_at: Option<MonoTime>,
+    bytes: usize,
+}
+
+impl Process {
+    fn forget_before(&mut self, at: MonoTime) {
+        if self.image.as_ref().is_some_and(|s| s.at < Some(at)) {
+            self.image = None;
+        }
+        if self.previous.as_ref().is_some_and(|s| s.at < Some(at)) {
+            self.previous = None;
+        }
+    }
+
+    // Reuse common's exhaustive heap estimate (including argv capacity
+    // and shared snapshots). Move the exec through it without a deep copy.
+    fn estimate(&mut self) -> usize {
+        let mut proc = ProcessRef::new(self.key);
+        proc.snapshot = self.snapshot.clone();
+        let mut event = SensorEvent {
+            proc: Some(proc),
+            payload: match self.exec.take() {
+                Some(exec) => EventPayload::ProcessExec(exec),
+                None => EventPayload::ProcessExit(Exit::default()),
+            },
+            ts_mono_ns: MonoTime::from_nanos(0),
+            ts_wall: WallTime::from_unix_nanos(0),
+        };
+        let mut heap = event.size_estimate() - size_of::<SensorEvent>();
+        if let EventPayload::ProcessExec(exec) = event.payload {
+            self.exec = Some(exec);
+        }
+        event.payload = EventPayload::ProcessExit(Exit::default());
+        for saved in [&self.image, &self.previous].into_iter().flatten() {
+            event.proc = Some(ProcessRef::with_snapshot(self.key, saved.snapshot.clone()));
+            heap = heap.saturating_add(event.size_estimate() - size_of::<SensorEvent>());
+        }
+        // At most one slot each for this key and an unresolved parent.
+        let inline = size_of::<(Id, Process)>()
+            + 2 * size_of::<(ProcessKey, Slot)>()
+            + size_of::<(MonoTime, Id)>();
+        inline.saturating_add(heap)
+    }
+}
+
+/// Bounded process lifetimes, including retained exits and their images.
+pub struct ProcessTree {
+    max_processes: usize,
+    max_bytes: usize,
+    bytes: usize,
+    slots: HashMap<ProcessKey, Slot>,
+    records: BTreeMap<Id, Process>,
+    exits: BTreeSet<(MonoTime, Id)>,
+    next_id: Id,
+    now: MonoTime,
+    seen: Option<HashSet<ProcessKey>>,
+    counters: TreeCounters,
+}
+
+impl ProcessTree {
+    /// Bound both the record count and estimated bytes (records, their
+    /// heap and index entries, not allocator or collection overhead).
+    /// The temporary startup guard holds at most `max_processes` extra keys.
+    pub fn new(max_processes: usize, max_bytes: usize) -> Self {
+        Self {
+            max_processes,
+            max_bytes,
+            bytes: 0,
+            slots: HashMap::new(),
+            records: BTreeMap::new(),
+            exits: BTreeSet::new(),
+            next_id: 0,
+            now: MonoTime::from_nanos(0),
+            seen: Some(HashSet::new()),
+            counters: TreeCounters::default(),
+        }
+    }
+
+    /// Totals so far.
+    pub fn counters(&self) -> TreeCounters {
+        self.counters
+    }
+
+    /// Insert one startup image only if no live event described this key.
+    /// Return whether it was retained. The walk may supply parents later.
+    pub fn seed(&mut self, key: ProcessKey, snapshot: ProcessSnapshot, exec: Exec) -> bool {
+        if self.seen.as_ref().is_none_or(|seen| seen.contains(&key)) || self.get(key).is_some() {
+            self.counters.seeds_rejected += 1;
+            return false;
+        }
+        let mut process = self.take(key, None);
+        self.set_parent(&mut process, snapshot.parent);
+        process.snapshot = Some(Arc::new(snapshot));
+        process.exec = Some(exec);
+        self.store(process, true)
+    }
+
+    /// Permanently close the startup walk and release its live-key guard.
+    pub fn finish_seeding(&mut self) {
+        self.seen = None;
+    }
+
+    fn live(&mut self, key: ProcessKey) {
+        if let Some(seen) = &mut self.seen {
+            if seen.len() == self.max_processes && !seen.contains(&key) {
+                self.counters.guard_overflow += 1;
+                self.finish_seeding();
+            } else {
+                seen.insert(key);
+            }
+        }
+    }
+
+    fn stale(&self, key: ProcessKey, at: MonoTime) -> bool {
+        self.slots
+            .get(&key)
+            .and_then(|slot| self.records.get(&slot.id))
+            .is_some_and(|p| at < p.exited_at.unwrap_or(p.lifetime_since))
+    }
+
+    /// Apply a stamped event. A fork describes both the creator (actor)
+    /// and the new child. A key-only exit preserves the last image; an
+    /// exec replaces it wholesale, including fields now unknown.
+    pub fn observe(&mut self, event: &Event) {
+        let at = event.ts_mono_ns;
+        self.expire(at);
+        // Validate both ends before either insertion can displace the other.
+        if let EventPayload::ProcessFork(fork) = &event.payload {
+            self.live(fork.child);
+            if self.stale(fork.child, at) {
+                return;
+            }
+        }
+        let actor_id = if let Some(actor) = &event.proc {
+            self.live(actor.key);
+            if self.stale(actor.key, at) {
+                return;
+            }
+            self.observe_actor(actor, &event.payload, at)
+        } else {
+            None
+        };
+        if let EventPayload::ProcessFork(fork) = &event.payload {
+            let mut child = self.take(fork.child, Some(at));
+            child.lifetime_since = at;
+            // Neither a seed nor a snapshot predating the fork describes
+            // this child. A later snapshot can precede the fork in the queue.
+            if child.snapshot_at < Some(at) {
+                self.set_snapshot(&mut child, None);
+                child.snapshot_at = None;
+            }
+            if child.exec_at < Some(at) {
+                child.exec = None;
+                child.exec_at = None;
+            }
+            child.forget_before(at);
+            // The fork identifies the creator lifetime, even if the snapshot
+            // reports the same key or the actor could not be retained.
+            child.creator = child.creator.or(actor_id);
+            self.store(child, false);
+        }
+    }
+
+    fn observe_actor(
+        &mut self,
+        actor: &ProcessRef,
+        payload: &EventPayload,
+        at: MonoTime,
+    ) -> Option<Id> {
+        let restart = matches!(
+            payload,
+            EventPayload::ProcessFork(_) | EventPayload::ProcessExec(_)
+        );
+        let exit = matches!(payload, EventPayload::ProcessExit(_));
+        if !restart && !exit && actor.snapshot.is_none() {
+            return None;
+        }
+        let mut process = self.take(actor.key, restart.then_some(at));
+        let id = process.id;
+        if process.exited_at.is_none() && process.exec_at <= Some(at) {
+            if exit {
+                process.exited_at = Some(at);
+                if process.snapshot_at > Some(at) {
+                    process = self.split_exit(process, actor, at);
+                } else {
+                    process.image = None;
+                    process.previous = None;
+                    if actor.snapshot.is_some() {
+                        self.set_snapshot(&mut process, actor.snapshot.clone());
+                        process.snapshot_at = Some(at);
+                    }
+                }
+            } else if let EventPayload::ProcessExec(image) = payload {
+                process.exec_at = Some(at);
+                process.exec = Some(image.clone());
+                process.image = process.image.take().filter(|s| s.at > Some(at));
+                process.previous = process.previous.take().filter(|s| s.at > Some(at));
+                if process.snapshot_at <= Some(at) {
+                    self.set_snapshot(&mut process, actor.snapshot.clone());
+                    process.snapshot_at = Some(at);
+                } else if let Some(snapshot) = &actor.snapshot {
+                    // The first observation after a delayed exec may also be
+                    // the one immediately preceding the latest snapshot.
+                    let displaced = process.image.replace(SavedSnapshot {
+                        snapshot: snapshot.clone(),
+                        at: Some(at),
+                        parent: snapshot.parent.and_then(|key| {
+                            self.slots.get(&key).map(|slot| Link { key, id: slot.id })
+                        }),
+                    });
+                    if process.previous.is_none() {
+                        process.previous = displaced;
+                    }
+                }
+            } else if actor.snapshot.is_some() && process.snapshot_at <= Some(at) {
+                if let Some(snapshot) = process.snapshot.take() {
+                    let saved = SavedSnapshot {
+                        snapshot,
+                        at: process.snapshot_at,
+                        parent: process.parent,
+                    };
+                    if process.image.is_none() && process.previous.is_none() {
+                        process.image = Some(saved);
+                    } else {
+                        process.previous = Some(saved);
+                    }
+                }
+                self.set_snapshot(&mut process, actor.snapshot.clone());
+                process.snapshot_at = Some(at);
+            }
+        }
+        self.store(process, false);
+        Some(id)
+    }
+
+    // Keep the original id, creator and exec on the exited side. Transfer
+    // the newer snapshot and its link intact, even if storing the exit
+    // evicts the parent. Never resolve a historical link by key again.
+    fn split_exit(&mut self, mut old: Process, actor: &ProcessRef, at: MonoTime) -> Process {
+        let snapshot = old.snapshot.take();
+        let snapshot_at = old.snapshot_at.take();
+        let parent = old.parent.take();
+        let previous = old.previous.take().filter(|s| s.at <= Some(at));
+        let image = old.image.take().filter(|s| s.at <= Some(at));
+        if let Some(saved) = previous.or(image) {
+            old.snapshot = Some(saved.snapshot);
+            old.snapshot_at = saved.at;
+            old.parent = saved.parent;
+            if let Some(link) = old.parent
+                && let Some(slot) = self.slots.get_mut(&link.key)
+                && slot.id == link.id
+            {
+                slot.children += 1;
+            }
+        }
+        if actor.snapshot.is_some() {
+            self.set_snapshot(&mut old, actor.snapshot.clone());
+            old.snapshot_at = Some(at);
+        }
+        self.store(old, false);
+
+        let mut next = self.take(actor.key, Some(at));
+        next.lifetime_since = at;
+        next.snapshot_at = snapshot_at;
+        next.snapshot = snapshot;
+        next.parent = parent;
+        next
+    }
+
+    fn set_snapshot(&mut self, process: &mut Process, snapshot: Option<Arc<ProcessSnapshot>>) {
+        self.set_parent(process, snapshot.as_ref().and_then(|s| s.parent));
+        process.snapshot = snapshot;
+    }
+
+    /// Latest lifetime of this full key, including a retained exit.
+    pub fn get(&self, key: ProcessKey) -> Option<&Process> {
+        self.by_id(self.slots.get(&key)?.id)
+    }
+
+    fn by_id(&self, id: Id) -> Option<&Process> {
+        let process = self.records.get(&id)?;
+        if process.exited_at.is_some_and(|at| self.expired(at)) {
+            None
+        } else {
+            Some(process)
+        }
+    }
+
+    /// Creator first, or the snapshot parent only without a known creator.
+    /// Stop before a missing record or cycle, after pid 1 or 16 ancestors.
+    pub fn ancestors(&self, key: ProcessKey) -> impl Iterator<Item = &Process> {
+        let mut current = self.get(key);
+        let mut seen = [0; ALERT_PROCESSES_MAX];
+        let mut depth = 0;
+        std::iter::from_fn(move || {
+            let process = current.take()?;
+            if depth == seen.len() || process.key.pid() == 1 {
+                return None;
+            }
+            seen[depth] = process.id;
+            depth += 1;
+            let fallback = process.parent.map(|link| link.id);
+            let parent = process.creator.or(fallback)?;
+            if seen[..depth].contains(&parent) {
+                return None;
+            }
+            current = self.by_id(parent);
+            current
+        })
+    }
+
+    fn expired(&self, at: MonoTime) -> bool {
+        Duration::from_nanos(self.now.as_nanos().saturating_sub(at.as_nanos())) > WINDOW_MAX
+    }
+
+    /// Advance time, reclaiming at most 64 exits per call. Lookups also
+    /// reject expired records while a backlog is being reclaimed.
+    pub fn expire(&mut self, now: MonoTime) {
+        self.now = self.now.max(now);
+        for _ in 0..EXPIRY_BATCH {
+            let Some(&(at, id)) = self.exits.first() else {
+                break;
+            };
+            if !self.expired(at) {
+                break;
+            }
+            self.remove(id);
+        }
+    }
+
+    fn slot(&mut self, key: ProcessKey) -> &mut Slot {
+        self.slots.entry(key).or_insert_with(|| {
+            self.next_id += 1;
+            Slot {
+                id: self.next_id,
+                children: 0,
+                occupied: false,
+            }
+        })
+    }
+
+    fn set_parent(&mut self, process: &mut Process, parent: Option<ProcessKey>) {
+        if process.parent.map(|link| link.key) == parent {
+            return;
+        }
+        if let Some(link) = process.parent.take()
+            && let Some(slot) = self.slots.get_mut(&link.key)
+            && slot.id == link.id
+        {
+            slot.children -= 1;
+            if slot.children == 0 && !slot.occupied {
+                self.slots.remove(&link.key);
+            }
+        }
+        process.parent = parent.map(|key| {
+            let slot = self.slot(key);
+            slot.children += 1;
+            Link { key, id: slot.id }
+        });
+    }
+
+    // Take for update, keeping links intact. On reuse leave the exited
+    // record and its expiry in place for existing descendants only.
+    fn take(&mut self, key: ProcessKey, restart: Option<MonoTime>) -> Process {
+        let mut id = self.slot(key).id;
+        let mut lifetime_since = MonoTime::from_nanos(0);
+        if let Some(at) = restart
+            && self.records.get(&id).is_some_and(|p| p.exited_at.is_some())
+        {
+            self.slots.remove(&key);
+            id = self.slot(key).id;
+            lifetime_since = at;
+        }
+        if let Some(process) = self.detach(id) {
+            return process;
+        }
+        self.slot(key).occupied = true;
+        Process {
+            key,
+            snapshot: None,
+            exec: None,
+            exited_at: None,
+            id,
+            creator: None,
+            parent: None,
+            image: None,
+            previous: None,
+            lifetime_since,
+            exec_at: None,
+            snapshot_at: None,
+            bytes: 0,
+        }
+    }
+
+    fn detach(&mut self, id: Id) -> Option<Process> {
+        let process = self.records.remove(&id)?;
+        self.bytes -= process.bytes;
+        if let Some(at) = process.exited_at {
+            self.exits.remove(&(at, id));
+        }
+        Some(process)
+    }
+
+    fn discard(&mut self, mut process: Process) {
+        self.set_parent(&mut process, None);
+        if self
+            .slots
+            .get(&process.key)
+            .is_some_and(|s| s.id == process.id)
+        {
+            self.slots.remove(&process.key);
+        }
+    }
+
+    fn remove(&mut self, id: Id) {
+        if let Some(process) = self.detach(id) {
+            if process.exited_at.is_some_and(|at| self.expired(at)) {
+                self.counters.expired += 1;
+            } else {
+                self.counters.evicted += 1;
+            }
+            self.discard(process);
+        }
+    }
+
+    fn store(&mut self, mut process: Process, seed: bool) -> bool {
+        if process.exited_at.is_some_and(|at| self.expired(at)) {
+            self.counters.expired += 1;
+            self.discard(process);
+            return false;
+        }
+        process.bytes = process.estimate();
+        while self.records.len() >= self.max_processes
+            || process.bytes > self.max_bytes - self.bytes
+        {
+            if seed || self.max_processes == 0 || process.bytes > self.max_bytes {
+                if seed {
+                    self.counters.seeds_rejected += 1;
+                } else {
+                    self.counters.refused += 1;
+                }
+                self.discard(process);
+                return false;
+            }
+            let id = self
+                .exits
+                .first()
+                .map(|&(_, id)| id)
+                .or_else(|| self.records.keys().next().copied());
+            if let Some(id) = id {
+                self.remove(id);
+            }
+        }
+        self.bytes += process.bytes;
+        if let Some(at) = process.exited_at {
+            self.exits.insert((at, process.id));
+        }
+        self.records.insert(process.id, process);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;
