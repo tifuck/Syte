@@ -1,4 +1,4 @@
-use antimalware_common::{Argv, BootId, EventId, Fork, HostId, NameText, Rename};
+use antimalware_common::{Argv, BootId, EventId, FileEvent, Fork, HostId, NameText, Rename};
 
 use super::*;
 
@@ -162,6 +162,78 @@ fn reuse_does_not_retarget_old_children_or_expire_the_new_image() {
     let reused = tree.get(parent).unwrap();
     assert!(reused.exec.is_none() && reused.snapshot.is_none() && reused.exited_at.is_none());
     assert_eq!(chain(&tree, parent), [key(6)]);
+}
+
+#[test]
+fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let (old_creator, parent, child, new_creator) = (key(2), key(3), key(4), key(5));
+    tree.observe(&fork(1, old_creator, parent));
+    tree.observe(&exec(2, parent, None, "old"));
+    tree.observe(&fork(3, parent, child));
+
+    // The file sensor gets ahead of the ordered fork/exec/exit stream.
+    let mut file = event(
+        30,
+        parent,
+        EventPayload::FileCreate(FileEvent {
+            path: "/example".into(),
+            id: None,
+            meta: None,
+        }),
+    );
+    let new = snapshot(Some(key(1)), "new");
+    file.proc = Some(ProcessRef::with_snapshot(parent, Arc::new(new.clone())));
+    tree.observe(&file);
+    tree.observe(&exit(10, parent));
+    tree.observe(&fork(20, new_creator, parent));
+
+    let old = tree.ancestors(child).next().unwrap();
+    assert_eq!(old.exited_at, Some(MonoTime::from_nanos(10)));
+    assert_eq!(old.exec.as_ref(), Some(&image("old")));
+    assert_ne!(old.snapshot.as_deref(), Some(&new));
+    assert_eq!(chain(&tree, child), [parent, old_creator]);
+    let current = tree.get(parent).unwrap();
+    assert_ne!(current.id, old.id);
+    assert!(current.exited_at.is_none() && current.exec.is_none());
+    assert_eq!(current.snapshot.as_deref(), Some(&new));
+    assert_eq!(chain(&tree, parent), [new_creator]);
+    assert!(!tree.seed(parent, snapshot(None, "old"), image("old")));
+    tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
+    assert!(chain(&tree, child).is_empty());
+    assert_eq!(chain(&tree, parent), [new_creator]);
+}
+
+#[test]
+fn split_obeys_byte_pressure_and_a_fork_discards_prebirth_facts() {
+    let mut tree = ProcessTree::new(4, 64 * 1024);
+    let child = key(3);
+    tree.observe(&rename(15, child, "next"));
+    let snapshot_bytes = tree.bytes;
+    tree.observe(&exec(2, child, None, "old"));
+    tree.max_bytes = tree.bytes;
+    tree.observe(&exit(10, child));
+    assert_eq!(tree.bytes, snapshot_bytes);
+    assert_eq!(tree.counters().evicted, 1);
+    assert!(tree.exits.is_empty());
+    assert!(!tree.seed(child, snapshot(None, "old"), image("old")));
+    tree.max_bytes = 64 * 1024;
+    tree.observe(&fork(20, key(2), child));
+    tree.observe(&exit(19, child));
+    let current = tree.get(child).unwrap();
+    assert!(current.snapshot.is_none() && current.exec.is_none() && current.exited_at.is_none());
+}
+
+#[test]
+fn newer_snapshot_does_not_promote_a_seeded_image_across_fork() {
+    let mut tree = ProcessTree::new(4, 64 * 1024);
+    let child = key(3);
+    assert!(tree.seed(child, snapshot(None, "old"), image("old")));
+    tree.observe(&rename(30, child, "next"));
+    tree.observe(&fork(20, key(2), child));
+    let current = tree.get(child).unwrap();
+    assert_eq!(current.snapshot.as_deref(), Some(&snapshot(None, "next")));
+    assert!(current.exec.is_none());
 }
 
 #[test]

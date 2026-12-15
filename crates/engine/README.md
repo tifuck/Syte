@@ -15,7 +15,9 @@ integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
   `finish_seeding()`. Live keys block stale seeds even after eviction,
   expiry or refusal. The guard holds up to `max_processes` extra keys
   outside the byte budget; overflow closes seeding early.
-- `get(key)` returns the latest lifetime. `ancestors(key)` follows fork
+- `get(key)` returns the latest lifetime. A snapshot newer than an incoming
+  exit stays separate from the exited record and its descendants. A fork
+  keeps only facts at or after the birth time. `ancestors(key)` follows fork
   creators across exec, falling back to the snapshot parent only without
   a known creator. It yields the latest images of up to 16 ancestors,
   stopping at pid 1 (included), a missing record or a cycle.

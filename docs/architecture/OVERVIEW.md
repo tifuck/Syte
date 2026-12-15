@@ -115,8 +115,11 @@ Every event shares an envelope:
 **Process key** = (pid, process start time in ns). Never resolve by pid
 alone. Even a full key can recur within one start-time tick. A fork or
 exec at or after a recorded exit starts a new lifetime; existing children
-still refer to the old one. The tree ignores facts predating a known
-lifetime and does not roll back newer images on delayed observations.
+still refer to the old one. A newer snapshot from another sensor cannot
+mask the exit: keep it on a separate live record without the old creator
+or exec. Discard it if it predates the next fork. The tree ignores facts
+predating a known lifetime and does not roll back newer images on delayed
+observations.
 
 **Process tree** (`engine::process_tree`, P1.3.6; daemon wiring is P1.3.4).
 Feed stamped events in queue order before evaluation, interleaving startup

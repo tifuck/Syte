@@ -73,8 +73,8 @@ pub struct Process {
     // Exec changes the image, not the lifetime. Another sensor can
     // supply a later snapshot before the exec arrives.
     lifetime_since: MonoTime,
-    exec_at: MonoTime,
-    updated: Option<MonoTime>,
+    exec_at: Option<MonoTime>,
+    snapshot_at: Option<MonoTime>,
     bytes: usize,
 }
 
@@ -203,14 +203,15 @@ impl ProcessTree {
         if let EventPayload::ProcessFork(fork) = &event.payload {
             let mut child = self.take(fork.child, Some(at));
             child.lifetime_since = at;
-            if child.updated.is_none() {
-                // A walk may have arrived before the live fork. Its image
-                // is not evidence about the new lifetime.
-                child.snapshot = None;
+            // Neither a seed nor a snapshot predating the fork describes
+            // this child. A later snapshot can precede the fork in the queue.
+            if child.snapshot_at < Some(at) {
+                self.set_snapshot(&mut child, None);
+                child.snapshot_at = None;
+            }
+            if child.exec_at < Some(at) {
                 child.exec = None;
-                if !child.creator_known {
-                    self.set_parent(&mut child, None);
-                }
+                child.exec_at = None;
             }
             if let Some(actor) = &event.proc
                 && !child.creator_known
@@ -234,27 +235,45 @@ impl ProcessTree {
         let mut process = self.take(actor.key, restart.then_some(at));
         if process.exited_at.is_none() {
             // Other sensors may deliver older snapshots late.
-            if process.updated <= Some(at)
+            if process.snapshot_at <= Some(at)
                 && (matches!(payload, EventPayload::ProcessExec(_)) || actor.snapshot.is_some())
             {
-                process.snapshot = actor.snapshot.clone();
-                process.updated = Some(at);
-                if !process.creator_known {
-                    let parent = actor.snapshot.as_ref().and_then(|s| s.parent);
-                    self.set_parent(&mut process, parent);
-                }
+                self.set_snapshot(&mut process, actor.snapshot.clone());
+                process.snapshot_at = Some(at);
             }
             if let EventPayload::ProcessExec(image) = payload
-                && process.exec_at <= at
+                && process.exec_at <= Some(at)
             {
-                process.exec_at = at;
+                process.exec_at = Some(at);
                 process.exec = Some(image.clone());
             }
-            if exit && process.updated <= Some(at) {
+            // Only lifecycle evidence can make an exit stale. A newer
+            // snapshot from another sensor belongs beyond this boundary.
+            if exit && process.exec_at <= Some(at) {
                 process.exited_at = Some(at);
+                if process.snapshot_at > Some(at) {
+                    let snapshot_at = process.snapshot_at.take();
+                    let snapshot = process.snapshot.take();
+                    self.set_snapshot(&mut process, actor.snapshot.clone());
+                    self.store(process, false);
+
+                    // Keep the old id, creator and exec with the exit. The
+                    // next fork may narrow the new lifetime's lower bound.
+                    process = self.take(actor.key, Some(at));
+                    process.lifetime_since = at;
+                    process.snapshot_at = snapshot_at;
+                    self.set_snapshot(&mut process, snapshot);
+                }
             }
         }
         self.store(process, false);
+    }
+
+    fn set_snapshot(&mut self, process: &mut Process, snapshot: Option<Arc<ProcessSnapshot>>) {
+        if !process.creator_known {
+            self.set_parent(process, snapshot.as_ref().and_then(|s| s.parent));
+        }
+        process.snapshot = snapshot;
     }
 
     /// Latest lifetime of this full key, including a retained exit.
@@ -368,8 +387,8 @@ impl ProcessTree {
             parent: None,
             creator_known: false,
             lifetime_since,
-            exec_at: MonoTime::from_nanos(0),
-            updated: None,
+            exec_at: None,
+            snapshot_at: None,
             bytes: 0,
         }
     }
