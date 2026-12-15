@@ -42,6 +42,46 @@ records, no drops; `read_status`, tgid, ppid, uid 65534, start time (1261
 ticks) and `comm` all matched `/proc`. Details:
 [../../tests/integration/README.md](../../tests/integration/README.md#exec-spikesh).
 
+## New kernel: Fedora 45
+
+Run on 2026-12-15 with the runner at 5d51c80 (unchanged since 9be9925 for
+`scripts/vm-test.sh` and `tests/integration/exec-spike.sh`): `fedora`,
+kernel `7.2.11-300.fc45.x86_64` (Fedora Linux 45 Cloud Edition, systemd
+262), image `Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2` sha256
+`50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0`.
+Before the run, the checksum file was fetched from the Fedora mirror and
+its clearsigned signature checked with `gpgv` against the Fedora key file;
+the signature was valid for the runner's pinned key
+`4F50A6114CD5C6976A7F1179655A4B02F577861E` and listed that sha256, which
+was then passed as `--pin`. The runner repeated both checks
+("checksum file signature good", "verified"). KVM, `--check` passed,
+runner duration 18 s, exit 0.
+
+Reader output (exit 0): the verifier accepted the program; `records=1
+malformed=0 drops=0`; all six checks passed against `/proc` of the child
+`/usr/bin/sleep 2` started as uid and gid 65534: `read_status` 0, tgid
+1228, parent tgid 1222, uid 65534, start time 14469204009 ns (1446 ticks,
+equal to `/proc/<pid>/stat`), `comm` `sleep`. Unlike Rocky 9, no glibc
+version warning (Fedora's glibc is newer than the reader's build host).
+
+Field offsets: after the reader, a throwaway read-only script (not in the
+repository; AGENTS.md section 9 allows no Python here) parsed the guest's
+`/sys/kernel/btf/vmlinux` and printed the `task_struct` member offsets
+(BTF stores member offsets in bits; format:
+https://docs.kernel.org/bpf/btf.html). On the host the same script agreed
+with `bpftool btf dump file <object> format raw` for the object's BTF.
+
+| field | object (build BTF) | Fedora 45 guest |
+| --- | --- | --- |
+| `group_leader` | 2864 | 2936 |
+| `start_boottime` | 3152 | 3224 |
+| `real_parent` | 2816 | 2888 |
+| `tgid` | 2804 | 2876 |
+
+All four differ by 72 bytes. A fixed-offset read would have returned
+wrong data; the correct values prove the loader relocated the shim's reads
+against the Fedora kernel's BTF.
+
 ## Command
 
 From the repository root, with the two verified files in `$A` and a
