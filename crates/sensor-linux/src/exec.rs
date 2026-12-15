@@ -88,10 +88,9 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
         return Err(Rejected::NoKey);
     }
     let start_ns = start_ns_from_boottime(h.start_boottime_ns);
-    let parent = (has(flags::PARENT)
-        && h.ppid != 0
-        && h.parent_start_boottime_ns <= h.start_boottime_ns)
-        .then(|| ProcessKey::new(h.ppid, start_ns_from_boottime(h.parent_start_boottime_ns)));
+    let parent =
+        (has(flags::PARENT) && h.ppid != 0 && h.parent_start_boottime_ns <= h.start_boottime_ns)
+            .then(|| ProcessKey::new(h.ppid, start_ns_from_boottime(h.parent_start_boottime_ns)));
     let has_tty = has(flags::TTY_KNOWN).then(|| has(flags::HAS_TTY));
     let tty_nr = has(flags::TTY_DEV)
         .then(|| stat_dev(h.tty_dev))
@@ -197,12 +196,7 @@ fn stdio(h: &ExecHeader, ctty: u32) -> Option<Stdio> {
         if h.flags & (flags::STDIO_OPEN << fd) == 0 {
             continue;
         }
-        *kind = open_kind(
-            h.stdio_mode[fd],
-            h.stdio_family[fd],
-            h.stdio_rdev[fd],
-            ctty,
-        );
+        *kind = open_kind(h.stdio_mode[fd], h.stdio_family[fd], h.stdio_rdev[fd], ctty);
     }
     let [stdin, stdout, stderr] = kinds;
     Some(Stdio {
@@ -332,7 +326,10 @@ mod tests {
             })
         );
         assert_eq!(facts.exec.caps.unwrap().permitted, 1 << 21);
-        assert_eq!((facts.exec.cwd.as_ref(), facts.exec.env.as_ref()), (None, None));
+        assert_eq!(
+            (facts.exec.cwd.as_ref(), facts.exec.env.as_ref()),
+            (None, None)
+        );
         assert_eq!(facts.filename, PathText::from("/bin/bash"));
     }
 
@@ -358,7 +355,10 @@ mod tests {
         assert_eq!(facts.snapshot, ProcessSnapshot::default());
         assert_eq!(facts.has_tty, None);
         assert!(facts.exec.argv.args().is_empty());
-        assert!(facts.exec.argv.is_truncated(), "unread argv is not complete");
+        assert!(
+            facts.exec.argv.is_truncated(),
+            "unread argv is not complete"
+        );
         assert_eq!(facts.exec.caps, None);
         // No descriptor failed and none is open: all closed.
         assert_eq!(
@@ -437,7 +437,12 @@ mod tests {
                 stdio_rdev: [rdev, 0, 0],
                 ..shell()
             };
-            convert(&record(h, b"", b"")).unwrap().exec.stdio.unwrap().stdin
+            convert(&record(h, b"", b""))
+                .unwrap()
+                .exec
+                .stdio
+                .unwrap()
+                .stdin
         };
         assert_eq!(fd0(S_IFSOCK, AF_INET, 0), StdioKind::NetSocket);
         assert_eq!(fd0(S_IFSOCK, AF_INET6, 0), StdioKind::NetSocket);
@@ -495,7 +500,13 @@ mod tests {
         assert!(facts.filename.is_truncated());
         assert_eq!(facts.filename.as_bytes(), b"/tmp/\xff\xfe");
         assert_eq!(facts.filename.as_str(), None);
-        let args: Vec<&[u8]> = facts.exec.argv.args().iter().map(|a| a.as_bytes()).collect();
+        let args: Vec<&[u8]> = facts
+            .exec
+            .argv
+            .args()
+            .iter()
+            .map(|a| a.as_bytes())
+            .collect();
         assert_eq!(args, [&b"a"[..], b"b\xffc"]);
         assert!(facts.exec.argv.is_truncated());
         // Complete values are not flagged.

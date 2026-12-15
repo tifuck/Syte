@@ -439,7 +439,13 @@ mod tests {
     fn refuses_wrong_sizes() {
         let h = full();
         let bytes = encode(&h, b"/x\xff", b"a\0bc\0");
-        for len in [0, 1, EXEC_HEADER_SIZE - 1, EXEC_HEADER_SIZE, bytes.len() - 1] {
+        for len in [
+            0,
+            1,
+            EXEC_HEADER_SIZE - 1,
+            EXEC_HEADER_SIZE,
+            bytes.len() - 1,
+        ] {
             assert_eq!(
                 ExecRecord::decode(&bytes[..len]),
                 Err(DecodeError::Size),
@@ -503,7 +509,11 @@ mod tests {
                 ..full()
             };
             let bytes = encode(&h, &[], &[]);
-            assert_eq!(ExecRecord::decode(&bytes), Err(DecodeError::Flags), "{bad:#x}");
+            assert_eq!(
+                ExecRecord::decode(&bytes),
+                Err(DecodeError::Flags),
+                "{bad:#x}"
+            );
         }
         // Open on one descriptor and failed on another is consistent.
         let h = ExecHeader {
