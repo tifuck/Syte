@@ -30,17 +30,29 @@ What exists (P1.3.3, P1.3.5):
     one.
   - `exec/sensor.rs`: `ExecSensor`, the `Sensor` that loads the
     `exec-sensor` object from bytes the caller trusts, waits on its ring
-    buffer (`poll`, at most 100 ms), reads it in bounded passes, detaches
-    before its shutdown drain and counts every loss apart
-    (`ExecCounters`). Registered by the agent (`crates/agent`,
-    `sensors`) when its program is embedded.
+    buffer (`poll`, at most 100 ms) and reads at most 256 records per pass,
+    including rejects. Fork, exec and exit stay in reservation order through
+    exec enrichment and the shutdown drain (all hooks detached first, at
+    most 65536 records). A fork flood can cost exec records on this shared
+    4 MiB ring. Registered by the agent only with an embedded object.
+  - Exec is required. The reader tries fork and exit independently; a
+    missing lifecycle map or program, verifier rejection or attach failure
+    does not stop exec. Object-wide load or relocation failure and a known
+    incompatible exec layout are fatal. `kinds()` lists possible events,
+    not coverage. `ExecSensor::on_attach` reports both attempts once exec
+    is ready. `ExecCounters::snapshot().attached` is for exec alone;
+    `ExecCounters::lifecycle()` gives the fork and exit gauges, losses and
+    filters (`exec/sensor/records.rs`). Kernel counters are sampled once a
+    second and at shutdown; failed reads retain the last values. Runs
+    skipped by the kernel before a program executes are not measured.
 
 - `lifecycle` (P1.3.2, in progress): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,
   exit status as `wait` reports it (group code, the last thread's own
   code when it is the leader, or a zombie leader's final code) or absent.
-  `RecentExits` keeps the first death seen; a duplicate can have a
-  better status that is then lost. Not yet read by a sensor.
+  `RecentExits` tracks the last 4096 deaths by tgid and raw start time
+  across batches and shutdown. The first record wins; a duplicate can
+  have a better status that is then lost.
 
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
   record of the `exec-spike` eBPF program against `/proc`;
