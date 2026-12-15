@@ -96,7 +96,9 @@ fn store(f: &mut Fixture, k: EventKey) {
 }
 
 fn ack(f: &mut Fixture, k: EventKey, by: &str, at: u64) -> bool {
-    f.store.acknowledge_alert(k, &operator(by), wall(at)).unwrap()
+    f.store
+        .acknowledge_alert(k, &operator(by), wall(at))
+        .unwrap()
 }
 
 /// A dedupe repeat; whether it reopened the alert.
@@ -325,10 +327,20 @@ fn acknowledge_reopen_and_reacknowledge_are_audited_transitions() {
 
     assert!(ack(&mut f, key(10), "other", 400), "re-acknowledged");
     assert!(!ack(&mut f, key(10), "admin", 401));
-    let expected = vec![acked_by("admin", 500), reopen_at(200), acked_by("other", 400)];
+    let expected = vec![
+        acked_by("admin", 500),
+        reopen_at(200),
+        acked_by("other", 400),
+    ];
     assert_eq!(history(&f, key(10), 16), Some((expected, false, false)));
     assert_eq!(page(&f, None, Some(true), 10).0, [(10, true, false)]);
-    let by = f.store.get_alert(key(10)).unwrap().unwrap().alert.acknowledged;
+    let by = f
+        .store
+        .get_alert(key(10))
+        .unwrap()
+        .unwrap()
+        .alert
+        .acknowledged;
     assert_eq!(by.unwrap().by, operator("other"));
 }
 
@@ -423,12 +435,22 @@ fn history_and_reopened_state_are_isolated_by_exact_alert_key() {
     .unwrap();
     conn.execute(
         insert,
-        params![u64_sql(6), "process.kill", &BOOT.as_bytes()[..], u64_sql(10)],
+        params![
+            u64_sql(6),
+            "process.kill",
+            &BOOT.as_bytes()[..],
+            u64_sql(10)
+        ],
     )
     .unwrap();
     conn.execute(
         insert,
-        params![u64_sql(7), "alert.reopen", &BOOT.as_bytes()[..], u64_sql(12)],
+        params![
+            u64_sql(7),
+            "alert.reopen",
+            &BOOT.as_bytes()[..],
+            u64_sql(12)
+        ],
     )
     .unwrap();
 

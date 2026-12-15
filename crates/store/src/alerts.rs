@@ -266,7 +266,17 @@ const LIST_CHANGES: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acke
      acked_by, changed_seq, acked_at_ns IS NULL AND EXISTS (SELECT 1 FROM action_audit AS a \
      WHERE a.alert_boot_id = alerts.boot_id AND a.alert_event_id = alerts.event_id \
      AND a.action = 'alert.reopen') FROM alerts WHERE changed_seq > ?1 \
-     AND (?2 IS NULL OR (acked_at_ns IS NOT NULL) = ?2) ORDER BY changed_seq LIMIT ?3";
+     ORDER BY changed_seq LIMIT ?2";
+
+/// [`LIST_CHANGES`] of one acknowledgement state. The filter expression is
+/// the one of index `alerts_by_ack_change` (migration 5), so the page is
+/// read from that index in change order and stops at the limit.
+const LIST_CHANGES_BY_ACK: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, \
+     acked_at_ns, acked_by, changed_seq, acked_at_ns IS NULL AND EXISTS (SELECT 1 \
+     FROM action_audit AS a WHERE a.alert_boot_id = alerts.boot_id \
+     AND a.alert_event_id = alerts.event_id AND a.action = 'alert.reopen') FROM alerts \
+     WHERE (acked_at_ns IS NOT NULL) = ?2 AND changed_seq > ?1 \
+     ORDER BY changed_seq LIMIT ?3";
 
 const LAST_CHANGE: &str = "SELECT last_seq FROM alert_change_counter WHERE id = 1";
 
@@ -354,6 +364,12 @@ impl AlertRow {
             acknowledged,
         })
     }
+}
+
+/// A row of [`LIST_CHANGES`] or [`LIST_CHANGES_BY_ACK`]: the alert and
+/// its reopened state.
+fn read_listed(row: &Row<'_>) -> rusqlite::Result<(AlertRow, bool)> {
+    Ok((AlertRow::read(row)?, row.get(7)?))
 }
 
 fn decode_event(json: &str, column: &'static str) -> Result<Event> {
@@ -544,14 +560,22 @@ impl Store {
         }
         let sql_limit = i64::try_from(limit).map_err(|_| Error::Encode)?;
         let tx = self.conn.unchecked_transaction()?;
-        let alerts = tx
-            .prepare_cached(LIST_CHANGES)?
-            .query_map(
-                params![after.to_sql(), query.acknowledged, sql_limit],
-                |row| Ok((AlertRow::read(row)?, row.get::<_, bool>(7)?)),
-            )?
-            .map(|row| {
-                let (row, reopened) = row?;
+        let rows = match query.acknowledged {
+            None => tx
+                .prepare_cached(LIST_CHANGES)?
+                .query_map(params![after.to_sql(), sql_limit], read_listed)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(acknowledged) => tx
+                .prepare_cached(LIST_CHANGES_BY_ACK)?
+                .query_map(
+                    params![after.to_sql(), acknowledged, sql_limit],
+                    read_listed,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        let alerts = rows
+            .into_iter()
+            .map(|(row, reopened)| {
                 Ok(ListedAlert {
                     alert: row.decode()?,
                     reopened,
@@ -754,5 +778,102 @@ impl Store {
             .execute(params![at, boot, id, by])?;
         tx.commit()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ToSql;
+
+    use super::*;
+    use crate::support::TempDir;
+
+    /// The detail of each `EXPLAIN QUERY PLAN` row of `sql` with `values`.
+    fn plan(store: &Store, sql: &str, values: &[&dyn ToSql]) -> Vec<String> {
+        // Test-only: `sql` is one of this module's statement literals.
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(values, |row| row.get(3))
+            .unwrap()
+            .map(|detail| detail.unwrap())
+            .collect()
+    }
+
+    /// Neither a scan of the whole table nor a sort of its rows.
+    fn bounded(details: &[String]) {
+        assert!(
+            !details.iter().any(|d| d.starts_with("SCAN alerts")),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+    }
+
+    /// Some step reads `table` through `index` with all of `terms`.
+    fn searches(details: &[String], table: &str, index: &str, terms: &[&str]) -> bool {
+        details.iter().any(|d| {
+            d.starts_with(&format!("SEARCH {table} USING INDEX {index} "))
+                && terms.iter().all(|term| d.contains(term))
+        })
+    }
+
+    #[test]
+    fn change_pages_read_an_index_in_change_order_without_sorting() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("state")).unwrap();
+        let reopened = ["alert_boot_id=?", "alert_event_id=?"];
+
+        let all = plan(&store, LIST_CHANGES, &[&0i64, &10i64]);
+        bounded(&all);
+        assert!(
+            searches(&all, "alerts", "alerts_by_change", &["changed_seq>?"]),
+            "{all:?}"
+        );
+        assert!(
+            searches(&all, "a", "action_audit_by_alert", &reopened),
+            "{all:?}"
+        );
+
+        for acknowledged in [false, true] {
+            let one = plan(&store, LIST_CHANGES_BY_ACK, &[&0i64, &acknowledged, &10i64]);
+            bounded(&one);
+            assert!(
+                searches(
+                    &one,
+                    "alerts",
+                    "alerts_by_ack_change",
+                    &["=?", "changed_seq>?"]
+                ),
+                "{acknowledged}: {one:?}"
+            );
+            assert!(
+                searches(&one, "a", "action_audit_by_alert", &reopened),
+                "{one:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_reads_one_alert_newest_first_without_sorting() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("state")).unwrap();
+        let details = plan(&store, GET_HISTORY, &[&[7u8; 16].as_slice(), &0i64, &17i64]);
+        assert!(
+            !details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+        assert!(
+            searches(
+                &details,
+                "action_audit",
+                "action_audit_by_alert",
+                &["alert_boot_id=?", "alert_event_id=?"]
+            ),
+            "{details:?}"
+        );
     }
 }

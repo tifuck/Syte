@@ -2,8 +2,9 @@
 
 The tables of `store.db`, as migrations 1 (`migrations/0001_initial.sql`),
 2 (`migrations/0002_alert_changes.sql`, P3.2.1), 3
-(`migrations/0003_allowlist_rule.sql`, P3.2.3) and 4
-(`migrations/0004_incidents.sql`, P3.2.2) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
+(`migrations/0003_allowlist_rule.sql`, P3.2.3), 4
+(`migrations/0004_incidents.sql`, P3.2.2) and 5
+(`migrations/0005_alert_ack_change.sql`, P5.1.7) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
 compares this file with the database: every table, column (name, order,
 type) and explicit index listed here must exist, and nothing else. A new
 migration updates this file in the same commit.
@@ -62,12 +63,18 @@ stay until acknowledged and then until retention (P5.3.3) removes them.
   never reused. Migration 2 set it to `seq` for existing rows.
 - Index `alerts_by_change` on `(changed_seq)`, unique: catching up by
   change (`changed_seq > ?`, oldest first).
+- Index `alerts_by_ack_change` on `((acked_at_ns IS NOT NULL),
+  changed_seq)` (migration 5): catching up by change in one
+  acknowledgement state, so a filtered page stops after its limit instead
+  of passing the alerts of the other state. Not unique: `alerts_by_change`
+  already is.
 
 Queries: list newest first (`seq` range, `ORDER BY seq DESC`) uses the
-primary key; list changes uses `alerts_by_change`, with the
-acknowledgement filter in the same statement before `LIMIT` and the
-reopened state as an `EXISTS` on `action_audit_by_alert` per listed
-row; get, update and acknowledge by key use the unique index on
+primary key; list changes uses `alerts_by_change`, and with an
+acknowledgement filter `alerts_by_ack_change` (the filter is written
+exactly as the index expression, applied before `LIMIT`); the reopened
+state is an `EXISTS` on `action_audit_by_alert` per listed row. A test
+(`src/alerts.rs`) checks these plans with `EXPLAIN QUERY PLAN`; get, update and acknowledge by key use the unique index on
 `(boot_id, event_id)`.
 
 ## `alert_change_counter`

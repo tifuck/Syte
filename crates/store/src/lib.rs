@@ -37,8 +37,8 @@ use rusqlite::Connection;
 
 pub use alerts::{
     ALERT_AUDIT_MAX, ALERT_PAGE_MAX, Acknowledgement, AlertAuditRecord, AlertChange,
-    AlertChangePage, AlertChangeQuery, AlertDetail, AlertHistory, AlertQuery, AlertSeq,
-    ChangeSeq, ListedAlert, StoredAlert,
+    AlertChangePage, AlertChangeQuery, AlertDetail, AlertHistory, AlertQuery, AlertSeq, ChangeSeq,
+    ListedAlert, StoredAlert,
 };
 pub use allowlists::{
     ALLOWLIST_ENTRIES_MAX, ALLOWLIST_REASON_MAX_BYTES, ALLOWLIST_RULE_MAX_BYTES, ALLOWLIST_SCOPES,
