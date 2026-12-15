@@ -281,22 +281,24 @@ impl ProcessTree {
             } else if let EventPayload::ProcessExec(image) = payload {
                 process.exec_at = Some(at);
                 process.exec = Some(image.clone());
-                if process.previous.as_ref().is_some_and(|s| s.at <= Some(at)) {
-                    process.previous = None;
-                }
+                process.image = process.image.take().filter(|s| s.at > Some(at));
+                process.previous = process.previous.take().filter(|s| s.at > Some(at));
                 if process.snapshot_at <= Some(at) {
-                    process.image = None;
                     self.set_snapshot(&mut process, actor.snapshot.clone());
                     process.snapshot_at = Some(at);
-                } else {
-                    // The exec arrived after a newer cross-sensor snapshot.
-                    process.image = actor.snapshot.as_ref().map(|snapshot| SavedSnapshot {
+                } else if let Some(snapshot) = &actor.snapshot {
+                    // The first observation after a delayed exec may also be
+                    // the one immediately preceding the latest snapshot.
+                    let displaced = process.image.replace(SavedSnapshot {
                         snapshot: snapshot.clone(),
                         at: Some(at),
                         parent: snapshot.parent.and_then(|key| {
                             self.slots.get(&key).map(|slot| Link { key, id: slot.id })
                         }),
                     });
+                    if process.previous.is_none() {
+                        process.previous = displaced;
+                    }
                 }
             } else if actor.snapshot.is_some() && process.snapshot_at <= Some(at) {
                 if let Some(snapshot) = process.snapshot.take() {

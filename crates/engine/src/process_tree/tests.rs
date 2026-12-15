@@ -186,7 +186,10 @@ fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
     let mut original = snapshot(None, "old");
     original.exe = Some("/example/old".into());
     let mut start = exec(2, parent, None, "old");
-    start.proc = Some(ProcessRef::with_snapshot(parent, Arc::new(original.clone())));
+    start.proc = Some(ProcessRef::with_snapshot(
+        parent,
+        Arc::new(original.clone()),
+    ));
     tree.observe(&start);
     tree.observe(&fork(3, parent, child));
 
@@ -258,6 +261,60 @@ fn split_keeps_the_exec_snapshot_and_its_original_fallback() {
         tree.expire(MonoTime::from_nanos(5 + WINDOW_NS));
         assert_eq!(chain(&tree, child), [parent]);
     }
+}
+
+#[test]
+fn delayed_exec_with_snapshot_keeps_the_observation_before_exit() {
+    check_delayed_exec(true);
+}
+
+#[test]
+fn delayed_key_only_exec_keeps_the_observation_before_exit() {
+    check_delayed_exec(false);
+}
+
+fn check_delayed_exec(with_snapshot: bool) {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let (fallback, parent, child) = (key(2), key(3), key(4));
+    tree.observe(&exec(1, fallback, None, "fallback"));
+    let baseline = tree.bytes;
+    let before = file(6, parent, snapshot(Some(fallback), "observed"));
+    let after = file(30, parent, snapshot(None, "reused"));
+    let mut start = exec(2, parent, None, "initial");
+    if !with_snapshot {
+        start.proc = Some(ProcessRef::new(parent));
+    }
+    tree.observe(&before);
+    tree.observe(&after);
+    tree.observe(&start);
+    tree.observe(&fork(3, parent, child));
+    let retained = tree.bytes;
+    let record = tree.get(child).unwrap().bytes;
+    tree.observe(&exit(10, parent));
+
+    let old = tree.ancestors(child).next().unwrap();
+    assert_eq!(old.exited_at, Some(MonoTime::from_nanos(10)));
+    assert_eq!(old.exec.as_ref(), Some(&image("initial")));
+    assert_eq!(old.snapshot, before.proc.as_ref().unwrap().snapshot);
+    assert_eq!(chain(&tree, child), [parent, fallback]);
+    assert_eq!(
+        tree.get(parent).unwrap().snapshot,
+        after.proc.as_ref().unwrap().snapshot
+    );
+    assert!(chain(&tree, parent).is_empty());
+
+    // Price the snapshot alone, without the file path or exec arguments.
+    let snapshot_bytes = |event: &Event| {
+        let mut probe = exit(10, parent);
+        probe.proc = event.proc.clone();
+        probe.size_estimate() - size_of::<Event>()
+    };
+    let current = baseline + 2 * record + snapshot_bytes(&after);
+    let start_heap = start.clone().size_estimate() - size_of::<Event>();
+    assert_eq!(retained, current + start_heap + snapshot_bytes(&before));
+    assert_eq!(tree.bytes, retained + record - snapshot_bytes(&start));
+    tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
+    assert_eq!(tree.bytes, current);
 }
 
 #[test]
