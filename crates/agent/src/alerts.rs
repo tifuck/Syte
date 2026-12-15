@@ -101,6 +101,84 @@
 //! window. Health alerts never enter the event queue, so a full queue
 //! cannot lose them or be filled by them.
 //!
+//! # Allowlists (P1.6.5)
+//!
+//! The store is the only source of allowlist entries (ALLOWLISTS.md
+//! section 9), so the `alerts` thread builds the engine's set and the
+//! consumer only swaps it in:
+//!
+//! - [`AlertService::start`] removes the rows expired at start
+//!   ([`Store::expire_allowlist_entries`], one `allowlist.expire` audit
+//!   record each), reads the rest, validates each with [`Entry::parse`]
+//!   and builds the [`Allowlist`], before the consumer runs, so the first
+//!   match is already checked against it. A row the engine refuses is left
+//!   out, counted (`alerts.allowlist_invalid`) and logged by id and reason,
+//!   never by value, at most [`INVALID_LOGGED_MAX`] lines per build.
+//! - A new set goes into one shared slot, replacing a set the consumer
+//!   has not taken yet, and a flag is raised. [`AlertPath::alerter`]
+//!   checks the flag before every match and takes the slot with
+//!   `try_lock`, so the consumer never waits; at most three sets exist at
+//!   once (the one in force, the one offered, the one being built).
+//! - The thread wakes at the earliest stored expiry, at most
+//!   [`EXPIRY_CHECK_MAX`] ahead so a wall clock set forward is noticed,
+//!   removes what expired and rebuilds the set; with no expiring row it
+//!   waits only for requests. A failed removal or read is counted
+//!   (`alerts.allowlist_expire_failed`, `alerts.allowlist_load_failed`)
+//!   and logged, and the whole refresh runs again after
+//!   [`ALLOWLIST_RETRY`]. After a failed removal the set is still built
+//!   from the rows read, the expired ones included; after a failed read
+//!   the set in force stays (empty at start, so nothing is suppressed). A
+//!   retry mends a passing failure (a lock, an I/O error); a store SQLite
+//!   opened read-only refuses every write until the agent restarts.
+//! - The engine checks each entry's expiry against the alert's wall
+//!   time, so an expired entry never suppresses, however late its row is
+//!   removed. Only the removal, its `allowlist.expire` audit record and
+//!   the counters can lag: behind a failure until a retry succeeds, and
+//!   behind a suspend, since the wake-ups are [`Instant`] deadlines that
+//!   stop while suspended. After a resume the thread finishes the wait it
+//!   had left, at most [`EXPIRY_CHECK_MAX`] or [`ALLOWLIST_RETRY`].
+//! - A suppressed match is counted (`alerts.suppressed`) and nothing is
+//!   stored. A later change to the entries (`ctl allowlist`, P5.1.5)
+//!   runs on this thread and rebuilds the set the same way.
+//!
+//! # Incidents (P1.6.5)
+//!
+//! The `alerts` thread also owns the engine's [`Incidents`] tracker and
+//! writes its changes (INCIDENTS.md sections 3 and 6), so grouping never
+//! touches the consumer or the control thread:
+//!
+//! - [`AlertService::start`] closes every incident the store still has
+//!   open with reason `restart` ([`Store::close_open_incidents`]) before
+//!   the thread takes its first request: the tracker starts empty, so
+//!   nothing could join them. A failure is counted
+//!   (`alerts.incidents_restart_failed`) and logged; alerts are stored
+//!   all the same.
+//! - Only a committed write reaches the tracker: [`Incidents::raised`]
+//!   after `store_alert` succeeded, [`Incidents::repeated`] after an
+//!   update changed the stored alert, also the update `bind` returned,
+//!   which runs right after its alert. Each change it returns is written
+//!   at once with [`Store::record_incident`], after the alert change was
+//!   published. A failed or refused write, a stale update, a suppressed or
+//!   merged match and a health alert reach no incident.
+//! - While an incident is open the thread wakes every [`INCIDENT_CHECK`]
+//!   and calls [`Incidents::expire`] on the health clock, so a quiet
+//!   incident closes (`idle`, `span`) without a later alert, whether the
+//!   thread is idle or busy: a due check runs before the next queued
+//!   request is taken. With none open it waits only for requests. The
+//!   check is an [`Instant`] deadline, which stops during a suspend; the
+//!   health clock does not, so after a resume an incident past its limit
+//!   closes at the next check, at most [`INCIDENT_CHECK`] later, with
+//!   that check's wall time.
+//! - A failed incident write is counted (`alerts.incidents_record_failed`)
+//!   and logged once until one succeeds. The alert stays stored, but any
+//!   link in the failed write is lost. Only a later successful change to
+//!   the same incident can repair its state, not the link. If the final
+//!   close fails, a stored incident can remain open until a restart closes
+//!   it. A restart cannot recover an incident that was never written.
+//! - The tracker's [`IncidentCounters`] and the open incidents are reported
+//!   as `alerts.incidents_*`. The tracker bounds its own state
+//!   (INCIDENTS.md section 5).
+//!
 //! # Shutdown
 //!
 //! [`AlertService::shutdown`] runs after the pipeline and the control
@@ -119,7 +197,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -128,8 +206,11 @@ use antimalware_common::{
     SharedBody, User, WallTime,
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
+use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
+use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
 use antimalware_store::{
-    AlertAuditRecord, AlertChangeQuery, ChangeSeq, ListedAlert, Store, StoredAlert,
+    AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose, IncidentRecord, ListedAlert,
+    Store, StoredAlert, StoredAllowlistEntry,
 };
 
 use crate::control::server::alert_item;
@@ -172,6 +253,21 @@ pub const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// [`HEALTH_INTERVAL`] in nanoseconds.
 const HEALTH_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// Allowlist rows the engine refused that one build logs one by one;
+/// the rest are counted and summed up in one line.
+const INVALID_LOGGED_MAX: usize = 8;
+
+/// The longest the `alerts` thread waits before it checks allowlist
+/// expiry again, so a wall clock set forward is noticed within it.
+const EXPIRY_CHECK_MAX: Duration = Duration::from_secs(3600);
+
+/// The wait before a failed allowlist refresh runs again.
+const ALLOWLIST_RETRY: Duration = Duration::from_secs(60);
+
+/// How often the `alerts` thread closes expired incidents while one is
+/// open (module docs, incidents).
+pub const INCIDENT_CHECK: Duration = Duration::from_secs(60);
 
 /// The request channel: writes, client requests and the stop request.
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
@@ -462,6 +558,26 @@ struct Shared {
     read_refused: AtomicU64,
     published: AtomicU64,
     publish_failed: AtomicU64,
+    /// Entries in the last set built, and rows it left out.
+    allowlist_entries: AtomicU64,
+    allowlist_invalid: AtomicU64,
+    allowlist_load_failed: AtomicU64,
+    allowlist_expired: AtomicU64,
+    allowlist_expire_failed: AtomicU64,
+    /// The tracker's counters and open incidents, as of its last change.
+    incidents_opened: AtomicU64,
+    incidents_joined: AtomicU64,
+    incidents_closed: AtomicU64,
+    incidents_overflow: AtomicU64,
+    incidents_open: AtomicU64,
+    incidents_recorded: AtomicU64,
+    incidents_record_failed: AtomicU64,
+    incidents_restart_closed: AtomicU64,
+    incidents_restart_failed: AtomicU64,
+    /// The newest set the `alerts` thread built, until the consumer takes
+    /// it; `allowlist_ready` is raised after it is put in.
+    allowlist: Mutex<Option<Arc<Allowlist>>>,
+    allowlist_ready: AtomicBool,
     writes_queued: AtomicUsize,
     write_bytes: AtomicUsize,
     /// Client requests in the channel, until the `alerts` thread takes
@@ -475,6 +591,18 @@ struct Shared {
 
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+impl Shared {
+    /// Offers the consumer a new allowlist set, replacing one it has not
+    /// taken yet.
+    fn offer_allowlist(&self, set: Arc<Allowlist>) {
+        *self
+            .allowlist
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(set);
+        self.allowlist_ready.store(true, Ordering::Release);
+    }
 }
 
 /// Where the `alerts` thread puts one client answer: a one-slot channel
@@ -583,11 +711,24 @@ impl AlertPath {
     }
 
     /// The alerter, for a match ([`Alerter::rule_match`],
-    /// [`Alerter::known_bad`]) or [`Alerter::set_allowlist`]. Applies the
-    /// failures the `alerts` thread reported first.
+    /// [`Alerter::known_bad`]). Applies the failures the `alerts` thread
+    /// reported and the allowlist set it offered last first; never waits
+    /// (module docs, allowlists).
     pub fn alerter(&mut self) -> &mut Alerter {
         while let Ok(key) = self.forget.try_recv() {
             self.alerter.forget(key);
+        }
+        if self.shared.allowlist_ready.swap(false, Ordering::AcqRel) {
+            // On `WouldBlock` the `alerts` thread is offering a newer set
+            // and raises the flag again once it is in.
+            let offered = match self.shared.allowlist.try_lock() {
+                Ok(mut slot) => slot.take(),
+                Err(TryLockError::Poisoned(slot)) => slot.into_inner().take(),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(set) = offered {
+                self.alerter.set_allowlist(set);
+            }
         }
         &mut self.alerter
     }
@@ -853,6 +994,35 @@ impl AlertStats {
             ("alerts.read_refused", load(&s.read_refused)),
             ("alerts.published", load(&s.published)),
             ("alerts.publish_failed", load(&s.publish_failed)),
+            ("alerts.allowlist_entries", load(&s.allowlist_entries)),
+            ("alerts.allowlist_invalid", load(&s.allowlist_invalid)),
+            (
+                "alerts.allowlist_load_failed",
+                load(&s.allowlist_load_failed),
+            ),
+            ("alerts.allowlist_expired", load(&s.allowlist_expired)),
+            (
+                "alerts.allowlist_expire_failed",
+                load(&s.allowlist_expire_failed),
+            ),
+            ("alerts.incidents_opened", load(&s.incidents_opened)),
+            ("alerts.incidents_joined", load(&s.incidents_joined)),
+            ("alerts.incidents_closed", load(&s.incidents_closed)),
+            ("alerts.incidents_overflow", load(&s.incidents_overflow)),
+            ("alerts.incidents_open", load(&s.incidents_open)),
+            ("alerts.incidents_recorded", load(&s.incidents_recorded)),
+            (
+                "alerts.incidents_record_failed",
+                load(&s.incidents_record_failed),
+            ),
+            (
+                "alerts.incidents_restart_closed",
+                load(&s.incidents_restart_closed),
+            ),
+            (
+                "alerts.incidents_restart_failed",
+                load(&s.incidents_restart_failed),
+            ),
             ("alerts.failed", u64::from(self.failed())),
         ]
         .into_iter()
@@ -894,6 +1064,23 @@ struct Worker {
     /// The hub of the `alerts.tail` subscribers, from the first
     /// [`ClientRequest::Subscribe`].
     feed: Option<Arc<Hub>>,
+    /// The earliest expiry of a stored allowlist row at the last build.
+    next_expiry: Option<WallTime>,
+    /// When to run [`Worker::refresh_allowlist`] next; `None` waits only
+    /// for requests.
+    refresh_at: Option<Instant>,
+    /// The incident tracker, fed only after committed writes.
+    incidents: Incidents,
+    /// Whether the last incident write failed (logging only).
+    incidents_failing: bool,
+    /// When to run [`Worker::expire_incidents`] next; `None` while no
+    /// incident is open.
+    incidents_at: Option<Instant>,
+    /// [`INCIDENT_CHECK`]; shorter in tests.
+    incident_check: Duration,
+    /// The clock of [`Incidents::expire`]: [`health_clock`]; another in
+    /// tests.
+    clock: fn() -> (MonoTime, WallTime),
 }
 
 impl Worker {
@@ -930,6 +1117,8 @@ impl Worker {
                 bump(&self.shared.stored);
                 self.succeeded();
                 self.publish(key);
+                let changes = self.incidents.raised(alert);
+                self.group(changes);
                 if let Some(update) = then {
                     self.update(update);
                 }
@@ -950,6 +1139,8 @@ impl Worker {
                 bump(&self.shared.updated);
                 self.succeeded();
                 self.publish(update.alert);
+                let changes = self.incidents.repeated(&update);
+                self.group(changes);
             }
             Ok(None) => bump(&self.shared.update_stale),
             Err(e) => {
@@ -1094,6 +1285,167 @@ impl Worker {
         Ok(state?.map(|state| Box::new(Acknowledged { now, state })))
     }
 
+    /// Removes the allowlist rows expired at `now`, rebuilds the set from
+    /// the rest, offers it to the consumer and plans the next run (module
+    /// docs, allowlists).
+    fn refresh_allowlist(&mut self, now: WallTime) {
+        let expired = match self.store.expire_allowlist_entries(now) {
+            Ok(ids) => {
+                if !ids.is_empty() {
+                    let n = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+                    self.shared
+                        .allowlist_expired
+                        .fetch_add(n, Ordering::Relaxed);
+                    log::info!("allowlist: {} expired entries removed", ids.len());
+                }
+                true
+            }
+            Err(e) => {
+                bump(&self.shared.allowlist_expire_failed);
+                log::error!("allowlist: removing expired entries failed: {e}");
+                false
+            }
+        };
+        if self.load_allowlist() && expired {
+            self.refresh_at = self.next_expiry.map(|expires| {
+                let left = expires.as_unix_nanos().saturating_sub(now.as_unix_nanos());
+                Instant::now() + Duration::from_nanos(left).min(EXPIRY_CHECK_MAX)
+            });
+        } else {
+            self.refresh_at = Some(Instant::now() + ALLOWLIST_RETRY);
+        }
+    }
+
+    /// Builds the engine's set from every stored row and offers it;
+    /// `false`, keeping the set in force, if the rows cannot be read or
+    /// the set is refused.
+    fn load_allowlist(&mut self) -> bool {
+        let rows = match self.store.list_allowlist_entries() {
+            Ok(rows) => rows,
+            Err(e) => {
+                bump(&self.shared.allowlist_load_failed);
+                log::error!("allowlist: reading entries failed: {e}; the set in force stays");
+                return false;
+            }
+        };
+        self.next_expiry = rows.iter().filter_map(|row| row.expires).min();
+        let mut invalid = 0_usize;
+        let entries: Vec<Entry> = rows
+            .iter()
+            .filter_map(|row| match parse_entry(row) {
+                Ok(entry) => Some(entry),
+                Err(e) => {
+                    if invalid < INVALID_LOGGED_MAX {
+                        log::warn!("allowlist: entry {} ignored: {e}", row.id.get());
+                    }
+                    invalid += 1;
+                    None
+                }
+            })
+            .collect();
+        if invalid > INVALID_LOGGED_MAX {
+            log::warn!(
+                "allowlist: {} more invalid entries ignored",
+                invalid - INVALID_LOGGED_MAX
+            );
+        }
+        let count = entries.len();
+        match Allowlist::new(entries) {
+            Ok(set) => {
+                self.shared.offer_allowlist(Arc::new(set));
+                let gauge = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+                let shared = &self.shared;
+                shared
+                    .allowlist_entries
+                    .store(gauge(count), Ordering::Relaxed);
+                shared
+                    .allowlist_invalid
+                    .store(gauge(invalid), Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                bump(&self.shared.allowlist_load_failed);
+                log::error!("allowlist: {e}; the set in force stays");
+                false
+            }
+        }
+    }
+
+    /// Closes the incidents the store still has open: the tracker starts
+    /// empty, so nothing can join them (module docs, incidents).
+    fn recover_incidents(&mut self, now: WallTime) {
+        match self.store.close_open_incidents(now) {
+            Ok(closed) => {
+                let n = u64::try_from(closed).unwrap_or(u64::MAX);
+                self.shared
+                    .incidents_restart_closed
+                    .fetch_add(n, Ordering::Relaxed);
+                if closed > 0 {
+                    log::info!("incidents: {closed} left open by the last run closed");
+                }
+            }
+            Err(e) => {
+                bump(&self.shared.incidents_restart_failed);
+                log::error!("incidents: closing those left open failed: {e}; they stay open");
+            }
+        }
+    }
+
+    /// Closes the incidents expired at the clock's time and writes the
+    /// changes.
+    fn expire_incidents(&mut self) {
+        let (mono, wall) = (self.clock)();
+        let changes = self.incidents.expire(mono, wall);
+        self.incidents_at = None;
+        self.group(changes);
+    }
+
+    /// Writes the tracker's changes in order, reports its counters and
+    /// plans the next expiry run.
+    fn group(&mut self, changes: Vec<IncidentChange>) {
+        for change in &changes {
+            let record = incident_record(&change.incident);
+            match self.store.record_incident(&record, change.alert) {
+                Ok(_) => {
+                    bump(&self.shared.incidents_recorded);
+                    if self.incidents_failing {
+                        log::info!("incidents: writes succeed again");
+                        self.incidents_failing = false;
+                    }
+                }
+                Err(e) => {
+                    bump(&self.shared.incidents_record_failed);
+                    if !self.incidents_failing {
+                        log::error!(
+                            "incidents: recording incident {} failed: {e}; \
+                             further failures are counted until a write succeeds",
+                            record.id
+                        );
+                        self.incidents_failing = true;
+                    }
+                }
+            }
+        }
+        let IncidentCounters {
+            opened,
+            joined,
+            closed,
+            overflow,
+        } = self.incidents.counters();
+        let s = &self.shared;
+        s.incidents_opened.store(opened, Ordering::Relaxed);
+        s.incidents_joined.store(joined, Ordering::Relaxed);
+        s.incidents_closed.store(closed, Ordering::Relaxed);
+        s.incidents_overflow.store(overflow, Ordering::Relaxed);
+        let open = u64::try_from(self.incidents.len()).unwrap_or(u64::MAX);
+        s.incidents_open.store(open, Ordering::Relaxed);
+        if self.incidents.is_empty() {
+            self.incidents_at = None;
+        } else if self.incidents_at.is_none() {
+            self.incidents_at = Some(Instant::now() + self.incident_check);
+        }
+    }
+
     fn failed(&mut self, what: &str, key: EventKey, error: &antimalware_store::Error) {
         if !self.failing {
             log::error!(
@@ -1115,10 +1467,59 @@ impl Worker {
     }
 }
 
+/// The store's form of a tracker incident.
+fn incident_record(incident: &Incident) -> IncidentRecord {
+    IncidentRecord {
+        id: incident.id.get(),
+        severity: incident.severity,
+        first_seen: incident.first_seen,
+        last_seen: incident.last_seen,
+        root: incident.root,
+        session: incident.session,
+        closed: incident.closed.map(|closed| IncidentClose {
+            at: closed.at,
+            reason: closed.reason.as_str().to_owned(),
+        }),
+    }
+}
+
+/// A stored row as the engine validates it.
+fn parse_entry(row: &StoredAllowlistEntry) -> Result<Entry, EntryError> {
+    Entry::parse(
+        EntryId::new(row.id.get()),
+        &row.scope,
+        &row.value,
+        row.rule.as_deref(),
+        row.expires,
+    )
+}
+
 /// The `alerts` thread's loop: until stopped or every sender is gone, then
-/// at most one channel's worth of what is still queued.
+/// at most one channel's worth of what is still queued. Allowlist
+/// refreshes and incident expiry run when due, between requests.
 fn serve(mut worker: Worker, requests: Receiver<Request>) {
-    while let Ok(request) = requests.recv() {
+    loop {
+        if worker.refresh_at.is_some_and(|at| at <= Instant::now()) {
+            worker.refresh_allowlist(health_clock().1);
+        }
+        if worker.incidents_at.is_some_and(|at| at <= Instant::now()) {
+            worker.expire_incidents();
+        }
+        let wake = [worker.refresh_at, worker.incidents_at]
+            .into_iter()
+            .flatten()
+            .min();
+        let request = match wake {
+            Some(at) => match requests.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match requests.recv() {
+                Ok(request) => request,
+                Err(_) => break,
+            },
+        };
         let stop = matches!(request, Request::Stop);
         worker.run(request);
         if stop || worker.shared.stopping.load(Ordering::Acquire) {
@@ -1148,24 +1549,33 @@ impl fmt::Debug for AlertService {
 }
 
 impl AlertService {
-    /// Opens the store in the state directory `dir` and starts the
-    /// `alerts` thread as its only owner. Returns the service and the
-    /// consumer's [`AlertPath`]. Refuses a directory this process already
-    /// owns (module docs).
+    /// Opens the store in the state directory `dir`, builds the allowlist
+    /// set from it, closes the incidents left open and starts the `alerts` thread as its only owner.
+    /// Returns the service and the consumer's [`AlertPath`]. Refuses a
+    /// directory this process already owns (module docs).
     pub fn start(dir: &Path) -> Result<(Self, AlertPath), StartError> {
         let claim = Claim::take(dir).ok_or_else(|| StartError::Owned(dir.to_path_buf()))?;
         let store = Store::open(dir).map_err(StartError::Store)?;
         let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (forget, forgotten) = mpsc::sync_channel(FEEDBACK_MAX);
         let shared = Arc::new(Shared::default());
-        let worker = Worker {
+        let mut worker = Worker {
             store,
             _claim: claim,
             forget,
             shared: Arc::clone(&shared),
             failing: false,
             feed: None,
+            next_expiry: None,
+            refresh_at: None,
+            incidents: Incidents::new(),
+            incidents_failing: false,
+            incidents_at: None,
+            incident_check: INCIDENT_CHECK,
+            clock: health_clock,
         };
+        worker.refresh_allowlist(health_clock().1);
+        worker.recover_incidents(health_clock().1);
         let on_panic = Arc::clone(&shared);
         let (ended_tx, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()

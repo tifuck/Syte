@@ -16,9 +16,9 @@ stay whole and are never changed by grouping.
 - Id: the key of the `alert.raise` event of the alert that opened the
   incident (`IncidentId`). It is unique across agent restarts, as alert
   keys are, and needs no counter of its own.
-- Every alert belongs to at most one incident, for good. Health alerts
-  belong to none (section 7); every other raised alert belongs to exactly
-  one.
+- The tracker assigns each stored non-health alert to exactly one
+  incident for good. Health alerts belong to none (section 7). If the
+  incident write fails, the store loses that alert's link (section 6).
 - Grouping never drops, hides or delays an alert: the alert is stored and
   sent before it is grouped, and every limit makes an alert open a new
   incident, never lose its own.
@@ -165,9 +165,8 @@ created by migration 4. API in `crates/store/src/incidents.rs`:
   seen only rise, first seen only falls, root and session stay as first
   written, a close is final) and links `alert` to it. It takes the next
   change position only if something changed, so a retried call is
-  harmless. Every change carries the whole state, so one failed call is
-  repaired by the next change of the same incident; only that call's link
-  is lost.
+  harmless. Each change carries the whole incident state but only its
+  own alert link, if any.
 - `close_open_incidents(at)`: closes every open incident with reason
   `restart`.
 - `get_incident(id)` and `list_incident_changes(after, limit)`: the
@@ -180,8 +179,12 @@ client that lists alert changes and incident changes after the same
 its current state, including a new link (the incident changes when an
 alert joins it).
 
-The agent (P1.6.1) drives it:
+The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
+`crates/agent/src/alerts.rs` module docs):
 
+- On start, before it takes a request: `close_open_incidents` with the
+  wall time; a failure is counted (`alerts.incidents_restart_failed`)
+  and logged, and alerts are stored all the same.
 - After `store_alert` of a raised alert succeeds:
   `Incidents::raised(&stamped_event)`, then `record_incident` for each
   change it returns, with the linked alert where it names one.
@@ -189,6 +192,27 @@ The agent (P1.6.1) drives it:
   `bind` returned): `Incidents::repeated(&update)`, then the same.
 - `Suppressed` and `Merged` outcomes reach no incident: an allowlisted
   match is not stored, and a merged repeat arrives later as an update.
+  Neither does a failed or refused write, or a stale update.
+- While an incident is open: `Incidents::expire` on the health clock
+  (`CLOCK_BOOTTIME`, the clock of `ts_mono_ns`) every minute
+  (`INCIDENT_CHECK`), idle or busy: a due check runs before the next
+  queued request is taken. With none open the thread only waits for
+  requests. The check is a monotonic deadline, which stops during a
+  suspend while the health clock does not, so after a resume an incident
+  past its limit closes at the next check, at most a minute later, with
+  that check's wall time.
+- A failed `record_incident` is counted
+  (`alerts.incidents_record_failed`) and logged once until one
+  succeeds. The alert stays stored, but the agent does not retry the
+  write. Any link in that call is lost. Only a later successful write
+  for the same incident can repair its state, not the missing link.
+  If the final close fails, a stored incident can remain open until a
+  restart successfully closes it with reason `restart`. A restart
+  cannot recover an incident that was never written.
+- `ctl status` shows the tracker's counters
+  (`alerts.incidents_opened`, `_joined`, `_closed`, `_overflow`), the
+  open incidents (`alerts.incidents_open`), writes
+  (`alerts.incidents_recorded`) and `alerts.incidents_restart_closed`.
 
 ## 7. Health alerts
 
