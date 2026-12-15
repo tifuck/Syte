@@ -17,6 +17,16 @@ What exists:
     file type for paths, and the socket family from the `/proc/net`
     tables: `net_socket`, `unix_socket` or `socket` when unknown).
   - `procfs/walk.rs`: the walk, records and counters.
+  - `procfs::walk_seed(proc_root, cancelled)` (`procfs/walk/seed.rs`): for
+    lineage only, after namespace checks and process sensor attachment.
+    Returns keys, snapshots, exec facts and zombie flags in pid order.
+    Reads only standard descriptors (socket family unknown), no network
+    tables or mappings. The 8 MiB estimate pays for 4096 slots, parent
+    indexes, retained heap and 1 MiB of read scratch, excluding allocator
+    overhead. At the first excess process, byte charge or root entry
+    (32768 entries), `SeedSnapshot.limit` identifies the cut; counters cover
+    only the prefix examined. Cancellation between entries or in the join
+    discards the result (`Ok(None)`); it cannot interrupt a blocked syscall.
   - `procfs/limits.rs`: every read limit.
   - `procfs/mod.rs`: the process-key start-time conversion shared with the
     live sensors (`start_ns_from_ticks`, `start_ns_from_boottime`).

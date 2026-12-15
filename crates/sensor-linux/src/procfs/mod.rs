@@ -4,6 +4,7 @@
 //!
 //! - [`walk`]: one pass over `/proc`, giving a [`Snapshot`] of
 //!   [`ProcessRecord`]s and [`Counters`].
+//! - [`walk_seed`]: bounded process images only, for startup lineage.
 //! - [`parse`]: pure parsers, bytes in and typed values out.
 //! - [`parse_fd_link`], [`path_kind`] and [`socket_kind`]: the
 //!   standard-stream rule.
@@ -26,7 +27,9 @@ pub use maps::{Mapping, MappingKind, Maps, parse_maps, parse_maps_line};
 pub use net::{NetEntry, SocketRecord, parse_net_line, parse_socket_link, parse_unix_line};
 pub use stdio::{FdLink, parse_fd_link, path_kind, socket_kind};
 pub(crate) use walk::read_bounded;
-pub use walk::{Counters, ProcessRecord, Snapshot, walk};
+pub use walk::{
+    Counters, ProcessRecord, SeedLimit, SeedRecord, SeedSnapshot, Snapshot, walk, walk_seed,
+};
 
 /// The kernel's `USER_HZ`: the clock ticks per second of every `/proc` time
 /// field and the value of `sysconf(_SC_CLK_TCK)`. A fixed ABI value of 100
