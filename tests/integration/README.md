@@ -356,16 +356,24 @@ parent:
 - `exec_context --exec-fd -- /usr/bin/sleep 63`: the helper opens the
   installed `/usr/bin/sleep` (the only program `--exec-fd` accepts,
   fixed in the helper) and execs the open file through its descriptor
-  link `/dev/fd/<n>`, `argv[0]` `/usr/bin/sleep`. `/proc/<pid>/exe`
-  must be that file with the same `stat` `st_dev:st_ino`, and only
-  descriptors 0 to 2 open (the close-on-exec descriptor is gone). The
-  sleep event's `exe_id` must equal `stat -L -c %d:%i /usr/bin/sleep`,
-  its argv `/usr/bin/sleep 63`, its name `/proc/<pid>/comm` (the kernel
-  takes the last part of the exec'd path, so the descriptor number),
-  credentials `/proc`, stdio `other`/`file`/`file`. A wrong exe path
-  fails; an absent one is printed as `NOTE` (enrichment may skip it).
-  This is the path form of `fexecve`, not the `execveat(AT_EMPTY_PATH)`
-  system call (std has neither; the kernel names both `/dev/fd/<n>`).
+  link `/dev/fd/<n>`, `argv[0]` `/usr/bin/sleep`. `/proc/<pid>/comm`
+  must be a number `<n>` (the kernel names the task after the last part
+  of the exec'd path); else the helper's output (first 2 KiB) is printed.
+  Separate checks: `/proc/<pid>/exe` is `readlink -f /usr/bin/sleep`;
+  its `stat` `st_dev:st_ino` equals that file's; descriptor `<n>` is
+  closed (close-on-exec); the descriptor set equals the control's (the
+  non-root sleep, same redirections, no `--exec-fd`), so nothing beyond
+  the inherited set leaked; and, as before, only 0 to 2 are open. The
+  process's start time is read before and after the `/proc` readings; a
+  change fails. The sleep event's `exe_id` must equal
+  `stat -L -c %d:%i /usr/bin/sleep`, its argv `/usr/bin/sleep 63`, its
+  name `<n>`, credentials `/proc`, stdio `other`/`file`/`file`. A
+  wrong exe path fails; an absent one is printed as `NOTE` (enrichment
+  may skip it). The exec'd file name `/dev/fd/<n>` is decoded by the
+  sensor (`ExecFacts::filename`) but not in the wire event, so the
+  harness checks only its last part, through the name. This is the path
+  form of `fexecve` (the `execve` system call), not
+  `execveat(AT_EMPTY_PATH)`, which this case does not test.
 
 Then the same loss counters as `exec-sensor.sh` must be 0. Exit status
 0 all PASS, 1 any FAIL or failed precondition, 2 usage. Not covered: a
@@ -452,4 +460,6 @@ created the log (the poll retried and passed). The scripts now create
 the log before starting the agent; that change was checked with
 `sh -n`, `dash -n` and `bash --posix -n` only, not rerun in a guest.
 The `--exec-fd` case was added after these runs and has not run in a
-guest yet.
+guest yet; its descriptor checks were revised (specific descriptor,
+control set, start-time bracket) and checked with `sh -n`, `dash -n` and
+`bash --posix -n` only.

@@ -916,6 +916,11 @@ fn health_alerts_read_the_boot_clock_of_event_timestamps() {
     let (mono, _) = health_clock();
     let after = boot();
     assert!((before..=after).contains(&mono.as_nanos()));
+    // The exec sensor stamps its events on the same clock id.
+    assert_eq!(
+        antimalware_sensor_linux::exec::sensor::EVENT_CLOCK,
+        rustix::time::ClockId::Boottime
+    );
     assert_eq!(
         timespec_nanos(rustix::time::Timespec {
             tv_sec: -1,

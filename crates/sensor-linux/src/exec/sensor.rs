@@ -604,6 +604,11 @@ fn failed(reason: &str) -> SensorError {
     SensorError::Failed(MessageText::from(reason))
 }
 
+/// The clock of the records and of the events' `ts_mono_ns`:
+/// `CLOCK_BOOTTIME`, the clock `bpf_ktime_get_boot_ns` reads and the one
+/// health alerts use (docs/architecture/LINUX-SENSORS.md, timestamps).
+pub const EVENT_CLOCK: ClockId = ClockId::Boottime;
+
 /// One reading of the boot and wall clocks.
 struct Clock {
     /// `CLOCK_BOOTTIME`, the clock of the records.
@@ -613,7 +618,7 @@ struct Clock {
 
 impl Clock {
     fn now() -> Self {
-        let boot = clock_gettime(ClockId::Boottime);
+        let boot = clock_gettime(EVENT_CLOCK);
         let boot_ns = u64::try_from(boot.tv_sec)
             .ok()
             .and_then(|s| s.checked_mul(1_000_000_000))
@@ -1087,5 +1092,21 @@ mod tests {
         assert_eq!(clock.wall(100), WallTime::from_unix_nanos(950));
         // A real reading: the boot clock is readable and nonzero.
         assert!(Clock::now().boot_ns.is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn the_sensor_reads_the_boot_clock() {
+        assert_eq!(EVENT_CLOCK, ClockId::Boottime);
+        assert_ne!(EVENT_CLOCK, ClockId::Monotonic);
+        // A live reading falls between two boot clock readings. On a host
+        // that was never suspended the monotonic clock reads about the
+        // same, so only the constant above tells the two apart.
+        let boot_ns = |t: Timespec| {
+            u64::try_from(t.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap()
+        };
+        let before = boot_ns(clock_gettime(ClockId::Boottime));
+        let read = Clock::now().boot_ns.unwrap();
+        let after = boot_ns(clock_gettime(ClockId::Boottime));
+        assert!((before..=after).contains(&read));
     }
 }

@@ -5,7 +5,7 @@
 # /usr/bin/sleep. Runs the release agent with its built-in exec sensor
 # (the embedded exec-sensor object) on a private configuration, follows
 # `antimalware-ctl events tail --json` and compares the events of three
-# benign `sleep` processes with /proc. Both are started through the
+# benign `sleep` processes with /proc. All three are started through the
 # test helper `exec_context` (crates/sensor-linux/examples/exec_context.rs),
 # which execs in place, so each process has two events under one key:
 # the helper's, then sleep's. No network, no remote endpoint, no shell on
@@ -190,18 +190,19 @@ track "$USERP"
 SOCKP=$!
 track "$SOCKP"
 # The helper opens the installed /usr/bin/sleep (fixed in the helper) and
-# execs it through that descriptor (/dev/fd/<n>, argv[0] /usr/bin/sleep).
+# execs it through that descriptor (/dev/fd/<n>, argv[0] /usr/bin/sleep):
+# the path form of fexecve, not the execveat system call.
 FD_PROGRAM=/usr/bin/sleep
 "$HELPER" --exec-fd -- "$FD_PROGRAM" 63 </dev/null >"$W/fd.out" 2>&1 &
 FDP=$!
 track "$FDP"
-# Bounded wait for both second (sleep) events, then stop reading.
-both_seen() {
+# Bounded wait for all three second (sleep) events, then stop reading.
+all_seen() {
 	[ "$(exec_events "$EVENTS" "$USERP" | grep -c .)" -ge 2 ] &&
 		[ "$(exec_events "$EVENTS" "$SOCKP" | grep -c .)" -ge 2 ] &&
 		[ "$(exec_events "$EVENTS" "$FDP" | grep -c .)" -ge 2 ]
 }
-wait_for 10 both_seen || true
+wait_for 10 all_seen || true
 sleep 1
 kill -TERM "$TAIL" 2>/dev/null
 reap "$TAIL" 5
@@ -324,27 +325,71 @@ fi
 
 echo "--- exec through a descriptor (pid $FDP)"
 installed=$(readlink -f "$FD_PROGRAM")
-if [ "$(readlink "/proc/$FDP/exe" 2>/dev/null)" != "$installed" ]; then
-	fail "pid $FDP is not running $installed: no /proc to compare with"
+ident=$(stat -L -c '%d:%i' "$FD_PROGRAM")
+# start_or_empty PID: the start time as the wire writes it, or nothing
+# when PID is gone; read before and after the other /proc readings, so a
+# process that ended or a reused pid in between fails instead of comparing.
+start_or_empty() {
+	_s=$(stat_field "$1" 22 2>/dev/null)
+	case $_s in
+	'' | *[!0-9]*) ;;
+	*) echo $((_s * 10000000)) ;;
+	esac
+}
+# fd_set PID: the open descriptor numbers, sorted, space-separated.
+fd_set() { ls "/proc/$1/fd" 2>/dev/null | sort -n | tr '\n' ' '; }
+fd_start=$(start_or_empty "$FDP")
+ctl_start=$(start_or_empty "$USERP")
+comm=$(cat "/proc/$FDP/comm" 2>/dev/null)
+fd_exe=$(readlink "/proc/$FDP/exe" 2>/dev/null)
+fd_stat=$(stat -L -c '%d:%i' "/proc/$FDP/exe" 2>/dev/null)
+fds=$(fd_set "$FDP")
+# The control: the non-root sleep above, started by this shell with the
+# same redirections but without --exec-fd, so its descriptors are the
+# inherited set.
+ctl_fds=$(fd_set "$USERP")
+echo "exe $installed, stat $ident; /proc/$FDP: exe '$fd_exe', stat '$fd_stat', comm '$comm', fds $fds; control pid $USERP fds $ctl_fds" | show
+case $comm in
+'' | *[!0-9]*) n= ;;
+*) n=$comm ;;
+esac
+if [ -z "$fd_start" ] || [ -z "$n" ] || [ "$(start_or_empty "$FDP")" != "$fd_start" ]; then
+	# The kernel names the task after the last part of the exec'd path,
+	# /dev/fd/<n>: a name other than a number means no exec through a
+	# descriptor ran (the helper failed, or the exec has not happened).
+	fail "pid $FDP is not running a program exec'd through /dev/fd/<n> (name '$comm'): no /proc to compare with"
+	echo "helper output (first 2 KiB):"
+	head -c 2048 "$W/fd.out" | show
 else
-	ident=$(stat -L -c '%d:%i' "$FD_PROGRAM")
-	running=$(stat -L -c '%d:%i' "/proc/$FDP/exe")
-	comm=$(cat "/proc/$FDP/comm")
-	fds=$(ls "/proc/$FDP/fd" | sort -n | tr '\n' ' ')
-	echo "exe $installed, stat $ident; /proc/$FDP/exe stat $running; comm '$comm'; fds $fds" | show
-	if [ "$running" = "$ident" ]; then
-		pass "/proc: the running exe is $FD_PROGRAM, $ident (setup)"
+	pass "/proc: name '$n', the descriptor number of /dev/fd/$n (setup)"
+	if [ "$fd_exe" = "$installed" ]; then
+		pass "/proc: the running exe path is $installed (setup)"
 	else
-		fail "/proc: the running exe is $running, not $FD_PROGRAM ($ident)"
+		fail "/proc: the running exe path is '$fd_exe', not $installed"
+	fi
+	if [ "$fd_stat" = "$ident" ]; then
+		pass "/proc: the running exe's stat id equals $FD_PROGRAM, $ident (setup)"
+	else
+		fail "/proc: the running exe's stat id is '$fd_stat', not $FD_PROGRAM ($ident)"
+	fi
+	case " $fds" in
+	*" $n "*) fail "/proc: descriptor $n, the one exec'd through, is still open" ;;
+	*) pass "/proc: descriptor $n, the one exec'd through, was closed at the exec (setup)" ;;
+	esac
+	if [ -n "$ctl_start" ] && [ "$(start_or_empty "$USERP")" = "$ctl_start" ] &&
+		[ "$fds" = "$ctl_fds" ]; then
+		pass "/proc: descriptors $fds, the same as the control exec without a descriptor (setup)"
+	else
+		fail "/proc: descriptors $fds, the control exec (pid $USERP) has '$ctl_fds'"
 	fi
 	if [ "$fds" = "0 1 2 " ]; then
-		pass "/proc: the descriptor was closed at the exec (setup)"
+		pass "/proc: only descriptors 0 1 2 open, nothing else inherited (setup)"
 	else
 		fail "/proc: descriptors $fds, expected 0 1 2"
 	fi
-	# The kernel names the task after the last part of the exec'd path,
-	# here the descriptor number, so the name is compared with /proc.
-	two_events "$FDP" "$comm" "$FD_PROGRAM" 63
+	# The event's name is the task name, so it is the descriptor number.
+	# The exec'd file name (/dev/fd/<n>) itself is not in the wire event.
+	two_events "$FDP" "$n" "$FD_PROGRAM" 63
 	snap=$(snapshot_of "$SECOND")
 	got_id=$(text_field "$snap" exe_id)
 	if [ "$got_id" = "$ident" ]; then
@@ -367,6 +412,9 @@ else
 	*'"stdio":{"stdin":"other","stdout":"file","stderr":"file"}'*) pass "sleep event: stdio other/file/file" ;;
 	*) fail "sleep event stdio, expected other/file/file" ;;
 	esac
+	if [ "$(start_or_empty "$FDP")" != "$fd_start" ]; then
+		fail "pid $FDP ended or changed during the checks: /proc readings above may not be its own"
+	fi
 fi
 
 echo "--- counters"

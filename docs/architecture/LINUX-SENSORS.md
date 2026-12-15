@@ -151,7 +151,14 @@ timestamps of its own; the caller stamps snapshot-derived events.
   converts exec records with the production code and polls health alerts
   across an injected 700 s suspend gap; both order on one timeline (boot
   and wall clock), the dedupe window counts the gap, and the process key's
-  start tick stays apart from both.
+  start tick stays apart from both. The clock id the exec sensor reads is
+  the typed constant `exec::sensor::EVENT_CLOCK`; unit tests in
+  `sensor-linux` and the agent assert it is `ClockId::Boottime` (not
+  `Monotonic`), and a live reading lies between two boot clock readings.
+  No machine was suspended in any test: on a host never suspended the two
+  clocks read about the same, so the live reading alone does not tell
+  them apart; the constant does. The kernel side
+  (`bpf_ktime_get_boot_ns`) is not checked by a test here.
 
 ### Live exec records (P1.3.1)
 
@@ -276,7 +283,8 @@ check stay as they are.
   about 21 to 22 MB) and matched a non-root (65534) exec and a unix socket
   on stdin against `/proc`. `exec-sensor-context.sh` also has an exec
   of the installed `/usr/bin/sleep` through a file descriptor
-  (`/dev/fd/<n>`; not run in a guest yet). Still open from the list
+  (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`; not run
+  in a guest yet). Still open from the list
   below: a TCP socket on stdio, the kept verifier log, the startup
   snapshot's file id (no `ctl` view of the snapshot), the
   same-inode different-volume case, overlayfs and modular btrfs, and cost
