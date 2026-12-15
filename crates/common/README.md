@@ -74,7 +74,10 @@ What exists (P1.2.1 to P1.2.4):
   `end`); `RequestError`, which turns a request line that does not
   decode into the error to answer; `ConnectionError`, the only lines
   without an id (`malformed`, `busy`); `LineHead` and `SharedBody`,
-  which encode one event or alert once for the lines of many requests.
+  which encode one event or alert once for the lines of many requests;
+  `AlertState` on `alert` lines (acknowledgement, reopened, audit
+  history of `AuditAction` and `ActorKind`) and the `acknowledged`
+  filter of `alerts.list`, both optional and additive (P5.1.1).
 
 The crate docs (`cargo doc -p antimalware-common --no-deps`) give the exact
 wire form of each type.
@@ -89,5 +92,7 @@ response traits, provenance, neutral identity helpers (P1.2.4); the TOML
 configuration with defaults and validation (P1.4.1); the reload
 classification (P1.4.6); alert evidence for dedupe (P3.2.1); protocol
 additions from the first server: `unavailable` and `busy`, `subscribed`,
-connection errors, the socket path constant, shared encoding (P1.2.6).
+connection errors, the socket path constant, shared encoding (P1.2.6);
+alert state on `alert` lines and the list state filter (P5.1.1; the
+`alerts.ack` request comes with the agent handlers).
 Design: docs/architecture/OVERVIEW.md

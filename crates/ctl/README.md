@@ -2,7 +2,10 @@
 
 Admin CLI. Talks to the local agent over its unix control socket (JSON lines): status, alerts, scan profiles, reports, quarantine, rules, updates, allowlist, mode, resume, unblock, config check, event tail, process tree. Read-only commands for an admin group; changes need root.
 
-Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6). Later commands: P5.1.x. See docs/progress/TRACKER.md.
+Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6),
+`alerts list` and `alerts show` (P5.1.1, checked against fake agents
+only until the agent serves the alert requests; `alerts ack` follows
+with the `alerts.ack` request). Later commands: P5.1.x. See docs/progress/TRACKER.md.
 Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 
 ## Usage
@@ -10,6 +13,8 @@ Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 ```sh
 antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json]
+antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
+antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -44,6 +49,32 @@ with the running configuration (the journal lines of the reload do).
   which is the stable form: event lines only, one per line, nothing else
   on stdout. A `lost` line from the agent prints a notice on stderr with
   the count; the stream goes on.
+- `alerts list`: one page of stored alerts, oldest first, one line
+  each: id (`<boot id>/<event id>`, what `alerts show` takes),
+  severity, state (`open`, `acknowledged`, `reopened`, or `unknown`
+  when the agent reports no state: never shown as open), count, first
+  and last seen, rule id, title. `--limit` is 1 to 1000 (the agent's
+  page of 1000 without it); `--unacked` asks the agent for
+  unacknowledged alerts only (reopened ones included) and refuses an
+  acknowledged one in the answer (exit 5). An empty page prints `no
+  alerts`. A full page prints on stderr the command for the next page,
+  with the cursor quoted for a shell. `--json` prints each `alert` line
+  exactly as received (continue with the last line's `cursor` as
+  `--since`); nothing else on stdout.
+- `alerts show`: `name  value` lines (rule, title, severity,
+  confidence, category, ATT&CK ids, count, first and last seen, state
+  with who acknowledged and when, process, user, login address), then
+  the process chain, target, files, connections, the dedupe key, the
+  audit history and the cited events (one `events tail` line each; a
+  cited event the store did not keep is named as such). The answer is
+  read whole before anything is printed. `--json` prints the `alert`
+  line and the `event` lines exactly as received.
+- Alert answers wait 10 s per line, as `status`. An `end` other than
+  `complete` (the agent shutting down) means the answer is incomplete:
+  exit 7. Lines that do not belong to the answer (a second alert, an
+  event before the alert, more alerts than `--limit`, an alert line
+  without an `alert.raise` event, another alert than asked for) are
+  protocol errors (exit 5).
 - The subscription's acknowledgement (`subscribed`, the agent's first
   line since P1.2.6) is read and not printed, also with `--json`, so the
   first line a script reads is still the first event. `ctl` waits for it
@@ -77,7 +108,7 @@ with the running configuration (the journal lines of the reload do).
 | 4 | permission denied on the socket (root or the agent's admin group) |
 | 5 | protocol error: version mismatch (both versions printed), malformed or unexpected line, connection closed early |
 | 6 | no answer in time (`status`: 10 s) |
-| 7 | the agent ended the stream because `ctl` read too slowly |
+| 7 | the agent ended the stream because `ctl` read too slowly, or ended an alert answer early (shutdown) |
 | 8 | `config check`: the agent would refuse the file (invalid or unsafe); the agent's message names file, line and key |
 | 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
 | 10 | the agent is busy (error code `busy`, for example too many clients): try again later |

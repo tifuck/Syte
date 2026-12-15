@@ -19,9 +19,10 @@ use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
-    CONFIG_PATH, EndReason, EventsTailParams, KindFilter, NAME, Request, Response, SCHEMA_VERSION,
-    StatusParams,
+    Alert, AlertItem, AlertsGetParams, AlertsListParams, CONFIG_PATH, EndReason, EventKey,
+    EventsTailParams, KindFilter, NAME, PageSize, Request, Response, SCHEMA_VERSION, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -45,7 +46,8 @@ pub const EXIT_PROTOCOL: u8 = 5;
 /// No answer within the timeout.
 pub const EXIT_TIMEOUT: u8 = 6;
 /// The agent ended the stream because this client read too slowly (or
-/// for a reason this `ctl` does not know).
+/// for a reason this `ctl` does not know), or ended an answer (`alerts
+/// list`, `alerts show`) before it was complete.
 pub const EXIT_STREAM_ENDED: u8 = 7;
 /// `config check`: the agent would refuse the file (invalid or unsafe).
 pub const EXIT_CONFIG_INVALID: u8 = 8;
@@ -56,8 +58,9 @@ pub const EXIT_CONFIG_UNREADABLE: u8 = 9;
 /// try again later.
 pub const EXIT_BUSY: u8 = 10;
 
-/// How long `status` waits for its answer, and `events tail` for the
-/// acknowledgement of its subscription.
+/// How long `status` waits for its answer, `events tail` for the
+/// acknowledgement of its subscription, and `alerts list` and `alerts
+/// show` for each line of their answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Debug builds only: replaces [`STATUS_TIMEOUT`] (milliseconds), so the
@@ -88,6 +91,17 @@ commands:
                                   kinds (process.exec, file.create, ...);
                                   --json prints each event line as received
                                   (not the subscription's acknowledgement)
+  alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
+                                  stored alerts, oldest first, one page (at
+                                  most --limit, 1 to 1000; the agent's page
+                                  otherwise); --since continues after a
+                                  cursor ctl printed; --unacked lists only
+                                  unacknowledged (also reopened) alerts;
+                                  --json prints each alert line as received
+  alerts show <alert id> [--json]
+                                  one alert in full: state, evidence, audit
+                                  history, cited events; the id is the first
+                                  column of alerts list (<boot id>/<event id>)
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
                                   /etc/antimalware/agent.toml); works with
@@ -107,7 +121,7 @@ exit codes:
   4  permission denied on the socket (root or the admin group only)
   5  protocol error (version mismatch, malformed or unexpected answer)
   6  no answer from the agent in time
-  7  the agent ended the stream: this client read too slowly
+  7  the agent ended a stream (this client read too slowly) or an answer early
   8  config check: the agent would refuse the file
   9  config check: the file could not be read (missing, permission denied)
   10 the agent is busy (too many clients): try again later
@@ -135,6 +149,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         )),
         Command::Status { json } => status(&options, *json),
         Command::EventsTail { kinds, json } => tail(&options, kinds, *json),
+        Command::AlertsList { params, json } => alerts_list(&options, params, *json),
+        Command::AlertsShow { alert, json } => alerts_show(&options, *alert, *json),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
     match result {
@@ -264,6 +280,167 @@ fn tail(
             other => return Err(Failure::unexpected(&other)),
         }
     }
+}
+
+/// The `alert.raise` payload of an `alert` line; any other event there is
+/// a protocol error.
+fn alert_of(item: &AlertItem) -> Result<&Alert, Failure> {
+    item.alert.alert().ok_or_else(|| {
+        Failure::new(
+            EXIT_PROTOCOL,
+            format!(
+                "an `alert` line from the agent carries a {} event",
+                item.alert.kind()
+            ),
+        )
+    })
+}
+
+/// The `end` of a finite answer: only `complete` means it is whole.
+fn answer_ended(reason: &EndReason) -> Result<(), Failure> {
+    let why = match reason {
+        EndReason::Complete => return Ok(()),
+        EndReason::Shutdown => "the agent is shutting down".to_owned(),
+        EndReason::TooSlow => "this client read too slowly".to_owned(),
+        EndReason::Other(reason) => output::escape(reason.as_str()),
+    };
+    Err(Failure::new(
+        EXIT_STREAM_ENDED,
+        format!("the agent ended the answer early ({why}); it is incomplete"),
+    ))
+}
+
+/// A cursor quoted for a shell: it is printable ASCII without spaces
+/// (`Cursor`), but may hold quotes and `$`.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `alerts list`: one page of `alerts.list`, each alert as it arrives.
+fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Result<u8, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::AlertsList(params.clone()))?;
+    let unacked = params.acknowledged == Some(false);
+    let limit = params.limit.unwrap_or(PageSize::MAX).get();
+    let mut out = io::stdout().lock();
+    let mut count: u32 = 0;
+    let mut last = None;
+    loop {
+        let (raw, line) = conn.next()?.ok_or_else(Failure::closed)?;
+        match line.response {
+            Response::Alert(item) => {
+                let alert = alert_of(&item)?;
+                count = count.saturating_add(1);
+                if count > limit {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!("the agent sent more than the {limit} alerts asked for"),
+                    ));
+                }
+                let acknowledged = item
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.acknowledged.is_some());
+                if unacked && acknowledged {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!(
+                            "the agent listed the acknowledged alert {} for --unacked",
+                            output::key(&item.alert)
+                        ),
+                    ));
+                }
+                let mut bytes = if json {
+                    raw
+                } else {
+                    output::alert_line(&item, alert).into_bytes()
+                };
+                bytes.push(b'\n');
+                write_out(&mut out, &bytes)?;
+                last = Some(item.cursor);
+            }
+            Response::End(end) => {
+                answer_ended(&end.reason)?;
+                if count == 0 && !json {
+                    let what = if unacked { "unacknowledged alerts" } else { "alerts" };
+                    let after = if params.since.is_some() { " after this cursor" } else { "" };
+                    write_out(&mut out, format!("no {what}{after}\n").as_bytes())?;
+                }
+                let next = end.cursor.or(last).filter(|_| count == limit);
+                if let Some(next) = next {
+                    let mut again = format!("--since {}", shell_quoted(next.as_str()));
+                    if let Some(limit) = params.limit {
+                        again.push_str(&format!(" --limit {}", limit.get()));
+                    }
+                    if unacked {
+                        again.push_str(" --unacked");
+                    }
+                    eprintln!("antimalware-ctl: more alerts may follow: alerts list {again}");
+                }
+                return Ok(EXIT_OK);
+            }
+            other => return Err(Failure::unexpected(&other)),
+        }
+    }
+}
+
+/// `alerts show`: `alerts.get`, read whole, then printed.
+fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::AlertsGet(AlertsGetParams { alert: key }))?;
+    let mut item = None;
+    let mut events = Vec::new();
+    let mut raw_lines = Vec::new();
+    loop {
+        let (raw, line) = conn.next()?.ok_or_else(Failure::closed)?;
+        match line.response {
+            Response::Alert(got) if item.is_none() => {
+                if output::key(&got.alert) != key {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!(
+                            "the agent answered with alert {}, not {key}",
+                            output::key(&got.alert)
+                        ),
+                    ));
+                }
+                alert_of(&got)?;
+                item = Some(got);
+            }
+            Response::Event(event) if item.is_some() => {
+                if events.len() >= ALERT_EVENTS_MAX {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!("the agent sent more than the {ALERT_EVENTS_MAX} cited events"),
+                    ));
+                }
+                events.push(*event);
+            }
+            Response::End(end) => {
+                answer_ended(&end.reason)?;
+                break;
+            }
+            other => return Err(Failure::unexpected(&other)),
+        }
+        raw_lines.push(raw);
+    }
+    let item = item.ok_or_else(|| {
+        Failure::new(
+            EXIT_PROTOCOL,
+            "the agent ended its answer without the alert".to_owned(),
+        )
+    })?;
+    let text = if json {
+        let mut text = raw_lines.join(&b'\n');
+        text.push(b'\n');
+        text
+    } else {
+        let alert = alert_of(&item)?;
+        output::alert_detail(&item, alert, &events).into_bytes()
+    };
+    write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
 }
 
 /// Checks `file` (the default path when `None`) with the agent's own

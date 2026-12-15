@@ -23,12 +23,18 @@
 //!
 //! `status` prints aligned `name  value` lines; `events tail` one line per
 //! event: wall time (UTC, milliseconds), kind, pid, process name and the
-//! most useful payload fields. These are for people and may change;
-//! `--json` is the stable form for scripts.
+//! most useful payload fields; `alerts list` one line per alert: its id,
+//! severity, state, count, first and last seen, rule and title; `alerts
+//! show` `name  value` lines, then the evidence, the audit history and the
+//! cited events. These are for people and may change; `--json` is the
+//! stable form for scripts.
 
 use std::fmt::Write as _;
 
-use antimalware_common::{Argv, Event, EventPayload, ProcessKey, Status, Text, WallTime};
+use antimalware_common::{
+    Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence,
+    ProcessKey, Status, Text, User, WallTime,
+};
 
 /// Whether `c` must be escaped (module docs).
 fn is_unsafe(c: char) -> bool {
@@ -336,6 +342,240 @@ fn payload(payload: &EventPayload) -> String {
             text(&alert.title)
         ),
     }
+}
+
+/// The key of `event`; for an alert, its id: `<boot id>/<event id>`, what
+/// `alerts show` takes.
+pub fn key(event: &Event) -> EventKey {
+    EventKey {
+        boot_id: event.boot_id,
+        event_id: event.event_id,
+    }
+}
+
+/// When the alert first and last matched: the evidence's times, else the
+/// event's wall time (the store's rule for alerts written before dedupe).
+fn seen(event: &Event, alert: &Alert) -> (WallTime, WallTime) {
+    (
+        alert.evidence.first_seen.unwrap_or(event.ts_wall),
+        alert.evidence.last_seen.unwrap_or(event.ts_wall),
+    )
+}
+
+/// The state of an alert in one word. `unknown` when the agent sent no
+/// state: never shown as unacknowledged.
+pub fn alert_state(state: Option<&AlertState>) -> &'static str {
+    match state {
+        None => "unknown",
+        Some(state) if state.acknowledged.is_some() => "acknowledged",
+        Some(state) if state.reopened => "reopened",
+        Some(_) => "open",
+    }
+}
+
+/// A user as `name (uid N)`, or the part that is known.
+fn user(user: &User) -> String {
+    match (&user.name, user.id) {
+        (Some(name), Some(id)) => format!("{} (uid {id})", text(name)),
+        (Some(name), None) => text(name),
+        (None, Some(id)) => format!("uid {id}"),
+        (None, None) => "?".to_owned(),
+    }
+}
+
+/// One alert on one line (module docs). `alert` is the payload of
+/// `item.alert`.
+pub fn alert_line(item: &AlertItem, alert: &Alert) -> String {
+    let (first, last) = seen(&item.alert, alert);
+    format!(
+        "{} {:<8} {:<12} count={} first={} last={} {} {}",
+        key(&item.alert),
+        alert.severity.as_str(),
+        alert_state(item.state.as_ref()),
+        alert.count,
+        wall(first),
+        wall(last),
+        text(&alert.rule_id),
+        text(&alert.title)
+    )
+}
+
+fn state_detail(state: Option<&AlertState>) -> String {
+    let Some(state) = state else {
+        return "unknown: the agent did not report it".to_owned();
+    };
+    match &state.acknowledged {
+        Some(ack) => format!("acknowledged by {} at {}", user(&ack.by), wall(ack.at)),
+        None if state.reopened => "reopened: acknowledged before, repeated since".to_owned(),
+        None => "open: not acknowledged".to_owned(),
+    }
+}
+
+fn process_evidence(process: &ProcessEvidence) -> String {
+    let snapshot = process.snapshot.as_deref();
+    join([
+        Some(format!("pid={}", process.key.pid())),
+        snapshot.and_then(|s| s.name.as_ref()).map(text),
+        opt("exe", snapshot.and_then(|s| s.exe.as_ref()).map(text)),
+        process.provenance.as_ref().map(|p| match &p.package {
+            Some(package) => format!("provenance={} ({})", p.label, text(package)),
+            None => format!("provenance={}", p.label),
+        }),
+        process
+            .argv
+            .as_ref()
+            .map(|args| format!("argv: {}", argv(args))),
+    ])
+}
+
+/// A section of indented lines; `(none)` when empty.
+fn section(out: &mut String, title: &str, lines: Vec<String>, truncated: bool) {
+    let _ = writeln!(out, "\n{title}");
+    if lines.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for line in lines {
+        let _ = writeln!(out, "  {line}");
+    }
+    if truncated {
+        out.push_str("  (list cut at its limit)\n");
+    }
+}
+
+/// One alert in full (module docs): `alert` is the payload of
+/// `item.alert`, `events` the cited events the agent sent.
+pub fn alert_detail(item: &AlertItem, alert: &Alert, events: &[Event]) -> String {
+    let event = &item.alert;
+    let evidence = &alert.evidence;
+    let (first, last) = seen(event, alert);
+    let mut attack: Vec<String> = alert
+        .attack
+        .items()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if alert.attack.is_truncated() {
+        attack.push("…".to_owned());
+    }
+    let attack = if attack.is_empty() {
+        "-".to_owned()
+    } else {
+        attack.join(", ")
+    };
+    let process = event.proc.as_ref().map(|proc| {
+        let name = proc.snapshot.as_ref().and_then(|s| s.name.as_ref());
+        join([
+            Some(format!("pid={}", proc.key.pid())),
+            name.map(text),
+        ])
+    });
+    let rows = [
+        ("alert", key(event).to_string()),
+        ("rule", text(&alert.rule_id)),
+        ("title", text(&alert.title)),
+        ("severity", alert.severity.to_string()),
+        ("confidence", alert.confidence.to_string()),
+        ("category", alert.category.to_string()),
+        ("attack", attack),
+        ("count", alert.count.to_string()),
+        ("first seen", wall(first)),
+        ("last seen", wall(last)),
+        ("state", state_detail(item.state.as_ref())),
+        ("process", process.unwrap_or_else(|| "-".to_owned())),
+        ("user", evidence.user.as_ref().map_or_else(|| "-".to_owned(), user)),
+        (
+            "login from",
+            evidence
+                .login_ip
+                .map_or_else(|| "-".to_owned(), |ip| ip.to_string()),
+        ),
+    ];
+    let mut out = String::new();
+    for (name, value) in rows {
+        let _ = writeln!(out, "{name:<16}{value}");
+    }
+
+    let chain = evidence
+        .processes
+        .items()
+        .iter()
+        .map(process_evidence)
+        .collect();
+    let truncated = evidence.processes.is_truncated();
+    section(&mut out, "process chain", chain, truncated);
+    if let Some(target) = &evidence.target {
+        section(&mut out, "target", vec![process_evidence(target)], false);
+    }
+    let files = evidence
+        .files
+        .items()
+        .iter()
+        .map(|f| {
+            join([
+                Some(text(&f.path)),
+                opt("id", f.id.as_ref()),
+                opt("sha256", f.sha256.as_ref()),
+            ])
+        })
+        .collect();
+    section(&mut out, "files", files, evidence.files.is_truncated());
+    let connections = evidence
+        .connections
+        .items()
+        .iter()
+        .map(|c| {
+            join([
+                Some(escape(c.protocol.as_str())),
+                opt("local", c.local),
+                opt("remote", c.remote),
+            ])
+        })
+        .collect();
+    let truncated = evidence.connections.is_truncated();
+    section(&mut out, "connections", connections, truncated);
+    if let Some(dedupe) = &evidence.dedupe {
+        let parts = dedupe
+            .object
+            .items()
+            .iter()
+            .map(|part| Some(format!("{}={}", part.field, text(&part.value))));
+        let process = opt("process", dedupe.process);
+        let line = join(std::iter::once(process).chain(parts));
+        section(&mut out, "repeats merge on", vec![line], false);
+    }
+
+    match &item.state {
+        Some(state) => {
+            let history = state
+                .history
+                .items()
+                .iter()
+                .map(|record| {
+                    join([
+                        Some(wall(record.at)),
+                        Some(record.action.to_string()),
+                        Some(format!("by {}", record.actor)),
+                        record.user.as_ref().map(user),
+                    ])
+                })
+                .collect();
+            section(&mut out, "history", history, state.history.is_truncated());
+        }
+        None => out.push_str("\nhistory\n  (not reported by the agent)\n"),
+    }
+
+    let cited = evidence
+        .events
+        .items()
+        .iter()
+        .map(|cited| match events.iter().find(|e| key(e) == *cited) {
+            Some(e) => self::event(e),
+            None => format!("{cited} (not kept by the store)"),
+        })
+        .collect();
+    let truncated = evidence.events.is_truncated();
+    section(&mut out, "cited events", cited, truncated);
+    out
 }
 
 #[cfg(test)]

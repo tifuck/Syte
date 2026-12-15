@@ -8,8 +8,10 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use antimalware_common::limits::KIND_FILTER_MAX;
-use antimalware_common::{EventKind, SOCKET_PATH};
+use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
+use antimalware_common::{
+    AlertsListParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize, SOCKET_PATH,
+};
 
 /// What to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,20 @@ pub enum Command {
         /// Only these kinds; every kind when empty.
         kinds: Vec<EventKind>,
         /// Print each event line as received.
+        json: bool,
+    },
+    /// `alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]`.
+    AlertsList {
+        /// The request: where to start, the page size, the state filter.
+        params: AlertsListParams,
+        /// Print each alert line as received.
+        json: bool,
+    },
+    /// `alerts show <alert id> [--json]`.
+    AlertsShow {
+        /// The alert's key, given as `<boot id>/<event id>`.
+        alert: EventKey,
+        /// Print the alert line and the event lines as received.
         json: bool,
     },
     /// `config check [--file <path>]`.
@@ -137,6 +153,17 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 )),
             }
         }
+        "alerts" => {
+            let sub = args.next().ok_or("`alerts` needs a subcommand: list, show")?;
+            match text(&sub)? {
+                "list" => parse_alerts_list(args),
+                "show" => parse_alerts_show(args),
+                other => Err(format!(
+                    "unknown subcommand `alerts {}`; known: list, show",
+                    crate::output::escape(other)
+                )),
+            }
+        }
         "config" => {
             let sub = args.next().ok_or("`config` needs a subcommand: check")?;
             match text(&sub)? {
@@ -182,6 +209,98 @@ fn parse_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Stri
         }
     }
     Ok(Command::EventsTail { kinds, json })
+}
+
+fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut params = AlertsListParams::default();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--unacked" => params.acknowledged = Some(false),
+            "--since" => {
+                if params.since.is_some() {
+                    return Err("--since given twice".to_owned());
+                }
+                let value = args.next().ok_or("--since needs a cursor")?;
+                let value = text(&value)?;
+                let cursor = Cursor::new(value).map_err(|_| {
+                    format!(
+                        "invalid cursor `{}`: pass a cursor ctl printed, unchanged",
+                        crate::output::escape(value)
+                    )
+                })?;
+                params.since = Some(cursor);
+            }
+            "--limit" => {
+                if params.limit.is_some() {
+                    return Err("--limit given twice".to_owned());
+                }
+                let value = args.next().ok_or("--limit needs a number")?;
+                let value = text(&value)?;
+                let limit = decimal(value)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .and_then(PageSize::new)
+                    .ok_or_else(|| {
+                        format!(
+                            "--limit takes 1 to {PAGE_MAX_ITEMS}, not `{}`",
+                            crate::output::escape(value)
+                        )
+                    })?;
+                params.limit = Some(limit);
+            }
+            other => return Err(unknown("alerts list", other)),
+        }
+    }
+    Ok(Command::AlertsList { params, json })
+}
+
+fn parse_alerts_show(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut alert = None;
+    let mut json = false;
+    for arg in args {
+        match text(&arg)? {
+            "--json" => json = true,
+            other if other.starts_with('-') => return Err(unknown("alerts show", other)),
+            other => {
+                if alert.is_some() {
+                    return Err(format!(
+                        "unexpected argument {}",
+                        crate::output::escape(other)
+                    ));
+                }
+                alert = Some(alert_key(other)?);
+            }
+        }
+    }
+    let alert = alert.ok_or("`alerts show` needs an alert id: <boot id>/<event id>")?;
+    Ok(Command::AlertsShow { alert, json })
+}
+
+/// Digits only, as `alerts list` prints them: no sign, no spaces.
+fn decimal(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// An alert id as `alerts list` prints it: `<boot id>/<event id>`, the
+/// text form of the alert's [`EventKey`].
+fn alert_key(value: &str) -> Result<EventKey, String> {
+    let invalid = || {
+        format!(
+            "invalid alert id `{}`: expected <boot id>/<event id>, as `alerts list` prints it",
+            crate::output::escape(value)
+        )
+    };
+    let (boot, id) = value.split_once('/').ok_or_else(invalid)?;
+    let boot_id: BootId = boot.parse().map_err(|_| invalid())?;
+    let event_id = decimal(id).ok_or_else(invalid)?;
+    Ok(EventKey {
+        boot_id,
+        event_id: EventId::new(event_id),
+    })
 }
 
 fn parse_config_check(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -255,6 +374,49 @@ mod tests {
                 file: Some(PathBuf::from("/root/a.toml"))
             }
         );
+        assert_eq!(
+            parse_str(&["alerts", "list"]).unwrap().command,
+            Command::AlertsList {
+                params: AlertsListParams::default(),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&[
+                "alerts", "list", "--unacked", "--since", "c-41", "--limit", "1000", "--json",
+            ])
+            .unwrap()
+            .command,
+            Command::AlertsList {
+                params: AlertsListParams {
+                    since: Some(Cursor::new("c-41").unwrap()),
+                    limit: PageSize::new(1000),
+                    acknowledged: Some(false),
+                },
+                json: true
+            }
+        );
+        let key = EventKey {
+            boot_id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".parse().unwrap(),
+            event_id: EventId::new(42),
+        };
+        let shown = key.to_string();
+        assert_eq!(
+            parse_str(&["alerts", "show", shown.as_str()]).unwrap().command,
+            Command::AlertsShow {
+                alert: key,
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&["alerts", "show", "--json", shown.as_str()])
+                .unwrap()
+                .command,
+            Command::AlertsShow {
+                alert: key,
+                json: true
+            }
+        );
         assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
@@ -290,6 +452,74 @@ mod tests {
             (
                 &["events", "tail", "--kind"][..],
                 "--kind needs an event kind",
+            ),
+            (&["alerts"][..], "`alerts` needs a subcommand: list, show"),
+            (
+                &["alerts", "ack"][..],
+                "unknown subcommand `alerts ack`; known: list, show",
+            ),
+            (
+                &["alerts", "list", "--all"][..],
+                "unknown option --all for `alerts list`",
+            ),
+            (&["alerts", "list", "--since"][..], "--since needs a cursor"),
+            (
+                &["alerts", "list", "--since", "a b"][..],
+                "invalid cursor `a b`: pass a cursor ctl printed, unchanged",
+            ),
+            (
+                &["alerts", "list", "--since", "a", "--since", "b"][..],
+                "--since given twice",
+            ),
+            (&["alerts", "list", "--limit"][..], "--limit needs a number"),
+            (
+                &["alerts", "list", "--limit", "0"][..],
+                "--limit takes 1 to 1000, not `0`",
+            ),
+            (
+                &["alerts", "list", "--limit", "1001"][..],
+                "--limit takes 1 to 1000, not `1001`",
+            ),
+            (
+                &["alerts", "list", "--limit", "+5"][..],
+                "--limit takes 1 to 1000, not `+5`",
+            ),
+            (
+                &["alerts", "list", "--limit", "99999999999"][..],
+                "--limit takes 1 to 1000, not `99999999999`",
+            ),
+            (
+                &["alerts", "list", "--limit", "5", "--limit", "6"][..],
+                "--limit given twice",
+            ),
+            (
+                &["alerts", "show"][..],
+                "`alerts show` needs an alert id: <boot id>/<event id>",
+            ),
+            (
+                &["alerts", "show", "--unacked"][..],
+                "unknown option --unacked for `alerts show`",
+            ),
+            (
+                &["alerts", "show", "42"][..],
+                "invalid alert id `42`: expected <boot id>/<event id>, as `alerts list` prints it",
+            ),
+            (
+                &["alerts", "show", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/-1"][..],
+                "invalid alert id `0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/-1`: expected <boot id>/<event id>, as `alerts list` prints it",
+            ),
+            (
+                &["alerts", "show", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/x\u{1b}"][..],
+                "invalid alert id `0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/x\\x1b`: expected <boot id>/<event id>, as `alerts list` prints it",
+            ),
+            (
+                &[
+                    "alerts",
+                    "show",
+                    "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/1",
+                    "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
+                ][..],
+                "unexpected argument 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
             ),
             (&["config"][..], "`config` needs a subcommand: check"),
             (

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::limits::{
-    CURSOR_MAX_BYTES, KIND_FILTER_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES,
-    STATUS_CAPABILITIES_MAX, STATUS_COUNTERS_MAX, STATUS_SENSORS_MAX,
+    ALERT_HISTORY_MAX, CURSOR_MAX_BYTES, KIND_FILTER_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS,
+    REQUEST_LINE_MAX_BYTES, STATUS_CAPABILITIES_MAX, STATUS_COUNTERS_MAX, STATUS_SENSORS_MAX,
 };
 use crate::line::{
     self, Decoded, EVENT, EventBody, KindProbe, Line, SkipReason, Skipped, json_error, read_body,
@@ -18,7 +18,7 @@ use crate::line::{
 use crate::payload::{is_name, open_enum};
 use crate::{
     BootId, Event, EventId, EventKey, EventKind, HostId, LineError, List, MessageText, NameText,
-    ParseError, RequestId, SCHEMA_VERSION, wire,
+    ParseError, RequestId, SCHEMA_VERSION, User, WallTime, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -224,8 +224,9 @@ requests! {
     /// only: past events are not replayed.
     EventsTail(EventsTailParams) => "events.tail", Read, Subscription;
     /// `alerts.list`: stored alerts after a cursor, oldest first, at most
-    /// one page, including alerts raised while no client was connected.
-    /// Answer: `alert` lines, then `end` with the cursor to continue from.
+    /// one page, including alerts raised while no client was connected,
+    /// optionally only unacknowledged or only acknowledged ones. Answer:
+    /// `alert` lines, then `end` with the cursor to continue from.
     AlertsList(AlertsListParams) => "alerts.list", Read, Finite;
     /// `alerts.get`: one stored alert and the events it cites. Answer: one
     /// `alert` line, an `event` line per cited event the store kept, then
@@ -302,10 +303,12 @@ impl<'de> Deserialize<'de> for KindFilter {
 
 /// Parameters of `alerts.list`.
 ///
-/// Wire form: `{"since":"<cursor>","limit":<number>}`, both optional:
-/// without `since` the list starts at the oldest stored alert, without
-/// `limit` a page holds at most [`PAGE_MAX_ITEMS`]. Unknown fields are
-/// rejected.
+/// Wire form: `{"since":"<cursor>","limit":<number>,"acknowledged":false}`,
+/// all optional: without `since` the list starts at the oldest stored
+/// alert, without `limit` a page holds at most [`PAGE_MAX_ITEMS`], without
+/// `acknowledged` both states are listed. Unknown fields are rejected, so
+/// an agent older than `acknowledged` (P5.1.1) answers `invalid_request`
+/// instead of listing every alert.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertsListParams {
@@ -315,6 +318,12 @@ pub struct AlertsListParams {
     /// The most alerts to return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<PageSize>,
+    /// Only acknowledged (`true`) or only unacknowledged (`false`)
+    /// alerts, by their state when the page is read; both when `None`. A
+    /// reopened alert is unacknowledged. The cursor still moves past the
+    /// alerts left out, so paging with a filter misses none that match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<bool>,
 }
 
 /// A page size: 1 to [`PAGE_MAX_ITEMS`]. Wire form: a JSON number; others
@@ -865,14 +874,106 @@ pub struct ErrorBody {
 
 /// Body of `alert`: a stored alert and its position in the store.
 ///
-/// Wire form: `{"cursor":"<cursor>","alert":<Event>}`. The event's kind is
-/// `alert.raise`.
+/// Wire form: `{"cursor":"<cursor>","alert":<Event>,"state":<AlertState>}`.
+/// The event's kind is `alert.raise`; its payload carries the count and,
+/// in the evidence, first and last seen (the event's `ts_wall` when
+/// absent). `state` (P5.1.1) is omitted by an agent that does not report
+/// it, which a client shows as unknown, never as unacknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertItem {
     /// Pass as `since` to continue after this alert.
     pub cursor: Cursor,
     /// The alert's `alert.raise` event.
     pub alert: Event,
+    /// The alert's operator state, when the agent reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<AlertState>,
+}
+
+/// The operator state of a stored alert, as the store holds it when the
+/// line is made (DETECTION.md, alert model; store `alerts` and
+/// `action_audit`).
+///
+/// Wire form: `{"acknowledged":<Acknowledged>,"reopened":true,
+/// "history":[<AlertAudit>,...]}`. `acknowledged` is omitted while the
+/// alert is unacknowledged, `reopened` when false; `history` is always
+/// written, and a missing one decodes as empty. Unknown fields are
+/// ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertState {
+    /// Who acknowledged the alert and when; `None` while unacknowledged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<Acknowledged>,
+    /// The alert was acknowledged before and repeated since, so it is
+    /// unacknowledged again (an `alert.reopen` audit record after the
+    /// latest `alert.acknowledge`). Never true while acknowledged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reopened: bool,
+    /// The alert's audit records, oldest first: the latest
+    /// [`ALERT_HISTORY_MAX`], flagged as truncated when there were more.
+    /// `alerts.get` fills it; `alerts.list` and `alerts.tail` send it
+    /// empty to keep their lines short.
+    #[serde(default)]
+    pub history: List<AlertAudit, ALERT_HISTORY_MAX>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// An acknowledgement: when and by whom.
+///
+/// Wire form: `{"at":"<ns>","by":<User>}`, both required; `by` is the
+/// peer of the connection that sent the acknowledgement, as the agent
+/// resolved it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acknowledged {
+    /// When (wall clock).
+    pub at: WallTime,
+    /// The operator.
+    pub by: User,
+}
+
+open_enum! {
+    /// What an audit record of an alert says happened.
+    ///
+    /// Wire form: the store's action name. Open set: a client that does not
+    /// know one keeps it in [`AuditAction::Other`] and shows the name.
+    AuditAction {
+        /// An operator acknowledged the alert.
+        Acknowledge => "alert.acknowledge",
+        /// A repeat made an acknowledged alert unacknowledged again.
+        Reopen => "alert.reopen",
+    }
+}
+
+open_enum! {
+    /// Who acted in an audit record.
+    ///
+    /// Wire form: the lowercase name. Open set, as [`AuditAction`].
+    ActorKind {
+        /// The agent itself (dedupe, policy).
+        Agent => "agent",
+        /// An operator through the control socket.
+        Operator => "operator",
+    }
+}
+
+/// One audit record of an alert.
+///
+/// Wire form: `{"at":"<ns>","action":"alert.acknowledge","actor":"operator",
+/// "user":<User>}`; `user` omitted when the actor has none (the agent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertAudit {
+    /// When (wall clock).
+    pub at: WallTime,
+    /// What happened.
+    pub action: AuditAction,
+    /// Who acted.
+    pub actor: ActorKind,
+    /// The operator, for operator actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
 }
 
 /// Probe for the event inside an [`AlertItem`].
@@ -1015,6 +1116,7 @@ mod tests {
                     Request::AlertsList(AlertsListParams {
                         since: Some(cursor("c-41")),
                         limit: PageSize::new(50),
+                        acknowledged: None,
                     }),
                 ),
                 r#"{"v":1,"id":"4","type":"alerts.list","body":{"since":"c-41","limit":50}}"#
@@ -1023,6 +1125,17 @@ mod tests {
             (
                 line(5, Request::AlertsList(AlertsListParams::default())),
                 r#"{"v":1,"id":"5","type":"alerts.list","body":{}}"#.to_owned(),
+            ),
+            (
+                line(
+                    8,
+                    Request::AlertsList(AlertsListParams {
+                        acknowledged: Some(false),
+                        ..AlertsListParams::default()
+                    }),
+                ),
+                r#"{"v":1,"id":"8","type":"alerts.list","body":{"acknowledged":false}}"#
+                    .to_owned(),
             ),
             (
                 line(
@@ -1187,6 +1300,7 @@ mod tests {
                     Response::Alert(Box::new(AlertItem {
                         cursor: cursor("c-42"),
                         alert: alert_event(),
+                        state: None,
                     })),
                 ),
                 format!(
@@ -1396,6 +1510,7 @@ mod tests {
             response: Response::Alert(Box::new(AlertItem {
                 cursor: cursor(&"~".repeat(CURSOR_MAX_BYTES)),
                 alert: event.clone(),
+                state: None,
             })),
         };
         let encoded = line.encode().unwrap();
@@ -1407,6 +1522,151 @@ mod tests {
         );
         let file_line = crate::encode_event_line(&event).unwrap();
         assert!(file_line.len() < LINE_MAX_BYTES * 3 / 4);
+    }
+
+    fn root() -> User {
+        User {
+            id: Some(crate::UserId::from_uid(0)),
+            name: Some(NameText::from("root")),
+        }
+    }
+
+    #[test]
+    fn alert_state_has_a_pinned_wire_form() {
+        let state = AlertState {
+            acknowledged: Some(Acknowledged {
+                at: WallTime::from_unix_nanos(5),
+                by: root(),
+            }),
+            reopened: false,
+            history: List::from_items([
+                AlertAudit {
+                    at: WallTime::from_unix_nanos(3),
+                    action: AuditAction::Acknowledge,
+                    actor: ActorKind::Operator,
+                    user: Some(root()),
+                },
+                AlertAudit {
+                    at: WallTime::from_unix_nanos(4),
+                    action: AuditAction::Reopen,
+                    actor: ActorKind::Agent,
+                    user: None,
+                },
+            ]),
+        };
+        let line = ResponseLine {
+            id: Some(id(4)),
+            response: Response::Alert(Box::new(AlertItem {
+                cursor: cursor("c-42"),
+                alert: alert_event(),
+                state: Some(state),
+            })),
+        };
+        let json = format!(
+            concat!(
+                r#"{{"v":1,"id":"4","type":"alert","body":{{"cursor":"c-42","alert":{},"#,
+                r#""state":{{"acknowledged":{{"at":"5","by":{{"id":"0","name":"root"}}}},"#,
+                r#""history":[{{"at":"3","action":"alert.acknowledge","actor":"operator","#,
+                r#""user":{{"id":"0","name":"root"}}}},"#,
+                r#"{{"at":"4","action":"alert.reopen","actor":"agent"}}]}}}}}}"#
+            ),
+            ALERT_EVENT_JSON
+        );
+        assert_eq!(
+            String::from_utf8(line.encode().unwrap()).unwrap(),
+            format!("{json}\n")
+        );
+        assert_eq!(
+            ResponseLine::decode(json.as_bytes()),
+            Ok(Decoded::Message(line))
+        );
+    }
+
+    #[test]
+    fn alert_state_is_optional_and_open() {
+        let decode = |body: &str| {
+            let line = format!(
+                r#"{{"v":1,"id":"4","type":"alert","body":{{"cursor":"c","alert":{ALERT_EVENT_JSON}{body}}}}}"#
+            );
+            match ResponseLine::decode(line.as_bytes()) {
+                Ok(Decoded::Message(ResponseLine {
+                    response: Response::Alert(item),
+                    ..
+                })) => item.state,
+                other => panic!("{other:?}"),
+            }
+        };
+        // An agent older than the state: unknown, not unacknowledged.
+        assert_eq!(decode(""), None);
+        assert_eq!(decode(r#","state":{}"#), Some(AlertState::default()));
+        let reopened = decode(r#","state":{"reopened":true,"score":1}"#).unwrap();
+        assert!(reopened.reopened && reopened.acknowledged.is_none());
+        let later = decode(
+            r#","state":{"history":[{"at":"1","action":"alert.escalate","actor":"policy"}]}"#,
+        )
+        .unwrap();
+        let record = &later.history.items()[0];
+        assert_eq!(record.action.as_str(), "alert.escalate");
+        assert!(matches!(record.action, AuditAction::Other(_)));
+        assert!(matches!(record.actor, ActorKind::Other(_)));
+        // A state the reader cannot interpret makes the item unusable.
+        let line = format!(
+            r#"{{"v":1,"id":"4","type":"alert","body":{{"cursor":"c","alert":{ALERT_EVENT_JSON},"state":{{"reopened":"yes"}}}}}}"#
+        );
+        assert!(matches!(
+            ResponseLine::decode(line.as_bytes()),
+            Ok(Decoded::Skipped(_)) | Err(_)
+        ));
+    }
+
+    #[test]
+    fn the_largest_alert_with_its_full_state_fits_in_one_line() {
+        let (alert, snapshot) = crate::payload::largest_alert();
+        let user = User {
+            id: Some(crate::UserId::from_uid(u32::MAX)),
+            name: Some(NameText::from_bytes(&[0xff; crate::limits::NAME_MAX_BYTES])),
+        };
+        let record = AlertAudit {
+            at: WallTime::from_unix_nanos(u64::MAX),
+            action: AuditAction::Acknowledge,
+            actor: ActorKind::Operator,
+            user: Some(user.clone()),
+        };
+        let line = ResponseLine {
+            id: Some(id(u64::MAX)),
+            response: Response::Alert(Box::new(AlertItem {
+                cursor: cursor(&"~".repeat(CURSOR_MAX_BYTES)),
+                alert: Event {
+                    proc: Some(ProcessRef::with_snapshot(
+                        ProcessKey::new(u32::MAX, u64::MAX),
+                        snapshot,
+                    )),
+                    payload: EventPayload::AlertRaise(alert),
+                    ..sample_event("/tmp/x")
+                },
+                state: Some(AlertState {
+                    acknowledged: Some(Acknowledged {
+                        at: WallTime::from_unix_nanos(u64::MAX),
+                        by: user,
+                    }),
+                    reopened: true,
+                    history: List::from_items(vec![record; ALERT_HISTORY_MAX + 1]),
+                }),
+            })),
+        };
+        let encoded = line.encode().unwrap();
+        assert!(encoded.len() <= LINE_MAX_BYTES, "{}", encoded.len());
+        let Ok(Decoded::Message(decoded)) = ResponseLine::decode(&encoded[..encoded.len() - 1])
+        else {
+            panic!("the line does not decode");
+        };
+        let Response::Alert(item) = &decoded.response else {
+            panic!("{decoded:?}");
+        };
+        let history = &item.state.as_ref().unwrap().history;
+        assert_eq!(history.items().len(), ALERT_HISTORY_MAX);
+        assert!(history.is_truncated());
+        assert_eq!(decoded, line);
     }
 
     #[test]
@@ -1427,6 +1687,7 @@ mod tests {
             Request::AlertsList(AlertsListParams {
                 since: Some(cursor(&"~".repeat(CURSOR_MAX_BYTES))),
                 limit: Some(PageSize::MAX),
+                acknowledged: Some(false),
             }),
         ] {
             let line = RequestLine {
@@ -1638,6 +1899,7 @@ mod tests {
                 request: Request::AlertsList(AlertsListParams {
                     since: None,
                     limit: PageSize::new(1),
+                    acknowledged: None,
                 }),
             })
         );
@@ -2239,6 +2501,7 @@ mod tests {
         let item = AlertItem {
             cursor: cursor(&"~".repeat(CURSOR_MAX_BYTES)),
             alert: largest_event(),
+            state: None,
         };
         let body = SharedBody::alert(&item).unwrap();
         for n in ids {
