@@ -9,12 +9,11 @@ use std::path::{Path, PathBuf};
 
 use antimalware_common::{
     Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence, HostId,
-    List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User, UserId,
-    WallTime,
+    List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User, UserId, WallTime,
 };
 use antimalware_store::{
-    AlertChangeQuery, ChangeSeq, Error, INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RESTART_REASON, Store,
-    StoredIncident,
+    AlertChangeQuery, ChangeSeq, Error, INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord,
+    RESTART_REASON, Store, StoredIncident,
 };
 use rusqlite::Connection;
 use support::TempDir;

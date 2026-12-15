@@ -173,10 +173,6 @@ pub const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 /// [`HEALTH_INTERVAL`] in nanoseconds.
 const HEALTH_INTERVAL_NS: u64 = 1_000_000_000;
 
-/// Most one-row reads [`Worker::last_change`] makes: a doubling and a
-/// halving search over 63-bit positions take at most 64 each.
-const LAST_CHANGE_PROBES: usize = 130;
-
 /// The request channel: writes, client requests and the stop request.
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
 
@@ -898,9 +894,6 @@ struct Worker {
     /// The hub of the `alerts.tail` subscribers, from the first
     /// [`ClientRequest::Subscribe`].
     feed: Option<Arc<Hub>>,
-    /// A change position at or below the store's last one, where
-    /// [`Worker::last_change`] starts its search.
-    known_change: Option<ChangeSeq>,
 }
 
 impl Worker {
@@ -979,17 +972,12 @@ impl Worker {
                     acknowledged,
                     limit,
                 };
-                let page = self.store.list_alert_change_page(&query);
-                if let Ok(page) = &page
-                    && page.alerts.len() < limit
-                {
-                    // Not full: `next` is the store's last change.
-                    self.note_change(page.next);
-                }
-                ClientAnswer::List(page.map(|page| AlertPage {
-                    exhausted: page.alerts.len() < limit,
-                    alerts: page.alerts,
-                    next: page.next,
+                ClientAnswer::List(self.store.list_alert_change_page(&query).map(|page| {
+                    AlertPage {
+                        exhausted: page.alerts.len() < limit,
+                        alerts: page.alerts,
+                        next: page.next,
+                    }
                 }))
             }
             ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
@@ -1011,59 +999,13 @@ impl Worker {
         let Some(hub) = hub else {
             return Ok(None);
         };
-        let live_after = self.last_change()?;
+        let live_after = self.store.last_change()?;
         self.feed = Some(Arc::clone(hub));
         Ok(Some(AlertFeed {
             sub: hub.subscribe_alerts(id),
             live_after,
             hub: Arc::clone(hub),
         }))
-    }
-
-    /// The store's last change position (alerts and incidents share the
-    /// counter), by a doubling then halving search from
-    /// [`Worker::known_change`], each probe a one-row page: a page after
-    /// `x` with no alert answers `max(last, x)` as its `next`.
-    // shortcut: the store has no read of its change counter; with one
-    // (store task, see the P1.6.3 log) this becomes a single query.
-    fn last_change(&mut self) -> antimalware_store::Result<ChangeSeq> {
-        let top = i64::MAX.unsigned_abs();
-        // `low` is at or below the last change, `high` at or above it.
-        let mut low = self.known_change.map_or(0, ChangeSeq::get).min(top);
-        let mut high = None;
-        let mut gap = 0;
-        for _ in 0..LAST_CHANGE_PROBES {
-            if let Some(high) = high
-                && high <= low
-            {
-                let last = ChangeSeq::new(high);
-                self.note_change(last);
-                return Ok(last);
-            }
-            let probe = match high {
-                Some(high) => low + (high - low) / 2,
-                None => low.saturating_add(gap).min(top),
-            };
-            let page = self.store.list_alert_change_page(&AlertChangeQuery {
-                after: Some(ChangeSeq::new(probe)),
-                acknowledged: None,
-                limit: 1,
-            })?;
-            if !page.alerts.is_empty() {
-                low = probe + 1;
-                gap = gap.saturating_mul(2).max(1);
-            } else if page.next.get() > probe {
-                self.note_change(page.next);
-                return Ok(page.next);
-            } else {
-                high = Some(probe);
-            }
-        }
-        Err(antimalware_store::Error::Malformed("alert_change_counter"))
-    }
-
-    fn note_change(&mut self, seen: ChangeSeq) {
-        self.known_change = Some(self.known_change.map_or(seen, |known| known.max(seen)));
     }
 
     /// Whether committed changes have subscribers to go to.
@@ -1103,7 +1045,6 @@ impl Worker {
             return;
         };
         let body = listed.and_then(|(alert, reopened)| {
-            self.note_change(alert.changed);
             let item = alert_item(alert, reopened, AlertHistory::default()).ok()?;
             SharedBody::alert(&item).ok()
         });
@@ -1224,7 +1165,6 @@ impl AlertService {
             shared: Arc::clone(&shared),
             failing: false,
             feed: None,
-            known_change: None,
         };
         let on_panic = Arc::clone(&shared);
         let (ended_tx, ended) = mpsc::channel::<()>();

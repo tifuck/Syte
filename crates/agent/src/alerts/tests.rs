@@ -1008,7 +1008,10 @@ fn committed_changes_reach_alert_subscribers_once_each() {
     let feed = subscribe(&client, 9);
     assert_eq!(feed.live_after, before, "the boundary is the last change");
     assert_eq!(hub.alert_subscribers(), 1);
-    assert!(fed(&hub, &feed).is_none(), "nothing from before the boundary");
+    assert!(
+        fed(&hub, &feed).is_none(),
+        "nothing from before the boundary"
+    );
 
     // A repeat.
     fx.health_at(AgentAlert::QueueLoss, 3);
@@ -1073,19 +1076,17 @@ fn the_live_boundary_is_the_stores_last_change() {
     let hub = feed_hub(1 << 20);
     let client = fx.service.client(Some(Arc::clone(&hub)));
     let empty = subscribe(&client, 1);
-    assert_eq!(empty.live_after, ChangeSeq::new(0));
+    assert_eq!(empty.live_after, end_of(&fx), "an empty store");
     drop(empty);
-    for n in 1..=40 {
+    for n in 1..=5 {
         fx.health_at(AgentAlert::QueueLoss, n * 2);
     }
     fx.health_at(AgentAlert::PackRefused, 100);
-    // Searched from a stale known position, then from the exact one.
-    let stale = subscribe(&client, 2);
-    let end = end_of(&fx);
-    assert_eq!(end, ChangeSeq::new(41));
-    assert_eq!(stale.live_after, end);
-    assert_eq!(subscribe(&client, 3).live_after, end);
-    drop(stale);
+    let latest = fx.alerts().iter().map(|a| a.changed).max().unwrap();
+    let feed = subscribe(&client, 2);
+    assert_eq!(feed.live_after, latest, "the latest stored change");
+    assert_eq!(feed.live_after, end_of(&fx));
+    drop(feed);
     // A client without a hub gets no subscriber.
     let pending = fx
         .client()

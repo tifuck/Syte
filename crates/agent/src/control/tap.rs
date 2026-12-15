@@ -45,7 +45,7 @@
 //! buffers, limits, waker and policy, but the tap never feeds them: the
 //! `alerts` thread hands each committed alert change to
 //! [`Hub::publish_alert`] (`alerts` module docs). Their drops count in
-//! [`TapCounters::lost`] too.
+//! [`TapCounters::alerts_lost`].
 
 use std::collections::VecDeque;
 use std::io;
@@ -112,9 +112,11 @@ pub enum Item {
 pub struct TapCounters {
     /// Events encoded for subscribers.
     pub encoded: AtomicU64,
-    /// Events and alert changes dropped for a subscriber because its
-    /// buffer was full.
+    /// Events dropped for a subscriber because its buffer was full.
     pub lost: AtomicU64,
+    /// Alert changes dropped for an `alerts.tail` subscriber: its buffer
+    /// was full, or the change could not be read back or encoded.
+    pub alerts_lost: AtomicU64,
     /// The most bytes buffered for all subscribers at once.
     pub high_water: AtomicUsize,
 }
@@ -284,7 +286,7 @@ impl Hub {
         let now = Instant::now();
         let mut wake = false;
         for sub in subs.iter() {
-            wake |= self.push(sub, body, now);
+            wake |= self.push(sub, body, now, &self.counters.alerts_lost);
         }
         drop(subs);
         if wake {
@@ -412,15 +414,21 @@ impl Hub {
         let now = Instant::now();
         let mut wake = false;
         for sub in subs.iter().filter(wants) {
-            wake |= self.push(sub, body.as_ref(), now);
+            wake |= self.push(sub, body.as_ref(), now, &self.counters.lost);
         }
         wake
     }
 
-    /// Buffers `body` for `sub`, or drops and counts it (`None`: the event
-    /// could not be encoded within the line limit). Returns whether the
-    /// control thread must be woken.
-    fn push(&self, sub: &Subscription, body: Option<&SharedBody>, now: Instant) -> bool {
+    /// Buffers `body` for `sub`, or drops it and counts it in `lost`
+    /// (`None`: the item could not be encoded within the line limit).
+    /// Returns whether the control thread must be woken.
+    fn push(
+        &self,
+        sub: &Subscription,
+        body: Option<&SharedBody>,
+        now: Instant,
+        lost: &AtomicU64,
+    ) -> bool {
         let mut state = lock(&sub.state);
         if state.closed {
             return false;
@@ -440,7 +448,7 @@ impl Hub {
             }
         }
         state.lost += 1;
-        self.counters.lost.fetch_add(1, Ordering::Relaxed);
+        lost.fetch_add(1, Ordering::Relaxed);
         state.overflow_since.get_or_insert(now);
         false
     }
