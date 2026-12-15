@@ -493,7 +493,12 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     }
     fx.status.stats = fx._pipeline.stats();
     let (mut client, writer, mut reader) = pair_with_writer(Access::Full);
-    serve_input(&mut client, &writer, &fx, request(1, "status", "{}").as_bytes());
+    serve_input(
+        &mut client,
+        &writer,
+        &fx,
+        request(1, "status", "{}").as_bytes(),
+    );
     let Response::Status(status) = read_line(&mut reader).response else {
         panic!("expected status");
     };

@@ -1208,7 +1208,10 @@ mod tests {
         let exec = s.counters.snapshot();
         assert_eq!((exec.malformed, exec.no_key, exec.ring_lost), (0, 0, 3));
         let c = s.counters.lifecycle();
-        assert_eq!((c.fork.malformed, c.exit.malformed, c.unknown_kind), (1, 1, 1));
+        assert_eq!(
+            (c.fork.malformed, c.exit.malformed, c.unknown_kind),
+            (1, 1, 1)
+        );
         assert_eq!((c.fork.no_key, c.last_thread_unknown), (1, 1));
         assert_eq!((c.fork.ring_lost, c.exit.ring_lost), (10, 11));
         assert_eq!((c.fork.threads, c.exit.threads), (12, 14));
@@ -1245,7 +1248,9 @@ mod tests {
     fn a_full_sink_drops_one_fork_and_keeps_reading_in_order() {
         let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
         let mut script = Script::new([fork().to_bytes().to_vec(), record(70)]);
-        script.records.extend([None, Some(exit().to_bytes().to_vec())]);
+        script
+            .records
+            .extend([None, Some(exit().to_bytes().to_vec())]);
         script.stop_on_wait = Some(&stop);
         script.sink = Some(&sink.kept);
         let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
@@ -1264,12 +1269,9 @@ mod tests {
         let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
         let racer = LifecycleRecord { pid: 71, ..exit() };
         let mut script = Script::new([exit().to_bytes().to_vec()]);
-        script.records.extend([
-            None,
-            None,
-            Some(racer.to_bytes().to_vec()),
-            Some(record(3)),
-        ]);
+        script
+            .records
+            .extend([None, None, Some(racer.to_bytes().to_vec()), Some(record(3))]);
         script.stop_on_wait = Some(&stop);
         let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
         assert_eq!(script.waits.len(), 1);
