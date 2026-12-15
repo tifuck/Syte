@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -281,6 +281,55 @@ in panic locations: VM test artifacts, not release candidates. This is
 audit-only exec telemetry: no fork or exit events (P1.3.2), no rule
 evaluated on these events here, nothing blocked; it is not full
 protection.
+
+## namespace-readiness.sh
+
+P1.4.10: use the same release binaries and embedded object digest as
+`exec-sensor.sh` above (`B` and `SHA`). Run only in a disposable guest
+as root. Requires `systemd-detect-virt --vm` to recognize the VM, kernel
+BTF and permission to attach the sensor, GNU `timeout`, and kernel and
+`unshare` support for PID and time namespaces, `--fork`, `--kill-child`
+and `--mount-proc`. Missing support fails the run; no case is skipped.
+
+```sh
+sh scripts/vm-test.sh --check --timeout 120 fedora "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/namespace-readiness.sh tests/integration/exec-sensor-lib.sh \
+    -- sh namespace-readiness.sh --in-disposable-vm "$SHA"
+```
+
+The initial guest start must log the expected object digest, report
+`namespace.pid.initial` and `namespace.time.initial` available and attach
+the process sensor. Two independent starts change one namespace each:
+PID (with private `/proc`) or time (no clock offset needed). Each must
+report only the changed capability missing, log the matching namespace
+inode as the reason for not starting the sensor, store an
+`agent:sensor-failed` alert and show `sensor.process.attached` 0. All
+three require `sensor.process.built_in` 1, a working `ctl status` from
+the same namespaces, private state and socket, and a clean SIGTERM exit
+with the socket removed. Control calls and polling are bounded; the
+runner limits the whole command. This does not test a peer outside the
+agent's PID namespace.
+
+### namespace-readiness.sh results (2026-12-15)
+
+Clean ed153d1, release (`--locked --offline`, rustc 1.100.0), agent
+(`require-exec-sensor`) `c2b0d2ac…f2cc`, ctl `7506f23d…4068`. Both
+SHA-256 values matched in the guest. The agent embedded the same v2
+object `d1ab906d…6540` byte for byte. One Fedora 45 KVM guest, kernel
+`7.2.11-300.fc45.x86_64`, `--check --boot-timeout 60 --timeout 45`,
+`--pin 50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0`:
+signature good, cached image unchanged, runner exit 0 in 18 s. No QEMU
+process or run directory remained.
+
+- Initial: both capabilities available, `attached` 1, 9 events accepted
+  and consumed, none evicted or refused.
+- Child PID: only `namespace.pid.initial` missing, `attached` 0.
+- Child time: only `namespace.time.initial` missing, `attached` 0.
+
+Both degraded starts logged the matching namespace inode and stored
+`agent:sensor-failed`. All three reported `built_in` 1, answered
+same-namespace `ctl status` as root and exited 0 on SIGTERM with the
+socket removed. No test of a peer outside the PID namespace.
 
 ## exec-sensor-idle.sh
 

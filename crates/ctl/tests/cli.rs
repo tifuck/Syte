@@ -300,7 +300,8 @@ fn status_shows_identity_and_counters() {
         "\n  mock  ",
         "queue.consumed",
         "control.requests.served",
-        "(not probed)",
+        "namespace.pid.initial",
+        "namespace.time.initial",
     ] {
         assert!(stdout.contains(needle), "{needle}: {stdout}");
     }

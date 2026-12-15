@@ -58,6 +58,14 @@
 //! - Lines without an id are [`ConnectionError`]s only: `malformed` for a
 //!   line without a readable header or id, `busy` for a connection over
 //!   the limit. Every other line carries its request's id.
+//! - A connection's peer credentials are read with `SO_PEERCRED` into a
+//!   structure that allows any pid ([`peer_credentials`]), not with
+//!   rustix's `socket_peercred`, whose `Pid` cannot hold the pid 0 the
+//!   kernel reports for a peer outside the agent's pid namespace
+//!   (`docs/research/2026-12-15-initial-pid-time-namespaces.md`). An
+//!   answer of the wrong length, a pid of 0 or below, or a failed call
+//!   closes the connection before any role decision; every other peer
+//!   gets the role [`access::decide`] gives it.
 //!
 //! Requests on one connection are answered in order: each answer is
 //! appended to the connection's buffer before the next line is read, and a
@@ -66,6 +74,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
+use std::mem;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,10 +87,10 @@ use std::time::{Duration, Instant};
 use antimalware_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES};
 use antimalware_common::{
     Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams,
-    AuditAction, BootId, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody, ErrorCode,
-    Event, HostId, Ident, LineSplitter, List, Lost, MessageText, NameText, PageSize, ParseError,
-    Request, RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
-    SCHEMA_VERSION, Status, Subscribed, User, UserId,
+    AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody,
+    ErrorCode, Event, HostId, Ident, LineSplitter, List, Lost, MessageText, NameText, PageSize,
+    ParseError, Request, RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine,
+    Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
 };
 use antimalware_store::{AlertAuditRecord, ChangeSeq, ListedAlert, StoredAlert};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -238,11 +248,13 @@ pub struct StatusSource {
     pub config: Arc<ConfigState>,
     /// The alert service's counters; `None` when the store did not open.
     pub alerts: Option<AlertStats>,
+    /// The startup probe's results (`probe::Namespaces::capabilities`).
+    pub capabilities: Vec<Capability>,
 }
 
 impl StatusSource {
-    /// The `status` body now. Capabilities stay empty until the probe
-    /// (P1.4.3).
+    /// The `status` body now; the capabilities are those found at
+    /// startup.
     pub fn status(&self, hub: &Hub, counters: &Counters, clients: usize) -> Status {
         let snapshot = self.stats.snapshot();
         let mut pipeline = snapshot.counters();
@@ -257,7 +269,7 @@ impl StatusSource {
             uptime_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             sensors: List::from_items(snapshot.sensor_statuses()),
             pipeline: List::from_items(pipeline),
-            capabilities: List::new(),
+            capabilities: List::from_items(self.capabilities.iter().cloned()),
         }
     }
 }
@@ -1511,6 +1523,70 @@ fn timespec(d: Duration) -> Timespec {
     }
 }
 
+/// `struct ucred` of `SO_PEERCRED` (`socket(7)`, `unix(7)`), with a pid
+/// that may be 0.
+#[repr(C)]
+#[derive(Debug, Default)]
+struct Ucred {
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+/// The peer of `stream`, from `SO_PEERCRED` (module docs): checked by
+/// [`checked_peer`].
+// The one FFI call of the agent: rustix's `socket_peercred` turns a pid of
+// 0 into an invalid `NonZeroI32` (module docs), std's `peer_cred` is not
+// stable.
+#[allow(unsafe_code)]
+fn peer_credentials(stream: &UnixStream) -> io::Result<Peer> {
+    let mut cred = Ucred::default();
+    let size = mem::size_of::<Ucred>();
+    let mut len = libc::socklen_t::try_from(size).map_err(io::Error::other)?;
+    // SAFETY: the descriptor is open for the call (`stream` is borrowed);
+    // `cred` is a writable `repr(C)` `struct ucred` of `len` bytes, and
+    // `len` a writable `socklen_t`. The kernel writes at most `len` bytes
+    // and stores the length it wrote in `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    checked_peer(&cred, len, size)
+}
+
+/// The [`Peer`] of an `SO_PEERCRED` answer of `len` bytes, where `size`
+/// were asked for. Refused: any other length, and a pid of 0 (a peer the
+/// agent's pid namespace cannot see) or below.
+fn checked_peer(cred: &Ucred, len: usize, size: usize) -> io::Result<Peer> {
+    if len != size {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("SO_PEERCRED answered {len} bytes, not {size}"),
+        ));
+    }
+    let Some(pid) = u32::try_from(cred.pid).ok().filter(|&pid| pid != 0) else {
+        let message = format!(
+            "peer pid {} is no pid in the agent's pid namespace",
+            cred.pid
+        );
+        return Err(io::Error::new(ErrorKind::InvalidData, message));
+    };
+    Ok(Peer {
+        pid,
+        uid: cred.uid,
+        gid: cred.gid,
+    })
+}
+
 /// When the shutdown must be done by, once requested.
 type StopRequest = Arc<Mutex<Option<Instant>>>;
 
@@ -1665,17 +1741,12 @@ impl Server {
         if stream.set_nonblocking(true).is_err() {
             return;
         }
-        let cred = match rustix::net::sockopt::socket_peercred(&stream) {
-            Ok(cred) => cred,
+        let peer = match peer_credentials(&stream) {
+            Ok(peer) => peer,
             Err(e) => {
                 log::warn!("control socket: no peer credentials: {e}; connection closed");
                 return;
             }
-        };
-        let peer = Peer {
-            pid: u32::try_from(cred.pid.as_raw_nonzero().get()).unwrap_or(0),
-            uid: cred.uid.as_raw(),
-            gid: cred.gid.as_raw(),
         };
         let access = access::decide(peer, self.euid, self.admin_gid, access::is_member_on_host);
         let unprivileged = self

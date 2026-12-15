@@ -1,6 +1,6 @@
 //! Hooks for the integration tests, which run the real binary: a mock
-//! sensor and shorter control-socket timeouts, chosen by environment
-//! variables.
+//! sensor, shorter control-socket timeouts and a stand-in `/proc` for the
+//! namespace probe, chosen by environment variables.
 //!
 //! # Where they exist
 //!
@@ -30,6 +30,9 @@
 //!   `name=milliseconds` for `request`, `idle`, `write`, `too_slow` and
 //!   `store`
 //!   ([`Limits`]).
+//! - `ANTIMALWARE_TEST_PROC` (`probe::PROC_VAR`): the directory the
+//!   startup namespace probe reads instead of `/proc` (`probe::proc_root`;
+//!   gated there on the same build conditions, not by this module's stub).
 //!
 //! The agent logs at warn level which hooks are active.
 

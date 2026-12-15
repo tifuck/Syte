@@ -1,18 +1,23 @@
 //! Runs the built binary: start, readiness, SIGHUP, SIGTERM, exit codes,
-//! and the service notifications with `NOTIFY_SOCKET` pointing at a socket
-//! the test listens on, as systemd's would. Unprivileged; every file lives
-//! in a fresh temp directory.
+//! the service notifications with `NOTIFY_SOCKET` pointing at a socket
+//! the test listens on, as systemd's would, and the startup namespace
+//! probe as `status` reports it. Unprivileged; every file lives in a
+//! fresh temp directory; no namespace is created or changed.
 #![cfg(test)]
 
 mod support;
 
 use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
+use antimalware_agent::probe::{self, PID_NS_CAPABILITY, PROC_VAR, TIME_NS_CAPABILITY};
+use antimalware_common::{Decoded, Response, ResponseLine, Status};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, run, text};
 
@@ -267,6 +272,102 @@ fn no_watchdog_without_a_socket_or_with_a_bad_interval() {
     agent.signal(Signal::TERM);
     let stopping = expect_next(&socket, "STOPPING=1");
     assert!(stopping.starts_with("STOPPING=1\n"), "{stopping:?}");
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
+    assert_eq!(code, Some(0), "{lines:#?}");
+}
+
+/// `status` over the control socket at `path`.
+fn status(path: &Path) -> Status {
+    let mut stream = UnixStream::connect(path).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream
+        .write_all(b"{\"v\":1,\"id\":\"1\",\"type\":\"status\",\"body\":{}}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    match ResponseLine::decode(line.trim_end().as_bytes()) {
+        Ok(Decoded::Message(ResponseLine {
+            response: Response::Status(status),
+            ..
+        })) => status,
+        other => panic!("{other:?}: {line}"),
+    }
+}
+
+fn capabilities(status: &Status) -> Vec<(String, bool)> {
+    status
+        .capabilities
+        .items()
+        .iter()
+        .map(|c| (c.name.as_str().to_owned(), c.available))
+        .collect()
+}
+
+#[test]
+fn status_reports_the_startup_namespace_probe() {
+    let tmp = TempDir::new("namespaces");
+    let config = tmp.config("", 0o600);
+    let mut agent = Agent::start(&config);
+    agent.wait_for(READY);
+    // The agent runs in this test's namespaces, whichever they are.
+    let expected = probe::namespaces(Path::new("/proc"));
+    let listed = capabilities(&status(&tmp.socket()));
+    let want: Vec<(String, bool)> = expected
+        .capabilities()
+        .iter()
+        .map(|c| (c.name.as_str().to_owned(), c.available))
+        .collect();
+    assert_eq!(listed, want, "{expected:?}");
+    assert_eq!(listed.len(), 2);
+    assert!(
+        agent.seen.iter().any(|l| l.contains("namespaces: pid ")),
+        "{:#?}",
+        agent.seen
+    );
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
+    assert_eq!(code, Some(0), "{lines:#?}");
+}
+
+#[test]
+fn an_unusable_proc_degrades_the_start_and_keeps_the_mock_sensor() {
+    let tmp = TempDir::new("namespaces-unknown");
+    let config = tmp.config("", 0o600);
+    // No self/ns files: both namespaces are unknown, never initial.
+    let empty = tmp.0.join("no-proc");
+    fs::create_dir(&empty).unwrap();
+    let mut agent = Agent::start_with(
+        &config,
+        &[
+            (PROC_VAR, empty.to_str().unwrap()),
+            ("ANTIMALWARE_TEST_SENSOR", "tick"),
+        ],
+    );
+    agent.wait_for(READY);
+    let warned = agent
+        .seen
+        .iter()
+        .any(|l| l.contains("unknown") && l.contains("not the initial pid and time namespaces"));
+    assert!(warned, "{:#?}", agent.seen);
+    assert!(agent.seen.last().unwrap().contains("1 sensors"));
+    let status = status(&tmp.socket());
+    assert_eq!(
+        capabilities(&status),
+        [
+            (PID_NS_CAPABILITY.to_owned(), false),
+            (TIME_NS_CAPABILITY.to_owned(), false),
+        ]
+    );
+    assert!(
+        status
+            .sensors
+            .items()
+            .iter()
+            .any(|s| s.name.as_str() == "mock"),
+        "{:?}",
+        status.sensors.items()
+    );
+    agent.signal(Signal::TERM);
     let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
 }
