@@ -533,9 +533,7 @@ fn alert_history_is_shown_latest_window_in_audit_order() {
         }
         for n in first..stored {
             let at = wall(WallTime::from_unix_nanos(WALL - n * 1_000_000_000));
-            expected.push_str(&format!(
-                "  {at} alert.acknowledge by operator uid {n}\n"
-            ));
+            expected.push_str(&format!("  {at} alert.acknowledge by operator uid {n}\n"));
         }
         if stored == 0 {
             expected.push_str("  (none)\n");

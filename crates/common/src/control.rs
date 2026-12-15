@@ -1572,8 +1572,13 @@ mod tests {
                     .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
                 "{name}"
             );
-            // Everything defined so far only reads state.
-            assert_eq!(ty.role(), Role::Read, "{name}");
+            // Only acknowledging changes state.
+            let role = if ty == RequestType::AlertsAck {
+                Role::Change
+            } else {
+                Role::Read
+            };
+            assert_eq!(ty.role(), role, "{name}");
             let subscription = ty.reply() == Reply::Subscription;
             assert_eq!(subscription, name.ends_with(".tail"), "{name}");
         }
@@ -1850,8 +1855,7 @@ mod tests {
                         by: user,
                     }),
                     reopened: true,
-                    history: AlertHistory::latest(vec![record; ALERT_HISTORY_MAX], true)
-                        .unwrap(),
+                    history: AlertHistory::latest(vec![record; ALERT_HISTORY_MAX], true).unwrap(),
                 }),
             })),
         };
@@ -1874,7 +1878,7 @@ mod tests {
     fn audit(n: u64) -> AlertAudit {
         AlertAudit {
             at: WallTime::from_unix_nanos((n * 7) % 17),
-            action: if n % 2 == 0 {
+            action: if n.is_multiple_of(2) {
                 AuditAction::Acknowledge
             } else {
                 AuditAction::Reopen
@@ -1885,7 +1889,11 @@ mod tests {
     }
 
     fn audit_json(n: u64) -> String {
-        let action = if n % 2 == 0 { "acknowledge" } else { "reopen" };
+        let action = if n.is_multiple_of(2) {
+            "acknowledge"
+        } else {
+            "reopen"
+        };
         format!(
             r#"{{"at":"{}","action":"alert.{action}","actor":"agent"}}"#,
             (n * 7) % 17

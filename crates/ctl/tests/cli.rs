@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use antimalware_common::{
     Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AlertItem, AlertState, AuditAction,
     Category, Confidence, Cursor, Decoded, Event, EventId, EventKey, EventKind, EventPayload,
-    Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION, Severity,
-    Status, TitleText, User, WallTime,
+    Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION,
+    Severity, Status, TitleText, User, WallTime,
 };
 use rustix::process::{Pid, Signal};
 use support::{WAIT, exited_within, finish, join_within, lines_of, next_line, output};
@@ -1392,11 +1392,9 @@ fn alerts_show_prints_one_alert_with_its_events() {
     assert!(windowed.contains(r#""history":{"items":["#), "{windowed}");
     assert!(windowed.contains(r#"],"truncated":true}"#), "{windowed}");
     let reply = format!("{windowed}{end}");
-    let (code, out, err) =
-        against_fake("show-history", &["alerts", "show", id.as_str()], &reply);
+    let (code, out, err) = against_fake("show-history", &["alerts", "show", id.as_str()], &reply);
     assert_eq!(code, Some(0), "{err}");
-    let first =
-        "\nhistory\n  (earlier records left out)\n  1970-01-01T00:00:00.000Z alert.reopen by agent\n";
+    let first = "\nhistory\n  (earlier records left out)\n  1970-01-01T00:00:00.000Z alert.reopen by agent\n";
     assert!(out.contains(first), "{out}");
     assert_eq!(out.matches("alert.reopen by agent").count(), 16, "{out}");
     let (code, out, _) = against_fake(
@@ -1623,7 +1621,10 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
 
     let (code, out, err) = against_fake("ack-text", &["alerts", "ack", id.as_str()], &reply);
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(out, format!("{id} acknowledged by root (uid 0) at {EPOCH}\n"));
+    assert_eq!(
+        out,
+        format!("{id} acknowledged by root (uid 0) at {EPOCH}\n")
+    );
     assert_eq!(err, "");
     let (code, out, _) = against_fake(
         "ack-json",
@@ -1724,7 +1725,10 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         ),
         (
             "malformed",
-            format!("{}{end}", acked_7.replace("\"history\":[]", "\"history\":7")),
+            format!(
+                "{}{end}",
+                acked_7.replace("\"history\":[]", "\"history\":7")
+            ),
             5,
             "the agent sent a `alert` line this ctl cannot read".to_owned(),
         ),
@@ -1741,8 +1745,11 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
             "closed the connection without an answer".to_owned(),
         ),
     ] {
-        let (got, out, err) =
-            against_fake(&format!("ack-{label}"), &["alerts", "ack", id.as_str()], &reply);
+        let (got, out, err) = against_fake(
+            &format!("ack-{label}"),
+            &["alerts", "ack", id.as_str()],
+            &reply,
+        );
         assert_eq!(got, Some(code), "{label}: {err}");
         assert_eq!(out, "", "{label}: nothing printed");
         assert!(err.contains(&message), "{label}: {err}");
@@ -1752,9 +1759,17 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
     for (args, message) in [
         (&["alerts", "ack"][..], "`alerts ack` needs an alert id"),
         (&["alerts", "ack", "7"][..], "invalid alert id `7`"),
-        (&["alerts", "ack", "--by", "root"][..], "unknown option --by"),
+        (
+            &["alerts", "ack", "--by", "root"][..],
+            "unknown option --by",
+        ),
     ] {
-        let out = output(Command::new(CTL).arg("--socket").arg("/nonexistent").args(args));
+        let out = output(
+            Command::new(CTL)
+                .arg("--socket")
+                .arg("/nonexistent")
+                .args(args),
+        );
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(text(&out.stderr).contains(message), "{args:?}");
     }

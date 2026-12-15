@@ -293,8 +293,8 @@ fn parse_alert_id(
             }
         }
     }
-    let alert = alert
-        .ok_or_else(|| format!("`{command}` needs an alert id: <boot id>/<event id>"))?;
+    let alert =
+        alert.ok_or_else(|| format!("`{command}` needs an alert id: <boot id>/<event id>"))?;
     Ok((alert, json))
 }
 
@@ -492,7 +492,10 @@ mod tests {
                 &["events", "tail", "--kind"][..],
                 "--kind needs an event kind",
             ),
-            (&["alerts"][..], "`alerts` needs a subcommand: list, show, ack"),
+            (
+                &["alerts"][..],
+                "`alerts` needs a subcommand: list, show, ack",
+            ),
             (
                 &["alerts", "ack"][..],
                 "`alerts ack` needs an alert id: <boot id>/<event id>",
