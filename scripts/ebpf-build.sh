@@ -5,23 +5,26 @@
 # Usage: sh scripts/ebpf-build.sh
 #
 # Required environment:
-#   EBPF_TOOLCHAIN   rustup toolchain with rust-src whose LLVM major version
-#                    matches bpf-linker's (a pinned nightly, for example
-#                    nightly-YYYY-MM-DD); see crates/sensor-linux-ebpf/README.md
 #   LIBBPF_INCLUDE   directory holding bpf/bpf_helpers.h and bpf/bpf_core_read.h
 # Optional environment:
+#   EBPF_TOOLCHAIN   rustup toolchain with rust-src (nightly-2026-11-01: its
+#                    LLVM major version must match bpf-linker's, see
+#                    crates/sensor-linux-ebpf/README.md)
 #   CLANG (clang), LLVM_OBJDUMP (llvm-objdump, LLVM 18 or later),
 #   BPFTOOL (bpftool), VMLINUX_BTF (/sys/kernel/btf/vmlinux),
-#   CARGO_TARGET_DIR (<repo>/target).
+#   CARGO_TARGET_DIR (the per-worktree directory of AGENTS.md section 10;
+#   must be outside the repository), CARGO_HOME (~/.cargo).
 # bpf-linker must be on PATH.
 #
 # Output, under $CARGO_TARGET_DIR: bpfel-unknown-none/release/exec-spike (the
 # object), ebpf-shim/ (vmlinux.h, shim bitcode, objdump listing, CO-RE lines,
-# tool versions, SHA-256 of the object). Exit 0 only when the object has CO-RE
-# records for both shim fields.
+# tool versions, BTF source identity, SHA-256 of the object). Build paths are
+# remapped in the debug info. Exit 0 only when the object has CO-RE records
+# for all four field accesses of the shim (two reads through two task
+# pointers) and contains none of the local build paths.
 set -eu
 
-: "${EBPF_TOOLCHAIN:?set EBPF_TOOLCHAIN to the pinned nightly with rust-src}"
+toolchain=${EBPF_TOOLCHAIN:-nightly-2026-11-01}
 : "${LIBBPF_INCLUDE:?set LIBBPF_INCLUDE to the directory holding bpf/bpf_helpers.h}"
 clang=${CLANG:-clang}
 objdump=${LLVM_OBJDUMP:-llvm-objdump}
@@ -29,30 +32,46 @@ bpftool=${BPFTOOL:-bpftool}
 btf=${VMLINUX_BTF:-/sys/kernel/btf/vmlinux}
 
 root=$(git rev-parse --show-toplevel)
-target_dir=${CARGO_TARGET_DIR:-$root/target}
+cd "$root"
+target_dir=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$root")}
+case $target_dir/ in
+"$root"/*)
+	printf 'ebpf-build: CARGO_TARGET_DIR must be outside the repository\n' >&2
+	exit 2
+	;;
+esac
+export CARGO_TARGET_DIR="$target_dir"
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+sysroot=$(rustc "+$toolchain" --print sysroot)
 out=$target_dir/ebpf-shim
 obj=$target_dir/bpfel-unknown-none/release/exec-spike
 mkdir -p "$out"
 
 {
-	printf 'toolchain: %s\n' "$EBPF_TOOLCHAIN"
-	rustc "+$EBPF_TOOLCHAIN" -vV | grep -E '^(release|commit-hash|LLVM version):'
+	printf 'toolchain: %s\n' "$toolchain"
+	rustc "+$toolchain" -vV | grep -E '^(release|commit-hash|LLVM version):'
 	bpf-linker --version
 	"$clang" --version | head -n 1
 	"$objdump" --version | grep -i 'llvm version'
+	"$bpftool" version | head -n 2
+	printf 'btf: %s ' "$(basename "$btf")"
+	sha256sum <"$btf" | cut -d' ' -f1
 } >"$out/tools.txt"
 
 # vmlinux.h describes the build-time types only; the loader relocates the
 # object against the target kernel's BTF (ADR-0009: never committed).
 "$bpftool" btf dump file "$btf" format c >"$out/vmlinux.h"
 "$clang" -target bpfel -O2 -g -emit-llvm \
+	-fdebug-prefix-map="$root"=/src -fdebug-prefix-map="$out"=/build \
 	-I "$out" -I "$LIBBPF_INCLUDE" \
-	-c "$root/crates/sensor-linux-ebpf/shim/exec_task.c" -o "$out/exec_task.bc"
+	-c crates/sensor-linux-ebpf/shim/exec_task.c -o "$out/exec_task.bc"
 
 # Separated by 0x1f so paths with spaces survive.
-sep=$(printf '\037')
-CARGO_ENCODED_RUSTFLAGS="-Cdebuginfo=2${sep}-Clink-arg=--btf${sep}-Clink-arg=$out/exec_task.bc" \
-	cargo "+$EBPF_TOOLCHAIN" build --locked --release \
+s=$(printf '\037')
+CARGO_ENCODED_RUSTFLAGS="-Cdebuginfo=2$s-Clink-arg=--btf$s-Clink-arg=$out/exec_task.bc\
+$s--remap-path-prefix=$root=/src$s--remap-path-prefix=$cargo_home=/cargo\
+$s--remap-path-prefix=$sysroot=/rustc$s--remap-path-prefix=$target_dir=/target" \
+	cargo "+$toolchain" build --locked --release \
 	-p antimalware-sensor-linux-ebpf --bin exec-spike \
 	--target bpfel-unknown-none -Z build-std=core
 
@@ -63,6 +82,12 @@ for field in 'task_struct::group_leader' 'task_struct::start_boottime' \
 	'task_struct::real_parent' 'task_struct::tgid'; do
 	if ! grep -q "$field" "$out/exec-spike.core.txt"; then
 		printf 'ebpf-build: no CO-RE record for %s\n' "$field" >&2
+		status=1
+	fi
+done
+for path in "$HOME" "$root" "$target_dir" "$cargo_home" "$sysroot"; do
+	if grep -a -q -F "$path" "$obj"; then
+		printf 'ebpf-build: the object contains a local build path\n' >&2
 		status=1
 	fi
 done

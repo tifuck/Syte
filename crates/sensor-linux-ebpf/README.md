@@ -22,27 +22,45 @@ stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.
 `sh scripts/ebpf-build.sh` generates `vmlinux.h` from kernel BTF, compiles
 the shim to LLVM bitcode, links it into the Rust program with
 `bpf-linker --btf`, writes `llvm-objdump -dr` output and fails unless the
-object carries CO-RE records for all four shim fields. It loads nothing.
+object carries CO-RE records for all four field accesses of the shim
+(`group_leader`, `start_boottime`, `real_parent`, `tgid`) or contains a local
+build path (debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
+the repository; the default is the per-worktree directory of AGENTS.md
+section 10. It loads nothing.
 
 Build requirements (none at runtime):
 
-- A rustup toolchain with the `rust-src` component, named in
-  `EBPF_TOOLCHAIN`: `-Z build-std=core` needs nightly. Not pinned yet: pick a
-  nightly whose LLVM major version (`rustc +<toolchain> -vV`) matches
-  `bpf-linker`'s, then pin it here. The workspace toolchain in
+- `nightly-2026-11-01` (rustc 1.101.0-nightly f9ceb4a4d, LLVM 23.1.4) with
+  the `rust-src` component (`rustup toolchain install nightly-2026-11-01
+  --profile minimal --component rust-src`): `-Z build-std=core` needs
+  nightly. `EBPF_TOOLCHAIN` overrides it. The workspace toolchain in
   `rust-toolchain.toml` stays stable and is not used for this build.
-- `bpf-linker` on `PATH`, built against the same LLVM major version as that
-  nightly ([bpf-linker BUILDING.md](https://github.com/aya-rs/bpf-linker/blob/main/BUILDING.md)).
+- `bpf-linker` 0.13.0 on `PATH` (LLVM 23.1.4, the nightly's LLVM): the
+  official release asset `bpf-linker-x86_64-unknown-linux-musl.tar.zst`,
+  SHA-256 `0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410`
+  ([release v0.13.0](https://github.com/aya-rs/bpf-linker/releases/tag/v0.13.0);
+  its notes list nightly-2026-11-01 as the last toolchain tested).
+  The LLVM major versions of the nightly and bpf-linker must match
+  ([bpf-linker BUILDING.md](https://github.com/aya-rs/bpf-linker/blob/main/BUILDING.md)).
 - clang with the BPF target; its bitcode must be readable by bpf-linker's
-  LLVM (same or older major version).
-- `llvm-objdump` from LLVM 18 or later.
-- `bpftool` and a BTF file (`/sys/kernel/btf/vmlinux` by default).
+  LLVM (same or older major version). Built with clang 21.1.8.
+- `llvm-objdump` from LLVM 18 or later (21.1.8 used).
+- `bpftool` (v7.7.0 with libbpf 1.7 used) and a BTF file
+  (`/sys/kernel/btf/vmlinux` by default). `ebpf-shim/tools.txt` records the
+  versions and the SHA-256 of the BTF file used.
 - libbpf headers `bpf/bpf_helpers.h` and `bpf/bpf_core_read.h`, directory in
   `LIBBPF_INCLUDE`.
 
 Method: [aya book, Rust with C shims](https://aya-rs.dev/book/aya/co-re/rust-with-c-shims).
 
-Status: P1.1.1 in progress. The BPF object has not been built or loaded
-yet: the userspace reader, the VM run and the object identity for P1.1.2
-follow. See docs/progress/TRACKER.md.
+In the linked object the shim is inlined into `sched_process_exec` (no
+`am_read_exec_task` symbol; the CO-RE records sit in that program). The
+only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
+`bcmp` that bpf-linker exports, with global BTF linkage;
+`sched_process_exec` calls `memset` three times as a BPF-to-BPF call.
+Whether the verifier accepts them is checked only by loading in a VM.
+
+Status: P1.1.1 in progress. The object builds and carries the four CO-RE
+records; it has not been loaded yet. The userspace reader, the VM run and the
+object identity for P1.1.2 follow. See docs/progress/TRACKER.md.
 Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md, docs/decisions/0010-ebpf-core-c-shims.md

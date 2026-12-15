@@ -13,16 +13,22 @@ use core::mem::{offset_of, size_of};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecEvent {
-    /// `task->group_leader->start_boottime`, raw nanoseconds, read through
-    /// the CO-RE shim.
+    /// `task->group_leader->start_boottime`, raw nanoseconds since boot
+    /// (`CLOCK_BOOTTIME`), read through the CO-RE shim. Not the process-key
+    /// start time: userspace truncates it to 10 ms ticks (LINUX-SENSORS.md,
+    /// "Process-key start time").
     pub start_boottime_ns: u64,
-    /// Thread group id (process id) from `bpf_get_current_pid_tgid`.
+    /// Thread group id (process id) from `bpf_get_current_pid_tgid`, as seen
+    /// from the initial pid namespace.
     pub tgid: u32,
-    /// Thread id from `bpf_get_current_pid_tgid`.
+    /// Thread id from `bpf_get_current_pid_tgid`, initial pid namespace.
     pub pid: u32,
-    /// `task->real_parent->tgid`, read through the CO-RE shim.
+    /// `task->real_parent->tgid`, read through the CO-RE shim: the parent's
+    /// process id in the initial pid namespace.
     pub ppid: u32,
-    /// Real uid from `bpf_get_current_uid_gid`.
+    /// Real uid (`cred->uid`) from `bpf_get_current_uid_gid`, mapped into
+    /// the initial user namespace, after the exec's credential changes. A
+    /// set-user-id exec changes the effective uid, which is not recorded.
     pub uid: u32,
     /// 0, or the negative error of the first shim read that failed; the
     /// shim fields are 0 then.

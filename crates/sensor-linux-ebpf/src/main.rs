@@ -5,7 +5,8 @@
 //! drops the record and counts it in `EXEC_DROPS`. Audit only: the program
 //! never changes what the task does.
 //!
-//! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
+//! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. Field meanings,
+//! namespaces and the raw start time: `ExecEvent` in `src/lib.rs`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
 #![cfg_attr(target_arch = "bpf", no_std, no_main)]
 // The eBPF boundary (AGENTS.md section 9): helper calls, the shim call and
