@@ -11,7 +11,8 @@ What exists (P1.1.1 spike):
   `EXEC_EVENTS` ring buffer (256 KiB) and counts records it could not
   reserve in `EXEC_DROPS`. On the host it compiles to an empty stub.
 - `src/exec.rs` (P1.3.1): the production exec record layout (`ExecHeader`
-  plus file name and argument bytes, ABI version 1) and its decoder, with
+  plus file name and argument bytes, ABI version 2: exe filesystem magic
+  and, on btrfs, the subvolume device) and its decoder, with
   host unit tests.
 - `src/exec_sensor.rs` (P1.3.1, binary `exec-sensor`): the production
   program on `sched/sched_process_exec`. Read-only, audit-only: assembles

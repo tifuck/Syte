@@ -20,7 +20,7 @@ use core::mem::{offset_of, size_of};
 /// Version of this layout. The program writes it into every record; the
 /// decoder refuses any other value, so a program and a reader built from
 /// different sources cannot misread each other.
-pub const EXEC_ABI: u32 = 1;
+pub const EXEC_ABI: u32 = 2;
 
 /// Most bytes of the exec file name kept: Linux `PATH_MAX`, which bounds the
 /// name `getname` accepts (terminating NUL included), so it is never cut in
@@ -33,7 +33,7 @@ pub const EXEC_FILENAME_MAX: usize = 4096;
 pub const EXEC_ARGS_MAX: usize = 8192 + 256;
 
 /// Size of [`ExecHeader`].
-pub const EXEC_HEADER_SIZE: usize = 192;
+pub const EXEC_HEADER_SIZE: usize = 200;
 
 /// Largest record.
 pub const EXEC_RECORD_MAX_SIZE: usize = EXEC_HEADER_SIZE + EXEC_FILENAME_MAX + EXEC_ARGS_MAX;
@@ -54,7 +54,7 @@ pub mod flags {
     pub const CREDS: u32 = 1 << 2;
     /// The four capability sets were read.
     pub const CAPS: u32 = 1 << 3;
-    /// `exe_dev`, `exe_ino` and `exe_nlink` were read.
+    /// `exe_dev`, `exe_ino`, `exe_nlink` and `exe_magic` were read.
     pub const EXE: u32 = 1 << 4;
     /// `sid` was read.
     pub const SID: u32 = 1 << 5;
@@ -95,8 +95,12 @@ pub mod flags {
     /// known. Shift left by the descriptor number for 1 and 2. Never set
     /// together with the matching [`STDIO_OPEN`] bit.
     pub const STDIO_FAILED: u32 = 1 << 19;
+    /// `exe_stat_dev` was read: the device number `stat(2)` reports for the
+    /// exe where the filesystem reports another one than its superblock's
+    /// (btrfs: the subvolume's anonymous device). Needs [`EXE`].
+    pub const EXE_STAT_DEV: u32 = 1 << 22;
     /// Every defined bit.
-    pub const ALL: u32 = ((1 << 16) - 1) | (0b111 << 16) | (0b111 << 19);
+    pub const ALL: u32 = ((1 << 16) - 1) | (0b111 << 16) | (0b111 << 19) | EXE_STAT_DEV;
 }
 
 /// The fixed part of one exec record, as the program writes it.
@@ -180,10 +184,17 @@ pub struct ExecHeader {
     pub filename_len: u16,
     /// Bytes of the argument area that follow the file name.
     pub args_len: u16,
-    /// Always 0.
-    pub pad: u32,
+    /// On btrfs, `BTRFS_I(inode)->root->anon_dev` of the exe: the device
+    /// `btrfs_getattr` reports as `st_dev` ([`flags::EXE_STAT_DEV`]); never
+    /// 0 when read.
+    pub exe_stat_dev: u32,
     /// `comm` after the exec, NUL-padded.
     pub comm: [u8; 16],
+    /// `mm->exe_file->f_inode->i_sb->s_magic`, the exe's filesystem type
+    /// (magic numbers fit 32 bits).
+    pub exe_magic: u32,
+    /// Always 0.
+    pub pad: u32,
 }
 
 /// Why a record was refused.
@@ -262,6 +273,7 @@ fn check_flags(f: u32) -> Result<(), DecodeError> {
         || !needs(flags::TTY_DEV, flags::HAS_TTY)
         || !needs(flags::ARGS_CUT, flags::ARGS)
         || !needs(flags::FILENAME_CUT, flags::FILENAME)
+        || !needs(flags::EXE_STAT_DEV, flags::EXE)
         || ((stdio_open | stdio_failed) != 0 && f & flags::STDIO_READ == 0)
         || (stdio_open & stdio_failed) != 0
     {
@@ -318,8 +330,10 @@ fn check_values(h: &ExecHeader) -> Result<(), DecodeError> {
         ),
         unread_zero(
             flags::EXE,
-            h.exe_dev == 0 && h.exe_ino == 0 && h.exe_nlink == 0,
+            h.exe_dev == 0 && h.exe_ino == 0 && h.exe_nlink == 0 && h.exe_magic == 0,
         ),
+        // A read stat device is never 0, an unread one always 0.
+        (h.flags & flags::EXE_STAT_DEV != 0) == (h.exe_stat_dev != 0),
         unread_zero(flags::SID, h.sid == 0),
         unread_zero(flags::COMM, h.comm == [0; 16]),
         unread_zero(flags::CGROUP, h.cgroup_id == 0),
@@ -395,8 +409,10 @@ fn read_header(b: &[u8; EXEC_HEADER_SIZE]) -> ExecHeader {
         stdio_family: at!(u16_at, stdio_family, 2),
         filename_len: at!(u16_at, filename_len),
         args_len: at!(u16_at, args_len),
-        pad: at!(u32_at, pad),
+        exe_stat_dev: at!(u32_at, exe_stat_dev),
         comm,
+        exe_magic: at!(u32_at, exe_magic),
+        pad: at!(u32_at, pad),
     }
 }
 
@@ -449,8 +465,10 @@ impl ExecHeader {
         put!(stdio_family, 2);
         put!(filename_len);
         put!(args_len);
-        put!(pad);
+        put!(exe_stat_dev);
         write(offset_of!(ExecHeader, comm), &h.comm);
+        put!(exe_magic);
+        put!(pad);
         b
     }
 }
@@ -508,8 +526,10 @@ mod tests {
             stdio_family: [0, 0, 10],
             filename_len: 3,
             args_len: 5,
-            pad: 0,
+            exe_stat_dev: 62,
             comm: *b"true\0\0\0\0\0\0\0\0\0\0\0x",
+            exe_magic: 63,
+            pad: 0,
         }
     }
 
@@ -582,7 +602,15 @@ mod tests {
     #[test]
     fn refuses_another_abi_and_padding() {
         assert_eq!(
-            decode(&ExecHeader { abi: 2, ..full() }),
+            decode(&ExecHeader {
+                abi: EXEC_ABI + 1,
+                ..full()
+            }),
+            Err(DecodeError::Abi)
+        );
+        // A record of the version-1 object (192-byte header) is refused.
+        assert_eq!(
+            decode(&ExecHeader { abi: 1, ..full() }),
             Err(DecodeError::Abi)
         );
         assert_eq!(
@@ -667,8 +695,9 @@ mod tests {
     #[test]
     fn refuses_unknown_and_contradicting_flags() {
         for bad in [
-            1 << 22,
+            1 << 23,
             1 << 31,
+            flags::EXE_STAT_DEV,
             flags::HAS_TTY,
             flags::TTY_KNOWN | flags::TTY_DEV,
             flags::ARGS_CUT,
@@ -710,6 +739,8 @@ mod tests {
             |h| h.fsgid = 1,
             |h| h.cap_ambient = 1,
             |h| h.exe_nlink = 1,
+            |h| h.exe_magic = 1,
+            |h| h.exe_stat_dev = 1,
             |h| h.sid = 1,
             |h| h.comm[15] = b'x',
             |h| h.cgroup_id = 1,
@@ -727,6 +758,26 @@ mod tests {
             ..bare()
         };
         assert_eq!(decode(&root), Ok(root));
+    }
+
+    #[test]
+    fn a_stat_device_is_read_with_the_exe_and_never_zero() {
+        let exe = |flags: u32, dev: u32| ExecHeader {
+            flags: flags::START | flags::EXE | flags,
+            exe_dev: 1,
+            exe_ino: 2,
+            exe_nlink: 1,
+            exe_magic: 0x9123_683e,
+            exe_stat_dev: dev,
+            ..bare()
+        };
+        assert!(decode(&exe(flags::EXE_STAT_DEV, 51)).is_ok());
+        assert!(decode(&exe(0, 0)).is_ok());
+        assert_eq!(
+            decode(&exe(flags::EXE_STAT_DEV, 0)),
+            Err(DecodeError::Inconsistent)
+        );
+        assert_eq!(decode(&exe(0, 51)), Err(DecodeError::Inconsistent));
     }
 
     #[test]

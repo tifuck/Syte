@@ -46,7 +46,8 @@ task_struct::mm task_struct::signal task_struct::files
 cred::uid cred::euid cred::fsgid cred::cap_effective cred::cap_ambient
 mm_struct::exe_file mm_struct::arg_start mm_struct::arg_end
 file::f_inode file::private_data inode::i_ino inode::i_sb inode::i_mode
-inode::i_rdev inode::__i_nlink super_block::s_dev signal_struct::pids signal_struct::tty
+inode::i_rdev inode::__i_nlink super_block::s_dev super_block::s_magic
+btrfs_inode___am::root btrfs_inode___am::vfs_inode btrfs_root___am::anon_dev signal_struct::pids signal_struct::tty
 pid::numbers tty_struct::driver tty_struct::index tty_driver::major
 tty_driver::minor_start files_struct::fdt fdtable::fd fdtable::max_fds
 socket::sk sock::__sk_common"

@@ -86,6 +86,7 @@ pub struct ExecCounters {
     detach_failed: AtomicU64,
     backlog_unknown: AtomicU64,
     attached: AtomicU64,
+    exe_id_unverified: AtomicU64,
 }
 
 /// A copy of [`ExecCounters`].
@@ -127,6 +128,9 @@ pub struct ExecCountersSnapshot {
     /// 1 while the program is loaded and attached, else 0: the sensor is
     /// producing records only then.
     pub attached: u64,
+    /// Events whose exe inode was read but whose `stat(2)` device could
+    /// not be proven, so they carry no `exe_id` (and so no exe path).
+    pub exe_id_unverified: u64,
 }
 
 impl ExecCounters {
@@ -158,6 +162,7 @@ impl ExecCounters {
             detach_failed: get(&self.detach_failed),
             backlog_unknown: get(&self.backlog_unknown),
             attached: get(&self.attached),
+            exe_id_unverified: get(&self.exe_id_unverified),
         }
     }
 
@@ -437,7 +442,12 @@ impl ExecSensor {
         while batch.len() < max && source.next(buf) {
             ctx.seen(1);
             match convert(buf) {
-                Ok(facts) => batch.push(facts),
+                Ok(facts) => {
+                    if facts.exe_id_unverified {
+                        ExecCounters::add(&self.counters.exe_id_unverified, 1);
+                    }
+                    batch.push(facts);
+                }
                 Err(Rejected::Malformed(_)) => ExecCounters::add(&self.counters.malformed, 1),
                 Err(Rejected::NoKey) => ExecCounters::add(&self.counters.no_key, 1),
             }
@@ -849,6 +859,7 @@ mod tests {
             },
             stdio_state: StdioState::NotInspected,
             filename: None,
+            exe_id_unverified: false,
         };
         let bare = apply(bare, None);
         assert_eq!((bare.snapshot.exe, bare.exec.cwd), (None, None));
@@ -874,6 +885,9 @@ mod tests {
             exe_dev: u32::try_from((major << 20) | minor).unwrap(),
             exe_ino: ino,
             exe_nlink: 1,
+            // The record's filesystem type, whatever the test directory is:
+            // one whose superblock device is st_dev.
+            exe_magic: 0xEF53,
             ..ExecHeader::default()
         };
         (tree, h.to_bytes().to_vec())

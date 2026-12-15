@@ -29,6 +29,7 @@ struct am_creds {
 
 struct am_exe {
 	__u64 ino;
+	__u64 magic;
 	__u32 dev;
 	__u32 nlink;
 };
@@ -115,7 +116,8 @@ int am_exec_creds(const void *task, struct am_creds *out)
 	return bpf_core_read(&out->cap_ambient, 8, &c->cap_ambient);
 }
 
-// task->mm->exe_file->f_inode: inode number, superblock device, links.
+// task->mm->exe_file->f_inode: inode number, superblock device and magic,
+// links.
 int am_exec_exe(const void *task, struct am_exe *out)
 {
 	const struct task_struct *t = task;
@@ -126,9 +128,46 @@ int am_exec_exe(const void *task, struct am_exe *out)
 	if (err)
 		return err;
 	if ((err = BPF_CORE_READ_INTO(&out->ino, inode, i_ino)) ||
-	    (err = BPF_CORE_READ_INTO(&out->dev, inode, i_sb, s_dev)))
+	    (err = BPF_CORE_READ_INTO(&out->dev, inode, i_sb, s_dev)) ||
+	    (err = BPF_CORE_READ_INTO(&out->magic, inode, i_sb, s_magic)))
 		return err;
 	return BPF_CORE_READ_INTO(&out->nlink, inode, __i_nlink);
+}
+
+// The btrfs types this shim reads, reduced to the fields used. The
+// "___am" flavor is dropped when the loader matches them against the
+// kernel's BTF, so their layout there is what counts; the build host's
+// vmlinux.h need not describe btrfs at all (it is a module there).
+struct btrfs_root___am {
+	dev_t anon_dev;
+} __attribute__((preserve_access_index));
+
+struct btrfs_inode___am {
+	struct btrfs_root___am *root;
+	struct inode vfs_inode;
+} __attribute__((preserve_access_index));
+
+// The device btrfs_getattr reports as st_dev for the exe:
+// BTRFS_I(inode)->root->anon_dev, BTRFS_I being container_of(inode, struct
+// btrfs_inode, vfs_inode). Only for an exe on btrfs (the caller checks
+// s_magic). -ENOENT when the kernel's BTF has no struct btrfs_inode (btrfs
+// absent or a module, whose BTF the loader does not read): the read below
+// is then never reached, and its relocations are poisoned, not guessed.
+int am_exec_exe_btrfs_dev(const void *task, __u32 *out)
+{
+	const struct task_struct *t = task;
+	const struct inode *inode;
+	const struct btrfs_inode___am *bi;
+	int err;
+
+	if (!bpf_core_type_exists(struct btrfs_inode___am))
+		return -2;
+	err = BPF_CORE_READ_INTO(&inode, t, mm, exe_file, f_inode);
+	if (err)
+		return err;
+	bi = (const void *)inode -
+	     bpf_core_field_offset(struct btrfs_inode___am, vfs_inode);
+	return BPF_CORE_READ_INTO(out, bi, root, anon_dev);
 }
 
 // task->mm->arg_start and arg_end (user addresses).

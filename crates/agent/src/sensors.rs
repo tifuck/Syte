@@ -225,6 +225,7 @@ impl CounterSource for ProcessCounters {
             detach_failed,
             backlog_unknown,
             attached,
+            exe_id_unverified,
         } = counters.snapshot();
         for (name, value) in [
             ("built_in", 1),
@@ -243,6 +244,7 @@ impl CounterSource for ProcessCounters {
             ("exe.volume_unverified", volume_unverified),
             ("exe.superseded", superseded),
             ("exe.busy", busy),
+            ("exe.id_unverified", exe_id_unverified),
         ] {
             push(out, name, value);
         }
@@ -345,7 +347,7 @@ mod tests {
         assert_eq!(sensor.name().as_str(), "process");
         assert_eq!(sensor.kinds(), [antimalware_common::EventKind::ProcessExec]);
         let counters = names(registered.counters[0].as_ref());
-        assert_eq!(counters.len(), 16);
+        assert_eq!(counters.len(), 17);
         assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
         // Not running: not attached, nothing lost yet.
         assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");

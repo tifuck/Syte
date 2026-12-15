@@ -56,6 +56,9 @@ pub struct ExecFacts {
     /// The process after the exec, with `has_tty` from the record. `exe`,
     /// `login_ip` and `container` are never set here. `parent` is the current `real_parent`, only when its
     /// start time is no later than this process's.
+    /// `exe_id` is the exe's device and inode as `stat(2)` reports them,
+    /// the encoding of the startup snapshot, and is set only when that is
+    /// proven ([`exe_id`]).
     pub snapshot: ProcessSnapshot,
     /// The exec payload. `cwd`, `env` and `fileless` are never set here.
     /// `argv` is empty and flagged truncated when the argument area could
@@ -68,6 +71,11 @@ pub struct ExecFacts {
     /// symlinks or `/dev/fd/<n>`). Not the exe path. `None` when the
     /// program could not read it; the event is kept.
     pub filename: Option<PathText>,
+    /// The exe's inode was read but the device `stat(2)` would report
+    /// could not be proven (a filesystem whose `getattr` may report
+    /// another device than its superblock's, or btrfs without the
+    /// subvolume device), so `snapshot.exe_id` is absent.
+    pub exe_id_unverified: bool,
 }
 
 /// How far the program inspected standard descriptors 0 to 2.
@@ -111,10 +119,11 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
     let tty_nr = has(flags::TTY_DEV)
         .then(|| stat_dev(h.tty_dev))
         .and_then(|dev| u32::try_from(dev).ok());
+    let exe_id = exe_id(h);
     let snapshot = ProcessSnapshot {
         parent,
         name: has(flags::COMM).then(|| comm(&h.comm)),
-        exe_id: has(flags::EXE).then(|| FileId::from_dev_inode(stat_dev(h.exe_dev), h.exe_ino)),
+        exe_id,
         creds: has(flags::CREDS).then(|| creds(h)),
         session_id: has(flags::SID).then_some(h.sid),
         tty: tty_nr.and_then(tty_name),
@@ -155,6 +164,7 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
         exec,
         stdio_state,
         filename,
+        exe_id_unverified: has(flags::EXE) && exe_id.is_none(),
     })
 }
 
@@ -178,6 +188,39 @@ impl ExecFacts {
 /// wall reading itself.
 pub const fn wall_ns(event_boot_ns: u64, now_boot_ns: u64, now_wall_ns: u64) -> u64 {
     now_wall_ns.saturating_sub(now_boot_ns.saturating_sub(event_boot_ns))
+}
+
+// Filesystem magic numbers (include/uapi/linux/magic.h).
+const EXT4_SUPER_MAGIC: u32 = 0xEF53;
+const XFS_SUPER_MAGIC: u32 = 0x5846_5342;
+const TMPFS_MAGIC: u32 = 0x0102_1994;
+const BTRFS_SUPER_MAGIC: u32 = 0x9123_683E;
+
+/// The exe's identity as `stat(2)` reports it (`st_dev`, `st_ino`), when
+/// the record proves the device:
+///
+/// - ext2/3/4, xfs and tmpfs report the superblock's device
+///   (`generic_fillattr`, or the same assignment in `xfs_vn_getattr`), so
+///   `i_sb->s_dev` is `st_dev`;
+/// - btrfs reports the subvolume's anonymous device
+///   (`btrfs_getattr`: `BTRFS_I(inode)->root->anon_dev`), which the program
+///   reads when the kernel's BTF describes btrfs
+///   ([`flags::EXE_STAT_DEV`]); without it the inode number alone could
+///   belong to any subvolume.
+///
+/// Any other filesystem (overlayfs, network and FUSE filesystems) may report
+/// another device: no id rather than a superblock device presented as
+/// `st_dev`. Sources: docs/research/2026-12-15-btrfs-exec-identity.md.
+pub fn exe_id(h: &ExecHeader) -> Option<FileId> {
+    if h.flags & flags::EXE == 0 {
+        return None;
+    }
+    let dev = match h.exe_magic {
+        EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | TMPFS_MAGIC => h.exe_dev,
+        BTRFS_SUPER_MAGIC if h.flags & flags::EXE_STAT_DEV != 0 => h.exe_stat_dev,
+        _ => return None,
+    };
+    Some(FileId::from_dev_inode(stat_dev(dev), h.exe_ino))
 }
 
 /// A kernel-internal device number (`major << 20 | minor`) in the encoding
@@ -273,7 +316,8 @@ mod tests {
             flags: flags::ALL
                 & !(flags::STDIO_FAILED * 0b111)
                 & !flags::ARGS_CUT
-                & !flags::FILENAME_CUT,
+                & !flags::FILENAME_CUT
+                & !flags::EXE_STAT_DEV,
             // 12.345678901 s after boot, exec 5 ms later.
             ktime_boot_ns: 12_350_678_901,
             start_boottime_ns: 12_345_678_901,
@@ -305,8 +349,10 @@ mod tests {
             stdio_family: [0, 0, AF_INET6],
             filename_len: 0,
             args_len: 0,
-            pad: 0,
+            exe_stat_dev: 0,
             comm: *b"bash\0\0\0\0\0\0\0\0\0\0\0\0",
+            exe_magic: EXT4_SUPER_MAGIC,
+            pad: 0,
         }
     }
 
@@ -331,7 +377,10 @@ mod tests {
             (h.cap_effective, h.cap_ambient) = (0, 0);
         }
         if !has(flags::EXE) {
-            (h.exe_dev, h.exe_ino, h.exe_nlink) = (0, 0, 0);
+            (h.exe_dev, h.exe_ino, h.exe_nlink, h.exe_magic) = (0, 0, 0, 0);
+        }
+        if !has(flags::EXE_STAT_DEV) {
+            h.exe_stat_dev = 0;
         }
         if !has(flags::SID) {
             h.sid = 0;
@@ -437,6 +486,74 @@ mod tests {
             convert(&record(with(flags::START), b"x", b"")),
             Err(Rejected::Malformed(DecodeError::Length))
         );
+    }
+
+    /// An exe on btrfs: superblock device 0:33, subvolume device 0:35.
+    fn btrfs(stat_dev: Option<u32>) -> ExecHeader {
+        ExecHeader {
+            exe_magic: BTRFS_SUPER_MAGIC,
+            exe_dev: kdev(0, 33),
+            exe_ino: 3573,
+            exe_stat_dev: stat_dev.unwrap_or(0),
+            ..with(
+                shell().flags
+                    | if stat_dev.is_some() {
+                        flags::EXE_STAT_DEV
+                    } else {
+                        0
+                    },
+            )
+        }
+    }
+
+    #[test]
+    fn btrfs_exe_ids_use_the_subvolume_device() {
+        let facts = convert(&record(btrfs(Some(kdev(0, 35))), b"", b"")).unwrap();
+        // The st_dev:st_ino stat(2) gives (Fedora 45 evidence 35:3573).
+        assert_eq!(
+            facts.snapshot.exe_id,
+            Some(FileId::from_dev_inode(encode_dev(0, 35), 3573))
+        );
+        assert!(!facts.exe_id_unverified);
+        // The same inode in another subvolume is another file.
+        let other = convert(&record(btrfs(Some(kdev(0, 36))), b"", b"")).unwrap();
+        assert_ne!(other.snapshot.exe_id, facts.snapshot.exe_id);
+    }
+
+    #[test]
+    fn an_unproven_device_gives_no_exe_id() {
+        // btrfs without the subvolume device (no btrfs BTF): never the
+        // superblock device presented as st_dev.
+        let facts = convert(&record(btrfs(None), b"", b"")).unwrap();
+        assert_eq!(facts.snapshot.exe_id, None);
+        assert!(facts.exe_id_unverified);
+        // overlayfs and any other filesystem not known to report s_dev.
+        for magic in [0x794c_7630, 0x6969, 0x6573_5546, 0] {
+            let h = ExecHeader {
+                exe_magic: magic,
+                ..shell()
+            };
+            let facts = convert(&record(h, b"", b"")).unwrap();
+            assert_eq!(facts.snapshot.exe_id, None, "{magic:#x}");
+            assert!(facts.exe_id_unverified, "{magic:#x}");
+        }
+        // xfs and tmpfs report the superblock device.
+        for magic in [XFS_SUPER_MAGIC, TMPFS_MAGIC] {
+            let h = ExecHeader {
+                exe_magic: magic,
+                ..shell()
+            };
+            assert!(
+                convert(&record(h, b"", b""))
+                    .unwrap()
+                    .snapshot
+                    .exe_id
+                    .is_some()
+            );
+        }
+        // Exe not read: no id, and nothing unverified either.
+        let facts = convert(&record(with(flags::START), b"", b"")).unwrap();
+        assert!(!facts.exe_id_unverified);
     }
 
     #[test]

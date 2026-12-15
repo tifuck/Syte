@@ -81,6 +81,7 @@ mod program {
     #[derive(Default)]
     struct Exe {
         ino: u64,
+        magic: u64,
         dev: u32,
         nlink: u32,
     }
@@ -125,6 +126,7 @@ mod program {
         fn am_exec_parent(task: *const c_void, out: *mut Parent) -> i32;
         fn am_exec_creds(task: *const c_void, out: *mut Creds) -> i32;
         fn am_exec_exe(task: *const c_void, out: *mut Exe) -> i32;
+        fn am_exec_exe_btrfs_dev(task: *const c_void, out: *mut u32) -> i32;
         fn am_exec_args(task: *const c_void, out: *mut Args) -> i32;
         fn am_exec_sid(task: *const c_void, out: *mut u32) -> i32;
         fn am_exec_tty(task: *const c_void, out: *mut u64) -> i32;
@@ -143,6 +145,9 @@ mod program {
     }
 
     const _: () = assert!(size_of::<Scratch>() == EXEC_RECORD_MAX_SIZE);
+
+    /// `BTRFS_SUPER_MAGIC` (include/uapi/linux/magic.h).
+    const BTRFS_SUPER_MAGIC: u32 = 0x9123_683E;
 
     // `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
     const S_IFMT: u16 = 0o170_000;
@@ -262,7 +267,17 @@ mod program {
         let mut exe = Exe::default();
         if unsafe { am_exec_exe(task, &mut exe) } == 0 {
             (h.exe_ino, h.exe_dev, h.exe_nlink) = (exe.ino, exe.dev, exe.nlink);
+            // Magic numbers are 32-bit values in an unsigned long.
+            h.exe_magic = exe.magic as u32;
             *f |= flags::EXE;
+            let mut stat_dev = 0;
+            if h.exe_magic == BTRFS_SUPER_MAGIC
+                && unsafe { am_exec_exe_btrfs_dev(task, &mut stat_dev) } == 0
+                && stat_dev != 0
+            {
+                h.exe_stat_dev = stat_dev;
+                *f |= flags::EXE_STAT_DEV;
+            }
         }
         let mut sid = 0;
         if unsafe { am_exec_sid(task, &mut sid) } == 0 {

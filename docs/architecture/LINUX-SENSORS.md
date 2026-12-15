@@ -198,12 +198,10 @@ check stay as they are.
   every case.
 - **Residual limits.** The working directory is not reported: `/proc`
   shows only the current one, which a process can change right after its
-  exec. Depending on the filesystem layout (btrfs subvolumes,
-  overlayfs layers), `stat(2)` can report another device than the
-  superblock's `s_dev` in the record, and inode numbers repeat across
-  subvolumes and layers; such exes get no path (`volume_unverified`),
-  never one matched by inode alone or by a mountinfo device. How often
-  that happens on real hosts is not measured yet (VM plan below).
+  exec. Overlayfs layers, network and FUSE filesystems, and btrfs where
+  the kernel's BTF lacks the btrfs types (btrfs a module) give no
+  `exe_id` and so no path (`exe.id_unverified`), never one matched by
+  inode alone or by a mountinfo device.
   A same-file re-exec whose record is not yet in the ring when
   the reader checks (the window between the exe switch and the
   tracepoint) is not caught. A pid reused within the same 10 ms tick
@@ -215,6 +213,17 @@ check stay as they are.
 - **Drops.** `EXEC_RECORD_DROPS` counts records not sent, per CPU: index
   0 the ring refused them (full or another output error), index 1 the
   program could not assemble them. Missing values are not drops.
+- **Exe identity.** `exe_id` means what `stat(2)` gives for the exe
+  (`st_dev`, `st_ino`), as in the startup snapshot. The program reads the
+  superblock device, inode and filesystem magic; on btrfs it also reads
+  the subvolume's anonymous device, which `btrfs_getattr` reports as
+  `st_dev`, through local `___am` types guarded by
+  `bpf_core_type_exists` (relocated against vmlinux BTF; unavailable
+  where btrfs is a module). Userspace takes the superblock device only for
+  ext2/3/4, xfs and tmpfs, the subvolume device on btrfs, and nothing
+  otherwise. Research: ../research/2026-12-15-btrfs-exec-identity.md. Not
+  yet built and run (Fedora 45 VM evidence of 2026-12-15 is from layout
+  version 1: record 33:3573, stat 35:3573).
 - **Registration (`crates/agent/src/sensors.rs`).** The agent embeds the
   exec program at build time (`ANTIMALWARE_EXEC_SENSOR_OBJECT` and
   `ANTIMALWARE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
@@ -245,7 +254,7 @@ check stay as they are.
   same-inode, different-volume negative case, and support on btrfs or
   overlayfs claimed only with evidence from a guest-provided test
   filesystem (existing disks and mounts unchanged).
-- **Record.** `crates/sensor-linux-ebpf/src/exec.rs`: a 192-byte header
+- **Record.** `crates/sensor-linux-ebpf/src/exec.rs` (layout version 2): a 200-byte header
   (ABI version, a bit per value read, ids, times, credentials,
   capabilities, exe identity, tty, the three standard descriptors), then
   the file name passed to exec (at most 4096 bytes) and the argument area
