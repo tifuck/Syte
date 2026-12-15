@@ -172,7 +172,8 @@ From the repository root, with the object built and its SHA-256 recorded
 OBJ=<exec-sensor object from scripts/ebpf-build.sh exec-sensor>
 SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
 ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
-    cargo build --release --locked -p antimalware-agent -p antimalware-ctl
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cargo build --release --locked -p antimalware-ctl
 B="${CARGO_TARGET_DIR:?see AGENTS.md section 10}/release"
 sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
     tests/integration/exec-sensor.sh -- sh exec-sensor.sh "$SHA"

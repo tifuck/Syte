@@ -188,6 +188,7 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
 sh scripts/tests/vm-test-test.sh
+sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]
 ```
 
 Builds throwaway repositories under `mktemp -d`, generates every fake secret
@@ -207,6 +208,15 @@ table, checksum and signature checks with throwaway files and a throwaway
 GnuPG key, free-port selection, quoting of the guest command, and whole
 runs against fake QEMU, ssh and scp (exit status, command and boot
 timeouts, cleanup after failure and SIGTERM). Same output and exit status.
+
+`exec-sensor-guard-test.sh` runs `cargo check -p antimalware-agent` (offline,
+locked, `CARGO_TARGET_DIR` as set) against the agent's release guard
+(`crates/agent/build.rs`): a development build without the exec-sensor
+object passes; `require-exec-sensor` without it, with half the variables,
+with a wrong digest, absent again after a valid build, or with
+`test-hooks` fails; with the verified object and its SHA-256 it passes.
+The object cases run only when the object and digest are given. Not in CI
+(the object needs the nightly eBPF build). Same output and exit status.
 
 ## CI
 

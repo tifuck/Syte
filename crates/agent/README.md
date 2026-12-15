@@ -234,11 +234,20 @@ absolute paths (no package yet: P5.3.2, P5.3.5):
 ```sh
 OBJ=/abs/path/to/ebpf-target/bpfel-unknown-none/release/exec-sensor
 SHA=<SHA-256 recorded when the object was built and verified>
+export CARGO_TARGET_DIR=/abs/path/to/host-target
 ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
-CARGO_TARGET_DIR=/abs/path/to/host-target \
-    cargo build --release --locked -p antimalware-agent -p antimalware-ctl \
-    --features antimalware-agent/require-exec-sensor
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cargo build --release --locked -p antimalware-ctl
 ```
+
+Name the feature unqualified with `-p antimalware-agent`. The
+package-qualified form `--features antimalware-agent/require-exec-sensor`
+does not enable it: the agent has a dev-dependency on itself (for
+`test-hooks`), so Cargo reads `antimalware-agent/` as that dev-dependency,
+which a build does not use, and the guard never runs.
+`sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]` checks the
+guard: no object, half-set variables, a wrong digest, the verified object,
+absent again after a valid build, and `test-hooks`.
 
 The object comes from `sh scripts/ebpf-build.sh exec-sensor` (nightly
 toolchain, `crates/sensor-linux-ebpf` README); record its SHA-256 there
