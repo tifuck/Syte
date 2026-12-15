@@ -429,3 +429,57 @@ fn the_position_holds_while_events_flow() {
     stop.store(true, Ordering::Relaxed);
     test_support::join_within(consumer, "the consumer");
 }
+
+#[test]
+fn alert_subscribers_take_published_changes_only() {
+    let hub = hub(1 << 20);
+    let events = hub.subscribe(RequestId::new(1), None);
+    let alerts = hub.subscribe_alerts(RequestId::new(2));
+    assert_eq!((hub.subscribers(), hub.alert_subscribers()), (2, 1));
+    hub.observe(&stamped(Priority::Normal, 1));
+    assert_eq!(
+        hub.pop(&alerts),
+        None,
+        "the tap never feeds alert subscribers"
+    );
+    assert!(matches!(hub.pop(&events), Some(Item::Event(_))));
+    assert_eq!(hub.pop(&events), None);
+    let _ = signals(&hub);
+
+    let body = SharedBody::event(&stamped(Priority::Normal, 2)).unwrap();
+    hub.publish_alert(Some(&body));
+    hub.publish_alert(None);
+    assert_eq!(signals(&hub), 1, "one wake-up");
+    assert_eq!(
+        hub.pop(&events),
+        None,
+        "published changes reach alert subscribers only"
+    );
+    assert_eq!(hub.pop(&alerts), Some(Item::Event(body.clone())));
+    assert_eq!(
+        hub.pop(&alerts),
+        Some(Item::Lost(1)),
+        "an unreadable change"
+    );
+    assert_eq!(hub.pop(&alerts), None);
+    assert_eq!(hub.counters().alerts_lost.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        hub.counters().lost.load(Ordering::Relaxed),
+        0,
+        "events only"
+    );
+
+    hub.publish_alert(Some(&body));
+    assert!(hub.buffered_bytes() > 0);
+    hub.unsubscribe(&alerts);
+    assert_eq!((hub.subscribers(), hub.alert_subscribers()), (1, 0));
+    assert_eq!(hub.buffered_bytes(), 0, "the buffer is freed");
+    hub.publish_alert(Some(&body));
+    assert_eq!(hub.pop(&alerts), None);
+
+    let again = hub.subscribe_alerts(RequestId::new(3));
+    hub.close_all();
+    assert_eq!(hub.subscribers(), 0);
+    hub.publish_alert(Some(&body));
+    assert_eq!(hub.pop(&again), None, "closed");
+}

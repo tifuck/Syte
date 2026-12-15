@@ -60,6 +60,26 @@
 //! are only counted until a write succeeds again. No failure is retried
 //! and nothing loops back into the event queue.
 //!
+//! # Live alert feed (P1.6.3)
+//!
+//! [`ClientRequest::Subscribe`] attaches an `alerts.tail` subscriber to
+//! the control socket's hub ([`Hub::subscribe_alerts`]) and reads the
+//! store's last change position in the same request: the live boundary
+//! [`AlertFeed::live_after`]. This thread is the store's only writer, so
+//! no change can fall between the two. After every committed change that
+//! has subscribers (an alert stored, a repeat, which also reopens an
+//! acknowledged alert, an acknowledgement that changed the alert) it reads
+//! the alert back, encodes its `alert` line body once and hands it to
+//! [`Hub::publish_alert`]: one item per change, never one for an update
+//! that changed nothing or for an acknowledgement repeated. The hub never
+//! waits on a subscriber: a full buffer drops the change and counts it for
+//! `lost` (the `events.tail` policy), and the write itself is done
+//! already, so a slow or absent subscriber costs no stored alert. A change
+//! that cannot be read back or encoded reaches every subscriber as one
+//! dropped change (`alerts.publish_failed`). Changes before the boundary
+//! are not published: the control thread replays them from the store with
+//! list pages (P1.6.3 step 3). Without subscribers nothing is read back.
+//!
 //! # Health alerts
 //!
 //! A thread that notices an agent problem only sets a flag in
@@ -104,14 +124,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{
-    Counter, Event, EventKey, EventStamper, Ident, MonoTime, SensorEvent, User, WallTime,
+    AlertHistory, Counter, Event, EventKey, EventStamper, Ident, MonoTime, RequestId, SensorEvent,
+    SharedBody, User, WallTime,
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_store::{
     AlertAuditRecord, AlertChangeQuery, ChangeSeq, ListedAlert, Store, StoredAlert,
 };
 
-use crate::control::tap::Hub;
+use crate::control::server::alert_item;
+use crate::control::tap::{Hub, Subscription};
 use crate::stage::Consumer;
 
 /// Alert writes and updates the channel holds at once; their bytes are
@@ -259,6 +281,10 @@ pub enum ClientRequest {
         /// When, on the wall clock.
         at: WallTime,
     },
+    /// Attaches an `alerts.tail` subscriber for request `id` to the
+    /// requester's hub (the one [`AlertService::client`] was given) and
+    /// reads the live boundary in the same request ([`AlertFeed`]).
+    Subscribe(RequestId),
 }
 
 /// One page of [`ClientRequest::List`].
@@ -313,6 +339,29 @@ pub enum ClientAnswer {
     /// The acknowledgement and the state after it, or `None` for an
     /// unknown key.
     Acknowledge(antimalware_store::Result<Option<Box<Acknowledged>>>),
+    /// The new subscriber, or `None` for a client without a hub.
+    Subscribe(antimalware_store::Result<Option<AlertFeed>>),
+}
+
+/// An `alerts.tail` subscriber attached by the `alerts` thread
+/// ([`ClientRequest::Subscribe`]). Every alert change committed after
+/// `live_after` reaches its buffer, or its `lost` count, in change
+/// order; no change at or before it does. Dropping it detaches the
+/// subscriber and frees its buffer, also when its answer was never taken.
+#[derive(Debug)]
+pub struct AlertFeed {
+    /// The subscriber's buffer in the hub.
+    pub sub: Arc<Subscription>,
+    /// The store's last change position when the subscriber attached:
+    /// the `cursor` of `subscribed`.
+    pub live_after: ChangeSeq,
+    hub: Arc<Hub>,
+}
+
+impl Drop for AlertFeed {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(&self.sub);
+    }
 }
 
 /// Why a request was not taken or not answered.
@@ -411,6 +460,8 @@ struct Shared {
     forget_lost: AtomicU64,
     reads: AtomicU64,
     read_refused: AtomicU64,
+    published: AtomicU64,
+    publish_failed: AtomicU64,
     writes_queued: AtomicUsize,
     write_bytes: AtomicUsize,
     /// Client requests in the channel, until the `alerts` thread takes
@@ -800,6 +851,8 @@ impl AlertStats {
             ("alerts.forget_lost", load(&s.forget_lost)),
             ("alerts.reads", load(&s.reads)),
             ("alerts.read_refused", load(&s.read_refused)),
+            ("alerts.published", load(&s.published)),
+            ("alerts.publish_failed", load(&s.publish_failed)),
             ("alerts.failed", u64::from(self.failed())),
         ]
         .into_iter()
@@ -838,6 +891,9 @@ struct Worker {
     shared: Arc<Shared>,
     /// Whether the last write failed (logging only).
     failing: bool,
+    /// The hub of the `alerts.tail` subscribers, from the first
+    /// [`ClientRequest::Subscribe`].
+    feed: Option<Arc<Hub>>,
 }
 
 impl Worker {
@@ -860,7 +916,8 @@ impl Worker {
             }
             Request::Client(request, reply) => {
                 release(&self.shared.reads_queued, 1);
-                reply.send(self.answer(request));
+                let answer = self.answer(request, reply.wake.as_ref());
+                reply.send(answer);
             }
             Request::Stop => {}
         }
@@ -872,6 +929,7 @@ impl Worker {
             Ok(_) => {
                 bump(&self.shared.stored);
                 self.succeeded();
+                self.publish(key);
                 if let Some(update) = then {
                     self.update(update);
                 }
@@ -891,6 +949,7 @@ impl Worker {
             Ok(Some(_)) => {
                 bump(&self.shared.updated);
                 self.succeeded();
+                self.publish(update.alert);
             }
             Ok(None) => bump(&self.shared.update_stale),
             Err(e) => {
@@ -900,7 +959,7 @@ impl Worker {
         }
     }
 
-    fn answer(&mut self, request: ClientRequest) -> ClientAnswer {
+    fn answer(&mut self, request: ClientRequest, hub: Option<&Arc<Hub>>) -> ClientAnswer {
         match request {
             ClientRequest::List {
                 after,
@@ -925,7 +984,76 @@ impl Worker {
             ClientRequest::Acknowledge { alert, by, at } => {
                 ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))
             }
+            ClientRequest::Subscribe(id) => ClientAnswer::Subscribe(self.subscribe(id, hub)),
         }
+    }
+
+    /// Attaches a subscriber to `hub`. Nothing else runs on the store
+    /// between reading the last change and attaching, so the boundary is
+    /// exact (module docs).
+    fn subscribe(
+        &mut self,
+        id: RequestId,
+        hub: Option<&Arc<Hub>>,
+    ) -> antimalware_store::Result<Option<AlertFeed>> {
+        let Some(hub) = hub else {
+            return Ok(None);
+        };
+        let live_after = self.store.last_change()?;
+        self.feed = Some(Arc::clone(hub));
+        Ok(Some(AlertFeed {
+            sub: hub.subscribe_alerts(id),
+            live_after,
+            hub: Arc::clone(hub),
+        }))
+    }
+
+    /// Whether committed changes have subscribers to go to.
+    fn publishing(&self) -> bool {
+        self.feed
+            .as_ref()
+            .is_some_and(|hub| hub.alert_subscribers() > 0)
+    }
+
+    /// Publishes alert `key` as it is right after a committed change; reads
+    /// it back only while there are subscribers.
+    fn publish(&mut self, key: EventKey) {
+        if !self.publishing() {
+            return;
+        }
+        let listed = self.listed(key).ok().flatten();
+        self.deliver(listed);
+    }
+
+    /// The alert and its reopened state, as a list shows them.
+    fn listed(&self, key: EventKey) -> antimalware_store::Result<Option<(StoredAlert, bool)>> {
+        let Some(detail) = self.store.get_alert(key)? else {
+            return Ok(None);
+        };
+        let Some(history) = self.store.alert_history(key, 0)? else {
+            return Ok(None);
+        };
+        Ok(Some((detail.alert, history.reopened)))
+    }
+
+    /// Hands one committed change to the subscribers, encoded once as an
+    /// `alert` line body with an empty history (as `alerts.list` sends
+    /// it); `None`, or a body that does not encode, reaches them as one
+    /// dropped change each.
+    fn deliver(&mut self, listed: Option<(StoredAlert, bool)>) {
+        let Some(hub) = self.feed.clone() else {
+            return;
+        };
+        let body = listed.and_then(|(alert, reopened)| {
+            let item = alert_item(alert, reopened, AlertHistory::default()).ok()?;
+            SharedBody::alert(&item).ok()
+        });
+        if body.is_some() {
+            bump(&self.shared.published);
+        } else {
+            bump(&self.shared.publish_failed);
+        }
+        hub.publish_alert(body.as_ref());
     }
 
     /// One alert's state: two reads with nothing in between, since this
@@ -957,9 +1085,13 @@ impl Worker {
             Err(antimalware_store::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        Ok(self
-            .state(key)?
-            .map(|state| Box::new(Acknowledged { now, state })))
+        let state = self.state(key);
+        // Only an acknowledgement that changed the alert took a position.
+        if now && self.publishing() {
+            let listed = state.as_ref().ok().and_then(Option::as_ref);
+            self.deliver(listed.map(|s| (s.alert.clone(), s.reopened)));
+        }
+        Ok(state?.map(|state| Box::new(Acknowledged { now, state })))
     }
 
     fn failed(&mut self, what: &str, key: EventKey, error: &antimalware_store::Error) {
@@ -1032,6 +1164,7 @@ impl AlertService {
             forget,
             shared: Arc::clone(&shared),
             failing: false,
+            feed: None,
         };
         let on_panic = Arc::clone(&shared);
         let (ended_tx, ended) = mpsc::channel::<()>();

@@ -595,6 +595,21 @@ impl Store {
         Ok(AlertChangePage { alerts, next })
     }
 
+    /// The last change position handed out, to an alert or an incident
+    /// (they share the counter); 0 before the first. One read of the
+    /// counter row, no scan. Every later change takes a larger position,
+    /// so a caller that owns the store and writes nothing in between can
+    /// use it as the boundary between changes made before and after.
+    pub fn last_change(&self) -> Result<ChangeSeq> {
+        let last: i64 = self
+            .conn
+            .prepare_cached(LAST_CHANGE)?
+            .query_row([], |row| row.get(0))?;
+        let last =
+            u64::try_from(last).map_err(|_| Error::Malformed("alert_change_counter.last_seq"))?;
+        Ok(ChangeSeq(last))
+    }
+
     /// The reopened state and the latest acknowledgement and reopen records
     /// of one alert, or `None` if no alert has this key.
     ///

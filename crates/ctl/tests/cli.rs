@@ -1750,6 +1750,246 @@ fn alerts_against_the_real_agent_and_its_store() {
     drop(agent);
 }
 
+/// The `subscribed` line of `alerts.tail` for request 1.
+fn alerts_subscribed(cursor: &str) -> String {
+    format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"subscribed\",\"body\":{{\"boot_id\":\"{BOOT}\",\"cursor\":\"{cursor}\"}}}}\n"
+    )
+}
+
+/// A case of `alerts tail`: label, arguments after `alerts tail`, the
+/// reply, exit code, stdout, text on stderr, text never on stderr.
+type TailCase<'a> = (
+    &'a str,
+    &'a [&'a str],
+    String,
+    i32,
+    String,
+    &'a [&'a str],
+    &'a [&'a str],
+);
+
+#[test]
+fn alerts_tail_prints_changes_and_names_where_to_resume() {
+    let a7 = alert_line(alert_item(7, Some(AlertState::default())));
+    let a8 = alert_line(alert_item(8, Some(acked())));
+    let line_7 = format!(
+        "{BOOT}/7 high     open         count=1 first={EPOCH} last={EPOCH} LNX-0001 \
+         Shell \\x1b[2J from web\n"
+    );
+    let not_alert = {
+        let mut item = alert_item(7, None);
+        item.alert = event_line(&sample_event_line(5));
+        alert_line(item)
+    };
+    let sub = alerts_subscribed("c-5");
+    let lost = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"2\"}}\n";
+    let note = "{\"v\":1,\"id\":\"1\",\"type\":\"note\",\"body\":{}}\n";
+    let lost_1 = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n";
+    let a9 = alert_line(alert_item(9, Some(AlertState::default())));
+    let shutdown = end_line("shutdown", None);
+    let resume_7 = "to resume: alerts tail --since 'c-7'";
+    let line_8 = line_7
+        .replace("/7 ", "/8 ")
+        .replace("open        ", "acknowledged");
+    let cases: [TailCase<'_>; 16] = [
+        // A cursor past the store's last change: refused before
+        // `subscribed`, so there is nothing to resume from.
+        (
+            "future-cursor",
+            &["--since", "c999"],
+            error_line("invalid_request", "the cursor is past the last change"),
+            1,
+            String::new(),
+            &["the agent answered invalid_request: the cursor is past the last change"],
+            &["to resume"],
+        ),
+        // Two losses: the first fixes the checkpoint at alert 7 for every
+        // advice after it; --json prints the lost records in order.
+        (
+            "losses-json",
+            &["--json"],
+            format!("{sub}{a7}{lost}{a8}{lost_1}{a9}{shutdown}"),
+            0,
+            format!("{a7}{lost}{a8}{lost_1}{a9}"),
+            &[
+                "dropped 2 alert changes for this client",
+                "dropped 1 alert changes for this client",
+                "alerts list --since 'c-7'",
+                resume_7,
+            ],
+            &["'c-8'", "'c-9'", "'c-5'"],
+        ),
+        (
+            "losses-closed",
+            &["--json"],
+            format!("{sub}{a7}{lost}{a8}"),
+            5,
+            format!("{a7}{lost}{a8}"),
+            &["closed the stream without ending it", resume_7],
+            &["'c-8'", "'c-5'"],
+        ),
+        (
+            "losses-too-slow",
+            &[],
+            format!("{sub}{a7}{lost}{a8}{}", end_line("too_slow", None)),
+            7,
+            format!("{line_7}{line_8}"),
+            &["this client read too slowly", resume_7],
+            &["'c-8'", "'c-5'"],
+        ),
+        // A loss before the first replayed alert: --since stays the
+        // checkpoint, not a later alert and not the live boundary.
+        (
+            "loss-before-replay",
+            &["--json", "--since", "c-3"],
+            format!("{sub}{lost}{a7}{shutdown}"),
+            0,
+            format!("{lost}{a7}"),
+            &[
+                "alerts list --since 'c-3'",
+                "to resume: alerts tail --since 'c-3'",
+            ],
+            &["'c-7'", "'c-5'"],
+        ),
+        // Without --since the stream starts at the live boundary.
+        (
+            "loss-at-boundary",
+            &["--json"],
+            format!("{sub}{lost}{a7}{shutdown}"),
+            0,
+            format!("{lost}{a7}"),
+            &["to resume: alerts tail --since 'c-5'"],
+            &["'c-7'"],
+        ),
+        (
+            "no-loss",
+            &[],
+            format!("{sub}{a7}{a8}{shutdown}"),
+            0,
+            format!("{line_7}{line_8}"),
+            &["to resume: alerts tail --since 'c-8'"],
+            &["dropped"],
+        ),
+        (
+            "text",
+            &[],
+            format!("{sub}{a7}{END_COMPLETE}"),
+            0,
+            line_7.clone(),
+            &[],
+            &[],
+        ),
+        // A line type newer than this ctl is skipped, also before
+        // `subscribed`.
+        (
+            "newer-type",
+            &["--json"],
+            format!("{note}{sub}{note}{a7}{END_COMPLETE}"),
+            0,
+            a7.clone(),
+            &[],
+            &[],
+        ),
+        (
+            "unended",
+            &[],
+            sub.clone(),
+            5,
+            String::new(),
+            &[
+                "closed the stream without ending it",
+                "to resume: alerts tail --since 'c-5'",
+            ],
+            &[],
+        ),
+        (
+            "event-line",
+            &[],
+            format!("{sub}{}", sample_event_line(3)),
+            5,
+            String::new(),
+            &["unexpected `event` line", "alerts tail --since 'c-5'"],
+            &[],
+        ),
+        (
+            "not-an-alert",
+            &[],
+            format!("{sub}{not_alert}"),
+            5,
+            String::new(),
+            &["carries a file.create event", "alerts tail --since 'c-5'"],
+            &[],
+        ),
+        // The `events.tail` acknowledgement has no cursor.
+        (
+            "no-cursor",
+            &[],
+            ack_line(7),
+            5,
+            String::new(),
+            &["acknowledged the alert stream without a cursor"],
+            &["--since"],
+        ),
+        (
+            "alert-first",
+            &[],
+            format!("{a7}{END_COMPLETE}"),
+            5,
+            String::new(),
+            &["unexpected `alert` line"],
+            &["--since"],
+        ),
+        (
+            "unavailable",
+            &[],
+            error_line("unavailable", "alert store not wired"),
+            1,
+            String::new(),
+            &["this agent cannot serve the request: alert store not wired"],
+            &["--since"],
+        ),
+        (
+            "busy",
+            &[],
+            error_line("busy", "at a limit"),
+            10,
+            String::new(),
+            &["the agent is busy, try again later: at a limit"],
+            &["--since"],
+        ),
+    ];
+    for (label, extra, reply, code, stdout, messages, absent) in cases {
+        let args = [&["alerts", "tail"][..], extra].concat();
+        let (status, out, err) = against_fake(&format!("tail-{label}"), &args, &reply);
+        assert_eq!(status, Some(code), "{label}: {err}");
+        assert_eq!(out, stdout, "{label}");
+        if messages.is_empty() {
+            assert_eq!(err, "", "{label}");
+        }
+        for message in messages {
+            assert!(err.contains(message), "{label}: {err}");
+        }
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {err}");
+        }
+    }
+    // No `subscribed` in time: a timeout, with nothing to continue from.
+    let tmp = TempDir::new("tail-no-ack");
+    let path = fake_agent(&tmp, "", Duration::from_secs(2));
+    let out = output(
+        Command::new(CTL)
+            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "200")
+            .arg("--socket")
+            .arg(&path)
+            .args(["alerts", "tail"]),
+    );
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{err}");
+    assert!(err.contains("no answer from the agent in time"), "{err}");
+    assert!(!err.contains("--since"), "{err}");
+}
+
 /// Without a usable store (a directory where the database file must be)
 /// the real agent answers `unavailable`, which `ctl` reports with exit 1;
 /// nothing is acknowledged.
@@ -1775,6 +2015,7 @@ fn alerts_against_the_real_agent_without_a_store() {
         ],
         vec!["alerts", "show", id.as_str()],
         vec!["alerts", "ack", id.as_str()],
+        vec!["alerts", "tail", "--since", "c1"],
     ] {
         let out = ctl(&tmp.socket(), &args);
         let err = text(&out.stderr);
