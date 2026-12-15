@@ -47,3 +47,10 @@ for kernel-struct reads. Research:
 - The spike must prove relocations: P1.1.1 checks the object with
   `llvm-objdump -dr`; P1.1.2 loads the same object on the oldest and newest
   supported kernels (ADR-0011).
+
+## Notes
+
+- 2026-12-15: P1.1.2 gate passed. The unchanged P1.1.1 object read correct
+  relocated fields on Rocky 9.9 (kernel 5.14) and Fedora 45 (kernel 7.2),
+  where the fields sit 72 bytes from their build-time offsets. Research:
+  [../research/2026-12-15-ebpf-core-kernel-matrix.md](../research/2026-12-15-ebpf-core-kernel-matrix.md).
