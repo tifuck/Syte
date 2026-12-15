@@ -88,11 +88,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{Counter, Event, EventKey, Ident, MonoTime, SensorEvent, User, WallTime};
+use antimalware_common::{
+    Counter, Event, EventKey, EventStamper, Ident, MonoTime, SensorEvent, User, WallTime,
+};
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_store::{AlertDetail, AlertQuery, ChangeSeq, Store, StoredAlert};
 
 use crate::control::tap::Hub;
+use crate::stage::Consumer;
 
 /// Alert writes and updates the channel holds at once.
 /// shortcut: bounded by count, not bytes (an `Event` has no size estimate
@@ -503,6 +506,17 @@ impl AlertPath {
     }
 }
 
+/// The daemon's final consumer: events need nothing from the path until
+/// the evaluator (P1.6.4) matches them here; set health flags become
+/// alerts at the health clock ([`health_clock`]).
+impl Consumer for AlertPath {
+    fn consume(&mut self, _event: Event) {}
+
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.poll_health(flags, health_clock, |e| stamper.stamp(e));
+    }
+}
+
 /// The control thread's side (P5.1.1). Cheap to clone.
 #[derive(Clone)]
 pub struct AlertClient {
@@ -613,6 +627,22 @@ impl AlertStats {
         })
         .collect()
     }
+}
+
+/// The `alerts.*` counters of `status`: `alerts.store_available` (1 while
+/// a service runs, 0 when the store did not open), then the service's
+/// ([`AlertStats::counters`]).
+pub fn status_counters(stats: Option<&AlertStats>) -> Vec<Counter> {
+    let available = Ident::new("alerts.store_available")
+        .ok()
+        .map(|name| Counter {
+            name,
+            value: u64::from(stats.is_some()),
+        });
+    available
+        .into_iter()
+        .chain(stats.map(AlertStats::counters).unwrap_or_default())
+        .collect()
 }
 
 /// The `alerts` thread's state. `store` is declared before `_claim`, so

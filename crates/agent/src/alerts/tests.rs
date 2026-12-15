@@ -575,3 +575,36 @@ fn shutdown_stores_queued_writes_and_refuses_later_requests() {
         "the write queued before shutdown is stored"
     );
 }
+
+#[test]
+fn a_flag_raised_on_an_idle_queue_reaches_the_store_through_the_stage() {
+    let tmp = TempDir::new("stage");
+    let state = tmp.path().join("state");
+    let (service, path) = AlertService::start(&state).unwrap();
+    let queue = Arc::new(crate::queue::Queue::new(4, 1));
+    let stage = crate::stage::ConsumerStage::start(
+        &queue,
+        stamper(),
+        Box::new(path),
+        Box::new(|| panic!("the consumer must not fail")),
+    )
+    .unwrap();
+    queue.raise_health(AgentAlert::PackRefused);
+    // Closing ends the stage after the wake: no event ever arrives.
+    queue.close();
+    assert!(stage.join(Instant::now() + WAIT));
+    let stats = service.stats();
+    assert!(service.shutdown(Instant::now() + WAIT));
+    let alerts = reopened(&state);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        rule_of(&alerts[0]),
+        AgentAlert::PackRefused.rule_id().as_bytes()
+    );
+    let status = status_counters(Some(&stats));
+    assert_eq!(status[0].name.as_str(), "alerts.store_available");
+    assert_eq!(status[0].value, 1);
+    assert_eq!(counter(&stats, "alerts.stored"), 1);
+    assert_eq!(status_counters(None).len(), 1);
+    assert_eq!(status_counters(None)[0].value, 0);
+}

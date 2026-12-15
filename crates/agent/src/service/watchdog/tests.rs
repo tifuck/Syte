@@ -324,6 +324,7 @@ fn the_control_thread_beats_when_poked() {
             antimalware_trusted_files::config_file::Origin::File,
             crate::rules::Rules::empty(),
         )),
+        alerts: None,
     };
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
     let server = ControlServer::start(socket, hub, status, Limits::default(), euid).unwrap();

@@ -22,6 +22,15 @@
 //!
 //! The boundary is synchronous and runtime-free (ADR-0020).
 //!
+//! # Health alerts
+//!
+//! After every event, and whenever the queue wakes the thread for a
+//! raised health flag ([`Taken::Wake`]), the stage calls
+//! [`Consumer::health`] with the queue's [`HealthFlags`] and the
+//! stamper, so health alerts get ids from the same counter and are raised
+//! also while no event arrives. The thread still only waits on the
+//! queue's condition variable.
+//!
 //! # Composition
 //!
 //! The daemon runs one consumer: [`Observed`], which shows each event to
@@ -50,7 +59,8 @@ use std::time::Instant;
 
 use antimalware_common::{Counter, Event, EventStamper, Ident};
 
-use crate::queue::Queue;
+use crate::alerts::HealthFlags;
+use crate::queue::{Queue, Taken};
 
 /// Receives every stamped event, in order, on the consumer thread.
 ///
@@ -58,6 +68,11 @@ use crate::queue::Queue;
 pub trait Consumer: Send {
     /// Takes one event.
     fn consume(&mut self, event: Event);
+
+    /// Raises the health alerts set in `flags`, stamping them with
+    /// `stamper` (module docs). Same rule: never block. The default does
+    /// nothing.
+    fn health(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) {}
 }
 
 impl<F: FnMut(Event) + Send> Consumer for F {
@@ -110,6 +125,10 @@ impl<C: Consumer> Consumer for Observed<C> {
             observer.observe(&event);
         }
         self.consumer.consume(event);
+    }
+
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.consumer.health(flags, stamper);
     }
 }
 
@@ -182,18 +201,21 @@ impl ConsumerStage {
             .spawn(move || {
                 let _ended = ended_tx;
                 let run = panic::catch_unwind(AssertUnwindSafe(|| {
-                    while let Some((_, event)) = queue.pop() {
-                        match stamper.stamp(event) {
-                            Some(event) => consumer.consume(event),
-                            None => {
-                                if shared.unstamped.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    log::error!(
-                                        "event ids exhausted; events are discarded until the \
-                                         agent restarts with a new boot id"
-                                    );
+                    while let Some(taken) = queue.take() {
+                        if let Taken::Event(_, event) = taken {
+                            match stamper.stamp(event) {
+                                Some(event) => consumer.consume(event),
+                                None => {
+                                    if shared.unstamped.fetch_add(1, Ordering::Relaxed) == 0 {
+                                        log::error!(
+                                            "event ids exhausted; events are discarded until \
+                                             the agent restarts with a new boot id"
+                                        );
+                                    }
                                 }
                             }
                         }
+                        consumer.health(queue.health_flags(), &mut stamper);
                     }
                 }));
                 queue.consumer().end();

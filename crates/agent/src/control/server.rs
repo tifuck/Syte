@@ -55,6 +55,7 @@ use super::access::{self, Access, Peer};
 use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
+use crate::alerts::{self, AlertStats};
 use crate::pipeline::PipelineStats;
 use crate::reload::ConfigState;
 use crate::service::watchdog::{Heartbeat, Watch, Watched};
@@ -160,6 +161,8 @@ pub struct StatusSource {
     pub started: Instant,
     /// The running configuration and its reload counters.
     pub config: Arc<ConfigState>,
+    /// The alert service's counters; `None` when the store did not open.
+    pub alerts: Option<AlertStats>,
 }
 
 impl StatusSource {
@@ -170,6 +173,7 @@ impl StatusSource {
         let mut pipeline = snapshot.counters();
         pipeline.extend(control_counters(hub, counters, clients));
         pipeline.extend(self.config.counters());
+        pipeline.extend(alerts::status_counters(self.alerts.as_ref()));
         Status {
             agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
             schema_version: SCHEMA_VERSION,

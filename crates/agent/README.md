@@ -8,8 +8,9 @@ shuts down within a deadline on SIGTERM or SIGINT, and reloads its
 configuration on SIGHUP without stopping anything. Under systemd it
 reports readiness and stopping and feeds the watchdog. It loads the
 detection rules (the packaged pack and `rules.d`) at start and on
-reload. Later tasks add the evaluator (P3.1.3), the store (P1.6.1) and
-outputs.
+reload. It owns the local store on its `alerts` thread and stores
+health alerts (P1.6.2). Later tasks add the evaluator (P3.1.3, P1.6.4)
+and outputs.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
@@ -35,6 +36,10 @@ A library plus a thin binary, so the pipeline is unit-tested:
 - `stage`: the consumer thread, stamping, the `Consumer` trait,
   `Observer` and `Observed` (composition for the tap and the engine).
 - `pipeline`: the three together; counters for `ctl status`.
+- `alerts`: the `alerts` thread, the only owner of the store in
+  `agent.state_dir`; `AlertPath` (consumer side: alerter, stamping,
+  health flags), `AlertClient` and `Pending` (control side, answers by
+  value with an `eventfd` wake-up); bounded writes and reads.
 - `identity`: boot id, host id file in `agent.state_dir`.
 - `reload`: SIGHUP reload: refuse or apply all at once, the shared
   running configuration (`ConfigState::current`) and rule set
@@ -127,9 +132,9 @@ content"; formats: PACKS.md, RULES.md).
   per finding or rule diagnostic (escaped, at most 100 per load).
 - `ctl status` counters: `rules.loaded`, `rules.overrides`,
   `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
-  `rules.pack_refusals` and `rules.last_pack_refused`. These and the
-  log lines are the health signal until P1.6.1 raises health alerts from
-  them.
+  `rules.pack_refusals` and `rules.last_pack_refused`. A refused pack
+  also raises the `agent:pack-refused` health alert (critical), skipped
+  local entries `agent:local-rules-skipped` (P1.6.2).
 
 ## Service integration
 
@@ -186,7 +191,9 @@ timeouts. Release builds and builds without the feature have neither.
 
 - `antimalware-trusted-files` (workspace): the `agent.toml` reader.
 - `antimalware-engine` (workspace): pack verification and the rule
-  parser for the rule loader.
+  parser for the rule loader; the alert builder and dedupe.
+- `antimalware-store` (path): the local SQLite store, owned by the
+  `alerts` thread.
 - `sha2` (workspace, dev-dependency only): manifest digests of the test
   packs.
 - `log` (MIT OR Apache-2.0, no dependencies): the logging facade, so

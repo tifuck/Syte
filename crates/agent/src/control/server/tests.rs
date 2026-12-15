@@ -39,6 +39,7 @@ impl Fixture {
                 antimalware_trusted_files::config_file::Origin::File,
                 crate::rules::Rules::empty(),
             )),
+            alerts: None,
         };
         Self {
             _pipeline: pipeline,
