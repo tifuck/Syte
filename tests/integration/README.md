@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` (P1.3.1; written, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` (P1.3.1; written, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -221,3 +221,102 @@ sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
 Repeat on `fedora` with the same binaries. Record with the results the
 git revision and working diff the binaries were built from, the object
 and binary SHA-256 values and the image identities.
+
+### exec-sensor.sh results (2026-12-15)
+
+Production sensor: the exec-sensor object embedded in the release agent,
+not the P1.1.1 spike object or its example reader (`exec-spike.sh`
+above). Record layout version 2, binaries built from clean branch commit
+03b7a03 (`--locked --offline`, rustc 1.100.0), harness from f7b86fc
+(`exec-sensor.sh` sha256 `5ebd481b…3d341`, `exec-sensor-lib.sh`
+`ac44b1c4…a8a4a`): object `d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540`,
+agent (`require-exec-sensor`) `896b53c49bec1ff22c929489224195f801ca5d26f7309a3af555a4411950ef82`,
+ctl `8c46eb7e5613211507c547add78af11dadfdc07ef8fe72908bffc905654e772d`.
+One run per entry, KVM, `--check`, `--pin` (signature good), task-only
+image cache, 19 to 21 s each, no leftover run directory or QEMU process.
+
+- fedora, kernel 7.2.11-300.fc45, image `50bdc5e7…2ad0`, root btrfs
+  `/dev/vda3[/root]` (the image's default subvolume layout): exit 0, 0
+  FAIL, 0 GAP. `exe_id` 35:3573 equals `stat` of the running
+  `/usr/bin/sleep`; exe path present; the re-exec's paths are
+  `/usr/bin/bash` then `/usr/bin/sleep`. Process sensor 119 seen, 119
+  sent, 0 dropped; `records.malformed`, `records.no_key`, `lost.ring`,
+  `lost.assembly`, `shutdown.detach_failed`, `shutdown.backlog_unknown`
+  all 0; `exe.enriched` 114, `exe.gone` 5, `exe.id_unverified` and
+  `exe.volume_unverified` 0. Shutdown: 135 events accepted and consumed,
+  0 evicted.
+- rocky9, kernel 5.14.0-741.22.1.el9_9, image `4f88f420…d50e` (hash
+  unchanged after the run), root xfs `/dev/vda4`: exit 0, 0 FAIL, 0 GAP.
+  `exe_id` 64516:8529043 equals `stat`; exe path present. 238 seen and
+  sent, the same loss counters 0; `exe.enriched` 235, `exe.gone` 3,
+  `exe.id_unverified` 0. Shutdown: 252 accepted and consumed. In the same
+  guest `exec-sensor-mismatch.sh` exited 0: a test-only agent
+  (`3036e62c…666e`, never shipped) with the layout version 1 object
+  `97216ffd…982f` refused it before attaching (largest record 12736
+  bytes, version 2 needs 12744), `attached` 0, `built_in` 1, one stored
+  `agent:sensor-failed` alert.
+
+Earlier reference, layout version 1 (agent `4fca59f9…579f` from
+c1ce4e6, object `97216ffd…982f`, harness 6a317dd): rocky9 exit 0;
+fedora exit 3 (0 FAIL, 4 GAP). On that btrfs root the record carried the
+superblock device (`exe_id` 33:3573, `stat` 35:3573), so the reader
+added no exe path to any event (`exe.enriched` 0,
+`exe.volume_unverified` 115, `exe.gone` 5). Kernel facts and loss
+counters were already right. Version 2 reads the subvolume's device and
+closes that gap for this layout only.
+
+Limits of these results: one run per entry, two kernels, only the
+images' own filesystems (Fedora btrfs root subvolume, Rocky xfs); the
+loss counters were only seen at 0 (no load or drop test, P1.5.1); no
+socket on a standard stream, no overlayfs, network, FUSE or modular
+btrfs filesystem, no same-inode different-volume case; the verifier log
+was not kept and the event was not compared with the startup snapshot's
+file id; whether Rocky's BTF lacks the btrfs types (the guarded read
+unused) was not checked, only that the object loaded and attached; the
+mismatch check ran on rocky9 only. Idle cost: not measured yet
+(`exec-sensor-idle.sh`). The release binaries hold cargo registry paths
+in panic locations: VM test artifacts, not release candidates. This is
+audit-only exec telemetry: no fork or exit events (P1.3.2), no rule
+evaluated on these events here, nothing blocked; it is not full
+protection.
+
+## exec-sensor-idle.sh
+
+P1.3.1: idle CPU and memory of the same release agent with the process
+sensor attached, by the method of `systemd-unit.sh` check (k) (P5.3.1):
+settle 5 s, one window (default 60 s, 10 to 120), memory after it. No
+load or exec flood. Like `exec-sensor.sh` it refuses to start without
+`--in-disposable-vm` (before any side effect), checks root, kernel BTF
+and `/proc/<pid>/schedstat`, runs the agent on a private configuration
+in a temp directory (state, socket, empty rule directories), checks the
+embedded object's digest and waits (bounded) for
+`sensor.process.attached` 1 through `ctl status`. Inside the window the
+script runs only `sleep`: no ctl request and no events subscriber; its
+samples use shell builtins only, so they start no process.
+
+It prints CPU as the sum of the agent threads' on-CPU time
+(`/proc/<pid>/task/*/schedstat`) and, as a cross-check, utime plus stime
+in clock ticks, over wall time from `/proc/uptime`; `VmRSS`, `VmHWM`,
+`RssAnon`, `RssFile`, `RssShmem`, thread count and load averages. Every
+exec in the guest is an event the agent handles, so it also prints the
+process sensor's seen count between the status reads before and after
+the window, with the rate; up to three of them are the script's own
+(ctl, `sleep`, ctl), the rest the guest's background. Checks: same
+thread count before and after (else the CPU sum is incomplete), CPU under
+1 % of one core and `VmRSS` under 150 MB (docs/PLAN.md section 8),
+`control.requests.served` grows by at most 2 and `control.subscribers`
+stays 0, `attached` still 1, malformed, no-key and ring and assembly
+losses 0. Exit status 0 all passed, 1 any failed or a failed
+precondition, 2 usage. The agent is stopped and reaped and the temp
+directory removed on every path.
+
+```sh
+sh scripts/vm-test.sh --timeout 150 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/exec-sensor-idle.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-idle.sh --in-disposable-vm "$SHA"
+```
+
+Not covered: cost under exec load and drops (P1.5.1), the agent under
+its systemd unit (cgroup accounting, watchdog), desktop guests with
+more background activity. One window on an idle cloud guest is one
+sample, not a budget proof.

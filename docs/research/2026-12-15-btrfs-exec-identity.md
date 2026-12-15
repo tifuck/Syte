@@ -96,3 +96,21 @@ exec, and on which kernels?
   that merges `/sys/kernel/btf/btrfs`: would cover modular btrfs.
 - overlayfs identity (containers): separate design.
 - Check `shmem_getattr` against source.
+
+## Update 2026-12-15
+
+Layout version 2 run in the same pinned guests (one KVM run each, agent
+built from branch commit 03b7a03, object
+`d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540`;
+tests/integration/README.md, "exec-sensor.sh results"):
+
+- Fedora 45, kernel 7.2.11-300.fc45, root btrfs `/dev/vda3[/root]`: the
+  object loaded and attached; `exe_id` 35:3573 equals `stat` of the running
+  `/usr/bin/sleep` (version 1: 33:3573); exe paths present;
+  `exe.id_unverified` 0, `exe.enriched` 114 of 119 events (5 gone).
+- Rocky 9.9, kernel 5.14.0-741.22.1.el9_9, root xfs: loaded and attached,
+  `exe_id` equals `stat`. This shows the verifier accepts the object there;
+  that the btrfs types are absent from that kernel's BTF (so the guarded
+  read is the poisoned branch) was not checked in this run.
+- Not shown: modular btrfs, a non-default subvolume, a deleted subvolume
+  (`anon_dev` 0), overlayfs.

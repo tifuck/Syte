@@ -154,8 +154,10 @@ The record layout and its decoder (`crates/sensor-linux-ebpf/src/exec.rs`),
 the program that writes it (`src/exec_sensor.rs` with the CO-RE shim
 `shim/exec_record.c`, built by `scripts/ebpf-build.sh`) and the conversion
 into a `process.exec` event (`crates/sensor-linux/src/exec.rs`). The
-program is not yet built, verified or loaded; the userspace loader and the
-daemon wiring follow in the same task. The P1.1.1 spike program and its VM
+reader (`ExecSensor`) and the agent's registration are below; record
+layout version 2 was loaded and checked through `ctl` in disposable Rocky
+9 and Fedora 45 VMs (results and limits:
+../../tests/integration/README.md, "exec-sensor.sh results"). The P1.1.1 spike program and its VM
 check stay as they are.
 
 - **Producer.** One record per exec, assembled in a per-CPU scratch
@@ -229,9 +231,11 @@ check stay as they are.
   `bpf_core_type_exists` (relocated against vmlinux BTF; unavailable
   where btrfs is a module). Userspace takes the superblock device only for
   ext2/3/4, xfs and tmpfs, the subvolume device on btrfs, and nothing
-  otherwise. Research: ../research/2026-12-15-btrfs-exec-identity.md. Not
-  yet built and run (Fedora 45 VM evidence of 2026-12-15 is from layout
-  version 1: record 33:3573, stat 35:3573).
+  otherwise. Research: ../research/2026-12-15-btrfs-exec-identity.md. Fedora
+  45 (btrfs root subvolume, 2026-12-15): layout version 1 gave the
+  superblock device (record 33:3573, `stat` 35:3573) and so no exe path;
+  layout version 2 gave 35:3573, equal to `stat`, with the exe path.
+  Rocky 9 (xfs): equal to `stat` with both versions.
 - **Registration (`crates/agent/src/sensors.rs`).** The agent embeds the
   exec program at build time (`ANTIMALWARE_EXEC_SENSOR_OBJECT` and
   `ANTIMALWARE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
@@ -245,7 +249,17 @@ check stay as they are.
   descriptor) ends the run as a failure after the usual shutdown. Its
   counters follow the pipeline's in `status` (`sensor.process.*`).
   Initial pid and time namespaces are not checked yet (P1.4.3).
-- **VM evidence still required (Rocky 9 and current Fedora).** The same
+- **VM evidence (Rocky 9 and current Fedora).** Done 2026-12-15 with
+  layout version 2, one run each (tests/integration/README.md): object
+  digest checked, loaded and attached; key, parent, uids, name, session,
+  `has_tty`, stdio (file, pipe), argv and its cut flag, a fast exit and a
+  re-exec match `/proc`; the exe path and `exe_id` match the long-lived
+  `sleep` on xfs and btrfs (default subvolume); malformed, no-key, ring
+  and assembly losses read and 0; a version 1 object is refused (Rocky
+  9). Still open from the list below: sockets on stdio, an unprivileged
+  exec, the kept verifier log, the startup snapshot's file id, the
+  same-inode different-volume case, overlayfs and modular btrfs, and the
+  idle cost (`exec-sensor-idle.sh`, not run). The full requirement: the same
   object, not rebuilt, with its SHA-256 and the tested git revision and
   working diff recorded: the verifier accepts `sched_process_exec` (log
   kept); the loader resolves every CO-RE record, `__data_loc_filename`
@@ -316,9 +330,8 @@ check stay as they are.
   unresolved, and a fast-exiting process's pid may already be reused.
   Enrichment from `/proc` (next steps) reads `stat` before and after and
   keeps a value only when both show this key's start time, else leaves it
-  absent and counted. The exe file id uses the
-  superblock device (`i_sb->s_dev`), which differs from `st_dev` on btrfs
-  and overlayfs (P2.1.1).
+  absent and counted. The exe file id is `st_dev:st_ino` (exe identity above), or absent
+  where the volume is not proven (overlayfs, modular btrfs; P2.1.1).
 
 
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
