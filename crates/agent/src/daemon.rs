@@ -62,7 +62,8 @@
 //! files, at start or on a reload, raise their health flags once the
 //! pipeline runs; the consumer turns them into health alerts. Shutdown
 //! stops the pipeline, then the control thread, then the `alerts` thread,
-//! all within the one deadline.
+//! all within the one deadline, of which the `alerts` thread keeps
+//! `alerts::SHUTDOWN_RESERVE` for itself.
 //!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
@@ -564,9 +565,15 @@ fn run_pipeline(
     }
     notifier.stopping("shutting down");
     let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    // The alerts thread keeps its reserve of the one deadline.
+    let others = if alerts.is_some() {
+        crate::alerts::others_deadline(deadline)
+    } else {
+        deadline
+    };
     // The pipeline first, so subscribers get every event before `end`.
-    let report = pipeline.shutdown(deadline);
-    let control_finished = control.is_none_or(|control| control.shutdown(deadline));
+    let report = pipeline.shutdown(others);
+    let control_finished = control.is_none_or(|control| control.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
     let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
     let queue = &report.snapshot.queue;

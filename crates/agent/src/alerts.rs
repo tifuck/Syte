@@ -33,13 +33,16 @@
 //! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 1 entries.
 //! Writes in the channel are capped at [`WRITES_MAX`] and client requests
 //! at [`READS_MAX`], so neither can take the other's room and the last
-//! entry is always free for the stop request. A client request holds its
-//! place from [`AlertClient::request`] until its [`Pending`] is dropped,
-//! answered or not, so a stalled client holds at most [`READS_MAX`]
+//! entry is always free for the stop request. A client request holds two
+//! places: one in the channel until the `alerts` thread takes it (a
+//! dropped [`Pending`] does not free it), and one answer place from
+//! [`AlertClient::request`] until its [`Pending`] is dropped, answered or
+//! not. So a stalled or vanished client holds at most [`READS_MAX`]
 //! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts or one alert
-//! with its cited events. A write holds the alert and at most
-//! `ALERT_EVENTS_MAX` cited events. The feedback channel back to the
-//! consumer holds at most [`FEEDBACK_MAX`] keys.
+//! with its cited events, and never more channel room. Queued writes are
+//! also capped at [`WRITE_BYTES_MAX`] estimated bytes ([`write_cost`]);
+//! the bytes are given back once the write is done. The feedback channel
+//! back to the consumer holds at most [`FEEDBACK_MAX`] keys.
 //!
 //! # Failures
 //!
@@ -65,14 +68,20 @@
 //! has its own gate: queue loss, which a flood raises for every lost
 //! event, at most once per [`HEALTH_INTERVAL`]; the rule health kinds,
 //! raised once per start or reload, whenever set. A gated flag stays set
-//! for a later poll; dedupe then merges repeats into one stored alert per
+//! for a later poll, and [`AlertPath::poll_health`] says when its gate
+//! opens, so the consumer stage waits on the queue at most that long
+//! (`stage` module docs): a loss right before the queue goes idle is
+//! still stored. Dedupe then merges repeats into one stored alert per
 //! window. Health alerts never enter the event queue, so a full queue
 //! cannot lose them or be filled by them.
 //!
 //! # Shutdown
 //!
-//! [`AlertService::shutdown`] runs after the pipeline has stopped. It
-//! refuses new requests, stores what is already queued (at most one
+//! [`AlertService::shutdown`] runs after the pipeline and the control
+//! thread, which stop by [`others_deadline`]: [`SHUTDOWN_RESERVE`] of the
+//! daemon's one deadline is kept for storing alerts, however slowly the
+//! pipeline stops. It refuses
+//! new requests, stores what is already queued (at most one
 //! channel's worth) and ends the thread by the deadline. A thread still
 //! busy then stays detached, keeps its claim on the state directory and
 //! ends with the process. A client request still queued when the channel
@@ -103,9 +112,20 @@ use crate::stage::Consumer;
 /// byte bound once `Event` gets one.
 pub const WRITES_MAX: usize = 32;
 
-/// Client requests in flight at once, all clients together, from
-/// [`AlertClient::request`] until the [`Pending`] is dropped.
+/// Estimated bytes of queued alert writes, the alert and its cited
+/// events together ([`write_cost`]): a few full alerts with 32 maximal
+/// cited events each (about 1.3 MiB per alert).
+pub const WRITE_BYTES_MAX: usize = 8 << 20;
+
+/// Client requests at once, all clients together. Each holds one place
+/// in the channel until the `alerts` thread takes it, and one answer
+/// place until its [`Pending`] is dropped; both are capped.
 pub const READS_MAX: usize = 4;
+
+/// The part of the daemon's shutdown deadline kept for the `alerts`
+/// thread: the pipeline and the control thread stop by
+/// [`others_deadline`], the `alerts` thread by the full deadline.
+pub const SHUTDOWN_RESERVE: Duration = Duration::from_secs(1);
 
 /// Most alerts one list or changes answer holds; a larger limit is
 /// lowered to it. Clients page with the cursor.
@@ -134,6 +154,56 @@ fn interval_ns(kind: AgentAlert) -> u64 {
     } else {
         0
     }
+}
+
+/// The deadline for the threads that stop before the `alerts` thread:
+/// `deadline` minus [`SHUTDOWN_RESERVE`], or `deadline` itself if that
+/// is not representable.
+pub fn others_deadline(deadline: Instant) -> Instant {
+    deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline)
+}
+
+/// The estimated bytes one alert write keeps alive: the alert, from its
+/// sensor event before stamping, plus every cited event; saturating.
+/// shortcut: a cited `Event` is copied into a `SensorEvent` to reuse
+/// `SensorEvent::size_estimate` (rare: only on a new alert, at most
+/// `ALERT_EVENTS_MAX` copies); replace with an `Event` estimate in
+/// `crates/common` when one exists.
+pub fn write_cost(alert: &SensorEvent, cited: &[Event]) -> usize {
+    let ids = size_of::<Event>().saturating_sub(size_of::<SensorEvent>());
+    cited
+        .iter()
+        .map(|event| {
+            SensorEvent {
+                ts_mono_ns: event.ts_mono_ns,
+                ts_wall: event.ts_wall,
+                proc: event.proc.clone(),
+                payload: event.payload.clone(),
+            }
+            .size_estimate()
+            .saturating_add(ids)
+        })
+        .fold(
+            alert.size_estimate().saturating_add(ids),
+            usize::saturating_add,
+        )
+}
+
+/// Takes `n` of the `max` places counted by `count`; `false`, with
+/// nothing taken, if they are not free.
+fn acquire(count: &AtomicUsize, n: usize, max: usize) -> bool {
+    count
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+            taken.checked_add(n).filter(|sum| *sum <= max)
+        })
+        .is_ok()
+}
+
+/// Gives back `n` places taken with [`acquire`]; never below zero.
+fn release(count: &AtomicUsize, n: usize) {
+    let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+        Some(taken.saturating_sub(n))
+    });
 }
 
 /// The clocks of health alerts: `CLOCK_MONOTONIC` (as the reload
@@ -284,7 +354,12 @@ struct Shared {
     reads: AtomicU64,
     read_refused: AtomicU64,
     writes_queued: AtomicUsize,
-    reads_in_flight: AtomicUsize,
+    write_bytes: AtomicUsize,
+    /// Client requests in the channel, until the `alerts` thread takes
+    /// them.
+    reads_queued: AtomicUsize,
+    /// Client requests whose [`Pending`] is not dropped yet.
+    reads_held: AtomicUsize,
     stopping: AtomicBool,
     failed: AtomicBool,
 }
@@ -316,6 +391,8 @@ enum Request {
         alert: Event,
         cited: Vec<Event>,
         then: Option<AlertUpdate>,
+        /// Its [`write_cost`], taken from `write_bytes`.
+        bytes: usize,
     },
     Update(AlertUpdate),
     Client(ClientRequest, Reply),
@@ -323,7 +400,9 @@ enum Request {
 }
 
 /// The answer to one client request, owned by the control thread. Holds
-/// one of the [`READS_MAX`] places until dropped.
+/// one of the [`READS_MAX`] answer places until dropped; the request's
+/// channel place is freed when the `alerts` thread takes it, whether or
+/// not the `Pending` still exists.
 #[derive(Debug)]
 pub struct Pending {
     answer: Receiver<ClientAnswer>,
@@ -355,7 +434,7 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.shared.reads_in_flight.fetch_sub(1, Ordering::AcqRel);
+        release(&self.shared.reads_held, 1);
     }
 }
 
@@ -367,6 +446,8 @@ pub struct AlertPath {
     forget: Receiver<EventKey>,
     /// Per health kind, no alert before this monotonic time.
     next_health: [u64; HEALTH_KINDS.len()],
+    /// [`WRITE_BYTES_MAX`]; smaller in tests.
+    write_bytes_max: usize,
     shared: Arc<Shared>,
 }
 
@@ -385,6 +466,7 @@ impl AlertPath {
             requests,
             forget,
             next_health: [0; HEALTH_KINDS.len()],
+            write_bytes_max: WRITE_BYTES_MAX,
             shared,
         }
     }
@@ -399,19 +481,24 @@ impl AlertPath {
         &mut self.alerter
     }
 
-    /// Queues a write unless writes are at [`WRITES_MAX`] or the service
-    /// stops. Never blocks.
-    fn submit(&self, request: Request) -> bool {
+    /// Queues a write of `bytes` unless writes are at [`WRITES_MAX`] or
+    /// their bytes would pass [`WRITE_BYTES_MAX`], or the service stops.
+    /// Never blocks.
+    fn submit(&self, request: Request, bytes: usize) -> bool {
         let shared = &self.shared;
         if shared.stopping.load(Ordering::Acquire) {
             return false;
         }
-        if shared.writes_queued.fetch_add(1, Ordering::AcqRel) >= WRITES_MAX {
-            shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+        if !acquire(&shared.writes_queued, 1, WRITES_MAX) {
+            return false;
+        }
+        if !acquire(&shared.write_bytes, bytes, self.write_bytes_max) {
+            release(&shared.writes_queued, 1);
             return false;
         }
         if self.requests.try_send(request).is_err() {
-            shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+            release(&shared.writes_queued, 1);
+            release(&shared.write_bytes, bytes);
             return false;
         }
         true
@@ -429,11 +516,18 @@ impl AlertPath {
         match outcome {
             AlertOutcome::Raise(raise) => {
                 let Raise { event, ticket } = *raise;
+                let bytes = write_cost(&event, &cited);
                 match stamp(event) {
                     Some(alert) => {
                         let key = alert.key();
                         let then = ticket.and_then(|ticket| self.alerter.bind(ticket, key));
-                        if !self.submit(Request::Store { alert, cited, then }) {
+                        let request = Request::Store {
+                            alert,
+                            cited,
+                            then,
+                            bytes,
+                        };
+                        if !self.submit(request, bytes) {
                             self.alerter.forget(key);
                             bump(&self.shared.store_refused);
                         }
@@ -447,7 +541,7 @@ impl AlertPath {
                 }
             }
             AlertOutcome::Update(update) => {
-                if !self.submit(Request::Update(update)) {
+                if !self.submit(Request::Update(update), 0) {
                     bump(&self.shared.update_refused);
                 }
             }
@@ -459,15 +553,17 @@ impl AlertPath {
 
     /// Raises the health alerts set in `flags` whose gate is open (module
     /// docs), at the time `now` returns; `now` is called only if a flag is
-    /// set. A gated flag stays set.
+    /// set. A gated flag stays set; returns how long until the first gate
+    /// of a set flag opens, so the caller polls again then, or `None`.
     pub fn poll_health(
         &mut self,
         flags: &HealthFlags,
         now: impl FnOnce() -> (MonoTime, WallTime),
         mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
-    ) {
+    ) -> Option<Duration> {
         let mut now = Some(now);
         let mut clock = None;
+        let mut retry: Option<u64> = None;
         for (i, kind) in HEALTH_KINDS.into_iter().enumerate() {
             let Some(flag) = flags.raised.get(i) else {
                 continue;
@@ -478,10 +574,15 @@ impl AlertPath {
             let (mono, wall) = match (clock, now.take()) {
                 (Some(read), _) => read,
                 (None, Some(read)) => *clock.insert(read()),
-                (None, None) => return,
+                (None, None) => return None,
             };
             let next = self.next_health.get(i).copied().unwrap_or(0);
-            if mono.as_nanos() < next || !flag.swap(false, Ordering::AcqRel) {
+            if mono.as_nanos() < next {
+                let wait = next - mono.as_nanos();
+                retry = Some(retry.map_or(wait, |r| r.min(wait)));
+                continue;
+            }
+            if !flag.swap(false, Ordering::AcqRel) {
                 continue;
             }
             if let Some(next) = self.next_health.get_mut(i) {
@@ -490,6 +591,7 @@ impl AlertPath {
             let outcome = self.alerter().agent(kind, mono, wall);
             self.handle(outcome, Vec::new(), &mut stamp);
         }
+        retry.map(Duration::from_nanos)
     }
 
     fn publish_dedupe(&self) {
@@ -512,8 +614,8 @@ impl AlertPath {
 impl Consumer for AlertPath {
     fn consume(&mut self, _event: Event) {}
 
-    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
-        self.poll_health(flags, health_clock, |e| stamper.stamp(e));
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.poll_health(flags, health_clock, |e| stamper.stamp(e))
     }
 }
 
@@ -541,11 +643,16 @@ impl AlertClient {
             bump(&shared.read_refused);
             return Err(Refused::Stopped);
         }
-        if shared.reads_in_flight.fetch_add(1, Ordering::AcqRel) >= READS_MAX {
-            shared.reads_in_flight.fetch_sub(1, Ordering::AcqRel);
+        if !acquire(&shared.reads_held, 1, READS_MAX) {
             bump(&shared.read_refused);
             return Err(Refused::Busy);
         }
+        if !acquire(&shared.reads_queued, 1, READS_MAX) {
+            release(&shared.reads_held, 1);
+            bump(&shared.read_refused);
+            return Err(Refused::Busy);
+        }
+        // From here the `Pending` gives back its answer place on drop.
         let (answer, receiver) = mpsc::sync_channel(1);
         let pending = Pending {
             answer: receiver,
@@ -572,6 +679,7 @@ impl AlertClient {
                 Ok(pending)
             }
             Err(e) => {
+                release(&shared.reads_queued, 1);
                 bump(&shared.read_refused);
                 Err(match e {
                     TrySendError::Full(_) => Refused::Busy,
@@ -659,15 +767,25 @@ struct Worker {
 impl Worker {
     fn run(&mut self, request: Request) {
         match request {
-            Request::Store { alert, cited, then } => {
-                self.shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+            Request::Store {
+                alert,
+                cited,
+                then,
+                bytes,
+            } => {
+                release(&self.shared.writes_queued, 1);
                 self.store(&alert, &cited, then);
+                drop((alert, cited));
+                release(&self.shared.write_bytes, bytes);
             }
             Request::Update(update) => {
-                self.shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+                release(&self.shared.writes_queued, 1);
                 self.update(update);
             }
-            Request::Client(request, reply) => reply.send(self.answer(request)),
+            Request::Client(request, reply) => {
+                release(&self.shared.reads_queued, 1);
+                reply.send(self.answer(request));
+            }
             Request::Stop => {}
         }
     }

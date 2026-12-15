@@ -433,16 +433,18 @@ impl Queue {
     /// wake-up beats the consumer's heartbeat ([`Queue::consumer`]).
     pub fn pop(&self) -> Option<(usize, SensorEvent)> {
         loop {
-            if let Taken::Event(source, event) = self.take()? {
+            if let Taken::Event(source, event) = self.take(None)? {
                 return Some((source, event));
             }
         }
     }
 
     /// [`pop`](Queue::pop) that also returns [`Taken::Wake`] once after
-    /// a health flag was raised, when no event is queued: the consumer
-    /// stage's loop, so flags raised while it waits are handled at once.
-    pub fn take(&self) -> Option<Taken> {
+    /// a health flag was raised, when no event is queued, and when
+    /// `until` passes with nothing queued: the consumer stage's loop, so
+    /// flags raised while it waits are handled at once and gated ones when
+    /// their gate opens.
+    pub fn take(&self, until: Option<Instant>) -> Option<Taken> {
         let mut inner = self.lock();
         loop {
             if let Some(entry) = inner.pop_oldest() {
@@ -463,10 +465,21 @@ impl Queue {
             if inner.closed {
                 return None;
             }
-            inner = self
-                .ready
-                .wait(inner)
-                .unwrap_or_else(PoisonError::into_inner);
+            inner = match until {
+                None => self
+                    .ready
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(until) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Some(Taken::Wake);
+                    }
+                    self.ready
+                        .wait_timeout(inner, left)
+                        .map_or_else(|e| e.into_inner().0, |(inner, _)| inner)
+                }
+            };
             self.consumer.beat();
         }
     }

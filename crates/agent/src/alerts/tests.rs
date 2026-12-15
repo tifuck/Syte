@@ -186,10 +186,15 @@ fn health_kinds_are_gated_apart_and_a_gated_flag_waits() {
     fx.flags.raise(AgentAlert::QueueLoss);
     fx.flags.raise(AgentAlert::PackRefused);
     let stamper = &mut fx.stamper;
-    fx.path.poll_health(
+    let retry = fx.path.poll_health(
         &fx.flags,
         || (MonoTime::from_nanos(10 * SEC + SEC / 2), wall(10)),
         |e| stamper.stamp(e),
+    );
+    assert_eq!(
+        retry,
+        Some(Duration::from_millis(500)),
+        "poll again when the queue-loss gate opens"
     );
     let alerts = fx.alerts();
     assert_eq!(alerts.len(), 2);
@@ -250,13 +255,18 @@ fn a_failed_store_is_forgotten_so_the_next_match_raises_a_full_alert() {
 
 /// A worker over a fresh store, run on the test thread.
 fn worker(tmp: &TempDir) -> (Worker, Receiver<EventKey>) {
+    worker_with(tmp, Arc::default())
+}
+
+/// [`worker`] sharing `shared` with a detached path and client.
+fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey>) {
     let dir = tmp.path().join("state");
     let (forget, forgotten) = mpsc::sync_channel(FEEDBACK_MAX);
     let worker = Worker {
         store: Store::open(&dir).unwrap(),
         _claim: Claim::take(&dir).unwrap(),
         forget,
-        shared: Arc::default(),
+        shared,
         failing: false,
     };
     (worker, forgotten)
@@ -297,6 +307,7 @@ fn the_worker_forgets_failed_updates_and_ignores_stale_ones() {
         alert: alert.clone(),
         cited: Vec::new(),
         then: Some(update(key, 3)),
+        bytes: 0,
     });
     assert!(!worker.failing, "a success ends the failing state");
     assert_eq!(worker.shared.stored.load(Ordering::Relaxed), 1);
@@ -327,6 +338,7 @@ fn a_failed_write_with_a_queued_update_stores_nothing_and_later_writes_land() {
         alert,
         cited: vec![stray],
         then: Some(update(key, 2)),
+        bytes: 0,
     });
     worker.run(Request::Update(update(key, 3)));
     assert_eq!(worker.shared.store_failed.load(Ordering::Relaxed), 1);
@@ -341,6 +353,7 @@ fn a_failed_write_with_a_queued_update_stores_nothing_and_later_writes_land() {
         alert: next,
         cited: Vec::new(),
         then: None,
+        bytes: 0,
     });
     assert!(worker.store.get_alert(next_key).unwrap().is_some());
     assert!(!worker.failing);
@@ -411,17 +424,120 @@ fn writes_and_reads_are_capped_apart_and_the_stop_request_always_fits() {
     );
     assert_eq!(receiver.try_iter().count(), CHANNEL_CAPACITY);
     // The queued requests went with the channel's contents: every
-    // pending answer is now `Stopped`, and the places stay taken until
-    // the pending answers are dropped.
+    // pending answer is now `Stopped`.
     for p in &pending {
         assert!(matches!(p.try_take(), Some(Err(Refused::Stopped))));
     }
-    assert_eq!(
-        client.request(ClientRequest::Get(key(0))).err(),
-        Some(Refused::Busy)
-    );
     drop(pending);
-    assert_eq!(client.shared.reads_in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(client.shared.reads_held.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn dropped_pending_reads_keep_their_channel_place_until_taken() {
+    let tmp = TempDir::new("dropped-reads");
+    let (mut path, client, receiver, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    // A client that disconnects at once, again and again, while the
+    // `alerts` thread is paused (nothing takes from the channel).
+    for _ in 0..READS_MAX {
+        drop(client.request(ClientRequest::Get(key(0))).unwrap());
+    }
+    assert_eq!(client.shared.reads_held.load(Ordering::Acquire), 0);
+    assert_eq!(
+        client.shared.reads_queued.load(Ordering::Acquire),
+        READS_MAX
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            client.request(ClientRequest::Get(key(0))).err(),
+            Some(Refused::Busy),
+            "the queued reads still hold the read room"
+        );
+    }
+    // Writes and the stop request still have all their room.
+    let flags = HealthFlags::default();
+    let mut stamper = stamper();
+    let windows = u64::try_from(WRITES_MAX).unwrap();
+    for n in 0..windows {
+        flags.raise(AgentAlert::QueueLoss);
+        path.poll_health(&flags, at(n * 700), |e| stamper.stamp(e));
+    }
+    assert_eq!(counter(&stats, "alerts.store_refused"), 0);
+    assert!(path.requests.try_send(Request::Stop).is_ok());
+
+    // The thread takes the first read: its room is free again.
+    worker.run(receiver.try_recv().unwrap());
+    assert_eq!(
+        client.shared.reads_queued.load(Ordering::Acquire),
+        READS_MAX - 1
+    );
+    let late = client.request(ClientRequest::Get(key(0))).unwrap();
+    for request in receiver.try_iter() {
+        worker.run(request);
+    }
+    assert!(matches!(
+        late.try_take(),
+        Some(Ok(ClientAnswer::Get(Ok(None))))
+    ));
+    assert_eq!(client.shared.reads_queued.load(Ordering::Acquire), 0);
+    assert_eq!(client.shared.writes_queued.load(Ordering::Acquire), 0);
+    assert_eq!(client.shared.write_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(counter(&stats, "alerts.stored"), windows);
+    drop(late);
+    assert_eq!(client.shared.reads_held.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn writes_are_bounded_by_their_bytes_and_give_them_back() {
+    let tmp = TempDir::new("write-bytes");
+    let (mut path, _client, receiver, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let cost = write_cost(
+        &build_agent_alert(AgentAlert::QueueLoss, mono(0), wall(0)),
+        &[],
+    );
+    assert!(cost > size_of::<Event>());
+    path.write_bytes_max = cost + cost / 2;
+    let flags = HealthFlags::default();
+    let mut ids = stamper();
+    let mut loss = |path: &mut AlertPath, secs: u64| {
+        flags.raise(AgentAlert::QueueLoss);
+        path.poll_health(&flags, at(secs), |e| ids.stamp(e));
+    };
+    loss(&mut path, 0);
+    assert_eq!(path.shared.write_bytes.load(Ordering::Acquire), cost);
+    loss(&mut path, 700); // a second alert does not fit
+    assert_eq!(counter(&stats, "alerts.store_refused"), 1);
+    assert_eq!(path.shared.write_bytes.load(Ordering::Acquire), cost);
+    worker.run(receiver.try_recv().unwrap());
+    assert_eq!(path.shared.write_bytes.load(Ordering::Acquire), 0);
+    loss(&mut path, 1400); // fits again
+    assert_eq!(counter(&stats, "alerts.store_refused"), 1);
+    worker.run(receiver.try_recv().unwrap());
+    assert_eq!(counter(&stats, "alerts.stored"), 2);
+    assert_eq!(path.shared.write_bytes.load(Ordering::Acquire), 0);
+
+    // An alert with cited events costs them too; saturating, never over.
+    let cited = health_event(&mut stamper(), 1);
+    let alert = build_agent_alert(AgentAlert::QueueLoss, mono(0), wall(0));
+    assert!(write_cost(&alert, &[cited]) > cost);
+    assert!(!acquire(
+        &path.shared.write_bytes,
+        usize::MAX,
+        usize::MAX - 1
+    ));
+    assert!(acquire(&path.shared.write_bytes, 1, 1));
+    assert!(!acquire(&path.shared.write_bytes, usize::MAX, usize::MAX));
+    release(&path.shared.write_bytes, 5);
+    assert_eq!(path.shared.write_bytes.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn the_alerts_thread_keeps_its_reserve_of_the_shutdown_deadline() {
+    let deadline = Instant::now() + WAIT;
+    let others = others_deadline(deadline);
+    assert_eq!(others + SHUTDOWN_RESERVE, deadline);
+    assert!(SHUTDOWN_RESERVE < crate::pipeline::SHUTDOWN_DEADLINE);
 }
 
 #[test]
@@ -486,6 +602,7 @@ fn a_saturated_shutdown_stores_every_queued_write_and_ends() {
                     alert: health_event(&mut stamper, secs),
                     cited: Vec::new(),
                     then: None,
+                    bytes: 0,
                 })
                 .is_ok()
         );

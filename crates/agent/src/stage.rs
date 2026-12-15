@@ -28,8 +28,10 @@
 //! raised health flag ([`Taken::Wake`]), the stage calls
 //! [`Consumer::health`] with the queue's [`HealthFlags`] and the
 //! stamper, so health alerts get ids from the same counter and are raised
-//! also while no event arrives. The thread still only waits on the
-//! queue's condition variable.
+//! also while no event arrives. When a set flag is gated,
+//! [`Consumer::health`] says how long until its gate opens and the next
+//! wait on the queue's condition variable lasts at most that long; with
+//! no gated flag the wait has no timeout, so an idle stage stays asleep.
 //!
 //! # Composition
 //!
@@ -55,7 +57,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use antimalware_common::{Counter, Event, EventStamper, Ident};
 
@@ -70,9 +72,12 @@ pub trait Consumer: Send {
     fn consume(&mut self, event: Event);
 
     /// Raises the health alerts set in `flags`, stamping them with
-    /// `stamper` (module docs). Same rule: never block. The default does
-    /// nothing.
-    fn health(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) {}
+    /// `stamper` (module docs). Returns how long until a set but gated
+    /// flag can be raised, or `None`. Same rule: never block. The default
+    /// does nothing.
+    fn health(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) -> Option<Duration> {
+        None
+    }
 }
 
 impl<F: FnMut(Event) + Send> Consumer for F {
@@ -127,8 +132,8 @@ impl<C: Consumer> Consumer for Observed<C> {
         self.consumer.consume(event);
     }
 
-    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
-        self.consumer.health(flags, stamper);
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.consumer.health(flags, stamper)
     }
 }
 
@@ -201,7 +206,8 @@ impl ConsumerStage {
             .spawn(move || {
                 let _ended = ended_tx;
                 let run = panic::catch_unwind(AssertUnwindSafe(|| {
-                    while let Some(taken) = queue.take() {
+                    let mut retry = None;
+                    while let Some(taken) = queue.take(retry) {
                         if let Taken::Event(_, event) = taken {
                             match stamper.stamp(event) {
                                 Some(event) => consumer.consume(event),
@@ -215,7 +221,9 @@ impl ConsumerStage {
                                 }
                             }
                         }
-                        consumer.health(queue.health_flags(), &mut stamper);
+                        retry = consumer
+                            .health(queue.health_flags(), &mut stamper)
+                            .and_then(|wait| Instant::now().checked_add(wait));
                     }
                 }));
                 queue.consumer().end();
