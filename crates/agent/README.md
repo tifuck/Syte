@@ -196,8 +196,9 @@ built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in
 `tests/integration/systemd-unit.sh` (disposable VMs). The crate's own dev-dependency enables its
-`test-hooks` feature for them: `ANTIMALWARE_TEST_SENSOR` (`tick` or
-`flood`) adds a mock sensor and `ANTIMALWARE_TEST_CONTROL`
+`test-hooks` feature for them: `ANTIMALWARE_TEST_SENSOR` (`tick`,
+`flood`, or `burst`: a counted burst on each write of the trigger file
+`ANTIMALWARE_TEST_BURST`) adds a mock sensor and `ANTIMALWARE_TEST_CONTROL`
 (`request=,idle=,write=,too_slow=` in milliseconds) shortens the control
 timeouts. Release builds and builds without the feature have neither.
 

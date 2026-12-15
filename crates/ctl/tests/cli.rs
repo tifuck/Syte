@@ -15,7 +15,7 @@ use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::{
     Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AlertItem, AlertState, AuditAction,
-    Category, Confidence, Cursor, Decoded, Event, EventId, EventKey, EventKind, EventPayload,
-    Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION,
-    Severity, Status, TitleText, User, WallTime,
+    Category, Confidence, Cursor, Decoded, EndReason, Event, EventId, EventKey, EventKind,
+    EventPayload, Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine,
+    SCHEMA_VERSION, Severity, Status, TitleText, User, WallTime,
 };
 use rustix::process::{Pid, Signal};
 use support::{WAIT, exited_within, finish, join_within, lines_of, next_line, output};
@@ -2865,55 +2865,295 @@ fn an_explicit_too_slow_end_is_final_and_a_bare_close_is_retried() {
         assert_eq!(requests, expected[..connections], "{label}");
     }
 }
+/// The length of the path of every `burst` event (`test_hooks::BURST_PATH_BYTES`
+/// in the agent).
+const BURST_PATH_BYTES: usize = 3072;
 
-/// A tail whose reader never reads (stdout a full pipe) never stalls the
-/// agent: it drops what this client cannot take and ends the stream with
-/// `too_slow`. Short server deadlines (test hooks: `too_slow`, `write`)
-/// make it close the connection and give the slot back while `ctl` is
-/// still frozen, without waiting for the default write timeout. Whether
-/// the `end` line still fit into the socket before the close depends on
-/// timing, so `ctl` (without `--reconnect`) then exits 7 (the explicit
-/// `too_slow`) or 5 (closed without an `end`), and never hangs; what
-/// `--reconnect` does with each is tested against fake agents above.
+/// The path of `burst` event `n` (`test_hooks::burst_path` in the agent).
+fn burst_path(n: u64) -> String {
+    let head = format!("/tmp/burst-{n:010}-");
+    let pad = BURST_PATH_BYTES.saturating_sub(head.len());
+    format!("{head}{}", "x".repeat(pad))
+}
+
+/// Asks the `burst` mock sensor for exactly `count` events: written aside,
+/// then renamed into place, so the sensor never reads half a count.
+fn burst(trigger: &Path, count: u64) {
+    let staged = trigger.with_extension("staged");
+    fs::write(&staged, count.to_string()).unwrap();
+    fs::rename(&staged, trigger).unwrap();
+}
+
+/// The number of a `burst` event (its monotonic time), checked against
+/// its path.
+fn burst_n(event: &Event) -> u64 {
+    let n = event.ts_mono_ns.as_nanos();
+    match &event.payload {
+        EventPayload::FileCreate(file) => assert!(
+            file.path.as_bytes() == burst_path(n).as_bytes(),
+            "event {n}: not the path of burst event {n}"
+        ),
+        other => panic!("not a burst event: {other:?}"),
+    }
+    n
+}
+
+/// The per-subscriber buffer of the frozen-client test: the smallest
+/// `control.client_buffer_bytes` the configuration accepts.
+const CLIENT_BUFFER: u64 = 1 << 20;
+
+/// The size of a burst that no frozen subscriber can hold, whatever the
+/// timing: more bytes than its buffer (`CLIENT_BUFFER`), the agent's write
+/// buffer of a subscription (one line, bounded here by 64 KiB) and what
+/// the kernel takes into the socket (below twice its send buffer,
+/// `net.core.wmem_default` for a unix socket; the agent does not change
+/// it). Every line is longer than `BURST_PATH_BYTES`. 502 events (about
+/// 1.6 MB) with the usual 208 KiB default; refused above 4 MiB, where it
+/// would reach 3094, under the sensor's `BURST_MAX` of 4096.
+fn overflowing_burst() -> u64 {
+    let wmem: u64 = fs::read_to_string("/proc/sys/net/core/wmem_default")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wmem <= 4 << 20,
+        "net.core.wmem_default is {wmem}: a burst that overflows that socket buffer would \
+         not be small"
+    );
+    let held = CLIENT_BUFFER + (64 << 10) + 2 * wmem;
+    held / BURST_PATH_BYTES as u64 + 1
+}
+
+/// What a frozen raw subscriber received of a burst of `count` events
+/// starting at number `first`, read to the end after the agent dropped it.
+struct FrozenStream {
+    received: u64,
+    /// The sum of its `lost` lines.
+    announced: u64,
+    /// It ended with `end` `too_slow` rather than a bare close.
+    ended: bool,
+    last_id: u64,
+}
+
+/// Reads `reader` to its end and checks every line strictly: only lines of
+/// request `id`; events in order, each gap announced exactly by the
+/// `lost` lines before it; an `end` only with reason `too_slow` and only
+/// as the very last bytes; without it, at most a cut line at the end
+/// (the agent closed in the middle of a write).
+fn frozen_stream(reader: &mut impl Read, id: u64, first: u64, count: u64) -> FrozenStream {
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).unwrap();
+    let mut seen = FrozenStream {
+        received: 0,
+        announced: 0,
+        ended: false,
+        last_id: 0,
+    };
+    let mut next = first;
+    let mut pending = 0;
+    let mut rest = &all[..];
+    while let Some(at) = rest.iter().position(|&b| b == b'\n') {
+        let (line, after) = rest.split_at(at + 1);
+        rest = after;
+        assert!(!seen.ended, "a line after the end: {}", text(line));
+        let message = match ResponseLine::decode(&line[..at]) {
+            Ok(Decoded::Message(message)) => message,
+            other => panic!("{other:?}: {}", text(line)),
+        };
+        assert_eq!(message.id.map(|i| i.get()), Some(id), "{}", text(line));
+        match message.response {
+            Response::Event(event) => {
+                let n = burst_n(&event);
+                assert_eq!(n, next + pending, "gaps are announced exactly");
+                seen.received += 1;
+                seen.last_id = event.event_id.get();
+                next = n + 1;
+                pending = 0;
+            }
+            Response::Lost(lost) => {
+                assert!(lost.count > 0);
+                pending += lost.count;
+                seen.announced += lost.count;
+            }
+            Response::End(end) => {
+                assert_eq!(end.reason, EndReason::TooSlow);
+                seen.ended = true;
+            }
+            other => panic!("not a stream line: {other:?}"),
+        }
+    }
+    assert!(
+        rest.is_empty() || !seen.ended,
+        "bytes after the end: {}",
+        text(rest)
+    );
+    assert!(seen.received > 0, "no event before the overflow");
+    assert!(next + pending <= first + count, "more than the burst");
+    seen
+}
+
+/// Frozen clients never stall the agent, and their slots come back. A
+/// raw subscriber that never reads and a `ctl events tail` stopped with
+/// SIGSTOP (no pipe fill involved) are attached before an explicitly
+/// triggered, finite burst ([`overflowing_burst`]) that neither can hold.
+/// While both are still subscribed, every burst event passes the queue
+/// and the tap, each frozen subscriber loses some, and status requests
+/// are answered. Then both are dropped as `too_slow` (short server
+/// deadlines through the test hooks) and every slot and buffered byte is
+/// given back while they are still frozen. Read afterwards, the raw
+/// stream is checked line by line; whether its `end` fit into the socket
+/// before the close depends on whether the kernel buffer was full, so
+/// both outcomes are accepted, each strictly. `ctl` (without
+/// `--reconnect`) exits 7 for the explicit end and 5 for a bare close,
+/// never retrying. A new subscriber then receives a second, small burst
+/// complete and fresh.
 #[test]
 fn a_frozen_tail_never_stalls_the_agent_and_gives_its_slot_back() {
     let tmp = TempDir::new("frozen");
+    let trigger = tmp.0.join("burst");
+    let config = tmp.config_with(&format!("client_buffer_bytes = {CLIENT_BUFFER}\n"));
     let _agent = Agent::start_with(
-        &tmp.config(),
-        Some("flood"),
-        &[("ANTIMALWARE_TEST_CONTROL", "too_slow=300,write=300")],
+        &config,
+        Some("burst"),
+        &[
+            ("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap()),
+            ("ANTIMALWARE_TEST_CONTROL", "too_slow=2000,write=300"),
+        ],
     );
     let socket = tmp.socket();
-    let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--json"]);
-    // stdout is not read: ctl blocks on the full pipe.
-    status_until(&socket, "a lost event and a too_slow end", |s| {
-        counter(s, "control.events.lost") > 0 && counter(s, "control.subscribers.too_slow") > 0
-    });
-    let before = counter(&status_of(&socket), "queue.consumed");
-    status_until(&socket, "the pipeline going on", |s| {
-        counter(s, "queue.consumed") > before
-    });
-    // Only this status connection is left: the frozen one is closed.
-    status_until(&socket, "the slot given back while ctl is frozen", |s| {
-        counter(s, "control.subscribers") == 0 && counter(s, "control.clients") == 1
-    });
+    let count = overflowing_burst();
+
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    (&stream)
+        .write_all(b"{\"v\":1,\"id\":\"5\",\"type\":\"events.tail\",\"body\":{}}\n")
+        .unwrap();
+    let mut raw = BufReader::new(stream);
+    let mut ack = String::new();
+    raw.read_line(&mut ack).unwrap();
     assert!(
-        child.try_wait().unwrap().is_none(),
-        "ctl is still blocked on its stdout"
+        matches!(
+            ResponseLine::decode(ack.trim_end().as_bytes()),
+            Ok(Decoded::Message(ResponseLine {
+                response: Response::Subscribed(_),
+                ..
+            }))
+        ),
+        "{ack}"
     );
+    let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--json"]);
+    status_until(&socket, "two subscribers", |s| {
+        counter(s, "control.subscribers") == 2
+    });
+    let pid = Pid::from_child(&child);
+    rustix::process::kill_process(pid, Signal::STOP).unwrap();
+    wait_state(child.id(), |s| s == 'T');
+
+    let base = status_of(&socket);
+    let at = |name: &str| counter(&base, name);
+    burst(&trigger, count);
+    let held = status_until(
+        &socket,
+        "the whole burst through, both still subscribed",
+        |s| {
+            counter(s, "queue.consumed") == at("queue.consumed") + count
+                && counter(s, "control.events.encoded") == at("control.events.encoded") + count
+                && counter(s, "control.events.lost") >= at("control.events.lost") + 2
+                && counter(s, "control.subscribers") == 2
+        },
+    );
+    assert_eq!(
+        counter(&held, "queue.accepted"),
+        at("queue.accepted") + count
+    );
+    for name in [
+        "queue.refused",
+        "queue.evicted",
+        "control.subscribers.too_slow",
+    ] {
+        assert_eq!(counter(&held, name), at(name), "{name}");
+    }
+    assert!(counter(&held, "control.buffered_high_water") <= 2 * CLIENT_BUFFER);
+
+    let freed = status_until(&socket, "both dropped too_slow, every slot back", |s| {
+        counter(s, "control.subscribers.too_slow") == at("control.subscribers.too_slow") + 2
+            && counter(s, "control.subscribers") == 0
+            && counter(s, "control.clients") == 1
+    });
+    assert_eq!(counter(&freed, "control.buffered_bytes"), 0);
+    let lost = counter(&freed, "control.events.lost") - at("control.events.lost");
+    assert_eq!(proc_state(child.id()), 'T', "ctl is still frozen");
+
+    let seen = frozen_stream(&mut raw, 5, 0, count);
+    rustix::process::kill_process(pid, Signal::CONT).unwrap();
     child.stdout = Some(stdout);
     let out = finish(child, "a frozen ctl events tail");
     let err = text(&out.stderr);
     match out.status.code() {
-        Some(7) => assert!(err.contains("this client read too slowly"), "{err}"),
-        Some(5) => assert!(
-            err.contains("closed the stream without ending it")
-                || err.contains("closed the connection in the middle of a line"),
-            "{err}"
-        ),
+        Some(7) => {
+            assert!(
+                err.contains("the agent ended the stream: this client read too slowly"),
+                "{err}"
+            );
+            assert!(!err.contains("without ending it"), "{err}");
+        }
+        Some(5) => {
+            assert!(
+                err.contains("the agent closed the stream without ending it")
+                    || err.contains("the agent closed the connection in the middle of a line"),
+                "{err}"
+            );
+            assert!(!err.contains("ended the stream"), "{err}");
+        }
         other => panic!("exit {other:?}: {err}"),
     }
     assert!(!err.contains("reconnecting"), "{err}");
+    let dropped: u64 = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("antimalware-ctl: the agent dropped "))
+        .map(|l| l.split(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum();
+    let mut printed = 0;
+    let mut next = 0;
+    let mut last_id = seen.last_id;
+    for line in text(&out.stdout).lines() {
+        let event = event_line(line);
+        let n = burst_n(&event);
+        assert!(n >= next, "ctl printed {n} after {}", next - 1);
+        printed += 1;
+        next = n + 1;
+        last_id = last_id.max(event.event_id.get());
+    }
+    assert!(printed > 0, "ctl printed no event: {err}");
+    assert!(next - printed <= dropped, "every gap announced: {err}");
+    assert!(printed + dropped <= count, "{err}");
+    // Each burst event was buffered or dropped once per frozen subscriber.
+    assert!(lost >= seen.announced + dropped);
+    assert!(lost + seen.received + printed <= 2 * count);
+
+    let (mut fresh, out, _err) = spawn_ctl_lines(&socket, &["events", "tail", "--json"]);
+    status_until(&socket, "a new subscriber", |s| {
+        counter(s, "control.subscribers") == 1
+    });
+    burst(&trigger, 8);
+    for i in 0..8 {
+        let event = event_line(&next_line(&out, "an event of the second burst"));
+        assert_eq!(burst_n(&event), count + i);
+        assert!(event.event_id.get() > last_id, "fresh");
+        last_id = event.event_id.get();
+    }
+    let after = status_of(&socket);
+    assert_eq!(
+        counter(&after, "control.events.lost"),
+        counter(&freed, "control.events.lost")
+    );
+    assert_eq!(
+        counter(&after, "control.subscribers.too_slow"),
+        counter(&freed, "control.subscribers.too_slow")
+    );
+    let _ = fresh.kill();
+    let _ = fresh.wait();
 }
 
 /// Streams whose clients vanish (killed while subscribed, more of them
