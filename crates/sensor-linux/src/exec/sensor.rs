@@ -44,8 +44,8 @@ use antimalware_common::{
     EventKind, Ident, MessageText, ParseError, ProcessKey, Sensor, SensorContext, SensorError,
     WallTime,
 };
-use aya::Ebpf;
 use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
+use aya::Ebpf;
 use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::TracePoint;
 use aya::programs::trace_point::TracePointLinkId;

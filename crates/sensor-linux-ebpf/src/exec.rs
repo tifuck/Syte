@@ -646,7 +646,10 @@ mod tests {
         let mut cut = v1_record(b"/bin/x");
         cut.pop();
         assert_eq!(earlier_version(&cut), None);
-        assert_eq!(earlier_version(&encode(&full(), b"/x\xff", b"a\0bc\0")), None);
+        assert_eq!(
+            earlier_version(&encode(&full(), b"/x\xff", b"a\0bc\0")),
+            None
+        );
         assert_eq!(earlier_version(&[7; 300]), None);
         assert_eq!(earlier_version(&[1, 0, 0]), None);
     }
