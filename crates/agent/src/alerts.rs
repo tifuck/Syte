@@ -132,6 +132,35 @@
 //!   stored. A later change to the entries (`ctl allowlist`, P5.1.5)
 //!   runs on this thread and rebuilds the set the same way.
 //!
+//! # Incidents (P1.6.5)
+//!
+//! The `alerts` thread also owns the engine's [`Incidents`] tracker and
+//! writes its changes (INCIDENTS.md sections 3 and 6), so grouping never
+//! touches the consumer or the control thread:
+//!
+//! - [`AlertService::start`] closes every incident the store still has
+//!   open with reason `restart` ([`Store::close_open_incidents`]) before
+//!   the thread takes its first request: the tracker starts empty, so
+//!   nothing could join them. A failure is counted
+//!   (`alerts.incidents_restart_failed`) and logged; alerts are stored
+//!   all the same.
+//! - Only a committed write reaches the tracker: [`Incidents::raised`]
+//!   after `store_alert` succeeded, [`Incidents::repeated`] after an
+//!   update changed the stored alert, also the update `bind` returned,
+//!   which runs right after its alert. Each change it returns is written
+//!   at once with [`Store::record_incident`], after the alert change was
+//!   published. A failed or refused write, a stale update, a suppressed or
+//!   merged match and a health alert reach no incident.
+//! - While an incident is open the thread wakes every [`INCIDENT_CHECK`]
+//!   and calls [`Incidents::expire`] on the health clock, so a quiet
+//!   incident closes (`idle`, `span`) without a later alert, whether the
+//!   thread is idle or busy; with none open it waits only for requests.
+//! - A failed incident write is counted (`alerts.incidents_record_failed`)
+//!   and logged once until one succeeds; the next change of that incident
+//!   carries its whole state. The tracker's [`IncidentCounters`] and the
+//!   open incidents are reported as `alerts.incidents_*`. The tracker
+//!   bounds its own state (INCIDENTS.md section 5).
+//!
 //! # Shutdown
 //!
 //! [`AlertService::shutdown`] runs after the pipeline and the control
@@ -160,9 +189,10 @@ use antimalware_common::{
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
+use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
 use antimalware_store::{
-    AlertAuditRecord, AlertChangeQuery, ChangeSeq, ListedAlert, Store, StoredAlert,
-    StoredAllowlistEntry,
+    AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose, IncidentRecord, ListedAlert,
+    Store, StoredAlert, StoredAllowlistEntry,
 };
 
 use crate::control::server::alert_item;
@@ -216,6 +246,10 @@ const EXPIRY_CHECK_MAX: Duration = Duration::from_secs(3600);
 
 /// The wait before a failed allowlist refresh runs again.
 const ALLOWLIST_RETRY: Duration = Duration::from_secs(60);
+
+/// How often the `alerts` thread closes expired incidents while one is
+/// open (module docs, incidents).
+pub const INCIDENT_CHECK: Duration = Duration::from_secs(60);
 
 /// The request channel: writes, client requests and the stop request.
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
@@ -512,6 +546,16 @@ struct Shared {
     allowlist_load_failed: AtomicU64,
     allowlist_expired: AtomicU64,
     allowlist_expire_failed: AtomicU64,
+    /// The tracker's counters and open incidents, as of its last change.
+    incidents_opened: AtomicU64,
+    incidents_joined: AtomicU64,
+    incidents_closed: AtomicU64,
+    incidents_overflow: AtomicU64,
+    incidents_open: AtomicU64,
+    incidents_recorded: AtomicU64,
+    incidents_record_failed: AtomicU64,
+    incidents_restart_closed: AtomicU64,
+    incidents_restart_failed: AtomicU64,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -943,6 +987,24 @@ impl AlertStats {
                 "alerts.allowlist_expire_failed",
                 load(&s.allowlist_expire_failed),
             ),
+            ("alerts.incidents_opened", load(&s.incidents_opened)),
+            ("alerts.incidents_joined", load(&s.incidents_joined)),
+            ("alerts.incidents_closed", load(&s.incidents_closed)),
+            ("alerts.incidents_overflow", load(&s.incidents_overflow)),
+            ("alerts.incidents_open", load(&s.incidents_open)),
+            ("alerts.incidents_recorded", load(&s.incidents_recorded)),
+            (
+                "alerts.incidents_record_failed",
+                load(&s.incidents_record_failed),
+            ),
+            (
+                "alerts.incidents_restart_closed",
+                load(&s.incidents_restart_closed),
+            ),
+            (
+                "alerts.incidents_restart_failed",
+                load(&s.incidents_restart_failed),
+            ),
             ("alerts.failed", u64::from(self.failed())),
         ]
         .into_iter()
@@ -989,6 +1051,18 @@ struct Worker {
     /// When to run [`Worker::refresh_allowlist`] next; `None` waits only
     /// for requests.
     refresh_at: Option<Instant>,
+    /// The incident tracker, fed only after committed writes.
+    incidents: Incidents,
+    /// Whether the last incident write failed (logging only).
+    incidents_failing: bool,
+    /// When to run [`Worker::expire_incidents`] next; `None` while no
+    /// incident is open.
+    incidents_at: Option<Instant>,
+    /// [`INCIDENT_CHECK`]; shorter in tests.
+    incident_check: Duration,
+    /// The clock of [`Incidents::expire`]: [`health_clock`]; another in
+    /// tests.
+    clock: fn() -> (MonoTime, WallTime),
 }
 
 impl Worker {
@@ -1025,6 +1099,8 @@ impl Worker {
                 bump(&self.shared.stored);
                 self.succeeded();
                 self.publish(key);
+                let changes = self.incidents.raised(alert);
+                self.group(changes);
                 if let Some(update) = then {
                     self.update(update);
                 }
@@ -1045,6 +1121,8 @@ impl Worker {
                 bump(&self.shared.updated);
                 self.succeeded();
                 self.publish(update.alert);
+                let changes = self.incidents.repeated(&update);
+                self.group(changes);
             }
             Ok(None) => bump(&self.shared.update_stale),
             Err(e) => {
@@ -1275,6 +1353,81 @@ impl Worker {
         }
     }
 
+    /// Closes the incidents the store still has open: the tracker starts
+    /// empty, so nothing can join them (module docs, incidents).
+    fn recover_incidents(&mut self, now: WallTime) {
+        match self.store.close_open_incidents(now) {
+            Ok(closed) => {
+                let n = u64::try_from(closed).unwrap_or(u64::MAX);
+                self.shared
+                    .incidents_restart_closed
+                    .fetch_add(n, Ordering::Relaxed);
+                if closed > 0 {
+                    log::info!("incidents: {closed} left open by the last run closed");
+                }
+            }
+            Err(e) => {
+                bump(&self.shared.incidents_restart_failed);
+                log::error!("incidents: closing those left open failed: {e}; they stay open");
+            }
+        }
+    }
+
+    /// Closes the incidents expired at the clock's time and writes the
+    /// changes.
+    fn expire_incidents(&mut self) {
+        let (mono, wall) = (self.clock)();
+        let changes = self.incidents.expire(mono, wall);
+        self.incidents_at = None;
+        self.group(changes);
+    }
+
+    /// Writes the tracker's changes in order, reports its counters and
+    /// plans the next expiry run.
+    fn group(&mut self, changes: Vec<IncidentChange>) {
+        for change in &changes {
+            let record = incident_record(&change.incident);
+            match self.store.record_incident(&record, change.alert) {
+                Ok(_) => {
+                    bump(&self.shared.incidents_recorded);
+                    if self.incidents_failing {
+                        log::info!("incidents: writes succeed again");
+                        self.incidents_failing = false;
+                    }
+                }
+                Err(e) => {
+                    bump(&self.shared.incidents_record_failed);
+                    if !self.incidents_failing {
+                        log::error!(
+                            "incidents: recording incident {} failed: {e}; \
+                             further failures are counted until a write succeeds",
+                            record.id
+                        );
+                        self.incidents_failing = true;
+                    }
+                }
+            }
+        }
+        let IncidentCounters {
+            opened,
+            joined,
+            closed,
+            overflow,
+        } = self.incidents.counters();
+        let s = &self.shared;
+        s.incidents_opened.store(opened, Ordering::Relaxed);
+        s.incidents_joined.store(joined, Ordering::Relaxed);
+        s.incidents_closed.store(closed, Ordering::Relaxed);
+        s.incidents_overflow.store(overflow, Ordering::Relaxed);
+        let open = u64::try_from(self.incidents.len()).unwrap_or(u64::MAX);
+        s.incidents_open.store(open, Ordering::Relaxed);
+        if self.incidents.is_empty() {
+            self.incidents_at = None;
+        } else if self.incidents_at.is_none() {
+            self.incidents_at = Some(Instant::now() + self.incident_check);
+        }
+    }
+
     fn failed(&mut self, what: &str, key: EventKey, error: &antimalware_store::Error) {
         if !self.failing {
             log::error!(
@@ -1296,6 +1449,22 @@ impl Worker {
     }
 }
 
+/// The store's form of a tracker incident.
+fn incident_record(incident: &Incident) -> IncidentRecord {
+    IncidentRecord {
+        id: incident.id.get(),
+        severity: incident.severity,
+        first_seen: incident.first_seen,
+        last_seen: incident.last_seen,
+        root: incident.root,
+        session: incident.session,
+        closed: incident.closed.map(|closed| IncidentClose {
+            at: closed.at,
+            reason: closed.reason.as_str().to_owned(),
+        }),
+    }
+}
+
 /// A stored row as the engine validates it.
 fn parse_entry(row: &StoredAllowlistEntry) -> Result<Entry, EntryError> {
     Entry::parse(
@@ -1309,13 +1478,20 @@ fn parse_entry(row: &StoredAllowlistEntry) -> Result<Entry, EntryError> {
 
 /// The `alerts` thread's loop: until stopped or every sender is gone, then
 /// at most one channel's worth of what is still queued. Allowlist
-/// refreshes run when due, between requests.
+/// refreshes and incident expiry run when due, between requests.
 fn serve(mut worker: Worker, requests: Receiver<Request>) {
     loop {
         if worker.refresh_at.is_some_and(|at| at <= Instant::now()) {
             worker.refresh_allowlist(health_clock().1);
         }
-        let request = match worker.refresh_at {
+        if worker.incidents_at.is_some_and(|at| at <= Instant::now()) {
+            worker.expire_incidents();
+        }
+        let wake = [worker.refresh_at, worker.incidents_at]
+            .into_iter()
+            .flatten()
+            .min();
+        let request = match wake {
             Some(at) => match requests.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(request) => request,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -1356,7 +1532,7 @@ impl fmt::Debug for AlertService {
 
 impl AlertService {
     /// Opens the store in the state directory `dir`, builds the allowlist
-    /// set from it and starts the `alerts` thread as its only owner.
+    /// set from it, closes the incidents left open and starts the `alerts` thread as its only owner.
     /// Returns the service and the consumer's [`AlertPath`]. Refuses a
     /// directory this process already owns (module docs).
     pub fn start(dir: &Path) -> Result<(Self, AlertPath), StartError> {
@@ -1374,8 +1550,14 @@ impl AlertService {
             feed: None,
             next_expiry: None,
             refresh_at: None,
+            incidents: Incidents::new(),
+            incidents_failing: false,
+            incidents_at: None,
+            incident_check: INCIDENT_CHECK,
+            clock: health_clock,
         };
         worker.refresh_allowlist(health_clock().1);
+        worker.recover_incidents(health_clock().1);
         let on_panic = Arc::clone(&shared);
         let (ended_tx, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()

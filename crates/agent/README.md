@@ -31,7 +31,11 @@ rows when they are due and hands each new set to the consumer without
 blocking it (P1.6.5, `alerts` module docs, ALLOWLISTS.md section 9);
 `ctl status` shows `alerts.allowlist_entries`, `alerts.allowlist_invalid`,
 `alerts.allowlist_expired`, `alerts.allowlist_load_failed`,
-`alerts.allowlist_expire_failed` and `alerts.suppressed`.
+`alerts.allowlist_expire_failed` and `alerts.suppressed`. It groups
+stored alerts and their repeats into incidents, writes each change,
+closes quiet incidents on a timer while one is open and, at start, those
+a previous run left open (P1.6.5, INCIDENTS.md section 6); `ctl status`
+shows them as `alerts.incidents_*`.
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
 `alerts.store_available` 0 in `ctl status` and the alert requests
@@ -204,7 +208,8 @@ clean stop and a restart, and listed, shown and acknowledged over the
 socket, and followed by `alerts.tail` across its live boundary, through
 abrupt client disconnects and a shutdown while attached; stored
 allowlist entries loaded at start, an invalid row counted, an entry
-expired while the agent runs) run the
+expired while the agent runs; an incident left open closed once at the
+next start) run the
 built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in

@@ -3,8 +3,8 @@
 //! `status`, asked only after the health event, so the agent starts with
 //! no client), once, and stay across a stop and a restart. The store is
 //! opened only while no agent runs, so it never has a second owner.
-//! Stored allowlist entries load at start and expire while the agent runs
-//! (P1.6.5).
+//! Stored allowlist entries load at start and expire while the agent runs,
+//! and incidents left open by a run are closed at the next start (P1.6.5).
 //! Unprivileged; every wait ends after `support::WAIT`.
 #![cfg(test)]
 
@@ -22,7 +22,9 @@ use antimalware_common::{
     AlertItem, AuditAction, Category, Cursor, Decoded, EndReason, ErrorCode, EventId, EventKey,
     NameText, Response, ResponseLine, Severity, Status, User, UserId, WallTime,
 };
-use antimalware_store::{AlertQuery, NewAllowlistEntry, Store, StoredAlert};
+use antimalware_store::{
+    AlertQuery, IncidentRecord, NewAllowlistEntry, RESTART_REASON, Store, StoredAlert,
+};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, poll, put, write_pack};
 
@@ -521,6 +523,68 @@ fn stored_allowlist_entries_load_at_start_and_expire_while_the_agent_runs() {
         .unwrap();
     let ids: Vec<u64> = rows.iter().map(|row| row.id.get()).collect();
     assert_eq!(ids, [1, 2], "only the expired entry is removed");
+}
+
+#[test]
+fn incidents_left_open_are_closed_once_when_the_agent_starts_again() {
+    let tmp = TempDir::new("alerts-incidents");
+    let config = tmp.config("", 0o600);
+    put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
+    let agent = start(&config);
+    let running = wait_stored(&tmp.socket(), 1);
+    // A health alert opens no incident.
+    assert_eq!(counter(&running, "alerts.incidents_opened"), Some(0));
+    assert_eq!(
+        counter(&running, "alerts.incidents_restart_closed"),
+        Some(0)
+    );
+    stop(agent);
+    fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
+
+    // An incident a crashed run left open, around the stored alert.
+    let key = stored(&tmp)[0].event.key();
+    {
+        let mut store = Store::open(&tmp.0.join("state")).unwrap();
+        let incident = IncidentRecord {
+            id: key,
+            severity: Severity::Medium,
+            first_seen: WallTime::from_unix_nanos(1),
+            last_seen: WallTime::from_unix_nanos(2),
+            root: None,
+            session: None,
+            closed: None,
+        };
+        store.record_incident(&incident, Some(key)).unwrap();
+    }
+    let agent = start(&config);
+    let started = status(&tmp.socket());
+    assert_eq!(
+        counter(&started, "alerts.incidents_restart_closed"),
+        Some(1)
+    );
+    assert_eq!(
+        counter(&started, "alerts.incidents_restart_failed"),
+        Some(0)
+    );
+    assert_eq!(counter(&started, "alerts.incidents_open"), Some(0));
+    stop(agent);
+    let stored_incident = Store::open(&tmp.0.join("state"))
+        .unwrap()
+        .get_incident(key)
+        .unwrap()
+        .unwrap();
+    let closed = stored_incident.incident.closed.unwrap();
+    assert_eq!(closed.reason, RESTART_REASON);
+    assert_eq!(stored_incident.alerts, [key], "the link stays");
+
+    // Closed for good: the next start finds nothing open.
+    let agent = start(&config);
+    let started = status(&tmp.socket());
+    assert_eq!(
+        counter(&started, "alerts.incidents_restart_closed"),
+        Some(0)
+    );
+    stop(agent);
 }
 
 /// `alerts.tail` with `body` over a new connection, as `ctl alerts tail`

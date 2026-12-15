@@ -180,8 +180,12 @@ client that lists alert changes and incident changes after the same
 its current state, including a new link (the incident changes when an
 alert joins it).
 
-The agent (P1.6.1) drives it:
+The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
+`crates/agent/src/alerts.rs` module docs):
 
+- On start, before it takes a request: `close_open_incidents` with the
+  wall time; a failure is counted (`alerts.incidents_restart_failed`)
+  and logged, and alerts are stored all the same.
 - After `store_alert` of a raised alert succeeds:
   `Incidents::raised(&stamped_event)`, then `record_incident` for each
   change it returns, with the linked alert where it names one.
@@ -189,6 +193,17 @@ The agent (P1.6.1) drives it:
   `bind` returned): `Incidents::repeated(&update)`, then the same.
 - `Suppressed` and `Merged` outcomes reach no incident: an allowlisted
   match is not stored, and a merged repeat arrives later as an update.
+  Neither does a failed or refused write, or a stale update.
+- While an incident is open: `Incidents::expire` on the health clock
+  (`CLOCK_BOOTTIME`, the clock of `ts_mono_ns`) every minute
+  (`INCIDENT_CHECK`), idle or busy; with none open the thread only waits
+  for requests.
+- A failed `record_incident` is counted
+  (`alerts.incidents_record_failed`) and logged once until one
+  succeeds. `ctl status` shows the tracker's counters
+  (`alerts.incidents_opened`, `_joined`, `_closed`, `_overflow`), the
+  open incidents (`alerts.incidents_open`), writes
+  (`alerts.incidents_recorded`) and `alerts.incidents_restart_closed`.
 
 ## 7. Health alerts
 

@@ -286,6 +286,11 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         feed: None,
         next_expiry: None,
         refresh_at: None,
+        incidents: Incidents::new(),
+        incidents_failing: false,
+        incidents_at: None,
+        incident_check: INCIDENT_CHECK,
+        clock: health_clock,
     };
     (worker, forgotten)
 }
@@ -1393,4 +1398,156 @@ fn a_full_subscriber_loses_changes_but_never_a_stored_alert() {
     assert_eq!(hub.pop(&feed.sub), None);
     drop(feed);
     fx.shutdown();
+}
+
+/// A stored \`LOCAL-WRITE\` alert of event \`id\`, each from a fresh
+/// alerter, so none merges: all on process 4242, so later ones join the
+/// incident of the first while it is open.
+fn write_alert(stamper: &mut EventStamper, id: u64) -> Event {
+    let mut alerter = Alerter::new();
+    let AlertOutcome::Raise(raise) = write_match(&mut alerter, id) else {
+        panic!("a raise");
+    };
+    let Raise { event, ticket } = *raise;
+    if let Some(ticket) = ticket {
+        alerter.abandon(ticket);
+    }
+    stamper.stamp(event).unwrap()
+}
+
+/// The incident clock an hour into the tests' times: past
+/// \`INCIDENT_IDLE\` for every alert of \`write_alert\`.
+fn an_hour_later() -> (MonoTime, WallTime) {
+    (mono(3600), wall(3600))
+}
+
+fn incident(worker: &Worker, id: EventKey) -> antimalware_store::StoredIncident {
+    worker
+        .store
+        .get_incident(id)
+        .unwrap()
+        .expect("incident stored")
+}
+
+#[test]
+fn committed_alerts_and_repeats_open_and_grow_an_incident_and_nothing_else_does() {
+    let tmp = TempDir::new("incidents-grow");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let mut stamper = stamper();
+    let first = write_alert(&mut stamper, 1);
+    let id = first.key();
+    // The repeat \`bind\` returned runs right after its alert.
+    worker.run(Request::Store {
+        alert: Box::new(first),
+        cited: Vec::new(),
+        then: Some(update(id, 2)),
+        bytes: 0,
+    });
+    let opened = incident(&worker, id);
+    assert_eq!(opened.alerts, [id]);
+    assert_eq!(opened.incident.last_seen, wall(2), "the repeat moved it");
+    assert!(opened.incident.closed.is_none());
+    assert!(worker.incidents_at.is_some(), "expiry planned while open");
+
+    let second = write_alert(&mut stamper, 2);
+    let joined = second.key();
+    store(&mut worker, &second);
+    assert_eq!(incident(&worker, id).alerts, [id, joined]);
+
+    // A health alert, a stale update and a failed write reach no
+    // incident.
+    store(&mut worker, &health_event(&mut stamper, 3));
+    worker.run(Request::Update(update(id, 1)));
+    let stray = stamper
+        .stamp(test_support::event(Priority::Normal, 4))
+        .unwrap();
+    let failed = write_alert(&mut stamper, 5);
+    worker.run(Request::Store {
+        alert: Box::new(failed.clone()),
+        cited: vec![stray],
+        then: None,
+        bytes: 0,
+    });
+    assert!(worker.store.get_alert(failed.key()).unwrap().is_none());
+    assert_eq!(
+        worker.store.list_incident_changes(None, 10).unwrap().len(),
+        1
+    );
+    let s = &worker.shared;
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    assert_eq!(load(&s.update_stale), 1);
+    assert_eq!(load(&s.store_failed), 1);
+    assert_eq!(load(&s.incidents_opened), 1);
+    assert_eq!(load(&s.incidents_joined), 1);
+    assert_eq!(load(&s.incidents_open), 1);
+    assert_eq!(load(&s.incidents_recorded), 3);
+    assert_eq!(load(&s.incidents_record_failed), 0);
+}
+
+#[test]
+fn a_quiet_incident_closes_on_expiry_and_an_open_one_closes_on_restart() {
+    let tmp = TempDir::new("incidents-restart");
+    let state = tmp.path().join("state");
+    let (mut worker, _forgotten) = worker(&tmp);
+    worker.clock = an_hour_later;
+    let mut stamper = stamper();
+    let quiet = write_alert(&mut stamper, 1);
+    store(&mut worker, &quiet);
+    worker.expire_incidents();
+    let closed = incident(&worker, quiet.key()).incident.closed.unwrap();
+    assert_eq!((closed.at, closed.reason.as_str()), (wall(3600), "idle"));
+    assert!(worker.incidents_at.is_none(), "nothing open, no wake-up");
+    assert_eq!(worker.shared.incidents_closed.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.shared.incidents_open.load(Ordering::Relaxed), 0);
+
+    // The same process again after the close: a new incident, left open.
+    let open = write_alert(&mut stamper, 2);
+    store(&mut worker, &open);
+    assert!(incident(&worker, open.key()).incident.closed.is_none());
+    drop(worker);
+
+    let (service, _path) = AlertService::start(&state).unwrap();
+    assert_eq!(
+        counter(&service.stats(), "alerts.incidents_restart_closed"),
+        1
+    );
+    assert_eq!(
+        counter(&service.stats(), "alerts.incidents_restart_failed"),
+        0
+    );
+    assert!(service.shutdown(Instant::now() + WAIT));
+    let store = Store::open(&state).unwrap();
+    let reason = |key: EventKey| {
+        let stored = store.get_incident(key).unwrap().unwrap();
+        stored.incident.closed.unwrap().reason
+    };
+    assert_eq!(reason(open.key()), antimalware_store::RESTART_REASON);
+    assert_eq!(reason(quiet.key()), "idle", "a close is final");
+}
+
+#[test]
+fn the_alerts_thread_closes_a_quiet_incident_while_idle() {
+    let tmp = TempDir::new("incidents-timer");
+    let (mut worker, _forgotten) = worker(&tmp);
+    worker.clock = an_hour_later;
+    worker.incident_check = Duration::from_millis(10);
+    let shared = Arc::clone(&worker.shared);
+    let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    let thread = thread::spawn(move || serve(worker, receiver));
+    let alert = write_alert(&mut stamper(), 1);
+    requests
+        .send(Request::Store {
+            alert: Box::new(alert),
+            cited: Vec::new(),
+            then: None,
+            bytes: 0,
+        })
+        .unwrap();
+    // No request follows: only the thread's timer can close it.
+    test_support::wait_until("the incident closes", || {
+        shared.incidents_closed.load(Ordering::Relaxed) == 1
+    });
+    assert_eq!(shared.incidents_open.load(Ordering::Relaxed), 0);
+    requests.send(Request::Stop).unwrap();
+    thread.join().unwrap();
 }
