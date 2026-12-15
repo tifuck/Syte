@@ -23,7 +23,8 @@
 //! - **Shutdown.** All attached programs are detached first,
 //!   then what the ring holds is drained (at most [`SHUTDOWN_MAX`]) and
 //!   emitted. A failed detach or a full shutdown drain leaves a backlog
-//!   that cannot be counted; [`ExecCountersSnapshot`] says so.
+//!   that cannot be counted; [`ExecCountersSnapshot`] says so. An exec ABI
+//!   mismatch also leaves an unknown backlog: only earlier records emit.
 //! - **Failure.** A ring buffer that cannot be waited on again (an error,
 //!   hang-up or invalid descriptor from `poll`, or `poll` itself failing
 //!   other than by interruption) ends the run after the usual shutdown,
@@ -136,8 +137,8 @@ pub struct ExecCountersSnapshot {
     pub busy: u64,
     /// Shutdowns where the exec program could not be detached.
     pub detach_failed: u64,
-    /// Shutdowns that left records in the ring uncounted (detach failed,
-    /// or the shutdown drain reached [`SHUTDOWN_MAX`]).
+    /// Shutdowns with an unknown backlog (detach failed, incompatible
+    /// layout, or the shutdown drain reached [`SHUTDOWN_MAX`]).
     pub backlog_unknown: u64,
     /// 1 while exec is attached and the reader is running. For fork and
     /// exit, see [`ExecCounters::lifecycle`].
@@ -570,7 +571,7 @@ impl ExecSensor {
         &self,
         ctx: &SensorContext<'_>,
         source: &mut dyn Source,
-        shutdown_max: usize,
+        mut shutdown_max: usize,
     ) -> Result<(), SensorError> {
         let ready = self.attach(source)?;
         let mut outcome = Ok(());
@@ -585,6 +586,9 @@ impl ExecSensor {
             pending = batch.records;
             self.enrich(&mut pending, open && !uncertain);
             if let Some(e) = batch.mismatch {
+                // Detach, flush the valid prefix and sample losses, but the
+                // unread tail is untrusted and its size stays unknown.
+                shutdown_max = 0;
                 outcome = Err(e);
                 break;
             }
@@ -855,6 +859,7 @@ impl Clock {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use antimalware_common::{
         Argv, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError, SensorCounters,
@@ -886,6 +891,22 @@ mod tests {
                 .iter()
                 .map(|e| e.proc.as_ref().unwrap().key.pid())
                 .collect()
+        }
+    }
+
+    /// Refuses exactly the first offer; all later events reach the sink.
+    #[derive(Default)]
+    struct FullOnce {
+        refused: AtomicBool,
+        kept: Sink,
+    }
+
+    impl EventSink for FullOnce {
+        fn try_send(&self, event: SensorEvent) -> Result<(), SendError> {
+            if !self.refused.swap(true, Ordering::Relaxed) {
+                return Err(SendError::Full);
+            }
+            self.kept.try_send(event)
         }
     }
 
@@ -1003,7 +1024,7 @@ mod tests {
 
     fn run(
         sensor: &ExecSensor,
-        sink: &Sink,
+        sink: &dyn EventSink,
         stop: &StopSignal,
         script: &mut Script<'_>,
         max: usize,
@@ -1221,6 +1242,46 @@ mod tests {
     }
 
     #[test]
+    fn a_full_sink_drops_one_fork_and_keeps_reading_in_order() {
+        let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
+        let mut script = Script::new([fork().to_bytes().to_vec(), record(70)]);
+        script.records.extend([None, Some(exit().to_bytes().to_vec())]);
+        script.stop_on_wait = Some(&stop);
+        script.sink = Some(&sink.kept);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.emitted_at_wait, [2]);
+        let events = sink.kept.0.lock().unwrap();
+        assert_eq!(events[0].kind(), EventKind::ProcessExec);
+        assert_eq!(events[1].kind(), EventKind::ProcessExit);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.dropped), (3, 2, 1));
+        let c = s.counters.lifecycle();
+        assert_eq!((c.fork.accepted, c.exit.accepted), (1, 1));
+    }
+
+    #[test]
+    fn a_dropped_first_death_still_filters_a_racer_during_shutdown() {
+        let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
+        let racer = LifecycleRecord { pid: 71, ..exit() };
+        let mut script = Script::new([exit().to_bytes().to_vec()]);
+        script.records.extend([
+            None,
+            None,
+            Some(racer.to_bytes().to_vec()),
+            Some(record(3)),
+        ]);
+        script.stop_on_wait = Some(&stop);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.waits.len(), 1);
+        assert_eq!(sink.kept.pids(), [3]);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.dropped), (3, 1, 1));
+        assert_eq!(status.filtered, 1);
+        let c = s.counters.lifecycle();
+        assert_eq!((c.exit.accepted, c.duplicate), (1, 1));
+    }
+
+    #[test]
     fn a_closed_sink_counts_the_lookahead_batch_and_shutdown_drain() {
         struct Closed;
         impl EventSink for Closed {
@@ -1333,6 +1394,32 @@ mod tests {
         assert_eq!(sink.pids(), [1]);
         assert!(script.detached);
         assert_eq!(s.counters.snapshot().malformed, 0);
+    }
+
+    #[test]
+    fn a_layout_mismatch_never_decodes_the_tail_even_during_shutdown() {
+        for stopping in [false, true] {
+            let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+            if stopping {
+                stop.request();
+            }
+            let mut script = Script::new([record(1), v1_record(), record(2)]);
+            let counters = SensorCounters::new();
+            let ctx = SensorContext::new(&sink, &counters, &stop);
+            let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
+            assert_eq!(result, Err(failed(&version_mismatch(1))));
+            assert_eq!(script.detaches, [Hook::Fork, Hook::Exit, Hook::Exec]);
+            assert!(script.waits.is_empty());
+            assert_eq!(script.records.len(), 1);
+            assert_eq!(sink.pids(), [1]);
+            let status = counters.status(s.name().clone());
+            assert_eq!((status.seen, status.sent), (2, 1));
+            let c = s.counters.snapshot();
+            assert_eq!((c.attached, c.backlog_unknown), (0, 1));
+            assert_eq!((c.ring_lost, c.assembly_lost), (3, 4));
+            let life = s.counters.lifecycle();
+            assert_eq!((life.fork.ring_lost, life.exit.ring_lost), (10, 11));
+        }
     }
 
     #[test]

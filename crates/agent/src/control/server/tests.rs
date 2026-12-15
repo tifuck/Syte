@@ -445,6 +445,72 @@ fn control_counter_names_are_valid_unique_and_fit() {
 }
 
 #[test]
+fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use antimalware_common::{AbsPath, Config, RulesConfig, Sha256};
+    use antimalware_trusted_files::config_file::Origin;
+    use sha2::Digest;
+
+    use crate::probe::{Namespaces, NsState};
+
+    // A verified pack adds a version counter that Rules::empty() lacks.
+    let tmp = TempDir::new("status-pack");
+    let root = tmp.path();
+    let content = b"# watchlist\n";
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(content).into());
+    let manifest = format!(
+        "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n#format_fim: 1\n\n{digest} {} fim/demo.yaml\n",
+        content.len()
+    );
+    fs::create_dir(root.join("fim")).unwrap();
+    fs::write(root.join("fim/demo.yaml"), content).unwrap();
+    fs::write(root.join("pack.manifest"), manifest).unwrap();
+    for path in ["", "fim", "fim/demo.yaml", "pack.manifest"] {
+        let path = root.join(path);
+        let mode = if path.is_dir() { 0o755 } else { 0o644 };
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+    let rules = crate::rules::load_at_start(&RulesConfig {
+        packaged_dir: AbsPath::new(&root.to_string_lossy()).unwrap(),
+        local_dir: AbsPath::new(&root.join("local").to_string_lossy()).unwrap(),
+    });
+    assert!(rules.pack().is_some());
+
+    let (mut fx, _) = Fixture::with_store("status-full", 0);
+    fx.status.alerts = fx._service.as_ref().map(AlertService::stats);
+    fx.status.config = Arc::new(ConfigState::new(Config::default(), Origin::File, rules));
+    let namespaces = Namespaces {
+        pid: NsState::Initial,
+        time: NsState::Initial,
+    };
+    fx.status.capabilities = namespaces.capabilities();
+    // Use the daemon's real counter sources, never run the kernel programs.
+    for source in crate::sensors::with_embedded_object(&namespaces).counters {
+        fx._pipeline.add_counters(source);
+    }
+    fx.status.stats = fx._pipeline.stats();
+    let (mut client, writer, mut reader) = pair_with_writer(Access::Full);
+    serve_input(&mut client, &writer, &fx, request(1, "status", "{}").as_bytes());
+    let Response::Status(status) = read_line(&mut reader).response else {
+        panic!("expected status");
+    };
+    assert!(!status.pipeline.is_truncated());
+    let counters = status.pipeline.items();
+    assert_eq!(counters.len(), 118);
+    for name in [
+        "sensor.process.fork.attached",
+        "sensor.process.exit.attached",
+        "rules.pack.default.version",
+        "alerts.failed",
+    ] {
+        assert!(counters.iter().any(|c| c.name.as_str() == name), "{name}");
+    }
+}
+
+#[test]
 fn alert_requests_without_a_store_are_unavailable() {
     let fx = Fixture::new();
     let (mut c, w, mut r) = pair_with_writer(Access::Full);
