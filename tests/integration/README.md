@@ -113,3 +113,8 @@ pid, uid 65534 (real uid of the child), start time 1261 ticks from
 P5.3.5); harmless. Run it with `--cache` pointing at a task-only directory
 holding a link to the verified image, so a checksum mismatch cannot replace
 the shared cache.
+
+Limits of this result: one kernel (the oldest of the matrix), one benign
+exec, a debug reader; the drop counter was only seen at zero; uid is the
+real uid, not the effective one. Correct values on a kernel whose
+`task_struct` layout differs are P1.1.2's acceptance, with the same object.

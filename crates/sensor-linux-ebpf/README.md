@@ -2,7 +2,7 @@
 
 Kernel-side eBPF programs written with `aya-ebpf` (no_std), with small C shims for CO-RE kernel-struct reads (ADR-0010). Tracepoints first, kprobes or fentry only where needed. License `MIT OR GPL-2.0-only` (LICENSE-MIT and LICENSE-GPL-2.0 in this directory); programs declare `Dual MIT/GPL` (ADR-0009).
 
-What exists (P1.1.1 spike, work in progress):
+What exists (P1.1.1 spike):
 
 - `src/lib.rs`: `ExecEvent`, the ring buffer record layout, and its
   decoder for the host. No dependencies; host unit tests.
@@ -21,8 +21,8 @@ stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.
 
 `sh scripts/ebpf-build.sh` generates `vmlinux.h` from kernel BTF, compiles
 the shim to LLVM bitcode, links it into the Rust program with
-`bpf-linker --btf`, writes `llvm-objdump -dr` output and fails unless the
-object carries CO-RE records for all four field accesses of the shim
+`bpf-linker --btf`, writes `llvm-objdump -dr` output and fails when the
+object lacks a CO-RE record for any of the four field accesses of the shim
 (`group_leader`, `start_boottime`, `real_parent`, `tgid`) or contains a local
 build path (debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
 the repository; the default is the per-worktree directory of AGENTS.md
@@ -61,9 +61,14 @@ In the linked object the shim is inlined into `sched_process_exec` (no
 only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 `bcmp` that bpf-linker exports, with global BTF linkage;
 `sched_process_exec` calls `memset` three times as a BPF-to-BPF call.
-Whether the verifier accepts them is checked only by loading in a VM.
+The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
+the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
-Status: P1.1.1 in progress. The object builds and carries the four CO-RE
-records; it has not been loaded yet. The userspace reader, the VM run and the
-object identity for P1.1.2 follow. See docs/progress/TRACKER.md.
+Status: P1.1.1 spike done on the oldest matrix kernel: the object builds,
+carries the four CO-RE records, loads and delivers correct exec records on
+Rocky 9. Object identity for P1.1.2: SHA-256
+`e0d24baee9c15b46ae5f91a4c413fa13b125ca5d79fd1aec40b037a092c51bd9`, built
+from commit 7134e90 with the tools above. P1.1.2 loads that same file on
+the newest kernel; a rebuild would not test relocation (aya book). The
+CI `ebpf` job still builds only the host stub. See docs/progress/TRACKER.md.
 Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md, docs/decisions/0010-ebpf-core-c-shims.md

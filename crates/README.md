@@ -1,6 +1,6 @@
 # crates
 
-Rust workspace members, listed in the root `Cargo.toml`. `common` holds the event schema and control protocol (P1.2.1 to P1.2.3), `trusted-files` the `agent.toml` reader shared by `agent` and `ctl` (P1.4.9), `store` the SQLite schema and alert API (P1.4.5), `sensor-linux` the `/proc` startup snapshot (P1.3.3, P1.3.5), `agent` the daemon with its pipeline and control socket (P1.4.2, P1.4.4) and `ctl` the `status` and `events tail` commands (P1.4.4); `engine` and `response` are still empty skeletons (P0.2.1).
+Rust workspace members, listed in the root `Cargo.toml`. `common` holds the event schema and control protocol (P1.2.1 to P1.2.3), `trusted-files` the `agent.toml` reader shared by `agent` and `ctl` (P1.4.9), `store` the SQLite schema and alert API (P1.4.5), `sensor-linux` the `/proc` startup snapshot (P1.3.3, P1.3.5) and the exec spike reader (P1.1.1), `sensor-linux-ebpf` the exec spike eBPF program (P1.1.1), `agent` the daemon with its pipeline and control socket (P1.4.2, P1.4.4) and `ctl` the `status` and `events tail` commands (P1.4.4); `engine` and `response` are still empty skeletons (P0.2.1).
 Build, test and lint commands: AGENTS.md section 10.
 
 - `common`: event schema, IPC messages, config types, ids, errors
