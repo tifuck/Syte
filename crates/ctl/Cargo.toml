@@ -16,10 +16,11 @@ antimalware-common.workspace = true
 # distributions (Ubuntu 22.04, Rocky 9).
 antimalware-trusted-files.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-# Integration tests: SIGTERM to the agent they start.
-rustix = { workspace = true, features = ["std"] }
+# `--reconnect` and quiet streams notice a reader of stdout that went
+# away with poll(2) (`follow.rs`); already in the tree through
+# trusted-files and, before P1.4.7, a dev-dependency here (signals to the
+# agent in the integration tests, which use it from here now).
+rustix = { workspace = true, features = ["std", "event"] }
 
 [lints]
 workspace = true

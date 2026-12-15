@@ -1,9 +1,11 @@
 //! Waits with deadlines for the integration tests: every wait ends after
 //! [`WAIT`] at most and then fails the test with what it waited for; a
-//! child process still running then is killed.
+//! child process still running then is killed. [`KillOnDrop`] kills and
+//! reaps a child also when a test fails before it waits for it.
 #![cfg(test)]
 
 use std::io::{BufRead, BufReader, Read};
+use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
@@ -16,6 +18,40 @@ use std::time::{Duration, Instant};
 /// below the 30 s a mutation run gives a whole test run, so a wrong build
 /// fails a test with a message instead of hanging it.
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// A child process of a test, killed (SIGKILL, which also ends a stopped
+/// process) and reaped when dropped, also while a failed assertion
+/// unwinds. `Child::kill` signals nothing once the child is reaped, so
+/// the drop never reaches a reused pid; its errors are ignored, it never
+/// panics.
+pub struct KillOnDrop(Child);
+
+impl From<Child> for KillOnDrop {
+    fn from(child: Child) -> Self {
+        Self(child)
+    }
+}
+
+impl Deref for KillOnDrop {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 /// Runs `command` with stdin closed and stdout and stderr collected, as
 /// `Command::output` does, for at most [`WAIT`] ([`finish`]).
@@ -31,8 +67,10 @@ pub fn output(command: &mut Command) -> Output {
 
 /// Waits for `child` (`what`, for the message) to exit and collects the
 /// stdout and stderr it still has piped. After [`WAIT`] kills it and
-/// panics with what it wrote to stderr so far.
-pub fn finish(mut child: Child, what: &str) -> Output {
+/// panics with what it wrote to stderr so far. `child` is killed and
+/// reaped also if a wait fails.
+pub fn finish(child: impl Into<KillOnDrop>, what: &str) -> Output {
+    let mut child: KillOnDrop = child.into();
     let stdout = child.stdout.take().map(read_to_end);
     let stderr = child.stderr.take().map(read_to_end);
     let status = exited_within(&mut child, WAIT);

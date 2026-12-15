@@ -22,12 +22,14 @@ pub enum Command {
         /// Print the response body as JSON.
         json: bool,
     },
-    /// `events tail [--kind <name>]... [--json]`.
+    /// `events tail [--kind <name>]... [--json] [--reconnect]`.
     EventsTail {
         /// Only these kinds; every kind when empty.
         kinds: Vec<EventKind>,
         /// Print each event line as received.
         json: bool,
+        /// Subscribe again after the agent went away (`follow.rs`).
+        reconnect: bool,
     },
     /// `alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]`.
     AlertsList {
@@ -43,12 +45,14 @@ pub enum Command {
         /// Print the alert line and the event lines as received.
         json: bool,
     },
-    /// `alerts tail [--since <cursor>] [--json]`.
+    /// `alerts tail [--since <cursor>] [--json] [--reconnect]`.
     AlertsTail {
         /// The request: replay the changes after a cursor first, or not.
         params: AlertsTailParams,
         /// Print each alert line as received.
         json: bool,
+        /// Subscribe again from the checkpoint after the agent went away.
+        reconnect: bool,
     },
     /// `alerts ack <alert id> [--json]`.
     AlertsAck {
@@ -210,9 +214,11 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
 fn parse_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut kinds = Vec::new();
     let mut json = false;
+    let mut reconnect = false;
     while let Some(arg) = args.next() {
         match text(&arg)? {
             "--json" => json = true,
+            "--reconnect" => reconnect = true,
             "--kind" => {
                 let name = args.next().ok_or("--kind needs an event kind")?;
                 let name = text(&name)?;
@@ -233,7 +239,11 @@ fn parse_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Stri
             other => return Err(unknown("events tail", other)),
         }
     }
-    Ok(Command::EventsTail { kinds, json })
+    Ok(Command::EventsTail {
+        kinds,
+        json,
+        reconnect,
+    })
 }
 
 fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -275,9 +285,11 @@ fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
 fn parse_alerts_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut params = AlertsTailParams::default();
     let mut json = false;
+    let mut reconnect = false;
     while let Some(arg) = args.next() {
         match text(&arg)? {
             "--json" => json = true,
+            "--reconnect" => reconnect = true,
             "--since" => {
                 if params.since.is_some() {
                     return Err("--since given twice".to_owned());
@@ -287,7 +299,11 @@ fn parse_alerts_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
             other => return Err(unknown("alerts tail", other)),
         }
     }
-    Ok(Command::AlertsTail { params, json })
+    Ok(Command::AlertsTail {
+        params,
+        json,
+        reconnect,
+    })
 }
 
 /// The value of `--since`: a cursor as ctl printed it.
@@ -411,7 +427,18 @@ mod tests {
             tail.command,
             Command::EventsTail {
                 kinds: vec![EventKind::ProcessExec, EventKind::NetConnect],
-                json: true
+                json: true,
+                reconnect: false,
+            }
+        );
+        assert_eq!(
+            parse_str(&["events", "tail", "--reconnect"])
+                .unwrap()
+                .command,
+            Command::EventsTail {
+                kinds: Vec::new(),
+                json: false,
+                reconnect: true,
             }
         );
         assert_eq!(
@@ -459,7 +486,8 @@ mod tests {
             parse_str(&["alerts", "tail"]).unwrap().command,
             Command::AlertsTail {
                 params: AlertsTailParams::default(),
-                json: false
+                json: false,
+                reconnect: false,
             }
         );
         assert_eq!(
@@ -470,7 +498,20 @@ mod tests {
                 params: AlertsTailParams {
                     since: Some(Cursor::new("c-41").unwrap()),
                 },
-                json: true
+                json: true,
+                reconnect: false,
+            }
+        );
+        assert_eq!(
+            parse_str(&["alerts", "tail", "--reconnect", "--since", "c-41"])
+                .unwrap()
+                .command,
+            Command::AlertsTail {
+                params: AlertsTailParams {
+                    since: Some(Cursor::new("c-41").unwrap()),
+                },
+                json: false,
+                reconnect: true,
             }
         );
         let key = EventKey {
@@ -574,6 +615,14 @@ mod tests {
             (
                 &["alerts", "tail", "--unacked"][..],
                 "unknown option --unacked for `alerts tail`",
+            ),
+            (
+                &["alerts", "list", "--reconnect"][..],
+                "unknown option --reconnect for `alerts list`",
+            ),
+            (
+                &["status", "--reconnect"][..],
+                "unknown option --reconnect for `status`",
             ),
             (
                 &["alerts", "list", "--since", "a b"][..],

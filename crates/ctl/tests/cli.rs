@@ -15,7 +15,7 @@ use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::{
     Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AlertItem, AlertState, AuditAction,
-    Category, Confidence, Cursor, Decoded, Event, EventId, EventKey, EventKind, EventPayload,
-    Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION,
-    Severity, Status, TitleText, User, WallTime,
+    Category, Confidence, Cursor, Decoded, EndReason, Event, EventId, EventKey, EventKind,
+    EventPayload, Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine,
+    SCHEMA_VERSION, Severity, Status, TitleText, User, WallTime,
 };
 use rustix::process::{Pid, Signal};
-use support::{WAIT, exited_within, finish, join_within, lines_of, next_line, output};
+use support::{KillOnDrop, WAIT, exited_within, finish, join_within, lines_of, next_line, output};
 
 const CTL: &str = env!("CARGO_BIN_EXE_antimalware-ctl");
 
@@ -95,10 +95,17 @@ impl Agent {
     }
 
     fn start_config(config: &Path, sensor: Option<&str>) -> Self {
+        Self::start_with(config, sensor, &[])
+    }
+
+    /// As [`start_config`](Self::start_config), with `env` set for the
+    /// agent (its test hooks, `ANTIMALWARE_TEST_CONTROL`).
+    fn start_with(config: &Path, sensor: Option<&str>, env: &[(&str, &str)]) -> Self {
         let mut command = Command::new(agent_bin());
         command
             .arg("--config")
             .arg(config)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -177,9 +184,10 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// A `ctl` process whose stdout the test reads.
-fn spawn_ctl(socket: &Path, args: &[&str]) -> (Child, ChildStdout) {
-    let mut child = Command::new(CTL)
+/// A `ctl` process whose stdout the test reads, killed and reaped when
+/// dropped.
+fn spawn_ctl(socket: &Path, args: &[&str]) -> (KillOnDrop, ChildStdout) {
+    let mut child: KillOnDrop = Command::new(CTL)
         .arg("--socket")
         .arg(socket)
         .args(args)
@@ -187,7 +195,8 @@ fn spawn_ctl(socket: &Path, args: &[&str]) -> (Child, ChildStdout) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+        .into();
     let stdout = child.stdout.take().unwrap();
     (child, stdout)
 }
@@ -652,6 +661,31 @@ fn a_status_wait_survives_a_stop_and_continue() {
     assert!(text(&out.stdout).contains("agent version   0.0.0-fake\n"));
 }
 
+/// A `ctl` stopped with SIGSTOP when an assertion fails is killed and
+/// reaped as the test unwinds: its stdout ends, which a stopped process
+/// cannot do on its own.
+#[test]
+fn a_stopped_ctl_is_killed_and_reaped_when_a_test_fails() {
+    struct Stopped;
+    let tmp = TempDir::new("unwind");
+    let path = tmp.0.join("fake.sock");
+    // Never accepts: ctl waits for an answer.
+    let _listener = UnixListener::bind(&path).unwrap();
+    let (child, stdout) = spawn_ctl(&path, &["status"]);
+    let stdout = lines_of(stdout);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        rustix::process::kill_process(Pid::from_child(&child), Signal::STOP).unwrap();
+        wait_state(child.id(), |s| s == 'T');
+        std::panic::resume_unwind(Box::new(Stopped));
+    }));
+    assert!(unwound.is_err_and(|p| p.is::<Stopped>()), "ctl was stopped");
+    assert_eq!(
+        stdout.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the stopped ctl is gone"
+    );
+}
+
 #[test]
 fn usage_and_help() {
     let out = output(Command::new(CTL).arg("frob"));
@@ -667,6 +701,7 @@ fn usage_and_help() {
         "alerts show",
         "alerts ack",
         "config check",
+        "--reconnect",
         "--socket",
         "  7  ",
         "  8  ",
@@ -2215,4 +2250,975 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(text(&out.stderr).contains(message), "{args:?}");
     }
+}
+
+// --- `--reconnect` (P1.4.7) ---
+
+/// A fake agent that serves `replies` in order, one connection each: it
+/// reads the request line (sent on the returned channel), writes the
+/// reply, calls `then` with the connection's index and closes the
+/// connection. After the last one it stops listening (the socket file
+/// stays: nothing listens on it).
+fn fake_agent_script(
+    tmp: &TempDir,
+    replies: Vec<String>,
+    then: impl Fn(usize) + Send + 'static,
+) -> (PathBuf, Receiver<String>) {
+    let path = tmp.0.join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (tx, seen) = mpsc::channel();
+    thread::spawn(move || {
+        for (i, reply) in replies.into_iter().enumerate() {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
+            let _ = tx.send(request);
+            let mut stream = stream;
+            let _ = stream.write_all(reply.as_bytes());
+            then(i);
+        }
+    });
+    (path, seen)
+}
+
+/// The `events.tail` request line `ctl` sends without `--kind`.
+const EVENTS_TAIL: &str = "{\"v\":1,\"id\":\"1\",\"type\":\"events.tail\",\"body\":{}}\n";
+
+const BUSY_CONNECTION: &str =
+    "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"too many clients\"}}\n";
+
+#[test]
+fn reconnect_is_never_tried_on_first_contact() {
+    let tmp = TempDir::new("reconnect-first");
+    for args in [
+        &["events", "tail", "--reconnect"][..],
+        &["alerts", "tail", "--reconnect", "--since", "c1"][..],
+    ] {
+        let out = ctl(&tmp.socket(), args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("not running"), "{args:?}: {err}");
+        assert!(!err.contains("reconnecting"), "{args:?}: {err}");
+    }
+    // A busy agent at the first contact: exit 10 after one connection.
+    for (label, args) in [
+        ("events", &["events", "tail", "--reconnect"][..]),
+        ("alerts", &["alerts", "tail", "--reconnect"][..]),
+    ] {
+        let tmp = TempDir::new(&format!("reconnect-first-busy-{label}"));
+        let (path, seen) = fake_agent_script(&tmp, vec![BUSY_CONNECTION.to_owned()], |_| {});
+        let out = ctl(&path, args);
+        assert_eq!(out.status.code(), Some(10), "{args:?}");
+        assert!(!text(&out.stderr).contains("reconnecting"), "{args:?}");
+        assert_eq!(seen.try_iter().count(), 1, "{args:?}");
+    }
+    if rustix::process::geteuid().is_root() {
+        return; // root opens any socket
+    }
+    let path = tmp.0.join("denied.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
+    let out = ctl(&path, &["events", "tail", "--reconnect"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(text(&out.stderr).contains("permission denied"));
+}
+
+/// A shutdown, a busy agent, a closed connection and a new agent run:
+/// `ctl` subscribes again each time and says what it may have missed:
+/// the ids, bounded from above only within one run and without `--kind`,
+/// never an exact count.
+#[test]
+fn events_tail_reconnects_and_names_what_it_missed() {
+    let boot_b = "11111111-2222-3333-4444-555555555555";
+    let on_b = |id| sample_event_line(id).replace(BOOT, boot_b);
+    let ack_b = ack_line(1).replace(BOOT, boot_b);
+    let shutdown = end_line("shutdown", None);
+    for (label, kinds, gap) in [
+        (
+            "all",
+            &[][..],
+            "reconnected to the same agent run; events with ids 8 to 9 were not received: at \
+             most 2 events",
+        ),
+        (
+            "kind",
+            &["--kind", "file.create"][..],
+            "reconnected to the same agent run; events with ids 8 to 9 were not received; how \
+             many of them --kind selects is unknown",
+        ),
+    ] {
+        let replies = vec![
+            format!("{}{}{shutdown}", ack_line(7), sample_event_line(7)),
+            BUSY_CONNECTION.to_owned(),
+            // Closed without an end.
+            format!("{}{}", ack_line(10), sample_event_line(10)),
+            format!("{ack_b}{}{END_COMPLETE}", on_b(1)),
+        ];
+        let tmp = TempDir::new(&format!("reconnect-events-{label}"));
+        let (path, seen) = fake_agent_script(&tmp, replies, |_| {});
+        let args = [&["events", "tail", "--reconnect", "--json"][..], kinds].concat();
+        let out = ctl(&path, &args);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{label}: {err}");
+        assert_eq!(
+            text(&out.stdout),
+            [sample_event_line(7), sample_event_line(10), on_b(1)].concat(),
+            "{label}"
+        );
+        let requests: Vec<String> = seen.try_iter().collect();
+        assert_eq!(requests.len(), 4, "{label}: {requests:?}");
+        assert!(
+            requests.iter().all(|r| *r == requests[0]),
+            "{label}: the same request each time: {requests:?}"
+        );
+        if kinds.is_empty() {
+            assert_eq!(requests[0], EVENTS_TAIL);
+        }
+        let restarted = format!(
+            "reconnected: the agent restarted (boot id {BOOT}, now {boot_b}); events of the \
+             previous run from id 11 on and events of this run before id 1 were not received; \
+             their number is unknown"
+        );
+        for needle in [
+            "the agent is shutting down; reconnecting (--reconnect)",
+            "the agent is busy, try again later: too many clients; reconnecting",
+            gap,
+            "the agent closed the stream without ending it; reconnecting",
+            restarted.as_str(),
+        ] {
+            assert!(err.contains(needle), "{label}: {needle}: {err}");
+        }
+        assert_eq!(err.matches("reconnecting").count(), 3, "{label}: {err}");
+    }
+}
+
+/// The request line of `alerts tail` with `since`.
+fn alerts_tail_request(since: Option<&str>) -> String {
+    let body = since.map_or_else(|| "{}".to_owned(), |c| format!("{{\"since\":\"{c}\"}}"));
+    format!("{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.tail\",\"body\":{body}}}\n")
+}
+
+/// A case of `alerts tail --reconnect`: label, the reply to the third
+/// connection (`None`: the socket is denied before it), exit code,
+/// stdout, text on stderr, text never on stderr, connections made.
+type ReconnectCase<'a> = (
+    &'a str,
+    Option<String>,
+    i32,
+    String,
+    &'a [&'a str],
+    &'a [&'a str],
+    usize,
+);
+
+/// Each reconnection asks for the changes after the checkpoint: the last
+/// alert printed, frozen at the first loss of a connection. A replay that
+/// closes the gap moves it on; a refused checkpoint or a denied socket
+/// ends `ctl`.
+#[test]
+fn alerts_tail_reconnects_from_its_checkpoint() {
+    let a7 = alert_line(alert_item(7, Some(AlertState::default())));
+    let a8 = alert_line(alert_item(8, Some(acked())));
+    let a9 = alert_line(alert_item(9, Some(AlertState::default())));
+    let a10 = alert_line(alert_item(10, Some(AlertState::default())));
+    let lost = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n";
+    let shutdown = end_line("shutdown", None);
+    let first = format!("{}{a7}{shutdown}", alerts_subscribed("c-5"));
+    // Closed without an end, after a loss: the checkpoint stays at c-8.
+    let second = format!("{}{a8}{lost}{a9}", alerts_subscribed("c-9"));
+    let printed = format!("{a7}{a8}{lost}{a9}");
+    let cases: [ReconnectCase<'_>; 3] = [
+        (
+            "replay",
+            Some(format!(
+                "{}{a9}{a10}{END_COMPLETE}",
+                alerts_subscribed("c-10")
+            )),
+            0,
+            format!("{printed}{a9}{a10}"),
+            &[
+                "the agent is shutting down; reconnecting (--reconnect)",
+                "the agent closed the stream without ending it; reconnecting",
+                "reconnected (agent boot id 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0); sending the \
+                 latest state of each alert changed after 'c-7'",
+                "changed after 'c-8'",
+            ],
+            &["to resume"],
+            3,
+        ),
+        (
+            "store-replaced",
+            Some(error_line(
+                "invalid_request",
+                "the cursor is past the last change",
+            )),
+            1,
+            printed.clone(),
+            &[
+                "the agent answered invalid_request: the cursor is past the last change",
+                "the agent does not know the checkpoint 'c-8'",
+            ],
+            &["to resume"],
+            3,
+        ),
+        (
+            "denied",
+            None,
+            4,
+            printed.clone(),
+            &["permission denied", "to resume: alerts tail --since 'c-8'"],
+            &[],
+            2,
+        ),
+    ];
+    for (label, third, code, stdout, messages, absent, connections) in cases {
+        let deny = third.is_none();
+        if deny && rustix::process::geteuid().is_root() {
+            continue; // root opens any socket
+        }
+        let tmp = TempDir::new(&format!("reconnect-alerts-{label}"));
+        let socket = tmp.0.join("fake.sock");
+        let mut replies = vec![first.clone(), second.clone()];
+        replies.extend(third);
+        let (path, seen) = fake_agent_script(&tmp, replies, move |i| {
+            // Denied before the second connection closes.
+            if deny && i == 1 {
+                fs::set_permissions(&socket, Permissions::from_mode(0o000)).unwrap();
+            }
+        });
+        let out = ctl(&path, &["alerts", "tail", "--reconnect", "--json"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert_eq!(text(&out.stdout), stdout, "{label}");
+        for message in messages {
+            assert!(err.contains(message), "{label}: {message}: {err}");
+        }
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {message}: {err}");
+        }
+        let requests: Vec<String> = seen.try_iter().collect();
+        let expected = [
+            alerts_tail_request(None),
+            alerts_tail_request(Some("c-7")),
+            alerts_tail_request(Some("c-8")),
+        ];
+        assert_eq!(requests, expected[..connections], "{label}");
+    }
+}
+
+/// Reads the first stdout line of `child`, then closes stdout: `ctl`
+/// must end quietly with 0 although it has nothing more to write.
+fn close_after_first_line(child: KillOnDrop, stdout: ChildStdout, what: &str) {
+    let reader = thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        (line, stdout)
+    });
+    let (line, stdout) = join_within(reader, &format!("{what}: the first line"));
+    assert!(!line.is_empty(), "{what}");
+    drop(stdout);
+    let out = finish(child, what);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{what}: {err}");
+    assert!(!err.contains("cannot write"), "{what}: {err}");
+}
+
+#[test]
+fn a_reader_that_goes_away_ends_a_waiting_stream() {
+    // Waiting for a stopped agent: nothing listens after the shutdown.
+    let tmp = TempDir::new("gone-backoff");
+    let reply = format!(
+        "{}{}{}",
+        ack_line(7),
+        sample_event_line(7),
+        end_line("shutdown", None)
+    );
+    let (path, _seen) = fake_agent_script(&tmp, vec![reply], |_| {});
+    let (child, stdout) = spawn_ctl(&path, &["events", "tail", "--reconnect", "--json"]);
+    close_after_first_line(
+        child,
+        stdout,
+        "events tail --reconnect waiting for the agent",
+    );
+
+    // A quiet stream, with and without --reconnect: the agent holds the
+    // connection and sends nothing more.
+    let a7 = alert_line(alert_item(7, Some(AlertState::default())));
+    for (label, args) in [
+        ("once", &["alerts", "tail", "--json"][..]),
+        (
+            "reconnect",
+            &["alerts", "tail", "--json", "--reconnect"][..],
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("gone-quiet-{label}"));
+        let path = fake_agent(&tmp, format!("{}{a7}", alerts_subscribed("c-5")), WAIT);
+        let (child, stdout) = spawn_ctl(&path, args);
+        close_after_first_line(child, stdout, &format!("{args:?} on a quiet stream"));
+    }
+}
+
+/// `status --json` of the real agent.
+fn status_of(socket: &Path) -> Status {
+    let out = ctl(socket, &["status", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn counter(status: &Status, name: &str) -> u64 {
+    status
+        .pipeline
+        .items()
+        .iter()
+        .find(|c| c.name.as_str() == name)
+        .map(|c| c.value)
+        .unwrap_or_else(|| panic!("no counter {name}"))
+}
+
+/// Asks for `status` until `done` holds, for at most [`WAIT`].
+fn status_until(socket: &Path, what: &str, done: impl Fn(&Status) -> bool) -> Status {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = status_of(socket);
+        if done(&status) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not within {WAIT:?}; last status {status:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The next line on `lines` containing `needle`, within [`WAIT`].
+fn line_with(lines: &Receiver<String>, needle: &str) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = lines
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("no line with {needle:?} within {WAIT:?} ({e})"));
+        if line.contains(needle) {
+            return line;
+        }
+    }
+}
+
+/// A `ctl` process whose stdout and stderr lines the test reads, killed
+/// and reaped when dropped.
+fn spawn_ctl_lines(
+    socket: &Path,
+    args: &[&str],
+) -> (KillOnDrop, Receiver<String>, Receiver<String>) {
+    let (mut child, stdout) = spawn_ctl(socket, args);
+    let stderr = lines_of(child.stderr.take().unwrap());
+    (child, lines_of(stdout), stderr)
+}
+
+/// `events tail --reconnect` and the agent as separate processes: the
+/// agent is killed (no `end`, a stale socket left), started again, and
+/// the stream goes on with the new run, named as such.
+#[test]
+fn events_tail_follows_a_restarted_agent() {
+    let tmp = TempDir::new("restart-events");
+    let agent = Agent::start(&tmp, Some("tick"));
+    let (mut child, out, err) =
+        spawn_ctl_lines(&tmp.socket(), &["events", "tail", "--reconnect", "--json"]);
+    let first = event_line(&next_line(&out, "an event of the first run"));
+    let boot_a = first.boot_id;
+    agent.signal(Signal::KILL);
+    assert_eq!(agent.wait_exit(), None, "killed");
+    line_with(&err, "; reconnecting (--reconnect)");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "ctl waits for the agent"
+    );
+
+    let _agent = Agent::start(&tmp, Some("tick"));
+    let mut last = first.event_id.get();
+    let boot_b = loop {
+        let event = event_line(&next_line(&out, "an event of the second run"));
+        if event.boot_id != boot_a {
+            break event.boot_id;
+        }
+        assert!(event.event_id.get() > last, "ids grow within a run");
+        last = event.event_id.get();
+    };
+    let notice = line_with(&err, "the agent restarted");
+    assert!(
+        notice.contains(&format!("(boot id {boot_a}, now {boot_b})")),
+        "{notice}"
+    );
+    assert!(notice.contains("their number is unknown"), "{notice}");
+    let next = event_line(&next_line(&out, "a later event of the second run"));
+    assert_eq!(next.boot_id, boot_b);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The change position of a cursor of the real agent (`c` and a number).
+fn position(cursor: &Cursor) -> u64 {
+    cursor.as_str()[1..].parse().unwrap()
+}
+
+fn alert_item_of(line: &str) -> AlertItem {
+    match ResponseLine::decode(line.trim_end().as_bytes()) {
+        Ok(Decoded::Message(ResponseLine {
+            response: Response::Alert(item),
+            ..
+        })) => *item,
+        other => panic!("not an alert line: {other:?}: {line}"),
+    }
+}
+
+fn rule_of(item: &AlertItem) -> Vec<u8> {
+    item.alert.alert().unwrap().rule_id.as_bytes().to_vec()
+}
+
+const SKIPPED: &[u8] = b"agent:local-rules-skipped";
+
+/// `alerts list --since <since> --json` of the real agent.
+fn listed(socket: &Path, since: &str) -> Vec<AlertItem> {
+    let out = ctl(socket, &["alerts", "list", "--json", "--since", since]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout).lines().map(alert_item_of).collect()
+}
+
+/// Lists until a change of the skipped-rules health alert after `since`
+/// is stored; that change.
+fn skipped_after(socket: &Path, since: &str) -> AlertItem {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(item) = listed(socket, since)
+            .into_iter()
+            .find(|i| rule_of(i) == SKIPPED)
+        {
+            return item;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no health alert after {since} within {WAIT:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The next alert line `ctl` printed; its position goes to `printed`,
+/// which only grows: no position comes twice.
+fn take(out: &Receiver<String>, printed: &mut Vec<u64>, what: &str) -> AlertItem {
+    let item = alert_item_of(&next_line(out, what));
+    let at = position(&item.cursor);
+    if let Some(last) = printed.last() {
+        assert!(at > *last, "{what}: position {at} after {last}");
+    }
+    printed.push(at);
+    item
+}
+
+/// `alerts tail --reconnect` and the agent as separate processes on one
+/// state directory: the agent stops while `ctl` follows; the next run
+/// stores a change while no client is attached (`ctl` stopped); `ctl`
+/// catches up from its checkpoint, then receives a later live change (an
+/// acknowledgement). No position comes twice and none the store lists is
+/// skipped.
+#[test]
+fn alerts_tail_catches_up_across_a_restart_then_follows_live_changes() {
+    let tmp = TempDir::new("restart-alerts");
+    let local = tmp.0.join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let bad = local.join("bad.rules.yaml");
+    fs::write(&bad, "format: 1\nid: [\n").unwrap();
+    fs::set_permissions(&bad, Permissions::from_mode(0o644)).unwrap();
+    let rules = format!(
+        "[rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
+        tmp.0.join("pack").display(),
+        local.display()
+    );
+    let config = tmp.config_with(&rules);
+    let socket = tmp.socket();
+    let agent = Agent::start_config(&config, None);
+    let stored = position(&skipped_after(&socket, "c0").cursor);
+
+    let (mut child, out, err) = spawn_ctl_lines(
+        &socket,
+        &["alerts", "tail", "--reconnect", "--json", "--since", "c0"],
+    );
+    let mut printed = Vec::new();
+    while position(&take(&out, &mut printed, "the replayed health alert").cursor) < stored {}
+
+    agent.signal(Signal::TERM);
+    assert_eq!(agent.wait_exit(), Some(0));
+    line_with(&err, "; reconnecting (--reconnect)");
+    // No client from here on until ctl continues.
+    let raw = child.id();
+    let pid = Pid::from_child(&child);
+    rustix::process::kill_process(pid, Signal::STOP).unwrap();
+    wait_state(raw, |s| s == 'T');
+
+    let agent = Agent::start_config(&config, None);
+    let checkpoint = format!("c{}", printed.last().unwrap());
+    let caught = skipped_after(&socket, &checkpoint);
+    let caught_at = position(&caught.cursor);
+    rustix::process::kill_process(pid, Signal::CONT).unwrap();
+    while position(&take(&out, &mut printed, "the change stored with no client").cursor) < caught_at
+    {
+    }
+    assert!(printed.contains(&caught_at), "{printed:?}");
+    let notice = line_with(&err, "reconnected (agent boot id");
+    assert!(notice.contains("changed after 'c"), "{notice}");
+
+    // A distinct, later change while ctl follows live.
+    let id = caught.alert.key().to_string();
+    let acked = ctl(&socket, &["alerts", "ack", id.as_str()]);
+    assert_eq!(acked.status.code(), Some(0), "{}", text(&acked.stderr));
+    loop {
+        let item = take(&out, &mut printed, "the live acknowledgement");
+        if item.alert.key().to_string() == id
+            && item
+                .state
+                .as_ref()
+                .is_some_and(|s| s.acknowledged.is_some())
+        {
+            break;
+        }
+    }
+    // Every change the store lists since the start reached ctl.
+    for item in listed(&socket, "c0") {
+        let at = position(&item.cursor);
+        while !printed.contains(&at) {
+            take(&out, &mut printed, "a change the store lists");
+        }
+    }
+    let status = status_of(&socket);
+    assert_eq!(counter(&status, "control.alerts.lost"), 0);
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(agent);
+}
+
+/// An explicit `end` with `too_slow` is final, also with `--reconnect`:
+/// one connection, exit 7, no retry. A connection closed without an `end`
+/// cannot be told from an agent that went away, so it is retried, also
+/// right after a `lost`: `events tail` names the ids from the last event
+/// printed with the dropped ones among them (no bound, no count), and
+/// `alerts tail` resumes from the checkpoint from before the loss.
+#[test]
+fn an_explicit_too_slow_end_is_final_and_a_bare_close_is_retried() {
+    let lost = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n";
+    let too_slow = end_line("too_slow", None);
+    let event = sample_event_line(7);
+    let events = format!("{}{event}{lost}", ack_line(7));
+    for (label, first, code, connections, messages, absent) in [
+        (
+            "end",
+            format!("{events}{too_slow}"),
+            7,
+            1,
+            &["the agent ended the stream: this client read too slowly"][..],
+            &["reconnecting", "reconnected"][..],
+        ),
+        (
+            "close",
+            events.clone(),
+            0,
+            2,
+            &[
+                "the agent closed the stream without ending it; reconnecting (--reconnect)",
+                "reconnected to the same agent run; events with ids 8 to 9 were not received \
+                 (the dropped events reported above are among them)",
+            ][..],
+            &["ended the stream", "at most"][..],
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("final-events-{label}"));
+        let replies = vec![first, format!("{}{END_COMPLETE}", ack_line(10))];
+        let (path, seen) = fake_agent_script(&tmp, replies, |_| {});
+        let out = ctl(&path, &["events", "tail", "--reconnect", "--json"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert_eq!(text(&out.stdout), event, "{label}");
+        for message in messages {
+            assert!(err.contains(message), "{label}: {message}: {err}");
+        }
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {message}: {err}");
+        }
+        assert_eq!(seen.try_iter().count(), connections, "{label}");
+    }
+
+    let a7 = alert_line(alert_item(7, Some(AlertState::default())));
+    let a8 = alert_line(alert_item(8, Some(AlertState::default())));
+    let alerts = format!("{}{a7}{lost}{a8}", alerts_subscribed("c-5"));
+    for (label, first, code, connections, messages, absent) in [
+        (
+            "end",
+            format!("{alerts}{too_slow}"),
+            7,
+            1,
+            &[
+                "the agent ended the stream: this client read too slowly",
+                "to resume: alerts tail --since 'c-7'",
+            ][..],
+            &["reconnecting", "reconnected"][..],
+        ),
+        (
+            "close",
+            alerts.clone(),
+            0,
+            2,
+            &[
+                "the agent closed the stream without ending it; reconnecting (--reconnect)",
+                "changed after 'c-7'",
+            ][..],
+            &["ended the stream", "to resume"][..],
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("final-alerts-{label}"));
+        let replies = vec![first, format!("{}{END_COMPLETE}", alerts_subscribed("c-9"))];
+        let (path, seen) = fake_agent_script(&tmp, replies, |_| {});
+        let out = ctl(&path, &["alerts", "tail", "--reconnect", "--json"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert_eq!(text(&out.stdout), format!("{a7}{lost}{a8}"), "{label}");
+        for message in messages {
+            assert!(err.contains(message), "{label}: {message}: {err}");
+        }
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {message}: {err}");
+        }
+        let requests: Vec<String> = seen.try_iter().collect();
+        let expected = [alerts_tail_request(None), alerts_tail_request(Some("c-7"))];
+        assert_eq!(requests, expected[..connections], "{label}");
+    }
+}
+/// The length of the path of every `burst` event (`test_hooks::BURST_PATH_BYTES`
+/// in the agent).
+const BURST_PATH_BYTES: usize = 3072;
+
+/// The path of `burst` event `n` (`test_hooks::burst_path` in the agent).
+fn burst_path(n: u64) -> String {
+    let head = format!("/tmp/burst-{n:010}-");
+    let pad = BURST_PATH_BYTES.saturating_sub(head.len());
+    format!("{head}{}", "x".repeat(pad))
+}
+
+/// Asks the `burst` mock sensor for exactly `count` events: written aside,
+/// then renamed into place, so the sensor never reads half a count.
+fn burst(trigger: &Path, count: u64) {
+    let staged = trigger.with_extension("staged");
+    fs::write(&staged, count.to_string()).unwrap();
+    fs::rename(&staged, trigger).unwrap();
+}
+
+/// The number of a `burst` event (its monotonic time), checked against
+/// its path.
+fn burst_n(event: &Event) -> u64 {
+    let n = event.ts_mono_ns.as_nanos();
+    match &event.payload {
+        EventPayload::FileCreate(file) => assert!(
+            file.path.as_bytes() == burst_path(n).as_bytes(),
+            "event {n}: not the path of burst event {n}"
+        ),
+        other => panic!("not a burst event: {other:?}"),
+    }
+    n
+}
+
+/// The per-subscriber buffer of the frozen-client test: the smallest
+/// `control.client_buffer_bytes` the configuration accepts.
+const CLIENT_BUFFER: u64 = 1 << 20;
+
+/// The size of a burst that no frozen subscriber can hold, whatever the
+/// timing: more bytes than its buffer (`CLIENT_BUFFER`), the agent's write
+/// buffer of a subscription (one line, bounded here by 64 KiB) and what
+/// the kernel takes into the socket (below twice its send buffer,
+/// `net.core.wmem_default` for a unix socket; the agent does not change
+/// it). Every line is longer than `BURST_PATH_BYTES`. 502 events (about
+/// 1.6 MB) with the usual 208 KiB default; refused above 4 MiB, where it
+/// would reach 3094, under the sensor's `BURST_MAX` of 4096.
+fn overflowing_burst() -> u64 {
+    let wmem: u64 = fs::read_to_string("/proc/sys/net/core/wmem_default")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        wmem <= 4 << 20,
+        "net.core.wmem_default is {wmem}: a burst that overflows that socket buffer would \
+         not be small"
+    );
+    let held = CLIENT_BUFFER + (64 << 10) + 2 * wmem;
+    held / BURST_PATH_BYTES as u64 + 1
+}
+
+/// What a frozen raw subscriber received of a burst of `count` events
+/// starting at number `first`, read to the end after the agent dropped it.
+struct FrozenStream {
+    received: u64,
+    /// The sum of its `lost` lines.
+    announced: u64,
+    /// It ended with `end` `too_slow` rather than a bare close.
+    ended: bool,
+    last_id: u64,
+}
+
+/// Reads `reader` to its end and checks every line strictly: only lines of
+/// request `id`; events in order, each gap announced exactly by the
+/// `lost` lines before it; an `end` only with reason `too_slow` and only
+/// as the very last bytes; without it, at most a cut line at the end
+/// (the agent closed in the middle of a write).
+fn frozen_stream(reader: &mut impl Read, id: u64, first: u64, count: u64) -> FrozenStream {
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).unwrap();
+    let mut seen = FrozenStream {
+        received: 0,
+        announced: 0,
+        ended: false,
+        last_id: 0,
+    };
+    let mut next = first;
+    let mut pending = 0;
+    let mut rest = &all[..];
+    while let Some(at) = rest.iter().position(|&b| b == b'\n') {
+        let (line, after) = rest.split_at(at + 1);
+        rest = after;
+        assert!(!seen.ended, "a line after the end: {}", text(line));
+        let message = match ResponseLine::decode(&line[..at]) {
+            Ok(Decoded::Message(message)) => message,
+            other => panic!("{other:?}: {}", text(line)),
+        };
+        assert_eq!(message.id.map(|i| i.get()), Some(id), "{}", text(line));
+        match message.response {
+            Response::Event(event) => {
+                let n = burst_n(&event);
+                assert_eq!(n, next + pending, "gaps are announced exactly");
+                seen.received += 1;
+                seen.last_id = event.event_id.get();
+                next = n + 1;
+                pending = 0;
+            }
+            Response::Lost(lost) => {
+                assert!(lost.count > 0);
+                pending += lost.count;
+                seen.announced += lost.count;
+            }
+            Response::End(end) => {
+                assert_eq!(end.reason, EndReason::TooSlow);
+                seen.ended = true;
+            }
+            other => panic!("not a stream line: {other:?}"),
+        }
+    }
+    assert!(
+        rest.is_empty() || !seen.ended,
+        "bytes after the end: {}",
+        text(rest)
+    );
+    assert!(seen.received > 0, "no event before the overflow");
+    assert!(next + pending <= first + count, "more than the burst");
+    seen
+}
+
+/// Frozen clients never stall the agent, and their slots come back. A
+/// raw subscriber that never reads and a `ctl events tail` stopped with
+/// SIGSTOP (no pipe fill involved) are attached before an explicitly
+/// triggered, finite burst ([`overflowing_burst`]) that neither can hold.
+/// While both are still subscribed, every burst event passes the queue
+/// and the tap, each frozen subscriber loses some, and status requests
+/// are answered. Then both are dropped as `too_slow` (short server
+/// deadlines through the test hooks) and every slot and buffered byte is
+/// given back while they are still frozen. Read afterwards, the raw
+/// stream is checked line by line; whether its `end` fit into the socket
+/// before the close depends on whether the kernel buffer was full, so
+/// both outcomes are accepted, each strictly. `ctl` (without
+/// `--reconnect`) exits 7 for the explicit end and 5 for a bare close,
+/// never retrying. A new subscriber then receives a second, small burst
+/// complete and fresh.
+#[test]
+fn a_frozen_tail_never_stalls_the_agent_and_gives_its_slot_back() {
+    let tmp = TempDir::new("frozen");
+    let trigger = tmp.0.join("burst");
+    let config = tmp.config_with(&format!("client_buffer_bytes = {CLIENT_BUFFER}\n"));
+    let _agent = Agent::start_with(
+        &config,
+        Some("burst"),
+        &[
+            ("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap()),
+            ("ANTIMALWARE_TEST_CONTROL", "too_slow=2000,write=300"),
+        ],
+    );
+    let socket = tmp.socket();
+    let count = overflowing_burst();
+
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    (&stream)
+        .write_all(b"{\"v\":1,\"id\":\"5\",\"type\":\"events.tail\",\"body\":{}}\n")
+        .unwrap();
+    let mut raw = BufReader::new(stream);
+    let mut ack = String::new();
+    raw.read_line(&mut ack).unwrap();
+    assert!(
+        matches!(
+            ResponseLine::decode(ack.trim_end().as_bytes()),
+            Ok(Decoded::Message(ResponseLine {
+                response: Response::Subscribed(_),
+                ..
+            }))
+        ),
+        "{ack}"
+    );
+    let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--json"]);
+    status_until(&socket, "two subscribers", |s| {
+        counter(s, "control.subscribers") == 2
+    });
+    let pid = Pid::from_child(&child);
+    rustix::process::kill_process(pid, Signal::STOP).unwrap();
+    wait_state(child.id(), |s| s == 'T');
+
+    let base = status_of(&socket);
+    let at = |name: &str| counter(&base, name);
+    burst(&trigger, count);
+    let held = status_until(
+        &socket,
+        "the whole burst through, both still subscribed",
+        |s| {
+            counter(s, "queue.consumed") == at("queue.consumed") + count
+                && counter(s, "control.events.encoded") == at("control.events.encoded") + count
+                && counter(s, "control.events.lost") >= at("control.events.lost") + 2
+                && counter(s, "control.subscribers") == 2
+        },
+    );
+    assert_eq!(
+        counter(&held, "queue.accepted"),
+        at("queue.accepted") + count
+    );
+    for name in [
+        "queue.refused",
+        "queue.evicted",
+        "control.subscribers.too_slow",
+    ] {
+        assert_eq!(counter(&held, name), at(name), "{name}");
+    }
+    assert!(counter(&held, "control.buffered_high_water") <= 2 * CLIENT_BUFFER);
+
+    let freed = status_until(&socket, "both dropped too_slow, every slot back", |s| {
+        counter(s, "control.subscribers.too_slow") == at("control.subscribers.too_slow") + 2
+            && counter(s, "control.subscribers") == 0
+            && counter(s, "control.clients") == 1
+    });
+    assert_eq!(counter(&freed, "control.buffered_bytes"), 0);
+    let lost = counter(&freed, "control.events.lost") - at("control.events.lost");
+    assert_eq!(proc_state(child.id()), 'T', "ctl is still frozen");
+
+    let seen = frozen_stream(&mut raw, 5, 0, count);
+    rustix::process::kill_process(pid, Signal::CONT).unwrap();
+    child.stdout = Some(stdout);
+    let out = finish(child, "a frozen ctl events tail");
+    let err = text(&out.stderr);
+    match out.status.code() {
+        Some(7) => {
+            assert!(
+                err.contains("the agent ended the stream: this client read too slowly"),
+                "{err}"
+            );
+            assert!(!err.contains("without ending it"), "{err}");
+        }
+        Some(5) => {
+            assert!(
+                err.contains("the agent closed the stream without ending it")
+                    || err.contains("the agent closed the connection in the middle of a line"),
+                "{err}"
+            );
+            assert!(!err.contains("ended the stream"), "{err}");
+        }
+        other => panic!("exit {other:?}: {err}"),
+    }
+    assert!(!err.contains("reconnecting"), "{err}");
+    let dropped: u64 = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("antimalware-ctl: the agent dropped "))
+        .map(|l| l.split(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum();
+    let mut printed = 0;
+    let mut next = 0;
+    let mut last_id = seen.last_id;
+    for line in text(&out.stdout).lines() {
+        let event = event_line(line);
+        let n = burst_n(&event);
+        assert!(n >= next, "ctl printed {n} after {}", next - 1);
+        printed += 1;
+        next = n + 1;
+        last_id = last_id.max(event.event_id.get());
+    }
+    assert!(printed > 0, "ctl printed no event: {err}");
+    assert!(next - printed <= dropped, "every gap announced: {err}");
+    assert!(printed + dropped <= count, "{err}");
+    // Each burst event was buffered or dropped once per frozen subscriber.
+    assert!(lost >= seen.announced + dropped);
+    assert!(lost + seen.received + printed <= 2 * count);
+
+    let (mut fresh, out, _err) = spawn_ctl_lines(&socket, &["events", "tail", "--json"]);
+    status_until(&socket, "a new subscriber", |s| {
+        counter(s, "control.subscribers") == 1
+    });
+    burst(&trigger, 8);
+    for i in 0..8 {
+        let event = event_line(&next_line(&out, "an event of the second burst"));
+        assert_eq!(burst_n(&event), count + i);
+        assert!(event.event_id.get() > last_id, "fresh");
+        last_id = event.event_id.get();
+    }
+    let after = status_of(&socket);
+    assert_eq!(
+        counter(&after, "control.events.lost"),
+        counter(&freed, "control.events.lost")
+    );
+    assert_eq!(
+        counter(&after, "control.subscribers.too_slow"),
+        counter(&freed, "control.subscribers.too_slow")
+    );
+    let _ = fresh.kill();
+    let _ = fresh.wait();
+}
+
+/// Streams whose clients vanish (killed while subscribed, more of them
+/// than the agent's 16 connections) give their slots back.
+#[test]
+fn abandoned_streams_give_their_slots_back() {
+    let tmp = TempDir::new("abandoned");
+    let _agent = Agent::start(&tmp, Some("tick"));
+    let socket = tmp.socket();
+    for i in 0..20 {
+        let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--json"]);
+        event_line(&next_line(
+            &lines_of(stdout),
+            &format!("an event for tail {i}"),
+        ));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // Their stdout stays open: a quiet stream ends once its reader goes.
+    let mut quiet: Vec<(KillOnDrop, ChildStdout)> = (0..3)
+        .map(|_| spawn_ctl(&socket, &["alerts", "tail"]))
+        .collect();
+    status_until(&socket, "three alert subscribers", |s| {
+        counter(s, "control.subscribers") == 3
+    });
+    for (child, _) in &mut quiet {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    status_until(&socket, "every slot given back", |s| {
+        counter(s, "control.subscribers") == 0 && counter(s, "control.clients") == 1
+    });
+    let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--json"]);
+    event_line(&next_line(&lines_of(stdout), "an event for a new tail"));
+    let _ = child.kill();
+    let _ = child.wait();
 }
