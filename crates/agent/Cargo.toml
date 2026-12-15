@@ -18,11 +18,16 @@ antimalware-sensor-linux = { path = "../sensor-linux" }
 log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
 # `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
-# `net`: control socket setup and SO_PEERCRED; `event`: poll(2) and
+# `net`: control socket setup; `event`: poll(2) and
 # eventfd for the control thread (ADR-0020); `time`: CLOCK_MONOTONIC for
 # the reload notification (`MONOTONIC_USEC=`).
 rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event", "time"] }
 signal-hook.workspace = true
+# SO_PEERCRED through getsockopt(2) (control/server.rs, P1.4.10): rustix's
+# `socket_peercred` cannot hold the peer pid 0 the kernel reports for a
+# peer outside the agent's pid namespace. Already in Cargo.lock (rustix,
+# signal-hook).
+libc = { version = "0.2.191", default-features = false }
 
 [build-dependencies]
 # build.rs checks the embedded exec-sensor object's SHA-256 (P1.3.1).

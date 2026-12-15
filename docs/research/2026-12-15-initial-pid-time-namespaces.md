@@ -20,9 +20,11 @@ control socket's peer pid (P1.4.4) depend on the answer.
   (4026531836), time `0xEFFFFFFA` (4026531834). Same values in 5.14
   (`include/linux/proc_ns.h`) and current mainline, where they moved to the
   UAPI header `include/uapi/linux/nsfs.h` (`enum init_ns_ino`).
-- Every other namespace gets its inode from `proc_alloc_inum`, which
-  returns `0xF0000000` or above, so no non-initial namespace can have an
-  initial inode. Comparing the inode of `/proc/self/ns/<type>` with the
+- Every other pid or time namespace gets its inode from
+  `proc_alloc_inum`, which returns `0xF0000000` or above, so no
+  non-initial pid or time namespace can have an initial inode. Checked
+  for these two types only, at their creation sites in 5.14 and
+  mainline; other namespace types are not probed and not covered here. Comparing the inode of `/proc/self/ns/<type>` with the
   constant is a sound test; `/proc/1` is not needed.
 - The inode number is the nsfs inode's `i_ino`, set from `ns->inum`;
   nsfs's `f_type` is `NSFS_MAGIC` (`0x6e736673`), which tells a real
@@ -66,7 +68,7 @@ control socket's peer pid (P1.4.4) depend on the answer.
   https://raw.githubusercontent.com/torvalds/linux/master/kernel/time/namespace.c).
   Not checked: in which release the constants moved to the UAPI header.
 
-### Every other namespace has a dynamic inode
+### Every other pid or time namespace has a dynamic inode
 
 - 5.14 and mainline `fs/proc/generic.c`: `PROC_DYNAMIC_FIRST 0xF0000000U`;
   `proc_alloc_inum` returns "an inode number between PROC_DYNAMIC_FIRST
@@ -77,9 +79,18 @@ control socket's peer pid (P1.4.4) depend on the answer.
   fixed inum takes `proc_alloc_inum`; `ns_common_init` passes the fixed
   inum only for the initial namespace (`ns_common.h`)
   (https://raw.githubusercontent.com/torvalds/linux/master/kernel/nscommon.c).
-  In 5.14 namespaces take theirs through `ns_alloc_inum`, which calls
-  `proc_alloc_inum` (5.14 `include/linux/proc_ns.h` above; the call site
-  in each namespace type was not re-read).
+  `ns_common.h` also has `ns_common_init_inum`, which takes any inum
+  from its caller, so the rule is not shown for every namespace type.
+  For pid and time it holds: mainline `create_pid_namespace` and
+  `clone_time_ns` call `ns_common_init(ns)` on a new, non-initial
+  namespace
+  (https://raw.githubusercontent.com/torvalds/linux/master/kernel/pid_namespace.c,
+  https://raw.githubusercontent.com/torvalds/linux/master/kernel/time/namespace.c).
+- 5.14: `create_pid_namespace` and `clone_time_ns` call
+  `ns_alloc_inum`, which is `proc_alloc_inum(&ns->inum)`
+  (https://raw.githubusercontent.com/torvalds/linux/v5.14/kernel/pid_namespace.c,
+  https://raw.githubusercontent.com/torvalds/linux/v5.14/kernel/time/namespace.c,
+  5.14 `include/linux/proc_ns.h` above).
 
 ### The inode of a namespace file, and nsfs
 
@@ -155,15 +166,19 @@ control socket's peer pid (P1.4.4) depend on the answer.
   files without a working `mnt` entry are unknown, never ready.
 - The control socket must not call rustix `socket_peercred` unless the
   agent is known to be in the initial pid namespace, or must read
-  `SO_PEERCRED` into a type that allows pid 0 (P1.4.10 step 2).
+  `SO_PEERCRED` into a type that allows pid 0. Step 2 does the latter
+  (`crates/agent/src/control/server.rs`, `getsockopt(2)` through `libc`)
+  and refuses a peer with pid 0 or an answer of the wrong length before
+  any role decision.
 - The process sensor and the `/proc` snapshot need both namespaces
   initial; with either one non-initial or unknown, process keys are not
-  comparable and `process.*` coverage must not be claimed (step 2).
+  comparable and `process.*` coverage must not be claimed. Step 2 keeps
+  the process sensor unregistered then, raises `agent:sensor-failed` for
+  a build that embeds it, and lists `namespace.pid.initial` and
+  `namespace.time.initial` in `status`.
 
 ## Follow-up
 
-- Step 2 of P1.4.10: run the probe at startup, gate the control-peer and
-  sensor paths on it, report it in `status`.
 - VM check in step 3: the probe on the ADR-0011 matrix, and degraded
   starts under `unshare --pid --fork --mount-proc` and
   `unshare --time --fork` in a disposable VM.

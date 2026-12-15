@@ -48,6 +48,7 @@ impl Fixture {
                 crate::rules::Rules::empty(),
             )),
             alerts: None,
+            capabilities: Vec::new(),
         };
         Self {
             _pipeline: pipeline,
@@ -323,6 +324,76 @@ fn status_reports_identity_and_counters() {
         .find(|c| c.name.as_str() == "control.requests.served")
         .unwrap();
     assert_eq!(served.value, 1, "counted before the answer is built");
+}
+
+#[test]
+fn status_lists_the_namespace_probe() {
+    use crate::probe::{Namespaces, NsState, PID_NS_CAPABILITY, TIME_NS_CAPABILITY};
+    let cases = [
+        (NsState::Initial, NsState::NotBuilt, [true, true]),
+        (NsState::NonInitial { ino: 4_026_532_900 }, NsState::Initial, [false, true]),
+        (NsState::Initial, NsState::Unknown("unreadable".to_owned()), [true, false]),
+    ];
+    for (pid, time, available) in cases {
+        let mut fx = Fixture::new();
+        fx.status.capabilities = Namespaces { pid, time }.capabilities();
+        let (mut c, w, mut r) = pair_with_writer(Access::Full);
+        serve_input(&mut c, &w, &fx, request(1, "status", "{}").as_bytes());
+        let line = read_line(&mut r);
+        let Response::Status(status) = line.response else {
+            panic!("{line:?}");
+        };
+        let listed: Vec<(&str, bool)> = status
+            .capabilities
+            .items()
+            .iter()
+            .map(|c| (c.name.as_str(), c.available))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (PID_NS_CAPABILITY, available[0]),
+                (TIME_NS_CAPABILITY, available[1]),
+            ]
+        );
+    }
+}
+
+#[test]
+fn peer_credentials_are_checked_before_any_role() {
+    let size = mem::size_of::<Ucred>();
+    let cred = |pid| Ucred {
+        pid,
+        uid: 1000,
+        gid: 1001,
+    };
+    assert_eq!(
+        checked_peer(&cred(4321), size, size).unwrap(),
+        Peer {
+            pid: 4321,
+            uid: 1000,
+            gid: 1001,
+        }
+    );
+    // Pid 0: a peer the agent's pid namespace cannot see.
+    for pid in [0, -1, i32::MIN] {
+        let e = checked_peer(&cred(pid), size, size).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidData, "{pid}: {e}");
+    }
+    // A short (or longer) answer is never read as credentials.
+    for len in [0, 4, 8, size - 1, size + 1] {
+        let e = checked_peer(&cred(4321), len, size).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidData, "{len}: {e}");
+    }
+}
+
+#[test]
+fn the_peer_of_a_real_connection_is_this_process() {
+    let (a, _b) = UnixStream::pair().unwrap();
+    let peer = peer_credentials(&a).unwrap();
+    assert_eq!(peer.pid, std::process::id());
+    assert_eq!(peer.uid, rustix::process::geteuid().as_raw());
+    assert_eq!(peer.gid, rustix::process::getegid().as_raw());
 }
 
 #[test]

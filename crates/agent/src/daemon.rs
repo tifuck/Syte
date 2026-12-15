@@ -65,6 +65,16 @@
 //! all within the one deadline, of which the `alerts` thread keeps
 //! `alerts::SHUTDOWN_RESERVE` for itself.
 //!
+//! # Namespaces
+//!
+//! Before it registers sensors, the agent probes whether it runs in the
+//! initial pid and time namespaces (`probe` module docs, P1.4.10) and
+//! logs the result. Outside them it still starts, degraded: the process
+//! sensor stays out (`sensors` module docs), `status` lists the
+//! `namespace.pid.initial` and `namespace.time.initial` capabilities as
+//! unavailable, and control-socket peers without a pid in the agent's pid
+//! namespace are refused (`control::server`).
+//!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
 //! so once at warn level, and sensors that need root fail on their own.
@@ -93,6 +103,7 @@ use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
 use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
+use crate::probe;
 use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::rules;
 use crate::sensors;
@@ -477,6 +488,9 @@ fn run_pipeline(
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
+    // Before any sensor: the process sensor and its /proc snapshot need
+    // the initial pid and time namespaces (module docs).
+    let namespaces = probe::startup(&probe::proc_root());
     // The sensors of this build (`sensors` module): the process sensor
     // when its program is embedded. The capability probe (P1.4.3) will
     // choose backends and leave out sensors the host cannot run.
@@ -484,7 +498,7 @@ fn run_pipeline(
         sensors,
         counters: sensor_counters,
         health: sensor_health,
-    } = sensors::registered();
+    } = sensors::registered(&namespaces);
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -522,6 +536,7 @@ fn run_pipeline(
         started,
         config: Arc::clone(reloader.state),
         alerts: alert_stats,
+        capabilities: namespaces.capabilities(),
     };
     let limits = test_hooks::control_limits(Limits::default());
     // Answers of the `alerts` thread wake the control thread.

@@ -1,6 +1,12 @@
 //! Startup probes of kernel state the agent depends on. Today: whether the
 //! agent runs in the initial pid and time namespaces (P1.4.10).
 //!
+//! The daemon runs [`startup`] once, before it registers the process
+//! sensor: the sensor (and its `/proc` snapshot) starts only when both
+//! namespaces are initial (`sensors` module docs), and `status` lists the
+//! result as the capabilities [`PID_NS_CAPABILITY`] and
+//! [`TIME_NS_CAPABILITY`].
+//!
 //! # Why
 //!
 //! Process keys (LINUX-SENSORS.md, P1.3.3) join pids and start times read
@@ -20,8 +26,9 @@
 //! - The initial namespaces have fixed inode numbers:
 //!   [`PID_NS_INIT_INO`] and [`TIME_NS_INIT_INO`] (`include/linux/proc_ns.h`
 //!   from 5.14; `include/uapi/linux/nsfs.h` on current kernels). Every
-//!   other namespace gets an inode from `proc_alloc_inum`, at or above
-//!   [`DYNAMIC_FIRST_INO`], so it can never equal one of them.
+//!   other pid or time namespace gets an inode from `proc_alloc_inum`, at
+//!   or above [`DYNAMIC_FIRST_INO`], so it can never equal one of them.
+//!   (Checked for these two types only; other types are not probed.)
 //! - The agent's own namespaces are read from `<proc>/self/ns/pid` and
 //!   `<proc>/self/ns/time`: each file is opened and checked with `fstat`
 //!   and `fstatfs` on that one descriptor. Only a file on nsfs
@@ -46,7 +53,19 @@ use std::fmt;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use antimalware_common::{Capability, Ident};
+
+/// The `status` capability: the agent runs in the initial pid namespace.
+pub const PID_NS_CAPABILITY: &str = "namespace.pid.initial";
+
+/// The `status` capability: the agent runs in the initial time namespace.
+pub const TIME_NS_CAPABILITY: &str = "namespace.time.initial";
+
+/// Test hooks only (debug builds with `test-hooks`, as `test_hooks`):
+/// the directory [`proc_root`] returns instead of `/proc`.
+pub const PROC_VAR: &str = "ANTIMALWARE_TEST_PROC";
 
 /// Inode number of the initial pid namespace (`PROC_PID_INIT_INO`,
 /// `PID_NS_INIT_INO`).
@@ -57,7 +76,7 @@ pub const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
 pub const TIME_NS_INIT_INO: u64 = 0xEFFF_FFFA;
 
 /// First inode number `proc_alloc_inum` hands out (`PROC_DYNAMIC_FIRST`);
-/// every non-initial namespace has one at or above it.
+/// every non-initial pid or time namespace has one at or above it.
 pub const DYNAMIC_FIRST_INO: u64 = 0xF000_0000;
 
 /// `f_type` of nsfs (`NSFS_MAGIC`, `include/uapi/linux/magic.h`).
@@ -132,6 +151,21 @@ impl Namespaces {
     pub fn is_initial(&self) -> bool {
         self.pid.is_initial() && self.time.is_initial()
     }
+
+    /// The `status` capabilities: [`PID_NS_CAPABILITY`] and
+    /// [`TIME_NS_CAPABILITY`], available only for an initial (or not
+    /// built) namespace.
+    pub fn capabilities(&self) -> Vec<Capability> {
+        [(PID_NS_CAPABILITY, &self.pid), (TIME_NS_CAPABILITY, &self.time)]
+            .into_iter()
+            .filter_map(|(name, state)| {
+                Some(Capability {
+                    name: Ident::new(name).ok()?,
+                    available: state.is_initial(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// Classifies one namespace file. `anchor` is the `mnt` file of the same
@@ -195,6 +229,41 @@ pub fn namespaces(proc_root: &Path) -> Namespaces {
         pid: classify(&anchor, &read_ns_file(&dir.join("pid")), PID_NS_INIT_INO),
         time: classify(&anchor, &read_ns_file(&dir.join("time")), TIME_NS_INIT_INO),
     }
+}
+
+/// Probes the namespaces under `proc_root` and logs the result: info
+/// when both are initial, warn otherwise, saying what the agent leaves
+/// out.
+pub fn startup(proc_root: &Path) -> Namespaces {
+    let found = namespaces(proc_root);
+    if found.is_initial() {
+        log::info!("namespaces: pid {}, time {}", found.pid, found.time);
+    } else {
+        log::warn!(
+            "namespaces: pid {}, time {}: not the initial pid and time namespaces, so pids \
+             and start times from /proc do not match the kernel's; the process sensor does \
+             not start, and control-socket peers the agent's pid namespace cannot see are \
+             refused",
+            found.pid,
+            found.time
+        );
+    }
+    found
+}
+
+/// The `/proc` to probe. In debug builds with `test-hooks`, the
+/// directory in [`PROC_VAR`] if set (logged at warn level); `/proc`
+/// in every other build.
+pub fn proc_root() -> PathBuf {
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    {
+        if let Some(dir) = std::env::var_os(PROC_VAR) {
+            let dir = PathBuf::from(dir);
+            log::warn!("test hooks: namespace probe under {}", dir.display());
+            return dir;
+        }
+    }
+    PathBuf::from("/proc")
 }
 
 #[cfg(test)]

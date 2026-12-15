@@ -56,6 +56,22 @@ fn a_missing_time_file_is_not_built_only_with_a_working_directory() {
 }
 
 #[test]
+fn a_missing_pid_file_is_not_built_only_with_a_working_directory() {
+    // CONFIG_PID_NS=n (not on the ADR-0011 matrix): only the initial pid
+    // namespace exists.
+    assert_eq!(classify(&ANCHOR, &NsFile::Missing, PID_NS_INIT_INO), NsState::NotBuilt);
+    for anchor in [
+        NsFile::Missing,
+        NsFile::Unreadable("permission denied".to_owned()),
+        NsFile::OtherFs { magic: 0x9fa0 },
+    ] {
+        let state = classify(&anchor, &NsFile::Missing, PID_NS_INIT_INO);
+        assert!(matches!(state, NsState::Unknown(_)), "{anchor:?}: {state}");
+        assert!(!state.is_initial());
+    }
+}
+
+#[test]
 fn unreadable_and_foreign_files_are_unknown() {
     for file in [
         NsFile::Unreadable("/proc/self/ns/pid: Permission denied".to_owned()),
@@ -84,6 +100,37 @@ fn readiness_needs_both_namespaces() {
         let ns = Namespaces { pid, time };
         assert_eq!(ns.is_initial(), ready, "{ns:?}");
     }
+}
+
+#[test]
+fn capabilities_are_available_only_for_initial_namespaces() {
+    let caps = |pid, time| {
+        Namespaces { pid, time }
+            .capabilities()
+            .into_iter()
+            .map(|c| (c.name.as_str().to_owned(), c.available))
+            .collect::<Vec<_>>()
+    };
+    let expect = |pid, time| {
+        vec![
+            (PID_NS_CAPABILITY.to_owned(), pid),
+            (TIME_NS_CAPABILITY.to_owned(), time),
+        ]
+    };
+    assert_eq!(caps(NsState::Initial, NsState::NotBuilt), expect(true, true));
+    let other = NsState::NonInitial { ino: 4_026_532_900 };
+    assert_eq!(caps(other.clone(), NsState::Initial), expect(false, true));
+    let unknown = NsState::Unknown("x".to_owned());
+    assert_eq!(caps(NsState::Initial, unknown.clone()), expect(true, false));
+    assert_eq!(caps(unknown, other), expect(false, false));
+}
+
+#[test]
+fn the_startup_probe_of_an_unusable_proc_is_not_initial() {
+    let empty = TempDir::new("probe-startup");
+    let found = startup(empty.path());
+    assert!(!found.is_initial(), "{found:?}");
+    assert!(found.capabilities().iter().all(|c| !c.available));
 }
 
 #[test]

@@ -26,9 +26,21 @@
 //! Packaging builds use the `require-exec-sensor` feature: without a
 //! verified object, or together with `test-hooks`, the build fails
 //! (`build.rs`), so a package cannot ship without the process sensor. The capability probe (P1.4.3) will choose
-//! backends and check the initial pid and time namespaces the process
-//! keys depend on (LINUX-SENSORS.md); until then a start inside other
-//! namespaces gives keys that do not match the startup snapshot.
+//! backends.
+//!
+//! # Namespaces (P1.4.10)
+//!
+//! Process keys join pids and start times from `/proc` with the kernel's
+//! (LINUX-SENSORS.md); they match only in the initial pid and time
+//! namespaces (`probe` module docs). The daemon probes them before it
+//! registers sensors. Unless both are initial (or not built), the process
+//! sensor is not registered at all, so neither its eBPF program nor its
+//! `/proc` snapshot runs: the start is logged at error level, `status`
+//! shows the namespace capabilities unavailable and `sensor.process.built_in`
+//! 0, and, since the build promised the coverage, the health alert
+//! `agent:sensor-failed` is raised. Builds without the object and the
+//! test hooks' mock sensors do not depend on the namespaces and start as
+//! before.
 
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
@@ -40,6 +52,7 @@ use antimalware_engine::alert::AgentAlert;
 use antimalware_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor};
 
 use crate::pipeline::{CounterSource, PipelineStats};
+use crate::probe::Namespaces;
 use crate::test_hooks;
 
 #[cfg(all(feature = "require-exec-sensor", not(exec_sensor_object)))]
@@ -138,8 +151,9 @@ impl Sensor for Promised {
 }
 
 /// The sensors of this build: the test hooks' in test-hook builds, else
-/// the process sensor when its program is embedded.
-pub fn registered() -> Registered {
+/// the process sensor when its program is embedded and `namespaces`
+/// allows it (module docs).
+pub fn registered(namespaces: &Namespaces) -> Registered {
     let mock = test_hooks::sensors();
     if !mock.is_empty() {
         return Registered {
@@ -148,11 +162,11 @@ pub fn registered() -> Registered {
             health: Arc::default(),
         };
     }
-    register(EXEC_OBJECT)
+    register(EXEC_OBJECT, namespaces)
 }
 
 /// The process sensor for `object` (bytes and digest), or none.
-fn register(object: Option<(&[u8], &str)>) -> Registered {
+fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registered {
     let Some((bytes, digest)) = object else {
         log::warn!(
             "process sensor not built in (no exec-sensor object embedded at build time): \
@@ -165,6 +179,21 @@ fn register(object: Option<(&[u8], &str)>) -> Registered {
         };
     };
     let health = Arc::<HealthRelay>::default();
+    if !namespaces.is_initial() {
+        // The build promised the sensor: its absence is a failure.
+        log::error!(
+            "process sensor not started: pid namespace {}, time namespace {}; process keys \
+             from /proc would not match the kernel's, so process.exec is not covered",
+            namespaces.pid,
+            namespaces.time
+        );
+        health.sensor_failed();
+        return Registered {
+            sensors: Vec::new(),
+            counters: vec![Arc::new(ProcessCounters(None))],
+            health,
+        };
+    }
     match ExecSensor::new(bytes.to_vec()) {
         Ok(sensor) => {
             log::info!("process sensor: exec-sensor object sha256 {digest}");
@@ -260,6 +289,14 @@ fn push(out: &mut Vec<Counter>, name: &str, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::NsState;
+
+    fn initial() -> Namespaces {
+        Namespaces {
+            pid: NsState::Initial,
+            time: NsState::NotBuilt,
+        }
+    }
 
     fn names(source: &dyn CounterSource) -> Vec<(String, u64)> {
         let mut out = Vec::new();
@@ -318,9 +355,14 @@ mod tests {
 
     #[test]
     fn registration_alone_raises_nothing() {
-        assert!(!register(None).health.pending.load(Ordering::Acquire));
         assert!(
-            !register(Some((b"\x7fELF", "00")))
+            !register(None, &initial())
+                .health
+                .pending
+                .load(Ordering::Acquire)
+        );
+        assert!(
+            !register(Some((b"\x7fELF", "00")), &initial())
                 .health
                 .pending
                 .load(Ordering::Acquire)
@@ -329,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_build_without_the_object_registers_nothing_and_says_so() {
-        let registered = register(None);
+        let registered = register(None, &initial());
         assert!(registered.sensors.is_empty());
         assert_eq!(registered.counters.len(), 1);
         assert_eq!(
@@ -341,7 +383,7 @@ mod tests {
     #[test]
     fn a_build_with_the_object_registers_the_process_sensor() {
         // Not loaded here: registration only hands the bytes over.
-        let registered = register(Some((b"\x7fELF", "00")));
+        let registered = register(Some((b"\x7fELF", "00")), &initial());
         assert_eq!(registered.sensors.len(), 1);
         let sensor = &registered.sensors[0];
         assert_eq!(sensor.name().as_str(), "process");
@@ -353,5 +395,33 @@ mod tests {
         assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");
         let unique: std::collections::HashSet<_> = counters.iter().map(|(n, _)| n).collect();
         assert_eq!(unique.len(), counters.len());
+    }
+
+    #[test]
+    fn other_or_unknown_namespaces_keep_the_promised_sensor_out_and_raise_health() {
+        let other = || NsState::NonInitial { ino: 4_026_532_900 };
+        let unknown = || NsState::Unknown("unreadable".to_owned());
+        for (pid, time) in [
+            (other(), NsState::Initial),
+            (NsState::Initial, other()),
+            (unknown(), NsState::NotBuilt),
+            (NsState::Initial, unknown()),
+        ] {
+            let namespaces = Namespaces { pid, time };
+            let registered = register(Some((b"\x7fELF", "00")), &namespaces);
+            assert!(registered.sensors.is_empty(), "{namespaces:?}");
+            assert_eq!(
+                names(registered.counters[0].as_ref()),
+                [("sensor.process.built_in".to_owned(), 0)]
+            );
+            assert!(
+                registered.health.pending.load(Ordering::Acquire),
+                "{namespaces:?}"
+            );
+            // Nothing was promised without the object: no health signal.
+            let without = register(None, &namespaces);
+            assert!(without.sensors.is_empty());
+            assert!(!without.health.pending.load(Ordering::Acquire));
+        }
     }
 }
