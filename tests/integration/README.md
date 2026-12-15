@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-lifecycle.sh` (P1.3.2); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -419,6 +419,36 @@ measurement of shutdown losses or kernel-skipped hook invocations.
 `sh tests/integration/exec-sensor-lib-test.sh` exercises the trace and
 counter comparisons without a guest, including wrong order, pid reuse,
 worker events, early or duplicate exits and stale thread counts.
+
+## exec-sensor-partial.sh
+
+P1.3.2: build a separate test agent with the **current reader** and the
+archived exec-only v2 object from the P1.3.1 results above. Its exec
+layout matches, unlike the v1 object in `exec-sensor-mismatch.sh`. Do not
+ship this build. Use the normal current release ctl (`B` above), a
+separate target directory and the pinned object digest:
+
+```sh
+PARTIAL_SHA=d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540
+ANTIMALWARE_EXEC_SENSOR_OBJECT="${V2_OBJ:?path to archived exec-only object}" \
+ANTIMALWARE_EXEC_SENSOR_SHA256="$PARTIAL_SHA" \
+CARGO_TARGET_DIR="${PARTIAL_DIR:?separate target directory}" \
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cp "$PARTIAL_DIR/release/antimalware-agent" "$PARTIAL_DIR/antimalware-agent-partial"
+sh scripts/vm-test.sh --check --timeout 120 rocky9 "$PARTIAL_DIR/antimalware-agent-partial" \
+    "$B/antimalware-ctl" tests/integration/exec-sensor-partial.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-partial.sh --in-disposable-vm "$PARTIAL_SHA"
+```
+
+The disposable guest must report the pinned digest and the missing
+`LIFECYCLE_COUNTS` map for both hooks. The private audit agent must store
+`agent:sensor-failed` (`ctl alerts list --json`). After `ctl status` shows
+one subscriber, the exec stream must deliver a marked `/bin/true` with
+the child's subject pid, the script's key as parent and the expected argv.
+Before and after, `sensor.process.built_in` and `sensor.process.attached`
+must be 1; fork and exit must each show `attached` 0 and `attach_failed` 1.
+This checks both hooks missing together, not a verifier rejection or an
+isolated hook failure. Single-hook failures have reader unit coverage.
 
 ## exec-sensor-context.sh
 
