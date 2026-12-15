@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use antimalware_common::{
     Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence, HostId,
-    List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, WallTime,
+    List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User, UserId, WallTime,
 };
 use antimalware_store::{
-    ChangeSeq, Error, INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RESTART_REASON, Store,
-    StoredIncident,
+    AlertChangeQuery, ChangeSeq, Error, INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord,
+    RESTART_REASON, Store, StoredIncident,
 };
 use rusqlite::Connection;
 use support::TempDir;
@@ -390,4 +390,72 @@ fn tampered_incident_rows_are_malformed() {
         conn.execute("DELETE FROM incidents", []).unwrap();
         f.store.record_incident(&incident(1), Some(key(1))).unwrap();
     }
+}
+
+/// The alert's latest change position, as stored.
+fn changed(store: &Store, id: u64) -> ChangeSeq {
+    store.get_alert(key(id)).unwrap().unwrap().alert.changed
+}
+
+/// The `next` of an unfiltered page after `after` that lists no alert.
+fn end_after(store: &Store, after: Option<ChangeSeq>) -> ChangeSeq {
+    let page = store
+        .list_alert_change_page(&AlertChangeQuery {
+            after,
+            acknowledged: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(page.alerts.is_empty(), "no alert after {after:?}");
+    page.next
+}
+
+#[test]
+fn last_change_is_the_shared_counter_through_every_kind_of_change() {
+    let tmp = TempDir::new();
+    let dir = tmp.path().join("state");
+    let mut store = Store::open(&dir).unwrap();
+    let empty = store.last_change().unwrap();
+    assert_eq!(empty.get(), counter(&dir));
+    assert_eq!(end_after(&store, None), empty);
+
+    store.store_alert(&alert(1), &[]).unwrap();
+    let stored = changed(&store, 1);
+    assert!(stored > empty);
+    assert_eq!(store.last_change().unwrap(), stored);
+
+    // An incident change: a gap in the alerts' positions.
+    let incident_at = store.record_incident(&incident(1), Some(key(1))).unwrap();
+    let incident_at = incident_at.expect("the incident changed");
+    assert!(incident_at > stored);
+    assert_eq!(store.last_change().unwrap(), incident_at);
+    assert_eq!(changed(&store, 1), stored, "the alert did not change");
+    assert_eq!(end_after(&store, Some(stored)), incident_at);
+
+    let by = User {
+        id: Some(UserId::from_uid(0)),
+        name: Some(NameText::from("admin")),
+    };
+    assert!(store.acknowledge_alert(key(1), &by, wall(3_000)).unwrap());
+    let acked = changed(&store, 1);
+    assert!(acked > incident_at);
+    assert_eq!(store.last_change().unwrap(), acked);
+    // Acknowledging again changes nothing and takes no position.
+    assert!(!store.acknowledge_alert(key(1), &by, wall(4_000)).unwrap());
+    assert_eq!(store.last_change().unwrap(), acked);
+    assert_eq!(changed(&store, 1), acked);
+
+    let reopen = store
+        .update_alert(key(1), NonZeroU32::new(2).unwrap(), wall(5_000))
+        .unwrap()
+        .unwrap();
+    assert!(reopen.reopened);
+    assert!(reopen.changed > acked);
+    assert_eq!(changed(&store, 1), reopen.changed);
+    assert_eq!(store.last_change().unwrap(), reopen.changed);
+    assert_eq!(store.last_change().unwrap().get(), counter(&dir));
+
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.last_change().unwrap(), reopen.changed, "persisted");
 }

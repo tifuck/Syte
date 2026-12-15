@@ -112,7 +112,9 @@ grows with the database size (retention keeps that bounded, P5.3.3).
   reused, also after deletes and reopening. `list_alert_changes(after,
   limit)` lists alerts whose latest change is after `after`, oldest
   first: an updated alert appears once, at its new position, with its
-  current state.
+  current state. `last_change()` reads the counter itself (one row, no
+  scan): the last position handed out, 0 before any; `alerts.tail`
+  (P1.6.3) takes it as the live boundary on the store's only writer.
 - Catch-up contract for P1.6.1: the `alerts.list` cursor is the
   `ChangeSeq` of the last item sent; `alerts.list` after a cursor is
   `list_alert_changes(after)`; `alerts.tail` sends every alert write as an

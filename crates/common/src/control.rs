@@ -242,10 +242,13 @@ requests! {
     /// `alert` line, an `event` line per cited event the store kept, then
     /// `end`; `not_found` if no such alert is stored.
     AlertsGet(AlertsGetParams) => "alerts.get", Read, Finite;
-    /// `alerts.tail`: alerts as they are raised. With `since`, every stored
-    /// alert after it first, then live ones, with no gap and no duplicate.
-    /// Answer: `alert` and `lost` lines; after `lost`, list from the last
-    /// cursor received to get the alerts dropped.
+    /// `alerts.tail`: alert changes (stored, repeated, acknowledged,
+    /// reopened) as they are committed. With `since`, the changes after it
+    /// first, then live ones, in increasing position with no gap and no
+    /// duplicate ([`Subscribed`]). Answer: `subscribed`, then `alert` and
+    /// `lost` lines; after `lost`, list from the last cursor received
+    /// before the first `lost` to get the alerts whose changes were
+    /// dropped, in their latest state.
     AlertsTail(AlertsTailParams) => "alerts.tail", Read, Subscription;
     /// `alerts.ack`: acknowledge one stored alert as the connection's peer
     /// (the agent takes the operator from the peer credentials, never from
@@ -1211,6 +1214,29 @@ pub struct End {
 /// Wire form: `{"boot_id":"<uuid>","next_event_id":"<decimal>"}` for
 /// `events.tail`; `{"boot_id":"<uuid>","cursor":"<cursor>"}` for
 /// `alerts.tail` (P1.6.1). Unknown fields are ignored.
+///
+/// The guarantee for `alerts.tail`: `cursor` is the live boundary, the
+/// store's last change position when the subscription attached, read by
+/// the store's only writer with no change in between. Every alert change
+/// after it is sent, in increasing position, or counted in `lost`. With
+/// `since`, the changes after `since` up to the boundary are sent first,
+/// as `alerts.list` would list them: the latest state of each alert, so
+/// a later change supersedes an earlier one, and positions have gaps
+/// (incidents share the counter). Until a client has received the line at
+/// the boundary it resumes from `since` or from the last `alert` line it
+/// received, never from `cursor`; without `since` the stream starts at
+/// `cursor`. After `lost` it lists the alerts of the dropped changes, in
+/// their latest state, with `alerts.list` from the last cursor it received
+/// before the first `lost` line, and never resumes from a later one.
+///
+/// A `since` past the boundary is no position of this store (it comes
+/// from another store, or one reset since): the subscription is refused
+/// with `invalid_request` instead of `subscribed`, and retrying the same
+/// cursor cannot help; the client lists from the start. `since` equal to
+/// the boundary is valid. Cursors are numeric change positions, so a
+/// cursor from a replaced store that is not past this store's boundary
+/// is accepted and read as a position of this store: not every store
+/// replacement is detected.
 ///
 /// The guarantee for `events.tail`: every event of this boot with an id
 /// of at least `next_event_id` that the kind filter selects is sent on the

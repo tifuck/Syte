@@ -276,7 +276,10 @@ boundary; its crate docs have the details.
   `too_slow`. P1.4.7 confirms or replaces this policy.
 - Clients report a stopped agent clearly and reconnect when it returns.
   `ctl` exits 3 with the socket path when the agent is not running
-  (P1.4.4); reconnecting streams come with P1.4.7.
+  (P1.4.4); reconnecting streams come with P1.4.7. For `alerts tail`
+  (P1.6.3) a reconnect resumes from the checkpoint `ctl` prints (`--since`):
+  the agent replays the changes after it, then streams live ones, so a
+  restart leaves no silent gap (crates/ctl/README.md).
 
 ## Local IPC (ctl to agent)
 
@@ -326,8 +329,8 @@ boundary; its crate docs have the details.
   peer's uid from its credentials and the time the agent's clock, never
   from the request; acknowledging again keeps the first acknowledgement;
   the answer is the alert with its new state) and `alerts.tail` (live
-  alerts, optionally after a cursor first, with no gap; answers
-  `unavailable` until P1.6.3). Other commands come with their tasks
+  alert changes, optionally after a cursor first, with no gap; answers
+  `unavailable` until P1.6.3 connects it). Other commands come with their tasks
   (P5.1.x) as new request types.
 - Alert requests (P5.1.1) are served by the `alerts` thread, the
   store's only owner: the control thread submits them without waiting
@@ -374,11 +377,17 @@ boundary; its crate docs have the details.
   every event from that id on that the filter selects is sent in id
   order or counted in `lost`, and no earlier one is sent, so a client
   knows exactly which events it may have missed around the subscription
-  (`alerts.tail` will carry the store position as `cursor`, P1.6.1). A
+  (`alerts.tail` carries the live boundary as `cursor`: the store's
+  last change when the `alerts` thread attached the subscriber; with
+  `since`, the changes up to it are replayed first, and until then a
+  client resumes from `since` or its last received cursor; a `since`
+  past the boundary is refused with `invalid_request`, which a numeric
+  cursor from a replaced store not past it escapes). A
   refused subscription gets an `error` line instead. The agent sends
   `lost` with a count when it dropped items for a slow client, and `end`
   with a reason (`complete`, `too_slow`, `shutdown`). After lost alerts,
-  a client lists again from its last cursor. Clients older than
+  a client lists again from its last cursor before the first loss (the
+  alerts' latest states). Clients older than
   `subscribed` skip it as an unknown line type; `ctl` also works with
   agents that do not send it (P1.2.6).
 - Every request type declares its role in one table: read-only (admin

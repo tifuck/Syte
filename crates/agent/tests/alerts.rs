@@ -13,12 +13,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use antimalware_agent::control::server::ALERTS_UNAVAILABLE;
 use antimalware_agent::daemon::READY;
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::{
-    AlertItem, AuditAction, Category, Cursor, Decoded, ErrorCode, EventId, EventKey, Response,
-    ResponseLine, Severity, Status, UserId,
+    AlertItem, AuditAction, Category, Cursor, Decoded, EndReason, ErrorCode, EventId, EventKey,
+    Response, ResponseLine, Severity, Status, UserId,
 };
 use antimalware_store::{AlertQuery, Store, StoredAlert};
 use rustix::process::Signal;
@@ -412,12 +411,41 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     );
     let foreign = ask(&socket, "alerts.list", r#"{"since":"x1"}"#);
     assert_eq!(error_code(&foreign), ErrorCode::InvalidRequest);
-    let tail = ask(&socket, "alerts.tail", "{}");
-    assert_eq!(error_code(&tail), ErrorCode::Unavailable);
-    let Response::Error(body_of_tail) = &tail[0].response else {
-        unreachable!()
+    // `alerts.tail` after the first end: `subscribed` with the live
+    // boundary, the list's end, then the acknowledgement replayed.
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let request = format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.tail\",\"body\":{}}}\n",
+        since(&first_end)
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut tail = BufReader::new(stream);
+    let mut next = || {
+        let mut line = String::new();
+        tail.read_line(&mut line)
+            .unwrap_or_else(|e| panic!("alerts.tail: no line within {WAIT:?}: {e}"));
+        let Ok(Decoded::Message(message)) = ResponseLine::decode(line.trim_end().as_bytes()) else {
+            panic!("alerts.tail: {line}");
+        };
+        message
     };
-    assert_eq!(body_of_tail.message.as_str(), Some(ALERTS_UNAVAILABLE));
+    let Response::Subscribed(subscribed) = next().response else {
+        panic!("alerts.tail: not subscribed first");
+    };
+    assert_eq!(subscribed.cursor, Some(last_end.clone()));
+    let replayed = next();
+    assert_eq!(item(&replayed).alert.key(), key);
+    assert_eq!(item(&replayed).cursor, item(&later[0]).cursor);
+    assert!(
+        item(&replayed)
+            .state
+            .as_ref()
+            .unwrap()
+            .acknowledged
+            .is_some()
+    );
+    drop(tail);
     stop(agent);
 
     // Repaired and restarted: the acknowledgement and the positions stay.
@@ -431,5 +459,136 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     assert_eq!(kept, Some(ack));
     let unchanged = ask(&socket, "alerts.list", &since(&last_end));
     assert_eq!(unchanged.len(), 1, "nothing changed since: {unchanged:#?}");
+    stop(agent);
+}
+
+/// `alerts.tail` with `body` over a new connection, as `ctl alerts tail`
+/// sends it, and its `subscribed` boundary.
+fn tail(socket: &Path, body: &str) -> (BufReader<UnixStream>, Cursor) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let request = format!("{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.tail\",\"body\":{body}}}\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let Response::Subscribed(subscribed) = next(&mut reader).response else {
+        panic!("alerts.tail: not subscribed first");
+    };
+    let boundary = subscribed.cursor.expect("alerts.tail sends its boundary");
+    (reader, boundary)
+}
+
+/// The next line of a stream, within `WAIT`.
+fn next(reader: &mut BufReader<UnixStream>) -> ResponseLine {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .unwrap_or_else(|e| panic!("alerts.tail: no line within {WAIT:?}: {e}"));
+    assert!(n > 0, "alerts.tail: closed without a line");
+    let Ok(Decoded::Message(message)) = ResponseLine::decode(line.trim_end().as_bytes()) else {
+        panic!("alerts.tail: {line}");
+    };
+    message
+}
+
+#[test]
+fn a_tail_follows_live_changes_across_its_boundary_until_shutdown() {
+    let tmp = TempDir::new("alerts-tail");
+    let config = tmp.config("", 0o600);
+    put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
+    let mut agent = start(&config);
+    let socket = tmp.socket();
+    wait_stored(&socket, 1);
+    let listed = ask(&socket, "alerts.list", "{}");
+    assert_eq!(listed.len(), 2, "{listed:#?}");
+    let key = item(&listed[0]).alert.key();
+    let stored_at = position(&item(&listed[0]).cursor);
+
+    // Subscribed from the start; the alert is acknowledged over a second
+    // connection before the replay is read, so the change can come in the
+    // replay's place or after it, never both missing.
+    let (mut follower, boundary) = tail(&socket, r#"{"since":"c0"}"#);
+    let boundary = position(&boundary);
+    assert!(boundary >= stored_at);
+    let acked = ask(&socket, "alerts.ack", &key_body(key));
+    assert_eq!(acked.len(), 2, "{acked:#?}");
+    let acked_at = position(&item(&acked[0]).cursor);
+    assert!(
+        acked_at > boundary,
+        "the acknowledgement is past the boundary"
+    );
+    let mut last = 0;
+    loop {
+        let line = next(&mut follower);
+        let alert = item(&line);
+        let at = position(&alert.cursor);
+        assert!(at > last, "positions only grow: {at} after {last}");
+        last = at;
+        assert_eq!(alert.alert.key(), key);
+        if alert.state.as_ref().unwrap().acknowledged.is_some() {
+            assert_eq!(at, acked_at, "the acknowledgement at its position");
+            break;
+        }
+        assert!(at <= boundary, "replayed up to the boundary: {at}");
+    }
+    let between = ask(
+        &socket,
+        "alerts.list",
+        &format!(r#"{{"since":"c{boundary}"}}"#),
+    );
+    assert_eq!(
+        between.len(),
+        2,
+        "one change past the boundary: {between:#?}"
+    );
+    assert_eq!(position(&item(&between[0]).cursor), acked_at);
+
+    // Clients gone abruptly, one before reading its replay, one live.
+    drop(tail(&socket, r#"{"since":"c0"}"#));
+    drop(tail(&socket, "{}"));
+
+    // A change after the disconnects still reaches the live follower.
+    agent.signal(Signal::HUP);
+    agent.wait_for(RELOADED);
+    let repeated = next(&mut follower);
+    let changed_at = position(&item(&repeated).cursor);
+    assert!(changed_at > acked_at, "{repeated:#?}");
+    assert_eq!(
+        item(&repeated).alert.alert().unwrap().rule_id.as_bytes(),
+        b"agent:local-rules-skipped"
+    );
+    let since_ack = ask(
+        &socket,
+        "alerts.list",
+        &format!(r#"{{"since":"c{acked_at}"}}"#),
+    );
+    assert_eq!(since_ack.len(), 2, "no change missed: {since_ack:#?}");
+    assert_eq!(item(&since_ack[0]).cursor, item(&repeated).cursor);
+    let running = status(&socket);
+    for name in FAILURES {
+        assert_eq!(counter(&running, name), Some(0), "{name}");
+    }
+    assert_eq!(counter(&running, "control.alerts.lost"), Some(0));
+
+    // Shutdown while attached: the follower gets `end` with `shutdown`.
+    stop(agent);
+    match next(&mut follower).response {
+        Response::End(end) => assert_eq!(end.reason, EndReason::Shutdown),
+        other => panic!("not the shutdown end: {other:?}"),
+    }
+
+    // Restarted on the same store: nothing changed after the last live
+    // position, which is still the latest.
+    fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
+    let agent = start(&config);
+    wait_stored(&socket, 0);
+    let all = ask(&socket, "alerts.list", "{}");
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert_eq!(position(&item(&all[0]).cursor), changed_at);
+    let after = ask(
+        &socket,
+        "alerts.list",
+        &format!(r#"{{"since":"c{changed_at}"}}"#),
+    );
+    assert_eq!(after.len(), 1, "{after:#?}");
     stop(agent);
 }

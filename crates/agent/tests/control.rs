@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_agent::control::MAX_CLIENTS;
-use antimalware_agent::control::server::{ALERTS_UNAVAILABLE, STORE_UNAVAILABLE};
+use antimalware_agent::control::server::STORE_UNAVAILABLE;
 use antimalware_agent::daemon::{EXIT_STARTUP, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
@@ -316,12 +316,10 @@ fn alert_requests_without_a_store_are_unavailable() {
     for id in 1..=4 {
         let line = raw.response();
         assert_eq!(line.id.unwrap().get(), id);
-        let message = if id == 3 {
-            ALERTS_UNAVAILABLE
-        } else {
-            STORE_UNAVAILABLE
-        };
-        assert_eq!(error(&line), (ErrorCode::Unavailable, message.to_owned()));
+        assert_eq!(
+            error(&line),
+            (ErrorCode::Unavailable, STORE_UNAVAILABLE.to_owned())
+        );
     }
     raw.send(request(5, "status", "{}").as_bytes());
     assert!(matches!(raw.response().response, Response::Status(_)));

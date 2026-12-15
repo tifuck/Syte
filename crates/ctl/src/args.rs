@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use antimalware_common::{
-    AlertsListParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize, SOCKET_PATH,
+    AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize,
+    SOCKET_PATH,
 };
 
 /// What to do.
@@ -40,6 +41,13 @@ pub enum Command {
         /// The alert's key, given as `<boot id>/<event id>`.
         alert: EventKey,
         /// Print the alert line and the event lines as received.
+        json: bool,
+    },
+    /// `alerts tail [--since <cursor>] [--json]`.
+    AlertsTail {
+        /// The request: replay the changes after a cursor first, or not.
+        params: AlertsTailParams,
+        /// Print each alert line as received.
         json: bool,
     },
     /// `alerts ack <alert id> [--json]`.
@@ -163,9 +171,10 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
         "alerts" => {
             let sub = args
                 .next()
-                .ok_or("`alerts` needs a subcommand: list, show, ack")?;
+                .ok_or("`alerts` needs a subcommand: list, show, ack, tail")?;
             match text(&sub)? {
                 "list" => parse_alerts_list(args),
+                "tail" => parse_alerts_tail(args),
                 "show" => {
                     let (alert, json) = parse_alert_id(args, "alerts show")?;
                     Ok(Command::AlertsShow { alert, json })
@@ -175,7 +184,7 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                     Ok(Command::AlertsAck { alert, json })
                 }
                 other => Err(format!(
-                    "unknown subcommand `alerts {}`; known: list, show, ack",
+                    "unknown subcommand `alerts {}`; known: list, show, ack, tail",
                     crate::output::escape(other)
                 )),
             }
@@ -238,15 +247,7 @@ fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
                 if params.since.is_some() {
                     return Err("--since given twice".to_owned());
                 }
-                let value = args.next().ok_or("--since needs a cursor")?;
-                let value = text(&value)?;
-                let cursor = Cursor::new(value).map_err(|_| {
-                    format!(
-                        "invalid cursor `{}`: pass a cursor ctl printed, unchanged",
-                        crate::output::escape(value)
-                    )
-                })?;
-                params.since = Some(cursor);
+                params.since = Some(since(args)?);
             }
             "--limit" => {
                 if params.limit.is_some() {
@@ -269,6 +270,36 @@ fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
         }
     }
     Ok(Command::AlertsList { params, json })
+}
+
+fn parse_alerts_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut params = AlertsTailParams::default();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--since" => {
+                if params.since.is_some() {
+                    return Err("--since given twice".to_owned());
+                }
+                params.since = Some(since(args)?);
+            }
+            other => return Err(unknown("alerts tail", other)),
+        }
+    }
+    Ok(Command::AlertsTail { params, json })
+}
+
+/// The value of `--since`: a cursor as ctl printed it.
+fn since(args: &mut impl Iterator<Item = OsString>) -> Result<Cursor, String> {
+    let value = args.next().ok_or("--since needs a cursor")?;
+    let value = text(&value)?;
+    Cursor::new(value).map_err(|_| {
+        format!(
+            "invalid cursor `{}`: pass a cursor ctl printed, unchanged",
+            crate::output::escape(value)
+        )
+    })
 }
 
 /// `alerts show` or `alerts ack` (`command`): one alert id and `--json`.
@@ -424,6 +455,24 @@ mod tests {
                 json: true
             }
         );
+        assert_eq!(
+            parse_str(&["alerts", "tail"]).unwrap().command,
+            Command::AlertsTail {
+                params: AlertsTailParams::default(),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&["alerts", "tail", "--json", "--since", "c-41"])
+                .unwrap()
+                .command,
+            Command::AlertsTail {
+                params: AlertsTailParams {
+                    since: Some(Cursor::new("c-41").unwrap()),
+                },
+                json: true
+            }
+        );
         let key = EventKey {
             boot_id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".parse().unwrap(),
             event_id: EventId::new(42),
@@ -494,7 +543,7 @@ mod tests {
             ),
             (
                 &["alerts"][..],
-                "`alerts` needs a subcommand: list, show, ack",
+                "`alerts` needs a subcommand: list, show, ack, tail",
             ),
             (
                 &["alerts", "ack"][..],
@@ -506,13 +555,26 @@ mod tests {
             ),
             (
                 &["alerts", "frob"][..],
-                "unknown subcommand `alerts frob`; known: list, show, ack",
+                "unknown subcommand `alerts frob`; known: list, show, ack, tail",
             ),
             (
                 &["alerts", "list", "--all"][..],
                 "unknown option --all for `alerts list`",
             ),
             (&["alerts", "list", "--since"][..], "--since needs a cursor"),
+            (&["alerts", "tail", "--since"][..], "--since needs a cursor"),
+            (
+                &["alerts", "tail", "--since", "a b"][..],
+                "invalid cursor `a b`: pass a cursor ctl printed, unchanged",
+            ),
+            (
+                &["alerts", "tail", "--since", "a", "--since", "b"][..],
+                "--since given twice",
+            ),
+            (
+                &["alerts", "tail", "--unacked"][..],
+                "unknown option --unacked for `alerts tail`",
+            ),
             (
                 &["alerts", "list", "--since", "a b"][..],
                 "invalid cursor `a b`: pass a cursor ctl printed, unchanged",

@@ -4,7 +4,9 @@ Admin CLI. Talks to the local agent over its unix control socket (JSON lines): s
 
 Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6),
 `alerts list`, `alerts show` and `alerts ack` (P5.1.1, served from the
-agent's store; `tests/cli.rs` runs them against the real agent). Later commands: P5.1.x. See docs/progress/TRACKER.md.
+agent's store; `tests/cli.rs` runs them against the real agent),
+`alerts tail` (P1.6.3; `tests/cli.rs` runs it against fake agents, the
+agent's own tests serve it from a real store). Later commands: P5.1.x. See docs/progress/TRACKER.md.
 Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 
 ## Usage
@@ -15,6 +17,7 @@ antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
+antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -76,6 +79,42 @@ with the running configuration (the journal lines of the reload do).
   cited event the store did not keep is named as such). The answer is
   read whole before anything is printed. `--json` prints the `alert`
   line and the `event` lines exactly as received.
+- `alerts tail` (read role, as `alerts list`): every alert change
+  (stored, repeated, acknowledged, reopened) as it happens, one line
+  each in the `alerts list` form, until the agent ends the stream or
+  `ctl` is interrupted. `--since` first sends what `alerts list --since`
+  would list: the latest state of each alert changed after that cursor,
+  not each change in between; then the live changes. As with `alerts
+  list`, the same id comes again at each later change; the last line of
+  an id is its current state. `--json` prints each `alert` and `lost`
+  line exactly as received, so stdout mixes two record types: scripts
+  tell them apart by `type`, and a `lost` record means changes were
+  dropped between the lines around it. Notices stay on stderr. The
+  agent's first line, `subscribed`, must come within 10 s and carry the
+  stream's cursor (else exit 6 or 5); it is not printed.
+- `alerts tail --since` with a cursor past the agent's last change (from
+  another store, or one reset since) gets `invalid_request` before
+  `subscribed`: exit 1 with the agent's message and no resume advice.
+  Retrying that cursor cannot help: list from the start with `alerts
+  list` and tail from a cursor it prints. Cursors are numeric change
+  positions, so a cursor from a replaced store that is not past the new
+  store's last change is accepted as a position of the new store; not
+  every store replacement is detected.
+- The resume checkpoint of `alerts tail`: the cursor of the last alert
+  line printed, else `--since`, else the cursor of `subscribed` (the
+  live boundary: without `--since` the stream starts there). The first
+  `lost` freezes it: lines after a loss are past the gap, so `ctl` never
+  moves the checkpoint past the first loss, also after more losses.
+  Cursors are opaque to `ctl`: kept, never compared. A `lost` line
+  (changes the agent dropped because `ctl` read too slowly) prints on
+  stderr the count and `alerts list --since <checkpoint>`; the stream
+  goes on. An `end` with `shutdown` exits 0, `too_slow` exits 7; both,
+  and every failure after `subscribed` (connection closed, a line `ctl`
+  cannot read, an unexpected line, an error), print on stderr `to
+  resume: alerts tail --since <checkpoint>`. Resuming sends the latest
+  state of each alert changed since: a change superseded by a later one
+  of the same alert is not sent again. No automatic reconnection
+  (P1.4.7).
 - `alerts ack` (root only: the request needs the change role; the
   admin group gets `permission_denied`, exit 1) acknowledges one alert
   as the connection's user, whom the agent takes from the peer
@@ -96,7 +135,7 @@ with the running configuration (the journal lines of the reload do).
   `--json` they are printed as received); a cited event of a kind newer
   than `ctl` is named in the text form of `alerts show` and printed
   with `--json`.
-- The subscription's acknowledgement (`subscribed`, the agent's first
+- `events tail`: the subscription's acknowledgement (`subscribed`, the agent's first
   line since P1.2.6) is read and not printed, also with `--json`, so the
   first line a script reads is still the first event. `ctl` waits for it
   as long as for a `status` answer (10 s). An agent older than this `ctl`
@@ -130,7 +169,7 @@ with the running configuration (the journal lines of the reload do).
 | 4 | permission denied on the socket (root or the agent's admin group) |
 | 5 | protocol error: version mismatch (both versions printed), malformed or unexpected line, connection closed early |
 | 6 | no answer in time (`status`: 10 s) |
-| 7 | the agent ended the stream because `ctl` read too slowly, or ended an alert answer early (shutdown) |
+| 7 | the agent ended a stream (`events tail`, `alerts tail`) because `ctl` read too slowly, or ended an alert answer early (shutdown) |
 | 8 | `config check`: the agent would refuse the file (invalid or unsafe); the agent's message names file, line and key |
 | 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
 | 10 | the agent is busy (error code `busy`, for example too many clients): try again later |
