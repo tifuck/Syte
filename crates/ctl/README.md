@@ -49,9 +49,10 @@ with the running configuration (the journal lines of the reload do).
   which is the stable form: event lines only, one per line, nothing else
   on stdout. A `lost` line from the agent prints a notice on stderr with
   the count; the stream goes on.
-- `alerts list`: one page of stored alerts, oldest first, one line
-  each: id (`<boot id>/<event id>`, what `alerts show` takes),
-  severity, state (`open`, `acknowledged`, `reopened`, or `unknown`
+- `alerts list`: one page of stored alerts in change order (each
+  store, repeat or acknowledgement of an alert is a change; increasing,
+  not by event time), one line per change: id (`<boot id>/<event id>`,
+  what `alerts show` takes), severity, state (`open`, `acknowledged`, `reopened`, or `unknown`
   when the agent reports no state: never shown as open), count, first
   and last seen, rule id, title. `--limit` is 1 to 1000 (the agent's
   page of 1000 without it); `--unacked` asks the agent for
@@ -60,7 +61,11 @@ with the running configuration (the journal lines of the reload do).
   alerts`. A full page prints on stderr the command for the next page,
   with the cursor quoted for a shell. `--json` prints each `alert` line
   exactly as received (continue with the last line's `cursor` as
-  `--since`); nothing else on stdout.
+  `--since`); nothing else on stdout. The same id can appear more
+  than once, also in one page: an alert that changed again (a repeat,
+  an acknowledgement) comes again at its later change. `ctl` prints
+  every line in the order received; the last line of an id is its
+  current state, and scripts keep the latest line per id.
 - `alerts show`: `name  value` lines (rule, title, severity,
   confidence, category, ATT&CK ids, count, first and last seen, state
   with who acknowledged and when, process, user, login address), then

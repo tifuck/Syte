@@ -1315,6 +1315,51 @@ fn alerts_list_prints_pages_and_checks_the_answer() {
     }
 }
 
+/// Alert `event_id` at change cursor `cursor` with `count` matches.
+fn changed_alert(event_id: u64, cursor: &str, count: u32) -> String {
+    let mut item = alert_item(event_id, Some(AlertState::default()));
+    item.cursor = Cursor::new(cursor).unwrap();
+    if let EventPayload::AlertRaise(alert) = &mut item.alert.payload {
+        alert.count = NonZeroU32::new(count).unwrap();
+    }
+    alert_line(item)
+}
+
+#[test]
+fn alerts_list_keeps_a_repeated_alert_at_its_later_change() {
+    // Change order: alert 7 stored (c-1), alert 8 stored (c-2), alert 7
+    // repeated twice (c-3). The later line of 7 is its current state; ctl
+    // drops neither line and keeps the agent's order.
+    let first = changed_alert(7, "c-1", 1);
+    let other = changed_alert(8, "c-2", 1);
+    let later = changed_alert(7, "c-3", 3);
+    let reply = format!("{first}{other}{later}{}", end_line("complete", Some("c-3")));
+
+    let (code, out, err) = against_fake("list-changed", &["alerts", "list"], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with(&format!("{BOOT}/7 ")), "{out}");
+    assert!(lines[0].contains(" count=1 "), "{out}");
+    assert!(lines[1].starts_with(&format!("{BOOT}/8 ")), "{out}");
+    assert!(lines[2].starts_with(&format!("{BOOT}/7 ")), "{out}");
+    assert!(lines[2].contains(" count=3 "), "{out}");
+
+    let (code, out, _) =
+        against_fake("list-changed-json", &["alerts", "list", "--json"], &reply);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("{first}{other}{later}"), "as received, in order");
+
+    // A full page ending with the repeat: the next page starts after it.
+    let (code, _, err) = against_fake(
+        "list-changed-full",
+        &["alerts", "list", "--limit", "3"],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert!(err.contains("alerts list --since 'c-3' --limit 3"), "{err}");
+}
+
 #[test]
 fn alerts_show_prints_one_alert_with_its_events() {
     let id = format!("{BOOT}/7");

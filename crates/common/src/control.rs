@@ -225,10 +225,18 @@ requests! {
     /// `event` lines as events leave the pipeline and `lost` lines. Live
     /// only: past events are not replayed.
     EventsTail(EventsTailParams) => "events.tail", Read, Subscription;
-    /// `alerts.list`: stored alerts after a cursor, oldest first, at most
-    /// one page, including alerts raised while no client was connected,
+    /// `alerts.list`: stored alerts changed after a cursor, at most one
+    /// page, including alerts raised while no client was connected,
     /// optionally only unacknowledged or only acknowledged ones. Answer:
     /// `alert` lines, then `end` with the cursor to continue from.
+    ///
+    /// Order: by change position (every write to an alert, stored,
+    /// repeated or acknowledged, takes the next one), increasing; not by
+    /// event time. Each `alert` line holds the alert's state at that
+    /// change. An alert that changes again after it was sent is sent
+    /// again at its later position, also within the same answer, so no
+    /// update is lost: a client keeps the latest line per alert key
+    /// (`<boot id>/<event id>`), the later line replacing the earlier.
     AlertsList(AlertsListParams) => "alerts.list", Read, Finite;
     /// `alerts.get`: one stored alert and the events it cites. Answer: one
     /// `alert` line, an `event` line per cited event the store kept, then
@@ -1176,10 +1184,13 @@ open_enum! {
 /// Body of `end`.
 ///
 /// Wire form: `{"reason":"<reason>","cursor":"<cursor>"}`. `cursor` is set
-/// at the end of `alerts.list`: the position after the last alert sent, or
+/// at the end of `alerts.list`: the change position after the last change
+/// the agent read for the answer, past alerts the filter left out, or
 /// the current end of the store when none was, so `alerts.tail` with it
-/// as `since` misses nothing. A page with fewer alerts than its limit was
-/// the last one.
+/// as `since` misses nothing. It never moves backwards. A page with
+/// fewer alerts than its limit was the last one; an agent that cannot
+/// move past a full page's position fails the request instead of
+/// answering the same position again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct End {
     /// Why the stream ended.
