@@ -7,7 +7,8 @@
 //!   agent that touches the database: alert writes, dedupe updates and the
 //!   control socket's reads and acknowledgements all run here, one at a
 //!   time, in the order they were submitted. It blocks on its request
-//!   channel while idle, so an idle agent uses no CPU.
+//!   channel while idle, so an idle agent uses no CPU. It runs no code it
+//!   was handed: answers go out as values on bounded channels.
 //! - [`AlertPath`] lives on the consumer thread, next to the
 //!   [`EventStamper`](antimalware_common::EventStamper). It owns the
 //!   engine's [`Alerter`] and follows the engine's alert flow
@@ -16,21 +17,29 @@
 //!   returned. It never waits: a full channel refuses the request, which is
 //!   counted.
 //! - [`AlertClient`] is for the control thread (P5.1.1): list, catch up by
-//!   change, get one alert, acknowledge. The answer arrives through a
-//!   callback on the `alerts` thread, so the control thread never waits on
-//!   the disk either.
+//!   change, get one alert, acknowledge. [`AlertClient::request`] returns a
+//!   [`Pending`] answer at once; the `alerts` thread fills it and wakes the
+//!   control thread through the control socket's `eventfd`
+//!   ([`Waker`](crate::control::tap::Waker)), and the control thread takes
+//!   it with [`Pending::try_take`]. Neither side waits on the disk.
 //!
-//! No lock is held across a database call and no other thread waits for
-//! one: everything else talks to the store through bounded channels.
+//! One state directory has one owner per process: [`AlertService::start`]
+//! refuses a directory whose `alerts` thread has not ended, also one left
+//! running after a shutdown deadline passed. No lock is held across a
+//! database call and no other thread waits for one.
 //!
 //! # Bounds
 //!
-//! One request channel of [`WRITES_MAX`] plus [`READS_MAX`] plus one
-//! entries. Client requests in flight are capped at [`READS_MAX`], so a
-//! client flood can never take the room alert writes need; writes may use
-//! all of it. A write holds the alert and at most `ALERT_EVENTS_MAX` cited
-//! events. The feedback channel back to the consumer holds at most
-//! [`FEEDBACK_MAX`] keys.
+//! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 1 entries.
+//! Writes in the channel are capped at [`WRITES_MAX`] and client requests
+//! at [`READS_MAX`], so neither can take the other's room and the last
+//! entry is always free for the stop request. A client request holds its
+//! place from [`AlertClient::request`] until its [`Pending`] is dropped,
+//! answered or not, so a stalled client holds at most [`READS_MAX`]
+//! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts or one alert
+//! with its cited events. A write holds the alert and at most
+//! `ALERT_EVENTS_MAX` cited events. The feedback channel back to the
+//! consumer holds at most [`FEEDBACK_MAX`] keys.
 //!
 //! # Failures
 //!
@@ -39,57 +48,71 @@
 //! update carries the alert's whole count, so the next one makes up for it.
 //! A store or update that fails on the `alerts` thread sends the alert's
 //! key back on the feedback channel; [`AlertPath::alerter`] applies those
-//! [`Alerter::forget`] calls before every match. If the feedback channel is
-//! full the key is lost and counted: the next update of that alert fails
-//! with "not found" and sends it again. The first failure after a success
-//! is logged; later ones are only counted until a write succeeds again. No
-//! failure is retried and nothing loops back into the event queue.
+//! [`Alerter::forget`] calls before every match. An update already queued
+//! behind a failed store then fails with "not found" and is forgotten
+//! again, which is harmless. If the feedback channel is full the key is
+//! lost and counted: the next update of that alert fails the same way and
+//! sends it again. The first failure after a success is logged; later ones
+//! are only counted until a write succeeds again. No failure is retried
+//! and nothing loops back into the event queue.
 //!
 //! # Health alerts
 //!
-//! A thread that notices an agent problem (the queue's `note_loss`) only
-//! sets a flag in [`HealthFlags`]: one atomic store, no lock, no
-//! allocation. [`AlertPath::poll_health`] turns set flags into
-//! [`AgentAlert`]s on the consumer thread, at most once per
-//! [`HEALTH_INTERVAL`] per kind; dedupe then merges them into one stored
-//! alert per window. Health alerts never enter the event queue, so a full
-//! queue cannot lose them or be filled by them.
+//! A thread that notices an agent problem only sets a flag in
+//! [`HealthFlags`]: one atomic operation, no allocation.
+//! [`AlertPath::poll_health`] turns set flags into [`AgentAlert`]s on the
+//! consumer thread, reading the clock only when a flag is set. Each kind
+//! has its own gate: queue loss, which a flood raises for every lost
+//! event, at most once per [`HEALTH_INTERVAL`]; the rule health kinds,
+//! raised once per start or reload, whenever set. A gated flag stays set
+//! for a later poll; dedupe then merges repeats into one stored alert per
+//! window. Health alerts never enter the event queue, so a full queue
+//! cannot lose them or be filled by them.
 //!
 //! # Shutdown
 //!
 //! [`AlertService::shutdown`] runs after the pipeline has stopped. It
-//! stores the requests already queued, at most one channel's worth, then
-//! ends the thread; requests submitted after that are refused. A client
-//! request still queued when the channel goes away gets
-//! [`Refused::Stopped`].
+//! refuses new requests, stores what is already queued (at most one
+//! channel's worth) and ends the thread by the deadline. A thread still
+//! busy then stays detached, keeps its claim on the state directory and
+//! ends with the process. A client request still queued when the channel
+//! goes away answers [`Refused::Stopped`].
 
 use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{Counter, Event, EventKey, Ident, MonoTime, SensorEvent, User, WallTime};
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_store::{AlertDetail, AlertQuery, ChangeSeq, Store, StoredAlert};
 
-/// Alert writes and updates the channel holds beyond the client requests.
+use crate::control::tap::Hub;
+
+/// Alert writes and updates the channel holds at once.
 /// shortcut: bounded by count, not bytes (an `Event` has no size estimate
 /// yet); worst case 32 writes of 33 maximal events, about 40 MiB. Add a
 /// byte bound once `Event` gets one.
 pub const WRITES_MAX: usize = 32;
 
-/// Client requests in flight at once, all clients together.
-pub const READS_MAX: usize = 8;
+/// Client requests in flight at once, all clients together, from
+/// [`AlertClient::request`] until the [`Pending`] is dropped.
+pub const READS_MAX: usize = 4;
+
+/// Most alerts one list or changes answer holds; a larger limit is
+/// lowered to it. Clients page with the cursor.
+pub const CLIENT_PAGE_MAX: usize = 100;
 
 /// Keys the `alerts` thread can hand back to the consumer for
 /// [`Alerter::forget`] before it drains them.
 pub const FEEDBACK_MAX: usize = 64;
 
-/// The shortest time between two health alerts of one kind.
+/// The shortest time between two queue-loss health alerts.
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// [`HEALTH_INTERVAL`] in nanoseconds.
@@ -98,15 +121,37 @@ const HEALTH_INTERVAL_NS: u64 = 1_000_000_000;
 /// The request channel: writes, client requests and the stop request.
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
 
-/// Every health alert kind [`HealthFlags`] can carry, in flag order.
-const HEALTH_KINDS: [AgentAlert; 1] = [AgentAlert::QueueLoss];
+/// Every health alert kind, in flag order.
+const HEALTH_KINDS: [AgentAlert; AgentAlert::ALL.len()] = AgentAlert::ALL;
+
+/// The shortest time between two health alerts of `kind` (module docs).
+fn interval_ns(kind: AgentAlert) -> u64 {
+    if kind == AgentAlert::QueueLoss {
+        HEALTH_INTERVAL_NS
+    } else {
+        0
+    }
+}
+
+/// The clocks of health alerts: `CLOCK_MONOTONIC` (as the reload
+/// notification reads it) and the wall clock.
+pub fn health_clock() -> (MonoTime, WallTime) {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    let mono = secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    (MonoTime::from_nanos(mono), WallTime::from_unix_nanos(wall))
+}
 
 /// A request of the control socket (P5.1.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientRequest {
-    /// [`Store::list_alerts`].
+    /// [`Store::list_alerts`], at most [`CLIENT_PAGE_MAX`] alerts.
     List(AlertQuery),
-    /// [`Store::list_alert_changes`].
+    /// [`Store::list_alert_changes`], at most [`CLIENT_PAGE_MAX`] alerts.
     Changes {
         /// Only changes after this position.
         after: Option<ChangeSeq>,
@@ -148,9 +193,53 @@ pub enum Refused {
     Stopped,
 }
 
-/// Receives the answer to one client request, on the `alerts` thread
-/// ([`AlertClient::request`]).
-type AnswerFn = Box<dyn FnOnce(Result<ClientAnswer, Refused>) + Send>;
+/// Why [`AlertService::start`] failed.
+#[derive(Debug)]
+pub enum StartError {
+    /// An `alerts` thread of this process still owns the directory.
+    Owned(PathBuf),
+    /// The store did not open.
+    Store(antimalware_store::Error),
+    /// The thread did not start.
+    Thread(io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owned(dir) => write!(f, "{}: the store is already open", dir.display()),
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Thread(e) => write!(f, "cannot start the alerts thread: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// State directories with a live `alerts` thread in this process.
+static OWNED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// This process's claim on one state directory, released on drop.
+#[derive(Debug)]
+struct Claim(PathBuf);
+
+impl Claim {
+    fn take(dir: &Path) -> Option<Self> {
+        let mut owned = OWNED.lock().unwrap_or_else(PoisonError::into_inner);
+        if owned.iter().any(|d| d == dir) {
+            return None;
+        }
+        owned.push(dir.to_path_buf());
+        Some(Self(dir.to_path_buf()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut owned = OWNED.lock().unwrap_or_else(PoisonError::into_inner);
+        owned.retain(|d| *d != self.0);
+    }
+}
 
 /// Health signals raised outside the consumer thread, for
 /// [`AlertPath::poll_health`].
@@ -160,17 +249,19 @@ pub struct HealthFlags {
 }
 
 impl HealthFlags {
-    /// Marks `alert` as due. Never blocks or allocates; repeats before the
-    /// next poll are one signal.
-    pub fn raise(&self, alert: AgentAlert) {
-        match HEALTH_KINDS.iter().position(|kind| *kind == alert) {
-            Some(i) => self.raised[i].store(true, Ordering::Release),
-            None => log::error!("health alert {} has no flag", alert.rule_id()),
-        }
+    /// Marks `alert` as due. Never blocks or allocates. Returns whether it
+    /// was not due yet, so the caller wakes the consumer once per signal.
+    pub fn raise(&self, alert: AgentAlert) -> bool {
+        HEALTH_KINDS
+            .iter()
+            .position(|kind| *kind == alert)
+            .and_then(|i| self.raised.get(i))
+            .is_some_and(|flag| !flag.swap(true, Ordering::AcqRel))
     }
 }
 
-/// Counters shared by the path, the clients and the `alerts` thread.
+/// Counters and limits shared by the path, the clients and the `alerts`
+/// thread.
 #[derive(Debug, Default)]
 struct Shared {
     raised: AtomicU64,
@@ -189,6 +280,7 @@ struct Shared {
     forget_lost: AtomicU64,
     reads: AtomicU64,
     read_refused: AtomicU64,
+    writes_queued: AtomicUsize,
     reads_in_flight: AtomicUsize,
     stopping: AtomicBool,
     failed: AtomicBool,
@@ -198,35 +290,20 @@ fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The reply slot of one client request. Dropped unanswered (the channel
-/// went away), it answers [`Refused::Stopped`]; either way it frees its
-/// place among the [`READS_MAX`].
+/// Where the `alerts` thread puts one client answer: a one-slot channel
+/// and the control thread's wake-up.
 struct Reply {
-    answer: Option<AnswerFn>,
-    shared: Arc<Shared>,
+    answer: SyncSender<ClientAnswer>,
+    wake: Option<Arc<Hub>>,
 }
 
 impl Reply {
-    fn send(mut self, answer: Result<ClientAnswer, Refused>) {
-        let f = self.answer.take();
-        drop(self);
-        if let Some(f) = f {
-            f(answer);
-        }
-    }
-
-    /// Frees the place without calling the callback: the caller learns of
-    /// the refusal from the return value.
-    fn disarm(mut self) {
-        self.answer = None;
-    }
-}
-
-impl Drop for Reply {
-    fn drop(&mut self) {
-        self.shared.reads_in_flight.fetch_sub(1, Ordering::AcqRel);
-        if let Some(f) = self.answer.take() {
-            f(Err(Refused::Stopped));
+    /// Never blocks: the slot is empty, or the client is gone.
+    fn send(self, answer: ClientAnswer) {
+        if self.answer.try_send(answer).is_ok()
+            && let Some(hub) = &self.wake
+        {
+            hub.waker().wake();
         }
     }
 }
@@ -242,15 +319,51 @@ enum Request {
     Stop,
 }
 
+/// The answer to one client request, owned by the control thread. Holds
+/// one of the [`READS_MAX`] places until dropped.
+#[derive(Debug)]
+pub struct Pending {
+    answer: Receiver<ClientAnswer>,
+    shared: Arc<Shared>,
+}
+
+impl Pending {
+    /// The answer once it is there: `None` while it is not; then the
+    /// store's answer, or [`Refused::Stopped`] if the service ended
+    /// without answering. Take it once, then drop the `Pending`.
+    pub fn try_take(&self) -> Option<Result<ClientAnswer, Refused>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(Ok(answer)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Refused::Stopped)),
+        }
+    }
+
+    /// Waits up to `timeout` for the answer (tests).
+    #[cfg(test)]
+    fn wait(&self, timeout: Duration) -> Option<Result<ClientAnswer, Refused>> {
+        match self.answer.recv_timeout(timeout) {
+            Ok(answer) => Some(Ok(answer)),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Err(Refused::Stopped)),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.shared.reads_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The consumer thread's side: the alerter and the bounded way to the
 /// store.
 pub struct AlertPath {
     alerter: Alerter,
     requests: SyncSender<Request>,
     forget: Receiver<EventKey>,
-    health: Arc<HealthFlags>,
-    /// No health poll before this monotonic time.
-    next_health: u64,
+    /// Per health kind, no alert before this monotonic time.
+    next_health: [u64; HEALTH_KINDS.len()],
     shared: Arc<Shared>,
 }
 
@@ -268,15 +381,9 @@ impl AlertPath {
             alerter: Alerter::new(),
             requests,
             forget,
-            health: Arc::default(),
-            next_health: 0,
+            next_health: [0; HEALTH_KINDS.len()],
             shared,
         }
-    }
-
-    /// The flags to give the threads that raise health alerts.
-    pub fn health_flags(&self) -> Arc<HealthFlags> {
-        Arc::clone(&self.health)
     }
 
     /// The alerter, for a match ([`Alerter::rule_match`],
@@ -287,6 +394,24 @@ impl AlertPath {
             self.alerter.forget(key);
         }
         &mut self.alerter
+    }
+
+    /// Queues a write unless writes are at [`WRITES_MAX`] or the service
+    /// stops. Never blocks.
+    fn submit(&self, request: Request) -> bool {
+        let shared = &self.shared;
+        if shared.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        if shared.writes_queued.fetch_add(1, Ordering::AcqRel) >= WRITES_MAX {
+            shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        if self.requests.try_send(request).is_err() {
+            shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     /// Carries out what the alerter decided for one match. `cited` are the
@@ -305,8 +430,7 @@ impl AlertPath {
                     Some(alert) => {
                         let key = alert.key();
                         let then = ticket.and_then(|ticket| self.alerter.bind(ticket, key));
-                        let request = Request::Store { alert, cited, then };
-                        if self.requests.try_send(request).is_err() {
+                        if !self.submit(Request::Store { alert, cited, then }) {
                             self.alerter.forget(key);
                             bump(&self.shared.store_refused);
                         }
@@ -320,7 +444,7 @@ impl AlertPath {
                 }
             }
             AlertOutcome::Update(update) => {
-                if self.requests.try_send(Request::Update(update)).is_err() {
+                if !self.submit(Request::Update(update)) {
                     bump(&self.shared.update_refused);
                 }
             }
@@ -330,30 +454,38 @@ impl AlertPath {
         self.publish_dedupe();
     }
 
-    /// Raises the health alerts flagged since the last poll, at `mono` and
-    /// `wall` (the clocks of the events), unless one was raised less than
-    /// [`HEALTH_INTERVAL`] before; flags stay set until then.
+    /// Raises the health alerts set in `flags` whose gate is open (module
+    /// docs), at the time `now` returns; `now` is called only if a flag is
+    /// set. A gated flag stays set.
     pub fn poll_health(
         &mut self,
-        mono: MonoTime,
-        wall: WallTime,
+        flags: &HealthFlags,
+        now: impl FnOnce() -> (MonoTime, WallTime),
         mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
     ) {
-        let now = mono.as_nanos();
-        if now < self.next_health {
-            return;
-        }
-        let health = Arc::clone(&self.health);
-        let mut any = false;
-        for (kind, flag) in HEALTH_KINDS.iter().zip(&health.raised) {
-            if flag.swap(false, Ordering::AcqRel) {
-                any = true;
-                let outcome = self.alerter().agent(*kind, mono, wall);
-                self.handle(outcome, Vec::new(), &mut stamp);
+        let mut now = Some(now);
+        let mut clock = None;
+        for (i, kind) in HEALTH_KINDS.into_iter().enumerate() {
+            let Some(flag) = flags.raised.get(i) else {
+                continue;
+            };
+            if !flag.load(Ordering::Acquire) {
+                continue;
             }
-        }
-        if any {
-            self.next_health = now.saturating_add(HEALTH_INTERVAL_NS);
+            let (mono, wall) = match (clock, now.take()) {
+                (Some(read), _) => read,
+                (None, Some(read)) => *clock.insert(read()),
+                (None, None) => return,
+            };
+            let next = self.next_health.get(i).copied().unwrap_or(0);
+            if mono.as_nanos() < next || !flag.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            if let Some(next) = self.next_health.get_mut(i) {
+                *next = mono.as_nanos().saturating_add(interval_ns(kind));
+            }
+            let outcome = self.alerter().agent(kind, mono, wall);
+            self.handle(outcome, Vec::new(), &mut stamp);
         }
     }
 
@@ -376,6 +508,7 @@ impl AlertPath {
 pub struct AlertClient {
     requests: SyncSender<Request>,
     shared: Arc<Shared>,
+    wake: Option<Arc<Hub>>,
 }
 
 impl fmt::Debug for AlertClient {
@@ -385,16 +518,10 @@ impl fmt::Debug for AlertClient {
 }
 
 impl AlertClient {
-    /// Submits `request` without waiting. On `Ok`, `answer` is called
-    /// exactly once on the `alerts` thread, with the store's answer or
-    /// [`Refused::Stopped`]. On `Err`, it is never called. `answer` must
-    /// not block: hand the answer to the control thread through its own
-    /// bounded inbox and wake it.
-    pub fn request(
-        &self,
-        request: ClientRequest,
-        answer: impl FnOnce(Result<ClientAnswer, Refused>) + Send + 'static,
-    ) -> Result<(), Refused> {
+    /// Submits `request` without waiting. On `Ok`, the answer arrives in
+    /// the [`Pending`] and the hub's waker fires; on `Err` nothing was
+    /// queued. List and change limits are lowered to [`CLIENT_PAGE_MAX`].
+    pub fn request(&self, request: ClientRequest) -> Result<Pending, Refused> {
         let shared = &self.shared;
         if shared.stopping.load(Ordering::Acquire) {
             bump(&shared.read_refused);
@@ -405,25 +532,37 @@ impl AlertClient {
             bump(&shared.read_refused);
             return Err(Refused::Busy);
         }
-        let reply = Reply {
-            answer: Some(Box::new(answer)),
+        let (answer, receiver) = mpsc::sync_channel(1);
+        let pending = Pending {
+            answer: receiver,
             shared: Arc::clone(shared),
+        };
+        let request = match request {
+            ClientRequest::List(mut query) => {
+                query.limit = query.limit.min(CLIENT_PAGE_MAX);
+                ClientRequest::List(query)
+            }
+            ClientRequest::Changes { after, limit } => ClientRequest::Changes {
+                after,
+                limit: limit.min(CLIENT_PAGE_MAX),
+            },
+            other => other,
+        };
+        let reply = Reply {
+            answer,
+            wake: self.wake.clone(),
         };
         match self.requests.try_send(Request::Client(request, reply)) {
             Ok(()) => {
                 bump(&shared.reads);
-                Ok(())
+                Ok(pending)
             }
             Err(e) => {
-                let (refused, request) = match e {
-                    TrySendError::Full(request) => (Refused::Busy, request),
-                    TrySendError::Disconnected(request) => (Refused::Stopped, request),
-                };
-                if let Request::Client(_, reply) = request {
-                    reply.disarm();
-                }
                 bump(&shared.read_refused);
-                Err(refused)
+                Err(match e {
+                    TrySendError::Full(_) => Refused::Busy,
+                    TrySendError::Disconnected(_) => Refused::Stopped,
+                })
             }
         }
     }
@@ -476,9 +615,11 @@ impl AlertStats {
     }
 }
 
-/// The `alerts` thread's state.
+/// The `alerts` thread's state. `store` is declared before `_claim`, so
+/// the database is closed before the directory is released.
 struct Worker {
     store: Store,
+    _claim: Claim,
     forget: SyncSender<EventKey>,
     shared: Arc<Shared>,
     /// Whether the last write failed (logging only).
@@ -488,9 +629,15 @@ struct Worker {
 impl Worker {
     fn run(&mut self, request: Request) {
         match request {
-            Request::Store { alert, cited, then } => self.store(&alert, &cited, then),
-            Request::Update(update) => self.update(update),
-            Request::Client(request, reply) => reply.send(Ok(self.answer(request))),
+            Request::Store { alert, cited, then } => {
+                self.shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+                self.store(&alert, &cited, then);
+            }
+            Request::Update(update) => {
+                self.shared.writes_queued.fetch_sub(1, Ordering::AcqRel);
+                self.update(update);
+            }
+            Request::Client(request, reply) => reply.send(self.answer(request)),
             Request::Stop => {}
         }
     }
@@ -596,14 +743,19 @@ impl fmt::Debug for AlertService {
 }
 
 impl AlertService {
-    /// Starts the `alerts` thread as the owner of `store`. Returns the
-    /// service and the consumer's [`AlertPath`].
-    pub fn start(store: Store) -> io::Result<(Self, AlertPath)> {
+    /// Opens the store in the state directory `dir` and starts the
+    /// `alerts` thread as its only owner. Returns the service and the
+    /// consumer's [`AlertPath`]. Refuses a directory this process already
+    /// owns (module docs).
+    pub fn start(dir: &Path) -> Result<(Self, AlertPath), StartError> {
+        let claim = Claim::take(dir).ok_or_else(|| StartError::Owned(dir.to_path_buf()))?;
+        let store = Store::open(dir).map_err(StartError::Store)?;
         let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (forget, forgotten) = mpsc::sync_channel(FEEDBACK_MAX);
         let shared = Arc::new(Shared::default());
         let worker = Worker {
             store,
+            _claim: claim,
             forget,
             shared: Arc::clone(&shared),
             failing: false,
@@ -613,6 +765,7 @@ impl AlertService {
         let thread = thread::Builder::new()
             .name("alerts".to_owned())
             .spawn(move || {
+                // Dropped last: the store and the claim go first.
                 let _ended = ended_tx;
                 let run = panic::catch_unwind(AssertUnwindSafe(|| serve(worker, receiver)));
                 if let Err(payload) = run {
@@ -624,7 +777,8 @@ impl AlertService {
                     log::error!("alerts thread panicked: {message}; alerts are no longer stored");
                     on_panic.failed.store(true, Ordering::Relaxed);
                 }
-            })?;
+            })
+            .map_err(StartError::Thread)?;
         let path = AlertPath::new(requests.clone(), forgotten, Arc::clone(&shared));
         Ok((
             Self {
@@ -637,11 +791,13 @@ impl AlertService {
         ))
     }
 
-    /// A handle for the control thread.
-    pub fn client(&self) -> AlertClient {
+    /// A handle for the control thread; answers wake `wake`'s control
+    /// thread.
+    pub fn client(&self, wake: Option<Arc<Hub>>) -> AlertClient {
         AlertClient {
             requests: self.requests.clone(),
             shared: Arc::clone(&self.shared),
+            wake,
         }
     }
 
@@ -652,9 +808,9 @@ impl AlertService {
         }
     }
 
-    /// Refuses new client requests, stores what is queued and ends the
-    /// thread, by `deadline`. Returns whether it ended; if not, it stays
-    /// detached.
+    /// Refuses new requests, stores what is queued and ends the thread, by
+    /// `deadline`. Returns whether it ended; if not, it stays detached and
+    /// keeps the directory claimed.
     pub fn shutdown(self, deadline: Instant) -> bool {
         let Self {
             thread,
@@ -663,8 +819,9 @@ impl AlertService {
             shared,
         } = self;
         shared.stopping.store(true, Ordering::Release);
-        // Full means the thread is busy; it checks `stopping` after each
-        // request.
+        // Writes and client requests never take the last entry, so this
+        // fits unless a request raced the flag; the thread then checks
+        // `stopping` after its next request.
         let _ = requests.try_send(Request::Stop);
         drop(requests);
         let left = deadline.saturating_duration_since(Instant::now());
