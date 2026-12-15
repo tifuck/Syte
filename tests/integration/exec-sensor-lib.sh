@@ -1,4 +1,4 @@
-# Helpers of exec-sensor.sh (P1.3.1), sourced by the harness and by
+# Helpers of the process sensor harnesses (P1.3.1, P1.3.2) and
 # exec-sensor-lib-test.sh: text functions over the agent's event lines
 # (`antimalware-ctl events tail --json`), without side effects, and the
 # child bookkeeping of the harness (track, reap). POSIX sh.
@@ -87,6 +87,96 @@ exe_verdict() {
 	else
 		echo FAIL
 	fi
+}
+
+# lifecycle_trace FILE MARKER SHELL_KEY HELPER_KEY TID CHILD_KEY CHILD_CODE
+#                 [HELPER_CODE DRAIN_PID]
+# Keys come from key_text and /proc, not the stream. Select by pid (so a
+# wrong start, duplicate or early death fails), then verify full keys and
+# order. Before release the trace must stop at the short-lived child exit.
+# Afterwards require the helper exit and the final marked exec, in order.
+lifecycle_trace() {
+	awk -v run="$2" -v shell="$3" -v helper="$4" -v tid="$5" -v child="$6" \
+		-v code="$7" -v result="${8-}" -v drain="${9-}" '
+	function pid_prefix(key) { sub(/"start_ns".*/, "", key); return key }
+	function subject(kind, key) {
+		return index($0, "\"kind\":\"process." kind "\",\"proc\":{\"key\":" key)
+	}
+	function forked(key) { return index($0, ",\"payload\":{\"child\":" key) }
+	function image(key, parent, file, mark) {
+		return subject("exec", key) && index($0, "\"parent\":" parent) && \
+			index($0, ",\"payload\":{\"argv\":[\"" file "\",\"" mark "\"")
+	}
+	function death(key, status) {
+		return subject("exit", key) && index($0, ",\"payload\":{\"code\":" status "}}}")
+	}
+	function step(n, valid) { if (++seen != n || !valid) bad = 1 }
+	BEGIN {
+		h = pid_prefix(helper); c = pid_prefix(child)
+		worker = "{\"pid\":" tid ","; barrier = "{\"pid\":" drain ","
+	}
+	forked(worker) || subject("fork", worker) || subject("exec", worker) || subject("exit", worker) { bad = 1 }
+	forked(h) { step(1, subject("fork", shell) && forked(helper)) }
+	subject("exec", h) { step(2, image(helper, shell, "./exec_lifecycle", run)) }
+	forked(c) || subject("fork", h) { step(3, subject("fork", helper) && forked(child)) }
+	subject("exec", c) { step(4, image(child, helper, "/bin/true", run)) }
+	subject("exit", c) { step(5, death(child, code)) }
+	subject("exit", h) { step(6, death(helper, result)) }
+	drain != "" && subject("exec", barrier) { step(7, image(barrier, shell, "/bin/true", run "-drain")) }
+	END { exit (bad || seen != (drain == "" ? 5 : 7)) }
+	' "$1"
+}
+
+# process_status FILE: full process coverage and no observed loss, including
+# reader rejects, kernel counts, pipeline pressure and subscriber drops.
+process_status() {
+	awk '
+	function check(name, want) {
+		if (!(name in value) || value[name] != want) {
+			print name, "expected", want, "got", (name in value ? value[name] : "missing")
+			bad = 1
+		}
+	}
+	{ value[$1] = $2 }
+	$1 == "process" { value["process.dropped"] = $5 }
+	END {
+		prefix[0] = ""; prefix[1] = "fork."; prefix[2] = "exit."
+		for (i = 0; i < 3; i++) {
+			p = "sensor.process." prefix[i]
+			check(p "attached", 1)
+			if (i) check(p "attach_failed", 0)
+			check(p "records.malformed", 0)
+			check(p "records.no_key", 0)
+			check(p "lost.ring", 0)
+			check(p "shutdown.detach_failed", 0)
+		}
+		check("sensor.process.lost.assembly", 0)
+		check("sensor.process.records.unknown_kind", 0)
+		check("sensor.process.exit.last_thread_unknown", 0)
+		check("sensor.process.count_read_failed", 0)
+		check("sensor.process.shutdown.backlog_unknown", 0)
+		check("process.dropped", 0)
+		check("queue.refused", 0)
+		check("queue.evicted", 0)
+		check("control.events.lost", 0)
+		check("control.subscribers.too_slow", 0)
+		exit bad
+	}' "$1"
+}
+
+# lifecycle_deltas BEFORE AFTER: at least two processes and one filtered
+# thread in both directions. The counts include guest background activity.
+lifecycle_deltas() {
+	awk '
+	FILENAME == ARGV[1] { before[$1] = $2; next }
+	{ after[$1] = $2 }
+	function grew(name, minimum) {
+		return before[name] ~ /^[0-9]+$/ && after[name] ~ /^[0-9]+$/ && after[name] - before[name] >= minimum
+	}
+	END {
+		exit !(grew("sensor.process.fork.records.accepted", 2) && grew("sensor.process.exit.records.accepted", 2) &&
+			grew("sensor.process.fork.records.threads", 1) && grew("sensor.process.exit.records.threads", 1))
+	}' "$1" "$2"
 }
 
 # Child bookkeeping. Only children of this shell that it has not reaped
