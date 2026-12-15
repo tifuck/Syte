@@ -96,6 +96,15 @@ impl SensorEvent {
     }
 }
 
+impl Event {
+    /// [`SensorEvent::size_estimate`] for a stamped event: its inline size
+    /// plus the heap it owns, by the same rules, without copying it. The
+    /// same event estimates larger by the ids the stamper adds.
+    pub fn size_estimate(&self) -> usize {
+        size_of::<Self>().saturating_add(self.heap_size())
+    }
+}
+
 /// Completes sensor events into [`Event`]s: the boot and host ids of this
 /// agent run and event ids from one counter.
 ///
@@ -560,6 +569,32 @@ mod tests {
         assert_eq!(
             SensorError::Failed(MessageText::from("ring buffer gone")).to_string(),
             "sensor failed: ring buffer gone"
+        );
+    }
+
+    #[test]
+    fn a_stamped_event_estimates_its_heap_like_the_sensor_event() {
+        let snapshot = crate::ProcessSnapshot {
+            exe: Some(crate::PathText::from_bytes(&[b'p'; 300])),
+            ..crate::ProcessSnapshot::default()
+        };
+        let sensor = SensorEvent {
+            proc: Some(ProcessRef::with_snapshot(
+                ProcessKey::new(7, 1),
+                std::sync::Arc::new(snapshot),
+            )),
+            ..exit_event(7)
+        };
+        let ids = size_of::<Event>() - size_of::<SensorEvent>();
+        let expected = sensor.size_estimate() + ids;
+        assert!(sensor.size_estimate() > size_of::<SensorEvent>() + 300);
+        let event = stamper().stamp(sensor).unwrap();
+        assert_eq!(event.size_estimate(), expected);
+        let bare = stamper().stamp(exit_event(7)).unwrap();
+        assert_eq!(
+            event.size_estimate() - bare.size_estimate(),
+            expected - (exit_event(7).size_estimate() + ids),
+            "the snapshot's heap counts the same in both"
         );
     }
 
