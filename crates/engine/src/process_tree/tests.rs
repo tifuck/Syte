@@ -61,6 +61,20 @@ fn rename(at: u64, actor: ProcessKey, name: &str) -> Event {
     event
 }
 
+fn file(at: u64, actor: ProcessKey, snapshot: ProcessSnapshot) -> Event {
+    let mut event = event(
+        at,
+        actor,
+        EventPayload::FileCreate(FileEvent {
+            path: "/example".into(),
+            id: None,
+            meta: None,
+        }),
+    );
+    event.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(snapshot)));
+    event
+}
+
 fn fork(at: u64, actor: ProcessKey, child: ProcessKey) -> Event {
     event(at, actor, EventPayload::ProcessFork(Fork { child }))
 }
@@ -169,29 +183,23 @@ fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     let (old_creator, parent, child, new_creator) = (key(2), key(3), key(4), key(5));
     tree.observe(&fork(1, old_creator, parent));
-    tree.observe(&exec(2, parent, None, "old"));
+    let mut original = snapshot(None, "old");
+    original.exe = Some("/example/old".into());
+    let mut start = exec(2, parent, None, "old");
+    start.proc = Some(ProcessRef::with_snapshot(parent, Arc::new(original.clone())));
+    tree.observe(&start);
     tree.observe(&fork(3, parent, child));
 
     // The file sensor gets ahead of the ordered fork/exec/exit stream.
-    let mut file = event(
-        30,
-        parent,
-        EventPayload::FileCreate(FileEvent {
-            path: "/example".into(),
-            id: None,
-            meta: None,
-        }),
-    );
     let new = snapshot(Some(key(1)), "new");
-    file.proc = Some(ProcessRef::with_snapshot(parent, Arc::new(new.clone())));
-    tree.observe(&file);
+    tree.observe(&file(30, parent, new.clone()));
     tree.observe(&exit(10, parent));
     tree.observe(&fork(20, new_creator, parent));
 
     let old = tree.ancestors(child).next().unwrap();
     assert_eq!(old.exited_at, Some(MonoTime::from_nanos(10)));
     assert_eq!(old.exec.as_ref(), Some(&image("old")));
-    assert_ne!(old.snapshot.as_deref(), Some(&new));
+    assert_eq!(old.snapshot.as_deref(), Some(&original));
     assert_eq!(chain(&tree, child), [parent, old_creator]);
     let current = tree.get(parent).unwrap();
     assert_ne!(current.id, old.id);
@@ -202,6 +210,71 @@ fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
     tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
     assert!(chain(&tree, child).is_empty());
     assert_eq!(chain(&tree, parent), [new_creator]);
+}
+
+#[test]
+fn confirmed_fork_replaces_same_key_fallback_with_current_lifetime() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let (parent, old_child, new_child, creator) = (key(2), key(3), key(4), key(5));
+    tree.observe(&exec(2, parent, None, "old"));
+    tree.observe(&fork(3, parent, old_child));
+    tree.observe(&file(30, parent, snapshot(None, "new")));
+    tree.observe(&file(31, new_child, snapshot(Some(parent), "child")));
+    tree.observe(&exit(10, parent));
+    tree.observe(&fork(20, creator, parent));
+    tree.observe(&fork(25, parent, new_child));
+
+    assert_eq!(chain(&tree, old_child), [parent]);
+    assert_eq!(chain(&tree, new_child), [parent, creator]);
+    tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
+    assert!(chain(&tree, old_child).is_empty());
+    assert_eq!(chain(&tree, new_child), [parent, creator]);
+}
+
+#[test]
+fn split_keeps_the_exec_snapshot_and_its_original_fallback() {
+    let (grandparent, parent, child) = (key(2), key(3), key(4));
+    for late_exec in [false, true] {
+        let mut tree = ProcessTree::new(8, 64 * 1024);
+        tree.observe(&exec(1, grandparent, None, "original"));
+        if late_exec {
+            tree.observe(&file(30, parent, snapshot(None, "new")));
+        }
+        tree.observe(&exec(2, parent, Some(grandparent), "old"));
+        tree.observe(&fork(3, parent, child));
+        tree.observe(&file(31, parent, snapshot(None, "newer")));
+        tree.observe(&exit(4, grandparent));
+        tree.observe(&exec(5, grandparent, None, "unrelated"));
+        tree.observe(&exit(10, parent));
+
+        assert_eq!(
+            tree.ancestors(child).next().unwrap().snapshot.as_deref(),
+            Some(&snapshot(Some(grandparent), "old"))
+        );
+        assert_eq!(
+            tree.ancestors(child).nth(1).unwrap().exec.as_ref(),
+            Some(&image("original"))
+        );
+        tree.expire(MonoTime::from_nanos(5 + WINDOW_NS));
+        assert_eq!(chain(&tree, child), [parent]);
+    }
+}
+
+#[test]
+fn superseded_snapshot_counts_toward_bytes_and_releases_links_on_eviction() {
+    let mut tree = ProcessTree::new(1, 64 * 1024);
+    let parent = key(2);
+    tree.observe(&exec(2, parent, Some(key(3)), "old"));
+    let bytes = tree.bytes;
+    tree.observe(&file(30, parent, snapshot(Some(key(4)), "new")));
+    assert!(tree.bytes >= bytes + size_of::<ProcessSnapshot>());
+    tree.observe(&exec(31, key(5), None, "next"));
+    assert_eq!(tree.counters().evicted, 1);
+    assert_eq!(tree.slots.len(), 1);
+    tree.observe(&exit(32, key(5)));
+    tree.expire(MonoTime::from_nanos(33 + WINDOW_NS));
+    assert!(tree.slots.is_empty());
+    assert_eq!(tree.bytes, 0);
 }
 
 #[test]
