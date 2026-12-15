@@ -2,8 +2,30 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Status: process tree (P1.3.6, module `process_tree`); behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
 Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md, docs/architecture/INCIDENTS.md
+
+## Process tree (`src/process_tree.rs`)
+
+One `ProcessTree` per boot, with no clock, I/O or sensor dependency. Daemon
+integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
+
+- Call `observe(&Event)` in queue order before evaluation. Interleave
+  `seed(ProcessKey, ProcessSnapshot, Exec)` during startup, then call
+  `finish_seeding()`. Live keys block stale seeds even after eviction,
+  expiry or refusal. The guard holds up to `max_processes` extra keys
+  outside the byte budget; overflow closes seeding early.
+- `get(key)` returns the latest lifetime. `ancestors(key)` follows fork
+  creators across exec, falling back to the snapshot parent only without
+  a known creator. It yields the latest images of up to 16 ancestors,
+  stopping at pid 1 (included), a missing record or a cycle.
+- `expire(MonoTime)` advances time when idle. Exits remain visible through
+  the one-hour maximum rule window unless evicted. `new(max_processes,
+  max_bytes)` bounds live and exited records by count and estimated bytes
+  including heap and index entries, not allocator or collection overhead.
+  Seeds never evict. Live updates evict earliest exits then oldest live
+  records. `counters()` reports expiry, eviction, oversized updates,
+  rejected seeds and guard overflow.
 
 ## Rule parser (`src/rules/`)
 

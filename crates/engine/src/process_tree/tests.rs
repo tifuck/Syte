@@ -41,7 +41,10 @@ fn event(at: u64, actor: ProcessKey, payload: EventPayload) -> Event {
 
 fn exec(at: u64, actor: ProcessKey, parent: Option<ProcessKey>, name: &str) -> Event {
     let mut event = event(at, actor, EventPayload::ProcessExec(image(name)));
-    event.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(snapshot(parent, name))));
+    event.proc = Some(ProcessRef::with_snapshot(
+        actor,
+        Arc::new(snapshot(parent, name)),
+    ));
     event
 }
 
@@ -51,7 +54,10 @@ fn rename(at: u64, actor: ProcessKey, name: &str) -> Event {
         new: NameText::from(name),
     };
     let mut event = event(at, actor, EventPayload::ProcessRename(rename));
-    event.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(snapshot(None, name))));
+    event.proc = Some(ProcessRef::with_snapshot(
+        actor,
+        Arc::new(snapshot(None, name)),
+    ));
     event
 }
 
@@ -82,7 +88,10 @@ fn creator_survives_reparenting_and_ancestors_show_only_the_latest_image() {
 
     assert_eq!(chain(&tree, child), [middle, server]);
     let parent = tree.ancestors(child).next().unwrap();
-    assert_eq!(parent.snapshot.as_deref(), Some(&snapshot(Some(key(1)), "helper")));
+    assert_eq!(
+        parent.snapshot.as_deref(),
+        Some(&snapshot(Some(key(1)), "helper"))
+    );
     assert_eq!(parent.exec.as_ref(), Some(&image("helper")));
     assert_eq!(parent.exited_at, Some(MonoTime::from_nanos(6)));
     tree.expire(MonoTime::from_nanos(7 + WINDOW_NS));
@@ -117,7 +126,10 @@ fn ancestors_stop_at_init_cycles_and_sixteen() {
     tree.observe(&exec(1, key(0), None, "root"));
     assert_eq!(chain(&tree, key(3)), [key(2), key(1)]);
     assert!(chain(&tree, key(1)).is_empty());
-    assert_eq!(chain(&tree, key(20)), (4..20).rev().map(key).collect::<Vec<_>>());
+    assert_eq!(
+        chain(&tree, key(20)),
+        (4..20).rev().map(key).collect::<Vec<_>>()
+    );
     tree.observe(&exec(2, key(2), Some(key(3)), "cycle"));
     assert_eq!(chain(&tree, key(4)), [key(3), key(2)]);
     tree.observe(&exec(3, key(2), Some(key(2)), "self"));
@@ -136,7 +148,10 @@ fn reuse_does_not_retarget_old_children_or_expire_the_new_image() {
     tree.observe(&fork(6, parent, new_child));
     assert_eq!(chain(&tree, old_child), [parent, key(2)]);
     assert_eq!(chain(&tree, new_child), [parent]);
-    assert_eq!(tree.ancestors(old_child).next().unwrap().exec.as_ref(), Some(&image("old")));
+    assert_eq!(
+        tree.ancestors(old_child).next().unwrap().exec.as_ref(),
+        Some(&image("old"))
+    );
     assert_eq!(tree.get(parent).unwrap().exec.as_ref(), Some(&image("new")));
     tree.expire(MonoTime::from_nanos(5 + WINDOW_NS));
     assert!(chain(&tree, old_child).is_empty());
@@ -155,7 +170,10 @@ fn delayed_facts_cannot_cross_a_fork_or_roll_back_an_exec() {
     let (creator, child) = (key(2), key(3));
     tree.observe(&exit(10, child));
     tree.observe(&exec(9, child, None, "old"));
-    assert_eq!(tree.get(child).unwrap().exited_at, Some(MonoTime::from_nanos(10)));
+    assert_eq!(
+        tree.get(child).unwrap().exited_at,
+        Some(MonoTime::from_nanos(10))
+    );
     tree.observe(&fork(20, creator, child));
     tree.observe(&rename(9, child, "old"));
     tree.observe(&exit(10, child));
@@ -183,7 +201,10 @@ fn delayed_facts_cannot_cross_a_fork_or_roll_back_an_exec() {
     tree.observe(&exec(32, child, None, "latest"));
     tree.observe(&fork(29, child, key(6)));
     assert!(tree.get(key(6)).is_none());
-    assert_eq!(tree.get(child).unwrap().exec.as_ref(), Some(&image("latest")));
+    assert_eq!(
+        tree.get(child).unwrap().exec.as_ref(),
+        Some(&image("latest"))
+    );
 }
 
 #[test]
@@ -195,12 +216,18 @@ fn late_exec_adds_image_facts_without_replacing_a_newer_snapshot() {
     tree.observe(&exec(25, child, None, "image"));
     tree.observe(&rename(27, child, "older"));
     let process = tree.get(child).unwrap();
-    assert_eq!(process.snapshot.as_deref(), Some(&snapshot(None, "renamed")));
+    assert_eq!(
+        process.snapshot.as_deref(),
+        Some(&snapshot(None, "renamed"))
+    );
     assert_eq!(process.exec.as_ref(), Some(&image("image")));
     assert_eq!(chain(&tree, child), [key(2)]);
     tree.expire(MonoTime::from_nanos(50));
     tree.observe(&exit(31, child));
-    assert_eq!(tree.get(child).unwrap().exited_at, Some(MonoTime::from_nanos(31)));
+    assert_eq!(
+        tree.get(child).unwrap().exited_at,
+        Some(MonoTime::from_nanos(31))
+    );
 }
 
 #[test]
@@ -231,7 +258,10 @@ fn late_exit_at_exact_window_is_retained_and_expired_exit_blocks_seeding() {
     tree.observe(&exit(9, key(2)));
     assert!(!tree.seed(key(2), snapshot(None, "old"), image("old")));
     tree.observe(&exit(10, key(3)));
-    assert_eq!(tree.get(key(3)).unwrap().exited_at, Some(MonoTime::from_nanos(10)));
+    assert_eq!(
+        tree.get(key(3)).unwrap().exited_at,
+        Some(MonoTime::from_nanos(10))
+    );
     assert_eq!(tree.counters().expired, 1);
     assert_eq!(tree.counters().guard_overflow, 0);
     tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
@@ -274,7 +304,10 @@ fn live_fork_and_exec_win_in_either_startup_order() {
     assert_eq!(tree.get(child).unwrap().exec.as_ref(), Some(&image("new")));
     tree.observe(&exit(3, child));
     assert!(!tree.seed(child, snapshot(None, "old"), image("old")));
-    assert_eq!(tree.get(child).unwrap().exited_at, Some(MonoTime::from_nanos(3)));
+    assert_eq!(
+        tree.get(child).unwrap().exited_at,
+        Some(MonoTime::from_nanos(3))
+    );
 }
 
 #[test]

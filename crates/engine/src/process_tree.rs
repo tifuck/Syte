@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use antimalware_common::limits::ALERT_PROCESSES_MAX;
 use antimalware_common::{
-    Event, EventPayload, Exec, Exit, MonoTime, ProcessKey, ProcessRef, ProcessSnapshot, SensorEvent,
-    WallTime,
+    Event, EventPayload, Exec, Exit, MonoTime, ProcessKey, ProcessRef, ProcessSnapshot,
+    SensorEvent, WallTime,
 };
 
 use crate::rules::limits::WINDOW_MAX;
@@ -223,7 +223,10 @@ impl ProcessTree {
     }
 
     fn observe_actor(&mut self, actor: &ProcessRef, payload: &EventPayload, at: MonoTime) {
-        let restart = matches!(payload, EventPayload::ProcessFork(_) | EventPayload::ProcessExec(_));
+        let restart = matches!(
+            payload,
+            EventPayload::ProcessFork(_) | EventPayload::ProcessExec(_)
+        );
         let exit = matches!(payload, EventPayload::ProcessExit(_));
         if !restart && !exit && actor.snapshot.is_none() {
             return;
@@ -382,7 +385,11 @@ impl ProcessTree {
 
     fn discard(&mut self, mut process: Process) {
         self.set_parent(&mut process, None);
-        if self.slots.get(&process.key).is_some_and(|s| s.id == process.id) {
+        if self
+            .slots
+            .get(&process.key)
+            .is_some_and(|s| s.id == process.id)
+        {
             self.slots.remove(&process.key);
         }
     }

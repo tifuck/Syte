@@ -112,25 +112,44 @@ Every event shares an envelope:
 - `proc`: a process key plus a cached snapshot (see below).
 - `payload`: kind-specific fields.
 
-**Process key** = (pid, process start time in ns). PIDs are reused; the key is
-not. Every event references the key so lineage stays correct after PID reuse.
+**Process key** = (pid, process start time in ns). Never resolve by pid
+alone. Even a full key can recur within one start-time tick. A fork or
+exec at or after a recorded exit starts a new lifetime; existing children
+still refer to the old one. The tree ignores facts predating a known
+lifetime and does not roll back newer images on delayed observations.
 
-The process tree keeps, per process: key, parent key, exe path, exe hash
-(lazy), binary provenance (packaged unmodified vs unknown/writable dir), argv
-(bounded), cwd, uids and gids, capabilities summary, tty, session id, login
-origin (for example SSH source IP), cgroup and container id, risk score (v1),
-start time, exit time. Exited processes stay for a retention window so late
-events and sequence rules can still resolve them.
+**Process tree** (`engine::process_tree`, P1.3.6; daemon wiring is P1.3.4).
+Feed stamped events in queue order before evaluation, interleaving startup
+seeds (key, snapshot and exec). Live observations take precedence even
+after expiry, eviction or refusal. A separate guard holds at most
+`max_processes` live keys outside the record byte budget. Finishing the
+walk or overflowing the guard releases it and closes seeding.
 
-Every event's `proc` carries only the small part of that state as its
-snapshot: parent key, process name, exe path and file id, uids and gids,
+Lineage follows the fork creator across exec and re-parenting, using the
+snapshot parent only if the creator is unknown (RULES.md 6.2–6.4). Walk
+at most 16 ancestors, latest image only, through pid 1 inclusive. Stop
+before cycles or missing records; unknown fields are absent.
+
+Keep exits through the maximum legal rule window (one hour inclusive),
+even across reloads. Event and idle expiry use the greatest monotonic
+time supplied, reclaiming up to 64 exits per pass. Expired records are
+invisible even with a backlog. The caller bounds live and exited records
+by count and estimated bytes (records, heap and indexes, not allocator
+or collection overhead). Seeds never evict. Live updates evict earliest
+exits first, then oldest live records. An oversized update drops the old
+image rather than leaving stale facts. Count evictions, refusals, expiry,
+seed rejections and guard overflow separately.
+
+When present, the `proc` snapshot carries only part of that state:
+parent key, process name, exe path and file id, uids and gids,
 kernel session id, tty, login origin IP, cgroup id and container. A sensor
 shares one snapshot per process state between events, so attaching it costs
 no copy. Argv, cwd, selected environment variables (`LD_PRELOAD`,
 `LD_LIBRARY_PATH`, `PATH`), what stdin, stdout and stderr are, the fileless
 flag and capabilities come once, in the `process.exec` payload, and the tree
-keeps them. Exe hash, provenance, risk score and exit time are the tree's;
-an alert carries the provenance of each process in its evidence.
+keeps them along with the exit time. Planned enrichment includes the lazy
+exe hash, binary provenance (packaged unmodified vs unknown/writable dir)
+and risk score. An alert carries the provenance of each process in its evidence.
 A typical exec event with its snapshot is about 840 bytes of JSON.
 
 **File id** is opaque: `(dev, inode)` on Linux, the volume and file id on
