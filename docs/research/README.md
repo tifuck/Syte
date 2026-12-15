@@ -10,6 +10,7 @@ becomes an ADR in `../decisions/`.
 
 Newest first. Add one line per note.
 
+- 2026-12-15 [bpf-tracepoint-recursion-misses](2026-12-15-bpf-tracepoint-recursion-misses.md): fdinfo `recursion_misses` of our tracepoint program needs no profiling but counts `trace_call_bpf` skips only from v6.7 and never perf-recursion skips; nonzero is a lower bound, 0 proves nothing.
 - 2026-12-15 [btrfs-exec-identity](2026-12-15-btrfs-exec-identity.md): st_dev on btrfs is the subvolume's anon_dev (btrfs_getattr), not s_dev; Fedora 45 has btrfs types in vmlinux BTF, aya relocates against vmlinux only; design of the exe identity read.
 - 2026-12-15 [ebpf-core-kernel-matrix](2026-12-15-ebpf-core-kernel-matrix.md): the unchanged P1.1.1 CO-RE exec object on Rocky 9.9 (5.14) and Fedora 45 (7.2); fields match /proc, relocated offsets differ from build BTF; go for ADR-0010.
 - 2026-12-12 [test-adequacy](2026-12-12-test-adequacy.md): mutation testing (cargo-mutants 27.1.0) of common, store and sensor-linux; scores before and after, every missed mutant classified ([appendix](2026-12-12-test-adequacy-mutants.md)), review of what the tests assert; method for later crates.

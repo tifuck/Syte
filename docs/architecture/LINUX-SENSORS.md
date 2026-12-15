@@ -228,6 +228,16 @@ check stay as they are.
 - **Drops.** `EXEC_RECORD_DROPS` counts records not sent, per CPU: index
   0 the ring refused them (full or another output error), index 1 the
   program could not assemble them. Missing values are not drops.
+- **Kernel-skipped runs (unmeasured).** Runs of the program that the
+  kernel skips before it starts are in neither drop counter. Two causes in
+  the upstream sources: perf recursion (`perf_trace_buf_alloc` gives NULL;
+  never counted on any checked version) and another BPF program active on
+  the CPU (`trace_call_bpf`; counted in the program's `recursion_misses`
+  only from upstream v6.7, not in v5.14 to v6.6). The agent does not read
+  `recursion_misses` yet. If it does, a nonzero value is a lower bound;
+  the field present, 0, missing or malformed proves nothing, vendor
+  kernels included. No total exec loss is ever reported as verified 0.
+  Research: ../research/2026-12-15-bpf-tracepoint-recursion-misses.md.
 - **Exe identity.** `exe_id` means what `stat(2)` gives for the exe
   (`st_dev`, `st_ino`), as in the startup snapshot. The program reads the
   superblock device, inode and filesystem magic; on btrfs it also reads
