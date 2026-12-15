@@ -175,7 +175,7 @@ impl<'a> EventFields<'a> {
                 .exec
                 .as_ref(),
         };
-        let relative = record.and_then(|p| p.snapshot.as_deref());
+        let relative = record.and_then(|p| p.snapshot_at(self.event.ts_mono_ns));
         let image = record.and_then(|p| p.exec.as_ref());
         let connection = || match &self.event.payload {
             P::NetConnect(c) | P::NetAccept(c) | P::NetListen(c) | P::NetClose(c) => Some(c),

@@ -197,6 +197,54 @@ fn event_lookup_rejects_ambiguous_restart_and_unseen_history_after_eviction() {
 }
 
 #[test]
+fn late_lookup_selects_only_the_matching_retained_lifetime() {
+    let mut tree = ProcessTree::new(5, 64 * 1024);
+    let actor = key(3);
+    for (start, end, name) in [(2, 10, "first"), (10, 15, "second"), (20, 25, "third")] {
+        tree.observe(&exec(start, actor, None, name));
+        tree.observe(&exit(end, actor));
+    }
+    tree.observe(&exec(30, actor, None, "fourth"));
+    tree.observe(&exec(31, ProcessKey::new(3, 1), None, "unrelated"));
+    let lookup = |tree: &ProcessTree, at| {
+        tree.get_at(actor, MonoTime::from_nanos(at))
+            .and_then(|p| p.exec.clone())
+    };
+    assert_eq!(lookup(&tree, 9), Some(image("first")));
+    assert_eq!(lookup(&tree, 10), None);
+    assert_eq!(lookup(&tree, 15), Some(image("second")));
+    assert_eq!(lookup(&tree, 16), None);
+    assert_eq!(lookup(&tree, 21), Some(image("third")));
+    assert_eq!(lookup(&tree, 31), Some(image("fourth")));
+    tree.observe(&exec(32, key(4), None, "pressure"));
+    assert_eq!(lookup(&tree, 9), None);
+    assert_eq!(lookup(&tree, 10), None);
+    assert_eq!(lookup(&tree, 11), Some(image("second")));
+    tree.expire(MonoTime::from_nanos(WINDOW_NS + 16));
+    assert_eq!(lookup(&tree, 15), None);
+    assert_eq!(lookup(&tree, 21), Some(image("third")));
+}
+
+#[test]
+fn refused_restart_cannot_reopen_a_shared_exit_timestamp() {
+    let actor = key(3);
+    for split in [false, true] {
+        let mut tree = ProcessTree::new(4, 64 * 1024);
+        tree.observe(&exec(2, actor, None, "old"));
+        if split {
+            tree.observe(&rename(30, actor, "new"));
+        }
+        tree.observe(&exit(10, actor));
+        tree.max_bytes = tree.bytes;
+        tree.observe(&exec(10, actor, None, &"x".repeat(8192)));
+        assert_eq!(tree.counters().refused, 1);
+        assert!(tree.get_at(actor, MonoTime::from_nanos(9)).is_some());
+        assert!(tree.get_at(actor, MonoTime::from_nanos(10)).is_none());
+        assert!(tree.get_at(actor, MonoTime::from_nanos(11)).is_none());
+    }
+}
+
+#[test]
 fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     let (old_creator, parent, child, new_creator) = (key(2), key(3), key(4), key(5));
@@ -581,6 +629,7 @@ fn churn_does_not_accumulate_parent_slots_or_stale_exit_entries() {
         tree.observe(&exec(3, key(pid), None, "y"));
         assert!(tree.records.len() <= 3);
         assert!(tree.exits.len() <= tree.records.len());
+        assert_eq!(tree.lifetimes.len(), tree.records.len());
         assert!(tree.slots.len() <= 2 * tree.records.len());
     }
 }

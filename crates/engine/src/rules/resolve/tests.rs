@@ -223,6 +223,98 @@ fn late_snapshot_parent_cannot_point_to_a_younger_lifetime() {
 }
 
 #[test]
+fn fork_proves_the_creator_before_its_first_snapshot_even_after_a_split() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    assert!(tree.seed(
+        key(2),
+        snapshot("future parent", None),
+        image("future parent")
+    ));
+    let mut later = event(30, 3, P::ProcessPtrace(ProcessAccess { target: key(2) }));
+    later.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("future", Some(key(2)))),
+    ));
+    tree.observe(&later);
+    tree.observe(&event(20, 3, P::ProcessFork(Fork { child: key(4) })));
+    let child = event(21, 4, P::ProcessExec(image("child")));
+    tree.observe(&child);
+    let access = event(22, 4, P::ProcessPtrace(ProcessAccess { target: key(3) }));
+    tree.observe(&access);
+    for at in [None, Some(25)] {
+        if let Some(at) = at {
+            tree.observe(&event(at, 3, P::ProcessExit(Exit::default())));
+        }
+        let fields = EventFields::new(&child, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::AncestorsPid), Some(V::Int(3)));
+        assert_eq!(one(fields, F::ParentName), None);
+        let fields = EventFields::new(&access, &tree).unwrap();
+        assert_eq!(one(fields, F::TargetName), None);
+    }
+    let fields = EventFields::new(&later, &tree).unwrap();
+    assert_eq!(one(fields, F::ParentName), bytes(b"future parent", false));
+}
+
+#[test]
+fn split_exit_and_delayed_access_resolve_the_retained_image_and_lineage() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    assert!(tree.seed(key(2), snapshot("old parent", None), image("old parent")));
+    assert!(tree.seed(key(5), snapshot("new parent", None), image("new parent")));
+    let mut old = event(2, 3, P::ProcessExec(image("old argv")));
+    old.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("old", Some(key(2)))),
+    ));
+    tree.observe(&old);
+    let mut later = event(30, 3, P::ProcessPtrace(ProcessAccess { target: key(4) }));
+    later.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("new", Some(key(5)))),
+    ));
+    tree.observe(&later);
+    let before = event(8, 3, P::ProcessPtrace(ProcessAccess { target: key(4) }));
+    tree.observe(&before);
+    let fields = EventFields::new(&before, &tree).unwrap();
+    assert_eq!(one(fields, F::ParentName), bytes(b"old parent", false));
+    let exit = event(10, 3, P::ProcessExit(Exit::default()));
+    let delayed = event(9, 3, P::ProcessPtrace(ProcessAccess { target: key(4) }));
+    for actor in [&exit, &delayed] {
+        tree.observe(actor);
+        let fields = EventFields::new(actor, &tree).unwrap();
+        assert_eq!(
+            one(fields, F::ProcessArgs),
+            Some(V::Args(&image("old argv").argv))
+        );
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(2))));
+        assert_eq!(one(fields, F::AncestorsName), bytes(b"old parent", false));
+    }
+    let access = P::ProcessPtrace(ProcessAccess { target: key(3) });
+    for at in [1, 9, 11, 30] {
+        let read = event(at, 4, access.clone());
+        tree.observe(&read);
+        let fields = EventFields::new(&read, &tree).unwrap();
+        let name = match at {
+            9 => bytes(b"old", false),
+            30 => bytes(b"new", false),
+            _ => None,
+        };
+        assert_eq!(one(fields, F::TargetName), name);
+        assert_eq!(
+            one(fields, F::TargetCmdline),
+            if at == 9 {
+                bytes(b"old argv", false)
+            } else {
+                None
+            }
+        );
+    }
+    let fields = EventFields::new(&later, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessArgs), None);
+    assert_eq!(one(fields, F::ParentName), bytes(b"new parent", false));
+}
+
+#[test]
 fn split_exit_and_concurrent_access_never_see_the_later_snapshot() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     assert!(tree.seed(key(2), snapshot("new parent", None), image("new parent")));
