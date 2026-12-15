@@ -115,9 +115,11 @@ fn walk_seed_with(
             limit = Some(SeedLimit::Processes);
             break;
         }
+        // Publish file and stdio counts only for admitted records.
+        let mut candidate = counters;
         let mut reader = Reader {
             dir: entry.path(),
-            counters: &mut counters,
+            counters: &mut candidate,
         };
         let read = match reader.process(pid, root.as_deref(), between, Scope::Seed) {
             Ok(read) => read,
@@ -131,6 +133,7 @@ fn walk_seed_with(
             limit = Some(SeedLimit::Bytes);
             break;
         };
+        counters = candidate;
         if let Some(stdio) = record.exec.stdio {
             for kind in [stdio.stdin, stdio.stdout, stdio.stderr] {
                 counters.stdio_sockets_unknown += u64::from(kind == StdioKind::Socket);
@@ -211,9 +214,16 @@ mod tests {
     use crate::procfs::fixture::{ProcTree, stat_line};
 
     fn limited(tree: &ProcTree, count: usize, bytes: usize, entries: usize) -> SeedSnapshot {
-        walk_seed_with(&tree.root, count, bytes, entries, &mut || false, &mut |_| {})
-            .unwrap()
-            .unwrap()
+        walk_seed_with(
+            &tree.root,
+            count,
+            bytes,
+            entries,
+            &mut || false,
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[test]
@@ -273,6 +283,7 @@ mod tests {
     fn seed_charges_read_scratch_indexes_and_argv_before_admission() {
         let tree = ProcTree::new();
         let dir = tree.process(1, 0, 3);
+        fs::create_dir(dir.join("fd")).unwrap();
         fs::write(dir.join("cmdline"), vec![0; CMDLINE_MAX_BYTES + 1]).unwrap();
         let fixed = SCRATCH + SLOT;
         let short = limited(&tree, 1, fixed - 1, 10);
@@ -283,10 +294,12 @@ mod tests {
         let heap = slots + 2 * size_of::<usize>() + b"tool".len() + b"pts/0".len();
         let exact = limited(&tree, 1, fixed + heap, 10);
         assert_eq!(exact.limit, None);
+        assert_eq!(exact.counters.stdio_closed, 3);
         assert!(exact.processes[0].exec.argv.is_truncated());
         let short = limited(&tree, 1, fixed + heap - 1, 10);
         assert_eq!(short.limit, Some(SeedLimit::Bytes));
         assert_eq!(short.counters.processes_cut, 1);
+        assert_eq!(short.counters.stdio_closed, 0);
         assert!(short.processes.is_empty());
         tree.process(2, 0, 3);
         fs::write(tree.root.join("2/cmdline"), vec![0; CMDLINE_MAX_BYTES + 1]).unwrap();

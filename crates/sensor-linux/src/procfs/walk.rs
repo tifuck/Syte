@@ -218,9 +218,10 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
         .map(|read| (read.record.key.pid(), read.record.key.start_ns()))
         .collect();
     for read in &mut found {
-        read.record.snapshot.parent = parent_key(read.record.key, read.ppid, &mut counters, |pid| {
-            starts.get(&pid).copied()
-        });
+        read.record.snapshot.parent =
+            parent_key(read.record.key, read.ppid, &mut counters, |pid| {
+                starts.get(&pid).copied()
+            });
     }
     found.sort_by_key(|read| read.record.key.pid());
 
