@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -127,3 +127,380 @@ records, no drops, all six checks passed. The four relocated
 `task_struct` fields sit 72 bytes later in the Fedora kernel's BTF than in
 the object's build-time BTF, so the reads were relocated. Details and
 limits: [../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md](../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md).
+
+## exec-sensor.sh
+
+P1.3.1: the production process sensor end to end. Refuses to start
+without `--in-disposable-vm` (before any side effect), then checks root
+and kernel BTF. Runs the release agent (built with the
+`require-exec-sensor` feature, `crates/agent` README, "Process sensor")
+on a private configuration in a temp directory (state directory, control
+socket, empty rule directories), checks that its startup line names the
+expected object digest and that `sensor.process.attached` becomes 1,
+starts `antimalware-ctl events tail --kind process.exec --json` and
+proves the stream live before measuring: `control.subscribers` reaches
+1 and a canary exec with a per-run marker shows up (both bounded). Then
+it starts benign commands; every event is matched by its subject's
+process key (the key that directly follows the event kind, never a bare
+pid elsewhere in the line), plus the known parent and the per-run marker
+where the process is gone:
+
+- `/bin/sleep 57` (stdin `/dev/null`, stdout and stderr a file): key,
+  parent key, the four uids, name, session id, has-terminal value, argv
+  and stdio `other`/`file`/`file` against `/proc`. The exe's path,
+  `stat` device and inode and backing filesystem (`findmnt`) are
+  printed; the event's `exe_id` and `exe` are compared with them: equal
+  is PASS, an exe path left out or a device number that differs from
+  `st_dev` with the same inode is GAP (documented limits), any other
+  value is FAIL (wrong attribution).
+- `/bin/true <marker>`, which exits at once: an event with this script
+  as parent, its argv and name; an exe path, if any, must be
+  `/bin/true`'s (absent is expected).
+- `/bin/sleep` with stdin from a pipe: stdin `pipe`.
+- `sh -c 'exec /bin/sleep 59'`: exactly two events with one key, the
+  first the shell (argv, name, exe path the resolved shell or absent),
+  the second sleep (argv, name, exe path the running exe or absent).
+- `/bin/true <marker> <9000 bytes>`: argv cut and flagged, the marker
+  kept.
+
+Then `sensor.process.records.malformed`, `records.no_key`,
+`lost.ring`, `lost.assembly` and `shutdown.backlog_unknown` must be
+0 (all counters are printed). Every wait is bounded; every background
+process is recorded as it starts and stopped and reaped on every path,
+and the temp directory is removed. Only children not yet reaped are
+ever signalled (an unreaped child keeps its pid), and a child leaves the
+list in the step that reaps it, so no signal can reach a reused pid. Exit status: 0 all PASS, 3 only GAPs,
+1 any FAIL or failed precondition, 2 usage. A GAP is not a pass.
+
+The matching helpers are in `exec-sensor-lib.sh`;
+`sh tests/integration/exec-sensor-lib-test.sh` checks them on
+hand-written lines (a pid that is only a parent, another kind, a reused
+pid, a wrong parent start, a wrong exe, a missing exe, cut argument
+lists) and needs no agent, root or kernel.
+
+`exec-sensor-mismatch.sh` (same disposable guest, before or after the run
+above) is the negative check of the object/reader match: an agent built
+with the current reader and an exec-sensor object of record layout
+version 1 must start, refuse the object before attaching (the log names
+both record sizes), show `sensor.process.attached` 0 with `built_in` 1,
+record the process sensor as failed and store exactly one
+`agent:sensor-failed` alert (`ctl alerts list --json`). A startup that
+fails for any other reason is a FAIL. The agent is a test-only build,
+never shipped, in its own target directory:
+
+```sh
+ANTIMALWARE_EXEC_SENSOR_OBJECT=<version-1 object> \
+ANTIMALWARE_EXEC_SENSOR_SHA256=<its SHA-256> \
+CARGO_TARGET_DIR=<separate target> \
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cp <separate target>/release/antimalware-agent <dir>/antimalware-agent-mismatch
+sh scripts/vm-test.sh rocky9 <dir>/antimalware-agent-mismatch "$B/antimalware-ctl" \
+    tests/integration/exec-sensor-mismatch.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-mismatch.sh --in-disposable-vm <version-1 object SHA-256>
+```
+
+Not covered here: sockets on stdio and a non-root exec
+(`exec-sensor-context.sh` below),
+btrfs or overlayfs layouts the guest image does not have (no disk or
+mount is changed), drops under load (P1.5.1).
+
+From the repository root, with the object built and its SHA-256 recorded
+(`crates/sensor-linux-ebpf` README):
+
+```sh
+OBJ=<exec-sensor object from scripts/ebpf-build.sh exec-sensor>
+SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
+ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cargo build --release --locked -p antimalware-ctl
+B="${CARGO_TARGET_DIR:?see AGENTS.md section 10}/release"
+sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/exec-sensor.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor.sh --in-disposable-vm "$SHA"
+```
+
+Repeat on `fedora` with the same binaries. Record with the results the
+git revision and working diff the binaries were built from, the object
+and binary SHA-256 values and the image identities.
+
+### exec-sensor.sh results (2026-12-15)
+
+Production sensor: the exec-sensor object embedded in the release agent,
+not the P1.1.1 spike object or its example reader (`exec-spike.sh`
+above). Record layout version 2, binaries built from clean branch commit
+03b7a03 (`--locked --offline`, rustc 1.100.0), harness from f7b86fc
+(`exec-sensor.sh` sha256 `5ebd481b…3d341`, `exec-sensor-lib.sh`
+`ac44b1c4…a8a4a`): object `d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540`,
+agent (`require-exec-sensor`) `896b53c49bec1ff22c929489224195f801ca5d26f7309a3af555a4411950ef82`,
+ctl `8c46eb7e5613211507c547add78af11dadfdc07ef8fe72908bffc905654e772d`.
+One run per entry, KVM, `--check`, `--pin` (signature good), task-only
+image cache, 19 to 21 s each, no leftover run directory or QEMU process.
+
+- fedora, kernel 7.2.11-300.fc45, image `50bdc5e7…2ad0`, root btrfs
+  `/dev/vda3[/root]` (the image's default subvolume layout): exit 0, 0
+  FAIL, 0 GAP. `exe_id` 35:3573 equals `stat` of the running
+  `/usr/bin/sleep`; exe path present; the re-exec's paths are
+  `/usr/bin/bash` then `/usr/bin/sleep`. Process sensor 119 seen, 119
+  sent, 0 dropped; `records.malformed`, `records.no_key`, `lost.ring`,
+  `lost.assembly`, `shutdown.detach_failed`, `shutdown.backlog_unknown`
+  all 0; `exe.enriched` 114, `exe.gone` 5, `exe.id_unverified` and
+  `exe.volume_unverified` 0. Shutdown: 135 events accepted and consumed,
+  0 evicted.
+- rocky9, kernel 5.14.0-741.22.1.el9_9, image `4f88f420…d50e` (hash
+  unchanged after the run), root xfs `/dev/vda4`: exit 0, 0 FAIL, 0 GAP.
+  `exe_id` 64516:8529043 equals `stat`; exe path present. 238 seen and
+  sent, the same loss counters 0; `exe.enriched` 235, `exe.gone` 3,
+  `exe.id_unverified` 0. Shutdown: 252 accepted and consumed. In the same
+  guest `exec-sensor-mismatch.sh` exited 0: a test-only agent
+  (`3036e62c…666e`, never shipped) with the layout version 1 object
+  `97216ffd…982f` refused it before attaching (largest record 12736
+  bytes, version 2 needs 12744), `attached` 0, `built_in` 1, one stored
+  `agent:sensor-failed` alert.
+
+Earlier reference, layout version 1 (agent `4fca59f9…579f` from
+c1ce4e6, object `97216ffd…982f`, harness 6a317dd): rocky9 exit 0;
+fedora exit 3 (0 FAIL, 4 GAP). On that btrfs root the record carried the
+superblock device (`exe_id` 33:3573, `stat` 35:3573), so the reader
+added no exe path to any event (`exe.enriched` 0,
+`exe.volume_unverified` 115, `exe.gone` 5). Kernel facts and loss
+counters were already right. Version 2 reads the subvolume's device and
+closes that gap for this layout only.
+
+Limits of these results: one run per entry, two kernels, only the
+images' own filesystems (Fedora btrfs root subvolume, Rocky xfs); the
+loss counters were only seen at 0 (no load or drop test, P1.5.1); no
+socket on a standard stream, no overlayfs, network, FUSE or modular
+btrfs filesystem, no same-inode different-volume case; the verifier log
+was not kept and the event was not compared with the startup snapshot's
+file id; whether Rocky's BTF lacks the btrfs types (the guarded read
+unused) was not checked, only that the object loaded and attached; the
+mismatch check ran on rocky9 only. Idle cost, a non-root exec and a
+unix socket on stdin: "exec-sensor-idle.sh and exec-sensor-context.sh
+results" below. The release binaries hold cargo registry paths
+in panic locations: VM test artifacts, not release candidates. This is
+audit-only exec telemetry: no fork or exit events (P1.3.2), no rule
+evaluated on these events here, nothing blocked; it is not full
+protection.
+
+## exec-sensor-idle.sh
+
+P1.3.1: idle CPU and memory of the same release agent with the process
+sensor attached, by the method of `systemd-unit.sh` check (k) (P5.3.1):
+settle 5 s, one window (default 60 s, 10 to 120), memory after it. No
+load or exec flood. Like `exec-sensor.sh` it refuses to start without
+`--in-disposable-vm` (before any side effect), checks root, kernel BTF
+and `/proc/<pid>/schedstat`, runs the agent on a private configuration
+in a temp directory (state, socket, empty rule directories), checks the
+embedded object's digest and waits (bounded) for
+`sensor.process.attached` 1 through `ctl status`. Inside the window the
+script runs only `sleep`: no ctl request and no events subscriber; its
+samples use shell builtins only, so they start no process.
+
+It prints two CPU measures over wall time from `/proc/uptime`: the sum
+of the live agent threads' on-CPU time (`/proc/<pid>/task/*/schedstat`,
+ns) and the process-wide utime plus stime of `/proc/<pid>/stat` (clock
+ticks, threads that exited included), with the tick length from the
+kernel's `AT_CLKTCK` (must equal `getconf CLK_TCK`); the thread list
+(tid and start time) at both ends; `VmRSS`, `VmHWM`, `RssAnon`,
+`RssFile`, `RssShmem` (KiB), thread count and load averages. Every
+exec in the guest is an event the agent handles, so it also prints the
+process sensor's seen count between the status reads before and after
+the window, with the rate; up to three of them are the script's own
+(ctl, `sleep`, ctl), the rest the guest's background. Checks: numeric
+counters, wall above 0 and neither CPU delta negative; the same threads
+(tid and start time) before and after; both measures agree within 3
+clock ticks (utime and stime truncated to whole ticks at both samples,
+and a running thread's schedstat up to one scheduler tick stale); CPU
+under 1 % of one core by both measures and `VmRSS` under 150 MB
+(150 000 000 bytes, 146 484 KiB) (docs/PLAN.md section 8),
+`control.requests.served` grows by at most 2 and `control.subscribers`
+stays 0, `attached` still 1, malformed, no-key and ring and assembly
+losses 0. Exit status 0 all passed, 1 any failed or a failed
+precondition, 2 usage. The agent is stopped and reaped and the temp
+directory removed on every path.
+
+```sh
+sh scripts/vm-test.sh --timeout 150 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/exec-sensor-idle.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-idle.sh --in-disposable-vm "$SHA"
+```
+
+Not covered: cost under exec load and drops (P1.5.1), the agent under
+its systemd unit (cgroup accounting, watchdog), desktop guests with
+more background activity. One window on an idle cloud guest is one
+sample, not a budget proof.
+
+## exec-sensor-context.sh
+
+P1.3.1: execution context `exec-sensor.sh` does not cover, with the
+same release agent and the same opt-in, preconditions, private
+configuration, digest and attach checks, live-stream canary and bounded
+cleanup. Two benign `sleep` processes are started through the std-only
+test helper `exec_context` (`crates/sensor-linux/examples/exec_context.rs`),
+which execs in place, so each has exactly two events under the subject
+key from `/proc` (the helper's, then sleep's), both with the script as
+parent:
+
+- `exec_context --uid 65534 --gid 65534 -- /bin/sleep 61`: `/proc`
+  must show all eight ids 65534 (else the setup failed); the sleep
+  event's full `creds` (four uids, four gids) must equal `/proc`, the
+  helper's event the script's own (root) ids; stdio
+  `other`/`file`/`file`. `Groups:` is printed.
+- `exec_context --stdin-unix-socket -- /bin/sleep 62`: stdin is one end
+  of a fresh socketpair (the other end closes at the exec; no network,
+  no remote endpoint, no shell on the socket, nothing read or written).
+  `/proc/<pid>/fd/0` must be a socket inode listed in `/proc/net/unix`;
+  the sleep event's stdio must be `unix_socket`/`file`/`file`, the
+  helper's event must not show a socket on stdin, and credentials must
+  equal `/proc`.
+- `exec_context --exec-fd -- /usr/bin/sleep 63`: the helper opens the
+  installed `/usr/bin/sleep` (the only program `--exec-fd` accepts,
+  fixed in the helper) and execs the open file through its descriptor
+  link `/dev/fd/<n>`, `argv[0]` `/usr/bin/sleep`. `/proc/<pid>/comm`
+  must be a number `<n>` (the kernel names the task after the last part
+  of the exec'd path); else the helper's output (first 2 KiB) is printed.
+  Separate checks: `/proc/<pid>/exe` is `readlink -f /usr/bin/sleep`;
+  its `stat` `st_dev:st_ino` equals that file's; descriptor `<n>` is
+  closed (close-on-exec); the descriptor set equals the control's (the
+  non-root sleep, same redirections, no `--exec-fd`), so nothing beyond
+  the inherited set leaked; and, as before, only 0 to 2 are open. The
+  process's start time is read before and after the `/proc` readings; a
+  change fails. The sleep event's `exe_id` must equal
+  `stat -L -c %d:%i /usr/bin/sleep`, its argv `/usr/bin/sleep 63`, its
+  name `<n>`, credentials `/proc`, stdio `other`/`file`/`file`. A
+  wrong exe path fails; an absent one is printed as `NOTE` (enrichment
+  may skip it). The exec'd file name `/dev/fd/<n>` is decoded by the
+  sensor (`ExecFacts::filename`) but not in the wire event, so the
+  harness checks only its last part, through the name. This is the path
+  form of `fexecve` (the `execve` system call), not
+  `execveat(AT_EMPTY_PATH)`, which this case does not test.
+
+Then the same loss counters as `exec-sensor.sh`, plus
+`shutdown.detach_failed`, must be 0. Exit status
+0 all PASS, 1 any FAIL or failed precondition, 2 usage. Not covered: a
+TCP socket on stdio (needs a network peer), set-user-id executables,
+capabilities, user namespaces, `execveat(AT_EMPTY_PATH)` and fileless
+(memory file) executables (P2.3.2), and the startup snapshot's file id
+(`ctl` has no view of the startup snapshot).
+
+```sh
+cargo build --release --locked -p antimalware-sensor-linux --example exec_context
+sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    "$B/examples/exec_context" \
+    tests/integration/exec-sensor-context.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-context.sh --in-disposable-vm "$SHA"
+```
+
+### exec-sensor-idle.sh and exec-sensor-context.sh results (2026-12-15)
+
+Same release binaries as "exec-sensor.sh results" (clean 03b7a03,
+object `d1ab906d…6540`, agent `896b53c4…ef82`, ctl `8c46eb7e…772d`),
+plus the `exec_context` example (release, `--locked --offline`, sha256
+`7c40d2b593e8cb2c25ca95a4bf16039c0ba10365c60ec9a776fffafc47a91e87`,
+source unchanged since e297d77). Scripts taken from branch commit
+9bc8feb by `git show` and compared byte for byte (`exec-sensor-idle.sh`
+`5be9c309…cc37`, `exec-sensor-context.sh` `82642478…ef0f`,
+`exec-sensor-lib.sh` `ac44b1c4…a8a4a`); every hash checked before the
+run. One run per entry, one guest each: a temporary wrapper (not
+committed) required `getconf CLK_TCK` 100, ran
+`exec-sensor-idle.sh --in-disposable-vm <object sha256> 30`, then
+`exec-sensor-context.sh`, and recorded each exit status. Runner:
+`scripts/vm-test.sh --accel kvm --check --pin <image sha256>
+--boot-timeout 60 --timeout 110`, under `nice -n 15`, `ionice -c 3`
+and an outer 270 s timeout; signature good, the cached image's hash the
+same before and after, no download, 54 and 55 s, no leftover run
+directory or QEMU process. Guests: 2 vCPUs, idle cloud images, agent
+started by the scripts as root (not under its systemd unit).
+
+Idle window, 30 s each (wall from `/proc/uptime`), after 5 s settle:
+
+- rocky9, kernel 5.14.0-741.22.1.el9_9: exit 0, 0 FAIL. CPU 7.280 ms
+  schedstat (0.0243 % of one core), 1 tick (10 ms) utime+stime
+  (0.0333 %); `VmRSS` 20984 KiB, `VmHWM` 28412 KiB (`RssAnon` 4704,
+  `RssFile` 16280); 6 threads, same tid and start time at both ends;
+  3 execs in the window (0.10 per second), `control.requests.served` 2
+  to 3, no subscriber; malformed, no-key, ring and assembly losses 0.
+- fedora, kernel 7.2.11-300.fc45: exit 0, 0 FAIL. CPU 7.418 ms
+  schedstat (0.0247 %), 1 tick utime+stime (0.0333 %); `VmRSS`
+  22296 KiB, `VmHWM` 34792 KiB (`RssAnon` 5372, `RssFile` 16892);
+  6 threads, same at both ends; 3 execs in the window; the same counters
+  0.
+
+Context, both entries exit 0, 0 FAIL: `exec_context --uid 65534 --gid
+65534` gave two events under the `/proc` key, the `sleep` event's
+eight ids 65534 equal to `/proc`, the helper's the script's root ids,
+stdio `other`/`file`/`file`; `--stdin-unix-socket` gave
+`unix_socket` on stdin for `sleep` (`/proc/<pid>/fd/0` listed in
+`/proc/net/unix`) and no socket on the helper's event. Malformed,
+no-key, ring, assembly, `shutdown.detach_failed` and
+`shutdown.backlog_unknown` 0. On fedora the non-root helper's event
+(pid 1409, `exe_id` 53:266) had no exe path, while the unix-socket
+helper's had one; the run's counters showed `exe.changed` 1,
+`exe.gone` 2, `superseded` 0, `busy` 0. A plausible cause: the
+helper had already exec'd `sleep` when the reader read
+`/proc/1409/exe`, so the identity differed and the path was dropped.
+Not proven: the counters are totals over the run and the reason is not
+recorded per event, so the one `exe.changed` cannot be tied to that
+event. The event kept its kernel facts and the check does not require
+the path.
+
+Limits: two 30 s samples on idle 2-vCPU KVM guests are a sanity check
+against the docs/PLAN.md section 8 idle budgets, not a budget proof and
+not load validation: no exec flood, no drop or backpressure test, no
+desktop guest, no systemd cgroup accounting (P1.5.1 and later). At
+`CLK_TCK` 100 one tick is 0.033 % of one core over 30 s, so the
+utime+stime figure is at its resolution limit; schedstat covers live
+threads only (the thread set did not change). `VmRSS` is read once,
+after the window. The non-root case is the exec'd subject; `ctl` ran as
+root (control socket 0600 without the `antimalware` group). The unix
+socket is one end of a local socketpair; a TCP socket on stdio, set-uid
+files, capabilities and user namespaces were not covered. On rocky9 the
+idle run's stderr had one `grep: …/agent.log: No such file or
+directory`: the ready poll ran before the background job's redirect
+created the log (the poll retried and passed). The scripts now create
+the log before starting the agent; that change was checked with
+`sh -n`, `dash -n` and `bash --posix -n` only, not rerun in a guest.
+The `--exec-fd` case was added after these runs; see the rerun below.
+
+### exec-sensor-context.sh rerun with --exec-fd (2026-12-15)
+
+Clean 8995562, no code change since the build: release agent
+(`--features require-exec-sensor`, `--locked --offline`, rustc 1.100.0)
+`266b0538…6b96` embedding object `d1ab906d…6540` byte-exact (no
+test-hook strings, max `GLIBC_2.34`), ctl `22f3e0c5…7d93`,
+`exec_context` `e420c597…f480`; `exec-sensor-context.sh`
+`947662be…49eb` and `exec-sensor-lib.sh` `ac44b1c4…a8a4a` equal to
+HEAD. One run per entry: `scripts/vm-test.sh --accel kvm --check --pin
+<image sha256> --boot-timeout 60 --timeout 45` under `nice -n 15`,
+`ionice -c 3` and an outer 180 s timeout; signature good, cached image
+hash the same before and after, no download, 20 s each, no leftover run
+directory or QEMU process, runner stderr without the earlier `agent.log`
+race line.
+
+- rocky9, kernel 5.14.0-741.22.1.el9_9: exit 0, 0 FAIL.
+- fedora, kernel 7.2.11-300.fc45: exit 0, 0 FAIL.
+
+Both: the non-root and unix-socket cases passed as before. `--exec-fd`:
+`/proc/<pid>/comm` `3`, descriptor 3 closed at the exec, descriptors
+0 1 2 equal to the control's, `/proc/<pid>/exe` `/usr/bin/sleep` with
+stat id equal to the file's (rocky9 `64516:8529043` on xfs, fedora
+`35:3573` on btrfs). The sleep event's `exe_id` equalled that stat id,
+its exe path was `/usr/bin/sleep`, its name `3` (the last part of the
+exec'd path `/dev/fd/3`, not the program's name), credentials equal to
+`/proc`, stdio `other`/`file`/`file`. The helper's own events carry
+the name `exec_context`; name and exe path are separate facts and the
+checks keep them apart. Counters: malformed, no-key, ring, assembly,
+`shutdown.detach_failed` and `shutdown.backlog_unknown` 0 in the printed
+status of both runs; `exe.enriched` 260 of 260 (rocky9) and 137 of 138
+with `exe.gone` 1 (fedora), `exe.changed` 0. The scripted check of
+`shutdown.detach_failed` was added after these runs (it was printed,
+not checked); it has run only through `sh -n`. The counters are read
+while the agent runs, so the shutdown counters cover no stop.
+
+Limits: this is the path form of `fexecve` (an `execve` of
+`/dev/fd/<n>`), not `execveat(AT_EMPTY_PATH)`, which stays untested.
+The wire event has no exec'd file name, so `/dev/fd/<n>` is seen only
+through the name. Zero loss counters mean no loss the agent observed;
+runs the kernel skips before the program runs are not counted
+(docs/architecture/LINUX-SENSORS.md), so 0 does not prove no exec was
+missed. No machine was suspended in any run.

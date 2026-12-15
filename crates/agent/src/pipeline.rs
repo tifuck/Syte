@@ -41,11 +41,20 @@ use crate::stage::{Consumer, ConsumerStage, StageStats};
 /// margin for the drain. Far below systemd's default stop timeout (90 s).
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Counters a part outside the pipeline adds to its counters, and so to
+/// the `pipeline` list of `status`: a sensor's own losses
+/// (`crate::sensors`). Read from any thread; never blocks.
+pub trait CounterSource: fmt::Debug + Send + Sync {
+    /// Appends the counters now.
+    fn counters(&self, out: &mut Vec<Counter>);
+}
+
 /// A running pipeline.
 pub struct Pipeline {
     queue: Arc<Queue>,
     runner: SensorRunner,
     stage: ConsumerStage,
+    sources: Vec<Arc<dyn CounterSource>>,
 }
 
 impl fmt::Debug for Pipeline {
@@ -102,6 +111,7 @@ impl Pipeline {
             queue,
             runner,
             stage,
+            sources: Vec::new(),
         })
     }
 
@@ -125,12 +135,19 @@ impl Pipeline {
         )
     }
 
+    /// Adds `source`'s counters to every later [`stats`](Self::stats)
+    /// handle's snapshot, after the queue's and the stage's.
+    pub fn add_counters(&mut self, source: Arc<dyn CounterSource>) {
+        self.sources.push(source);
+    }
+
     /// A handle that reads the counters from any thread (P1.4.4).
     pub fn stats(&self) -> PipelineStats {
         PipelineStats {
             queue: Arc::clone(&self.queue),
             sensors: self.runner.stats(),
             stage: self.stage.stats(),
+            sources: self.sources.clone(),
         }
     }
 
@@ -156,6 +173,7 @@ pub struct PipelineStats {
     queue: Arc<Queue>,
     sensors: SensorStats,
     stage: StageStats,
+    sources: Vec<Arc<dyn CounterSource>>,
 }
 
 impl PipelineStats {
@@ -167,10 +185,15 @@ impl PipelineStats {
 
     /// The counters now.
     pub fn snapshot(&self) -> PipelineSnapshot {
+        let mut sources = Vec::new();
+        for source in &self.sources {
+            source.counters(&mut sources);
+        }
         PipelineSnapshot {
             sensors: self.sensors.snapshot(),
             queue: self.queue.snapshot(),
             stage: self.stage.counters(),
+            sources,
         }
     }
 }
@@ -197,6 +220,8 @@ pub struct PipelineSnapshot {
     pub queue: QueueSnapshot,
     /// The consumer stage's named counters.
     pub stage: Vec<Counter>,
+    /// The added sources' counters ([`Pipeline::add_counters`]).
+    pub sources: Vec<Counter>,
 }
 
 impl PipelineSnapshot {
@@ -206,10 +231,11 @@ impl PipelineSnapshot {
     }
 
     /// The `pipeline` list of the `status` response: the queue's counters,
-    /// then the stage's.
+    /// then the stage's, then the added sources'.
     pub fn counters(&self) -> Vec<Counter> {
         let mut counters = self.queue.counters();
         counters.extend(self.stage.iter().cloned());
+        counters.extend(self.sources.iter().cloned());
         counters
     }
 }

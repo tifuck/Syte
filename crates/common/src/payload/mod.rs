@@ -880,6 +880,7 @@ mod tests {
             creds: Some(creds(1000)),
             session_id: Some(40_990),
             tty: Some(NameText::from("pts/0")),
+            has_tty: Some(true),
             login_ip: Some("198.51.100.23".parse().unwrap()),
             cgroup_id: Some(12_345),
             container: None,

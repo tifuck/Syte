@@ -21,13 +21,31 @@ What exists (P1.3.3, P1.3.5):
   - `procfs/mod.rs`: the process-key start-time conversion shared with the
     live sensors (`start_ns_from_ticks`, `start_ns_from_boottime`).
 
+- `exec` (P1.3.1): converts one production exec record into the process
+  key, snapshot and `Exec` payload of a `process.exec` event, with
+  `ts_mono_ns` on `CLOCK_BOOTTIME` (LINUX-SENSORS.md, live exec records).
+  - `exec/enrich.rs`: the exe path from `/proc`, kept only when `stat`
+    (before and after) shows the key's start time and the exe file is the
+    record's (device and inode). No cwd: `/proc` shows only the current
+    one.
+  - `exec/sensor.rs`: `ExecSensor`, the `Sensor` that loads the
+    `exec-sensor` object from bytes the caller trusts, waits on its ring
+    buffer (`poll`, at most 100 ms), reads it in bounded passes, detaches
+    before its shutdown drain and counts every loss apart
+    (`ExecCounters`). Registered by the agent (`crates/agent`,
+    `sensors`) when its program is embedded.
+
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
   record of the `exec-spike` eBPF program against `/proc`;
   `examples/exec_spike.rs` loads the object with aya and reads its ring
   buffer, in a disposable VM only (`tests/integration/exec-spike.sh`).
+- `examples/exec_context.rs` (P1.3.1, std only): a test helper that
+  execs a program in place as another uid and gid, or with stdin on one
+  end of a local socketpair, for `tests/integration/exec-sensor-context.sh`.
 
-Dependencies: `antimalware-common`; with `exec-spike` also `aya` and the
-record layout of `antimalware-sensor-linux-ebpf`. `/proc` is parsed with std.
+Dependencies: `antimalware-common`, the record layouts of
+`antimalware-sensor-linux-ebpf`, `aya` (the userspace loader) and `rustix`
+(`poll` and `CLOCK_BOOTTIME`). `/proc` is parsed with std.
 
 Tests: unit tests on hand-written fixture text and a fake proc tree in a
 temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.

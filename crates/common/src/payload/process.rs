@@ -58,6 +58,12 @@ pub struct ProcessSnapshot {
     /// other platforms leave it empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tty: Option<NameText>,
+    /// Whether the process has a controlling terminal; absent when not
+    /// known. `tty` alone cannot say this: it is also absent for a
+    /// terminal without a known name. POSIX-scoped: other platforms leave
+    /// it empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_tty: Option<bool>,
     /// The remote address of the login session the process descends from,
     /// for example the SSH client (P2.4.2).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -397,6 +403,7 @@ mod tests {
             creds: Some(creds(1000)),
             session_id: Some(4000),
             tty: Some(NameText::from("pts/0")),
+            has_tty: Some(true),
             login_ip: Some("192.0.2.10".parse().unwrap()),
             cgroup_id: Some(u64::MAX),
             container: Some(Container {
@@ -408,12 +415,25 @@ mod tests {
             r#"{"parent":{"pid":1,"start_ns":"5"},"name":"bash","#,
             r#""exe":"/usr/bin/bash","exe_id":"2049:77","creds":"#,
             CREDS_1000,
-            r#","session_id":4000,"tty":"pts/0","login_ip":"192.0.2.10","#,
+            r#","session_id":4000,"tty":"pts/0","has_tty":true,"#,
+            r#""login_ip":"192.0.2.10","#,
             r#""cgroup_id":"18446744073709551615","#,
             r#""container":{"id":"c0ffee","runtime":"podman"}}"#,
         ]
         .concat();
         check(&snapshot, &json);
+    }
+
+    #[test]
+    fn has_tty_keeps_unknown_apart_from_false() {
+        let none = ProcessSnapshot {
+            has_tty: Some(false),
+            ..ProcessSnapshot::default()
+        };
+        check(&none, r#"{"has_tty":false}"#);
+        // A snapshot from a sender without the field: not known.
+        let old: ProcessSnapshot = serde_json::from_str(r#"{"tty":"pts/0"}"#).unwrap();
+        assert_eq!(old.has_tty, None);
     }
 
     #[test]
@@ -434,7 +454,7 @@ mod tests {
         check(&ProcessSnapshot::default(), "{}");
         let nulls = concat!(
             r#"{"parent":null,"name":null,"exe":null,"exe_id":null,"creds":null,"#,
-            r#""session_id":null,"tty":null,"login_ip":null,"cgroup_id":null,"#,
+            r#""session_id":null,"tty":null,"has_tty":null,"login_ip":null,"cgroup_id":null,"#,
             r#""container":null,"future":1}"#
         );
         assert_eq!(
@@ -560,6 +580,8 @@ mod tests {
             r#"{"parent":{"pid":1}}"#,
             r#"{"session_id":-1}"#,
             r#"{"session_id":"1"}"#,
+            r#"{"has_tty":"true"}"#,
+            r#"{"has_tty":1}"#,
             r#"{"cgroup_id":1}"#,
             r#"{"login_ip":"192.0.2.300"}"#,
             r#"{"exe_id":"1"}"#,

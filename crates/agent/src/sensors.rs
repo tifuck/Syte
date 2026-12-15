@@ -1,0 +1,357 @@
+//! The sensors this build runs, and the counters they add to `status`.
+//!
+//! # The process sensor (P1.3.1)
+//!
+//! The exec program is embedded at build time: `build.rs` takes the object
+//! named by `ANTIMALWARE_EXEC_SENSOR_OBJECT`, checks it against the SHA-256
+//! in `ANTIMALWARE_EXEC_SENSOR_SHA256` (the digest recorded when the object
+//! was built and verified) and that it is an eBPF ELF object, and refuses
+//! the build otherwise. The agent never reads an eBPF object from a path
+//! at runtime, so no file on the host can replace the program.
+//!
+//! A build without the object (ordinary development and test builds, which
+//! need no nightly toolchain) has no process sensor. It says so at startup
+//! (warn level: `process.exec` is not covered) and in `status`
+//! (`sensor.process.built_in` 0); it never claims the coverage. Test-hook
+//! builds run the mock sensor instead (`test_hooks`).
+//!
+//! With the object the sensor is always registered; whether it runs shows
+//! in the sensor's state (a run that cannot load or attach, or runs
+//! unprivileged, fails with the reason logged at error level), in
+//! `sensor.process.attached` and, since the build promises the coverage,
+//! in a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
+//! clean stop raises none; builds without the object, and mock sensors,
+//! never raise it.
+//!
+//! Packaging builds use the `require-exec-sensor` feature: without a
+//! verified object, or together with `test-hooks`, the build fails
+//! (`build.rs`), so a package cannot ship without the process sensor. The capability probe (P1.4.3) will choose
+//! backends and check the initial pid and time namespaces the process
+//! keys depend on (LINUX-SENSORS.md); until then a start inside other
+//! namespaces gives keys that do not match the startup snapshot.
+
+use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use antimalware_common::{Counter, EventKind, Ident, Sensor, SensorContext, SensorError};
+use antimalware_engine::alert::AgentAlert;
+use antimalware_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor};
+
+use crate::pipeline::{CounterSource, PipelineStats};
+use crate::test_hooks;
+
+#[cfg(all(feature = "require-exec-sensor", not(exec_sensor_object)))]
+compile_error!("feature require-exec-sensor needs the verified exec-sensor object (build.rs)");
+
+/// The embedded exec program and its SHA-256, when the build had one.
+#[cfg(exec_sensor_object)]
+const EXEC_OBJECT: Option<(&[u8], &str)> = Some((
+    include_bytes!(concat!(env!("OUT_DIR"), "/exec-sensor.o")),
+    env!("ANTIMALWARE_EXEC_SENSOR_SHA256"),
+));
+
+/// The embedded exec program and its SHA-256, when the build had one.
+#[cfg(not(exec_sensor_object))]
+const EXEC_OBJECT: Option<(&[u8], &str)> = None;
+
+/// The sensors to start, in start order, and their extra counters.
+pub struct Registered {
+    /// Handed to the pipeline.
+    pub sensors: Vec<Box<dyn Sensor>>,
+    /// Added to the pipeline's counters.
+    pub counters: Vec<Arc<dyn CounterSource>>,
+    /// Carries promised sensors' failures to the health flags; connect it
+    /// once the pipeline runs ([`HealthRelay::connect`]).
+    pub health: Arc<HealthRelay>,
+}
+
+/// Raises `agent:sensor-failed` when a promised sensor fails. A failure
+/// before [`connect`](Self::connect) is kept and raised on connect.
+/// Raising sets a flag and wakes the consumer once
+/// (`PipelineStats::raise_health`): bounded, never blocks on the store,
+/// and the alert path never calls back into a sensor.
+#[derive(Default)]
+pub struct HealthRelay {
+    stats: Mutex<Option<PipelineStats>>,
+    pending: AtomicBool,
+}
+
+impl fmt::Debug for HealthRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HealthRelay")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl HealthRelay {
+    /// Starts delivering to `stats`; raises a failure seen before.
+    pub fn connect(&self, stats: PipelineStats) {
+        let mut slot = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pending.swap(false, Ordering::AcqRel) {
+            stats.raise_health(AgentAlert::SensorFailed);
+        }
+        *slot = Some(stats);
+    }
+
+    fn sensor_failed(&self) {
+        let slot = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.as_ref() {
+            Some(stats) => stats.raise_health(AgentAlert::SensorFailed),
+            None => self.pending.store(true, Ordering::Release),
+        }
+    }
+}
+
+/// A sensor whose coverage the build promises: its failure (an error or a
+/// panic, not a clean stop) goes to the [`HealthRelay`]. The panic still
+/// reaches the runner, which records it as before.
+struct Promised {
+    inner: Box<dyn Sensor>,
+    health: Arc<HealthRelay>,
+}
+
+impl Sensor for Promised {
+    fn name(&self) -> &Ident {
+        self.inner.name()
+    }
+
+    fn kinds(&self) -> &[EventKind] {
+        self.inner.kinds()
+    }
+
+    fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        match panic::catch_unwind(AssertUnwindSafe(|| self.inner.run(ctx))) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.health.sensor_failed();
+                Err(e)
+            }
+            Err(payload) => {
+                self.health.sensor_failed();
+                panic::resume_unwind(payload)
+            }
+        }
+    }
+}
+
+/// The sensors of this build: the test hooks' in test-hook builds, else
+/// the process sensor when its program is embedded.
+pub fn registered() -> Registered {
+    let mock = test_hooks::sensors();
+    if !mock.is_empty() {
+        return Registered {
+            sensors: mock,
+            counters: Vec::new(),
+            health: Arc::default(),
+        };
+    }
+    register(EXEC_OBJECT)
+}
+
+/// The process sensor for `object` (bytes and digest), or none.
+fn register(object: Option<(&[u8], &str)>) -> Registered {
+    let Some((bytes, digest)) = object else {
+        log::warn!(
+            "process sensor not built in (no exec-sensor object embedded at build time): \
+             process.exec is not covered"
+        );
+        return Registered {
+            sensors: Vec::new(),
+            counters: vec![Arc::new(ProcessCounters(None))],
+            health: Arc::default(),
+        };
+    };
+    let health = Arc::<HealthRelay>::default();
+    match ExecSensor::new(bytes.to_vec()) {
+        Ok(sensor) => {
+            log::info!("process sensor: exec-sensor object sha256 {digest}");
+            let counters = sensor.counters();
+            Registered {
+                sensors: vec![Box::new(Promised {
+                    inner: Box::new(sensor),
+                    health: Arc::clone(&health),
+                })],
+                counters: vec![Arc::new(ProcessCounters(Some(counters)))],
+                health,
+            }
+        }
+        Err(e) => {
+            // The build promised the sensor: its absence is a failure.
+            log::error!("process sensor not registered: {e}");
+            health.sensor_failed();
+            Registered {
+                sensors: Vec::new(),
+                counters: vec![Arc::new(ProcessCounters(None))],
+                health,
+            }
+        }
+    }
+}
+
+/// The process sensor's counters under `sensor.process.`; only
+/// `built_in` (0) when the sensor is not in this build.
+struct ProcessCounters(Option<Arc<ExecCounters>>);
+
+impl fmt::Debug for ProcessCounters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ProcessCounters")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl CounterSource for ProcessCounters {
+    fn counters(&self, out: &mut Vec<Counter>) {
+        let Some(counters) = &self.0 else {
+            push(out, "built_in", 0);
+            return;
+        };
+        let ExecCountersSnapshot {
+            malformed,
+            no_key,
+            ring_lost,
+            assembly_lost,
+            enriched,
+            unverifiable,
+            gone,
+            reused,
+            exe_changed,
+            volume_unverified,
+            superseded,
+            busy,
+            detach_failed,
+            backlog_unknown,
+            attached,
+            exe_id_unverified,
+        } = counters.snapshot();
+        for (name, value) in [
+            ("built_in", 1),
+            ("attached", attached),
+            ("records.malformed", malformed),
+            ("records.no_key", no_key),
+            ("lost.ring", ring_lost),
+            ("lost.assembly", assembly_lost),
+            ("shutdown.detach_failed", detach_failed),
+            ("shutdown.backlog_unknown", backlog_unknown),
+            ("exe.enriched", enriched),
+            ("exe.unverifiable", unverifiable),
+            ("exe.gone", gone),
+            ("exe.reused", reused),
+            ("exe.changed", exe_changed),
+            ("exe.volume_unverified", volume_unverified),
+            ("exe.superseded", superseded),
+            ("exe.busy", busy),
+            ("exe.id_unverified", exe_id_unverified),
+        ] {
+            push(out, name, value);
+        }
+    }
+}
+
+fn push(out: &mut Vec<Counter>, name: &str, value: u64) {
+    if let Ok(name) = Ident::new(&format!("sensor.process.{name}")) {
+        out.push(Counter { name, value });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(source: &dyn CounterSource) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        source.counters(&mut out);
+        out.into_iter()
+            .map(|c| (c.name.as_str().to_owned(), c.value))
+            .collect()
+    }
+
+    /// A sensor that ends as told.
+    struct Ends(Ident, fn() -> Result<(), SensorError>);
+
+    impl Sensor for Ends {
+        fn name(&self) -> &Ident {
+            &self.0
+        }
+
+        fn kinds(&self) -> &[EventKind] {
+            &[EventKind::ProcessExec]
+        }
+
+        fn run(&mut self, _ctx: SensorContext<'_>) -> Result<(), SensorError> {
+            (self.1)()
+        }
+    }
+
+    /// Runs `end` wrapped as a promised sensor; whether the relay has a
+    /// failure pending (nothing connected).
+    fn promised_fails(end: fn() -> Result<(), SensorError>) -> bool {
+        use antimalware_common::{EventSink, SendError, SensorCounters, SensorEvent, StopSignal};
+        struct Null;
+        impl EventSink for Null {
+            fn try_send(&self, _event: SensorEvent) -> Result<(), SendError> {
+                Ok(())
+            }
+        }
+        let health = Arc::<HealthRelay>::default();
+        let mut sensor = Promised {
+            inner: Box::new(Ends(Ident::new("process").unwrap(), end)),
+            health: Arc::clone(&health),
+        };
+        let (counters, stop) = (SensorCounters::new(), StopSignal::new());
+        let ctx = SensorContext::new(&Null, &counters, &stop);
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| sensor.run(ctx)));
+        health.pending.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn only_a_failure_of_a_promised_sensor_is_a_health_signal() {
+        assert!(!promised_fails(|| Ok(())), "a clean stop");
+        assert!(promised_fails(|| Err(SensorError::Unavailable(
+            Ident::new("btf").unwrap()
+        ))));
+        assert!(promised_fails(|| panic!("boom")));
+    }
+
+    #[test]
+    fn registration_alone_raises_nothing() {
+        assert!(!register(None).health.pending.load(Ordering::Acquire));
+        assert!(
+            !register(Some((b"\x7fELF", "00")))
+                .health
+                .pending
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn a_build_without_the_object_registers_nothing_and_says_so() {
+        let registered = register(None);
+        assert!(registered.sensors.is_empty());
+        assert_eq!(registered.counters.len(), 1);
+        assert_eq!(
+            names(registered.counters[0].as_ref()),
+            [("sensor.process.built_in".to_owned(), 0)]
+        );
+    }
+
+    #[test]
+    fn a_build_with_the_object_registers_the_process_sensor() {
+        // Not loaded here: registration only hands the bytes over.
+        let registered = register(Some((b"\x7fELF", "00")));
+        assert_eq!(registered.sensors.len(), 1);
+        let sensor = &registered.sensors[0];
+        assert_eq!(sensor.name().as_str(), "process");
+        assert_eq!(sensor.kinds(), [antimalware_common::EventKind::ProcessExec]);
+        let counters = names(registered.counters[0].as_ref());
+        assert_eq!(counters.len(), 17);
+        assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
+        // Not running: not attached, nothing lost yet.
+        assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");
+        let unique: std::collections::HashSet<_> = counters.iter().map(|(n, _)| n).collect();
+        assert_eq!(unique.len(), counters.len());
+    }
+}
