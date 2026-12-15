@@ -209,6 +209,11 @@ fn late_snapshot_parent_cannot_point_to_a_younger_lifetime() {
     assert_eq!(one(fields, F::ProcessCmdline), bytes(b"child", false));
     assert_eq!(one(fields, F::ParentArgs), None);
     assert_eq!(one(fields, F::AncestorsPid), None);
+
+    let later = event(25, 4, P::ProcessExit(Exit::default()));
+    tree.observe(&later);
+    let fields = EventFields::new(&later, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessParentKey), None);
 }
 
 #[test]

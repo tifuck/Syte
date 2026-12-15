@@ -85,12 +85,21 @@ pub struct Process {
     // Exec changes the image, not the lifetime. Another sensor can
     // supply a later snapshot before the exec arrives.
     lifetime_since: MonoTime,
+    // A delayed update can predate the first sighting, but a lookup
+    // cannot assume the key already named this record then. At a shared
+    // timestamp the preceding exit and the restart are ambiguous.
+    first_seen: MonoTime,
+    previous_exit: Option<MonoTime>,
     exec_at: Option<MonoTime>,
     snapshot_at: Option<MonoTime>,
     bytes: usize,
 }
 
 impl Process {
+    fn known_by(&self, at: MonoTime) -> bool {
+        self.first_seen <= at && self.previous_exit.is_none_or(|exit| exit < at)
+    }
+
     fn forget_before(&mut self, at: MonoTime) {
         if self.image.as_ref().is_some_and(|s| s.at < Some(at)) {
             self.image = None;
@@ -176,7 +185,7 @@ impl ProcessTree {
             self.counters.seeds_rejected += 1;
             return false;
         }
-        let mut process = self.take(key, None);
+        let mut process = self.take(key, MonoTime::from_nanos(0), false);
         self.set_parent(&mut process, snapshot.parent);
         process.snapshot = Some(Arc::new(snapshot));
         process.exec = Some(exec);
@@ -229,8 +238,9 @@ impl ProcessTree {
             None
         };
         if let EventPayload::ProcessFork(fork) = &event.payload {
-            let mut child = self.take(fork.child, Some(at));
+            let mut child = self.take(fork.child, at, true);
             child.lifetime_since = at;
+            child.first_seen = at;
             // Neither a seed nor a snapshot predating the fork describes
             // this child. A later snapshot can precede the fork in the queue.
             if child.snapshot_at < Some(at) {
@@ -263,7 +273,7 @@ impl ProcessTree {
         if !restart && !exit && actor.snapshot.is_none() {
             return None;
         }
-        let mut process = self.take(actor.key, restart.then_some(at));
+        let mut process = self.take(actor.key, at, restart);
         let id = process.id;
         if process.exited_at.is_none() && process.exec_at <= Some(at) {
             if exit {
@@ -279,6 +289,7 @@ impl ProcessTree {
                     }
                 }
             } else if let EventPayload::ProcessExec(image) = payload {
+                process.first_seen = process.first_seen.min(at);
                 process.exec_at = Some(at);
                 process.exec = Some(image.clone());
                 process.image = process.image.take().filter(|s| s.at > Some(at));
@@ -347,8 +358,9 @@ impl ProcessTree {
         }
         self.store(old, false);
 
-        let mut next = self.take(actor.key, Some(at));
+        let mut next = self.take(actor.key, snapshot_at.unwrap_or(at), true);
         next.lifetime_since = at;
+        next.previous_exit = Some(at);
         next.snapshot_at = snapshot_at;
         next.snapshot = snapshot;
         next.parent = parent;
@@ -365,6 +377,13 @@ impl ProcessTree {
         self.by_id(self.slots.get(&key)?.id)
     }
 
+    // Do not search history by key: earlier lifetimes remain addressable
+    // only by links. A retained exit can still answer a late event.
+    pub(crate) fn get_at(&self, key: ProcessKey, at: MonoTime) -> Option<&Process> {
+        self.get(key)
+            .filter(|p| p.known_by(at) && p.exited_at.is_none_or(|exit| at <= exit))
+    }
+
     fn by_id(&self, id: Id) -> Option<&Process> {
         let process = self.records.get(&id)?;
         if process.exited_at.is_some_and(|at| self.expired(at)) {
@@ -377,7 +396,22 @@ impl ProcessTree {
     /// Creator first, or the snapshot parent only without a known creator.
     /// Stop before a missing record or cycle, after pid 1 or 16 ancestors.
     pub fn ancestors(&self, key: ProcessKey) -> impl Iterator<Item = &Process> {
-        let mut current = self.get(key);
+        self.walk(self.get(key), None)
+    }
+
+    pub(crate) fn ancestors_at(
+        &self,
+        key: ProcessKey,
+        at: MonoTime,
+    ) -> impl Iterator<Item = &Process> {
+        self.walk(self.get_at(key, at), Some(at))
+    }
+
+    fn walk<'a>(
+        &'a self,
+        mut current: Option<&'a Process>,
+        mut at: Option<MonoTime>,
+    ) -> impl Iterator<Item = &'a Process> {
         let mut seen = [0; ALERT_PROCESSES_MAX];
         let mut depth = 0;
         std::iter::from_fn(move || {
@@ -392,7 +426,14 @@ impl ProcessTree {
             if seen[..depth].contains(&parent) {
                 return None;
             }
-            current = self.by_id(parent);
+            // An ancestor may have exited before the event. It cannot
+            // have started after the snapshot naming it as a fallback.
+            if process.creator.is_none()
+                && let (Some(bound), Some(snapshot)) = (at, process.snapshot_at)
+            {
+                at = Some(bound.min(snapshot));
+            }
+            current = self.by_id(parent).filter(|p| at.is_none_or(|t| p.known_by(t)));
             current
         })
     }
@@ -449,12 +490,15 @@ impl ProcessTree {
 
     // Take for update, keeping links intact. On reuse leave the exited
     // record and its expiry in place for existing descendants only.
-    fn take(&mut self, key: ProcessKey, restart: Option<MonoTime>) -> Process {
+    fn take(&mut self, key: ProcessKey, at: MonoTime, restart: bool) -> Process {
         let mut id = self.slot(key).id;
         let mut lifetime_since = MonoTime::from_nanos(0);
-        if let Some(at) = restart
-            && self.records.get(&id).is_some_and(|p| p.exited_at.is_some())
-        {
+        let previous_exit = if restart {
+            self.records.get(&id).and_then(|p| p.exited_at)
+        } else {
+            None
+        };
+        if previous_exit.is_some() {
             self.slots.remove(&key);
             id = self.slot(key).id;
             lifetime_since = at;
@@ -474,6 +518,8 @@ impl ProcessTree {
             image: None,
             previous: None,
             lifetime_since,
+            first_seen: at,
+            previous_exit,
             exec_at: None,
             snapshot_at: None,
             bytes: 0,

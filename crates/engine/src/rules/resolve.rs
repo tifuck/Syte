@@ -90,11 +90,12 @@ impl<'a> EventFields<'a> {
     /// or an unknown chain. Test all operators of one entry on one candidate;
     /// start a fresh walk for each independent entry (RULES.md 6.3).
     pub fn values(self, field: Field) -> impl Iterator<Item = Option<FieldValue<'a>>> {
+        let at = self.event.ts_mono_ns;
         let mut chain = self
             .event
             .proc
             .iter()
-            .flat_map(move |p| self.tree.ancestors(p.key));
+            .flat_map(move |p| self.tree.ancestors_at(p.key, at));
         let (first, rest) = match field {
             F::AncestorsPid
             | F::AncestorsName
@@ -122,7 +123,7 @@ impl<'a> EventFields<'a> {
             | F::TargetEuid
             | F::TargetTty
             | F::TargetArgs
-            | F::TargetCmdline => (self.target().and_then(|key| self.tree.get(key)), None),
+            | F::TargetCmdline => (self.target().and_then(|key| self.tree.get_at(key, at)), None),
             _ => (None, None),
         };
         std::iter::once(first)
@@ -165,7 +166,7 @@ impl<'a> EventFields<'a> {
         let snapshot = actor.and_then(|p| p.snapshot.as_deref());
         let exec = || match &self.event.payload {
             P::ProcessExec(image) => Some(image),
-            _ => self.tree.get(actor?.key)?.exec.as_ref(),
+            _ => self.tree.get_at(actor?.key, self.event.ts_mono_ns)?.exec.as_ref(),
         };
         let relative = record.and_then(|p| p.snapshot.as_deref());
         let image = record.and_then(|p| p.exec.as_ref());

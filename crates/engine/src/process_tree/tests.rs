@@ -179,6 +179,24 @@ fn reuse_does_not_retarget_old_children_or_expire_the_new_image() {
 }
 
 #[test]
+fn event_lookup_rejects_ambiguous_restart_and_unseen_history_after_eviction() {
+    let mut tree = ProcessTree::new(2, 64 * 1024);
+    let actor = key(3);
+    tree.observe(&exit(10, actor));
+    tree.observe(&exec(10, actor, None, "replacement"));
+    assert!(tree.get_at(actor, MonoTime::from_nanos(10)).is_none());
+    assert!(tree.get_at(actor, MonoTime::from_nanos(11)).is_some());
+
+    tree.observe(&exit(20, actor));
+    tree.observe(&exec(21, key(4), None, "other"));
+    tree.observe(&exec(22, key(5), None, "another"));
+    assert!(tree.get(actor).is_none());
+    tree.observe(&exec(30, actor, None, "latest"));
+    assert!(tree.get_at(actor, MonoTime::from_nanos(19)).is_none());
+    assert!(tree.get_at(actor, MonoTime::from_nanos(30)).is_some());
+}
+
+#[test]
 fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     let (old_creator, parent, child, new_creator) = (key(2), key(3), key(4), key(5));
