@@ -14,9 +14,9 @@
 //! operator fits its field's class, literals are typed, globs are tokens
 //! of the dialect, regexes compile within their size limit, `ref`s point
 //! at earlier steps with matching classes, actions fit their targets, and
-//! every limit of section 10 holds. Left to the evaluator: expanding `~`
-//! from `/etc/passwd`, compiling matchers, and the totals after
-//! expansion.
+//! the pre-expansion limits hold. [`CompilationPlan`] checks single-event
+//! rules against caller-supplied homes and indexes enabled rules by kind
+//! before matcher construction.
 //!
 //! ```
 //! use antimalware_engine::rules::{Document, Form, Source, parse_file};
@@ -39,6 +39,7 @@
 //! assert!(matches!(rule.form(), Form::Single(_)));
 //! ```
 
+mod compile;
 pub(crate) mod diag;
 mod fields;
 mod glob;
@@ -51,6 +52,7 @@ mod resolve;
 mod set;
 mod yaml;
 
+pub use compile::{CompilationPlan, CompileError, PlannedRule};
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};
 pub use model::{
