@@ -76,6 +76,87 @@ pub struct AlertChange {
     pub reopened: bool,
 }
 
+/// Most audit records one [`Store::alert_history`] call returns.
+pub const ALERT_AUDIT_MAX: usize = 64;
+
+/// What [`Store::list_alert_change_page`] lists: alerts whose latest change
+/// is after `after`, oldest change first, optionally of one
+/// acknowledgement state only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertChangeQuery {
+    /// Only alerts whose latest change is after this one; all without it.
+    pub after: Option<ChangeSeq>,
+    /// Only acknowledged (`Some(true)`) or unacknowledged (`Some(false)`,
+    /// reopened ones included) alerts, by their state when the page is
+    /// read; `None` for both.
+    pub acknowledged: Option<bool>,
+    /// Most alerts to return; values above [`ALERT_PAGE_MAX`] are lowered to
+    /// it.
+    pub limit: usize,
+}
+
+impl Default for AlertChangeQuery {
+    /// Every alert from the oldest change on, a page of [`ALERT_PAGE_MAX`].
+    fn default() -> Self {
+        Self {
+            after: None,
+            acknowledged: None,
+            limit: ALERT_PAGE_MAX,
+        }
+    }
+}
+
+/// One page of [`Store::list_alert_change_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertChangePage {
+    /// The alerts that match, oldest change first.
+    pub alerts: Vec<ListedAlert>,
+    /// Where the next page starts: pass it as `after`. It moves past the
+    /// alerts the filter left out, so paging until a page is empty misses
+    /// no alert that matches; it never falls below the query's `after`.
+    pub next: ChangeSeq,
+}
+
+/// A stored alert with its current reopened state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAlert {
+    /// The alert.
+    pub alert: StoredAlert,
+    /// Unacknowledged after a repeat reached it while acknowledged: the
+    /// alert has an `alert.reopen` audit record and no acknowledgement
+    /// since. Never true while acknowledged.
+    pub reopened: bool,
+}
+
+/// One acknowledgement or reopen record of an alert from the action audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertAuditRecord {
+    /// Its position in the action audit: larger for later records.
+    pub seq: u64,
+    /// When (wall clock). Not ordered: the clock can jump, and a reopen
+    /// carries the repeat's last seen time, which can be earlier than the
+    /// acknowledgement before it. Order records by `seq`.
+    pub at: WallTime,
+    /// What: `alert.acknowledge` or `alert.reopen`.
+    pub action: String,
+    /// Who: `operator` or `agent`.
+    pub actor_kind: String,
+    /// The operator, for operator records.
+    pub actor_user: Option<User>,
+}
+
+/// What [`Store::alert_history`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertHistory {
+    /// As [`ListedAlert::reopened`], from the whole audit, not from
+    /// `records`.
+    pub reopened: bool,
+    /// The latest records, oldest first by `seq` (audit order, not `at`).
+    pub records: Vec<AlertAuditRecord>,
+    /// Older records exist that `records` leaves out.
+    pub truncated: bool,
+}
+
 /// What [`Store::list_alerts`] returns: alerts newest first (highest
 /// [`AlertSeq`] first), at most `limit` of them.
 ///
@@ -182,7 +263,30 @@ const LIST_ALERTS: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acked
      ORDER BY seq DESC LIMIT ?5";
 
 const LIST_CHANGES: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acked_at_ns, \
-     acked_by, changed_seq FROM alerts WHERE changed_seq > ?1 ORDER BY changed_seq LIMIT ?2";
+     acked_by, changed_seq, acked_at_ns IS NULL AND EXISTS (SELECT 1 FROM action_audit AS a \
+     WHERE a.alert_boot_id = alerts.boot_id AND a.alert_event_id = alerts.event_id \
+     AND a.action = 'alert.reopen') FROM alerts WHERE changed_seq > ?1 \
+     ORDER BY changed_seq LIMIT ?2";
+
+/// [`LIST_CHANGES`] of one acknowledgement state. The filter expression is
+/// the one of index `alerts_by_ack_change` (migration 5), so the page is
+/// read from that index in change order and stops at the limit.
+const LIST_CHANGES_BY_ACK: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, \
+     acked_at_ns, acked_by, changed_seq, acked_at_ns IS NULL AND EXISTS (SELECT 1 \
+     FROM action_audit AS a WHERE a.alert_boot_id = alerts.boot_id \
+     AND a.alert_event_id = alerts.event_id AND a.action = 'alert.reopen') FROM alerts \
+     WHERE (acked_at_ns IS NOT NULL) = ?2 AND changed_seq > ?1 \
+     ORDER BY changed_seq LIMIT ?3";
+
+const LAST_CHANGE: &str = "SELECT last_seq FROM alert_change_counter WHERE id = 1";
+
+const GET_REOPENED: &str = "SELECT acked_at_ns IS NULL AND EXISTS (SELECT 1 FROM action_audit \
+     AS a WHERE a.alert_boot_id = alerts.boot_id AND a.alert_event_id = alerts.event_id \
+     AND a.action = 'alert.reopen') FROM alerts WHERE boot_id = ?1 AND event_id = ?2";
+
+const GET_HISTORY: &str = "SELECT seq, at_ns, action, actor_kind, actor_user FROM action_audit \
+     WHERE alert_boot_id = ?1 AND alert_event_id = ?2 \
+     AND action IN ('alert.acknowledge', 'alert.reopen') ORDER BY seq DESC LIMIT ?3";
 
 const GET_ALERT: &str = "SELECT seq, event, first_seen_ns, last_seen_ns, acked_at_ns, \
      acked_by, changed_seq FROM alerts WHERE boot_id = ?1 AND event_id = ?2";
@@ -260,6 +364,12 @@ impl AlertRow {
             acknowledged,
         })
     }
+}
+
+/// A row of [`LIST_CHANGES`] or [`LIST_CHANGES_BY_ACK`]: the alert and
+/// its reopened state.
+fn read_listed(row: &Row<'_>) -> rusqlite::Result<(AlertRow, bool)> {
+    Ok((AlertRow::read(row)?, row.get(7)?))
 }
 
 fn decode_event(json: &str, column: &'static str) -> Result<Event> {
@@ -422,17 +532,124 @@ impl Store {
         after: Option<ChangeSeq>,
         limit: usize,
     ) -> Result<Vec<StoredAlert>> {
-        let limit = limit.min(ALERT_PAGE_MAX);
+        let page = self.list_alert_change_page(&AlertChangeQuery {
+            after,
+            acknowledged: None,
+            limit,
+        })?;
+        Ok(page.alerts.into_iter().map(|listed| listed.alert).collect())
+    }
+
+    /// [`list_alert_changes`](Store::list_alert_changes) with an
+    /// acknowledgement filter, each alert's reopened state and the position
+    /// the next page starts from.
+    ///
+    /// The filter is applied before the limit: a page holds up to `limit`
+    /// alerts that match. `next` is the last listed alert's position when
+    /// the page is full, else the last position handed out when the page
+    /// was read (alerts and incidents share the counter), never below
+    /// `after`. The page and `next` come from one read transaction.
+    pub fn list_alert_change_page(&self, query: &AlertChangeQuery) -> Result<AlertChangePage> {
+        let after = query.after.unwrap_or(ChangeSeq(0));
+        let limit = query.limit.min(ALERT_PAGE_MAX);
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(AlertChangePage {
+                alerts: Vec::new(),
+                next: after,
+            });
         }
-        let limit = i64::try_from(limit).map_err(|_| Error::Encode)?;
-        let mut stmt = self.conn.prepare_cached(LIST_CHANGES)?;
-        let rows = stmt.query_map(
-            params![after.map_or(i64::MIN, ChangeSeq::to_sql), limit],
-            AlertRow::read,
-        )?;
-        rows.map(|row| row?.decode()).collect()
+        let sql_limit = i64::try_from(limit).map_err(|_| Error::Encode)?;
+        let from = query.after.map_or(i64::MIN, ChangeSeq::to_sql);
+        let tx = self.conn.unchecked_transaction()?;
+        let rows = match query.acknowledged {
+            None => tx
+                .prepare_cached(LIST_CHANGES)?
+                .query_map(params![from, sql_limit], read_listed)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(acknowledged) => tx
+                .prepare_cached(LIST_CHANGES_BY_ACK)?
+                .query_map(params![from, acknowledged, sql_limit], read_listed)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        let alerts = rows
+            .into_iter()
+            .map(|(row, reopened)| {
+                Ok(ListedAlert {
+                    alert: row.decode()?,
+                    reopened,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next = match alerts.last() {
+            Some(last) if alerts.len() == limit => last.alert.changed,
+            _ => {
+                let last: i64 = tx
+                    .prepare_cached(LAST_CHANGE)?
+                    .query_row([], |row| row.get(0))?;
+                let last = u64::try_from(last)
+                    .map_err(|_| Error::Malformed("alert_change_counter.last_seq"))?;
+                ChangeSeq(last).max(after)
+            }
+        };
+        tx.commit()?;
+        Ok(AlertChangePage { alerts, next })
+    }
+
+    /// The reopened state and the latest acknowledgement and reopen records
+    /// of one alert, or `None` if no alert has this key.
+    ///
+    /// Records are those of this exact alert key, at most `limit` (lowered
+    /// to [`ALERT_AUDIT_MAX`]), the latest ones, returned oldest first in
+    /// audit order (not wall clock order). `truncated` says older records
+    /// exist. `reopened` is read from the alert and its whole audit, so a
+    /// short `limit` does not change it.
+    pub fn alert_history(&self, key: EventKey, limit: usize) -> Result<Option<AlertHistory>> {
+        let boot = &key.boot_id.as_bytes()[..];
+        let id = u64_to_sql(key.event_id.get());
+        let limit = limit.min(ALERT_AUDIT_MAX);
+        let fetch = i64::try_from(limit + 1).map_err(|_| Error::Encode)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let reopened: Option<bool> = tx
+            .prepare_cached(GET_REOPENED)?
+            .query_row(params![boot, id], |row| row.get(0))
+            .optional()?;
+        let Some(reopened) = reopened else {
+            return Ok(None);
+        };
+        let mut records = tx
+            .prepare_cached(GET_HISTORY)?
+            .query_map(params![boot, id, fetch], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .map(|row| {
+                let (seq, at, action, actor_kind, actor_user) = row?;
+                Ok(AlertAuditRecord {
+                    seq: u64::try_from(seq).map_err(|_| Error::Malformed("action_audit.seq"))?,
+                    at: WallTime::from_unix_nanos(u64_from_sql(at)),
+                    action,
+                    actor_kind,
+                    actor_user: actor_user
+                        .map(|user| serde_json::from_str::<User>(&user))
+                        .transpose()
+                        .map_err(|_| Error::Malformed("action_audit.actor_user"))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        let truncated = records.len() > limit;
+        records.truncate(limit);
+        records.reverse();
+        Ok(Some(AlertHistory {
+            reopened,
+            records,
+            truncated,
+        }))
     }
 
     /// Records repeats of a stored alert (dedupe): sets its count and last
@@ -559,5 +776,102 @@ impl Store {
             .execute(params![at, boot, id, by])?;
         tx.commit()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ToSql;
+
+    use super::*;
+    use crate::support::TempDir;
+
+    /// The detail of each `EXPLAIN QUERY PLAN` row of `sql` with `values`.
+    fn plan(store: &Store, sql: &str, values: &[&dyn ToSql]) -> Vec<String> {
+        // Test-only: `sql` is one of this module's statement literals.
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map(values, |row| row.get(3))
+            .unwrap()
+            .map(|detail| detail.unwrap())
+            .collect()
+    }
+
+    /// Neither a scan of the whole table nor a sort of its rows.
+    fn bounded(details: &[String]) {
+        assert!(
+            !details.iter().any(|d| d.starts_with("SCAN alerts")),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+    }
+
+    /// Some step reads `table` through `index` with all of `terms`.
+    fn searches(details: &[String], table: &str, index: &str, terms: &[&str]) -> bool {
+        details.iter().any(|d| {
+            d.starts_with(&format!("SEARCH {table} USING INDEX {index} "))
+                && terms.iter().all(|term| d.contains(term))
+        })
+    }
+
+    #[test]
+    fn change_pages_read_an_index_in_change_order_without_sorting() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("state")).unwrap();
+        let reopened = ["alert_boot_id=?", "alert_event_id=?"];
+
+        let all = plan(&store, LIST_CHANGES, &[&0i64, &10i64]);
+        bounded(&all);
+        assert!(
+            searches(&all, "alerts", "alerts_by_change", &["changed_seq>?"]),
+            "{all:?}"
+        );
+        assert!(
+            searches(&all, "a", "action_audit_by_alert", &reopened),
+            "{all:?}"
+        );
+
+        for acknowledged in [false, true] {
+            let one = plan(&store, LIST_CHANGES_BY_ACK, &[&0i64, &acknowledged, &10i64]);
+            bounded(&one);
+            assert!(
+                searches(
+                    &one,
+                    "alerts",
+                    "alerts_by_ack_change",
+                    &["=?", "changed_seq>?"]
+                ),
+                "{acknowledged}: {one:?}"
+            );
+            assert!(
+                searches(&one, "a", "action_audit_by_alert", &reopened),
+                "{one:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_reads_one_alert_newest_first_without_sorting() {
+        let tmp = TempDir::new();
+        let store = Store::open(&tmp.path().join("state")).unwrap();
+        let details = plan(&store, GET_HISTORY, &[&[7u8; 16].as_slice(), &0i64, &17i64]);
+        assert!(
+            !details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
+        assert!(
+            searches(
+                &details,
+                "action_audit",
+                "action_audit_by_alert",
+                &["alert_boot_id=?", "alert_event_id=?"]
+            ),
+            "{details:?}"
+        );
     }
 }
