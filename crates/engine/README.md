@@ -2,7 +2,7 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: process tree (P1.3.6, module `process_tree`); behavior rule parser (P3.1.2, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Status: process tree (P1.3.6, module `process_tree`); behavior rule parser and typed field resolution (P3.1.2, P3.1.8, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
 Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md, docs/architecture/INCIDENTS.md
 
 ## Process tree (`src/process_tree.rs`)
@@ -79,6 +79,30 @@ with RULES.md.
 - `regex` 1.13 (byte API, Unicode on), `regex-syntax` 0.8 (end-anchor
   analysis, 5.9) and `regex-automata` 0.4 (compiled NFA size for the
   totals), all MIT OR Apache-2.0 and one family.
+
+## Rule fields (`src/rules/resolve.rs`)
+
+After `tree.observe(&event)`, `EventFields::new(&event, &tree)` borrows
+both inputs. It rejects `alert.raise`. This is field resolution only:
+no I/O, operator evaluation (P3.1.3) or live rule publication (P3.1.9).
+
+- `values(Field)` yields one `Option<FieldValue>` per candidate: one for
+  ordinary fields, one per ancestor nearest first, or one `None` if the
+  chain is unknown. Start a new walk for each independent ancestor entry.
+  `None` means a supported field is absent, not zero, false or empty.
+  Reserved names fail parsing (R019), even with `exists: false`.
+- Text and paths keep raw bytes and truncation. `Args` borrows `Argv`,
+  preserving argument boundaries and both argument and list cut flags.
+  Only `cmdline` joins arguments with spaces, keeping the list's cut flag.
+- Actor snapshots and `process.exec` payloads come from the event. Other
+  actor exec facts, lineage and target details use retained lifetimes at
+  the event's monotonic time, not `get(key)` on the latest lifetime.
+  A gap or ambiguous restart leaves those reads absent. The payload's
+  `target.key` and `target.pid` need no tree record.
+
+See [RULES.md](../../docs/architecture/RULES.md) sections 4–6 for sources,
+creator precedence and startup snapshot limits. Boundary cases are in
+`src/rules/resolve/tests.rs` and `src/process_tree/tests.rs`.
 
 ## Content packs (`src/pack/`)
 

@@ -132,6 +132,12 @@ after expiry, eviction or refusal. A separate guard holds at most
 `max_processes` live keys outside the record byte budget. Finishing the
 walk or overflowing the guard releases it and closes seeding.
 
+`get(key)` returns the latest lifetime. Rule field reads instead look up
+the actor and target at `ts_mono_ns` in an ordered index of retained
+lifetimes, charged to the tree's byte budget. A delayed event can resolve
+an earlier lifetime of the same full key. A gap or an exit timestamp
+shared with a restart gives no record (RULES.md 6.1).
+
 Lineage follows the fork creator across exec and re-parenting, using the
 snapshot parent only if the creator is unknown (RULES.md 6.2–6.4). The
 fork binds the actor's lifetime directly, even if a fallback already
