@@ -1586,6 +1586,49 @@ fn agent_alert_metadata() {
 }
 
 #[test]
+fn every_agent_alert_is_listed_once_with_its_metadata() {
+    // Exhaustive here (the defining crate): a new variant fails to compile
+    // until it is placed in `ALL`.
+    let index = |a: AgentAlert| match a {
+        AgentAlert::QueueLoss => 0,
+        AgentAlert::PackRefused => 1,
+        AgentAlert::LocalRulesSkipped => 2,
+    };
+    for (i, a) in AgentAlert::ALL.into_iter().enumerate() {
+        assert_eq!(index(a), i, "{a:?}");
+        assert!(a.rule_id().starts_with(AGENT_RULE_PREFIX), "{a:?}");
+        assert_eq!(a.category(), antimalware_common::Category::Anomaly);
+        assert_eq!(a.confidence(), antimalware_common::Confidence::High);
+    }
+    let ids: std::collections::HashSet<_> = AgentAlert::ALL.iter().map(|a| a.rule_id()).collect();
+    assert_eq!(ids.len(), AgentAlert::ALL.len(), "rule ids are distinct");
+    assert_eq!(AgentAlert::PackRefused.rule_id(), "agent:pack-refused");
+    assert_eq!(AgentAlert::PackRefused.severity(), Severity::Critical);
+    assert_eq!(
+        AgentAlert::LocalRulesSkipped.rule_id(),
+        "agent:local-rules-skipped"
+    );
+    assert_eq!(AgentAlert::LocalRulesSkipped.severity(), Severity::Low);
+}
+
+#[test]
+fn health_alerts_of_different_kinds_dedupe_apart() {
+    let mut alerter = Alerter::new();
+    let (mono, wall) = (MonoTime::from_nanos(100), WallTime::from_unix_nanos(101));
+    for a in AgentAlert::ALL {
+        assert!(
+            matches!(alerter.agent(a, mono, wall), AlertOutcome::Raise(_)),
+            "{a:?} raises its own alert"
+        );
+    }
+    assert_eq!(alerter.counters().raised, 3);
+    assert!(matches!(
+        alerter.agent(AgentAlert::PackRefused, mono, wall),
+        AlertOutcome::Merged
+    ));
+}
+
+#[test]
 fn an_event_from_another_boot_is_cited_by_its_own_key() {
     let rule = rule("");
     let mut event = exec_event(1, 1);

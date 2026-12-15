@@ -1,7 +1,8 @@
 //! Size estimates of events in memory, for byte bounds on queues.
 //!
-//! [`SensorEvent::size_estimate`](crate::SensorEvent::size_estimate) is the
-//! inline size of the event plus the heap it owns, summed by [`HeapSize`]
+//! [`SensorEvent::size_estimate`](crate::SensorEvent::size_estimate) (and
+//! `Event::size_estimate` for a stamped event) is the inline size of the
+//! event plus the heap it owns, summed by [`HeapSize`]
 //! over its fields. The rules:
 //!
 //! - A [`Text`](crate::Text) owns exactly its bytes (a boxed `str` or byte
@@ -38,8 +39,8 @@ use std::sync::Arc;
 
 use crate::{
     Alert, AuthEvent, BinaryProvenance, BpfLoad, Connection, Container, CredChange, DedupeKey,
-    EventKey, Evidence, Exec, ExecEnv, Exit, FileEvent, FileEvidence, FileRename, Fork, Ident,
-    KernelModule, KexecLoad, KeyPart, MemfdCreate, Mount, ProcessAccess, ProcessEvidence,
+    Event, EventKey, Evidence, Exec, ExecEnv, Exit, FileEvent, FileEvidence, FileRename, Fork,
+    Ident, KernelModule, KexecLoad, KeyPart, MemfdCreate, Mount, ProcessAccess, ProcessEvidence,
     ProcessRef, ProcessSnapshot, Promisc, RawSocket, Rename, SensitiveRead, SensorEvent,
     TechniqueId, User,
 };
@@ -108,6 +109,21 @@ copy_types!(
 impl HeapSize for SensorEvent {
     fn heap_size(&self) -> usize {
         let Self {
+            ts_mono_ns: _,
+            ts_wall: _,
+            proc,
+            payload,
+        } = self;
+        total([proc.heap_size(), payload.heap_size()])
+    }
+}
+
+impl HeapSize for Event {
+    fn heap_size(&self) -> usize {
+        let Self {
+            event_id: _,
+            boot_id: _,
+            host_id: _,
             ts_mono_ns: _,
             ts_wall: _,
             proc,

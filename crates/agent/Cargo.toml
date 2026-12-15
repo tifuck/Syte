@@ -10,6 +10,8 @@ license.workspace = true
 antimalware-common.workspace = true
 # Pack verification and the rule parser (P3.1.6).
 antimalware-engine.workspace = true
+# The alert store, owned by the `alerts` thread (P1.6.2).
+antimalware-store = { path = "../store" }
 antimalware-trusted-files.workspace = true
 log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;

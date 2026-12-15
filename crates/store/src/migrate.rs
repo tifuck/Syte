@@ -38,6 +38,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_alert_changes.sql"),
     include_str!("../migrations/0003_allowlist_rule.sql"),
     include_str!("../migrations/0004_incidents.sql"),
+    include_str!("../migrations/0005_alert_ack_change.sql"),
 ];
 
 /// The schema version of the database. Refuses a file that is not a store
@@ -209,7 +210,7 @@ mod tests {
 
         use super::*;
         use crate::sql::u64_to_sql;
-        use crate::{ChangeSeq, Store};
+        use crate::{AlertChangePage, AlertChangeQuery, ChangeSeq, Store};
 
         const BOOT: BootId = BootId::from_bytes([5; 16]);
 
@@ -299,7 +300,7 @@ mod tests {
             let dir = tmp.path().join("state");
             version_1(&dir);
             let mut store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 4);
+            assert_eq!(pragma(&dir, "user_version"), 5);
             assert_eq!(counter(&dir), 3, "above the deleted alert's seq");
 
             let listed = store.list_alert_changes(None, 10).unwrap();
@@ -348,7 +349,7 @@ mod tests {
 
             // Reopening applies nothing.
             drop(Store::open(&dir).unwrap());
-            assert_eq!(pragma(&dir, "user_version"), 4);
+            assert_eq!(pragma(&dir, "user_version"), 5);
             assert_eq!(counter(&dir), 6);
         }
 
@@ -367,7 +368,7 @@ mod tests {
         }
 
         #[test]
-        fn a_version_5_database_is_refused_and_not_modified() {
+        fn a_version_6_database_is_refused_and_not_modified() {
             let tmp = TempDir::new();
             let dir = tmp.path().join("state");
             let future = [
@@ -375,12 +376,13 @@ mod tests {
                 MIGRATIONS[1],
                 MIGRATIONS[2],
                 MIGRATIONS[3],
-                "CREATE TABLE t5 (x INTEGER) STRICT;",
+                MIGRATIONS[4],
+                "CREATE TABLE t6 (x INTEGER) STRICT;",
             ];
             drop(Store::open_with(&dir, &future).unwrap());
             let before = fs::read(dir.join("store.db")).unwrap();
             let err = Store::open(&dir).unwrap_err();
-            assert!(matches!(err, Error::TooNew { found: 5, known: 4 }), "{err}");
+            assert!(matches!(err, Error::TooNew { found: 6, known: 5 }), "{err}");
             assert_eq!(fs::read(dir.join("store.db")).unwrap(), before);
         }
 
@@ -392,7 +394,7 @@ mod tests {
             old.store_alert(&alert(1), &[]).unwrap();
             drop(old);
             let mut store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 4);
+            assert_eq!(pragma(&dir, "user_version"), 5);
             let incident = crate::IncidentRecord {
                 id: key(1),
                 severity: Severity::Low,
@@ -408,6 +410,98 @@ mod tests {
             assert_eq!((stored.incident, stored.alerts), (incident, vec![key(1)]));
         }
 
+        fn alert_indices(dir: &Path) -> Vec<String> {
+            let conn = raw(dir);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_schema WHERE type = 'index' \
+                     AND tbl_name = 'alerts' AND sql IS NOT NULL ORDER BY name",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|name| name.unwrap())
+                .collect()
+        }
+
+        /// Unfiltered, unacknowledged and acknowledged change pages.
+        fn change_pages(store: &Store) -> Vec<AlertChangePage> {
+            [None, Some(false), Some(true)]
+                .into_iter()
+                .map(|acknowledged| {
+                    store
+                        .list_alert_change_page(&AlertChangeQuery {
+                            after: None,
+                            acknowledged,
+                            limit: 10,
+                        })
+                        .unwrap()
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_version_4_database_keeps_alerts_and_audit_and_gains_the_ack_index() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            let mut old = Store::open_with(&dir, &MIGRATIONS[..4]).unwrap();
+            for id in 1..=4 {
+                old.store_alert(&alert(id), &[]).unwrap();
+            }
+            let by = User {
+                id: None,
+                name: Some(NameText::from("root")),
+            };
+            for (id, at) in [(1, 600), (2, 601)] {
+                assert!(
+                    old.acknowledge_alert(key(id), &by, WallTime::from_unix_nanos(at))
+                        .unwrap()
+                );
+            }
+            let change = old
+                .update_alert(
+                    key(1),
+                    NonZeroU32::new(2).unwrap(),
+                    WallTime::from_unix_nanos(700),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(change.reopened);
+            let pages = change_pages(&old);
+            let history = old.alert_history(key(1), 16).unwrap().unwrap();
+            drop(old);
+            assert_eq!(pragma(&dir, "user_version"), 4);
+            assert!(!alert_indices(&dir).contains(&"alerts_by_ack_change".to_owned()));
+
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(
+                alert_indices(&dir),
+                ["alerts_by_ack_change", "alerts_by_change"]
+            );
+            assert_eq!(change_pages(&store), pages);
+            assert_eq!(store.alert_history(key(1), 16).unwrap().unwrap(), history);
+            let ids = |page: &AlertChangePage| -> Vec<(u64, bool)> {
+                page.alerts
+                    .iter()
+                    .map(|a| (a.alert.event.event_id.get(), a.reopened))
+                    .collect()
+            };
+            assert_eq!(
+                ids(&pages[0]),
+                [(3, false), (4, false), (2, false), (1, true)]
+            );
+            assert_eq!(ids(&pages[1]), [(3, false), (4, false), (1, true)]);
+            assert_eq!(ids(&pages[2]), [(2, false)]);
+            assert!(pages.iter().all(|p| p.next == ChangeSeq::new(7)));
+            let actions: Vec<String> = history.records.into_iter().map(|r| r.action).collect();
+            assert_eq!(actions, ["alert.acknowledge", "alert.reopen"]);
+            let audit: i64 = raw(&dir)
+                .query_row("SELECT count(*) FROM action_audit", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(audit, 3);
+        }
+
         #[test]
         fn a_version_2_allowlist_entry_applies_to_every_rule_after_3() {
             let tmp = TempDir::new();
@@ -421,7 +515,7 @@ mod tests {
                 )
                 .unwrap();
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 4);
+            assert_eq!(pragma(&dir, "user_version"), 5);
             let listed = store.list_allowlist_entries().unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].value, b"/opt/tool");
@@ -446,7 +540,7 @@ mod tests {
             assert_eq!(alerts, 2);
             // The real migration still applies afterwards.
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 4);
+            assert_eq!(pragma(&dir, "user_version"), 5);
             assert_eq!(store.list_alert_changes(None, 10).unwrap().len(), 2);
         }
     }

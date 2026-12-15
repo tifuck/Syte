@@ -1065,8 +1065,9 @@ a rule or be named by an override:
 Known-bad alerts take the list's `severity` and `confidence` hints, the
 title `Known bad file content` followed by `: <label>` when the entry
 has a label (list content, never text from the monitored system) and no
-ATT&CK ids. Health alerts have fixed titles; the first is
-`agent:queue-loss` (DETECTION.md, alert model).
+ATT&CK ids. Health alerts have fixed titles: `agent:queue-loss`,
+`agent:pack-refused` and `agent:local-rules-skipped` (DETECTION.md,
+alert model).
 
 ## 9. Response, modes and overrides
 

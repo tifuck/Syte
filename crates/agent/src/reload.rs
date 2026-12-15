@@ -135,6 +135,13 @@ impl ConfigState {
         Arc::clone(&self.lock().rules)
     }
 
+    /// Loads, start included, that refused the configured pack
+    /// (`rules.pack_refusals`): the daemon compares it around a reload to
+    /// raise the pack health alert.
+    pub fn pack_refusals(&self) -> u64 {
+        self.pack_refusals.load(Ordering::Relaxed)
+    }
+
     /// The counters `status` lists: `config.reloads` (reloads that
     /// applied a file), `config.reload_failures` (reloads refused),
     /// `config.last_reload_failed` (1 if the latest reload was refused, so

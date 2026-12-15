@@ -10,6 +10,8 @@
 //!   recording, [`runner::MAX_POLL_TIMEOUT`].
 //! - [`stage`]: the consumer thread, which stamps events and hands them to
 //!   a [`stage::Consumer`].
+//! - [`alerts`]: the `alerts` thread, sole owner of the store, and the
+//!   bounded paths to it from the consumer and the control thread.
 //! - [`pipeline`]: the three together, start and bounded shutdown,
 //!   counters for `ctl status`.
 //! - [`identity`]: boot id and the persisted host id.
@@ -32,6 +34,7 @@
 //! consumer stage ([`stage::Observer`]).
 #![warn(missing_docs)]
 
+pub mod alerts;
 pub mod control;
 pub mod daemon;
 pub mod identity;

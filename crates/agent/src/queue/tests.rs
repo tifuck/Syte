@@ -1056,3 +1056,66 @@ fn try_send_cost() {
         per(evict)
     );
 }
+
+#[test]
+fn a_raised_health_flag_wakes_the_consumer_once() {
+    within(BODY, || {
+        let q = queue(4);
+        q.raise_health(AgentAlert::QueueLoss);
+        q.raise_health(AgentAlert::QueueLoss);
+        assert!(matches!(q.take(None), Some(Taken::Wake)));
+        q.close();
+        assert!(
+            q.take(None).is_none(),
+            "a flag already set does not wake again"
+        );
+    });
+}
+
+#[test]
+fn an_event_waits_before_a_wake_and_pop_skips_wakes() {
+    within(BODY, || {
+        let q = queue(4);
+        send(&q, N, 1).unwrap();
+        q.raise_health(AgentAlert::PackRefused);
+        assert!(matches!(q.take(None), Some(Taken::Event(0, _))));
+        assert!(matches!(q.take(None), Some(Taken::Wake)));
+        q.raise_health(AgentAlert::LocalRulesSkipped);
+        send(&q, N, 2).unwrap();
+        q.close();
+        assert_eq!(tag(&q.pop().unwrap().1), (N, 2));
+        assert!(q.pop().is_none());
+    });
+}
+
+#[test]
+fn a_lost_event_raises_the_queue_loss_flag() {
+    within(BODY, || {
+        let q = queue(1);
+        send(&q, N, 1).unwrap();
+        assert!(
+            q.health_flags().raise(AgentAlert::PackRefused),
+            "another kind is independent"
+        );
+        send(&q, N, 2).unwrap();
+        assert!(
+            !q.health_flags().raise(AgentAlert::QueueLoss),
+            "the eviction set the flag"
+        );
+    });
+}
+
+#[test]
+fn a_timed_take_wakes_when_its_time_passes_and_prefers_events() {
+    within(BODY, || {
+        let q = queue(4);
+        assert!(matches!(q.take(Some(Instant::now())), Some(Taken::Wake)));
+        send(&q, N, 1).unwrap();
+        assert!(matches!(
+            q.take(Some(Instant::now() + WAIT)),
+            Some(Taken::Event(0, _))
+        ));
+        q.close();
+        assert!(q.take(Some(Instant::now() + WAIT)).is_none());
+    });
+}

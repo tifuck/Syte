@@ -22,6 +22,20 @@
 //!
 //! The boundary is synchronous and runtime-free (ADR-0020).
 //!
+//! # Health alerts
+//!
+//! After every event, and whenever the queue wakes the thread for a
+//! raised health flag ([`Taken::Wake`]), the stage calls
+//! [`Consumer::health`] with the queue's [`HealthFlags`] and the
+//! stamper, so health alerts get ids from the same counter and are raised
+//! also while no event arrives. When a set flag is gated,
+//! [`Consumer::health`] says how long until its gate opens and the next
+//! wait on the queue's condition variable lasts at most that long; with
+//! no gated flag the wait has no timeout, so an idle stage stays asleep.
+//! Once the queue is closed and drained, [`Consumer::finish`] raises
+//! what is still set, gates ignored, so a loss right before shutdown is
+//! not lost; the pipeline's shutdown deadline covers it.
+//!
 //! # Composition
 //!
 //! The daemon runs one consumer: [`Observed`], which shows each event to
@@ -46,11 +60,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use antimalware_common::{Counter, Event, EventStamper, Ident};
 
-use crate::queue::Queue;
+use crate::alerts::HealthFlags;
+use crate::queue::{Queue, Taken};
 
 /// Receives every stamped event, in order, on the consumer thread.
 ///
@@ -58,6 +73,19 @@ use crate::queue::Queue;
 pub trait Consumer: Send {
     /// Takes one event.
     fn consume(&mut self, event: Event);
+
+    /// Raises the health alerts set in `flags`, stamping them with
+    /// `stamper` (module docs). Returns how long until a set but gated
+    /// flag can be raised, or `None`. Same rule: never block. The default
+    /// does nothing.
+    fn health(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) -> Option<Duration> {
+        None
+    }
+
+    /// Called once when the queue is closed and drained, before the stage
+    /// ends: raise the health alerts still set in `flags`, gates ignored
+    /// (module docs). Same rule: never block. The default does nothing.
+    fn finish(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) {}
 }
 
 impl<F: FnMut(Event) + Send> Consumer for F {
@@ -110,6 +138,14 @@ impl<C: Consumer> Consumer for Observed<C> {
             observer.observe(&event);
         }
         self.consumer.consume(event);
+    }
+
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.consumer.health(flags, stamper)
+    }
+
+    fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.consumer.finish(flags, stamper);
     }
 }
 
@@ -182,19 +218,26 @@ impl ConsumerStage {
             .spawn(move || {
                 let _ended = ended_tx;
                 let run = panic::catch_unwind(AssertUnwindSafe(|| {
-                    while let Some((_, event)) = queue.pop() {
-                        match stamper.stamp(event) {
-                            Some(event) => consumer.consume(event),
-                            None => {
-                                if shared.unstamped.fetch_add(1, Ordering::Relaxed) == 0 {
-                                    log::error!(
-                                        "event ids exhausted; events are discarded until the \
-                                         agent restarts with a new boot id"
-                                    );
+                    let mut retry = None;
+                    while let Some(taken) = queue.take(retry) {
+                        if let Taken::Event(_, event) = taken {
+                            match stamper.stamp(event) {
+                                Some(event) => consumer.consume(event),
+                                None => {
+                                    if shared.unstamped.fetch_add(1, Ordering::Relaxed) == 0 {
+                                        log::error!(
+                                            "event ids exhausted; events are discarded until \
+                                             the agent restarts with a new boot id"
+                                        );
+                                    }
                                 }
                             }
                         }
+                        retry = consumer
+                            .health(queue.health_flags(), &mut stamper)
+                            .and_then(|wait| Instant::now().checked_add(wait));
                     }
+                    consumer.finish(queue.health_flags(), &mut stamper);
                 }));
                 queue.consumer().end();
                 if let Err(payload) = run {
@@ -301,6 +344,48 @@ mod tests {
                 .unwrap()
                 .push((self.1, test_support::tag_of(&event)));
         }
+    }
+
+    /// Records the calls the stage makes.
+    struct Calls(mpsc::Sender<&'static str>);
+
+    impl Consumer for Calls {
+        fn consume(&mut self, _event: Event) {
+            let _ = self.0.send("consume");
+        }
+
+        fn health(
+            &mut self,
+            _flags: &HealthFlags,
+            _stamper: &mut EventStamper,
+        ) -> Option<Duration> {
+            let _ = self.0.send("health");
+            None
+        }
+
+        fn finish(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) {
+            let _ = self.0.send("finish");
+        }
+    }
+
+    #[test]
+    fn the_stage_finishes_once_after_the_queue_closes() {
+        let queue = Arc::new(Queue::new(4, 1));
+        let (tx, rx) = mpsc::channel();
+        let stage = ConsumerStage::start(
+            &queue,
+            EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16])),
+            Box::new(Observed::new(Calls(tx))),
+            Box::new(|| panic!("the consumer must not fail")),
+        )
+        .unwrap();
+        queue
+            .try_send(0, test_support::event(Priority::Normal, 1))
+            .unwrap();
+        queue.close();
+        assert!(stage.join(Instant::now() + test_support::WAIT));
+        let calls: Vec<&str> = rx.try_iter().collect();
+        assert_eq!(calls, ["consume", "health", "finish"]);
     }
 
     #[test]
