@@ -78,6 +78,13 @@ ok not argv_starts "$cut" /bin/true mark-2
 label="cut flag present"
 ok eq "$(payload_of "$cut" | grep -c '"truncated":true}$')" 1
 
+line process.exec 800 8000 400 9000 '' '"argv":["/bin/true","mark"]' >>"$f"
+line process.exec 800 8100 400 4000 '' '"argv":["/bin/true","other"]' >>"$f"
+label="reused pid: marker and parent start on different events"
+ok not marked_exec "$f" 800 400 4000 mark
+label="reused pid: marker and parent key on the same later event"
+ok marked_exec "$f" 800 400 4000 other
+
 label="exe verdicts: equal, absent, wrong"
 ok eq "$(exe_verdict /usr/bin/sleep /usr/bin/sleep) $(exe_verdict '' /usr/bin/sleep) $(exe_verdict /usr/bin/dash /usr/bin/sleep)" "PASS GAP FAIL"
 

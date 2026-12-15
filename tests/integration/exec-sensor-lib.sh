@@ -76,6 +76,17 @@ argv_starts() {
 	esac
 }
 
+# marked_exec FILE PID PPID PSTART MARKER: the pid may be reused, so
+# require the parent key and marked /bin/true argv on the same event.
+marked_exec() {
+	exec_events "$1" "$2" | (
+		while IFS= read -r _es_event; do
+			has_parent "$_es_event" "$3" "$4" && argv_starts "$_es_event" /bin/true "$5" && exit 0
+		done
+		exit 1
+	)
+}
+
 # exe_verdict GOT EXPECTED: PASS when the event's exe path GOT equals the
 # trusted EXPECTED, GAP when it is absent (enrichment left it out, a
 # documented limit), FAIL for any other path (wrong attribution).

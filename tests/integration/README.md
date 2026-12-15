@@ -386,7 +386,7 @@ and `fedora` with the same binaries. Both the lifecycle and idle scripts
 require `--in-disposable-vm` and `systemd-detect-virt --vm`.
 
 ```sh
-cargo build --release --locked -p antimalware-sensor-linux --example exec_lifecycle
+cargo build --release --locked -p antimalware-sensor-linux --example exec_lifecycle &&
 sh scripts/vm-test.sh --check --timeout 120 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
     "$B/examples/exec_lifecycle" \
     tests/integration/exec-sensor-lifecycle.sh tests/integration/exec-sensor-lib.sh \
@@ -433,8 +433,8 @@ PARTIAL_SHA=d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540
 ANTIMALWARE_EXEC_SENSOR_OBJECT="${V2_OBJ:?path to archived exec-only object}" \
 ANTIMALWARE_EXEC_SENSOR_SHA256="$PARTIAL_SHA" \
 CARGO_TARGET_DIR="${PARTIAL_DIR:?separate target directory}" \
-    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
-cp "$PARTIAL_DIR/release/antimalware-agent" "$PARTIAL_DIR/antimalware-agent-partial"
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor &&
+cp "$PARTIAL_DIR/release/antimalware-agent" "$PARTIAL_DIR/antimalware-agent-partial" &&
 sh scripts/vm-test.sh --check --timeout 120 rocky9 "$PARTIAL_DIR/antimalware-agent-partial" \
     "$B/antimalware-ctl" tests/integration/exec-sensor-partial.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-partial.sh --in-disposable-vm "$PARTIAL_SHA"

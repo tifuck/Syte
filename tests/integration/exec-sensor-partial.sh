@@ -106,11 +106,7 @@ start=$(($(sed 's/.*) //' /proc/$$/stat | awk '{ print $20 }') * 10000000))
 child=$!
 track "$child"
 wait_ok "$child"
-seen() {
-	line=$(exec_events "$W/events" "$child") && has_parent "$line" "$$" "$start" &&
-		argv_starts "$line" /bin/true "$marker"
-}
-wait_for seen
+wait_for marked_exec "$W/events" "$child" "$$" "$start" "$marker"
 coverage
 echo "PASS process.exec pid $child, parent $$:$start, /bin/true $marker; exec still attached"
 kill -TERM "$stream" || fail 'stream ended early'
