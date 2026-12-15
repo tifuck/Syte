@@ -1624,7 +1624,10 @@ fn health_alerts_of_different_kinds_dedupe_apart() {
             "{a:?} raises its own alert"
         );
     }
-    assert_eq!(alerter.counters().raised, 3);
+    assert_eq!(
+        alerter.counters().raised,
+        u64::try_from(AgentAlert::ALL.len()).unwrap()
+    );
     assert!(matches!(
         alerter.agent(AgentAlert::PackRefused, mono, wall),
         AlertOutcome::Merged

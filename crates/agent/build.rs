@@ -56,10 +56,11 @@ fn main() -> Result<(), String> {
     }
     // ELF magic, 64-bit (EI_CLASS 2), little-endian (EI_DATA 1), EM_BPF.
     if !bytes.starts_with(b"\x7fELF\x02\x01") || bytes.get(18..20) != Some(&EM_BPF[..]) {
-        return Err(format!("{OBJECT}: not a little-endian 64-bit eBPF ELF object"));
+        return Err(format!(
+            "{OBJECT}: not a little-endian 64-bit eBPF ELF object"
+        ));
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?)
-        .join("exec-sensor.o");
+    let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?).join("exec-sensor.o");
     fs::write(&out, &bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("cargo:rustc-cfg=exec_sensor_object");
     println!("cargo:rustc-env=ANTIMALWARE_EXEC_SENSOR_SHA256={got}");

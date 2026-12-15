@@ -317,7 +317,12 @@ mod tests {
     #[test]
     fn registration_alone_raises_nothing() {
         assert!(!register(None).health.pending.load(Ordering::Acquire));
-        assert!(!register(Some((b"\x7fELF", "00"))).health.pending.load(Ordering::Acquire));
+        assert!(
+            !register(Some((b"\x7fELF", "00")))
+                .health
+                .pending
+                .load(Ordering::Acquire)
+        );
     }
 
     #[test]
@@ -338,10 +343,7 @@ mod tests {
         assert_eq!(registered.sensors.len(), 1);
         let sensor = &registered.sensors[0];
         assert_eq!(sensor.name().as_str(), "process");
-        assert_eq!(
-            sensor.kinds(),
-            [antimalware_common::EventKind::ProcessExec]
-        );
+        assert_eq!(sensor.kinds(), [antimalware_common::EventKind::ProcessExec]);
         let counters = names(registered.counters[0].as_ref());
         assert_eq!(counters.len(), 16);
         assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));

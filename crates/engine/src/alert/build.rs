@@ -221,10 +221,9 @@ impl AgentAlert {
     /// The confidence: `high`, the agent observed the problem itself.
     pub const fn confidence(self) -> Confidence {
         match self {
-            Self::QueueLoss
-            | Self::PackRefused
-            | Self::LocalRulesSkipped
-            | Self::SensorFailed => Confidence::High,
+            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped | Self::SensorFailed => {
+                Confidence::High
+            }
         }
     }
 
@@ -232,10 +231,9 @@ impl AgentAlert {
     /// eligible by default (RULES.md 9.2).
     pub const fn category(self) -> Category {
         match self {
-            Self::QueueLoss
-            | Self::PackRefused
-            | Self::LocalRulesSkipped
-            | Self::SensorFailed => Category::Anomaly,
+            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped | Self::SensorFailed => {
+                Category::Anomaly
+            }
         }
     }
 }

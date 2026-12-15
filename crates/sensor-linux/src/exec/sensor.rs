@@ -251,7 +251,7 @@ impl Source for Kernel {
         true
     }
 
-    fn wait(&mut self, timeout: Duration) {
+    fn wait(&mut self, timeout: Duration) -> Result<(), String> {
         let timeout = Timespec {
             tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: timeout.subsec_nanos().into(),
@@ -335,10 +335,8 @@ impl Sensor for ExecSensor {
         if !rustix::process::geteuid().is_root() {
             // Loading and attaching need root (CAP_BPF and CAP_PERFMON at
             // least); the agent runs as root (packaging).
-            return Err(Ident::new("root").map_or_else(
-                |_| failed("not running as root"),
-                SensorError::Unavailable,
-            ));
+            return Err(Ident::new("root")
+                .map_or_else(|_| failed("not running as root"), SensorError::Unavailable));
         }
         let mut kernel = Kernel::load(&self.object)?;
         self.counters.attached.store(1, Ordering::Relaxed);
@@ -750,7 +748,12 @@ mod tests {
     fn poll_error_flags_are_permanent() {
         assert_eq!(wait_result(PollFlags::IN), Ok(()));
         assert_eq!(wait_result(PollFlags::empty()), Ok(()));
-        for broken in [PollFlags::ERR, PollFlags::HUP, PollFlags::NVAL, PollFlags::IN | PollFlags::HUP] {
+        for broken in [
+            PollFlags::ERR,
+            PollFlags::HUP,
+            PollFlags::NVAL,
+            PollFlags::IN | PollFlags::HUP,
+        ] {
             assert!(wait_result(broken).is_err(), "{broken:?}");
         }
     }
