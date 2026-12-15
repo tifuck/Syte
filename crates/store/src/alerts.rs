@@ -133,7 +133,9 @@ pub struct ListedAlert {
 pub struct AlertAuditRecord {
     /// Its position in the action audit: larger for later records.
     pub seq: u64,
-    /// When (wall clock).
+    /// When (wall clock). Not ordered: the clock can jump, and a reopen
+    /// carries the repeat's last seen time, which can be earlier than the
+    /// acknowledgement before it. Order records by `seq`.
     pub at: WallTime,
     /// What: `alert.acknowledge` or `alert.reopen`.
     pub action: String,
@@ -149,7 +151,7 @@ pub struct AlertHistory {
     /// As [`ListedAlert::reopened`], from the whole audit, not from
     /// `records`.
     pub reopened: bool,
-    /// The latest records, oldest first.
+    /// The latest records, oldest first by `seq` (audit order, not `at`).
     pub records: Vec<AlertAuditRecord>,
     /// Older records exist that `records` leaves out.
     pub truncated: bool,

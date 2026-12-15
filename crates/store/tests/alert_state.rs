@@ -381,6 +381,26 @@ fn history_keeps_the_latest_records_and_reopened_reads_the_whole_audit() {
 }
 
 #[test]
+fn a_history_of_16_is_the_latest_16_oldest_first() {
+    let mut f = fixture();
+    store(&mut f, key(10));
+    // 18 records: acknowledgements at 0, 10, ..., reopens 5 after each.
+    for n in 0..9 {
+        let at = u64::from(n) * 10;
+        assert!(ack(&mut f, key(10), "admin", at));
+        assert!(repeat(&mut f, key(10), n + 2, at + 5));
+    }
+    let all = history(&f, key(10), 18).unwrap();
+    assert_eq!(all.0.len(), 18);
+    assert!(all.1 && !all.2, "all 18 fit, not truncated");
+    let latest = history(&f, key(10), 16).unwrap();
+    assert_eq!(latest.0, all.0[2..]);
+    assert_eq!(latest.0[0], acked_by("admin", 10));
+    assert_eq!(latest.0[15], reopen_at(85));
+    assert!(latest.1 && latest.2, "reopened, truncated");
+}
+
+#[test]
 fn history_and_reopened_state_are_isolated_by_exact_alert_key() {
     let mut f = fixture();
     let (mine, other_boot, other_id) = (key(10), key_on(OTHER_BOOT, 10), key(11));
