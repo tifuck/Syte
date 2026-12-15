@@ -127,12 +127,77 @@ eBPF reads `start_boottime` raw, also without an offset. An agent started
 inside a non-initial time namespace would produce keys that do not match;
 the capability probe (P1.4.3) should refuse or report that.
 
-**Timestamps.** The snapshot emits no timestamps of its own; the caller
-stamps snapshot-derived events. Which clock `ts_mono_ns` uses stays with
-P1.3.1; `CLOCK_BOOTTIME` (`bpf_ktime_get_boot_ns`) would make it directly
-comparable with `start_ns`.
+**Timestamps (decided in P1.3.1).** On Linux `ts_mono_ns` is
+`CLOCK_BOOTTIME` in nanoseconds, for every sensor and for every event the
+agent raises itself (health alerts included). The snapshot emits no
+timestamps of its own; the caller stamps snapshot-derived events.
 
-### Startup snapshot (P1.3.3)
+- `CLOCK_BOOTTIME` keeps counting during suspend, so dedupe and incident
+  windows measure real elapsed time across suspend and resume, and one
+  clock serves kernel records and agent-made events alike. `CLOCK_MONOTONIC`
+  stops during suspend: mixing the two would reorder events after the
+  first suspend.
+- It is the clock of the process-key start time, at full resolution:
+  `start_ns` is cut to 10 ms ticks, `ts_mono_ns` is not. Compare the two
+  only at tick resolution (`start_ns <= ts_mono_ns` holds).
+- eBPF reads it with `bpf_ktime_get_boot_ns` (kernel 5.8, below the
+  ADR-0011 floor), userspace with `clock_gettime(CLOCK_BOOTTIME)`.
+  `CLOCK_MONOTONIC` stays only where an outside protocol asks for it
+  (systemd `MONOTONIC_USEC=`), never in an event.
+- The wall time of a kernel record is a wall-clock reading minus the
+  record's age on `CLOCK_BOOTTIME`, both clocks read once when the record
+  is read (`exec::wall_ns`).
+
+### Live exec records (P1.3.1)
+
+First slice: the record layout, its decoder and the conversion into a
+`process.exec` event. The production program, its loader and the daemon
+wiring follow in the same task; the P1.1.1 spike program and its VM check
+stay as they are.
+
+- **Record.** `crates/sensor-linux-ebpf/src/exec.rs`: a 192-byte header
+  (ABI version, a bit per value read, ids, times, credentials,
+  capabilities, exe identity, tty, the three standard descriptors), then
+  the file name passed to exec (at most 4096 bytes) and the argument area
+  `mm->arg_start..arg_end` (at most 8448 bytes, the userspace argv budget
+  with its NULs), each only as long as used. The decoder accepts exactly
+  one well-formed record (size, ABI version, defined and consistent flag
+  bits, lengths, padding) and never panics.
+- **Everything from the kernel at the exec.** Values are read in the
+  context of the task that exec'd, so a process that exits at once still
+  gets a full event and nothing is read through a pid that may already be
+  reused. The process key is the tgid plus
+  `group_leader->start_boottime` cut to ticks; the parent key is
+  `real_parent->tgid` plus `real_parent->group_leader->start_boottime`,
+  dropped when the parent started later than the child.
+- **Missing is explicit.** A value the program could not read has its bit
+  clear and stays absent; 0 is never a sentinel (uid 0, session 0). A
+  record without a start time or tgid has no trustworthy key and gives no
+  event (counted). An unread argument area gives an empty argv flagged
+  truncated; a cut one is flagged truncated. Bytes that are not UTF-8 are
+  kept as bytes.
+- **Credentials.** All eight ids (real, effective, saved, file system)
+  and the four capability sets after the exec, from `task->cred`, so a
+  set-user-id exec shows real and effective ids apart.
+- **Terminal.** A has-terminal value (`signal->tty` present) separate from
+  the name, which is set only where the kernel fixes it (`pts/<n>`,
+  `tty<n>`, `ttyS<n>`) as in the snapshot. The event model has no field
+  for the flag yet (RULES.md B.2, item 8).
+- **Standard streams.** From the open file of descriptors 0 to 2: the
+  inode mode and device, and for a socket `sk->sk_family`, so the family
+  holds in any network namespace (`net_socket` for IPv4 and IPv6,
+  `unix_socket`, otherwise `socket`). A closed descriptor is `closed`;
+  one that could not be read leaves `stdio` empty. Without a path, a
+  character device is a terminal by its major number or as the
+  controlling terminal, not by its name.
+- **Not in the record.** The resolved exe path and the working directory
+  (no `d_path` in tracepoints), the environment (never read: it holds
+  secrets; `LD_PRELOAD` and `PATH` checks need a bounded in-kernel scan
+  later), the fileless flag (a memory file and a deleted file both have no
+  links; P2.3.2), login origin and container. The exe file id uses the
+  superblock device (`i_sb->s_dev`), which differs from `st_dev` on btrfs
+  and overlayfs (P2.1.1).
+
 
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
 returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`

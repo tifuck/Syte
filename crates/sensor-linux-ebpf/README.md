@@ -10,6 +10,9 @@ What exists (P1.1.1 spike):
   Read-only, audit-only: writes one `ExecEvent` per exec to the
   `EXEC_EVENTS` ring buffer (256 KiB) and counts records it could not
   reserve in `EXEC_DROPS`. On the host it compiles to an empty stub.
+- `src/exec.rs` (P1.3.1, first slice): the production exec record layout
+  (`ExecHeader` plus file name and argument bytes, ABI version 1) and its
+  decoder, with host unit tests. No program writes it yet.
 - `shim/exec_task.c`: the CO-RE C shim. Reads
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.

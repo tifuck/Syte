@@ -8,12 +8,13 @@ license.workspace = true
 
 [dependencies]
 antimalware-common.workspace = true
-antimalware-sensor-linux-ebpf = { workspace = true, optional = true }
+# The record layouts the eBPF programs write (no dependencies of its own).
+antimalware-sensor-linux-ebpf.workspace = true
 aya = { workspace = true, optional = true }
 
 [features]
 # P1.1.1 spike: the exec record check and the VM-only loader example.
-exec-spike = ["dep:antimalware-sensor-linux-ebpf", "dep:aya"]
+exec-spike = ["dep:aya"]
 
 [[example]]
 name = "exec_spike"

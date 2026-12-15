@@ -21,13 +21,18 @@ What exists (P1.3.3, P1.3.5):
   - `procfs/mod.rs`: the process-key start-time conversion shared with the
     live sensors (`start_ns_from_ticks`, `start_ns_from_boottime`).
 
+- `exec` (P1.3.1, first slice): converts one production exec record into
+  the process key, snapshot and `Exec` payload of a `process.exec` event,
+  with `ts_mono_ns` on `CLOCK_BOOTTIME` (LINUX-SENSORS.md, live exec
+  records). Pure; no loader yet.
+
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
   record of the `exec-spike` eBPF program against `/proc`;
   `examples/exec_spike.rs` loads the object with aya and reads its ring
   buffer, in a disposable VM only (`tests/integration/exec-spike.sh`).
 
-Dependencies: `antimalware-common`; with `exec-spike` also `aya` and the
-record layout of `antimalware-sensor-linux-ebpf`. `/proc` is parsed with std.
+Dependencies: `antimalware-common` and the record layouts of
+`antimalware-sensor-linux-ebpf`; with `exec-spike` also `aya`. `/proc` is parsed with std.
 
 Tests: unit tests on hand-written fixture text and a fake proc tree in a
 temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.

@@ -1,0 +1,517 @@
+//! The production exec record (P1.3.1): what the exec program writes to its
+//! ring buffer for one `sched_process_exec`, and its decoder for the host.
+//!
+//! One record is an [`ExecHeader`] followed by the bytes of the file name
+//! passed to exec and then the bytes of the argument area, each as long as
+//! its length field says. The program fills a per-CPU buffer and outputs
+//! only the used bytes, so a record is between [`EXEC_HEADER_SIZE`] and
+//! [`EXEC_RECORD_MAX_SIZE`] bytes.
+//!
+//! Every value the program could not read is marked missing by a clear bit
+//! in [`ExecHeader::flags`], never by a sentinel value: 0 is a valid uid and
+//! a valid session id. Host byte order; the record never leaves the host.
+//! [`ExecRecord::decode`] checks the structure only (size, ABI version,
+//! flags, lengths, padding); what the values mean is the host's business.
+
+use core::mem::{offset_of, size_of};
+
+/// Version of this layout. The program writes it into every record; the
+/// decoder refuses any other value, so a program and a reader built from
+/// different sources cannot misread each other.
+pub const EXEC_ABI: u32 = 1;
+
+/// Most bytes of the exec file name kept: Linux `PATH_MAX`, which bounds the
+/// name `getname` accepts (terminating NUL included), so it is never cut in
+/// practice.
+pub const EXEC_FILENAME_MAX: usize = 4096;
+
+/// Most bytes of the argument area kept (`mm->arg_start` to `arg_end`, each
+/// argument with its NUL): the userspace command-line budget, 8192 bytes of
+/// arguments plus one NUL for each of at most 256 arguments.
+pub const EXEC_ARGS_MAX: usize = 8192 + 256;
+
+/// Size of [`ExecHeader`].
+pub const EXEC_HEADER_SIZE: usize = 192;
+
+/// Largest record.
+pub const EXEC_RECORD_MAX_SIZE: usize = EXEC_HEADER_SIZE + EXEC_FILENAME_MAX + EXEC_ARGS_MAX;
+
+const _: () = assert!(size_of::<ExecHeader>() == EXEC_HEADER_SIZE);
+const _: () = assert!(EXEC_FILENAME_MAX <= u16::MAX as usize);
+const _: () = assert!(EXEC_ARGS_MAX <= u16::MAX as usize);
+
+/// Bits of [`ExecHeader::flags`]. A value whose bit is clear was not read and
+/// is 0 in the record.
+pub mod flags {
+    /// `start_boottime_ns` was read. Without it the record has no process
+    /// key.
+    pub const START: u32 = 1 << 0;
+    /// `ppid` and `parent_start_boottime_ns` were read.
+    pub const PARENT: u32 = 1 << 1;
+    /// The eight credential ids were read.
+    pub const CREDS: u32 = 1 << 2;
+    /// The four capability sets were read.
+    pub const CAPS: u32 = 1 << 3;
+    /// `exe_dev`, `exe_ino` and `exe_nlink` were read.
+    pub const EXE: u32 = 1 << 4;
+    /// `sid` was read.
+    pub const SID: u32 = 1 << 5;
+    /// Whether the process has a controlling terminal was read.
+    pub const TTY_KNOWN: u32 = 1 << 6;
+    /// The process has a controlling terminal (needs [`TTY_KNOWN`]).
+    pub const HAS_TTY: u32 = 1 << 7;
+    /// `tty_dev` was read (needs [`HAS_TTY`]).
+    pub const TTY_DEV: u32 = 1 << 8;
+    /// `comm` was read.
+    pub const COMM: u32 = 1 << 9;
+    /// The argument area was read; `args_len` bytes follow the file name.
+    pub const ARGS: u32 = 1 << 10;
+    /// The argument area was longer than [`EXEC_ARGS_MAX`](super::EXEC_ARGS_MAX)
+    /// and was cut (needs [`ARGS`]).
+    pub const ARGS_CUT: u32 = 1 << 11;
+    /// The file name was longer than
+    /// [`EXEC_FILENAME_MAX`](super::EXEC_FILENAME_MAX) and was cut.
+    pub const FILENAME_CUT: u32 = 1 << 12;
+    /// `cgroup_id` was read.
+    pub const CGROUP: u32 = 1 << 13;
+    /// Standard descriptor 0 is open and its `stdio_*` slot was read. Shift
+    /// left by the descriptor number for descriptors 1 and 2.
+    pub const STDIO_OPEN: u32 = 1 << 16;
+    /// Standard descriptor 0 could not be read: whether it is open is not
+    /// known. Shift left by the descriptor number for 1 and 2. Never set
+    /// together with the matching [`STDIO_OPEN`] bit.
+    pub const STDIO_FAILED: u32 = 1 << 19;
+    /// Every defined bit.
+    pub const ALL: u32 = ((1 << 14) - 1) | (0b111 << 16) | (0b111 << 19);
+}
+
+/// The fixed part of one exec record, as the program writes it.
+///
+/// Process ids are as seen from the initial pid namespace, credential ids
+/// from the initial user namespace, device numbers in the kernel's internal
+/// encoding (`major << 20 | minor`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecHeader {
+    /// [`EXEC_ABI`].
+    pub abi: u32,
+    /// Which values were read ([`flags`]).
+    pub flags: u32,
+    /// When the exec happened: `bpf_ktime_get_boot_ns`, nanoseconds on
+    /// `CLOCK_BOOTTIME`.
+    pub ktime_boot_ns: u64,
+    /// `task->group_leader->start_boottime`: the raw process start on
+    /// `CLOCK_BOOTTIME`, before the process-key truncation to 10 ms ticks.
+    pub start_boottime_ns: u64,
+    /// `task->real_parent->group_leader->start_boottime`.
+    pub parent_start_boottime_ns: u64,
+    /// `cred->cap_inheritable`, bit n is capability n.
+    pub cap_inheritable: u64,
+    /// `cred->cap_permitted`.
+    pub cap_permitted: u64,
+    /// `cred->cap_effective`.
+    pub cap_effective: u64,
+    /// `cred->cap_ambient`.
+    pub cap_ambient: u64,
+    /// `bpf_get_current_cgroup_id`: the cgroup v2 id.
+    pub cgroup_id: u64,
+    /// `mm->exe_file->f_inode->i_ino`.
+    pub exe_ino: u64,
+    /// `mm->exe_file->f_inode->i_sb->s_dev`.
+    pub exe_dev: u32,
+    /// `mm->exe_file->f_inode->i_nlink`: 0 when the file has no name left.
+    pub exe_nlink: u32,
+    /// Thread group id: the process id.
+    pub tgid: u32,
+    /// Thread id of the task that exec'd (equal to `tgid` after the exec).
+    pub pid: u32,
+    /// `task->real_parent->tgid`.
+    pub ppid: u32,
+    /// The session id (`pid_nr` of the session leader's pid).
+    pub sid: u32,
+    /// Real uid.
+    pub uid: u32,
+    /// Effective uid.
+    pub euid: u32,
+    /// Saved uid.
+    pub suid: u32,
+    /// File-system uid.
+    pub fsuid: u32,
+    /// Real gid.
+    pub gid: u32,
+    /// Effective gid.
+    pub egid: u32,
+    /// Saved gid.
+    pub sgid: u32,
+    /// File-system gid.
+    pub fsgid: u32,
+    /// The controlling terminal's device number.
+    pub tty_dev: u32,
+    /// `i_rdev` of the inode open on descriptors 0, 1 and 2.
+    pub stdio_rdev: [u32; 3],
+    /// Bytes of the argument area as the kernel has it (`arg_end -
+    /// arg_start`, at most `u32::MAX`), before any cut.
+    pub args_size: u32,
+    /// `i_mode` of the inode open on descriptors 0, 1 and 2.
+    pub stdio_mode: [u16; 3],
+    /// For a socket on descriptors 0, 1 and 2, `sk->sk_family`; 0 when not
+    /// a socket or not read.
+    pub stdio_family: [u16; 3],
+    /// Bytes of the file name that follow the header.
+    pub filename_len: u16,
+    /// Bytes of the argument area that follow the file name.
+    pub args_len: u16,
+    /// Always 0.
+    pub pad: u32,
+    /// `comm` after the exec, NUL-padded.
+    pub comm: [u8; 16],
+}
+
+/// Why a record was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Shorter than a header, longer than [`EXEC_RECORD_MAX_SIZE`], or not
+    /// exactly the header plus the two lengths.
+    Size,
+    /// Another [`EXEC_ABI`] version.
+    Abi,
+    /// An undefined flag bit, or bits that contradict each other.
+    Flags,
+    /// A length over its maximum, or argument bytes without [`flags::ARGS`].
+    Length,
+    /// Nonzero padding.
+    Padding,
+}
+
+/// One decoded record: the header and the variable parts it describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecRecord<'a> {
+    /// The fixed part.
+    pub header: ExecHeader,
+    /// The file name passed to exec (`bprm->filename`), as given: relative
+    /// names and symlinks are not resolved. No NUL.
+    pub filename: &'a [u8],
+    /// The argument area, NUL-separated as in `/proc/<pid>/cmdline`.
+    pub args: &'a [u8],
+}
+
+impl<'a> ExecRecord<'a> {
+    /// Decodes one ring buffer record. Never panics; any input that is not
+    /// exactly one well-formed record gives an error.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
+        if bytes.len() > EXEC_RECORD_MAX_SIZE {
+            return Err(DecodeError::Size);
+        }
+        let (head, rest) = bytes
+            .split_first_chunk::<EXEC_HEADER_SIZE>()
+            .ok_or(DecodeError::Size)?;
+        let header = read_header(head);
+        if header.abi != EXEC_ABI {
+            return Err(DecodeError::Abi);
+        }
+        check_flags(header.flags)?;
+        if header.pad != 0 {
+            return Err(DecodeError::Padding);
+        }
+        let filename_len = usize::from(header.filename_len);
+        let args_len = usize::from(header.args_len);
+        if filename_len > EXEC_FILENAME_MAX
+            || args_len > EXEC_ARGS_MAX
+            || (args_len != 0 && header.flags & flags::ARGS == 0)
+        {
+            return Err(DecodeError::Length);
+        }
+        if rest.len() != filename_len + args_len {
+            return Err(DecodeError::Size);
+        }
+        let (filename, args) = rest.split_at(filename_len);
+        Ok(Self {
+            header,
+            filename,
+            args,
+        })
+    }
+}
+
+fn check_flags(f: u32) -> Result<(), DecodeError> {
+    let needs = |bit: u32, needed: u32| f & bit == 0 || f & needed != 0;
+    let stdio_open = (f >> 16) & 0b111;
+    let stdio_failed = (f >> 19) & 0b111;
+    if f & !flags::ALL != 0
+        || !needs(flags::HAS_TTY, flags::TTY_KNOWN)
+        || !needs(flags::TTY_DEV, flags::HAS_TTY)
+        || !needs(flags::ARGS_CUT, flags::ARGS)
+        || stdio_open & stdio_failed != 0
+    {
+        return Err(DecodeError::Flags);
+    }
+    Ok(())
+}
+
+fn read_header(b: &[u8; EXEC_HEADER_SIZE]) -> ExecHeader {
+    let u16_at = |i: usize| u16::from_ne_bytes([b[i], b[i + 1]]);
+    let u32_at = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let u64_at = |i: usize| {
+        let mut v = [0; 8];
+        v.copy_from_slice(&b[i..i + 8]);
+        u64::from_ne_bytes(v)
+    };
+    macro_rules! at {
+        ($read:ident, $field:ident) => {
+            $read(offset_of!(ExecHeader, $field))
+        };
+        ($read:ident, $field:ident, $size:expr) => {{
+            let base = offset_of!(ExecHeader, $field);
+            [$read(base), $read(base + $size), $read(base + 2 * $size)]
+        }};
+    }
+    let c = offset_of!(ExecHeader, comm);
+    let mut comm = [0; 16];
+    comm.copy_from_slice(&b[c..c + 16]);
+    ExecHeader {
+        abi: at!(u32_at, abi),
+        flags: at!(u32_at, flags),
+        ktime_boot_ns: at!(u64_at, ktime_boot_ns),
+        start_boottime_ns: at!(u64_at, start_boottime_ns),
+        parent_start_boottime_ns: at!(u64_at, parent_start_boottime_ns),
+        cap_inheritable: at!(u64_at, cap_inheritable),
+        cap_permitted: at!(u64_at, cap_permitted),
+        cap_effective: at!(u64_at, cap_effective),
+        cap_ambient: at!(u64_at, cap_ambient),
+        cgroup_id: at!(u64_at, cgroup_id),
+        exe_ino: at!(u64_at, exe_ino),
+        exe_dev: at!(u32_at, exe_dev),
+        exe_nlink: at!(u32_at, exe_nlink),
+        tgid: at!(u32_at, tgid),
+        pid: at!(u32_at, pid),
+        ppid: at!(u32_at, ppid),
+        sid: at!(u32_at, sid),
+        uid: at!(u32_at, uid),
+        euid: at!(u32_at, euid),
+        suid: at!(u32_at, suid),
+        fsuid: at!(u32_at, fsuid),
+        gid: at!(u32_at, gid),
+        egid: at!(u32_at, egid),
+        sgid: at!(u32_at, sgid),
+        fsgid: at!(u32_at, fsgid),
+        tty_dev: at!(u32_at, tty_dev),
+        stdio_rdev: at!(u32_at, stdio_rdev, 4),
+        args_size: at!(u32_at, args_size),
+        stdio_mode: at!(u16_at, stdio_mode, 2),
+        stdio_family: at!(u16_at, stdio_family, 2),
+        filename_len: at!(u16_at, filename_len),
+        args_len: at!(u16_at, args_len),
+        pad: at!(u32_at, pad),
+        comm,
+    }
+}
+
+impl ExecHeader {
+    /// The bytes of this header as the program writes them: the inverse of
+    /// the decoder, for tests and fuzz targets.
+    pub fn to_bytes(&self) -> [u8; EXEC_HEADER_SIZE] {
+        let h = self;
+        let mut b = [0u8; EXEC_HEADER_SIZE];
+        let mut write = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+        macro_rules! put {
+            ($field:ident) => {
+                write(offset_of!(ExecHeader, $field), &h.$field.to_ne_bytes())
+            };
+            ($field:ident, $size:expr) => {
+                for (i, v) in h.$field.iter().enumerate() {
+                    write(offset_of!(ExecHeader, $field) + i * $size, &v.to_ne_bytes());
+                }
+            };
+        }
+        put!(abi);
+        put!(flags);
+        put!(ktime_boot_ns);
+        put!(start_boottime_ns);
+        put!(parent_start_boottime_ns);
+        put!(cap_inheritable);
+        put!(cap_permitted);
+        put!(cap_effective);
+        put!(cap_ambient);
+        put!(cgroup_id);
+        put!(exe_ino);
+        put!(exe_dev);
+        put!(exe_nlink);
+        put!(tgid);
+        put!(pid);
+        put!(ppid);
+        put!(sid);
+        put!(uid);
+        put!(euid);
+        put!(suid);
+        put!(fsuid);
+        put!(gid);
+        put!(egid);
+        put!(sgid);
+        put!(fsgid);
+        put!(tty_dev);
+        put!(stdio_rdev, 4);
+        put!(args_size);
+        put!(stdio_mode, 2);
+        put!(stdio_family, 2);
+        put!(filename_len);
+        put!(args_len);
+        put!(pad);
+        write(offset_of!(ExecHeader, comm), &h.comm);
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(header: &ExecHeader, filename: &[u8], args: &[u8]) -> Vec<u8> {
+        let mut b = header.to_bytes().to_vec();
+        b.extend_from_slice(filename);
+        b.extend_from_slice(args);
+        b
+    }
+
+    /// A header whose every field holds a distinct value.
+    fn full() -> ExecHeader {
+        ExecHeader {
+            abi: EXEC_ABI,
+            flags: flags::ALL & !(flags::STDIO_FAILED * 0b111),
+            ktime_boot_ns: 0x0102_0304_0506_0708,
+            start_boottime_ns: 0x1112_1314_1516_1718,
+            parent_start_boottime_ns: 0x2122_2324_2526_2728,
+            cap_inheritable: 31,
+            cap_permitted: 32,
+            cap_effective: 33,
+            cap_ambient: 34,
+            cgroup_id: 35,
+            exe_ino: 36,
+            exe_dev: 37,
+            exe_nlink: 38,
+            tgid: 39,
+            pid: 40,
+            ppid: 41,
+            sid: 42,
+            uid: 43,
+            euid: 44,
+            suid: 45,
+            fsuid: 46,
+            gid: 47,
+            egid: 48,
+            sgid: 49,
+            fsgid: 50,
+            tty_dev: 51,
+            stdio_rdev: [52, 53, 54],
+            args_size: 55,
+            stdio_mode: [56, 57, 58],
+            stdio_family: [59, 60, 61],
+            filename_len: 3,
+            args_len: 5,
+            pad: 0,
+            comm: *b"true\0\0\0\0\0\0\0\0\0\0\0x",
+        }
+    }
+
+    #[test]
+    fn decodes_every_field_at_its_offset() {
+        let h = full();
+        let bytes = encode(&h, b"/x\xff", b"a\0bc\0");
+        assert_eq!(bytes.len(), EXEC_HEADER_SIZE + 8);
+        let r = ExecRecord::decode(&bytes).unwrap();
+        assert_eq!(r.header, h);
+        assert_eq!(r.filename, b"/x\xff");
+        assert_eq!(r.args, b"a\0bc\0");
+    }
+
+    #[test]
+    fn the_largest_record_decodes_and_a_larger_one_does_not() {
+        let mut h = full();
+        h.filename_len = u16::try_from(EXEC_FILENAME_MAX).unwrap();
+        h.args_len = u16::try_from(EXEC_ARGS_MAX).unwrap();
+        let mut bytes = encode(&h, &[b'f'; EXEC_FILENAME_MAX], &[0; EXEC_ARGS_MAX]);
+        assert_eq!(bytes.len(), EXEC_RECORD_MAX_SIZE);
+        assert!(ExecRecord::decode(&bytes).is_ok());
+        bytes.push(0);
+        assert_eq!(ExecRecord::decode(&bytes), Err(DecodeError::Size));
+    }
+
+    #[test]
+    fn refuses_wrong_sizes() {
+        let h = full();
+        let bytes = encode(&h, b"/x\xff", b"a\0bc\0");
+        for len in [0, 1, EXEC_HEADER_SIZE - 1, EXEC_HEADER_SIZE, bytes.len() - 1] {
+            assert_eq!(
+                ExecRecord::decode(&bytes[..len]),
+                Err(DecodeError::Size),
+                "{len}"
+            );
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(ExecRecord::decode(&longer), Err(DecodeError::Size));
+    }
+
+    #[test]
+    fn refuses_another_abi_padding_and_lengths() {
+        let check = |h: ExecHeader, tail: usize, want: DecodeError| {
+            let bytes = encode(&h, &vec![0; tail], &[]);
+            assert_eq!(ExecRecord::decode(&bytes), Err(want), "{h:?}");
+        };
+        check(ExecHeader { abi: 2, ..full() }, 8, DecodeError::Abi);
+        check(ExecHeader { abi: 0, ..full() }, 8, DecodeError::Abi);
+        check(ExecHeader { pad: 1, ..full() }, 8, DecodeError::Padding);
+        let long = EXEC_FILENAME_MAX + 1;
+        let h = ExecHeader {
+            filename_len: u16::try_from(long).unwrap(),
+            args_len: 0,
+            ..full()
+        };
+        check(h, long, DecodeError::Length);
+        let long = EXEC_ARGS_MAX + 1;
+        let h = ExecHeader {
+            filename_len: 0,
+            args_len: u16::try_from(long).unwrap(),
+            ..full()
+        };
+        check(h, long, DecodeError::Length);
+        let h = ExecHeader {
+            flags: flags::START,
+            filename_len: 0,
+            args_len: 2,
+            ..full()
+        };
+        check(h, 2, DecodeError::Length);
+    }
+
+    #[test]
+    fn refuses_unknown_and_contradicting_flags() {
+        for bad in [
+            1 << 14,
+            1 << 15,
+            1 << 22,
+            1 << 31,
+            flags::HAS_TTY,
+            flags::TTY_KNOWN | flags::TTY_DEV,
+            flags::ARGS_CUT,
+            flags::STDIO_OPEN | flags::STDIO_FAILED,
+            (flags::STDIO_OPEN << 2) | (flags::STDIO_FAILED << 2),
+        ] {
+            let h = ExecHeader {
+                flags: flags::START | bad,
+                filename_len: 0,
+                args_len: 0,
+                ..full()
+            };
+            let bytes = encode(&h, &[], &[]);
+            assert_eq!(ExecRecord::decode(&bytes), Err(DecodeError::Flags), "{bad:#x}");
+        }
+        // Open on one descriptor and failed on another is consistent.
+        let h = ExecHeader {
+            flags: flags::STDIO_OPEN | (flags::STDIO_FAILED << 1),
+            filename_len: 0,
+            args_len: 0,
+            ..full()
+        };
+        assert!(ExecRecord::decode(&encode(&h, &[], &[])).is_ok());
+    }
+}
