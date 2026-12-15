@@ -2,5 +2,73 @@
 
 Kernel-side eBPF programs written with `aya-ebpf` (no_std), with small C shims for CO-RE kernel-struct reads (ADR-0010). Tracepoints first, kprobes or fentry only where needed. License `MIT OR GPL-2.0-only` (LICENSE-MIT and LICENSE-GPL-2.0 in this directory); programs declare `Dual MIT/GPL` (ADR-0009).
 
-Status: empty crate (P0.2.1). See docs/progress/TRACKER.md (P1.1 spike first).
-Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md
+What exists (P1.1.1 spike):
+
+- `src/lib.rs`: `ExecEvent`, the ring buffer record layout, and its
+  decoder for the host. No dependencies; host unit tests.
+- `src/main.rs`: the `exec-spike` program on `sched/sched_process_exec`.
+  Read-only, audit-only: writes one `ExecEvent` per exec to the
+  `EXEC_EVENTS` ring buffer (256 KiB) and counts records it could not
+  reserve in `EXEC_DROPS`. On the host it compiles to an empty stub.
+- `shim/exec_task.c`: the CO-RE C shim. Reads
+  `task->group_leader->start_boottime` and `task->real_parent->tgid`
+  with `BPF_CORE_READ_INTO`.
+
+Host builds (`cargo build --workspace`) compile only the library and the
+stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.
+
+## Building the BPF object
+
+`sh scripts/ebpf-build.sh` generates `vmlinux.h` from kernel BTF, compiles
+the shim to LLVM bitcode, links it into the Rust program with
+`bpf-linker --btf`, writes `llvm-objdump -dr` output and fails when the
+object lacks a CO-RE record for any of the four field accesses of the shim
+(`group_leader`, `start_boottime`, `real_parent`, `tgid`) or contains a local
+build path (debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
+the repository; the default is the per-worktree directory of AGENTS.md
+section 10; it is resolved (`.`, `..`, symlinks) before anything is
+created. The relocation check looks only at `sched_process_exec` in the
+`tracepoint` section; `sh scripts/ebpf-build.sh --check-listing <listing>`
+runs it alone on a saved `llvm-objdump -dr` listing. It loads nothing.
+
+Build requirements (none at runtime):
+
+- `nightly-2026-11-01` (rustc 1.101.0-nightly f9ceb4a4d, LLVM 23.1.4) with
+  the `rust-src` component (`rustup toolchain install nightly-2026-11-01
+  --profile minimal --component rust-src`): `-Z build-std=core` needs
+  nightly. `EBPF_TOOLCHAIN` overrides it. The workspace toolchain in
+  `rust-toolchain.toml` stays stable and is not used for this build.
+- `bpf-linker` 0.13.0 on `PATH` (LLVM 23.1.4, the nightly's LLVM): the
+  official release asset `bpf-linker-x86_64-unknown-linux-musl.tar.zst`,
+  SHA-256 `0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410`
+  ([release v0.13.0](https://github.com/aya-rs/bpf-linker/releases/tag/v0.13.0);
+  its notes list nightly-2026-11-01 as the last toolchain tested).
+  The LLVM major versions of the nightly and bpf-linker must match
+  ([bpf-linker BUILDING.md](https://github.com/aya-rs/bpf-linker/blob/main/BUILDING.md)).
+- clang with the BPF target; its bitcode must be readable by bpf-linker's
+  LLVM (same or older major version). Built with clang 21.1.8.
+- `llvm-objdump` from LLVM 18 or later (21.1.8 used).
+- `bpftool` (v7.7.0 with libbpf 1.7 used) and a BTF file
+  (`/sys/kernel/btf/vmlinux` by default). `ebpf-shim/tools.txt` records the
+  versions and the SHA-256 of the BTF file used.
+- libbpf headers `bpf/bpf_helpers.h` and `bpf/bpf_core_read.h`, directory in
+  `LIBBPF_INCLUDE`.
+
+Method: [aya book, Rust with C shims](https://aya-rs.dev/book/aya/co-re/rust-with-c-shims).
+
+In the linked object the shim is inlined into `sched_process_exec` (no
+`am_read_exec_task` symbol; the CO-RE records sit in that program). The
+only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
+`bcmp` that bpf-linker exports, with global BTF linkage;
+`sched_process_exec` calls `memset` three times as a BPF-to-BPF call.
+The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
+the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
+
+Status: P1.1.1 spike done on the oldest matrix kernel: the object builds,
+carries the four CO-RE records, loads and delivers correct exec records on
+Rocky 9. Object identity for P1.1.2: SHA-256
+`e0d24baee9c15b46ae5f91a4c413fa13b125ca5d79fd1aec40b037a092c51bd9`, built
+from commit 7134e90 with the tools above. P1.1.2 loads that same file on
+the newest kernel; a rebuild would not test relocation (aya book). The
+CI `ebpf` job still builds only the host stub. See docs/progress/TRACKER.md.
+Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md, docs/decisions/0010-ebpf-core-c-shims.md

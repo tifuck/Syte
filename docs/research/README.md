@@ -10,6 +10,7 @@ becomes an ADR in `../decisions/`.
 
 Newest first. Add one line per note.
 
+- 2026-12-15 [ebpf-core-kernel-matrix](2026-12-15-ebpf-core-kernel-matrix.md): the unchanged P1.1.1 CO-RE exec object on Rocky 9.9 (5.14) and Fedora 45 (7.2); fields match /proc, relocated offsets differ from build BTF; go for ADR-0010.
 - 2026-12-12 [test-adequacy](2026-12-12-test-adequacy.md): mutation testing (cargo-mutants 27.1.0) of common, store and sensor-linux; scores before and after, every missed mutant classified ([appendix](2026-12-12-test-adequacy-mutants.md)), review of what the tests assert; method for later crates.
 - 2026-12-12 [fim-paths-by-distribution](2026-12-12-fim-paths-by-distribution.md): persistence, privilege and boot paths per distribution family from the defining software's documentation, checked in the six matrix images; basis of the default FIM watchlists.
 - 2026-12-12 [vm-test-runners](2026-12-12-vm-test-runners.md): vmtest, virtme-ng, little-vm-helper and a plain QEMU sh wrapper against our needs; GitHub runner KVM; first boot and in-VM checks of all six matrix images.

@@ -5,4 +5,6 @@
 //! shared libraries and open sockets that were running before the agent
 //! (P1.3.3).
 
+#[cfg(feature = "exec-spike")]
+pub mod exec_spike;
 pub mod procfs;

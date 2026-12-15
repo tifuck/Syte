@@ -55,13 +55,14 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P0.2.8 `check-hygiene.sh --range <rev-range>`: scan the added lines of a commit range with the existing diff scan and apply the branch rule against the range base; replace the `git reset --soft` workaround in the CI hygiene job. → [task](tasks/P0.2.8.md) (done 2026-12-12)
 - [x] P0.2.9 Run shellcheck on `scripts/`, fix its findings and make the CI shellcheck step blocking (it has never run; not installed on the dev machine). → [task](tasks/P0.2.9.md) (done 2026-12-12)
 - [ ] P0.2.10 Keep pinned CI actions and tool versions current (dependabot for `github-actions` or a documented manual routine; owner choice at publishing). Needs: P0.1.10.
+- [ ] P0.2.11 Verify the real linked Linux eBPF object in CI, including toolchain identity and CO-RE records, in addition to the host build. Keep privileged load tests in disposable VMs. Needs: P0.2.3, P1.1.2.
 
 ## P1 Telemetry spike and event pipeline (Linux)
 
 ### P1.1 eBPF feasibility
 
-- [~] P1.1.1 Spike: aya program on `sched_process_exec` that reads a `task_struct` field whose offset differs across kernels through CO-RE (C shim, ADR-0010), ring buffer to userspace, in a dev VM. Acceptance: `llvm-objdump -dr` shows CO-RE relocation records; live exec events arrive in userspace. Needs: P0.2.1, P0.2.4. → [task](tasks/P1.1.1.md)
-- [ ] P1.1.2 Load the same P1.1.1 object, not rebuilt, with the P0.2.7 runner on the oldest (Rocky 9, ADR-0011) and newest target kernels; research note with results; go/no-go for ADR-0010 (supersede it with libbpf-rs if no-go). Acceptance: the relocated field reads correct values on both kernels. Needs: P1.1.1, P0.2.7.
+- [x] P1.1.1 Spike: aya program on `sched_process_exec` that reads a `task_struct` field whose offset differs across kernels through CO-RE (C shim, ADR-0010), ring buffer to userspace, in a dev VM. Acceptance: `llvm-objdump -dr` shows CO-RE relocation records; live exec events arrive in userspace. → [task](tasks/P1.1.1.md) (done 2026-12-15)
+- [x] P1.1.2 Load the same P1.1.1 object, not rebuilt, with the P0.2.7 runner on the oldest (Rocky 9, ADR-0011) and newest target kernels; research note with results; go/no-go for ADR-0010 (supersede it with libbpf-rs if no-go). Acceptance: the relocated field reads correct values on both kernels. → [task](tasks/P1.1.2.md) (done 2026-12-15)
 
 ### P1.2 Data model
 
@@ -74,7 +75,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P1.3 Process telemetry
 
-- [ ] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Start-time rule is fixed in LINUX-SENSORS.md (P1.3.3): `group_leader->start_boottime` truncated to 10 ms ticks; `ts_mono_ns` clock still to decide. RULES.md B.2: report a has-terminal flag (an absent tty name is ambiguous). From P1.2.5: report stdio as `net_socket`, `unix_socket` or `socket` from the socket's own family. Needs: P1.1.2, P1.2.2.
+- [~] P1.3.1 Exec events with full context (LINUX-SENSORS.md, process sensor). Fixes and documents the clock and resolution of the process-key start time and of `ts_mono_ns` (left open by P1.2.1). Start-time rule is fixed in LINUX-SENSORS.md (P1.3.3): `group_leader->start_boottime` truncated to 10 ms ticks; `ts_mono_ns` clock still to decide. RULES.md B.2: report a has-terminal flag (an absent tty name is ambiguous). From P1.2.5: report stdio as `net_socket`, `unix_socket` or `socket` from the socket's own family. From P1.6.2: use the same clock domain for health alerts and live event timestamps so dedupe and incident windows stay consistent across suspend and resume; test this separately from process-key start ticks. Needs: P1.1.2, P1.2.2. → [task](tasks/P1.3.1.md)
 - [ ] P1.3.2 Fork and exit events. Needs: P1.3.1.
 - [x] P1.3.3 Startup snapshot: walk `/proc` to seed the process tree, loaded shared libraries and open sockets. Process keys must match those of live events: same start-time clock and resolution as P1.3.1. → [task](tasks/P1.3.3.md) (done 2026-12-12)
 - [ ] P1.3.4 Process tree with lineage and exited-process retention. Live events win over snapshot records; a fork or exec for a key that already exited starts a new lifetime (from P1.3.3). Needs: P1.3.2, P1.3.3.
@@ -229,12 +230,13 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.1 CLI
 
-- [~] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). From P3.2.1: show count, first and last seen, the reopened state and audit history. From P1.2.6: new commands map `unavailable` to exit 1 and `busy` to exit 10. Needs: P1.4.4, P3.2.1. → [task](tasks/P5.1.1.md)
+- [~] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). From P3.2.1: show count, first and last seen, the reopened state and audit history. From P1.2.6: new commands map `unavailable` to exit 1 and `busy` to exit 10. For integration after P1.6.2 and P5.1.7: acknowledge and read back the updated alert in one serialized store request (no intervening reopen), using peer identity and agent time; return the original acknowledgement on retry. Test concurrent repeat ordering. Fill IPC pages via bounded filtered change reads, take the latest 16 audit records in sequence order with truncation on get, and document that a filtered list is not a live mirror. Needs: P1.4.4, P3.2.1. → [task](tasks/P5.1.1.md)
 - [ ] P5.1.2 `ctl` scan (profiles) and quarantine commands. Needs: P5.1.1, P3.3.4, P4.2.2.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
 - [ ] P5.1.5 `ctl` rules, allowlist, mode, resume and unblock commands. From P3.5.6: implement RULES.md 9.5 (managed `ctl-<ID>.rules.yaml`, the refusals, validate then rename then reload). From P3.2.3: validate with `Entry::parse` before `add_allowlist_entry`. Needs: P5.1.1, P3.2.3, P3.5.6, P4.1.1, P4.2.1, P4.3.1.
 - [ ] P5.1.6 `ctl` incident list and show, and an incident cursor in the alert list and tail requests (found in P3.2.2; the store has `get_incident` and `list_incident_changes`, no lookup of the incident of an alert yet). Needs: P5.1.1, P3.2.2.
+- [~] P5.1.7 Alert store queries for P5.1.1: filter change pages by acknowledgement state, expose reopened state and bounded per-alert acknowledgement and reopen history. Preserve change cursor order and existing store callers. Needs: P1.4.5, P3.2.1. → [task](tasks/P5.1.7.md)
 
 ### P5.2 Outputs
 
@@ -246,7 +248,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P5.3.1 systemd unit: resource limits (`MemoryHigh` throttle under a higher `MemoryMax`), watchdog, restart policy. From P1.4.2: `READY=1` and watchdog notifications, `RestartPreventExitStatus` for exit codes 2 and 3; a release profile must keep unwinding, since sensor panics are caught at the thread boundary. → [task](tasks/P5.3.1.md) (done 2026-12-13)
 - [ ] P5.3.2 Native packages: deb and rpm with default config and the packaged rule packs. From P5.3.1: binaries install to `/usr/bin`, the unit to `/usr/lib/systemd/system/`; the package creates the admin group; record in an ADR-0011 note that the oldest systemd in the matrix is 249 (Ubuntu 22.04), not 252. From P3.5.6: ship `rules/pack.manifest` with the pack, root-owned. Needs: P5.3.1, P0.1.3.
-- [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). Needs: P1.4.5.
+- [ ] P5.3.3 Local store retention and size caps. Open time grows with database size because of the integrity check on open (from P1.4.5). From P5.1.7: check startup time for the acknowledgement/change index on a populated store and filtered paging plans after any statistics update; account for per-alert audit history growth. Needs: P1.4.5.
 - [ ] P5.3.4 First-run onboarding: running-binary and quick scan, initial FIM baseline, audit learning period. Needs: P3.3.4, P3.3.5, P3.4.1, P3.6.1.
 - [ ] P5.3.5 Tarball release layout, install script and static-build feasibility. From P5.3.1: the release binary needs glibc 2.34, which every matrix entry has; older distributions need a static build. From P1.4.6: a binary built on a newer glibc carries weak references to glibc 2.39 symbols through `std::process`, and the loader warns on every run on Rocky 9, Ubuntu 22.04 and Debian 12; release builds need an old-glibc build host or a static build. Needs: P5.3.1.
 - [ ] P5.3.6 Always-on service (ADR-0016): packages and install script enable and start the unit (`WantedBy=multi-user.target`), it starts at boot before any login, `Restart=always` with a start-rate limit, no socket or on-demand activation; stopping or disabling needs root and raises an alert. Acceptance: in a VM, after reboot with nobody logged in the agent runs and alerts; after `kill -9` systemd restarts it. From P5.3.1: the VM test covers start, restart, watchdog and stop on all six entries but not a real reboot with nobody logged in. Needs: P5.3.1, P5.3.2, P5.3.5.
