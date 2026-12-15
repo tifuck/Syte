@@ -29,7 +29,7 @@ use antimalware_common::{
     SCHEMA_VERSION, Severity, Status, TitleText, User, WallTime,
 };
 use rustix::process::{Pid, Signal};
-use support::{WAIT, exited_within, finish, join_within, lines_of, next_line, output};
+use support::{KillOnDrop, WAIT, exited_within, finish, join_within, lines_of, next_line, output};
 
 const CTL: &str = env!("CARGO_BIN_EXE_antimalware-ctl");
 
@@ -184,9 +184,10 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// A `ctl` process whose stdout the test reads.
-fn spawn_ctl(socket: &Path, args: &[&str]) -> (Child, ChildStdout) {
-    let mut child = Command::new(CTL)
+/// A `ctl` process whose stdout the test reads, killed and reaped when
+/// dropped.
+fn spawn_ctl(socket: &Path, args: &[&str]) -> (KillOnDrop, ChildStdout) {
+    let mut child: KillOnDrop = Command::new(CTL)
         .arg("--socket")
         .arg(socket)
         .args(args)
@@ -194,7 +195,8 @@ fn spawn_ctl(socket: &Path, args: &[&str]) -> (Child, ChildStdout) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+        .into();
     let stdout = child.stdout.take().unwrap();
     (child, stdout)
 }
@@ -657,6 +659,31 @@ fn a_status_wait_survives_a_stop_and_continue() {
     join_within(server, "the fake agent");
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("agent version   0.0.0-fake\n"));
+}
+
+/// A `ctl` stopped with SIGSTOP when an assertion fails is killed and
+/// reaped as the test unwinds: its stdout ends, which a stopped process
+/// cannot do on its own.
+#[test]
+fn a_stopped_ctl_is_killed_and_reaped_when_a_test_fails() {
+    struct Stopped;
+    let tmp = TempDir::new("unwind");
+    let path = tmp.0.join("fake.sock");
+    // Never accepts: ctl waits for an answer.
+    let _listener = UnixListener::bind(&path).unwrap();
+    let (child, stdout) = spawn_ctl(&path, &["status"]);
+    let stdout = lines_of(stdout);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        rustix::process::kill_process(Pid::from_child(&child), Signal::STOP).unwrap();
+        wait_state(child.id(), |s| s == 'T');
+        std::panic::resume_unwind(Box::new(Stopped));
+    }));
+    assert!(unwound.is_err_and(|p| p.is::<Stopped>()), "ctl was stopped");
+    assert_eq!(
+        stdout.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "the stopped ctl is gone"
+    );
 }
 
 #[test]
@@ -2483,7 +2510,7 @@ fn alerts_tail_reconnects_from_its_checkpoint() {
 
 /// Reads the first stdout line of `child`, then closes stdout: `ctl`
 /// must end quietly with 0 although it has nothing more to write.
-fn close_after_first_line(child: Child, stdout: ChildStdout, what: &str) {
+fn close_after_first_line(child: KillOnDrop, stdout: ChildStdout, what: &str) {
     let reader = thread::spawn(move || {
         let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
@@ -2581,8 +2608,12 @@ fn line_with(lines: &Receiver<String>, needle: &str) -> String {
     }
 }
 
-/// A `ctl` process whose stdout and stderr lines the test reads.
-fn spawn_ctl_lines(socket: &Path, args: &[&str]) -> (Child, Receiver<String>, Receiver<String>) {
+/// A `ctl` process whose stdout and stderr lines the test reads, killed
+/// and reaped when dropped.
+fn spawn_ctl_lines(
+    socket: &Path,
+    args: &[&str],
+) -> (KillOnDrop, Receiver<String>, Receiver<String>) {
     let (mut child, stdout) = spawn_ctl(socket, args);
     let stderr = lines_of(child.stderr.take().unwrap());
     (child, lines_of(stdout), stderr)
@@ -3173,7 +3204,7 @@ fn abandoned_streams_give_their_slots_back() {
         let _ = child.wait();
     }
     // Their stdout stays open: a quiet stream ends once its reader goes.
-    let mut quiet: Vec<(Child, ChildStdout)> = (0..3)
+    let mut quiet: Vec<(KillOnDrop, ChildStdout)> = (0..3)
         .map(|_| spawn_ctl(&socket, &["alerts", "tail"]))
         .collect();
     status_until(&socket, "three alert subscribers", |s| {
