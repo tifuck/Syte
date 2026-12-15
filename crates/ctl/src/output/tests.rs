@@ -3,10 +3,11 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use antimalware_common::{
-    Alert, AuthEvent, AuthService, BootId, Capability, Category, Confidence, Connection, Counter,
-    Direction, EventId, Evidence, Exec, Exit, FileEvent, FileRename, Fork, HostId, Ident,
-    KernelModule, List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef,
-    ProcessSnapshot, Protocol, SensorStatus, Severity, TitleText, User,
+    Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AuditAction, AuthEvent, AuthService,
+    BootId, Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId,
+    Evidence, Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule,
+    List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
+    SensorStatus, Severity, TitleText, User,
 };
 
 use super::*;
@@ -308,4 +309,261 @@ fn events_print_on_one_line_per_kind() {
         super::event(&orphan),
         format!("{t} process.exit pid=- - code=0")
     );
+}
+
+fn cited_key(event_id: u64) -> EventKey {
+    EventKey {
+        boot_id: BOOT.parse::<BootId>().unwrap(),
+        event_id: EventId::new(event_id),
+    }
+}
+
+/// An alert item with hostile text, and its payload.
+fn sample_alert(state: Option<AlertState>) -> (AlertItem, Alert) {
+    let alert = Alert {
+        rule_id: NameText::from("LNX-0001\u{1b}[31m"),
+        title: TitleText::from("Shell\u{202e}gpj.exe"),
+        category: Category::Behavior,
+        severity: Severity::High,
+        confidence: Confidence::Medium,
+        attack: List::from_items(["T1059.004".parse().unwrap()]),
+        count: NonZeroU32::new(3).unwrap(),
+        evidence: Evidence {
+            events: List::from_items([cited_key(6), cited_key(5)]),
+            processes: List::from_items([ProcessEvidence {
+                key: ProcessKey::new(4242, 9),
+                snapshot: Some(Arc::new(ProcessSnapshot {
+                    name: Some(NameText::from("sh")),
+                    exe: Some(PathText::from_bytes(b"/tmp/\xffsh")),
+                    ..ProcessSnapshot::default()
+                })),
+                argv: Some(Argv::from_args(["sh", "-c", "id\n"])),
+                provenance: None,
+            }]),
+            user: Some(User {
+                id: Some("1000".parse().unwrap()),
+                name: Some(NameText::from("eve\u{1b}")),
+            }),
+            login_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4))),
+            files: List::from_items([FileEvidence {
+                path: PathText::from("/etc/cron.d/x\r"),
+                id: None,
+                sha256: None,
+            }]),
+            last_seen: Some(WallTime::from_unix_nanos(WALL + 60_000_000_000)),
+            ..Evidence::default()
+        },
+    };
+    let item = AlertItem {
+        cursor: Cursor::new("c-9").unwrap(),
+        alert: event(EventPayload::AlertRaise(alert.clone()), Some("sh")),
+        state,
+    };
+    (item, alert)
+}
+
+fn root() -> User {
+    User {
+        id: Some("0".parse().unwrap()),
+        name: Some(NameText::from("root")),
+    }
+}
+
+fn acknowledged() -> AlertState {
+    AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(WALL),
+            by: root(),
+        }),
+        reopened: false,
+        history: AlertHistory::latest(
+            vec![
+                AlertAudit {
+                    at: WallTime::from_unix_nanos(WALL),
+                    action: AuditAction::Reopen,
+                    actor: ActorKind::Agent,
+                    user: None,
+                },
+                AlertAudit {
+                    at: WallTime::from_unix_nanos(WALL),
+                    action: AuditAction::Acknowledge,
+                    actor: ActorKind::Operator,
+                    user: Some(root()),
+                },
+            ],
+            false,
+        )
+        .unwrap(),
+    }
+}
+
+fn reopened() -> AlertState {
+    AlertState {
+        reopened: true,
+        ..AlertState::default()
+    }
+}
+
+const T: &str = "2025-12-13T00:00:01.234Z";
+const LATER: &str = "2025-12-13T00:01:01.234Z";
+
+#[test]
+fn alert_lines_show_the_id_state_count_and_times_escaped() {
+    let (item, alert) = sample_alert(Some(AlertState::default()));
+    let line = alert_line(&item, &alert);
+    assert_eq!(
+        line,
+        format!(
+            "{BOOT}/7 high     open         count=3 first={T} last={LATER} \
+             LNX-0001\\x1b[31m Shell\\u{{202e}}gpj.exe"
+        )
+    );
+    assert!(!line.chars().any(is_unsafe), "{line}");
+    for (state, word) in [
+        (None, "unknown"),
+        (Some(AlertState::default()), "open"),
+        (Some(reopened()), "reopened"),
+        (Some(acknowledged()), "acknowledged"),
+    ] {
+        assert_eq!(alert_state(state.as_ref()), word);
+    }
+}
+
+#[test]
+fn alert_details_show_state_evidence_history_and_cited_events() {
+    let row = |name: &str, value: &str| format!("{name:<16}{value}\n");
+    let (item, alert) = sample_alert(Some(acknowledged()));
+    let mut cited = event(
+        EventPayload::FileCreate(FileEvent {
+            path: PathText::from("/tmp/\u{1b}]0;x"),
+            id: None,
+            meta: None,
+        }),
+        Some("touch"),
+    );
+    cited.event_id = EventId::new(6);
+    let detail = alert_detail(&item, &alert, &[cited], &[]);
+    for needle in [
+        row("alert", &format!("{BOOT}/7")),
+        row("rule", "LNX-0001\\x1b[31m"),
+        row("title", "Shell\\u{202e}gpj.exe"),
+        row("severity", "high"),
+        row("confidence", "medium"),
+        row("category", "behavior"),
+        row("attack", "T1059.004"),
+        row("count", "3"),
+        row("first seen", T),
+        row("last seen", LATER),
+        row("state", &format!("acknowledged by root (uid 0) at {T}")),
+        row("process", "pid=4242 sh"),
+        row("user", "eve\\x1b (uid 1000)"),
+        row("login from", "198.51.100.4"),
+        "\nprocess chain\n  pid=4242 sh exe=/tmp/\\xffsh argv: sh -c id\\n\n".to_owned(),
+        "\nfiles\n  /etc/cron.d/x\\r\n".to_owned(),
+        "\nconnections\n  (none)\n".to_owned(),
+        format!(
+            "\nhistory\n  {T} alert.reopen by agent\n  {T} alert.acknowledge by operator \
+             root (uid 0)\n"
+        ),
+        format!(
+            "\ncited events\n  {T} file.create pid=4242 touch path=/tmp/\\x1b]0;x\n  \
+             {BOOT}/5 (not kept by the store)\n"
+        ),
+    ] {
+        assert!(detail.contains(&needle), "{needle:?} in\n{detail}");
+    }
+    assert!(
+        !detail.chars().any(|c| c != '\n' && is_unsafe(c)),
+        "{detail}"
+    );
+
+    let (item, alert) = sample_alert(None);
+    let detail = alert_detail(&item, &alert, &[], &[]);
+    assert!(detail.contains(&row("state", "unknown: the agent did not report it")));
+    assert!(detail.contains("\nhistory\n  (not reported by the agent)\n"));
+    assert!(detail.contains(&format!("\n  {BOOT}/6 (not kept by the store)\n")));
+    let detail = alert_detail(&item, &alert, &[], &[cited_key(5)]);
+    assert!(detail.contains(&format!(
+        "\n  {BOOT}/5 (of a kind this ctl does not know; --json prints it)\n"
+    )));
+    let (item, alert) = sample_alert(Some(reopened()));
+    let detail = alert_detail(&item, &alert, &[], &[]);
+    assert!(detail.contains(&row(
+        "state",
+        "reopened: acknowledged before, repeated since"
+    )));
+    assert!(detail.contains("\nhistory\n  (none)\n"));
+    let (item, alert) = sample_alert(Some(AlertState::default()));
+    let detail = alert_detail(&item, &alert, &[], &[]);
+    assert!(detail.contains(&row("state", "open: not acknowledged")));
+}
+
+/// The store's window of `stored` records: the latest 16, oldest first,
+/// with times that run backwards (a clock step), so audit order is not
+/// time order.
+fn history_of(stored: u64) -> AlertHistory {
+    let first = stored.saturating_sub(16);
+    let records = (first..stored)
+        .map(|n| AlertAudit {
+            at: WallTime::from_unix_nanos(WALL - n * 1_000_000_000),
+            action: AuditAction::Acknowledge,
+            actor: ActorKind::Operator,
+            user: Some(User {
+                id: Some(n.to_string().parse().unwrap()),
+                name: None,
+            }),
+        })
+        .collect();
+    AlertHistory::latest(records, stored > 16).unwrap()
+}
+
+#[test]
+fn alert_history_is_shown_latest_window_in_audit_order() {
+    for stored in [0_u64, 16, 17] {
+        let state = AlertState {
+            history: history_of(stored),
+            ..AlertState::default()
+        };
+        let (item, alert) = sample_alert(Some(state));
+        let detail = alert_detail(&item, &alert, &[], &[]);
+        let first = stored.saturating_sub(16);
+        let mut expected = String::from("\nhistory\n");
+        if stored > 16 {
+            expected.push_str("  (earlier records left out)\n");
+        }
+        for n in first..stored {
+            let at = wall(WallTime::from_unix_nanos(WALL - n * 1_000_000_000));
+            expected.push_str(&format!("  {at} alert.acknowledge by operator uid {n}\n"));
+        }
+        if stored == 0 {
+            expected.push_str("  (none)\n");
+        }
+        expected.push_str("\ncited events\n");
+        assert!(
+            detail.contains(&expected),
+            "{stored}: {expected:?} in\n{detail}"
+        );
+        assert!(!detail.contains("cut at its limit"), "{stored}");
+    }
+}
+
+#[test]
+fn acknowledgements_name_the_operator_escaped() {
+    let state = AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(WALL),
+            by: User {
+                id: Some("1000".parse().unwrap()),
+                name: Some(NameText::from("eve\u{1b}[2J")),
+            },
+        }),
+        ..AlertState::default()
+    };
+    let (item, _) = sample_alert(Some(state));
+    let line = super::acknowledged(&item);
+    assert_eq!(
+        line,
+        format!("{BOOT}/7 acknowledged by eve\\x1b[2J (uid 1000) at {T}")
+    );
+    assert!(!line.chars().any(is_unsafe), "{line}");
 }

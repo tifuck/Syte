@@ -16,11 +16,15 @@ Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
 configuration reload (P1.4.6), rule loader (P3.1.6). No sensor is
 wired yet: the agent runs the pipeline idle until P1.3.1 registers the
-process sensor in `daemon::sensors`. The alert requests answer
-`unavailable` ("not available yet") until their handlers exist (P5.1.1);
-the store is already owned and written by the `alerts` thread (P1.6.2),
-and a store that does not open leaves the agent running with
-`alerts.store_available` 0 in `ctl status`. Every accepted
+process sensor in `daemon::sensors`. `alerts.list`, `alerts.get` and
+`alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
+`control::server` module docs): lists in small chunks by change
+position, acknowledgements as the peer's uid at the agent's time.
+`alerts.tail` answers `unavailable` ("not available yet") until P1.6.3.
+The store is owned and written by the `alerts` thread (P1.6.2); a store
+that does not open leaves the agent running with
+`alerts.store_available` 0 in `ctl status` and the alert requests
+answering `unavailable`. Every accepted
 `events.tail` starts with a `subscribed` line that names the first event
 id the stream may carry; a connection over the limit gets `busy` without
 an id (P1.2.6).
@@ -182,7 +186,8 @@ reload); `tests/daemon.rs`, `tests/control.rs`, `tests/reload.rs`
 (SIGHUP with `ctl events tail` attached) and `tests/rules.rs` (rules
 at start, swapped and kept on reload, status counters), `tests/alerts.rs`
 (health alerts from rule loading read back from the store after a
-clean stop and a restart) run the
+clean stop and a restart, and listed, shown and acknowledged over the
+socket) run the
 built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in

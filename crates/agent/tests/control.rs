@@ -11,14 +11,14 @@ mod support;
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_agent::control::MAX_CLIENTS;
-use antimalware_agent::control::server::ALERTS_UNAVAILABLE;
+use antimalware_agent::control::server::{ALERTS_UNAVAILABLE, STORE_UNAVAILABLE};
 use antimalware_agent::daemon::{EXIT_STARTUP, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
@@ -291,9 +291,16 @@ fn an_unknown_request_keeps_the_connection_usable() {
 }
 
 #[test]
-fn alert_requests_get_the_not_yet_available_error() {
+fn alert_requests_without_a_store_are_unavailable() {
     let tmp = TempDir::new("ctl-alerts");
+    // A directory where the database file must be: the store does not
+    // open, the agent runs without it (daemon module docs).
+    let state = tmp.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(state.join("store.db")).unwrap();
     let _agent = start(&tmp, "", &[]);
+    assert_eq!(counter(&status(&tmp.socket()), "alerts.store_available"), 0);
     let mut raw = Raw::connect(&tmp.socket());
     let key = r#"{"alert":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"1"}}"#;
     raw.send(
@@ -301,19 +308,22 @@ fn alert_requests_get_the_not_yet_available_error() {
             request(1, "alerts.list", r#"{"limit":10}"#),
             request(2, "alerts.get", key),
             request(3, "alerts.tail", "{}"),
+            request(4, "alerts.ack", key),
         ]
         .concat()
         .as_bytes(),
     );
-    for id in 1..=3 {
+    for id in 1..=4 {
         let line = raw.response();
         assert_eq!(line.id.unwrap().get(), id);
-        assert_eq!(
-            error(&line),
-            (ErrorCode::Unavailable, ALERTS_UNAVAILABLE.to_owned())
-        );
+        let message = if id == 3 {
+            ALERTS_UNAVAILABLE
+        } else {
+            STORE_UNAVAILABLE
+        };
+        assert_eq!(error(&line), (ErrorCode::Unavailable, message.to_owned()));
     }
-    raw.send(request(4, "status", "{}").as_bytes());
+    raw.send(request(5, "status", "{}").as_bytes());
     assert!(matches!(raw.response().response, Response::Status(_)));
 }
 
@@ -536,10 +546,19 @@ fn every_line_of_a_request_has_its_id_and_connection_errors_none() {
     let first = raw.response();
     assert_eq!(first.id.unwrap().get(), 1);
     assert!(matches!(first.response, Response::Status(_)));
-    for (id, code) in [(2, ErrorCode::UnknownRequest), (3, ErrorCode::Unavailable)] {
+    let unknown = raw.response();
+    assert_eq!(unknown.id.unwrap().get(), 2);
+    assert_eq!(error(&unknown).0, ErrorCode::UnknownRequest);
+    // A list from the store: every line of it carries its id, up to its
+    // `end`.
+    loop {
         let line = raw.response();
-        assert_eq!(line.id.unwrap().get(), id);
-        assert_eq!(error(&line).0, code);
+        assert_eq!(line.id.unwrap().get(), 3);
+        match line.response {
+            Response::End(_) => break,
+            Response::Alert(_) => {}
+            other => panic!("not a list line: {other:?}"),
+        }
     }
     let last = raw.response();
     assert_eq!(last.id, None, "a connection error");

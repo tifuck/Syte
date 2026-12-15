@@ -48,6 +48,10 @@ pub const ALERT_FILES_MAX: usize = 16;
 /// Most connections in one alert's evidence.
 pub const ALERT_CONNECTIONS_MAX: usize = 16;
 
+/// Most audit records of one alert in a control-socket `alert` line
+/// (`AlertState::history`): the latest ones are kept.
+pub const ALERT_HISTORY_MAX: usize = 16;
+
 /// Most parts in an alert's dedupe object: a threshold rule's `by` has at
 /// most 4 fields (RULES.md 7.2); the object of an event kind has at most 2
 /// (RULES.md 8.3).
