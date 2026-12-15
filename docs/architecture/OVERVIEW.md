@@ -295,6 +295,17 @@ boundary; its crate docs have the details.
   filter it bounds their number from above, never exactly, since health
   alerts take ids from the same counter and never reach `events.tail`
   (crates/ctl/README.md).
+- Absent, disconnected and frozen clients cost the agent nothing beyond
+  their limits (P1.4.7). An alert raised while no client is connected is
+  stored and sent to the next `alerts tail --since`. A client that
+  disconnects, or is dropped as too slow, gives back its connection
+  slot (at most 16 connections, 4 of them kept for root and the agent's
+  user) and its buffer at once; a frozen one holds at most its buffer
+  until `too_slow`. Loss bounds: a subscriber loses only what does not
+  fit its buffer, and learns of every loss from a `lost` line or, after
+  a reconnect, from `ctl`'s gap notice. Events are never replayed; alert
+  changes are, so `alerts tail --reconnect` misses no alert, only
+  intermediate states superseded by a later change of the same alert.
 
 ## Local IPC (ctl to agent)
 

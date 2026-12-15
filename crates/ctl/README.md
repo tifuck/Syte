@@ -252,6 +252,21 @@ agents for the error paths. Debug builds read
 `ANTIMALWARE_CTL_TEST_TIMEOUT_MS` to shorten the `status` timeout for
 the timeout test; release builds never read it.
 
+`--reconnect` and client independence (P1.4.7) run against the real
+agent: `events_tail_follows_a_restarted_agent` (kill and restart, gap
+notice across boot ids),
+`alerts_tail_catches_up_across_a_restart_then_follows_live_changes`
+(an alert stored while `ctl` is stopped, replayed from the checkpoint
+after a restart, then a live acknowledgement),
+`a_frozen_tail_never_stalls_the_agent_and_gives_its_slot_back` (a
+counted burst from the `burst` test sensor against a never-reading
+socket and a SIGSTOPped `ctl`: exact event, `lost` and `too_slow`
+accounting, slots freed, a fresh subscriber served) and
+`abandoned_streams_give_their_slots_back`. Fake agents cover the exits
+on first contact, the backoff reasons, the gap notice and the explicit
+`too_slow` end against a bare close. Children the tests spawn are
+killed and reaped on unwind (`support::KillOnDrop`).
+
 ## Dependencies
 
 `antimalware-common` (protocol types), `antimalware-trusted-files` (the

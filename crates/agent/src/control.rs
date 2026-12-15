@@ -61,8 +61,8 @@
 //!
 //! Each subscriber has a buffer of at most `control.client_buffer_bytes`
 //! of encoded lines (all subscribers together at most
-//! [`SUBSCRIBERS_MAX_BYTES`]). The slow-subscriber policy (P1.4.7 confirms
-//! or replaces it): when the buffer is full the newest event is dropped
+//! [`SUBSCRIBERS_MAX_BYTES`]). The slow-subscriber policy (kept by P1.4.7
+//! for `events.tail` and `alerts.tail`, ADR-0016): when the buffer is full the newest event is dropped
 //! for that subscriber and counted; once there is room again, one `lost`
 //! line with the count goes out before the next event, and the stream
 //! goes on. A subscriber whose buffer stays full for
