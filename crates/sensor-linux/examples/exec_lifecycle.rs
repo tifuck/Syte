@@ -7,9 +7,21 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "child timed out"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -24,10 +36,22 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let pid = child.id();
     // Even an already exited child still has its stat until we reap it.
     // Reap on a failed read too. Field 22 is field 20 after the comm.
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
-    let status = child.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let result = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .and_then(|stat| wait_until(&mut child, deadline).map(|status| (stat, status)));
+    let (stat, status) = match result {
+        Ok(pair) => pair,
+        Err(error) => {
+            // Stay inside the harness's report and cancellation deadlines.
+            // Try to reap even if the child exited while we were killing it.
+            let killed = child.kill();
+            wait_until(&mut child, Instant::now() + Duration::from_secs(2))?;
+            killed?;
+            return Err(error.into());
+        }
+    };
     let code = status.code().ok_or("child killed by signal")?;
-    let ticks: u64 = stat?
+    let ticks: u64 = stat
         .rsplit_once(") ")
         .and_then(|(_, fields)| fields.split_whitespace().nth(19))
         .ok_or("missing child start time")?

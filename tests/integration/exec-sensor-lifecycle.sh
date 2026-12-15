@@ -30,6 +30,9 @@ cleanup() {
 			[ ! -s "$W/$report" ] || grep -F sensor.process. "$W/$report"
 		done
 	fi
+	# Let the helper finish reaping its own child on cancellation, then
+	# leave the release loop. Its 3 + 2 s deadlines fit this grace period.
+	: >"$W/release"
 	stop_all 8
 	tail -n 20 "$W/agent.log" 2>/dev/null
 	if [ -s "$W/tail.err" ]; then head -c 2048 "$W/tail.err" >&2; fi
@@ -116,7 +119,12 @@ sleep 2
 status "$W/before"
 process_status "$W/before" || fail 'baseline coverage or loss'
 self=$(live_key "$$") || fail 'script key'
-./exec_lifecycle "$run" "$W/release" >"$W/report" &
+# Ignore cancellation only in the helper subtree: stop_all must not
+# terminate the helper while it owns an unreaped child. Keep the same pid.
+(
+	trap '' HUP INT TERM
+	exec ./exec_lifecycle "$run" "$W/release"
+) >"$W/report" &
 helper=$!
 track "$helper"
 wait_for test -s "$W/report"

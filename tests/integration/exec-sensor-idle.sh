@@ -85,7 +85,7 @@ wait_for() {
 W=$(mktemp -d /tmp/exec-sensor-idle.XXXXXX) || exit 1
 SOCK=$W/ctl.sock
 AGENT=
-ctl() { ./antimalware-ctl --socket "$SOCK" "$@"; }
+ctl() { timeout --foreground -k 1 3 ./antimalware-ctl --socket "$SOCK" "$@"; }
 # value FILE NAME [COLUMN]: column (default 2) of the row NAME in a saved
 # status output.
 value() { awk -v n="$2" -v c="${3-2}" '$1 == n { print $c }' "$1"; }
@@ -209,7 +209,7 @@ cpu_sample || {
 	exit 1
 }
 cpu0=$CPU_NS ticks0=$TICKS threads0=$THREADS ids0=$IDS up0=$UP_CS
-sleep "$WINDOW"
+/bin/sleep "$WINDOW" || { fail 'idle sleep'; exit 1; }
 cpu_sample || {
 	fail "agent threads not readable after the window (agent gone or a thread exited while sampled)"
 	exit 1
@@ -280,18 +280,51 @@ else
 fi
 seen0=$(value "$W/status0" process 2)
 seen1=$(value "$W/status1" process 2)
-dseen=$((${seen1:-0} - ${seen0:-0}))
+num "$seen0" && num "$seen1" || { fail 'missing or invalid process seen'; exit 1; }
+dseen=$((seen1 - seen0))
 {
 	echo "process seen $seen0 -> $seen1: $dseen between status reads (fork, exec, exit)"
-	awk -v n="$dseen" -v w="$wall_ns" 'BEGIN { if (w > 0) printf "%.2f process events per second\n", n / w * 1e9 }'
+	awk -v n="$dseen" -v w="$wall_ns" 'BEGIN { if (w > 0) printf "%.2f process records per second\n", n / w * 1e9 }'
 	for c in exe.enriched exe.gone exe.busy exe.id_unverified fork.records.accepted exit.records.accepted fork.records.threads exit.records.threads; do
 		echo "sensor.process.$c $(value "$W/status0" "sensor.process.$c") -> $(value "$W/status1" "sensor.process.$c")"
 	done
 } | show
-# No extra sampling inside the window. Give kernel losses from its final
-# second time to reach status as well.
-sleep 2
+# Each external sleep gives the reader a fork, exec and exit. Require fresh
+# evidence again after the window, not just activity before a reader stall.
+# The second sleep also lets the last kernel loss sample reach status.
+/bin/sleep 2 || { fail 'sampling sleep'; exit 1; }
 ctl status >"$W/status2" || fail "ctl status after kernel sampling"
+# Process seen covers all ring records, including rejects. Exec enrichment
+# outcomes prove exec activity independently; do not sum overlapping counters.
+activity() {
+	awk '
+	FILENAME == ARGV[1] { before[$1] = $2; next }
+	{ after[$1] = $2 }
+	function grew(name) {
+		if (before[name] !~ /^[0-9]+$/ || after[name] !~ /^[0-9]+$/ || after[name] < before[name]) bad = 1
+		if (after[name] > before[name]) {
+			print "    " name, before[name], "->", after[name]
+			return 1
+		}
+		return 0
+	}
+	END {
+		n = split("enriched unverifiable gone reused changed volume_unverified", outcomes, " ")
+		for (i = 1; i <= n; i++) if (grew("sensor.process.exe." outcomes[i])) image = 1
+		seen = grew("process")
+		forked = grew("sensor.process.fork.records.accepted")
+		exited = grew("sensor.process.exit.records.accepted")
+		exit (bad || !seen || !forked || !image || !exited)
+	}' "$W/status$1" "$W/status$2"
+}
+for start in 0 1; do
+	end=$((start + 1))
+	if activity "$start" "$end"; then
+		pass "samples $start -> $end: process seen, fork, exec and exit activity grew"
+	else
+		fail "samples $start -> $end: missing process, fork, exec or exit growth"
+	fi
+done
 for sample in 0 1 2; do
 	if process_status "$W/status$sample"; then
 		pass "sample $sample: exec, fork and exit attached, no observed loss"
