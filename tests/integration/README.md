@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; written, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -274,8 +274,9 @@ btrfs filesystem, no same-inode different-volume case; the verifier log
 was not kept and the event was not compared with the startup snapshot's
 file id; whether Rocky's BTF lacks the btrfs types (the guarded read
 unused) was not checked, only that the object loaded and attached; the
-mismatch check ran on rocky9 only. Idle cost: not measured yet
-(`exec-sensor-idle.sh`). The release binaries hold cargo registry paths
+mismatch check ran on rocky9 only. Idle cost, a non-root exec and a
+unix socket on stdin: "exec-sensor-idle.sh and exec-sensor-context.sh
+results" below. The release binaries hold cargo registry paths
 in panic locations: VM test artifacts, not release candidates. This is
 audit-only exec telemetry: no fork or exit events (P1.3.2), no rule
 evaluated on these events here, nothing blocked; it is not full
@@ -365,3 +366,66 @@ sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
     tests/integration/exec-sensor-context.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-context.sh --in-disposable-vm "$SHA"
 ```
+
+### exec-sensor-idle.sh and exec-sensor-context.sh results (2026-12-15)
+
+Same release binaries as "exec-sensor.sh results" (clean 03b7a03,
+object `d1ab906d…6540`, agent `896b53c4…ef82`, ctl `8c46eb7e…772d`),
+plus the `exec_context` example (release, `--locked --offline`, sha256
+`7c40d2b593e8cb2c25ca95a4bf16039c0ba10365c60ec9a776fffafc47a91e87`,
+source unchanged since e297d77). Scripts taken from branch commit
+9bc8feb by `git show` and compared byte for byte (`exec-sensor-idle.sh`
+`5be9c309…cc37`, `exec-sensor-context.sh` `82642478…ef0f`,
+`exec-sensor-lib.sh` `ac44b1c4…a8a4a`); every hash checked before the
+run. One run per entry, one guest each: a temporary wrapper (not
+committed) required `getconf CLK_TCK` 100, ran
+`exec-sensor-idle.sh --in-disposable-vm <object sha256> 30`, then
+`exec-sensor-context.sh`, and recorded each exit status. Runner:
+`scripts/vm-test.sh --accel kvm --check --pin <image sha256>
+--boot-timeout 60 --timeout 110`, under `nice -n 15`, `ionice -c 3`
+and an outer 270 s timeout; signature good, the cached image's hash the
+same before and after, no download, 54 and 55 s, no leftover run
+directory or QEMU process. Guests: 2 vCPUs, idle cloud images, agent
+started by the scripts as root (not under its systemd unit).
+
+Idle window, 30 s each (wall from `/proc/uptime`), after 5 s settle:
+
+- rocky9, kernel 5.14.0-741.22.1.el9_9: exit 0, 0 FAIL. CPU 7.280 ms
+  schedstat (0.0243 % of one core), 1 tick (10 ms) utime+stime
+  (0.0333 %); `VmRSS` 20984 KiB, `VmHWM` 28412 KiB (`RssAnon` 4704,
+  `RssFile` 16280); 6 threads, same tid and start time at both ends;
+  3 execs in the window (0.10 per second), `control.requests.served` 2
+  to 3, no subscriber; malformed, no-key, ring and assembly losses 0.
+- fedora, kernel 7.2.11-300.fc45: exit 0, 0 FAIL. CPU 7.418 ms
+  schedstat (0.0247 %), 1 tick utime+stime (0.0333 %); `VmRSS`
+  22296 KiB, `VmHWM` 34792 KiB (`RssAnon` 5372, `RssFile` 16892);
+  6 threads, same at both ends; 3 execs in the window; the same counters
+  0.
+
+Context, both entries exit 0, 0 FAIL: `exec_context --uid 65534 --gid
+65534` gave two events under the `/proc` key, the `sleep` event's
+eight ids 65534 equal to `/proc`, the helper's the script's root ids,
+stdio `other`/`file`/`file`; `--stdin-unix-socket` gave
+`unix_socket` on stdin for `sleep` (`/proc/<pid>/fd/0` listed in
+`/proc/net/unix`) and no socket on the helper's event. Malformed,
+no-key, ring, assembly, `shutdown.detach_failed` and
+`shutdown.backlog_unknown` 0. On fedora the non-root helper's event had
+no exe path (`exe.changed` 1: it had already exec'd `sleep` when the
+reader checked), as designed.
+
+Limits: two 30 s samples on idle 2-vCPU KVM guests are a sanity check
+against the docs/PLAN.md section 8 idle budgets, not a budget proof and
+not load validation: no exec flood, no drop or backpressure test, no
+desktop guest, no systemd cgroup accounting (P1.5.1 and later). At
+`CLK_TCK` 100 one tick is 0.033 % of one core over 30 s, so the
+utime+stime figure is at its resolution limit; schedstat covers live
+threads only (the thread set did not change). `VmRSS` is read once,
+after the window. The non-root case is the exec'd subject; `ctl` ran as
+root (control socket 0600 without the `antimalware` group). The unix
+socket is one end of a local socketpair; a TCP socket on stdio, set-uid
+files, capabilities and user namespaces were not covered. On rocky9 the
+idle run's stderr had one `grep: …/agent.log: No such file or
+directory`: the ready poll ran before the background job's redirect
+created the log (the poll retried and passed). The scripts now create
+the log before starting the agent; that change was checked with
+`sh -n`, `dash -n` and `bash --posix -n` only, not rerun in a guest.

@@ -256,10 +256,13 @@ check stay as they are.
   re-exec match `/proc`; the exe path and `exe_id` match the long-lived
   `sleep` on xfs and btrfs (default subvolume); malformed, no-key, ring
   and assembly losses read and 0; a version 1 object is refused (Rocky
-  9). Still open from the list below: sockets on stdio, an unprivileged
-  exec, the kept verifier log, the startup snapshot's file id, the
-  same-inode different-volume case, overlayfs and modular btrfs, and the
-  idle cost (`exec-sensor-idle.sh`, not run). The full requirement: the same
+  9). A second run each (`exec-sensor-idle.sh`, `exec-sensor-context.sh`)
+  measured one 30 s idle window (CPU about 0.03 % of one core, `VmRSS`
+  about 21 to 22 MB) and matched a non-root (65534) exec and a unix socket
+  on stdin against `/proc`. Still open from the list below: a TCP socket
+  on stdio, the kept verifier log, the startup snapshot's file id, the
+  same-inode different-volume case, overlayfs and modular btrfs, and cost
+  and drops under exec load (P1.5.1). The full requirement: the same
   object, not rebuilt, with its SHA-256 and the tested git revision and
   working diff recorded: the verifier accepts `sched_process_exec` (log
   kept); the loader resolves every CO-RE record, `__data_loc_filename`

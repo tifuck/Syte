@@ -125,6 +125,9 @@ socket_path = "$SOCK"
 packaged_dir = "$W/no-pack"
 local_dir = "$W/rules.d"
 EOF
+# Create the log before the background start: its redirect opens the file
+# only when the job runs, and the ready poll must not read a missing file.
+: >"$W/agent.log"
 ./antimalware-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 AGENT=$!
 ready() { grep -q 'agent ready' "$W/agent.log"; }
