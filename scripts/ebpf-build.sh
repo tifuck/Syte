@@ -1,9 +1,11 @@
 #!/bin/sh
-# Build the P1.1.1 exec spike eBPF object and check its CO-RE relocations
-# (ADR-0010). Builds nothing for the host and loads nothing into the kernel.
+# Build the eBPF objects and check their CO-RE relocations (ADR-0010): the
+# P1.1.1 exec spike and the P1.3.1 exec sensor. Builds nothing for the host
+# and loads nothing into the kernel.
 #
 # Usage: sh scripts/ebpf-build.sh
 #        sh scripts/ebpf-build.sh --check-listing <objdump -dr listing>
+#        sh scripts/ebpf-build.sh --check-sensor-listing <objdump -dr listing>
 #
 # Required environment:
 #   LIBBPF_INCLUDE   directory holding bpf/bpf_helpers.h and bpf/bpf_core_read.h
@@ -18,47 +20,73 @@
 #   symlinks), CARGO_HOME (~/.cargo).
 # bpf-linker must be on PATH.
 #
-# Output, under $CARGO_TARGET_DIR: bpfel-unknown-none/release/exec-spike (the
-# object), ebpf-shim/ (vmlinux.h, shim bitcode, objdump listing, CO-RE lines,
-# tool versions, BTF source identity, SHA-256 of the object). Build paths are
-# remapped in the debug info. Exit 0 only when the object has CO-RE records
-# for all four field accesses of the shim (two reads through two task
-# pointers) inside sched_process_exec and contains none of the local build
-# paths. The LLVM versions of the nightly and bpf-linker must match; the
+# Output, under $CARGO_TARGET_DIR: bpfel-unknown-none/release/exec-spike and
+# exec-sensor (the objects), ebpf-shim/ (vmlinux.h, shim bitcode, objdump
+# listings, CO-RE lines, tool versions, BTF source identity, SHA-256 of each
+# object). Build paths are remapped in the debug info. Exit 0 only when both
+# objects contain none of the local build paths, the spike has CO-RE records
+# for all four field accesses of its shim inside sched_process_exec, and the
+# sensor object has a CO-RE record for each field in SENSOR_FIELDS (anywhere
+# in the object: its shim functions need not be inlined). The LLVM versions of the nightly and bpf-linker must match; the
 # script does not check it, as bpf-linker does not report its LLVM version.
 set -eu
 
-# check_core LISTING: prints the CO-RE lines of the sched_process_exec
-# function in the tracepoint section of an `llvm-objdump -dr` listing;
-# fails unless each of the four shim field accesses has its own record.
+# The CO-RE records each object must carry, as <struct>::<member>.
+SPIKE_FIELDS="task_struct::group_leader task_struct::start_boottime
+task_struct::real_parent task_struct::tgid"
+# The sensor's shim (shim/exec_record.c): one representative member per
+# read path. inode::__i_nlink sits in an anonymous union, whose record text
+# is not pinned here.
+SENSOR_FIELDS="task_struct::group_leader task_struct::start_boottime
+task_struct::real_parent task_struct::tgid task_struct::real_cred
+task_struct::mm task_struct::signal task_struct::files
+cred::uid cred::euid cred::fsgid cred::cap_effective cred::cap_ambient
+mm_struct::exe_file mm_struct::arg_start mm_struct::arg_end
+file::f_inode file::private_data inode::i_ino inode::i_sb inode::i_mode
+inode::i_rdev super_block::s_dev signal_struct::pids signal_struct::tty
+pid::numbers tty_struct::driver tty_struct::index tty_driver::major
+tty_driver::minor_start files_struct::fdt fdtable::fd fdtable::max_fds
+socket::sk sock::__sk_common"
+
+# check_core LISTING SCOPE FIELDS: prints the CO-RE lines of an
+# `llvm-objdump -dr` listing, those of sched_process_exec in the tracepoint
+# section when SCOPE is `program`, all of them when it is `object`; fails
+# unless each <struct>::<member> in FIELDS has its own record.
 check_core() {
-	core=$(awk '
+	core=$(awk -v scope="$2" '
 		/^Disassembly of section / { sec = $4; sub(/:$/, "", sec); fn = ""; next }
 		/^[0-9a-f]+ <[^>]+>:$/ { fn = $2; gsub(/[<>:]/, "", fn); next }
-		sec == "tracepoint" && fn == "sched_process_exec" && /CO-RE/ { print }
+		/CO-RE/ && (scope == "object" || (sec == "tracepoint" && fn == "sched_process_exec")) { print }
 	' "$1")
 	printf '%s\n' "$core"
 	ok=0
-	for field in group_leader start_boottime real_parent tgid; do
+	# shellcheck disable=SC2086 # FIELDS is a list split on purpose.
+	for field in $3; do
 		if ! printf '%s\n' "$core" |
-			grep -q -E "CO-RE <byte_off> \[[0-9]+\] struct task_struct::$field \("; then
-			printf 'ebpf-build: no CO-RE record for task_struct::%s in sched_process_exec\n' \
-				"$field" >&2
+			grep -q -E "CO-RE <byte_off> \[[0-9]+\] struct ${field%%::*}::${field#*::}[ .[]"; then
+			printf 'ebpf-build: no CO-RE record for %s (%s)\n' "$field" "$2" >&2
 			ok=1
 		fi
 	done
 	return "$ok"
 }
 
-# --check-listing LISTING: only run the relocation check on a saved listing.
-if [ "${1-}" = --check-listing ]; then
+# --check-listing LISTING, --check-sensor-listing LISTING: only run the
+# relocation check of the spike or the sensor on a saved listing.
+case ${1-} in
+--check-listing | --check-sensor-listing)
 	[ $# -eq 2 ] || {
-		printf 'usage: sh scripts/ebpf-build.sh [--check-listing <objdump -dr listing>]\n' >&2
+		printf 'usage: sh scripts/ebpf-build.sh [--check-listing|--check-sensor-listing <listing>]\n' >&2
 		exit 2
 	}
-	check_core "$2"
+	if [ "$1" = --check-listing ]; then
+		check_core "$2" program "$SPIKE_FIELDS"
+	else
+		check_core "$2" object "$SENSOR_FIELDS"
+	fi
 	exit
-fi
+	;;
+esac
 
 toolchain=${EBPF_TOOLCHAIN:-nightly-2026-11-01}
 : "${LIBBPF_INCLUDE:?set LIBBPF_INCLUDE to the directory holding bpf/bpf_helpers.h}"
@@ -91,7 +119,7 @@ export CARGO_TARGET_DIR="$target_dir"
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 sysroot=$(rustc "+$toolchain" --print sysroot)
 out=$target_dir/ebpf-shim
-obj=$target_dir/bpfel-unknown-none/release/exec-spike
+release=$target_dir/bpfel-unknown-none/release
 mkdir -p "$out"
 
 {
@@ -108,28 +136,36 @@ mkdir -p "$out"
 # vmlinux.h describes the build-time types only; the loader relocates the
 # object against the target kernel's BTF (ADR-0009: never committed).
 "$bpftool" btf dump file "$btf" format c >"$out/vmlinux.h"
-"$clang" -target bpfel -O2 -g -emit-llvm \
-	-fdebug-prefix-map="$root"=/src -fdebug-prefix-map="$out"=/build \
-	-I "$out" -I "$LIBBPF_INCLUDE" \
-	-c crates/sensor-linux-ebpf/shim/exec_task.c -o "$out/exec_task.bc"
-
-# Separated by 0x1f so paths with spaces survive.
-s=$(printf '\037')
-CARGO_ENCODED_RUSTFLAGS="-Cdebuginfo=2$s-Clink-arg=--btf$s-Clink-arg=$out/exec_task.bc\
+# build BIN SHIM: compiles shim/SHIM.c to bitcode and links it into the
+# eBPF binary BIN.
+build() {
+	"$clang" -target bpfel -O2 -g -emit-llvm \
+		-fdebug-prefix-map="$root"=/src -fdebug-prefix-map="$out"=/build \
+		-I "$out" -I "$LIBBPF_INCLUDE" \
+		-c "crates/sensor-linux-ebpf/shim/$2.c" -o "$out/$2.bc"
+	# Separated by 0x1f so paths with spaces survive.
+	s=$(printf '\037')
+	CARGO_ENCODED_RUSTFLAGS="-Cdebuginfo=2$s-Clink-arg=--btf$s-Clink-arg=$out/$2.bc\
 $s--remap-path-prefix=$root=/src$s--remap-path-prefix=$cargo_home=/cargo\
 $s--remap-path-prefix=$sysroot=/rustc$s--remap-path-prefix=$target_dir=/target" \
-	cargo "+$toolchain" build --locked --release \
-	-p antimalware-sensor-linux-ebpf --bin exec-spike \
-	--target bpfel-unknown-none -Z build-std=core
+		cargo "+$toolchain" build --locked --release \
+		-p antimalware-sensor-linux-ebpf --bin "$1" \
+		--target bpfel-unknown-none -Z build-std=core
+	"$objdump" -dr "$release/$1" >"$out/$1.objdump"
+}
 
-"$objdump" -dr "$obj" >"$out/exec-spike.objdump"
 status=0
-check_core "$out/exec-spike.objdump" >"$out/exec-spike.core.txt" || status=1
-for path in "$HOME" "$root" "$target_dir" "$cargo_home" "$sysroot"; do
-	if grep -a -q -F "$path" "$obj"; then
-		printf 'ebpf-build: the object contains a local build path\n' >&2
-		status=1
-	fi
+build exec-spike exec_task
+check_core "$out/exec-spike.objdump" program "$SPIKE_FIELDS" >"$out/exec-spike.core.txt" || status=1
+build exec-sensor exec_record
+check_core "$out/exec-sensor.objdump" object "$SENSOR_FIELDS" >"$out/exec-sensor.core.txt" || status=1
+for obj in "$release/exec-spike" "$release/exec-sensor"; do
+	for path in "$HOME" "$root" "$target_dir" "$cargo_home" "$sysroot"; do
+		if grep -a -q -F "$path" "$obj"; then
+			printf 'ebpf-build: %s contains a local build path\n' "$(basename "$obj")" >&2
+			status=1
+		fi
+	done
+	(cd "$release" && sha256sum "$(basename "$obj")") | tee "$out/$(basename "$obj").sha256"
 done
-(cd "$(dirname "$obj")" && sha256sum "$(basename "$obj")") | tee "$out/exec-spike.sha256"
 exit "$status"

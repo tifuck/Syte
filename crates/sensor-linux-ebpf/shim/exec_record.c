@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//
+// CO-RE field reads for the production exec program (P1.3.1, ADR-0010),
+// src/exec_sensor.rs. Reads only: no maps, no helpers beyond
+// bpf_probe_read_kernel inside the read macros, and no decisions beyond
+// stopping at the first failed read. Pointers that may be NULL (the
+// controlling terminal, a descriptor's file, a socket) are returned to
+// Rust, which decides whether to follow them. Each function returns 0 or
+// the negative error of its first failed read; on an error the caller
+// discards the whole output struct. vmlinux.h is generated from kernel BTF
+// at build time (scripts/ebpf-build.sh) and never committed (ADR-0009).
+
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+
+// Each struct is mirrored by the struct of the same name in
+// src/exec_sensor.rs (CamelCase, without the am_ prefix).
+
+struct am_parent {
+	__u64 start_boottime;
+	__u32 tgid;
+};
+
+struct am_creds {
+	__u32 uid, euid, suid, fsuid, gid, egid, sgid, fsgid;
+	__u64 cap_inheritable, cap_permitted, cap_effective, cap_ambient;
+};
+
+struct am_exe {
+	__u64 ino;
+	__u32 dev;
+	__u32 nlink;
+};
+
+struct am_args {
+	__u64 start;
+	__u64 end;
+};
+
+struct am_tty_dev {
+	__s32 major;
+	__s32 minor_start;
+	__s32 index;
+};
+
+struct am_fdtable {
+	__u64 fd;
+	__u32 max_fds;
+};
+
+struct am_file {
+	__u64 private_data;
+	__u32 rdev;
+	__u16 mode;
+};
+
+// task->group_leader->start_boottime.
+int am_exec_start(const void *task, __u64 *out)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(out, t, group_leader, start_boottime);
+}
+
+// task->real_parent->tgid and its group leader's start_boottime.
+int am_exec_parent(const void *task, struct am_parent *out)
+{
+	const struct task_struct *t = task;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&out->tgid, t, real_parent, tgid);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(&out->start_boottime, t, real_parent,
+				  group_leader, start_boottime);
+}
+
+// task->real_cred: the eight ids and the four capability sets, as
+// /proc/<pid>/status shows them. kernel_cap_t is 8 bytes in every layout
+// the supported kernels use (two __u32 words or one __u64), read whole.
+int am_exec_creds(const void *task, struct am_creds *out)
+{
+	const struct task_struct *t = task;
+	const struct cred *c;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&c, t, real_cred);
+	if (err)
+		return err;
+	if ((err = bpf_core_read(&out->uid, 4, &c->uid.val)) ||
+	    (err = bpf_core_read(&out->euid, 4, &c->euid.val)) ||
+	    (err = bpf_core_read(&out->suid, 4, &c->suid.val)) ||
+	    (err = bpf_core_read(&out->fsuid, 4, &c->fsuid.val)) ||
+	    (err = bpf_core_read(&out->gid, 4, &c->gid.val)) ||
+	    (err = bpf_core_read(&out->egid, 4, &c->egid.val)) ||
+	    (err = bpf_core_read(&out->sgid, 4, &c->sgid.val)) ||
+	    (err = bpf_core_read(&out->fsgid, 4, &c->fsgid.val)) ||
+	    (err = bpf_core_read(&out->cap_inheritable, 8,
+				 &c->cap_inheritable)) ||
+	    (err = bpf_core_read(&out->cap_permitted, 8, &c->cap_permitted)) ||
+	    (err = bpf_core_read(&out->cap_effective, 8, &c->cap_effective)))
+		return err;
+	return bpf_core_read(&out->cap_ambient, 8, &c->cap_ambient);
+}
+
+// task->mm->exe_file->f_inode: inode number, superblock device, links.
+int am_exec_exe(const void *task, struct am_exe *out)
+{
+	const struct task_struct *t = task;
+	const struct inode *inode;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&inode, t, mm, exe_file, f_inode);
+	if (err)
+		return err;
+	if ((err = BPF_CORE_READ_INTO(&out->ino, inode, i_ino)) ||
+	    (err = BPF_CORE_READ_INTO(&out->dev, inode, i_sb, s_dev)))
+		return err;
+	return BPF_CORE_READ_INTO(&out->nlink, inode, __i_nlink);
+}
+
+// task->mm->arg_start and arg_end (user addresses).
+int am_exec_args(const void *task, struct am_args *out)
+{
+	const struct task_struct *t = task;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&out->start, t, mm, arg_start);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(&out->end, t, mm, arg_end);
+}
+
+// The session id in the initial pid namespace:
+// task->signal->pids[PIDTYPE_SID]->numbers[0].nr.
+int am_exec_sid(const void *task, __u32 *out)
+{
+	const struct task_struct *t = task;
+	const struct pid *sid;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&sid, t, signal, pids[PIDTYPE_SID]);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(out, sid, numbers[0].nr);
+}
+
+// task->signal->tty: the controlling terminal, or 0 for none.
+int am_exec_tty(const void *task, __u64 *out)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(out, t, signal, tty);
+}
+
+// A terminal's driver major and first minor, and its index.
+int am_exec_tty_dev(const void *tty, struct am_tty_dev *out)
+{
+	const struct tty_struct *y = tty;
+	int err;
+
+	if ((err = BPF_CORE_READ_INTO(&out->major, y, driver, major)) ||
+	    (err = BPF_CORE_READ_INTO(&out->minor_start, y, driver,
+				      minor_start)))
+		return err;
+	return BPF_CORE_READ_INTO(&out->index, y, index);
+}
+
+// task->files->fdt: the descriptor array and its size.
+int am_exec_fdtable(const void *task, struct am_fdtable *out)
+{
+	const struct task_struct *t = task;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&out->fd, t, files, fdt, fd);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(&out->max_fds, t, files, fdt, max_fds);
+}
+
+// An open file: its inode's mode and device number, and private_data (the
+// struct socket of a socket file).
+int am_exec_file(const void *file, struct am_file *out)
+{
+	const struct file *f = file;
+	int err;
+
+	if ((err = BPF_CORE_READ_INTO(&out->mode, f, f_inode, i_mode)) ||
+	    (err = BPF_CORE_READ_INTO(&out->rdev, f, f_inode, i_rdev)))
+		return err;
+	return BPF_CORE_READ_INTO(&out->private_data, f, private_data);
+}
+
+// A socket's address family: socket->sk->__sk_common.skc_family.
+int am_exec_sock_family(const void *socket, __u16 *out)
+{
+	const struct socket *s = socket;
+
+	return BPF_CORE_READ_INTO(out, s, sk, __sk_common.skc_family);
+}

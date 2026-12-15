@@ -21,5 +21,13 @@ path = "src/main.rs"
 test = false
 bench = false
 
+# P1.3.1: the production exec program with the CO-RE shim
+# `shim/exec_record.c`; writes the records of `src/exec.rs`.
+[[bin]]
+name = "exec-sensor"
+path = "src/exec_sensor.rs"
+test = false
+bench = false
+
 [lints]
 workspace = true

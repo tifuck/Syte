@@ -150,10 +150,28 @@ timestamps of its own; the caller stamps snapshot-derived events.
 
 ### Live exec records (P1.3.1)
 
-First slice: the record layout, its decoder and the conversion into a
-`process.exec` event. The production program, its loader and the daemon
-wiring follow in the same task; the P1.1.1 spike program and its VM check
-stay as they are.
+The record layout and its decoder (`crates/sensor-linux-ebpf/src/exec.rs`),
+the program that writes it (`src/exec_sensor.rs` with the CO-RE shim
+`shim/exec_record.c`, built by `scripts/ebpf-build.sh`) and the conversion
+into a `process.exec` event (`crates/sensor-linux/src/exec.rs`). The
+program is not yet built, verified or loaded; the userspace loader and the
+daemon wiring follow in the same task. The P1.1.1 spike program and its VM
+check stay as they are.
+
+- **Producer.** One record per exec, assembled in a per-CPU scratch
+  buffer; only the bytes written for this record are copied to the 4 MiB
+  ring (`bpf_ringbuf_output`); a full ring is counted, never waited on.
+  The file name comes from the tracepoint's `__data_loc` field, the
+  arguments from `mm->arg_start..arg_end` through `bpf_probe_read_user`
+  (a page not present fails the read, and the record says so). Every
+  pointer that may be NULL (terminal, descriptor file, socket) is checked
+  in Rust before the shim follows it.
+- **Same key, several execs.** A process can exec again without a new
+  start time, so several exec records share one key. Userspace enrichment
+  must not attach `/proc` data read after a later exec of the same key to
+  an earlier record: it compares the exe identity from the record with the
+  one it reads, and discards its result when a newer exec record for the
+  key has arrived meanwhile.
 
 - **Record.** `crates/sensor-linux-ebpf/src/exec.rs`: a 192-byte header
   (ABI version, a bit per value read, ids, times, credentials,

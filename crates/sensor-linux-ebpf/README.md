@@ -10,9 +10,18 @@ What exists (P1.1.1 spike):
   Read-only, audit-only: writes one `ExecEvent` per exec to the
   `EXEC_EVENTS` ring buffer (256 KiB) and counts records it could not
   reserve in `EXEC_DROPS`. On the host it compiles to an empty stub.
-- `src/exec.rs` (P1.3.1, first slice): the production exec record layout
-  (`ExecHeader` plus file name and argument bytes, ABI version 1) and its
-  decoder, with host unit tests. No program writes it yet.
+- `src/exec.rs` (P1.3.1): the production exec record layout (`ExecHeader`
+  plus file name and argument bytes, ABI version 1) and its decoder, with
+  host unit tests.
+- `src/exec_sensor.rs` (P1.3.1, binary `exec-sensor`): the production
+  program on `sched/sched_process_exec`. Read-only, audit-only: assembles
+  one record per exec in a per-CPU scratch buffer and copies only its used
+  bytes to the `EXEC_RECORDS` ring buffer (4 MiB); a full ring counts in
+  `EXEC_RECORD_DROPS`. Never reads the environment. Not yet built or
+  loaded.
+- `shim/exec_record.c`: its CO-RE C shim, one read function per path
+  (start, parent, `real_cred` ids and capabilities, exe inode, argument
+  range, session, terminal, descriptor table, open file, socket family).
 - `shim/exec_task.c`: the CO-RE C shim. Reads
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.
@@ -22,8 +31,9 @@ stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.
 
 ## Building the BPF object
 
-`sh scripts/ebpf-build.sh` generates `vmlinux.h` from kernel BTF, compiles
-the shim to LLVM bitcode, links it into the Rust program with
+`sh scripts/ebpf-build.sh` builds both objects (`exec-spike` and
+`exec-sensor`); for each it generates `vmlinux.h` from kernel BTF, compiles
+its shim to LLVM bitcode, links it into the Rust program with
 `bpf-linker --btf`, writes `llvm-objdump -dr` output and fails when the
 object lacks a CO-RE record for any of the four field accesses of the shim
 (`group_leader`, `start_boottime`, `real_parent`, `tgid`) or contains a local
