@@ -69,20 +69,31 @@ About 110 s per entry with KVM, boot included. The binary needs glibc
 
 ## exec-spike.sh
 
-P1.1.1: loads the `exec-spike` eBPF object (`scripts/ebpf-build.sh`) with
-the `exec_spike` example of `crates/sensor-linux`, attaches it to
-`sched/sched_process_exec`, starts one `sleep 2` and checks that exec's
-record: shim read status, pid, parent pid, uid, start time as the 10 ms
-process key against `/proc/<pid>/stat`, and `comm`. It also prints the
-records read, malformed records and ring drops. Read-only.
+P1.1.1: checks that the object's SHA-256 equals the one passed from the
+host and that `/sys/kernel/btf/vmlinux` is readable, then runs the
+`exec_spike` example of `crates/sensor-linux`. It loads the `exec-spike`
+eBPF object (`scripts/ebpf-build.sh`), attaches it to
+`sched/sched_process_exec`, starts one `/usr/bin/sleep 2` as uid and gid
+65534 (no shell) and checks that exec's record: shim read status, pid,
+parent pid, real uid against the `Uid:` line of `/proc/<pid>/status`
+(nonzero, no privilege), start time as the 10 ms process key against
+`/proc/<pid>/stat`, and `comm`. A missing record, missing `/proc` data, a
+malformed record or any ring drop fails. Read-only.
+
+The object and the reader come from two different target directories on
+disk, never from the repository: the eBPF build's (`CARGO_TARGET_DIR` of
+`ebpf-build.sh`) and the host build's (AGENTS.md section 10). From the
+repository root:
 
 ```sh
+EBPF_DIR=<CARGO_TARGET_DIR used by scripts/ebpf-build.sh>
+HOST_DIR="${CARGO_TARGET_DIR:?see AGENTS.md section 10}"
 cargo build --release --locked -p antimalware-sensor-linux --features exec-spike --example exec_spike
-B="${CARGO_TARGET_DIR:-target}"
-sh scripts/vm-test.sh rocky9 "$B/bpfel-unknown-none/release/exec-spike" \
-    "$B/release/examples/exec_spike" tests/integration/exec-spike.sh \
-    -- sh exec-spike.sh
+OBJ="$EBPF_DIR/bpfel-unknown-none/release/exec-spike"
+SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
+sh scripts/vm-test.sh rocky9 "$OBJ" "$HOST_DIR/release/examples/exec_spike" \
+    tests/integration/exec-spike.sh -- sh exec-spike.sh "$SHA"
 ```
 
-The object comes from the eBPF build's target directory; P1.1.2 loads the
-same object, not a rebuild.
+P1.1.2 loads the same object, not a rebuild: compute `SHA` once and keep it
+with the results.
