@@ -1,8 +1,9 @@
-//! Runs the built agent on a real state directory and reads its store
-//! after a clean stop: health alerts raised by rule loading are stored
-//! once, with no client connected, and stay across a restart. The store
-//! is opened only while no agent runs. Unprivileged; every wait ends after
-//! `support::WAIT`.
+//! Runs the built agent on a real state directory: health alerts raised
+//! by rule loading are stored while the agent runs (`alerts.stored` in
+//! `status`, asked only after the health event, so the agent starts with
+//! no client), once, and stay across a stop and a restart. The store is
+//! opened only while no agent runs, so it never has a second owner.
+//! Unprivileged; every wait ends after `support::WAIT`.
 #![cfg(test)]
 
 mod support;
@@ -17,9 +18,20 @@ use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::{Category, Decoded, Response, ResponseLine, Severity, Status};
 use antimalware_store::{AlertQuery, Store, StoredAlert};
 use rustix::process::Signal;
-use support::{Agent, TempDir, WAIT, put, write_pack};
+use support::{Agent, TempDir, WAIT, poll, put, write_pack};
 
 const REFUSED: &str = "reload: configuration refused:";
+const RELOADED: &str = "configuration reloaded from";
+
+/// The alert counters that must stay 0 when every write succeeds.
+const FAILURES: [&str; 6] = [
+    "alerts.store_failed",
+    "alerts.store_refused",
+    "alerts.update_failed",
+    "alerts.update_refused",
+    "alerts.unstamped",
+    "alerts.failed",
+];
 
 fn start(config: &Path) -> Agent {
     let mut agent = Agent::start(config);
@@ -77,6 +89,23 @@ fn counter(status: &Status, name: &str) -> Option<u64> {
         .map(|c| c.value)
 }
 
+/// Polls `status` until `alerts.stored` is `n`: committed by the
+/// running agent, not at shutdown. Then checks that nothing failed.
+fn wait_stored(socket: &Path, n: u64) -> Status {
+    let status = poll("alerts.stored", || {
+        let status = status(socket);
+        match counter(&status, "alerts.stored") {
+            Some(stored) if stored == n => Ok(status),
+            other => Err(format!("alerts.stored {other:?}")),
+        }
+    });
+    for name in FAILURES {
+        assert_eq!(counter(&status, name), Some(0), "{name}");
+    }
+    assert_eq!(counter(&status, "alerts.store_available"), Some(1));
+    status
+}
+
 fn pack_rule(id: &str) -> String {
     format!(
         "format: 1\nid: {id}\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
@@ -90,6 +119,11 @@ fn a_skipped_local_rule_file_is_stored_once_and_kept_across_a_restart() {
     let config = tmp.config("", 0o600);
     put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
     let agent = start(&config);
+    // The first client connects after the health event.
+    let running = wait_stored(&tmp.socket(), 1);
+    assert_eq!(counter(&running, "alerts.raised"), Some(1));
+    assert_eq!(counter(&running, "alerts.merged"), Some(0));
+    assert_eq!(counter(&running, "alerts.updated"), Some(0));
     let lines = stop(agent);
     assert!(
         lines
@@ -112,6 +146,8 @@ fn a_skipped_local_rule_file_is_stored_once_and_kept_across_a_restart() {
     // Repaired, same state directory: nothing new, the alert stays.
     fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
     let agent = start(&config);
+    let running = wait_stored(&tmp.socket(), 0);
+    assert_eq!(counter(&running, "alerts.raised"), Some(0));
     let lines = stop(agent);
     assert!(
         lines
@@ -156,6 +192,8 @@ fn a_pack_refused_on_reload_keeps_the_rules_and_stores_a_critical_alert() {
     assert_eq!(counter(&after, "rules.last_pack_refused"), Some(1));
     assert_eq!(counter(&after, "config.reload_failures"), Some(1));
     assert_eq!(counter(&after, "config.reloads"), Some(0));
+    let running = wait_stored(&socket, 1);
+    assert_eq!(counter(&running, "alerts.raised"), Some(1));
     stop(agent);
 
     let alerts = stored(&tmp);
@@ -164,4 +202,37 @@ fn a_pack_refused_on_reload_keeps_the_rules_and_stores_a_critical_alert() {
     let payload = alerts[0].alert().unwrap();
     assert_eq!(payload.severity, Severity::Critical);
     assert_eq!(payload.count.get(), 1);
+}
+
+#[test]
+fn a_reload_refused_for_its_configuration_raises_no_pack_alert() {
+    let tmp = TempDir::new("alerts-config");
+    let config = tmp.config("", 0o600);
+    let valid = fs::read_to_string(&config).unwrap();
+    let mut agent = start(&config);
+
+    // An unknown key: the configuration is refused before the rules load.
+    fs::write(&config, format!("{valid}bogus = 1\n")).unwrap();
+    agent.signal(Signal::HUP);
+    agent.wait_for(REFUSED);
+    let socket = tmp.socket();
+    let after = status(&socket);
+    assert_eq!(counter(&after, "config.reload_failures"), Some(1));
+    assert_eq!(counter(&after, "rules.pack_refusals"), Some(0));
+    assert_eq!(counter(&after, "rules.last_pack_refused"), Some(0));
+
+    // A later health event as a barrier: a flag raised earlier is
+    // handled no later than this one, so a false pack alert would count.
+    fs::write(&config, valid).unwrap();
+    put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
+    agent.signal(Signal::HUP);
+    agent.wait_for(RELOADED);
+    let running = wait_stored(&socket, 1);
+    assert_eq!(counter(&running, "alerts.raised"), Some(1));
+    assert_eq!(counter(&running, "rules.pack_refusals"), Some(0));
+    stop(agent);
+
+    let alerts = stored(&tmp);
+    assert_eq!(alerts.len(), 1, "{alerts:#?}");
+    assert_eq!(rule_id(&alerts[0]), "agent:local-rules-skipped");
 }
