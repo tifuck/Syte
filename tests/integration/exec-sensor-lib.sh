@@ -1,6 +1,7 @@
-# Helpers of exec-sensor.sh (P1.3.1): pure text functions over the
-# agent's event lines (`antimalware-ctl events tail --json`), sourced by the
-# harness and by exec-sensor-lib-test.sh. No side effects; POSIX sh.
+# Helpers of exec-sensor.sh (P1.3.1), sourced by the harness and by
+# exec-sensor-lib-test.sh: text functions over the agent's event lines
+# (`antimalware-ctl events tail --json`), without side effects, and the
+# child bookkeeping of the harness (track, reap). POSIX sh.
 #
 # Wire form (crates/common, event.rs): an event line holds, in this order,
 #   ..."kind":"<kind>","proc":{"key":{"pid":P,"start_ns":"S"},"snapshot":{..}},"payload":{..}}}
@@ -86,4 +87,60 @@ exe_verdict() {
 	else
 		echo FAIL
 	fi
+}
+
+# Child bookkeeping. Only children of this shell that it has not reaped
+# yet are in CHILDREN: an unreaped child keeps its pid (a zombie at
+# worst), so a signal to a tracked pid can never reach another process.
+# A pid leaves the list in the same step that reaps it.
+CHILDREN=
+
+# track PID: records a background child right after it started.
+track() { CHILDREN="$CHILDREN $1"; }
+
+# untrack PID: drops PID from CHILDREN.
+untrack() {
+	_es_rest=
+	for _es_p in $CHILDREN; do
+		[ "$_es_p" = "$1" ] || _es_rest="$_es_rest $_es_p"
+	done
+	CHILDREN=$_es_rest
+}
+
+# done_or_zombie PID: whether the child has ended (gone, or a zombie that
+# waits for this shell), so that wait returns at once.
+done_or_zombie() {
+	[ ! -e "/proc/$1/stat" ] && return 0
+	case $(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1) in
+	Z | X | '') return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# reap PID SECONDS: waits at most SECONDS for a tracked child to end, then
+# kills it (still unreaped, so still this child), reaps it and untracks
+# it. No helper process races the reap.
+reap() {
+	_es_n=$(($2 * 4))
+	while [ "$_es_n" -gt 0 ] && ! done_or_zombie "$1"; do
+		sleep 0.25
+		_es_n=$((_es_n - 1))
+	done
+	if ! done_or_zombie "$1"; then
+		kill -KILL "$1" 2>/dev/null
+		echo "pid $1 did not end in $2 s; killed"
+	fi
+	wait "$1" 2>/dev/null
+	untrack "$1"
+}
+
+# stop_all SECONDS: asks every tracked child to stop (SIGTERM), then reaps
+# each within SECONDS.
+stop_all() {
+	for _es_p in $CHILDREN; do
+		kill -TERM "$_es_p" 2>/dev/null
+	done
+	for _es_p in $CHILDREN; do
+		reap "$_es_p" "$1"
+	done
 }

@@ -20,6 +20,8 @@ ok() {
 	fi
 }
 not() { ! "$@"; }
+# done_or_zombie_live PID: whether PID is still a live process.
+done_or_zombie_live() { [ -e "/proc/$1/stat" ] && ! done_or_zombie "$1"; }
 eq() { [ "$1" = "$2" ]; }
 
 # line KIND PID START PARENT_PID PARENT_START SNAPSHOT_EXTRA PAYLOAD
@@ -78,6 +80,30 @@ ok eq "$(payload_of "$cut" | grep -c '"truncated":true}$')" 1
 
 label="exe verdicts: equal, absent, wrong"
 ok eq "$(exe_verdict /usr/bin/sleep /usr/bin/sleep) $(exe_verdict '' /usr/bin/sleep) $(exe_verdict /usr/bin/dash /usr/bin/sleep)" "PASS GAP FAIL"
+
+# Child bookkeeping, with benign sleep children only.
+CHILDREN=
+sleep 30 &
+long=$!
+track "$long"
+sleep 0 &
+short=$!
+track "$short"
+reap "$short" 5
+label="a reaped child leaves the list at once"
+ok eq "$(echo $CHILDREN)" "$long"
+stop_all 2 >/dev/null
+label="stop_all stops and reaps the live child and leaves the list empty"
+ok eq "[$(echo $CHILDREN)]" "[]"
+sleep 30 &
+hung=$!
+track "$hung"
+t0=$(date +%s)
+reap "$hung" 1 >/dev/null
+label="reap kills a child that outlives its bound, within the bound"
+ok eq "$(( $(date +%s) - t0 <= 3 ))[$(echo $CHILDREN)]" "1[]"
+label="the killed child is gone"
+ok not done_or_zombie_live "$hung"
 
 echo "--- $fails case(s) failed"
 [ "$fails" -eq 0 ]

@@ -167,7 +167,9 @@ Then `sensor.process.records.malformed`, `records.no_key`,
 `lost.ring`, `lost.assembly` and `shutdown.backlog_unknown` must be
 0 (all counters are printed). Every wait is bounded; every background
 process is recorded as it starts and stopped and reaped on every path,
-and the temp directory is removed. Exit status: 0 all PASS, 3 only GAPs,
+and the temp directory is removed. Only children not yet reaped are
+ever signalled (an unreaped child keeps its pid), and a child leaves the
+list in the step that reaps it, so no signal can reach a reused pid. Exit status: 0 all PASS, 3 only GAPs,
 1 any FAIL or failed precondition, 2 usage. A GAP is not a pass.
 
 The matching helpers are in `exec-sensor-lib.sh`;

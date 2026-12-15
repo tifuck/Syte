@@ -87,9 +87,8 @@ SOCK=$W/ctl.sock
 EVENTS=$W/events.jsonl
 AGENT=
 TAIL=
-CHILDREN=
-# Every background process is recorded here the moment it starts.
-track() { CHILDREN="$CHILDREN $1"; }
+# Every background child is tracked the moment it starts and untracked
+# when reaped (exec-sensor-lib.sh: track, reap, stop_all).
 
 ctl() { ./antimalware-ctl --socket "$SOCK" "$@"; }
 
@@ -97,28 +96,12 @@ counter() {
 	ctl status 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }'
 }
 
-# wait_bounded SECONDS PID: reaps a child of this shell, killing it if
-# it is still there after SECONDS (kill -0 cannot tell, it sees zombies).
-wait_bounded() {
-	(
-		sleep "$1"
-		kill -KILL "$2" 2>/dev/null && echo "pid $2 did not stop in $1 s; killed"
-	) &
-	guard=$!
-	wait "$2" 2>/dev/null
-	kill "$guard" 2>/dev/null
-	wait "$guard" 2>/dev/null
-}
-
 # Stops everything this script started, within bounded waits.
 cleanup() {
-	for p in $CHILDREN $TAIL; do
-		kill "$p" 2>/dev/null
-		wait_bounded 5 "$p"
-	done
+	stop_all 5
 	if [ -n "$AGENT" ]; then
 		kill -TERM "$AGENT" 2>/dev/null
-		wait_bounded 10 "$AGENT"
+		reap "$AGENT" 10
 	fi
 	echo "--- last 40 agent log lines"
 	tail -n 40 "$W/agent.log" 2>/dev/null
@@ -174,6 +157,7 @@ fi
 echo "--- subscription"
 ctl events tail --kind process.exec --json >"$EVENTS" 2>"$W/tail.err" &
 TAIL=$!
+track "$TAIL"
 subscribed() { [ "$(counter control.subscribers)" -ge 1 ] 2>/dev/null; }
 if ! wait_for 10 subscribed; then
 	fail "events tail not subscribed in 10 s"
@@ -187,7 +171,7 @@ canary_seen() {
 	/bin/true "$RUN-canary" &
 	c=$!
 	track "$c"
-	wait "$c"
+	reap "$c" 5
 	sleep 0.3
 	exec_events "$EVENTS" "$c" | grep -q -F "\"$RUN-canary\""
 }
@@ -208,7 +192,7 @@ track "$LONG"
 /bin/true "$RUN-fast" &
 FAST=$!
 track "$FAST"
-wait "$FAST"
+reap "$FAST" 5
 # A pipe on stdin.
 : | /bin/sleep 58 &
 PIPED=$!
@@ -222,13 +206,13 @@ track "$REEXEC"
 /bin/true "$RUN-long" "$(head -c 9000 /dev/zero | tr '\0' a)" &
 LONGARG=$!
 track "$LONGARG"
-wait "$LONGARG"
+reap "$LONGARG" 5
 # Bounded wait for the last expected event, then stop reading.
 long_seen() { exec_events "$EVENTS" "$LONGARG" | grep -q -F "\"$RUN-long\""; }
 wait_for 10 long_seen || true
 sleep 1
-kill "$TAIL" 2>/dev/null
-wait_bounded 5 "$TAIL"
+kill -TERM "$TAIL" 2>/dev/null
+reap "$TAIL" 5
 TAIL=
 echo "events read: $(wc -l <"$EVENTS")"
 
