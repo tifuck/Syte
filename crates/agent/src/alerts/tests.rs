@@ -1225,8 +1225,11 @@ fn the_alerts_thread_expires_an_entry_when_it_is_due() {
         write_match(path.alerter(), 1),
         AlertOutcome::Suppressed(EntryId::new(1))
     );
-    test_support::wait_until("the entry expires", || {
+    // Removal is counted before the thread offers the new set and updates the gauge.
+    test_support::wait_until("the rebuilt allowlist is ready", || {
         counter(&stats, "alerts.allowlist_expired") == 1
+            && counter(&stats, "alerts.allowlist_entries") == 0
+            && path.shared.allowlist_ready.load(Ordering::Acquire)
     });
     assert_eq!(counter(&stats, "alerts.allowlist_entries"), 0);
     // The consumer takes the set the thread rebuilt.

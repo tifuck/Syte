@@ -504,11 +504,14 @@ fn stored_allowlist_entries_load_at_start_and_expire_while_the_agent_runs() {
     assert_eq!(counter(&started, "alerts.allowlist_expired"), Some(0));
     assert_eq!(counter(&started, "alerts.allowlist_entries"), Some(2));
     assert_eq!(counter(&started, "alerts.allowlist_invalid"), Some(1));
-    let running = poll("alerts.allowlist_expired", || {
+    let running = poll("allowlist refreshed after expiry", || {
         let status = status(&socket);
-        match counter(&status, "alerts.allowlist_expired") {
-            Some(1) => Ok(status),
-            other => Err(format!("alerts.allowlist_expired {other:?}")),
+        let expired = counter(&status, "alerts.allowlist_expired");
+        let entries = counter(&status, "alerts.allowlist_entries");
+        let invalid = counter(&status, "alerts.allowlist_invalid");
+        match (expired, entries, invalid) {
+            (Some(1), Some(1), Some(1)) => Ok(status),
+            other => Err(format!("(expired, entries, invalid) {other:?}")),
         }
     });
     assert_eq!(counter(&running, "alerts.allowlist_entries"), Some(1));

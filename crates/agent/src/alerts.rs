@@ -170,12 +170,14 @@
 //!   closes at the next check, at most [`INCIDENT_CHECK`] later, with
 //!   that check's wall time.
 //! - A failed incident write is counted (`alerts.incidents_record_failed`)
-//!   and logged once until one succeeds; the alert stays stored. The next
-//!   change of that incident carries its whole state, so only the failed
-//!   call's link to its alert is lost. An incident whose close cannot be
-//!   written stays open in the store until the next start closes it. The tracker's [`IncidentCounters`] and the
-//!   open incidents are reported as `alerts.incidents_*`. The tracker
-//!   bounds its own state (INCIDENTS.md section 5).
+//!   and logged once until one succeeds. The alert stays stored, but any
+//!   link in the failed write is lost. Only a later successful change to
+//!   the same incident can repair its state, not the link. If the final
+//!   close fails, a stored incident can remain open until a restart closes
+//!   it. A restart cannot recover an incident that was never written.
+//! - The tracker's [`IncidentCounters`] and the open incidents are reported
+//!   as `alerts.incidents_*`. The tracker bounds its own state
+//!   (INCIDENTS.md section 5).
 //!
 //! # Shutdown
 //!
