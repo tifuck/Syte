@@ -71,7 +71,9 @@
 //! for a later poll, and [`AlertPath::poll_health`] says when its gate
 //! opens, so the consumer stage waits on the queue at most that long
 //! (`stage` module docs): a loss right before the queue goes idle is
-//! still stored. Dedupe then merges repeats into one stored alert per
+//! still stored. When the queue closes, the stage's last call raises
+//! every flag still set, gates ignored ([`AlertPath::flush_health`]),
+//! before the `alerts` thread stops. Dedupe then merges repeats into one stored alert per
 //! window. Health alerts never enter the event queue, so a full queue
 //! cannot lose them or be filled by them.
 //!
@@ -106,10 +108,8 @@ use antimalware_store::{AlertDetail, AlertQuery, ChangeSeq, Store, StoredAlert};
 use crate::control::tap::Hub;
 use crate::stage::Consumer;
 
-/// Alert writes and updates the channel holds at once.
-/// shortcut: bounded by count, not bytes (an `Event` has no size estimate
-/// yet); worst case 32 writes of 33 maximal events, about 40 MiB. Add a
-/// byte bound once `Event` gets one.
+/// Alert writes and updates the channel holds at once; their bytes are
+/// bounded too ([`WRITE_BYTES_MAX`]).
 pub const WRITES_MAX: usize = 32;
 
 /// Estimated bytes of queued alert writes, the alert and its cited
@@ -164,29 +164,14 @@ pub fn others_deadline(deadline: Instant) -> Instant {
 }
 
 /// The estimated bytes one alert write keeps alive: the alert, from its
-/// sensor event before stamping, plus every cited event; saturating.
-/// shortcut: a cited `Event` is copied into a `SensorEvent` to reuse
-/// `SensorEvent::size_estimate` (rare: only on a new alert, at most
-/// `ALERT_EVENTS_MAX` copies); replace with an `Event` estimate in
-/// `crates/common` when one exists.
+/// sensor event before stamping plus the ids stamping adds, and every
+/// cited event ([`Event::size_estimate`], no copies); saturating.
 pub fn write_cost(alert: &SensorEvent, cited: &[Event]) -> usize {
     let ids = size_of::<Event>().saturating_sub(size_of::<SensorEvent>());
-    cited
-        .iter()
-        .map(|event| {
-            SensorEvent {
-                ts_mono_ns: event.ts_mono_ns,
-                ts_wall: event.ts_wall,
-                proc: event.proc.clone(),
-                payload: event.payload.clone(),
-            }
-            .size_estimate()
-            .saturating_add(ids)
-        })
-        .fold(
-            alert.size_estimate().saturating_add(ids),
-            usize::saturating_add,
-        )
+    cited.iter().map(Event::size_estimate).fold(
+        alert.size_estimate().saturating_add(ids),
+        usize::saturating_add,
+    )
 }
 
 /// Takes `n` of the `max` places counted by `count`; `false`, with
@@ -561,6 +546,29 @@ impl AlertPath {
         now: impl FnOnce() -> (MonoTime, WallTime),
         mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
     ) -> Option<Duration> {
+        self.raise_flagged(flags, now, &mut stamp, true)
+    }
+
+    /// Raises every health alert still set in `flags`, gates ignored: the
+    /// consumer's last call when the queue closes, so a gated flag is not
+    /// lost. Dedupe merges it into the stored alert of its kind, as any
+    /// repeat. Returns nothing to wait for.
+    pub fn flush_health(
+        &mut self,
+        flags: &HealthFlags,
+        now: impl FnOnce() -> (MonoTime, WallTime),
+        mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
+    ) {
+        let _ = self.raise_flagged(flags, now, &mut stamp, false);
+    }
+
+    fn raise_flagged(
+        &mut self,
+        flags: &HealthFlags,
+        now: impl FnOnce() -> (MonoTime, WallTime),
+        mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
+        gated: bool,
+    ) -> Option<Duration> {
         let mut now = Some(now);
         let mut clock = None;
         let mut retry: Option<u64> = None;
@@ -577,7 +585,7 @@ impl AlertPath {
                 (None, None) => return None,
             };
             let next = self.next_health.get(i).copied().unwrap_or(0);
-            if mono.as_nanos() < next {
+            if gated && mono.as_nanos() < next {
                 let wait = next - mono.as_nanos();
                 retry = Some(retry.map_or(wait, |r| r.min(wait)));
                 continue;
@@ -616,6 +624,10 @@ impl Consumer for AlertPath {
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.poll_health(flags, health_clock, |e| stamper.stamp(e))
+    }
+
+    fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.flush_health(flags, health_clock, |e| stamper.stamp(e));
     }
 }
 

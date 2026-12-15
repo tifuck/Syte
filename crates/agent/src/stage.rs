@@ -32,6 +32,9 @@
 //! [`Consumer::health`] says how long until its gate opens and the next
 //! wait on the queue's condition variable lasts at most that long; with
 //! no gated flag the wait has no timeout, so an idle stage stays asleep.
+//! Once the queue is closed and drained, [`Consumer::finish`] raises
+//! what is still set, gates ignored, so a loss right before shutdown is
+//! not lost; the pipeline's shutdown deadline covers it.
 //!
 //! # Composition
 //!
@@ -78,6 +81,11 @@ pub trait Consumer: Send {
     fn health(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) -> Option<Duration> {
         None
     }
+
+    /// Called once when the queue is closed and drained, before the stage
+    /// ends: raise the health alerts still set in `flags`, gates ignored
+    /// (module docs). Same rule: never block. The default does nothing.
+    fn finish(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) {}
 }
 
 impl<F: FnMut(Event) + Send> Consumer for F {
@@ -134,6 +142,10 @@ impl<C: Consumer> Consumer for Observed<C> {
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.consumer.health(flags, stamper)
+    }
+
+    fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.consumer.finish(flags, stamper);
     }
 }
 
@@ -225,6 +237,7 @@ impl ConsumerStage {
                             .health(queue.health_flags(), &mut stamper)
                             .and_then(|wait| Instant::now().checked_add(wait));
                     }
+                    consumer.finish(queue.health_flags(), &mut stamper);
                 }));
                 queue.consumer().end();
                 if let Err(payload) = run {
@@ -331,6 +344,48 @@ mod tests {
                 .unwrap()
                 .push((self.1, test_support::tag_of(&event)));
         }
+    }
+
+    /// Records the calls the stage makes.
+    struct Calls(mpsc::Sender<&'static str>);
+
+    impl Consumer for Calls {
+        fn consume(&mut self, _event: Event) {
+            let _ = self.0.send("consume");
+        }
+
+        fn health(
+            &mut self,
+            _flags: &HealthFlags,
+            _stamper: &mut EventStamper,
+        ) -> Option<Duration> {
+            let _ = self.0.send("health");
+            None
+        }
+
+        fn finish(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) {
+            let _ = self.0.send("finish");
+        }
+    }
+
+    #[test]
+    fn the_stage_finishes_once_after_the_queue_closes() {
+        let queue = Arc::new(Queue::new(4, 1));
+        let (tx, rx) = mpsc::channel();
+        let stage = ConsumerStage::start(
+            &queue,
+            EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16])),
+            Box::new(Observed::new(Calls(tx))),
+            Box::new(|| panic!("the consumer must not fail")),
+        )
+        .unwrap();
+        queue
+            .try_send(0, test_support::event(Priority::Normal, 1))
+            .unwrap();
+        queue.close();
+        assert!(stage.join(Instant::now() + test_support::WAIT));
+        let calls: Vec<&str> = rx.try_iter().collect();
+        assert_eq!(calls, ["consume", "health", "finish"]);
     }
 
     #[test]

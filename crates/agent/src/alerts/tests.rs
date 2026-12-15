@@ -725,3 +725,31 @@ fn a_flag_raised_on_an_idle_queue_reaches_the_store_through_the_stage() {
     assert_eq!(status_counters(None).len(), 1);
     assert_eq!(status_counters(None)[0].value, 0);
 }
+
+#[test]
+fn a_gated_flag_is_flushed_once_at_the_end_into_its_alert() {
+    let mut fx = Fixture::new("flush");
+    fx.health_at(AgentAlert::QueueLoss, 10);
+    // A loss inside the gate, then the queue closes.
+    fx.flags.raise(AgentAlert::QueueLoss);
+    let half = || (MonoTime::from_nanos(10 * SEC + SEC / 2), wall(10));
+    let stamper = &mut fx.stamper;
+    assert!(
+        fx.path
+            .poll_health(&fx.flags, half, |e| stamper.stamp(e))
+            .is_some()
+    );
+    fx.path.flush_health(&fx.flags, half, |e| stamper.stamp(e));
+    // Nothing left: a second flush reads no clock and raises nothing.
+    fx.path
+        .flush_health(&fx.flags, || panic!("no flag, no clock"), |_| None);
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), 1, "merged, not a second alert");
+    assert_eq!(count_of(&alerts[0]), 2, "counted exactly once");
+    let stats = fx.stats();
+    assert_eq!(counter(&stats, "alerts.raised"), 1);
+    assert_eq!(counter(&stats, "alerts.merged"), 1);
+    assert_eq!(counter(&stats, "alerts.updated"), 1);
+    let (_tmp, state) = fx.shutdown();
+    assert_eq!(count_of(&reopened(&state)[0]), 2);
+}
