@@ -24,12 +24,14 @@ What exists (P1.3.3, P1.3.5):
 - `exec` (P1.3.1): converts one production exec record into the process
   key, snapshot and `Exec` payload of a `process.exec` event, with
   `ts_mono_ns` on `CLOCK_BOOTTIME` (LINUX-SENSORS.md, live exec records).
-  - `exec/enrich.rs`: exe path and cwd from `/proc`, kept only when
-    `stat` (before and after) shows the key's start time and the exe file
-    is the record's.
+  - `exec/enrich.rs`: the exe path from `/proc`, kept only when `stat`
+    (before and after) shows the key's start time and the exe file is the
+    record's (device and inode). No cwd: `/proc` shows only the current
+    one.
   - `exec/sensor.rs`: `ExecSensor`, the `Sensor` that loads the
-    `exec-sensor` object from bytes the caller trusts, reads its ring
-    buffer in bounded passes and counts every loss apart
+    `exec-sensor` object from bytes the caller trusts, waits on its ring
+    buffer (`poll`, at most 100 ms), reads it in bounded passes, detaches
+    before its shutdown drain and counts every loss apart
     (`ExecCounters`). Not yet registered in the daemon.
 
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
@@ -38,7 +40,8 @@ What exists (P1.3.3, P1.3.5):
   buffer, in a disposable VM only (`tests/integration/exec-spike.sh`).
 
 Dependencies: `antimalware-common`, the record layouts of
-`antimalware-sensor-linux-ebpf`, and `aya` (the userspace loader). `/proc` is parsed with std.
+`antimalware-sensor-linux-ebpf`, `aya` (the userspace loader) and `rustix`
+(`poll` and `CLOCK_BOOTTIME`). `/proc` is parsed with std.
 
 Tests: unit tests on hand-written fixture text and a fake proc tree in a
 temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.

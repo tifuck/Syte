@@ -5,23 +5,33 @@
 //! - **Trusted object.** The caller hands over the object's bytes; this
 //!   module never opens a path. The daemon takes them from a root-owned
 //!   install location (P5.3.2) and checks them before calling.
-//! - **Bounded.** Each pass drains at most [`BATCH`] records, then emits;
-//!   an idle pass sleeps [`IDLE`], so stop is seen within about that time
-//!   plus one batch. Emitting never blocks (the sink drops and counts).
-//! - **Same key, later exec.** An event is emitted one pass after its
-//!   record was read. A record whose key appears again in a later record
-//!   (same pass or the next) loses its `/proc` enrichment, which may
-//!   describe the later exec; the kernel facts stay.
+//! - **Event-driven, bounded.** The reader waits on the ring buffer's
+//!   descriptor (`poll`), at most [`STOP_POLL`] at a time and never past
+//!   the next drop-counter read, so stop is seen within about
+//!   [`STOP_POLL`] plus one batch; it never wakes on a timer while records
+//!   flow. Each pass drains at most [`BATCH`] records. Emitting never
+//!   blocks (the sink drops and counts).
+//! - **Same key, later exec.** Records are enriched from `/proc` (the exe
+//!   path only) only when their drain emptied the ring; the ring is then
+//!   drained once more before they are emitted. A later record for the
+//!   same key in that drain removes the enrichment, which may describe the
+//!   later exec; a full drain (more may follow beyond it) removes every
+//!   pending enrichment, and a full batch is not enriched at all, so
+//!   overload costs no `/proc` reads ([`ExecCountersSnapshot::busy`]).
+//!   The kernel facts always stay, and no event waits for another record.
+//! - **Shutdown.** The program is detached first, so no record is added,
+//!   then what the ring holds is drained (at most [`SHUTDOWN_MAX`]) and
+//!   emitted. A failed detach or a full shutdown drain leaves a backlog
+//!   that cannot be counted; [`ExecCountersSnapshot`] says so.
 //! - **Losses, each counted apart** ([`ExecCounters`]): records refused as
 //!   malformed or without a key (read, so in `seen`, never `sent`), records
 //!   the program could not send (`ring_lost`) or could not assemble
 //!   (`assembly_lost`), read from the program's per-CPU counter about once
 //!   a second and at stop. Kernel losses never reach `seen`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{
@@ -31,16 +41,22 @@ use antimalware_common::{
 use aya::Ebpf;
 use aya::maps::{MapData, PerCpuArray, RingBuf};
 use aya::programs::TracePoint;
+use aya::programs::trace_point::TracePointLinkId;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::time::{ClockId, Timespec, clock_gettime};
 
 use super::enrich::{Enrichment, Skipped, enrich};
 use super::{ExecFacts, Rejected, convert, wall_ns};
-use crate::procfs::read_bounded;
 
 /// Most records drained in one pass.
 pub const BATCH: usize = 256;
 
-/// Sleep of a pass that found no record.
-pub const IDLE: Duration = Duration::from_millis(10);
+/// Longest wait on the ring buffer: the bound on noticing a stop request.
+pub const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Most records drained after the program is detached at shutdown: more
+/// than the 4 MiB ring holds of the smallest records.
+pub const SHUTDOWN_MAX: usize = 32_768;
 
 /// How often the program's drop counters are read.
 const DROPS_EVERY: Duration = Duration::from_secs(1);
@@ -60,7 +76,9 @@ pub struct ExecCounters {
     ring_lost: AtomicU64,
     assembly_lost: AtomicU64,
     enriched: AtomicU64,
-    not_enriched: [AtomicU64; 5],
+    not_enriched: [AtomicU64; 7],
+    detach_failed: AtomicU64,
+    backlog_unknown: AtomicU64,
 }
 
 /// A copy of [`ExecCounters`].
@@ -85,15 +103,35 @@ pub struct ExecCountersSnapshot {
     pub reused: u64,
     /// Events without it: the exe was another file.
     pub exe_changed: u64,
+    /// Events without it: the exe's device could not be matched to the
+    /// record's (btrfs, overlayfs).
+    pub volume_unverified: u64,
     /// Events without it: a later exec of the same key arrived.
     pub superseded: u64,
+    /// Events without it: the ring was not drained empty around them
+    /// (backlog) or the sensor was stopping, so a later exec of the same
+    /// key could not be ruled out; no `/proc` read was spent.
+    pub busy: u64,
+    /// Shutdowns where the program could not be detached.
+    pub detach_failed: u64,
+    /// Shutdowns that left records in the ring uncounted (detach failed,
+    /// or the shutdown drain reached [`SHUTDOWN_MAX`]).
+    pub backlog_unknown: u64,
 }
 
 impl ExecCounters {
     /// The current values.
     pub fn snapshot(&self) -> ExecCountersSnapshot {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        let [unverifiable, gone, reused, exe_changed, superseded] = &self.not_enriched;
+        let [
+            unverifiable,
+            gone,
+            reused,
+            exe_changed,
+            volume,
+            superseded,
+            busy,
+        ] = &self.not_enriched;
         ExecCountersSnapshot {
             malformed: get(&self.malformed),
             no_key: get(&self.no_key),
@@ -104,7 +142,11 @@ impl ExecCounters {
             gone: get(gone),
             reused: get(reused),
             exe_changed: get(exe_changed),
+            volume_unverified: get(volume),
             superseded: get(superseded),
+            busy: get(busy),
+            detach_failed: get(&self.detach_failed),
+            backlog_unknown: get(&self.backlog_unknown),
         }
     }
 
@@ -118,12 +160,107 @@ impl ExecCounters {
             Skipped::Gone => 1,
             Skipped::Reused => 2,
             Skipped::ExeChanged => 3,
+            Skipped::VolumeUnverified => 4,
         };
         Self::add(&self.not_enriched[index], 1);
     }
 
     fn superseded(&self, n: u64) {
-        Self::add(&self.not_enriched[4], n);
+        Self::add(&self.not_enriched[5], n);
+    }
+
+    fn busy(&self, n: u64) {
+        Self::add(&self.not_enriched[6], n);
+    }
+}
+
+/// The kernel side as the reader sees it: the ring buffer and the program
+/// in production, a script in tests.
+trait Source {
+    /// Copies the next record into `out`; `false` when the ring is empty.
+    fn next(&mut self, out: &mut Vec<u8>) -> bool;
+    /// Waits until a record may be ready, or `timeout` passed.
+    fn wait(&mut self, timeout: Duration);
+    /// Stops the program adding records; `false` when that failed.
+    fn detach(&mut self) -> bool;
+    /// The program's drop counters: ring refused, not assembled.
+    fn drops(&self) -> Option<[u64; 2]>;
+}
+
+/// The loaded program, its attachment and its maps.
+struct Kernel {
+    ebpf: Ebpf,
+    link: Option<TracePointLinkId>,
+    ring: RingBuf<MapData>,
+    drops: PerCpuArray<MapData, u64>,
+}
+
+impl Kernel {
+    fn load(object: &[u8]) -> Result<Self, SensorError> {
+        let mut ebpf = Ebpf::load(object).map_err(|e| failed(&format!("load: {e}")))?;
+        let program = tracepoint(&mut ebpf)?;
+        program
+            .load()
+            .map_err(|e| failed(&format!("verifier: {e}")))?;
+        let link = program
+            .attach("sched", PROGRAM)
+            .map_err(|e| failed(&format!("attach: {e}")))?;
+        let mut map = |name: &str| {
+            ebpf.take_map(name)
+                .ok_or_else(|| failed(&format!("no map {name}")))
+        };
+        let ring = RingBuf::try_from(map(RECORDS)?).map_err(|e| failed(&format!("{e}")))?;
+        let drops = PerCpuArray::<MapData, u64>::try_from(map(DROPS)?)
+            .map_err(|e| failed(&format!("{e}")))?;
+        Ok(Self {
+            ebpf,
+            link: Some(link),
+            ring,
+            drops,
+        })
+    }
+}
+
+fn tracepoint(ebpf: &mut Ebpf) -> Result<&mut TracePoint, SensorError> {
+    ebpf.program_mut(PROGRAM)
+        .ok_or_else(|| failed("no exec program in the object"))?
+        .try_into()
+        .map_err(|e| failed(&format!("program: {e}")))
+}
+
+impl Source for Kernel {
+    fn next(&mut self, out: &mut Vec<u8>) -> bool {
+        let Some(item) = self.ring.next() else {
+            return false;
+        };
+        out.clear();
+        out.extend_from_slice(&item);
+        true
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        let timeout = Timespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(&self.ring, PollFlags::IN)];
+        // An interrupted or failed wait only ends the wait early.
+        let _ = poll(&mut fds, Some(&timeout));
+    }
+
+    fn detach(&mut self) -> bool {
+        let Some(link) = self.link.take() else {
+            return true;
+        };
+        tracepoint(&mut self.ebpf).is_ok_and(|program| program.detach(link).is_ok())
+    }
+
+    fn drops(&self) -> Option<[u64; 2]> {
+        let sum = |index: u32| {
+            let values = self.drops.get(&index, 0).ok()?;
+            Some(values.iter().fold(0u64, |a, &b| a.saturating_add(b)))
+        };
+        Some([sum(0)?, sum(1)?])
     }
 }
 
@@ -163,122 +300,165 @@ impl Sensor for ExecSensor {
     }
 
     fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
-        if !Path::new(BTF).exists() {
+        if !std::path::Path::new(BTF).exists() {
             return Err(Ident::new("btf")
                 .map_or_else(|_| failed("kernel BTF missing"), SensorError::Unavailable));
         }
-        let mut ebpf = Ebpf::load(&self.object).map_err(|e| failed(&format!("load: {e}")))?;
-        let program: &mut TracePoint = ebpf
-            .program_mut(PROGRAM)
-            .ok_or_else(|| failed("no exec program in the object"))?
-            .try_into()
-            .map_err(|e| failed(&format!("program: {e}")))?;
-        program
-            .load()
-            .map_err(|e| failed(&format!("verifier: {e}")))?;
-        program
-            .attach("sched", PROGRAM)
-            .map_err(|e| failed(&format!("attach: {e}")))?;
-        let mut map = |name: &str| {
-            ebpf.take_map(name)
-                .ok_or_else(|| failed(&format!("no map {name}")))
-        };
-        let mut ring = RingBuf::try_from(map(RECORDS)?).map_err(|e| failed(&format!("{e}")))?;
-        let drops = PerCpuArray::<MapData, u64>::try_from(map(DROPS)?)
-            .map_err(|e| failed(&format!("{e}")))?;
-        let result = self.read(&ctx, &mut ring, &drops);
-        self.read_drops(&drops);
-        result
+        let mut kernel = Kernel::load(&self.object)?;
+        self.read(&ctx, &mut kernel, SHUTDOWN_MAX);
+        Ok(())
     }
 }
 
-/// A read record waiting one pass for a later exec of its key.
+/// A read record whose enrichment waits for one more drain.
 struct Pending {
     facts: ExecFacts,
     enrichment: Option<Enrichment>,
 }
 
 impl ExecSensor {
-    fn read(
-        &self,
-        ctx: &SensorContext<'_>,
-        ring: &mut RingBuf<MapData>,
-        drops: &PerCpuArray<MapData, u64>,
-    ) -> Result<(), SensorError> {
+    /// Reads until stop is requested or the sink closes, then shuts down.
+    fn read(&self, ctx: &SensorContext<'_>, source: &mut dyn Source, shutdown_max: usize) {
+        let mut buf = Vec::new();
         let mut pending: Vec<Pending> = Vec::new();
-        let mut drops_read = Instant::now();
-        loop {
-            let stop = ctx.stop_requested();
-            let mut batch = Vec::new();
-            while batch.len() < BATCH {
-                let Some(item) = ring.next() else { break };
-                ctx.seen(1);
-                match convert(&item) {
-                    Ok(facts) => batch.push(facts),
-                    Err(Rejected::Malformed(_)) => ExecCounters::add(&self.counters.malformed, 1),
-                    Err(Rejected::NoKey) => ExecCounters::add(&self.counters.no_key, 1),
-                }
+        let mut next_drops = Instant::now() + DROPS_EVERY;
+        while !ctx.stop_requested() {
+            let batch = self.drain(ctx, source, &mut buf, BATCH);
+            let full = batch.len() == BATCH;
+            if !self.emit(ctx, &mut pending, &batch, full) {
+                break;
             }
-            let keys: Vec<ProcessKey> = batch.iter().map(|f| f.key).collect();
-            self.counters.superseded(supersede(&mut pending, &keys));
-            let clock = Clock::now(&self.proc_root);
-            for p in pending.drain(..) {
-                let wall = clock.wall(p.facts.boot_ns);
-                if !ctx.emit(apply(p.facts, p.enrichment).into_event(wall)) {
-                    return Ok(());
-                }
+            pending = self.enrich(batch, !full);
+            let now = Instant::now();
+            if now >= next_drops {
+                self.store_drops(source);
+                next_drops = now + DROPS_EVERY;
             }
-            let idle = batch.is_empty();
-            for (i, facts) in batch.into_iter().enumerate() {
-                let later = keys.get(i + 1..).unwrap_or_default();
-                let enrichment = if later.contains(&facts.key) {
-                    self.counters.superseded(1);
-                    None
-                } else {
-                    match enrich(&self.proc_root, facts.key, facts.snapshot.exe_id) {
-                        Ok(found) => {
-                            ExecCounters::add(&self.counters.enriched, 1);
-                            Some(found)
-                        }
-                        Err(why) => {
-                            self.counters.not_enriched(why);
-                            None
-                        }
-                    }
-                };
-                pending.push(Pending { facts, enrichment });
-            }
-            if drops_read.elapsed() >= DROPS_EVERY {
-                self.read_drops(drops);
-                drops_read = Instant::now();
-            }
-            if stop {
-                // Records still in the ring are lost with the program.
-                let clock = Clock::now(&self.proc_root);
-                for p in pending.drain(..) {
-                    let wall = clock.wall(p.facts.boot_ns);
-                    if !ctx.emit(apply(p.facts, p.enrichment).into_event(wall)) {
-                        break;
-                    }
-                }
-                return Ok(());
-            }
-            if idle {
-                thread::sleep(IDLE);
+            if pending.is_empty() {
+                source.wait(STOP_POLL.min(next_drops.saturating_duration_since(now)));
             }
         }
+        self.shutdown(ctx, source, &mut buf, pending, shutdown_max);
     }
 
-    /// Copies the program's per-CPU drop counters (0: ring refused, 1: not
-    /// assembled) into the sensor's counters; a failed read keeps the last
-    /// values.
-    fn read_drops(&self, drops: &PerCpuArray<MapData, u64>) {
-        let targets = [&self.counters.ring_lost, &self.counters.assembly_lost];
-        for (index, target) in (0u32..).zip(targets) {
-            if let Ok(values) = drops.get(&index, 0) {
-                let total = values.iter().fold(0u64, |a, &b| a.saturating_add(b));
-                target.store(total, Ordering::Relaxed);
+    /// Detaches the program, then drains and emits what the ring holds.
+    fn shutdown(
+        &self,
+        ctx: &SensorContext<'_>,
+        source: &mut dyn Source,
+        buf: &mut Vec<u8>,
+        mut pending: Vec<Pending>,
+        max: usize,
+    ) {
+        let detached = source.detach();
+        if !detached {
+            ExecCounters::add(&self.counters.detach_failed, 1);
+        }
+        // Stopping: no later drain can clear an enrichment, so none is kept
+        // and no `/proc` read is spent. A closed sink still counts each
+        // event as dropped.
+        self.emit(ctx, &mut pending, &[], true);
+        let mut drained = 0;
+        let mut complete = false;
+        while drained < max {
+            let batch = self.drain(ctx, source, buf, BATCH.min(max - drained));
+            drained += batch.len();
+            if batch.is_empty() {
+                complete = true;
+                break;
             }
+            let mut skipped = self.enrich(batch, false);
+            self.emit(ctx, &mut skipped, &[], true);
+        }
+        if !detached || !complete {
+            ExecCounters::add(&self.counters.backlog_unknown, 1);
+        }
+        self.store_drops(source);
+    }
+
+    /// Reads at most `max` records, counting the refused ones.
+    fn drain(
+        &self,
+        ctx: &SensorContext<'_>,
+        source: &mut dyn Source,
+        buf: &mut Vec<u8>,
+        max: usize,
+    ) -> Vec<ExecFacts> {
+        let mut batch = Vec::new();
+        while batch.len() < max && source.next(buf) {
+            ctx.seen(1);
+            match convert(buf) {
+                Ok(facts) => batch.push(facts),
+                Err(Rejected::Malformed(_)) => ExecCounters::add(&self.counters.malformed, 1),
+                Err(Rejected::NoKey) => ExecCounters::add(&self.counters.no_key, 1),
+            }
+        }
+        batch
+    }
+
+    /// Emits `pending`, first removing the enrichment of every record whose
+    /// key is in `later`, or of every record when `uncertain` (more records
+    /// may follow `later`); `false` when the sink is closed.
+    fn emit(
+        &self,
+        ctx: &SensorContext<'_>,
+        pending: &mut Vec<Pending>,
+        later: &[ExecFacts],
+        uncertain: bool,
+    ) -> bool {
+        let keys: Vec<ProcessKey> = later.iter().map(|f| f.key).collect();
+        self.counters.superseded(supersede(pending, &keys));
+        if uncertain {
+            self.counters.busy(strip(pending));
+        }
+        let clock = Clock::now();
+        let mut open = true;
+        for p in pending.drain(..) {
+            let wall = clock.wall(p.facts.boot_ns);
+            open &= ctx.emit(apply(p.facts, p.enrichment).into_event(wall));
+        }
+        open
+    }
+
+    /// Enriches a drained batch from `/proc` when `allowed` (the drain
+    /// emptied the ring), except records whose key comes again later in the
+    /// batch; at most one batch of reads per pass.
+    fn enrich(&self, batch: Vec<ExecFacts>, allowed: bool) -> Vec<Pending> {
+        let keys: Vec<ProcessKey> = batch.iter().map(|f| f.key).collect();
+        let mut out = Vec::with_capacity(batch.len());
+        for (i, facts) in batch.into_iter().enumerate() {
+            let later = keys.get(i + 1..).unwrap_or_default();
+            let enrichment = if !allowed {
+                self.counters.busy(1);
+                None
+            } else if later.contains(&facts.key) {
+                self.counters.superseded(1);
+                None
+            } else {
+                match enrich(&self.proc_root, facts.key, facts.snapshot.exe_id) {
+                    Ok(found) => {
+                        ExecCounters::add(&self.counters.enriched, 1);
+                        Some(found)
+                    }
+                    Err(why) => {
+                        self.counters.not_enriched(why);
+                        None
+                    }
+                }
+            };
+            out.push(Pending { facts, enrichment });
+        }
+        out
+    }
+
+    /// Copies the program's drop counters; a failed read keeps the last
+    /// values.
+    fn store_drops(&self, source: &dyn Source) {
+        if let Some([ring, assembly]) = source.drops() {
+            self.counters.ring_lost.store(ring, Ordering::Relaxed);
+            self.counters
+                .assembly_lost
+                .store(assembly, Ordering::Relaxed);
         }
     }
 }
@@ -296,10 +476,18 @@ fn supersede(pending: &mut [Pending], later: &[ProcessKey]) -> u64 {
     n
 }
 
+/// Drops every pending enrichment; returns how many there were.
+fn strip(pending: &mut [Pending]) -> u64 {
+    let mut n = 0;
+    for p in pending {
+        n += u64::from(p.enrichment.take().is_some());
+    }
+    n
+}
+
 fn apply(mut facts: ExecFacts, enrichment: Option<Enrichment>) -> ExecFacts {
     if let Some(found) = enrichment {
         facts.snapshot.exe = Some(found.exe);
-        facts.exec.cwd = found.cwd;
     }
     facts
 }
@@ -310,16 +498,19 @@ fn failed(reason: &str) -> SensorError {
 
 /// One reading of the boot and wall clocks.
 struct Clock {
-    /// `CLOCK_BOOTTIME` from `/proc/uptime`, if readable.
+    /// `CLOCK_BOOTTIME`, the clock of the records.
     boot_ns: Option<u64>,
     wall_ns: u64,
 }
 
 impl Clock {
-    fn now(proc_root: &Path) -> Self {
-        let boot_ns = read_bounded(&proc_root.join("uptime"), 64)
+    fn now() -> Self {
+        let boot = clock_gettime(ClockId::Boottime);
+        let boot_ns = u64::try_from(boot.tv_sec)
             .ok()
-            .and_then(|(bytes, _)| parse_uptime(&bytes));
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .zip(u64::try_from(boot.tv_nsec).ok())
+            .and_then(|(s, n)| s.checked_add(n));
         let wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -329,7 +520,7 @@ impl Clock {
     }
 
     /// The wall time of `event_boot_ns`. Without a boot clock reading,
-    /// the wall reading itself (at most one pass late).
+    /// the wall reading itself.
     fn wall(&self, event_boot_ns: u64) -> WallTime {
         let wall = self.boot_ns.map_or(self.wall_ns, |boot| {
             wall_ns(event_boot_ns, boot, self.wall_ns)
@@ -338,35 +529,228 @@ impl Clock {
     }
 }
 
-/// `CLOCK_BOOTTIME` in nanoseconds from the first field of `/proc/uptime`
-/// (`<seconds>.<hundredths>`).
-///
-/// shortcut: 10 ms resolution, enough for the display time it serves; a
-/// `clock_gettime(CLOCK_BOOTTIME)` dependency would give nanoseconds.
-fn parse_uptime(text: &[u8]) -> Option<u64> {
-    let first = text.split(|&b| b == b' ').next()?;
-    let text = std::str::from_utf8(first).ok()?;
-    let (secs, frac) = text.split_once('.')?;
-    if frac.len() != 2 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let secs: u64 = secs.parse().ok()?;
-    let centis: u64 = frac.parse().ok()?;
-    secs.checked_mul(1_000_000_000)?
-        .checked_add(centis * 10_000_000)
-}
-
 #[cfg(test)]
 mod tests {
-    use antimalware_common::{Argv, Exec, FileId, PathText, ProcessSnapshot};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use antimalware_common::{
+        Argv, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError, SensorCounters,
+        SensorEvent, StopSignal,
+    };
+    use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
 
     use super::*;
     use crate::exec::StdioState;
 
-    fn facts(pid: u32) -> ExecFacts {
-        ExecFacts {
-            key: ProcessKey::new(pid, 10),
-            boot_ns: 20,
+    /// A sink that keeps every event.
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<SensorEvent>>);
+
+    impl EventSink for Sink {
+        fn try_send(&self, event: SensorEvent) -> Result<(), SendError> {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
+
+    impl Sink {
+        fn pids(&self) -> Vec<u32> {
+            let events = self.0.lock().unwrap();
+            events
+                .iter()
+                .map(|e| e.proc.as_ref().unwrap().key.pid())
+                .collect()
+        }
+    }
+
+    /// A scripted kernel side: queued records, records that keep coming
+    /// until detached, waits that request stop, drop counters.
+    struct Script<'a> {
+        /// `None` ends one drain: the ring is empty at that moment.
+        records: VecDeque<Option<Vec<u8>>>,
+        endless: bool,
+        detach_ok: bool,
+        detached: bool,
+        stop_on_wait: Option<&'a StopSignal>,
+        waits: Vec<Duration>,
+        emitted_at_wait: Vec<usize>,
+        sink: Option<&'a Sink>,
+    }
+
+    impl<'a> Script<'a> {
+        fn new(records: impl IntoIterator<Item = Vec<u8>>) -> Self {
+            Self {
+                records: records.into_iter().map(Some).collect(),
+                endless: false,
+                detach_ok: true,
+                detached: false,
+                stop_on_wait: None,
+                waits: Vec::new(),
+                emitted_at_wait: Vec::new(),
+                sink: None,
+            }
+        }
+    }
+
+    impl Source for Script<'_> {
+        fn next(&mut self, out: &mut Vec<u8>) -> bool {
+            let record = match self.records.pop_front() {
+                Some(Some(r)) => r,
+                Some(None) => return false,
+                None if self.endless && !self.detached => record(9),
+                None => return false,
+            };
+            *out = record;
+            true
+        }
+
+        fn wait(&mut self, timeout: Duration) {
+            self.waits.push(timeout);
+            self.emitted_at_wait
+                .push(self.sink.map_or(0, |s| s.0.lock().unwrap().len()));
+            if let Some(stop) = self.stop_on_wait {
+                stop.request();
+            }
+        }
+
+        fn detach(&mut self) -> bool {
+            self.detached = self.detach_ok;
+            self.detach_ok
+        }
+
+        fn drops(&self) -> Option<[u64; 2]> {
+            Some([3, 4])
+        }
+    }
+
+    /// A record for `pid` with only a start time: no exe id, so no
+    /// `/proc` read.
+    fn record(pid: u32) -> Vec<u8> {
+        ExecHeader {
+            abi: EXEC_ABI,
+            flags: flags::START,
+            start_boottime_ns: 10_000_000,
+            tgid: pid,
+            ..ExecHeader::default()
+        }
+        .to_bytes()
+        .to_vec()
+    }
+
+    fn sensor() -> ExecSensor {
+        ExecSensor::new(Vec::new()).unwrap()
+    }
+
+    fn run(
+        sensor: &ExecSensor,
+        sink: &Sink,
+        stop: &StopSignal,
+        script: &mut Script<'_>,
+        max: usize,
+    ) -> SensorCounters {
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(sink, &counters, stop);
+        sensor.read(&ctx, script, max);
+        counters
+    }
+
+    #[test]
+    fn an_event_is_emitted_before_the_reader_waits() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let mut script = Script::new([record(1)]);
+        script.stop_on_wait = Some(&stop);
+        script.sink = Some(&sink);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        // The one record was out before the first wait: nothing held back.
+        assert_eq!(script.emitted_at_wait, [1]);
+        assert_eq!(sink.pids(), [1]);
+        assert!(script.waits.iter().all(|w| *w <= STOP_POLL && !w.is_zero()));
+        let c = s.counters.snapshot();
+        assert_eq!(
+            (c.unverifiable, c.backlog_unknown, c.detach_failed),
+            (1, 0, 0)
+        );
+        assert_eq!((c.ring_lost, c.assembly_lost), (3, 4));
+    }
+
+    #[test]
+    fn refused_records_are_counted_apart() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let no_key = ExecHeader {
+            abi: EXEC_ABI,
+            tgid: 2,
+            ..ExecHeader::default()
+        };
+        let mut script = Script::new([vec![1, 2, 3], no_key.to_bytes().to_vec(), record(3)]);
+        script.stop_on_wait = Some(&stop);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        let c = s.counters.snapshot();
+        assert_eq!((c.malformed, c.no_key), (1, 1));
+        let status = counters.status(Ident::new("process").unwrap());
+        assert_eq!((status.seen, status.sent), (3, 1));
+    }
+
+    #[test]
+    fn shutdown_detaches_then_drains_what_is_left() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        stop.request();
+        let mut script = Script::new([record(1), record(2)]);
+        script.endless = true;
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert!(script.detached);
+        assert_eq!(sink.pids(), [1, 2]);
+        assert_eq!(s.counters.snapshot().backlog_unknown, 0);
+    }
+
+    #[test]
+    fn a_failed_detach_or_a_full_drain_leaves_an_unknown_backlog() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        stop.request();
+        let mut script = Script::new([record(1)]);
+        script.endless = true;
+        script.detach_ok = false;
+        run(&s, &sink, &stop, &mut script, 10);
+        // Bounded: at most the shutdown maximum was read.
+        assert_eq!(sink.pids().len(), 10);
+        let c = s.counters.snapshot();
+        assert_eq!((c.detach_failed, c.backlog_unknown), (1, 1));
+    }
+
+    fn pending(pid: u32) -> Pending {
+        Pending {
+            facts: convert(&record(pid)).unwrap(),
+            enrichment: Some(Enrichment {
+                exe: PathText::from("/bin/x"),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_later_exec_of_the_same_key_removes_the_enrichment() {
+        let mut waiting = [pending(1), pending(2)];
+        let later = [
+            ProcessKey::new(2, 10_000_000),
+            ProcessKey::new(3, 10_000_000),
+        ];
+        assert_eq!(supersede(&mut waiting, &later), 1);
+        assert!(waiting[0].enrichment.is_some());
+        assert!(waiting[1].enrichment.is_none());
+        // The same pid with another start is another process.
+        let mut waiting = [pending(1)];
+        assert_eq!(supersede(&mut waiting, &[ProcessKey::new(1, 20)]), 0);
+    }
+
+    #[test]
+    fn enrichment_fills_only_the_exe_path() {
+        let p = pending(1);
+        let out = apply(p.facts.clone(), p.enrichment);
+        assert_eq!(out.snapshot.exe, Some(PathText::from("/bin/x")));
+        assert_eq!(out.exec.cwd, None);
+        assert_eq!(out.key, p.facts.key);
+        let bare = ExecFacts {
+            key: ProcessKey::new(1, 1),
+            boot_ns: 1,
             snapshot: ProcessSnapshot {
                 exe_id: Some(FileId::new(1, 2)),
                 ..ProcessSnapshot::default()
@@ -381,60 +765,99 @@ mod tests {
             },
             stdio_state: StdioState::NotInspected,
             filename: None,
-        }
-    }
-
-    fn pending(pid: u32) -> Pending {
-        Pending {
-            facts: facts(pid),
-            enrichment: Some(Enrichment {
-                exe: PathText::from("/bin/x"),
-                cwd: Some(PathText::from("/")),
-            }),
-        }
-    }
-
-    #[test]
-    fn a_later_exec_of_the_same_key_removes_the_enrichment() {
-        let mut waiting = [pending(1), pending(2)];
-        let later = [ProcessKey::new(2, 10), ProcessKey::new(3, 10)];
-        assert_eq!(supersede(&mut waiting, &later), 1);
-        assert!(waiting[0].enrichment.is_some());
-        assert!(waiting[1].enrichment.is_none());
-        // The same pid with another start is another process.
-        let mut waiting = [pending(1)];
-        assert_eq!(supersede(&mut waiting, &[ProcessKey::new(1, 20)]), 0);
-    }
-
-    #[test]
-    fn enrichment_fills_only_exe_and_cwd() {
-        let p = pending(1);
-        let out = apply(p.facts.clone(), p.enrichment);
-        assert_eq!(out.snapshot.exe, Some(PathText::from("/bin/x")));
-        assert_eq!(out.exec.cwd, Some(PathText::from("/")));
-        assert_eq!(out.key, p.facts.key);
-        let bare = apply(facts(1), None);
+        };
+        let bare = apply(bare, None);
         assert_eq!((bare.snapshot.exe, bare.exec.cwd), (None, None));
     }
 
+    /// A fake proc tree with process 70 (tick 5) running `<root>/bin/tool`,
+    /// and a record for it whose exe id matches, so enrichment succeeds.
+    fn enrichable() -> (crate::procfs::fixture::ProcTree, Vec<u8>) {
+        use std::os::unix::fs::MetadataExt;
+        let tree = crate::procfs::fixture::ProcTree::new();
+        let dir = tree.process(70, 1, 5);
+        let tool = tree.root.join("bin/tool");
+        tree.link(&dir, "exe", &tool);
+        let meta = std::fs::metadata(&tool).unwrap();
+        let (dev, ino) = (meta.dev(), meta.ino());
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
+        let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+        let h = ExecHeader {
+            abi: EXEC_ABI,
+            flags: flags::START | flags::EXE,
+            start_boottime_ns: 50_000_000,
+            tgid: 70,
+            exe_dev: u32::try_from((major << 20) | minor).unwrap(),
+            exe_ino: ino,
+            exe_nlink: 1,
+            ..ExecHeader::default()
+        };
+        (tree, h.to_bytes().to_vec())
+    }
+
+    fn exe_of(sink: &Sink, i: usize) -> Option<PathText> {
+        let events = sink.0.lock().unwrap();
+        events[i].proc.as_ref()?.snapshot.as_ref()?.exe.clone()
+    }
+
     #[test]
-    fn uptime_gives_boot_nanoseconds() {
-        assert_eq!(
-            parse_uptime(b"12345.67 54321.00\n"),
-            Some(12_345_670_000_000)
-        );
-        assert_eq!(parse_uptime(b"0.01 0.00\n"), Some(10_000_000));
-        for bad in [
-            &b""[..],
-            b"12345 1.00",
-            b"1.2 1",
-            b"1.234 1",
-            b"x.00 1",
-            b"-1.00 1",
-        ] {
-            assert_eq!(parse_uptime(bad), None, "{bad:?}");
-        }
-        assert_eq!(parse_uptime(b"18446744073709551615.00 0"), None);
+    fn an_idle_ring_lets_a_record_keep_its_exe_path() {
+        let (tree, rec) = enrichable();
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        let mut s = sensor();
+        s.proc_root = tree.root.clone();
+        let mut script = Script::new([rec]);
+        script.stop_on_wait = Some(&stop);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert!(exe_of(&sink, 0).is_some());
+        assert_eq!(s.counters.snapshot().enriched, 1);
+    }
+
+    #[test]
+    fn a_re_exec_beyond_the_batch_strips_the_path_but_keeps_the_event() {
+        let (tree, rec) = enrichable();
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        let mut s = sensor();
+        s.proc_root = tree.root.clone();
+        // Pass 1 reads the record alone and enriches it; pass 2 finds a
+        // full batch of others, and the same key again only after it.
+        let mut script = Script::new([rec.clone()]);
+        script.records.push_back(None);
+        script
+            .records
+            .extend((0..BATCH).map(|i| Some(record(1000 + u32::try_from(i).unwrap()))));
+        script.records.push_back(Some(rec));
+        script.stop_on_wait = Some(&stop);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        let pids = sink.pids();
+        assert_eq!(pids.first(), Some(&70));
+        assert_eq!(pids.last(), Some(&70));
+        assert_eq!(pids.len(), BATCH + 2);
+        // The first exec keeps its kernel facts, not the path.
+        assert_eq!(exe_of(&sink, 0), None);
+        // The second exec, read when the ring was idle again, keeps it.
+        assert!(exe_of(&sink, BATCH + 1).is_some());
+        let first = sink.0.lock().unwrap()[0].clone();
+        assert_eq!(first.proc.unwrap().key, ProcessKey::new(70, 50_000_000));
+        let c = s.counters.snapshot();
+        assert_eq!(c.enriched, 2);
+        // Pass 1's enrichment, the full batch, none read for the rest.
+        assert_eq!(c.busy, 1 + u64::try_from(BATCH).unwrap(), "{c:?}");
+    }
+
+    #[test]
+    fn stopping_keeps_no_enrichment() {
+        let (tree, rec) = enrichable();
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        let mut s = sensor();
+        s.proc_root = tree.root.clone();
+        stop.request();
+        let mut script = Script::new([rec]);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(sink.pids(), [70]);
+        assert_eq!(exe_of(&sink, 0), None);
+        let c = s.counters.snapshot();
+        assert_eq!((c.enriched, c.busy), (0, 1));
     }
 
     #[test]
@@ -444,15 +867,18 @@ mod tests {
         ExecCounters::add(&c.no_key, 3);
         c.not_enriched(Skipped::Reused);
         c.not_enriched(Skipped::ExeChanged);
+        c.not_enriched(Skipped::VolumeUnverified);
         c.superseded(4);
+        c.busy(5);
         let s = c.snapshot();
+        assert_eq!(s.busy, 5);
         assert_eq!((s.malformed, s.no_key), (2, 3));
         assert_eq!((s.reused, s.exe_changed, s.superseded), (1, 1, 4));
-        assert_eq!((s.gone, s.unverifiable, s.enriched), (0, 0, 0));
+        assert_eq!((s.volume_unverified, s.gone, s.unverifiable), (1, 0, 0));
     }
 
     #[test]
-    fn a_missing_boot_clock_falls_back_to_the_wall_reading() {
+    fn wall_time_is_derived_on_the_boot_clock() {
         let clock = Clock {
             boot_ns: None,
             wall_ns: 1_000,
@@ -463,5 +889,7 @@ mod tests {
             wall_ns: 1_000,
         };
         assert_eq!(clock.wall(100), WallTime::from_unix_nanos(950));
+        // A real reading: the boot clock is readable and nonzero.
+        assert!(Clock::now().boot_ns.is_some_and(|b| b > 0));
     }
 }

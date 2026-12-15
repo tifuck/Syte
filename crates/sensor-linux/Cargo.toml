@@ -12,6 +12,9 @@ antimalware-common.workspace = true
 antimalware-sensor-linux-ebpf.workspace = true
 # Userspace eBPF loader for the exec sensor (P1.3.1).
 aya.workspace = true
+# The exec reader waits on its ring buffer (`poll`) and reads
+# `CLOCK_BOOTTIME` (P1.3.1).
+rustix = { workspace = true, features = ["std", "event", "time"] }
 
 [features]
 # P1.1.1 spike: the exec record check and the VM-only loader example.

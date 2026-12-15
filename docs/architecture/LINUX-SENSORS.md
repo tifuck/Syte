@@ -174,22 +174,38 @@ check stay as they are.
   key has arrived meanwhile.
 - **Reader (`ExecSensor`, `crates/sensor-linux/src/exec/sensor.rs`).**
   Loads the object from bytes the caller supplies (never a path it is
-  given), attaches the tracepoint and drains at most 256 records per pass;
-  an idle pass sleeps 10 ms, so stop is seen within about 10 ms plus one
-  batch. An event is emitted one pass after its record, so a later record
-  for the same key can still remove the `/proc` enrichment. Counters,
+  given) and attaches the tracepoint. It waits on the ring buffer's
+  descriptor (`poll`), at most 100 ms and never past the next drop-counter
+  read, so stop is seen within about 100 ms plus one pass; while records
+  flow it does not sleep. A pass drains at most 256 records. Counters,
   each apart: malformed and no-key records (read, never sent), ring and
   assembly losses (the program's per-CPU counter, read about once a
-  second and at stop), and enrichment kept or skipped by reason. Records
-  left in the ring at stop are lost with the program. Wall time uses
-  `/proc/uptime` (10 ms) for the record's age.
-- **Enrichment (`exec/enrich.rs`).** Exe path and cwd from `/proc/<pid>`,
-  kept only when `stat` read first and last shows the key's start time
-  and the file behind `exe` is the record's exe before and after the
-  links are read. Without an exe id in the record, nothing is read. On
-  btrfs and overlayfs `st_dev` and `s_dev` differ (both anonymous,
-  major 0); those compare by inode number alone, a residual risk until
-  the shared volume encoding (P2.1.1).
+  second and at stop), enrichment kept or skipped by reason, and
+  shutdowns with a backlog that could not be counted. Wall time is the
+  wall clock minus the record's age on `CLOCK_BOOTTIME`.
+- **Shutdown.** The program is detached first, then the ring is drained
+  (at most 32768 records) and every record emitted. A failed detach or a
+  drain that hits the bound leaves a backlog that cannot be counted, and
+  `backlog_unknown` says so.
+- **Enrichment (`exec/enrich.rs`).** Only the exe path, from
+  `/proc/<pid>/exe`, kept only when `stat` read first and last shows the
+  key's start time and the file behind `exe` has the record's device and
+  inode before and after the link is read. Records are enriched only when
+  their drain emptied the ring, and the ring is drained once more before
+  they are emitted: a later record for the same key, or a full drain
+  (more may follow), removes the path; a full batch and the shutdown drain
+  spend no `/proc` reads (`busy`). The event keeps its kernel facts in
+  every case.
+- **Residual limits.** The working directory is not reported: `/proc`
+  shows only the current one, which a process can change right after its
+  exec. On btrfs and overlayfs `stat(2)` reports another device than the
+  superblock's `s_dev` in the record, and inode numbers repeat across
+  subvolumes and layers, so those exes get no path (`volume_unverified`)
+  until the program records the device `stat(2)` shows (a kernel object
+  change). A same-file re-exec whose record is not yet in the ring when
+  the reader checks (the window between the exe switch and the
+  tracepoint) is not caught. A pid reused within the same 10 ms tick
+  (only root can steer pids) passes the start-time check.
 - **File name.** Its `__data_loc` word is read through the tracepoint
   record's BTF type (`trace_event_raw_sched_process_exec`), so the loader
   relocates its offset. A `FILENAME` bit tells a name read (possibly

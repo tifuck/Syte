@@ -70,6 +70,7 @@ dependencies = [
  "antimalware-common",
  "antimalware-sensor-linux-ebpf",
  "aya",
+ "rustix",
 ]
 
 [[package]]

@@ -1,19 +1,32 @@
-//! Process-key-safe enrichment of an exec record from `/proc`: the exe path
-//! and the working directory, which the kernel record cannot carry.
+//! Process-key-safe enrichment of an exec record from `/proc`: the exe path,
+//! which the kernel record cannot carry.
+//!
+//! The working directory is not read: `/proc/<pid>/cwd` shows the
+//! directory at read time, and a process can change it right after its
+//! exec, so it is no evidence of the directory at the exec.
 //!
 //! `/proc/<pid>` names whatever process holds the pid now. A value is kept
 //! only when everything read shows the process of the record:
 //!
 //! - `stat` is read first and last and both show the key's start time (a
 //!   new process on a reused pid has another one);
-//! - the file behind `exe` is the record's exe (its file id) before and
-//!   after the links are read, so an exec of another file in between is
-//!   caught.
+//! - the file behind `exe` is the record's exe (its device and inode)
+//!   before and after the link is read, so an exec of another file in
+//!   between is caught. The inode number alone is never enough: btrfs
+//!   subvolumes and overlayfs layers reuse inode numbers, and there
+//!   `stat(2)` reports another device than the record's superblock one,
+//!   so their exes stay without a path and are counted
+//!   ([`Skipped::VolumeUnverified`]).
 //!
 //! An exec of the same file by the same process keeps both, so the reader
 //! also drops an enrichment when a later record for the same key arrives
 //! (`super::sensor`). Anything else (the process gone, a read refused, no
-//! exe id in the record) leaves both values absent: never guessed.
+//! exe id in the record) leaves the path absent: never guessed. Residual
+//! limits: a same-file re-exec whose record is not yet in the ring when
+//! the reader checks (a window between the exec switching the exe and the
+//! tracepoint) is not caught, so a hard link's other name can show; a pid
+//! reused by a process started in the same 10 ms tick (only root can steer
+//! pids, LINUX-SENSORS.md) passes the start-time check.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -33,9 +46,6 @@ pub struct Enrichment {
     /// The exe link text as the kernel shows it (with ` (deleted)` for an
     /// unlinked file), as in the startup snapshot.
     pub exe: PathText,
-    /// The working directory when it was read; absent when its link was
-    /// not readable.
-    pub cwd: Option<PathText>,
 }
 
 /// Why enrichment kept nothing, for counters.
@@ -49,9 +59,14 @@ pub enum Skipped {
     Reused,
     /// The file behind `exe` is not the record's exe.
     ExeChanged,
+    /// The file behind `exe` has the record's inode number on another
+    /// device number: the same file seen through `stat(2)` on btrfs or
+    /// overlayfs, or another file on another subvolume or layer. Not
+    /// told apart, so not used.
+    VolumeUnverified,
 }
 
-/// Reads the exe path and working directory of the process `key` under
+/// Reads the exe path of the process `key` under
 /// `proc_root` (normally `/proc`), checking that they belong to the
 /// process and exe of the record (`exe_id`).
 pub fn enrich(
@@ -73,8 +88,10 @@ pub fn enrich(
     let same_exe = || -> Result<(), Skipped> {
         let meta = fs::metadata(dir.join("exe")).map_err(|_| Skipped::Gone)?;
         let found = FileId::new(meta.dev(), u128::from(meta.ino()));
-        if same_file(found, exe_id) {
+        if found == exe_id {
             Ok(())
+        } else if found.object() == exe_id.object() {
+            Err(Skipped::VolumeUnverified)
         } else {
             Err(Skipped::ExeChanged)
         }
@@ -82,31 +99,11 @@ pub fn enrich(
     same_process()?;
     same_exe()?;
     let exe = fs::read_link(dir.join("exe")).map_err(|_| Skipped::Gone)?;
-    let cwd = fs::read_link(dir.join("cwd")).ok();
     same_exe()?;
     same_process()?;
-    let text = |p: &Path| PathText::from_bytes(OsStr::as_bytes(p.as_os_str()));
     Ok(Enrichment {
-        exe: text(&exe),
-        cwd: cwd.as_deref().map(text),
+        exe: PathText::from_bytes(OsStr::as_bytes(exe.as_os_str())),
     })
-}
-
-/// Whether the file `/proc` shows (`st_dev` volume) is the record's exe
-/// (superblock `s_dev` volume). The two volumes agree on most filesystems;
-/// btrfs subvolumes and overlayfs give `stat(2)` another anonymous device
-/// (major 0) than the superblock's (LINUX-SENSORS.md, file ids), so two
-/// anonymous devices are compared by inode number alone.
-///
-/// shortcut: two different files with the same inode number on two
-/// anonymous-device filesystems compare equal; a shared volume encoding
-/// (P2.1.1) removes this.
-fn same_file(found: FileId, record: FileId) -> bool {
-    let major = |dev: u64| ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
-    found == record
-        || (found.object() == record.object()
-            && major(found.volume()) == 0
-            && major(record.volume()) == 0)
 }
 
 #[cfg(test)]
@@ -136,10 +133,6 @@ mod tests {
         let found = enrich(&tree.root, KEY, Some(id)).unwrap();
         let tool = tree.root.join("bin/tool");
         assert_eq!(found.exe.as_bytes(), tool.as_os_str().as_bytes());
-        assert_eq!(
-            found.cwd.unwrap().as_bytes(),
-            tree.root.as_os_str().as_bytes()
-        );
     }
 
     #[test]
@@ -166,22 +159,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_cwd_keeps_the_exe() {
-        let (tree, dir, id) = tree();
-        fs::remove_file(dir.join("cwd")).unwrap();
-        let found = enrich(&tree.root, KEY, Some(id)).unwrap();
-        assert_eq!(found.cwd, None);
-    }
-
-    #[test]
-    fn anonymous_devices_compare_by_inode() {
-        use crate::procfs::parse::encode_dev;
-        let anon = |minor: u32, ino: u128| FileId::new(encode_dev(0, minor), ino);
-        let disk = |minor: u32, ino: u128| FileId::new(encode_dev(8, minor), ino);
-        assert!(same_file(anon(40, 7), anon(41, 7)));
-        assert!(!same_file(anon(40, 7), anon(41, 8)));
-        assert!(same_file(disk(1, 7), disk(1, 7)));
-        assert!(!same_file(disk(1, 7), disk(2, 7)));
-        assert!(!same_file(disk(1, 7), anon(1, 7)));
+    fn the_same_inode_on_another_device_is_not_trusted() {
+        let (tree, _dir, id) = tree();
+        let alias = FileId::new(id.volume() + 1, id.object());
+        assert_eq!(
+            enrich(&tree.root, KEY, Some(alias)),
+            Err(Skipped::VolumeUnverified)
+        );
     }
 }
