@@ -252,9 +252,11 @@ cargo build --release --locked -p antimalware-ctl
 The feature can be named plain or package-qualified
 (`--features antimalware-agent/require-exec-sensor`). The agent's
 self dev-dependency that enables `test-hooks` for its integration tests
-is renamed (`agent-test-hooks`) so the qualified form names the package;
-under its own name it captured that form, and a build then enabled
-nothing and shipped without the sensor (found in P1.3.1).
+is renamed (`antimalware_agent`, the library's crate name) so the
+qualified form names the package; under its own name it captured that
+form, and a build then enabled nothing and shipped without the sensor
+(found in P1.3.1). Any other rename breaks `cargo-deny`: cargo metadata
+reports the self dev-dependency under the library's name.
 `sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]` checks the
 guard: no object, half-set variables, a wrong digest, the verified object,
 absent again after a valid build, and `test-hooks`.
