@@ -64,8 +64,11 @@ stay until acknowledged and then until retention (P5.3.3) removes them.
   change (`changed_seq > ?`, oldest first).
 
 Queries: list newest first (`seq` range, `ORDER BY seq DESC`) uses the
-primary key; list changes uses `alerts_by_change`; get, update and
-acknowledge by key use the unique index on `(boot_id, event_id)`.
+primary key; list changes uses `alerts_by_change`, with the
+acknowledgement filter in the same statement before `LIMIT` and the
+reopened state as an `EXISTS` on `action_audit_by_alert` per listed
+row; get, update and acknowledge by key use the unique index on
+`(boot_id, event_id)`.
 
 ## `alert_change_counter`
 
@@ -182,7 +185,8 @@ alert retention.
 - `dry_run` INTEGER: 1 if only simulated.
 - `detail` TEXT: extra facts per action (json); NULL if none.
 - Index `action_audit_by_alert` on `(alert_boot_id, alert_event_id)`:
-  actions taken for one alert, for `ctl alerts show` (P5.1.1).
+  actions taken for one alert, for `ctl alerts show` (P5.1.1): the
+  history newest first by `seq` and the reopened state (P5.1.7).
 
 ## `fim_baseline`
 

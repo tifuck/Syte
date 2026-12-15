@@ -127,6 +127,24 @@ grows with the database size (retention keeps that bounded, P5.3.3).
 - `acknowledge_alert` is idempotent: the first call sets who and when and
   writes one `alert.acknowledge` record to `action_audit`; later calls
   change nothing.
+- `list_alert_change_page(&AlertChangeQuery)` (P5.1.7) is
+  `list_alert_changes` with an acknowledgement filter, applied in SQL
+  before the page limit (`Some(false)` includes reopened alerts). Each
+  `ListedAlert` carries `reopened`. `next` is the cursor to continue
+  from: the last listed position when the page is full, else the last
+  position handed out, never below `after`, so filtered paging skips
+  the alerts left out and misses none that match. `list_alert_changes`
+  is this call without a filter.
+- An alert is reopened when it is unacknowledged and has an
+  `alert.reopen` record: a reopen happens only to an acknowledged alert,
+  and only an acknowledgement ends it. It is read from the whole audit by
+  key, never from a truncated history.
+- `alert_history(key, limit)`: `None` for an unknown alert; else the
+  reopened state and the latest `alert.acknowledge` and `alert.reopen`
+  records of exactly that key, at most `ALERT_AUDIT_MAX` (64), oldest
+  first in audit order (`action_audit.seq`, not wall time), with
+  `truncated` when older ones exist. Other actions on the alert are
+  left out until their tasks add them.
 
 ## Allowlists
 
