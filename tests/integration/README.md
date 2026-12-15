@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -449,6 +449,50 @@ Before and after, `sensor.process.built_in` and `sensor.process.attached`
 must be 1; fork and exit must each show `attached` 0 and `attach_failed` 1.
 This checks both hooks missing together, not a verifier rejection or an
 isolated hook failure. Single-hook failures have reader unit coverage.
+
+### Process lifecycle and exec regression results (2026-12-15)
+
+P1.3.2: same release agent and ctl from 5981057 on both distributions.
+The guests verified the artifact manifests and hashed the embedded
+objects. SHA-256:
+
+- Agent `145cc0301e8b4659dbc81610aac90ee57c9e3fdf6547fe57fcf1a55b08b568d4`,
+  object `c5a94fde1e8314da5cc2f5988d0f3af5b8ffb31f464c017bd7f3b534f090a23b`.
+- Partial agent `086eb6726972c571a12ccd05c643a6c58bdb61109903a2c29f17aae0823cd625`,
+  exec-only object `d1ab906d…6540` (`PARTIAL_SHA` above).
+- ctl `7506f23dc66d910f9d471c5f32470e0019f95fa199c2cea164d4d9466fe44068`,
+  `exec_context` `e420c59793c777b4c1f62d8b811e12183355c322d4bc4cac4ad5777e5ba3f480`,
+  `exec_lifecycle` `deb576f57f31cbb416855e518fb7d6c43df5072401d223c4f0f1567b437eaea1`.
+
+Three x86_64 KVM guests (2 vCPUs, `--check --pin`, signed checksums
+verified); every script and runner exited 0. One 30 s idle sample per
+image after settling, CPU by live-thread schedstat as a share of one
+core, `VmRSS` after the window:
+
+- Fedora 45, `7.2.11-300.fc45`, image
+  `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0`:
+  exec and context at 5981057 (22 s); idle, lifecycle and partial at
+  55180ac (61 s). Idle 6.728 ms (0.0224 %), 1 process tick, 22332 KiB.
+- Rocky 9.9, `5.14.0-741.22.1.el9_9`, image
+  `4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e`:
+  all five at 55180ac (67 s). Idle 7.160 ms (0.0239 %), 0 process
+  ticks, 21180 KiB. The loader warned that weak version `GLIBC_2.39`
+  was missing for `exec_lifecycle`; the helper ran and returned 37.
+
+Both: all three hooks attached with the normal agent. Exec had 0 GAPs;
+non-root, Unix socket and `/dev/fd/3` context checks passed. The ordered
+stream matched the helper and short-lived child keys and wait codes
+(37 and 0), with no worker event or early helper death. Both filtered
+thread counts rose by one guest-wide. With the partial agent both hooks
+reported missing `LIFECYCLE_COUNTS`, health was stored and the marked
+exec arrived. No isolated hook failure, verifier rejection or v1 mismatch
+was exercised in these runs.
+
+Idle activity grew for all three kinds across both sampling intervals.
+No loss showed in the idle or lifecycle samples. Process ticks are 10 ms;
+zero ticks does not mean zero CPU. These are short whole-agent idle
+samples, not incremental hook costs, stress or drop tests (P1.5.1).
+The trace did not test racing final exits or a non-leader dying last.
 
 ## exec-sensor-context.sh
 
