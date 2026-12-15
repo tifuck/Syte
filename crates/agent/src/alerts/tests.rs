@@ -283,6 +283,7 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         forget,
         shared,
         failing: false,
+        feed: None,
     };
     (worker, forgotten)
 }

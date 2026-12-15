@@ -329,7 +329,7 @@ fn status_reports_identity_and_counters() {
 fn control_counter_names_are_valid_unique_and_fit() {
     let fx = Fixture::new();
     let counters = control_counters(&fx.hub, &fx.counters, 0);
-    assert_eq!(counters.len(), 16, "every name is a valid Ident");
+    assert_eq!(counters.len(), 17, "every name is a valid Ident");
     let mut names: Vec<&str> = counters.iter().map(|c| c.name.as_str()).collect();
     names.sort_unstable();
     names.dedup();
