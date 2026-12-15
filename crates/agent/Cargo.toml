@@ -32,6 +32,10 @@ sha2.workspace = true
 # Mock sensor and short control-socket timeouts for the integration tests
 # (src/test_hooks.rs). Inert in release builds; never enabled by packaging.
 test-hooks = []
+# Packaging builds: refuse to build without the verified exec-sensor object
+# (ANTIMALWARE_EXEC_SENSOR_OBJECT and _SHA256) or together with test-hooks
+# (build.rs), so no package ships without the process sensor (P1.3.1).
+require-exec-sensor = []
 
 [dev-dependencies]
 # Enables the test hooks in the binary the integration tests run.

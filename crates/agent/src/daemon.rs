@@ -483,6 +483,7 @@ fn run_pipeline(
     let sensors::Registered {
         sensors,
         counters: sensor_counters,
+        health: sensor_health,
     } = sensors::registered();
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
@@ -512,6 +513,7 @@ fn run_pipeline(
         pipeline.add_counters(source);
     }
     let stats = pipeline.stats();
+    sensor_health.connect(pipeline.stats());
     raise_rule_health(&stats, &reloader.state.rules());
     let status = StatusSource {
         stats: pipeline.stats(),

@@ -17,20 +17,33 @@
 //!
 //! With the object the sensor is always registered; whether it runs shows
 //! in the sensor's state (a run that cannot load or attach, or runs
-//! unprivileged, fails with the reason logged at error level) and in
-//! `sensor.process.attached`. The capability probe (P1.4.3) will choose
+//! unprivileged, fails with the reason logged at error level), in
+//! `sensor.process.attached` and, since the build promises the coverage,
+//! in a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
+//! clean stop raises none; builds without the object, and mock sensors,
+//! never raise it.
+//!
+//! Packaging builds use the `require-exec-sensor` feature: without a
+//! verified object, or together with `test-hooks`, the build fails
+//! (`build.rs`), so a package cannot ship without the process sensor. The capability probe (P1.4.3) will choose
 //! backends and check the initial pid and time namespaces the process
 //! keys depend on (LINUX-SENSORS.md); until then a start inside other
 //! namespaces gives keys that do not match the startup snapshot.
 
 use std::fmt;
-use std::sync::Arc;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use antimalware_common::{Counter, Ident, Sensor};
+use antimalware_common::{Counter, EventKind, Ident, Sensor, SensorContext, SensorError};
+use antimalware_engine::alert::AgentAlert;
 use antimalware_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor};
 
-use crate::pipeline::CounterSource;
+use crate::pipeline::{CounterSource, PipelineStats};
 use crate::test_hooks;
+
+#[cfg(all(feature = "require-exec-sensor", not(exec_sensor_object)))]
+compile_error!("feature require-exec-sensor needs the verified exec-sensor object (build.rs)");
 
 /// The embedded exec program and its SHA-256, when the build had one.
 #[cfg(exec_sensor_object)]
@@ -49,6 +62,79 @@ pub struct Registered {
     pub sensors: Vec<Box<dyn Sensor>>,
     /// Added to the pipeline's counters.
     pub counters: Vec<Arc<dyn CounterSource>>,
+    /// Carries promised sensors' failures to the health flags; connect it
+    /// once the pipeline runs ([`HealthRelay::connect`]).
+    pub health: Arc<HealthRelay>,
+}
+
+/// Raises `agent:sensor-failed` when a promised sensor fails. A failure
+/// before [`connect`](Self::connect) is kept and raised on connect.
+/// Raising sets a flag and wakes the consumer once
+/// (`PipelineStats::raise_health`): bounded, never blocks on the store,
+/// and the alert path never calls back into a sensor.
+#[derive(Default)]
+pub struct HealthRelay {
+    stats: Mutex<Option<PipelineStats>>,
+    pending: AtomicBool,
+}
+
+impl fmt::Debug for HealthRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HealthRelay")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl HealthRelay {
+    /// Starts delivering to `stats`; raises a failure seen before.
+    pub fn connect(&self, stats: PipelineStats) {
+        let mut slot = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pending.swap(false, Ordering::AcqRel) {
+            stats.raise_health(AgentAlert::SensorFailed);
+        }
+        *slot = Some(stats);
+    }
+
+    fn sensor_failed(&self) {
+        let slot = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.as_ref() {
+            Some(stats) => stats.raise_health(AgentAlert::SensorFailed),
+            None => self.pending.store(true, Ordering::Release),
+        }
+    }
+}
+
+/// A sensor whose coverage the build promises: its failure (an error or a
+/// panic, not a clean stop) goes to the [`HealthRelay`]. The panic still
+/// reaches the runner, which records it as before.
+struct Promised {
+    inner: Box<dyn Sensor>,
+    health: Arc<HealthRelay>,
+}
+
+impl Sensor for Promised {
+    fn name(&self) -> &Ident {
+        self.inner.name()
+    }
+
+    fn kinds(&self) -> &[EventKind] {
+        self.inner.kinds()
+    }
+
+    fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        match panic::catch_unwind(AssertUnwindSafe(|| self.inner.run(ctx))) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.health.sensor_failed();
+                Err(e)
+            }
+            Err(payload) => {
+                self.health.sensor_failed();
+                panic::resume_unwind(payload)
+            }
+        }
+    }
 }
 
 /// The sensors of this build: the test hooks' in test-hook builds, else
@@ -59,6 +145,7 @@ pub fn registered() -> Registered {
         return Registered {
             sensors: mock,
             counters: Vec::new(),
+            health: Arc::default(),
         };
     }
     register(EXEC_OBJECT)
@@ -74,22 +161,31 @@ fn register(object: Option<(&[u8], &str)>) -> Registered {
         return Registered {
             sensors: Vec::new(),
             counters: vec![Arc::new(ProcessCounters(None))],
+            health: Arc::default(),
         };
     };
+    let health = Arc::<HealthRelay>::default();
     match ExecSensor::new(bytes.to_vec()) {
         Ok(sensor) => {
             log::info!("process sensor: exec-sensor object sha256 {digest}");
             let counters = sensor.counters();
             Registered {
-                sensors: vec![Box::new(sensor)],
+                sensors: vec![Box::new(Promised {
+                    inner: Box::new(sensor),
+                    health: Arc::clone(&health),
+                })],
                 counters: vec![Arc::new(ProcessCounters(Some(counters)))],
+                health,
             }
         }
         Err(e) => {
+            // The build promised the sensor: its absence is a failure.
             log::error!("process sensor not registered: {e}");
+            health.sensor_failed();
             Registered {
                 sensors: Vec::new(),
                 counters: vec![Arc::new(ProcessCounters(None))],
+                health,
             }
         }
     }
@@ -169,6 +265,59 @@ mod tests {
         out.into_iter()
             .map(|c| (c.name.as_str().to_owned(), c.value))
             .collect()
+    }
+
+    /// A sensor that ends as told.
+    struct Ends(Ident, fn() -> Result<(), SensorError>);
+
+    impl Sensor for Ends {
+        fn name(&self) -> &Ident {
+            &self.0
+        }
+
+        fn kinds(&self) -> &[EventKind] {
+            &[EventKind::ProcessExec]
+        }
+
+        fn run(&mut self, _ctx: SensorContext<'_>) -> Result<(), SensorError> {
+            (self.1)()
+        }
+    }
+
+    /// Runs `end` wrapped as a promised sensor; whether the relay has a
+    /// failure pending (nothing connected).
+    fn promised_fails(end: fn() -> Result<(), SensorError>) -> bool {
+        use antimalware_common::{EventSink, SendError, SensorCounters, SensorEvent, StopSignal};
+        struct Null;
+        impl EventSink for Null {
+            fn try_send(&self, _event: SensorEvent) -> Result<(), SendError> {
+                Ok(())
+            }
+        }
+        let health = Arc::<HealthRelay>::default();
+        let mut sensor = Promised {
+            inner: Box::new(Ends(Ident::new("process").unwrap(), end)),
+            health: Arc::clone(&health),
+        };
+        let (counters, stop) = (SensorCounters::new(), StopSignal::new());
+        let ctx = SensorContext::new(&Null, &counters, &stop);
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| sensor.run(ctx)));
+        health.pending.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn only_a_failure_of_a_promised_sensor_is_a_health_signal() {
+        assert!(!promised_fails(|| Ok(())), "a clean stop");
+        assert!(promised_fails(|| Err(SensorError::Unavailable(
+            Ident::new("btf").unwrap()
+        ))));
+        assert!(promised_fails(|| panic!("boom")));
+    }
+
+    #[test]
+    fn registration_alone_raises_nothing() {
+        assert!(!register(None).health.pending.load(Ordering::Acquire));
+        assert!(!register(Some((b"\x7fELF", "00"))).health.pending.load(Ordering::Acquire));
     }
 
     #[test]

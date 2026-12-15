@@ -140,7 +140,8 @@ content"; formats: PACKS.md, RULES.md).
   `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
   `rules.pack_refusals` and `rules.last_pack_refused`. A refused pack
   also raises the `agent:pack-refused` health alert (critical), skipped
-  local entries `agent:local-rules-skipped` (P1.6.2).
+  local entries `agent:local-rules-skipped` (P1.6.2); a failed process
+  sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
 
 ## Service integration
 
@@ -216,22 +217,41 @@ timeouts. Release builds and builds without the feature have neither.
 ## Process sensor
 
 `build.rs` embeds the exec-sensor eBPF object when the build names it;
-the agent never loads an eBPF object from a path at runtime:
+the agent never loads an eBPF object from a path at runtime. A wrong
+digest, a non-eBPF file or only one of the two variables fails the
+build.
+
+Development and test builds need neither variable: there is no process
+sensor, startup logs a warning that `process.exec` is not covered and
+`ctl status` shows `sensor.process.built_in` 0. Test-hook builds that
+ask for the mock sensor run only that.
+
+Packaging builds enable `require-exec-sensor`, which fails the build
+without both variables or together with `test-hooks`, so a package
+cannot ship without the sensor. The canonical desktop build, with
+absolute paths (no package yet: P5.3.2, P5.3.5):
 
 ```sh
-sh scripts/ebpf-build.sh exec-sensor        # nightly toolchain, see crates/sensor-linux-ebpf
-ANTIMALWARE_EXEC_SENSOR_OBJECT=<path to exec-sensor> \
-ANTIMALWARE_EXEC_SENSOR_SHA256=<its recorded SHA-256> \
-cargo build --release --locked -p antimalware-agent
+OBJ=/abs/path/to/ebpf-target/bpfel-unknown-none/release/exec-sensor
+SHA=<SHA-256 recorded when the object was built and verified>
+ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
+CARGO_TARGET_DIR=/abs/path/to/host-target \
+    cargo build --release --locked -p antimalware-agent -p antimalware-ctl \
+    --features antimalware-agent/require-exec-sensor
 ```
 
-A wrong digest, a non-eBPF file or only one of the two variables fails
-the build. Without them (ordinary development and test builds) there is
-no process sensor: startup logs a warning that `process.exec` is not
-covered and `ctl status` shows `sensor.process.built_in` 0. With it,
-`sensor.process.attached` is 1 while the program runs; the sensor fails
-(state and error log) without BTF, without root, or when loading or
-attaching fails. Its other counters (`sensor.process.records.*`,
-`lost.*`, `shutdown.*`, `exe.*`) are those of
-`antimalware_sensor_linux::exec::ExecCounters`. Test-hook builds that
-ask for the mock sensor run only that.
+The object comes from `sh scripts/ebpf-build.sh exec-sensor` (nightly
+toolchain, `crates/sensor-linux-ebpf` README); record its SHA-256 there
+and pass the same value here.
+
+With the object, `sensor.process.attached` is 1 while the program runs;
+the sensor fails (state and error log) without BTF, without root, or
+when loading or attaching fails, and the failure (an error or a panic,
+not a clean stop) also raises the `agent:sensor-failed` health alert
+(severity high) through the usual health flags: bounded, once per start,
+stored by the `alerts` thread. Its other counters
+(`sensor.process.records.*`, `lost.*`, `shutdown.*`, `exe.*`) are
+those of `antimalware_sensor_linux::exec::ExecCounters`. All of them
+are in the `pipeline` list of `status`, about 70 counters in all with
+the queue, consumer, control, configuration, rules and alerts ones,
+under the list's limit of 128.

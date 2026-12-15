@@ -1593,6 +1593,7 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
         AgentAlert::QueueLoss => 0,
         AgentAlert::PackRefused => 1,
         AgentAlert::LocalRulesSkipped => 2,
+        AgentAlert::SensorFailed => 3,
     };
     for (i, a) in AgentAlert::ALL.into_iter().enumerate() {
         assert_eq!(index(a), i, "{a:?}");
@@ -1609,6 +1610,8 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
         "agent:local-rules-skipped"
     );
     assert_eq!(AgentAlert::LocalRulesSkipped.severity(), Severity::Low);
+    assert_eq!(AgentAlert::SensorFailed.rule_id(), "agent:sensor-failed");
+    assert_eq!(AgentAlert::SensorFailed.severity(), Severity::High);
 }
 
 #[test]

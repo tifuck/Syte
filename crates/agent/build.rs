@@ -10,6 +10,9 @@
 //! embeds it (cfg `exec_sensor_object`). Neither set: no process sensor in
 //! this build, and the agent says so. One without the other fails. No
 //! digest or path is built into the source.
+//!
+//! With the `require-exec-sensor` feature (packaging builds) neither set
+//! fails too, and so does the `test-hooks` feature.
 
 use std::env;
 use std::fs;
@@ -27,7 +30,14 @@ fn main() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed={OBJECT}");
     println!("cargo:rerun-if-env-changed={DIGEST}");
     println!("cargo:rustc-check-cfg=cfg(exec_sensor_object)");
+    let required = env::var_os("CARGO_FEATURE_REQUIRE_EXEC_SENSOR").is_some();
+    if required && env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some() {
+        return Err("require-exec-sensor cannot be combined with test-hooks".to_owned());
+    }
     let (path, want) = match (env::var_os(OBJECT), env::var(DIGEST)) {
+        (None, Err(_)) if required => {
+            return Err(format!("require-exec-sensor: set {OBJECT} and {DIGEST}"));
+        }
         (None, Err(_)) => return Ok(()),
         (Some(path), Ok(want)) => (PathBuf::from(path), want.trim().to_ascii_lowercase()),
         _ => return Err(format!("set both {OBJECT} and {DIGEST}, or neither")),

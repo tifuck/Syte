@@ -40,8 +40,10 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
 - eBPF programs: built into the agent binary at build time (the exec
   sensor's object, checked against its recorded SHA-256 by
   `crates/agent/build.rs`); the packages install no separate object and
-  the agent reads none from disk. A package built without it has no
-  process sensor and says so at startup.
+  the agent reads none from disk. Package builds enable the agent's
+  `require-exec-sensor` feature, which fails the build without the
+  verified object or with `test-hooks` (`crates/agent` README, "Process
+  sensor").
 - Binary: `/usr/bin/antimalware-agent`, no arguments, so it reads
   `/etc/antimalware/agent.toml` or runs on the defaults when the file is
   missing. `/usr/bin` rather than `/usr/sbin` or `/usr/libexec`: one path
