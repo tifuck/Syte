@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
-    Alert, AlertItem, AlertsGetParams, AlertsListParams, CONFIG_PATH, EndReason, EventKey,
-    EventsTailParams, KindFilter, NAME, PageSize, Request, Response, SCHEMA_VERSION, SkipReason,
-    StatusParams,
+    Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, CONFIG_PATH, EndReason,
+    EventKey, EventsTailParams, KindFilter, NAME, PageSize, Request, Response, SCHEMA_VERSION,
+    SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -103,6 +103,10 @@ commands:
                                   one alert in full: state, evidence, audit
                                   history, cited events; the id is the first
                                   column of alerts list (<boot id>/<event id>)
+  alerts ack <alert id> [--json]
+                                  acknowledge one alert as yourself (root
+                                  only); acknowledging again keeps the first
+                                  acknowledgement; prints the alert's state
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
                                   /etc/antimalware/agent.toml); works with
@@ -152,6 +156,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::EventsTail { kinds, json } => tail(&options, kinds, *json),
         Command::AlertsList { params, json } => alerts_list(&options, params, *json),
         Command::AlertsShow { alert, json } => alerts_show(&options, *alert, *json),
+        Command::AlertsAck { alert, json } => alerts_ack(&options, *alert, *json),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
     match result {
@@ -501,6 +506,64 @@ fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failu
         let alert = alert_of(&item)?;
         output::alert_detail(&item, alert, &events, &unknown).into_bytes()
     };
+    write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
+}
+
+/// `alerts ack`: `alerts.ack`; the answer is the alert, acknowledged.
+fn alerts_ack(options: &Options, key: EventKey, json: bool) -> Result<u8, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::AlertsAck(AlertsAckParams { alert: key }))?;
+    let mut answer = None;
+    loop {
+        let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
+            (raw, Item::Message(line)) => (raw, line),
+            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
+        };
+        match line.response {
+            Response::Alert(item) if answer.is_none() => {
+                if output::key(&item.alert) != key {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!(
+                            "the agent answered with alert {}, not {key}",
+                            output::key(&item.alert)
+                        ),
+                    ));
+                }
+                alert_of(&item)?;
+                let acknowledged = item
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.acknowledged.is_some());
+                if !acknowledged {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        format!("the agent answered with alert {key} not acknowledged"),
+                    ));
+                }
+                answer = Some((raw, item));
+            }
+            Response::End(end) => {
+                answer_ended(&end.reason)?;
+                break;
+            }
+            other => return Err(Failure::unexpected(&other)),
+        }
+    }
+    let (raw, item) = answer.ok_or_else(|| {
+        Failure::new(
+            EXIT_PROTOCOL,
+            "the agent ended its answer without the alert".to_owned(),
+        )
+    })?;
+    let mut text = if json {
+        raw
+    } else {
+        output::acknowledged(&item).into_bytes()
+    };
+    text.push(b'\n');
     write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
 }
 

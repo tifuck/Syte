@@ -68,7 +68,7 @@ What exists (P1.2.1 to P1.2.4):
   must check.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
   (`status`, `events.tail`, `alerts.list`, `alerts.get`,
-  `alerts.tail`), each with its `Role` and `Reply` from one table;
+  `alerts.tail`, `alerts.ack`, the only one of the change role), each with its `Role` and `Reply` from one table;
   `ResponseLine` and `Response` (results, `error` with an `ErrorCode`,
   `subscribed` first on every subscription, stream items, `lost`,
   `end`); `RequestError`, which turns a request line that does not

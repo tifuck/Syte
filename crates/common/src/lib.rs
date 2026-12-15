@@ -137,7 +137,8 @@
 //!
 //! Each request type has a [`Role`] ([`RequestType::role`]); the agent
 //! checks it against the peer credentials of the connection for every
-//! request (P1.4.4) and answers `permission_denied` otherwise.
+//! request (P1.4.4) and answers `permission_denied` otherwise. Every
+//! request is [`Role::Read`] except `alerts.ack` ([`Role::Change`]).
 //!
 //! ## Untrusted input
 //!
@@ -184,11 +185,11 @@ pub use config::{
     RELOAD, Reload, ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, ValueError,
 };
 pub use control::{
-    Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsGetParams,
-    AlertsListParams, AlertsTailParams, AuditAction, Capability, ConnectionError, Counter, Cursor,
-    End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter, LineHead, Lost,
-    PageSize, Reply, Request, RequestError, RequestLine, RequestType, Response, ResponseLine, Role,
-    SensorStatus, SharedBody, Status, StatusParams, Subscribed,
+    Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsAckParams,
+    AlertsGetParams, AlertsListParams, AlertsTailParams, AuditAction, Capability, ConnectionError,
+    Counter, Cursor, End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter,
+    LineHead, Lost, PageSize, Reply, Request, RequestError, RequestLine, RequestType, Response,
+    ResponseLine, Role, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};

@@ -301,11 +301,12 @@ fn alert_requests_get_the_not_yet_available_error() {
             request(1, "alerts.list", r#"{"limit":10}"#),
             request(2, "alerts.get", key),
             request(3, "alerts.tail", "{}"),
+            request(4, "alerts.ack", key),
         ]
         .concat()
         .as_bytes(),
     );
-    for id in 1..=3 {
+    for id in 1..=4 {
         let line = raw.response();
         assert_eq!(line.id.unwrap().get(), id);
         assert_eq!(
@@ -313,7 +314,7 @@ fn alert_requests_get_the_not_yet_available_error() {
             (ErrorCode::Unavailable, ALERTS_UNAVAILABLE.to_owned())
         );
     }
-    raw.send(request(4, "status", "{}").as_bytes());
+    raw.send(request(5, "status", "{}").as_bytes());
     assert!(matches!(raw.response().response, Response::Status(_)));
 }
 

@@ -3,9 +3,8 @@
 Admin CLI. Talks to the local agent over its unix control socket (JSON lines): status, alerts, scan profiles, reports, quarantine, rules, updates, allowlist, mode, resume, unblock, config check, event tail, process tree. Read-only commands for an admin group; changes need root.
 
 Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6),
-`alerts list` and `alerts show` (P5.1.1, checked against fake agents
-only until the agent serves the alert requests; `alerts ack` follows
-with the `alerts.ack` request). Later commands: P5.1.x. See docs/progress/TRACKER.md.
+`alerts list`, `alerts show` and `alerts ack` (P5.1.1, checked against
+fake agents only until the agent serves the alert requests). Later commands: P5.1.x. See docs/progress/TRACKER.md.
 Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 
 ## Usage
@@ -15,6 +14,7 @@ antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
+antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -71,6 +71,14 @@ with the running configuration (the journal lines of the reload do).
   cited event the store did not keep is named as such). The answer is
   read whole before anything is printed. `--json` prints the `alert`
   line and the `event` lines exactly as received.
+- `alerts ack` (root only: the request needs the change role; the
+  admin group gets `permission_denied`, exit 1) acknowledges one alert
+  as the connection's user, whom the agent takes from the peer
+  credentials; the request carries only the alert id. It prints
+  `<id> acknowledged by <user> at <time>`; acknowledging again succeeds
+  and shows the first acknowledgement. The answer must be that alert,
+  acknowledged, and nothing else (no cited events), else exit 5.
+  `--json` prints the `alert` line as received.
 - Alert answers wait 10 s per line, as `status`. An `end` other than
   `complete` (the agent shutting down) means the answer is incomplete:
   exit 7. Lines that do not belong to the answer (a second alert, an

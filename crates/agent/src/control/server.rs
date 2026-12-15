@@ -491,7 +491,10 @@ impl Client {
                 self.lines_pending = false;
                 self.partial_since = None;
             }
-            Request::AlertsList(_) | Request::AlertsGet(_) | Request::AlertsTail(_) => {
+            Request::AlertsList(_)
+            | Request::AlertsGet(_)
+            | Request::AlertsTail(_)
+            | Request::AlertsAck(_) => {
                 bump(&ctx.counters.unavailable);
                 self.respond(
                     &error_line(line.id, ErrorCode::Unavailable, ALERTS_UNAVAILABLE),

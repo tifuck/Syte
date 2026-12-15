@@ -548,3 +548,24 @@ fn alert_history_is_shown_latest_window_in_audit_order() {
         assert!(!detail.contains("cut at its limit"), "{stored}");
     }
 }
+
+#[test]
+fn acknowledgements_name_the_operator_escaped() {
+    let state = AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(WALL),
+            by: User {
+                id: Some("1000".parse().unwrap()),
+                name: Some(NameText::from("eve\u{1b}[2J")),
+            },
+        }),
+        ..AlertState::default()
+    };
+    let (item, _) = sample_alert(Some(state));
+    let line = super::acknowledged(&item);
+    assert_eq!(
+        line,
+        format!("{BOOT}/7 acknowledged by eve\\x1b[2J (uid 1000) at {T}")
+    );
+    assert!(!line.chars().any(is_unsafe), "{line}");
+}

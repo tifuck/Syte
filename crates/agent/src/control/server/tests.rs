@@ -157,10 +157,34 @@ fn every_request_is_checked_against_the_role() {
     serve_input(&mut c, &w, &fx, request(11, "status", "{}").as_bytes());
     let line = read_line(&mut r);
     assert!(matches!(line.response, Response::Status(_)), "{line:?}");
-    // Every request type today is read-only; a change request (P5.1.x)
-    // would be denied to the admin group by the same check.
-    assert!(RequestType::ALL.iter().all(|t| t.role() == Role::Read));
+    // Every request type is read-only except acknowledging an alert,
+    // which the admin group is denied by the same check. No wildcard: a
+    // new request type must choose its role here.
+    for ty in RequestType::ALL {
+        let role = match ty {
+            RequestType::Status
+            | RequestType::EventsTail
+            | RequestType::AlertsList
+            | RequestType::AlertsGet
+            | RequestType::AlertsTail => Role::Read,
+            RequestType::AlertsAck => Role::Change,
+        };
+        assert_eq!(ty.role(), role, "{}", ty.as_str());
+    }
     assert!(!Access::ReadOnly.allows(Role::Change));
+    let key = r#"{"alert":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"1"}}"#;
+    serve_input(&mut c, &w, &fx, request(12, "alerts.ack", key).as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(12)));
+    let Response::Error(body) = &line.response else {
+        panic!("{line:?}");
+    };
+    assert_eq!(body.code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        body.message.as_str(),
+        Some("permission denied: `alerts.ack` needs root (uid 0)")
+    );
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -256,11 +280,14 @@ fn alert_requests_are_not_available_yet() {
         request(1, "alerts.list", "{}"),
         request(2, "alerts.get", key),
         request(3, "alerts.tail", "{}"),
-        request(4, "status", "{}"),
+        request(4, "alerts.ack", key),
+        request(5, "status", "{}"),
     ]
     .concat();
     serve_input(&mut c, &w, &fx, input.as_bytes());
-    for id in 1..=3 {
+    // Root's acknowledgement passes the role check and is not served
+    // until the alert store is wired in (P1.6.2): no fallback.
+    for id in 1..=4 {
         let line = read_line(&mut r);
         assert_eq!(line.id, Some(RequestId::new(id)));
         let Response::Error(body) = &line.response else {
@@ -270,7 +297,7 @@ fn alert_requests_are_not_available_yet() {
         assert_eq!(body.message.as_str(), Some(ALERTS_UNAVAILABLE));
     }
     assert!(matches!(read_line(&mut r).response, Response::Status(_)));
-    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 3);
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 4);
 }
 
 #[test]

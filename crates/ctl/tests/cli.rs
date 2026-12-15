@@ -656,6 +656,7 @@ fn usage_and_help() {
         "events tail",
         "alerts list",
         "alerts show",
+        "alerts ack",
         "config check",
         "--socket",
         "  7  ",
@@ -1546,6 +1547,14 @@ fn alerts_requests_have_the_protocol_form() {
                  {{\"boot_id\":\"{BOOT}\",\"event_id\":\"7\"}}}}}}\n"
             ),
         ),
+        (
+            // Only the key: the agent takes the operator from the peer.
+            vec!["alerts", "ack", id.as_str()],
+            format!(
+                "{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.ack\",\"body\":{{\"alert\":\
+                 {{\"boot_id\":\"{BOOT}\",\"event_id\":\"7\"}}}}}}\n"
+            ),
+        ),
     ] {
         let tmp = TempDir::new("request-form");
         let (path, seen) = fake_agent_seeing(&tmp, end_line("complete", None));
@@ -1591,6 +1600,7 @@ fn alerts_against_the_real_agent_until_its_store_is_wired() {
             "c-1",
         ],
         vec!["alerts", "show", id.as_str()],
+        vec!["alerts", "ack", id.as_str()],
     ] {
         let out = ctl(&tmp.socket(), &args);
         let err = text(&out.stderr);
@@ -1602,4 +1612,150 @@ fn alerts_against_the_real_agent_until_its_store_is_wired() {
         assert_eq!(text(&out.stdout), "", "{args:?}");
     }
     drop(agent);
+}
+
+#[test]
+fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
+    let id = format!("{BOOT}/7");
+    let acked_7 = alert_line(alert_item(7, Some(acked())));
+    let end = end_line("complete", None);
+    let reply = format!("{acked_7}{end}");
+
+    let (code, out, err) = against_fake("ack-text", &["alerts", "ack", id.as_str()], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, format!("{id} acknowledged by root (uid 0) at {EPOCH}\n"));
+    assert_eq!(err, "");
+    let (code, out, _) = against_fake(
+        "ack-json",
+        &["alerts", "ack", "--json", id.as_str()],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, acked_7, "the alert line as received");
+
+    // Acknowledging again: the agent keeps the first acknowledgement.
+    let earlier = AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(100),
+            by: User {
+                id: Some("1000".parse().unwrap()),
+                name: Some(NameText::from("eve\u{1b}[2J")),
+            },
+        }),
+        ..AlertState::default()
+    };
+    let again = format!("{}{end}", alert_line(alert_item(7, Some(earlier))));
+    let (code, out, _) = against_fake("ack-again", &["alerts", "ack", id.as_str()], &again);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out,
+        format!("{id} acknowledged by eve\\x1b[2J (uid 1000) at {EPOCH}\n")
+    );
+
+    let open = alert_line(alert_item(7, Some(AlertState::default())));
+    let stateless = alert_line(alert_item(7, None));
+    let other = alert_line(alert_item(8, Some(acked())));
+    for (label, reply, code, message) in [
+        (
+            "denied",
+            error_line(
+                "permission_denied",
+                "permission denied: `alerts.ack` needs root (uid 0)",
+            ),
+            1,
+            "the agent answered permission_denied: permission denied: `alerts.ack` needs root \
+             (uid 0)"
+                .to_owned(),
+        ),
+        (
+            "not-found",
+            error_line("not_found", "no such alert"),
+            1,
+            "the agent answered not_found: no such alert".to_owned(),
+        ),
+        (
+            "unavailable",
+            error_line("unavailable", "alert store not wired"),
+            1,
+            "this agent cannot serve the request: alert store not wired".to_owned(),
+        ),
+        (
+            "busy",
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
+                .to_owned(),
+            10,
+            "the agent is busy, try again later: full".to_owned(),
+        ),
+        (
+            "still-open",
+            format!("{open}{end}"),
+            5,
+            format!("the agent answered with alert {id} not acknowledged"),
+        ),
+        (
+            "no-state",
+            format!("{stateless}{end}"),
+            5,
+            format!("the agent answered with alert {id} not acknowledged"),
+        ),
+        (
+            "other-alert",
+            format!("{other}{end}"),
+            5,
+            format!("the agent answered with alert {BOOT}/8, not {id}"),
+        ),
+        (
+            "two-alerts",
+            format!("{acked_7}{acked_7}{end}"),
+            5,
+            "unexpected `alert` line from the agent".to_owned(),
+        ),
+        (
+            "cited-event",
+            format!("{acked_7}{}{end}", sample_event_line(6)),
+            5,
+            "unexpected `event` line from the agent".to_owned(),
+        ),
+        (
+            "no-alert",
+            end.clone(),
+            5,
+            "the agent ended its answer without the alert".to_owned(),
+        ),
+        (
+            "malformed",
+            format!("{}{end}", acked_7.replace("\"history\":[]", "\"history\":7")),
+            5,
+            "the agent sent a `alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "shutdown",
+            format!("{acked_7}{}", end_line("shutdown", None)),
+            7,
+            "the agent ended the answer early (the agent is shutting down)".to_owned(),
+        ),
+        (
+            "unended",
+            acked_7.clone(),
+            5,
+            "closed the connection without an answer".to_owned(),
+        ),
+    ] {
+        let (got, out, err) =
+            against_fake(&format!("ack-{label}"), &["alerts", "ack", id.as_str()], &reply);
+        assert_eq!(got, Some(code), "{label}: {err}");
+        assert_eq!(out, "", "{label}: nothing printed");
+        assert!(err.contains(&message), "{label}: {err}");
+    }
+
+    // Bad ids never reach the agent.
+    for (args, message) in [
+        (&["alerts", "ack"][..], "`alerts ack` needs an alert id"),
+        (&["alerts", "ack", "7"][..], "invalid alert id `7`"),
+        (&["alerts", "ack", "--by", "root"][..], "unknown option --by"),
+    ] {
+        let out = output(Command::new(CTL).arg("--socket").arg("/nonexistent").args(args));
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(text(&out.stderr).contains(message), "{args:?}");
+    }
 }

@@ -400,6 +400,12 @@ pub fn alert_line(item: &AlertItem, alert: &Alert) -> String {
     )
 }
 
+/// The answer to `alerts ack`: the alert's id and its acknowledgement,
+/// which may be an earlier one (acknowledging is idempotent).
+pub fn acknowledged(item: &AlertItem) -> String {
+    format!("{} {}", key(&item.alert), state_detail(item.state.as_ref()))
+}
+
 fn state_detail(state: Option<&AlertState>) -> String {
     let Some(state) = state else {
         return "unknown: the agent did not report it".to_owned();

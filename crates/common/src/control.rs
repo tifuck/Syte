@@ -239,6 +239,13 @@ requests! {
     /// Answer: `alert` and `lost` lines; after `lost`, list from the last
     /// cursor received to get the alerts dropped.
     AlertsTail(AlertsTailParams) => "alerts.tail", Read, Subscription;
+    /// `alerts.ack`: acknowledge one stored alert as the connection's peer
+    /// (the agent takes the operator from the peer credentials, never from
+    /// the request). Idempotent: an acknowledged alert keeps its first
+    /// acknowledgement. Answer: one `alert` line with the alert's state
+    /// after the request (acknowledged, by whom and when; no cited events,
+    /// empty history), then `end`; `not_found` if no such alert is stored.
+    AlertsAck(AlertsAckParams) => "alerts.ack", Change, Finite;
 }
 
 impl Request {
@@ -372,6 +379,18 @@ impl<'de> Deserialize<'de> for PageSize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertsGetParams {
+    /// The alert's event key.
+    pub alert: EventKey,
+}
+
+/// Parameters of `alerts.ack`.
+///
+/// Wire form: `{"alert":{"boot_id":"<uuid>","event_id":"<decimal>"}}`, as
+/// for `alerts.get`; unknown fields are rejected, so no operator name or
+/// other identity can be passed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsAckParams {
     /// The alert's event key.
     pub alert: EventKey,
 }
@@ -1302,7 +1321,46 @@ mod tests {
                 line(u64::MAX, Request::AlertsTail(AlertsTailParams::default())),
                 r#"{"v":1,"id":"18446744073709551615","type":"alerts.tail","body":{}}"#.to_owned(),
             ),
+            (
+                line(
+                    9,
+                    Request::AlertsAck(AlertsAckParams {
+                        alert: EventKey {
+                            boot_id: BOOT.parse().unwrap(),
+                            event_id: EventId::new(9),
+                        },
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"9","type":"alerts.ack","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}}}}}}"#
+                ),
+            ),
         ]
+    }
+
+    #[test]
+    fn only_acknowledging_needs_the_change_role() {
+        for ty in RequestType::ALL {
+            // No wildcard: a new request type must choose its role here.
+            let (role, reply) = match ty {
+                RequestType::Status => (Role::Read, Reply::One),
+                RequestType::EventsTail | RequestType::AlertsTail => {
+                    (Role::Read, Reply::Subscription)
+                }
+                RequestType::AlertsList | RequestType::AlertsGet => (Role::Read, Reply::Finite),
+                RequestType::AlertsAck => (Role::Change, Reply::Finite),
+            };
+            assert_eq!(ty.role(), role, "{}", ty.as_str());
+            assert_eq!(ty.reply(), reply, "{}", ty.as_str());
+        }
+        // An operator cannot name another identity.
+        let line = format!(
+            r#"{{"v":1,"id":"3","type":"alerts.ack","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}},"by":{{"id":"0"}}}}}}"#
+        );
+        assert_eq!(
+            RequestLine::decode(line.as_bytes()).map_err(|e| e.code()),
+            Err(ErrorCode::InvalidRequest)
+        );
     }
 
     #[test]

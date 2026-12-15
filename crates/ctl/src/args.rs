@@ -42,6 +42,13 @@ pub enum Command {
         /// Print the alert line and the event lines as received.
         json: bool,
     },
+    /// `alerts ack <alert id> [--json]`.
+    AlertsAck {
+        /// The alert's key, given as `<boot id>/<event id>`.
+        alert: EventKey,
+        /// Print the alert line as received.
+        json: bool,
+    },
     /// `config check [--file <path>]`.
     ConfigCheck {
         /// The file; the agent's default path when `None`.
@@ -156,12 +163,19 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
         "alerts" => {
             let sub = args
                 .next()
-                .ok_or("`alerts` needs a subcommand: list, show")?;
+                .ok_or("`alerts` needs a subcommand: list, show, ack")?;
             match text(&sub)? {
                 "list" => parse_alerts_list(args),
-                "show" => parse_alerts_show(args),
+                "show" => {
+                    let (alert, json) = parse_alert_id(args, "alerts show")?;
+                    Ok(Command::AlertsShow { alert, json })
+                }
+                "ack" => {
+                    let (alert, json) = parse_alert_id(args, "alerts ack")?;
+                    Ok(Command::AlertsAck { alert, json })
+                }
                 other => Err(format!(
-                    "unknown subcommand `alerts {}`; known: list, show",
+                    "unknown subcommand `alerts {}`; known: list, show, ack",
                     crate::output::escape(other)
                 )),
             }
@@ -257,13 +271,17 @@ fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
     Ok(Command::AlertsList { params, json })
 }
 
-fn parse_alerts_show(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+/// `alerts show` or `alerts ack` (`command`): one alert id and `--json`.
+fn parse_alert_id(
+    args: &mut impl Iterator<Item = OsString>,
+    command: &str,
+) -> Result<(EventKey, bool), String> {
     let mut alert = None;
     let mut json = false;
     for arg in args {
         match text(&arg)? {
             "--json" => json = true,
-            other if other.starts_with('-') => return Err(unknown("alerts show", other)),
+            other if other.starts_with('-') => return Err(unknown(command, other)),
             other => {
                 if alert.is_some() {
                     return Err(format!(
@@ -275,8 +293,9 @@ fn parse_alerts_show(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
             }
         }
     }
-    let alert = alert.ok_or("`alerts show` needs an alert id: <boot id>/<event id>")?;
-    Ok(Command::AlertsShow { alert, json })
+    let alert = alert
+        .ok_or_else(|| format!("`{command}` needs an alert id: <boot id>/<event id>"))?;
+    Ok((alert, json))
 }
 
 /// Digits only, as `alerts list` prints them: no sign, no spaces.
@@ -428,6 +447,15 @@ mod tests {
                 json: true
             }
         );
+        assert_eq!(
+            parse_str(&["alerts", "ack", shown.as_str(), "--json"])
+                .unwrap()
+                .command,
+            Command::AlertsAck {
+                alert: key,
+                json: true
+            }
+        );
         assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
@@ -464,10 +492,18 @@ mod tests {
                 &["events", "tail", "--kind"][..],
                 "--kind needs an event kind",
             ),
-            (&["alerts"][..], "`alerts` needs a subcommand: list, show"),
+            (&["alerts"][..], "`alerts` needs a subcommand: list, show, ack"),
             (
                 &["alerts", "ack"][..],
-                "unknown subcommand `alerts ack`; known: list, show",
+                "`alerts ack` needs an alert id: <boot id>/<event id>",
+            ),
+            (
+                &["alerts", "ack", "--force", "x"][..],
+                "unknown option --force for `alerts ack`",
+            ),
+            (
+                &["alerts", "frob"][..],
+                "unknown subcommand `alerts frob`; known: list, show, ack",
             ),
             (
                 &["alerts", "list", "--all"][..],
