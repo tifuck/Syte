@@ -225,7 +225,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ### P5.1 CLI
 
-- [ ] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). From P3.2.1: show count, first and last seen, the reopened state and audit history. From P1.2.6: new commands map `unavailable` to exit 1 and `busy` to exit 10. Needs: P1.4.4, P3.2.1.
+- [~] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). From P3.2.1: show count, first and last seen, the reopened state and audit history. From P1.2.6: new commands map `unavailable` to exit 1 and `busy` to exit 10. Needs: P1.4.4, P3.2.1. → [task](tasks/P5.1.1.md)
 - [ ] P5.1.2 `ctl` scan (profiles) and quarantine commands. Needs: P5.1.1, P3.3.4, P4.2.2.
 - [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
