@@ -327,7 +327,7 @@ fn the_control_thread_beats_when_poked() {
         alerts: None,
     };
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
-    let server = ControlServer::start(socket, hub, status, Limits::default(), euid).unwrap();
+    let server = ControlServer::start(socket, hub, None, status, Limits::default(), euid).unwrap();
     let watch = server.watch();
     thread::sleep(Duration::from_millis(50));
     let before = progress_of(&watch, "control");

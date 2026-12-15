@@ -13,6 +13,7 @@ mod support;
 
 use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_common::{
-    Decoded, EventKind, List, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION, Status,
+    Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AlertItem, AlertState, AuditAction,
+    Category, Confidence, Cursor, Decoded, Event, EventId, EventKey, EventKind, EventPayload,
+    Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION,
+    Severity, Status, TitleText, User, WallTime,
 };
 use rustix::process::{Pid, Signal};
 use support::{WAIT, exited_within, finish, join_within, lines_of, next_line, output};
@@ -55,9 +59,14 @@ impl TempDir {
     }
 
     fn config(&self) -> PathBuf {
+        self.config_with("")
+    }
+
+    /// The configuration with `extra` sections after `[control]`.
+    fn config_with(&self, extra: &str) -> PathBuf {
         let path = self.0.join("agent.toml");
         let text = format!(
-            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n",
+            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n{extra}",
             self.0.join("state").display(),
             self.socket().display()
         );
@@ -82,10 +91,14 @@ struct Agent {
 
 impl Agent {
     fn start(tmp: &TempDir, sensor: Option<&str>) -> Self {
+        Self::start_config(&tmp.config(), sensor)
+    }
+
+    fn start_config(config: &Path, sensor: Option<&str>) -> Self {
         let mut command = Command::new(agent_bin());
         command
             .arg("--config")
-            .arg(tmp.config())
+            .arg(config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -234,11 +247,13 @@ fn a_socket_it_cannot_open_names_the_group() {
     let path = tmp.0.join("ctl.sock");
     let _listener = UnixListener::bind(&path).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
-    let out = ctl(&path, &["status"]);
-    assert_eq!(out.status.code(), Some(4));
-    let err = text(&out.stderr);
-    assert!(err.contains("permission denied"), "{err}");
-    assert!(err.contains("admin group"), "{err}");
+    for args in [&["status"][..], &["alerts", "list"][..]] {
+        let out = ctl(&path, args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        let err = text(&out.stderr);
+        assert!(err.contains("permission denied"), "{err}");
+        assert!(err.contains("admin group"), "{err}");
+    }
 }
 
 #[test]
@@ -648,12 +663,16 @@ fn usage_and_help() {
     for needle in [
         "exit codes:",
         "events tail",
+        "alerts list",
+        "alerts show",
+        "alerts ack",
         "config check",
         "--socket",
         "  7  ",
         "  8  ",
         "  9  ",
         "  10 ",
+        "  11 ",
     ] {
         assert!(help.contains(needle), "{needle}");
     }
@@ -967,5 +986,992 @@ fn tail_waits_past_a_missing_or_late_acknowledgement() {
             lines.try_iter().next().is_none(),
             "{label}: one notice only"
         );
+    }
+}
+
+const HOST: &str = "01234567-89ab-cdef-0123-456789abcdef";
+/// `ts_wall` 200 ns, as `ctl` prints it.
+const EPOCH: &str = "1970-01-01T00:00:00.000Z";
+
+/// A stored alert `event_id` citing the event before it, with `state`.
+fn alert_item(event_id: u64, state: Option<AlertState>) -> AlertItem {
+    let alert = Alert {
+        rule_id: NameText::from("LNX-0001"),
+        title: TitleText::from("Shell \u{1b}[2J from web"),
+        category: Category::Behavior,
+        severity: Severity::High,
+        confidence: Confidence::Medium,
+        attack: List::new(),
+        count: NonZeroU32::MIN,
+        evidence: Evidence {
+            events: List::from_items([EventKey {
+                boot_id: BOOT.parse().unwrap(),
+                event_id: EventId::new(event_id - 1),
+            }]),
+            ..Evidence::default()
+        },
+    };
+    AlertItem {
+        cursor: Cursor::new(&format!("c-{event_id}")).unwrap(),
+        alert: Event {
+            event_id: EventId::new(event_id),
+            boot_id: BOOT.parse().unwrap(),
+            host_id: HOST.parse().unwrap(),
+            ts_mono_ns: MonoTime::from_nanos(100),
+            ts_wall: WallTime::from_unix_nanos(200),
+            proc: None,
+            payload: EventPayload::AlertRaise(alert),
+        },
+        state,
+    }
+}
+
+fn acked() -> AlertState {
+    AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(200),
+            by: User {
+                id: Some("0".parse().unwrap()),
+                name: Some(NameText::from("root")),
+            },
+        }),
+        ..AlertState::default()
+    }
+}
+
+/// `item` as the `alert` line of request 1.
+fn alert_line(item: AlertItem) -> String {
+    let line = ResponseLine {
+        id: Some(RequestId::new(1)),
+        response: Response::Alert(Box::new(item)),
+    };
+    String::from_utf8(line.encode().unwrap()).unwrap()
+}
+
+fn end_line(reason: &str, cursor: Option<&str>) -> String {
+    let cursor = cursor.map_or_else(String::new, |c| format!(",\"cursor\":\"{c}\""));
+    format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"end\",\"body\":{{\"reason\":\"{reason}\"{cursor}}}}}\n"
+    )
+}
+
+fn error_line(code: &str, message: &str) -> String {
+    format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"error\",\"body\":{{\"code\":\"{code}\",\"message\":\"{message}\"}}}}\n"
+    )
+}
+
+/// A case of `alerts list`: label, arguments after `alerts`, the reply,
+/// exit code, stdout, text on stderr.
+type ListCase<'a> = (&'a str, Vec<&'a str>, String, i32, String, String);
+
+/// `ctl args` against a fake agent that answers `reply`: the exit code,
+/// stdout and stderr.
+fn against_fake(label: &str, args: &[&str], reply: &str) -> (Option<i32>, String, String) {
+    let tmp = TempDir::new(&format!("fake-{label}"));
+    let path = fake_agent(&tmp, reply, Duration::ZERO);
+    let out = ctl(&path, args);
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+#[test]
+fn alerts_list_prints_pages_and_checks_the_answer() {
+    let open = alert_line(alert_item(7, Some(AlertState::default())));
+    let reopened = AlertState {
+        reopened: true,
+        ..AlertState::default()
+    };
+    let line_7 = format!(
+        "{BOOT}/7 high     open         count=1 first={EPOCH} last={EPOCH} LNX-0001 \
+         Shell \\x1b[2J from web\n"
+    );
+    let not_alert = {
+        let mut item = alert_item(7, None);
+        item.alert = event_line(&sample_event_line(5));
+        alert_line(item)
+    };
+    let end = end_line("complete", Some("c-7"));
+    // A state that does not decode, and fields and line types newer than
+    // this ctl.
+    assert!(open.contains("\"state\":{\"history\":[]}"), "{open}");
+    let bad_state = open.replace("\"history\":[]", "\"history\":[],\"reopened\":\"yes\"");
+    let newer = open.replace("\"history\":[]", "\"history\":[],\"score\":1");
+    let note = "{\"v\":1,\"id\":\"1\",\"type\":\"note\",\"body\":{}}\n";
+    let cases: Vec<ListCase<'_>> =
+        vec![
+        (
+            "text",
+            vec!["list"],
+            format!("{open}{end}"),
+            0,
+            line_7.clone(),
+            String::new(),
+        ),
+        (
+            "json",
+            vec!["list", "--json"],
+            format!("{open}{end}"),
+            0,
+            open.clone(),
+            String::new(),
+        ),
+        (
+            "unknown-state",
+            vec!["list"],
+            format!("{}{end}", alert_line(alert_item(7, None))),
+            0,
+            line_7.replace("open        ", "unknown     "),
+            String::new(),
+        ),
+        (
+            "reopened",
+            vec!["list", "--unacked"],
+            format!("{}{end}", alert_line(alert_item(7, Some(reopened)))),
+            0,
+            line_7.replace("open        ", "reopened    "),
+            String::new(),
+        ),
+        (
+            "acknowledged",
+            vec!["list"],
+            format!("{}{end}", alert_line(alert_item(7, Some(acked())))),
+            0,
+            line_7.replace("open        ", "acknowledged"),
+            String::new(),
+        ),
+        (
+            "empty",
+            vec!["list", "--unacked"],
+            end_line("complete", None),
+            0,
+            "no unacknowledged alerts\n".to_owned(),
+            String::new(),
+        ),
+        (
+            "empty-after",
+            vec!["list", "--since", "c-3"],
+            end_line("complete", Some("c-3")),
+            0,
+            "no alerts after this cursor\n".to_owned(),
+            String::new(),
+        ),
+        (
+            "empty-json",
+            vec!["list", "--json"],
+            end_line("complete", None),
+            0,
+            String::new(),
+            String::new(),
+        ),
+        (
+            "page-full",
+            vec!["list", "--limit", "1", "--unacked"],
+            format!("{open}{}", end_line("complete", Some("c'7$x"))),
+            0,
+            line_7.clone(),
+            "more alerts may follow: alerts list --since 'c'\\''7$x' --limit 1 --unacked"
+                .to_owned(),
+        ),
+        (
+            "over-limit",
+            vec!["list", "--limit", "1"],
+            format!("{open}{open}{end}"),
+            5,
+            line_7.clone(),
+            "the agent sent more than the 1 alerts asked for".to_owned(),
+        ),
+        (
+            "acked-for-unacked",
+            vec!["list", "--unacked"],
+            format!("{}{end}", alert_line(alert_item(7, Some(acked())))),
+            5,
+            String::new(),
+            format!("the agent listed the acknowledged alert {BOOT}/7 for --unacked"),
+        ),
+        (
+            "shutdown",
+            vec!["list"],
+            format!("{open}{}", end_line("shutdown", None)),
+            7,
+            line_7.clone(),
+            "the agent ended the answer early (the agent is shutting down); it is incomplete"
+                .to_owned(),
+        ),
+        (
+            "other-end",
+            vec!["list"],
+            end_line("maintenance", None),
+            7,
+            String::new(),
+            "the agent ended the answer early (maintenance)".to_owned(),
+        ),
+        (
+            "event-line",
+            vec!["list"],
+            sample_event_line(3),
+            5,
+            String::new(),
+            "unexpected `event` line from the agent".to_owned(),
+        ),
+        (
+            "not-an-alert",
+            vec!["list"],
+            format!("{not_alert}{end}"),
+            5,
+            String::new(),
+            "an `alert` line from the agent carries a file.create event".to_owned(),
+        ),
+        (
+            "unended",
+            vec!["list"],
+            open.clone(),
+            5,
+            line_7.clone(),
+            "closed the connection without an answer".to_owned(),
+        ),
+        (
+            "unavailable",
+            vec!["list"],
+            error_line("unavailable", "alert store not wired"),
+            1,
+            String::new(),
+            "this agent cannot serve the request: alert store not wired".to_owned(),
+        ),
+        (
+            "denied",
+            vec!["list"],
+            error_line("permission_denied", "no\\u001b[2J"),
+            1,
+            String::new(),
+            "the agent answered permission_denied: no\\x1b[2J".to_owned(),
+        ),
+        (
+            "invalid",
+            vec!["list", "--unacked"],
+            error_line("invalid_request", "unknown field `acknowledged`"),
+            1,
+            String::new(),
+            "the agent answered invalid_request: unknown field `acknowledged`".to_owned(),
+        ),
+        (
+            "malformed-state",
+            vec!["list"],
+            format!("{open}{bad_state}{end}"),
+            5,
+            line_7.clone(),
+            "the agent sent a `alert` line this ctl cannot read (malformed, or newer than this \
+             ctl); the answer is incomplete"
+                .to_owned(),
+        ),
+        (
+            "malformed-state-json",
+            vec!["list", "--json"],
+            format!("{open}{bad_state}{end}"),
+            5,
+            open.clone(),
+            "the answer is incomplete".to_owned(),
+        ),
+        (
+            "unknown-alert-kind",
+            vec!["list", "--json"],
+            format!("{}{end}", open.replace("alert.raise", "alert.update")),
+            5,
+            String::new(),
+            "`alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "unknown-event-kind",
+            vec!["list"],
+            format!("{}{end}", sample_event_line(3).replace("file.create", "usb.attach")),
+            5,
+            String::new(),
+            "`event` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "newer-fields-and-lines",
+            vec!["list"],
+            format!("{newer}{note}{end}"),
+            0,
+            line_7.clone(),
+            String::new(),
+        ),
+        (
+            "newer-fields-json",
+            vec!["list", "--json"],
+            format!("{newer}{note}{end}"),
+            0,
+            newer.clone(),
+            String::new(),
+        ),
+        (
+            // A read: `busy` with an id is retried later, as ever.
+            "busy-with-id",
+            vec!["list"],
+            error_line("busy", "the alert store did not answer in time; try again"),
+            10,
+            String::new(),
+            "the agent is busy, try again later: the alert store did not answer in time".to_owned(),
+        ),
+        (
+            "busy",
+            vec!["list"],
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
+                .to_owned(),
+            10,
+            String::new(),
+            "the agent is busy, try again later: full".to_owned(),
+        ),
+    ];
+    for (label, args, reply, code, stdout, stderr) in cases {
+        let args: Vec<&str> = ["alerts"].into_iter().chain(args).collect();
+        let (got, out, err) = against_fake(&format!("list-{label}"), &args, &reply);
+        assert_eq!(got, Some(code), "{label}: {err}");
+        assert_eq!(out, stdout, "{label}");
+        assert!(err.contains(&stderr), "{label}: {err}");
+        if stderr.is_empty() {
+            assert_eq!(err, "", "{label}");
+        }
+    }
+}
+
+/// Alert `event_id` at change cursor `cursor` with `count` matches.
+fn changed_alert(event_id: u64, cursor: &str, count: u32) -> String {
+    let mut item = alert_item(event_id, Some(AlertState::default()));
+    item.cursor = Cursor::new(cursor).unwrap();
+    if let EventPayload::AlertRaise(alert) = &mut item.alert.payload {
+        alert.count = NonZeroU32::new(count).unwrap();
+    }
+    alert_line(item)
+}
+
+#[test]
+fn alerts_list_keeps_a_repeated_alert_at_its_later_change() {
+    // Change order: alert 7 stored (c-1), alert 8 stored (c-2), alert 7
+    // repeated twice (c-3). The later line of 7 is its current state; ctl
+    // drops neither line and keeps the agent's order.
+    let first = changed_alert(7, "c-1", 1);
+    let other = changed_alert(8, "c-2", 1);
+    let later = changed_alert(7, "c-3", 3);
+    let reply = format!("{first}{other}{later}{}", end_line("complete", Some("c-3")));
+
+    let (code, out, err) = against_fake("list-changed", &["alerts", "list"], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].starts_with(&format!("{BOOT}/7 ")), "{out}");
+    assert!(lines[0].contains(" count=1 "), "{out}");
+    assert!(lines[1].starts_with(&format!("{BOOT}/8 ")), "{out}");
+    assert!(lines[2].starts_with(&format!("{BOOT}/7 ")), "{out}");
+    assert!(lines[2].contains(" count=3 "), "{out}");
+
+    let (code, out, _) = against_fake("list-changed-json", &["alerts", "list", "--json"], &reply);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out,
+        format!("{first}{other}{later}"),
+        "as received, in order"
+    );
+
+    // A full page ending with the repeat: the next page starts after it.
+    let (code, _, err) = against_fake(
+        "list-changed-full",
+        &["alerts", "list", "--limit", "3"],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert!(err.contains("alerts list --since 'c-3' --limit 3"), "{err}");
+}
+
+#[test]
+fn alerts_show_prints_one_alert_with_its_events() {
+    let id = format!("{BOOT}/7");
+    let alert = alert_line(alert_item(7, Some(acked())));
+    let event = sample_event_line(6);
+    let end = end_line("complete", None);
+
+    let (code, out, err) = against_fake(
+        "show-text",
+        &["alerts", "show", id.as_str()],
+        &format!("{alert}{event}{end}"),
+    );
+    assert_eq!(code, Some(0), "{err}");
+    for needle in [
+        format!("alert           {id}\n"),
+        "title           Shell \\x1b[2J from web\n".to_owned(),
+        format!("state           acknowledged by root (uid 0) at {EPOCH}\n"),
+        "\nhistory\n  (none)\n".to_owned(),
+        format!("\ncited events\n  {EPOCH} file.create pid=1 - path=/tmp/x\n"),
+    ] {
+        assert!(out.contains(&needle), "{needle:?} in\n{out}");
+    }
+
+    let (code, out, _) = against_fake(
+        "show-json",
+        &["alerts", "show", "--json", id.as_str()],
+        &format!("{alert}{event}{end}"),
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("{alert}{event}"), "the lines as received");
+
+    let (code, out, _) = against_fake(
+        "show-missing-event",
+        &["alerts", "show", id.as_str()],
+        &format!("{alert}{end}"),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        out.contains(&format!("\n  {BOOT}/6 (not kept by the store)\n")),
+        "{out}"
+    );
+
+    // A cited event of a kind newer than this ctl is named, and printed
+    // as received with --json; the answer is complete.
+    let newer = event.replace("file.create", "usb.attach");
+    let reply = format!("{alert}{newer}{end}");
+    let (code, out, err) =
+        against_fake("show-newer-kind", &["alerts", "show", id.as_str()], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    let named = format!("\n  {BOOT}/6 (of a kind this ctl does not know; --json prints it)\n");
+    assert!(out.contains(&named), "{out}");
+    let (code, out, _) = against_fake(
+        "show-newer-kind-json",
+        &["alerts", "show", "--json", id.as_str()],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("{alert}{newer}"));
+
+    // A history the store cut to its latest 16 records: shown in audit
+    // order after a marker, printed as received with --json.
+    let records = (1..17)
+        .map(|n| AlertAudit {
+            at: WallTime::from_unix_nanos(1000 - n),
+            action: AuditAction::Reopen,
+            actor: ActorKind::Agent,
+            user: None,
+        })
+        .collect();
+    let state = AlertState {
+        history: AlertHistory::latest(records, true).unwrap(),
+        ..AlertState::default()
+    };
+    let windowed = alert_line(alert_item(7, Some(state)));
+    assert!(windowed.contains(r#""history":{"items":["#), "{windowed}");
+    assert!(windowed.contains(r#"],"truncated":true}"#), "{windowed}");
+    let reply = format!("{windowed}{end}");
+    let (code, out, err) = against_fake("show-history", &["alerts", "show", id.as_str()], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    let first = "\nhistory\n  (earlier records left out)\n  1970-01-01T00:00:00.000Z alert.reopen by agent\n";
+    assert!(out.contains(first), "{out}");
+    assert_eq!(out.matches("alert.reopen by agent").count(), 16, "{out}");
+    let (code, out, _) = against_fake(
+        "show-history-json",
+        &["alerts", "show", "--json", id.as_str()],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, windowed);
+    // 17 records on the wire are refused, not cut to the oldest 16.
+    let full = windowed
+        .replace(
+            r#""history":{"items":["#,
+            r#""history":[{"at":"1","action":"alert.reopen","actor":"agent"},"#,
+        )
+        .replace(r#"],"truncated":true}"#, "]");
+    let oversized = format!("{full}{end}");
+
+    let other = alert_line(alert_item(8, None));
+    let bad_event = event.replace("\"ts_wall\":\"200\"", "\"ts_wall\":\"x\"");
+    let bad_alert = alert.replace("\"history\":[]", "\"history\":7");
+    for (label, reply, code, message) in [
+        (
+            "oversized-history",
+            oversized.clone(),
+            5,
+            "the agent sent a `alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "malformed-event",
+            format!("{alert}{bad_event}{end}"),
+            5,
+            "the agent sent a `event` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "malformed-alert",
+            format!("{bad_alert}{event}{end}"),
+            5,
+            "the agent sent a `alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "newer-kind-first",
+            format!("{}{alert}{end}", event.replace("file.create", "usb.attach")),
+            5,
+            "the agent sent a `event` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "not-found",
+            error_line("not_found", "no such alert"),
+            1,
+            "the agent answered not_found: no such alert".to_owned(),
+        ),
+        (
+            "other-alert",
+            format!("{other}{end}"),
+            5,
+            format!("the agent answered with alert {BOOT}/8, not {id}"),
+        ),
+        (
+            "no-alert",
+            end.clone(),
+            5,
+            "the agent ended its answer without the alert".to_owned(),
+        ),
+        (
+            "event-first",
+            format!("{event}{alert}{end}"),
+            5,
+            "unexpected `event` line from the agent".to_owned(),
+        ),
+        (
+            "two-alerts",
+            format!("{alert}{alert}{end}"),
+            5,
+            "unexpected `alert` line from the agent".to_owned(),
+        ),
+        (
+            "shutdown",
+            format!("{alert}{}", end_line("shutdown", None)),
+            7,
+            "the agent ended the answer early (the agent is shutting down)".to_owned(),
+        ),
+        (
+            "unended",
+            format!("{alert}{event}"),
+            5,
+            "closed the connection without an answer".to_owned(),
+        ),
+    ] {
+        let (got, out, err) = against_fake(
+            &format!("show-{label}"),
+            &["alerts", "show", id.as_str()],
+            &reply,
+        );
+        assert_eq!(got, Some(code), "{label}: {err}");
+        assert_eq!(
+            out, "",
+            "{label}: nothing printed from an incomplete answer"
+        );
+        assert!(err.contains(&message), "{label}: {err}");
+    }
+}
+
+/// A fake agent that hands the request line it read to the test, then
+/// answers `reply`.
+fn fake_agent_seeing(tmp: &TempDir, reply: String) -> (PathBuf, Receiver<String>) {
+    let path = tmp.0.join("fake.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (tx, seen) = mpsc::channel();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let _ = tx.send(request);
+        let mut stream = stream;
+        let _ = stream.write_all(reply.as_bytes());
+    });
+    (path, seen)
+}
+
+#[test]
+fn alerts_requests_have_the_protocol_form() {
+    let id = format!("{BOOT}/7");
+    for (args, request) in [
+        (
+            vec!["alerts", "list"],
+            "{\"v\":1,\"id\":\"1\",\"type\":\"alerts.list\",\"body\":{}}\n".to_owned(),
+        ),
+        (
+            vec![
+                "alerts",
+                "list",
+                "--unacked",
+                "--limit",
+                "20",
+                "--since",
+                "c-41",
+            ],
+            "{\"v\":1,\"id\":\"1\",\"type\":\"alerts.list\",\"body\":{\"since\":\"c-41\",\
+             \"limit\":20,\"acknowledged\":false}}\n"
+                .to_owned(),
+        ),
+        (
+            vec!["alerts", "show", id.as_str()],
+            format!(
+                "{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.get\",\"body\":{{\"alert\":\
+                 {{\"boot_id\":\"{BOOT}\",\"event_id\":\"7\"}}}}}}\n"
+            ),
+        ),
+        (
+            // Only the key: the agent takes the operator from the peer.
+            vec!["alerts", "ack", id.as_str()],
+            format!(
+                "{{\"v\":1,\"id\":\"1\",\"type\":\"alerts.ack\",\"body\":{{\"alert\":\
+                 {{\"boot_id\":\"{BOOT}\",\"event_id\":\"7\"}}}}}}\n"
+            ),
+        ),
+    ] {
+        let tmp = TempDir::new("request-form");
+        let (path, seen) = fake_agent_seeing(&tmp, end_line("complete", None));
+        let out = ctl(&path, &args);
+        assert_eq!(next_line(&seen, "the request line"), request, "{args:?}");
+        assert!(out.status.code().is_some(), "{args:?}");
+    }
+}
+
+#[test]
+fn alerts_list_from_a_silent_agent_times_out() {
+    let tmp = TempDir::new("alerts-silent");
+    let path = fake_agent(&tmp, "", WAIT);
+    let out = output(
+        Command::new(CTL)
+            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "300")
+            .arg("--socket")
+            .arg(&path)
+            .args(["alerts", "list"]),
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("no answer from the agent in time"));
+}
+
+/// `ctl` against the real agent and its store: a health alert (a local
+/// rule file that does not parse) is stored before any alert request;
+/// list, show, acknowledge twice, filters and errors. The alert is found
+/// by its rule id: a missing rule pack may raise another one.
+#[test]
+fn alerts_against_the_real_agent_and_its_store() {
+    let tmp = TempDir::new("alerts-real");
+    let local = tmp.0.join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let bad = local.join("bad.rules.yaml");
+    fs::write(&bad, "format: 1\nid: [\n").unwrap();
+    fs::set_permissions(&bad, Permissions::from_mode(0o644)).unwrap();
+    let rules = format!(
+        "[rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
+        tmp.0.join("pack").display(),
+        local.display()
+    );
+    let agent = Agent::start_config(&tmp.config_with(&rules), Some("tick"));
+    let socket = tmp.socket();
+
+    let deadline = Instant::now() + WAIT;
+    let id = loop {
+        let out = ctl(&socket, &["alerts", "list", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let found = text(&out.stdout).lines().find_map(|line| {
+            let Ok(Decoded::Message(ResponseLine {
+                response: Response::Alert(item),
+                ..
+            })) = ResponseLine::decode(line.as_bytes())
+            else {
+                panic!("not an alert line: {line}");
+            };
+            let rule = item.alert.alert()?.rule_id.as_bytes().to_vec();
+            (rule == b"agent:local-rules-skipped").then(|| item.alert.key().to_string())
+        });
+        if let Some(id) = found {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "no health alert within {WAIT:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let out = ctl(&socket, &["alerts", "show", id.as_str()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("rule            agent:local-rules-skipped\n"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("state           open: not acknowledged\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("\nhistory\n  (none)\n"), "{shown}");
+
+    let first = ctl(&socket, &["alerts", "ack", id.as_str()]);
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    let acked = text(&first.stdout);
+    assert!(
+        acked.starts_with(&format!("{id} acknowledged by ")),
+        "{acked}"
+    );
+    let again = ctl(&socket, &["alerts", "ack", id.as_str()]);
+    assert_eq!(again.status.code(), Some(0));
+    assert_eq!(
+        text(&again.stdout),
+        acked,
+        "the first acknowledgement stays"
+    );
+
+    let out = ctl(&socket, &["alerts", "show", id.as_str()]);
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("state           acknowledged by "),
+        "{shown}"
+    );
+    assert_eq!(
+        shown.matches("alert.acknowledge by operator").count(),
+        1,
+        "{shown}"
+    );
+    let open = text(&ctl(&socket, &["alerts", "list", "--unacked"]).stdout);
+    assert!(!open.contains(&id), "{open}");
+    let all = text(&ctl(&socket, &["alerts", "list"]).stdout);
+    let line = all
+        .lines()
+        .find(|l| l.starts_with(&id))
+        .unwrap_or_else(|| panic!("{all}"));
+    assert!(line.contains(" acknowledged "), "{line}");
+
+    let missing = format!("{BOOT}/7");
+    for args in [
+        vec!["alerts", "show", missing.as_str()],
+        vec!["alerts", "ack", missing.as_str()],
+    ] {
+        let out = ctl(&socket, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(text(&out.stderr).contains("not_found"), "{args:?}");
+    }
+    let out = ctl(&socket, &["alerts", "list", "--since", "x1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("invalid_request"));
+    drop(agent);
+}
+
+/// Without a usable store (a directory where the database file must be)
+/// the real agent answers `unavailable`, which `ctl` reports with exit 1;
+/// nothing is acknowledged.
+#[test]
+fn alerts_against_the_real_agent_without_a_store() {
+    let tmp = TempDir::new("alerts-nostore");
+    let state = tmp.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(state.join("store.db")).unwrap();
+    let agent = Agent::start(&tmp, Some("tick"));
+    let id = format!("{BOOT}/7");
+    for args in [
+        vec!["alerts", "list"],
+        vec![
+            "alerts",
+            "list",
+            "--unacked",
+            "--limit",
+            "5",
+            "--since",
+            "c1",
+        ],
+        vec!["alerts", "show", id.as_str()],
+        vec!["alerts", "ack", id.as_str()],
+    ] {
+        let out = ctl(&tmp.socket(), &args);
+        let err = text(&out.stderr);
+        // An acknowledgement's `unavailable` cannot tell "no store" from
+        // "stopped after taking it": outcome unknown, exit 11.
+        let code = if args[1] == "ack" { 11 } else { 1 };
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+        assert!(
+            err.contains("this agent cannot serve the request"),
+            "{args:?}: {err}"
+        );
+        assert_eq!(text(&out.stdout), "", "{args:?}");
+    }
+    drop(agent);
+}
+
+#[test]
+fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
+    let id = format!("{BOOT}/7");
+    let acked_7 = alert_line(alert_item(7, Some(acked())));
+    let end = end_line("complete", None);
+    let reply = format!("{acked_7}{end}");
+
+    let (code, out, err) = against_fake("ack-text", &["alerts", "ack", id.as_str()], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        format!("{id} acknowledged by root (uid 0) at {EPOCH}\n")
+    );
+    assert_eq!(err, "");
+    let (code, out, _) = against_fake(
+        "ack-json",
+        &["alerts", "ack", "--json", id.as_str()],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, acked_7, "the alert line as received");
+
+    // Acknowledging again: the agent keeps the first acknowledgement.
+    let earlier = AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(100),
+            by: User {
+                id: Some("1000".parse().unwrap()),
+                name: Some(NameText::from("eve\u{1b}[2J")),
+            },
+        }),
+        ..AlertState::default()
+    };
+    let again = format!("{}{end}", alert_line(alert_item(7, Some(earlier))));
+    let (code, out, _) = against_fake("ack-again", &["alerts", "ack", id.as_str()], &again);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out,
+        format!("{id} acknowledged by eve\\x1b[2J (uid 1000) at {EPOCH}\n")
+    );
+
+    let open = alert_line(alert_item(7, Some(AlertState::default())));
+    let stateless = alert_line(alert_item(7, None));
+    let other = alert_line(alert_item(8, Some(acked())));
+    for (label, reply, code, message) in [
+        (
+            "denied",
+            error_line(
+                "permission_denied",
+                "permission denied: `alerts.ack` needs root (uid 0)",
+            ),
+            1,
+            "the agent answered permission_denied: permission denied: `alerts.ack` needs root \
+             (uid 0)"
+                .to_owned(),
+        ),
+        (
+            "not-found",
+            error_line("not_found", "no such alert"),
+            1,
+            "the agent answered not_found: no such alert".to_owned(),
+        ),
+        (
+            "unavailable",
+            error_line("unavailable", "alert store not wired"),
+            11,
+            "this agent cannot serve the request: alert store not wired".to_owned(),
+        ),
+        (
+            // A connection error: the agent served no request.
+            "busy-at-connect",
+            "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
+                .to_owned(),
+            10,
+            "the agent is busy, try again later: full".to_owned(),
+        ),
+        (
+            // With the request's id: perhaps after the store got it.
+            "busy-with-id",
+            error_line("busy", "the alert store did not answer in time"),
+            11,
+            "the agent is busy: the alert store did not answer in time".to_owned(),
+        ),
+        (
+            "still-open",
+            format!("{open}{end}"),
+            11,
+            format!("the agent answered with alert {id} not acknowledged"),
+        ),
+        (
+            "no-state",
+            format!("{stateless}{end}"),
+            11,
+            format!("the agent answered with alert {id} not acknowledged"),
+        ),
+        (
+            "other-alert",
+            format!("{other}{end}"),
+            11,
+            format!("the agent answered with alert {BOOT}/8, not {id}"),
+        ),
+        (
+            "two-alerts",
+            format!("{acked_7}{acked_7}{end}"),
+            11,
+            "unexpected `alert` line from the agent".to_owned(),
+        ),
+        (
+            "cited-event",
+            format!("{acked_7}{}{end}", sample_event_line(6)),
+            11,
+            "unexpected `event` line from the agent".to_owned(),
+        ),
+        (
+            "no-alert",
+            end.clone(),
+            11,
+            "the agent ended its answer without the alert".to_owned(),
+        ),
+        (
+            "malformed",
+            format!(
+                "{}{end}",
+                acked_7.replace("\"history\":[]", "\"history\":7")
+            ),
+            11,
+            "the agent sent a `alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "shutdown",
+            format!("{acked_7}{}", end_line("shutdown", None)),
+            11,
+            "the agent ended the answer early (the agent is shutting down)".to_owned(),
+        ),
+        (
+            "unended",
+            acked_7.clone(),
+            11,
+            "closed the connection without an answer".to_owned(),
+        ),
+    ] {
+        let (got, out, err) = against_fake(
+            &format!("ack-{label}"),
+            &["alerts", "ack", id.as_str()],
+            &reply,
+        );
+        assert_eq!(got, Some(code), "{label}: {err}");
+        assert_eq!(out, "", "{label}: nothing printed");
+        assert!(err.contains(&message), "{label}: {err}");
+        // Unless the agent said it did not act, the outcome is unknown:
+        // exit 11, no advice to try again, look at the alert first.
+        let refused = matches!(label, "denied" | "not-found" | "busy-at-connect");
+        assert_eq!(code == 11, !refused, "{label}");
+        let hint =
+            format!("run `antimalware-ctl alerts show {id}` and review its state and history");
+        assert_eq!(err.contains(&hint), !refused, "{label}: {err}");
+        if !refused {
+            assert!(!err.contains("try again"), "{label}: {err}");
+            assert!(
+                err.contains("do not acknowledge it again automatically"),
+                "{label}: {err}"
+            );
+        }
+    }
+
+    // Bad ids never reach the agent.
+    for (args, message) in [
+        (&["alerts", "ack"][..], "`alerts ack` needs an alert id"),
+        (&["alerts", "ack", "7"][..], "invalid alert id `7`"),
+        (
+            &["alerts", "ack", "--by", "root"][..],
+            "unknown option --by",
+        ),
+    ] {
+        let out = output(
+            Command::new(CTL)
+                .arg("--socket")
+                .arg("/nonexistent")
+                .args(args),
+        );
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(text(&out.stderr).contains(message), "{args:?}");
     }
 }

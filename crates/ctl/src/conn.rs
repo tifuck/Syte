@@ -9,7 +9,7 @@ use std::time::Duration;
 use antimalware_common::limits::LINE_MAX_BYTES;
 use antimalware_common::{
     Decoded, ErrorBody, ErrorCode, LineError, LineSplitter, Request, RequestId, RequestLine,
-    Response, ResponseLine, SCHEMA_VERSION,
+    Response, ResponseLine, SCHEMA_VERSION, SkipReason,
 };
 
 use crate::output::escape;
@@ -29,11 +29,25 @@ pub struct Failure {
     pub code: u8,
     /// The message, already escaped.
     pub message: String,
+    /// The agent's error code, when the failure is an `error` line.
+    pub agent: Option<ErrorCode>,
+    /// The `error` line had no id: a connection error, after which the
+    /// agent served no further request (crate docs of the protocol).
+    pub connection_error: bool,
 }
+
+/// How a `busy` answer starts, for every command but `alerts ack`
+/// (`main.rs`, `ack_outcome_unknown`).
+pub const BUSY_PREFIX: &str = "the agent is busy, try again later: ";
 
 impl Failure {
     pub fn new(code: u8, message: String) -> Self {
-        Self { code, message }
+        Self {
+            code,
+            message,
+            agent: None,
+            connection_error: false,
+        }
     }
 
     pub fn quiet(code: u8) -> Self {
@@ -53,6 +67,16 @@ impl Failure {
             format!("unexpected `{}` line from the agent", response.type_name()),
         )
     }
+}
+
+/// A line from the agent: decoded, or well formed but not interpretable
+/// by this `ctl` (a newer line type or event kind, or an event or alert
+/// body that does not decode).
+pub enum Item {
+    /// A line for this request.
+    Message(ResponseLine),
+    /// A line skipped by the decoder, and why.
+    Skipped(SkipReason),
 }
 
 /// A connection to the agent.
@@ -112,14 +136,29 @@ impl Conn {
     /// ([`agent_error`]).
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, ResponseLine)>, Failure> {
         loop {
-            while let Some(line) = self.splitter.pop() {
+            match self.next_item()? {
+                Some((raw, Item::Message(message))) => return Ok(Some((raw, message))),
+                Some((_, Item::Skipped(_))) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// As [`next`](Self::next), but also returns the well-formed lines this
+    /// `ctl` cannot interpret, so an answer that must be whole (a list, an
+    /// alert with its events) can refuse them instead of looking complete.
+    pub fn next_item(&mut self) -> Result<Option<(Vec<u8>, Item)>, Failure> {
+        loop {
+            if let Some(line) = self.splitter.pop() {
                 let raw = line.map_err(|e| protocol(&e))?;
                 match ResponseLine::decode(raw) {
                     Ok(Decoded::Message(message)) => {
                         let raw = raw.to_vec();
-                        return check(message).map(|message| Some((raw, message)));
+                        return check(message).map(|message| Some((raw, Item::Message(message))));
                     }
-                    Ok(Decoded::Skipped(_)) => {}
+                    Ok(Decoded::Skipped(skipped)) => {
+                        return Ok(Some((raw.to_vec(), Item::Skipped(skipped.reason))));
+                    }
                     Err(e) => return Err(protocol(&e)),
                 }
             }
@@ -155,13 +194,10 @@ impl Conn {
 /// for the connection; `ctl` sends one request per connection, so both
 /// end it. `busy` exits with [`EXIT_BUSY`] (retry later), every other code
 /// with [`EXIT_ERROR`]; `unavailable` says this agent cannot do it.
-fn agent_error(error: &ErrorBody) -> Failure {
+fn agent_error(error: &ErrorBody, connection_error: bool) -> Failure {
     let message = crate::output::text(&error.message);
-    match &error.code {
-        ErrorCode::Busy => Failure::new(
-            EXIT_BUSY,
-            format!("the agent is busy, try again later: {message}"),
-        ),
+    let failure = match &error.code {
+        ErrorCode::Busy => Failure::new(EXIT_BUSY, format!("{BUSY_PREFIX}{message}")),
         ErrorCode::Unavailable => Failure::new(
             EXIT_ERROR,
             format!("this agent cannot serve the request: {message}"),
@@ -170,6 +206,11 @@ fn agent_error(error: &ErrorBody) -> Failure {
             EXIT_ERROR,
             format!("the agent answered {}: {message}", escape(code.as_str())),
         ),
+    };
+    Failure {
+        agent: Some(error.code.clone()),
+        connection_error,
+        ..failure
     }
 }
 
@@ -196,7 +237,7 @@ fn protocol(error: &LineError) -> Failure {
 /// Accepts lines for this request; turns `error` lines into failures.
 fn check(line: ResponseLine) -> Result<ResponseLine, Failure> {
     if let Response::Error(error) = &line.response {
-        return Err(agent_error(error));
+        return Err(agent_error(error, line.id.is_none()));
     }
     if line.id != Some(ID) {
         return Err(Failure::new(

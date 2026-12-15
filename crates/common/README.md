@@ -68,13 +68,18 @@ What exists (P1.2.1 to P1.2.4):
   must check.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
   (`status`, `events.tail`, `alerts.list`, `alerts.get`,
-  `alerts.tail`), each with its `Role` and `Reply` from one table;
+  `alerts.tail`, `alerts.ack`, the only one of the change role), each with its `Role` and `Reply` from one table;
   `ResponseLine` and `Response` (results, `error` with an `ErrorCode`,
   `subscribed` first on every subscription, stream items, `lost`,
   `end`); `RequestError`, which turns a request line that does not
   decode into the error to answer; `ConnectionError`, the only lines
   without an id (`malformed`, `busy`); `LineHead` and `SharedBody`,
-  which encode one event or alert once for the lines of many requests.
+  which encode one event or alert once for the lines of many requests;
+  `AlertState` on `alert` lines (acknowledgement, reopened, and an
+  `AlertHistory`: the store's window of the latest audit records of
+  `AuditAction` and `ActorKind`, in audit order, with a flag for earlier
+  ones left out; more records than its limit do not decode) and the `acknowledged`
+  filter of `alerts.list`, both optional and additive (P5.1.1).
 
 The crate docs (`cargo doc -p antimalware-common --no-deps`) give the exact
 wire form of each type.
@@ -89,5 +94,7 @@ response traits, provenance, neutral identity helpers (P1.2.4); the TOML
 configuration with defaults and validation (P1.4.1); the reload
 classification (P1.4.6); alert evidence for dedupe (P3.2.1); protocol
 additions from the first server: `unavailable` and `busy`, `subscribed`,
-connection errors, the socket path constant, shared encoding (P1.2.6).
+connection errors, the socket path constant, shared encoding (P1.2.6);
+alert state on `alert` lines and the list state filter (P5.1.1; the
+`alerts.ack` request comes with the agent handlers).
 Design: docs/architecture/OVERVIEW.md

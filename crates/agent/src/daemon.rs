@@ -524,9 +524,13 @@ fn run_pipeline(
         alerts: alert_stats,
     };
     let limits = test_hooks::control_limits(Limits::default());
+    // Answers of the `alerts` thread wake the control thread.
+    let alert_client = alerts
+        .as_ref()
+        .map(|service| service.client(Some(Arc::clone(&hub))));
     let control = socket.and_then(|socket| {
         let path = socket.path().to_path_buf();
-        ControlServer::start(socket, Arc::clone(&hub), status, limits, euid)
+        ControlServer::start(socket, Arc::clone(&hub), alert_client, status, limits, euid)
             .map_err(|e| {
                 log::error!("control socket unavailable: cannot start its thread: {e}");
                 let _ = std::fs::remove_file(&path);
