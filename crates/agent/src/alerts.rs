@@ -1,0 +1,1116 @@
+//! Alert persistence: the one owner of the local store, on its own thread,
+//! and the bounded, non-blocking ways to reach it (P1.6.2).
+//!
+//! # Threads and ownership
+//!
+//! - The `alerts` thread owns the [`Store`]. It is the only code in the
+//!   agent that touches the database: alert writes, dedupe updates and the
+//!   control socket's reads and acknowledgements all run here, one at a
+//!   time, in the order they were submitted. It blocks on its request
+//!   channel while idle, so an idle agent uses no CPU. It runs no code it
+//!   was handed: answers go out as values on bounded channels.
+//! - [`AlertPath`] lives on the consumer thread, next to the
+//!   [`EventStamper`](antimalware_common::EventStamper). It owns the
+//!   engine's [`Alerter`] and follows the engine's alert flow
+//!   (`antimalware_engine::alert` module docs): stamp, then at once bind
+//!   or abandon the ticket, then submit the alert with the update `bind`
+//!   returned. It never waits: a full channel refuses the request, which is
+//!   counted.
+//! - [`AlertClient`] is for the control thread (P5.1.1): page through
+//!   alerts by change position, get one alert with its state, acknowledge
+//!   one and read it back ([`ClientRequest`]). [`AlertClient::request`] returns a
+//!   [`Pending`] answer at once; the `alerts` thread fills it and wakes the
+//!   control thread through the control socket's `eventfd`
+//!   ([`Waker`](crate::control::tap::Waker)), and the control thread takes
+//!   it with [`Pending::try_take`]. Neither side waits on the disk.
+//!
+//! One state directory has one owner per process: [`AlertService::start`]
+//! refuses a directory whose `alerts` thread has not ended, also one left
+//! running after a shutdown deadline passed. No lock is held across a
+//! database call and no other thread waits for one.
+//!
+//! # Bounds
+//!
+//! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 1 entries.
+//! Writes in the channel are capped at [`WRITES_MAX`] and client requests
+//! at [`READS_MAX`], so neither can take the other's room and the last
+//! entry is always free for the stop request. A client request holds two
+//! places: one in the channel until the `alerts` thread takes it (a
+//! dropped [`Pending`] does not free it), and one answer place from
+//! [`AlertClient::request`] until its [`Pending`] is dropped, answered or
+//! not. So a stalled or vanished client holds at most [`READS_MAX`]
+//! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts or one alert
+//! with its cited events, and never more channel room. Queued writes are
+//! also capped at [`WRITE_BYTES_MAX`] estimated bytes ([`write_cost`]);
+//! the bytes are given back once the write is done. The feedback channel
+//! back to the consumer holds at most [`FEEDBACK_MAX`] keys.
+//!
+//! # Failures
+//!
+//! A refused alert write is counted and its key forgotten at once, so the
+//! next match raises a full alert. A refused update is counted only: an
+//! update carries the alert's whole count, so the next one makes up for it.
+//! A store or update that fails on the `alerts` thread sends the alert's
+//! key back on the feedback channel; [`AlertPath::alerter`] applies those
+//! [`Alerter::forget`] calls before every match. An update already queued
+//! behind a failed store then fails with "not found" and is forgotten
+//! again, which is harmless. If the feedback channel is full the key is
+//! lost and counted: the next update of that alert fails the same way and
+//! sends it again. The first failure after a success is logged; later ones
+//! are only counted until a write succeeds again. No failure is retried
+//! and nothing loops back into the event queue.
+//!
+//! # Health alerts
+//!
+//! A thread that notices an agent problem only sets a flag in
+//! [`HealthFlags`]: one atomic operation, no allocation.
+//! [`AlertPath::poll_health`] turns set flags into [`AgentAlert`]s on the
+//! consumer thread, reading the clock only when a flag is set. Each kind
+//! has its own gate: queue loss, which a flood raises for every lost
+//! event, at most once per [`HEALTH_INTERVAL`]; the rule health kinds,
+//! raised once per start or reload, whenever set. A gated flag stays set
+//! for a later poll, and [`AlertPath::poll_health`] says when its gate
+//! opens, so the consumer stage waits on the queue at most that long
+//! (`stage` module docs): a loss right before the queue goes idle is
+//! still stored. The gates run on the health clock ([`health_clock`],
+//! `CLOCK_BOOTTIME`), so a suspend counts toward them; the wait the stage derives is a relative duration on `Instant`,
+//! which a suspend may stretch by at most one gate (the next poll then
+//! finds the gate open). When the queue closes, the stage's last call raises
+//! every flag still set, gates ignored ([`AlertPath::flush_health`]),
+//! before the `alerts` thread stops. Dedupe then merges repeats into one stored alert per
+//! window. Health alerts never enter the event queue, so a full queue
+//! cannot lose them or be filled by them.
+//!
+//! # Shutdown
+//!
+//! [`AlertService::shutdown`] runs after the pipeline and the control
+//! thread, which stop by [`others_deadline`]: [`SHUTDOWN_RESERVE`] of the
+//! daemon's one deadline is kept for storing alerts, however slowly the
+//! pipeline stops. It refuses
+//! new requests, stores what is already queued (at most one
+//! channel's worth) and ends the thread by the deadline. A thread still
+//! busy then stays detached, keeps its claim on the state directory and
+//! ends with the process. A client request still queued when the channel
+//! goes away answers [`Refused::Stopped`].
+
+use std::fmt;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use antimalware_common::{
+    Counter, Event, EventKey, EventStamper, Ident, MonoTime, SensorEvent, User, WallTime,
+};
+use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
+use antimalware_store::{
+    AlertAuditRecord, AlertChangeQuery, ChangeSeq, ListedAlert, Store, StoredAlert,
+};
+
+use crate::control::tap::Hub;
+use crate::stage::Consumer;
+
+/// Alert writes and updates the channel holds at once; their bytes are
+/// bounded too ([`WRITE_BYTES_MAX`]).
+pub const WRITES_MAX: usize = 32;
+
+/// Estimated bytes of queued alert writes, the alert and its cited
+/// events together ([`write_cost`]): a few full alerts with 32 maximal
+/// cited events each (about 1.3 MiB per alert).
+pub const WRITE_BYTES_MAX: usize = 8 << 20;
+
+/// Client requests at once, all clients together. Each holds one place
+/// in the channel until the `alerts` thread takes it, and one answer
+/// place until its [`Pending`] is dropped; both are capped.
+pub const READS_MAX: usize = 4;
+
+/// The part of the daemon's shutdown deadline kept for the `alerts`
+/// thread: the pipeline and the control thread stop by
+/// [`others_deadline`], the `alerts` thread by the full deadline.
+pub const SHUTDOWN_RESERVE: Duration = Duration::from_secs(1);
+
+/// Most alerts one list answer holds; a larger limit is lowered to it,
+/// a limit of 0 raised to 1. Clients page with [`AlertPage::next`].
+pub const CLIENT_PAGE_MAX: usize = 100;
+
+/// Most audit records an alert's state carries: the latest ones
+/// ([`AlertState::history_truncated`] says older ones exist).
+pub const CLIENT_AUDIT_MAX: usize = 16;
+
+/// Keys the `alerts` thread can hand back to the consumer for
+/// [`Alerter::forget`] before it drains them.
+pub const FEEDBACK_MAX: usize = 64;
+
+/// The shortest time between two queue-loss health alerts.
+pub const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// [`HEALTH_INTERVAL`] in nanoseconds.
+const HEALTH_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// The request channel: writes, client requests and the stop request.
+const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
+
+/// Every health alert kind, in flag order.
+const HEALTH_KINDS: [AgentAlert; AgentAlert::ALL.len()] = AgentAlert::ALL;
+
+/// The shortest time between two health alerts of `kind` (module docs).
+fn interval_ns(kind: AgentAlert) -> u64 {
+    if kind == AgentAlert::QueueLoss {
+        HEALTH_INTERVAL_NS
+    } else {
+        0
+    }
+}
+
+/// The deadline for the threads that stop before the `alerts` thread:
+/// `deadline` minus [`SHUTDOWN_RESERVE`], or `deadline` itself if that
+/// is not representable.
+pub fn others_deadline(deadline: Instant) -> Instant {
+    deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline)
+}
+
+/// The estimated bytes one alert write keeps alive: the alert, from its
+/// sensor event before stamping plus the ids stamping adds, and every
+/// cited event ([`Event::size_estimate`], no copies); saturating.
+pub fn write_cost(alert: &SensorEvent, cited: &[Event]) -> usize {
+    let ids = size_of::<Event>().saturating_sub(size_of::<SensorEvent>());
+    cited.iter().map(Event::size_estimate).fold(
+        alert.size_estimate().saturating_add(ids),
+        usize::saturating_add,
+    )
+}
+
+/// Takes `n` of the `max` places counted by `count`; `false`, with
+/// nothing taken, if they are not free.
+fn acquire(count: &AtomicUsize, n: usize, max: usize) -> bool {
+    count
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+            taken.checked_add(n).filter(|sum| *sum <= max)
+        })
+        .is_ok()
+}
+
+/// Gives back `n` places taken with [`acquire`]; never below zero.
+fn release(count: &AtomicUsize, n: usize) {
+    let _ = count.try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+        Some(taken.saturating_sub(n))
+    });
+}
+
+/// The clocks of health alerts: `CLOCK_BOOTTIME` for `ts_mono_ns`, so the
+/// rate gate and the dedupe window count time spent suspended; and the
+/// wall clock. Health alerts order and dedupe with other events only if
+/// every Linux sensor stamps `ts_mono_ns` on this same clock: the sensors
+/// that do not exist yet must use it, or this function must follow their
+/// choice (P1.3.1 decides it). The systemd notifications keep
+/// `CLOCK_MONOTONIC` (`MONOTONIC_USEC`), and waits on the queue are
+/// relative durations on `Instant` (module docs, health alerts).
+pub fn health_clock() -> (MonoTime, WallTime) {
+    let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    (
+        MonoTime::from_nanos(timespec_nanos(boot)),
+        WallTime::from_unix_nanos(wall),
+    )
+}
+
+/// A clock reading in nanoseconds; saturating, a negative part as 0.
+fn timespec_nanos(t: rustix::time::Timespec) -> u64 {
+    let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(t.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+/// A request of the control socket (P5.1.1). Each runs as one request
+/// on the `alerts` thread: nothing else touches the store between its
+/// steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientRequest {
+    /// One page of alerts by change position
+    /// ([`Store::list_alert_change_page`]): those whose latest change is
+    /// after `after` (all without it), oldest change first, optionally of
+    /// one acknowledgement state; at most `limit` (1 to
+    /// [`CLIENT_PAGE_MAX`]).
+    List {
+        /// The previous page's [`AlertPage::next`]; `None` to start.
+        after: Option<ChangeSeq>,
+        /// Only acknowledged (`Some(true)`) or unacknowledged
+        /// (`Some(false)`, reopened ones included) alerts.
+        acknowledged: Option<bool>,
+        /// Most alerts to return.
+        limit: usize,
+    },
+    /// One alert by its exact key, with its state ([`AlertState`]).
+    Get(EventKey),
+    /// Acknowledges one alert by its exact key and reads its state back in
+    /// the same request, so no repeat can reopen it in between.
+    Acknowledge {
+        /// The alert.
+        alert: EventKey,
+        /// The operator: the control thread fills it from the peer
+        /// credentials of the connection, never from the request line.
+        by: User,
+        /// When, on the wall clock.
+        at: WallTime,
+    },
+}
+
+/// One page of [`ClientRequest::List`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertPage {
+    /// The alerts, oldest change first, each with its reopened state.
+    pub alerts: Vec<ListedAlert>,
+    /// Where the next page starts ([`AlertChangePage::next`]): it moves
+    /// past alerts the filter left out and never falls below `after`.
+    pub next: ChangeSeq,
+    /// The page was not full: every change up to the moment it was read
+    /// is listed. A full page says nothing; ask again from `next`.
+    pub exhausted: bool,
+}
+
+/// One alert and its state, read in one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertState {
+    /// The alert: count, first and last seen, acknowledgement (the first
+    /// one stays: acknowledging again changes nothing).
+    pub alert: StoredAlert,
+    /// The cited events the store holds, in evidence order.
+    pub events: Vec<Event>,
+    /// Unacknowledged after a repeat reached it while acknowledged.
+    pub reopened: bool,
+    /// The latest acknowledgement and reopen records, at most
+    /// [`CLIENT_AUDIT_MAX`], oldest first by audit sequence.
+    pub history: Vec<AlertAuditRecord>,
+    /// Older records exist that `history` leaves out.
+    pub history_truncated: bool,
+}
+
+/// What [`ClientRequest::Acknowledge`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acknowledged {
+    /// This request acknowledged the alert; `false` if it already was
+    /// (then the state shows the original operator and time).
+    pub now: bool,
+    /// The state right after, before any later request.
+    pub state: AlertState,
+}
+
+/// The store's answer to a [`ClientRequest`], in the same variant. `Err`
+/// is a store failure (database, I/O, a damaged row); an unknown alert key
+/// is `Ok(None)`. Boxed where a whole event is held inline.
+#[derive(Debug)]
+pub enum ClientAnswer {
+    /// The page.
+    List(antimalware_store::Result<AlertPage>),
+    /// The alert's state, or `None` for an unknown key.
+    Get(antimalware_store::Result<Option<Box<AlertState>>>),
+    /// The acknowledgement and the state after it, or `None` for an
+    /// unknown key.
+    Acknowledge(antimalware_store::Result<Option<Box<Acknowledged>>>),
+}
+
+/// Why a request was not taken or not answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refused {
+    /// Too many requests in flight: try again later (protocol `busy`).
+    Busy,
+    /// The service has stopped (protocol `unavailable`).
+    Stopped,
+}
+
+/// Why [`AlertService::start`] failed.
+#[derive(Debug)]
+pub enum StartError {
+    /// An `alerts` thread of this process still owns the directory.
+    Owned(PathBuf),
+    /// The store did not open.
+    Store(antimalware_store::Error),
+    /// The thread did not start.
+    Thread(io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owned(dir) => write!(f, "{}: the store is already open", dir.display()),
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Thread(e) => write!(f, "cannot start the alerts thread: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// State directories with a live `alerts` thread in this process.
+static OWNED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// This process's claim on one state directory, released on drop.
+#[derive(Debug)]
+struct Claim(PathBuf);
+
+impl Claim {
+    fn take(dir: &Path) -> Option<Self> {
+        let mut owned = OWNED.lock().unwrap_or_else(PoisonError::into_inner);
+        if owned.iter().any(|d| d == dir) {
+            return None;
+        }
+        owned.push(dir.to_path_buf());
+        Some(Self(dir.to_path_buf()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut owned = OWNED.lock().unwrap_or_else(PoisonError::into_inner);
+        owned.retain(|d| *d != self.0);
+    }
+}
+
+/// Health signals raised outside the consumer thread, for
+/// [`AlertPath::poll_health`].
+#[derive(Debug, Default)]
+pub struct HealthFlags {
+    raised: [AtomicBool; HEALTH_KINDS.len()],
+}
+
+impl HealthFlags {
+    /// Marks `alert` as due. Never blocks or allocates. Returns whether it
+    /// was not due yet, so the caller wakes the consumer once per signal.
+    pub fn raise(&self, alert: AgentAlert) -> bool {
+        HEALTH_KINDS
+            .iter()
+            .position(|kind| *kind == alert)
+            .and_then(|i| self.raised.get(i))
+            .is_some_and(|flag| !flag.swap(true, Ordering::AcqRel))
+    }
+}
+
+/// Counters and limits shared by the path, the clients and the `alerts`
+/// thread.
+#[derive(Debug, Default)]
+struct Shared {
+    raised: AtomicU64,
+    merged: AtomicU64,
+    dedupe_evicted: AtomicU64,
+    dedupe_full: AtomicU64,
+    suppressed: AtomicU64,
+    unstamped: AtomicU64,
+    store_refused: AtomicU64,
+    update_refused: AtomicU64,
+    stored: AtomicU64,
+    store_failed: AtomicU64,
+    updated: AtomicU64,
+    update_stale: AtomicU64,
+    update_failed: AtomicU64,
+    forget_lost: AtomicU64,
+    reads: AtomicU64,
+    read_refused: AtomicU64,
+    writes_queued: AtomicUsize,
+    write_bytes: AtomicUsize,
+    /// Client requests in the channel, until the `alerts` thread takes
+    /// them.
+    reads_queued: AtomicUsize,
+    /// Client requests whose [`Pending`] is not dropped yet.
+    reads_held: AtomicUsize,
+    stopping: AtomicBool,
+    failed: AtomicBool,
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Where the `alerts` thread puts one client answer: a one-slot channel
+/// and the control thread's wake-up.
+struct Reply {
+    answer: SyncSender<ClientAnswer>,
+    wake: Option<Arc<Hub>>,
+}
+
+impl Reply {
+    /// Never blocks: the slot is empty, or the client is gone.
+    fn send(self, answer: ClientAnswer) {
+        if self.answer.try_send(answer).is_ok()
+            && let Some(hub) = &self.wake
+        {
+            hub.waker().wake();
+        }
+    }
+}
+
+enum Request {
+    Store {
+        /// Boxed: channel slots are sized by the largest request.
+        alert: Box<Event>,
+        cited: Vec<Event>,
+        then: Option<AlertUpdate>,
+        /// Its [`write_cost`], taken from `write_bytes`.
+        bytes: usize,
+    },
+    Update(AlertUpdate),
+    Client(ClientRequest, Reply),
+    Stop,
+}
+
+/// The answer to one client request, owned by the control thread. Holds
+/// one of the [`READS_MAX`] answer places until dropped; the request's
+/// channel place is freed when the `alerts` thread takes it, whether or
+/// not the `Pending` still exists.
+#[derive(Debug)]
+pub struct Pending {
+    answer: Receiver<ClientAnswer>,
+    shared: Arc<Shared>,
+}
+
+impl Pending {
+    /// The answer once it is there: `None` while it is not; then the
+    /// store's answer, or [`Refused::Stopped`] if the service ended
+    /// without answering. Take it once, then drop the `Pending`.
+    pub fn try_take(&self) -> Option<Result<ClientAnswer, Refused>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(Ok(answer)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(Refused::Stopped)),
+        }
+    }
+
+    /// Waits up to `timeout` for the answer (tests).
+    #[cfg(test)]
+    fn wait(&self, timeout: Duration) -> Option<Result<ClientAnswer, Refused>> {
+        match self.answer.recv_timeout(timeout) {
+            Ok(answer) => Some(Ok(answer)),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Err(Refused::Stopped)),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        release(&self.shared.reads_held, 1);
+    }
+}
+
+/// The consumer thread's side: the alerter and the bounded way to the
+/// store.
+pub struct AlertPath {
+    alerter: Alerter,
+    requests: SyncSender<Request>,
+    forget: Receiver<EventKey>,
+    /// Per health kind, no alert before this time on the health clock
+    /// (`CLOCK_BOOTTIME`).
+    next_health: [u64; HEALTH_KINDS.len()],
+    /// [`WRITE_BYTES_MAX`]; smaller in tests.
+    write_bytes_max: usize,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for AlertPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertPath")
+            .field("dedupe_entries", &self.alerter.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AlertPath {
+    fn new(requests: SyncSender<Request>, forget: Receiver<EventKey>, shared: Arc<Shared>) -> Self {
+        Self {
+            alerter: Alerter::new(),
+            requests,
+            forget,
+            next_health: [0; HEALTH_KINDS.len()],
+            write_bytes_max: WRITE_BYTES_MAX,
+            shared,
+        }
+    }
+
+    /// The alerter, for a match ([`Alerter::rule_match`],
+    /// [`Alerter::known_bad`]) or [`Alerter::set_allowlist`]. Applies the
+    /// failures the `alerts` thread reported first.
+    pub fn alerter(&mut self) -> &mut Alerter {
+        while let Ok(key) = self.forget.try_recv() {
+            self.alerter.forget(key);
+        }
+        &mut self.alerter
+    }
+
+    /// Queues a write of `bytes` unless writes are at [`WRITES_MAX`] or
+    /// their bytes would pass [`WRITE_BYTES_MAX`], or the service stops.
+    /// Never blocks.
+    fn submit(&self, request: Request, bytes: usize) -> bool {
+        let shared = &self.shared;
+        if shared.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        if !acquire(&shared.writes_queued, 1, WRITES_MAX) {
+            return false;
+        }
+        if !acquire(&shared.write_bytes, bytes, self.write_bytes_max) {
+            release(&shared.writes_queued, 1);
+            return false;
+        }
+        if self.requests.try_send(request).is_err() {
+            release(&shared.writes_queued, 1);
+            release(&shared.write_bytes, bytes);
+            return false;
+        }
+        true
+    }
+
+    /// Carries out what the alerter decided for one match. `cited` are the
+    /// events the alert cites that the caller still holds; `stamp` is the
+    /// consumer's stamper. Never blocks.
+    pub fn handle(
+        &mut self,
+        outcome: AlertOutcome,
+        cited: Vec<Event>,
+        stamp: impl FnOnce(SensorEvent) -> Option<Event>,
+    ) {
+        match outcome {
+            AlertOutcome::Raise(raise) => {
+                let Raise { event, ticket } = *raise;
+                let bytes = write_cost(&event, &cited);
+                match stamp(event) {
+                    Some(alert) => {
+                        let key = alert.key();
+                        let then = ticket.and_then(|ticket| self.alerter.bind(ticket, key));
+                        let request = Request::Store {
+                            alert: Box::new(alert),
+                            cited,
+                            then,
+                            bytes,
+                        };
+                        if !self.submit(request, bytes) {
+                            self.alerter.forget(key);
+                            bump(&self.shared.store_refused);
+                        }
+                    }
+                    None => {
+                        if let Some(ticket) = ticket {
+                            self.alerter.abandon(ticket);
+                        }
+                        bump(&self.shared.unstamped);
+                    }
+                }
+            }
+            AlertOutcome::Update(update) => {
+                if !self.submit(Request::Update(update), 0) {
+                    bump(&self.shared.update_refused);
+                }
+            }
+            AlertOutcome::Merged => {}
+            AlertOutcome::Suppressed(_) => bump(&self.shared.suppressed),
+        }
+        self.publish_dedupe();
+    }
+
+    /// Raises the health alerts set in `flags` whose gate is open (module
+    /// docs), at the time `now` returns; `now` is called only if a flag is
+    /// set. A gated flag stays set; returns how long until the first gate
+    /// of a set flag opens, so the caller polls again then, or `None`.
+    pub fn poll_health(
+        &mut self,
+        flags: &HealthFlags,
+        now: impl FnOnce() -> (MonoTime, WallTime),
+        mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
+    ) -> Option<Duration> {
+        self.raise_flagged(flags, now, &mut stamp, true)
+    }
+
+    /// Raises every health alert still set in `flags`, gates ignored: the
+    /// consumer's last call when the queue closes, so a gated flag is not
+    /// lost. Dedupe merges it into the stored alert of its kind, as any
+    /// repeat. Returns nothing to wait for.
+    pub fn flush_health(
+        &mut self,
+        flags: &HealthFlags,
+        now: impl FnOnce() -> (MonoTime, WallTime),
+        mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
+    ) {
+        let _ = self.raise_flagged(flags, now, &mut stamp, false);
+    }
+
+    fn raise_flagged(
+        &mut self,
+        flags: &HealthFlags,
+        now: impl FnOnce() -> (MonoTime, WallTime),
+        mut stamp: impl FnMut(SensorEvent) -> Option<Event>,
+        gated: bool,
+    ) -> Option<Duration> {
+        let mut now = Some(now);
+        let mut clock = None;
+        let mut retry: Option<u64> = None;
+        for (i, kind) in HEALTH_KINDS.into_iter().enumerate() {
+            let Some(flag) = flags.raised.get(i) else {
+                continue;
+            };
+            if !flag.load(Ordering::Acquire) {
+                continue;
+            }
+            let (mono, wall) = match (clock, now.take()) {
+                (Some(read), _) => read,
+                (None, Some(read)) => *clock.insert(read()),
+                (None, None) => return None,
+            };
+            let next = self.next_health.get(i).copied().unwrap_or(0);
+            if gated && mono.as_nanos() < next {
+                let wait = next - mono.as_nanos();
+                retry = Some(retry.map_or(wait, |r| r.min(wait)));
+                continue;
+            }
+            if !flag.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            if let Some(next) = self.next_health.get_mut(i) {
+                *next = mono.as_nanos().saturating_add(interval_ns(kind));
+            }
+            let outcome = self.alerter().agent(kind, mono, wall);
+            self.handle(outcome, Vec::new(), &mut stamp);
+        }
+        retry.map(Duration::from_nanos)
+    }
+
+    fn publish_dedupe(&self) {
+        let counters = self.alerter.counters();
+        let shared = &self.shared;
+        shared.raised.store(counters.raised, Ordering::Relaxed);
+        shared.merged.store(counters.merged, Ordering::Relaxed);
+        shared
+            .dedupe_evicted
+            .store(counters.evicted, Ordering::Relaxed);
+        shared
+            .dedupe_full
+            .store(counters.table_full, Ordering::Relaxed);
+    }
+}
+
+/// The daemon's final consumer: events need nothing from the path until
+/// the evaluator (P1.6.4) matches them here; set health flags become
+/// alerts at the health clock ([`health_clock`]).
+impl Consumer for AlertPath {
+    fn consume(&mut self, _event: Event) {}
+
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.poll_health(flags, health_clock, |e| stamper.stamp(e))
+    }
+
+    fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.flush_health(flags, health_clock, |e| stamper.stamp(e));
+    }
+}
+
+/// The control thread's side (P5.1.1). Cheap to clone.
+#[derive(Clone)]
+pub struct AlertClient {
+    requests: SyncSender<Request>,
+    shared: Arc<Shared>,
+    wake: Option<Arc<Hub>>,
+}
+
+impl fmt::Debug for AlertClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertClient").finish_non_exhaustive()
+    }
+}
+
+impl AlertClient {
+    /// Submits `request` without waiting. On `Ok`, the answer arrives in
+    /// the [`Pending`] and the hub's waker fires; on `Err` nothing was
+    /// queued.
+    pub fn request(&self, request: ClientRequest) -> Result<Pending, Refused> {
+        let shared = &self.shared;
+        if shared.stopping.load(Ordering::Acquire) {
+            bump(&shared.read_refused);
+            return Err(Refused::Stopped);
+        }
+        if !acquire(&shared.reads_held, 1, READS_MAX) {
+            bump(&shared.read_refused);
+            return Err(Refused::Busy);
+        }
+        if !acquire(&shared.reads_queued, 1, READS_MAX) {
+            release(&shared.reads_held, 1);
+            bump(&shared.read_refused);
+            return Err(Refused::Busy);
+        }
+        // From here the `Pending` gives back its answer place on drop.
+        let (answer, receiver) = mpsc::sync_channel(1);
+        let pending = Pending {
+            answer: receiver,
+            shared: Arc::clone(shared),
+        };
+        let reply = Reply {
+            answer,
+            wake: self.wake.clone(),
+        };
+        match self.requests.try_send(Request::Client(request, reply)) {
+            Ok(()) => {
+                bump(&shared.reads);
+                Ok(pending)
+            }
+            Err(e) => {
+                release(&shared.reads_queued, 1);
+                bump(&shared.read_refused);
+                Err(match e {
+                    TrySendError::Full(_) => Refused::Busy,
+                    TrySendError::Disconnected(_) => Refused::Stopped,
+                })
+            }
+        }
+    }
+}
+
+/// Reads the counters from any thread.
+#[derive(Debug, Clone)]
+pub struct AlertStats {
+    shared: Arc<Shared>,
+}
+
+impl AlertStats {
+    /// Whether the `alerts` thread panicked.
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Relaxed)
+    }
+
+    /// The counters of the `status` response, named `alerts.*`: the dedupe
+    /// counters, then what happened to writes and client requests.
+    pub fn counters(&self) -> Vec<Counter> {
+        let s = &self.shared;
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        [
+            ("alerts.raised", load(&s.raised)),
+            ("alerts.merged", load(&s.merged)),
+            ("alerts.dedupe_evicted", load(&s.dedupe_evicted)),
+            ("alerts.dedupe_full", load(&s.dedupe_full)),
+            ("alerts.suppressed", load(&s.suppressed)),
+            ("alerts.unstamped", load(&s.unstamped)),
+            ("alerts.store_refused", load(&s.store_refused)),
+            ("alerts.update_refused", load(&s.update_refused)),
+            ("alerts.stored", load(&s.stored)),
+            ("alerts.store_failed", load(&s.store_failed)),
+            ("alerts.updated", load(&s.updated)),
+            ("alerts.update_stale", load(&s.update_stale)),
+            ("alerts.update_failed", load(&s.update_failed)),
+            ("alerts.forget_lost", load(&s.forget_lost)),
+            ("alerts.reads", load(&s.reads)),
+            ("alerts.read_refused", load(&s.read_refused)),
+            ("alerts.failed", u64::from(self.failed())),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some(Counter {
+                name: Ident::new(name).ok()?,
+                value,
+            })
+        })
+        .collect()
+    }
+}
+
+/// The `alerts.*` counters of `status`: `alerts.store_available` (1 while
+/// a service runs, 0 when the store did not open), then the service's
+/// ([`AlertStats::counters`]).
+pub fn status_counters(stats: Option<&AlertStats>) -> Vec<Counter> {
+    let available = Ident::new("alerts.store_available")
+        .ok()
+        .map(|name| Counter {
+            name,
+            value: u64::from(stats.is_some()),
+        });
+    available
+        .into_iter()
+        .chain(stats.map(AlertStats::counters).unwrap_or_default())
+        .collect()
+}
+
+/// The `alerts` thread's state. `store` is declared before `_claim`, so
+/// the database is closed before the directory is released.
+struct Worker {
+    store: Store,
+    _claim: Claim,
+    forget: SyncSender<EventKey>,
+    shared: Arc<Shared>,
+    /// Whether the last write failed (logging only).
+    failing: bool,
+}
+
+impl Worker {
+    fn run(&mut self, request: Request) {
+        match request {
+            Request::Store {
+                alert,
+                cited,
+                then,
+                bytes,
+            } => {
+                release(&self.shared.writes_queued, 1);
+                self.store(&alert, &cited, then);
+                drop((alert, cited));
+                release(&self.shared.write_bytes, bytes);
+            }
+            Request::Update(update) => {
+                release(&self.shared.writes_queued, 1);
+                self.update(update);
+            }
+            Request::Client(request, reply) => {
+                release(&self.shared.reads_queued, 1);
+                reply.send(self.answer(request));
+            }
+            Request::Stop => {}
+        }
+    }
+
+    fn store(&mut self, alert: &Event, cited: &[Event], then: Option<AlertUpdate>) {
+        let key = alert.key();
+        match self.store.store_alert(alert, cited) {
+            Ok(_) => {
+                bump(&self.shared.stored);
+                self.succeeded();
+                if let Some(update) = then {
+                    self.update(update);
+                }
+            }
+            Err(e) => {
+                bump(&self.shared.store_failed);
+                self.failed("storing", key, &e);
+            }
+        }
+    }
+
+    fn update(&mut self, update: AlertUpdate) {
+        match self
+            .store
+            .update_alert(update.alert, update.count, update.last_seen)
+        {
+            Ok(Some(_)) => {
+                bump(&self.shared.updated);
+                self.succeeded();
+            }
+            Ok(None) => bump(&self.shared.update_stale),
+            Err(e) => {
+                bump(&self.shared.update_failed);
+                self.failed("updating", update.alert, &e);
+            }
+        }
+    }
+
+    fn answer(&mut self, request: ClientRequest) -> ClientAnswer {
+        match request {
+            ClientRequest::List {
+                after,
+                acknowledged,
+                limit,
+            } => {
+                let limit = limit.clamp(1, CLIENT_PAGE_MAX);
+                let query = AlertChangeQuery {
+                    after,
+                    acknowledged,
+                    limit,
+                };
+                ClientAnswer::List(self.store.list_alert_change_page(&query).map(|page| {
+                    AlertPage {
+                        exhausted: page.alerts.len() < limit,
+                        alerts: page.alerts,
+                        next: page.next,
+                    }
+                }))
+            }
+            ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
+            ClientRequest::Acknowledge { alert, by, at } => {
+                ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))
+            }
+        }
+    }
+
+    /// One alert's state: two reads with nothing in between, since this
+    /// thread is the store's only user.
+    fn state(&self, key: EventKey) -> antimalware_store::Result<Option<AlertState>> {
+        let Some(detail) = self.store.get_alert(key)? else {
+            return Ok(None);
+        };
+        let Some(history) = self.store.alert_history(key, CLIENT_AUDIT_MAX)? else {
+            return Ok(None);
+        };
+        Ok(Some(AlertState {
+            alert: detail.alert,
+            events: detail.events,
+            reopened: history.reopened,
+            history: history.records,
+            history_truncated: history.truncated,
+        }))
+    }
+
+    fn acknowledge(
+        &mut self,
+        key: EventKey,
+        by: &User,
+        at: WallTime,
+    ) -> antimalware_store::Result<Option<Box<Acknowledged>>> {
+        let now = match self.store.acknowledge_alert(key, by, at) {
+            Ok(now) => now,
+            Err(antimalware_store::Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(self
+            .state(key)?
+            .map(|state| Box::new(Acknowledged { now, state })))
+    }
+
+    fn failed(&mut self, what: &str, key: EventKey, error: &antimalware_store::Error) {
+        if !self.failing {
+            log::error!(
+                "alert store: {what} alert {key} failed: {error}; \
+                 further failures are counted until a write succeeds"
+            );
+            self.failing = true;
+        }
+        if let Err(TrySendError::Full(_)) = self.forget.try_send(key) {
+            bump(&self.shared.forget_lost);
+        }
+    }
+
+    fn succeeded(&mut self) {
+        if self.failing {
+            log::info!("alert store: writes succeed again");
+            self.failing = false;
+        }
+    }
+}
+
+/// The `alerts` thread's loop: until stopped or every sender is gone, then
+/// at most one channel's worth of what is still queued.
+fn serve(mut worker: Worker, requests: Receiver<Request>) {
+    while let Ok(request) = requests.recv() {
+        let stop = matches!(request, Request::Stop);
+        worker.run(request);
+        if stop || worker.shared.stopping.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    for _ in 0..CHANNEL_CAPACITY {
+        match requests.try_recv() {
+            Ok(request) => worker.run(request),
+            Err(_) => break,
+        }
+    }
+}
+
+/// The running `alerts` thread.
+pub struct AlertService {
+    thread: JoinHandle<()>,
+    ended: Receiver<()>,
+    requests: SyncSender<Request>,
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for AlertService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertService").finish_non_exhaustive()
+    }
+}
+
+impl AlertService {
+    /// Opens the store in the state directory `dir` and starts the
+    /// `alerts` thread as its only owner. Returns the service and the
+    /// consumer's [`AlertPath`]. Refuses a directory this process already
+    /// owns (module docs).
+    pub fn start(dir: &Path) -> Result<(Self, AlertPath), StartError> {
+        let claim = Claim::take(dir).ok_or_else(|| StartError::Owned(dir.to_path_buf()))?;
+        let store = Store::open(dir).map_err(StartError::Store)?;
+        let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (forget, forgotten) = mpsc::sync_channel(FEEDBACK_MAX);
+        let shared = Arc::new(Shared::default());
+        let worker = Worker {
+            store,
+            _claim: claim,
+            forget,
+            shared: Arc::clone(&shared),
+            failing: false,
+        };
+        let on_panic = Arc::clone(&shared);
+        let (ended_tx, ended) = mpsc::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("alerts".to_owned())
+            .spawn(move || {
+                // Dropped last: the store and the claim go first.
+                let _ended = ended_tx;
+                let run = panic::catch_unwind(AssertUnwindSafe(|| serve(worker, receiver)));
+                if let Err(payload) = run {
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("panic without a message");
+                    log::error!("alerts thread panicked: {message}; alerts are no longer stored");
+                    on_panic.failed.store(true, Ordering::Relaxed);
+                }
+            })
+            .map_err(StartError::Thread)?;
+        let path = AlertPath::new(requests.clone(), forgotten, Arc::clone(&shared));
+        Ok((
+            Self {
+                thread,
+                ended,
+                requests,
+                shared,
+            },
+            path,
+        ))
+    }
+
+    /// A handle for the control thread; answers wake `wake`'s control
+    /// thread.
+    pub fn client(&self, wake: Option<Arc<Hub>>) -> AlertClient {
+        AlertClient {
+            requests: self.requests.clone(),
+            shared: Arc::clone(&self.shared),
+            wake,
+        }
+    }
+
+    /// A handle for the counters.
+    pub fn stats(&self) -> AlertStats {
+        AlertStats {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Refuses new requests, stores what is queued and ends the thread, by
+    /// `deadline`. Returns whether it ended; if not, it stays detached and
+    /// keeps the directory claimed.
+    pub fn shutdown(self, deadline: Instant) -> bool {
+        let Self {
+            thread,
+            ended,
+            requests,
+            shared,
+        } = self;
+        shared.stopping.store(true, Ordering::Release);
+        // Writes and client requests never take the last entry, so this
+        // fits unless a request raced the flag; the thread then checks
+        // `stopping` after its next request.
+        let _ = requests.try_send(Request::Stop);
+        drop(requests);
+        let left = deadline.saturating_duration_since(Instant::now());
+        match ended.recv_timeout(left) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                // The closure catches panics, so join only returns Ok.
+                let _ = thread.join();
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                log::error!("alerts thread did not finish within the shutdown deadline");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

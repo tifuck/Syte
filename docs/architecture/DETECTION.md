@@ -67,9 +67,12 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
 - Health alerts: `agent:queue-loss` (category `anomaly`, severity
   `medium`, confidence `high`) when the event queue loses events; P1.6.1
   raises it from `Queue::note_loss`, and dedupe folds the repeats of one
-  loss episode into one alert. The other health signals (skipped rule or
-  list files, state evictions) get their `agent:` names when they are
-  wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
+  loss episode into one alert. `agent:pack-refused` (severity
+  `critical`) when the configured rule pack is refused at start or
+  reload, and `agent:local-rules-skipped` (severity `low`) when local
+  rule entries or files are skipped (P1.6.2). Other health signals
+  (skipped list files, state evictions) get their `agent:` names when
+  they are wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
 - Incidents: alerts of the same process tree, or else the same login
   session, are grouped into one incident with its own id, severity and
   time span; it closes after 30 minutes without activity, and its
