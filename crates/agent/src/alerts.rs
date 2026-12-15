@@ -178,7 +178,7 @@ pub fn write_cost(alert: &SensorEvent, cited: &[Event]) -> usize {
 /// nothing taken, if they are not free.
 fn acquire(count: &AtomicUsize, n: usize, max: usize) -> bool {
     count
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
             taken.checked_add(n).filter(|sum| *sum <= max)
         })
         .is_ok()
@@ -186,7 +186,7 @@ fn acquire(count: &AtomicUsize, n: usize, max: usize) -> bool {
 
 /// Gives back `n` places taken with [`acquire`]; never below zero.
 fn release(count: &AtomicUsize, n: usize) {
-    let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+    let _ = count.try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
         Some(taken.saturating_sub(n))
     });
 }
@@ -236,8 +236,9 @@ pub enum ClientAnswer {
     List(antimalware_store::Result<Vec<StoredAlert>>),
     /// Alerts oldest change first.
     Changes(antimalware_store::Result<Vec<StoredAlert>>),
-    /// One alert with its cited events, or `None`.
-    Get(antimalware_store::Result<Option<AlertDetail>>),
+    /// One alert with its cited events, or `None`; boxed, it holds a
+    /// whole event inline.
+    Get(antimalware_store::Result<Option<Box<AlertDetail>>>),
     /// Whether this request acknowledged the alert.
     Acknowledge(antimalware_store::Result<bool>),
 }
@@ -373,7 +374,8 @@ impl Reply {
 
 enum Request {
     Store {
-        alert: Event,
+        /// Boxed: channel slots are sized by the largest request.
+        alert: Box<Event>,
         cited: Vec<Event>,
         then: Option<AlertUpdate>,
         /// Its [`write_cost`], taken from `write_bytes`.
@@ -507,7 +509,7 @@ impl AlertPath {
                         let key = alert.key();
                         let then = ticket.and_then(|ticket| self.alerter.bind(ticket, key));
                         let request = Request::Store {
-                            alert,
+                            alert: Box::new(alert),
                             cited,
                             then,
                             bytes,
@@ -842,7 +844,9 @@ impl Worker {
             ClientRequest::Changes { after, limit } => {
                 ClientAnswer::Changes(self.store.list_alert_changes(after, limit))
             }
-            ClientRequest::Get(key) => ClientAnswer::Get(self.store.get_alert(key)),
+            ClientRequest::Get(key) => {
+                ClientAnswer::Get(self.store.get_alert(key).map(|detail| detail.map(Box::new)))
+            }
             ClientRequest::Acknowledge { alert, by, at } => {
                 ClientAnswer::Acknowledge(self.store.acknowledge_alert(alert, &by, at))
             }

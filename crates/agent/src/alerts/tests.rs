@@ -304,7 +304,7 @@ fn the_worker_forgets_failed_updates_and_ignores_stale_ones() {
     assert!(worker.failing);
 
     worker.run(Request::Store {
-        alert: alert.clone(),
+        alert: Box::new(alert.clone()),
         cited: Vec::new(),
         then: Some(update(key, 3)),
         bytes: 0,
@@ -335,7 +335,7 @@ fn a_failed_write_with_a_queued_update_stores_nothing_and_later_writes_land() {
     let alert = health_event(&mut stamper, 1);
     let key = alert.key();
     worker.run(Request::Store {
-        alert,
+        alert: Box::new(alert),
         cited: vec![stray],
         then: Some(update(key, 2)),
         bytes: 0,
@@ -350,7 +350,7 @@ fn a_failed_write_with_a_queued_update_stores_nothing_and_later_writes_land() {
     let next = health_event(&mut stamper, 700);
     let next_key = next.key();
     worker.run(Request::Store {
-        alert: next,
+        alert: Box::new(next),
         cited: Vec::new(),
         then: None,
         bytes: 0,
@@ -471,7 +471,8 @@ fn dropped_pending_reads_keep_their_channel_place_until_taken() {
         client.shared.reads_queued.load(Ordering::Acquire),
         READS_MAX - 1
     );
-    let late = client.request(ClientRequest::Get(key(0))).unwrap();
+    // A key no write used: the answer is "no such alert".
+    let late = client.request(ClientRequest::Get(key(1_000))).unwrap();
     for request in receiver.try_iter() {
         worker.run(request);
     }
@@ -599,7 +600,7 @@ fn a_saturated_shutdown_stores_every_queued_write_and_ends() {
         assert!(
             requests
                 .try_send(Request::Store {
-                    alert: health_event(&mut stamper, secs),
+                    alert: Box::new(health_event(&mut stamper, secs)),
                     cited: Vec::new(),
                     then: None,
                     bytes: 0,

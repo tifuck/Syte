@@ -272,6 +272,10 @@ pub struct Queue {
 
 /// What [`Queue::take`] returns.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "returned and matched at once, never stored; boxing would add an allocation per event"
+)]
 pub enum Taken {
     /// The oldest event and the index of the sensor that sent it.
     Event(usize, SensorEvent),
