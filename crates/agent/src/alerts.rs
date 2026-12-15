@@ -72,7 +72,11 @@
 //! for a later poll, and [`AlertPath::poll_health`] says when its gate
 //! opens, so the consumer stage waits on the queue at most that long
 //! (`stage` module docs): a loss right before the queue goes idle is
-//! still stored. When the queue closes, the stage's last call raises
+//! still stored. The gates run on the health clock ([`health_clock`],
+//! `CLOCK_BOOTTIME` like event timestamps), so a suspend counts toward
+//! them; the wait the stage derives is a relative duration on `Instant`,
+//! which a suspend may stretch by at most one gate (the next poll then
+//! finds the gate open). When the queue closes, the stage's last call raises
 //! every flag still set, gates ignored ([`AlertPath::flush_health`]),
 //! before the `alerts` thread stops. Dedupe then merges repeats into one stored alert per
 //! window. Health alerts never enter the event queue, so a full queue
@@ -198,17 +202,28 @@ fn release(count: &AtomicUsize, n: usize) {
     });
 }
 
-/// The clocks of health alerts: `CLOCK_MONOTONIC` (as the reload
-/// notification reads it) and the wall clock.
+/// The clocks of health alerts: `CLOCK_BOOTTIME` for `ts_mono_ns`, the
+/// clock of every event's `ts_mono_ns` on Linux (LINUX-SENSORS.md,
+/// P1.3.1), so health alerts order and dedupe with the events and their
+/// rate gate counts time spent suspended; and the wall clock. Waits on
+/// the queue use relative durations on `Instant` (`CLOCK_MONOTONIC`)
+/// instead (module docs, health alerts).
 pub fn health_clock() -> (MonoTime, WallTime) {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
-    let mono = secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+    let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    (MonoTime::from_nanos(mono), WallTime::from_unix_nanos(wall))
+    (
+        MonoTime::from_nanos(timespec_nanos(boot)),
+        WallTime::from_unix_nanos(wall),
+    )
+}
+
+/// A clock reading in nanoseconds; saturating, a negative part as 0.
+fn timespec_nanos(t: rustix::time::Timespec) -> u64 {
+    let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(t.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
 }
 
 /// A request of the control socket (P5.1.1). Each runs as one request
@@ -487,7 +502,8 @@ pub struct AlertPath {
     alerter: Alerter,
     requests: SyncSender<Request>,
     forget: Receiver<EventKey>,
-    /// Per health kind, no alert before this monotonic time.
+    /// Per health kind, no alert before this time on the health clock
+    /// (`CLOCK_BOOTTIME`).
     next_health: [u64; HEALTH_KINDS.len()],
     /// [`WRITE_BYTES_MAX`]; smaller in tests.
     write_bytes_max: usize,

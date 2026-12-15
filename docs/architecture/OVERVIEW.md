@@ -595,9 +595,11 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   consumer once; the consumer stamps the health alert and submits it.
   Queue loss is raised at most once per second, the rule kinds whenever
   set; a flag held back by the gate is raised when its gate opens or, at
-  the latest, when the queue closes at shutdown. Health alerts use
-  `CLOCK_MONOTONIC`, as the reload notification does (the event clock is
-  P1.3.1's choice).
+  the latest, when the queue closes at shutdown. Health alerts and their
+  gates use `CLOCK_BOOTTIME`, the clock of event timestamps (P1.3.1), so
+  they dedupe with the events and a suspend counts; the consumer's timed
+  wait is a relative duration on `CLOCK_MONOTONIC` (`Instant`), and the
+  systemd reload notification keeps `CLOCK_MONOTONIC`.
 - **Degraded mode.** A store that does not open is logged at error level;
   the agent runs without stored alerts and `ctl status` shows
   `alerts.store_available` 0. Detection does not depend on the store.

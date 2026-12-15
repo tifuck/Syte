@@ -903,3 +903,47 @@ fn a_gated_flag_is_flushed_once_at_the_end_into_its_alert() {
     let (_tmp, state) = fx.shutdown();
     assert_eq!(count_of(&reopened(&state)[0]), 2);
 }
+
+#[test]
+fn health_alerts_read_the_boot_clock_of_event_timestamps() {
+    let boot = || timespec_nanos(rustix::time::clock_gettime(rustix::time::ClockId::Boottime));
+    let before = boot();
+    let (mono, _) = health_clock();
+    let after = boot();
+    assert!((before..=after).contains(&mono.as_nanos()));
+    assert_eq!(
+        timespec_nanos(rustix::time::Timespec {
+            tv_sec: -1,
+            tv_nsec: 5,
+        }),
+        5,
+        "a negative part reads as 0"
+    );
+}
+
+#[test]
+fn a_suspend_on_the_health_clock_opens_the_gate_and_the_dedupe_window() {
+    let mut fx = Fixture::new("suspend");
+    fx.health_at(AgentAlert::QueueLoss, 10);
+    // Half a second of running time later the gate is still closed.
+    fx.flags.raise(AgentAlert::QueueLoss);
+    let stamper = &mut fx.stamper;
+    let half = || (MonoTime::from_nanos(10 * SEC + SEC / 2), wall(10));
+    assert_eq!(
+        fx.path.poll_health(&fx.flags, half, |e| stamper.stamp(e)),
+        Some(Duration::from_millis(500))
+    );
+    // Resumed after 5 s suspended: the boot clock moved, the gate is open
+    // at once whatever `Instant` says, and the repeat merges.
+    assert_eq!(
+        fx.path.poll_health(&fx.flags, at(15), |e| stamper.stamp(e)),
+        None
+    );
+    assert_eq!(count_of(&fx.alerts()[0]), 2);
+    // Resumed after a suspend longer than the dedupe window: a new alert.
+    fx.health_at(AgentAlert::QueueLoss, 15 + 700);
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.iter().all(|a| a.event.ts_mono_ns <= mono(715)));
+    assert_eq!(alerts[0].event.ts_mono_ns, mono(715));
+}
