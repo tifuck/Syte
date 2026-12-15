@@ -53,9 +53,11 @@ pub struct ExecFacts {
     pub snapshot: ProcessSnapshot,
     /// The exec payload. `cwd`, `env` and `fileless` are never set here.
     /// `argv` is empty and flagged truncated when the argument area could
-    /// not be read. `stdio` is set only when all three descriptors are
-    /// known.
+    /// not be read. `stdio` is set only when [`stdio_state`](Self::stdio_state)
+    /// is [`StdioState::Complete`].
     pub exec: Exec,
+    /// How far the standard descriptors were inspected.
+    pub stdio_state: StdioState,
     /// Whether the process has a controlling terminal; `None` when not
     /// read. Unlike `snapshot.tty`, which is absent both for no terminal
     /// and for a terminal without a known name.
@@ -63,6 +65,18 @@ pub struct ExecFacts {
     /// The file name passed to exec, unresolved (relative, through
     /// symlinks or `/dev/fd/<n>`). Not the exe path.
     pub filename: PathText,
+}
+
+/// How far the program inspected standard descriptors 0 to 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioState {
+    /// The descriptor table was not read: nothing is known.
+    NotInspected,
+    /// The table was read but at least one descriptor was not: whether it
+    /// is open is not known, so no `stdio` is reported.
+    Partial,
+    /// All three are known (open with their kind, or closed).
+    Complete,
 }
 
 /// Why a record gave no event.
@@ -110,11 +124,12 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
     } else {
         Argv::from_partial_args::<&[u8]>([])
     };
+    let (stdio, stdio_state) = stdio(h, tty_nr.unwrap_or(0));
     let exec = Exec {
         argv,
         cwd: None,
         env: None,
-        stdio: stdio(h, tty_nr.unwrap_or(0)),
+        stdio,
         fileless: None,
         caps: has(flags::CAPS).then_some(Capabilities {
             effective: h.cap_effective,
@@ -133,6 +148,7 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
         boot_ns: h.ktime_boot_ns,
         snapshot,
         exec,
+        stdio_state,
         has_tty,
         filename,
     })
@@ -185,13 +201,17 @@ fn creds(h: &ExecHeader) -> Credentials {
     }
 }
 
-/// Descriptors 0, 1 and 2, when all three are known. `ctty` is the
-/// controlling terminal in the `tty_nr` encoding, 0 for none or unknown.
-fn stdio(h: &ExecHeader, ctty: u32) -> Option<Stdio> {
+/// Descriptors 0, 1 and 2, when all three are known, and how far they
+/// were inspected. `ctty` is the controlling terminal in the `tty_nr`
+/// encoding, 0 for none or unknown.
+fn stdio(h: &ExecHeader, ctty: u32) -> (Option<Stdio>, StdioState) {
+    if h.flags & flags::STDIO_READ == 0 {
+        return (None, StdioState::NotInspected);
+    }
     let mut kinds = [StdioKind::Closed; 3];
     for (fd, kind) in kinds.iter_mut().enumerate() {
         if h.flags & (flags::STDIO_FAILED << fd) != 0 {
-            return None;
+            return (None, StdioState::Partial);
         }
         if h.flags & (flags::STDIO_OPEN << fd) == 0 {
             continue;
@@ -199,11 +219,12 @@ fn stdio(h: &ExecHeader, ctty: u32) -> Option<Stdio> {
         *kind = open_kind(h.stdio_mode[fd], h.stdio_family[fd], h.stdio_rdev[fd], ctty);
     }
     let [stdin, stdout, stderr] = kinds;
-    Some(Stdio {
+    let stdio = Stdio {
         stdin,
         stdout,
         stderr,
-    })
+    };
+    (Some(stdio), StdioState::Complete)
 }
 
 // `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
@@ -213,7 +234,7 @@ const S_IFSOCK: u16 = 0o140_000;
 /// The kind of an open descriptor from its inode's mode, its socket family
 /// and its device number. A socket's family comes from the socket itself,
 /// so it holds in any network namespace; a family other than unix, IPv4 and
-/// IPv6, or one not read (0), is [`StdioKind::Socket`]. Other files follow
+/// IPv6, or 0 (not read), is [`StdioKind::Socket`]. Other files follow
 /// the startup snapshot's rule ([`path_kind`]) without a path, so a
 /// character device is a terminal by its number or as the controlling
 /// terminal, not by its name.
@@ -283,9 +304,65 @@ mod tests {
         }
     }
 
+    /// `shell` with only the values of the bits in `f` read: the others
+    /// are 0, as the program writes them.
+    fn with(f: u32) -> ExecHeader {
+        let mut h = shell();
+        h.flags = f;
+        let has = |bit: u32| f & bit != 0;
+        if !has(flags::START) {
+            h.start_boottime_ns = 0;
+        }
+        if !has(flags::PARENT) {
+            (h.ppid, h.parent_start_boottime_ns) = (0, 0);
+        }
+        if !has(flags::CREDS) {
+            (h.uid, h.euid, h.suid, h.fsuid) = (0, 0, 0, 0);
+            (h.gid, h.egid, h.sgid, h.fsgid) = (0, 0, 0, 0);
+        }
+        if !has(flags::CAPS) {
+            (h.cap_inheritable, h.cap_permitted) = (0, 0);
+            (h.cap_effective, h.cap_ambient) = (0, 0);
+        }
+        if !has(flags::EXE) {
+            (h.exe_dev, h.exe_ino, h.exe_nlink) = (0, 0, 0);
+        }
+        if !has(flags::SID) {
+            h.sid = 0;
+        }
+        if !has(flags::TTY_DEV) {
+            h.tty_dev = 0;
+        }
+        if !has(flags::COMM) {
+            h.comm = [0; 16];
+        }
+        if !has(flags::CGROUP) {
+            h.cgroup_id = 0;
+        }
+        if !has(flags::ARGS) {
+            h.args_size = 0;
+        }
+        let slots = h
+            .stdio_mode
+            .iter_mut()
+            .zip(&mut h.stdio_family)
+            .zip(&mut h.stdio_rdev);
+        for (fd, ((mode, family), rdev)) in slots.enumerate() {
+            if !has(flags::STDIO_OPEN << fd) {
+                (*mode, *family, *rdev) = (0, 0, 0);
+            }
+        }
+        h
+    }
+
+    /// The record bytes; a whole argument area sets `args_size` to its
+    /// length.
     fn record(mut h: ExecHeader, filename: &[u8], args: &[u8]) -> Vec<u8> {
         h.filename_len = u16::try_from(filename.len()).unwrap();
         h.args_len = u16::try_from(args.len()).unwrap();
+        if h.flags & flags::ARGS != 0 && h.flags & flags::ARGS_CUT == 0 {
+            h.args_size = u32::try_from(args.len()).unwrap();
+        }
         let mut b = h.to_bytes().to_vec();
         b.extend_from_slice(filename);
         b.extend_from_slice(args);
@@ -294,6 +371,14 @@ mod tests {
 
     fn uids(uid: u32, euid: u32) -> (UserId, UserId) {
         (UserId::from_uid(uid), UserId::from_uid(euid))
+    }
+
+    fn all(kind: StdioKind) -> Option<Stdio> {
+        Some(Stdio {
+            stdin: kind,
+            stdout: kind,
+            stderr: kind,
+        })
     }
 
     #[test]
@@ -317,6 +402,7 @@ mod tests {
         assert_eq!(s.cgroup_id, Some(7));
         assert_eq!(facts.has_tty, Some(true));
         assert_eq!(facts.exec.argv, Argv::from_args(["bash", "-l"]));
+        assert_eq!(facts.stdio_state, StdioState::Complete);
         assert_eq!(
             facts.exec.stdio,
             Some(Stdio {
@@ -347,11 +433,7 @@ mod tests {
 
     #[test]
     fn unread_values_stay_absent() {
-        let h = ExecHeader {
-            flags: flags::START,
-            ..shell()
-        };
-        let facts = convert(&record(h, b"x", b"")).unwrap();
+        let facts = convert(&record(with(flags::START), b"x", b"")).unwrap();
         assert_eq!(facts.snapshot, ProcessSnapshot::default());
         assert_eq!(facts.has_tty, None);
         assert!(facts.exec.argv.args().is_empty());
@@ -360,41 +442,93 @@ mod tests {
             "unread argv is not complete"
         );
         assert_eq!(facts.exec.caps, None);
-        // No descriptor failed and none is open: all closed.
-        assert_eq!(
-            facts.exec.stdio,
-            Some(Stdio {
-                stdin: StdioKind::Closed,
-                stdout: StdioKind::Closed,
-                stderr: StdioKind::Closed,
-            })
-        );
+        // Not inspected is not "all closed".
+        assert_eq!(facts.exec.stdio, None);
+        assert_eq!(facts.stdio_state, StdioState::NotInspected);
+    }
+
+    #[test]
+    fn read_zeros_are_values() {
+        let h = ExecHeader {
+            uid: 0,
+            gid: 0,
+            sid: 0,
+            ..with(flags::START | flags::CREDS | flags::SID)
+        };
+        let facts = convert(&record(h, b"", b"")).unwrap();
+        let creds = facts.snapshot.creds.unwrap();
+        assert_eq!((creds.uid, creds.euid), uids(0, 0));
+        assert_eq!(facts.snapshot.session_id, Some(0));
+        // An empty argument area that was read is complete.
+        let facts = convert(&record(with(flags::START | flags::ARGS), b"", b"")).unwrap();
+        assert!(facts.exec.argv.args().is_empty());
+        assert!(!facts.exec.argv.is_truncated());
+    }
+
+    #[test]
+    fn inspected_descriptors_that_are_all_closed() {
+        let h = with(flags::START | flags::STDIO_READ);
+        let facts = convert(&record(h, b"", b"")).unwrap();
+        assert_eq!(facts.stdio_state, StdioState::Complete);
+        assert_eq!(facts.exec.stdio, all(StdioKind::Closed));
+    }
+
+    #[test]
+    fn one_unknown_descriptor_leaves_stdio_empty() {
+        for fd in 0..3 {
+            // The other two open, this one not readable.
+            let open = (flags::STDIO_OPEN * 0b111) & !(flags::STDIO_OPEN << fd);
+            let h = with(flags::START | flags::STDIO_READ | open | (flags::STDIO_FAILED << fd));
+            let facts = convert(&record(h, b"", b"")).unwrap();
+            assert_eq!(facts.exec.stdio, None, "{fd}");
+            assert_eq!(facts.stdio_state, StdioState::Partial, "{fd}");
+        }
+    }
+
+    #[test]
+    fn inconsistent_descriptor_records_are_malformed() {
+        // A state bit without the table read, a slot without its state.
+        let h = with(flags::START | flags::STDIO_OPEN);
+        let bad = Err(Rejected::Malformed(DecodeError::Flags));
+        assert_eq!(convert(&record(h, b"", b"")), bad);
+        let h = ExecHeader {
+            stdio_mode: [S_IFIFO, 0, 0],
+            ..with(flags::START | flags::STDIO_READ)
+        };
+        let bad = Err(Rejected::Malformed(DecodeError::Inconsistent));
+        assert_eq!(convert(&record(h, b"", b"")), bad);
     }
 
     #[test]
     fn no_terminal_is_not_an_unknown_terminal() {
-        let none = ExecHeader {
-            flags: flags::START | flags::TTY_KNOWN,
-            ..shell()
-        };
+        let none = with(flags::START | flags::TTY_KNOWN);
         let facts = convert(&record(none, b"", b"")).unwrap();
         assert_eq!((facts.has_tty, facts.snapshot.tty), (Some(false), None));
         // A terminal of a driver without a fixed name: present, no name.
         let hvc = ExecHeader {
-            flags: flags::START | flags::TTY_KNOWN | flags::HAS_TTY | flags::TTY_DEV,
             tty_dev: kdev(229, 0),
-            ..shell()
+            ..with(flags::START | flags::TTY_KNOWN | flags::HAS_TTY | flags::TTY_DEV)
         };
         let facts = convert(&record(hvc, b"", b"")).unwrap();
         assert_eq!((facts.has_tty, facts.snapshot.tty), (Some(true), None));
+        // Present, device not read: still present.
+        let present = with(flags::START | flags::TTY_KNOWN | flags::HAS_TTY);
+        let facts = convert(&record(present, b"", b"")).unwrap();
+        assert_eq!((facts.has_tty, facts.snapshot.tty), (Some(true), None));
+        // A device of 0 claimed as read is refused.
+        let zero = ExecHeader {
+            tty_dev: 0,
+            ..with(flags::START | flags::TTY_KNOWN | flags::HAS_TTY | flags::TTY_DEV)
+        };
+        assert_eq!(
+            convert(&record(zero, b"", b"")),
+            Err(Rejected::Malformed(DecodeError::Inconsistent))
+        );
     }
 
     #[test]
     fn records_without_a_key_are_rejected() {
-        let h = ExecHeader {
-            flags: flags::ALL & !flags::START & !(flags::STDIO_FAILED * 0b111),
-            ..shell()
-        };
+        let h = with(shell().flags & !flags::START);
         assert_eq!(convert(&record(h, b"", b"")), Err(Rejected::NoKey));
         let h = ExecHeader { tgid: 0, ..shell() };
         assert_eq!(convert(&record(h, b"", b"")), Err(Rejected::NoKey));
@@ -431,11 +565,10 @@ mod tests {
     fn standard_stream_kinds_and_families() {
         let fd0 = |mode: u16, family: u16, rdev: u32| {
             let h = ExecHeader {
-                flags: flags::START | flags::STDIO_OPEN,
                 stdio_mode: [mode, 0, 0],
                 stdio_family: [family, 0, 0],
                 stdio_rdev: [rdev, 0, 0],
-                ..shell()
+                ..with(flags::START | flags::STDIO_READ | flags::STDIO_OPEN)
             };
             convert(&record(h, b"", b""))
                 .unwrap()
@@ -451,7 +584,7 @@ mod tests {
         assert_eq!(fd0(S_IFSOCK, 16, 0), StdioKind::Socket);
         assert_eq!(fd0(S_IFSOCK, 0, 0), StdioKind::Socket);
         assert_eq!(fd0(S_IFIFO, 0, 0), StdioKind::Pipe);
-        assert_eq!(fd0(S_IFREG, AF_INET, 0), StdioKind::File);
+        assert_eq!(fd0(S_IFREG, 0, 0), StdioKind::File);
         assert_eq!(fd0(S_IFCHR, 0, kdev(4, 1)), StdioKind::Tty);
         assert_eq!(fd0(S_IFCHR, 0, kdev(1, 3)), StdioKind::Other);
         // Another driver's device is a terminal only as the controlling
@@ -462,15 +595,18 @@ mod tests {
     #[test]
     fn the_controlling_terminal_counts_as_a_terminal() {
         let h = ExecHeader {
-            flags: flags::START
-                | flags::TTY_KNOWN
-                | flags::HAS_TTY
-                | flags::TTY_DEV
-                | (flags::STDIO_OPEN * 0b111),
             tty_dev: kdev(229, 0),
             stdio_mode: [S_IFCHR; 3],
+            stdio_family: [0; 3],
             stdio_rdev: [kdev(229, 0), kdev(229, 1), kdev(1, 3)],
-            ..shell()
+            ..with(
+                flags::START
+                    | flags::TTY_KNOWN
+                    | flags::HAS_TTY
+                    | flags::TTY_DEV
+                    | flags::STDIO_READ
+                    | (flags::STDIO_OPEN * 0b111),
+            )
         };
         let stdio = convert(&record(h, b"", b"")).unwrap().exec.stdio.unwrap();
         assert_eq!(
@@ -480,41 +616,31 @@ mod tests {
     }
 
     #[test]
-    fn one_unknown_descriptor_leaves_stdio_empty() {
-        for fd in 0..3 {
-            let h = ExecHeader {
-                flags: flags::START | (flags::STDIO_FAILED << fd),
-                ..shell()
-            };
-            assert_eq!(convert(&record(h, b"", b"")).unwrap().exec.stdio, None);
-        }
-    }
-
-    #[test]
     fn cut_and_non_utf8_values_are_kept_and_flagged() {
+        let mut name = b"/tmp/\xff\xfe".to_vec();
+        name.resize(EXEC_FILENAME_MAX, b'a');
+        let mut args = b"a\0b\xffc".to_vec();
+        args.resize(EXEC_ARGS_MAX, b'x');
         let h = ExecHeader {
-            flags: flags::START | flags::ARGS | flags::ARGS_CUT | flags::FILENAME_CUT,
-            ..shell()
+            args_size: u32::try_from(EXEC_ARGS_MAX).unwrap() + 100,
+            ..with(flags::START | flags::ARGS | flags::ARGS_CUT | flags::FILENAME_CUT)
         };
-        let facts = convert(&record(h, b"/tmp/\xff\xfe", b"a\0b\xffc")).unwrap();
+        let facts = convert(&record(h, &name, &args)).unwrap();
         assert!(facts.filename.is_truncated());
-        assert_eq!(facts.filename.as_bytes(), b"/tmp/\xff\xfe");
+        assert_eq!(facts.filename.as_bytes(), &name[..]);
         assert_eq!(facts.filename.as_str(), None);
-        let args: Vec<&[u8]> = facts
-            .exec
-            .argv
-            .args()
-            .iter()
-            .map(|a| a.as_bytes())
-            .collect();
-        assert_eq!(args, [&b"a"[..], b"b\xffc"]);
+        let kept = facts.exec.argv.args();
+        assert_eq!(kept[0].as_bytes(), b"a");
+        assert!(kept[1].as_bytes().starts_with(b"b\xffc"));
         assert!(facts.exec.argv.is_truncated());
+        // A cut the decoder cannot confirm is refused, not guessed.
+        let h = with(flags::START | flags::ARGS | flags::ARGS_CUT);
+        assert_eq!(
+            convert(&record(h, b"", b"a\0")),
+            Err(Rejected::Malformed(DecodeError::Length))
+        );
         // Complete values are not flagged.
-        let h = ExecHeader {
-            flags: flags::START | flags::ARGS,
-            ..shell()
-        };
-        let facts = convert(&record(h, b"./x", b"x\0")).unwrap();
+        let facts = convert(&record(with(flags::START | flags::ARGS), b"./x", b"x\0")).unwrap();
         assert!(!facts.filename.is_truncated());
         assert!(!facts.exec.argv.is_truncated());
     }
@@ -527,11 +653,7 @@ mod tests {
             args.push(0);
         }
         assert_eq!(args.len(), EXEC_ARGS_MAX);
-        let h = ExecHeader {
-            flags: flags::START | flags::ARGS,
-            ..shell()
-        };
-        let facts = convert(&record(h, b"", &args)).unwrap();
+        let facts = convert(&record(with(flags::START | flags::ARGS), b"", &args)).unwrap();
         assert_eq!(facts.exec.argv.args().len(), 256);
         assert!(!facts.exec.argv.is_truncated());
     }
@@ -539,16 +661,14 @@ mod tests {
     #[test]
     fn comm_ends_at_the_first_nul() {
         let h = ExecHeader {
-            flags: flags::START | flags::COMM,
             comm: *b"a b\0junk\0\0\0\0\0\0\0\0",
-            ..shell()
+            ..with(flags::START | flags::COMM)
         };
         let name = convert(&record(h, b"", b"")).unwrap().snapshot.name;
         assert_eq!(name, Some(NameText::from("a b")));
         let h = ExecHeader {
-            flags: flags::START | flags::COMM,
             comm: *b"0123456789abcdef",
-            ..shell()
+            ..with(flags::START | flags::COMM)
         };
         let name = convert(&record(h, b"", b"")).unwrap().snapshot.name;
         assert_eq!(name, Some(NameText::from("0123456789abcdef")));

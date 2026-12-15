@@ -8,10 +8,12 @@
 //! [`EXEC_RECORD_MAX_SIZE`] bytes.
 //!
 //! Every value the program could not read is marked missing by a clear bit
-//! in [`ExecHeader::flags`], never by a sentinel value: 0 is a valid uid and
-//! a valid session id. Host byte order; the record never leaves the host.
-//! [`ExecRecord::decode`] checks the structure only (size, ABI version,
-//! flags, lengths, padding); what the values mean is the host's business.
+//! in [`ExecHeader::flags`] and is 0 in the record; 0 is never a sentinel
+//! for missing (0 is a valid uid and a valid session id). Host byte order;
+//! the record never leaves the host. [`ExecRecord::decode`] checks that the
+//! record is self-consistent (size, ABI version, flags, lengths, unread
+//! values zero, standard-descriptor slots); what the values mean is the
+//! host's business.
 
 use core::mem::{offset_of, size_of};
 
@@ -64,16 +66,25 @@ pub mod flags {
     pub const TTY_DEV: u32 = 1 << 8;
     /// `comm` was read.
     pub const COMM: u32 = 1 << 9;
-    /// The argument area was read; `args_len` bytes follow the file name.
+    /// `args_size` was read and the argument area copied whole or up to
+    /// [`EXEC_ARGS_MAX`](super::EXEC_ARGS_MAX): `args_len` is the smaller of
+    /// the two. Clear when either read failed; `args_size` and `args_len`
+    /// are then 0.
     pub const ARGS: u32 = 1 << 10;
-    /// The argument area was longer than [`EXEC_ARGS_MAX`](super::EXEC_ARGS_MAX)
-    /// and was cut (needs [`ARGS`]).
+    /// `args_size` is over [`EXEC_ARGS_MAX`](super::EXEC_ARGS_MAX), so the
+    /// copy was cut (needs [`ARGS`]; set exactly then).
     pub const ARGS_CUT: u32 = 1 << 11;
     /// The file name was longer than
-    /// [`EXEC_FILENAME_MAX`](super::EXEC_FILENAME_MAX) and was cut.
+    /// [`EXEC_FILENAME_MAX`](super::EXEC_FILENAME_MAX) and was cut;
+    /// `filename_len` is then exactly that maximum.
     pub const FILENAME_CUT: u32 = 1 << 12;
     /// `cgroup_id` was read.
     pub const CGROUP: u32 = 1 << 13;
+    /// The descriptor table was inspected for descriptors 0 to 2. Clear:
+    /// not inspected, and every `STDIO_*` bit and slot is 0. Set: each
+    /// descriptor is open ([`STDIO_OPEN`]), could not be read
+    /// ([`STDIO_FAILED`]) or, with neither bit, closed.
+    pub const STDIO_READ: u32 = 1 << 14;
     /// Standard descriptor 0 is open and its `stdio_*` slot was read. Shift
     /// left by the descriptor number for descriptors 1 and 2.
     pub const STDIO_OPEN: u32 = 1 << 16;
@@ -82,7 +93,7 @@ pub mod flags {
     /// together with the matching [`STDIO_OPEN`] bit.
     pub const STDIO_FAILED: u32 = 1 << 19;
     /// Every defined bit.
-    pub const ALL: u32 = ((1 << 14) - 1) | (0b111 << 16) | (0b111 << 19);
+    pub const ALL: u32 = ((1 << 15) - 1) | (0b111 << 16) | (0b111 << 19);
 }
 
 /// The fixed part of one exec record, as the program writes it.
@@ -145,14 +156,17 @@ pub struct ExecHeader {
     pub sgid: u32,
     /// File-system gid.
     pub fsgid: u32,
-    /// The controlling terminal's device number.
+    /// The controlling terminal's device number; never 0 when read (0:0 is
+    /// no terminal).
     pub tty_dev: u32,
-    /// `i_rdev` of the inode open on descriptors 0, 1 and 2.
+    /// `i_rdev` of the inode open on descriptors 0, 1 and 2; 0 for a
+    /// descriptor that is not open or not read.
     pub stdio_rdev: [u32; 3],
     /// Bytes of the argument area as the kernel has it (`arg_end -
     /// arg_start`, at most `u32::MAX`), before any cut.
     pub args_size: u32,
-    /// `i_mode` of the inode open on descriptors 0, 1 and 2.
+    /// `i_mode` of the inode open on descriptors 0, 1 and 2; it always has
+    /// a file type when open, and is 0 otherwise.
     pub stdio_mode: [u16; 3],
     /// For a socket on descriptors 0, 1 and 2, `sk->sk_family`; 0 when not
     /// a socket or not read.
@@ -177,10 +191,15 @@ pub enum DecodeError {
     Abi,
     /// An undefined flag bit, or bits that contradict each other.
     Flags,
-    /// A length over its maximum, or argument bytes without [`flags::ARGS`].
+    /// A length over its maximum, or lengths that disagree with `args_size`
+    /// and the cut flags.
     Length,
     /// Nonzero padding.
     Padding,
+    /// A value that contradicts its flag: an unread value that is not 0, a
+    /// terminal device of 0, or a standard-descriptor slot that does not
+    /// match its state.
+    Inconsistent,
 }
 
 /// One decoded record: the header and the variable parts it describes.
@@ -213,14 +232,10 @@ impl<'a> ExecRecord<'a> {
         if header.pad != 0 {
             return Err(DecodeError::Padding);
         }
+        check_lengths(&header)?;
+        check_values(&header)?;
         let filename_len = usize::from(header.filename_len);
         let args_len = usize::from(header.args_len);
-        if filename_len > EXEC_FILENAME_MAX
-            || args_len > EXEC_ARGS_MAX
-            || (args_len != 0 && header.flags & flags::ARGS == 0)
-        {
-            return Err(DecodeError::Length);
-        }
         if rest.len() != filename_len + args_len {
             return Err(DecodeError::Size);
         }
@@ -241,9 +256,73 @@ fn check_flags(f: u32) -> Result<(), DecodeError> {
         || !needs(flags::HAS_TTY, flags::TTY_KNOWN)
         || !needs(flags::TTY_DEV, flags::HAS_TTY)
         || !needs(flags::ARGS_CUT, flags::ARGS)
-        || stdio_open & stdio_failed != 0
+        || ((stdio_open | stdio_failed) != 0 && f & flags::STDIO_READ == 0)
+        || (stdio_open & stdio_failed) != 0
     {
         return Err(DecodeError::Flags);
+    }
+    Ok(())
+}
+
+fn check_lengths(h: &ExecHeader) -> Result<(), DecodeError> {
+    let has = |bit: u32| h.flags & bit != 0;
+    let filename_len = usize::from(h.filename_len);
+    let args_len = usize::from(h.args_len);
+    let args_size = usize::try_from(h.args_size).unwrap_or(usize::MAX);
+    let args_ok = if has(flags::ARGS) {
+        args_len == args_size.min(EXEC_ARGS_MAX)
+            && has(flags::ARGS_CUT) == (args_size > EXEC_ARGS_MAX)
+    } else {
+        args_len == 0 && h.args_size == 0
+    };
+    if filename_len > EXEC_FILENAME_MAX
+        || (has(flags::FILENAME_CUT) && filename_len != EXEC_FILENAME_MAX)
+        || !args_ok
+    {
+        return Err(DecodeError::Length);
+    }
+    Ok(())
+}
+
+// `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
+const S_IFMT: u16 = 0o170_000;
+const S_IFSOCK: u16 = 0o140_000;
+
+fn check_values(h: &ExecHeader) -> Result<(), DecodeError> {
+    // Whether a value is consistent with its read bit: anything when read,
+    // only 0 when not.
+    let unread_zero = |bit: u32, zero: bool| h.flags & bit != 0 || zero;
+    let groups = [
+        unread_zero(flags::START, h.start_boottime_ns == 0),
+        unread_zero(flags::PARENT, h.ppid == 0 && h.parent_start_boottime_ns == 0),
+        unread_zero(
+            flags::CREDS,
+            [h.uid, h.euid, h.suid, h.fsuid, h.gid, h.egid, h.sgid, h.fsgid] == [0; 8],
+        ),
+        unread_zero(
+            flags::CAPS,
+            [h.cap_inheritable, h.cap_permitted, h.cap_effective, h.cap_ambient] == [0; 4],
+        ),
+        unread_zero(flags::EXE, h.exe_dev == 0 && h.exe_ino == 0 && h.exe_nlink == 0),
+        unread_zero(flags::SID, h.sid == 0),
+        unread_zero(flags::COMM, h.comm == [0; 16]),
+        unread_zero(flags::CGROUP, h.cgroup_id == 0),
+        // A read terminal device is never 0:0, an unread one always 0.
+        (h.flags & flags::TTY_DEV != 0) == (h.tty_dev != 0),
+    ];
+    if groups.contains(&false) {
+        return Err(DecodeError::Inconsistent);
+    }
+    let slots = h.stdio_mode.iter().zip(h.stdio_family).zip(h.stdio_rdev);
+    for (fd, ((&mode, family), rdev)) in slots.enumerate() {
+        let ok = if h.flags & (flags::STDIO_OPEN << fd) != 0 {
+            mode & S_IFMT != 0 && (family == 0 || mode & S_IFMT == S_IFSOCK)
+        } else {
+            mode == 0 && family == 0 && rdev == 0
+        };
+        if !ok {
+            return Err(DecodeError::Inconsistent);
+        }
     }
     Ok(())
 }
@@ -372,11 +451,17 @@ mod tests {
         b
     }
 
-    /// A header whose every field holds a distinct value.
+    const S_IFCHR: u16 = 0o020_000;
+    const S_IFIFO: u16 = 0o010_000;
+
+    /// A header whose every field holds a distinct value, everything read.
     fn full() -> ExecHeader {
         ExecHeader {
             abi: EXEC_ABI,
-            flags: flags::ALL & !(flags::STDIO_FAILED * 0b111),
+            flags: flags::ALL
+                & !(flags::STDIO_FAILED * 0b111)
+                & !flags::ARGS_CUT
+                & !flags::FILENAME_CUT,
             ktime_boot_ns: 0x0102_0304_0506_0708,
             start_boottime_ns: 0x1112_1314_1516_1718,
             parent_start_boottime_ns: 0x2122_2324_2526_2728,
@@ -401,15 +486,31 @@ mod tests {
             sgid: 49,
             fsgid: 50,
             tty_dev: 51,
-            stdio_rdev: [52, 53, 54],
-            args_size: 55,
-            stdio_mode: [56, 57, 58],
-            stdio_family: [59, 60, 61],
+            stdio_rdev: [52, 0, 0],
+            args_size: 5,
+            stdio_mode: [S_IFCHR | 0o620, S_IFIFO | 0o600, S_IFSOCK | 0o777],
+            stdio_family: [0, 0, 10],
             filename_len: 3,
             args_len: 5,
             pad: 0,
             comm: *b"true\0\0\0\0\0\0\0\0\0\0\0x",
         }
+    }
+
+    /// Nothing read but the start time, no file name or arguments.
+    fn bare() -> ExecHeader {
+        ExecHeader {
+            abi: EXEC_ABI,
+            flags: flags::START,
+            start_boottime_ns: 1,
+            tgid: 2,
+            ..ExecHeader::default()
+        }
+    }
+
+    fn decode(h: &ExecHeader) -> Result<ExecHeader, DecodeError> {
+        let tail = vec![0; usize::from(h.filename_len) + usize::from(h.args_len)];
+        ExecRecord::decode(&encode(h, &tail, &[])).map(|r| r.header)
     }
 
     #[test]
@@ -421,13 +522,18 @@ mod tests {
         assert_eq!(r.header, h);
         assert_eq!(r.filename, b"/x\xff");
         assert_eq!(r.args, b"a\0bc\0");
+        assert_eq!(decode(&bare()), Ok(bare()));
     }
 
     #[test]
     fn the_largest_record_decodes_and_a_larger_one_does_not() {
-        let mut h = full();
-        h.filename_len = u16::try_from(EXEC_FILENAME_MAX).unwrap();
-        h.args_len = u16::try_from(EXEC_ARGS_MAX).unwrap();
+        let h = ExecHeader {
+            flags: full().flags | flags::ARGS_CUT | flags::FILENAME_CUT,
+            filename_len: u16::try_from(EXEC_FILENAME_MAX).unwrap(),
+            args_len: u16::try_from(EXEC_ARGS_MAX).unwrap(),
+            args_size: u32::MAX,
+            ..full()
+        };
         let mut bytes = encode(&h, &[b'f'; EXEC_FILENAME_MAX], &[0; EXEC_ARGS_MAX]);
         assert_eq!(bytes.len(), EXEC_RECORD_MAX_SIZE);
         assert!(ExecRecord::decode(&bytes).is_ok());
@@ -458,70 +564,189 @@ mod tests {
     }
 
     #[test]
-    fn refuses_another_abi_padding_and_lengths() {
-        let check = |h: ExecHeader, tail: usize, want: DecodeError| {
-            let bytes = encode(&h, &vec![0; tail], &[]);
-            assert_eq!(ExecRecord::decode(&bytes), Err(want), "{h:?}");
+    fn refuses_another_abi_and_padding() {
+        assert_eq!(decode(&ExecHeader { abi: 2, ..full() }), Err(DecodeError::Abi));
+        assert_eq!(decode(&ExecHeader { abi: 0, ..full() }), Err(DecodeError::Abi));
+        assert_eq!(decode(&ExecHeader { pad: 1, ..full() }), Err(DecodeError::Padding));
+    }
+
+    #[test]
+    fn argument_lengths_follow_args_size_and_the_cut_flag() {
+        let max = u32::try_from(EXEC_ARGS_MAX).unwrap();
+        let args = |flags: u32, size: u32, len: usize| ExecHeader {
+            flags: flags::START | flags,
+            args_size: size,
+            args_len: u16::try_from(len).unwrap(),
+            ..bare()
         };
-        check(ExecHeader { abi: 2, ..full() }, 8, DecodeError::Abi);
-        check(ExecHeader { abi: 0, ..full() }, 8, DecodeError::Abi);
-        check(ExecHeader { pad: 1, ..full() }, 8, DecodeError::Padding);
-        let long = EXEC_FILENAME_MAX + 1;
-        let h = ExecHeader {
-            filename_len: u16::try_from(long).unwrap(),
-            args_len: 0,
-            ..full()
+        // Consistent: empty, whole, exactly the maximum, cut.
+        for good in [
+            args(flags::ARGS, 0, 0),
+            args(flags::ARGS, 5, 5),
+            args(flags::ARGS, max, EXEC_ARGS_MAX),
+            args(flags::ARGS | flags::ARGS_CUT, max + 1, EXEC_ARGS_MAX),
+            args(flags::ARGS | flags::ARGS_CUT, u32::MAX, EXEC_ARGS_MAX),
+        ] {
+            assert!(decode(&good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            // Read failed, yet a size or bytes.
+            args(0, 5, 0),
+            args(0, 0, 2),
+            // Fewer or more bytes than the size says.
+            args(flags::ARGS, 5, 4),
+            args(flags::ARGS, 5, 6),
+            // Cut flag without a cut, or a cut without the flag.
+            args(flags::ARGS | flags::ARGS_CUT, 5, 5),
+            args(flags::ARGS | flags::ARGS_CUT, max, EXEC_ARGS_MAX),
+            args(flags::ARGS, max + 1, EXEC_ARGS_MAX),
+            // Cut short of the maximum.
+            args(flags::ARGS | flags::ARGS_CUT, max + 1, 5),
+            args(flags::ARGS, 0, EXEC_ARGS_MAX + 1),
+        ] {
+            assert_eq!(decode(&bad), Err(DecodeError::Length), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_file_name_has_the_maximum_length() {
+        let name = |flags: u32, len: usize| ExecHeader {
+            flags: flags::START | flags,
+            filename_len: u16::try_from(len).unwrap(),
+            ..bare()
         };
-        check(h, long, DecodeError::Length);
-        let long = EXEC_ARGS_MAX + 1;
-        let h = ExecHeader {
-            filename_len: 0,
-            args_len: u16::try_from(long).unwrap(),
-            ..full()
-        };
-        check(h, long, DecodeError::Length);
-        let h = ExecHeader {
-            flags: flags::START,
-            filename_len: 0,
-            args_len: 2,
-            ..full()
-        };
-        check(h, 2, DecodeError::Length);
+        assert!(decode(&name(flags::FILENAME_CUT, EXEC_FILENAME_MAX)).is_ok());
+        assert!(decode(&name(0, EXEC_FILENAME_MAX)).is_ok());
+        for bad in [
+            name(flags::FILENAME_CUT, EXEC_FILENAME_MAX - 1),
+            name(flags::FILENAME_CUT, 0),
+            name(0, EXEC_FILENAME_MAX + 1),
+        ] {
+            assert_eq!(decode(&bad), Err(DecodeError::Length), "{bad:?}");
+        }
     }
 
     #[test]
     fn refuses_unknown_and_contradicting_flags() {
         for bad in [
-            1 << 14,
             1 << 15,
             1 << 22,
             1 << 31,
             flags::HAS_TTY,
             flags::TTY_KNOWN | flags::TTY_DEV,
             flags::ARGS_CUT,
-            flags::STDIO_OPEN | flags::STDIO_FAILED,
-            (flags::STDIO_OPEN << 2) | (flags::STDIO_FAILED << 2),
+            // Descriptor states without the table inspected.
+            flags::STDIO_OPEN,
+            flags::STDIO_FAILED << 2,
+            flags::STDIO_READ | flags::STDIO_OPEN | flags::STDIO_FAILED,
+            flags::STDIO_READ | (flags::STDIO_OPEN << 2) | (flags::STDIO_FAILED << 2),
         ] {
             let h = ExecHeader {
                 flags: flags::START | bad,
-                filename_len: 0,
-                args_len: 0,
-                ..full()
+                ..bare()
             };
-            let bytes = encode(&h, &[], &[]);
-            assert_eq!(
-                ExecRecord::decode(&bytes),
-                Err(DecodeError::Flags),
-                "{bad:#x}"
-            );
+            assert_eq!(decode(&h), Err(DecodeError::Flags), "{bad:#x}");
         }
         // Open on one descriptor and failed on another is consistent.
         let h = ExecHeader {
-            flags: flags::STDIO_OPEN | (flags::STDIO_FAILED << 1),
-            filename_len: 0,
-            args_len: 0,
-            ..full()
+            flags: flags::START
+                | flags::STDIO_READ
+                | flags::STDIO_OPEN
+                | (flags::STDIO_FAILED << 1),
+            stdio_mode: [S_IFIFO, 0, 0],
+            ..bare()
         };
-        assert!(ExecRecord::decode(&encode(&h, &[], &[])).is_ok());
+        assert!(decode(&h).is_ok());
+    }
+
+    #[test]
+    fn unread_values_must_be_zero() {
+        let unread = |change: fn(&mut ExecHeader)| {
+            let mut h = bare();
+            change(&mut h);
+            decode(&h)
+        };
+        for change in [
+            (|h: &mut ExecHeader| h.ppid = 1) as fn(&mut ExecHeader),
+            |h| h.parent_start_boottime_ns = 1,
+            |h| h.euid = 1,
+            |h| h.fsgid = 1,
+            |h| h.cap_ambient = 1,
+            |h| h.exe_nlink = 1,
+            |h| h.sid = 1,
+            |h| h.comm[15] = b'x',
+            |h| h.cgroup_id = 1,
+            |h| h.tty_dev = 1,
+            |h| {
+                h.flags = 0;
+                h.start_boottime_ns = 1;
+            },
+        ] {
+            assert_eq!(unread(change), Err(DecodeError::Inconsistent));
+        }
+        // Read zeros are values: uid 0, session 0.
+        let root = ExecHeader {
+            flags: flags::START | flags::CREDS | flags::SID,
+            ..bare()
+        };
+        assert_eq!(decode(&root), Ok(root));
+    }
+
+    #[test]
+    fn a_terminal_device_is_never_zero() {
+        let tty = |flags: u32, dev: u32| ExecHeader {
+            flags: flags::START | flags::TTY_KNOWN | flags,
+            tty_dev: dev,
+            ..bare()
+        };
+        assert!(decode(&tty(flags::HAS_TTY | flags::TTY_DEV, 1)).is_ok());
+        // Present, device not read; and no terminal.
+        assert!(decode(&tty(flags::HAS_TTY, 0)).is_ok());
+        assert!(decode(&tty(0, 0)).is_ok());
+        assert_eq!(
+            decode(&tty(flags::HAS_TTY | flags::TTY_DEV, 0)),
+            Err(DecodeError::Inconsistent)
+        );
+        assert_eq!(decode(&tty(flags::HAS_TTY, 1)), Err(DecodeError::Inconsistent));
+    }
+
+    #[test]
+    fn descriptor_slots_match_their_state() {
+        let fd0 = |state: u32, mode: u16, family: u16, rdev: u32| ExecHeader {
+            flags: flags::START | flags::STDIO_READ | state,
+            stdio_mode: [mode, 0, 0],
+            stdio_family: [family, 0, 0],
+            stdio_rdev: [rdev, 0, 0],
+            ..bare()
+        };
+        let open = flags::STDIO_OPEN;
+        for good in [
+            fd0(open, S_IFSOCK, 2, 0),
+            fd0(open, S_IFSOCK, 0, 0),
+            fd0(open, S_IFCHR, 0, 1),
+            fd0(open, S_IFIFO, 0, 0),
+            fd0(0, 0, 0, 0),
+            fd0(flags::STDIO_FAILED, 0, 0, 0),
+        ] {
+            assert!(decode(&good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            // Open without a file type; a family on a non-socket.
+            fd0(open, 0o644, 0, 0),
+            fd0(open, S_IFIFO, 2, 0),
+            // Closed or failed with a slot filled in.
+            fd0(0, S_IFIFO, 0, 0),
+            fd0(0, 0, 0, 1),
+            fd0(flags::STDIO_FAILED, 0, 2, 0),
+        ] {
+            assert_eq!(decode(&bad), Err(DecodeError::Inconsistent), "{bad:?}");
+        }
+        // Not inspected: slots must be empty too.
+        let h = ExecHeader {
+            flags: flags::START,
+            stdio_mode: [S_IFIFO, 0, 0],
+            ..bare()
+        };
+        assert_eq!(decode(&h), Err(DecodeError::Inconsistent));
     }
 }

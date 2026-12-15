@@ -161,8 +161,11 @@ stay as they are.
   the file name passed to exec (at most 4096 bytes) and the argument area
   `mm->arg_start..arg_end` (at most 8448 bytes, the userspace argv budget
   with its NULs), each only as long as used. The decoder accepts exactly
-  one well-formed record (size, ABI version, defined and consistent flag
-  bits, lengths, padding) and never panics.
+  one self-consistent record and never panics: size, ABI version, defined
+  and non-contradicting flag bits, padding, every unread value 0, the
+  argument length equal to `min(args_size, 8448)` with the cut flag set
+  exactly when `args_size` is larger (both 0 when the read failed), a
+  cut file name exactly 4096 bytes, and a read terminal device never 0.
 - **Everything from the kernel at the exec.** Values are read in the
   context of the task that exec'd, so a process that exits at once still
   gets a full event and nothing is read through a pid that may already be
@@ -174,7 +177,8 @@ stay as they are.
   clear and stays absent; 0 is never a sentinel (uid 0, session 0). A
   record without a start time or tgid has no trustworthy key and gives no
   event (counted). An unread argument area gives an empty argv flagged
-  truncated; a cut one is flagged truncated. Bytes that are not UTF-8 are
+  truncated; a cut one is flagged truncated; an empty one that was read
+  is complete. Bytes that are not UTF-8 are
   kept as bytes.
 - **Credentials.** All eight ids (real, effective, saved, file system)
   and the four capability sets after the exec, from `task->cred`, so a
@@ -186,15 +190,23 @@ stay as they are.
 - **Standard streams.** From the open file of descriptors 0 to 2: the
   inode mode and device, and for a socket `sk->sk_family`, so the family
   holds in any network namespace (`net_socket` for IPv4 and IPv6,
-  `unix_socket`, otherwise `socket`). A closed descriptor is `closed`;
-  one that could not be read leaves `stdio` empty. Without a path, a
+  `unix_socket`, otherwise `socket`). A `STDIO_READ` bit says the
+  descriptor table was inspected, so three outcomes stay apart: not
+  inspected (no `stdio`), partly (a descriptor unreadable, no `stdio`)
+  and fully (each open with its kind, or `closed`). The conversion
+  reports which (`StdioState`) for counters. Without a path, a
   character device is a terminal by its major number or as the
   controlling terminal, not by its name.
 - **Not in the record.** The resolved exe path and the working directory
   (no `d_path` in tracepoints), the environment (never read: it holds
   secrets; `LD_PRELOAD` and `PATH` checks need a bounded in-kernel scan
   later), the fileless flag (a memory file and a deleted file both have no
-  links; P2.3.2), login origin and container. The exe file id uses the
+  links; P2.3.2), login origin and container. They are never inferred
+  from the exec file name or from `/proc` without a key check: the name is
+  unresolved, and a fast-exiting process's pid may already be reused.
+  Enrichment from `/proc` (next steps) reads `stat` before and after and
+  keeps a value only when both show this key's start time, else leaves it
+  absent and counted. The exe file id uses the
   superblock device (`i_sb->s_dev`), which differs from `st_dev` on btrfs
   and overlayfs (P2.1.1).
 
