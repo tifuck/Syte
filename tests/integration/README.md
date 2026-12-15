@@ -97,3 +97,19 @@ sh scripts/vm-test.sh rocky9 "$OBJ" "$HOST_DIR/release/examples/exec_spike" \
 
 P1.1.2 loads the same object, not a rebuild: compute `SHA` once and keep it
 with the results.
+
+Result of the first run (2026-12-15, branch commit 9be9925): rocky9, kernel
+5.14.0-741.22.1.el9_9 (Rocky Linux 9.9), image sha256
+`4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e`
+(`--pin`, signature good), KVM, `--check`, 17 s. Object
+`e0d24baee9c15b46ae5f91a4c413fa13b125ca5d79fd1aec40b037a092c51bd9` (built
+from 7134e90 with nightly-2026-11-01 and bpf-linker 0.13.0; four CO-RE
+records in `sched_process_exec`), debug reader. The verifier accepted the
+program, including the bpf-linker `memset` subprograms. One record read, no
+malformed records, no drops; every check passed: read status 0, pid, parent
+pid, uid 65534 (real uid of the child), start time 1261 ticks from
+`start_boottime` 12614331133 ns, `comm` `sleep`. The loader warned
+`weak version 'GLIBC_2.39' not found` (binary built on a newer glibc,
+P5.3.5); harmless. Run it with `--cache` pointing at a task-only directory
+holding a link to the verified image, so a checksum mismatch cannot replace
+the shared cache.
