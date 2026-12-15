@@ -38,6 +38,14 @@
 //! decides that from [`Hub::overflowing_since`]). The tap writes the
 //! `eventfd` only when a subscriber goes from "nothing to send" to
 //! "something to send", not per event.
+//!
+//! # Alert subscribers
+//!
+//! `alerts.tail` subscribers ([`Hub::subscribe_alerts`]) share the
+//! buffers, limits, waker and policy, but the tap never feeds them: the
+//! `alerts` thread hands each committed alert change to
+//! [`Hub::publish_alert`] (`alerts` module docs). Their drops count in
+//! [`TapCounters::lost`] too.
 
 use std::collections::VecDeque;
 use std::io;
@@ -104,7 +112,8 @@ pub enum Item {
 pub struct TapCounters {
     /// Events encoded for subscribers.
     pub encoded: AtomicU64,
-    /// Events dropped for a subscriber because its buffer was full.
+    /// Events and alert changes dropped for a subscriber because its
+    /// buffer was full.
     pub lost: AtomicU64,
     /// The most bytes buffered for all subscribers at once.
     pub high_water: AtomicUsize,
@@ -165,6 +174,10 @@ impl Subscription {
 pub struct Hub {
     subs: Mutex<Vec<Arc<Subscription>>>,
     active: AtomicUsize,
+    /// `alerts.tail` subscribers: fed by the `alerts` thread
+    /// ([`Hub::publish_alert`]), never by the tap.
+    alert_subs: Mutex<Vec<Arc<Subscription>>>,
+    alert_active: AtomicUsize,
     total: AtomicUsize,
     /// For new subscribers: `control.client_buffer_bytes`, changed on
     /// reload ([`Hub::set_limit`]).
@@ -183,6 +196,8 @@ impl Hub {
         Ok(Self {
             subs: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
+            alert_subs: Mutex::new(Vec::new()),
+            alert_active: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
             limit: AtomicUsize::new(limit),
             total_limit,
@@ -202,9 +217,14 @@ impl Hub {
         &self.counters
     }
 
-    /// Subscribers now.
+    /// Subscribers now, of events and of alerts.
     pub fn subscribers(&self) -> usize {
-        self.active.load(Ordering::Relaxed)
+        self.active.load(Ordering::Relaxed) + self.alert_subscribers()
+    }
+
+    /// `alerts.tail` subscribers now.
+    pub fn alert_subscribers(&self) -> usize {
+        self.alert_active.load(Ordering::Acquire)
     }
 
     /// Bytes buffered for all subscribers now.
@@ -236,6 +256,42 @@ impl Hub {
         sub
     }
 
+    /// Adds an `alerts.tail` subscriber for request `id` with the current
+    /// per-subscriber limit. Only the `alerts` thread calls it, between
+    /// two store writes, so every change it publishes from then on is
+    /// after the subscriber's live boundary (`alerts` module docs).
+    pub fn subscribe_alerts(&self, id: RequestId) -> Arc<Subscription> {
+        let mut subs = lock(&self.alert_subs);
+        let sub = Arc::new(Subscription {
+            head: LineHead::new(id),
+            next: EventId::new(0),
+            kinds: None,
+            limit: self.limit.load(Ordering::Relaxed),
+            state: Mutex::new(State::default()),
+        });
+        subs.push(Arc::clone(&sub));
+        self.alert_active.store(subs.len(), Ordering::Release);
+        sub
+    }
+
+    /// Hands one committed alert change, encoded once (`None`: it could
+    /// not be read back or encoded), to every `alerts.tail` subscriber,
+    /// with the buffer policy of events: a full buffer drops it and counts
+    /// it for `lost`. Never waits on a subscriber; wakes the control
+    /// thread once.
+    pub fn publish_alert(&self, body: Option<&SharedBody>) {
+        let subs = lock(&self.alert_subs);
+        let now = Instant::now();
+        let mut wake = false;
+        for sub in subs.iter() {
+            wake |= self.push(sub, body, now);
+        }
+        drop(subs);
+        if wake {
+            self.waker.wake();
+        }
+    }
+
     /// Removes a subscriber and frees its buffer.
     pub fn unsubscribe(&self, sub: &Arc<Subscription>) {
         drop(self.take_all(sub));
@@ -248,6 +304,10 @@ impl Hub {
         subs.retain(|s| !Arc::ptr_eq(s, sub));
         self.active.store(subs.len(), Ordering::SeqCst);
         drop(subs);
+        let mut alert_subs = lock(&self.alert_subs);
+        alert_subs.retain(|s| !Arc::ptr_eq(s, sub));
+        self.alert_active.store(alert_subs.len(), Ordering::Release);
+        drop(alert_subs);
         let mut state = lock(&sub.state);
         state.closed = true;
         let mut items: Vec<Item> = state.items.drain(..).collect();
@@ -261,8 +321,10 @@ impl Hub {
 
     /// Removes every subscriber (the control thread ended).
     pub fn close_all(&self) {
-        let subs: Vec<_> = std::mem::take(&mut *lock(&self.subs));
+        let mut subs: Vec<_> = std::mem::take(&mut *lock(&self.subs));
         self.active.store(0, Ordering::SeqCst);
+        subs.append(&mut lock(&self.alert_subs));
+        self.alert_active.store(0, Ordering::Release);
         for sub in &subs {
             self.unsubscribe(sub);
         }

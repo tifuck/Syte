@@ -1209,8 +1209,9 @@ fn change_seq(cursor: &Cursor) -> Option<ChangeSeq> {
     digits.parse().ok().map(ChangeSeq::new)
 }
 
-/// An `alert` line's body: the alert, its cursor and its state.
-fn alert_item(
+/// An `alert` line's body: the alert, its cursor and its state. The
+/// `alerts` thread makes the bodies of `alerts.tail` with it too.
+pub(crate) fn alert_item(
     alert: StoredAlert,
     reopened: bool,
     history: AlertHistory,

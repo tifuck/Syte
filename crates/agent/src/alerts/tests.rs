@@ -1,10 +1,14 @@
 use std::num::NonZeroU32;
 
-use antimalware_common::{BootId, EventId, EventStamper, HostId, NameText, Priority, UserId};
+use antimalware_common::{
+    BootId, Decoded, EventId, EventStamper, HostId, NameText, Priority, Response, ResponseLine,
+    UserId,
+};
 use antimalware_engine::alert::build_agent_alert;
 use antimalware_store::AlertQuery;
 
 use super::*;
+use crate::control::tap::Item;
 use crate::test_support::{self, TempDir, WAIT};
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
@@ -946,4 +950,168 @@ fn a_suspend_on_the_health_clock_opens_the_gate_and_the_dedupe_window() {
     assert_eq!(alerts.len(), 2);
     assert!(alerts.iter().all(|a| a.event.ts_mono_ns <= mono(715)));
     assert_eq!(alerts[0].event.ts_mono_ns, mono(715));
+}
+
+fn feed_hub(limit: usize) -> Arc<Hub> {
+    Arc::new(Hub::new(limit, usize::MAX).unwrap())
+}
+
+fn subscribe(client: &AlertClient, id: u64) -> AlertFeed {
+    let pending = client
+        .request(ClientRequest::Subscribe(RequestId::new(id)))
+        .unwrap();
+    let ClientAnswer::Subscribe(Ok(Some(feed))) = answer(&pending) else {
+        panic!("subscribe answer");
+    };
+    feed
+}
+
+/// The store's last change: the end of an exhausted list.
+fn end_of(fx: &Fixture) -> ChangeSeq {
+    let pending = fx.client().request(list_all()).unwrap();
+    let ClientAnswer::List(Ok(page)) = answer(&pending) else {
+        panic!("list answer");
+    };
+    assert!(page.exhausted);
+    page.next
+}
+
+/// The next change in the feed, decoded from its line; `None` when the
+/// buffer is empty.
+fn fed(hub: &Hub, feed: &AlertFeed) -> Option<antimalware_common::AlertItem> {
+    match hub.pop(&feed.sub)? {
+        Item::Event(body) => {
+            let line = body.line(feed.sub.head()).unwrap();
+            match ResponseLine::decode(&line[..line.len() - 1]) {
+                Ok(Decoded::Message(ResponseLine {
+                    id: Some(id),
+                    response: Response::Alert(item),
+                })) if id == feed.sub.id() => Some(*item),
+                other => panic!("not an alert line of the feed: {other:?}"),
+            }
+        }
+        Item::Lost(count) => panic!("{count} changes lost"),
+    }
+}
+
+fn position(item: &antimalware_common::AlertItem) -> u64 {
+    item.cursor.as_str()[1..].parse().unwrap()
+}
+
+#[test]
+fn committed_changes_reach_alert_subscribers_once_each() {
+    let mut fx = Fixture::new("feed-changes");
+    let hub = feed_hub(1 << 20);
+    let client = fx.service.client(Some(Arc::clone(&hub)));
+    fx.health_at(AgentAlert::QueueLoss, 1);
+    let before = end_of(&fx);
+    let feed = subscribe(&client, 9);
+    assert_eq!(feed.live_after, before, "the boundary is the last change");
+    assert_eq!(hub.alert_subscribers(), 1);
+    assert!(fed(&hub, &feed).is_none(), "nothing from before the boundary");
+
+    // A repeat.
+    fx.health_at(AgentAlert::QueueLoss, 3);
+    let stored = fx.alerts();
+    let key = stored[0].event.key();
+    let repeat = fed(&hub, &feed).expect("the repeat");
+    assert_eq!(repeat.alert.key(), key);
+    assert_eq!(repeat.alert.alert().unwrap().count.get(), 2);
+    assert_eq!(position(&repeat), stored[0].changed.get());
+    assert!(stored[0].changed > feed.live_after);
+    let state = repeat.state.clone().unwrap();
+    assert!(state.acknowledged.is_none() && !state.reopened);
+
+    // An acknowledgement, then one that changes nothing.
+    let ack = || {
+        let pending = client
+            .request(ClientRequest::Acknowledge {
+                alert: key,
+                by: operator(),
+                at: wall(4),
+            })
+            .unwrap();
+        let ClientAnswer::Acknowledge(Ok(Some(done))) = answer(&pending) else {
+            panic!("acknowledge answer");
+        };
+        done.now
+    };
+    assert!(ack());
+    let acked = fed(&hub, &feed).expect("the acknowledgement");
+    assert!(acked.state.clone().unwrap().acknowledged.is_some());
+    assert!(!ack());
+    assert!(
+        fed(&hub, &feed).is_none(),
+        "a repeated acknowledgement is no change"
+    );
+
+    // A repeat reopens it.
+    fx.health_at(AgentAlert::QueueLoss, 5);
+    fx.alerts();
+    let reopened = fed(&hub, &feed).expect("the reopen");
+    let state = reopened.state.clone().unwrap();
+    assert!(state.reopened && state.acknowledged.is_none());
+    assert!(fed(&hub, &feed).is_none(), "one item per change");
+    assert!(position(&repeat) < position(&acked));
+    assert!(position(&acked) < position(&reopened));
+    assert_eq!(counter(&fx.stats(), "alerts.published"), 3);
+    assert_eq!(counter(&fx.stats(), "alerts.publish_failed"), 0);
+
+    // Dropping the feed detaches it; nothing is read back without one.
+    drop(feed);
+    assert_eq!(hub.alert_subscribers(), 0);
+    assert_eq!(hub.buffered_bytes(), 0);
+    fx.health_at(AgentAlert::QueueLoss, 7);
+    fx.alerts();
+    assert_eq!(counter(&fx.stats(), "alerts.published"), 3);
+    fx.shutdown();
+}
+
+#[test]
+fn the_live_boundary_is_the_stores_last_change() {
+    let mut fx = Fixture::new("feed-boundary");
+    let hub = feed_hub(1 << 20);
+    let client = fx.service.client(Some(Arc::clone(&hub)));
+    let empty = subscribe(&client, 1);
+    assert_eq!(empty.live_after, ChangeSeq::new(0));
+    drop(empty);
+    for n in 1..=40 {
+        fx.health_at(AgentAlert::QueueLoss, n * 2);
+    }
+    fx.health_at(AgentAlert::PackRefused, 100);
+    // Searched from a stale known position, then from the exact one.
+    let stale = subscribe(&client, 2);
+    let end = end_of(&fx);
+    assert_eq!(end, ChangeSeq::new(41));
+    assert_eq!(stale.live_after, end);
+    assert_eq!(subscribe(&client, 3).live_after, end);
+    drop(stale);
+    // A client without a hub gets no subscriber.
+    let pending = fx
+        .client()
+        .request(ClientRequest::Subscribe(RequestId::new(4)))
+        .unwrap();
+    assert!(matches!(
+        answer(&pending),
+        ClientAnswer::Subscribe(Ok(None))
+    ));
+    assert_eq!(hub.alert_subscribers(), 0);
+    fx.shutdown();
+}
+
+#[test]
+fn a_full_subscriber_loses_changes_but_never_a_stored_alert() {
+    let mut fx = Fixture::new("feed-full");
+    let hub = feed_hub(1);
+    let client = fx.service.client(Some(Arc::clone(&hub)));
+    let feed = subscribe(&client, 5);
+    fx.health_at(AgentAlert::QueueLoss, 1);
+    fx.health_at(AgentAlert::QueueLoss, 3);
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(count_of(&alerts[0]), 2);
+    assert_eq!(hub.pop(&feed.sub), Some(Item::Lost(2)));
+    assert_eq!(hub.pop(&feed.sub), None);
+    drop(feed);
+    fx.shutdown();
 }
