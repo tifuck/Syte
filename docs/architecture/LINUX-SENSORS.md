@@ -203,7 +203,8 @@ check stay as they are.
   superblock's `s_dev` in the record, and inode numbers repeat across
   subvolumes and layers; such exes get no path (`volume_unverified`),
   never one matched by inode alone or by a mountinfo device. How often
-  that happens on real hosts is not measured yet (VM plan below). A same-file re-exec whose record is not yet in the ring when
+  that happens on real hosts is not measured yet (VM plan below).
+  A same-file re-exec whose record is not yet in the ring when
   the reader checks (the window between the exe switch and the
   tracepoint) is not caught. A pid reused within the same 10 ms tick
   (only root can steer pids) passes the start-time check.
