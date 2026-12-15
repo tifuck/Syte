@@ -264,6 +264,29 @@ impl<'a> ExecRecord<'a> {
     }
 }
 
+/// The layout version of a record that an object of an earlier layout
+/// version wrote, when the bytes satisfy that layout's own size rule;
+/// `None` for this version and for bytes that are no known record. A reader
+/// that gets such a record runs against an object built for another layout:
+/// every record would be refused, so it should stop rather than count them
+/// as malformed.
+///
+/// Version 1: a 192-byte header with `filename_len` at byte 168 and
+/// `args_len` at byte 170, followed by exactly those bytes.
+pub fn earlier_version(bytes: &[u8]) -> Option<u32> {
+    let u16_at = |at: usize| -> Option<u16> {
+        Some(u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+    };
+    let abi = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    match abi {
+        1 => {
+            let size = 192 + usize::from(u16_at(168)?) + usize::from(u16_at(170)?);
+            (bytes.len() == size).then_some(1)
+        }
+        _ => None,
+    }
+}
+
 fn check_flags(f: u32) -> Result<(), DecodeError> {
     let needs = |bit: u32, needed: u32| f & bit == 0 || f & needed != 0;
     let stdio_open = (f >> 16) & 0b111;
@@ -597,6 +620,35 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(0);
         assert_eq!(ExecRecord::decode(&longer), Err(DecodeError::Size));
+    }
+
+    /// A version-1 record: 192-byte header, then the file name.
+    fn v1_record(name: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 192];
+        b[..4].copy_from_slice(&1u32.to_ne_bytes());
+        let len = u16::try_from(name.len()).unwrap();
+        b[168..170].copy_from_slice(&len.to_ne_bytes());
+        b.extend_from_slice(name);
+        b
+    }
+
+    #[test]
+    fn records_of_the_earlier_layout_are_recognised() {
+        assert_eq!(earlier_version(&v1_record(b"/bin/x")), Some(1));
+        assert_eq!(earlier_version(&v1_record(b"")), Some(1));
+        // Shorter than this version's header, so decode only says Size.
+        assert_eq!(
+            ExecRecord::decode(&v1_record(b"/bin/x")),
+            Err(DecodeError::Size)
+        );
+        // A version-1 tag on bytes that break the version-1 size rule, a
+        // record of this version, garbage and short input are not.
+        let mut cut = v1_record(b"/bin/x");
+        cut.pop();
+        assert_eq!(earlier_version(&cut), None);
+        assert_eq!(earlier_version(&encode(&full(), b"/x\xff", b"a\0bc\0")), None);
+        assert_eq!(earlier_version(&[7; 300]), None);
+        assert_eq!(earlier_version(&[1, 0, 0]), None);
     }
 
     #[test]

@@ -183,6 +183,14 @@ check stay as they are.
   second and at stop), enrichment kept or skipped by reason, and
   shutdowns with a backlog that could not be counted. Wall time is the
   wall clock minus the record's age on `CLOCK_BOOTTIME`.
+- **Object and reader must match.** Before attaching, the reader checks
+  that the program's scratch buffer has the size of one largest record of
+  its own layout version; a record of an earlier version that still
+  arrives (recognised by that version's own size rule) stops the sensor.
+  Both are sensor failures naming the two versions or sizes (no record
+  content), so `sensor.process.attached` returns to 0 and
+  `agent:sensor-failed` is raised; garbage records stay counted as
+  malformed and do not stop it.
 - **Shutdown.** The program is detached first, then the ring is drained
   (at most 32768 records) and every record emitted. A failed detach or a
   drain that hits the bound leaves a backlog that cannot be counted, and

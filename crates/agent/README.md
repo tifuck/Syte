@@ -259,6 +259,12 @@ The object comes from `sh scripts/ebpf-build.sh exec-sensor` (nightly
 toolchain, `crates/sensor-linux-ebpf` README); record its SHA-256 there
 and pass the same value here.
 
+The digest pins the exact object; it does not say which record layout
+the object writes. Build the object and the agent from the same commit
+(`scripts/ebpf-build.sh exec-sensor`, then the command above with that
+object's SHA-256). An object of another layout version is refused before
+it attaches, or at its first record (sensor failure, `agent:sensor-failed`).
+
 With the object, `sensor.process.attached` is 1 while the program runs;
 the sensor fails (state and error log) without BTF, without root, or
 when loading or attaching fails, and the failure (an error or a panic,

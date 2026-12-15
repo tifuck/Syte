@@ -45,7 +45,8 @@ use antimalware_common::{
     WallTime,
 };
 use aya::Ebpf;
-use aya::maps::{MapData, PerCpuArray, RingBuf};
+use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
+use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::TracePoint;
 use aya::programs::trace_point::TracePointLinkId;
 use rustix::event::{PollFd, PollFlags, poll};
@@ -70,6 +71,7 @@ const DROPS_EVERY: Duration = Duration::from_secs(1);
 const PROGRAM: &str = "sched_process_exec";
 const RECORDS: &str = "EXEC_RECORDS";
 const DROPS: &str = "EXEC_RECORD_DROPS";
+const SCRATCH: &str = "EXEC_SCRATCH";
 const BTF: &str = "/sys/kernel/btf/vmlinux";
 
 /// What the exec sensor lost or could not enrich, apart from the
@@ -216,6 +218,19 @@ struct Kernel {
 impl Kernel {
     fn load(object: &[u8]) -> Result<Self, SensorError> {
         let mut ebpf = Ebpf::load(object).map_err(|e| failed(&format!("load: {e}")))?;
+        // The program's scratch buffer holds one largest record of its
+        // layout, so its value size tells the layout before anything is
+        // attached.
+        let scratch = ebpf
+            .map(SCRATCH)
+            .ok_or_else(|| failed(&format!("no map {SCRATCH}")))?;
+        match PerCpuArray::<_, [u8; EXEC_RECORD_MAX_SIZE]>::try_from(scratch) {
+            Ok(_) => {}
+            Err(MapError::InvalidValueSize { size, expected }) => {
+                return Err(failed(&layout_mismatch(expected, size)));
+            }
+            Err(e) => return Err(failed(&format!("{SCRATCH}: {e}"))),
+        }
         let program = tracepoint(&mut ebpf)?;
         program
             .load()
@@ -283,6 +298,23 @@ impl Source for Kernel {
         };
         Some([sum(0)?, sum(1)?])
     }
+}
+
+/// The startup refusal of an object whose records have another layout:
+/// its scratch buffer holds `object` bytes, this reader's `reader`.
+fn layout_mismatch(object: usize, reader: usize) -> String {
+    format!(
+        "exec program and reader do not match: the object's largest record is {object} \
+         bytes, record layout version {EXEC_ABI} needs {reader}"
+    )
+}
+
+/// The failure of a reader that got a record of an earlier layout version.
+fn version_mismatch(observed: u32) -> String {
+    format!(
+        "exec program and reader do not match: record layout version {observed}, \
+         this reader needs version {EXEC_ABI}"
+    )
 }
 
 /// What a returned `poll` says about the ring's descriptor: an error, a
@@ -372,9 +404,15 @@ impl ExecSensor {
         let mut pending: Vec<Pending> = Vec::new();
         let mut next_drops = Instant::now() + DROPS_EVERY;
         while !ctx.stop_requested() {
-            let batch = self.drain(ctx, source, &mut buf, BATCH);
+            let (batch, mismatch) = self.drain(ctx, source, &mut buf, BATCH);
             let full = batch.len() == BATCH;
             if !self.emit(ctx, &mut pending, &batch, full) {
+                break;
+            }
+            if let Some(e) = mismatch {
+                // Emit what was read, without enrichment, then stop.
+                pending = self.enrich(batch, false);
+                outcome = Err(e);
                 break;
             }
             pending = self.enrich(batch, !full);
@@ -415,14 +453,19 @@ impl ExecSensor {
         let mut drained = 0;
         let mut complete = false;
         while drained < max {
-            let batch = self.drain(ctx, source, buf, BATCH.min(max - drained));
+            let (batch, mismatch) = self.drain(ctx, source, buf, BATCH.min(max - drained));
             drained += batch.len();
-            if batch.is_empty() {
+            let empty = batch.is_empty();
+            let mut skipped = self.enrich(batch, false);
+            self.emit(ctx, &mut skipped, &[], true);
+            if mismatch.is_some() {
+                // Records of another layout: the rest cannot be read.
+                break;
+            }
+            if empty {
                 complete = true;
                 break;
             }
-            let mut skipped = self.enrich(batch, false);
-            self.emit(ctx, &mut skipped, &[], true);
         }
         if !detached || !complete {
             ExecCounters::add(&self.counters.backlog_unknown, 1);
@@ -430,17 +473,23 @@ impl ExecSensor {
         self.store_drops(source);
     }
 
-    /// Reads at most `max` records, counting the refused ones.
+    /// Reads at most `max` records, counting the refused ones. A record of
+    /// an earlier layout version ([`earlier_version`]) means the program
+    /// and this reader do not match: an error, the records already read
+    /// are kept for the caller to emit.
     fn drain(
         &self,
         ctx: &SensorContext<'_>,
         source: &mut dyn Source,
         buf: &mut Vec<u8>,
         max: usize,
-    ) -> Vec<ExecFacts> {
+    ) -> (Vec<ExecFacts>, Option<SensorError>) {
         let mut batch = Vec::new();
         while batch.len() < max && source.next(buf) {
             ctx.seen(1);
+            if let Some(observed) = earlier_version(buf) {
+                return (batch, Some(failed(&version_mismatch(observed))));
+            }
             match convert(buf) {
                 Ok(facts) => {
                     if facts.exe_id_unverified {
@@ -452,7 +501,7 @@ impl ExecSensor {
                 Err(Rejected::NoKey) => ExecCounters::add(&self.counters.no_key, 1),
             }
         }
-        batch
+        (batch, None)
     }
 
     /// Emits `pending`, first removing the enrichment of every record whose
@@ -766,6 +815,55 @@ mod tests {
         ] {
             assert!(wait_result(broken).is_err(), "{broken:?}");
         }
+    }
+
+    /// A version-1 record (192-byte header, no name or arguments).
+    fn v1_record() -> Vec<u8> {
+        let mut b = vec![0u8; 192];
+        b[..4].copy_from_slice(&1u32.to_ne_bytes());
+        b
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_layout_stops_the_sensor() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let mut script = Script::new([record(1), v1_record(), v1_record()]);
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
+        assert_eq!(
+            result,
+            Err(failed(
+                "exec program and reader do not match: record layout version 1, \
+                 this reader needs version 2"
+            ))
+        );
+        // The record before it is emitted; the reader detached and stopped
+        // without counting the foreign record as malformed.
+        assert_eq!(sink.pids(), [1]);
+        assert!(script.detached);
+        assert_eq!(s.counters.snapshot().malformed, 0);
+    }
+
+    #[test]
+    fn ordinary_malformed_records_do_not_stop_the_sensor() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let mut v2_tag = record(9);
+        v2_tag.truncate(10);
+        let mut script = Script::new([vec![7; 300], v2_tag, vec![1, 0, 0], record(3)]);
+        script.stop_on_wait = Some(&stop);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(sink.pids(), [3]);
+        assert_eq!(s.counters.snapshot().malformed, 3);
+    }
+
+    #[test]
+    fn layout_messages_name_both_sides() {
+        assert_eq!(
+            layout_mismatch(12_736, 12_744),
+            "exec program and reader do not match: the object's largest record is 12736 \
+             bytes, record layout version 2 needs 12744"
+        );
     }
 
     #[test]
