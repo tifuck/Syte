@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
-    Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, CONFIG_PATH, EndReason,
-    ErrorCode, EventKey, EventsTailParams, KindFilter, NAME, PageSize, Request, Response,
+    Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
+    CONFIG_PATH, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams, KindFilter, NAME, PageSize, Request, Response,
     SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
@@ -63,8 +63,8 @@ pub const EXIT_BUSY: u8 = 10;
 /// reopened it since. Not a reason to retry: inspect the alert first.
 pub const EXIT_ACK_UNKNOWN: u8 = 11;
 
-/// How long `status` waits for its answer, `events tail` for the
-/// acknowledgement of its subscription, and `alerts list` and `alerts
+/// How long `status` waits for its answer, `events tail` and `alerts
+/// tail` for the acknowledgement of their subscription, and `alerts list` and `alerts
 /// show` for each line of their answer.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -107,6 +107,15 @@ commands:
                                   one alert in full: state, evidence, audit
                                   history, cited events; the id is the first
                                   column of alerts list (<boot id>/<event id>)
+  alerts tail [--since <cursor>] [--json]
+                                  alert changes (stored, repeated,
+                                  acknowledged, reopened) as they happen,
+                                  until the agent stops or ctl is
+                                  interrupted; --since first sends every
+                                  change after a cursor ctl printed;
+                                  --json prints each alert line as received;
+                                  a gap or an end names the --since that
+                                  continues without one
   alerts ack <alert id> [--json]
                                   acknowledge one alert as yourself (root
                                   only); acknowledging again keeps the first
@@ -162,6 +171,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::EventsTail { kinds, json } => tail(&options, kinds, *json),
         Command::AlertsList { params, json } => alerts_list(&options, params, *json),
         Command::AlertsShow { alert, json } => alerts_show(&options, *alert, *json),
+        Command::AlertsTail { params, json } => alerts_tail(&options, params, *json),
         Command::AlertsAck { alert, json } => alerts_ack(&options, *alert, *json),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
@@ -436,6 +446,121 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
                     eprintln!("antimalware-ctl: more alerts may follow: alerts list {again}");
                 }
                 return Ok(EXIT_OK);
+            }
+            other => return Err(Failure::unexpected(&other)),
+        }
+    }
+}
+
+/// The command that continues an alert stream from `cursor` without a
+/// gap.
+fn continue_with(cursor: &Cursor) -> String {
+    format!("alerts tail --since {}", shell_quoted(cursor.as_str()))
+}
+
+/// `alerts tail`: `alerts.tail`, each alert change as it arrives. A
+/// failure after `subscribed` names the `--since` that continues the
+/// stream without a gap.
+fn alerts_tail(options: &Options, params: &AlertsTailParams, json: bool) -> Result<u8, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::AlertsTail(params.clone()))?;
+    let mut resume = None;
+    alert_stream(&mut conn, params, json, &mut resume).map_err(|failure| match &resume {
+        Some(cursor) if !failure.message.is_empty() => Failure {
+            message: format!(
+                "{}\nantimalware-ctl: continue without a gap: {}",
+                failure.message,
+                continue_with(cursor)
+            ),
+            ..failure
+        },
+        _ => failure,
+    })
+}
+
+/// Reads the stream of `alerts tail`. `resume` is `None` until
+/// `subscribed`, then the cursor after the last change printed: `since`
+/// when given (the agent sends every change after it), else the
+/// acknowledgement's cursor.
+fn alert_stream(
+    conn: &mut Conn,
+    params: &AlertsTailParams,
+    json: bool,
+    resume: &mut Option<Cursor>,
+) -> Result<u8, Failure> {
+    let mut out = io::stdout().lock();
+    loop {
+        let (raw, line) = match conn.next_item()? {
+            Some((raw, Item::Message(line))) => (raw, line),
+            Some((_, Item::Skipped(SkipReason::UnknownType))) => continue,
+            Some((raw, Item::Skipped(_))) => return Err(unreadable(&raw)),
+            None if resume.is_none() => return Err(Failure::closed()),
+            None => {
+                return Err(Failure::new(
+                    EXIT_PROTOCOL,
+                    "the agent closed the stream without ending it".to_owned(),
+                ));
+            }
+        };
+        let Some(at) = resume.as_mut() else {
+            // No agent serves `alerts.tail` without acknowledging it.
+            let ack = match line.response {
+                Response::Subscribed(ack) => ack,
+                other => return Err(Failure::unexpected(&other)),
+            };
+            let cursor = ack.cursor.ok_or_else(|| {
+                Failure::new(
+                    EXIT_PROTOCOL,
+                    "the agent acknowledged the alert stream without a cursor".to_owned(),
+                )
+            })?;
+            *resume = Some(params.since.clone().unwrap_or(cursor));
+            // A stream may stay quiet for as long as nothing changes.
+            conn.set_timeout(None)?;
+            continue;
+        };
+        match line.response {
+            Response::Alert(item) => {
+                let alert = alert_of(&item)?;
+                let mut bytes = if json {
+                    raw
+                } else {
+                    output::alert_line(&item, alert).into_bytes()
+                };
+                bytes.push(b'\n');
+                write_out(&mut out, &bytes)?;
+                at.clone_from(&item.cursor);
+            }
+            Response::Lost(lost) => eprintln!(
+                "antimalware-ctl: the agent dropped {} alert changes for this client (it read too \
+                 slowly); they stay stored: alerts list --since {}",
+                lost.count,
+                shell_quoted(at.as_str())
+            ),
+            Response::End(end) => {
+                return match end.reason {
+                    EndReason::Complete => Ok(EXIT_OK),
+                    EndReason::Shutdown => {
+                        eprintln!(
+                            "antimalware-ctl: the agent is shutting down; stream ended; continue \
+                             without a gap: {}",
+                            continue_with(at)
+                        );
+                        Ok(EXIT_OK)
+                    }
+                    EndReason::TooSlow => Err(Failure::new(
+                        EXIT_STREAM_ENDED,
+                        "the agent ended the stream: this client read too slowly".to_owned(),
+                    )),
+                    EndReason::Other(reason) => Err(Failure::new(
+                        EXIT_STREAM_ENDED,
+                        format!(
+                            "the agent ended the stream: {}",
+                            output::escape(reason.as_str())
+                        ),
+                    )),
+                };
             }
             other => return Err(Failure::unexpected(&other)),
         }

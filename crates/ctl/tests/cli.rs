@@ -1750,6 +1750,157 @@ fn alerts_against_the_real_agent_and_its_store() {
     drop(agent);
 }
 
+/// The `subscribed` line of `alerts.tail` for request 1.
+fn alerts_subscribed(cursor: &str) -> String {
+    format!(
+        "{{\"v\":1,\"id\":\"1\",\"type\":\"subscribed\",\"body\":{{\"boot_id\":\"{BOOT}\",\"cursor\":\"{cursor}\"}}}}\n"
+    )
+}
+
+#[test]
+fn alerts_tail_prints_changes_and_names_where_to_continue() {
+    let a7 = alert_line(alert_item(7, Some(AlertState::default())));
+    let a8 = alert_line(alert_item(8, Some(acked())));
+    let line_7 = format!(
+        "{BOOT}/7 high     open         count=1 first={EPOCH} last={EPOCH} LNX-0001 \
+         Shell \\x1b[2J from web\n"
+    );
+    let not_alert = {
+        let mut item = alert_item(7, None);
+        item.alert = event_line(&sample_event_line(5));
+        alert_line(item)
+    };
+    let sub = alerts_subscribed("c-5");
+    let lost = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"2\"}}\n";
+    let note = "{\"v\":1,\"id\":\"1\",\"type\":\"note\",\"body\":{}}\n";
+    let cases: [(&str, &[&str], String, i32, String, &[&str]); 11] = [
+        (
+            "json",
+            &["--json"],
+            format!("{sub}{a7}{lost}{a8}{}", end_line("shutdown", None)),
+            0,
+            format!("{a7}{a8}"),
+            &[
+                "dropped 2 alert changes for this client",
+                "alerts list --since 'c-7'",
+                "continue without a gap: alerts tail --since 'c-8'",
+            ],
+        ),
+        ("text", &[], format!("{sub}{a7}{END_COMPLETE}"), 0, line_7, &[]),
+        // A line type newer than this ctl is skipped, also before
+        // `subscribed`.
+        (
+            "newer-type",
+            &["--json"],
+            format!("{note}{sub}{note}{a7}{END_COMPLETE}"),
+            0,
+            a7.clone(),
+            &[],
+        ),
+        // Without a printed change, `--since` is where to continue.
+        (
+            "too-slow",
+            &["--since", "c-3"],
+            format!("{sub}{}", end_line("too_slow", None)),
+            7,
+            String::new(),
+            &[
+                "this client read too slowly",
+                "continue without a gap: alerts tail --since 'c-3'",
+            ],
+        ),
+        (
+            "unended",
+            &[],
+            sub.clone(),
+            5,
+            String::new(),
+            &[
+                "closed the stream without ending it",
+                "alerts tail --since 'c-5'",
+            ],
+        ),
+        (
+            "event-line",
+            &[],
+            format!("{sub}{}", sample_event_line(3)),
+            5,
+            String::new(),
+            &["unexpected `event` line", "alerts tail --since 'c-5'"],
+        ),
+        (
+            "not-an-alert",
+            &[],
+            format!("{sub}{not_alert}"),
+            5,
+            String::new(),
+            &["carries a file.create event", "alerts tail --since 'c-5'"],
+        ),
+        // The `events.tail` acknowledgement has no cursor.
+        (
+            "no-cursor",
+            &[],
+            ack_line(7),
+            5,
+            String::new(),
+            &["acknowledged the alert stream without a cursor"],
+        ),
+        (
+            "alert-first",
+            &[],
+            format!("{a7}{END_COMPLETE}"),
+            5,
+            String::new(),
+            &["unexpected `alert` line"],
+        ),
+        (
+            "unavailable",
+            &[],
+            error_line("unavailable", "alert store not wired"),
+            1,
+            String::new(),
+            &["this agent cannot serve the request: alert store not wired"],
+        ),
+        (
+            "busy",
+            &[],
+            error_line("busy", "at a limit"),
+            10,
+            String::new(),
+            &["the agent is busy, try again later: at a limit"],
+        ),
+    ];
+    for (label, extra, reply, code, stdout, messages) in cases {
+        let args = [&["alerts", "tail"][..], extra].concat();
+        let (status, out, err) = against_fake(&format!("tail-{label}"), &args, &reply);
+        assert_eq!(status, Some(code), "{label}: {err}");
+        assert_eq!(out, stdout, "{label}");
+        if messages.is_empty() {
+            assert_eq!(err, "", "{label}");
+        }
+        for message in messages {
+            assert!(err.contains(message), "{label}: {err}");
+        }
+        if code != 0 && !messages.iter().any(|m| m.contains("--since")) {
+            assert!(!err.contains("continue without a gap"), "{label}: {err}");
+        }
+    }
+    // No `subscribed` in time: a timeout, with nothing to continue from.
+    let tmp = TempDir::new("tail-no-ack");
+    let path = fake_agent(&tmp, "", Duration::from_secs(2));
+    let out = output(
+        Command::new(CTL)
+            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "200")
+            .arg("--socket")
+            .arg(&path)
+            .args(["alerts", "tail"]),
+    );
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(6), "{err}");
+    assert!(err.contains("no answer from the agent in time"), "{err}");
+    assert!(!err.contains("--since"), "{err}");
+}
+
 /// Without a usable store (a directory where the database file must be)
 /// the real agent answers `unavailable`, which `ctl` reports with exit 1;
 /// nothing is acknowledged.
@@ -1775,6 +1926,7 @@ fn alerts_against_the_real_agent_without_a_store() {
         ],
         vec!["alerts", "show", id.as_str()],
         vec!["alerts", "ack", id.as_str()],
+        vec!["alerts", "tail", "--since", "c1"],
     ] {
         let out = ctl(&tmp.socket(), &args);
         let err = text(&out.stderr);
