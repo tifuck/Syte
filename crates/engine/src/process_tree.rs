@@ -47,6 +47,14 @@ struct Link {
     id: Id,
 }
 
+// A saved fallback is a weak reference to the original lifetime. It
+// cannot reserve another forward slot or resolve to a later reuse.
+struct SavedSnapshot {
+    snapshot: Arc<ProcessSnapshot>,
+    at: Option<MonoTime>,
+    parent: Option<Link>,
+}
+
 struct Slot {
     id: Id,
     // Also bounds forward references: a child may be seeded before its
@@ -68,8 +76,12 @@ pub struct Process {
     /// Event time of the exit, or `None` while live.
     pub exited_at: Option<MonoTime>,
     id: Id,
+    creator: Option<Id>,
     parent: Option<Link>,
-    creator_known: bool,
+    // Keep the first snapshot of the current image across a burst of
+    // observations, plus the one immediately preceding the latest.
+    image: Option<SavedSnapshot>,
+    previous: Option<SavedSnapshot>,
     // Exec changes the image, not the lifetime. Another sensor can
     // supply a later snapshot before the exec arrives.
     lifetime_since: MonoTime,
@@ -79,12 +91,21 @@ pub struct Process {
 }
 
 impl Process {
+    fn forget_before(&mut self, at: MonoTime) {
+        if self.image.as_ref().is_some_and(|s| s.at < Some(at)) {
+            self.image = None;
+        }
+        if self.previous.as_ref().is_some_and(|s| s.at < Some(at)) {
+            self.previous = None;
+        }
+    }
+
     // Reuse common's exhaustive heap estimate (including argv capacity
     // and shared snapshots). Move the exec through it without a deep copy.
     fn estimate(&mut self) -> usize {
         let mut proc = ProcessRef::new(self.key);
         proc.snapshot = self.snapshot.clone();
-        let event = SensorEvent {
+        let mut event = SensorEvent {
             proc: Some(proc),
             payload: match self.exec.take() {
                 Some(exec) => EventPayload::ProcessExec(exec),
@@ -93,9 +114,14 @@ impl Process {
             ts_mono_ns: MonoTime::from_nanos(0),
             ts_wall: WallTime::from_unix_nanos(0),
         };
-        let heap = event.size_estimate() - size_of::<SensorEvent>();
+        let mut heap = event.size_estimate() - size_of::<SensorEvent>();
         if let EventPayload::ProcessExec(exec) = event.payload {
             self.exec = Some(exec);
+        }
+        event.payload = EventPayload::ProcessExit(Exit::default());
+        for saved in [&self.image, &self.previous].into_iter().flatten() {
+            event.proc = Some(ProcessRef::with_snapshot(self.key, saved.snapshot.clone()));
+            heap = heap.saturating_add(event.size_estimate() - size_of::<SensorEvent>());
         }
         // At most one slot each for this key and an unresolved parent.
         let inline = size_of::<(Id, Process)>()
@@ -193,13 +219,15 @@ impl ProcessTree {
                 return;
             }
         }
-        if let Some(actor) = &event.proc {
+        let actor_id = if let Some(actor) = &event.proc {
             self.live(actor.key);
             if self.stale(actor.key, at) {
                 return;
             }
-            self.observe_actor(actor, &event.payload, at);
-        }
+            self.observe_actor(actor, &event.payload, at)
+        } else {
+            None
+        };
         if let EventPayload::ProcessFork(fork) = &event.payload {
             let mut child = self.take(fork.child, Some(at));
             child.lifetime_since = at;
@@ -213,66 +241,120 @@ impl ProcessTree {
                 child.exec = None;
                 child.exec_at = None;
             }
-            if let Some(actor) = &event.proc
-                && !child.creator_known
-            {
-                self.set_parent(&mut child, Some(actor.key));
-                child.creator_known = true;
-            }
+            child.forget_before(at);
+            // The fork identifies the creator lifetime, even if the snapshot
+            // reports the same key or the actor could not be retained.
+            child.creator = child.creator.or(actor_id);
             self.store(child, false);
         }
     }
 
-    fn observe_actor(&mut self, actor: &ProcessRef, payload: &EventPayload, at: MonoTime) {
+    fn observe_actor(
+        &mut self,
+        actor: &ProcessRef,
+        payload: &EventPayload,
+        at: MonoTime,
+    ) -> Option<Id> {
         let restart = matches!(
             payload,
             EventPayload::ProcessFork(_) | EventPayload::ProcessExec(_)
         );
         let exit = matches!(payload, EventPayload::ProcessExit(_));
         if !restart && !exit && actor.snapshot.is_none() {
-            return;
+            return None;
         }
         let mut process = self.take(actor.key, restart.then_some(at));
-        if process.exited_at.is_none() {
-            // Other sensors may deliver older snapshots late.
-            if process.snapshot_at <= Some(at)
-                && (matches!(payload, EventPayload::ProcessExec(_)) || actor.snapshot.is_some())
-            {
+        let id = process.id;
+        if process.exited_at.is_none() && process.exec_at <= Some(at) {
+            if exit {
+                process.exited_at = Some(at);
+                if process.snapshot_at > Some(at) {
+                    process = self.split_exit(process, actor, at);
+                } else {
+                    process.image = None;
+                    process.previous = None;
+                    if actor.snapshot.is_some() {
+                        self.set_snapshot(&mut process, actor.snapshot.clone());
+                        process.snapshot_at = Some(at);
+                    }
+                }
+            } else if let EventPayload::ProcessExec(image) = payload {
+                process.exec_at = Some(at);
+                process.exec = Some(image.clone());
+                if process.previous.as_ref().is_some_and(|s| s.at <= Some(at)) {
+                    process.previous = None;
+                }
+                if process.snapshot_at <= Some(at) {
+                    process.image = None;
+                    self.set_snapshot(&mut process, actor.snapshot.clone());
+                    process.snapshot_at = Some(at);
+                } else {
+                    // The exec arrived after a newer cross-sensor snapshot.
+                    process.image = actor.snapshot.as_ref().map(|snapshot| SavedSnapshot {
+                        snapshot: snapshot.clone(),
+                        at: Some(at),
+                        parent: snapshot.parent.and_then(|key| {
+                            self.slots.get(&key).map(|slot| Link { key, id: slot.id })
+                        }),
+                    });
+                }
+            } else if actor.snapshot.is_some() && process.snapshot_at <= Some(at) {
+                if let Some(snapshot) = process.snapshot.take() {
+                    let saved = SavedSnapshot {
+                        snapshot,
+                        at: process.snapshot_at,
+                        parent: process.parent,
+                    };
+                    if process.image.is_none() && process.previous.is_none() {
+                        process.image = Some(saved);
+                    } else {
+                        process.previous = Some(saved);
+                    }
+                }
                 self.set_snapshot(&mut process, actor.snapshot.clone());
                 process.snapshot_at = Some(at);
             }
-            if let EventPayload::ProcessExec(image) = payload
-                && process.exec_at <= Some(at)
-            {
-                process.exec_at = Some(at);
-                process.exec = Some(image.clone());
-            }
-            // Only lifecycle evidence can make an exit stale. A newer
-            // snapshot from another sensor belongs beyond this boundary.
-            if exit && process.exec_at <= Some(at) {
-                process.exited_at = Some(at);
-                if process.snapshot_at > Some(at) {
-                    let snapshot_at = process.snapshot_at.take();
-                    let snapshot = process.snapshot.take();
-                    self.set_snapshot(&mut process, actor.snapshot.clone());
-                    self.store(process, false);
-
-                    // Keep the old id, creator and exec with the exit. The
-                    // next fork may narrow the new lifetime's lower bound.
-                    process = self.take(actor.key, Some(at));
-                    process.lifetime_since = at;
-                    process.snapshot_at = snapshot_at;
-                    self.set_snapshot(&mut process, snapshot);
-                }
-            }
         }
         self.store(process, false);
+        Some(id)
+    }
+
+    // Keep the original id, creator and exec on the exited side. Transfer
+    // the newer snapshot and its link intact, even if storing the exit
+    // evicts the parent. Never resolve a historical link by key again.
+    fn split_exit(&mut self, mut old: Process, actor: &ProcessRef, at: MonoTime) -> Process {
+        let snapshot = old.snapshot.take();
+        let snapshot_at = old.snapshot_at.take();
+        let parent = old.parent.take();
+        let previous = old.previous.take().filter(|s| s.at <= Some(at));
+        let image = old.image.take().filter(|s| s.at <= Some(at));
+        if let Some(saved) = previous.or(image) {
+            old.snapshot = Some(saved.snapshot);
+            old.snapshot_at = saved.at;
+            old.parent = saved.parent;
+            if let Some(link) = old.parent
+                && let Some(slot) = self.slots.get_mut(&link.key)
+                && slot.id == link.id
+            {
+                slot.children += 1;
+            }
+        }
+        if actor.snapshot.is_some() {
+            self.set_snapshot(&mut old, actor.snapshot.clone());
+            old.snapshot_at = Some(at);
+        }
+        self.store(old, false);
+
+        let mut next = self.take(actor.key, Some(at));
+        next.lifetime_since = at;
+        next.snapshot_at = snapshot_at;
+        next.snapshot = snapshot;
+        next.parent = parent;
+        next
     }
 
     fn set_snapshot(&mut self, process: &mut Process, snapshot: Option<Arc<ProcessSnapshot>>) {
-        if !process.creator_known {
-            self.set_parent(process, snapshot.as_ref().and_then(|s| s.parent));
-        }
+        self.set_parent(process, snapshot.as_ref().and_then(|s| s.parent));
         process.snapshot = snapshot;
     }
 
@@ -303,11 +385,12 @@ impl ProcessTree {
             }
             seen[depth] = process.id;
             depth += 1;
-            let parent = process.parent?;
-            if seen[..depth].contains(&parent.id) {
+            let fallback = process.parent.map(|link| link.id);
+            let parent = process.creator.or(fallback)?;
+            if seen[..depth].contains(&parent) {
                 return None;
             }
-            current = self.by_id(parent.id);
+            current = self.by_id(parent);
             current
         })
     }
@@ -384,8 +467,10 @@ impl ProcessTree {
             exec: None,
             exited_at: None,
             id,
+            creator: None,
             parent: None,
-            creator_known: false,
+            image: None,
+            previous: None,
             lifetime_since,
             exec_at: None,
             snapshot_at: None,

@@ -16,10 +16,13 @@ integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
   expiry or refusal. The guard holds up to `max_processes` extra keys
   outside the byte budget; overflow closes seeding early.
 - `get(key)` returns the latest lifetime. A snapshot newer than an incoming
-  exit stays separate from the exited record and its descendants. A fork
-  keeps only facts at or after the birth time. `ancestors(key)` follows fork
-  creators across exec, falling back to the snapshot parent only without
-  a known creator. It yields the latest images of up to 16 ancestors,
+  exit stays separate from the exited record and its descendants. For a
+  key-only exit the tree recovers the latest retained snapshot at or before
+  exit. Up to two older snapshots per record count against the byte cap.
+  A fork keeps only facts at or after birth and identifies the creator
+  lifetime even when a snapshot names a previous holder of the same key.
+  `ancestors(key)` follows creators across exec, using the snapshot parent
+  only without a known creator. It yields the latest images of up to 16 ancestors,
   stopping at pid 1 (included), a missing record or a cycle.
 - `expire(MonoTime)` advances time when idle. Exits remain visible through
   the one-hour maximum rule window unless evicted. `new(max_processes,

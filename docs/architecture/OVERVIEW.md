@@ -117,9 +117,13 @@ alone. Even a full key can recur within one start-time tick. A fork or
 exec at or after a recorded exit starts a new lifetime; existing children
 still refer to the old one. A newer snapshot from another sensor cannot
 mask the exit: keep it on a separate live record without the old creator
-or exec. Discard it if it predates the next fork. The tree ignores facts
-predating a known lifetime and does not roll back newer images on delayed
-observations.
+or exec. Discard it if it predates the next fork. For a late key-only
+exit keep the newest retained snapshot no later than the exit. Each
+record can save the image's initial snapshot and the observation just
+before the latest, charged in full to the same byte budget. Saved parent
+links refer only to their original lifetime and hold no extra forward
+slots. The tree ignores facts predating a known lifetime and does not
+roll back newer images on delayed observations.
 
 **Process tree** (`engine::process_tree`, P1.3.6; daemon wiring is P1.3.4).
 Feed stamped events in queue order before evaluation, interleaving startup
@@ -129,7 +133,9 @@ after expiry, eviction or refusal. A separate guard holds at most
 walk or overflowing the guard releases it and closes seeding.
 
 Lineage follows the fork creator across exec and re-parenting, using the
-snapshot parent only if the creator is unknown (RULES.md 6.2–6.4). Walk
+snapshot parent only if the creator is unknown (RULES.md 6.2–6.4). The
+fork binds the actor's lifetime directly, even if a fallback already
+names the same key. Losing that actor does not reopen fallback. Walk
 at most 16 ancestors, latest image only, through pid 1 inclusive. Stop
 before cycles or missing records; unknown fields are absent.
 
