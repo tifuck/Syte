@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use antimalware_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_BYTES};
 use antimalware_common::{
-    Alert, AuthEvent, AuthService, BootId, Capabilities, Category, Confidence, Connection,
+    Alert, AuthEvent, AuthService, BootId, BpfLoad, Capabilities, Category, Confidence, Connection,
     CredChange, Credentials, Direction, EventId, EventKind, Evidence, Exec, Exit, FileRename, Fork,
     GroupId, HostId, List, MonoTime, Mount, NameText, Outcome, ProcessAccess, ProcessRef,
     ProcessSnapshot, Promisc, Protocol, SensitiveRead, Severity, User, UserId, WallTime,
@@ -132,6 +132,112 @@ fn snapshot_and_exec_payload_win_over_a_newer_tree_image() {
     assert_eq!(one(fields, F::ProcessKey), Some(V::ProcKey(key(7))));
     assert_eq!(one(fields, F::ProcessCmdline), bytes(b"latest", false));
     assert_eq!(one(fields, F::ExitCode), None);
+}
+
+#[test]
+fn stale_actor_keeps_event_facts_but_not_replacement_exec_or_creator() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    assert!(tree.seed(key(2), snapshot("creator", None), image("creator")));
+    tree.observe(&event(10, 3, P::ProcessExit(Exit::default())));
+    tree.observe(&event(20, 2, P::ProcessFork(Fork { child: key(3) })));
+    tree.observe(&event(21, 3, P::ProcessExec(image("replacement"))));
+    let access = P::ProcessPtrace(ProcessAccess { target: key(2) });
+    let mut stale = event(9, 3, access.clone());
+    stale.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("original", None)),
+    ));
+    tree.observe(&stale);
+    let fields = EventFields::new(&stale, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessName), bytes(b"original", false));
+    assert_eq!(one(fields, F::TargetName), bytes(b"creator", false));
+    assert_eq!(one(fields, F::ProcessArgs), None);
+    assert_eq!(one(fields, F::ProcessCmdline), None);
+    assert_eq!(one(fields, F::ProcessParentKey), None);
+    assert_eq!(one(fields, F::ParentName), None);
+    assert_eq!(one(fields, F::AncestorsPid), None);
+
+    // An event from within the retained lifetime still has its image and creator.
+    tree.observe(&event(30, 3, P::ProcessExit(Exit::default())));
+    let late = event(25, 3, access);
+    tree.observe(&late);
+    let fields = EventFields::new(&late, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessCmdline), bytes(b"replacement", false));
+    assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(2))));
+    assert_eq!(one(fields, F::AncestorsName), bytes(b"creator", false));
+}
+
+#[test]
+fn target_facts_require_access_within_the_retained_lifetime() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    tree.observe(&event(10, 3, P::ProcessExit(Exit::default())));
+    let mut exec = event(20, 3, P::ProcessExec(image("replacement")));
+    exec.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("new", None)),
+    ));
+    tree.observe(&exec);
+    tree.observe(&event(30, 3, P::ProcessExit(Exit::default())));
+    for at in [9, 19, 25, 31] {
+        let access = event(at, 4, P::ProcessVmWrite(ProcessAccess { target: key(3) }));
+        tree.observe(&access);
+        let fields = EventFields::new(&access, &tree).unwrap();
+        assert_eq!(one(fields, F::TargetKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::TargetPid), Some(V::Int(3)));
+        if at == 25 {
+            assert_eq!(one(fields, F::TargetName), bytes(b"new", false));
+            assert_eq!(one(fields, F::TargetCmdline), bytes(b"replacement", false));
+        } else {
+            assert_eq!(one(fields, F::TargetName), None);
+            assert_eq!(one(fields, F::TargetArgs), None);
+        }
+    }
+}
+
+#[test]
+fn late_snapshot_parent_cannot_point_to_a_younger_lifetime() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    tree.observe(&event(10, 3, P::ProcessExit(Exit::default())));
+    tree.observe(&event(20, 3, P::ProcessExec(image("replacement"))));
+    let mut child = event(9, 4, P::ProcessExec(image("child")));
+    child.proc = Some(ProcessRef::with_snapshot(
+        key(4),
+        Arc::new(snapshot("child", Some(key(3)))),
+    ));
+    tree.observe(&child);
+    let fields = EventFields::new(&child, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessCmdline), bytes(b"child", false));
+    assert_eq!(one(fields, F::ParentArgs), None);
+    assert_eq!(one(fields, F::AncestorsPid), None);
+}
+
+#[test]
+fn split_exit_and_concurrent_access_never_see_the_later_snapshot() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    assert!(tree.seed(key(2), snapshot("new parent", None), image("new parent")));
+    let mut newer = event(30, 3, P::ProcessPtrace(ProcessAccess { target: key(4) }));
+    newer.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("new", Some(key(2)))),
+    ));
+    tree.observe(&newer);
+    let exit = event(10, 3, P::ProcessExit(Exit::default()));
+    tree.observe(&exit);
+    let fields = EventFields::new(&exit, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessParentKey), None);
+    assert_eq!(one(fields, F::AncestorsName), None);
+
+    let access = P::ProcessPtrace(ProcessAccess { target: key(3) });
+    let earlier = event(10, 4, access.clone());
+    tree.observe(&earlier);
+    let fields = EventFields::new(&earlier, &tree).unwrap();
+    assert_eq!(one(fields, F::TargetName), None);
+    let current = event(31, 4, access);
+    tree.observe(&current);
+    let fields = EventFields::new(&current, &tree).unwrap();
+    assert_eq!(one(fields, F::TargetName), bytes(b"new", false));
+    let fields = EventFields::new(&newer, &tree).unwrap();
+    assert_eq!(one(fields, F::ParentName), bytes(b"new parent", false));
 }
 
 #[test]
@@ -284,6 +390,7 @@ fn payload_identity_is_not_the_actor() {
     assert_eq!(one(fields, F::FileFrom), bytes(b"/old", false));
     assert_eq!(one(fields, F::FileId), Some(V::FileId(FileId::new(1, 2))));
     assert_eq!(one(fields, F::FileOwner), Some(V::Int(0)));
+    assert_eq!(one(fields, F::FileSize), Some(V::Int(0)));
     assert_eq!(one(fields, F::FileMode), None);
     assert_eq!(one(fields, F::ProcessUid), Some(V::Int(10)));
     assert_eq!(one(fields, F::CredOldUid), None);
@@ -299,6 +406,18 @@ fn addresses_and_open_enums_use_the_same_types_as_literals() {
         local: Some("[fe80::1%2]:80".parse().unwrap()),
         remote: Some("[::ffff:192.0.2.1]:65535".parse().unwrap()),
     };
+    let listen = event(1, 2, P::NetListen(conn.clone()));
+    let fields = EventFields::new(&listen, &tree).unwrap();
+    assert_eq!(one(fields, F::NetLocalPort), Some(V::Int(80)));
+    assert_eq!(one(fields, F::NetDirection), None);
+    assert_eq!(one(fields, F::NetRemoteIp), None);
+    assert_eq!(one(fields, F::NetRemotePort), None);
+    let connect = event(1, 2, P::NetConnect(conn.clone()));
+    let fields = EventFields::new(&connect, &tree).unwrap();
+    assert_eq!(one(fields, F::NetDirection), Some(V::Enum(E::Direction(Direction::Inbound))));
+    assert_eq!(one(fields, F::NetRemoteIp), Some(V::Ip([192, 0, 2, 1].into())));
+    assert_eq!(one(fields, F::NetRemotePort), Some(V::Int(65535)));
+
     let net = event(1, 2, P::NetAccept(conn));
     let fields = EventFields::new(&net, &tree).unwrap();
     assert_eq!(one(fields, F::EventKind), Some(V::Enum(E::Kind(EventKind::NetAccept))));
@@ -315,13 +434,22 @@ fn addresses_and_open_enums_use_the_same_types_as_literals() {
             id: None,
             name: Some(NameText::from_bytes(b"u\xff")),
         }),
-        target_user: None,
+        target_user: Some(User {
+            id: Some(UserId::from_uid(0)),
+            name: Some("root".into()),
+        }),
         source: Some("::ffff:192.0.2.1".parse().unwrap()),
         session: None,
         tty: None,
     };
+    let sudo = event(2, 2, P::AuthSudo(auth.clone()));
+    let fields = EventFields::new(&sudo, &tree).unwrap();
+    assert_eq!(one(fields, F::AuthTargetUserId), Some(V::Int(0)));
+    assert_eq!(one(fields, F::AuthTargetUserName), bytes(b"root", false));
     let login = event(2, 2, P::AuthLogin(auth));
     let fields = EventFields::new(&login, &tree).unwrap();
+    assert_eq!(one(fields, F::AuthTargetUserId), None);
+    assert_eq!(one(fields, F::AuthTargetUserName), None);
     assert_eq!(one(fields, F::AuthService), Some(V::Enum(E::Service(service))));
     assert_eq!(one(fields, F::AuthUserName), bytes(b"u\xff", false));
     assert_eq!(one(fields, F::AuthUserId), None);
@@ -355,4 +483,16 @@ fn false_and_empty_values_are_present_but_other_namespaces_are_absent() {
     assert_eq!(one(fields, F::KernelMountSource), bytes(b"", false));
     assert_eq!(one(fields, F::KernelMountTarget), bytes(b"/mnt", false));
     assert_eq!(one(fields, F::FilePath), None);
+
+    let bpf = BpfLoad {
+        prog_type: Some("tracepoint".into()),
+        name: None,
+        prog_id: Some(u32::MAX),
+    };
+    let load = event(3, 2, P::KernelBpfLoad(bpf));
+    let fields = EventFields::new(&load, &tree).unwrap();
+    assert_eq!(one(fields, F::KernelBpfProgType), bytes(b"tracepoint", false));
+    assert_eq!(one(fields, F::KernelBpfName), None);
+    assert_eq!(one(fields, F::KernelBpfProgId), Some(V::Int(u32::MAX.into())));
+    assert_eq!(one(fields, F::KernelMountTarget), None);
 }
