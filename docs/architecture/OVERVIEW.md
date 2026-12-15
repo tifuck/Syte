@@ -300,8 +300,9 @@ boundary; its crate docs have the details.
   everything; the admin group (the peer's gid, or the user's membership
   in `/etc/group` and `/etc/passwd`, read again for each connection;
   NSS sources such as LDAP are not consulted yet) gets read-only commands
-  (status, alerts, reports, event tail); changes (mode, allowlist,
-  quarantine, rules, block, isolate, update) need uid 0. A denied request
+  (status, alerts, reports, event tail); changes (acknowledging an
+  alert, mode, allowlist, quarantine, rules, block, isolate, update) need
+  uid 0. The role is checked before any lookup. A denied request
   gets `permission_denied`, is logged at warn with uid and pid, and the
   connection stays usable.
 - JSON lines (types in `crates/common`, versioned with the event schema,
@@ -313,11 +314,36 @@ boundary; its crate docs have the details.
   id, uptime, per-sensor seen, filtered, sent and dropped counters,
   pipeline counters, capability probe results), `events.tail` (live
   events, optional kind filter, no replay), `alerts.list` (stored alerts
-  after an opaque cursor, oldest first, pages of at most 1000, including
-  those raised while no client was connected), `alerts.get` (one alert
-  and the events it cites) and `alerts.tail` (live alerts, optionally
-  after a cursor first, with no gap). All are read-only. Acknowledge and
-  the other commands come with their tasks (P5.1.x) as new request types.
+  changed after an opaque cursor, in increasing change position, not event
+  time, pages of at most 1000, optionally only acknowledged or only
+  unacknowledged ones, including those raised while no client was
+  connected; an alert changed again is sent again at its later position,
+  also within one page, and clients keep the latest line per alert;
+  `end` carries the cursor to continue from, which never moves back),
+  `alerts.get` (one alert with its state, its latest 16 audit records in
+  audit order and whether older ones exist, and the events it cites),
+  `alerts.ack` (acknowledge one alert; change role; the operator is the
+  peer's uid from its credentials and the time the agent's clock, never
+  from the request; acknowledging again keeps the first acknowledgement;
+  the answer is the alert with its new state) and `alerts.tail` (live
+  alerts, optionally after a cursor first, with no gap; answers
+  `unavailable` until P1.6.3). Other commands come with their tasks
+  (P5.1.x) as new request types.
+- Alert requests (P5.1.1) are served by the `alerts` thread, the
+  store's only owner: the control thread submits them without waiting
+  and reads no further request on that connection until the answer is
+  written. Lists are read in chunks of a few alerts (a 4 MiB budget over
+  the 1 MiB line limit), the next chunk only once the last one is
+  written and the connection's buffer is below its soft limit; a full
+  chunk that does not advance the change position ends the answer with
+  `internal`. Errors: `unavailable` when the store did not open or has
+  stopped, `busy` when the `alerts` queue is full, `not_found` for an
+  unknown alert, `invalid_request` for a cursor this agent did not make,
+  `internal` for a store failure. Each answer of the `alerts` thread is
+  awaited at most `store_timeout` (5 s; time spent writing to a slow
+  client does not count); then the request gets `busy` after the lines
+  already sent, for an acknowledgement saying its outcome is unknown,
+  and the connection is closed. Nothing is retried.
 - Answers: one result line, or item lines then `end` (lists), or a
   stream (subscriptions); any request can instead get one `error` line
   with a stable code (`unknown_request`, `invalid_request`,
@@ -535,8 +561,8 @@ the process chain from the session leader down inside its evidence.
   transaction. Every alert write (insert, update, acknowledgement) takes
   the next change position from one counter (`alert_change_counter`,
   never reused), so a client that catches up by change position sees an
-  updated alert again, once, with its new state; P5.1.1 makes that
-  position the `alerts.list` cursor.
+  updated alert again, once, with its new state; that position is the
+  `alerts.list` cursor (P5.1.1).
 - `incidents`, `incident_alerts`: alerts grouped by process tree or
   login session, with severity and time span; incident writes take their
   change position from the same counter, so one cursor catches up on both

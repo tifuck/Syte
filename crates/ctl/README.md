@@ -107,9 +107,12 @@ with the running configuration (the journal lines of the reload do).
   (such as `status`) first, is a protocol error (exit 5); line types
   `ctl` does not know are skipped.
 - `error` lines: `unavailable` (this agent cannot serve the request,
-  for example a feature not wired in yet) exits 1 with "this agent
-  cannot serve the request"; `busy` (a transient limit such as too many
-  clients, also sent without an id at connect time) exits 10; any other
+  for example a feature not wired in yet, or no alert store) exits 1
+  with "this agent cannot serve the request"; `busy` (a transient limit
+  such as too many clients, also sent without an id at connect time, or
+  an alert store that did not answer in time: after `alerts ack` the
+  message says the outcome is unknown, and acknowledging again is safe)
+  exits 10; any other
   code exits 1 with the code and message.
 - Every string from the agent (and through it from the monitored system)
   is escaped before printing: control characters and ESC as `\xNN`, C1,
