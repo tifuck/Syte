@@ -276,7 +276,10 @@ boundary; its crate docs have the details.
   `too_slow`. P1.4.7 confirms or replaces this policy.
 - Clients report a stopped agent clearly and reconnect when it returns.
   `ctl` exits 3 with the socket path when the agent is not running
-  (P1.4.4); reconnecting streams come with P1.4.7.
+  (P1.4.4); reconnecting streams come with P1.4.7. For `alerts tail`
+  (P1.6.3) a reconnect resumes from the checkpoint `ctl` prints (`--since`):
+  the agent replays the changes after it, then streams live ones, so a
+  restart leaves no silent gap (crates/ctl/README.md).
 
 ## Local IPC (ctl to agent)
 
