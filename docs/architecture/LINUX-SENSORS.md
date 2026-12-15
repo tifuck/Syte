@@ -283,8 +283,9 @@ check stay as they are.
   about 21 to 22 MB) and matched a non-root (65534) exec and a unix socket
   on stdin against `/proc`. `exec-sensor-context.sh` also has an exec
   of the installed `/usr/bin/sleep` through a file descriptor
-  (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`; not run
-  in a guest yet). Still open from the list
+  (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`), run once
+  each at 8995562: exit 0, exe path and `exe_id` equal the file's, name
+  the descriptor number, descriptor closed, no observed losses. Still open from the list
   below: a TCP socket on stdio, the kept verifier log, the startup
   snapshot's file id (no `ctl` view of the snapshot), the
   same-inode different-volume case, overlayfs and modular btrfs, and cost

@@ -375,7 +375,8 @@ parent:
   form of `fexecve` (the `execve` system call), not
   `execveat(AT_EMPTY_PATH)`, which this case does not test.
 
-Then the same loss counters as `exec-sensor.sh` must be 0. Exit status
+Then the same loss counters as `exec-sensor.sh`, plus
+`shutdown.detach_failed`, must be 0. Exit status
 0 all PASS, 1 any FAIL or failed precondition, 2 usage. Not covered: a
 TCP socket on stdio (needs a network peer), set-user-id executables,
 capabilities, user namespaces, `execveat(AT_EMPTY_PATH)` and fileless
@@ -459,7 +460,47 @@ directory`: the ready poll ran before the background job's redirect
 created the log (the poll retried and passed). The scripts now create
 the log before starting the agent; that change was checked with
 `sh -n`, `dash -n` and `bash --posix -n` only, not rerun in a guest.
-The `--exec-fd` case was added after these runs and has not run in a
-guest yet; its descriptor checks were revised (specific descriptor,
-control set, start-time bracket) and checked with `sh -n`, `dash -n` and
-`bash --posix -n` only.
+The `--exec-fd` case was added after these runs; see the rerun below.
+
+### exec-sensor-context.sh rerun with --exec-fd (2026-12-15)
+
+Clean 8995562, no code change since the build: release agent
+(`--features require-exec-sensor`, `--locked --offline`, rustc 1.100.0)
+`266b0538…6b96` embedding object `d1ab906d…6540` byte-exact (no
+test-hook strings, max `GLIBC_2.34`), ctl `22f3e0c5…7d93`,
+`exec_context` `e420c597…f480`; `exec-sensor-context.sh`
+`947662be…49eb` and `exec-sensor-lib.sh` `ac44b1c4…a8a4a` equal to
+HEAD. One run per entry: `scripts/vm-test.sh --accel kvm --check --pin
+<image sha256> --boot-timeout 60 --timeout 45` under `nice -n 15`,
+`ionice -c 3` and an outer 180 s timeout; signature good, cached image
+hash the same before and after, no download, 20 s each, no leftover run
+directory or QEMU process, runner stderr without the earlier `agent.log`
+race line.
+
+- rocky9, kernel 5.14.0-741.22.1.el9_9: exit 0, 0 FAIL.
+- fedora, kernel 7.2.11-300.fc45: exit 0, 0 FAIL.
+
+Both: the non-root and unix-socket cases passed as before. `--exec-fd`:
+`/proc/<pid>/comm` `3`, descriptor 3 closed at the exec, descriptors
+0 1 2 equal to the control's, `/proc/<pid>/exe` `/usr/bin/sleep` with
+stat id equal to the file's (rocky9 `64516:8529043` on xfs, fedora
+`35:3573` on btrfs). The sleep event's `exe_id` equalled that stat id,
+its exe path was `/usr/bin/sleep`, its name `3` (the last part of the
+exec'd path `/dev/fd/3`, not the program's name), credentials equal to
+`/proc`, stdio `other`/`file`/`file`. The helper's own events carry
+the name `exec_context`; name and exe path are separate facts and the
+checks keep them apart. Counters: malformed, no-key, ring, assembly,
+`shutdown.detach_failed` and `shutdown.backlog_unknown` 0 in the printed
+status of both runs; `exe.enriched` 260 of 260 (rocky9) and 137 of 138
+with `exe.gone` 1 (fedora), `exe.changed` 0. The scripted check of
+`shutdown.detach_failed` was added after these runs (it was printed,
+not checked); it has run only through `sh -n`. The counters are read
+while the agent runs, so the shutdown counters cover no stop.
+
+Limits: this is the path form of `fexecve` (an `execve` of
+`/dev/fd/<n>`), not `execveat(AT_EMPTY_PATH)`, which stays untested.
+The wire event has no exec'd file name, so `/dev/fd/<n>` is seen only
+through the name. Zero loss counters mean no loss the agent observed;
+runs the kernel skips before the program runs are not counted
+(docs/architecture/LINUX-SENSORS.md), so 0 does not prove no exec was
+missed. No machine was suspended in any run.

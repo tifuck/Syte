@@ -419,7 +419,7 @@ fi
 
 echo "--- counters"
 ctl status | grep -E 'sensor\.process\.|^ *process ' | show
-for c in records.malformed records.no_key lost.ring lost.assembly shutdown.backlog_unknown; do
+for c in records.malformed records.no_key lost.ring lost.assembly shutdown.detach_failed shutdown.backlog_unknown; do
 	v=$(counter "sensor.process.$c")
 	if [ "$v" = 0 ]; then
 		pass "sensor.process.$c 0"
