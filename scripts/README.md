@@ -215,6 +215,7 @@ locked, `CARGO_TARGET_DIR` as set) against the agent's release guard
 object passes; `require-exec-sensor` without it, with half the variables,
 with a wrong digest, absent again after a valid build, or with
 `test-hooks` fails; with the verified object and its SHA-256 it passes.
+The package-qualified feature form is checked as well.
 The object cases run only when the object and digest are given. Not in CI
 (the object needs the nightly eBPF build). Same output and exit status.
 

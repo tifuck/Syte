@@ -240,11 +240,12 @@ ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
 cargo build --release --locked -p antimalware-ctl
 ```
 
-Name the feature unqualified with `-p antimalware-agent`. The
-package-qualified form `--features antimalware-agent/require-exec-sensor`
-does not enable it: the agent has a dev-dependency on itself (for
-`test-hooks`), so Cargo reads `antimalware-agent/` as that dev-dependency,
-which a build does not use, and the guard never runs.
+The feature can be named plain or package-qualified
+(`--features antimalware-agent/require-exec-sensor`). The agent's
+self dev-dependency that enables `test-hooks` for its integration tests
+is renamed (`agent-test-hooks`) so the qualified form names the package;
+under its own name it captured that form, and a build then enabled
+nothing and shipped without the sensor (found in P1.3.1).
 `sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]` checks the
 guard: no object, half-set variables, a wrong digest, the verified object,
 absent again after a valid build, and `test-hooks`.

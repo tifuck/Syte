@@ -41,12 +41,17 @@ ZERO=0000000000000000000000000000000000000000000000000000000000000000
 	check pass "development build, no object" $CHECK
 	check fail "required, no object" $CHECK --features require-exec-sensor
 	check fail "required, digest only" "$SHA_VAR=$ZERO" $CHECK --features require-exec-sensor
+	# The package-qualified form once named the self dev-dependency and
+	# enabled nothing (P1.3.1); it must reach the guard too.
+	check fail "required (qualified), no object" $CHECK --features antimalware-agent/require-exec-sensor
 	if [ -n "$OBJ" ] && [ -n "$SHA" ]; then
 		check fail "required, object only" "$OBJ_VAR=$OBJ" $CHECK --features require-exec-sensor
 		check fail "required, wrong digest" "$OBJ_VAR=$OBJ" "$SHA_VAR=$ZERO" \
 			$CHECK --features require-exec-sensor
 		check pass "required, verified object" "$OBJ_VAR=$OBJ" "$SHA_VAR=$SHA" \
 			$CHECK --features require-exec-sensor
+		check pass "required (qualified), verified object" "$OBJ_VAR=$OBJ" "$SHA_VAR=$SHA" \
+			$CHECK --features antimalware-agent/require-exec-sensor
 		check fail "required, absent again after a valid build" $CHECK --features require-exec-sensor
 		check fail "required with test-hooks" "$OBJ_VAR=$OBJ" "$SHA_VAR=$SHA" \
 			$CHECK --features require-exec-sensor,test-hooks

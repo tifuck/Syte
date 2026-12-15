@@ -38,8 +38,12 @@ test-hooks = []
 require-exec-sensor = []
 
 [dev-dependencies]
-# Enables the test hooks in the binary the integration tests run.
-antimalware-agent = { path = ".", features = ["test-hooks"] }
+# Enables the test hooks in the binary the integration tests run. Renamed
+# so that `--features antimalware-agent/<feature>` names this package, not
+# this dev-dependency: under its own name it captured the qualified form and
+# `--features antimalware-agent/require-exec-sensor` silently enabled
+# nothing in a build (P1.3.1).
+agent-test-hooks = { package = "antimalware-agent", path = ".", features = ["test-hooks"] }
 # Manifest digests of the test packs.
 sha2.workspace = true
 
