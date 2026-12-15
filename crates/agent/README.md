@@ -177,7 +177,9 @@ Unit tests per module (`src/rules/tests.rs`: real pack and `rules.d`
 trees in a temp directory, each refusal class, symlinks, bounds,
 reload); `tests/daemon.rs`, `tests/control.rs`, `tests/reload.rs`
 (SIGHUP with `ctl events tail` attached) and `tests/rules.rs` (rules
-at start, swapped and kept on reload, status counters) run the
+at start, swapped and kept on reload, status counters), `tests/alerts.rs`
+(health alerts from rule loading read back from the store after a
+clean stop and a restart) run the
 built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in
