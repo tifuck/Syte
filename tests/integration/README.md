@@ -178,6 +178,27 @@ hand-written lines (a pid that is only a parent, another kind, a reused
 pid, a wrong parent start, a wrong exe, a missing exe, cut argument
 lists) and needs no agent, root or kernel.
 
+`exec-sensor-mismatch.sh` (same disposable guest, before or after the run
+above) is the negative check of the object/reader match: an agent built
+with the current reader and an exec-sensor object of record layout
+version 1 must start, refuse the object before attaching (the log names
+both record sizes), show `sensor.process.attached` 0 with `built_in` 1,
+record the process sensor as failed and store exactly one
+`agent:sensor-failed` alert (`ctl alerts list --json`). A startup that
+fails for any other reason is a FAIL. The agent is a test-only build,
+never shipped, in its own target directory:
+
+```sh
+ANTIMALWARE_EXEC_SENSOR_OBJECT=<version-1 object> \
+ANTIMALWARE_EXEC_SENSOR_SHA256=<its SHA-256> \
+CARGO_TARGET_DIR=<separate target> \
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cp <separate target>/release/antimalware-agent <dir>/antimalware-agent-mismatch
+sh scripts/vm-test.sh rocky9 <dir>/antimalware-agent-mismatch "$B/antimalware-ctl" \
+    tests/integration/exec-sensor-mismatch.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-mismatch.sh --in-disposable-vm <version-1 object SHA-256>
+```
+
 Not covered here: sockets on stdio (needs a client tool in the guest),
 btrfs or overlayfs layouts the guest image does not have (no disk or
 mount is changed), drops under load (P1.5.1).
