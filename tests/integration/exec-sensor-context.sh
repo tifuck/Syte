@@ -1,9 +1,10 @@
 #!/bin/sh
 # P1.3.1: execution context the first exec-sensor.sh runs did not cover:
-# an exec under a real non-root uid and gid, and standard input on a
-# local unix socket. Runs the release agent with its built-in exec sensor
+# an exec under a real non-root uid and gid, standard input on a local
+# unix socket, and an exec through a file descriptor of the installed
+# /usr/bin/sleep. Runs the release agent with its built-in exec sensor
 # (the embedded exec-sensor object) on a private configuration, follows
-# `antimalware-ctl events tail --json` and compares the events of two
+# `antimalware-ctl events tail --json` and compares the events of three
 # benign `sleep` processes with /proc. Both are started through the
 # test helper `exec_context` (crates/sensor-linux/examples/exec_context.rs),
 # which execs in place, so each process has two events under one key:
@@ -188,10 +189,17 @@ track "$USERP"
 "$HELPER" --stdin-unix-socket -- /bin/sleep 62 >"$W/sock.out" 2>&1 &
 SOCKP=$!
 track "$SOCKP"
+# The helper opens the installed /usr/bin/sleep (fixed in the helper) and
+# execs it through that descriptor (/dev/fd/<n>, argv[0] /usr/bin/sleep).
+FD_PROGRAM=/usr/bin/sleep
+"$HELPER" --exec-fd -- "$FD_PROGRAM" 63 </dev/null >"$W/fd.out" 2>&1 &
+FDP=$!
+track "$FDP"
 # Bounded wait for both second (sleep) events, then stop reading.
 both_seen() {
 	[ "$(exec_events "$EVENTS" "$USERP" | grep -c .)" -ge 2 ] &&
-		[ "$(exec_events "$EVENTS" "$SOCKP" | grep -c .)" -ge 2 ]
+		[ "$(exec_events "$EVENTS" "$SOCKP" | grep -c .)" -ge 2 ] &&
+		[ "$(exec_events "$EVENTS" "$FDP" | grep -c .)" -ge 2 ]
 }
 wait_for 10 both_seen || true
 sleep 1
@@ -221,12 +229,14 @@ EOF
 running_sleep() {
 	[ "$(cat "/proc/$1/comm" 2>/dev/null)" = sleep ]
 }
-# two_events PID ARGV...: checks the helper's and sleep's events under the
-# subject key from /proc, both with this script as parent; sets FIRST and
-# SECOND. ARGV is the sleep command line.
+# two_events PID NAME ARGV...: checks the helper's and sleep's events
+# under the subject key from /proc, both with this script as parent; sets
+# FIRST and SECOND. NAME and ARGV are the second event's name and command
+# line.
 two_events() {
 	p=$1
-	shift
+	name=$2
+	shift 2
 	lines=$(exec_events "$EVENTS" "$p" "$(start_of "$p")")
 	printf '%s\n' "$lines" | show_short
 	FIRST=$(printf '%s\n' "$lines" | sed -n 1p)
@@ -242,10 +252,10 @@ two_events() {
 		fail "first event is not the helper"
 	fi
 	if [ -n "$SECOND" ] && argv_starts "$SECOND" "$@" &&
-		[ "$(text_field "$(snapshot_of "$SECOND")" name)" = sleep ]; then
-		pass "second event: sleep (argv, name)"
+		[ "$(text_field "$(snapshot_of "$SECOND")" name)" = "$name" ]; then
+		pass "second event: sleep (argv, name $name)"
 	else
-		fail "second event is not sleep with argv $*"
+		fail "second event is not sleep with argv $* and name $name"
 	fi
 	for l in "$FIRST" "$SECOND"; do
 		[ -n "$l" ] || continue
@@ -267,7 +277,7 @@ else
 		;;
 	*) fail "/proc ids are not all $n: setup did not drop privileges" ;;
 	esac
-	two_events "$USERP" /bin/sleep 61
+	two_events "$USERP" sleep /bin/sleep 61
 	case $(snapshot_of "$SECOND") in
 	*"$want"*) pass "sleep event: uids and gids equal /proc ($n)" ;;
 	*) fail "sleep event credentials, expected $want" ;;
@@ -296,7 +306,7 @@ else
 	else
 		fail "/proc: stdin is not a socket listed in /proc/net/unix"
 	fi
-	two_events "$SOCKP" /bin/sleep 62
+	two_events "$SOCKP" sleep /bin/sleep 62
 	case $(payload_of "$SECOND") in
 	*'"stdio":{"stdin":"unix_socket","stdout":"file","stderr":"file"}'*) pass "sleep event: stdio unix_socket/file/file" ;;
 	*) fail "sleep event stdio, expected unix_socket/file/file" ;;
@@ -309,6 +319,53 @@ else
 	case $(snapshot_of "$SECOND") in
 	*"$want"*) pass "sleep event: credentials equal /proc" ;;
 	*) fail "sleep event credentials, expected $want" ;;
+	esac
+fi
+
+echo "--- exec through a descriptor (pid $FDP)"
+installed=$(readlink -f "$FD_PROGRAM")
+if [ "$(readlink "/proc/$FDP/exe" 2>/dev/null)" != "$installed" ]; then
+	fail "pid $FDP is not running $installed: no /proc to compare with"
+else
+	ident=$(stat -L -c '%d:%i' "$FD_PROGRAM")
+	running=$(stat -L -c '%d:%i' "/proc/$FDP/exe")
+	comm=$(cat "/proc/$FDP/comm")
+	fds=$(ls "/proc/$FDP/fd" | sort -n | tr '\n' ' ')
+	echo "exe $installed, stat $ident; /proc/$FDP/exe stat $running; comm '$comm'; fds $fds" | show
+	if [ "$running" = "$ident" ]; then
+		pass "/proc: the running exe is $FD_PROGRAM, $ident (setup)"
+	else
+		fail "/proc: the running exe is $running, not $FD_PROGRAM ($ident)"
+	fi
+	if [ "$fds" = "0 1 2 " ]; then
+		pass "/proc: the descriptor was closed at the exec (setup)"
+	else
+		fail "/proc: descriptors $fds, expected 0 1 2"
+	fi
+	# The kernel names the task after the last part of the exec'd path,
+	# here the descriptor number, so the name is compared with /proc.
+	two_events "$FDP" "$comm" "$FD_PROGRAM" 63
+	snap=$(snapshot_of "$SECOND")
+	got_id=$(text_field "$snap" exe_id)
+	if [ "$got_id" = "$ident" ]; then
+		pass "sleep event: exe_id $got_id equals stat(2) of $FD_PROGRAM"
+	else
+		fail "sleep event: exe_id ${got_id:-absent}, stat gives $ident"
+	fi
+	got=$(text_field "$snap" exe)
+	case $(exe_verdict "$got" "$installed") in
+	PASS) pass "sleep event: exe path $got" ;;
+	GAP) echo "NOTE sleep event: no exe path (enrichment skipped it; see the counters)" ;;
+	*) fail "sleep event: exe path $got, expected $installed" ;;
+	esac
+	want=$(creds_of "$FDP")
+	case $snap in
+	*"$want"*) pass "sleep event: credentials equal /proc" ;;
+	*) fail "sleep event credentials, expected $want" ;;
+	esac
+	case $(payload_of "$SECOND") in
+	*'"stdio":{"stdin":"other","stdout":"file","stderr":"file"}'*) pass "sleep event: stdio other/file/file" ;;
+	*) fail "sleep event stdio, expected other/file/file" ;;
 	esac
 fi
 

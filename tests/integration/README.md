@@ -353,11 +353,26 @@ parent:
   the sleep event's stdio must be `unix_socket`/`file`/`file`, the
   helper's event must not show a socket on stdin, and credentials must
   equal `/proc`.
+- `exec_context --exec-fd -- /usr/bin/sleep 63`: the helper opens the
+  installed `/usr/bin/sleep` (the only program `--exec-fd` accepts,
+  fixed in the helper) and execs the open file through its descriptor
+  link `/dev/fd/<n>`, `argv[0]` `/usr/bin/sleep`. `/proc/<pid>/exe`
+  must be that file with the same `stat` `st_dev:st_ino`, and only
+  descriptors 0 to 2 open (the close-on-exec descriptor is gone). The
+  sleep event's `exe_id` must equal `stat -L -c %d:%i /usr/bin/sleep`,
+  its argv `/usr/bin/sleep 63`, its name `/proc/<pid>/comm` (the kernel
+  takes the last part of the exec'd path, so the descriptor number),
+  credentials `/proc`, stdio `other`/`file`/`file`. A wrong exe path
+  fails; an absent one is printed as `NOTE` (enrichment may skip it).
+  This is the path form of `fexecve`, not the `execveat(AT_EMPTY_PATH)`
+  system call (std has neither; the kernel names both `/dev/fd/<n>`).
 
 Then the same loss counters as `exec-sensor.sh` must be 0. Exit status
 0 all PASS, 1 any FAIL or failed precondition, 2 usage. Not covered: a
 TCP socket on stdio (needs a network peer), set-user-id executables,
-capabilities, user namespaces.
+capabilities, user namespaces, `execveat(AT_EMPTY_PATH)` and fileless
+(memory file) executables (P2.3.2), and the startup snapshot's file id
+(`ctl` has no view of the startup snapshot).
 
 ```sh
 cargo build --release --locked -p antimalware-sensor-linux --example exec_context
@@ -409,9 +424,16 @@ stdio `other`/`file`/`file`; `--stdin-unix-socket` gave
 `unix_socket` on stdin for `sleep` (`/proc/<pid>/fd/0` listed in
 `/proc/net/unix`) and no socket on the helper's event. Malformed,
 no-key, ring, assembly, `shutdown.detach_failed` and
-`shutdown.backlog_unknown` 0. On fedora the non-root helper's event had
-no exe path (`exe.changed` 1: it had already exec'd `sleep` when the
-reader checked), as designed.
+`shutdown.backlog_unknown` 0. On fedora the non-root helper's event
+(pid 1409, `exe_id` 53:266) had no exe path, while the unix-socket
+helper's had one; the run's counters showed `exe.changed` 1,
+`exe.gone` 2, `superseded` 0, `busy` 0. A plausible cause: the
+helper had already exec'd `sleep` when the reader read
+`/proc/1409/exe`, so the identity differed and the path was dropped.
+Not proven: the counters are totals over the run and the reason is not
+recorded per event, so the one `exe.changed` cannot be tied to that
+event. The event kept its kernel facts and the check does not require
+the path.
 
 Limits: two 30 s samples on idle 2-vCPU KVM guests are a sanity check
 against the docs/PLAN.md section 8 idle budgets, not a budget proof and
@@ -429,3 +451,5 @@ directory`: the ready poll ran before the background job's redirect
 created the log (the poll retried and passed). The scripts now create
 the log before starting the agent; that change was checked with
 `sh -n`, `dash -n` and `bash --posix -n` only, not rerun in a guest.
+The `--exec-fd` case was added after these runs and has not run in a
+guest yet.

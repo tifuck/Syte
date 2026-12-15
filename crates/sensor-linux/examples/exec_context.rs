@@ -1,10 +1,18 @@
 //! P1.3.1 test helper for `tests/integration/exec-sensor-context.sh`:
 //! replaces itself (same pid, same process key) with a program, as another
-//! user and group, or with standard input on one end of a fresh local unix
-//! socket pair. Standard library only: no network, no shell, nothing read
-//! from or written to the socket.
+//! user and group, with standard input on one end of a fresh local unix
+//! socket pair, or through a file descriptor. Standard library only: no
+//! network, no shell, nothing read from or written to the socket.
 //!
-//!   exec_context [--uid <uid> --gid <gid>] [--stdin-unix-socket] -- <program> [<arg>...]
+//!   exec_context [--uid <uid> --gid <gid>] [--stdin-unix-socket] [--exec-fd] -- <program> [<arg>...]
+//!
+//! `--exec-fd` runs only the installed [`FD_PROGRAM`], which must be the
+//! program named: the helper opens it and execs the open file through its
+//! descriptor link `/dev/fd/<n>` with `argv[0]` the program's path. This is
+//! the path form of `fexecve` (std has no `execveat`), not
+//! `execveat(AT_EMPTY_PATH)`; the kernel names the exec `/dev/fd/<n>`
+//! either way. The descriptor is close-on-exec: the kernel opens the file
+//! before it closes such descriptors, and the program does not inherit it.
 //!
 //! `--uid` and `--gid` come together; run as root, the supplementary groups
 //! are dropped as well (std clears them when it sets a uid). The helper's
@@ -14,14 +22,18 @@
 //! not return.
 
 use std::env;
-use std::os::fd::OwnedFd;
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 
+/// The one program `--exec-fd` runs.
+const FD_PROGRAM: &str = "/usr/bin/sleep";
+
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: exec_context [--uid <uid> --gid <gid>] [--stdin-unix-socket] -- <program> [<arg>...]"
+        "usage: exec_context [--uid <uid> --gid <gid>] [--stdin-unix-socket] [--exec-fd] -- <program> [<arg>...]"
     );
     ExitCode::from(2)
 }
@@ -35,7 +47,7 @@ fn main() -> ExitCode {
     let Some((program, program_args)) = rest.get(1..).and_then(<[String]>::split_first) else {
         return usage();
     };
-    let (mut uid, mut gid, mut socket) = (None, None, false);
+    let (mut uid, mut gid, mut socket, mut via_fd) = (None, None, false, false);
     let mut it = opts.iter();
     while let Some(opt) = it.next() {
         let slot = match opt.as_str() {
@@ -45,6 +57,10 @@ fn main() -> ExitCode {
                 socket = true;
                 continue;
             }
+            "--exec-fd" if !via_fd => {
+                via_fd = true;
+                continue;
+            }
             _ => return usage(),
         };
         match it.next().and_then(|v| v.parse::<u32>().ok()) {
@@ -52,7 +68,28 @@ fn main() -> ExitCode {
             _ => return usage(),
         }
     }
-    let mut command = Command::new(program);
+    if via_fd && program != FD_PROGRAM {
+        return usage();
+    }
+    let opened = if via_fd {
+        match File::open(FD_PROGRAM) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!("exec_context: open {FD_PROGRAM}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let mut command = match &opened {
+        Some(file) => {
+            let mut c = Command::new(format!("/dev/fd/{}", file.as_raw_fd()));
+            c.arg0(program);
+            c
+        }
+        None => Command::new(program),
+    };
     command.args(program_args);
     match (uid, gid) {
         (Some(uid), Some(gid)) => {
@@ -74,7 +111,7 @@ fn main() -> ExitCode {
         peer = Some(ours);
     }
     let e = command.exec();
-    drop(peer);
+    drop((peer, opened));
     eprintln!("exec_context: exec {program}: {e}");
     ExitCode::FAILURE
 }

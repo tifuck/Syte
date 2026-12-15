@@ -147,6 +147,11 @@ timestamps of its own; the caller stamps snapshot-derived events.
 - The wall time of a kernel record is a wall-clock reading minus the
   record's age on `CLOCK_BOOTTIME`, both clocks read once when the record
   is read (`exec::wall_ns`).
+- Test (no real clock touched): `crates/agent/src/alerts/tests.rs`
+  converts exec records with the production code and polls health alerts
+  across an injected 700 s suspend gap; both order on one timeline (boot
+  and wall clock), the dedupe window counts the gap, and the process key's
+  start tick stays apart from both.
 
 ### Live exec records (P1.3.1)
 
@@ -259,8 +264,11 @@ check stay as they are.
   9). A second run each (`exec-sensor-idle.sh`, `exec-sensor-context.sh`)
   measured one 30 s idle window (CPU about 0.03 % of one core, `VmRSS`
   about 21 to 22 MB) and matched a non-root (65534) exec and a unix socket
-  on stdin against `/proc`. Still open from the list below: a TCP socket
-  on stdio, the kept verifier log, the startup snapshot's file id, the
+  on stdin against `/proc`. `exec-sensor-context.sh` also has an exec
+  of the installed `/usr/bin/sleep` through a file descriptor
+  (`/dev/fd/<n>`; not run in a guest yet). Still open from the list
+  below: a TCP socket on stdio, the kept verifier log, the startup
+  snapshot's file id (no `ctl` view of the snapshot), the
   same-inode different-volume case, overlayfs and modular btrfs, and cost
   and drops under exec load (P1.5.1). The full requirement: the same
   object, not rebuilt, with its SHA-256 and the tested git revision and
