@@ -23,9 +23,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_common::{
-    Acknowledged, Alert, AlertItem, AlertState, Category, Confidence, Cursor, Decoded, Event,
-    EventId, EventKey, EventKind, EventPayload, Evidence, List, MonoTime, NameText, RequestId,
-    Response, ResponseLine, SCHEMA_VERSION, Severity, Status, TitleText, User, WallTime,
+    Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AlertItem, AlertState, AuditAction,
+    Category, Confidence, Cursor, Decoded, Event, EventId, EventKey, EventKind, EventPayload,
+    Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine, SCHEMA_VERSION, Severity,
+    Status, TitleText, User, WallTime,
 };
 use rustix::process::{Pid, Signal};
 use support::{WAIT, exited_within, finish, join_within, lines_of, next_line, output};
@@ -1372,10 +1373,57 @@ fn alerts_show_prints_one_alert_with_its_events() {
     assert_eq!(code, Some(0));
     assert_eq!(out, format!("{alert}{newer}"));
 
+    // A history the store cut to its latest 16 records: shown in audit
+    // order after a marker, printed as received with --json.
+    let records = (1..17)
+        .map(|n| AlertAudit {
+            at: WallTime::from_unix_nanos(1000 - n),
+            action: AuditAction::Reopen,
+            actor: ActorKind::Agent,
+            user: None,
+        })
+        .collect();
+    let state = AlertState {
+        history: AlertHistory::latest(records, true).unwrap(),
+        ..AlertState::default()
+    };
+    let windowed = alert_line(alert_item(7, Some(state)));
+    assert!(windowed.contains(r#""history":{"items":["#), "{windowed}");
+    assert!(windowed.contains(r#"],"truncated":true}"#), "{windowed}");
+    let reply = format!("{windowed}{end}");
+    let (code, out, err) =
+        against_fake("show-history", &["alerts", "show", id.as_str()], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    let first =
+        "\nhistory\n  (earlier records left out)\n  1970-01-01T00:00:00.000Z alert.reopen by agent\n";
+    assert!(out.contains(first), "{out}");
+    assert_eq!(out.matches("alert.reopen by agent").count(), 16, "{out}");
+    let (code, out, _) = against_fake(
+        "show-history-json",
+        &["alerts", "show", "--json", id.as_str()],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, windowed);
+    // 17 records on the wire are refused, not cut to the oldest 16.
+    let full = windowed
+        .replace(
+            r#""history":{"items":["#,
+            r#""history":[{"at":"1","action":"alert.reopen","actor":"agent"},"#,
+        )
+        .replace(r#"],"truncated":true}"#, "]");
+    let oversized = format!("{full}{end}");
+
     let other = alert_line(alert_item(8, None));
     let bad_event = event.replace("\"ts_wall\":\"200\"", "\"ts_wall\":\"x\"");
     let bad_alert = alert.replace("\"history\":[]", "\"history\":7");
     for (label, reply, code, message) in [
+        (
+            "oversized-history",
+            oversized.clone(),
+            5,
+            "the agent sent a `alert` line this ctl cannot read".to_owned(),
+        ),
         (
             "malformed-event",
             format!("{alert}{bad_event}{end}"),

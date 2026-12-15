@@ -5,6 +5,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::limits::{
@@ -900,7 +902,7 @@ pub struct AlertItem {
 /// `action_audit`).
 ///
 /// Wire form: `{"acknowledged":<Acknowledged>,"reopened":true,
-/// "history":[<AlertAudit>,...]}`. `acknowledged` is omitted while the
+/// "history":<AlertHistory>}`. `acknowledged` is omitted while the
 /// alert is unacknowledged, `reopened` when false; `history` is always
 /// written, and a missing one decodes as empty. Unknown fields are
 /// ignored.
@@ -914,12 +916,144 @@ pub struct AlertState {
     /// latest `alert.acknowledge`). Never true while acknowledged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub reopened: bool,
-    /// The alert's audit records, oldest first: the latest
-    /// [`ALERT_HISTORY_MAX`], flagged as truncated when there were more.
-    /// `alerts.get` fills it; `alerts.list` and `alerts.tail` send it
-    /// empty to keep their lines short.
+    /// The alert's latest audit records. `alerts.get` fills it;
+    /// `alerts.list` and `alerts.tail` send it empty to keep their lines
+    /// short.
     #[serde(default)]
-    pub history: List<AlertAudit, ALERT_HISTORY_MAX>,
+    pub history: AlertHistory,
+}
+
+/// The latest audit records of an alert: at most [`ALERT_HISTORY_MAX`],
+/// in audit order (the order the store wrote them, oldest first), and
+/// whether earlier records were left out.
+///
+/// Audit order is not necessarily timestamp order: the wall clock can
+/// jump between records. A reader shows the records in the order given
+/// and never sorts them by `at`.
+///
+/// Unlike [`List`], which keeps the first items and drops the rest, this
+/// type never chooses what to drop: [`AlertHistory::latest`] takes a
+/// window the store already cut to the latest records. Decoding rejects
+/// more than [`ALERT_HISTORY_MAX`] records instead of keeping the first
+/// ones, so an oversized history is never read as its oldest records
+/// shown as the newest (the `alert` line is then skipped as
+/// undecodable).
+///
+/// Wire form: `[<AlertAudit>,...]` when nothing was left out;
+/// `{"items":[<AlertAudit>,...],"truncated":true}` when earlier records
+/// were left out (`truncated` false or missing in the object form means
+/// none were). The object form ignores unknown fields; with `truncated`
+/// true it needs at least one record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlertHistory {
+    records: Vec<AlertAudit>,
+    earlier_omitted: bool,
+}
+
+impl AlertHistory {
+    /// The latest records, oldest first, as the store returns them, and
+    /// whether the store left earlier ones out. `None` if there are more
+    /// than [`ALERT_HISTORY_MAX`] records, or none while earlier ones were
+    /// left out: the caller cuts the window, this type does not.
+    pub fn latest(records: Vec<AlertAudit>, earlier_omitted: bool) -> Option<Self> {
+        let valid = records.len() <= ALERT_HISTORY_MAX && !(earlier_omitted && records.is_empty());
+        valid.then_some(Self {
+            records,
+            earlier_omitted,
+        })
+    }
+
+    /// The records, in audit order, oldest first.
+    pub fn records(&self) -> &[AlertAudit] {
+        &self.records
+    }
+
+    /// Whether earlier records were left out.
+    pub const fn earlier_omitted(&self) -> bool {
+        self.earlier_omitted
+    }
+}
+
+impl Serialize for AlertHistory {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !self.earlier_omitted {
+            return self.records.serialize(s);
+        }
+        let mut map = s.serialize_map(Some(2))?;
+        map.serialize_entry("items", &self.records)?;
+        map.serialize_entry("truncated", &true)?;
+        map.end()
+    }
+}
+
+/// At most [`ALERT_HISTORY_MAX`] records; one more is an error, and
+/// nothing after it is read.
+struct HistoryWindow(Vec<AlertAudit>);
+
+struct HistoryWindowVisitor;
+
+impl<'de> Visitor<'de> for HistoryWindowVisitor {
+    type Value = HistoryWindow;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "at most {ALERT_HISTORY_MAX} audit records")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<HistoryWindow, A::Error> {
+        let mut records = Vec::new();
+        while let Some(record) = seq.next_element()? {
+            if records.len() == ALERT_HISTORY_MAX {
+                return Err(de::Error::invalid_length(ALERT_HISTORY_MAX + 1, &self));
+            }
+            records.push(record);
+        }
+        Ok(HistoryWindow(records))
+    }
+}
+
+impl<'de> Deserialize<'de> for HistoryWindow {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_seq(HistoryWindowVisitor)
+    }
+}
+
+/// The object form of [`AlertHistory`].
+#[derive(Deserialize)]
+struct HistoryObject {
+    items: HistoryWindow,
+    #[serde(default)]
+    truncated: bool,
+}
+
+struct AlertHistoryVisitor;
+
+impl<'de> Visitor<'de> for AlertHistoryVisitor {
+    type Value = AlertHistory;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of audit records or an object with `items`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<AlertHistory, A::Error> {
+        let HistoryWindow(records) = HistoryWindowVisitor.visit_seq(seq)?;
+        Ok(AlertHistory {
+            records,
+            earlier_omitted: false,
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AlertHistory, A::Error> {
+        let object = HistoryObject::deserialize(de::value::MapAccessDeserializer::new(map))?;
+        let HistoryWindow(records) = object.items;
+        AlertHistory::latest(records, object.truncated)
+            .ok_or_else(|| de::Error::custom("earlier audit records left out but none kept"))
+    }
+}
+
+impl<'de> Deserialize<'de> for AlertHistory {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(AlertHistoryVisitor)
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1543,20 +1677,24 @@ mod tests {
                 by: root(),
             }),
             reopened: false,
-            history: List::from_items([
-                AlertAudit {
-                    at: WallTime::from_unix_nanos(3),
-                    action: AuditAction::Acknowledge,
-                    actor: ActorKind::Operator,
-                    user: Some(root()),
-                },
-                AlertAudit {
-                    at: WallTime::from_unix_nanos(4),
-                    action: AuditAction::Reopen,
-                    actor: ActorKind::Agent,
-                    user: None,
-                },
-            ]),
+            history: AlertHistory::latest(
+                vec![
+                    AlertAudit {
+                        at: WallTime::from_unix_nanos(3),
+                        action: AuditAction::Acknowledge,
+                        actor: ActorKind::Operator,
+                        user: Some(root()),
+                    },
+                    AlertAudit {
+                        at: WallTime::from_unix_nanos(4),
+                        action: AuditAction::Reopen,
+                        actor: ActorKind::Agent,
+                        user: None,
+                    },
+                ],
+                false,
+            )
+            .unwrap(),
         };
         let line = ResponseLine {
             id: Some(id(4)),
@@ -1609,7 +1747,7 @@ mod tests {
             r#","state":{"history":[{"at":"1","action":"alert.escalate","actor":"policy"}]}"#,
         )
         .unwrap();
-        let record = &later.history.items()[0];
+        let record = &later.history.records()[0];
         assert_eq!(record.action.as_str(), "alert.escalate");
         assert!(matches!(record.action, AuditAction::Other(_)));
         assert!(matches!(record.actor, ActorKind::Other(_)));
@@ -1654,7 +1792,8 @@ mod tests {
                         by: user,
                     }),
                     reopened: true,
-                    history: List::from_items(vec![record; ALERT_HISTORY_MAX + 1]),
+                    history: AlertHistory::latest(vec![record; ALERT_HISTORY_MAX], true)
+                        .unwrap(),
                 }),
             })),
         };
@@ -1668,9 +1807,105 @@ mod tests {
             panic!("{decoded:?}");
         };
         let history = &item.state.as_ref().unwrap().history;
-        assert_eq!(history.items().len(), ALERT_HISTORY_MAX);
-        assert!(history.is_truncated());
+        assert_eq!(history.records().len(), ALERT_HISTORY_MAX);
+        assert!(history.earlier_omitted());
         assert_eq!(decoded, line);
+    }
+
+    /// Audit record `n`; its time is not in audit order.
+    fn audit(n: u64) -> AlertAudit {
+        AlertAudit {
+            at: WallTime::from_unix_nanos((n * 7) % 17),
+            action: if n % 2 == 0 {
+                AuditAction::Acknowledge
+            } else {
+                AuditAction::Reopen
+            },
+            actor: ActorKind::Agent,
+            user: None,
+        }
+    }
+
+    fn audit_json(n: u64) -> String {
+        let action = if n % 2 == 0 { "acknowledge" } else { "reopen" };
+        format!(
+            r#"{{"at":"{}","action":"alert.{action}","actor":"agent"}}"#,
+            (n * 7) % 17
+        )
+    }
+
+    #[test]
+    fn alert_history_keeps_the_latest_window_in_audit_order() {
+        let all: Vec<AlertAudit> = (0..17).map(audit).collect();
+        for stored in [0_u64, 1, 16, 17] {
+            // The store's window: the latest records, oldest first.
+            let earlier = stored > 16;
+            let first = stored.saturating_sub(16);
+            let window: Vec<AlertAudit> = (first..stored).map(audit).collect();
+            let history = AlertHistory::latest(window.clone(), earlier).unwrap();
+            assert_eq!(history.records(), &window[..], "{stored}");
+            assert_eq!(history.earlier_omitted(), earlier, "{stored}");
+            let items: Vec<String> = (first..stored).map(audit_json).collect();
+            let items = items.join(",");
+            let json = if earlier {
+                format!(r#"{{"items":[{items}],"truncated":true}}"#)
+            } else {
+                format!("[{items}]")
+            };
+            assert_eq!(serde_json::to_string(&history).unwrap(), json, "{stored}");
+            let decoded: AlertHistory = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, history, "{stored}");
+        }
+        let latest = AlertHistory::latest(all[1..].to_vec(), true).unwrap();
+        assert_eq!(latest.records().first(), Some(&all[1]), "the oldest kept");
+        assert_eq!(latest.records().last(), Some(&all[16]), "the newest kept");
+        // Shown in audit order, which is not time order here.
+        assert!(latest.records()[1].at > latest.records()[2].at);
+
+        // The caller cuts the window; this type never drops records.
+        assert_eq!(AlertHistory::latest(all.clone(), true), None);
+        assert_eq!(AlertHistory::latest(all.clone(), false), None);
+        assert_eq!(AlertHistory::latest(Vec::new(), true), None);
+        assert_eq!(
+            AlertHistory::latest(Vec::new(), false),
+            Some(AlertHistory::default())
+        );
+    }
+
+    #[test]
+    fn an_oversized_or_inconsistent_history_does_not_decode() {
+        let items: Vec<String> = (0..17).map(audit_json).collect();
+        let items = items.join(",");
+        for json in [
+            format!("[{items}]"),
+            format!(r#"{{"items":[{items}],"truncated":true}}"#),
+            format!(r#"{{"items":[{items}]}}"#),
+            r#"{"items":[],"truncated":true}"#.to_owned(),
+            r#"{"truncated":true}"#.to_owned(),
+            "7".to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<AlertHistory>(&json).is_err(),
+                "{json}"
+            );
+        }
+        // The object form without the flag, and newer fields, are fine.
+        let one = format!(r#"{{"items":[{}],"note":1}}"#, audit_json(3));
+        let history: AlertHistory = serde_json::from_str(&one).unwrap();
+        assert_eq!(history.records(), &[audit(3)][..]);
+        assert!(!history.earlier_omitted());
+        // In a line, an oversized history makes the alert unreadable, not
+        // a list of its oldest records.
+        let line = format!(
+            r#"{{"v":1,"id":"4","type":"alert","body":{{"cursor":"c","alert":{ALERT_EVENT_JSON},"state":{{"history":[{items}]}}}}}}"#
+        );
+        assert_eq!(
+            ResponseLine::decode(line.as_bytes()),
+            Ok(Decoded::Skipped(Skipped {
+                id: Some(id(4)),
+                reason: crate::SkipReason::UndecodableEvent,
+            }))
+        );
     }
 
     #[test]

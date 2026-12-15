@@ -75,8 +75,10 @@ What exists (P1.2.1 to P1.2.4):
   decode into the error to answer; `ConnectionError`, the only lines
   without an id (`malformed`, `busy`); `LineHead` and `SharedBody`,
   which encode one event or alert once for the lines of many requests;
-  `AlertState` on `alert` lines (acknowledgement, reopened, audit
-  history of `AuditAction` and `ActorKind`) and the `acknowledged`
+  `AlertState` on `alert` lines (acknowledgement, reopened, and an
+  `AlertHistory`: the store's window of the latest audit records of
+  `AuditAction` and `ActorKind`, in audit order, with a flag for earlier
+  ones left out; more records than its limit do not decode) and the `acknowledged`
   filter of `alerts.list`, both optional and additive (P5.1.1).
 
 The crate docs (`cargo doc -p antimalware-common --no-deps`) give the exact

@@ -25,8 +25,8 @@
 //! event: wall time (UTC, milliseconds), kind, pid, process name and the
 //! most useful payload fields; `alerts list` one line per alert: its id,
 //! severity, state, count, first and last seen, rule and title; `alerts
-//! show` `name  value` lines, then the evidence, the audit history and the
-//! cited events. These are for people and may change; `--json` is the
+//! show` `name  value` lines, then the evidence, the audit history (in
+//! audit order as received, never sorted by time) and the cited events. These are for people and may change; `--json` is the
 //! stable form for scripts.
 
 use std::fmt::Write as _;
@@ -552,20 +552,21 @@ pub fn alert_detail(
 
     match &item.state {
         Some(state) => {
-            let history = state
+            // Audit order, as received: not sorted by time, which can jump.
+            let earlier = state
                 .history
-                .items()
-                .iter()
-                .map(|record| {
-                    join([
-                        Some(wall(record.at)),
-                        Some(record.action.to_string()),
-                        Some(format!("by {}", record.actor)),
-                        record.user.as_ref().map(user),
-                    ])
-                })
-                .collect();
-            section(&mut out, "history", history, state.history.is_truncated());
+                .earlier_omitted()
+                .then(|| "(earlier records left out)".to_owned());
+            let records = state.history.records().iter().map(|record| {
+                join([
+                    Some(wall(record.at)),
+                    Some(record.action.to_string()),
+                    Some(format!("by {}", record.actor)),
+                    record.user.as_ref().map(user),
+                ])
+            });
+            let history = earlier.into_iter().chain(records).collect();
+            section(&mut out, "history", history, false);
         }
         None => out.push_str("\nhistory\n  (not reported by the agent)\n"),
     }

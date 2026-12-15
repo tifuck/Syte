@@ -3,10 +3,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use antimalware_common::{
-    Acknowledged, ActorKind, Alert, AlertAudit, AuditAction, AuthEvent, AuthService, BootId,
-    Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId, Evidence,
-    Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule, List,
-    MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
+    Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AuditAction, AuthEvent, AuthService,
+    BootId, Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId,
+    Evidence, Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule,
+    List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
     SensorStatus, Severity, TitleText, User,
 };
 
@@ -376,20 +376,24 @@ fn acknowledged() -> AlertState {
             by: root(),
         }),
         reopened: false,
-        history: List::from_items([
-            AlertAudit {
-                at: WallTime::from_unix_nanos(WALL),
-                action: AuditAction::Reopen,
-                actor: ActorKind::Agent,
-                user: None,
-            },
-            AlertAudit {
-                at: WallTime::from_unix_nanos(WALL),
-                action: AuditAction::Acknowledge,
-                actor: ActorKind::Operator,
-                user: Some(root()),
-            },
-        ]),
+        history: AlertHistory::latest(
+            vec![
+                AlertAudit {
+                    at: WallTime::from_unix_nanos(WALL),
+                    action: AuditAction::Reopen,
+                    actor: ActorKind::Agent,
+                    user: None,
+                },
+                AlertAudit {
+                    at: WallTime::from_unix_nanos(WALL),
+                    action: AuditAction::Acknowledge,
+                    actor: ActorKind::Operator,
+                    user: Some(root()),
+                },
+            ],
+            false,
+        )
+        .unwrap(),
     }
 }
 
@@ -492,4 +496,55 @@ fn alert_details_show_state_evidence_history_and_cited_events() {
     let (item, alert) = sample_alert(Some(AlertState::default()));
     let detail = alert_detail(&item, &alert, &[], &[]);
     assert!(detail.contains(&row("state", "open: not acknowledged")));
+}
+
+/// The store's window of `stored` records: the latest 16, oldest first,
+/// with times that run backwards (a clock step), so audit order is not
+/// time order.
+fn history_of(stored: u64) -> AlertHistory {
+    let first = stored.saturating_sub(16);
+    let records = (first..stored)
+        .map(|n| AlertAudit {
+            at: WallTime::from_unix_nanos(WALL - n * 1_000_000_000),
+            action: AuditAction::Acknowledge,
+            actor: ActorKind::Operator,
+            user: Some(User {
+                id: Some(n.to_string().parse().unwrap()),
+                name: None,
+            }),
+        })
+        .collect();
+    AlertHistory::latest(records, stored > 16).unwrap()
+}
+
+#[test]
+fn alert_history_is_shown_latest_window_in_audit_order() {
+    for stored in [0_u64, 16, 17] {
+        let state = AlertState {
+            history: history_of(stored),
+            ..AlertState::default()
+        };
+        let (item, alert) = sample_alert(Some(state));
+        let detail = alert_detail(&item, &alert, &[], &[]);
+        let first = stored.saturating_sub(16);
+        let mut expected = String::from("\nhistory\n");
+        if stored > 16 {
+            expected.push_str("  (earlier records left out)\n");
+        }
+        for n in first..stored {
+            let at = wall(WallTime::from_unix_nanos(WALL - n * 1_000_000_000));
+            expected.push_str(&format!(
+                "  {at} alert.acknowledge by operator uid {n}\n"
+            ));
+        }
+        if stored == 0 {
+            expected.push_str("  (none)\n");
+        }
+        expected.push_str("\ncited events\n");
+        assert!(
+            detail.contains(&expected),
+            "{stored}: {expected:?} in\n{detail}"
+        );
+        assert!(!detail.contains("cut at its limit"), "{stored}");
+    }
 }

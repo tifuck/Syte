@@ -65,7 +65,9 @@ with the running configuration (the journal lines of the reload do).
   confidence, category, ATT&CK ids, count, first and last seen, state
   with who acknowledged and when, process, user, login address), then
   the process chain, target, files, connections, the dedupe key, the
-  audit history and the cited events (one `events tail` line each; a
+  audit history (the latest records in the order the store wrote them,
+  never sorted by time, after `(earlier records left out)` when the
+  agent left some out) and the cited events (one `events tail` line each; a
   cited event the store did not keep is named as such). The answer is
   read whole before anything is printed. `--json` prints the `alert`
   line and the `event` lines exactly as received.
