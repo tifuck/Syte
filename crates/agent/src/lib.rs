@@ -17,6 +17,8 @@
 //! - [`sensors`]: the sensors this build runs (the process sensor when
 //!   its eBPF program is embedded) and their counters.
 //! - [`identity`]: boot id and the persisted host id.
+//! - [`probe`]: startup probes of kernel state: the initial pid and time
+//!   namespaces.
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
 //! - [`reload`]: configuration reload on SIGHUP, the shared running
 //!   configuration and rule set and their counters.
@@ -42,6 +44,7 @@ pub mod daemon;
 pub mod identity;
 pub mod logger;
 pub mod pipeline;
+pub mod probe;
 pub mod queue;
 pub mod reload;
 pub mod rules;

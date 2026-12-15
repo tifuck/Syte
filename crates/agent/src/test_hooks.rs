@@ -1,6 +1,6 @@
 //! Hooks for the integration tests, which run the real binary: a mock
-//! sensor and shorter control-socket timeouts, chosen by environment
-//! variables.
+//! sensor, shorter control-socket timeouts and a stand-in `/proc` for the
+//! namespace probe, chosen by environment variables.
 //!
 //! # Where they exist
 //!
@@ -18,15 +18,26 @@
 //! - [`SENSOR_VAR`] (`ANTIMALWARE_TEST_SENSOR`): `tick` runs a sensor
 //!   named `mock` that emits one event every 10 ms, cycling through six
 //!   kinds; `flood` emits as fast as the queue takes them, in batches of
-//!   256 with a 1 ms pause between batches.
+//!   256 with a 1 ms pause between batches; `burst` emits nothing until
+//!   asked: see [`BURST_VAR`].
+//! - [`BURST_VAR`] (`ANTIMALWARE_TEST_BURST`): the trigger file of the
+//!   `burst` sensor. Every 10 ms it looks for the file; when it is there,
+//!   the sensor reads a count from it (0 to [`BURST_MAX`]), removes it and
+//!   emits exactly that many events ([`burst_event`]), numbered on from
+//!   the previous burst. A test writes the count to another file and
+//!   renames it into place, so the sensor never reads half of it.
 //! - [`CONTROL_VAR`] (`ANTIMALWARE_TEST_CONTROL`): comma-separated
 //!   `name=milliseconds` for `request`, `idle`, `write`, `too_slow` and
 //!   `store`
 //!   ([`Limits`]).
+//! - `ANTIMALWARE_TEST_PROC` (`probe::PROC_VAR`): the directory the
+//!   startup namespace probe reads instead of `/proc` (`probe::proc_root`;
+//!   gated there on the same build conditions, not by this module's stub).
 //!
 //! The agent logs at warn level which hooks are active.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,6 +56,17 @@ pub const SENSOR_VAR: &str = "ANTIMALWARE_TEST_SENSOR";
 /// Shortens the control-socket timeouts.
 pub const CONTROL_VAR: &str = "ANTIMALWARE_TEST_CONTROL";
 
+/// The trigger file of the `burst` sensor.
+pub const BURST_VAR: &str = "ANTIMALWARE_TEST_BURST";
+
+/// The most events one trigger of the `burst` sensor emits; a larger
+/// count is ignored with a warning.
+pub const BURST_MAX: u64 = 4096;
+
+/// The length of the path in every `burst` event ([`burst_path`]), so
+/// every line of one on the control socket is longer than this.
+pub const BURST_PATH_BYTES: usize = 3072;
+
 /// The kinds the mock sensor emits, in order.
 pub const KINDS: [EventKind; 6] = [
     EventKind::ProcessExec,
@@ -60,6 +82,7 @@ pub fn sensors() -> Vec<Box<dyn Sensor>> {
     let flood = match std::env::var(SENSOR_VAR).as_deref() {
         Ok("tick") => false,
         Ok("flood") => true,
+        Ok("burst") => return burst_sensor(),
         _ => return Vec::new(),
     };
     log::warn!(
@@ -101,6 +124,91 @@ pub fn control_limits(mut limits: Limits) -> Limits {
 struct MockSensor {
     name: Ident,
     flood: bool,
+}
+
+/// The `burst` sensor, if [`BURST_VAR`] names its trigger file.
+fn burst_sensor() -> Vec<Box<dyn Sensor>> {
+    let Some(trigger) = std::env::var_os(BURST_VAR).map(PathBuf::from) else {
+        log::warn!("test hooks: mock sensor `burst` needs {BURST_VAR}; none added");
+        return Vec::new();
+    };
+    log::warn!(
+        "test hooks: mock sensor `burst`, trigger {}",
+        trigger.display()
+    );
+    match Ident::new("mock") {
+        Ok(name) => vec![Box::new(BurstSensor { name, trigger })],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The path of `burst` event `n`: `/tmp/burst-<n, 10 digits>-` and
+/// `x` up to [`BURST_PATH_BYTES`].
+pub fn burst_path(n: u64) -> String {
+    let head = format!("/tmp/burst-{n:010}-");
+    let pad = BURST_PATH_BYTES.saturating_sub(head.len());
+    format!("{head}{}", "x".repeat(pad))
+}
+
+/// Event `n` of the `burst` sensor: `file.create` of [`burst_path`]`(n)`,
+/// with `n` as its monotonic time, so a test can tell which events of a
+/// burst it received.
+pub fn burst_event(n: u64) -> SensorEvent {
+    let mut event = event(n);
+    event.ts_mono_ns = MonoTime::from_nanos(n);
+    event.payload = EventPayload::FileCreate(FileEvent {
+        path: PathText::from(burst_path(n).as_str()),
+        id: None,
+        meta: None,
+    });
+    event
+}
+
+const BURST_KINDS: [EventKind; 1] = [EventKind::FileCreate];
+
+struct BurstSensor {
+    name: Ident,
+    trigger: PathBuf,
+}
+
+impl BurstSensor {
+    /// The count in the trigger file, which is removed, if it is there.
+    fn take_trigger(&self) -> Option<u64> {
+        let text = std::fs::read_to_string(&self.trigger).ok()?;
+        let _ = std::fs::remove_file(&self.trigger);
+        match text.trim().parse::<u64>() {
+            Ok(count) if count <= BURST_MAX => Some(count),
+            _ => {
+                log::warn!("test hooks: burst trigger {text:?} ignored: expected 0 to {BURST_MAX}");
+                None
+            }
+        }
+    }
+}
+
+impl Sensor for BurstSensor {
+    fn name(&self) -> &Ident {
+        &self.name
+    }
+
+    fn kinds(&self) -> &[EventKind] {
+        &BURST_KINDS
+    }
+
+    fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        let mut n = 0u64;
+        while !ctx.stop_requested() {
+            for _ in 0..self.take_trigger().unwrap_or(0) {
+                ctx.seen(1);
+                if !ctx.emit(burst_event(n)) {
+                    return Ok(());
+                }
+                n += 1;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
 }
 
 /// Event `n` of the mock sensor: kind `KINDS[n % 6]`, pid `1000 + n % 7`,

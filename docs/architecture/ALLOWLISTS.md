@@ -175,6 +175,38 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 - After every change the agent rebuilds the engine's set from the store
   and swaps it into the alerter (`Alerter::set_allowlist`).
 
+### 9.1 In the agent (P1.6.5)
+
+- The `alerts` thread, the store's only owner, builds the set: at start
+  before the consumer runs, after expiry, and (P5.1.5) after every add
+  or remove. Each row goes through `Entry::parse`; a refused row is left
+  out, counted (`alerts.allowlist_invalid`) and logged by id and reason,
+  never by value, at most 8 lines per build. The row stays in the store.
+- Expiry: at start and at the earliest stored `expires` (at most one
+  hour ahead, so a wall clock set forward is noticed) the thread calls
+  `expire_allowlist_entries(now)` and rebuilds. No expiring row, no
+  timer.
+- The new set goes into one slot the consumer checks before every match
+  with a flag and `try_lock`: no I/O, no wait on the event path, at most
+  three sets alive at once.
+- A failed read or removal is counted (`alerts.allowlist_load_failed`,
+  `alerts.allowlist_expire_failed`) and logged, and the refresh runs
+  again after 60 seconds. A failed read keeps the set in force (empty at
+  start, so nothing is suppressed); after a failed removal the set is
+  built from the rows read, expired ones included. A retry mends a
+  passing failure (a lock, an I/O error); a database SQLite opened
+  read-only refuses every write until the agent restarts.
+- An expired entry never suppresses, however late its row is removed:
+  the engine compares the expiry with the alert's wall time (section 6).
+  Only the removal, its `allowlist.expire` audit record and the counters
+  can lag: behind a failure until a retry succeeds, and behind a
+  suspend, since the thread's wake-ups are monotonic deadlines that stop
+  while suspended. After a resume it finishes the wait it had left, at
+  most one hour (or 60 seconds after a failure).
+- `alerts.suppressed` counts suppressed matches in all; per-entry counts
+  for `ctl allowlist list` and the rebuild after `ctl allowlist` add or
+  remove are left to P5.1.5.
+
 ## 10. Points left by earlier tasks
 
 - Value encoding per scope (P1.4.5): section 3.

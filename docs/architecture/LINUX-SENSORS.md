@@ -119,13 +119,24 @@ exited. `start_ns` is an identifier, not a precise timestamp.
 **Time namespaces.** The offset added by `timens_add_boottime_ns` is that
 of the *reading* task's time namespace (`current->nsproxy->time_ns`,
 [time_namespace.h](https://github.com/torvalds/linux/blob/master/include/linux/time_namespace.h)),
-not that of the process read. The agent runs in the initial time namespace
-(offset 0), so `/proc` gives host `CLOCK_BOOTTIME` values for every
+not that of the process read. When the agent runs in the initial time
+namespace (offset 0), `/proc` gives host `CLOCK_BOOTTIME` values for every
 process, including processes in containers with a boot-time offset
 ([time_namespaces(7)](https://man7.org/linux/man-pages/man7/time_namespaces.7.html)).
-eBPF reads `start_boottime` raw, also without an offset. An agent started
-inside a non-initial time namespace would produce keys that do not match;
-the capability probe (P1.4.3) should refuse or report that.
+eBPF reads `start_boottime` raw, also without an offset. Joining process
+keys needs both the host pid and the unshifted start time. The startup
+`/proc` snapshot is not wired into the daemon yet (P1.3.4).
+
+**Namespace checks (P1.4.10).** Before registering sensors, `probe` checks
+`/proc/self/ns/{pid,time}` on nsfs against the initial namespace inodes.
+A missing entry counts as a kernel without that namespace type only when
+`mnt` in the same directory is readable on nsfs. `status` reports
+`namespace.pid.initial` and `namespace.time.initial` independently: only
+an initial namespace or a kernel without that type counts as available.
+See the [kernel contracts](../research/2026-12-15-initial-pid-time-namespaces.md).
+The control socket checks `SO_PEERCRED` before assigning a role. It closes
+the connection on error, a wrong reply length or a nonpositive pid,
+including pid 0 for a peer invisible in the agent's pid namespace.
 
 **Timestamps (decided in P1.3.1).** On Linux `ts_mono_ns` is
 `CLOCK_BOOTTIME` in nanoseconds, for every sensor and for every event the
@@ -263,14 +274,17 @@ check stay as they are.
   `ANTIMALWARE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
   a non-eBPF file) and never reads one from a path at runtime. A build
   without it registers no process sensor, logs that `process.exec` is not
-  covered and reports `sensor.process.built_in` 0. With it the sensor
-  runs on its own thread; a missing BTF, an unprivileged agent or a failed
-  load or attach makes it fail with the reason logged and its kinds
-  uncovered, and `sensor.process.attached` stays 0. A ring buffer that
+  covered and reports `sensor.process.built_in` 0. If either namespace
+  is non-initial or unknown, the agent does not register the embedded
+  sensor. It still starts, raises `agent:sensor-failed` and
+  reports `sensor.process.built_in` 1 and `sensor.process.attached` 0.
+  When both checks pass, the sensor runs on its own thread. Missing BTF,
+  insufficient privileges or a load or attach error leaves its kinds
+  uncovered, logs the reason and keeps `sensor.process.attached` at 0.
+  A ring buffer that
   can no longer be waited on (a `poll` error, hang-up or invalid
   descriptor) ends the run as a failure after the usual shutdown. Its
   counters follow the pipeline's in `status` (`sensor.process.*`).
-  Initial pid and time namespaces are not checked yet (P1.4.3).
 - **VM evidence (Rocky 9 and current Fedora).** Done 2026-12-15 with
   layout version 2, one run each (tests/integration/README.md): object
   digest checked, loaded and attached; key, parent, uids, name, session,

@@ -3,6 +3,8 @@
 //! `status`, asked only after the health event, so the agent starts with
 //! no client), once, and stay across a stop and a restart. The store is
 //! opened only while no agent runs, so it never has a second owner.
+//! Stored allowlist entries load at start and expire while the agent runs,
+//! and incidents left open by a run are closed at the next start (P1.6.5).
 //! Unprivileged; every wait ends after `support::WAIT`.
 #![cfg(test)]
 
@@ -12,14 +14,17 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use antimalware_agent::daemon::READY;
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::{
     AlertItem, AuditAction, Category, Cursor, Decoded, EndReason, ErrorCode, EventId, EventKey,
-    Response, ResponseLine, Severity, Status, UserId,
+    NameText, Response, ResponseLine, Severity, Status, User, UserId, WallTime,
 };
-use antimalware_store::{AlertQuery, Store, StoredAlert};
+use antimalware_store::{
+    AlertQuery, IncidentRecord, NewAllowlistEntry, RESTART_REASON, Store, StoredAlert,
+};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, poll, put, write_pack};
 
@@ -459,6 +464,129 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     assert_eq!(kept, Some(ack));
     let unchanged = ask(&socket, "alerts.list", &since(&last_end));
     assert_eq!(unchanged.len(), 1, "nothing changed since: {unchanged:#?}");
+    stop(agent);
+}
+
+#[test]
+fn stored_allowlist_entries_load_at_start_and_expire_while_the_agent_runs() {
+    let tmp = TempDir::new("alerts-allowlist");
+    let config = tmp.config("", 0o600);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = WallTime::from_unix_nanos(u64::try_from(now.as_nanos()).unwrap());
+    let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 3_000_000_000);
+    {
+        let mut store = Store::open(&tmp.0.join("state")).unwrap();
+        let by = User {
+            id: Some(UserId::from_uid(1000)),
+            name: Some(NameText::from("operator")),
+        };
+        for (scope, value, expires) in [
+            ("rule", &b"LOCAL-KEEP"[..], None),
+            // Within the store's bounds, refused by the engine.
+            ("user", &b"0"[..], None),
+            ("rule", &b"LOCAL-SOON"[..], Some(soon)),
+        ] {
+            let entry = NewAllowlistEntry {
+                scope,
+                value,
+                rule: None,
+                expires,
+                reason: "test",
+            };
+            store.add_allowlist_entry(&entry, &by, now).unwrap();
+        }
+    }
+    let agent = start(&config);
+    let socket = tmp.socket();
+    // All three rows loaded and none expired at start: the removal below
+    // is the running agent's timer, not the expiry run at start.
+    let started = status(&socket);
+    assert_eq!(counter(&started, "alerts.allowlist_expired"), Some(0));
+    assert_eq!(counter(&started, "alerts.allowlist_entries"), Some(2));
+    assert_eq!(counter(&started, "alerts.allowlist_invalid"), Some(1));
+    let running = poll("allowlist refreshed after expiry", || {
+        let status = status(&socket);
+        let expired = counter(&status, "alerts.allowlist_expired");
+        let entries = counter(&status, "alerts.allowlist_entries");
+        let invalid = counter(&status, "alerts.allowlist_invalid");
+        match (expired, entries, invalid) {
+            (Some(1), Some(1), Some(1)) => Ok(status),
+            other => Err(format!("(expired, entries, invalid) {other:?}")),
+        }
+    });
+    assert_eq!(counter(&running, "alerts.allowlist_entries"), Some(1));
+    assert_eq!(counter(&running, "alerts.allowlist_invalid"), Some(1));
+    assert_eq!(counter(&running, "alerts.allowlist_load_failed"), Some(0));
+    assert_eq!(counter(&running, "alerts.allowlist_expire_failed"), Some(0));
+    stop(agent);
+
+    let rows = Store::open(&tmp.0.join("state"))
+        .unwrap()
+        .list_allowlist_entries()
+        .unwrap();
+    let ids: Vec<u64> = rows.iter().map(|row| row.id.get()).collect();
+    assert_eq!(ids, [1, 2], "only the expired entry is removed");
+}
+
+#[test]
+fn incidents_left_open_are_closed_once_when_the_agent_starts_again() {
+    let tmp = TempDir::new("alerts-incidents");
+    let config = tmp.config("", 0o600);
+    put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
+    let agent = start(&config);
+    let running = wait_stored(&tmp.socket(), 1);
+    // A health alert opens no incident.
+    assert_eq!(counter(&running, "alerts.incidents_opened"), Some(0));
+    assert_eq!(
+        counter(&running, "alerts.incidents_restart_closed"),
+        Some(0)
+    );
+    stop(agent);
+    fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
+
+    // An incident a crashed run left open, around the stored alert.
+    let key = stored(&tmp)[0].event.key();
+    {
+        let mut store = Store::open(&tmp.0.join("state")).unwrap();
+        let incident = IncidentRecord {
+            id: key,
+            severity: Severity::Medium,
+            first_seen: WallTime::from_unix_nanos(1),
+            last_seen: WallTime::from_unix_nanos(2),
+            root: None,
+            session: None,
+            closed: None,
+        };
+        store.record_incident(&incident, Some(key)).unwrap();
+    }
+    let agent = start(&config);
+    let started = status(&tmp.socket());
+    assert_eq!(
+        counter(&started, "alerts.incidents_restart_closed"),
+        Some(1)
+    );
+    assert_eq!(
+        counter(&started, "alerts.incidents_restart_failed"),
+        Some(0)
+    );
+    assert_eq!(counter(&started, "alerts.incidents_open"), Some(0));
+    stop(agent);
+    let stored_incident = Store::open(&tmp.0.join("state"))
+        .unwrap()
+        .get_incident(key)
+        .unwrap()
+        .unwrap();
+    let closed = stored_incident.incident.closed.unwrap();
+    assert_eq!(closed.reason, RESTART_REASON);
+    assert_eq!(stored_incident.alerts, [key], "the link stays");
+
+    // Closed for good: the next start finds nothing open.
+    let agent = start(&config);
+    let started = status(&tmp.socket());
+    assert_eq!(
+        counter(&started, "alerts.incidents_restart_closed"),
+        Some(0)
+    );
     stop(agent);
 }
 

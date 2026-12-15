@@ -273,13 +273,39 @@ boundary; its crate docs have the details.
   subscriber (32 MiB for all together); a full buffer drops the newest
   event for that subscriber and counts it, one `lost` line follows when
   there is room, and a buffer full for 30 s ends the stream with
-  `too_slow`. P1.4.7 confirms or replaces this policy.
+  `too_slow`. P1.4.7 keeps this policy for `events.tail` and
+  `alerts.tail` (`control.events.lost`, `control.alerts.lost`,
+  `control.subscribers.too_slow`); `ctl` does not reconnect after an
+  `end` with `too_slow`. A frozen client may get only a closed
+  connection (the agent could not write that `end` before its write
+  deadline), which it cannot tell from an agent that went away, so
+  `--reconnect` retries it with the same backoff.
 - Clients report a stopped agent clearly and reconnect when it returns.
   `ctl` exits 3 with the socket path when the agent is not running
-  (P1.4.4); reconnecting streams come with P1.4.7. For `alerts tail`
-  (P1.6.3) a reconnect resumes from the checkpoint `ctl` prints (`--since`):
-  the agent replays the changes after it, then streams live ones, so a
-  restart leaves no silent gap (crates/ctl/README.md).
+  (P1.4.4). `ctl events tail --reconnect` and `ctl alerts tail
+  --reconnect` (P1.4.7) subscribe again after a shutdown, a lost
+  connection or `busy`, with a backoff of 0.1 s doubling to 5 s; the
+  first contact, a denied socket, protocol errors and `too_slow` exit
+  as without the option, and no request that changes something is
+  retried. `alerts tail` resumes from its checkpoint (`--since`): the
+  agent replays the changes after it, then streams live ones, so a
+  restart leaves no silent gap. `events tail` compares the boot id and
+  `next_event_id` of the new acknowledgement with the last event and
+  names the ids not received; within one agent run and without a kind
+  filter it bounds their number from above, never exactly, since health
+  alerts take ids from the same counter and never reach `events.tail`
+  (crates/ctl/README.md).
+- Absent, disconnected and frozen clients cost the agent nothing beyond
+  their limits (P1.4.7). An alert raised while no client is connected is
+  stored and sent to the next `alerts tail --since`. A client that
+  disconnects, or is dropped as too slow, gives back its connection
+  slot (at most 16 connections, 4 of them kept for root and the agent's
+  user) and its buffer at once; a frozen one holds at most its buffer
+  until `too_slow`. Loss bounds: a subscriber loses only what does not
+  fit its buffer, and learns of every loss from a `lost` line or, after
+  a reconnect, from `ctl`'s gap notice. Events are never replayed; alert
+  changes are, so `alerts tail --reconnect` misses no alert, only
+  intermediate states superseded by a later change of the same alert.
 
 ## Local IPC (ctl to agent)
 

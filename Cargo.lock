@@ -22,6 +22,7 @@ dependencies = [
  "antimalware-sensor-linux-ebpf",
  "antimalware-store",
  "antimalware-trusted-files",
+ "libc",
  "log",
  "rustix",
  "sha2",
