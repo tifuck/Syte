@@ -3,9 +3,9 @@ use std::net::Shutdown;
 use std::time::Instant;
 
 use antimalware_common::limits::STATUS_COUNTERS_MAX;
-use antimalware_common::{Decoded, EventKey, EventStamper, MonoTime, Priority, WallTime};
+use antimalware_common::{Decoded, EventKey, EventStamper, MonoTime, Priority, Severity, WallTime};
 use antimalware_engine::alert::{AgentAlert, build_agent_alert};
-use antimalware_store::Store;
+use antimalware_store::{IncidentRecord, Store};
 
 use super::*;
 use crate::alerts::{AlertService, READS_MAX};
@@ -66,13 +66,23 @@ impl Fixture {
     /// `alerts.tail` subscribers use the fixture's hub, whose wake-ups no
     /// loop reads here: [`serve_until_answered`] polls.
     fn with_store(label: &str, n: u64) -> (Self, Vec<EventKey>) {
+        Self::with_store_and(label, n, |_, _| {})
+    }
+
+    /// [`Fixture::with_store`], with `more` written to the store after
+    /// the alerts, before the service owns it.
+    fn with_store_and(
+        label: &str,
+        n: u64,
+        more: impl FnOnce(&mut Store, &[EventKey]),
+    ) -> (Self, Vec<EventKey>) {
         let tmp = TempDir::new(label);
         let state = tmp.path().join("state");
         let keys = {
             let mut store = Store::open(&state).unwrap();
             let mut stamper =
                 EventStamper::new(BootId::from_bytes([3; 16]), HostId::from_bytes([4; 16]));
-            (1..=n)
+            let keys: Vec<EventKey> = (1..=n)
                 .map(|i| {
                     let raised = build_agent_alert(
                         AgentAlert::QueueLoss,
@@ -83,7 +93,9 @@ impl Fixture {
                     store.store_alert(&event, &[]).unwrap();
                     event.key()
                 })
-                .collect()
+                .collect();
+            more(&mut store, &keys);
+            keys
         };
         let (service, _path) = AlertService::start(&state).unwrap();
         let mut fx = Self::new();
@@ -1708,4 +1720,93 @@ fn alerts_tail_setup_on_an_empty_store_and_its_refusals() {
     drop(d);
     listed(&fx);
     assert_eq!(fx.hub.alert_subscribers(), 1);
+}
+
+/// `alerts.tail` with `body`, refused: the error line, with the
+/// connection back to requests.
+fn tail_refused(fx: &Fixture, body: &str) -> ResponseLine {
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(&mut c, &w, fx, request(6, "alerts.tail", body).as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(6)));
+    line
+}
+
+/// `alerts.tail` with `body`, accepted: its boundary and the client.
+fn tail_live(fx: &Fixture, body: &str) -> (Cursor, Client, BufReader<UnixStream>) {
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, fx, request(7, "alerts.tail", body).as_bytes());
+    serve_until_live(&mut c, fx);
+    (boundary_of(&read_line(&mut r)), c, r)
+}
+
+fn since_body(seq: u64) -> String {
+    format!(r#"{{"since":"c{seq}"}}"#)
+}
+
+fn assert_future_cursor(line: &ResponseLine) {
+    let Response::Error(body) = &line.response else {
+        panic!("not refused: {line:?}");
+    };
+    assert_eq!(body.code, ErrorCode::InvalidRequest);
+    assert_eq!(body.message.as_str(), Some(FUTURE_CURSOR));
+}
+
+#[test]
+fn a_since_past_the_boundary_is_refused_on_an_empty_store() {
+    let (fx, _) = Fixture::with_store("tail-future-empty", 0);
+    let (_, end) = listed(&fx);
+    let last = change_seq(&end).unwrap().get();
+    assert_future_cursor(&tail_refused(&fx, &since_body(last + 1)));
+    assert_future_cursor(&tail_refused(&fx, &since_body(u64::MAX)));
+    assert_eq!(fx.hub.alert_subscribers(), 0, "detached");
+    assert_eq!(fx.counters.invalid.load(Ordering::Relaxed), 2);
+    // Every read place is free again.
+    let waiting = occupy_reads(&fx);
+    drop(waiting);
+    // Equal to the boundary: valid, nothing to replay.
+    let (boundary, _c, _r) = tail_live(&fx, &since_body(last));
+    assert_eq!(boundary, end);
+    assert_eq!(fx.hub.alert_subscribers(), 1);
+}
+
+#[test]
+fn the_boundary_moves_with_activity_and_gaps_are_positions() {
+    // The last change is an incident's: a gap among the alerts' positions.
+    let (fx, keys) = Fixture::with_store_and("tail-future-gap", 2, |store, keys| {
+        let incident = IncidentRecord {
+            id: keys[0],
+            severity: Severity::Medium,
+            first_seen: WallTime::from_unix_nanos(1),
+            last_seen: WallTime::from_unix_nanos(2),
+            root: None,
+            session: None,
+            closed: None,
+        };
+        store.record_incident(&incident, Some(keys[0])).unwrap();
+    });
+    let (alerts, end) = listed(&fx);
+    let last = change_seq(&end).unwrap();
+    assert!(
+        alerts.iter().all(|item| seq_of(item) < last),
+        "a gap at the end"
+    );
+    let (boundary, gap_tail, _r) = tail_live(&fx, &since_body(last.get()));
+    assert_eq!(boundary, end, "since at the gap equals the boundary");
+    drop(gap_tail);
+    let ahead = last.get() + 1;
+    assert_future_cursor(&tail_refused(&fx, &since_body(ahead)));
+
+    // Later activity reaches the cursor: then it is valid.
+    acknowledge(&fx, keys[1]);
+    let (boundary, mut c, mut r) = tail_live(&fx, &since_body(ahead));
+    assert_eq!(change_seq(&boundary).unwrap().get(), ahead);
+    // Nothing after it yet: the next line is live.
+    acknowledge(&fx, keys[0]);
+    for _ in 0..4 {
+        c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    }
+    let line = read_line(&mut r);
+    assert_eq!(alert_of(&line).alert.key(), keys[0]);
+    assert!(seq_of(alert_of(&line)).get() > ahead);
 }

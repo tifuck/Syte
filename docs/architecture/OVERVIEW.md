@@ -377,7 +377,9 @@ boundary; its crate docs have the details.
   (`alerts.tail` carries the live boundary as `cursor`: the store's
   last change when the `alerts` thread attached the subscriber; with
   `since`, the changes up to it are replayed first, and until then a
-  client resumes from `since` or its last received cursor). A
+  client resumes from `since` or its last received cursor; a `since`
+  past the boundary is refused with `invalid_request`, which a numeric
+  cursor from a replaced store not past it escapes). A
   refused subscription gets an `error` line instead. The agent sends
   `lost` with a count when it dropped items for a slow client, and `end`
   with a reason (`complete`, `too_slow`, `shutdown`). After lost alerts,

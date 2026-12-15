@@ -48,7 +48,10 @@
 //!   change or its `lost` count. Live changes wait in the subscriber's
 //!   bounded buffer meanwhile. Then the connection streams that buffer as
 //!   `events.tail` does, `lost` and `too_slow` included. Without an
-//!   alert store it gets `unavailable`.
+//!   alert store it gets `unavailable`. A `since` past the boundary is
+//!   not a position of this store: `invalid_request`
+//!   ([`FUTURE_CURSOR`]) instead of `subscribed`, and the subscriber is
+//!   detached; `since` equal to the boundary is valid (nothing to replay).
 //! - Lines without an id are [`ConnectionError`]s only: `malformed` for a
 //!   line without a readable header or id, `busy` for a connection over
 //!   the limit. Every other line carries its request's id.
@@ -111,6 +114,10 @@ const ACCEPTS_PER_TURN: usize = 16;
 /// connection the kernel keeps pending cannot make the loop spin.
 const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
+/// The message of `invalid_request` for `alerts.tail` with a `since`
+/// past the store's last change. Retrying the same cursor cannot help.
+pub const FUTURE_CURSOR: &str = "the cursor is past the last change of this alert store (from      another store, or one reset since): list the alerts from the start with alerts.list and      tail from a cursor it returns; do not retry this cursor";
+
 /// The message of `unavailable` for `alerts.list`, `alerts.get` and
 /// `alerts.ack` when there is no alert store: it did not open at start,
 /// or the `alerts` thread has stopped. The agent's log says why.
@@ -155,7 +162,7 @@ fn bump(counter: &AtomicU64) {
 /// pipeline's: `control.clients` and `control.subscribers` (now),
 /// `control.accepted`, `control.rejected` (over the client limit),
 /// `control.requests.served`, `control.requests.invalid` (did not
-/// decode, or an unknown cursor), `control.requests.denied`,
+/// decode, or an unknown or future cursor), `control.requests.denied`,
 /// `control.requests.unavailable` (alert requests without an alert
 /// store), `control.timeouts` (connections
 /// closed by a timeout), `control.alerts.store_timeouts` (alert requests
@@ -1242,6 +1249,17 @@ impl Client {
             (ClientAnswer::Subscribe(Ok(Some(feed))), AlertWork::Tail(tail))
                 if tail.feed.is_none() =>
             {
+                // Past the last committed change: not a position of this
+                // store (another one, or one reset since). Refused before
+                // `subscribed`; dropping the feed detaches the subscriber.
+                if tail.since.is_some_and(|since| since > feed.live_after) {
+                    bump(&ctx.counters.invalid);
+                    self.respond(
+                        &error_line(id, ErrorCode::InvalidRequest, FUTURE_CURSOR),
+                        now,
+                    );
+                    return false;
+                }
                 let Ok(cursor) = change_cursor(feed.live_after) else {
                     self.internal(id, "the alert's change position has no cursor", now);
                     return false;

@@ -1229,6 +1229,15 @@ pub struct End {
 /// their latest state, with `alerts.list` from the last cursor it received
 /// before the first `lost` line, and never resumes from a later one.
 ///
+/// A `since` past the boundary is no position of this store (it comes
+/// from another store, or one reset since): the subscription is refused
+/// with `invalid_request` instead of `subscribed`, and retrying the same
+/// cursor cannot help; the client lists from the start. `since` equal to
+/// the boundary is valid. Cursors are numeric change positions, so a
+/// cursor from a replaced store that is not past this store's boundary
+/// is accepted and read as a position of this store: not every store
+/// replacement is detected.
+///
 /// The guarantee for `events.tail`: every event of this boot with an id
 /// of at least `next_event_id` that the kind filter selects is sent on the
 /// stream, in id order, or counted in a `lost` line, until the stream

@@ -1792,7 +1792,18 @@ fn alerts_tail_prints_changes_and_names_where_to_resume() {
     let line_8 = line_7
         .replace("/7 ", "/8 ")
         .replace("open        ", "acknowledged");
-    let cases: [TailCase<'_>; 15] = [
+    let cases: [TailCase<'_>; 16] = [
+        // A cursor past the store's last change: refused before
+        // `subscribed`, so there is nothing to resume from.
+        (
+            "future-cursor",
+            &["--since", "c-9"],
+            error_line("invalid_request", "the cursor is past the last change"),
+            1,
+            String::new(),
+            &["the agent answered invalid_request: the cursor is past the last change"],
+            &["to resume"],
+        ),
         // Two losses: the first fixes the checkpoint at alert 7 for every
         // advice after it; --json prints the lost records in order.
         (

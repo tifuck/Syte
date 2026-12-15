@@ -92,6 +92,14 @@ with the running configuration (the journal lines of the reload do).
   dropped between the lines around it. Notices stay on stderr. The
   agent's first line, `subscribed`, must come within 10 s and carry the
   stream's cursor (else exit 6 or 5); it is not printed.
+- `alerts tail --since` with a cursor past the agent's last change (from
+  another store, or one reset since) gets `invalid_request` before
+  `subscribed`: exit 1 with the agent's message and no resume advice.
+  Retrying that cursor cannot help: list from the start with `alerts
+  list` and tail from a cursor it prints. Cursors are numeric change
+  positions, so a cursor from a replaced store that is not past the new
+  store's last change is accepted as a position of the new store; not
+  every store replacement is detected.
 - The resume checkpoint of `alerts tail`: the cursor of the last alert
   line printed, else `--since`, else the cursor of `subscribed` (the
   live boundary: without `--since` the stream starts there). The first
