@@ -50,6 +50,9 @@ signal-hook = { version = "0.4.6", default-features = false, features = ["iterat
 sha2 = { version = "0.11.3", default-features = false }
 # BPF target only (crates/sensor-linux-ebpf, P1.1.1).
 aya-ebpf = { version = "0.3.0", default-features = false }
+# Userspace eBPF loader (crates/sensor-linux, feature `exec-spike`, P1.1.1).
+aya = { version = "0.16.0", default-features = false }
+antimalware-sensor-linux-ebpf = { path = "crates/sensor-linux-ebpf" }
 
 [workspace.lints.rust]
 # `unsafe` only at FFI and eBPF boundaries (AGENTS.md section 9). A crate that

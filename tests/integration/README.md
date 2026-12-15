@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -66,3 +66,23 @@ About 110 s per entry with KVM, boot included. The binary needs glibc
 (10 s timeout plus the 2 s restart delay). With the reload checks
 (P1.4.6, 2026-12-13): 16 PASS on rocky9 (systemd 252), ubuntu2204
 (systemd 249) and fedora (systemd 262).
+
+## exec-spike.sh
+
+P1.1.1: loads the `exec-spike` eBPF object (`scripts/ebpf-build.sh`) with
+the `exec_spike` example of `crates/sensor-linux`, attaches it to
+`sched/sched_process_exec`, starts one `sleep 2` and checks that exec's
+record: shim read status, pid, parent pid, uid, start time as the 10 ms
+process key against `/proc/<pid>/stat`, and `comm`. It also prints the
+records read, malformed records and ring drops. Read-only.
+
+```sh
+cargo build --release --locked -p antimalware-sensor-linux --features exec-spike --example exec_spike
+B="${CARGO_TARGET_DIR:-target}"
+sh scripts/vm-test.sh rocky9 "$B/bpfel-unknown-none/release/exec-spike" \
+    "$B/release/examples/exec_spike" tests/integration/exec-spike.sh \
+    -- sh exec-spike.sh
+```
+
+The object comes from the eBPF build's target directory; P1.1.2 loads the
+same object, not a rebuild.
