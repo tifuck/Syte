@@ -295,16 +295,23 @@ embedded object's digest and waits (bounded) for
 script runs only `sleep`: no ctl request and no events subscriber; its
 samples use shell builtins only, so they start no process.
 
-It prints CPU as the sum of the agent threads' on-CPU time
-(`/proc/<pid>/task/*/schedstat`) and, as a cross-check, utime plus stime
-in clock ticks, over wall time from `/proc/uptime`; `VmRSS`, `VmHWM`,
-`RssAnon`, `RssFile`, `RssShmem`, thread count and load averages. Every
+It prints two CPU measures over wall time from `/proc/uptime`: the sum
+of the live agent threads' on-CPU time (`/proc/<pid>/task/*/schedstat`,
+ns) and the process-wide utime plus stime of `/proc/<pid>/stat` (clock
+ticks, threads that exited included), with the tick length from the
+kernel's `AT_CLKTCK` (must equal `getconf CLK_TCK`); the thread list
+(tid and start time) at both ends; `VmRSS`, `VmHWM`, `RssAnon`,
+`RssFile`, `RssShmem` (KiB), thread count and load averages. Every
 exec in the guest is an event the agent handles, so it also prints the
 process sensor's seen count between the status reads before and after
 the window, with the rate; up to three of them are the script's own
-(ctl, `sleep`, ctl), the rest the guest's background. Checks: same
-thread count before and after (else the CPU sum is incomplete), CPU under
-1 % of one core and `VmRSS` under 150 MB (docs/PLAN.md section 8),
+(ctl, `sleep`, ctl), the rest the guest's background. Checks: numeric
+counters, wall above 0 and neither CPU delta negative; the same threads
+(tid and start time) before and after; both measures agree within 3
+clock ticks (utime and stime truncated to whole ticks at both samples,
+and a running thread's schedstat up to one scheduler tick stale); CPU
+under 1 % of one core by both measures and `VmRSS` under 150 MB
+(150 000 000 bytes, 146 484 KiB) (docs/PLAN.md section 8),
 `control.requests.served` grows by at most 2 and `control.subscribers`
 stays 0, `attached` still 1, malformed, no-key and ring and assembly
 losses 0. Exit status 0 all passed, 1 any failed or a failed

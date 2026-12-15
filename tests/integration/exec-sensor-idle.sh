@@ -17,9 +17,11 @@
 #
 # Inside the window this script runs only `sleep`: no ctl request, no
 # events subscriber, no /proc read by another program. CPU is the sum of
-# the agent threads' on-CPU time (/proc/<pid>/task/*/schedstat, ns), with
-# utime + stime in clock ticks as a cross-check; wall time from
-# /proc/uptime. Every exec in the guest during the window is an event the
+# the live agent threads' on-CPU time (/proc/<pid>/task/*/schedstat, ns);
+# the process-wide utime + stime of /proc/<pid>/stat (clock ticks, includes
+# threads that exited) must agree with it within the clock granularity and
+# the thread set (tid and start time) must be the same at both ends, else
+# FAIL. Wall time from /proc/uptime. Every exec in the guest during the window is an event the
 # agent handles, so the process sensor's seen count between the two status
 # reads is printed: it includes up to three execs of this script (the ctl
 # before, `sleep`, the ctl after) and the guest's own background execs.
@@ -107,21 +109,37 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 # Shell builtins only, so sampling starts no process (no exec event).
-# cpu_sample: CPU_NS (sum of schedstat over the agent's threads), TICKS
-# (utime + stime), THREADS, UP_CS (uptime in centiseconds).
+# cpu_sample: CPU_NS (sum of schedstat over the agent's live threads),
+# THREADS, IDS (tid:starttime of each thread), TICKS (process-wide
+# utime + stime, exited threads included), UP_CS (uptime in centiseconds).
+# Fails on a missing or non-numeric counter.
+num() {
+	case $1 in
+	'' | *[!0-9]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
 cpu_sample() {
 	CPU_NS=0
 	THREADS=0
-	for _t in /proc/"$AGENT"/task/*/schedstat; do
-		read -r _ns _rest <"$_t" || return 1
+	IDS=
+	for _d in /proc/"$AGENT"/task/*; do
+		read -r _ns _rest <"$_d/schedstat" || return 1
+		read -r _stat <"$_d/stat" || return 1
+		# shellcheck disable=SC2086
+		set -- ${_stat##*') '}
+		num "$_ns" && num "${20-}" || return 1
 		CPU_NS=$((CPU_NS + _ns))
 		THREADS=$((THREADS + 1))
+		IDS="$IDS ${_d##*/}:${20}"
 	done
 	read -r _stat <"/proc/$AGENT/stat" || return 1
 	# shellcheck disable=SC2086
 	set -- ${_stat##*') '}
+	num "${12-}" && num "${13-}" || return 1
 	TICKS=$((${12} + ${13}))
 	read -r _up _rest </proc/uptime || return 1
+	num "${_up%.*}" && num "${_up#*.}" || return 1
 	UP_CS=$((${_up%.*} * 100 + 1${_up#*.} - 100))
 	[ "$THREADS" -gt 0 ]
 }
@@ -129,9 +147,15 @@ cpu_sample() {
 echo "--- system"
 grep '^PRETTY_NAME=' /etc/os-release
 echo "kernel: $(uname -r)"
-echo "cpus: $(getconf _NPROCESSORS_ONLN); clock ticks: $(getconf CLK_TCK)"
+# Clock ticks of /proc/<pid>/stat: the kernel's USER_HZ, as AT_CLKTCK (17)
+# in the auxiliary vector; getconf must agree.
+HZ=$(od -An -v -tu8 /proc/self/auxv | awk '{ for (i = 1; i < NF; i += 2) if ($i == 17) print $(i + 1) }')
+echo "cpus: $(getconf _NPROCESSORS_ONLN); clock ticks: AT_CLKTCK $HZ, getconf CLK_TCK $(getconf CLK_TCK)"
 sha256sum antimalware-agent antimalware-ctl
-HZ=$(getconf CLK_TCK)
+if ! num "$HZ" || [ "$HZ" -eq 0 ] || [ "$HZ" != "$(getconf CLK_TCK)" ]; then
+	echo "FAIL clock ticks per second unknown or inconsistent"
+	exit 1
+fi
 
 echo "--- agent"
 mkdir -m 0700 "$W/state" "$W/rules.d"
@@ -183,13 +207,13 @@ cpu_sample || {
 	fail "agent threads not readable before the window"
 	exit 1
 }
-cpu0=$CPU_NS ticks0=$TICKS threads0=$THREADS up0=$UP_CS
+cpu0=$CPU_NS ticks0=$TICKS threads0=$THREADS ids0=$IDS up0=$UP_CS
 sleep "$WINDOW"
 cpu_sample || {
-	fail "agent gone during the window"
+	fail "agent threads not readable after the window (agent gone or a thread exited while sampled)"
 	exit 1
 }
-cpu1=$CPU_NS ticks1=$TICKS threads1=$THREADS up1=$UP_CS
+cpu1=$CPU_NS ticks1=$TICKS threads1=$THREADS ids1=$IDS up1=$UP_CS
 mem=$(grep -E '^(VmRSS|VmHWM|RssAnon|RssFile|RssShmem|Threads):' "/proc/$AGENT/status")
 read -r load1 </proc/loadavg
 ctl status >"$W/status1" 2>&1 || fail "ctl status after the window"
@@ -199,28 +223,45 @@ dcpu=$((cpu1 - cpu0))
 dticks=$((ticks1 - ticks0))
 {
 	echo "wall $((wall_ns / 1000000)) ms (/proc/uptime), threads $threads0 -> $threads1"
-	awk -v d="$dcpu" -v w="$wall_ns" 'BEGIN { printf "CPU (schedstat) %.1f ms, %.4f%% of one core\n", d / 1e6, d / w * 100 }'
-	awk -v t="$dticks" -v hz="$HZ" -v w="$wall_ns" 'BEGIN { printf "CPU (utime+stime) %d ticks = %.0f ms, %.4f%% of one core\n", t, t * 1000 / hz, t * 1e9 / hz / w * 100 }'
+	echo "threads (tid:start ticks) before:$ids0"
+	echo "threads (tid:start ticks) after: $ids1"
+	awk -v d="$dcpu" -v w="$wall_ns" 'BEGIN { if (w > 0) printf "CPU (schedstat, live threads) %.3f ms, %.4f%% of one core\n", d / 1e6, d / w * 100 }'
+	awk -v t="$dticks" -v hz="$HZ" -v w="$wall_ns" 'BEGIN { if (w > 0) printf "CPU (utime+stime, whole process) %d ticks of %.0f ms = %.0f ms, %.4f%% of one core\n", t, 1000 / hz, t * 1000 / hz, t * 1e9 / hz / w * 100 }'
 	printf '%s\n' "$mem"
 	echo "loadavg before: $load0"
 	echo "loadavg after:  $load1"
 } | show
 
-if [ "$threads0" = "$threads1" ]; then
-	pass "same agent threads before and after (CPU sum complete)"
+if [ "$ids0" = "$ids1" ]; then
+	pass "same agent threads (tid and start time) before and after"
 else
-	fail "agent thread count changed $threads0 -> $threads1: CPU sum misses exited threads"
+	fail "agent threads changed ($threads0 -> $threads1 or other ids): the schedstat sum misses or double counts"
 fi
-if awk -v d="$dcpu" -v w="$wall_ns" 'BEGIN { exit !(w > 0 && d >= 0 && d * 100 < w) }'; then
-	pass "idle CPU under 1% of one core (PLAN section 8)"
+if [ "$wall_ns" -gt 0 ] && [ "$dcpu" -ge 0 ] && [ "$dticks" -ge 0 ]; then
+	pass "wall, schedstat and tick deltas valid (wall > 0, CPU not negative)"
 else
-	fail "idle CPU not under 1% of one core"
+	fail "bad counter deltas: wall $wall_ns ns, schedstat $dcpu ns, ticks $dticks"
 fi
-rss=$(printf '%s\n' "$mem" | awk '$1 == "VmRSS:" { print $2 }')
-if [ -n "$rss" ] && [ "$rss" -lt 153600 ]; then
-	pass "VmRSS $rss kB under 150 MB (PLAN section 8)"
+# Agreement bound, 3 ticks: utime and stime are each truncated to whole
+# ticks at both samples (< 2 ticks on the delta), and a thread on a CPU
+# shows schedstat up to one scheduler tick stale (CONFIG_HZ >= USER_HZ, so
+# < 1 tick of HZ).
+if awk -v d="$dcpu" -v t="$dticks" -v hz="$HZ" 'BEGIN { x = t * 1e9 / hz - d; if (x < 0) x = -x; exit !(x < 3 * 1e9 / hz) }'; then
+	pass "schedstat and utime+stime agree within 3 clock ticks"
 else
-	fail "VmRSS '${rss:-missing}' kB, budget 150 MB"
+	fail "schedstat $dcpu ns and utime+stime $dticks ticks differ by 3 clock ticks or more"
+fi
+if awk -v d="$dcpu" -v t="$dticks" -v hz="$HZ" -v w="$wall_ns" 'BEGIN { exit !(w > 0 && d * 100 < w && t * 1e9 / hz * 100 < w) }'; then
+	pass "idle CPU under 1% of one core by both measures (PLAN section 8)"
+else
+	fail "idle CPU not under 1% of one core by both measures"
+fi
+# /proc status "kB" is KiB; the budget is 150 MB = 150 000 000 bytes.
+rss=$(printf '%s\n' "$mem" | awk '$1 == "VmRSS:" && $3 == "kB" { print $2 }')
+if num "$rss" && [ $((rss * 1024)) -lt 150000000 ]; then
+	pass "VmRSS $rss KiB ($((rss * 1024 / 1000000)) MB) under 150 MB (PLAN section 8)"
+else
+	fail "VmRSS '${rss:-missing}' KiB, budget 150 MB (146484 KiB)"
 fi
 
 echo "--- activity between the two status reads"
