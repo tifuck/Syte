@@ -73,8 +73,7 @@
 //! opens, so the consumer stage waits on the queue at most that long
 //! (`stage` module docs): a loss right before the queue goes idle is
 //! still stored. The gates run on the health clock ([`health_clock`],
-//! `CLOCK_BOOTTIME` like event timestamps), so a suspend counts toward
-//! them; the wait the stage derives is a relative duration on `Instant`,
+//! `CLOCK_BOOTTIME`), so a suspend counts toward them; the wait the stage derives is a relative duration on `Instant`,
 //! which a suspend may stretch by at most one gate (the next poll then
 //! finds the gate open). When the queue closes, the stage's last call raises
 //! every flag still set, gates ignored ([`AlertPath::flush_health`]),
@@ -202,12 +201,14 @@ fn release(count: &AtomicUsize, n: usize) {
     });
 }
 
-/// The clocks of health alerts: `CLOCK_BOOTTIME` for `ts_mono_ns`, the
-/// clock of every event's `ts_mono_ns` on Linux (LINUX-SENSORS.md,
-/// P1.3.1), so health alerts order and dedupe with the events and their
-/// rate gate counts time spent suspended; and the wall clock. Waits on
-/// the queue use relative durations on `Instant` (`CLOCK_MONOTONIC`)
-/// instead (module docs, health alerts).
+/// The clocks of health alerts: `CLOCK_BOOTTIME` for `ts_mono_ns`, so the
+/// rate gate and the dedupe window count time spent suspended; and the
+/// wall clock. Health alerts order and dedupe with other events only if
+/// every Linux sensor stamps `ts_mono_ns` on this same clock: the sensors
+/// that do not exist yet must use it, or this function must follow their
+/// choice (P1.3.1 decides it). The systemd notifications keep
+/// `CLOCK_MONOTONIC` (`MONOTONIC_USEC`), and waits on the queue are
+/// relative durations on `Instant` (module docs, health alerts).
 pub fn health_clock() -> (MonoTime, WallTime) {
     let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     let wall = SystemTime::now()

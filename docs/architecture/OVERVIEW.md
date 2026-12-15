@@ -596,10 +596,12 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   Queue loss is raised at most once per second, the rule kinds whenever
   set; a flag held back by the gate is raised when its gate opens or, at
   the latest, when the queue closes at shutdown. Health alerts and their
-  gates use `CLOCK_BOOTTIME`, the clock of event timestamps (P1.3.1), so
-  they dedupe with the events and a suspend counts; the consumer's timed
-  wait is a relative duration on `CLOCK_MONOTONIC` (`Instant`), and the
-  systemd reload notification keeps `CLOCK_MONOTONIC`.
+  gates use `CLOCK_BOOTTIME`, so a suspend counts. Linux sensors must stamp
+  `ts_mono_ns` on the same clock for health alerts to order and dedupe
+  with their events; P1.3.1 settles the sensor clock, and the health
+  clock follows it if it differs. The consumer's timed wait is a relative
+  duration on `CLOCK_MONOTONIC` (`Instant`), and the systemd reload
+  notification keeps `CLOCK_MONOTONIC`.
 - **Degraded mode.** A store that does not open is logged at error level;
   the agent runs without stored alerts and `ctl status` shows
   `alerts.store_available` 0. Detection does not depend on the store.
