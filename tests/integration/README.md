@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -118,3 +118,12 @@ Limits of this result: one kernel (the oldest of the matrix), one benign
 exec, a debug reader; the drop counter was only seen at zero; uid is the
 real uid, not the effective one. Correct values on a kernel whose
 `task_struct` layout differs are P1.1.2's acceptance, with the same object.
+
+P1.1.2 (2026-12-15): the same object and reader (SHA-256 checked before the
+run) on fedora, kernel 7.2.11-300.fc45 (Fedora Linux 45), image sha256
+`50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0`
+(`--pin`, signature good), KVM, `--check`, 18 s: one record, no malformed
+records, no drops, all six checks passed. The four relocated
+`task_struct` fields sit 72 bytes later in the Fedora kernel's BTF than in
+the object's build-time BTF, so the reads were relocated. Details and
+limits: [../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md](../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md).
