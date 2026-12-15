@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; guest verification pending). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -281,6 +281,34 @@ in panic locations: VM test artifacts, not release candidates. This is
 audit-only exec telemetry: no fork or exit events (P1.3.2), no rule
 evaluated on these events here, nothing blocked; it is not full
 protection.
+
+## namespace-readiness.sh
+
+P1.4.10: use the same release binaries and embedded object digest as
+`exec-sensor.sh` above (`B` and `SHA`). Run only in a disposable guest
+as root. Requires `systemd-detect-virt --vm` to recognize the VM, kernel
+BTF and permission to attach the sensor, GNU `timeout`, and kernel and
+`unshare` support for PID and time namespaces, `--fork`, `--kill-child`
+and `--mount-proc`. Missing support fails the run; no case is skipped.
+
+```sh
+sh scripts/vm-test.sh --check --timeout 120 fedora "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/namespace-readiness.sh tests/integration/exec-sensor-lib.sh \
+    -- sh namespace-readiness.sh --in-disposable-vm "$SHA"
+```
+
+The initial guest start must log the expected object digest, report
+`namespace.pid.initial` and `namespace.time.initial` available and attach
+the process sensor. Two independent starts change one namespace each:
+PID (with private `/proc`) or time (no clock offset needed). Each must
+report only the changed capability missing, log the matching namespace
+inode as the reason for not starting the sensor, store an
+`agent:sensor-failed` alert and show `sensor.process.attached` 0. All
+three require `sensor.process.built_in` 1, a working `ctl status` from
+the same namespaces, private state and socket, and a clean SIGTERM exit
+with the socket removed. Control calls and polling are bounded; the
+runner limits the whole command. This does not test a peer outside the
+agent's PID namespace.
 
 ## exec-sensor-idle.sh
 
