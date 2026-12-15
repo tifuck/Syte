@@ -62,7 +62,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 ### P1.1 eBPF feasibility
 
 - [x] P1.1.1 Spike: aya program on `sched_process_exec` that reads a `task_struct` field whose offset differs across kernels through CO-RE (C shim, ADR-0010), ring buffer to userspace, in a dev VM. Acceptance: `llvm-objdump -dr` shows CO-RE relocation records; live exec events arrive in userspace. → [task](tasks/P1.1.1.md) (done 2026-12-15)
-- [~] P1.1.2 Load the same P1.1.1 object, not rebuilt, with the P0.2.7 runner on the oldest (Rocky 9, ADR-0011) and newest target kernels; research note with results; go/no-go for ADR-0010 (supersede it with libbpf-rs if no-go). Acceptance: the relocated field reads correct values on both kernels. Needs: P1.1.1, P0.2.7. → [task](tasks/P1.1.2.md)
+- [x] P1.1.2 Load the same P1.1.1 object, not rebuilt, with the P0.2.7 runner on the oldest (Rocky 9, ADR-0011) and newest target kernels; research note with results; go/no-go for ADR-0010 (supersede it with libbpf-rs if no-go). Acceptance: the relocated field reads correct values on both kernels. → [task](tasks/P1.1.2.md) (done 2026-12-15)
 
 ### P1.2 Data model
 
