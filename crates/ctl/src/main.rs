@@ -58,6 +58,10 @@ pub const EXIT_CONFIG_UNREADABLE: u8 = 9;
 /// The agent is busy (error code `busy`, for example too many clients):
 /// try again later.
 pub const EXIT_BUSY: u8 = 10;
+/// `alerts ack`: the request may have reached the agent and its outcome
+/// is unknown: the alert may be acknowledged, and a repeat may have
+/// reopened it since. Not a reason to retry: inspect the alert first.
+pub const EXIT_ACK_UNKNOWN: u8 = 11;
 
 /// How long `status` waits for its answer, `events tail` for the
 /// acknowledgement of its subscription, and `alerts list` and `alerts
@@ -130,6 +134,8 @@ exit codes:
   8  config check: the agent would refuse the file
   9  config check: the file could not be read (missing, permission denied)
   10 the agent is busy (too many clients): try again later
+  11 alerts ack: the outcome is unknown (the alert may be acknowledged, or
+     reopened since): do not retry automatically; check it with alerts show
 
 Text from the agent is printed with control characters escaped.
 ";
@@ -523,10 +529,13 @@ fn alerts_ack(options: &Options, key: EventKey, json: bool) -> Result<u8, Failur
     write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
 }
 
-/// A failure once `alerts ack` may have reached the agent, unless the
-/// agent said it did not act (unknown alert, denied, invalid): the alert
-/// may be acknowledged, and a repeat may have reopened it since. No
-/// advice to try again: the operator looks at the alert first.
+/// A failure once `alerts ack` may have reached the agent exits with
+/// [`EXIT_ACK_UNKNOWN`], unless the agent said it did not act (unknown
+/// alert, denied, invalid, or a connection error, after which it served
+/// no request): the alert may be acknowledged, and a repeat may have
+/// reopened it since. No advice to try again: the operator looks at the
+/// alert first. Decided by the error code and the line's id, never by
+/// the message.
 fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
     let not_done = matches!(
         failure.agent,
@@ -539,7 +548,7 @@ fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
                 | ErrorCode::Malformed
         )
     );
-    if not_done || failure.message.is_empty() {
+    if not_done || failure.connection_error || failure.message.is_empty() {
         return failure;
     }
     let message = match failure.message.strip_prefix(conn::BUSY_PREFIX) {
@@ -550,8 +559,9 @@ fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
         message: format!(
             "{message}\nantimalware-ctl: whether alert {key} is acknowledged is unknown, and a \
              repeat may have reopened it: run `antimalware-ctl alerts show {key}` and review its \
-             state and history before you decide"
+             state and history before you decide; do not acknowledge it again automatically"
         ),
+        code: EXIT_ACK_UNKNOWN,
         ..failure
     }
 }

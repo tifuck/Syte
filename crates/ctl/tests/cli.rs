@@ -672,6 +672,7 @@ fn usage_and_help() {
         "  8  ",
         "  9  ",
         "  10 ",
+        "  11 ",
     ] {
         assert!(help.contains(needle), "{needle}");
     }
@@ -1303,6 +1304,15 @@ fn alerts_list_prints_pages_and_checks_the_answer() {
             String::new(),
         ),
         (
+            // A read: `busy` with an id is retried later, as ever.
+            "busy-with-id",
+            vec!["list"],
+            error_line("busy", "the alert store did not answer in time; try again"),
+            10,
+            String::new(),
+            "the agent is busy, try again later: the alert store did not answer in time".to_owned(),
+        ),
+        (
             "busy",
             vec!["list"],
             "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
@@ -1768,7 +1778,10 @@ fn alerts_against_the_real_agent_without_a_store() {
     ] {
         let out = ctl(&tmp.socket(), &args);
         let err = text(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        // An acknowledgement's `unavailable` cannot tell "no store" from
+        // "stopped after taking it": outcome unknown, exit 11.
+        let code = if args[1] == "ack" { 11 } else { 1 };
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
         assert!(
             err.contains("this agent cannot serve the request"),
             "{args:?}: {err}"
@@ -1843,50 +1856,58 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         (
             "unavailable",
             error_line("unavailable", "alert store not wired"),
-            1,
+            11,
             "this agent cannot serve the request: alert store not wired".to_owned(),
         ),
         (
-            "busy",
+            // A connection error: the agent served no request.
+            "busy-at-connect",
             "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
                 .to_owned(),
             10,
-            "the agent is busy: full".to_owned(),
+            "the agent is busy, try again later: full".to_owned(),
+        ),
+        (
+            // With the request's id: perhaps after the store got it.
+            "busy-with-id",
+            error_line("busy", "the alert store did not answer in time"),
+            11,
+            "the agent is busy: the alert store did not answer in time".to_owned(),
         ),
         (
             "still-open",
             format!("{open}{end}"),
-            5,
+            11,
             format!("the agent answered with alert {id} not acknowledged"),
         ),
         (
             "no-state",
             format!("{stateless}{end}"),
-            5,
+            11,
             format!("the agent answered with alert {id} not acknowledged"),
         ),
         (
             "other-alert",
             format!("{other}{end}"),
-            5,
+            11,
             format!("the agent answered with alert {BOOT}/8, not {id}"),
         ),
         (
             "two-alerts",
             format!("{acked_7}{acked_7}{end}"),
-            5,
+            11,
             "unexpected `alert` line from the agent".to_owned(),
         ),
         (
             "cited-event",
             format!("{acked_7}{}{end}", sample_event_line(6)),
-            5,
+            11,
             "unexpected `event` line from the agent".to_owned(),
         ),
         (
             "no-alert",
             end.clone(),
-            5,
+            11,
             "the agent ended its answer without the alert".to_owned(),
         ),
         (
@@ -1895,19 +1916,19 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
                 "{}{end}",
                 acked_7.replace("\"history\":[]", "\"history\":7")
             ),
-            5,
+            11,
             "the agent sent a `alert` line this ctl cannot read".to_owned(),
         ),
         (
             "shutdown",
             format!("{acked_7}{}", end_line("shutdown", None)),
-            7,
+            11,
             "the agent ended the answer early (the agent is shutting down)".to_owned(),
         ),
         (
             "unended",
             acked_7.clone(),
-            5,
+            11,
             "closed the connection without an answer".to_owned(),
         ),
     ] {
@@ -1919,13 +1940,20 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         assert_eq!(got, Some(code), "{label}: {err}");
         assert_eq!(out, "", "{label}: nothing printed");
         assert!(err.contains(&message), "{label}: {err}");
-        // Unless the agent said it did not act, the outcome is unknown: no
-        // advice to try again, look at the alert first.
-        let known = matches!(label, "denied" | "not-found");
+        // Unless the agent said it did not act, the outcome is unknown:
+        // exit 11, no advice to try again, look at the alert first.
+        let refused = matches!(label, "denied" | "not-found" | "busy-at-connect");
+        assert_eq!(code == 11, !refused, "{label}");
         let hint =
             format!("run `antimalware-ctl alerts show {id}` and review its state and history");
-        assert_eq!(err.contains(&hint), !known, "{label}: {err}");
-        assert!(!err.contains("try again"), "{label}: {err}");
+        assert_eq!(err.contains(&hint), !refused, "{label}: {err}");
+        if !refused {
+            assert!(!err.contains("try again"), "{label}: {err}");
+            assert!(
+                err.contains("do not acknowledge it again automatically"),
+                "{label}: {err}"
+            );
+        }
     }
 
     // Bad ids never reach the agent.

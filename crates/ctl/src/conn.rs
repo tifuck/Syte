@@ -31,6 +31,9 @@ pub struct Failure {
     pub message: String,
     /// The agent's error code, when the failure is an `error` line.
     pub agent: Option<ErrorCode>,
+    /// The `error` line had no id: a connection error, after which the
+    /// agent served no further request (crate docs of the protocol).
+    pub connection_error: bool,
 }
 
 /// How a `busy` answer starts, for every command but `alerts ack`
@@ -43,6 +46,7 @@ impl Failure {
             code,
             message,
             agent: None,
+            connection_error: false,
         }
     }
 
@@ -190,7 +194,7 @@ impl Conn {
 /// for the connection; `ctl` sends one request per connection, so both
 /// end it. `busy` exits with [`EXIT_BUSY`] (retry later), every other code
 /// with [`EXIT_ERROR`]; `unavailable` says this agent cannot do it.
-fn agent_error(error: &ErrorBody) -> Failure {
+fn agent_error(error: &ErrorBody, connection_error: bool) -> Failure {
     let message = crate::output::text(&error.message);
     let failure = match &error.code {
         ErrorCode::Busy => Failure::new(EXIT_BUSY, format!("{BUSY_PREFIX}{message}")),
@@ -205,6 +209,7 @@ fn agent_error(error: &ErrorBody) -> Failure {
     };
     Failure {
         agent: Some(error.code.clone()),
+        connection_error,
         ..failure
     }
 }
@@ -232,7 +237,7 @@ fn protocol(error: &LineError) -> Failure {
 /// Accepts lines for this request; turns `error` lines into failures.
 fn check(line: ResponseLine) -> Result<ResponseLine, Failure> {
     if let Response::Error(error) = &line.response {
-        return Err(agent_error(error));
+        return Err(agent_error(error, line.id.is_none()));
     }
     if line.id != Some(ID) {
         return Err(Failure::new(

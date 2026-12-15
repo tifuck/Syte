@@ -888,8 +888,12 @@ open_enum! {
         /// stays usable.
         Unavailable => "unavailable",
         /// The agent is at a limit for now, for example its connection
-        /// limit. Transient: retry later, on a new connection when the
-        /// agent closed this one.
+        /// limit. Transient: retry a read later, on a new connection when
+        /// the agent closed this one. For a change request (`alerts.ack`)
+        /// with an id, `busy` can also mean the agent stopped waiting for
+        /// a change it had already submitted: its outcome is unknown, and
+        /// a client checks the state before it decides, never retrying
+        /// blindly.
         Busy => "busy",
     }
 }

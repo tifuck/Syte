@@ -134,6 +134,21 @@ with the running configuration (the journal lines of the reload do).
 | 8 | `config check`: the agent would refuse the file (invalid or unsafe); the agent's message names file, line and key |
 | 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
 | 10 | the agent is busy (error code `busy`, for example too many clients): try again later |
+| 11 | `alerts ack` only: the request may have reached the agent and its outcome is unknown |
+
+`alerts ack` and exit 11: once the request may have reached the agent,
+any failure but a definite refusal exits 11, whatever the reason (`busy`
+with the request's id, which the agent also sends when its store did
+not answer in time; `unavailable`; a timeout; a closed connection; an
+unexpected, malformed or incomplete answer). The alert may be
+acknowledged, and a repeat may have reopened it since. Do not
+acknowledge again automatically: run `alerts show <id>` and review its
+state and history first. stdout is empty, also with `--json`; stderr
+has the reason and that advice. Definite refusals keep their codes: an
+unknown alert, a denied or invalid request exit 1, a connection error
+without an id (`busy` when the agent is at its client limit) exits 10;
+the agent served no request then. Read commands keep 1 for
+`unavailable` and 10 for `busy`.
 
 ## Layout
 

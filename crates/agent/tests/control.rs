@@ -546,10 +546,19 @@ fn every_line_of_a_request_has_its_id_and_connection_errors_none() {
     let first = raw.response();
     assert_eq!(first.id.unwrap().get(), 1);
     assert!(matches!(first.response, Response::Status(_)));
-    for (id, code) in [(2, ErrorCode::UnknownRequest), (3, ErrorCode::Unavailable)] {
+    let unknown = raw.response();
+    assert_eq!(unknown.id.unwrap().get(), 2);
+    assert_eq!(error(&unknown).0, ErrorCode::UnknownRequest);
+    // A list from the store: every line of it carries its id, up to its
+    // `end`.
+    loop {
         let line = raw.response();
-        assert_eq!(line.id.unwrap().get(), id);
-        assert_eq!(error(&line).0, code);
+        assert_eq!(line.id.unwrap().get(), 3);
+        match line.response {
+            Response::End(_) => break,
+            Response::Alert(_) => {}
+            other => panic!("not a list line: {other:?}"),
+        }
     }
     let last = raw.response();
     assert_eq!(last.id, None, "a connection error");
