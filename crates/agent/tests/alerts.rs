@@ -471,7 +471,7 @@ fn stored_allowlist_entries_load_at_start_and_expire_while_the_agent_runs() {
     let config = tmp.config("", 0o600);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let now = WallTime::from_unix_nanos(u64::try_from(now.as_nanos()).unwrap());
-    let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 1_000_000_000);
+    let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 3_000_000_000);
     {
         let mut store = Store::open(&tmp.0.join("state")).unwrap();
         let by = User {
@@ -496,6 +496,12 @@ fn stored_allowlist_entries_load_at_start_and_expire_while_the_agent_runs() {
     }
     let agent = start(&config);
     let socket = tmp.socket();
+    // All three rows loaded and none expired at start: the removal below
+    // is the running agent's timer, not the expiry run at start.
+    let started = status(&socket);
+    assert_eq!(counter(&started, "alerts.allowlist_expired"), Some(0));
+    assert_eq!(counter(&started, "alerts.allowlist_entries"), Some(2));
+    assert_eq!(counter(&started, "alerts.allowlist_invalid"), Some(1));
     let running = poll("alerts.allowlist_expired", || {
         let status = status(&socket);
         match counter(&status, "alerts.allowlist_expired") {

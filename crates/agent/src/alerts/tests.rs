@@ -1122,7 +1122,10 @@ fn stored_allowlist_entries_apply_from_the_start_and_invalid_rows_are_left_out()
     assert_eq!(counter(&stats, "alerts.suppressed"), 1);
     assert_eq!(counter(&stats, "alerts.raised"), 0);
     assert!(service.shutdown(Instant::now() + WAIT));
-    let rows = Store::open(&state).unwrap().list_allowlist_entries().unwrap();
+    let rows = Store::open(&state)
+        .unwrap()
+        .list_allowlist_entries()
+        .unwrap();
     assert_eq!(rows.len(), 2, "an invalid row is ignored, not removed");
     assert!(reopened(&state).is_empty(), "nothing stored");
 }
@@ -1170,7 +1173,12 @@ fn an_expired_entry_leaves_the_store_and_the_set_and_the_newest_set_wins() {
 fn a_far_expiry_is_checked_again_within_the_cap() {
     let tmp = TempDir::new("allowlist-cap");
     let (mut worker, _forgotten) = worker(&tmp);
-    allow(&mut worker.store, "rule", b"LOCAL-WRITE", Some(wall(1_000_000)));
+    allow(
+        &mut worker.store,
+        "rule",
+        b"LOCAL-WRITE",
+        Some(wall(1_000_000)),
+    );
     let before = Instant::now();
     worker.refresh_allowlist(wall(1));
     let due = worker.refresh_at.unwrap();
@@ -1185,7 +1193,7 @@ fn the_alerts_thread_expires_an_entry_when_it_is_due() {
     let now = health_clock().1;
     {
         let mut store = Store::open(&state).unwrap();
-        let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 500_000_000);
+        let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 2_000_000_000);
         let entry = antimalware_store::NewAllowlistEntry {
             scope: "rule",
             value: b"LOCAL-WRITE",
@@ -1195,14 +1203,30 @@ fn the_alerts_thread_expires_an_entry_when_it_is_due() {
         };
         store.add_allowlist_entry(&entry, &operator(), now).unwrap();
     }
-    let (service, _path) = AlertService::start(&state).unwrap();
+    let (service, mut path) = AlertService::start(&state).unwrap();
     let stats = service.stats();
+    // Loaded at start, not removed by the expiry run at start: only the
+    // thread's timer can remove it below.
+    assert_eq!(counter(&stats, "alerts.allowlist_expired"), 0);
+    assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
+    assert_eq!(
+        write_match(path.alerter(), 1),
+        AlertOutcome::Suppressed(EntryId::new(1))
+    );
     test_support::wait_until("the entry expires", || {
         counter(&stats, "alerts.allowlist_expired") == 1
     });
     assert_eq!(counter(&stats, "alerts.allowlist_entries"), 0);
+    // The consumer takes the set the thread rebuilt.
+    assert!(matches!(
+        write_match(path.alerter(), 2),
+        AlertOutcome::Raise(_)
+    ));
     assert!(service.shutdown(Instant::now() + WAIT));
-    let rows = Store::open(&state).unwrap().list_allowlist_entries().unwrap();
+    let rows = Store::open(&state)
+        .unwrap()
+        .list_allowlist_entries()
+        .unwrap();
     assert!(rows.is_empty(), "removed from the store");
 }
 

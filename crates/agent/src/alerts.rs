@@ -934,7 +934,10 @@ impl AlertStats {
             ("alerts.publish_failed", load(&s.publish_failed)),
             ("alerts.allowlist_entries", load(&s.allowlist_entries)),
             ("alerts.allowlist_invalid", load(&s.allowlist_invalid)),
-            ("alerts.allowlist_load_failed", load(&s.allowlist_load_failed)),
+            (
+                "alerts.allowlist_load_failed",
+                load(&s.allowlist_load_failed),
+            ),
             ("alerts.allowlist_expired", load(&s.allowlist_expired)),
             (
                 "alerts.allowlist_expire_failed",
