@@ -491,6 +491,8 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     for source in crate::sensors::with_embedded_object(&namespaces).counters {
         fx._pipeline.add_counters(source);
     }
+    fx._pipeline
+        .add_counters(crate::stage::lineage::Lineage::new().stats());
     fx.status.stats = fx._pipeline.stats();
     let (mut client, writer, mut reader) = pair_with_writer(Access::Full);
     serve_input(
@@ -504,10 +506,16 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 118);
+    assert_eq!(counters.len(), 123);
+    assert_eq!(STATUS_COUNTERS_MAX - counters.len(), 5);
     for name in [
         "sensor.process.fork.attached",
         "sensor.process.exit.attached",
+        "tree.live_events",
+        "tree.exit_visible",
+        "tree.expired",
+        "tree.evicted",
+        "tree.refused",
         "rules.pack.default.version",
         "alerts.failed",
     ] {

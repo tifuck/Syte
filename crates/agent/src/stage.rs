@@ -442,7 +442,10 @@ mod tests {
         )
         .unwrap();
         assert!(stage.join(Instant::now() + test_support::WAIT));
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["idle", "health", "finish"]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            ["idle", "health", "finish"]
+        );
     }
 
     #[test]

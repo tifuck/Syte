@@ -71,7 +71,11 @@ fn observe_before_tap_and_forward_the_same_lifetime_aware_tree() {
     let mut reaper = event(Priority::High, 1);
     reaper.proc = Some(ProcessRef::with_snapshot(REAPER, Arc::default()));
     consumer.consume(ids.stamp(reaper).unwrap());
-    for (priority, at) in [(Priority::Low, 3), (Priority::Normal, 4), (Priority::Low, 5)] {
+    for (priority, at) in [
+        (Priority::Low, 3),
+        (Priority::Normal, 4),
+        (Priority::Low, 5),
+    ] {
         let mut e = event(priority, at);
         e.proc = Some(ProcessRef::new(CREATOR));
         consumer.consume(ids.stamp(e).unwrap());
@@ -153,6 +157,9 @@ fn the_earlier_of_health_and_retention_wins() {
         let mut consumer = Observed::new(Gated(gate)).with_lineage(Lineage::new());
         assert_eq!(consumer.health(&flags, &mut ids), Some(gate));
         consumer.consume(ids.stamp(event(Priority::Normal, 1)).unwrap());
-        assert_eq!(consumer.health(&flags, &mut ids), Some(gate.min(IDLE_SWEEP)));
+        assert_eq!(
+            consumer.health(&flags, &mut ids),
+            Some(gate.min(IDLE_SWEEP))
+        );
     }
 }
