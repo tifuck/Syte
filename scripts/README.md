@@ -1,6 +1,6 @@
 # scripts
 
-Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7), eBPF object build (`ebpf-build.sh`, P1.1.1; requirements in `crates/sensor-linux-ebpf/README.md`). POSIX sh, shellcheck clean (enforced in CI). No secrets, no machine-specific paths.
+Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7), eBPF object build (`ebpf-build.sh`, P1.1.1, P1.3.1, P1.3.2; requirements in `crates/sensor-linux-ebpf/README.md`). POSIX sh, shellcheck clean (enforced in CI). No secrets, no machine-specific paths.
 
 Status: hygiene check and its pre-commit hook done (P0.2.2); progress helper
 done (P0.2.6); VM test runner done (P0.2.7, x86_64 hosts). See
@@ -188,6 +188,7 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
 sh scripts/tests/vm-test-test.sh
+sh scripts/tests/ebpf-build-test.sh
 sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]
 ```
 
@@ -208,6 +209,11 @@ table, checksum and signature checks with throwaway files and a throwaway
 GnuPG key, free-port selection, quoting of the guest command, and whole
 runs against fake QEMU, ssh and scp (exit status, command and boot
 timeouts, cleanup after failure and SIGTERM). Same output and exit status.
+
+`ebpf-build-test.sh` checks `ebpf-build.sh --check-sensor-listing` with
+a synthetic listing. Removing `task_struct::start_boottime` from exec,
+fork or exit must fail that program even when the others and a shared
+shim still have the relocation. No BPF build or VM needed.
 
 `exec-sensor-guard-test.sh` runs `cargo check -p antimalware-agent` (offline,
 locked, `CARGO_TARGET_DIR` as set) against the agent's release guard

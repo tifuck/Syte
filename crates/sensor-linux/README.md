@@ -2,7 +2,7 @@
 
 Userspace side of the Linux sensors: loads and attaches eBPF programs, manages clean-file fanotify ignore marks and the permission responder, reads ring buffers, runs fanotify, netlink, udev, procfs and journald readers, enriches raw records into events. Includes the kernel capability probe and degraded-mode backends.
 
-What exists (P1.3.3, P1.3.5):
+What exists:
 
 - `procfs`: the startup snapshot. `procfs::walk(Path::new("/proc"))` returns
   one record per running process (key, `ProcessSnapshot` fields, `Exec`
@@ -32,9 +32,10 @@ What exists (P1.3.3, P1.3.5):
     `exec-sensor` object from bytes the caller trusts, waits on its ring
     buffer (`poll`, at most 100 ms) and reads at most 256 records per pass,
     including rejects. Fork, exec and exit stay in reservation order through
-    exec enrichment and the shutdown drain (all hooks detached first, at
-    most 65536 records). A fork flood can cost exec records on this shared
-    4 MiB ring. Registered by the agent only with an embedded object.
+    exec enrichment and the shutdown drain (attempt every detach first;
+    at most 65536 records, stopping at an exec layout mismatch). A fork
+    flood can cost exec records on this shared 4 MiB ring. Registration
+    requires an embedded object and passing both namespace checks.
   - Exec is required. The reader tries fork and exit independently; a
     missing lifecycle map or program, verifier rejection or attach failure
     does not stop exec. Object-wide load or relocation failure and a known
@@ -46,13 +47,13 @@ What exists (P1.3.3, P1.3.5):
     second and at shutdown; failed reads retain the last values. Runs
     skipped by the kernel before a program executes are not measured.
 
-- `lifecycle` (P1.3.2, in progress): converts one fork or exit record
+- `lifecycle` (P1.3.2): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,
-  exit status as `wait` reports it (group code, the last thread's own
-  code when it is the leader, or a zombie leader's final code) or absent.
+  exit status for ordinary parent reaping (group code, the leader's own
+  code or a confirmed zombie leader's code) or absent.
   `RecentExits` tracks the last 4096 deaths by tgid and raw start time
-  across batches and shutdown. The first record wins; a duplicate can
-  have a better status that is then lost.
+  across batches and shutdown. The first record wins even if the queue
+  drops it; a duplicate with a better status cannot repair it.
 
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
   record of the `exec-spike` eBPF program against `/proc`;
@@ -72,6 +73,8 @@ Dependencies: `antimalware-common`, the record layouts of
 Tests: unit tests on hand-written fixture text and a fake proc tree in a
 temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.
 
-Status: startup snapshot (P1.3.3) with standard streams (P1.3.5) and
-their socket families (P1.2.5). See docs/progress/TRACKER.md (P1.3, P1.4.3, P2, P6.5.3, P6.6, P6.7).
+Status: live exec, fork and exit checked on Rocky 9.9 and Fedora 45.
+[Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
+The snapshot library (P1.3.3) includes standard streams (P1.3.5) and
+socket families (P1.2.5); the daemon does not run the walk yet (P1.3.4).
 Design: docs/architecture/LINUX-SENSORS.md

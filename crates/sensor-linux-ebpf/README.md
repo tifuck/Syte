@@ -2,7 +2,7 @@
 
 Kernel-side eBPF programs written with `aya-ebpf` (no_std), with small C shims for CO-RE kernel-struct reads (ADR-0010). Tracepoints first, kprobes or fentry only where needed. License `MIT OR GPL-2.0-only` (LICENSE-MIT and LICENSE-GPL-2.0 in this directory); programs declare `Dual MIT/GPL` (ADR-0009).
 
-What exists (P1.1.1 spike):
+What exists:
 
 - `src/lib.rs`: `ExecEvent`, the ring buffer record layout, and its
   decoder for the host. No dependencies; host unit tests.
@@ -23,7 +23,7 @@ What exists (P1.1.1 spike):
   read through the tracepoint record's BTF type
   (`trace_event_raw_sched_process_exec`), so its offset is relocated, not
   assumed. Never reads the environment.
-- `src/lifecycle.rs` (P1.3.2, in progress): the fork and exit record
+- `src/lifecycle.rs` (P1.3.2): the fork and exit record
   layout (`LifecycleRecord`, 88 bytes, first word `LIFECYCLE_ABI`), the
   `LIFECYCLE_COUNTS` indexes (`counts`) and its decoder, with host unit
   tests.
@@ -32,9 +32,9 @@ What exists (P1.1.1 spike):
   (tracepoint `sched/sched_process_exit`): one `LifecycleRecord` each to
   the shared `EXEC_RECORDS` ring. `LIFECYCLE_COUNTS` tracks known thread
   creations and non-final exits filtered before output, and records the
-  ring refused per program. The three-program object builds and passes
-  static checks; kernel verification and loading are pending
-  (docs/architecture/LINUX-SENSORS.md, fork and exit records).
+  ring refused per program. The same object passed verification and
+  attached all three programs on Rocky 9.9 and Fedora 45.
+  [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family),
