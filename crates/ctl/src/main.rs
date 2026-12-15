@@ -22,12 +22,13 @@ use std::time::Duration;
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsGetParams, AlertsListParams, CONFIG_PATH, EndReason, EventKey,
-    EventsTailParams, KindFilter, NAME, PageSize, Request, Response, SCHEMA_VERSION, StatusParams,
+    EventsTailParams, KindFilter, NAME, PageSize, Request, Response, SCHEMA_VERSION, SkipReason,
+    StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
 use args::{Command, Options};
-use conn::{Conn, Failure};
+use conn::{Conn, Failure, Item};
 
 /// Success, including a stream the agent ended with `complete` or
 /// `shutdown`.
@@ -316,6 +317,39 @@ fn shell_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// A line the decoder skipped, named by its `type` for the message.
+fn unreadable(raw: &[u8]) -> Failure {
+    let value: serde_json::Value = serde_json::from_slice(raw).unwrap_or_default();
+    let ty = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| "?".to_owned(), output::escape);
+    Failure::new(
+        EXIT_PROTOCOL,
+        format!(
+            "the agent sent a `{ty}` line this ctl cannot read (malformed, or newer than this \
+             ctl); the answer is incomplete"
+        ),
+    )
+}
+
+/// The key of a skipped `event` line of a kind this `ctl` does not know;
+/// `None` for any other line.
+fn skipped_event(raw: &[u8]) -> Option<EventKey> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if value.get("type")?.as_str()? != "event" {
+        return None;
+    }
+    serde_json::from_value(value.get("body")?.clone()).ok()
+}
+
+fn too_many_events() -> Failure {
+    Failure::new(
+        EXIT_PROTOCOL,
+        format!("the agent sent more than the {ALERT_EVENTS_MAX} cited events"),
+    )
+}
+
 /// `alerts list`: one page of `alerts.list`, each alert as it arrives.
 fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
@@ -327,7 +361,11 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
     let mut count: u32 = 0;
     let mut last = None;
     loop {
-        let (raw, line) = conn.next()?.ok_or_else(Failure::closed)?;
+        let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
+            (raw, Item::Message(line)) => (raw, line),
+            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
+        };
         match line.response {
             Response::Alert(item) => {
                 let alert = alert_of(&item)?;
@@ -363,8 +401,16 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
             Response::End(end) => {
                 answer_ended(&end.reason)?;
                 if count == 0 && !json {
-                    let what = if unacked { "unacknowledged alerts" } else { "alerts" };
-                    let after = if params.since.is_some() { " after this cursor" } else { "" };
+                    let what = if unacked {
+                        "unacknowledged alerts"
+                    } else {
+                        "alerts"
+                    };
+                    let after = if params.since.is_some() {
+                        " after this cursor"
+                    } else {
+                        ""
+                    };
                     write_out(&mut out, format!("no {what}{after}\n").as_bytes())?;
                 }
                 let next = end.cursor.or(last).filter(|_| count == limit);
@@ -392,9 +438,27 @@ fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failu
     conn.send(Request::AlertsGet(AlertsGetParams { alert: key }))?;
     let mut item = None;
     let mut events = Vec::new();
+    let mut unknown = Vec::new();
     let mut raw_lines = Vec::new();
     loop {
-        let (raw, line) = conn.next()?.ok_or_else(Failure::closed)?;
+        let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
+            (raw, Item::Message(line)) => (raw, line),
+            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            // A cited event of a kind newer than this ctl: named in the
+            // text form, printed as received with --json.
+            (raw, Item::Skipped(SkipReason::UnknownKind)) if item.is_some() => {
+                let Some(key) = skipped_event(&raw) else {
+                    return Err(unreadable(&raw));
+                };
+                if events.len() + unknown.len() >= ALERT_EVENTS_MAX {
+                    return Err(too_many_events());
+                }
+                unknown.push(key);
+                raw_lines.push(raw);
+                continue;
+            }
+            (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
+        };
         match line.response {
             Response::Alert(got) if item.is_none() => {
                 if output::key(&got.alert) != key {
@@ -410,11 +474,8 @@ fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failu
                 item = Some(got);
             }
             Response::Event(event) if item.is_some() => {
-                if events.len() >= ALERT_EVENTS_MAX {
-                    return Err(Failure::new(
-                        EXIT_PROTOCOL,
-                        format!("the agent sent more than the {ALERT_EVENTS_MAX} cited events"),
-                    ));
+                if events.len() + unknown.len() >= ALERT_EVENTS_MAX {
+                    return Err(too_many_events());
                 }
                 events.push(*event);
             }
@@ -438,7 +499,7 @@ fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failu
         text
     } else {
         let alert = alert_of(&item)?;
-        output::alert_detail(&item, alert, &events).into_bytes()
+        output::alert_detail(&item, alert, &events, &unknown).into_bytes()
     };
     write_out(&mut io::stdout().lock(), &text).map(|()| EXIT_OK)
 }

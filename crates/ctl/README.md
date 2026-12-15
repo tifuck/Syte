@@ -74,7 +74,13 @@ with the running configuration (the journal lines of the reload do).
   exit 7. Lines that do not belong to the answer (a second alert, an
   event before the alert, more alerts than `--limit`, an alert line
   without an `alert.raise` event, another alert than asked for) are
-  protocol errors (exit 5).
+  protocol errors (exit 5), as is a line the decoder had to skip (an
+  `alert` or `event` line that does not decode, an alert of another
+  kind), so a corrupt answer never looks complete. Line types newer
+  than `ctl` are skipped and fields newer than `ctl` are ignored (with
+  `--json` they are printed as received); a cited event of a kind newer
+  than `ctl` is named in the text form of `alerts show` and printed
+  with `--json`.
 - The subscription's acknowledgement (`subscribed`, the agent's first
   line since P1.2.6) is read and not printed, also with `--json`, so the
   first line a script reads is still the first event. `ctl` waits for it

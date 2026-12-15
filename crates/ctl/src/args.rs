@@ -154,7 +154,9 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
             }
         }
         "alerts" => {
-            let sub = args.next().ok_or("`alerts` needs a subcommand: list, show")?;
+            let sub = args
+                .next()
+                .ok_or("`alerts` needs a subcommand: list, show")?;
             match text(&sub)? {
                 "list" => parse_alerts_list(args),
                 "show" => parse_alerts_show(args),
@@ -383,7 +385,14 @@ mod tests {
         );
         assert_eq!(
             parse_str(&[
-                "alerts", "list", "--unacked", "--since", "c-41", "--limit", "1000", "--json",
+                "alerts",
+                "list",
+                "--unacked",
+                "--since",
+                "c-41",
+                "--limit",
+                "1000",
+                "--json",
             ])
             .unwrap()
             .command,
@@ -402,7 +411,9 @@ mod tests {
         };
         let shown = key.to_string();
         assert_eq!(
-            parse_str(&["alerts", "show", shown.as_str()]).unwrap().command,
+            parse_str(&["alerts", "show", shown.as_str()])
+                .unwrap()
+                .command,
             Command::AlertsShow {
                 alert: key,
                 json: false
@@ -509,7 +520,11 @@ mod tests {
                 "invalid alert id `0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/-1`: expected <boot id>/<event id>, as `alerts list` prints it",
             ),
             (
-                &["alerts", "show", "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/x\u{1b}"][..],
+                &[
+                    "alerts",
+                    "show",
+                    "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/x\u{1b}",
+                ][..],
                 "invalid alert id `0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/x\\x1b`: expected <boot id>/<event id>, as `alerts list` prints it",
             ),
             (

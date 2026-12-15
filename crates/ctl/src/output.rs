@@ -32,8 +32,8 @@
 use std::fmt::Write as _;
 
 use antimalware_common::{
-    Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence,
-    ProcessKey, Status, Text, User, WallTime,
+    Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence, ProcessKey,
+    Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -443,8 +443,14 @@ fn section(out: &mut String, title: &str, lines: Vec<String>, truncated: bool) {
 }
 
 /// One alert in full (module docs): `alert` is the payload of
-/// `item.alert`, `events` the cited events the agent sent.
-pub fn alert_detail(item: &AlertItem, alert: &Alert, events: &[Event]) -> String {
+/// `item.alert`, `events` the cited events the agent sent, `unknown` the
+/// keys of those it sent of kinds this `ctl` does not know.
+pub fn alert_detail(
+    item: &AlertItem,
+    alert: &Alert,
+    events: &[Event],
+    unknown: &[EventKey],
+) -> String {
     let event = &item.alert;
     let evidence = &alert.evidence;
     let (first, last) = seen(event, alert);
@@ -464,10 +470,7 @@ pub fn alert_detail(item: &AlertItem, alert: &Alert, events: &[Event]) -> String
     };
     let process = event.proc.as_ref().map(|proc| {
         let name = proc.snapshot.as_ref().and_then(|s| s.name.as_ref());
-        join([
-            Some(format!("pid={}", proc.key.pid())),
-            name.map(text),
-        ])
+        join([Some(format!("pid={}", proc.key.pid())), name.map(text)])
     });
     let rows = [
         ("alert", key(event).to_string()),
@@ -482,7 +485,10 @@ pub fn alert_detail(item: &AlertItem, alert: &Alert, events: &[Event]) -> String
         ("last seen", wall(last)),
         ("state", state_detail(item.state.as_ref())),
         ("process", process.unwrap_or_else(|| "-".to_owned())),
-        ("user", evidence.user.as_ref().map_or_else(|| "-".to_owned(), user)),
+        (
+            "user",
+            evidence.user.as_ref().map_or_else(|| "-".to_owned(), user),
+        ),
         (
             "login from",
             evidence
@@ -570,6 +576,9 @@ pub fn alert_detail(item: &AlertItem, alert: &Alert, events: &[Event]) -> String
         .iter()
         .map(|cited| match events.iter().find(|e| key(e) == *cited) {
             Some(e) => self::event(e),
+            None if unknown.contains(cited) => {
+                format!("{cited} (of a kind this ctl does not know; --json prints it)")
+            }
             None => format!("{cited} (not kept by the store)"),
         })
         .collect();

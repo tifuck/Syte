@@ -438,7 +438,7 @@ fn alert_details_show_state_evidence_history_and_cited_events() {
         Some("touch"),
     );
     cited.event_id = EventId::new(6);
-    let detail = alert_detail(&item, &alert, &[cited]);
+    let detail = alert_detail(&item, &alert, &[cited], &[]);
     for needle in [
         row("alert", &format!("{BOOT}/7")),
         row("rule", "LNX-0001\\x1b[31m"),
@@ -474,18 +474,22 @@ fn alert_details_show_state_evidence_history_and_cited_events() {
     );
 
     let (item, alert) = sample_alert(None);
-    let detail = alert_detail(&item, &alert, &[]);
+    let detail = alert_detail(&item, &alert, &[], &[]);
     assert!(detail.contains(&row("state", "unknown: the agent did not report it")));
     assert!(detail.contains("\nhistory\n  (not reported by the agent)\n"));
     assert!(detail.contains(&format!("\n  {BOOT}/6 (not kept by the store)\n")));
+    let detail = alert_detail(&item, &alert, &[], &[cited_key(5)]);
+    assert!(detail.contains(&format!(
+        "\n  {BOOT}/5 (of a kind this ctl does not know; --json prints it)\n"
+    )));
     let (item, alert) = sample_alert(Some(reopened()));
-    let detail = alert_detail(&item, &alert, &[]);
+    let detail = alert_detail(&item, &alert, &[], &[]);
     assert!(detail.contains(&row(
         "state",
         "reopened: acknowledged before, repeated since"
     )));
     assert!(detail.contains("\nhistory\n  (none)\n"));
     let (item, alert) = sample_alert(Some(AlertState::default()));
-    let detail = alert_detail(&item, &alert, &[]);
+    let detail = alert_detail(&item, &alert, &[], &[]);
     assert!(detail.contains(&row("state", "open: not acknowledged")));
 }

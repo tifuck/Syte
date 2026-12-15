@@ -9,7 +9,7 @@ use std::time::Duration;
 use antimalware_common::limits::LINE_MAX_BYTES;
 use antimalware_common::{
     Decoded, ErrorBody, ErrorCode, LineError, LineSplitter, Request, RequestId, RequestLine,
-    Response, ResponseLine, SCHEMA_VERSION,
+    Response, ResponseLine, SCHEMA_VERSION, SkipReason,
 };
 
 use crate::output::escape;
@@ -53,6 +53,16 @@ impl Failure {
             format!("unexpected `{}` line from the agent", response.type_name()),
         )
     }
+}
+
+/// A line from the agent: decoded, or well formed but not interpretable
+/// by this `ctl` (a newer line type or event kind, or an event or alert
+/// body that does not decode).
+pub enum Item {
+    /// A line for this request.
+    Message(ResponseLine),
+    /// A line skipped by the decoder, and why.
+    Skipped(SkipReason),
 }
 
 /// A connection to the agent.
@@ -112,14 +122,29 @@ impl Conn {
     /// ([`agent_error`]).
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, ResponseLine)>, Failure> {
         loop {
-            while let Some(line) = self.splitter.pop() {
+            match self.next_item()? {
+                Some((raw, Item::Message(message))) => return Ok(Some((raw, message))),
+                Some((_, Item::Skipped(_))) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// As [`next`](Self::next), but also returns the well-formed lines this
+    /// `ctl` cannot interpret, so an answer that must be whole (a list, an
+    /// alert with its events) can refuse them instead of looking complete.
+    pub fn next_item(&mut self) -> Result<Option<(Vec<u8>, Item)>, Failure> {
+        loop {
+            if let Some(line) = self.splitter.pop() {
                 let raw = line.map_err(|e| protocol(&e))?;
                 match ResponseLine::decode(raw) {
                     Ok(Decoded::Message(message)) => {
                         let raw = raw.to_vec();
-                        return check(message).map(|message| Some((raw, message)));
+                        return check(message).map(|message| Some((raw, Item::Message(message))));
                     }
-                    Ok(Decoded::Skipped(_)) => {}
+                    Ok(Decoded::Skipped(skipped)) => {
+                        return Ok(Some((raw.to_vec(), Item::Skipped(skipped.reason))));
+                    }
                     Err(e) => return Err(protocol(&e)),
                 }
             }

@@ -315,7 +315,12 @@ pub struct AlertsListParams {
     /// List the alerts stored after this cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<Cursor>,
-    /// The most alerts to return.
+    /// The most alerts to return; [`PageSize::MAX`] when `None`. The
+    /// answer holds exactly this many alerts when at least this many
+    /// match after `since`, and fewer only on the last page: a client
+    /// stops paging at a short page. An agent whose store returns smaller
+    /// pages fills the answer from several store reads; it never cuts a
+    /// page short while more alerts match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<PageSize>,
     /// Only acknowledged (`true`) or only unacknowledged (`false`)
@@ -1134,8 +1139,7 @@ mod tests {
                         ..AlertsListParams::default()
                     }),
                 ),
-                r#"{"v":1,"id":"8","type":"alerts.list","body":{"acknowledged":false}}"#
-                    .to_owned(),
+                r#"{"v":1,"id":"8","type":"alerts.list","body":{"acknowledged":false}}"#.to_owned(),
             ),
             (
                 line(

@@ -1049,6 +1049,10 @@ fn error_line(code: &str, message: &str) -> String {
     )
 }
 
+/// A case of `alerts list`: label, arguments after `alerts`, the reply,
+/// exit code, stdout, text on stderr.
+type ListCase<'a> = (&'a str, Vec<&'a str>, String, i32, String, String);
+
 /// `ctl args` against a fake agent that answers `reply`: the exit code,
 /// stdout and stderr.
 fn against_fake(label: &str, args: &[&str], reply: &str) -> (Option<i32>, String, String) {
@@ -1075,8 +1079,14 @@ fn alerts_list_prints_pages_and_checks_the_answer() {
         alert_line(item)
     };
     let end = end_line("complete", Some("c-7"));
-    // (label, args, reply, exit code, stdout, text on stderr)
-    let cases: Vec<(&str, Vec<&str>, String, i32, String, String)> = vec![
+    // A state that does not decode, and fields and line types newer than
+    // this ctl.
+    assert!(open.contains("\"state\":{\"history\":[]}"), "{open}");
+    let bad_state = open.replace("\"history\":[]", "\"history\":[],\"reopened\":\"yes\"");
+    let newer = open.replace("\"history\":[]", "\"history\":[],\"score\":1");
+    let note = "{\"v\":1,\"id\":\"1\",\"type\":\"note\",\"body\":{}}\n";
+    let cases: Vec<ListCase<'_>> =
+        vec![
         (
             "text",
             vec!["list"],
@@ -1232,6 +1242,56 @@ fn alerts_list_prints_pages_and_checks_the_answer() {
             "the agent answered invalid_request: unknown field `acknowledged`".to_owned(),
         ),
         (
+            "malformed-state",
+            vec!["list"],
+            format!("{open}{bad_state}{end}"),
+            5,
+            line_7.clone(),
+            "the agent sent a `alert` line this ctl cannot read (malformed, or newer than this \
+             ctl); the answer is incomplete"
+                .to_owned(),
+        ),
+        (
+            "malformed-state-json",
+            vec!["list", "--json"],
+            format!("{open}{bad_state}{end}"),
+            5,
+            open.clone(),
+            "the answer is incomplete".to_owned(),
+        ),
+        (
+            "unknown-alert-kind",
+            vec!["list", "--json"],
+            format!("{}{end}", open.replace("alert.raise", "alert.update")),
+            5,
+            String::new(),
+            "`alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "unknown-event-kind",
+            vec!["list"],
+            format!("{}{end}", sample_event_line(3).replace("file.create", "usb.attach")),
+            5,
+            String::new(),
+            "`event` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "newer-fields-and-lines",
+            vec!["list"],
+            format!("{newer}{note}{end}"),
+            0,
+            line_7.clone(),
+            String::new(),
+        ),
+        (
+            "newer-fields-json",
+            vec!["list", "--json"],
+            format!("{newer}{note}{end}"),
+            0,
+            newer.clone(),
+            String::new(),
+        ),
+        (
             "busy",
             vec!["list"],
             "{\"v\":1,\"type\":\"error\",\"body\":{\"code\":\"busy\",\"message\":\"full\"}}\n"
@@ -1290,10 +1350,50 @@ fn alerts_show_prints_one_alert_with_its_events() {
         &format!("{alert}{end}"),
     );
     assert_eq!(code, Some(0));
-    assert!(out.contains(&format!("\n  {BOOT}/6 (not kept by the store)\n")), "{out}");
+    assert!(
+        out.contains(&format!("\n  {BOOT}/6 (not kept by the store)\n")),
+        "{out}"
+    );
+
+    // A cited event of a kind newer than this ctl is named, and printed
+    // as received with --json; the answer is complete.
+    let newer = event.replace("file.create", "usb.attach");
+    let reply = format!("{alert}{newer}{end}");
+    let (code, out, err) =
+        against_fake("show-newer-kind", &["alerts", "show", id.as_str()], &reply);
+    assert_eq!(code, Some(0), "{err}");
+    let named = format!("\n  {BOOT}/6 (of a kind this ctl does not know; --json prints it)\n");
+    assert!(out.contains(&named), "{out}");
+    let (code, out, _) = against_fake(
+        "show-newer-kind-json",
+        &["alerts", "show", "--json", id.as_str()],
+        &reply,
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("{alert}{newer}"));
 
     let other = alert_line(alert_item(8, None));
+    let bad_event = event.replace("\"ts_wall\":\"200\"", "\"ts_wall\":\"x\"");
+    let bad_alert = alert.replace("\"history\":[]", "\"history\":7");
     for (label, reply, code, message) in [
+        (
+            "malformed-event",
+            format!("{alert}{bad_event}{end}"),
+            5,
+            "the agent sent a `event` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "malformed-alert",
+            format!("{bad_alert}{event}{end}"),
+            5,
+            "the agent sent a `alert` line this ctl cannot read".to_owned(),
+        ),
+        (
+            "newer-kind-first",
+            format!("{}{alert}{end}", event.replace("file.create", "usb.attach")),
+            5,
+            "the agent sent a `event` line this ctl cannot read".to_owned(),
+        ),
         (
             "not-found",
             error_line("not_found", "no such alert"),
@@ -1337,10 +1437,16 @@ fn alerts_show_prints_one_alert_with_its_events() {
             "closed the connection without an answer".to_owned(),
         ),
     ] {
-        let (got, out, err) =
-            against_fake(&format!("show-{label}"), &["alerts", "show", id.as_str()], &reply);
+        let (got, out, err) = against_fake(
+            &format!("show-{label}"),
+            &["alerts", "show", id.as_str()],
+            &reply,
+        );
         assert_eq!(got, Some(code), "{label}: {err}");
-        assert_eq!(out, "", "{label}: nothing printed from an incomplete answer");
+        assert_eq!(
+            out, "",
+            "{label}: nothing printed from an incomplete answer"
+        );
         assert!(err.contains(&message), "{label}: {err}");
     }
 }
@@ -1372,7 +1478,15 @@ fn alerts_requests_have_the_protocol_form() {
             "{\"v\":1,\"id\":\"1\",\"type\":\"alerts.list\",\"body\":{}}\n".to_owned(),
         ),
         (
-            vec!["alerts", "list", "--unacked", "--limit", "20", "--since", "c-41"],
+            vec![
+                "alerts",
+                "list",
+                "--unacked",
+                "--limit",
+                "20",
+                "--since",
+                "c-41",
+            ],
             "{\"v\":1,\"id\":\"1\",\"type\":\"alerts.list\",\"body\":{\"since\":\"c-41\",\
              \"limit\":20,\"acknowledged\":false}}\n"
                 .to_owned(),
@@ -1419,13 +1533,24 @@ fn alerts_against_the_real_agent_until_its_store_is_wired() {
     let id = format!("{BOOT}/7");
     for args in [
         vec!["alerts", "list"],
-        vec!["alerts", "list", "--unacked", "--limit", "5", "--since", "c-1"],
+        vec![
+            "alerts",
+            "list",
+            "--unacked",
+            "--limit",
+            "5",
+            "--since",
+            "c-1",
+        ],
         vec!["alerts", "show", id.as_str()],
     ] {
         let out = ctl(&tmp.socket(), &args);
         let err = text(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
-        assert!(err.contains("this agent cannot serve the request"), "{args:?}: {err}");
+        assert!(
+            err.contains("this agent cannot serve the request"),
+            "{args:?}: {err}"
+        );
         assert_eq!(text(&out.stdout), "", "{args:?}");
     }
     drop(agent);
