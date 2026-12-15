@@ -127,18 +127,24 @@ with the running configuration (the journal lines of the reload do).
   0.1 s, then twice as long each time up to 5 s (back to 0.1 s once a
   stream is live), with no limit on attempts; stderr says why, once per
   reason (`...; reconnecting (--reconnect)`). A denied socket, a
-  version or protocol error, any other `error` line and `too_slow`
-  still exit with their codes (a client too slow once would be too slow
-  again). SIGINT ends the wait at once; a reader of stdout that goes
+  version or protocol error, any other `error` line and an `end` with
+  `too_slow` still exit with their codes (a client too slow once would
+  be too slow again). Only that explicit `end` stops reconnecting: a
+  connection that closes before an `end` (also a frozen client whose
+  `too_slow` line the agent could not write before its write deadline)
+  cannot be told from an agent that went away and is retried with the
+  same backoff. SIGINT ends the wait at once; a reader of stdout that goes
   away ends it quietly with 0 (`ctl events tail --reconnect | head`
   with the agent stopped never waits forever).
 - `events tail --reconnect` says on stderr what each new subscription
   may have missed, from the last event printed (or the previous
   acknowledgement) to the new acknowledgement's `next_event_id`: in the
-  same agent run (same boot id) without `--kind` and without a
-  `lost` after the last event, the exact count and ids; with
-  `--kind` or after a `lost`, the ids only; after a restart (a new
-  boot id) both boot ids and the id ranges, never a count (event ids
+  same agent run (same boot id) the exact id range; without `--kind`
+  and without a `lost` after the last event also "at most" that many
+  events, never an exact count (the agent's health alerts take ids from
+  the same counter and never reach `events.tail`); with `--kind` or
+  after a `lost`, the ids only; after a restart (a new
+  boot id) both boot ids and the id ranges, never a number (event ids
   count per run). Events are not replayed: the agent keeps none.
 - `alerts tail --reconnect` subscribes again with the checkpoint as
   `--since`, so the agent replays the latest state of each alert

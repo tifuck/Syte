@@ -143,7 +143,7 @@ exit codes:
   0  success (a stream ended by the agent's shutdown included)
   (--reconnect: the first connection exits as without it; later a stopped,
   busy or silent agent is retried, waiting 0.1 s doubling to 5 s; a
-  refusal, a protocol error or too_slow still exits)
+  refusal, a protocol error or an end with too_slow still exits)
   1  the agent answered with an error, or output failed
   2  usage error
   3  the agent is not running (no socket, or nothing listens on it)
@@ -308,7 +308,8 @@ struct EventStream {
 /// nothing listening, no answer in time, `busy`), waiting
 /// [`follow::Backoff`] between attempts, and says what it may have
 /// missed ([`follow::events_gap`]). Refusals (permission, protocol,
-/// other errors) and `too_slow` still exit.
+/// other errors) and an `end` with `too_slow` still exit; a connection
+/// closed before an `end` is taken as the agent going away.
 fn tail(
     options: &Options,
     kinds: &[antimalware_common::EventKind],

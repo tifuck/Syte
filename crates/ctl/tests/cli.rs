@@ -2299,8 +2299,9 @@ fn reconnect_is_never_tried_on_first_contact() {
 }
 
 /// A shutdown, a busy agent, a closed connection and a new agent run:
-/// `ctl` subscribes again each time and says what it may have missed,
-/// with a count only within one run and without `--kind`.
+/// `ctl` subscribes again each time and says what it may have missed:
+/// the ids, bounded from above only within one run and without `--kind`,
+/// never an exact count.
 #[test]
 fn events_tail_reconnects_and_names_what_it_missed() {
     let boot_b = "11111111-2222-3333-4444-555555555555";
@@ -2311,7 +2312,8 @@ fn events_tail_reconnects_and_names_what_it_missed() {
         (
             "all",
             &[][..],
-            "reconnected to the same agent run; 2 events were not received (ids 8 to 9)",
+            "reconnected to the same agent run; events with ids 8 to 9 were not received: at \
+             most 2 events",
         ),
         (
             "kind",
@@ -2768,19 +2770,121 @@ fn alerts_tail_catches_up_across_a_restart_then_follows_live_changes() {
     drop(agent);
 }
 
-/// A tail whose reader never reads (stdout a full pipe): the agent keeps
-/// running and serving, drops what this client cannot take, then ends the
-/// stream with `too_slow`, which `--reconnect` does not retry.
+/// An explicit `end` with `too_slow` is final, also with `--reconnect`:
+/// one connection, exit 7, no retry. A connection closed without an `end`
+/// cannot be told from an agent that went away, so it is retried, also
+/// right after a `lost`: `events tail` names the ids from the last event
+/// printed with the dropped ones among them (no bound, no count), and
+/// `alerts tail` resumes from the checkpoint from before the loss.
 #[test]
-fn a_frozen_tail_never_stalls_the_agent_and_is_not_retried() {
+fn an_explicit_too_slow_end_is_final_and_a_bare_close_is_retried() {
+    let lost = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n";
+    let too_slow = end_line("too_slow", None);
+    let event = sample_event_line(7);
+    let events = format!("{}{event}{lost}", ack_line(7));
+    for (label, first, code, connections, messages, absent) in [
+        (
+            "end",
+            format!("{events}{too_slow}"),
+            7,
+            1,
+            &["the agent ended the stream: this client read too slowly"][..],
+            &["reconnecting", "reconnected"][..],
+        ),
+        (
+            "close",
+            events.clone(),
+            0,
+            2,
+            &[
+                "the agent closed the stream without ending it; reconnecting (--reconnect)",
+                "reconnected to the same agent run; events with ids 8 to 9 were not received \
+                 (the dropped events reported above are among them)",
+            ][..],
+            &["read too slowly", "at most"][..],
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("final-events-{label}"));
+        let replies = vec![first, format!("{}{END_COMPLETE}", ack_line(10))];
+        let (path, seen) = fake_agent_script(&tmp, replies, |_| {});
+        let out = ctl(&path, &["events", "tail", "--reconnect", "--json"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert_eq!(text(&out.stdout), event, "{label}");
+        for message in messages {
+            assert!(err.contains(message), "{label}: {message}: {err}");
+        }
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {message}: {err}");
+        }
+        assert_eq!(seen.try_iter().count(), connections, "{label}");
+    }
+
+    let a7 = alert_line(alert_item(7, Some(AlertState::default())));
+    let a8 = alert_line(alert_item(8, Some(AlertState::default())));
+    let alerts = format!("{}{a7}{lost}{a8}", alerts_subscribed("c-5"));
+    for (label, first, code, connections, messages, absent) in [
+        (
+            "end",
+            format!("{alerts}{too_slow}"),
+            7,
+            1,
+            &[
+                "the agent ended the stream: this client read too slowly",
+                "to resume: alerts tail --since 'c-7'",
+            ][..],
+            &["reconnecting", "reconnected"][..],
+        ),
+        (
+            "close",
+            alerts.clone(),
+            0,
+            2,
+            &[
+                "the agent closed the stream without ending it; reconnecting (--reconnect)",
+                "changed after 'c-7'",
+            ][..],
+            &["read too slowly", "to resume"][..],
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("final-alerts-{label}"));
+        let replies = vec![first, format!("{}{END_COMPLETE}", alerts_subscribed("c-9"))];
+        let (path, seen) = fake_agent_script(&tmp, replies, |_| {});
+        let out = ctl(&path, &["alerts", "tail", "--reconnect", "--json"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{label}: {err}");
+        assert_eq!(text(&out.stdout), format!("{a7}{lost}{a8}"), "{label}");
+        for message in messages {
+            assert!(err.contains(message), "{label}: {message}: {err}");
+        }
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {message}: {err}");
+        }
+        let requests: Vec<String> = seen.try_iter().collect();
+        let expected = [alerts_tail_request(None), alerts_tail_request(Some("c-7"))];
+        assert_eq!(requests, expected[..connections], "{label}");
+    }
+}
+
+/// A tail whose reader never reads (stdout a full pipe) never stalls the
+/// agent: it drops what this client cannot take and ends the stream with
+/// `too_slow`. Short server deadlines (test hooks: `too_slow`, `write`)
+/// make it close the connection and give the slot back while `ctl` is
+/// still frozen, without waiting for the default write timeout. Whether
+/// the `end` line still fit into the socket before the close depends on
+/// timing, so `ctl` (without `--reconnect`) then exits 7 (the explicit
+/// `too_slow`) or 5 (closed without an `end`), and never hangs; what
+/// `--reconnect` does with each is tested against fake agents above.
+#[test]
+fn a_frozen_tail_never_stalls_the_agent_and_gives_its_slot_back() {
     let tmp = TempDir::new("frozen");
     let _agent = Agent::start_with(
         &tmp.config(),
         Some("flood"),
-        &[("ANTIMALWARE_TEST_CONTROL", "too_slow=300")],
+        &[("ANTIMALWARE_TEST_CONTROL", "too_slow=300,write=300")],
     );
     let socket = tmp.socket();
-    let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--reconnect", "--json"]);
+    let (mut child, stdout) = spawn_ctl(&socket, &["events", "tail", "--json"]);
     // stdout is not read: ctl blocks on the full pipe.
     status_until(&socket, "a lost event and a too_slow end", |s| {
         counter(s, "control.events.lost") > 0 && counter(s, "control.subscribers.too_slow") > 0
@@ -2789,15 +2893,27 @@ fn a_frozen_tail_never_stalls_the_agent_and_is_not_retried() {
     status_until(&socket, "the pipeline going on", |s| {
         counter(s, "queue.consumed") > before
     });
+    // Only this status connection is left: the frozen one is closed.
+    status_until(&socket, "the slot given back while ctl is frozen", |s| {
+        counter(s, "control.subscribers") == 0 && counter(s, "control.clients") == 1
+    });
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "ctl is still blocked on its stdout"
+    );
     child.stdout = Some(stdout);
     let out = finish(child, "a frozen ctl events tail");
     let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(7), "{err}");
-    assert!(err.contains("this client read too slowly"), "{err}");
+    match out.status.code() {
+        Some(7) => assert!(err.contains("this client read too slowly"), "{err}"),
+        Some(5) => assert!(
+            err.contains("closed the stream without ending it")
+                || err.contains("closed the connection in the middle of a line"),
+            "{err}"
+        ),
+        other => panic!("exit {other:?}: {err}"),
+    }
     assert!(!err.contains("reconnecting"), "{err}");
-    status_until(&socket, "the slot given back", |s| {
-        counter(s, "control.subscribers") == 0
-    });
 }
 
 /// Streams whose clients vanish (killed while subscribed, more of them

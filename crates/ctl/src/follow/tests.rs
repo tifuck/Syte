@@ -54,16 +54,26 @@ fn a_mark_points_past_the_last_event() {
 }
 
 #[test]
-fn the_gap_is_counted_only_when_the_count_is_exact() {
-    // Same run, no filter, no loss: the exact count and the ids.
+fn the_gap_names_the_exact_ids_and_never_an_exact_count() {
+    // Same run, no filter, no loss: the ids and an upper bound, since
+    // health alerts take ids that never reach the stream.
     assert_eq!(
         events_gap(Some(mark(A, 8, false)), Some(&ack(A, 10)), false),
-        "reconnected to the same agent run; 2 events were not received (ids 8 to 9)"
+        "reconnected to the same agent run; events with ids 8 to 9 were not received: at most \
+         2 events (ids also number the agent's health alerts, which this stream never carries)"
     );
     assert_eq!(
         events_gap(Some(mark(A, 8, false)), Some(&ack(A, 9)), false),
-        "reconnected to the same agent run; 1 event was not received (id 8)"
+        "reconnected to the same agent run; events with id 8 were not received: at most 1 \
+         event (ids also number the agent's health alerts, which this stream never carries)"
     );
+    for text in [
+        events_gap(Some(mark(A, 8, false)), Some(&ack(A, 10)), false),
+        events_gap(Some(mark(A, 8, false)), Some(&ack(A, 9)), false),
+    ] {
+        assert!(!text.contains("events were"), "{text}");
+        assert!(!text.contains("event was"), "{text}");
+    }
     assert_eq!(
         events_gap(Some(mark(A, 8, false)), Some(&ack(A, 8)), false),
         "reconnected to the same agent run; no events were missed"
@@ -81,6 +91,8 @@ fn the_gap_is_counted_only_when_the_count_is_exact() {
         "{lost}"
     );
     assert!(!lost.contains("2 events"), "{lost}");
+    assert!(!lost.contains("at most"), "{lost}");
+    assert!(!filtered.contains("at most"), "{filtered}");
 }
 
 #[test]

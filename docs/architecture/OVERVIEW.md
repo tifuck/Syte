@@ -275,8 +275,11 @@ boundary; its crate docs have the details.
   there is room, and a buffer full for 30 s ends the stream with
   `too_slow`. P1.4.7 keeps this policy for `events.tail` and
   `alerts.tail` (`control.events.lost`, `control.alerts.lost`,
-  `control.subscribers.too_slow`); `ctl` does not reconnect after
-  `too_slow`.
+  `control.subscribers.too_slow`); `ctl` does not reconnect after an
+  `end` with `too_slow`. A frozen client may get only a closed
+  connection (the agent could not write that `end` before its write
+  deadline), which it cannot tell from an agent that went away, so
+  `--reconnect` retries it with the same backoff.
 - Clients report a stopped agent clearly and reconnect when it returns.
   `ctl` exits 3 with the socket path when the agent is not running
   (P1.4.4). `ctl events tail --reconnect` and `ctl alerts tail
@@ -288,7 +291,9 @@ boundary; its crate docs have the details.
   agent replays the changes after it, then streams live ones, so a
   restart leaves no silent gap. `events tail` compares the boot id and
   `next_event_id` of the new acknowledgement with the last event and
-  counts the gap only within one agent run and without a kind filter
+  names the ids not received; within one agent run and without a kind
+  filter it bounds their number from above, never exactly, since health
+  alerts take ids from the same counter and never reach `events.tail`
   (crates/ctl/README.md).
 
 ## Local IPC (ctl to agent)

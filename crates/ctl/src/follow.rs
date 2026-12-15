@@ -117,9 +117,13 @@ impl Mark {
 /// The notice for a new `events tail` subscription after a lost one:
 /// `previous` is where the old stream stood (`None`: it never told), `ack`
 /// the new acknowledgement (`None`: the agent sent none), `filtered`
-/// whether `--kind` was given. Counts are given only when they are exact:
-/// same agent run, no kind filter, no `lost` since the last event. Event
-/// ids count per agent run, so nothing is counted across a restart.
+/// whether `--kind` was given. Within one agent run the notice names the
+/// exact id range not received. It never claims an exact count: the
+/// agent's health alerts take ids from the same counter and never reach
+/// `events.tail` (`stage.rs` of the agent), so the range bounds the
+/// events missed from above. The bound is given only without a kind
+/// filter and without a `lost` since the last event. Event ids count per
+/// agent run, so nothing is bounded across a restart.
 pub fn events_gap(previous: Option<Mark>, ack: Option<&Subscribed>, filtered: bool) -> String {
     let Some((boot_id, next)) = ack.and_then(|a| a.next_event_id.map(|n| (a.boot_id, n))) else {
         return "reconnected; the agent did not acknowledge the subscription, so which events \
@@ -163,11 +167,14 @@ pub fn events_gap(previous: Option<Mark>, ack: Option<&Subscribed>, filtered: bo
              dropped events reported above are among them)"
         )
     } else {
-        let count = match to - from {
-            1 => "1 event was".to_owned(),
-            n => format!("{n} events were"),
+        let most = match to - from {
+            1 => "1 event".to_owned(),
+            n => format!("{n} events"),
         };
-        format!("reconnected to the same agent run; {count} not received ({ids})")
+        format!(
+            "reconnected to the same agent run; events with {ids} were not received: at most \
+             {most} (ids also number the agent's health alerts, which this stream never carries)"
+        )
     }
 }
 
