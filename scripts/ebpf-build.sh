@@ -37,8 +37,8 @@ set -eu
 SPIKE_FIELDS="task_struct::group_leader task_struct::start_boottime
 task_struct::real_parent task_struct::tgid"
 # The sensor's shim (shim/exec_record.c): one representative member per
-# read path. inode::__i_nlink sits in an anonymous union, whose record text
-# is not pinned here.
+# read path. A member inside an anonymous struct or union is printed as
+# <struct>::<anon N>.<member>; check_core accepts that form.
 SENSOR_FIELDS="trace_event_raw_sched_process_exec::__data_loc_filename
 task_struct::group_leader task_struct::start_boottime
 task_struct::real_parent task_struct::tgid task_struct::real_cred
@@ -46,7 +46,7 @@ task_struct::mm task_struct::signal task_struct::files
 cred::uid cred::euid cred::fsgid cred::cap_effective cred::cap_ambient
 mm_struct::exe_file mm_struct::arg_start mm_struct::arg_end
 file::f_inode file::private_data inode::i_ino inode::i_sb inode::i_mode
-inode::i_rdev super_block::s_dev signal_struct::pids signal_struct::tty
+inode::i_rdev inode::__i_nlink super_block::s_dev signal_struct::pids signal_struct::tty
 pid::numbers tty_struct::driver tty_struct::index tty_driver::major
 tty_driver::minor_start files_struct::fdt fdtable::fd fdtable::max_fds
 socket::sk sock::__sk_common"
@@ -68,7 +68,7 @@ check_core() {
 	# shellcheck disable=SC2086 # FIELDS is a list split on purpose.
 	for field in $3; do
 		if ! printf '%s\n' "$core" |
-			grep -q -E "CO-RE <byte_off> \[[0-9]+\] struct ${field%%::*}::${field#*::}[ .[]"; then
+			grep -q -E "CO-RE <byte_off> \[[0-9]+\] struct ${field%%::*}::(<anon [0-9]+>\.)*${field#*::}[ .[]"; then
 			printf 'ebpf-build: no CO-RE record for %s (%s)\n' "$field" "$2" >&2
 			ok=1
 		fi
