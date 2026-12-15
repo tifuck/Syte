@@ -119,7 +119,9 @@ const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 
 /// The message of `invalid_request` for `alerts.tail` with a `since`
 /// past the store's last change. Retrying the same cursor cannot help.
-pub const FUTURE_CURSOR: &str = "the cursor is past the last change of this alert store (from      another store, or one reset since): list the alerts from the start with alerts.list and      tail from a cursor it returns; do not retry this cursor";
+pub const FUTURE_CURSOR: &str = "the cursor is past the last change of this alert store (from \
+     another store, or one reset since): list the alerts from the start with alerts.list and \
+     tail from a cursor it returns; do not retry this cursor";
 
 /// The message of `unavailable` for `alerts.tail` when the alert store
 /// has no way to reach this control socket's subscribers.

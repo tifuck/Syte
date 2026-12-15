@@ -1753,6 +1753,16 @@ fn assert_future_cursor(line: &ResponseLine) {
 }
 
 #[test]
+fn the_future_cursor_message_is_one_plain_sentence() {
+    let message = concat!(
+        "the cursor is past the last change of this alert store (from another store, ",
+        "or one reset since): list the alerts from the start with alerts.list and tail ",
+        "from a cursor it returns; do not retry this cursor",
+    );
+    assert_eq!(FUTURE_CURSOR, message);
+}
+
+#[test]
 fn a_since_past_the_boundary_is_refused_on_an_empty_store() {
     let (fx, _) = Fixture::with_store("tail-future-empty", 0);
     let (_, end) = listed(&fx);
@@ -1831,7 +1841,6 @@ fn a_replay_longer_than_the_slow_interval_does_not_end_a_live_tail() {
     .len();
     fx.hub.set_limit(2 * base);
     let (mut c, _w, mut r) = pair_with_writer(Access::ReadOnly);
-    let t0 = Instant::now();
     start_only(&mut c, &fx, &request(5, "alerts.tail", r#"{"since":"c0"}"#));
     // Changed after the boundary, before the replay is written: the first
     // change is buffered, the second overflows the buffer now.
@@ -1839,9 +1848,10 @@ fn a_replay_longer_than_the_slow_interval_does_not_end_a_live_tail() {
     acknowledge(&fx, keys[1]);
     assert_eq!(fx.hub.counters().alerts_lost.load(Ordering::Relaxed), 1);
 
-    // The replay is written two slow intervals later (injected time), with
-    // only the alert steps running: nothing is pulled from the buffer.
-    let live = t0 + slow * 2;
+    // The replay is written two slow intervals after the overflow, which
+    // is behind now (injected time), with only the alert steps running:
+    // nothing is pulled from the buffer.
+    let live = Instant::now() + slow * 2;
     let deadline = Instant::now() + WAIT;
     while !matches!(c.mode, Mode::Subscribed(_)) {
         assert!(
@@ -1880,10 +1890,15 @@ fn a_replay_longer_than_the_slow_interval_does_not_end_a_live_tail() {
     acknowledge(&fx, keys[2]);
     acknowledge(&fx, keys[3]);
     assert_eq!(fx.hub.counters().alerts_lost.load(Ordering::Relaxed), 2);
-    c.check(&fx.ctx(), live + slow - Duration::from_millis(1));
+    let Mode::Subscribed(sub) = &c.mode else {
+        panic!("not live");
+    };
+    let due = fx.hub.overflowing_since(sub).unwrap().max(live) + slow;
+    assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(due));
+    c.check(&fx.ctx(), due - Duration::from_millis(1));
     assert!(matches!(c.mode, Mode::Subscribed(_)));
-    c.check(&fx.ctx(), live + slow);
-    c.flush(live + slow);
+    c.check(&fx.ctx(), due);
+    c.flush(due);
     assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::TooSlow);
     assert_eq!(fx.counters.too_slow.load(Ordering::Relaxed), 1);
     assert_eq!(fx.hub.alert_subscribers(), 0);

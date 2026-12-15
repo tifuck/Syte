@@ -1797,7 +1797,7 @@ fn alerts_tail_prints_changes_and_names_where_to_resume() {
         // `subscribed`, so there is nothing to resume from.
         (
             "future-cursor",
-            &["--since", "c-9"],
+            &["--since", "c999"],
             error_line("invalid_request", "the cursor is past the last change"),
             1,
             String::new(),
