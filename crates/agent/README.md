@@ -14,9 +14,10 @@ and outputs.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
-configuration reload (P1.4.6), rule loader (P3.1.6). No sensor is
-wired yet: the agent runs the pipeline idle until P1.3.1 registers the
-process sensor in `daemon::sensors`. The alert requests answer
+configuration reload (P1.4.6), rule loader (P3.1.6), the process
+sensor (P1.3.1) when its eBPF program is embedded at build time
+(below, "Process sensor"); without it the pipeline runs with no sensor
+and says so. The alert requests answer
 `unavailable` ("not available yet") until their handlers exist (P5.1.1);
 the store is already owned and written by the `alerts` thread (P1.6.2),
 and a store that does not open leaves the agent running with
@@ -38,7 +39,9 @@ A library plus a thin binary, so the pipeline is unit-tested:
   `MAX_POLL_TIMEOUT` for sensor authors.
 - `stage`: the consumer thread, stamping, the `Consumer` trait,
   `Observer` and `Observed` (composition for the tap and the engine).
-- `pipeline`: the three together; counters for `ctl status`.
+- `pipeline`: the three together; counters for `ctl status`, including
+  those of added sources (`CounterSource`).
+- `sensors`: the sensors of this build and their counters (below).
 - `alerts`: the `alerts` thread, the only owner of the store in
   `agent.state_dir`; `AlertPath` (consumer side: alerter, stamping,
   health flags), `AlertClient` and `Pending` (control side, answers by
@@ -209,3 +212,26 @@ timeouts. Release builds and builds without the feature have neither.
   `event` and `time`: `O_NOFOLLOW` opens, `getrandom(2)`, socket setup
   and `SO_PEERCRED`, `poll(2)` and `eventfd` (ADR-0020),
   `CLOCK_MONOTONIC` for the reload notification.
+
+## Process sensor
+
+`build.rs` embeds the exec-sensor eBPF object when the build names it;
+the agent never loads an eBPF object from a path at runtime:
+
+```sh
+sh scripts/ebpf-build.sh exec-sensor        # nightly toolchain, see crates/sensor-linux-ebpf
+ANTIMALWARE_EXEC_SENSOR_OBJECT=<path to exec-sensor> \
+ANTIMALWARE_EXEC_SENSOR_SHA256=<its recorded SHA-256> \
+cargo build --release --locked -p antimalware-agent
+```
+
+A wrong digest, a non-eBPF file or only one of the two variables fails
+the build. Without them (ordinary development and test builds) there is
+no process sensor: startup logs a warning that `process.exec` is not
+covered and `ctl status` shows `sensor.process.built_in` 0. With it,
+`sensor.process.attached` is 1 while the program runs; the sensor fails
+(state and error log) without BTF, without root, or when loading or
+attaching fails. Its other counters (`sensor.process.records.*`,
+`lost.*`, `shutdown.*`, `exe.*`) are those of
+`antimalware_sensor_linux::exec::ExecCounters`. Test-hook builds that
+ask for the mock sensor run only that.

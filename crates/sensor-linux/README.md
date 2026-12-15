@@ -32,7 +32,8 @@ What exists (P1.3.3, P1.3.5):
     `exec-sensor` object from bytes the caller trusts, waits on its ring
     buffer (`poll`, at most 100 ms), reads it in bounded passes, detaches
     before its shutdown drain and counts every loss apart
-    (`ExecCounters`). Not yet registered in the daemon.
+    (`ExecCounters`). Registered by the agent (`crates/agent`,
+    `sensors`) when its program is embedded.
 
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
   record of the `exec-spike` eBPF program against `/proc`;

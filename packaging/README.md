@@ -37,6 +37,11 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   logins are allowed only after the agent is ready (ADR-0016). That is
   ordering only; a failed agent does not block logins, a hung start
   delays them by at most `TimeoutStartSec=30s`.
+- eBPF programs: built into the agent binary at build time (the exec
+  sensor's object, checked against its recorded SHA-256 by
+  `crates/agent/build.rs`); the packages install no separate object and
+  the agent reads none from disk. A package built without it has no
+  process sensor and says so at startup.
 - Binary: `/usr/bin/antimalware-agent`, no arguments, so it reads
   `/etc/antimalware/agent.toml` or runs on the defaults when the file is
   missing. `/usr/bin` rather than `/usr/sbin` or `/usr/libexec`: one path

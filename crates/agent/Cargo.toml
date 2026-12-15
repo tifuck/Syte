@@ -13,6 +13,8 @@ antimalware-engine.workspace = true
 # The alert store, owned by the `alerts` thread (P1.6.2).
 antimalware-store = { path = "../store" }
 antimalware-trusted-files.workspace = true
+# The process sensor (P1.3.1): the exec reader and its record layout.
+antimalware-sensor-linux = { path = "../sensor-linux" }
 log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
 # `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
@@ -21,6 +23,10 @@ log.workspace = true
 # the reload notification (`MONOTONIC_USEC=`).
 rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event", "time"] }
 signal-hook.workspace = true
+
+[build-dependencies]
+# build.rs checks the embedded exec-sensor object's SHA-256 (P1.3.1).
+sha2.workspace = true
 
 [features]
 # Mock sensor and short control-socket timeouts for the integration tests

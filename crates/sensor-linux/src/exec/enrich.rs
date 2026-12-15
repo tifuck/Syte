@@ -13,9 +13,9 @@
 //! - the file behind `exe` is the record's exe (its device and inode)
 //!   before and after the link is read, so an exec of another file in
 //!   between is caught. The inode number alone is never enough: btrfs
-//!   subvolumes and overlayfs layers reuse inode numbers, and there
-//!   `stat(2)` reports another device than the record's superblock one,
-//!   so their exes stay without a path and are counted
+//!   subvolumes and overlayfs layers reuse inode numbers, and depending
+//!   on the layout `stat(2)` reports another device than the record's
+//!   superblock one; such exes stay without a path and are counted
 //!   ([`Skipped::VolumeUnverified`]).
 //!
 //! An exec of the same file by the same process keeps both, so the reader

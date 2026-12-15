@@ -79,7 +79,7 @@ use std::time::Instant;
 use std::path::Path;
 use std::sync::Arc;
 
-use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, Sensor};
+use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel};
 use antimalware_engine::alert::AgentAlert;
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -95,6 +95,7 @@ use crate::logger;
 use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
 use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::rules;
+use crate::sensors;
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::{Consumer, CountingConsumer, Observed};
@@ -170,14 +171,6 @@ enum Wake {
     Reload,
     /// The consumer panicked.
     ConsumerFailed,
-}
-
-/// The sensors this build runs, in start order. P1.3.1 adds the process
-/// sensor here; the capability probe (P1.4.3) chooses each sensor's
-/// backend and leaves out sensors the host cannot run. Test builds may add
-/// a mock sensor (`test_hooks`); other builds add none.
-fn sensors(_config: &Config) -> Vec<Box<dyn Sensor>> {
-    test_hooks::sensors()
 }
 
 /// Resolves the admin group and creates the control socket
@@ -484,7 +477,13 @@ fn run_pipeline(
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
-    let sensors = sensors(config);
+    // The sensors of this build (`sensors` module): the process sensor
+    // when its program is embedded. The capability probe (P1.4.3) will
+    // choose backends and leave out sensors the host cannot run.
+    let sensors::Registered {
+        sensors,
+        counters: sensor_counters,
+    } = sensors::registered();
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -496,7 +495,7 @@ fn run_pipeline(
             let _ = failure_tx.send(Wake::ConsumerFailed);
         }),
     );
-    let pipeline = match pipeline {
+    let mut pipeline = match pipeline {
         Ok(pipeline) => pipeline,
         Err(e) => {
             log::error!("cannot start the pipeline: {e}");
@@ -509,6 +508,9 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
+    for source in sensor_counters {
+        pipeline.add_counters(source);
+    }
     let stats = pipeline.stats();
     raise_rule_health(&stats, &reloader.state.rules());
     let status = StatusSource {

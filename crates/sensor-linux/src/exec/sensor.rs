@@ -23,6 +23,12 @@
 //!   then what the ring holds is drained (at most [`SHUTDOWN_MAX`]) and
 //!   emitted. A failed detach or a full shutdown drain leaves a backlog
 //!   that cannot be counted; [`ExecCountersSnapshot`] says so.
+//! - **Failure.** A ring buffer that cannot be waited on again (an error,
+//!   hang-up or invalid descriptor from `poll`, or `poll` itself failing
+//!   other than by interruption) ends the run after the usual shutdown,
+//!   with a [`SensorError`]: the runner records the sensor as failed.
+//!   Running unprivileged or without kernel BTF is
+//!   [`SensorError::Unavailable`].
 //! - **Losses, each counted apart** ([`ExecCounters`]): records refused as
 //!   malformed or without a key (read, so in `seen`, never `sent`), records
 //!   the program could not send (`ring_lost`) or could not assemble
@@ -79,6 +85,7 @@ pub struct ExecCounters {
     not_enriched: [AtomicU64; 7],
     detach_failed: AtomicU64,
     backlog_unknown: AtomicU64,
+    attached: AtomicU64,
 }
 
 /// A copy of [`ExecCounters`].
@@ -117,6 +124,9 @@ pub struct ExecCountersSnapshot {
     /// Shutdowns that left records in the ring uncounted (detach failed,
     /// or the shutdown drain reached [`SHUTDOWN_MAX`]).
     pub backlog_unknown: u64,
+    /// 1 while the program is loaded and attached, else 0: the sensor is
+    /// producing records only then.
+    pub attached: u64,
 }
 
 impl ExecCounters {
@@ -147,6 +157,7 @@ impl ExecCounters {
             busy: get(busy),
             detach_failed: get(&self.detach_failed),
             backlog_unknown: get(&self.backlog_unknown),
+            attached: get(&self.attached),
         }
     }
 
@@ -179,8 +190,10 @@ impl ExecCounters {
 trait Source {
     /// Copies the next record into `out`; `false` when the ring is empty.
     fn next(&mut self, out: &mut Vec<u8>) -> bool;
-    /// Waits until a record may be ready, or `timeout` passed.
-    fn wait(&mut self, timeout: Duration);
+    /// Waits until a record may be ready, or `timeout` passed. An error
+    /// means the ring cannot be waited on again (a bad or hung-up
+    /// descriptor, a failing `poll`); an interrupted wait is no error.
+    fn wait(&mut self, timeout: Duration) -> Result<(), String>;
     /// Stops the program adding records; `false` when that failed.
     fn detach(&mut self) -> bool;
     /// The program's drop counters: ring refused, not assembled.
@@ -244,8 +257,11 @@ impl Source for Kernel {
             tv_nsec: timeout.subsec_nanos().into(),
         };
         let mut fds = [PollFd::new(&self.ring, PollFlags::IN)];
-        // An interrupted or failed wait only ends the wait early.
-        let _ = poll(&mut fds, Some(&timeout));
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) => wait_result(fds[0].revents()),
+            Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(e) => Err(format!("poll on the ring buffer: {e}")),
+        }
     }
 
     fn detach(&mut self) -> bool {
@@ -261,6 +277,18 @@ impl Source for Kernel {
             Some(values.iter().fold(0u64, |a, &b| a.saturating_add(b)))
         };
         Some([sum(0)?, sum(1)?])
+    }
+}
+
+/// What a returned `poll` says about the ring's descriptor: an error, a
+/// hang-up or an invalid descriptor never clears, so waiting again would
+/// spin.
+fn wait_result(revents: PollFlags) -> Result<(), String> {
+    let broken = PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL;
+    if revents.intersects(broken) {
+        Err(format!("ring buffer descriptor unusable ({revents:?})"))
+    } else {
+        Ok(())
     }
 }
 
@@ -304,9 +332,19 @@ impl Sensor for ExecSensor {
             return Err(Ident::new("btf")
                 .map_or_else(|_| failed("kernel BTF missing"), SensorError::Unavailable));
         }
+        if !rustix::process::geteuid().is_root() {
+            // Loading and attaching need root (CAP_BPF and CAP_PERFMON at
+            // least); the agent runs as root (packaging).
+            return Err(Ident::new("root").map_or_else(
+                |_| failed("not running as root"),
+                SensorError::Unavailable,
+            ));
+        }
         let mut kernel = Kernel::load(&self.object)?;
-        self.read(&ctx, &mut kernel, SHUTDOWN_MAX);
-        Ok(())
+        self.counters.attached.store(1, Ordering::Relaxed);
+        let result = self.read(&ctx, &mut kernel, SHUTDOWN_MAX);
+        self.counters.attached.store(0, Ordering::Relaxed);
+        result
     }
 }
 
@@ -317,8 +355,16 @@ struct Pending {
 }
 
 impl ExecSensor {
-    /// Reads until stop is requested or the sink closes, then shuts down.
-    fn read(&self, ctx: &SensorContext<'_>, source: &mut dyn Source, shutdown_max: usize) {
+    /// Reads until stop is requested, the sink closes or the ring can no
+    /// longer be waited on, then shuts down. The last is the sensor's
+    /// failure: its kinds are no longer covered.
+    fn read(
+        &self,
+        ctx: &SensorContext<'_>,
+        source: &mut dyn Source,
+        shutdown_max: usize,
+    ) -> Result<(), SensorError> {
+        let mut outcome = Ok(());
         let mut buf = Vec::new();
         let mut pending: Vec<Pending> = Vec::new();
         let mut next_drops = Instant::now() + DROPS_EVERY;
@@ -335,10 +381,15 @@ impl ExecSensor {
                 next_drops = now + DROPS_EVERY;
             }
             if pending.is_empty() {
-                source.wait(STOP_POLL.min(next_drops.saturating_duration_since(now)));
+                let timeout = STOP_POLL.min(next_drops.saturating_duration_since(now));
+                if let Err(reason) = source.wait(timeout) {
+                    outcome = Err(failed(&reason));
+                    break;
+                }
             }
         }
         self.shutdown(ctx, source, &mut buf, pending, shutdown_max);
+        outcome
     }
 
     /// Detaches the program, then drains and emits what the ring holds.
@@ -576,6 +627,7 @@ mod tests {
         waits: Vec<Duration>,
         emitted_at_wait: Vec<usize>,
         sink: Option<&'a Sink>,
+        wait_error: Option<String>,
     }
 
     impl<'a> Script<'a> {
@@ -589,6 +641,7 @@ mod tests {
                 waits: Vec::new(),
                 emitted_at_wait: Vec::new(),
                 sink: None,
+                wait_error: None,
             }
         }
     }
@@ -605,13 +658,17 @@ mod tests {
             true
         }
 
-        fn wait(&mut self, timeout: Duration) {
+        fn wait(&mut self, timeout: Duration) -> Result<(), String> {
             self.waits.push(timeout);
+            if let Some(reason) = &self.wait_error {
+                return Err(reason.clone());
+            }
             self.emitted_at_wait
                 .push(self.sink.map_or(0, |s| s.0.lock().unwrap().len()));
             if let Some(stop) = self.stop_on_wait {
                 stop.request();
             }
+            Ok(())
         }
 
         fn detach(&mut self) -> bool {
@@ -651,7 +708,7 @@ mod tests {
     ) -> SensorCounters {
         let counters = SensorCounters::new();
         let ctx = SensorContext::new(sink, &counters, stop);
-        sensor.read(&ctx, script, max);
+        assert_eq!(sensor.read(&ctx, script, max), Ok(()));
         counters
     }
 
@@ -672,6 +729,30 @@ mod tests {
             (1, 0, 0)
         );
         assert_eq!((c.ring_lost, c.assembly_lost), (3, 4));
+    }
+
+    #[test]
+    fn a_broken_ring_ends_the_run_with_a_failure_after_shutdown() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let mut script = Script::new([record(1)]);
+        script.wait_error = Some("ring buffer descriptor unusable".into());
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
+        assert_eq!(result, Err(failed("ring buffer descriptor unusable")));
+        // One wait, no spin; the program was detached and the event out.
+        assert_eq!(script.waits.len(), 1);
+        assert!(script.detached);
+        assert_eq!(sink.pids(), [1]);
+    }
+
+    #[test]
+    fn poll_error_flags_are_permanent() {
+        assert_eq!(wait_result(PollFlags::IN), Ok(()));
+        assert_eq!(wait_result(PollFlags::empty()), Ok(()));
+        for broken in [PollFlags::ERR, PollFlags::HUP, PollFlags::NVAL, PollFlags::IN | PollFlags::HUP] {
+            assert!(wait_result(broken).is_err(), "{broken:?}");
+        }
     }
 
     #[test]
