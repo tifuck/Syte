@@ -26,7 +26,10 @@ object carries CO-RE records for all four field accesses of the shim
 (`group_leader`, `start_boottime`, `real_parent`, `tgid`) or contains a local
 build path (debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
 the repository; the default is the per-worktree directory of AGENTS.md
-section 10. It loads nothing.
+section 10; it is resolved (`.`, `..`, symlinks) before anything is
+created. The relocation check looks only at `sched_process_exec` in the
+`tracepoint` section; `sh scripts/ebpf-build.sh --check-listing <listing>`
+runs it alone on a saved `llvm-objdump -dr` listing. It loads nothing.
 
 Build requirements (none at runtime):
 
