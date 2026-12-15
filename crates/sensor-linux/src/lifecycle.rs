@@ -94,13 +94,14 @@ pub enum StatusSource {
     /// A group exit (`exit_group`, a fatal signal, or on newer kernels the
     /// last of several plain thread exits): `signal->group_exit_code`.
     Group,
-    /// No group exit and the last thread is the group leader: its own
-    /// exit code.
+    /// No group exit: the group leader's exit code, read from the last
+    /// thread when it is the leader, else from the leader once it was
+    /// already a zombie (its code final).
     Leader,
     /// Not known: the values were not read, the status word is not a
     /// termination status, or there was no group exit and the last thread
-    /// is not the leader (whose exit code may not be written yet when the
-    /// record is made).
+    /// is not the leader while the leader was not yet seen a zombie (its
+    /// exit code may not be written yet when the record is made).
     Unknown,
 }
 
@@ -186,6 +187,8 @@ fn exit(r: &LifecycleRecord) -> Result<ExitFacts, Rejected> {
         Some((r.group_exit_code, StatusSource::Group))
     } else if r.pid == r.tgid {
         Some((r.exit_code, StatusSource::Leader))
+    } else if has(flags::LEADER_STATUS) {
+        Some((r.leader_exit_code, StatusSource::Leader))
     } else {
         None
     };
@@ -327,7 +330,7 @@ mod tests {
         LifecycleRecord {
             abi: LIFECYCLE_ABI,
             kind: KIND_EXIT,
-            flags: flags::EXIT,
+            flags: flags::START | flags::LIVE | flags::STATUS,
             ktime_boot_ns: CHILD_START + 1_000,
             start_boottime_ns: CHILD_START,
             tgid: 4242,
@@ -461,14 +464,39 @@ mod tests {
                 }
             );
         }
-        // Plain exits, last thread not the leader, no group exit: the
-        // leader's code may not be written yet.
+        // Plain exits, last thread not the leader, no group exit, leader
+        // not yet a zombie: its code may not be written yet.
         let not_leader = LifecycleRecord {
             pid: 4243,
             ..exit_record()
         };
         let e = exit_of(not_leader);
         assert_eq!((e.exit, e.status), (Exit::default(), StatusSource::Unknown));
+        // The leader already a zombie: its final code, not the last
+        // thread's.
+        let zombie_leader = LifecycleRecord {
+            flags: flags::EXIT | flags::LEADER_STATUS,
+            exit_code: 4 << 8,
+            leader_exit_code: 7 << 8,
+            ..not_leader
+        };
+        let e = exit_of(zombie_leader);
+        assert_eq!((e.exit.code, e.status), (Some(7), StatusSource::Leader));
+        // A group exit still wins over the leader's code.
+        let group_after = LifecycleRecord {
+            group_exit_code: 9,
+            signal_flags: SIGNAL_GROUP_EXIT,
+            ..zombie_leader
+        };
+        let e = exit_of(group_after);
+        assert_eq!((e.exit.signal, e.status), (Some(9), StatusSource::Group));
+        // The leader's code without the status read: absent.
+        let unread_flags = LifecycleRecord {
+            flags: flags::START | flags::LIVE | flags::LEADER_STATUS,
+            exit_code: 0,
+            ..zombie_leader
+        };
+        assert_eq!(exit_of(unread_flags).status, StatusSource::Unknown);
         // Status not read: the death is still reported, its status absent.
         let unread = LifecycleRecord {
             flags: flags::START | flags::LIVE,

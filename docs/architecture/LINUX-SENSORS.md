@@ -368,17 +368,22 @@ check stay as they are.
 Status: record layout, decoder and conversion written with host unit
 tests (`crates/sensor-linux-ebpf/src/lifecycle.rs`,
 `crates/sensor-linux/src/lifecycle.rs`), compiled and unit-tested on the
-host. The kernel programs, the reader and the agent wiring below are the plan,
-not code.
+host. The kernel programs are written in `src/exec_sensor.rs` and the
+shim, not yet built for BPF, verified or loaded. The reader and the agent
+wiring below are the plan, not code.
 
-- **Hooks (planned).** `sched_process_fork` as a raw tracepoint (its
+- **Hooks.** `sched_process_fork` as a raw tracepoint (its
   arguments are the parent and child `task_struct`; the classic
   tracepoint record holds only pids and names, so the child's tgid and
   start would be unreadable) and `sched/sched_process_exit` as a classic
   tracepoint, read through `bpf_get_current_task` (the exiting task is
   current), so the program does not depend on the tracepoint's
   arguments, which gained `group_dead` in recent mainline. Both in the
-  `exec-sensor` object, CO-RE reads in its shim, read-only, audit-only.
+  `exec-sensor` object (sections `raw_tp/sched_process_fork` and
+  `tracepoint/sched/sched_process_exit`), CO-RE reads in its shim
+  (`am_fork_*`, `am_exit_*`, and the exec shim's start and parent
+  reads), read-only, audit-only. `scripts/ebpf-build.sh` checks each
+  program's CO-RE records apart from the exec program's.
   The fork tracepoint fires in `kernel_clone` before the child is first
   woken ("Do this prior waking up the new thread",
   [kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)),
@@ -388,8 +393,15 @@ not code.
   in the order the kernel reserved them: a fork before the child's exec,
   an exec before its exit, with no merge or wait in userspace. Trade-off:
   the three kinds share one 4 MiB ring, so a fork flood can make the ring
-  refuse exec records; each kind gets its own drop counter (planned map
-  `LIFECYCLE_COUNTS`, beside the unchanged `EXEC_RECORD_DROPS`).
+  refuse exec records; each kind gets its own drop counter
+  (`LIFECYCLE_COUNTS`, beside the unchanged `EXEC_RECORD_DROPS`; indexes in
+  `lifecycle::counts`: fork and exit records the ring refused, thread
+  creations and non-final thread exits filtered). Each program writes only
+  its own indexes and shares no state with the others beyond the ring, so
+  the loader may attach any subset, and a fork or exit program that fails
+  to verify or attach need not stop exec. Records are built on the stack
+  (88 bytes) and copied with `bpf_ringbuf_output`, so the ring slot is
+  reserved only once the record is complete.
 - **Record.** One fixed 88-byte record for both kinds, first word
   `LIFECYCLE_ABI` (family 1 in the high 16 bits, version 1), a value no
   exec layout version uses, so the reader tells the layouts apart by that
@@ -407,8 +419,10 @@ not code.
   exit is a process death only when `signal->live`, read after this
   thread's decrement (`atomic_dec_and_test` before the tracepoint,
   [kernel/exit.c](https://github.com/torvalds/linux/blob/master/kernel/exit.c)),
-  is 0. The program filters the others and counts them (planned); the
-  conversion refuses them too (`ThreadCreated`, `ThreadExited`). A leader
+  is 0. The programs filter the others before the ring and count them
+  (`FORK_THREAD`, `EXIT_THREAD`); a record whose thread status could not
+  be read is sent and left to the reader. The conversion refuses thread
+  records too (`ThreadCreated`, `ThreadExited`). A leader
   that exits first (`pthread_exit` in `main`) is not a death. An unread
   `live` gives no death (`LastThreadUnknown`, counted), never an assumed
   one.
@@ -425,8 +439,17 @@ not code.
   else the leader's exit code when the last thread is the leader. When the
   last thread is not the leader and there was no group exit (plain
   thread exits on kernels before `synchronize_group_exit`), the leader
-  may not have written its code yet: the status is left absent
-  (`StatusSource::Unknown`). A word that is not a termination status is
+  may not have written its code yet. The exit program then reads the
+  leader's `exit_state` and, only when it is `EXIT_ZOMBIE` (0x20,
+  [sched.h](https://github.com/torvalds/linux/blob/master/include/linux/sched.h)),
+  its `exit_code` (`LEADER_STATUS`, `leader_exit_code`): `do_exit` writes
+  the code before `exit_notify` makes the task a zombie, and a leader with
+  threads left stays a zombie until they are gone
+  ([kernel/exit.c](https://github.com/torvalds/linux/blob/master/kernel/exit.c)),
+  so that code is the one `wait` reports. Otherwise the status is left
+  absent (`StatusSource::Unknown`). The two reads carry no read barrier:
+  exact on x86-64; a weakly ordered CPU could in theory reorder them, an
+  open check for arm64 support. A word that is not a termination status is
   absent too. The core-dump bit is dropped (`Exit` has no field).
 - **Events.** `process.fork`: `proc` the creator (absent when its key is
   not known; the event is kept), payload the child's key. `process.exit`:
@@ -440,7 +463,15 @@ not code.
   without the fork and exit programs is refused at load with a message
   naming what is missing; an older reader that loads a newer object never
   attaches them, so it sees exec records only.
-- **Limits.** Kernel threads are reported like other processes.
+- **Limits.** Kernel threads are reported like other processes. aya
+  0.16 applies the CO-RE relocations of every program in the object at
+  `Ebpf::load`, before any program is chosen
+  ([aya/src/bpf.rs](https://github.com/aya-rs/aya/blob/aya-v0.16.0/aya/src/bpf.rs)).
+  A field missing from the kernel's BTF only poisons the instruction
+  ([relocation.rs](https://github.com/aya-rs/aya/blob/aya-v0.16.0/aya-obj/src/btf/relocation.rs)),
+  so that program alone fails its verifier, but a relocation aya cannot
+  apply at all fails the whole object, exec included. Every field the
+  lifecycle programs read exists in v5.14 and mainline.
   Processes created by `create_io_thread` (io_uring workers) are threads
   and never hit the fork tracepoint. Kernel-skipped program runs are
   unmeasured, as for exec.

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build the eBPF objects and check their CO-RE relocations (ADR-0010): the
-# P1.1.1 exec spike and the P1.3.1 exec sensor. Builds nothing for the host
-# and loads nothing into the kernel.
+# P1.1.1 exec spike and the P1.3.1 exec sensor, which also holds the P1.3.2
+# fork and exit programs. Builds nothing for the host and loads nothing
+# into the kernel.
 #
 # Usage: sh scripts/ebpf-build.sh [exec-spike | exec-sensor]
 #        sh scripts/ebpf-build.sh --check-listing <objdump -dr listing>
@@ -28,9 +29,12 @@
 # object built contains none of the local build paths, the spike has CO-RE
 # records for all four field accesses of its shim inside sched_process_exec,
 # and the sensor object has a CO-RE record for each field in SENSOR_FIELDS
-# inside sched_process_exec or a shim function (am_exec_*), whichever holds
-# the shim code after linking. The LLVM versions of the nightly and bpf-linker must match; the
-# script does not check it, as bpf-linker does not report its LLVM version.
+# inside sched_process_exec or a shim function (am_exec_*), for each field
+# in FORK_FIELDS inside sched_process_fork or am_fork_* / am_exec_*, and
+# for each field in EXIT_FIELDS inside sched_process_exit or am_exit_* /
+# am_exec_*, whichever holds the shim code after linking. The LLVM versions
+# of the nightly and bpf-linker must match; the script does not check it,
+# as bpf-linker does not report its LLVM version.
 set -eu
 
 # The CO-RE records each object must carry, as <struct>::<member>.
@@ -51,18 +55,36 @@ btrfs_inode___am::root btrfs_inode___am::vfs_inode btrfs_root___am::anon_dev sig
 pid::numbers tty_struct::driver tty_struct::index tty_driver::major
 tty_driver::minor_start files_struct::fdt fdtable::fd fdtable::max_fds
 socket::sk sock::__sk_common"
+# The fork and exit programs in the same object (P1.3.2), each checked in
+# its own program or the shim functions it may call, never in the exec
+# program.
+FORK_FIELDS="task_struct::pid task_struct::tgid task_struct::group_leader
+task_struct::start_boottime task_struct::real_parent"
+EXIT_FIELDS="task_struct::signal task_struct::exit_code
+task_struct::exit_state task_struct::group_leader task_struct::start_boottime
+signal_struct::live signal_struct::group_exit_code signal_struct::flags"
 
 # check_core LISTING SCOPE FIELDS: prints the CO-RE lines of an
 # `llvm-objdump -dr` listing, those of sched_process_exec in the tracepoint
 # section when SCOPE is `program`, also those of the shim functions
-# (am_exec_*) when it is `sensor`; fails
-# unless each <struct>::<member> in FIELDS has its own record.
+# (am_exec_*) when it is `sensor`; those of sched_process_fork in its
+# raw_tp section and of am_fork_* and am_exec_* when it is `fork`; those
+# of sched_process_exit in its tracepoint section and of am_exit_* and
+# am_exec_* when it is `exit`; fails unless each <struct>::<member> in
+# FIELDS has its own record.
 check_core() {
 	core=$(awk -v scope="$2" '
 		/^Disassembly of section / { sec = $4; sub(/:$/, "", sec); fn = ""; next }
 		/^[0-9a-f]+ <[^>]+>:$/ { fn = $2; gsub(/[<>:]/, "", fn); next }
-		/CO-RE/ && ((sec == "tracepoint" && fn == "sched_process_exec") ||
-			(scope == "sensor" && fn ~ /^am_exec_/)) { print }
+		/CO-RE/ && (((scope == "program" || scope == "sensor") &&
+				sec == "tracepoint" && fn == "sched_process_exec") ||
+			(scope == "sensor" && fn ~ /^am_exec_/) ||
+			(scope == "fork" && sec == "raw_tp/sched_process_fork" &&
+				fn == "sched_process_fork") ||
+			(scope == "fork" && fn ~ /^am_(fork|exec)_/) ||
+			(scope == "exit" && sec == "tracepoint/sched/sched_process_exit" &&
+				fn == "sched_process_exit") ||
+			(scope == "exit" && fn ~ /^am_(exit|exec)_/)) { print }
 	' "$1")
 	printf '%s\n' "$core"
 	ok=0
@@ -75,6 +97,16 @@ check_core() {
 		fi
 	done
 	return "$ok"
+}
+
+# check_lifecycle_sensor LISTING: the sensor object's three programs, exec,
+# fork and exit; runs all three checks and fails if any fails.
+check_lifecycle_sensor() {
+	all=0
+	check_core "$1" sensor "$SENSOR_FIELDS" || all=1
+	check_core "$1" fork "$FORK_FIELDS" || all=1
+	check_core "$1" exit "$EXIT_FIELDS" || all=1
+	return "$all"
 }
 
 # --check-listing LISTING, --check-sensor-listing LISTING: only run the
@@ -96,7 +128,7 @@ exec-spike | exec-sensor)
 	if [ "$1" = --check-listing ]; then
 		check_core "$2" program "$SPIKE_FIELDS"
 	else
-		check_core "$2" sensor "$SENSOR_FIELDS"
+		check_lifecycle_sensor "$2"
 	fi
 	exit
 	;;
@@ -178,7 +210,7 @@ for name in $objects; do
 		;;
 	exec-sensor)
 		build exec-sensor exec_record
-		check_core "$out/exec-sensor.objdump" sensor "$SENSOR_FIELDS" \
+		check_lifecycle_sensor "$out/exec-sensor.objdump" \
 			>"$out/exec-sensor.core.txt" || status=1
 		;;
 	esac

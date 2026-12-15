@@ -37,7 +37,8 @@ What exists (P1.3.3, P1.3.5):
 
 - `lifecycle` (P1.3.2, in progress): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,
-  exit status as `wait` reports it or absent, `RecentExits` for the
+  exit status as `wait` reports it (group code, the last thread's own
+  code when it is the leader, or a zombie leader's final code) or absent, `RecentExits` for the
   duplicate records of racing last threads. Not yet read by a sensor.
 
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec

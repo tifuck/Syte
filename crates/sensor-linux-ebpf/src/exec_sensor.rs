@@ -18,6 +18,17 @@
 //! could not assemble it (no scratch slot, a length over the maximum).
 //! Values a record lacks are not drops; their flags say so.
 //!
+//! The same object holds the fork and exit programs (P1.3.2):
+//! `sched_process_fork` (raw tracepoint, for the child's `task_struct`)
+//! and `sched/sched_process_exit`, each writing one `LifecycleRecord`
+//! (`src/lifecycle.rs`) to the same `EXEC_RECORDS` ring, so fork, exec and
+//! exit keep the order in which the kernel reserved them. A new thread and
+//! the exit of a thread that is not the last are counted in
+//! `LIFECYCLE_COUNTS` and never sent; so is a record the ring refused,
+//! under the index of the program that lost it. Each program touches only
+//! its own indexes and needs nothing from the others, so the loader can
+//! attach any subset of the three.
+//!
 //! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
 #![cfg_attr(target_arch = "bpf", no_std, no_main)]
@@ -34,6 +45,9 @@ mod program {
         EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_HEADER_SIZE, EXEC_RECORD_MAX_SIZE,
         ExecHeader, flags,
     };
+    use antimalware_sensor_linux_ebpf::lifecycle::{
+        self, KIND_EXIT, KIND_FORK, LIFECYCLE_ABI, LifecycleRecord, counts,
+    };
     use aya_ebpf::{
         EbpfContext,
         helpers::{
@@ -43,9 +57,9 @@ mod program {
                 bpf_probe_read_kernel, bpf_probe_read_user,
             },
         },
-        macros::{map, tracepoint},
+        macros::{map, raw_tracepoint, tracepoint},
         maps::{PerCpuArray, RingBuf},
-        programs::TracePointContext,
+        programs::{RawTracePointContext, TracePointContext},
     };
     use core::ffi::c_void;
     use core::mem::size_of;
@@ -120,6 +134,31 @@ mod program {
         mode: u16,
     }
 
+    /// Mirrors `struct am_ids`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Ids {
+        pid: u32,
+        tgid: u32,
+    }
+
+    /// Mirrors `struct am_exit_status`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExitStatus {
+        exit_code: i32,
+        group_exit_code: i32,
+        signal_flags: u32,
+    }
+
+    /// Mirrors `struct am_leader`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Leader {
+        exit_state: i32,
+        exit_code: i32,
+    }
+
     unsafe extern "C" {
         fn am_exec_filename_loc(ctx: *const c_void, out: *mut u32) -> i32;
         fn am_exec_start(task: *const c_void, out: *mut u64) -> i32;
@@ -134,6 +173,10 @@ mod program {
         fn am_exec_fdtable(task: *const c_void, out: *mut FdTable) -> i32;
         fn am_exec_file(file: *const c_void, out: *mut File) -> i32;
         fn am_exec_sock_family(socket: *const c_void, out: *mut u16) -> i32;
+        fn am_fork_ids(task: *const c_void, out: *mut Ids) -> i32;
+        fn am_exit_live(task: *const c_void, out: *mut i32) -> i32;
+        fn am_exit_status(task: *const c_void, out: *mut ExitStatus) -> i32;
+        fn am_exit_leader(task: *const c_void, out: *mut Leader) -> i32;
     }
 
     /// One record under assembly: the header, then the file name and the
@@ -148,6 +191,9 @@ mod program {
 
     /// `BTRFS_SUPER_MAGIC` (include/uapi/linux/magic.h).
     const BTRFS_SUPER_MAGIC: u32 = 0x9123_683E;
+
+    /// `EXIT_ZOMBIE` in `task_struct.exit_state` (include/linux/sched.h).
+    const EXIT_ZOMBIE: i32 = 0x20;
 
     // `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
     const S_IFMT: u16 = 0o170_000;
@@ -171,6 +217,11 @@ mod program {
     const DROP_OUTPUT: u32 = 0;
     /// `EXEC_RECORD_DROPS` index: the record could not be assembled.
     const DROP_INTERNAL: u32 = 1;
+
+    /// Lifecycle records lost or filtered, per CPU, at the indexes of
+    /// `lifecycle::counts`.
+    #[map]
+    static LIFECYCLE_COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(counts::LEN, 0);
 
     #[map]
     static EXEC_SCRATCH: PerCpuArray<Scratch> = PerCpuArray::with_max_entries(1, 0);
@@ -465,6 +516,130 @@ mod program {
             *f |= flags::ARGS_CUT;
         }
         len
+    }
+
+    /// Adds one to `LIFECYCLE_COUNTS[index]` on this CPU.
+    fn count(index: u32) {
+        if let Some(n) = LIFECYCLE_COUNTS.get_ptr_mut(index) {
+            // SAFETY: every `counts` index exists and the per-CPU slot is
+            // only touched on this CPU; each program writes only its own
+            // indexes.
+            unsafe { *n += 1 };
+        }
+    }
+
+    /// A lifecycle record of `kind` for the current task: everything but
+    /// the kind's own fields.
+    fn lifecycle_record(kind: u32) -> LifecycleRecord {
+        let pid_tgid = bpf_get_current_pid_tgid();
+        LifecycleRecord {
+            abi: LIFECYCLE_ABI,
+            kind,
+            // SAFETY: helper without arguments.
+            ktime_boot_ns: unsafe { bpf_ktime_get_boot_ns() },
+            tgid: (pid_tgid >> 32) as u32,
+            pid: pid_tgid as u32,
+            ..LifecycleRecord::default()
+        }
+    }
+
+    /// Sends one lifecycle record, or counts it under `lost`.
+    fn send(r: &LifecycleRecord, lost: u32) {
+        if EXEC_RECORDS.output(r, 0).is_err() {
+            count(lost);
+        }
+    }
+
+    #[raw_tracepoint(tracepoint = "sched_process_fork")]
+    pub fn sched_process_fork(ctx: RawTracePointContext) -> u32 {
+        // TP_PROTO(struct task_struct *parent, struct task_struct *child)
+        // (include/trace/events/sched.h); the parent is `current`.
+        let child = ctx.arg::<u64>(1) as usize as *const c_void;
+        // SAFETY: helper without arguments.
+        let task = unsafe { bpf_get_current_task() } as usize as *const c_void;
+        let mut r = lifecycle_record(KIND_FORK);
+        let mut f = 0;
+        // SAFETY (every shim call in this function): `task` and `child`
+        // are task addresses the shim only reads through
+        // `bpf_probe_read_kernel`; each output is valid writable storage
+        // of the layout the shim expects, used only when the call
+        // returned 0.
+        let mut ids = Ids::default();
+        if unsafe { am_fork_ids(child, &mut ids) } == 0 {
+            if ids.pid != ids.tgid {
+                count(counts::FORK_THREAD);
+                return 0;
+            }
+            let mut start = 0;
+            if unsafe { am_exec_start(child, &mut start) } == 0 {
+                (r.child_tgid, r.child_pid) = (ids.tgid, ids.pid);
+                r.child_start_boottime_ns = start;
+                f |= lifecycle::flags::CHILD;
+            }
+        }
+        let mut start = 0;
+        if unsafe { am_exec_start(task, &mut start) } == 0 {
+            r.start_boottime_ns = start;
+            f |= lifecycle::flags::START;
+        }
+        let mut parent = Parent::default();
+        if unsafe { am_exec_parent(child, &mut parent) } == 0 {
+            r.child_parent_tgid = parent.tgid;
+            r.child_parent_start_boottime_ns = parent.start_boottime;
+            f |= lifecycle::flags::CHILD_PARENT;
+        }
+        r.flags = f;
+        send(&r, counts::FORK_OUTPUT);
+        0
+    }
+
+    #[tracepoint(category = "sched", name = "sched_process_exit")]
+    pub fn sched_process_exit(_ctx: TracePointContext) -> u32 {
+        // The exiting task is `current`; the tracepoint's arguments are
+        // not read (they gained `group_dead` in recent mainline).
+        // SAFETY: helper without arguments.
+        let task = unsafe { bpf_get_current_task() } as usize as *const c_void;
+        let mut r = lifecycle_record(KIND_EXIT);
+        let mut f = 0;
+        // SAFETY (every shim call in this function): as in
+        // `sched_process_fork`.
+        let mut live = 0;
+        if unsafe { am_exit_live(task, &mut live) } == 0 {
+            if live > 0 {
+                count(counts::EXIT_THREAD);
+                return 0;
+            }
+            // A negative count is impossible; it stays unread.
+            if live == 0 {
+                f |= lifecycle::flags::LIVE;
+            }
+        }
+        let mut start = 0;
+        if unsafe { am_exec_start(task, &mut start) } == 0 {
+            r.start_boottime_ns = start;
+            f |= lifecycle::flags::START;
+        }
+        let mut s = ExitStatus::default();
+        if unsafe { am_exit_status(task, &mut s) } == 0 {
+            r.exit_code = s.exit_code as u32;
+            r.group_exit_code = s.group_exit_code as u32;
+            r.signal_flags = s.signal_flags;
+            f |= lifecycle::flags::STATUS;
+        }
+        // The last thread is not the leader: the leader exited earlier, and
+        // its code is final only once it is a zombie.
+        let mut leader = Leader::default();
+        if f & lifecycle::flags::LIVE != 0
+            && r.pid != r.tgid
+            && unsafe { am_exit_leader(task, &mut leader) } == 0
+            && leader.exit_state == EXIT_ZOMBIE
+        {
+            r.leader_exit_code = leader.exit_code as u32;
+            f |= lifecycle::flags::LEADER_STATUS;
+        }
+        r.flags = f;
+        send(&r, counts::EXIT_OUTPUT);
+        0
     }
 
     #[panic_handler]

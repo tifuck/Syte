@@ -10,6 +10,11 @@
 //! is [`LIFECYCLE_ABI`], a value no exec layout version uses (exec versions
 //! stay below `1 << 16`), so the reader tells the two apart by that word.
 //!
+//! A fork that creates a thread and the exit of a thread that is not the
+//! last of its process are filtered by the programs before the ring and
+//! counted ([`counts`]); only records whose thread status could not be read
+//! reach the reader as such.
+//!
 //! Every value the program could not read is marked missing by a clear bit
 //! in [`LifecycleRecord::flags`] and is 0 in the record; 0 is never a
 //! sentinel for missing. Fields of the other kind are always 0. Host byte
@@ -36,6 +41,23 @@ pub const KIND_FORK: u32 = 1;
 /// [`LifecycleRecord::kind`] of a record written at `sched_process_exit`.
 pub const KIND_EXIT: u32 = 2;
 
+/// Indexes of the programs' `LIFECYCLE_COUNTS` per-CPU array: records the
+/// ring refused and thread records filtered before the ring, per program.
+/// Neither program writes another's index, so a reader can tell which
+/// program lost what even when only one of them is attached.
+pub mod counts {
+    /// The ring refused a fork record.
+    pub const FORK_OUTPUT: u32 = 0;
+    /// The ring refused an exit record.
+    pub const EXIT_OUTPUT: u32 = 1;
+    /// A fork created a thread, not a process: not sent.
+    pub const FORK_THREAD: u32 = 2;
+    /// A thread exited while others of its process were left: not sent.
+    pub const EXIT_THREAD: u32 = 3;
+    /// Number of indexes.
+    pub const LEN: u32 = 4;
+}
+
 /// Bits of [`LifecycleRecord::flags`]. A value whose bit is clear was not
 /// read and is 0 in the record.
 pub mod flags {
@@ -52,12 +74,17 @@ pub mod flags {
     /// Exit only: `exit_code`, `group_exit_code` and `signal_flags` were
     /// read.
     pub const STATUS: u32 = 1 << 4;
+    /// Exit only: the group leader is another task than the current one,
+    /// was already a zombie (`exit_state` `EXIT_ZOMBIE`) and
+    /// `leader_exit_code` is its exit code, which is final from then on.
+    /// Set only with [`LIVE`] and `live` 0.
+    pub const LEADER_STATUS: u32 = 1 << 5;
     /// Every defined bit.
-    pub const ALL: u32 = (1 << 5) - 1;
+    pub const ALL: u32 = (1 << 6) - 1;
     /// The bits a fork record may carry.
     pub const FORK: u32 = START | CHILD | CHILD_PARENT;
     /// The bits an exit record may carry.
-    pub const EXIT: u32 = START | LIVE | STATUS;
+    pub const EXIT: u32 = START | LIVE | STATUS | LEADER_STATUS;
 }
 
 /// One lifecycle record, as the program writes it.
@@ -109,8 +136,10 @@ pub struct LifecycleRecord {
     pub group_exit_code: u32,
     /// Exit: `current->signal->flags`. Fork: 0.
     pub signal_flags: u32,
-    /// Always 0.
-    pub pad2: u32,
+    /// Exit: `current->group_leader->exit_code`, a wait status, read only
+    /// when the leader is another task and already a zombie
+    /// ([`flags::LEADER_STATUS`]). Fork: 0.
+    pub leader_exit_code: u32,
 }
 
 /// Why a record was refused.
@@ -127,7 +156,8 @@ pub enum DecodeError {
     /// Nonzero padding.
     Padding,
     /// A value that contradicts its flag or kind: an unread value or a
-    /// field of the other kind that is not 0, or a negative `live`.
+    /// field of the other kind that is not 0, a negative `live`, or a
+    /// leader status on a record of the leader or of a thread not last.
     Inconsistent,
 }
 
@@ -145,10 +175,12 @@ impl LifecycleRecord {
             KIND_EXIT => flags::EXIT,
             _ => return Err(DecodeError::Kind),
         };
-        if r.flags & !allowed != 0 {
+        if r.flags & !allowed != 0
+            || (r.flags & flags::LEADER_STATUS != 0 && r.flags & flags::LIVE == 0)
+        {
             return Err(DecodeError::Flags);
         }
-        if r.pad != 0 || r.pad2 != 0 {
+        if r.pad != 0 {
             return Err(DecodeError::Padding);
         }
         check_values(&r)?;
@@ -184,7 +216,7 @@ impl LifecycleRecord {
             exit_code,
             group_exit_code,
             signal_flags,
-            pad2
+            leader_exit_code
         );
         b
     }
@@ -216,6 +248,8 @@ fn check_values(r: &LifecycleRecord) -> Result<(), DecodeError> {
             flags::STATUS,
             r.exit_code == 0 && r.group_exit_code == 0 && r.signal_flags == 0,
         ),
+        unread_zero(flags::LEADER_STATUS, r.leader_exit_code == 0),
+        r.flags & flags::LEADER_STATUS == 0 || (r.pid != r.tgid && r.live == 0),
         r.live >= 0,
     ];
     if groups.contains(&false) {
@@ -254,7 +288,7 @@ fn read(b: &[u8; LIFECYCLE_RECORD_SIZE]) -> LifecycleRecord {
         exit_code: at!(u32_at, exit_code),
         group_exit_code: at!(u32_at, group_exit_code),
         signal_flags: at!(u32_at, signal_flags),
-        pad2: at!(u32_at, pad2),
+        leader_exit_code: at!(u32_at, leader_exit_code),
     }
 }
 
@@ -296,6 +330,7 @@ mod tests {
             exit_code: 0x0300,
             group_exit_code: 0x0900,
             signal_flags: 0x4,
+            leader_exit_code: 0x0500,
             ..LifecycleRecord::default()
         }
     }
@@ -356,19 +391,21 @@ mod tests {
         }
         let r = LifecycleRecord { pad: 1, ..fork() };
         assert_eq!(decode(&r), Err(DecodeError::Padding));
-        let r = LifecycleRecord { pad2: 1, ..exit() };
+        let r = LifecycleRecord { pad: 1, ..exit() };
         assert_eq!(decode(&r), Err(DecodeError::Padding));
     }
 
     #[test]
     fn refuses_undefined_and_other_kind_flags() {
         for (base, bad) in [
-            (fork(), 1 << 5),
+            (fork(), 1 << 6),
+            (fork(), flags::LEADER_STATUS),
             (fork(), 1 << 31),
             (fork(), flags::LIVE),
             (fork(), flags::STATUS),
             (exit(), flags::CHILD),
             (exit(), flags::CHILD_PARENT),
+            (exit(), 1 << 6),
         ] {
             let r = LifecycleRecord {
                 flags: base.flags | bad,
@@ -410,6 +447,7 @@ mod tests {
             |r| r.exit_code = 1,
             |r| r.group_exit_code = 1,
             |r| r.signal_flags = 1,
+            |r| r.leader_exit_code = 1,
         ] {
             assert_eq!(changed(bare_fork, change), bad);
         }
@@ -419,6 +457,7 @@ mod tests {
             exit_code: 0,
             group_exit_code: 0,
             signal_flags: 0,
+            leader_exit_code: 0,
             ..exit()
         };
         assert!(decode(&bare_exit).is_ok());
@@ -426,6 +465,7 @@ mod tests {
             (|r: &mut LifecycleRecord| r.live = 1) as fn(&mut LifecycleRecord),
             |r| r.exit_code = 1,
             |r| r.signal_flags = 1,
+            |r| r.leader_exit_code = 1,
             // Fork fields in an exit record.
             |r| r.child_tgid = 1,
             |r| r.child_start_boottime_ns = 1,
@@ -443,5 +483,33 @@ mod tests {
             ..exit()
         };
         assert_eq!(decode(&zeros), Ok(zeros));
+    }
+
+    #[test]
+    fn a_leader_status_belongs_to_a_last_thread_that_is_not_the_leader() {
+        let leader = LifecycleRecord {
+            signal_flags: 0,
+            ..exit()
+        };
+        assert_eq!(decode(&leader), Ok(leader));
+        // Without the live count read: a contradicting flag.
+        let r = LifecycleRecord {
+            flags: flags::START | flags::STATUS | flags::LEADER_STATUS,
+            ..leader
+        };
+        assert_eq!(decode(&r), Err(DecodeError::Flags));
+        // On the leader's own record, or with threads left.
+        for r in [
+            LifecycleRecord { pid: 51, ..leader },
+            LifecycleRecord { live: 1, ..leader },
+        ] {
+            assert_eq!(decode(&r), Err(DecodeError::Inconsistent), "{r:?}");
+        }
+        // Not read: the code must be 0.
+        let r = LifecycleRecord {
+            flags: flags::START | flags::LIVE | flags::STATUS,
+            ..leader
+        };
+        assert_eq!(decode(&r), Err(DecodeError::Inconsistent));
     }
 }
