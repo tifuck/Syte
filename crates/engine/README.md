@@ -97,7 +97,9 @@ no I/O, operator evaluation (P3.1.3) or live rule publication (P3.1.9).
 - Actor snapshots and `process.exec` payloads come from the event. Other
   actor exec facts, lineage and target details use retained lifetimes at
   the event's monotonic time, not `get(key)` on the latest lifetime.
-  A gap or ambiguous restart leaves those reads absent. The payload's
+  A fork can prove an earlier creator identity, but only images observed
+  by event time supply fields. A gap or shared exit and restart instant
+  leaves tree reads absent even after a refused restart. The payload's
   `target.key` and `target.pid` need no tree record.
 
 See [RULES.md](../../docs/architecture/RULES.md) sections 4–6 for sources,

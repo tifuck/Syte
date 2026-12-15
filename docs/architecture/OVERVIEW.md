@@ -123,7 +123,10 @@ record can save the image's initial snapshot and the observation just
 before the latest, charged in full to the same byte budget. Saved parent
 links refer only to their original lifetime and hold no extra forward
 slots. The tree ignores facts predating a known lifetime and does not
-roll back newer images on delayed observations.
+roll back newer images on delayed observations. The queue preserves
+within-sensor lifecycle order. A delayed fork can still prove an earlier
+creator identity without exposing a later exec. An exit predating the
+latest exec is stale: the tree does not reconstruct reordered lifecycles.
 
 **Process tree** (`engine::process_tree`, P1.3.6; daemon wiring is P1.3.4).
 Feed stamped events in queue order before evaluation, interleaving startup

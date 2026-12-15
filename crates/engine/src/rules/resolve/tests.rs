@@ -257,6 +257,55 @@ fn fork_proves_the_creator_before_its_first_snapshot_even_after_a_split() {
 }
 
 #[test]
+fn earlier_fork_proves_identity_but_not_a_future_exec() {
+    for delayed_fork in [true, false] {
+        let mut tree = ProcessTree::new(8, 64 * 1024);
+        assert!(tree.seed(key(2), snapshot("root", None), image("root")));
+        let fork = event(20, 3, P::ProcessFork(Fork { child: key(4) }));
+        let mut exec = event(30, 3, P::ProcessExec(image("future")));
+        exec.proc = Some(ProcessRef::with_snapshot(
+            key(3),
+            Arc::new(snapshot("future", Some(key(2)))),
+        ));
+        if delayed_fork {
+            tree.observe(&exec);
+            tree.observe(&fork);
+        } else {
+            tree.observe(&fork);
+            tree.observe(&exec);
+        }
+
+        let access = P::ProcessPtrace(ProcessAccess { target: key(3) });
+        let child = event(21, 4, access.clone());
+        tree.observe(&child);
+        let fields = EventFields::new(&child, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::AncestorsPid), Some(V::Int(3)));
+        for field in [
+            F::ParentName,
+            F::ParentArgs,
+            F::AncestorsCmdline,
+            F::TargetName,
+            F::TargetArgs,
+        ] {
+            assert_eq!(one(fields, field), None, "{}", field.name());
+        }
+        let actor = event(22, 3, access.clone());
+        tree.observe(&actor);
+        let fields = EventFields::new(&actor, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessCmdline), None);
+        assert_eq!(one(fields, F::ProcessParentKey), None);
+
+        let later = event(31, 4, access);
+        tree.observe(&later);
+        let fields = EventFields::new(&later, &tree).unwrap();
+        assert_eq!(one(fields, F::ParentCmdline), bytes(b"future", false));
+        assert_eq!(one(fields, F::TargetName), bytes(b"future", false));
+        assert_eq!(one(fields, F::TargetCmdline), bytes(b"future", false));
+    }
+}
+
+#[test]
 fn split_exit_and_delayed_access_resolve_the_retained_image_and_lineage() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     assert!(tree.seed(key(2), snapshot("old parent", None), image("old parent")));

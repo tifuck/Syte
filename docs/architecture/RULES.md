@@ -323,7 +323,8 @@ snapshot never fills it in.
 On `process.exec` these come straight from the event's `Exec` payload,
 even if the tree holds a newer image. On other kinds they come from the
 latest `Exec` retained for the actor's lifetime (6.1), including a seed
-if supplied. Without that image they are absent.
+if supplied. If the latest image is missing or its exec is later than the
+event, these fields are absent. The tree does not keep older argv.
 
 | Field | Rust | Class | Absent when |
 |---|---|---|---|
@@ -763,7 +764,9 @@ shares it. A delayed exit can separate the old image and creator from a
 newer snapshot of the same key. A late event within the old lifetime can
 still use them. Before first sighting, in a gap, at an ambiguous restart
 or after eviction or expiry, tree facts are absent. Direct event evidence
-remains available. This selects a lifetime, not a history of every exec.
+remains available. A refused restart cannot reopen a shared exit instant:
+either retained side records the ambiguity, including on readmission.
+Once both sides are gone the tree has no history of that boundary.
 
 ### 6.2 Parent means creator
 
@@ -774,6 +777,8 @@ remains available. This selects a lifetime, not a history of every exec.
   the creator so that `nginx` → `sh` → (fork, `sh` exits) → `python` still
   shows `nginx` as an ancestor.
 - A fork binds the creator's lifetime, even before its first snapshot.
+  An earlier fork can establish identity before the first observed exec,
+  but not across a known birth or restart. It does not backdate the image.
   Exec and re-parenting do not change that link. A retained creator can
   have exited before the event. Losing the record makes even
   `process.parent.key` absent: never retry by key or switch to a reaper.
@@ -796,8 +801,9 @@ remains available. This selects a lifetime, not a history of every exec.
   gives `None` for that ancestor, not an end to the walk. An empty chain
   gives one `None` (6.4).
 - For relatives and targets the tree uses a retained snapshot no later
-  than the event and the lifetime's latest stored exec facts. A fork can
-  establish a creator's key and pid before its name is known.
+  than the event. As in 4.5, the latest stored exec must also be no later
+  than the event. A fork can establish a creator's key and pid before its
+  name or arguments are known.
 - Exited processes stay in the tree for its retention window (OVERVIEW.md),
   so lineage of late events still resolves. Requirement on the tree: that
   retention must be at least the longest window of any loaded rule

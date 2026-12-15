@@ -245,6 +245,90 @@ fn refused_restart_cannot_reopen_a_shared_exit_timestamp() {
 }
 
 #[test]
+fn readmission_after_refusal_preserves_the_retained_exit_boundary() {
+    let actor = key(3);
+    let boundary = MonoTime::from_nanos(10);
+    for fresh in [
+        file(10, actor, snapshot(None, "fresh")),
+        exec(10, actor, None, "fresh"),
+        fork(10, key(2), actor),
+        fork(10, actor, key(4)),
+    ] {
+        let mut tree = ProcessTree::new(8, 4096);
+        tree.observe(&exec(2, actor, None, "old"));
+        tree.observe(&exit(10, actor));
+        tree.observe(&exec(10, actor, None, &"x".repeat(8192)));
+        assert_eq!(tree.counters().refused, 1);
+        tree.observe(&fresh);
+        assert!(tree.get_at(actor, boundary).is_none());
+        let old = tree.get_at(actor, MonoTime::from_nanos(9)).unwrap();
+        assert_eq!(old.exec.as_ref(), Some(&image("old")));
+        let new = tree.get_at(actor, MonoTime::from_nanos(11)).unwrap();
+        if let Some(snapshot) = fresh.proc.as_ref().and_then(|p| p.snapshot.as_deref()) {
+            assert_eq!(new.snapshot_at(MonoTime::from_nanos(11)), Some(snapshot));
+        }
+        assert_ne!(new.id, old.id);
+        assert_eq!(new.id, tree.get(actor).unwrap().id);
+        tree.expire(MonoTime::from_nanos(WINDOW_NS + 11));
+        assert!(tree.get_at(actor, boundary).is_none());
+        assert!(tree.get_at(actor, MonoTime::from_nanos(11)).is_some());
+    }
+}
+
+#[test]
+fn fork_preserves_both_exit_bounds_across_pressure() {
+    let actor = key(3);
+    let boundary = MonoTime::from_nanos(10);
+    let mut tree = ProcessTree::new(1, 4096);
+    tree.observe(&exit(10, actor));
+    // Inserting the creator evicts the child's preceding exit.
+    tree.observe(&fork(10, key(2), actor));
+    assert!(tree.get_at(actor, boundary).is_none());
+    assert!(tree.get_at(actor, MonoTime::from_nanos(11)).is_some());
+
+    let mut tree = ProcessTree::new(8, 8192);
+    tree.observe(&exec(2, actor, None, "old"));
+    tree.observe(&fork(3, actor, key(4)));
+    tree.observe(&exec(5, key(8), Some(actor), "fallback"));
+    tree.observe(&exit(10, actor));
+    tree.observe(&exec(10, actor, None, &"x".repeat(8192)));
+    tree.observe(&fork(9, actor, key(5)));
+    assert!(tree.get(key(5)).is_none());
+    tree.observe(&rename(30, actor, "fresh"));
+    tree.observe(&fork(9, actor, key(6)));
+    assert!(tree.get(key(6)).is_none());
+    tree.observe(&fork(20, actor, key(7)));
+    assert_eq!(chain(&tree, key(7)), [actor]);
+    for child in [key(4), key(8)] {
+        assert!(tree.ancestors_at(child, boundary).next().is_none());
+        assert!(
+            tree.ancestors_at(child, MonoTime::from_nanos(11))
+                .next()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn missing_split_endpoint_cannot_mark_a_different_exit_shared() {
+    let mut tree = ProcessTree::new(8, 4096);
+    let actor = key(3);
+    tree.observe(&exit(5, actor));
+    tree.observe(&exec(6, actor, None, "old"));
+    tree.observe(&rename(30, actor, "new"));
+    let mut end = exit(10, actor);
+    let mut large = snapshot(None, "old");
+    large.exe = Some("x".repeat(4096).as_str().into());
+    end.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(large)));
+    tree.observe(&end);
+    assert_eq!(tree.counters().refused, 1);
+    tree.observe(&exec(10, actor, None, "new"));
+    assert!(tree.get_at(actor, MonoTime::from_nanos(5)).is_some());
+    assert!(tree.get_at(actor, MonoTime::from_nanos(10)).is_none());
+    assert!(tree.get_at(actor, MonoTime::from_nanos(11)).is_some());
+}
+
+#[test]
 fn newer_file_snapshot_cannot_mask_exit_and_retarget_descendants() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     let (old_creator, parent, child, new_creator) = (key(2), key(3), key(4), key(5));
