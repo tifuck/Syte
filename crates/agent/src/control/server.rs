@@ -47,8 +47,11 @@
 //!   the boundary ends the replay, since the subscriber's buffer holds that
 //!   change or its `lost` count. Live changes wait in the subscriber's
 //!   bounded buffer meanwhile. Then the connection streams that buffer as
-//!   `events.tail` does, `lost` and `too_slow` included. Without an
-//!   alert store it gets `unavailable`. A `since` past the boundary is
+//!   `events.tail` does, `lost` and `too_slow` included; an overflow that
+//!   began during the replay counts toward `too_slow` from going live
+//!   ([`Client::overflowing_since`]). Without an alert store it gets
+//!   `unavailable`, as when the store has no hub to reach the subscribers
+//!   ([`FEED_UNAVAILABLE`]). A `since` past the boundary is
 //!   not a position of this store: `invalid_request`
 //!   ([`FUTURE_CURSOR`]) instead of `subscribed`, and the subscriber is
 //!   detached; `since` equal to the boundary is valid (nothing to replay).
@@ -117,6 +120,11 @@ const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 /// The message of `invalid_request` for `alerts.tail` with a `since`
 /// past the store's last change. Retrying the same cursor cannot help.
 pub const FUTURE_CURSOR: &str = "the cursor is past the last change of this alert store (from      another store, or one reset since): list the alerts from the start with alerts.list and      tail from a cursor it returns; do not retry this cursor";
+
+/// The message of `unavailable` for `alerts.tail` when the alert store
+/// has no way to reach this control socket's subscribers.
+pub const FEED_UNAVAILABLE: &str =
+    "live alerts are not available: the alert store is not connected to the control socket";
 
 /// The message of `unavailable` for `alerts.list`, `alerts.get` and
 /// `alerts.ack` when there is no alert store: it did not open at start,
@@ -401,6 +409,9 @@ struct Client {
     /// The `alerts.tail` subscriber of [`Mode::Subscribed`]; detached when
     /// dropped with the connection.
     feed: Option<AlertFeed>,
+    /// When the `alerts.tail` went live: its sustained overflow counts
+    /// from then at the earliest ([`Client::overflowing_since`]).
+    live_since: Option<Instant>,
     done: bool,
 }
 
@@ -426,6 +437,7 @@ impl Client {
             denied_logged: None,
             more_stream: false,
             feed: None,
+            live_since: None,
             done: false,
         }
     }
@@ -501,8 +513,8 @@ impl Client {
                     .then(|| self.window_start + Duration::from_secs(1));
                 [writing, partial, idle, paused].into_iter().flatten().min()
             }
-            Mode::Subscribed(sub) => hub
-                .overflowing_since(sub)
+            Mode::Subscribed(sub) => self
+                .overflowing_since(hub, sub)
                 .map(|since| since + limits.too_slow_after),
             Mode::Alerts(op) => {
                 let store = op.pending.as_ref().map(|_| op.asked + limits.store_timeout);
@@ -810,9 +822,8 @@ impl Client {
             Mode::Subscribed(sub) => {
                 if self.read_closed {
                     self.done = true;
-                } else if ctx
-                    .hub
-                    .overflowing_since(sub)
+                } else if self
+                    .overflowing_since(ctx.hub, sub)
                     .is_some_and(|since| now >= since + limits.too_slow_after)
                 {
                     let sub = Arc::clone(sub);
@@ -877,6 +888,15 @@ impl Client {
             Mode::Requests | Mode::Closing => {}
         }
         self.lines_pending = false;
+    }
+
+    /// Since when `sub`'s buffer has been full for this connection. An
+    /// `alerts.tail` buffer can fill while its replay is written, so its
+    /// overflow counts from going live at the earliest; the buffered
+    /// changes and the `lost` count stay as they are.
+    fn overflowing_since(&self, hub: &Hub, sub: &Subscription) -> Option<Instant> {
+        let since = hub.overflowing_since(sub)?;
+        Some(self.live_since.map_or(since, |live| since.max(live)))
     }
 
     /// Frees what the connection holds in the hub.
@@ -1155,7 +1175,7 @@ impl Client {
                         self.internal(id, "the alert subscriber is not attached", now);
                         return None;
                     };
-                    self.go_live(feed);
+                    self.go_live(feed, now);
                     return None;
                 }
                 let request = ClientRequest::List {
@@ -1226,9 +1246,10 @@ impl Client {
     /// streams the subscriber's buffer, and lines the client sends are
     /// discarded. `more_stream` makes the loop pull at once: changes
     /// buffered during the replay woke it before.
-    fn go_live(&mut self, feed: AlertFeed) {
+    fn go_live(&mut self, feed: AlertFeed, now: Instant) {
         self.mode = Mode::Subscribed(Arc::clone(&feed.sub));
         self.feed = Some(feed);
+        self.live_since = Some(now);
         self.splitter = LineSplitter::new(REQUEST_LINE_MAX_BYTES);
         self.lines_pending = false;
         self.partial_since = None;
@@ -1280,6 +1301,14 @@ impl Client {
                 tail.done = tail.after >= feed.live_after;
                 tail.feed = Some(feed);
                 true
+            }
+            (ClientAnswer::Subscribe(Ok(None)), AlertWork::Tail(_)) => {
+                bump(&ctx.counters.unavailable);
+                self.respond(
+                    &error_line(id, ErrorCode::Unavailable, FEED_UNAVAILABLE),
+                    now,
+                );
+                false
             }
             (ClientAnswer::List(Ok(page)), AlertWork::Tail(tail)) => {
                 let Some(live_after) = tail.feed.as_ref().map(|feed| feed.live_after) else {

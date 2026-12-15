@@ -1810,3 +1810,95 @@ fn the_boundary_moves_with_activity_and_gaps_are_positions() {
     assert_eq!(alert_of(&line).alert.key(), keys[0]);
     assert!(seq_of(alert_of(&line)).get() > ahead);
 }
+
+#[test]
+fn a_replay_longer_than_the_slow_interval_does_not_end_a_live_tail() {
+    let (mut fx, keys) = Fixture::with_store("tail-grace", 4);
+    fx.limits.too_slow_after = Duration::from_secs(1);
+    let slow = fx.limits.too_slow_after;
+    assert!(
+        slow * 2 < fx.limits.store_timeout,
+        "the replay fits the store deadline"
+    );
+    let (before, end) = listed(&fx);
+    // A buffer for two alert lines but not two acknowledged ones.
+    let base = ResponseLine {
+        id: Some(RequestId::new(5)),
+        response: Response::Alert(Box::new(before[0].clone())),
+    }
+    .encode()
+    .unwrap()
+    .len();
+    fx.hub.set_limit(2 * base);
+    let (mut c, _w, mut r) = pair_with_writer(Access::ReadOnly);
+    let t0 = Instant::now();
+    start_only(&mut c, &fx, &request(5, "alerts.tail", r#"{"since":"c0"}"#));
+    // Changed after the boundary, before the replay is written: the first
+    // change is buffered, the second overflows the buffer now.
+    acknowledge(&fx, keys[0]);
+    acknowledge(&fx, keys[1]);
+    assert_eq!(fx.hub.counters().alerts_lost.load(Ordering::Relaxed), 1);
+
+    // The replay is written two slow intervals later (injected time), with
+    // only the alert steps running: nothing is pulled from the buffer.
+    let live = t0 + slow * 2;
+    let deadline = Instant::now() + WAIT;
+    while !matches!(c.mode, Mode::Subscribed(_)) {
+        assert!(
+            matches!(c.mode, Mode::Alerts(_)) && Instant::now() < deadline,
+            "not live within {WAIT:?}"
+        );
+        c.step_alerts(&fx.ctx(), live);
+        c.flush(live);
+        thread::yield_now();
+    }
+    c.check(&fx.ctx(), live);
+    assert!(
+        matches!(c.mode, Mode::Subscribed(_)),
+        "no too_slow at the handoff"
+    );
+    assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(live + slow));
+
+    // A client that keeps up gets the replay, the buffered change, then
+    // the loss marker.
+    c.service(PollFlags::empty(), &fx.ctx(), live);
+    assert_eq!(boundary_of(&read_line(&mut r)), end);
+    for key in &keys[2..] {
+        assert_eq!(alert_of(&read_line(&mut r)).alert.key(), *key);
+    }
+    let buffered = read_line(&mut r);
+    assert_eq!(alert_of(&buffered).alert.key(), keys[0]);
+    assert!(seq_of(alert_of(&buffered)) > change_seq(&end).unwrap());
+    let Response::Lost(lost) = read_line(&mut r).response else {
+        panic!("no loss marker after the buffered change");
+    };
+    assert_eq!(lost.count, 1);
+    assert_eq!(c.deadline(&fx.hub, &fx.limits), None, "nothing overflows");
+
+    // A stalled peer: a new overflow ends it after the live grace, not
+    // before.
+    acknowledge(&fx, keys[2]);
+    acknowledge(&fx, keys[3]);
+    assert_eq!(fx.hub.counters().alerts_lost.load(Ordering::Relaxed), 2);
+    c.check(&fx.ctx(), live + slow - Duration::from_millis(1));
+    assert!(matches!(c.mode, Mode::Subscribed(_)));
+    c.check(&fx.ctx(), live + slow);
+    c.flush(live + slow);
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::TooSlow);
+    assert_eq!(fx.counters.too_slow.load(Ordering::Relaxed), 1);
+    assert_eq!(fx.hub.alert_subscribers(), 0);
+}
+
+#[test]
+fn an_alert_service_without_a_hub_makes_tails_unavailable() {
+    let (mut fx, _) = Fixture::with_store("tail-no-hub", 1);
+    let service = fx._service.as_ref().unwrap();
+    fx.alerts = Some(service.client(None));
+    let line = tail_refused(&fx, "{}");
+    let Response::Error(body) = &line.response else {
+        panic!("{line:?}");
+    };
+    assert_eq!(body.code, ErrorCode::Unavailable);
+    assert_eq!(body.message.as_str(), Some(FEED_UNAVAILABLE));
+    assert_eq!(fx.hub.alert_subscribers(), 0);
+}
