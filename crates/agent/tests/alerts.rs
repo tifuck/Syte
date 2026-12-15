@@ -3,6 +3,8 @@
 //! `status`, asked only after the health event, so the agent starts with
 //! no client), once, and stay across a stop and a restart. The store is
 //! opened only while no agent runs, so it never has a second owner.
+//! Stored allowlist entries load at start and expire while the agent runs
+//! (P1.6.5).
 //! Unprivileged; every wait ends after `support::WAIT`.
 #![cfg(test)]
 
@@ -12,14 +14,15 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use antimalware_agent::daemon::READY;
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::{
     AlertItem, AuditAction, Category, Cursor, Decoded, EndReason, ErrorCode, EventId, EventKey,
-    Response, ResponseLine, Severity, Status, UserId,
+    NameText, Response, ResponseLine, Severity, Status, User, UserId, WallTime,
 };
-use antimalware_store::{AlertQuery, Store, StoredAlert};
+use antimalware_store::{AlertQuery, NewAllowlistEntry, Store, StoredAlert};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, poll, put, write_pack};
 
@@ -460,6 +463,58 @@ fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
     let unchanged = ask(&socket, "alerts.list", &since(&last_end));
     assert_eq!(unchanged.len(), 1, "nothing changed since: {unchanged:#?}");
     stop(agent);
+}
+
+#[test]
+fn stored_allowlist_entries_load_at_start_and_expire_while_the_agent_runs() {
+    let tmp = TempDir::new("alerts-allowlist");
+    let config = tmp.config("", 0o600);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = WallTime::from_unix_nanos(u64::try_from(now.as_nanos()).unwrap());
+    let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 1_000_000_000);
+    {
+        let mut store = Store::open(&tmp.0.join("state")).unwrap();
+        let by = User {
+            id: Some(UserId::from_uid(1000)),
+            name: Some(NameText::from("operator")),
+        };
+        for (scope, value, expires) in [
+            ("rule", &b"LOCAL-KEEP"[..], None),
+            // Within the store's bounds, refused by the engine.
+            ("user", &b"0"[..], None),
+            ("rule", &b"LOCAL-SOON"[..], Some(soon)),
+        ] {
+            let entry = NewAllowlistEntry {
+                scope,
+                value,
+                rule: None,
+                expires,
+                reason: "test",
+            };
+            store.add_allowlist_entry(&entry, &by, now).unwrap();
+        }
+    }
+    let agent = start(&config);
+    let socket = tmp.socket();
+    let running = poll("alerts.allowlist_expired", || {
+        let status = status(&socket);
+        match counter(&status, "alerts.allowlist_expired") {
+            Some(1) => Ok(status),
+            other => Err(format!("alerts.allowlist_expired {other:?}")),
+        }
+    });
+    assert_eq!(counter(&running, "alerts.allowlist_entries"), Some(1));
+    assert_eq!(counter(&running, "alerts.allowlist_invalid"), Some(1));
+    assert_eq!(counter(&running, "alerts.allowlist_load_failed"), Some(0));
+    assert_eq!(counter(&running, "alerts.allowlist_expire_failed"), Some(0));
+    stop(agent);
+
+    let rows = Store::open(&tmp.0.join("state"))
+        .unwrap()
+        .list_allowlist_entries()
+        .unwrap();
+    let ids: Vec<u64> = rows.iter().map(|row| row.id.get()).collect();
+    assert_eq!(ids, [1, 2], "only the expired entry is removed");
 }
 
 /// `alerts.tail` with `body` over a new connection, as `ctl alerts tail`

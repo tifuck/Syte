@@ -25,6 +25,13 @@ position, acknowledgements as the peer's uid at the agent's time.
 `alerts` thread read while attaching the subscriber, replays the changes
 after `since` up to it, then streams every committed change through the
 subscriber's bounded buffer (`lost`, `too_slow`).
+The `alerts` thread also builds the allowlist set from the store at
+start, leaves out and counts rows the engine refuses, removes expired
+rows when they are due and hands each new set to the consumer without
+blocking it (P1.6.5, `alerts` module docs, ALLOWLISTS.md section 9);
+`ctl status` shows `alerts.allowlist_entries`, `alerts.allowlist_invalid`,
+`alerts.allowlist_expired`, `alerts.allowlist_load_failed`,
+`alerts.allowlist_expire_failed` and `alerts.suppressed`.
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
 `alerts.store_available` 0 in `ctl status` and the alert requests
@@ -195,7 +202,9 @@ at start, swapped and kept on reload, status counters), `tests/alerts.rs`
 (health alerts from rule loading read back from the store after a
 clean stop and a restart, and listed, shown and acknowledged over the
 socket, and followed by `alerts.tail` across its live boundary, through
-abrupt client disconnects and a shutdown while attached) run the
+abrupt client disconnects and a shutdown while attached; stored
+allowlist entries loaded at start, an invalid row counted, an entry
+expired while the agent runs) run the
 built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in
