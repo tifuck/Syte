@@ -559,18 +559,16 @@ impl Store {
             });
         }
         let sql_limit = i64::try_from(limit).map_err(|_| Error::Encode)?;
+        let from = query.after.map_or(i64::MIN, ChangeSeq::to_sql);
         let tx = self.conn.unchecked_transaction()?;
         let rows = match query.acknowledged {
             None => tx
                 .prepare_cached(LIST_CHANGES)?
-                .query_map(params![after.to_sql(), sql_limit], read_listed)?
+                .query_map(params![from, sql_limit], read_listed)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
             Some(acknowledged) => tx
                 .prepare_cached(LIST_CHANGES_BY_ACK)?
-                .query_map(
-                    params![after.to_sql(), acknowledged, sql_limit],
-                    read_listed,
-                )?
+                .query_map(params![from, acknowledged, sql_limit], read_listed)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         let alerts = rows
