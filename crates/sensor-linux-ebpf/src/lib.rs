@@ -7,9 +7,11 @@
 //!
 //! - [`ExecEvent`]: the P1.1.1 spike record, kept for its VM check.
 //! - [`exec`]: the production exec record (P1.3.1).
+//! - [`lifecycle`]: the fork and exit record (P1.3.2).
 #![cfg_attr(not(test), no_std)]
 
 pub mod exec;
+pub mod lifecycle;
 
 use core::mem::{offset_of, size_of};
 

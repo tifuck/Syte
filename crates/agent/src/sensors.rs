@@ -16,8 +16,12 @@
 //! builds run the mock sensor instead (`test_hooks`).
 //!
 //! The daemon registers the embedded sensor when both namespace checks
-//! pass. Its state and `sensor.process.attached` show whether it runs.
-//! Running unprivileged or failing to load or attach logs an error and
+//! pass. Registration lists possible kinds, not coverage. Only the attach
+//! callback confirms exec startup and reports each optional hook's result.
+//! `sensor.process.attached` tracks live exec coverage; `fork.attached`
+//! and `exit.attached` under the same prefix track the other hooks.
+//! A failed fork or exit hook leaves exec running. Each failure, including
+//! running unprivileged or failing to load or attach, logs an error and
 //! raises a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
 //! clean stop raises none; builds without the object, and mock sensors,
 //! never raise it.
@@ -48,11 +52,13 @@
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use antimalware_common::{Counter, EventKind, Ident, Sensor, SensorContext, SensorError};
 use antimalware_engine::alert::AgentAlert;
-use antimalware_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor};
+use antimalware_sensor_linux::exec::{
+    ExecCounters, ExecCountersSnapshot, ExecSensor, ProcessAttachment,
+};
 
 use crate::pipeline::{CounterSource, PipelineStats};
 use crate::probe::Namespaces;
@@ -92,6 +98,7 @@ pub struct Registered {
 pub struct HealthRelay {
     stats: Mutex<Option<PipelineStats>>,
     pending: AtomicBool,
+    process_startup: OnceLock<ProcessAttachment>,
 }
 
 impl fmt::Debug for HealthRelay {
@@ -110,6 +117,30 @@ impl HealthRelay {
             stats.raise_health(AgentAlert::SensorFailed);
         }
         *slot = Some(stats);
+    }
+
+    /// The initial hook results, only after exec attached. `None` is not
+    /// readiness: the sensor may be absent, still starting or failed.
+    /// This is a startup report, not live coverage after the reader stops.
+    pub fn process_startup(&self) -> Option<&ProcessAttachment> {
+        self.process_startup.get()
+    }
+
+    fn process_attached(&self, report: ProcessAttachment) {
+        log::info!(
+            "process sensor attached: exec=true fork={} exit={}",
+            report.fork.is_ok(),
+            report.exit.is_ok()
+        );
+        for (kind, result) in [("fork", &report.fork), ("exit", &report.exit)] {
+            if let Err(e) = result {
+                log::error!("process.{kind} not attached: {e}; process.exec remains attached");
+            }
+        }
+        if report.fork.is_err() || report.exit.is_err() {
+            self.sensor_failed();
+        }
+        let _ = self.process_startup.set(report);
     }
 
     fn sensor_failed(&self) {
@@ -200,6 +231,8 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
     match ExecSensor::new(bytes.to_vec()) {
         Ok(sensor) => {
             log::info!("process sensor: exec-sensor object sha256 {digest}");
+            let relay = Arc::clone(&health);
+            let sensor = sensor.on_attach(move |report| relay.process_attached(report));
             let counters = sensor.counters();
             Registered {
                 sensors: vec![Box::new(Promised {
@@ -216,7 +249,7 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
             health.sensor_failed();
             Registered {
                 sensors: Vec::new(),
-                counters: vec![Arc::new(ProcessCounters(None))],
+                counters: vec![Arc::new(ProcessCounters(Some(Arc::default())))],
                 health,
             }
         }
@@ -281,6 +314,32 @@ impl CounterSource for ProcessCounters {
         ] {
             push(out, name, value);
         }
+        let life = counters.lifecycle();
+        for (kind, hook) in [("fork", life.fork), ("exit", life.exit)] {
+            for (name, value) in [
+                ("attached", hook.attached),
+                ("attach_failed", hook.attach_failed),
+                ("shutdown.detach_failed", hook.detach_failed),
+                ("lost.ring", hook.ring_lost),
+                ("records.threads", hook.threads),
+                ("records.malformed", hook.malformed),
+                ("records.no_key", hook.no_key),
+                ("records.accepted", hook.accepted),
+            ] {
+                push(out, &format!("{kind}.{name}"), value);
+            }
+        }
+        for (name, value) in [
+            ("records.unknown_kind", life.unknown_kind),
+            ("fork.missing_creator", life.missing_creator),
+            ("fork.parent_differs", life.parent_differs),
+            ("exit.last_thread_unknown", life.last_thread_unknown),
+            ("exit.duplicate", life.duplicate),
+            ("exit.status_unknown", life.status_unknown),
+            ("count_read_failed", life.count_read_failed),
+        ] {
+            push(out, name, value);
+        }
     }
 }
 
@@ -288,6 +347,12 @@ fn push(out: &mut Vec<Counter>, name: &str, value: u64) {
     if let Ok(name) = Ident::new(&format!("sensor.process.{name}")) {
         out.push(Counter { name, value });
     }
+}
+
+/// Register only; the placeholder object must never be loaded.
+#[cfg(test)]
+pub(crate) fn with_embedded_object(namespaces: &Namespaces) -> Registered {
+    register(Some((b"\x7fELF", "00")), namespaces)
 }
 
 #[cfg(test)]
@@ -358,6 +423,24 @@ mod tests {
     }
 
     #[test]
+    fn either_missing_lifecycle_hook_raises_health_after_exec_attaches() {
+        for (fork, exit) in [(true, true), (true, false), (false, true), (false, false)] {
+            let health = HealthRelay::default();
+            let result = |ok: bool| {
+                ok.then_some(())
+                    .ok_or_else(|| SensorError::Unavailable(Ident::new("hook").unwrap()))
+            };
+            health.process_attached(ProcessAttachment {
+                fork: result(fork),
+                exit: result(exit),
+            });
+            let report = health.process_startup().unwrap();
+            assert_eq!((report.fork.is_ok(), report.exit.is_ok()), (fork, exit));
+            assert_eq!(health.pending.load(Ordering::Acquire), !fork || !exit);
+        }
+    }
+
+    #[test]
     fn registration_alone_raises_nothing() {
         assert!(
             !register(None, &initial())
@@ -366,7 +449,7 @@ mod tests {
                 .load(Ordering::Acquire)
         );
         assert!(
-            !register(Some((b"\x7fELF", "00")), &initial())
+            !with_embedded_object(&initial())
                 .health
                 .pending
                 .load(Ordering::Acquire)
@@ -377,6 +460,7 @@ mod tests {
     fn a_build_without_the_object_registers_nothing_and_says_so() {
         let registered = register(None, &initial());
         assert!(registered.sensors.is_empty());
+        assert!(registered.health.process_startup().is_none());
         assert_eq!(registered.counters.len(), 1);
         assert_eq!(
             names(registered.counters[0].as_ref()),
@@ -387,13 +471,24 @@ mod tests {
     #[test]
     fn a_build_with_the_object_registers_the_process_sensor() {
         // Not loaded here: registration only hands the bytes over.
-        let registered = register(Some((b"\x7fELF", "00")), &initial());
+        let registered = with_embedded_object(&initial());
         assert_eq!(registered.sensors.len(), 1);
+        assert!(registered.health.process_startup().is_none());
         let sensor = &registered.sensors[0];
         assert_eq!(sensor.name().as_str(), "process");
-        assert_eq!(sensor.kinds(), [antimalware_common::EventKind::ProcessExec]);
+        assert_eq!(
+            sensor.kinds(),
+            [
+                EventKind::ProcessExec,
+                EventKind::ProcessFork,
+                EventKind::ProcessExit,
+            ]
+        );
         let counters = names(registered.counters[0].as_ref());
-        assert_eq!(counters.len(), 17);
+        assert_eq!(counters.len(), 40);
+        for gauge in ["attached", "fork.attached", "exit.attached"] {
+            assert!(counters.contains(&(format!("sensor.process.{gauge}"), 0)));
+        }
         assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
         // Not running: not attached, nothing lost yet.
         assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");
@@ -412,11 +507,12 @@ mod tests {
             (NsState::Initial, unknown()),
         ] {
             let namespaces = Namespaces { pid, time };
-            let registered = register(Some((b"\x7fELF", "00")), &namespaces);
+            let registered = with_embedded_object(&namespaces);
             assert!(registered.sensors.is_empty(), "{namespaces:?}");
+            assert!(registered.health.process_startup().is_none());
             assert_eq!(registered.counters.len(), 1);
             let counters = names(registered.counters[0].as_ref());
-            assert_eq!(counters.len(), 17, "{namespaces:?}");
+            assert_eq!(counters.len(), 40, "{namespaces:?}");
             assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
             assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
             assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");

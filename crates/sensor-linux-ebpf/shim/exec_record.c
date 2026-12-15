@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 //
-// CO-RE field reads for the production exec program (P1.3.1, ADR-0010),
+// CO-RE field reads for the production exec program (P1.3.1, ADR-0010)
+// and the fork and exit programs of the same object (P1.3.2),
 // src/exec_sensor.rs. Reads only: no maps, no helpers beyond
 // bpf_probe_read_kernel inside the read macros, and no decisions beyond
 // stopping at the first failed read. Pointers that may be NULL (the
@@ -54,6 +55,22 @@ struct am_file {
 	__u64 private_data;
 	__u32 rdev;
 	__u16 mode;
+};
+
+struct am_ids {
+	__u32 pid;
+	__u32 tgid;
+};
+
+struct am_exit_status {
+	__s32 exit_code;
+	__s32 group_exit_code;
+	__u32 signal_flags;
+};
+
+struct am_leader {
+	__s32 exit_state;
+	__s32 exit_code;
 };
 
 // The `__data_loc` word of the file name in the sched_process_exec
@@ -248,4 +265,54 @@ int am_exec_sock_family(const void *socket, __u16 *out)
 	const struct socket *s = socket;
 
 	return BPF_CORE_READ_INTO(out, s, sk, __sk_common.skc_family);
+}
+
+// A task's own pid and tgid: the fork program reads the child's, to tell a
+// new process (pid == tgid) from a new thread.
+int am_fork_ids(const void *task, struct am_ids *out)
+{
+	const struct task_struct *t = task;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&out->pid, t, pid);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(&out->tgid, t, tgid);
+}
+
+// task->signal->live: the threads of the process not yet past their
+// decrement in do_exit, so 0 at the exit tracepoint of the last thread.
+int am_exit_live(const void *task, __s32 *out)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(out, t, signal, live.counter);
+}
+
+// task->exit_code and task->signal->group_exit_code and flags: what
+// wait_task_zombie chooses the reported status from.
+int am_exit_status(const void *task, struct am_exit_status *out)
+{
+	const struct task_struct *t = task;
+	int err;
+
+	if ((err = BPF_CORE_READ_INTO(&out->exit_code, t, exit_code)) ||
+	    (err = BPF_CORE_READ_INTO(&out->group_exit_code, t, signal,
+				      group_exit_code)))
+		return err;
+	return BPF_CORE_READ_INTO(&out->signal_flags, t, signal, flags);
+}
+
+// task->group_leader->exit_state, then its exit_code. do_exit writes the
+// exit code before exit_notify makes the task a zombie, so a code read
+// after a zombie state is final.
+int am_exit_leader(const void *task, struct am_leader *out)
+{
+	const struct task_struct *t = task;
+	int err;
+
+	err = BPF_CORE_READ_INTO(&out->exit_state, t, group_leader, exit_state);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(&out->exit_code, t, group_leader, exit_code);
 }

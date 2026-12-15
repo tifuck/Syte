@@ -15,7 +15,7 @@ and outputs.
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
 configuration reload (P1.4.6), rule loader (P3.1.6), the process
-sensor (P1.3.1) when its eBPF program is embedded at build time and the
+sensor (exec, fork and exit; P1.3.1, P1.3.2) when its object is embedded and the
 namespace checks pass (below, "Process sensor"); otherwise the pipeline
 runs with no sensor and says so. `alerts.list`, `alerts.get` and
 `alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
@@ -301,17 +301,27 @@ and pass the same value here.
 The digest pins the exact object; it does not say which record layout
 the object writes. Build the object and the agent from the same commit
 (`scripts/ebpf-build.sh exec-sensor`, then the command above with that
-object's SHA-256). An object of another layout version is refused before
-it attaches, or at its first record (sensor failure, `agent:sensor-failed`).
+object's SHA-256). A wrong exec scratch size fails before attachment;
+a recognized earlier exec record stops the reader at that record.
 
-With the object, `sensor.process.attached` is 1 while the program runs;
-the sensor fails (state and error log) without BTF, without root, or
-when loading or attaching fails, and the failure (an error or a panic,
-not a clean stop) also raises the `agent:sensor-failed` health alert
-(severity high) through the usual health flags: bounded, once per start,
-stored by the `alerts` thread. Its other counters
-(`sensor.process.records.*`, `lost.*`, `shutdown.*`, `exe.*`) are
-those of `antimalware_sensor_linux::exec::ExecCounters`. All of them
-are in the `pipeline` list of `status`, about 70 counters in all with
-the queue, consumer, control, configuration, rules and alerts ones,
-under the list's limit of 128.
+Registration, `READY=1` and the object digest do not confirm coverage.
+The sensor needs root, BTF, a successful object load and the exec hook.
+It then tries fork and exit independently. `HealthRelay::process_startup`
+retains the initial results, not live coverage. Check `ctl status` under
+`sensor.process.`:
+
+- `attached` is for exec only. `fork.attached` and `exit.attached` show
+  the other live hooks. A missing program, verifier rejection or attach
+  error for one optional hook increments its `attach_failed` and leaves
+  exec running. A missing `LIFECYCLE_COUNTS` map costs both optional
+  hooks, as with the archived exec-only v2 object.
+- Each failed hook is logged separately. Partial coverage or a sensor
+  failure (error or panic, not a clean stop) raises `agent:sensor-failed`
+  through the bounded health flags, not a separate alert per hook.
+- `fork.records.accepted` and `exit.records.accepted` count events before
+  queue drops. Check each hook's `lost.ring` and the shared
+  `count_read_failed` (failed reads retain the last values). The full status
+  fixture with the embedded sensor, rule pack and alerts uses 118 of the
+  `pipeline` list's 128 slots, including 40 process counters.
+
+[Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).

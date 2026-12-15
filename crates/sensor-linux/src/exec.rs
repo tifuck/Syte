@@ -15,7 +15,10 @@
 //! container. [`enrich`] adds the exe path from `/proc` where it can prove
 //! it belongs to the record; [`sensor`] is the live reader.
 
-pub use sensor::{ExecCounters, ExecCountersSnapshot, ExecSensor};
+pub use sensor::{
+    ExecCounters, ExecCountersSnapshot, ExecSensor, HookSnapshot, LifecycleSnapshot,
+    ProcessAttachment,
+};
 
 pub mod enrich;
 pub mod sensor;

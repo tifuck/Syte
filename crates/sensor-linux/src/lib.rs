@@ -3,10 +3,12 @@
 //!
 //! What exists: [`procfs`], the startup snapshot of the processes, loaded
 //! shared libraries and open sockets that were running before the agent
-//! (P1.3.3), and [`exec`], the conversion of live exec records into
-//! `process.exec` events (P1.3.1).
+//! (P1.3.3), [`exec`], the conversion of live exec records into
+//! `process.exec` events (P1.3.1), and [`lifecycle`], the conversion of
+//! live fork and exit records (P1.3.2).
 
 pub mod exec;
 #[cfg(feature = "exec-spike")]
 pub mod exec_spike;
+pub mod lifecycle;
 pub mod procfs;

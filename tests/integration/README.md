@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; run on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -341,7 +341,7 @@ load or exec flood. Like `exec-sensor.sh` it refuses to start without
 and `/proc/<pid>/schedstat`, runs the agent on a private configuration
 in a temp directory (state, socket, empty rule directories), checks the
 embedded object's digest and waits (bounded) for
-`sensor.process.attached` 1 through `ctl status`. Inside the window the
+all three process hooks through `ctl status` (P1.3.2). Inside the window the
 script runs only `sleep`: no ctl request and no events subscriber; its
 samples use shell builtins only, so they start no process.
 
@@ -351,22 +351,21 @@ ns) and the process-wide utime plus stime of `/proc/<pid>/stat` (clock
 ticks, threads that exited included), with the tick length from the
 kernel's `AT_CLKTCK` (must equal `getconf CLK_TCK`); the thread list
 (tid and start time) at both ends; `VmRSS`, `VmHWM`, `RssAnon`,
-`RssFile`, `RssShmem` (KiB), thread count and load averages. Every
-exec in the guest is an event the agent handles, so it also prints the
-process sensor's seen count between the status reads before and after
-the window, with the rate; up to three of them are the script's own
-(ctl, `sleep`, ctl), the rest the guest's background. Checks: numeric
-counters, wall above 0 and neither CPU delta negative; the same threads
-(tid and start time) before and after; both measures agree within 3
-clock ticks (utime and stime truncated to whole ticks at both samples,
-and a running thread's schedstat up to one scheduler tick stale); CPU
+`RssFile`, `RssShmem` (KiB), thread count and load averages. The
+process sensor's seen count and rate between status reads now include
+fork and exit as well as exec, including the script's own activity.
+Checks: numeric counters, wall above 0 and neither CPU delta negative;
+the same threads (tid and start time) before and after; both measures
+agree within 3 clock ticks (utime and stime truncated to whole ticks at
+both samples, and a running thread's schedstat up to one tick stale); CPU
 under 1 % of one core by both measures and `VmRSS` under 150 MB
 (150 000 000 bytes, 146 484 KiB) (docs/PLAN.md section 8),
 `control.requests.served` grows by at most 2 and `control.subscribers`
-stays 0, `attached` still 1, malformed, no-key and ring and assembly
-losses 0. Exit status 0 all passed, 1 any failed or a failed
-precondition, 2 usage. The agent is stopped and reaped and the temp
-directory removed on every path.
+stays 0. The shared coverage and loss checks below run on both status
+reads and again after two seconds for kernel counter sampling. Exit
+status 0 all passed, 1 any failed or a failed precondition, 2 usage.
+The agent is stopped and reaped and the temp directory removed on every
+path.
 
 ```sh
 sh scripts/vm-test.sh --timeout 150 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
@@ -378,6 +377,122 @@ Not covered: cost under exec load and drops (P1.5.1), the agent under
 its systemd unit (cgroup accounting, watchdog), desktop guests with
 more background activity. One window on an idle cloud guest is one
 sample, not a budget proof.
+
+## exec-sensor-lifecycle.sh
+
+P1.3.2: use the release agent, ctl and embedded object digest (`B` and
+`SHA`) from `exec-sensor.sh` above, with all three hooks. Run on `rocky9`
+and `fedora` with the same binaries. Both the lifecycle and idle scripts
+require `--in-disposable-vm` and `systemd-detect-virt --vm`.
+
+```sh
+cargo build --release --locked -p antimalware-sensor-linux --example exec_lifecycle &&
+sh scripts/vm-test.sh --check --timeout 120 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    "$B/examples/exec_lifecycle" \
+    tests/integration/exec-sensor-lifecycle.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-lifecycle.sh --in-disposable-vm "$SHA"
+```
+
+The private audit agent must report the expected digest. One unfiltered
+`events tail --json` subscription must receive a marked canary. The
+std-only helper joins one worker, runs a marked `/bin/true`, reads the
+child's start ticks **before** reaping it and reports the worker tid,
+child pid, ticks and wait code. It waits up to 30 s for release. On that
+same stream the harness requires, in order:
+
+1. Fork and marked exec of the helper, then fork, marked exec and exit
+   of the child (wait code 0). Both fork creators, children, exec
+   subjects and parents must match full `/proc` keys. No worker fork
+   or death and no helper death while the helper is still alive.
+2. After release, exactly one helper exit matching the shell's wait
+   code (37), then another marked exec as a drain barrier. Stream stderr
+   must be empty. The guest-wide deltas must show at least two accepted
+   forks and exits and one filtered thread creation and exit. Counts
+   alone cannot attribute these to the helper. Kernel counters are sampled
+   once per second.
+
+Both harnesses check all three attachment gauges and require no reported
+attach errors, malformed, unknown, missing-key or undecidable last-thread
+records, assembly or ring loss, counter read failures, process drops,
+queue refusals or evictions, or stream loss. These are live checks, not a
+measurement of shutdown losses or kernel-skipped hook invocations.
+`sh tests/integration/exec-sensor-lib-test.sh` exercises the trace and
+counter comparisons without a guest, including wrong order, pid reuse,
+worker events, early or duplicate exits and stale thread counts.
+
+## exec-sensor-partial.sh
+
+P1.3.2: build a separate test agent with the **current reader** and the
+archived exec-only v2 object from the P1.3.1 results above. Its exec
+layout matches, unlike the v1 object in `exec-sensor-mismatch.sh`. Do not
+ship this build. Use the normal current release ctl (`B` above), a
+separate target directory and the pinned object digest:
+
+```sh
+PARTIAL_SHA=d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540
+ANTIMALWARE_EXEC_SENSOR_OBJECT="${V2_OBJ:?path to archived exec-only object}" \
+ANTIMALWARE_EXEC_SENSOR_SHA256="$PARTIAL_SHA" \
+CARGO_TARGET_DIR="${PARTIAL_DIR:?separate target directory}" \
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor &&
+cp "$PARTIAL_DIR/release/antimalware-agent" "$PARTIAL_DIR/antimalware-agent-partial" &&
+sh scripts/vm-test.sh --check --timeout 120 rocky9 "$PARTIAL_DIR/antimalware-agent-partial" \
+    "$B/antimalware-ctl" tests/integration/exec-sensor-partial.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-partial.sh --in-disposable-vm "$PARTIAL_SHA"
+```
+
+The disposable guest must report the pinned digest and the missing
+`LIFECYCLE_COUNTS` map for both hooks. The private audit agent must store
+`agent:sensor-failed` (`ctl alerts list --json`). After `ctl status` shows
+one subscriber, the exec stream must deliver a marked `/bin/true` with
+the child's subject pid, the script's key as parent and the expected argv.
+Before and after, `sensor.process.built_in` and `sensor.process.attached`
+must be 1; fork and exit must each show `attached` 0 and `attach_failed` 1.
+This checks both hooks missing together, not a verifier rejection or an
+isolated hook failure. Single-hook failures have reader unit coverage.
+
+### Process lifecycle and exec regression results (2026-12-15)
+
+P1.3.2: same release agent and ctl from 5981057 on both distributions.
+The guests verified the artifact manifests and hashed the embedded
+objects. SHA-256:
+
+- Agent `145cc0301e8b4659dbc81610aac90ee57c9e3fdf6547fe57fcf1a55b08b568d4`,
+  object `c5a94fde1e8314da5cc2f5988d0f3af5b8ffb31f464c017bd7f3b534f090a23b`.
+- Partial agent `086eb6726972c571a12ccd05c643a6c58bdb61109903a2c29f17aae0823cd625`,
+  exec-only object `d1ab906d…6540` (`PARTIAL_SHA` above).
+- ctl `7506f23dc66d910f9d471c5f32470e0019f95fa199c2cea164d4d9466fe44068`,
+  `exec_context` `e420c59793c777b4c1f62d8b811e12183355c322d4bc4cac4ad5777e5ba3f480`,
+  `exec_lifecycle` `deb576f57f31cbb416855e518fb7d6c43df5072401d223c4f0f1567b437eaea1`.
+
+Three x86_64 KVM guests (2 vCPUs, `--check --pin`, signed checksums
+verified); every script and runner exited 0. One 30 s idle sample per
+image after settling, CPU by live-thread schedstat as a share of one
+core, `VmRSS` after the window:
+
+- Fedora 45, `7.2.11-300.fc45`, image
+  `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0`:
+  exec and context at 5981057 (22 s); idle, lifecycle and partial at
+  55180ac (61 s). Idle 6.728 ms (0.0224 %), 1 process tick, 22332 KiB.
+- Rocky 9.9, `5.14.0-741.22.1.el9_9`, image
+  `4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e`:
+  all five at 55180ac (67 s). Idle 7.160 ms (0.0239 %), 0 process
+  ticks, 21180 KiB. The loader warned that weak version `GLIBC_2.39`
+  was missing for `exec_lifecycle`; the helper ran and returned 37.
+
+Both: all three hooks attached with the normal agent. Exec had 0 GAPs;
+non-root, Unix socket and `/dev/fd/3` context checks passed. The ordered
+stream matched the helper and short-lived child keys and wait codes
+(37 and 0), with no worker event or early helper death. Both filtered
+thread counts rose by one guest-wide. With the partial agent both hooks
+reported missing `LIFECYCLE_COUNTS`, health was stored and the marked
+exec arrived. No isolated hook failure, verifier rejection or v1 mismatch
+was exercised in these runs.
+
+Idle activity grew for all three kinds across both sampling intervals.
+No loss showed in the idle or lifecycle samples. Process ticks are 10 ms;
+zero ticks does not mean zero CPU. These are short whole-agent idle
+samples, not incremental hook costs, stress or drop tests (P1.5.1).
+The trace did not test racing final exits or a non-leader dying last.
 
 ## exec-sensor-context.sh
 

@@ -2,7 +2,7 @@
 
 Kernel-side eBPF programs written with `aya-ebpf` (no_std), with small C shims for CO-RE kernel-struct reads (ADR-0010). Tracepoints first, kprobes or fentry only where needed. License `MIT OR GPL-2.0-only` (LICENSE-MIT and LICENSE-GPL-2.0 in this directory); programs declare `Dual MIT/GPL` (ADR-0009).
 
-What exists (P1.1.1 spike):
+What exists:
 
 - `src/lib.rs`: `ExecEvent`, the ring buffer record layout, and its
   decoder for the host. No dependencies; host unit tests.
@@ -22,10 +22,24 @@ What exists (P1.1.1 spike):
   program could not assemble them. The file name's `__data_loc` word is
   read through the tracepoint record's BTF type
   (`trace_event_raw_sched_process_exec`), so its offset is relocated, not
-  assumed. Never reads the environment. Not yet loaded.
+  assumed. Never reads the environment.
+- `src/lifecycle.rs` (P1.3.2): the fork and exit record
+  layout (`LifecycleRecord`, 88 bytes, first word `LIFECYCLE_ABI`), the
+  `LIFECYCLE_COUNTS` indexes (`counts`) and its decoder, with host unit
+  tests.
+- `src/exec_sensor.rs` also holds the P1.3.2 programs
+  `sched_process_fork` (raw tracepoint) and `sched_process_exit`
+  (tracepoint `sched/sched_process_exit`): one `LifecycleRecord` each to
+  the shared `EXEC_RECORDS` ring. `LIFECYCLE_COUNTS` tracks known thread
+  creations and non-final exits filtered before output, and records the
+  ring refused per program. The same object passed verification and
+  attached all three programs on Rocky 9.9 and Fedora 45.
+  [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
-  range, session, terminal, descriptor table, open file, socket family).
+  range, session, terminal, descriptor table, open file, socket family),
+  plus the fork and exit reads (`am_fork_ids`, `am_exit_live`,
+  `am_exit_status`, `am_exit_leader`).
 - `shim/exec_task.c`: the CO-RE C shim. Reads
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.
@@ -40,14 +54,22 @@ stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.
 exec-sensor`); for each it generates `vmlinux.h` from kernel BTF, compiles
 its shim to LLVM bitcode, links it into the Rust program with
 `bpf-linker --btf`, writes `llvm-objdump -dr` output and fails when the
-object lacks a CO-RE record for any of the four field accesses of the shim
-(`group_leader`, `start_boottime`, `real_parent`, `tgid`) or contains a local
-build path (debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
+object lacks a required CO-RE record or contains a local build path
+(debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
 the repository; the default is the per-worktree directory of AGENTS.md
-section 10; it is resolved (`.`, `..`, symlinks) before anything is
-created. The relocation check looks only at `sched_process_exec` in the
-`tracepoint` section; `sh scripts/ebpf-build.sh --check-listing <listing>`
-runs it alone on a saved `llvm-objdump -dr` listing. It loads nothing.
+section 10; it is resolved (`.`, `..`, symlinks) before anything is created.
+
+Check a saved listing without building or loading anything:
+
+- `sh scripts/ebpf-build.sh --check-listing <listing>`: spike reads
+  (`group_leader`, `start_boottime`, `real_parent`, `tgid`) in
+  `sched_process_exec` in section `tracepoint`.
+- `sh scripts/ebpf-build.sh --check-sensor-listing <listing>`:
+  `SENSOR_FIELDS` in `sched_process_exec`, `FORK_FIELDS` in
+  `sched_process_fork` and `EXIT_FIELDS` in `sched_process_exit`. Each
+  read must appear in its own program and section. The check requires
+  inlined reads: an out-of-line shim alone does not prove who calls it.
+  `sh scripts/tests/ebpf-build-test.sh` tests that boundary.
 
 Build requirements (none at runtime):
 
@@ -74,7 +96,7 @@ Build requirements (none at runtime):
 
 Method: [aya book, Rust with C shims](https://aya-rs.dev/book/aya/co-re/rust-with-c-shims).
 
-In the linked object the shim is inlined into `sched_process_exec` (no
+In the linked `exec-spike` object the shim is inlined into `sched_process_exec` (no
 `am_read_exec_task` symbol; the CO-RE records sit in that program). The
 only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 `bcmp` that bpf-linker exports, with global BTF linkage;

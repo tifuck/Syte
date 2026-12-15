@@ -19,10 +19,10 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 | inotify | file changes without attribution | last-resort fallback (v1, P6.7.7) |
 | nftables (netlink) | packet filtering | response, not a sensor |
 
-At startup a **capability probe** (P1.4.3) checks kernel version, BTF, ring
+The planned **capability probe** (P1.4.3) will check kernel version, BTF, ring
 buffer, BPF LSM presence, fanotify permission support, `FAN_MARK_IGNORE`,
 `FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2 and systemd, and
-picks backends. `ctl status` shows the chosen backends and any coverage gaps.
+pick backends. `ctl status` will show the chosen backends and any coverage gaps.
 Kernels below the support floor (ADR-0011) run with the sensors they support until
 the degraded backends land in v1 (P6.7.7).
 
@@ -36,8 +36,8 @@ the degraded backends land in v1 (P6.7.7).
   or pipes (reverse-shell signal), whether the exe is a memfd or deleted file,
   relevant environment flags (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH`
   anomalies when available).
-- Startup: walk `/proc` to seed the tree with processes, loaded shared
-  libraries (`/proc/<pid>/maps`) and open sockets started before us
+- Planned startup (P1.3.4): walk `/proc` to seed the tree with existing
+  processes, loaded shared libraries (`/proc/<pid>/maps`) and open sockets
   (startup snapshot below).
 - Credential changes (`commit_creds`), capability changes, `setuid` family.
 - `ptrace`, `process_vm_writev`, `memfd_create`, `execveat` on a memfd,
@@ -216,10 +216,12 @@ check stay as they are.
   content), so `sensor.process.attached` returns to 0 and
   `agent:sensor-failed` is raised; garbage records stay counted as
   malformed and do not stop it.
-- **Shutdown.** The program is detached first, then the ring is drained
-  (at most 32768 records) and every record emitted. A failed detach or a
-  drain that hits the bound leaves a backlog that cannot be counted, and
-  `backlog_unknown` says so.
+- **Shutdown.** Clear the live gauges, attempt every detach, flush pending
+  events, then drain at most 65536 ring records, rejects included. An
+  earlier exec layout stops decoding immediately, even during shutdown:
+  keep the valid prefix, never read the tail. That mismatch, a failed
+  detach or reaching the drain bound increments `shutdown.backlog_unknown`.
+  Sample kernel losses even on these paths.
 - **Enrichment (`exec/enrich.rs`).** Only the exe path, from
   `/proc/<pid>/exe`, kept only when `stat` read first and last shows the
   key's start time and the file behind `exe` has the record's device and
@@ -270,7 +272,7 @@ check stay as they are.
   layout version 2 gave 35:3573, equal to `stat`, with the exe path.
   Rocky 9 (xfs): equal to `stat` with both versions.
 - **Registration (`crates/agent/src/sensors.rs`).** The agent embeds the
-  exec program at build time (`ANTIMALWARE_EXEC_SENSOR_OBJECT` and
+  `exec-sensor` object at build time (`ANTIMALWARE_EXEC_SENSOR_OBJECT` and
   `ANTIMALWARE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
   a non-eBPF file) and never reads one from a path at runtime. A build
   without it registers no process sensor, logs that `process.exec` is not
@@ -279,10 +281,10 @@ check stay as they are.
   sensor. It still starts, raises `agent:sensor-failed` and
   reports `sensor.process.built_in` 1 and `sensor.process.attached` 0.
   When both checks pass, the sensor runs on its own thread. Missing BTF,
-  insufficient privileges or a load or attach error leaves its kinds
-  uncovered, logs the reason and keeps `sensor.process.attached` at 0.
-  A ring buffer that
-  can no longer be waited on (a `poll` error, hang-up or invalid
+  insufficient privileges, object-wide load failure or failure of the
+  required exec hook leaves all three kinds uncovered. Fork and exit
+  failures after exec attaches are handled separately (below).
+  A ring buffer that can no longer be waited on (a `poll` error, hang-up or invalid
   descriptor) ends the run as a failure after the usual shutdown. Its
   counters follow the pipeline's in `status` (`sensor.process.*`).
 - **VM evidence (Rocky 9 and current Fedora).** Done 2026-12-15 with
@@ -377,15 +379,146 @@ check stay as they are.
   absent and counted. The exe file id is `st_dev:st_ino` (exe identity above), or absent
   where the volume is not proven (overlayfs, modular btrfs; P2.1.1).
 
+### Fork and exit records (P1.3.2)
+
+The same `exec-sensor` object (`c5a94fde…a23b`) loaded and attached all
+three programs on Rocky 9.9 and Fedora 45. Both delivered ordered events
+through `ctl`, including a short-lived child and no spurious death on a
+worker exit. See [guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15)
+and [kernel semantics](../research/2026-12-15-linux-process-lifecycle.md).
+The linked listing shows 69 CO-RE records in exec, 10 in fork and 11 in
+exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
+
+- **Hooks.** `sched_process_fork` as a raw tracepoint (its
+  [arguments](https://github.com/torvalds/linux/blob/master/include/trace/events/sched.h)
+  are the parent and child `task_struct`; the classic
+  tracepoint record holds only pids and names, so the child's tgid and
+  start would be unreadable) and `sched/sched_process_exit` as a classic
+  tracepoint, read through `bpf_get_current_task` (the exiting task is
+  current), so the program does not depend on the tracepoint's
+  arguments, which gained `group_dead` in recent mainline. Both in the
+  `exec-sensor` object (sections `raw_tp/sched_process_fork` and
+  `tracepoint/sched/sched_process_exit`), CO-RE reads in its shim
+  (`am_fork_*`, `am_exit_*`, and the exec shim's start and parent
+  reads), read-only, audit-only. `scripts/ebpf-build.sh` checks each
+  program's CO-RE records apart from the exec program's.
+  The fork tracepoint fires in `kernel_clone` before the child is first
+  woken ("Do this prior waking up the new thread",
+  [kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)),
+  so a successful fork record precedes the child's first exec or exit.
+- **One ring, one order.** Fork and exit records go to the exec
+  program's ring (`EXEC_RECORDS`), so the reader gets fork, exec and exit
+  in the order the kernel reserved them: a fork before the child's exec,
+  an exec before its exit. This is not timestamp order across CPUs.
+  Mixed batches retain that order through exec enrichment. Trade-off:
+  the three kinds share one 4 MiB ring, so a fork flood can make the ring
+  refuse exec records; each kind gets its own drop counter
+  (`LIFECYCLE_COUNTS`, beside the unchanged `EXEC_RECORD_DROPS`; indexes in
+  `lifecycle::counts`: fork and exit records the ring refused, thread
+  creations and non-final thread exits filtered). Each program writes only
+  its own indexes and shares no state with the others beyond the ring, so
+  a fork or exit program that fails to verify or attach need not stop
+  exec. Lifecycle records are built on the stack
+  (88 bytes) and copied with `bpf_ringbuf_output`, so the ring slot is
+  reserved only once the record is complete.
+- **Record.** One fixed 88-byte record for both kinds, first word
+  `LIFECYCLE_ABI` (family 1 in the high 16 bits, version 1), a value no
+  exec layout version uses, so the reader tells the layouts apart by that
+  word; the exec layout and `EXEC_ABI` 2 stay unchanged. A bit per value
+  read, unread values and the other kind's fields 0, padding 0, `live`
+  never negative; anything else is refused as malformed.
+- **Keys.** Fork: the child's key is `child->tgid` plus
+  `child->group_leader->start_boottime` cut to ticks; the creator's is
+  the current tgid plus its group leader's start; the child's
+  `real_parent` key is kept apart, since after `CLONE_PARENT` it is the
+  creator's own parent. A creator or parent that started after the child
+  is dropped, as for exec. Exit: the current tgid plus its group leader's
+  start. No pid is ever looked up in `/proc`.
+- **Threads.** A fork whose child has `pid != tgid` created a thread; an
+  exit is a process death only when `signal->live`, read after this
+  thread's decrement (`atomic_dec_and_test` before the tracepoint,
+  [kernel/exit.c](https://github.com/torvalds/linux/blob/master/kernel/exit.c)),
+  is 0. The programs filter the others before the ring and count them
+  (`FORK_THREAD`, `EXIT_THREAD`); a record whose thread status could not
+  be read is sent and left to the reader. The conversion refuses thread
+  records too (`ThreadCreated`, `ThreadExited`). A leader
+  that exits first (`pthread_exit` in `main`) is not a death. An unread
+  `live` gives no death (`LastThreadUnknown`, counted), never an assumed
+  one.
+- **Racing last threads.** Two threads that exit together can both read
+  `live` 0, so one death can give two records (common after
+  `exit_group`). `RecentExits` keeps the last 4096 distinct deaths by
+  tgid and raw (nanosecond) start across batches and shutdown. A new raw
+  start is distinct even within the same 10 ms tick. The reader accepts
+  the first death before queue admission: a duplicate cannot repair a
+  missing status or a dropped event. A duplicate after eviction can pass.
+- **Exit status.** For ordinary parent reaping (`wait_task_zombie`): the
+  group exit code when `signal->flags` has `SIGNAL_GROUP_EXIT` (0x4 in
+  v5.14 and mainline,
+  [sched/signal.h](https://github.com/torvalds/linux/blob/master/include/linux/sched/signal.h)),
+  else the leader's exit code when the last thread is the leader. When the
+  last thread is not the leader and there was no group exit (plain
+  thread exits on kernels before `synchronize_group_exit`), the leader
+  may not have written its code yet. The exit program reads the leader's
+  `exit_state` and then its `exit_code`. It records the latter only for
+  `EXIT_ZOMBIE` (0x20,
+  [sched.h](https://github.com/torvalds/linux/blob/master/include/linux/sched.h))
+  as `leader_exit_code` with `LEADER_STATUS`. `do_exit` writes
+  the code before `exit_notify` makes the task a zombie, and a leader with
+  threads left stays a zombie until they are gone
+  ([v5.14 kernel/exit.c](https://github.com/torvalds/linux/blob/v5.14/kernel/exit.c)),
+  so that code is the one `wait` reports. Otherwise the status is left
+  absent (`StatusSource::Unknown`). The two reads are not an atomic
+  snapshot; ordering on arm64 remains unverified. A non-termination word
+  gives no status. The core-dump bit is dropped (`Exit` has no field).
+- **Events.** `process.fork`: `proc` the creator (absent when its key is
+  not known; the event is kept), payload the child's key. `process.exit`:
+  `proc` the process, payload `code` or `signal`, each absent when not
+  known. Both stamped on `CLOCK_BOOTTIME` like exec. Neither carries a
+  snapshot. The child's `real_parent` is used to count differences from
+  the creator, not sent as a second parent or substituted for the creator
+  (RULES.md 6.2).
+- **Coverage.** Registration lists possible kinds, not live hooks. After
+  exec attaches, `ExecSensor` tries fork and exit independently. A missing
+  program, verifier rejection or attach failure costs that hook. A missing
+  `LIFECYCLE_COUNTS` map costs both; the compatible exec-only v2 object
+  still delivers exec. `on_attach` reports both results once. The agent
+  retains them in `HealthRelay::process_startup`, logs each failure and
+  raises `agent:sensor-failed` on partial coverage. Live gauges under
+  `sensor.process.` are `attached` (exec only), `fork.attached` and
+  `exit.attached`; `fork.attach_failed` and `exit.attach_failed` count
+  failed attempts. The VM check covered the missing map; unit tests
+  simulate single-hook failures.
+- **Accounting.** The reader dispatches on the first word's family, not
+  record size. `seen` includes rejects. Fork and exit each count malformed
+  records, missing keys, filtered threads, ring losses and events accepted
+  before queue drops. Separate counters cover unknown kinds, missing
+  creators, differing parents, unknown last-thread state, duplicate deaths
+  and unknown status. Failed kernel counter reads keep the last values
+  and increment `sensor.process.count_read_failed`.
+- **Limits.** Kernel threads are reported like other processes. aya
+  0.16 applies the CO-RE relocations of every program in the object at
+  `Ebpf::load`, before any program is chosen
+  ([aya/src/bpf.rs](https://github.com/aya-rs/aya/blob/aya-v0.16.0/aya/src/bpf.rs)).
+  A field missing from the kernel's BTF only poisons the instruction
+  ([relocation.rs](https://github.com/aya-rs/aya/blob/aya-v0.16.0/aya-obj/src/btf/relocation.rs)),
+  so that program alone fails its verifier, but a relocation aya cannot
+  apply at all fails the whole object, exec included. Every field the
+  lifecycle programs read exists in v5.14 and mainline.
+  Processes created by `create_io_thread` (io_uring workers) are threads
+  and never hit the fork tracepoint. Kernel-skipped program runs are
+  unmeasured, as for exec.
+
+### Startup snapshot (P1.3.3)
 
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
 returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`
 per process and socket, and counters. It starts no threads, emits no events
-and caches nothing; the pipeline (P1.4.2) and the tree (P1.3.4) call it.
+and caches nothing. The agent does not call it yet (P1.3.4).
 Parsers are pure functions over bytes, reusable by the degraded mode
 (P6.7.7) and the fuzz targets (P6.3.1). Every read has a limit
-(`procfs/limits.rs`); `/proc` content is hostile, so nothing can make the
-walk panic or allocate without bound.
+(`procfs/limits.rs`); bounding peak memory for the entire snapshot is
+part of the planned integration.
 
 - **Per process.** `stat` (key, name, parent pid, session, tty, kernel
   thread flag, zombie), `status` (the eight POSIX ids, capability sets),
@@ -516,8 +649,9 @@ walk panic or allocate without bound.
 - **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
   `fd` give `EACCES`; the record keeps what was readable and the
   `files_denied` and `stdio_denied` counters show the gap.
-- **Use.** Start the live sensors before the walk, then apply each record
-  only for keys no live event has described yet: live data wins.
+- **Planned use.** Require initial namespaces and confirmed process sensor
+  attachment before the walk. Apply records only for keys no live event
+  has described yet; a stale snapshot must not resurrect an exited key.
 
 ## File sensor
 

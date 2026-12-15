@@ -78,8 +78,111 @@ ok not argv_starts "$cut" /bin/true mark-2
 label="cut flag present"
 ok eq "$(payload_of "$cut" | grep -c '"truncated":true}$')" 1
 
+line process.exec 800 8000 400 9000 '' '"argv":["/bin/true","mark"]' >>"$f"
+line process.exec 800 8100 400 4000 '' '"argv":["/bin/true","other"]' >>"$f"
+label="reused pid: marker and parent start on different events"
+ok not marked_exec "$f" 800 400 4000 mark
+label="reused pid: marker and parent key on the same later event"
+ok marked_exec "$f" 800 400 4000 other
+
 label="exe verdicts: equal, absent, wrong"
 ok eq "$(exe_verdict /usr/bin/sleep /usr/bin/sleep) $(exe_verdict '' /usr/bin/sleep) $(exe_verdict /usr/bin/dash /usr/bin/sleep)" "PASS GAP FAIL"
+
+# Shell 100 launches helper 200, which joins thread 201, then runs 300.
+# The guest checks the same trace before and after releasing the helper.
+script=$(key_text 100 1000)
+helper=$(key_text 200 2000)
+child=$(key_text 300 3000)
+trace() { lifecycle_trace "$f" mark "$script" "$helper" 201 "$child" 0 "$@"; }
+final() { trace 37 400; }
+# Fork and exit have only keys, no snapshots.
+fork() { printf '{"body":{"kind":"process.fork","proc":{"key":%s},"payload":{"child":%s}}}\n' "$1" "$2"; }
+death() { printf '{"body":{"kind":"process.exit","proc":{"key":%s},"payload":{"code":%s}}}\n' "$1" "$2"; }
+{
+	fork "$script" "$helper"
+	line process.exec 200 2000 100 1000 '' '"argv":["./exec_lifecycle","mark","release"]'
+	# Unrelated exec: worker tid only as a parent and child pid in argv.
+	line process.exec 600 6000 201 2000 '' '"argv":["x","300"]'
+	fork "$helper" "$child"
+	line process.exec 300 3000 200 2000 '' '"argv":["/bin/true","mark"]'
+	death "$child" 0
+} >"$f"
+label="ordered child trace with helper alive"
+ok trace
+label="missing helper exit and drain"
+ok not final
+death "$helper" 37 >>"$f"
+label="early helper death"
+ok not trace
+line process.exec 400 4000 100 1000 '' '"argv":["/bin/true","mark-drain"]' >>"$f"
+label="complete trace, one helper death then drain"
+ok final
+cp "$f" "$dir/good"
+reject() {
+	label=$1
+	sed "$2" "$dir/good" >"$f"
+	ok not final
+}
+reject 'reused creator pid in fork' '4s/2000/9000/'
+reject 'reused child pid in fork' '4s/3000/9000/'
+reject 'reused child pid in exit' '6s/3000/9000/'
+reject 'wrong parent key in exec' '5s/2000/9000/'
+reject 'child exec before fork' '4h;4d;5G'
+reject 'child exit before exec' '5h;5d;6G'
+reject 'wrong child marker' '5s/mark/other/'
+reject 'wrong child code' '6s/"code":0/"code":9/'
+reject 'wrong helper code' '7s/37/0/'
+reject 'duplicate helper death' '7p'
+reject 'drain before helper death' '7h;7d;8G'
+reject 'wrong drain marker' '8s/drain/canary/'
+worker=$(key_text 201 2000)
+for event in "$(fork "$helper" "$worker")" "$(death "$worker" 0)"; do
+	label="worker lifecycle event"
+	printf '%s\n' "$event" >"$f"
+	cat "$dir/good" >>"$f"
+	ok not final
+done
+
+counts() {
+	printf 'sensor.process.fork.records.accepted %s\nsensor.process.exit.records.accepted %s\n' "$1" "$2"
+	printf 'sensor.process.fork.records.threads %s\nsensor.process.exit.records.threads %s\n' "$3" "$4"
+}
+counts 9 9 3 3 >"$dir/before"
+counts 11 11 4 4 >"$dir/after"
+label="accepted and thread deltas from nonzero baseline"
+ok lifecycle_deltas "$dir/before" "$dir/after"
+counts 11 11 4 3 >"$dir/after"
+label="stale thread count"
+ok not lifecycle_deltas "$dir/before" "$dir/after"
+counts 10 11 4 4 >"$dir/after"
+label="insufficient accepted forks"
+ok not lifecycle_deltas "$dir/before" "$dir/after"
+
+{
+	echo 'process 9 0 9 0'
+	for p in sensor.process sensor.process.fork sensor.process.exit; do
+		echo "$p.attached 1"
+		for name in records.malformed records.no_key lost.ring shutdown.detach_failed; do
+			echo "$p.$name 0"
+		done
+	done
+	for name in fork.attach_failed exit.attach_failed lost.assembly records.unknown_kind \
+		exit.last_thread_unknown count_read_failed shutdown.backlog_unknown; do
+		echo "sensor.process.$name 0"
+	done
+	for name in queue.refused queue.evicted control.events.lost control.subscribers.too_slow; do
+		echo "$name 0"
+	done
+} >"$dir/status"
+label="all hooks attached without losses"
+ok process_status "$dir/status"
+clean_status() { process_status "$f" >/dev/null; }
+for change in '/fork.attached/d' '/exit.attached/s/1$/0/' '/exit.lost.ring/s/0$/1/' \
+	'/count_read_failed/s/0$/1/' '/^process /s/0$/1/' '/control.events.lost/s/0$/1/'; do
+	label="bad process status: $change"
+	sed "$change" "$dir/status" >"$f"
+	ok not clean_status
+done
 
 # Child bookkeeping, with benign sleep children only.
 CHILDREN=

@@ -1,6 +1,7 @@
-//! The live exec sensor (P1.3.1): loads the production exec program,
-//! reads its ring buffer and emits `process.exec` events through the
-//! pipeline's [`SensorContext`].
+//! The live process sensor: reads exec, fork and exit in reservation order
+//! from one ring and emits through the pipeline's [`SensorContext`]. The
+//! exec program is required; fork and exit are attempted independently.
+//! [`ExecSensor::on_attach`] reports the actual coverage without polling.
 //!
 //! - **Trusted object.** The caller hands over the object's bytes; this
 //!   module never opens a path. The daemon takes them from a root-owned
@@ -19,10 +20,11 @@
 //!   pending enrichment, and a full batch is not enriched at all, so
 //!   overload costs no `/proc` reads ([`ExecCountersSnapshot::busy`]).
 //!   The kernel facts always stay, and no event waits for another record.
-//! - **Shutdown.** The program is detached first, so no record is added,
+//! - **Shutdown.** All attached programs are detached first,
 //!   then what the ring holds is drained (at most [`SHUTDOWN_MAX`]) and
 //!   emitted. A failed detach or a full shutdown drain leaves a backlog
-//!   that cannot be counted; [`ExecCountersSnapshot`] says so.
+//!   that cannot be counted; [`ExecCountersSnapshot`] says so. An exec ABI
+//!   mismatch also leaves an unknown backlog: only earlier records emit.
 //! - **Failure.** A ring buffer that cannot be waited on again (an error,
 //!   hang-up or invalid descriptor from `poll`, or `poll` itself failing
 //!   other than by interruption) ends the run after the usual shutdown,
@@ -35,6 +37,10 @@
 //!   (`assembly_lost`), read from the program's per-CPU counter about once
 //!   a second and at stop. Kernel losses never reach `seen`.
 
+mod records;
+
+pub use records::{HookSnapshot, LifecycleSnapshot};
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,15 +51,18 @@ use antimalware_common::{
     WallTime,
 };
 use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
+use antimalware_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, counts, first_word};
 use aya::Ebpf;
 use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
-use aya::programs::TracePoint;
+use aya::programs::raw_trace_point::RawTracePointLinkId;
 use aya::programs::trace_point::TracePointLinkId;
+use aya::programs::{RawTracePoint, TracePoint};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::{ClockId, Timespec, clock_gettime};
 
 use super::enrich::{Enrichment, Skipped, enrich};
 use super::{ExecFacts, Rejected, convert, wall_ns};
+use crate::lifecycle::{LifecycleFacts, RecentExits};
 
 /// Most records drained in one pass.
 pub const BATCH: usize = 256;
@@ -61,14 +70,17 @@ pub const BATCH: usize = 256;
 /// Longest wait on the ring buffer: the bound on noticing a stop request.
 pub const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// Most records drained after the program is detached at shutdown: more
-/// than the 4 MiB ring holds of the smallest records.
-pub const SHUTDOWN_MAX: usize = 32_768;
+/// More than the 4 MiB ring holds even of 88-byte lifecycle records.
+/// Rejected records count against both drain bounds too.
+pub const SHUTDOWN_MAX: usize = 65_536;
 
 /// How often the program's drop counters are read.
 const DROPS_EVERY: Duration = Duration::from_secs(1);
 
-const PROGRAM: &str = "sched_process_exec";
+const EXEC: &str = "sched_process_exec";
+const FORK: &str = "sched_process_fork";
+const EXIT: &str = "sched_process_exit";
+const COUNTS: &str = "LIFECYCLE_COUNTS";
 const RECORDS: &str = "EXEC_RECORDS";
 const DROPS: &str = "EXEC_RECORD_DROPS";
 const SCRATCH: &str = "EXEC_SCRATCH";
@@ -89,6 +101,7 @@ pub struct ExecCounters {
     backlog_unknown: AtomicU64,
     attached: AtomicU64,
     exe_id_unverified: AtomicU64,
+    lifecycle: records::LifecycleCounters,
 }
 
 /// A copy of [`ExecCounters`].
@@ -122,13 +135,13 @@ pub struct ExecCountersSnapshot {
     /// (backlog) or the sensor was stopping, so a later exec of the same
     /// key could not be ruled out; no `/proc` read was spent.
     pub busy: u64,
-    /// Shutdowns where the program could not be detached.
+    /// Shutdowns where the exec program could not be detached.
     pub detach_failed: u64,
-    /// Shutdowns that left records in the ring uncounted (detach failed,
-    /// or the shutdown drain reached [`SHUTDOWN_MAX`]).
+    /// Shutdowns with an unknown backlog (detach failed, incompatible
+    /// layout, or the shutdown drain reached [`SHUTDOWN_MAX`]).
     pub backlog_unknown: u64,
-    /// 1 while the program is loaded and attached, else 0: the sensor is
-    /// producing records only then.
+    /// 1 while exec is attached and the reader is running. For fork and
+    /// exit, see [`ExecCounters::lifecycle`].
     pub attached: u64,
     /// Events whose exe inode was read but whose `stat(2)` device could
     /// not be proven, so they carry no `exe_id` (and so no exe path).
@@ -163,7 +176,7 @@ impl ExecCounters {
             busy: get(busy),
             detach_failed: get(&self.detach_failed),
             backlog_unknown: get(&self.backlog_unknown),
-            attached: get(&self.attached),
+            attached: self.attached.load(Ordering::Acquire),
             exe_id_unverified: get(&self.exe_id_unverified),
         }
     }
@@ -192,27 +205,47 @@ impl ExecCounters {
     }
 }
 
-/// The kernel side as the reader sees it: the ring buffer and the program
-/// in production, a script in tests.
+/// Outcome of both independent attempts, reported only after exec attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessAttachment {
+    /// Raw fork tracepoint, or why it could not be used.
+    pub fork: Result<(), SensorError>,
+    /// Exit tracepoint, or why it could not be used.
+    pub exit: Result<(), SensorError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    Exec,
+    Fork,
+    Exit,
+}
+
+/// The kernel side as the reader sees it: one ring, independent hooks.
 trait Source {
+    fn attach(&mut self, hook: Hook) -> Result<(), SensorError>;
     /// Copies the next record into `out`; `false` when the ring is empty.
     fn next(&mut self, out: &mut Vec<u8>) -> bool;
     /// Waits until a record may be ready, or `timeout` passed. An error
     /// means the ring cannot be waited on again (a bad or hung-up
     /// descriptor, a failing `poll`); an interrupted wait is no error.
     fn wait(&mut self, timeout: Duration) -> Result<(), String>;
-    /// Stops the program adding records; `false` when that failed.
-    fn detach(&mut self) -> bool;
-    /// The program's drop counters: ring refused, not assembled.
+    /// Detaches one program; a missing link is already detached.
+    fn detach(&mut self, hook: Hook) -> bool;
+    /// Exec drop counters: ring refused, not assembled.
     fn drops(&self) -> Option<[u64; 2]>;
+    fn store_lifecycle_counts(&self, counters: &records::LifecycleCounters);
 }
 
-/// The loaded program, its attachment and its maps.
+/// Aya owns the links until explicitly detached or the object is dropped.
 struct Kernel {
     ebpf: Ebpf,
-    link: Option<TracePointLinkId>,
+    exec: Option<TracePointLinkId>,
+    fork: Option<RawTracePointLinkId>,
+    exit: Option<TracePointLinkId>,
     ring: RingBuf<MapData>,
     drops: PerCpuArray<MapData, u64>,
+    counts: Result<PerCpuArray<MapData, u64>, SensorError>,
 }
 
 impl Kernel {
@@ -231,13 +264,6 @@ impl Kernel {
             }
             Err(e) => return Err(failed(&format!("{SCRATCH}: {e}"))),
         }
-        let program = tracepoint(&mut ebpf)?;
-        program
-            .load()
-            .map_err(|e| failed(&format!("verifier: {e}")))?;
-        let link = program
-            .attach("sched", PROGRAM)
-            .map_err(|e| failed(&format!("attach: {e}")))?;
         let mut map = |name: &str| {
             ebpf.take_map(name)
                 .ok_or_else(|| failed(&format!("no map {name}")))
@@ -245,23 +271,74 @@ impl Kernel {
         let ring = RingBuf::try_from(map(RECORDS)?).map_err(|e| failed(&format!("{e}")))?;
         let drops = PerCpuArray::<MapData, u64>::try_from(map(DROPS)?)
             .map_err(|e| failed(&format!("{e}")))?;
+        // An old object or an unusable lifecycle map must not cost exec.
+        let counts = map(COUNTS).and_then(|m| {
+            let map = PerCpuArray::try_from(m).map_err(|e| failed(&format!("{COUNTS}: {e}")))?;
+            if map.len() < counts::LEN {
+                return Err(failed("short LIFECYCLE_COUNTS map"));
+            }
+            Ok(map)
+        });
         Ok(Self {
             ebpf,
-            link: Some(link),
+            exec: None,
+            fork: None,
+            exit: None,
             ring,
             drops,
+            counts,
         })
     }
 }
 
-fn tracepoint(ebpf: &mut Ebpf) -> Result<&mut TracePoint, SensorError> {
-    ebpf.program_mut(PROGRAM)
-        .ok_or_else(|| failed("no exec program in the object"))?
+fn tracepoint<'a>(ebpf: &'a mut Ebpf, name: &str) -> Result<&'a mut TracePoint, SensorError> {
+    ebpf.program_mut(name)
+        .ok_or_else(|| failed(&format!("no program {name}")))?
         .try_into()
-        .map_err(|e| failed(&format!("program: {e}")))
+        .map_err(|e| failed(&format!("{name}: {e}")))
+}
+
+fn fork_program(ebpf: &mut Ebpf) -> Result<&mut RawTracePoint, SensorError> {
+    ebpf.program_mut(FORK)
+        .ok_or_else(|| failed(&format!("no program {FORK}")))?
+        .try_into()
+        .map_err(|e| failed(&format!("{FORK}: {e}")))
+}
+
+fn sum(map: &PerCpuArray<MapData, u64>, index: u32) -> Option<u64> {
+    let values = map.get(&index, 0).ok()?;
+    Some(values.iter().fold(0u64, |a, &b| a.saturating_add(b)))
 }
 
 impl Source for Kernel {
+    fn attach(&mut self, hook: Hook) -> Result<(), SensorError> {
+        if hook != Hook::Exec {
+            self.counts.as_ref().map_err(Clone::clone)?;
+        }
+        let name = match hook {
+            Hook::Exec => EXEC,
+            Hook::Fork => FORK,
+            Hook::Exit => EXIT,
+        };
+        let verify = |e| failed(&format!("{name} verifier: {e}"));
+        let attach = |e| failed(&format!("{name} attach: {e}"));
+        if hook == Hook::Fork {
+            let program = fork_program(&mut self.ebpf)?;
+            program.load().map_err(verify)?;
+            self.fork = Some(program.attach(name).map_err(attach)?);
+        } else {
+            let program = tracepoint(&mut self.ebpf, name)?;
+            program.load().map_err(verify)?;
+            let link = program.attach("sched", name).map_err(attach)?;
+            if hook == Hook::Exec {
+                self.exec = Some(link);
+            } else {
+                self.exit = Some(link);
+            }
+        }
+        Ok(())
+    }
+
     fn next(&mut self, out: &mut Vec<u8>) -> bool {
         let Some(item) = self.ring.next() else {
             return false;
@@ -284,19 +361,30 @@ impl Source for Kernel {
         }
     }
 
-    fn detach(&mut self) -> bool {
-        let Some(link) = self.link.take() else {
-            return true;
-        };
-        tracepoint(&mut self.ebpf).is_ok_and(|program| program.detach(link).is_ok())
+    fn detach(&mut self, hook: Hook) -> bool {
+        match hook {
+            Hook::Fork => self.fork.take().is_none_or(|link| {
+                fork_program(&mut self.ebpf).is_ok_and(|p| p.detach(link).is_ok())
+            }),
+            Hook::Exit => self.exit.take().is_none_or(|link| {
+                tracepoint(&mut self.ebpf, EXIT).is_ok_and(|p| p.detach(link).is_ok())
+            }),
+            Hook::Exec => self.exec.take().is_none_or(|link| {
+                tracepoint(&mut self.ebpf, EXEC).is_ok_and(|p| p.detach(link).is_ok())
+            }),
+        }
     }
 
     fn drops(&self) -> Option<[u64; 2]> {
-        let sum = |index: u32| {
-            let values = self.drops.get(&index, 0).ok()?;
-            Some(values.iter().fold(0u64, |a, &b| a.saturating_add(b)))
-        };
-        Some([sum(0)?, sum(1)?])
+        Some([sum(&self.drops, 0)?, sum(&self.drops, 1)?])
+    }
+
+    fn store_lifecycle_counts(&self, counters: &records::LifecycleCounters) {
+        // An absent map is a startup failure of both hooks, not four
+        // more failed reads every second on an exec-only object.
+        if let Ok(map) = &self.counts {
+            counters.store_counts(|index| sum(map, index));
+        }
     }
 }
 
@@ -329,12 +417,14 @@ fn wait_result(revents: PollFlags) -> Result<(), String> {
     }
 }
 
-/// The exec sensor: emits `process.exec`.
+/// The process sensor. `kinds()` lists possible events, not live coverage;
+/// use [`Self::on_attach`] or the attached gauges for the latter.
 pub struct ExecSensor {
     name: Ident,
     object: Vec<u8>,
     proc_root: PathBuf,
     counters: Arc<ExecCounters>,
+    on_attach: Option<Box<dyn Fn(ProcessAttachment) + Send>>,
 }
 
 impl ExecSensor {
@@ -346,7 +436,17 @@ impl ExecSensor {
             object,
             proc_root: PathBuf::from("/proc"),
             counters: Arc::default(),
+            on_attach: None,
         })
+    }
+
+    /// Notify the caller once per successful exec startup, after trying
+    /// both lifecycle hooks and before reading the ring. The callback runs
+    /// on the reader thread and must not block. Fatal startup failures go
+    /// through `Sensor::run` as before, with no readiness notification.
+    pub fn on_attach(mut self, notify: impl Fn(ProcessAttachment) + Send + 'static) -> Self {
+        self.on_attach = Some(Box::new(notify));
+        self
     }
 
     /// The sensor's own counters, for status.
@@ -361,7 +461,11 @@ impl Sensor for ExecSensor {
     }
 
     fn kinds(&self) -> &[EventKind] {
-        &[EventKind::ProcessExec]
+        &[
+            EventKind::ProcessExec,
+            EventKind::ProcessFork,
+            EventKind::ProcessExit,
+        ]
     }
 
     fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
@@ -376,10 +480,7 @@ impl Sensor for ExecSensor {
                 .map_or_else(|_| failed("not running as root"), SensorError::Unavailable));
         }
         let mut kernel = Kernel::load(&self.object)?;
-        self.counters.attached.store(1, Ordering::Relaxed);
-        let result = self.read(&ctx, &mut kernel, SHUTDOWN_MAX);
-        self.counters.attached.store(0, Ordering::Relaxed);
-        result
+        self.read(&ctx, &mut kernel, SHUTDOWN_MAX)
     }
 }
 
@@ -389,7 +490,80 @@ struct Pending {
     enrichment: Option<Enrichment>,
 }
 
+/// Keep one ordered batch, not a queue per kind. At most two batches are
+/// live (one being emitted and the drain that checks its enrichment).
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded by BATCH; boxing would add an allocation per exec"
+)]
+enum Record {
+    Exec(Pending),
+    Lifecycle(LifecycleFacts),
+}
+
+impl Record {
+    fn exec(&mut self) -> Option<&mut Pending> {
+        match self {
+            Self::Exec(p) => Some(p),
+            Self::Lifecycle(_) => None,
+        }
+    }
+
+    fn exec_key(&self) -> Option<ProcessKey> {
+        match self {
+            Self::Exec(p) => Some(p.facts.key),
+            Self::Lifecycle(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    records: Vec<Record>,
+    read: usize,
+    mismatch: Option<SensorError>,
+}
+
+#[derive(Default)]
+struct Reader {
+    buf: Vec<u8>,
+    recent: RecentExits,
+}
+
+/// Clear coverage before detach, including when the sensor unwinds.
+struct Ready<'a>(&'a ExecCounters);
+
+impl Drop for Ready<'_> {
+    fn drop(&mut self) {
+        self.0.lifecycle.fork.attached.store(0, Ordering::Relaxed);
+        self.0.lifecycle.exit.attached.store(0, Ordering::Relaxed);
+        self.0.attached.store(0, Ordering::Release);
+    }
+}
+
 impl ExecSensor {
+    fn attach(&self, source: &mut dyn Source) -> Result<Ready<'_>, SensorError> {
+        source.attach(Hook::Exec)?;
+        let report = ProcessAttachment {
+            fork: source.attach(Hook::Fork),
+            exit: source.attach(Hook::Exit),
+        };
+        let c = &self.counters.lifecycle;
+        for (hook, result) in [(&c.fork, &report.fork), (&c.exit, &report.exit)] {
+            if result.is_ok() {
+                hook.attached.store(1, Ordering::Relaxed);
+            } else {
+                ExecCounters::add(&hook.attach_failed, 1);
+            }
+        }
+        self.counters.attached.store(1, Ordering::Release);
+        let ready = Ready(&self.counters);
+        if let Some(notify) = &self.on_attach {
+            notify(report);
+        }
+        Ok(ready)
+    }
+
     /// Reads until stop is requested, the sink closes or the ring can no
     /// longer be waited on, then shuts down. The last is the sensor's
     /// failure: its kinds are no longer covered.
@@ -397,31 +571,36 @@ impl ExecSensor {
         &self,
         ctx: &SensorContext<'_>,
         source: &mut dyn Source,
-        shutdown_max: usize,
+        mut shutdown_max: usize,
     ) -> Result<(), SensorError> {
+        let ready = self.attach(source)?;
         let mut outcome = Ok(());
-        let mut buf = Vec::new();
-        let mut pending: Vec<Pending> = Vec::new();
+        let mut reader = Reader::default();
+        let mut pending = Vec::new();
         let mut next_drops = Instant::now() + DROPS_EVERY;
         while !ctx.stop_requested() {
-            let (batch, mismatch) = self.drain(ctx, source, &mut buf, BATCH);
-            let full = batch.len() == BATCH;
-            if !self.emit(ctx, &mut pending, &batch, full) {
-                break;
-            }
-            if let Some(e) = mismatch {
-                // Emit what was read, without enrichment, then stop.
-                pending = self.enrich(batch, false);
+            let batch = self.drain(ctx, source, &mut reader, BATCH);
+            let full = batch.read == BATCH;
+            let uncertain = full || batch.mismatch.is_some();
+            let open = self.emit(ctx, &mut pending, &batch.records, uncertain);
+            pending = batch.records;
+            self.enrich(&mut pending, open && !uncertain);
+            if let Some(e) = batch.mismatch {
+                // Detach, flush the valid prefix and sample losses, but the
+                // unread tail is untrusted and its size stays unknown.
+                shutdown_max = 0;
                 outcome = Err(e);
                 break;
             }
-            pending = self.enrich(batch, !full);
+            if !open {
+                break;
+            }
             let now = Instant::now();
             if now >= next_drops {
                 self.store_drops(source);
                 next_drops = now + DROPS_EVERY;
             }
-            if pending.is_empty() {
+            if !full && pending.is_empty() {
                 let timeout = STOP_POLL.min(next_drops.saturating_duration_since(now));
                 if let Err(reason) = source.wait(timeout) {
                     outcome = Err(failed(&reason));
@@ -429,22 +608,31 @@ impl ExecSensor {
                 }
             }
         }
-        self.shutdown(ctx, source, &mut buf, pending, shutdown_max);
-        outcome
+        drop(ready);
+        outcome.and(self.shutdown(ctx, source, &mut reader, pending, shutdown_max))
     }
 
-    /// Detaches the program, then drains and emits what the ring holds.
+    /// Attempt every detach, even if an earlier one failed. Keep the same
+    /// recent-death window across the last live batch and the shutdown drain.
     fn shutdown(
         &self,
         ctx: &SensorContext<'_>,
         source: &mut dyn Source,
-        buf: &mut Vec<u8>,
-        mut pending: Vec<Pending>,
+        reader: &mut Reader,
+        mut pending: Vec<Record>,
         max: usize,
-    ) {
-        let detached = source.detach();
-        if !detached {
+    ) -> Result<(), SensorError> {
+        let c = &self.counters.lifecycle;
+        let mut detached = true;
+        for (hook, counters) in [(Hook::Fork, &c.fork), (Hook::Exit, &c.exit)] {
+            if !source.detach(hook) {
+                ExecCounters::add(&counters.detach_failed, 1);
+                detached = false;
+            }
+        }
+        if !source.detach(Hook::Exec) {
             ExecCounters::add(&self.counters.detach_failed, 1);
+            detached = false;
         }
         // Stopping: no later drain can clear an enrichment, so none is kept
         // and no `/proc` read is spent. A closed sink still counts each
@@ -452,17 +640,18 @@ impl ExecSensor {
         self.emit(ctx, &mut pending, &[], true);
         let mut drained = 0;
         let mut complete = false;
+        let mut outcome = Ok(());
         while drained < max {
-            let (batch, mismatch) = self.drain(ctx, source, buf, BATCH.min(max - drained));
-            drained += batch.len();
-            let empty = batch.is_empty();
-            let mut skipped = self.enrich(batch, false);
-            self.emit(ctx, &mut skipped, &[], true);
-            if mismatch.is_some() {
-                // Records of another layout: the rest cannot be read.
+            let limit = BATCH.min(max - drained);
+            let mut batch = self.drain(ctx, source, reader, limit);
+            drained += batch.read;
+            self.enrich(&mut batch.records, false);
+            self.emit(ctx, &mut batch.records, &[], true);
+            if let Some(e) = batch.mismatch {
+                outcome = Err(e);
                 break;
             }
-            if empty {
+            if batch.read < limit {
                 complete = true;
                 break;
             }
@@ -471,6 +660,7 @@ impl ExecSensor {
             ExecCounters::add(&self.counters.backlog_unknown, 1);
         }
         self.store_drops(source);
+        outcome
     }
 
     /// Reads at most `max` records, counting the refused ones. A record of
@@ -481,27 +671,41 @@ impl ExecSensor {
         &self,
         ctx: &SensorContext<'_>,
         source: &mut dyn Source,
-        buf: &mut Vec<u8>,
+        reader: &mut Reader,
         max: usize,
-    ) -> (Vec<ExecFacts>, Option<SensorError>) {
-        let mut batch = Vec::new();
-        while batch.len() < max && source.next(buf) {
+    ) -> Batch {
+        let mut batch = Batch::default();
+        let Reader { buf, recent } = reader;
+        while batch.read < max && source.next(buf) {
+            batch.read += 1;
             ctx.seen(1);
+            // Dispatch on the family, not the size. Even a future or cut
+            // lifecycle layout must not be mistaken for an exec record.
+            if first_word(buf).is_some_and(|tag| tag >> 16 == LIFECYCLE_ABI >> 16) {
+                if let Some(facts) = self.counters.lifecycle.decode(ctx, recent, buf) {
+                    batch.records.push(Record::Lifecycle(facts));
+                }
+                continue;
+            }
             if let Some(observed) = earlier_version(buf) {
-                return (batch, Some(failed(&version_mismatch(observed))));
+                batch.mismatch = Some(failed(&version_mismatch(observed)));
+                break;
             }
             match convert(buf) {
                 Ok(facts) => {
                     if facts.exe_id_unverified {
                         ExecCounters::add(&self.counters.exe_id_unverified, 1);
                     }
-                    batch.push(facts);
+                    batch.records.push(Record::Exec(Pending {
+                        facts,
+                        enrichment: None,
+                    }));
                 }
                 Err(Rejected::Malformed(_)) => ExecCounters::add(&self.counters.malformed, 1),
                 Err(Rejected::NoKey) => ExecCounters::add(&self.counters.no_key, 1),
             }
         }
-        (batch, None)
+        batch
     }
 
     /// Emits `pending`, first removing the enrichment of every record whose
@@ -510,20 +714,28 @@ impl ExecSensor {
     fn emit(
         &self,
         ctx: &SensorContext<'_>,
-        pending: &mut Vec<Pending>,
-        later: &[ExecFacts],
+        pending: &mut Vec<Record>,
+        later: &[Record],
         uncertain: bool,
     ) -> bool {
-        let keys: Vec<ProcessKey> = later.iter().map(|f| f.key).collect();
-        self.counters.superseded(supersede(pending, &keys));
+        let keys: Vec<_> = later.iter().filter_map(Record::exec_key).collect();
+        let execs = pending.iter_mut().filter_map(Record::exec);
+        self.counters.superseded(supersede(execs, &keys));
         if uncertain {
             self.counters.busy(strip(pending));
         }
         let clock = Clock::now();
         let mut open = true;
-        for p in pending.drain(..) {
-            let wall = clock.wall(p.facts.boot_ns);
-            open &= ctx.emit(apply(p.facts, p.enrichment).into_event(wall));
+        for record in pending.drain(..) {
+            let event = match record {
+                Record::Exec(p) => {
+                    let wall = clock.wall(p.facts.boot_ns);
+                    apply(p.facts, p.enrichment).into_event(wall)
+                }
+                Record::Lifecycle(LifecycleFacts::Fork(f)) => f.into_event(clock.wall(f.boot_ns)),
+                Record::Lifecycle(LifecycleFacts::Exit(e)) => e.into_event(clock.wall(e.boot_ns)),
+            };
+            open &= ctx.emit(event);
         }
         open
     }
@@ -531,12 +743,12 @@ impl ExecSensor {
     /// Enriches a drained batch from `/proc` when `allowed` (the drain
     /// emptied the ring), except records whose key comes again later in the
     /// batch; at most one batch of reads per pass.
-    fn enrich(&self, batch: Vec<ExecFacts>, allowed: bool) -> Vec<Pending> {
-        let keys: Vec<ProcessKey> = batch.iter().map(|f| f.key).collect();
-        let mut out = Vec::with_capacity(batch.len());
-        for (i, facts) in batch.into_iter().enumerate() {
+    fn enrich(&self, batch: &mut [Record], allowed: bool) {
+        let keys: Vec<_> = batch.iter().filter_map(Record::exec_key).collect();
+        for (i, p) in batch.iter_mut().filter_map(Record::exec).enumerate() {
+            let facts = &p.facts;
             let later = keys.get(i + 1..).unwrap_or_default();
-            let enrichment = if !allowed {
+            p.enrichment = if !allowed {
                 self.counters.busy(1);
                 None
             } else if later.contains(&facts.key) {
@@ -554,9 +766,7 @@ impl ExecSensor {
                     }
                 }
             };
-            out.push(Pending { facts, enrichment });
         }
-        out
     }
 
     /// Copies the program's drop counters; a failed read keeps the last
@@ -567,13 +777,16 @@ impl ExecSensor {
             self.counters
                 .assembly_lost
                 .store(assembly, Ordering::Relaxed);
+        } else {
+            ExecCounters::add(&self.counters.lifecycle.count_read_failed, 1);
         }
+        source.store_lifecycle_counts(&self.counters.lifecycle);
     }
 }
 
 /// Drops the enrichment of every pending record whose key is in `later`;
 /// returns how many lost it.
-fn supersede(pending: &mut [Pending], later: &[ProcessKey]) -> u64 {
+fn supersede<'a>(pending: impl IntoIterator<Item = &'a mut Pending>, later: &[ProcessKey]) -> u64 {
     let mut n = 0;
     for p in pending {
         if p.enrichment.is_some() && later.contains(&p.facts.key) {
@@ -585,9 +798,9 @@ fn supersede(pending: &mut [Pending], later: &[ProcessKey]) -> u64 {
 }
 
 /// Drops every pending enrichment; returns how many there were.
-fn strip(pending: &mut [Pending]) -> u64 {
+fn strip(pending: &mut [Record]) -> u64 {
     let mut n = 0;
-    for p in pending {
+    for p in pending.iter_mut().filter_map(Record::exec) {
         n += u64::from(p.enrichment.take().is_some());
     }
     n
@@ -646,12 +859,16 @@ impl Clock {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use antimalware_common::{
         Argv, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError, SensorCounters,
         SensorEvent, StopSignal,
     };
     use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
+    use antimalware_sensor_linux_ebpf::lifecycle::{
+        KIND_EXIT, KIND_FORK, LifecycleRecord, flags as life,
+    };
 
     use super::*;
     use crate::exec::StdioState;
@@ -677,12 +894,32 @@ mod tests {
         }
     }
 
+    /// Refuses exactly the first offer; all later events reach the sink.
+    #[derive(Default)]
+    struct FullOnce {
+        refused: AtomicBool,
+        kept: Sink,
+    }
+
+    impl EventSink for FullOnce {
+        fn try_send(&self, event: SensorEvent) -> Result<(), SendError> {
+            if !self.refused.swap(true, Ordering::Relaxed) {
+                return Err(SendError::Full);
+            }
+            self.kept.try_send(event)
+        }
+    }
+
     /// A scripted kernel side: queued records, records that keep coming
     /// until detached, waits that request stop, drop counters.
     struct Script<'a> {
         /// `None` ends one drain: the ring is empty at that moment.
         records: VecDeque<Option<Vec<u8>>>,
         endless: bool,
+        attach_failed: Vec<Hook>,
+        attempted: Vec<Hook>,
+        detaches: Vec<Hook>,
+        failed_index: Option<u32>,
         detach_ok: bool,
         detached: bool,
         stop_on_wait: Option<&'a StopSignal>,
@@ -697,6 +934,10 @@ mod tests {
             Self {
                 records: records.into_iter().map(Some).collect(),
                 endless: false,
+                attach_failed: Vec::new(),
+                attempted: Vec::new(),
+                detaches: Vec::new(),
+                failed_index: None,
                 detach_ok: true,
                 detached: false,
                 stop_on_wait: None,
@@ -709,6 +950,14 @@ mod tests {
     }
 
     impl Source for Script<'_> {
+        fn attach(&mut self, hook: Hook) -> Result<(), SensorError> {
+            self.attempted.push(hook);
+            if self.attach_failed.contains(&hook) {
+                return Err(failed(&format!("{hook:?} unavailable")));
+            }
+            Ok(())
+        }
+
         fn next(&mut self, out: &mut Vec<u8>) -> bool {
             let record = match self.records.pop_front() {
                 Some(Some(r)) => r,
@@ -733,13 +982,25 @@ mod tests {
             Ok(())
         }
 
-        fn detach(&mut self) -> bool {
-            self.detached = self.detach_ok;
+        fn detach(&mut self, hook: Hook) -> bool {
+            if self.attach_failed.contains(&hook) {
+                return true;
+            }
+            self.detaches.push(hook);
+            if hook == Hook::Exec {
+                self.detached = self.detach_ok;
+            }
             self.detach_ok
         }
 
         fn drops(&self) -> Option<[u64; 2]> {
             Some([3, 4])
+        }
+
+        fn store_lifecycle_counts(&self, counters: &records::LifecycleCounters) {
+            counters.store_counts(|index| {
+                (Some(index) != self.failed_index).then_some(10 + u64::from(index))
+            });
         }
     }
 
@@ -763,7 +1024,7 @@ mod tests {
 
     fn run(
         sensor: &ExecSensor,
-        sink: &Sink,
+        sink: &dyn EventSink,
         stop: &StopSignal,
         script: &mut Script<'_>,
         max: usize,
@@ -772,6 +1033,293 @@ mod tests {
         let ctx = SensorContext::new(sink, &counters, stop);
         assert_eq!(sensor.read(&ctx, script, max), Ok(()));
         counters
+    }
+
+    fn fork() -> LifecycleRecord {
+        LifecycleRecord {
+            abi: LIFECYCLE_ABI,
+            kind: KIND_FORK,
+            flags: life::START | life::CHILD,
+            tgid: 10,
+            pid: 11,
+            start_boottime_ns: 10_000_000,
+            child_tgid: 70,
+            child_pid: 70,
+            child_start_boottime_ns: 50_000_000,
+            ktime_boot_ns: 50_000_001,
+            ..LifecycleRecord::default()
+        }
+    }
+
+    fn exit() -> LifecycleRecord {
+        LifecycleRecord {
+            abi: LIFECYCLE_ABI,
+            kind: KIND_EXIT,
+            flags: life::START | life::LIVE,
+            tgid: 70,
+            pid: 70,
+            start_boottime_ns: 50_000_000,
+            ktime_boot_ns: 60_000_000,
+            ..LifecycleRecord::default()
+        }
+    }
+
+    #[test]
+    fn lifecycle_hooks_fail_independently_and_never_cost_exec() {
+        for failures in [
+            vec![],
+            vec![Hook::Fork],
+            vec![Hook::Exit],
+            vec![Hook::Fork, Hook::Exit],
+        ] {
+            let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+            let counters = s.counters();
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let capture = Arc::clone(&reports);
+            let s = s.on_attach(move |report| {
+                assert_eq!(counters.snapshot().attached, 1);
+                let c = counters.lifecycle();
+                assert_eq!(c.fork.attached, u64::from(report.fork.is_ok()));
+                assert_eq!(c.exit.attached, u64::from(report.exit.is_ok()));
+                capture.lock().unwrap().push(report);
+            });
+            let mut script = Script::new([record(1)]);
+            script.stop_on_wait = Some(&stop);
+            script.attach_failed = failures;
+            run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(script.attempted, [Hook::Exec, Hook::Fork, Hook::Exit]);
+            assert_eq!(sink.pids(), [1]);
+            assert_eq!(script.waits.len(), 1);
+            let reports = reports.lock().unwrap();
+            assert_eq!(reports.len(), 1);
+            let c = s.counters.lifecycle();
+            assert_eq!(s.counters.snapshot().attached, 0);
+            assert_eq!((c.fork.attached, c.exit.attached), (0, 0));
+            for (hook, result, stats) in [
+                (Hook::Fork, &reports[0].fork, c.fork),
+                (Hook::Exit, &reports[0].exit, c.exit),
+            ] {
+                let missing = script.attach_failed.contains(&hook);
+                assert_eq!(stats.attach_failed, u64::from(missing));
+                assert_eq!(result.is_err(), missing);
+                assert_eq!(script.detaches.contains(&hook), !missing);
+            }
+            assert!(script.detached);
+        }
+    }
+
+    #[test]
+    fn a_failed_exec_never_announces_readiness() {
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        let s = sensor().on_attach(|_| panic!("no coverage"));
+        let mut script = Script::new([record(1)]);
+        script.stop_on_wait = Some(&stop);
+        script.attach_failed.push(Hook::Exec);
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
+        assert_eq!(result, Err(failed("Exec unavailable")));
+        assert_eq!(script.attempted, [Hook::Exec]);
+        assert!(script.waits.is_empty());
+        assert_eq!(s.counters.snapshot().attached, 0);
+    }
+
+    #[test]
+    fn one_ring_order_survives_enrichment_and_a_second_drain() {
+        let (tree, rec) = enrichable();
+        let (sink, stop, mut s) = (Sink::default(), StopSignal::new(), sensor());
+        s.proc_root = tree.root.clone();
+        let mut script = Script::new([fork().to_bytes().to_vec(), rec.clone()]);
+        script
+            .records
+            .extend([None, Some(rec), Some(exit().to_bytes().to_vec())]);
+        script.stop_on_wait = Some(&stop);
+        script.sink = Some(&sink);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.emitted_at_wait, [4]);
+        assert_eq!(sink.pids(), [10, 70, 70, 70]);
+        assert_eq!(exe_of(&sink, 1), None);
+        assert!(exe_of(&sink, 2).is_some());
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events[0].kind(), EventKind::ProcessFork);
+        assert_eq!(events[1].kind(), EventKind::ProcessExec);
+        assert_eq!(events[2].kind(), EventKind::ProcessExec);
+        assert_eq!(events[3].kind(), EventKind::ProcessExit);
+        let c = s.counters.snapshot();
+        assert_eq!((c.enriched, c.superseded, c.busy), (2, 1, 0));
+    }
+
+    #[test]
+    fn shutdown_keeps_the_death_window_but_not_a_reused_pid() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let death = exit();
+        let racer = LifecycleRecord { pid: 71, ..death };
+        let reuse = LifecycleRecord {
+            start_boottime_ns: death.start_boottime_ns + 1,
+            ..death
+        };
+        let mut script = Script::new([death.to_bytes().to_vec()]);
+        script.records.extend([
+            None,
+            None,
+            Some(racer.to_bytes().to_vec()),
+            Some(record(3)),
+            Some(reuse.to_bytes().to_vec()),
+        ]);
+        script.stop_on_wait = Some(&stop);
+        script.sink = Some(&sink);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.emitted_at_wait, [1]);
+        assert_eq!(sink.pids(), [70, 3, 70]);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.filtered), (4, 3, 1));
+        let c = s.counters.lifecycle();
+        assert_eq!((c.exit.accepted, c.duplicate, c.status_unknown), (2, 1, 2));
+    }
+
+    #[test]
+    fn lifecycle_rejections_and_kernel_losses_are_separate_from_exec() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let mut bad_fork = fork().to_bytes().to_vec();
+        bad_fork.truncate(8);
+        let mut bad_exit = exit();
+        bad_exit.abi += 1;
+        let mut unknown = exit();
+        unknown.flags = life::START;
+        let mut thread = exit();
+        thread.live = 1;
+        let mut no_key = fork();
+        no_key.child_tgid = 0;
+        let mut script = Script::new([
+            bad_fork,
+            bad_exit.to_bytes().to_vec(),
+            LIFECYCLE_ABI.to_ne_bytes().to_vec(),
+            unknown.to_bytes().to_vec(),
+            thread.to_bytes().to_vec(),
+            no_key.to_bytes().to_vec(),
+            fork().to_bytes().to_vec(),
+            record(4),
+        ]);
+        script.stop_on_wait = Some(&stop);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(sink.pids(), [10, 4]);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.filtered), (8, 2, 1));
+        let exec = s.counters.snapshot();
+        assert_eq!((exec.malformed, exec.no_key, exec.ring_lost), (0, 0, 3));
+        let c = s.counters.lifecycle();
+        assert_eq!(
+            (c.fork.malformed, c.exit.malformed, c.unknown_kind),
+            (1, 1, 1)
+        );
+        assert_eq!((c.fork.no_key, c.last_thread_unknown), (1, 1));
+        assert_eq!((c.fork.ring_lost, c.exit.ring_lost), (10, 11));
+        assert_eq!((c.fork.threads, c.exit.threads), (12, 14));
+        script.failed_index = Some(counts::FORK_OUTPUT);
+        s.store_drops(&script);
+        let after = s.counters.lifecycle();
+        assert_eq!(after.count_read_failed, 1);
+        assert_eq!((after.fork, after.exit), (c.fork, c.exit));
+    }
+
+    #[test]
+    fn rejected_records_bound_both_drains_and_do_not_hide_the_next_exec() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let cut = LIFECYCLE_ABI.to_ne_bytes().to_vec();
+        let mut script = Script::new(std::iter::repeat_n(cut.clone(), BATCH));
+        script.records.push_back(Some(record(1)));
+        script.stop_on_wait = Some(&stop);
+        script.sink = Some(&sink);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(sink.pids(), [1]);
+        assert_eq!(script.emitted_at_wait, [1]);
+        let mut script = Script::new([cut.clone(), cut, record(2)]);
+        script.detach_ok = false;
+        let counters = run(&s, &sink, &stop, &mut script, 2);
+        assert_eq!(script.detaches, [Hook::Fork, Hook::Exit, Hook::Exec]);
+        assert_eq!(counters.status(s.name().clone()).seen, 2);
+        assert_eq!(script.records.len(), 1);
+        assert_eq!(s.counters.snapshot().backlog_unknown, 1);
+        let c = s.counters.lifecycle();
+        assert_eq!((c.fork.detach_failed, c.exit.detach_failed), (1, 1));
+    }
+
+    #[test]
+    fn a_full_sink_drops_one_fork_and_keeps_reading_in_order() {
+        let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
+        let mut script = Script::new([fork().to_bytes().to_vec(), record(70)]);
+        script
+            .records
+            .extend([None, Some(exit().to_bytes().to_vec())]);
+        script.stop_on_wait = Some(&stop);
+        script.sink = Some(&sink.kept);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.emitted_at_wait, [2]);
+        let events = sink.kept.0.lock().unwrap();
+        assert_eq!(events[0].kind(), EventKind::ProcessExec);
+        assert_eq!(events[1].kind(), EventKind::ProcessExit);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.dropped), (3, 2, 1));
+        let c = s.counters.lifecycle();
+        assert_eq!((c.fork.accepted, c.exit.accepted), (1, 1));
+    }
+
+    #[test]
+    fn a_dropped_first_death_still_filters_a_racer_during_shutdown() {
+        let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
+        let racer = LifecycleRecord { pid: 71, ..exit() };
+        let mut script = Script::new([exit().to_bytes().to_vec()]);
+        script
+            .records
+            .extend([None, None, Some(racer.to_bytes().to_vec()), Some(record(3))]);
+        script.stop_on_wait = Some(&stop);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.waits.len(), 1);
+        assert_eq!(sink.kept.pids(), [3]);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.dropped), (3, 1, 1));
+        assert_eq!(status.filtered, 1);
+        let c = s.counters.lifecycle();
+        assert_eq!((c.exit.accepted, c.duplicate), (1, 1));
+    }
+
+    #[test]
+    fn a_closed_sink_counts_the_lookahead_batch_and_shutdown_drain() {
+        struct Closed;
+        impl EventSink for Closed {
+            fn try_send(&self, _: SensorEvent) -> Result<(), SendError> {
+                Err(SendError::Closed)
+            }
+        }
+        let (stop, s) = (StopSignal::new(), sensor());
+        let mut script = Script::new([fork().to_bytes().to_vec()]);
+        script.records.extend([
+            None,
+            Some(record(70)),
+            None,
+            Some(exit().to_bytes().to_vec()),
+        ]);
+        script.stop_on_wait = Some(&stop);
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(&Closed, &counters, &stop);
+        assert_eq!(s.read(&ctx, &mut script, SHUTDOWN_MAX), Ok(()));
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent, status.dropped), (3, 0, 3));
+        assert!(script.waits.is_empty());
+        assert!(script.detached);
+    }
+
+    #[test]
+    fn a_legacy_exec_during_shutdown_is_still_fatal() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        stop.request();
+        let mut script = Script::new([fork().to_bytes().to_vec(), v1_record()]);
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
+        assert_eq!(result, Err(failed(&version_mismatch(1))));
+        assert_eq!(sink.pids(), [10]);
+        assert_eq!(s.counters.snapshot().backlog_unknown, 1);
     }
 
     #[test]
@@ -848,6 +1396,32 @@ mod tests {
         assert_eq!(sink.pids(), [1]);
         assert!(script.detached);
         assert_eq!(s.counters.snapshot().malformed, 0);
+    }
+
+    #[test]
+    fn a_layout_mismatch_never_decodes_the_tail_even_during_shutdown() {
+        for stopping in [false, true] {
+            let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+            if stopping {
+                stop.request();
+            }
+            let mut script = Script::new([record(1), v1_record(), record(2)]);
+            let counters = SensorCounters::new();
+            let ctx = SensorContext::new(&sink, &counters, &stop);
+            let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
+            assert_eq!(result, Err(failed(&version_mismatch(1))));
+            assert_eq!(script.detaches, [Hook::Fork, Hook::Exit, Hook::Exec]);
+            assert!(script.waits.is_empty());
+            assert_eq!(script.records.len(), 1);
+            assert_eq!(sink.pids(), [1]);
+            let status = counters.status(s.name().clone());
+            assert_eq!((status.seen, status.sent), (2, 1));
+            let c = s.counters.snapshot();
+            assert_eq!((c.attached, c.backlog_unknown), (0, 1));
+            assert_eq!((c.ring_lost, c.assembly_lost), (3, 4));
+            let life = s.counters.lifecycle();
+            assert_eq!((life.fork.ring_lost, life.exit.ring_lost), (10, 11));
+        }
     }
 
     #[test]

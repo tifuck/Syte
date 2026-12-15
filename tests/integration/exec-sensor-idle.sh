@@ -1,6 +1,6 @@
 #!/bin/sh
-# P1.3.1: idle CPU and memory of the release agent with its built-in exec
-# sensor attached (the embedded exec-sensor object, not the spike, not the
+# P1.3.1, P1.3.2: idle CPU and memory with all process hooks attached
+# (the embedded exec-sensor object, not the spike, not the
 # mock), over one short window with no client connected. Same method as
 # the idle check (k) of systemd-unit.sh (P5.3.1): settle 5 s, measure one
 # window, read the memory after it. No load, no flood. Read-only towards
@@ -21,10 +21,8 @@
 # the process-wide utime + stime of /proc/<pid>/stat (clock ticks, includes
 # threads that exited) must agree with it within the clock granularity and
 # the thread set (tid and start time) must be the same at both ends, else
-# FAIL. Wall time from /proc/uptime. Every exec in the guest during the window is an event the
-# agent handles, so the process sensor's seen count between the two status
-# reads is printed: it includes up to three execs of this script (the ctl
-# before, `sleep`, the ctl after) and the guest's own background execs.
+# FAIL. Wall time from /proc/uptime. The seen count between status reads
+# now covers fork, exec and exit, including this script and guest activity.
 #
 # Prints PASS or FAIL per check with its evidence. Budgets (docs/PLAN.md
 # section 8): idle under 1 % of one core, RSS under 150 MB. Exit status:
@@ -55,6 +53,7 @@ if [ "$(id -u)" != 0 ]; then
 	echo "FAIL not root"
 	exit 1
 fi
+systemd-detect-virt --quiet --vm || { echo 'FAIL disposable VM required'; exit 1; }
 if [ ! -r /sys/kernel/btf/vmlinux ]; then
 	echo "FAIL kernel BTF /sys/kernel/btf/vmlinux not readable"
 	exit 1
@@ -86,8 +85,7 @@ wait_for() {
 W=$(mktemp -d /tmp/exec-sensor-idle.XXXXXX) || exit 1
 SOCK=$W/ctl.sock
 AGENT=
-ctl() { ./antimalware-ctl --socket "$SOCK" "$@"; }
-counter() { ctl status 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }'; }
+ctl() { timeout --foreground -k 1 3 ./antimalware-ctl --socket "$SOCK" "$@"; }
 # value FILE NAME [COLUMN]: column (default 2) of the row NAME in a saved
 # status output.
 value() { awk -v n="$2" -v c="${3-2}" '$1 == n { print $c }' "$1"; }
@@ -189,11 +187,11 @@ else
 	grep 'process sensor' "$W/agent.log" | show
 	exit 1
 fi
-attached() { [ "$(counter sensor.process.attached)" = 1 ]; }
+attached() { ctl status >"$W/status" && process_status "$W/status"; }
 if wait_for 15 attached; then
-	pass "sensor.process.attached is 1"
+	pass "exec, fork and exit attached without losses"
 else
-	fail "process sensor not attached in 15 s"
+	fail "process sensor coverage or losses after 15 s"
 	ctl status | show
 	exit 1
 fi
@@ -211,7 +209,7 @@ cpu_sample || {
 	exit 1
 }
 cpu0=$CPU_NS ticks0=$TICKS threads0=$THREADS ids0=$IDS up0=$UP_CS
-sleep "$WINDOW"
+/bin/sleep "$WINDOW" || { fail 'idle sleep'; exit 1; }
 cpu_sample || {
 	fail "agent threads not readable after the window (agent gone or a thread exited while sampled)"
 	exit 1
@@ -282,22 +280,56 @@ else
 fi
 seen0=$(value "$W/status0" process 2)
 seen1=$(value "$W/status1" process 2)
-dseen=$((${seen1:-0} - ${seen0:-0}))
+num "$seen0" && num "$seen1" || { fail 'missing or invalid process seen'; exit 1; }
+dseen=$((seen1 - seen0))
 {
-	echo "process.exec seen $seen0 -> $seen1: $dseen in the window, up to 3 of them this script's (ctl, sleep, ctl)"
-	awk -v n="$dseen" -v w="$wall_ns" 'BEGIN { if (w > 0) printf "%.2f exec events per second\n", n / w * 1e9 }'
-	for c in exe.enriched exe.gone exe.busy exe.id_unverified; do
+	echo "process seen $seen0 -> $seen1: $dseen between status reads (fork, exec, exit)"
+	awk -v n="$dseen" -v w="$wall_ns" 'BEGIN { if (w > 0) printf "%.2f process records per second\n", n / w * 1e9 }'
+	for c in exe.enriched exe.gone exe.busy exe.id_unverified fork.records.accepted exit.records.accepted fork.records.threads exit.records.threads; do
 		echo "sensor.process.$c $(value "$W/status0" "sensor.process.$c") -> $(value "$W/status1" "sensor.process.$c")"
 	done
 } | show
-for c in attached records.malformed records.no_key lost.ring lost.assembly; do
-	v=$(value "$W/status1" "sensor.process.$c")
-	want=0
-	[ "$c" = attached ] && want=1
-	if [ "$v" = "$want" ]; then
-		pass "sensor.process.$c $want after the window"
+# Each external sleep gives the reader a fork, exec and exit. Require fresh
+# evidence again after the window, not just activity before a reader stall.
+# The second sleep also lets the last kernel loss sample reach status.
+/bin/sleep 2 || { fail 'sampling sleep'; exit 1; }
+ctl status >"$W/status2" || fail "ctl status after kernel sampling"
+# Process seen covers all ring records, including rejects. Exec enrichment
+# outcomes prove exec activity independently; do not sum overlapping counters.
+activity() {
+	awk '
+	FILENAME == ARGV[1] { before[$1] = $2; next }
+	{ after[$1] = $2 }
+	function grew(name) {
+		if (before[name] !~ /^[0-9]+$/ || after[name] !~ /^[0-9]+$/ || after[name] < before[name]) bad = 1
+		if (after[name] > before[name]) {
+			print "    " name, before[name], "->", after[name]
+			return 1
+		}
+		return 0
+	}
+	END {
+		n = split("enriched unverifiable gone reused changed volume_unverified", outcomes, " ")
+		for (i = 1; i <= n; i++) if (grew("sensor.process.exe." outcomes[i])) image = 1
+		seen = grew("process")
+		forked = grew("sensor.process.fork.records.accepted")
+		exited = grew("sensor.process.exit.records.accepted")
+		exit (bad || !seen || !forked || !image || !exited)
+	}' "$W/status$1" "$W/status$2"
+}
+for start in 0 1; do
+	end=$((start + 1))
+	if activity "$start" "$end"; then
+		pass "samples $start -> $end: process seen, fork, exec and exit activity grew"
 	else
-		fail "sensor.process.$c ${v:-missing}, expected $want"
+		fail "samples $start -> $end: missing process, fork, exec or exit growth"
+	fi
+done
+for sample in 0 1 2; do
+	if process_status "$W/status$sample"; then
+		pass "sample $sample: exec, fork and exit attached, no observed loss"
+	else
+		fail "sample $sample: process coverage or losses"
 	fi
 done
 
