@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` (P1.3.1; written, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -127,3 +127,57 @@ records, no drops, all six checks passed. The four relocated
 `task_struct` fields sit 72 bytes later in the Fedora kernel's BTF than in
 the object's build-time BTF, so the reads were relocated. Details and
 limits: [../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md](../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md).
+
+## exec-sensor.sh
+
+P1.3.1: the production process sensor end to end. Runs the release agent
+(built with the exec-sensor object embedded, `crates/agent` README,
+"Process sensor") on a private configuration in a temp directory (state
+directory, control socket, empty rule directories), checks that its
+startup line names the expected object digest and that
+`sensor.process.attached` becomes 1, follows
+`antimalware-ctl events tail --kind process.exec --json` and starts
+benign commands:
+
+- `/bin/sleep 57` (stdin `/dev/null`, stdout and stderr a file): its
+  event must carry the process key, parent key, the four uids, name,
+  session id, has-terminal value and argv that `/proc` gives, and stdio
+  `other`/`file`/`file`. The exe's path, `stat` device and inode and
+  backing filesystem (`findmnt`) are printed; the event's `exe_id` and
+  `exe` are compared with them: equal is PASS, an exe path left out or a
+  device number that differs from `st_dev` with the same inode is GAP
+  (documented limits), any other value is FAIL (wrong attribution).
+- `/bin/true <marker>`, which exits at once: an event with its kernel
+  facts must exist; an exe path, if any, must be `/bin/true`'s.
+- `/bin/sleep` with stdin from a pipe: stdin `pipe`.
+- `sh -c 'exec /bin/sleep 59'`: two events with one key; the shell's
+  must not carry the sleep's exe path.
+- `/bin/true` with one 9000-byte argument: argv cut and flagged.
+
+Then `sensor.process.records.malformed`, `records.no_key`,
+`lost.ring`, `lost.assembly` and `shutdown.backlog_unknown` must be
+0 (all counters are printed). Every wait is bounded; the agent, the tail
+and the commands are stopped and reaped on every path, and the temp
+directory is removed. Exit status: 0 all PASS, 3 only GAPs, 1 any FAIL or
+failed precondition, 2 usage. A GAP is not a pass.
+
+Not covered here: sockets on stdio (needs a client tool in the guest),
+btrfs or overlayfs layouts the guest image does not have (no disk or
+mount is changed), drops under load (P1.5.1).
+
+From the repository root, with the object built and its SHA-256 recorded
+(`crates/sensor-linux-ebpf` README):
+
+```sh
+OBJ=<exec-sensor object from scripts/ebpf-build.sh exec-sensor>
+SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
+ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
+    cargo build --release --locked -p antimalware-agent -p antimalware-ctl
+B="${CARGO_TARGET_DIR:?see AGENTS.md section 10}/release"
+sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/exec-sensor.sh -- sh exec-sensor.sh "$SHA"
+```
+
+Repeat on `fedora` with the same binaries. Record with the results the
+git revision and working diff the binaries were built from, the object
+and binary SHA-256 values and the image identities.
