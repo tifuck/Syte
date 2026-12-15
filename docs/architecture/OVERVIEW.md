@@ -123,7 +123,10 @@ record can save the image's initial snapshot and the observation just
 before the latest, charged in full to the same byte budget. Saved parent
 links refer only to their original lifetime and hold no extra forward
 slots. The tree ignores facts predating a known lifetime and does not
-roll back newer images on delayed observations.
+roll back newer images on delayed observations. The queue preserves
+within-sensor lifecycle order. A delayed fork can still prove an earlier
+creator identity without exposing a later exec. An exit predating the
+latest exec is stale: the tree does not reconstruct reordered lifecycles.
 
 **Process tree** (`engine::process_tree`, P1.3.6; daemon wiring is P1.3.4).
 Feed stamped events in queue order before evaluation, interleaving startup
@@ -131,6 +134,12 @@ seeds (key, snapshot and exec). Live observations take precedence even
 after expiry, eviction or refusal. A separate guard holds at most
 `max_processes` live keys outside the record byte budget. Finishing the
 walk or overflowing the guard releases it and closes seeding.
+
+`get(key)` returns the latest lifetime. Rule field reads instead look up
+the actor and target at `ts_mono_ns` in an ordered index of retained
+lifetimes, charged to the tree's byte budget. A delayed event can resolve
+an earlier lifetime of the same full key. A gap or an exit timestamp
+shared with a restart gives no record (RULES.md 6.1).
 
 Lineage follows the fork creator across exec and re-parenting, using the
 snapshot parent only if the creator is unknown (RULES.md 6.2–6.4). The

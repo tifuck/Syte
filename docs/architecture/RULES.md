@@ -1,7 +1,8 @@
 # Behavior rule format v1
 
-Status: specification v1 (P3.1.1). The parser (P3.1.2) and evaluator
-(P3.1.3, P3.1.4) implement it.
+Status: specification v1 (P3.1.1). The engine parses rules (P3.1.2) and
+resolves typed fields (P3.1.8). Evaluation (P3.1.3, P3.1.4) and live
+publication of compiled rules (P3.1.9) are separate, pending work.
 
 Decisions: ADR-0004 (our own YAML format, no embedded scripting), ADR-0006
 (audit by default, no automatic kill in the built-in pack). Context:
@@ -26,10 +27,10 @@ forms:
   times, or for a number of distinct values of a field, within a window.
 
 Conditions read fields of the event, of the acting process and its
-lineage (parent and ancestors, from the process tree), and of signals the
-engine computes (first-seen, provenance). There is no scripting and no
-user-defined function. Every construct has a bounded cost, and every limit
-is in section 10.
+lineage (parent and ancestors, from the process tree). Engine signals
+such as first-seen and provenance are reserved (4.13). There is no
+scripting and no user-defined function. Every construct has a bounded
+cost, and every limit is in section 10.
 
 Terms used below:
 
@@ -39,8 +40,9 @@ Terms used below:
   (P3.1.3, P3.1.4).
 - **acting process**: the process in the event envelope's `proc`
   (`ProcessRef`), the one that did what the event reports.
-- **tree**: the process tree (P1.3.4), which keeps per process its key,
-  creator, latest exec facts and exit, with retention after exit.
+- **tree**: the process tree (P1.3.6; daemon integration P1.3.4), which
+  keeps the key, creator, latest exec facts and exit for each retained
+  process lifetime.
 - **absent**: a field that has no value for this event: the payload field
   is `None`, the snapshot or `proc` is missing, the tree has no record, or
   the field does not exist on this event kind.
@@ -228,9 +230,11 @@ by kind (section 12). Duplicates in the list are an error.
 
 ## 4. Field reference
 
-A rule names fields with dotted names. Every name below maps to one field
-of the event types in `crates/common` (struct and field as in the code).
-The parser rejects any other name (section 11).
+A rule names fields with dotted names. After `ProcessTree::observe`,
+`EventFields` reads validated `Field`s from the stamped event and the
+same tree. It excludes `alert.raise`. A missing value for a supported
+field is absent (5.10). Unknown names (R018) and reserved names (R019,
+4.13) fail validation, even with `exists: false`.
 
 ### 4.1 Value classes
 
@@ -284,16 +288,18 @@ that kind. For example `file.path` is absent on `net.connect`.
 
 ### 4.4 Acting process: snapshot
 
-Kinds: every kind. All fields are absent when `Envelope.proc` is `None`
-(for example every `net.promisc`), and all but `process.key` and
-`process.pid` are absent when `ProcessRef.snapshot` is `None`. Each
-snapshot field is also absent when the sensor did not know it.
+Kinds: every kind. All fields below are absent without `Envelope.proc`.
+`process.key` and `process.pid` need only the actor's key. The tree
+resolves `process.parent.key` even for a key-only actor if the parent
+is known (6.2). The remaining fields come only from the event's own
+snapshot. A missing snapshot or member stays absent; a different tree
+snapshot never fills it in.
 
 | Field | Rust | Class | Notes |
 |---|---|---|---|
 | `process.key` | `ProcessRef.key` | `proc_key` | |
 | `process.pid` | `ProcessKey.pid` | `int` (u32) | |
-| `process.parent.key` | `ProcessSnapshot.parent` | `proc_key` | the tree's creator record wins (6.2) |
+| `process.parent.key` | `ProcessKey` of the resolved parent | `proc_key` | creator first, else snapshot parent (6.2) |
 | `process.name` | `ProcessSnapshot.name` | `text` (256) | kernel `comm`, at most 15 bytes on Linux; a process can change it |
 | `process.exe` | `ProcessSnapshot.exe` | `path` | |
 | `process.exe_id` | `ProcessSnapshot.exe_id` | `file_id` | |
@@ -314,11 +320,11 @@ snapshot field is also absent when the sensor did not know it.
 
 ### 4.5 Acting process: exec facts
 
-On `process.exec` these come from the event's `Exec` payload. On every
-other kind they come from the tree's record of the acting process's latest
-exec (OVERVIEW.md: "the tree keeps them"); they are absent when the tree
-has no such record (for example a process seeded from `/proc`, where
-environment and stdio are not read).
+On `process.exec` these come straight from the event's `Exec` payload,
+even if the tree holds a newer image. On other kinds they come from the
+latest `Exec` retained for the actor's lifetime (6.1), including a seed
+if supplied. If the latest image is missing or its exec is later than the
+event, these fields are absent. The tree does not keep older argv.
 
 | Field | Rust | Class | Absent when |
 |---|---|---|---|
@@ -343,12 +349,16 @@ The `process.env.*` values are colon- or space-separated lists, so they are
 A standard stream that is a socket has one of three values: `net_socket`
 (IPv4 or IPv6), `unix_socket` (a unix domain socket: local IPC) or
 `socket` (a socket whose family the sensor does not report: not known, or
-another family such as netlink). A sensor never guesses the family, so a
-network socket can show as `socket`: the startup snapshot gives `socket`
-for a socket of another network namespace (a container with its own
-network) until the socket snapshot (P2.2.5) or the live exec sensor
-(P1.3.1) covers it. `net_socket` alone is precise; `[net_socket, socket]`
-trades precision for coverage.
+another family such as netlink). `net_socket` alone is precise;
+`[net_socket, socket]` trades precision for coverage.
+
+The full Linux `procfs::walk` does not read the environment. It can
+supply stdio if it classifies all three descriptors. A closed descriptor
+is `closed`; incomplete classification leaves all three fields absent.
+The walk checks socket inodes against `/proc/net` in the agent's network
+namespace. An unresolved family gives `socket`, not absence. The bounded
+startup seed skips those tables and the environment, so sockets are
+generic `socket`. Agent integration is still pending (P1.3.4).
 
 ### 4.6 Lineage and target processes
 
@@ -374,7 +384,9 @@ process, read from the tree's record of that process.
 | `args` | `Exec.argv` | `args` |
 | `cmdline` | `Exec.argv`, joined | `text` |
 
-Two more target fields come straight from the payload, not the tree:
+For `target.` the payload supplies the key and pid even without a tree
+record. Other target fields need the matching lifetime at access (6.1).
+A fork child is alert evidence (8.2), not a rule `target.*` source.
 
 | Field | Rust | Class | Absent when |
 |---|---|---|---|
@@ -488,12 +500,12 @@ These fields exist in the event types but rules cannot name them.
 
 ### 4.13 Reserved fields
 
-These names are part of format v1 but have no source yet. They come from
-the design docs and arrive with the task named. Until then the parser
-rejects them with "field not available in this agent build" (11.1): a rule
-that silently never matches would be a hidden gap. When the task lands,
-the field becomes valid without a format change; a pack that uses it
-declares the minimum agent version in its manifest (PACKS.md 4.3).
+These names are part of format v1 but not available to rules. The parser
+rejects them with R019, even if a source component already exists. For
+example, the IOC lookup API alone does not enable `net.remote.ioc`. Once
+wired into rule resolution, a field becomes valid without a format change;
+a pack that uses it declares the minimum agent version in its manifest
+(PACKS.md 4.3).
 
 Engine signals reach rules as fields, never as extra event kinds: the
 engine component that computes a signal sets it on the event before rule
@@ -719,10 +731,9 @@ is true. Combinators use ordinary two-valued logic on these results, so
 known.
 
 Why: negation in rules is almost always a list of benign exceptions, and
-missing data must not suppress a detection. An exec from `/dev/shm` with
-`none: [{process.provenance: packaged_unmodified}]` still alerts while
-provenance is not known. A rule that needs the data says so with
-`exists: true`.
+missing data must not suppress a detection. A rule that needs the data
+says so with `exists: true`. Zero, false, empty text and an empty argument
+list are present values. Reserved names (4.13) are not absent fields.
 
 ### 5.11 Bytes, UTF-8 and case
 
@@ -746,6 +757,17 @@ provenance is not known. A rule that needs the data says so with
 | `process.ancestors.` | any of: the creator, the creator's creator, and so on (6.3) |
 | `target.` | the process acted on (4.6) |
 
+For actor and target lookups the tree uses the full `ProcessKey` and
+`ts_mono_ns`, never pid alone. It selects the last retained lifetime
+first seen by that time, including its exit instant unless a restart
+shares it. A delayed exit can separate the old image and creator from a
+newer snapshot of the same key. A late event within the old lifetime can
+still use them. Before first sighting, in a gap, at an ambiguous restart
+or after eviction or expiry, tree facts are absent. Direct event evidence
+remains available. A refused restart cannot reopen a shared exit instant:
+either retained side records the ambiguity, including on readmission.
+Once both sides are gone the tree has no history of that boundary.
+
 ### 6.2 Parent means creator
 
 - The parent is the process that created the acting process (the actor
@@ -754,29 +776,34 @@ provenance is not known. A rule that needs the data says so with
   is the usual way to hide where a process came from. Lineage rules follow
   the creator so that `nginx` → `sh` → (fork, `sh` exits) → `python` still
   shows `nginx` as an ancestor.
-- Requirement on the tree (P1.3.4): record for each process the key of the
-  process that forked it, and never overwrite it on re-parenting. A process
-  keeps its key and its creator across exec.
-- When the tree has no creator record (for example a process seeded from
-  `/proc`, where `stat` gives the current parent), the parent is
-  `ProcessSnapshot.parent`, which can be a reaper. `process.parent.key`
-  follows the same rule: the creator record first, else the snapshot.
+- A fork binds the creator's lifetime, even before its first snapshot.
+  An earlier fork can establish identity before the first observed exec,
+  but not across a known birth or restart. It does not backdate the image.
+  Exec and re-parenting do not change that link. A retained creator can
+  have exited before the event. Losing the record makes even
+  `process.parent.key` absent: never retry by key or switch to a reaper.
+- Only without a known creator does the tree follow `ProcessSnapshot.parent`
+  (for example the current parent in a `/proc` seed). This link also needs
+  a retained record; a younger lifetime cannot fill an older snapshot's
+  link.
 
 ### 6.3 Ancestors
 
 - The ancestor chain starts at the parent and follows creators upward. It
-  stops after 16 processes, at a process with no known creator, or at
-  pid 1 (included). Why 16: real chains on servers and desktops are well
-  below it, it matches the evidence chain (`ALERT_PROCESSES_MAX`), and it
-  bounds the walk to 16 hash lookups.
+  stops before a missing link or cycle, after pid 1 (included), or after
+  16 processes, the evidence chain limit (`ALERT_PROCESSES_MAX`).
 - `process.ancestors.<field>` is true when it is true for any process in
   the chain. Each `process.ancestors.*` entry is tested on its own: two
   entries in one map can be satisfied by two different ancestors. "One
   ancestor with both properties" is not expressible in v1 (B.3).
-- The fields of each ancestor are those of its latest image as the tree
-  knows it when the event is evaluated. Earlier images of a process (before
-  its last exec) are not part of lineage in v1; the exec event of each
-  image is where rules see it.
+- `EventFields::values` yields one candidate per ancestor, nearest first.
+  Test all operators of one entry on the same candidate. A missing field
+  gives `None` for that ancestor, not an end to the walk. An empty chain
+  gives one `None` (6.4).
+- For relatives and targets the tree uses a retained snapshot no later
+  than the event. As in 4.5, the latest stored exec must also be no later
+  than the event. A fork can establish a creator's key and pid before its
+  name or arguments are known.
 - Exited processes stay in the tree for its retention window (OVERVIEW.md),
   so lineage of late events still resolves. Requirement on the tree: that
   retention must be at least the longest window of any loaded rule

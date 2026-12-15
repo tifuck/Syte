@@ -41,6 +41,10 @@ pub struct TreeCounters {
 // There are only a few new ids per u64 event id, plus the startup walk.
 type Id = u128;
 
+// ProcessKey has no Ord. Order by both components, then by first sighting
+// and lifetime id (a restart can share the preceding exit's timestamp).
+type Lifetime = (u32, u64, MonoTime, Id);
+
 #[derive(Clone, Copy)]
 struct Link {
     key: ProcessKey,
@@ -85,12 +89,57 @@ pub struct Process {
     // Exec changes the image, not the lifetime. Another sensor can
     // supply a later snapshot before the exec arrives.
     lifetime_since: MonoTime,
+    // A delayed update can predate the first sighting, but a lookup
+    // cannot assume the key already named this record then. At a shared
+    // timestamp the preceding exit and the restart are ambiguous.
+    first_seen: MonoTime,
+    previous_exit: Option<MonoTime>,
+    shared_exit: bool,
     exec_at: Option<MonoTime>,
     snapshot_at: Option<MonoTime>,
     bytes: usize,
 }
 
 impl Process {
+    fn lifetime(&self) -> Lifetime {
+        (
+            self.key.pid(),
+            self.key.start_ns(),
+            self.first_seen,
+            self.id,
+        )
+    }
+
+    // A fork can prove the creator's identity before its first snapshot.
+    // Read the snapshot and its original fallback link as a single fact.
+    fn snapshot_by(
+        &self,
+        at: Option<MonoTime>,
+    ) -> Option<(&ProcessSnapshot, Option<Link>, Option<MonoTime>)> {
+        if at.is_none() || self.snapshot_at <= at {
+            return Some((self.snapshot.as_deref()?, self.parent, self.snapshot_at));
+        }
+        let saved = [&self.previous, &self.image]
+            .into_iter()
+            .flatten()
+            .find(|s| s.at <= at)?;
+        Some((&saved.snapshot, saved.parent, saved.at))
+    }
+
+    pub(crate) fn snapshot_at(&self, at: MonoTime) -> Option<&ProcessSnapshot> {
+        self.snapshot_by(Some(at)).map(|(snapshot, _, _)| snapshot)
+    }
+
+    pub(crate) fn exec_at(&self, at: MonoTime) -> Option<&Exec> {
+        self.exec.as_ref().filter(|_| self.exec_at <= Some(at))
+    }
+
+    fn known_by(&self, at: MonoTime) -> bool {
+        self.first_seen <= at
+            && self.previous_exit.is_none_or(|exit| exit < at)
+            && !(self.shared_exit && self.exited_at == Some(at))
+    }
+
     fn forget_before(&mut self, at: MonoTime) {
         if self.image.as_ref().is_some_and(|s| s.at < Some(at)) {
             self.image = None;
@@ -126,7 +175,8 @@ impl Process {
         // At most one slot each for this key and an unresolved parent.
         let inline = size_of::<(Id, Process)>()
             + 2 * size_of::<(ProcessKey, Slot)>()
-            + size_of::<(MonoTime, Id)>();
+            + size_of::<(MonoTime, Id)>()
+            + size_of::<Lifetime>();
         inline.saturating_add(heap)
     }
 }
@@ -138,6 +188,7 @@ pub struct ProcessTree {
     bytes: usize,
     slots: HashMap<ProcessKey, Slot>,
     records: BTreeMap<Id, Process>,
+    lifetimes: BTreeSet<Lifetime>,
     exits: BTreeSet<(MonoTime, Id)>,
     next_id: Id,
     now: MonoTime,
@@ -156,6 +207,7 @@ impl ProcessTree {
             bytes: 0,
             slots: HashMap::new(),
             records: BTreeMap::new(),
+            lifetimes: BTreeSet::new(),
             exits: BTreeSet::new(),
             next_id: 0,
             now: MonoTime::from_nanos(0),
@@ -176,7 +228,7 @@ impl ProcessTree {
             self.counters.seeds_rejected += 1;
             return false;
         }
-        let mut process = self.take(key, None);
+        let mut process = self.take(key, MonoTime::from_nanos(0), false, None);
         self.set_parent(&mut process, snapshot.parent);
         process.snapshot = Some(Arc::new(snapshot));
         process.exec = Some(exec);
@@ -199,11 +251,20 @@ impl ProcessTree {
         }
     }
 
-    fn stale(&self, key: ProcessKey, at: MonoTime) -> bool {
-        self.slots
-            .get(&key)
-            .and_then(|slot| self.records.get(&slot.id))
-            .is_some_and(|p| at < p.exited_at.unwrap_or(p.lifetime_since))
+    // Earliest admissible update and the preceding exit. A refused restart
+    // loses its slot, not the boundary on the retained lifetime. Capture it
+    // before either end of a fork can evict the other.
+    fn update_bounds(&self, key: ProcessKey) -> (MonoTime, Option<MonoTime>) {
+        match self
+            .indexed_id(key, MonoTime::from_nanos(u64::MAX))
+            .and_then(|id| self.records.get(&id))
+        {
+            Some(p) => (
+                p.exited_at.unwrap_or(p.lifetime_since),
+                p.exited_at.or(p.previous_exit),
+            ),
+            None => (MonoTime::from_nanos(0), None),
+        }
     }
 
     /// Apply a stamped event. A fork describes both the creator (actor)
@@ -212,25 +273,30 @@ impl ProcessTree {
     pub fn observe(&mut self, event: &Event) {
         let at = event.ts_mono_ns;
         self.expire(at);
-        // Validate both ends before either insertion can displace the other.
-        if let EventPayload::ProcessFork(fork) = &event.payload {
+        let birth = if let EventPayload::ProcessFork(fork) = &event.payload {
             self.live(fork.child);
-            if self.stale(fork.child, at) {
+            let (since, previous_exit) = self.update_bounds(fork.child);
+            if at < since {
                 return;
             }
-        }
-        let actor_id = if let Some(actor) = &event.proc {
-            self.live(actor.key);
-            if self.stale(actor.key, at) {
-                return;
-            }
-            self.observe_actor(actor, &event.payload, at)
+            Some((fork.child, previous_exit))
         } else {
             None
         };
-        if let EventPayload::ProcessFork(fork) = &event.payload {
-            let mut child = self.take(fork.child, Some(at));
+        let actor_id = if let Some(actor) = &event.proc {
+            self.live(actor.key);
+            let (since, previous_exit) = self.update_bounds(actor.key);
+            if at < since {
+                return;
+            }
+            self.observe_actor(actor, &event.payload, at, previous_exit)
+        } else {
+            None
+        };
+        if let Some((key, previous_exit)) = birth {
+            let mut child = self.take(key, at, true, previous_exit);
             child.lifetime_since = at;
+            child.first_seen = at;
             // Neither a seed nor a snapshot predating the fork describes
             // this child. A later snapshot can precede the fork in the queue.
             if child.snapshot_at < Some(at) {
@@ -254,6 +320,7 @@ impl ProcessTree {
         actor: &ProcessRef,
         payload: &EventPayload,
         at: MonoTime,
+        previous_exit: Option<MonoTime>,
     ) -> Option<Id> {
         let restart = matches!(
             payload,
@@ -263,10 +330,16 @@ impl ProcessTree {
         if !restart && !exit && actor.snapshot.is_none() {
             return None;
         }
-        let mut process = self.take(actor.key, restart.then_some(at));
+        let mut process = self.take(actor.key, at, restart, previous_exit);
         let id = process.id;
+        // Fork and exec prove identity independently of the latest image.
+        // Never move the image back or split it on a pre-exec exit.
+        if restart {
+            process.first_seen = process.first_seen.min(at);
+        }
         if process.exited_at.is_none() && process.exec_at <= Some(at) {
             if exit {
+                process.first_seen = process.first_seen.min(at);
                 process.exited_at = Some(at);
                 if process.snapshot_at > Some(at) {
                     process = self.split_exit(process, actor, at);
@@ -347,7 +420,7 @@ impl ProcessTree {
         }
         self.store(old, false);
 
-        let mut next = self.take(actor.key, Some(at));
+        let mut next = self.take(actor.key, snapshot_at.unwrap_or(at), true, Some(at));
         next.lifetime_since = at;
         next.snapshot_at = snapshot_at;
         next.snapshot = snapshot;
@@ -365,6 +438,20 @@ impl ProcessTree {
         self.by_id(self.slots.get(&key)?.id)
     }
 
+    // Insertion needs the boundary even when the event itself is ambiguous.
+    fn indexed_id(&self, key: ProcessKey, at: MonoTime) -> Option<Id> {
+        let bound = (key.pid(), key.start_ns(), at, Id::MAX);
+        let &(pid, start, _, id) = self.lifetimes.range(..=bound).next_back()?;
+        (pid == key.pid() && start == key.start_ns()).then_some(id)
+    }
+
+    // Only the last lifetime observed by this time can cover the event.
+    // Never walk back through gaps, ambiguous restarts or expired records.
+    pub(crate) fn get_at(&self, key: ProcessKey, at: MonoTime) -> Option<&Process> {
+        self.by_id(self.indexed_id(key, at)?)
+            .filter(|p| p.known_by(at) && p.exited_at.is_none_or(|exit| at <= exit))
+    }
+
     fn by_id(&self, id: Id) -> Option<&Process> {
         let process = self.records.get(&id)?;
         if process.exited_at.is_some_and(|at| self.expired(at)) {
@@ -377,7 +464,23 @@ impl ProcessTree {
     /// Creator first, or the snapshot parent only without a known creator.
     /// Stop before a missing record or cycle, after pid 1 or 16 ancestors.
     pub fn ancestors(&self, key: ProcessKey) -> impl Iterator<Item = &Process> {
-        let mut current = self.get(key);
+        self.walk(self.get(key), None)
+    }
+
+    pub(crate) fn ancestors_at(
+        &self,
+        key: ProcessKey,
+        at: MonoTime,
+    ) -> impl Iterator<Item = &Process> {
+        self.walk(self.get_at(key, at), Some(at))
+    }
+
+    fn walk<'a>(
+        &'a self,
+        mut current: Option<&'a Process>,
+        mut at: Option<MonoTime>,
+    ) -> impl Iterator<Item = &'a Process> {
+        let event_at = at;
         let mut seen = [0; ALERT_PROCESSES_MAX];
         let mut depth = 0;
         std::iter::from_fn(move || {
@@ -387,12 +490,23 @@ impl ProcessTree {
             }
             seen[depth] = process.id;
             depth += 1;
-            let fallback = process.parent.map(|link| link.id);
-            let parent = process.creator.or(fallback)?;
+            let parent = if let Some(creator) = process.creator {
+                creator
+            } else {
+                // A fallback cannot have started after the snapshot naming it.
+                let (_, link, snapshot) = process.snapshot_by(event_at)?;
+                if let (Some(bound), Some(snapshot)) = (at, snapshot) {
+                    at = Some(bound.min(snapshot));
+                }
+                link?.id
+            };
             if seen[..depth].contains(&parent) {
                 return None;
             }
-            current = self.by_id(parent);
+            // A bound ancestor may already have exited before the event.
+            current = self.by_id(parent).filter(|p| {
+                at.is_none_or(|t| p.known_by(t)) && event_at.is_none_or(|t| p.known_by(t))
+            });
             current
         })
     }
@@ -448,16 +562,18 @@ impl ProcessTree {
     }
 
     // Take for update, keeping links intact. On reuse leave the exited
-    // record and its expiry in place for existing descendants only.
-    fn take(&mut self, key: ProcessKey, restart: Option<MonoTime>) -> Process {
+    // record and its indexes in place for descendants and late events.
+    fn take(
+        &mut self,
+        key: ProcessKey,
+        at: MonoTime,
+        restart: bool,
+        previous_exit: Option<MonoTime>,
+    ) -> Process {
         let mut id = self.slot(key).id;
-        let mut lifetime_since = MonoTime::from_nanos(0);
-        if let Some(at) = restart
-            && self.records.get(&id).is_some_and(|p| p.exited_at.is_some())
-        {
+        if restart && self.records.get(&id).is_some_and(|p| p.exited_at.is_some()) {
             self.slots.remove(&key);
             id = self.slot(key).id;
-            lifetime_since = at;
         }
         if let Some(process) = self.detach(id) {
             return process;
@@ -473,7 +589,12 @@ impl ProcessTree {
             parent: None,
             image: None,
             previous: None,
-            lifetime_since,
+            lifetime_since: previous_exit.map_or(MonoTime::from_nanos(0), |exit| {
+                if restart { at } else { exit }
+            }),
+            first_seen: at,
+            previous_exit,
+            shared_exit: false,
             exec_at: None,
             snapshot_at: None,
             bytes: 0,
@@ -483,6 +604,7 @@ impl ProcessTree {
     fn detach(&mut self, id: Id) -> Option<Process> {
         let process = self.records.remove(&id)?;
         self.bytes -= process.bytes;
+        self.lifetimes.remove(&process.lifetime());
         if let Some(at) = process.exited_at {
             self.exits.remove(&(at, id));
         }
@@ -512,6 +634,15 @@ impl ProcessTree {
     }
 
     fn store(&mut self, mut process: Process, seed: bool) -> bool {
+        // An explicit restart can arrive after a split. Mark the old endpoint
+        // before pressure can refuse the replacement and expose it again.
+        if process.previous_exit == Some(process.first_seen)
+            && let Some(id) = self.indexed_id(process.key, process.first_seen)
+            && let Some(old) = self.records.get_mut(&id)
+            && old.exited_at == process.previous_exit
+        {
+            old.shared_exit = true;
+        }
         if process.exited_at.is_some_and(|at| self.expired(at)) {
             self.counters.expired += 1;
             self.discard(process);
@@ -543,6 +674,7 @@ impl ProcessTree {
         if let Some(at) = process.exited_at {
             self.exits.insert((at, process.id));
         }
+        self.lifetimes.insert(process.lifetime());
         self.records.insert(process.id, process);
         true
     }
