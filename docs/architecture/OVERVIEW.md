@@ -60,16 +60,21 @@ Status: design draft (P0). Update this file when the implementation diverges.
   `MAX_POLL_TIMEOUT` (100 ms) before it checks the stop signal; one
   `consumer` thread, which blocks on the queue's condition variable while
   the queue is empty; one `signals` thread, blocked reading signal-hook's
-  pipe; the `control` thread (P1.4.4), blocked in `poll`; the main
-  thread, blocked on a channel until a shutdown or reload request. No
-  thread polls or sleeps in a loop, so an idle agent uses no CPU.
+  pipe; the `control` thread (P1.4.4), blocked in `poll`; the `alerts`
+  thread (P1.6.2), blocked on its request channel; the main thread,
+  blocked on a channel until a shutdown or reload request. No thread
+  polls or sleeps in a loop, so an idle agent uses no CPU. The consumer
+  waits with a timeout only while a health flag is held back by its rate
+  gate (at most 1 s, section "Local storage").
 - Signals: SIGTERM and SIGINT shut down; SIGHUP reloads the
   configuration (P1.4.6): the `signals` thread only forwards the request,
   the main thread performs the reload (section "Configuration") and goes
   back to waiting. Shutdown stops the sensors, closes the queue and lets the
-  consumer drain it, then removes the control socket, sends subscribers
-  `end` (`shutdown`) and closes every connection, all within
-  `SHUTDOWN_DEADLINE` (5 s); a thread still
+  consumer drain it and raise the health flags still set, then removes
+  the control socket, sends subscribers `end` (`shutdown`) and closes
+  every connection, then stores the alert writes still queued and closes
+  the store, all within `SHUTDOWN_DEADLINE` (5 s), of which the
+  `alerts` thread keeps the last 1 s (`SHUTDOWN_RESERVE`); a thread still
   running then is logged and the process exits anyway with code 1 (a hung
   agent protects nothing; systemd restarts it). Exit codes: 0 clean, 1
   unclean, 2 usage, 3 configuration refused, 4 startup error (including
@@ -356,8 +361,9 @@ boundary; its crate docs have the details.
   60 s and answers unread for 10 s close the connection; at most 200
   requests per second per connection; answers beyond 64 KiB pause reading
   of further requests. The alert requests answer `unavailable` ("not
-  available yet") until the store is wired in (P1.6.1), which also maps
-  the store's alert sequence to the opaque cursor.
+  available yet") until their handlers exist (P5.1.1), which will reach
+  the store through the `alerts` thread (section "Local storage") and map
+  the store's change position to the opaque cursor.
 
 ## Pipeline and efficiency rules
 
@@ -380,8 +386,10 @@ boundary; its crate docs have the details.
   the process tree; priority decides what is lost, not what is late. The
   consumer thread stamps each event as it leaves the queue, so event ids
   follow arrival order and lost events never get one. Alerts come out of
-  the consumer and never wait in this queue. The consumer must not block
-  (ADR-0016); slow work goes behind its own bounded buffer.
+  the consumer and never wait in this queue; the consumer stamps them with
+  the same stamper. The consumer must not block (ADR-0016); slow work
+  goes behind its own bounded buffer (store writes: section "Local
+  storage").
 - **Counters:** per sensor, seen, filtered, sent (accepted by the queue)
   and dropped (refused) from the sensor, plus evicted, kept by the queue
   per emitting sensor. `ctl status` shows `dropped` as refused plus
@@ -392,8 +400,9 @@ boundary; its crate docs have the details.
   `queue.bytes_accepted`, `queue.bytes_evicted`, `queue.bytes_consumed`,
   `queue.bytes_full` (sends that found the byte budget exceeded),
   `consumer.unstamped`, `consumer.failed`. A loss marks the queue as
-  losing for 10 s and writes a warning at most every 10 s; the alert model
-  (P3.2.1) turns it into a health alert.
+  losing for 10 s, writes a warning at most every 10 s and raises the
+  `agent:queue-loss` health flag, which the consumer turns into a
+  health alert (section "Local storage").
 - **Memory:** each event is charged its size estimate (inline size plus
   owned heap, a shared process snapshot counted per event, allocator
   overhead not included; `SensorEvent::size_estimate`). Typical events are
@@ -501,13 +510,14 @@ with the local rules only, as at start. Skipped local files never refuse
 a reload. Readers take the published set with `ConfigState::rules()`; a
 set taken stays whole.
 
-Health signal. Until the alerter is wired into the agent (P1.6.1) the
-signal is the log and the status counters: an error line for a refused
-pack, a warning per skipped local entry or file, and the counters
-`rules.loaded`, `rules.overrides`, `rules.local_skipped`,
-`rules.pack.<id>.version` (the active pack), `rules.pack_refusals` and
-`rules.last_pack_refused`. P1.6.1 turns a refused pack into a critical
-`agent:` health alert and skipped local files into a health alert.
+Health signal: an error line for a refused pack, a warning per skipped
+local entry or file, and the counters `rules.loaded`,
+`rules.overrides`, `rules.local_skipped`, `rules.pack.<id>.version` (the
+active pack), `rules.pack_refusals` and `rules.last_pack_refused`. A
+pack refused at start or on a reload also raises the `agent:pack-refused`
+health alert (critical), and skipped local files `agent:local-rules-skipped`
+(low) (P1.6.2). A reload refused for its configuration alone raises
+neither.
 
 ## Local storage
 
@@ -525,7 +535,7 @@ the process chain from the session leader down inside its evidence.
   transaction. Every alert write (insert, update, acknowledgement) takes
   the next change position from one counter (`alert_change_counter`,
   never reused), so a client that catches up by change position sees an
-  updated alert again, once, with its new state; P1.6.1 makes that
+  updated alert again, once, with its new state; P5.1.1 makes that
   position the `alerts.list` cursor.
 - `incidents`, `incident_alerts`: alerts grouped by process tree or
   login session, with severity and time span; incident writes take their
@@ -548,6 +558,45 @@ schema version is `PRAGMA user_version`; migrations are embedded,
 append-only and each runs in one transaction; a database from a newer build
 is refused unchanged. The API is synchronous, one connection, bound
 parameters only. Columns, forms and indices: `crates/store/SCHEMA.md`.
+
+In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
+
+- **One owner.** The `alerts` thread opens the store in
+  `agent.state_dir` before the pipeline starts and is the only code
+  that touches it; a second open of the same directory in the process is
+  refused while that thread lives, also after a shutdown that ran out of
+  time. Writes, dedupe updates and client reads run there one at a time,
+  in submission order, each write one transaction. No lock is held across
+  a database call; the consumer and the control thread never wait on it.
+- **Bounds.** One request channel: at most 32 queued writes and at most
+  8 MiB of their estimated bytes (the alert and its cited events,
+  `Event::size_estimate`), at most 4 client reads (each holds its
+  channel place until taken and its answer place until the client drops
+  it; pages of at most 100 alerts), and one place always free for the
+  stop request. A refused write is counted (`alerts.store_refused`) and
+  its dedupe entry forgotten, so the next match raises a full alert; a
+  refused update is counted only, the next one carries the whole count.
+- **Failures.** A failed write sends the alert's key back to the
+  consumer, which drops its dedupe entry; the first failure after a
+  success is logged, later ones counted until a write succeeds. Nothing
+  is retried and nothing goes back into the event queue.
+- **Health alerts.** A thread that notices a problem (queue loss, a
+  refused pack, skipped local rules) sets an atomic flag and wakes the
+  consumer once; the consumer stamps the health alert and submits it.
+  Queue loss is raised at most once per second, the rule kinds whenever
+  set; a flag held back by the gate is raised when its gate opens or, at
+  the latest, when the queue closes at shutdown. Health alerts use
+  `CLOCK_MONOTONIC`, as the reload notification does (the event clock is
+  P1.3.1's choice).
+- **Degraded mode.** A store that does not open is logged at error level;
+  the agent runs without stored alerts and `ctl status` shows
+  `alerts.store_available` 0. Detection does not depend on the store.
+- **Status.** `alerts.store_available`, the dedupe counters
+  (`alerts.raised`, `merged`, `dedupe_evicted`, `dedupe_full`,
+  `suppressed`) and the write and read outcomes (`alerts.stored`,
+  `store_failed`, `store_refused`, `updated`, `update_stale`,
+  `update_failed`, `update_refused`, `unstamped`, `forget_lost`,
+  `reads`, `read_refused`, `failed`).
 
 ## Outputs
 
@@ -594,7 +643,7 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 
 | Key | Default | Allowed | Read by | Reload |
 |---|---|---|---|---|
-| `agent.state_dir` | `/var/lib/<name>` | path | store (P1.4.2, P1.6.1) | restart: the store and host id stay open in it |
+| `agent.state_dir` | `/var/lib/<name>` | path | store (P1.4.2, P1.6.2) | restart: the store and host id stay open in it |
 | `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) | applied |
 | `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) | restart: the queue is built once |
 | `pipeline.queue_bytes` | `25165824` (24 MiB) | 4 MiB to 256 MiB | pipeline (P1.4.8) | restart: the queue is built once |

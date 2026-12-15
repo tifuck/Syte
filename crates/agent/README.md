@@ -17,7 +17,10 @@ Status: pipeline (P1.4.2) and control socket with `status` and
 configuration reload (P1.4.6), rule loader (P3.1.6). No sensor is
 wired yet: the agent runs the pipeline idle until P1.3.1 registers the
 process sensor in `daemon::sensors`. The alert requests answer
-`unavailable` ("not available yet") until P1.6.1. Every accepted
+`unavailable` ("not available yet") until their handlers exist (P5.1.1);
+the store is already owned and written by the `alerts` thread (P1.6.2),
+and a store that does not open leaves the agent running with
+`alerts.store_available` 0 in `ctl status`. Every accepted
 `events.tail` starts with a `subscribed` line that names the first event
 id the stream may carry; a connection over the limit gets `busy` without
 an id (P1.2.6).
