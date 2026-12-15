@@ -172,6 +172,22 @@ check stay as they are.
   an earlier record: it compares the exe identity from the record with the
   one it reads, and discards its result when a newer exec record for the
   key has arrived meanwhile.
+- **File name.** Its `__data_loc` word is read through the tracepoint
+  record's BTF type (`trace_event_raw_sched_process_exec`), so the loader
+  relocates its offset. A `FILENAME` bit tells a name read (possibly
+  empty) from one not read; an unread name keeps the event.
+- **Drops.** `EXEC_RECORD_DROPS` counts records not sent, per CPU: index
+  0 the ring refused them (full or another output error), index 1 the
+  program could not assemble them. Missing values are not drops.
+- **VM evidence still required (Rocky 9 and current Fedora).** The same
+  object, not rebuilt, with its SHA-256 recorded: the verifier accepts
+  `sched_process_exec` (log kept); the loader resolves every CO-RE record,
+  the `__data_loc_filename` one included; for benign execs (an
+  unprivileged `sleep`, a set-user-id-free shell with stdio on a pipe, a
+  unix socket and a TCP socket, a process that exits at once, a re-exec of
+  the same pid, a command line over 8448 bytes) every decoded field
+  matches `/proc` or the known setup, the cut flags are right, malformed
+  and no-key counts are 0, and both drop counters are read and reported.
 
 - **Record.** `crates/sensor-linux-ebpf/src/exec.rs`: a 192-byte header
   (ABI version, a bit per value read, ids, times, credentials,

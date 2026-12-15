@@ -3,7 +3,7 @@
 # P1.1.1 exec spike and the P1.3.1 exec sensor. Builds nothing for the host
 # and loads nothing into the kernel.
 #
-# Usage: sh scripts/ebpf-build.sh
+# Usage: sh scripts/ebpf-build.sh [exec-spike | exec-sensor]
 #        sh scripts/ebpf-build.sh --check-listing <objdump -dr listing>
 #        sh scripts/ebpf-build.sh --check-sensor-listing <objdump -dr listing>
 #
@@ -23,11 +23,13 @@
 # Output, under $CARGO_TARGET_DIR: bpfel-unknown-none/release/exec-spike and
 # exec-sensor (the objects), ebpf-shim/ (vmlinux.h, shim bitcode, objdump
 # listings, CO-RE lines, tool versions, BTF source identity, SHA-256 of each
-# object). Build paths are remapped in the debug info. Exit 0 only when both
-# objects contain none of the local build paths, the spike has CO-RE records
-# for all four field accesses of its shim inside sched_process_exec, and the
-# sensor object has a CO-RE record for each field in SENSOR_FIELDS (anywhere
-# in the object: its shim functions need not be inlined). The LLVM versions of the nightly and bpf-linker must match; the
+# object). Build paths are remapped in the debug info. Without an argument
+# both objects are built; with one, only that one. Exit 0 only when each
+# object built contains none of the local build paths, the spike has CO-RE
+# records for all four field accesses of its shim inside sched_process_exec,
+# and the sensor object has a CO-RE record for each field in SENSOR_FIELDS
+# inside sched_process_exec or a shim function (am_exec_*), whichever holds
+# the shim code after linking. The LLVM versions of the nightly and bpf-linker must match; the
 # script does not check it, as bpf-linker does not report its LLVM version.
 set -eu
 
@@ -37,7 +39,8 @@ task_struct::real_parent task_struct::tgid"
 # The sensor's shim (shim/exec_record.c): one representative member per
 # read path. inode::__i_nlink sits in an anonymous union, whose record text
 # is not pinned here.
-SENSOR_FIELDS="task_struct::group_leader task_struct::start_boottime
+SENSOR_FIELDS="trace_event_raw_sched_process_exec::__data_loc_filename
+task_struct::group_leader task_struct::start_boottime
 task_struct::real_parent task_struct::tgid task_struct::real_cred
 task_struct::mm task_struct::signal task_struct::files
 cred::uid cred::euid cred::fsgid cred::cap_effective cred::cap_ambient
@@ -50,13 +53,15 @@ socket::sk sock::__sk_common"
 
 # check_core LISTING SCOPE FIELDS: prints the CO-RE lines of an
 # `llvm-objdump -dr` listing, those of sched_process_exec in the tracepoint
-# section when SCOPE is `program`, all of them when it is `object`; fails
+# section when SCOPE is `program`, also those of the shim functions
+# (am_exec_*) when it is `sensor`; fails
 # unless each <struct>::<member> in FIELDS has its own record.
 check_core() {
 	core=$(awk -v scope="$2" '
 		/^Disassembly of section / { sec = $4; sub(/:$/, "", sec); fn = ""; next }
 		/^[0-9a-f]+ <[^>]+>:$/ { fn = $2; gsub(/[<>:]/, "", fn); next }
-		/CO-RE/ && (scope == "object" || (sec == "tracepoint" && fn == "sched_process_exec")) { print }
+		/CO-RE/ && ((sec == "tracepoint" && fn == "sched_process_exec") ||
+			(scope == "sensor" && fn ~ /^am_exec_/)) { print }
 	' "$1")
 	printf '%s\n' "$core"
 	ok=0
@@ -73,7 +78,15 @@ check_core() {
 
 # --check-listing LISTING, --check-sensor-listing LISTING: only run the
 # relocation check of the spike or the sensor on a saved listing.
+objects="exec-spike exec-sensor"
 case ${1-} in
+exec-spike | exec-sensor)
+	[ $# -eq 1 ] || {
+		printf 'usage: sh scripts/ebpf-build.sh [exec-spike|exec-sensor]\n' >&2
+		exit 2
+	}
+	objects=$1
+	;;
 --check-listing | --check-sensor-listing)
 	[ $# -eq 2 ] || {
 		printf 'usage: sh scripts/ebpf-build.sh [--check-listing|--check-sensor-listing <listing>]\n' >&2
@@ -82,7 +95,7 @@ case ${1-} in
 	if [ "$1" = --check-listing ]; then
 		check_core "$2" program "$SPIKE_FIELDS"
 	else
-		check_core "$2" object "$SENSOR_FIELDS"
+		check_core "$2" sensor "$SENSOR_FIELDS"
 	fi
 	exit
 	;;
@@ -155,11 +168,20 @@ $s--remap-path-prefix=$sysroot=/rustc$s--remap-path-prefix=$target_dir=/target" 
 }
 
 status=0
-build exec-spike exec_task
-check_core "$out/exec-spike.objdump" program "$SPIKE_FIELDS" >"$out/exec-spike.core.txt" || status=1
-build exec-sensor exec_record
-check_core "$out/exec-sensor.objdump" object "$SENSOR_FIELDS" >"$out/exec-sensor.core.txt" || status=1
-for obj in "$release/exec-spike" "$release/exec-sensor"; do
+for name in $objects; do
+	case $name in
+	exec-spike)
+		build exec-spike exec_task
+		check_core "$out/exec-spike.objdump" program "$SPIKE_FIELDS" \
+			>"$out/exec-spike.core.txt" || status=1
+		;;
+	exec-sensor)
+		build exec-sensor exec_record
+		check_core "$out/exec-sensor.objdump" sensor "$SENSOR_FIELDS" \
+			>"$out/exec-sensor.core.txt" || status=1
+		;;
+	esac
+	obj=$release/$name
 	for path in "$HOME" "$root" "$target_dir" "$cargo_home" "$sysroot"; do
 		if grep -a -q -F "$path" "$obj"; then
 			printf 'ebpf-build: %s contains a local build path\n' "$(basename "$obj")" >&2

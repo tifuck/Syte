@@ -55,6 +55,17 @@ struct am_file {
 	__u16 mode;
 };
 
+// The `__data_loc` word of the file name in the sched_process_exec
+// tracepoint record: offset from the record start in the low 16 bits,
+// length with the terminating NUL in the high 16 bits. Read through the
+// record's BTF type, so the loader relocates the field's offset.
+int am_exec_filename_loc(const void *ctx, __u32 *out)
+{
+	const struct trace_event_raw_sched_process_exec *r = ctx;
+
+	return BPF_CORE_READ_INTO(out, r, __data_loc_filename);
+}
+
 // task->group_leader->start_boottime.
 int am_exec_start(const void *task, __u64 *out)
 {

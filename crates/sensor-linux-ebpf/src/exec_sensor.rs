@@ -12,8 +12,11 @@
 //!
 //! The record is assembled in a per-CPU scratch buffer and only its used
 //! bytes are copied to the ring (`bpf_ringbuf_output`), so every byte sent
-//! was written by this call. A full ring, or a missing scratch slot, drops
-//! the record and counts it in `EXEC_RECORD_DROPS`.
+//! was written by this call. A record that is not sent is counted in
+//! `EXEC_RECORD_DROPS`: index [`DROP_OUTPUT`] when the ring refused it
+//! (full, or any other output error), [`DROP_INTERNAL`] when the program
+//! could not assemble it (no scratch slot, a length over the maximum).
+//! Values a record lacks are not drops; their flags say so.
 //!
 //! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
@@ -32,6 +35,7 @@ mod program {
         ExecHeader, flags,
     };
     use aya_ebpf::{
+        EbpfContext,
         helpers::{
             bpf_get_current_comm, bpf_get_current_pid_tgid,
             generated::{
@@ -42,7 +46,6 @@ mod program {
         macros::{map, tracepoint},
         maps::{PerCpuArray, RingBuf},
         programs::TracePointContext,
-        EbpfContext,
     };
     use core::ffi::c_void;
     use core::mem::size_of;
@@ -117,6 +120,7 @@ mod program {
     }
 
     unsafe extern "C" {
+        fn am_exec_filename_loc(ctx: *const c_void, out: *mut u32) -> i32;
         fn am_exec_start(task: *const c_void, out: *mut u64) -> i32;
         fn am_exec_parent(task: *const c_void, out: *mut Parent) -> i32;
         fn am_exec_creds(task: *const c_void, out: *mut Creds) -> i32;
@@ -140,12 +144,6 @@ mod program {
 
     const _: () = assert!(size_of::<Scratch>() == EXEC_RECORD_MAX_SIZE);
 
-    /// Offset of the `__data_loc char[] filename` field in the
-    /// `sched_process_exec` tracepoint record, after the 8 bytes of common
-    /// fields (`events/sched/sched_process_exec/format`). The VM check
-    /// compares it with the running kernel's format file.
-    const FILENAME_LOC_OFFSET: usize = 8;
-
     // `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
     const S_IFMT: u16 = 0o170_000;
     const S_IFSOCK: u16 = 0o140_000;
@@ -160,17 +158,23 @@ mod program {
     #[map]
     static EXEC_RECORDS: RingBuf = RingBuf::with_byte_size(4 << 20, 0);
 
+    /// Records not sent, per CPU: [`DROP_OUTPUT`] and [`DROP_INTERNAL`].
     #[map]
-    static EXEC_RECORD_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+    static EXEC_RECORD_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
+
+    /// `EXEC_RECORD_DROPS` index: the ring refused the record.
+    const DROP_OUTPUT: u32 = 0;
+    /// `EXEC_RECORD_DROPS` index: the record could not be assembled.
+    const DROP_INTERNAL: u32 = 1;
 
     #[map]
     static EXEC_SCRATCH: PerCpuArray<Scratch> = PerCpuArray::with_max_entries(1, 0);
 
     #[tracepoint]
     pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
-        if !record(&ctx) {
-            if let Some(drops) = EXEC_RECORD_DROPS.get_ptr_mut(0) {
-                // SAFETY: index 0 exists and the per-CPU slot is only
+        if let Err(index) = record(&ctx) {
+            if let Some(drops) = EXEC_RECORD_DROPS.get_ptr_mut(index) {
+                // SAFETY: both indexes exist and the per-CPU slot is only
                 // touched by this program on this CPU.
                 unsafe { *drops += 1 };
             }
@@ -178,10 +182,10 @@ mod program {
         0
     }
 
-    /// Builds and sends one record; `false` when it was dropped.
-    fn record(ctx: &TracePointContext) -> bool {
+    /// Builds and sends one record; on a drop, the drop counter's index.
+    fn record(ctx: &TracePointContext) -> Result<(), u32> {
         let Some(scratch) = EXEC_SCRATCH.get_ptr_mut(0) else {
-            return false;
+            return Err(DROP_INTERNAL);
         };
         // SAFETY: the per-CPU slot is valid for the whole program run and
         // only this program on this CPU uses it; a tracepoint program is
@@ -219,12 +223,12 @@ mod program {
 
         let len = EXEC_HEADER_SIZE + filename_len + args_len;
         if len > EXEC_RECORD_MAX_SIZE {
-            return false;
+            return Err(DROP_INTERNAL);
         }
         // SAFETY: `scratch` points at EXEC_RECORD_MAX_SIZE bytes, of which
         // the first `len` were written by this call.
         let bytes = unsafe { core::slice::from_raw_parts(scratch as *const u8, len) };
-        EXEC_RECORDS.output(bytes, 0).is_ok()
+        EXEC_RECORDS.output(bytes, 0).map_err(|_| DROP_OUTPUT)
     }
 
     /// Start time, parent, credentials, exe identity, session and terminal.
@@ -349,13 +353,16 @@ mod program {
     }
 
     /// Copies the file name passed to exec from the tracepoint record into
-    /// `data`; returns its length (0 when it could not be read).
+    /// `data` and sets [`flags::FILENAME`]; returns its length. 0 without
+    /// the flag when it could not be read.
     fn filename(ctx: &TracePointContext, data: *mut u8, f: &mut u32) -> usize {
-        // SAFETY: reads 4 bytes of the tracepoint record at a fixed offset
-        // through `bpf_probe_read_kernel`.
-        let Ok(loc) = (unsafe { ctx.read_at::<u32>(FILENAME_LOC_OFFSET) }) else {
+        let mut loc = 0;
+        // SAFETY: the shim reads the record's `__data_loc_filename` through
+        // `bpf_probe_read_kernel` at its CO-RE-relocated offset; `loc` is 4
+        // writable bytes.
+        if unsafe { am_exec_filename_loc(ctx.as_ptr(), &mut loc) } != 0 {
             return 0;
-        };
+        }
         // `__data_loc`: offset in the low 16 bits, length with the
         // terminating NUL in the high 16 bits.
         let offset = (loc & 0xffff) as usize;
@@ -365,7 +372,11 @@ mod program {
         } else {
             full
         };
-        if len == 0 || len > EXEC_FILENAME_MAX {
+        if len > EXEC_FILENAME_MAX {
+            return 0;
+        }
+        if len == 0 {
+            *f |= flags::FILENAME;
             return 0;
         }
         // SAFETY: `data` has room for EXEC_FILENAME_MAX bytes at its start;
@@ -381,6 +392,7 @@ mod program {
         if read != 0 {
             return 0;
         }
+        *f |= flags::FILENAME;
         if full > EXEC_FILENAME_MAX {
             *f |= flags::FILENAME_CUT;
         }
@@ -418,7 +430,11 @@ mod program {
             // through `bpf_probe_read_user`, which fails safely (for
             // example on a page not present) instead of faulting.
             let read = unsafe {
-                bpf_probe_read_user(data.add(after).cast(), len as u32, a.start as usize as *const c_void)
+                bpf_probe_read_user(
+                    data.add(after).cast(),
+                    len as u32,
+                    a.start as usize as *const c_void,
+                )
             };
             if read != 0 {
                 return 0;

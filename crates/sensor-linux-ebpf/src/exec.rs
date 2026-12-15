@@ -76,7 +76,7 @@ pub mod flags {
     pub const ARGS_CUT: u32 = 1 << 11;
     /// The file name was longer than
     /// [`EXEC_FILENAME_MAX`](super::EXEC_FILENAME_MAX) and was cut;
-    /// `filename_len` is then exactly that maximum.
+    /// `filename_len` is then exactly that maximum (needs [`FILENAME`]).
     pub const FILENAME_CUT: u32 = 1 << 12;
     /// `cgroup_id` was read.
     pub const CGROUP: u32 = 1 << 13;
@@ -85,6 +85,9 @@ pub mod flags {
     /// descriptor is open ([`STDIO_OPEN`]), could not be read
     /// ([`STDIO_FAILED`]) or, with neither bit, closed.
     pub const STDIO_READ: u32 = 1 << 14;
+    /// The file name was read; `filename_len` bytes follow the header (0
+    /// is an empty name read). Clear: not read, and `filename_len` is 0.
+    pub const FILENAME: u32 = 1 << 15;
     /// Standard descriptor 0 is open and its `stdio_*` slot was read. Shift
     /// left by the descriptor number for descriptors 1 and 2.
     pub const STDIO_OPEN: u32 = 1 << 16;
@@ -93,7 +96,7 @@ pub mod flags {
     /// together with the matching [`STDIO_OPEN`] bit.
     pub const STDIO_FAILED: u32 = 1 << 19;
     /// Every defined bit.
-    pub const ALL: u32 = ((1 << 15) - 1) | (0b111 << 16) | (0b111 << 19);
+    pub const ALL: u32 = ((1 << 16) - 1) | (0b111 << 16) | (0b111 << 19);
 }
 
 /// The fixed part of one exec record, as the program writes it.
@@ -258,6 +261,7 @@ fn check_flags(f: u32) -> Result<(), DecodeError> {
         || !needs(flags::HAS_TTY, flags::TTY_KNOWN)
         || !needs(flags::TTY_DEV, flags::HAS_TTY)
         || !needs(flags::ARGS_CUT, flags::ARGS)
+        || !needs(flags::FILENAME_CUT, flags::FILENAME)
         || ((stdio_open | stdio_failed) != 0 && f & flags::STDIO_READ == 0)
         || (stdio_open & stdio_failed) != 0
     {
@@ -278,6 +282,7 @@ fn check_lengths(h: &ExecHeader) -> Result<(), DecodeError> {
         args_len == 0 && h.args_size == 0
     };
     if filename_len > EXEC_FILENAME_MAX
+        || (!has(flags::FILENAME) && filename_len != 0)
         || (has(flags::FILENAME_CUT) && filename_len != EXEC_FILENAME_MAX)
         || !args_ok
     {
@@ -292,16 +297,29 @@ fn check_values(h: &ExecHeader) -> Result<(), DecodeError> {
     let unread_zero = |bit: u32, zero: bool| h.flags & bit != 0 || zero;
     let groups = [
         unread_zero(flags::START, h.start_boottime_ns == 0),
-        unread_zero(flags::PARENT, h.ppid == 0 && h.parent_start_boottime_ns == 0),
+        unread_zero(
+            flags::PARENT,
+            h.ppid == 0 && h.parent_start_boottime_ns == 0,
+        ),
         unread_zero(
             flags::CREDS,
-            [h.uid, h.euid, h.suid, h.fsuid, h.gid, h.egid, h.sgid, h.fsgid] == [0; 8],
+            [
+                h.uid, h.euid, h.suid, h.fsuid, h.gid, h.egid, h.sgid, h.fsgid,
+            ] == [0; 8],
         ),
         unread_zero(
             flags::CAPS,
-            [h.cap_inheritable, h.cap_permitted, h.cap_effective, h.cap_ambient] == [0; 4],
+            [
+                h.cap_inheritable,
+                h.cap_permitted,
+                h.cap_effective,
+                h.cap_ambient,
+            ] == [0; 4],
         ),
-        unread_zero(flags::EXE, h.exe_dev == 0 && h.exe_ino == 0 && h.exe_nlink == 0),
+        unread_zero(
+            flags::EXE,
+            h.exe_dev == 0 && h.exe_ino == 0 && h.exe_nlink == 0,
+        ),
         unread_zero(flags::SID, h.sid == 0),
         unread_zero(flags::COMM, h.comm == [0; 16]),
         unread_zero(flags::CGROUP, h.cgroup_id == 0),
@@ -563,9 +581,18 @@ mod tests {
 
     #[test]
     fn refuses_another_abi_and_padding() {
-        assert_eq!(decode(&ExecHeader { abi: 2, ..full() }), Err(DecodeError::Abi));
-        assert_eq!(decode(&ExecHeader { abi: 0, ..full() }), Err(DecodeError::Abi));
-        assert_eq!(decode(&ExecHeader { pad: 1, ..full() }), Err(DecodeError::Padding));
+        assert_eq!(
+            decode(&ExecHeader { abi: 2, ..full() }),
+            Err(DecodeError::Abi)
+        );
+        assert_eq!(
+            decode(&ExecHeader { abi: 0, ..full() }),
+            Err(DecodeError::Abi)
+        );
+        assert_eq!(
+            decode(&ExecHeader { pad: 1, ..full() }),
+            Err(DecodeError::Padding)
+        );
     }
 
     #[test]
@@ -613,21 +640,33 @@ mod tests {
             filename_len: u16::try_from(len).unwrap(),
             ..bare()
         };
-        assert!(decode(&name(flags::FILENAME_CUT, EXEC_FILENAME_MAX)).is_ok());
-        assert!(decode(&name(0, EXEC_FILENAME_MAX)).is_ok());
+        let read = flags::FILENAME;
+        let cut = flags::FILENAME | flags::FILENAME_CUT;
+        for good in [
+            name(cut, EXEC_FILENAME_MAX),
+            name(read, EXEC_FILENAME_MAX),
+            // An empty name that was read, and a name not read.
+            name(read, 0),
+            name(0, 0),
+        ] {
+            assert!(decode(&good).is_ok(), "{good:?}");
+        }
         for bad in [
-            name(flags::FILENAME_CUT, EXEC_FILENAME_MAX - 1),
-            name(flags::FILENAME_CUT, 0),
-            name(0, EXEC_FILENAME_MAX + 1),
+            name(cut, EXEC_FILENAME_MAX - 1),
+            name(cut, 0),
+            name(read, EXEC_FILENAME_MAX + 1),
+            // Bytes for a name that was not read.
+            name(0, 3),
         ] {
             assert_eq!(decode(&bad), Err(DecodeError::Length), "{bad:?}");
         }
+        let unread_cut = name(flags::FILENAME_CUT, EXEC_FILENAME_MAX);
+        assert_eq!(decode(&unread_cut), Err(DecodeError::Flags));
     }
 
     #[test]
     fn refuses_unknown_and_contradicting_flags() {
         for bad in [
-            1 << 15,
             1 << 22,
             1 << 31,
             flags::HAS_TTY,
@@ -705,7 +744,10 @@ mod tests {
             decode(&tty(flags::HAS_TTY | flags::TTY_DEV, 0)),
             Err(DecodeError::Inconsistent)
         );
-        assert_eq!(decode(&tty(flags::HAS_TTY, 1)), Err(DecodeError::Inconsistent));
+        assert_eq!(
+            decode(&tty(flags::HAS_TTY, 1)),
+            Err(DecodeError::Inconsistent)
+        );
     }
 
     #[test]

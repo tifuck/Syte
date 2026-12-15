@@ -63,8 +63,9 @@ pub struct ExecFacts {
     /// and for a terminal without a known name.
     pub has_tty: Option<bool>,
     /// The file name passed to exec, unresolved (relative, through
-    /// symlinks or `/dev/fd/<n>`). Not the exe path.
-    pub filename: PathText,
+    /// symlinks or `/dev/fd/<n>`). Not the exe path. `None` when the
+    /// program could not read it; the event is kept.
+    pub filename: Option<PathText>,
 }
 
 /// How far the program inspected standard descriptors 0 to 2.
@@ -138,11 +139,13 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
             ambient: h.cap_ambient,
         }),
     };
-    let filename = if has(flags::FILENAME_CUT) {
-        PathText::from_partial_bytes(record.filename)
-    } else {
-        PathText::from_bytes(record.filename)
-    };
+    let filename = has(flags::FILENAME).then(|| {
+        if has(flags::FILENAME_CUT) {
+            PathText::from_partial_bytes(record.filename)
+        } else {
+            PathText::from_bytes(record.filename)
+        }
+    });
     Ok(ExecFacts {
         key: ProcessKey::new(h.tgid, start_ns),
         boot_ns: h.ktime_boot_ns,
@@ -418,7 +421,21 @@ mod tests {
             (facts.exec.cwd.as_ref(), facts.exec.env.as_ref()),
             (None, None)
         );
-        assert_eq!(facts.filename, PathText::from("/bin/bash"));
+        assert_eq!(facts.filename, Some(PathText::from("/bin/bash")));
+    }
+
+    #[test]
+    fn an_unread_file_name_is_not_an_empty_one() {
+        let facts = convert(&record(with(flags::START), b"", b"")).unwrap();
+        assert_eq!(facts.filename, None);
+        assert_eq!(facts.key, ProcessKey::new(4242, 12_340_000_000));
+        let facts = convert(&record(with(flags::START | flags::FILENAME), b"", b"")).unwrap();
+        assert_eq!(facts.filename, Some(PathText::from("")));
+        // Bytes without the read bit are malformed.
+        assert_eq!(
+            convert(&record(with(flags::START), b"x", b"")),
+            Err(Rejected::Malformed(DecodeError::Length))
+        );
     }
 
     #[test]
@@ -435,8 +452,9 @@ mod tests {
 
     #[test]
     fn unread_values_stay_absent() {
-        let facts = convert(&record(with(flags::START), b"x", b"")).unwrap();
+        let facts = convert(&record(with(flags::START), b"", b"")).unwrap();
         assert_eq!(facts.snapshot, ProcessSnapshot::default());
+        assert_eq!(facts.filename, None);
         assert_eq!(facts.has_tty, None);
         assert!(facts.exec.argv.args().is_empty());
         assert!(
@@ -649,12 +667,19 @@ mod tests {
         args.resize(EXEC_ARGS_MAX, b'x');
         let h = ExecHeader {
             args_size: u32::try_from(EXEC_ARGS_MAX).unwrap() + 100,
-            ..with(flags::START | flags::ARGS | flags::ARGS_CUT | flags::FILENAME_CUT)
+            ..with(
+                flags::START
+                    | flags::ARGS
+                    | flags::ARGS_CUT
+                    | flags::FILENAME
+                    | flags::FILENAME_CUT,
+            )
         };
         let facts = convert(&record(h, &name, &args)).unwrap();
-        assert!(facts.filename.is_truncated());
-        assert_eq!(facts.filename.as_bytes(), &name[..]);
-        assert_eq!(facts.filename.as_str(), None);
+        let filename = facts.filename.unwrap();
+        assert!(filename.is_truncated());
+        assert_eq!(filename.as_bytes(), &name[..]);
+        assert_eq!(filename.as_str(), None);
         let kept = facts.exec.argv.args();
         assert_eq!(kept[0].as_bytes(), b"a");
         assert!(kept[1].as_bytes().starts_with(b"b\xffc"));
@@ -666,8 +691,9 @@ mod tests {
             Err(Rejected::Malformed(DecodeError::Length))
         );
         // Complete values are not flagged.
-        let facts = convert(&record(with(flags::START | flags::ARGS), b"./x", b"x\0")).unwrap();
-        assert!(!facts.filename.is_truncated());
+        let h = with(flags::START | flags::ARGS | flags::FILENAME);
+        let facts = convert(&record(h, b"./x", b"x\0")).unwrap();
+        assert!(!facts.filename.unwrap().is_truncated());
         assert!(!facts.exec.argv.is_truncated());
     }
 
