@@ -1,7 +1,9 @@
 //! Admin CLI: talks to the local agent over its unix control socket.
 //!
 //! A small synchronous client: one connection per run, one request, the
-//! answer read with a timeout (a stream without one). `config check`
+//! answer read with a timeout (a stream waits as long as it stays quiet).
+//! `events tail` and `alerts tail` with `--reconnect` open a new
+//! connection after the agent went away (`follow.rs`). `config check`
 //! needs no connection: it reads the file with the agent's own reader. `USAGE` lists the
 //! commands and the exit codes; `crates/ctl/README.md` repeats them.
 //!
@@ -12,6 +14,7 @@
 
 mod args;
 mod conn;
+mod follow;
 mod output;
 
 use std::ffi::OsString;
@@ -23,7 +26,7 @@ use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
     CONFIG_PATH, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams, KindFilter, NAME,
-    PageSize, Request, Response, SCHEMA_VERSION, SkipReason, StatusParams,
+    PageSize, Request, Response, ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -90,12 +93,14 @@ usage: antimalware-ctl [--socket <path>] <command> [options]
 commands:
   status [--json]                 the agent's identity, uptime and counters;
                                   --json prints the response body as JSON
-  events tail [--kind <kind>]... [--json]
+  events tail [--kind <kind>]... [--json] [--reconnect]
                                   live events, one line each, until the agent
                                   stops or ctl is interrupted; --kind selects
                                   kinds (process.exec, file.create, ...);
                                   --json prints each event line as received
-                                  (not the subscription's acknowledgement)
+                                  (not the subscription's acknowledgement);
+                                  --reconnect subscribes again after the
+                                  agent went away and says what was missed
   alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
                                   stored alerts, oldest first, one page (at
                                   most --limit, 1 to 1000; the agent's page
@@ -107,7 +112,7 @@ commands:
                                   one alert in full: state, evidence, audit
                                   history, cited events; the id is the first
                                   column of alerts list (<boot id>/<event id>)
-  alerts tail [--since <cursor>] [--json]
+  alerts tail [--since <cursor>] [--json] [--reconnect]
                                   alert changes (stored, repeated,
                                   acknowledged, reopened) as they happen,
                                   until the agent stops or ctl is
@@ -116,7 +121,9 @@ commands:
                                   a cursor ctl printed; --json prints each
                                   alert and lost line as received; a loss
                                   or an end names the --since to resume
-                                  from (from before the first loss)
+                                  from (from before the first loss);
+                                  --reconnect resumes from it on its own
+                                  after the agent went away
   alerts ack <alert id> [--json]
                                   acknowledge one alert as yourself (root
                                   only); acknowledging again keeps the first
@@ -134,6 +141,9 @@ options:
 
 exit codes:
   0  success (a stream ended by the agent's shutdown included)
+  (--reconnect: the first connection exits as without it; later a stopped,
+  busy or silent agent is retried, waiting 0.1 s doubling to 5 s; a
+  refusal, a protocol error or too_slow still exits)
   1  the agent answered with an error, or output failed
   2  usage error
   3  the agent is not running (no socket, or nothing listens on it)
@@ -169,10 +179,18 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             env!("CARGO_PKG_VERSION")
         )),
         Command::Status { json } => status(&options, *json),
-        Command::EventsTail { kinds, json } => tail(&options, kinds, *json),
+        Command::EventsTail {
+            kinds,
+            json,
+            reconnect,
+        } => tail(&options, kinds, *json, *reconnect),
         Command::AlertsList { params, json } => alerts_list(&options, params, *json),
         Command::AlertsShow { alert, json } => alerts_show(&options, *alert, *json),
-        Command::AlertsTail { params, json } => alerts_tail(&options, params, *json),
+        Command::AlertsTail {
+            params,
+            json,
+            reconnect,
+        } => alerts_tail(&options, params, *json, *reconnect),
         Command::AlertsAck { alert, json } => alerts_ack(&options, *alert, *json),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
@@ -225,22 +243,127 @@ fn status(options: &Options, json: bool) -> Result<u8, Failure> {
     }
 }
 
+/// How a stream ended without a failure.
+enum Stop {
+    /// Exit with this code.
+    Exit(u8),
+    /// The agent sent `end` with `shutdown`.
+    Shutdown,
+}
+
+/// The next line of a live stream, however long the stream stays quiet:
+/// the connection's read timeout is [`follow::IDLE_CHECK`], and at each
+/// timeout `ctl` checks that the reader of stdout is still there (else
+/// the quiet exit 0), so `ctl events tail | head` never waits forever.
+fn stream_item(conn: &mut Conn) -> Result<Option<(Vec<u8>, Item)>, Failure> {
+    loop {
+        match conn.next_item() {
+            Err(failure) if failure.code == EXIT_TIMEOUT => {
+                if follow::output_closed(Duration::ZERO) {
+                    return Err(Failure::quiet(EXIT_OK));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// As [`stream_item`], skipping lines this `ctl` cannot interpret.
+fn stream_message(conn: &mut Conn) -> Result<Option<(Vec<u8>, ResponseLine)>, Failure> {
+    loop {
+        match stream_item(conn)? {
+            Some((raw, Item::Message(line))) => return Ok(Some((raw, line))),
+            Some((_, Item::Skipped(_))) => {}
+            None => return Ok(None),
+        }
+    }
+}
+
+/// With `--reconnect`: says on stderr why the stream is gone, once per
+/// reason until a stream is live again, so retries every few seconds do
+/// not repeat it.
+fn reconnect_notice(last: &mut Option<String>, why: &str) {
+    if last.as_deref() != Some(why) {
+        eprintln!("antimalware-ctl: {why}; reconnecting (--reconnect)");
+        *last = Some(why.to_owned());
+    }
+}
+
+/// What an `events tail` run knows across its connections.
+struct EventStream {
+    /// `--kind` was given: gaps are never counted.
+    filtered: bool,
+    /// A connection got its first line: from then on, a lost connection
+    /// is retried with `--reconnect`; before it, every failure exits.
+    started: bool,
+    /// The last connection got its first line (resets the backoff).
+    fresh: bool,
+    /// Where the stream stands, for the next reconnection's notice.
+    mark: Option<follow::Mark>,
+}
+
+/// `events tail`: `events.tail`, each event as it arrives. With
+/// `reconnect`, a stream that started subscribes again after the agent
+/// went away (a shutdown, a closed or reset connection, no socket or
+/// nothing listening, no answer in time, `busy`), waiting
+/// [`follow::Backoff`] between attempts, and says what it may have
+/// missed ([`follow::events_gap`]). Refusals (permission, protocol,
+/// other errors) and `too_slow` still exit.
 fn tail(
     options: &Options,
     kinds: &[antimalware_common::EventKind],
     json: bool,
+    reconnect: bool,
 ) -> Result<u8, Failure> {
-    let mut conn = Conn::connect(&options.socket)?;
-    conn.set_timeout(Some(status_timeout()))?;
     let params = EventsTailParams {
         kinds: KindFilter::new(kinds.iter().copied()),
     };
-    conn.send(Request::EventsTail(params))?;
+    let mut out = io::stdout().lock();
+    let mut stream = EventStream {
+        filtered: !kinds.is_empty(),
+        started: false,
+        fresh: false,
+        mark: None,
+    };
+    let mut backoff = follow::Backoff::new();
+    let mut last_notice = None;
+    loop {
+        let why = match events_session(options, &params, json, &mut out, &mut stream) {
+            Ok(Stop::Exit(code)) => return Ok(code),
+            Ok(Stop::Shutdown) if !reconnect => {
+                eprintln!("antimalware-ctl: the agent is shutting down; stream ended");
+                return Ok(EXIT_OK);
+            }
+            Ok(Stop::Shutdown) => "the agent is shutting down".to_owned(),
+            Err(failure) if reconnect && stream.started && failure.link_lost => failure.message,
+            Err(failure) => return Err(failure),
+        };
+        if std::mem::take(&mut stream.fresh) {
+            backoff.reset();
+            last_notice = None;
+        }
+        reconnect_notice(&mut last_notice, &why);
+        backoff.wait()?;
+    }
+}
+
+/// One connection of `events tail`.
+fn events_session(
+    options: &Options,
+    params: &EventsTailParams,
+    json: bool,
+    out: &mut impl Write,
+    stream: &mut EventStream,
+) -> Result<Stop, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::EventsTail(params.clone()))?;
     // An agent that acknowledges subscriptions does so at once; an older
     // one sends nothing before the first event (README, `events tail`).
+    // A reconnection waits for the acknowledgement as for any answer.
     let mut pending = match conn.next() {
         Ok(first) => Some(first),
-        Err(failure) if failure.code == EXIT_TIMEOUT => {
+        Err(failure) if failure.code == EXIT_TIMEOUT && !stream.started => {
             eprintln!(
                 "antimalware-ctl: the agent did not acknowledge the subscription in time \
                  (an agent older than this ctl does not); waiting for events"
@@ -249,22 +372,43 @@ fn tail(
         }
         Err(failure) => return Err(failure),
     };
+    let reconnected = std::mem::replace(&mut stream.started, true);
+    stream.fresh = true;
     // A stream may stay quiet for as long as nothing happens.
-    conn.set_timeout(None)?;
-    let mut out = io::stdout().lock();
+    conn.set_timeout(Some(follow::IDLE_CHECK))?;
     let mut first = true;
     loop {
         let next = match pending.take() {
             Some(line) => line,
-            None => conn.next()?,
+            None => stream_message(&mut conn)?,
         };
         let Some((raw, line)) = next else {
             return Err(Failure::new(
                 EXIT_PROTOCOL,
                 "the agent closed the stream without ending it".to_owned(),
-            ));
+            )
+            .link());
         };
         let at_start = std::mem::replace(&mut first, false);
+        if at_start {
+            let ack = match &line.response {
+                Response::Subscribed(ack) => Some(ack),
+                _ => None,
+            };
+            if reconnected {
+                eprintln!(
+                    "antimalware-ctl: {}",
+                    follow::events_gap(stream.mark, ack, stream.filtered)
+                );
+            }
+            stream.mark = ack.and_then(|ack| {
+                ack.next_event_id.map(|next| follow::Mark {
+                    boot_id: ack.boot_id,
+                    next,
+                    lost_after: false,
+                })
+            });
+        }
         match line.response {
             Response::Subscribed(_) if at_start => {}
             Response::Event(event) => {
@@ -274,19 +418,22 @@ fn tail(
                     output::event(&event).into_bytes()
                 };
                 bytes.push(b'\n');
-                write_out(&mut out, &bytes)?;
+                write_out(out, &bytes)?;
+                stream.mark = Some(follow::Mark::after(event.boot_id, event.event_id));
             }
-            Response::Lost(lost) => eprintln!(
-                "antimalware-ctl: the agent dropped {} events for this client (it read too slowly)",
-                lost.count
-            ),
+            Response::Lost(lost) => {
+                if let Some(mark) = stream.mark.as_mut() {
+                    mark.lost_after = true;
+                }
+                eprintln!(
+                    "antimalware-ctl: the agent dropped {} events for this client (it read too slowly)",
+                    lost.count
+                );
+            }
             Response::End(end) => {
                 return match end.reason {
-                    EndReason::Complete => Ok(EXIT_OK),
-                    EndReason::Shutdown => {
-                        eprintln!("antimalware-ctl: the agent is shutting down; stream ended");
-                        Ok(EXIT_OK)
-                    }
+                    EndReason::Complete => Ok(Stop::Exit(EXIT_OK)),
+                    EndReason::Shutdown => Ok(Stop::Shutdown),
                     EndReason::TooSlow => Err(Failure::new(
                         EXIT_STREAM_ENDED,
                         "the agent ended the stream: this client read too slowly".to_owned(),
@@ -463,14 +610,21 @@ fn resume_hint(cursor: &Cursor) -> String {
     )
 }
 
-/// `alerts tail`: `alerts.tail`, each alert change as it arrives. A
-/// failure after `subscribed` names the `--since` to resume from.
-fn alerts_tail(options: &Options, params: &AlertsTailParams, json: bool) -> Result<u8, Failure> {
-    let mut conn = Conn::connect(&options.socket)?;
-    conn.set_timeout(Some(status_timeout()))?;
-    conn.send(Request::AlertsTail(params.clone()))?;
-    let mut resume = None;
-    alert_stream(&mut conn, params, json, &mut resume).map_err(|failure| match &resume {
+/// A failure of `alerts tail` once a stream was live names the
+/// `--since` to resume from, except when the agent refused that cursor
+/// (`invalid_request` on a reconnection: its store does not know it), where
+/// retrying it cannot help.
+fn with_resume(failure: Failure, resume: Option<&Cursor>) -> Failure {
+    match resume {
+        Some(cursor) if matches!(failure.agent, Some(ErrorCode::InvalidRequest)) => Failure {
+            message: format!(
+                "{}\nantimalware-ctl: the agent does not know the checkpoint {} (its store was \
+                 replaced or reset): list from the start with alerts list",
+                failure.message,
+                shell_quoted(cursor.as_str())
+            ),
+            ..failure
+        },
         Some(cursor) if !failure.message.is_empty() => Failure {
             message: format!(
                 "{}\nantimalware-ctl: {}",
@@ -480,38 +634,107 @@ fn alerts_tail(options: &Options, params: &AlertsTailParams, json: bool) -> Resu
             ..failure
         },
         _ => failure,
-    })
+    }
 }
 
-/// Reads the stream of `alerts tail`. `resume` is `None` until
+/// `alerts tail`: `alerts.tail`, each alert change as it arrives. A
+/// failure after `subscribed` names the `--since` to resume from. With
+/// `reconnect`, a stream that was live subscribes again from its checkpoint
+/// after the agent went away (as `events tail`), so the agent replays every
+/// change after it, the ones made while no client was connected included:
+/// no gap, and nothing past the checkpoint is skipped.
+fn alerts_tail(
+    options: &Options,
+    params: &AlertsTailParams,
+    json: bool,
+    reconnect: bool,
+) -> Result<u8, Failure> {
+    let mut params = params.clone();
+    let mut resume = None;
+    let mut backoff = follow::Backoff::new();
+    let mut last_notice = None;
+    loop {
+        let mut fresh = false;
+        let result = alerts_session(options, &params, json, &mut resume, &mut fresh);
+        let why = match result {
+            Ok(Stop::Exit(code)) => return Ok(code),
+            Ok(Stop::Shutdown) if !reconnect => {
+                if let Some(at) = &resume {
+                    eprintln!(
+                        "antimalware-ctl: the agent is shutting down; stream ended; {}",
+                        resume_hint(at)
+                    );
+                }
+                return Ok(EXIT_OK);
+            }
+            Ok(Stop::Shutdown) => "the agent is shutting down".to_owned(),
+            Err(failure) if reconnect && resume.is_some() && failure.link_lost => failure.message,
+            Err(failure) => return Err(with_resume(failure, resume.as_ref())),
+        };
+        if fresh {
+            backoff.reset();
+            last_notice = None;
+        }
+        reconnect_notice(&mut last_notice, &why);
+        backoff.wait()?;
+        params.since.clone_from(&resume);
+    }
+}
+
+/// One connection of `alerts tail`; `fresh` once it is live.
+fn alerts_session(
+    options: &Options,
+    params: &AlertsTailParams,
+    json: bool,
+    resume: &mut Option<Cursor>,
+    fresh: &mut bool,
+) -> Result<Stop, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::AlertsTail(params.clone()))?;
+    alert_stream(&mut conn, params, json, resume, fresh)
+}
+
+/// Reads the stream of `alerts tail`. `resume` is `None` until the first
 /// `subscribed`, then the checkpoint: the cursor of the last alert line
 /// printed, else `since` when given (the agent replays the changes after
-/// it first), else the acknowledgement's cursor (the live boundary). The
-/// first `lost` freezes it: later lines are past the gap, so all advice
-/// from then on names the cursor from before the first loss. Cursors are
-/// opaque: kept, never compared.
+/// it first; a reconnection sends the checkpoint as `since`), else the
+/// acknowledgement's cursor (the live boundary). The first `lost` of a
+/// connection freezes it: later lines are past the gap, so all advice
+/// from then on names the cursor from before the first loss, and a
+/// reconnection replays from there. Cursors are opaque: kept, never
+/// compared.
 fn alert_stream(
     conn: &mut Conn,
     params: &AlertsTailParams,
     json: bool,
     resume: &mut Option<Cursor>,
-) -> Result<u8, Failure> {
+    fresh: &mut bool,
+) -> Result<Stop, Failure> {
     let mut out = io::stdout().lock();
+    let reconnected = resume.is_some();
+    let mut live = false;
     let mut gap = false;
     loop {
-        let (raw, line) = match conn.next_item()? {
+        let next = if live {
+            stream_item(conn)?
+        } else {
+            conn.next_item()?
+        };
+        let (raw, line) = match next {
             Some((raw, Item::Message(line))) => (raw, line),
             Some((_, Item::Skipped(SkipReason::UnknownType))) => continue,
             Some((raw, Item::Skipped(_))) => return Err(unreadable(&raw)),
-            None if resume.is_none() => return Err(Failure::closed()),
+            None if !live => return Err(Failure::closed()),
             None => {
                 return Err(Failure::new(
                     EXIT_PROTOCOL,
                     "the agent closed the stream without ending it".to_owned(),
-                ));
+                )
+                .link());
             }
         };
-        let Some(at) = resume.as_mut() else {
+        if !live {
             // No agent serves `alerts.tail` without acknowledging it.
             let ack = match line.response {
                 Response::Subscribed(ack) => ack,
@@ -523,10 +746,24 @@ fn alert_stream(
                     "the agent acknowledged the alert stream without a cursor".to_owned(),
                 )
             })?;
+            if let (true, Some(since)) = (reconnected, &params.since) {
+                eprintln!(
+                    "antimalware-ctl: reconnected (agent boot id {}); sending the latest state \
+                     of each alert changed after {}",
+                    ack.boot_id,
+                    shell_quoted(since.as_str())
+                );
+            }
             *resume = Some(params.since.clone().unwrap_or(cursor));
+            live = true;
+            *fresh = true;
             // A stream may stay quiet for as long as nothing changes.
-            conn.set_timeout(None)?;
+            conn.set_timeout(Some(follow::IDLE_CHECK))?;
             continue;
+        }
+        // Set with `live` above.
+        let Some(at) = resume.as_mut() else {
+            return Err(Failure::closed());
         };
         match line.response {
             Response::Alert(item) => {
@@ -559,14 +796,8 @@ fn alert_stream(
             }
             Response::End(end) => {
                 return match end.reason {
-                    EndReason::Complete => Ok(EXIT_OK),
-                    EndReason::Shutdown => {
-                        eprintln!(
-                            "antimalware-ctl: the agent is shutting down; stream ended; {}",
-                            resume_hint(at)
-                        );
-                        Ok(EXIT_OK)
-                    }
+                    EndReason::Complete => Ok(Stop::Exit(EXIT_OK)),
+                    EndReason::Shutdown => Ok(Stop::Shutdown),
                     EndReason::TooSlow => Err(Failure::new(
                         EXIT_STREAM_ENDED,
                         "the agent ended the stream: this client read too slowly".to_owned(),

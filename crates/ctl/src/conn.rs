@@ -34,6 +34,12 @@ pub struct Failure {
     /// The `error` line had no id: a connection error, after which the
     /// agent served no further request (crate docs of the protocol).
     pub connection_error: bool,
+    /// The agent went away or could not take the request now (no socket,
+    /// nothing listening, the connection closed or reset, no answer in
+    /// time, `busy`): a stream with `--reconnect` tries again
+    /// (`follow.rs`). Never set for a refusal (permission, a version or
+    /// protocol error, an `error` line other than `busy`).
+    pub link_lost: bool,
 }
 
 /// How a `busy` answer starts, for every command but `alerts ack`
@@ -47,6 +53,15 @@ impl Failure {
             message,
             agent: None,
             connection_error: false,
+            link_lost: false,
+        }
+    }
+
+    /// This failure, marked as [`link_lost`](Self::link_lost).
+    pub fn link(self) -> Self {
+        Self {
+            link_lost: true,
+            ..self
         }
     }
 
@@ -59,6 +74,7 @@ impl Failure {
             EXIT_PROTOCOL,
             "the agent closed the connection without an answer".to_owned(),
         )
+        .link()
     }
 
     pub fn unexpected(response: &Response) -> Self {
@@ -94,11 +110,17 @@ impl Conn {
             ErrorKind::NotFound => Failure::new(
                 EXIT_UNREACHABLE,
                 format!("the agent is not running: no socket at {shown}"),
-            ),
+            )
+            .link(),
             ErrorKind::ConnectionRefused => Failure::new(
                 EXIT_UNREACHABLE,
                 format!("the agent is not running: nothing listens on {shown}"),
-            ),
+            )
+            .link(),
+            // A full listen backlog: the agent is there but busy.
+            ErrorKind::WouldBlock => {
+                Failure::new(EXIT_UNREACHABLE, format!("cannot connect to {shown}: {e}")).link()
+            }
             ErrorKind::PermissionDenied => {
                 Failure::new(EXIT_PERMISSION, permission_message(&shown))
             }
@@ -126,7 +148,7 @@ impl Conn {
             .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot encode the request: {e}")))?;
         self.stream.write_all(&line).map_err(|e| match e.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => timeout(),
-            _ => Failure::new(EXIT_PROTOCOL, format!("cannot send the request: {e}")),
+            _ => Failure::new(EXIT_PROTOCOL, format!("cannot send the request: {e}")).link(),
         })
     }
 
@@ -168,7 +190,8 @@ impl Conn {
                         Err(Failure::new(
                             EXIT_PROTOCOL,
                             "the agent closed the connection in the middle of a line".to_owned(),
-                        ))
+                        )
+                        .link())
                     } else {
                         Ok(None)
                     };
@@ -182,7 +205,8 @@ impl Conn {
                     return Err(Failure::new(
                         EXIT_PROTOCOL,
                         format!("reading from the agent failed: {e}"),
-                    ));
+                    )
+                    .link());
                 }
             };
             self.splitter.push(self.buf.get(..n).unwrap_or_default());
@@ -197,7 +221,7 @@ impl Conn {
 fn agent_error(error: &ErrorBody, connection_error: bool) -> Failure {
     let message = crate::output::text(&error.message);
     let failure = match &error.code {
-        ErrorCode::Busy => Failure::new(EXIT_BUSY, format!("{BUSY_PREFIX}{message}")),
+        ErrorCode::Busy => Failure::new(EXIT_BUSY, format!("{BUSY_PREFIX}{message}")).link(),
         ErrorCode::Unavailable => Failure::new(
             EXIT_ERROR,
             format!("this agent cannot serve the request: {message}"),
@@ -215,7 +239,7 @@ fn agent_error(error: &ErrorBody, connection_error: bool) -> Failure {
 }
 
 fn timeout() -> Failure {
-    Failure::new(EXIT_TIMEOUT, "no answer from the agent in time".to_owned())
+    Failure::new(EXIT_TIMEOUT, "no answer from the agent in time".to_owned()).link()
 }
 
 fn protocol(error: &LineError) -> Failure {

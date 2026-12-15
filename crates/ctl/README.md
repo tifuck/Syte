@@ -6,18 +6,19 @@ Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6),
 `alerts list`, `alerts show` and `alerts ack` (P5.1.1, served from the
 agent's store; `tests/cli.rs` runs them against the real agent),
 `alerts tail` (P1.6.3; `tests/cli.rs` runs it against fake agents, the
-agent's own tests serve it from a real store). Later commands: P5.1.x. See docs/progress/TRACKER.md.
+agent's own tests serve it from a real store), `--reconnect` for both
+streams (P1.4.7). Later commands: P5.1.x. See docs/progress/TRACKER.md.
 Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 
 ## Usage
 
 ```sh
 antimalware-ctl [--socket <path>] status [--json]
-antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json]
+antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
-antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json]
+antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json] [--reconnect]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -113,8 +114,44 @@ with the running configuration (the journal lines of the reload do).
   cannot read, an unexpected line, an error), print on stderr `to
   resume: alerts tail --since <checkpoint>`. Resuming sends the latest
   state of each alert changed since: a change superseded by a later one
-  of the same alert is not sent again. No automatic reconnection
-  (P1.4.7).
+  of the same alert is not sent again. Without `--reconnect` `ctl`
+  never reconnects on its own.
+- `--reconnect` (`events tail`, `alerts tail`; P1.4.7, ADR-0016): an
+  explicit mode, so the exits above stay as they are without it. Only
+  these read-only streams reconnect; no request that changes something
+  is ever sent again. The first connection behaves as without it: a
+  stopped agent exits 3, a denied socket 4, `busy` 10, a timeout 6.
+  Once a stream started, a shutdown `end`, a closed or reset
+  connection, no socket or nothing listening, no acknowledgement in
+  time and `busy` make `ctl` connect and subscribe again, waiting
+  0.1 s, then twice as long each time up to 5 s (back to 0.1 s once a
+  stream is live), with no limit on attempts; stderr says why, once per
+  reason (`...; reconnecting (--reconnect)`). A denied socket, a
+  version or protocol error, any other `error` line and `too_slow`
+  still exit with their codes (a client too slow once would be too slow
+  again). SIGINT ends the wait at once; a reader of stdout that goes
+  away ends it quietly with 0 (`ctl events tail --reconnect | head`
+  with the agent stopped never waits forever).
+- `events tail --reconnect` says on stderr what each new subscription
+  may have missed, from the last event printed (or the previous
+  acknowledgement) to the new acknowledgement's `next_event_id`: in the
+  same agent run (same boot id) without `--kind` and without a
+  `lost` after the last event, the exact count and ids; with
+  `--kind` or after a `lost`, the ids only; after a restart (a new
+  boot id) both boot ids and the id ranges, never a count (event ids
+  count per run). Events are not replayed: the agent keeps none.
+- `alerts tail --reconnect` subscribes again with the checkpoint as
+  `--since`, so the agent replays the latest state of each alert
+  changed after it, the changes stored while no client was connected
+  included, then streams live ones: no gap, and the checkpoint never
+  passes a loss or a replay not yet received. After a `lost` the
+  replay repeats the alerts printed past the loss in their latest
+  state. stderr names the boot id and the cursor resumed from. A
+  checkpoint the agent refuses (`invalid_request`: its store was
+  replaced or reset) exits 1 with that said and no resume advice.
+- A quiet stream checks every second that the reader of stdout is
+  still there, so `ctl ... tail | head` ends once `head` exits, also
+  when nothing more arrives.
 - `alerts ack` (root only: the request needs the change role; the
   admin group gets `permission_denied`, exit 1) acknowledges one alert
   as the connection's user, whom the agent takes from the peer
@@ -195,6 +232,8 @@ the agent served no request then. Read commands keep 1 for
 - `args.rs`: argument parsing (no parser crate; a new command is a
   `Command` variant, a match arm and a help line).
 - `conn.rs`: one connection: connect errors, request, decoded lines.
+- `follow.rs`: `--reconnect`: backoff, the check for a reader of
+  stdout that went away, the gap notice of `events tail`.
 - `output.rs`: escaping and the human-readable forms.
 
 ## Tests
@@ -210,7 +249,8 @@ the timeout test; release builds never read it.
 ## Dependencies
 
 `antimalware-common` (protocol types), `antimalware-trusted-files` (the
-agent's configuration reader, for `config check`; it brings `rustix`)
-and `serde_json` (`status --json`), all already in the workspace.
-Tests: `rustix` (signals) and the agent binary that `cargo test
---workspace` builds.
+agent's configuration reader, for `config check`; it brings `rustix`),
+`serde_json` (`status --json`) and `rustix` (`poll(2)` on stdout for
+`--reconnect` and quiet streams; a dev-dependency before P1.4.7), all
+already in the workspace. Tests: `rustix` (signals) and the agent
+binary that `cargo test --workspace` builds.
