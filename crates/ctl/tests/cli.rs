@@ -632,7 +632,7 @@ fn a_status_wait_survives_a_stop_and_continue() {
         // Fails if ctl already gave up; the exit code says why.
         let _ = stream.write_all(&line.encode().unwrap());
     });
-    let mut child = Command::new(CTL)
+    let mut child: KillOnDrop = Command::new(CTL)
         .arg("--socket")
         .arg(&path)
         .arg("status")
@@ -640,7 +640,8 @@ fn a_status_wait_survives_a_stop_and_continue() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+        .into();
     let raw = child.id();
     let pid = Pid::from_child(&child);
     let stopped = (|| {
