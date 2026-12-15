@@ -1,4 +1,7 @@
-//! The behavior rule parser (RULES.md, P3.1.2).
+//! Behavior rule parsing and typed event fields (RULES.md).
+//!
+//! [`EventFields`] reads validated [`Field`]s against a stamped event and
+//! its process tree without matching operators or doing I/O.
 //!
 //! Rule files are hostile input (THREAT-MODEL.md, malicious rule content).
 //! [`parse_file`] reads one file into validated documents and findings;
@@ -44,6 +47,7 @@ mod literal;
 mod model;
 mod parse;
 mod pattern;
+mod resolve;
 mod set;
 mod yaml;
 
@@ -55,6 +59,7 @@ pub use model::{
     Single, Source, Status, Step, StepRef, Target, TextMatch, TextOp, TextPattern, Threshold,
     Values,
 };
+pub use resolve::{EventFields, FieldValue};
 pub use set::{PackStatus, RuleFile, RuleSet, effective_mode, load_rule_set};
 
 /// The result of [`parse_file`]: the file's valid documents and every
