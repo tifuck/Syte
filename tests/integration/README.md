@@ -6,7 +6,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` (P1.3.1; written, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor.sh` and `exec-sensor-mismatch.sh` (P1.3.1; run on rocky9 and fedora, results below); `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1; written, not run yet). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## systemd-unit.sh
 
@@ -199,7 +199,8 @@ sh scripts/vm-test.sh rocky9 <dir>/antimalware-agent-mismatch "$B/antimalware-ct
     -- sh exec-sensor-mismatch.sh --in-disposable-vm <version-1 object SHA-256>
 ```
 
-Not covered here: sockets on stdio (needs a client tool in the guest),
+Not covered here: sockets on stdio and a non-root exec
+(`exec-sensor-context.sh` below),
 btrfs or overlayfs layouts the guest image does not have (no disk or
 mount is changed), drops under load (P1.5.1).
 
@@ -320,3 +321,40 @@ Not covered: cost under exec load and drops (P1.5.1), the agent under
 its systemd unit (cgroup accounting, watchdog), desktop guests with
 more background activity. One window on an idle cloud guest is one
 sample, not a budget proof.
+
+## exec-sensor-context.sh
+
+P1.3.1: execution context `exec-sensor.sh` does not cover, with the
+same release agent and the same opt-in, preconditions, private
+configuration, digest and attach checks, live-stream canary and bounded
+cleanup. Two benign `sleep` processes are started through the std-only
+test helper `exec_context` (`crates/sensor-linux/examples/exec_context.rs`),
+which execs in place, so each has exactly two events under the subject
+key from `/proc` (the helper's, then sleep's), both with the script as
+parent:
+
+- `exec_context --uid 65534 --gid 65534 -- /bin/sleep 61`: `/proc`
+  must show all eight ids 65534 (else the setup failed); the sleep
+  event's full `creds` (four uids, four gids) must equal `/proc`, the
+  helper's event the script's own (root) ids; stdio
+  `other`/`file`/`file`. `Groups:` is printed.
+- `exec_context --stdin-unix-socket -- /bin/sleep 62`: stdin is one end
+  of a fresh socketpair (the other end closes at the exec; no network,
+  no remote endpoint, no shell on the socket, nothing read or written).
+  `/proc/<pid>/fd/0` must be a socket inode listed in `/proc/net/unix`;
+  the sleep event's stdio must be `unix_socket`/`file`/`file`, the
+  helper's event must not show a socket on stdin, and credentials must
+  equal `/proc`.
+
+Then the same loss counters as `exec-sensor.sh` must be 0. Exit status
+0 all PASS, 1 any FAIL or failed precondition, 2 usage. Not covered: a
+TCP socket on stdio (needs a network peer), set-user-id executables,
+capabilities, user namespaces.
+
+```sh
+cargo build --release --locked -p antimalware-sensor-linux --example exec_context
+sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+    "$B/examples/exec_context" \
+    tests/integration/exec-sensor-context.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor-context.sh --in-disposable-vm "$SHA"
+```

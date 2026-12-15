@@ -39,6 +39,9 @@ What exists (P1.3.3, P1.3.5):
   record of the `exec-spike` eBPF program against `/proc`;
   `examples/exec_spike.rs` loads the object with aya and reads its ring
   buffer, in a disposable VM only (`tests/integration/exec-spike.sh`).
+- `examples/exec_context.rs` (P1.3.1, std only): a test helper that
+  execs a program in place as another uid and gid, or with stdin on one
+  end of a local socketpair, for `tests/integration/exec-sensor-context.sh`.
 
 Dependencies: `antimalware-common`, the record layouts of
 `antimalware-sensor-linux-ebpf`, `aya` (the userspace loader) and `rustix`
