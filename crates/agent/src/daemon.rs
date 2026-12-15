@@ -70,10 +70,10 @@
 //! Before it registers sensors, the agent probes whether it runs in the
 //! initial pid and time namespaces (`probe` module docs, P1.4.10) and
 //! logs the result. Outside them it still starts, degraded: the process
-//! sensor stays out (`sensors` module docs), `status` lists the
-//! `namespace.pid.initial` and `namespace.time.initial` capabilities as
-//! unavailable, and control-socket peers without a pid in the agent's pid
-//! namespace are refused (`control::server`).
+//! sensor stays out (`sensors` module docs), `status` reports
+//! `namespace.pid.initial` and `namespace.time.initial` independently,
+//! and the control socket refuses peers without a pid in the agent's
+//! pid namespace (`control::server`).
 //!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says

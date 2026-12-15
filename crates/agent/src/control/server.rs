@@ -1574,7 +1574,10 @@ fn checked_peer(cred: &Ucred, len: usize, size: usize) -> io::Result<Peer> {
         ));
     }
     let Some(pid) = u32::try_from(cred.pid).ok().filter(|&pid| pid != 0) else {
-        let message = format!("peer pid {} is no pid in the agent's pid namespace", cred.pid);
+        let message = format!(
+            "peer pid {} is no pid in the agent's pid namespace",
+            cred.pid
+        );
         return Err(io::Error::new(ErrorKind::InvalidData, message));
     };
     Ok(Peer {

@@ -331,8 +331,16 @@ fn status_lists_the_namespace_probe() {
     use crate::probe::{Namespaces, NsState, PID_NS_CAPABILITY, TIME_NS_CAPABILITY};
     let cases = [
         (NsState::Initial, NsState::NotBuilt, [true, true]),
-        (NsState::NonInitial { ino: 4_026_532_900 }, NsState::Initial, [false, true]),
-        (NsState::Initial, NsState::Unknown("unreadable".to_owned()), [true, false]),
+        (
+            NsState::NonInitial { ino: 4_026_532_900 },
+            NsState::Initial,
+            [false, true],
+        ),
+        (
+            NsState::Initial,
+            NsState::Unknown("unreadable".to_owned()),
+            [true, false],
+        ),
     ];
     for (pid, time, available) in cases {
         let mut fx = Fixture::new();
