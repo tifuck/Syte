@@ -3,8 +3,8 @@
 Admin CLI. Talks to the local agent over its unix control socket (JSON lines): status, alerts, scan profiles, reports, quarantine, rules, updates, allowlist, mode, resume, unblock, config check, event tail, process tree. Read-only commands for an admin group; changes need root.
 
 Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6),
-`alerts list`, `alerts show` and `alerts ack` (P5.1.1, checked against
-fake agents only until the agent serves the alert requests). Later commands: P5.1.x. See docs/progress/TRACKER.md.
+`alerts list`, `alerts show` and `alerts ack` (P5.1.1, served from the
+agent's store; `tests/cli.rs` runs them against the real agent). Later commands: P5.1.x. See docs/progress/TRACKER.md.
 Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
 
 ## Usage

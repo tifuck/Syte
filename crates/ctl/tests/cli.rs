@@ -59,9 +59,14 @@ impl TempDir {
     }
 
     fn config(&self) -> PathBuf {
+        self.config_with("")
+    }
+
+    /// The configuration with `extra` sections after `[control]`.
+    fn config_with(&self, extra: &str) -> PathBuf {
         let path = self.0.join("agent.toml");
         let text = format!(
-            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n",
+            "[agent]\nstate_dir = \"{}\"\n[control]\nsocket_path = \"{}\"\n{extra}",
             self.0.join("state").display(),
             self.socket().display()
         );
@@ -86,10 +91,14 @@ struct Agent {
 
 impl Agent {
     fn start(tmp: &TempDir, sensor: Option<&str>) -> Self {
+        Self::start_config(&tmp.config(), sensor)
+    }
+
+    fn start_config(config: &Path, sensor: Option<&str>) -> Self {
         let mut command = Command::new(agent_bin());
         command
             .arg("--config")
-            .arg(tmp.config())
+            .arg(config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -1622,13 +1631,99 @@ fn alerts_list_from_a_silent_agent_times_out() {
     assert!(text(&out.stderr).contains("no answer from the agent in time"));
 }
 
-/// The real agent decodes every alert request `ctl` sends (no
-/// `invalid_request`) and, until its alert store is wired in (P1.6.1),
-/// answers `unavailable`, which `ctl` reports with exit 1. P5.1.1 step 4
-/// replaces this with checks against a real store.
+/// `ctl` against the real agent and its store: a health alert (a local
+/// rule file that does not parse) is stored before any alert request;
+/// list, show, acknowledge twice, filters and errors. The alert is found
+/// by its rule id: a missing rule pack may raise another one.
 #[test]
-fn alerts_against_the_real_agent_until_its_store_is_wired() {
+fn alerts_against_the_real_agent_and_its_store() {
     let tmp = TempDir::new("alerts-real");
+    let local = tmp.0.join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let bad = local.join("bad.rules.yaml");
+    fs::write(&bad, "format: 1\nid: [\n").unwrap();
+    fs::set_permissions(&bad, Permissions::from_mode(0o644)).unwrap();
+    let rules = format!(
+        "[rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
+        tmp.0.join("pack").display(),
+        local.display()
+    );
+    let agent = Agent::start_config(&tmp.config_with(&rules), Some("tick"));
+    let socket = tmp.socket();
+
+    let deadline = Instant::now() + WAIT;
+    let id = loop {
+        let out = ctl(&socket, &["alerts", "list", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let found = text(&out.stdout).lines().find_map(|line| {
+            let Ok(Decoded::Message(ResponseLine {
+                response: Response::Alert(item),
+                ..
+            })) = ResponseLine::decode(line.as_bytes())
+            else {
+                panic!("not an alert line: {line}");
+            };
+            let rule = item.alert.alert()?.rule_id.as_bytes().to_vec();
+            (rule == b"agent:local-rules-skipped").then(|| item.alert.key().to_string())
+        });
+        if let Some(id) = found {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "no health alert within {WAIT:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let out = ctl(&socket, &["alerts", "show", id.as_str()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("rule            agent:local-rules-skipped\n"), "{shown}");
+    assert!(shown.contains("state           open: not acknowledged\n"), "{shown}");
+    assert!(shown.contains("\nhistory\n  (none)\n"), "{shown}");
+
+    let first = ctl(&socket, &["alerts", "ack", id.as_str()]);
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
+    let acked = text(&first.stdout);
+    assert!(acked.starts_with(&format!("{id} acknowledged by ")), "{acked}");
+    let again = ctl(&socket, &["alerts", "ack", id.as_str()]);
+    assert_eq!(again.status.code(), Some(0));
+    assert_eq!(text(&again.stdout), acked, "the first acknowledgement stays");
+
+    let out = ctl(&socket, &["alerts", "show", id.as_str()]);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("state           acknowledged by "), "{shown}");
+    assert_eq!(shown.matches("alert.acknowledge by operator").count(), 1, "{shown}");
+    let open = text(&ctl(&socket, &["alerts", "list", "--unacked"]).stdout);
+    assert!(!open.contains(&id), "{open}");
+    let all = text(&ctl(&socket, &["alerts", "list"]).stdout);
+    let line = all.lines().find(|l| l.starts_with(&id)).unwrap_or_else(|| panic!("{all}"));
+    assert!(line.contains(" acknowledged "), "{line}");
+
+    let missing = format!("{BOOT}/7");
+    for args in [
+        vec!["alerts", "show", missing.as_str()],
+        vec!["alerts", "ack", missing.as_str()],
+    ] {
+        let out = ctl(&socket, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(text(&out.stderr).contains("not_found"), "{args:?}");
+    }
+    let out = ctl(&socket, &["alerts", "list", "--since", "x1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("invalid_request"));
+    drop(agent);
+}
+
+/// Without a usable store (a directory where the database file must be)
+/// the real agent answers `unavailable`, which `ctl` reports with exit 1;
+/// nothing is acknowledged.
+#[test]
+fn alerts_against_the_real_agent_without_a_store() {
+    let tmp = TempDir::new("alerts-nostore");
+    let state = tmp.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(state.join("store.db")).unwrap();
     let agent = Agent::start(&tmp, Some("tick"));
     let id = format!("{BOOT}/7");
     for args in [
@@ -1640,7 +1735,7 @@ fn alerts_against_the_real_agent_until_its_store_is_wired() {
             "--limit",
             "5",
             "--since",
-            "c-1",
+            "c1",
         ],
         vec!["alerts", "show", id.as_str()],
         vec!["alerts", "ack", id.as_str()],

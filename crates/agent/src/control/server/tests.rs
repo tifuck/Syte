@@ -2,17 +2,24 @@ use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 use antimalware_common::limits::STATUS_COUNTERS_MAX;
-use antimalware_common::{Decoded, EventStamper, Priority};
+use antimalware_common::{Decoded, EventKey, EventStamper, MonoTime, Priority, WallTime};
+use antimalware_engine::alert::{AgentAlert, build_agent_alert};
+use antimalware_store::Store;
 
 use super::*;
+use crate::alerts::{AlertService, READS_MAX};
 use crate::pipeline::Pipeline;
 use crate::stage::CountingConsumer;
-use crate::test_support::{self, WAIT, join_within};
+use crate::test_support::{self, TempDir, WAIT, join_within};
 
 struct Fixture {
     _pipeline: Pipeline,
     status: StatusSource,
     hub: Hub,
+    alerts: Option<AlertClient>,
+    /// Dropped after `alerts`: the service ends once no client is left.
+    _service: Option<AlertService>,
+    _tmp: Option<TempDir>,
     counters: Counters,
     limits: Limits,
 }
@@ -45,14 +52,49 @@ impl Fixture {
             _pipeline: pipeline,
             status,
             hub: Hub::new(1 << 20, 1 << 22).unwrap(),
+            alerts: None,
+            _service: None,
+            _tmp: None,
             counters: Counters::default(),
             limits: Limits::default(),
         }
     }
 
+    /// With an alert service over a store that holds `n` health alerts
+    /// (queue loss, oldest first), and their keys. Its answers wake no
+    /// one: [`serve_until_answered`] polls.
+    fn with_store(label: &str, n: u64) -> (Self, Vec<EventKey>) {
+        let tmp = TempDir::new(label);
+        let state = tmp.path().join("state");
+        let keys = {
+            let mut store = Store::open(&state).unwrap();
+            let mut stamper =
+                EventStamper::new(BootId::from_bytes([3; 16]), HostId::from_bytes([4; 16]));
+            (1..=n)
+                .map(|i| {
+                    let raised = build_agent_alert(
+                        AgentAlert::QueueLoss,
+                        MonoTime::from_nanos(i),
+                        WallTime::from_unix_nanos(i),
+                    );
+                    let event = stamper.stamp(raised).unwrap();
+                    store.store_alert(&event, &[]).unwrap();
+                    event.key()
+                })
+                .collect()
+        };
+        let (service, _path) = AlertService::start(&state).unwrap();
+        let mut fx = Self::new();
+        fx.alerts = Some(service.client(None));
+        fx._service = Some(service);
+        fx._tmp = Some(tmp);
+        (fx, keys)
+    }
+
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             hub: &self.hub,
+            alerts: self.alerts.as_ref(),
             status: &self.status,
             counters: &self.counters,
             limits: &self.limits,
@@ -100,6 +142,44 @@ fn pair_with_writer(access: Access) -> (Client, UnixStream, BufReader<UnixStream
         Client::new(ours, peer, access, Instant::now()),
         writer,
         BufReader::new(theirs),
+    )
+}
+
+/// Sends `input` and serves `client` until every request in it is
+/// answered and written, for at most [`WAIT`].
+fn serve_until_answered(client: &mut Client, writer: &UnixStream, fx: &Fixture, input: &[u8]) {
+    let mut writer = writer;
+    writer.write_all(input).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        client.service(PollFlags::IN, &fx.ctx(), Instant::now());
+        if matches!(client.mode, Mode::Requests) && !client.lines_pending && client.out.is_empty()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not answered within {WAIT:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn alert_of(line: &ResponseLine) -> &AlertItem {
+    match &line.response {
+        Response::Alert(item) => item,
+        other => panic!("not an alert: {other:?}"),
+    }
+}
+
+fn end_of(line: &ResponseLine) -> &End {
+    match &line.response {
+        Response::End(end) => end,
+        other => panic!("not an end: {other:?}"),
+    }
+}
+
+fn key_body(key: EventKey) -> String {
+    format!(
+        r#"{{"alert":{{"boot_id":"{}","event_id":"{}"}}}}"#,
+        key.boot_id, key.event_id
     )
 }
 
@@ -273,7 +353,7 @@ fn control_counter_names_are_valid_unique_and_fit() {
 }
 
 #[test]
-fn alert_requests_are_not_available_yet() {
+fn alert_requests_without_a_store_are_unavailable() {
     let fx = Fixture::new();
     let (mut c, w, mut r) = pair_with_writer(Access::Full);
     let key = r#"{"alert":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"1"}}"#;
@@ -286,8 +366,8 @@ fn alert_requests_are_not_available_yet() {
     ]
     .concat();
     serve_input(&mut c, &w, &fx, input.as_bytes());
-    // Root's acknowledgement passes the role check and is not served
-    // until the alert store is wired in (P1.6.2): no fallback.
+    // Without an alert store root's acknowledgement passes the role check
+    // and is not served: no fallback. `alerts.tail` waits for P1.6.3.
     for id in 1..=4 {
         let line = read_line(&mut r);
         assert_eq!(line.id, Some(RequestId::new(id)));
@@ -295,10 +375,208 @@ fn alert_requests_are_not_available_yet() {
             panic!("{line:?}");
         };
         assert_eq!(body.code, ErrorCode::Unavailable, "the type is known");
-        assert_eq!(body.message.as_str(), Some(ALERTS_UNAVAILABLE));
+        let message = if id == 3 {
+            ALERTS_UNAVAILABLE
+        } else {
+            STORE_UNAVAILABLE
+        };
+        assert_eq!(body.message.as_str(), Some(message));
     }
     assert!(matches!(read_line(&mut r).response, Response::Status(_)));
     assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn alert_cursors_are_change_positions() {
+    for n in [0, 1, 42, u64::MAX] {
+        let cursor = change_cursor(ChangeSeq::new(n)).unwrap();
+        assert_eq!(cursor.as_str(), format!("c{n}"));
+        assert_eq!(change_seq(&cursor), Some(ChangeSeq::new(n)));
+    }
+    for other in ["c", "c-1", "x1", "c1a", "c+1", "c99999999999999999999"] {
+        let cursor = Cursor::new(other).unwrap();
+        assert_eq!(change_seq(&cursor), None, "{other}");
+    }
+    assert!(LIST_CHUNK_ROWS >= 1);
+    assert!(LIST_CHUNK_ROWS * LINE_MAX_BYTES <= LIST_CHUNK_BYTES);
+}
+
+#[test]
+fn an_unknown_cursor_is_an_invalid_request_before_the_store() {
+    let fx = Fixture::new();
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let input = [
+        request(1, "alerts.list", r#"{"since":"c-1"}"#),
+        request(2, "status", "{}"),
+    ]
+    .concat();
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::InvalidRequest);
+    assert!(matches!(read_line(&mut r).response, Response::Status(_)));
+    assert_eq!(fx.counters.invalid.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn alert_lists_come_in_chunks_with_advancing_cursors() {
+    let (fx, keys) = Fixture::with_store("server-list", 6);
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    // Five of six: two chunks, then `end`; the status after it is
+    // answered after the list (one request at a time per connection).
+    let input = [
+        request(1, "alerts.list", r#"{"limit":5}"#),
+        request(2, "status", "{}"),
+    ]
+    .concat();
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    let mut seqs = Vec::new();
+    for key in &keys[..5] {
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(1)));
+        let item = alert_of(&line);
+        assert_eq!(item.alert.key(), *key, "oldest change first");
+        let state = item.state.as_ref().unwrap();
+        assert!(state.acknowledged.is_none() && !state.reopened);
+        assert!(state.history.records().is_empty());
+        seqs.push(change_seq(&item.cursor).unwrap());
+    }
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    let end = read_line(&mut r);
+    let cursor = end_of(&end).cursor.clone().unwrap();
+    assert!(change_seq(&cursor).unwrap() >= seqs[4]);
+    assert!(matches!(read_line(&mut r).response, Response::Status(_)));
+
+    // From the end cursor: the sixth, then the store's end.
+    let body = format!(r#"{{"since":"{}"}}"#, cursor.as_str());
+    serve_until_answered(&mut c, &w, &fx, request(3, "alerts.list", &body).as_bytes());
+    assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[5]);
+    let last = read_line(&mut r);
+    let end = end_of(&last).cursor.clone().unwrap();
+    let body = format!(r#"{{"since":"{}"}}"#, end.as_str());
+    serve_until_answered(&mut c, &w, &fx, request(4, "alerts.list", &body).as_bytes());
+    let empty = read_line(&mut r);
+    assert_eq!(end_of(&empty).cursor, Some(end), "no progress past the end");
+    assert_eq!(fx.counters.served.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn alerts_are_shown_and_acknowledged_as_the_peer() {
+    let (fx, keys) = Fixture::with_store("server-ack", 2);
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let input = [
+        request(1, "alerts.get", &key_body(keys[0])),
+        request(2, "alerts.ack", &key_body(keys[0])),
+        request(3, "alerts.ack", &key_body(keys[0])),
+        request(4, "alerts.get", &key_body(keys[0])),
+        request(5, "alerts.list", r#"{"acknowledged":false}"#),
+    ]
+    .concat();
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+
+    let shown = read_line(&mut r);
+    let item = alert_of(&shown);
+    assert_eq!(item.alert.key(), keys[0]);
+    assert!(item.state.as_ref().unwrap().acknowledged.is_none());
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+
+    let first = read_line(&mut r);
+    let ack = alert_of(&first).state.clone().unwrap().acknowledged.unwrap();
+    assert_eq!(ack.by.id, Some(UserId::from_uid(1000)), "the peer, not the request");
+    assert!(alert_of(&first).state.as_ref().unwrap().history.records().is_empty());
+    end_of(&read_line(&mut r));
+    let again = read_line(&mut r);
+    assert_eq!(
+        alert_of(&again).state.clone().unwrap().acknowledged,
+        Some(ack),
+        "the first acknowledgement stays"
+    );
+    end_of(&read_line(&mut r));
+
+    let shown = read_line(&mut r);
+    let history = &alert_of(&shown).state.as_ref().unwrap().history;
+    assert_eq!(history.records().len(), 1, "acknowledged once");
+    assert_eq!(history.records()[0].action, AuditAction::Acknowledge);
+    assert_eq!(history.records()[0].actor, ActorKind::Operator);
+    assert!(!history.earlier_omitted());
+    end_of(&read_line(&mut r));
+
+    let open = read_line(&mut r);
+    assert_eq!(alert_of(&open).alert.key(), keys[1], "only the open one");
+    end_of(&read_line(&mut r));
+}
+
+#[test]
+fn the_admin_group_reads_alerts_but_cannot_acknowledge_them() {
+    let (fx, keys) = Fixture::with_store("server-admin", 1);
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let input = [
+        request(1, "alerts.ack", &key_body(keys[0])),
+        request(2, "alerts.get", &key_body(keys[0])),
+    ]
+    .concat();
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    // Denied before the store is asked: no read was sent for it.
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    let shown = read_line(&mut r);
+    assert!(alert_of(&shown).state.as_ref().unwrap().acknowledged.is_none());
+    end_of(&read_line(&mut r));
+    let reads = fx
+        ._service
+        .as_ref()
+        .unwrap()
+        .stats()
+        .counters()
+        .into_iter()
+        .find(|c| c.name.as_str() == "alerts.reads")
+        .unwrap()
+        .value;
+    assert_eq!(reads, 1, "only the get");
+    assert_eq!(fx.counters.denied.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn unknown_alerts_are_not_found_and_reads_are_bounded() {
+    let (fx, keys) = Fixture::with_store("server-missing", 1);
+    let missing = EventKey {
+        event_id: antimalware_common::EventId::new(999),
+        ..keys[0]
+    };
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let input = [
+        request(1, "alerts.get", &key_body(missing)),
+        request(2, "alerts.ack", &key_body(missing)),
+    ]
+    .concat();
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+
+    // Connections waiting for answers hold the reads; one more is `busy`,
+    // and closing them gives the reads back.
+    // Started without a step, so none takes its answer.
+    let list = request(1, "alerts.list", "{}");
+    let start = |c: &mut Client| {
+        let line = RequestLine::decode(list.trim_end().as_bytes());
+        c.handle(line, &fx.ctx(), Instant::now());
+    };
+    let mut waiting = Vec::new();
+    for _ in 0..READS_MAX {
+        let (mut c, w, reader) = pair_with_writer(Access::Full);
+        start(&mut c);
+        assert!(matches!(c.mode, Mode::Alerts(_)));
+        waiting.push((c, w, reader));
+    }
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    start(&mut c);
+    c.flush(Instant::now());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Busy);
+    assert!(matches!(c.mode, Mode::Requests), "the connection stays usable");
+    for (mut client, _, _) in waiting {
+        client.release(&fx.hub);
+    }
+    serve_until_answered(&mut c, &w, &fx, request(2, "alerts.list", "{}").as_bytes());
+    assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
+    end_of(&read_line(&mut r));
 }
 
 #[test]
@@ -862,6 +1140,7 @@ fn an_idle_control_thread_sleeps_with_a_client_and_after_a_wake() {
     let server = ControlServer::start(
         socket,
         Arc::clone(&hub),
+        None,
         fx.status.clone(),
         Limits::default(),
         me,

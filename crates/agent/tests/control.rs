@@ -11,14 +11,14 @@ mod support;
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_agent::control::MAX_CLIENTS;
-use antimalware_agent::control::server::ALERTS_UNAVAILABLE;
+use antimalware_agent::control::server::{ALERTS_UNAVAILABLE, STORE_UNAVAILABLE};
 use antimalware_agent::daemon::{EXIT_STARTUP, READY};
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
 use antimalware_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
@@ -291,9 +291,16 @@ fn an_unknown_request_keeps_the_connection_usable() {
 }
 
 #[test]
-fn alert_requests_get_the_not_yet_available_error() {
+fn alert_requests_without_a_store_are_unavailable() {
     let tmp = TempDir::new("ctl-alerts");
+    // A directory where the database file must be: the store does not
+    // open, the agent runs without it (daemon module docs).
+    let state = tmp.0.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(state.join("store.db")).unwrap();
     let _agent = start(&tmp, "", &[]);
+    assert_eq!(counter(&status(&tmp.socket()), "alerts.store_available"), 0);
     let mut raw = Raw::connect(&tmp.socket());
     let key = r#"{"alert":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"1"}}"#;
     raw.send(
@@ -309,10 +316,12 @@ fn alert_requests_get_the_not_yet_available_error() {
     for id in 1..=4 {
         let line = raw.response();
         assert_eq!(line.id.unwrap().get(), id);
-        assert_eq!(
-            error(&line),
-            (ErrorCode::Unavailable, ALERTS_UNAVAILABLE.to_owned())
-        );
+        let message = if id == 3 {
+            ALERTS_UNAVAILABLE
+        } else {
+            STORE_UNAVAILABLE
+        };
+        assert_eq!(error(&line), (ErrorCode::Unavailable, message.to_owned()));
     }
     raw.send(request(5, "status", "{}").as_bytes());
     assert!(matches!(raw.response().response, Response::Status(_)));

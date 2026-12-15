@@ -13,9 +13,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use antimalware_agent::control::server::ALERTS_UNAVAILABLE;
 use antimalware_agent::daemon::READY;
 use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_common::{Category, Decoded, Response, ResponseLine, Severity, Status};
+use antimalware_common::{
+    AlertItem, AuditAction, Category, Cursor, Decoded, ErrorCode, EventId, EventKey, Response,
+    ResponseLine, Severity, Status, UserId,
+};
 use antimalware_store::{AlertQuery, Store, StoredAlert};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, poll, put, write_pack};
@@ -235,4 +239,157 @@ fn a_reload_refused_for_its_configuration_raises_no_pack_alert() {
     let alerts = stored(&tmp);
     assert_eq!(alerts.len(), 1, "{alerts:#?}");
     assert_eq!(rule_id(&alerts[0]), "agent:local-rules-skipped");
+}
+
+/// One request over a new connection, as `ctl` sends it, and every line
+/// of its answer up to its `end` or `error`.
+fn ask(socket: &Path, ty: &str, body: &str) -> Vec<ResponseLine> {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let request = format!("{{\"v\":1,\"id\":\"1\",\"type\":\"{ty}\",\"body\":{body}}}\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("{ty}: no answer within {WAIT:?}: {e}"));
+        assert!(n > 0, "{ty}: closed after {lines:#?}");
+        let Ok(Decoded::Message(message)) = ResponseLine::decode(line.trim_end().as_bytes()) else {
+            panic!("{ty}: {line}");
+        };
+        let last = matches!(message.response, Response::End(_) | Response::Error(_));
+        lines.push(message);
+        if last {
+            return lines;
+        }
+    }
+}
+
+fn item(line: &ResponseLine) -> &AlertItem {
+    match &line.response {
+        Response::Alert(item) => item,
+        other => panic!("not an alert: {other:?}"),
+    }
+}
+
+fn end_cursor(line: &ResponseLine) -> Cursor {
+    match &line.response {
+        Response::End(end) => end.cursor.clone().expect("a list's end has a cursor"),
+        other => panic!("not an end: {other:?}"),
+    }
+}
+
+fn error_code(lines: &[ResponseLine]) -> ErrorCode {
+    match &lines[..] {
+        [ResponseLine {
+            response: Response::Error(body),
+            ..
+        }] => body.code.clone(),
+        other => panic!("not one error: {other:#?}"),
+    }
+}
+
+/// The change position in a cursor of this agent (`c` and a number).
+fn position(cursor: &Cursor) -> u64 {
+    cursor.as_str()[1..].parse().unwrap()
+}
+
+fn since(cursor: &Cursor) -> String {
+    format!(r#"{{"since":"{}"}}"#, cursor.as_str())
+}
+
+fn key_body(key: EventKey) -> String {
+    format!(
+        r#"{{"alert":{{"boot_id":"{}","event_id":"{}"}}}}"#,
+        key.boot_id, key.event_id
+    )
+}
+
+#[test]
+fn stored_alerts_are_listed_shown_and_acknowledged_over_the_socket() {
+    let tmp = TempDir::new("alerts-socket");
+    let config = tmp.config("", 0o600);
+    put(&tmp.local(), "bad.rules.yaml", b"format: 1\nid: [\n");
+    let agent = start(&config);
+    let socket = tmp.socket();
+    // Stored before the first alert request (only `status` asked).
+    wait_stored(&socket, 1);
+    let me = UserId::from_uid(rustix::process::geteuid().as_raw());
+
+    let listed = ask(&socket, "alerts.list", "{}");
+    assert_eq!(listed.len(), 2, "one alert and the end: {listed:#?}");
+    let first = item(&listed[0]);
+    let key = first.alert.key();
+    let payload = first.alert.alert().unwrap();
+    assert_eq!(payload.rule_id.as_bytes(), b"agent:local-rules-skipped");
+    let state = first.state.as_ref().unwrap();
+    assert!(state.acknowledged.is_none() && !state.reopened);
+    let first_end = end_cursor(&listed[1]);
+    assert!(position(&first_end) >= position(&first.cursor));
+    let nothing_new = ask(&socket, "alerts.list", &since(&first_end));
+    assert_eq!(nothing_new.len(), 1, "{nothing_new:#?}");
+    assert_eq!(end_cursor(&nothing_new[0]), first_end, "no progress past the end");
+    assert_eq!(ask(&socket, "alerts.list", r#"{"acknowledged":true}"#).len(), 1);
+
+    let body = key_body(key);
+    let shown = ask(&socket, "alerts.get", &body);
+    assert_eq!(shown.len(), 2, "a health alert cites no events: {shown:#?}");
+    assert!(item(&shown[0]).state.as_ref().unwrap().history.records().is_empty());
+
+    let acked = ask(&socket, "alerts.ack", &body);
+    assert_eq!(acked.len(), 2, "{acked:#?}");
+    assert!(matches!(acked[1].response, Response::End(_)));
+    let ack = item(&acked[0]).state.clone().unwrap().acknowledged.unwrap();
+    assert_eq!(ack.by.id, Some(me), "the peer's uid");
+    let again = ask(&socket, "alerts.ack", &body);
+    let kept = item(&again[0]).state.clone().unwrap().acknowledged;
+    assert_eq!(kept, Some(ack.clone()), "acknowledging again changes nothing");
+
+    let shown = ask(&socket, "alerts.get", &body);
+    let history = item(&shown[0]).state.clone().unwrap().history;
+    assert_eq!(history.records().len(), 1, "audited once: {history:?}");
+    assert_eq!(history.records()[0].action, AuditAction::Acknowledge);
+    assert_eq!(history.records()[0].user.as_ref().and_then(|u| u.id), Some(me));
+    assert!(!history.earlier_omitted());
+
+    // The acknowledgement is a change: the alert comes again after the
+    // first end, at a later position, with its new state.
+    let later = ask(&socket, "alerts.list", &since(&first_end));
+    assert_eq!(later.len(), 2, "{later:#?}");
+    assert_eq!(item(&later[0]).alert.key(), key);
+    assert!(position(&item(&later[0]).cursor) > position(&first_end));
+    assert!(item(&later[0]).state.as_ref().unwrap().acknowledged.is_some());
+    assert_eq!(ask(&socket, "alerts.list", r#"{"acknowledged":false}"#).len(), 1);
+    let last_end = end_cursor(&later[1]);
+
+    let missing = key_body(EventKey {
+        event_id: EventId::new(key.event_id.get() + 1000),
+        ..key
+    });
+    assert_eq!(error_code(&ask(&socket, "alerts.get", &missing)), ErrorCode::NotFound);
+    assert_eq!(error_code(&ask(&socket, "alerts.ack", &missing)), ErrorCode::NotFound);
+    let foreign = ask(&socket, "alerts.list", r#"{"since":"x1"}"#);
+    assert_eq!(error_code(&foreign), ErrorCode::InvalidRequest);
+    let tail = ask(&socket, "alerts.tail", "{}");
+    assert_eq!(error_code(&tail), ErrorCode::Unavailable);
+    let Response::Error(body_of_tail) = &tail[0].response else {
+        unreachable!()
+    };
+    assert_eq!(body_of_tail.message.as_str(), Some(ALERTS_UNAVAILABLE));
+    stop(agent);
+
+    // Repaired and restarted: the acknowledgement and the positions stay.
+    fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
+    let agent = start(&config);
+    wait_stored(&socket, 0);
+    let acknowledged = ask(&socket, "alerts.list", r#"{"acknowledged":true}"#);
+    assert_eq!(acknowledged.len(), 2, "{acknowledged:#?}");
+    assert_eq!(item(&acknowledged[0]).alert.key(), key);
+    let kept = item(&acknowledged[0]).state.clone().unwrap().acknowledged;
+    assert_eq!(kept, Some(ack));
+    let unchanged = ask(&socket, "alerts.list", &since(&last_end));
+    assert_eq!(unchanged.len(), 1, "nothing changed since: {unchanged:#?}");
+    stop(agent);
 }
