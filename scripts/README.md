@@ -1,6 +1,6 @@
 # scripts
 
-Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7). POSIX sh, shellcheck clean (enforced in CI). No secrets, no machine-specific paths.
+Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7), eBPF object build (`ebpf-build.sh`, P1.1.1; requirements in `crates/sensor-linux-ebpf/README.md`). POSIX sh, shellcheck clean (enforced in CI). No secrets, no machine-specific paths.
 
 Status: hygiene check and its pre-commit hook done (P0.2.2); progress helper
 done (P0.2.6); VM test runner done (P0.2.7, x86_64 hosts). See

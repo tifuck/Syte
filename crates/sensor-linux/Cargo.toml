@@ -8,6 +8,16 @@ license.workspace = true
 
 [dependencies]
 antimalware-common.workspace = true
+antimalware-sensor-linux-ebpf = { workspace = true, optional = true }
+aya = { workspace = true, optional = true }
+
+[features]
+# P1.1.1 spike: the exec record check and the VM-only loader example.
+exec-spike = ["dep:antimalware-sensor-linux-ebpf", "dep:aya"]
+
+[[example]]
+name = "exec_spike"
+required-features = ["exec-spike"]
 
 [lints]
 workspace = true
