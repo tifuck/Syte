@@ -1,0 +1,233 @@
+use antimalware_common::{Argv, BootId, EventId, Fork, HostId, NameText};
+
+use super::*;
+
+const WINDOW_NS: u64 = 3_600_000_000_000;
+
+fn key(pid: u32) -> ProcessKey {
+    ProcessKey::new(pid, 0)
+}
+
+fn snapshot(parent: Option<ProcessKey>, name: &str) -> ProcessSnapshot {
+    ProcessSnapshot {
+        parent,
+        name: Some(NameText::from(name)),
+        ..ProcessSnapshot::default()
+    }
+}
+
+fn image(name: &str) -> Exec {
+    Exec {
+        argv: Argv::from_args([name]),
+        cwd: None,
+        env: None,
+        stdio: None,
+        fileless: None,
+        caps: None,
+    }
+}
+
+fn event(at: u64, actor: ProcessKey, payload: EventPayload) -> Event {
+    Event {
+        event_id: EventId::new(at),
+        boot_id: BootId::from_bytes([1; 16]),
+        host_id: HostId::from_bytes([2; 16]),
+        ts_mono_ns: MonoTime::from_nanos(at),
+        ts_wall: WallTime::from_unix_nanos(at),
+        proc: Some(ProcessRef::new(actor)),
+        payload,
+    }
+}
+
+fn exec(at: u64, actor: ProcessKey, parent: Option<ProcessKey>, name: &str) -> Event {
+    let mut event = event(at, actor, EventPayload::ProcessExec(image(name)));
+    event.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(snapshot(parent, name))));
+    event
+}
+
+fn fork(at: u64, actor: ProcessKey, child: ProcessKey) -> Event {
+    event(at, actor, EventPayload::ProcessFork(Fork { child }))
+}
+
+fn exit(at: u64, actor: ProcessKey) -> Event {
+    event(at, actor, EventPayload::ProcessExit(Exit::default()))
+}
+
+fn chain(tree: &ProcessTree, key: ProcessKey) -> Vec<ProcessKey> {
+    tree.ancestors(key).map(|p| p.key).collect()
+}
+
+#[test]
+fn creator_survives_reparenting_and_ancestors_show_only_the_latest_image() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let (server, middle, child) = (key(2), key(3), key(4));
+    assert!(tree.seed(key(1), snapshot(None, "init"), image("init")));
+    tree.observe(&exec(1, server, None, "server"));
+    tree.observe(&fork(2, server, middle));
+    tree.observe(&exec(3, middle, Some(key(1)), "shell"));
+    tree.observe(&fork(4, middle, child));
+    tree.observe(&exec(5, middle, Some(key(1)), "helper"));
+    tree.observe(&exit(6, middle));
+    tree.observe(&exec(7, child, Some(key(1)), "worker"));
+
+    assert_eq!(chain(&tree, child), [middle, server]);
+    let parent = tree.ancestors(child).next().unwrap();
+    assert_eq!(parent.snapshot.as_deref(), Some(&snapshot(Some(key(1)), "helper")));
+    assert_eq!(parent.exec.as_ref(), Some(&image("helper")));
+    assert_eq!(parent.exited_at, Some(MonoTime::from_nanos(6)));
+    tree.expire(MonoTime::from_nanos(7 + WINDOW_NS));
+    // Missing creator: no fallback to the known reaper.
+    assert!(chain(&tree, child).is_empty());
+}
+
+#[test]
+fn snapshot_fallback_can_resolve_later_but_never_by_pid_alone() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let parent = ProcessKey::new(5, 1);
+    tree.observe(&exec(2, key(7), Some(parent), "worker"));
+    tree.observe(&exec(3, key(5), None, "unrelated"));
+    assert!(chain(&tree, key(7)).is_empty());
+    assert!(tree.seed(parent, snapshot(None, "parent"), image("parent")));
+    assert_eq!(chain(&tree, key(7)), [parent]);
+    assert!(chain(&tree, key(99)).is_empty());
+
+    tree.observe(&event(4, key(7), EventPayload::ProcessExec(image("new"))));
+    let process = tree.get(key(7)).unwrap();
+    assert!(process.snapshot.is_none());
+    assert_eq!(process.exec.as_ref(), Some(&image("new")));
+    assert!(chain(&tree, key(7)).is_empty());
+}
+
+#[test]
+fn ancestors_stop_at_init_cycles_and_sixteen() {
+    let mut tree = ProcessTree::new(32, 64 * 1024);
+    for pid in 1..=20 {
+        assert!(tree.seed(key(pid), snapshot(Some(key(pid - 1)), "x"), image("x")));
+    }
+    tree.observe(&exec(1, key(0), None, "root"));
+    assert_eq!(chain(&tree, key(3)), [key(2), key(1)]);
+    assert!(chain(&tree, key(1)).is_empty());
+    assert_eq!(chain(&tree, key(20)), (4..20).rev().map(key).collect::<Vec<_>>());
+    tree.observe(&exec(2, key(2), Some(key(3)), "cycle"));
+    assert_eq!(chain(&tree, key(4)), [key(3), key(2)]);
+    tree.observe(&exec(3, key(2), Some(key(2)), "self"));
+    assert!(chain(&tree, key(2)).is_empty());
+}
+
+#[test]
+fn reuse_does_not_retarget_old_children_or_expire_the_new_image() {
+    let mut tree = ProcessTree::new(12, 64 * 1024);
+    let (parent, old_child, new_child) = (key(3), key(4), key(5));
+    tree.observe(&fork(1, key(2), parent));
+    tree.observe(&exec(2, parent, None, "old"));
+    tree.observe(&fork(3, parent, old_child));
+    tree.observe(&exit(4, parent));
+    tree.observe(&exec(5, parent, None, "new"));
+    tree.observe(&fork(6, parent, new_child));
+    assert_eq!(chain(&tree, old_child), [parent, key(2)]);
+    assert_eq!(chain(&tree, new_child), [parent]);
+    assert_eq!(tree.ancestors(old_child).next().unwrap().exec.as_ref(), Some(&image("old")));
+    assert_eq!(tree.get(parent).unwrap().exec.as_ref(), Some(&image("new")));
+    tree.expire(MonoTime::from_nanos(5 + WINDOW_NS));
+    assert!(chain(&tree, old_child).is_empty());
+    assert_eq!(chain(&tree, new_child), [parent]);
+
+    tree.observe(&exit(6 + WINDOW_NS, parent));
+    tree.observe(&fork(7 + WINDOW_NS, key(6), parent));
+    let reused = tree.get(parent).unwrap();
+    assert!(reused.exec.is_none() && reused.snapshot.is_none() && reused.exited_at.is_none());
+    assert_eq!(chain(&tree, parent), [key(6)]);
+}
+
+#[test]
+fn expiry_is_inclusive_batched_and_monotonic() {
+    assert_eq!(WINDOW_MAX, Duration::from_nanos(WINDOW_NS));
+    let mut tree = ProcessTree::new(100, 128 * 1024);
+    for pid in 1..=70 {
+        tree.observe(&exit(1, key(pid)));
+    }
+    tree.expire(MonoTime::from_nanos(1 + WINDOW_NS));
+    assert!(tree.get(key(1)).is_some());
+    tree.expire(MonoTime::from_nanos(2 + WINDOW_NS));
+    assert_eq!(tree.counters().expired, 64);
+    assert!(tree.get(key(70)).is_none());
+    tree.expire(MonoTime::from_nanos(0));
+    assert_eq!(tree.counters().expired, 70);
+    assert_eq!(tree.bytes, 0);
+    assert!(tree.slots.is_empty() && tree.exits.is_empty());
+    assert!(!tree.seed(key(70), snapshot(None, "old"), image("old")));
+    tree.observe(&exit(u64::MAX - 1, key(71)));
+    tree.expire(MonoTime::from_nanos(u64::MAX));
+    assert!(tree.get(key(71)).is_some());
+}
+
+#[test]
+fn live_fork_and_exec_win_in_either_startup_order() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let child = key(3);
+    assert!(tree.seed(child, snapshot(Some(key(1)), "old"), image("old")));
+    tree.observe(&fork(1, key(2), child));
+    assert!(tree.get(child).unwrap().exec.is_none());
+    assert_eq!(chain(&tree, child), [key(2)]);
+    tree.observe(&exec(2, child, Some(key(1)), "new"));
+    assert!(!tree.seed(child, snapshot(None, "old"), image("old")));
+    assert_eq!(tree.get(child).unwrap().exec.as_ref(), Some(&image("new")));
+    tree.observe(&exit(3, child));
+    assert!(!tree.seed(child, snapshot(None, "old"), image("old")));
+    assert_eq!(tree.get(child).unwrap().exited_at, Some(MonoTime::from_nanos(3)));
+}
+
+#[test]
+fn count_pressure_prefers_exits_and_guard_overflow_ends_seeding() {
+    let mut tree = ProcessTree::new(2, 64 * 1024);
+    tree.observe(&fork(1, key(2), key(3)));
+    assert!(!tree.seed(key(3), snapshot(None, "old"), image("old")));
+    tree.observe(&exit(2, key(3)));
+    assert_eq!(tree.counters().guard_overflow, 0);
+    tree.observe(&exec(3, key(4), None, "new"));
+    assert_eq!(tree.counters().guard_overflow, 1);
+    assert_eq!(tree.counters().evicted, 1);
+    assert!(tree.get(key(2)).is_some() && tree.get(key(3)).is_none());
+    assert!(tree.exits.is_empty());
+    tree.observe(&exit(4, key(4)));
+    tree.expire(MonoTime::from_nanos(5 + WINDOW_NS));
+    assert!(!tree.seed(key(3), snapshot(None, "old"), image("old")));
+    assert!(!tree.seed(key(5), snapshot(None, "other"), image("other")));
+    assert_eq!(tree.counters().seeds_rejected, 3);
+}
+
+#[test]
+fn byte_pressure_guards_evicted_and_refused_keys_even_with_room_again() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let small = exec(1, key(2), None, "x");
+    tree.observe(&small);
+    let bytes = tree.bytes;
+    tree.max_bytes = bytes;
+    tree.observe(&exec(2, key(3), None, "y"));
+    assert_eq!(tree.bytes, bytes);
+    assert_eq!(tree.counters().evicted, 1);
+    assert!(tree.get(key(2)).is_none());
+    tree.observe(&exec(3, key(3), None, "longer"));
+    assert_eq!(tree.counters().refused, 1);
+    assert_eq!(tree.bytes, 0);
+    assert!(!tree.seed(key(2), snapshot(None, "x"), image("x")));
+    assert!(!tree.seed(key(3), snapshot(None, "y"), image("y")));
+    assert_eq!(tree.counters().guard_overflow, 0);
+    tree.max_bytes = 64 * 1024;
+    assert!(tree.seed(key(4), snapshot(None, "ok"), image("ok")));
+    tree.finish_seeding();
+    assert!(!tree.seed(key(5), snapshot(None, "late"), image("late")));
+}
+
+#[test]
+fn churn_does_not_accumulate_parent_slots_or_stale_exit_entries() {
+    let mut tree = ProcessTree::new(3, 64 * 1024);
+    for pid in 10..100 {
+        tree.observe(&exec(1, key(pid), Some(key(pid + 100)), "x"));
+        tree.observe(&exit(2, key(pid)));
+        tree.observe(&exec(3, key(pid), None, "y"));
+        assert!(tree.records.len() <= 3);
+        assert!(tree.exits.len() <= tree.records.len());
+        assert!(tree.slots.len() <= 2 * tree.records.len());
+    }
+}
