@@ -7,12 +7,13 @@
 # file in one private temp directory. Disposable VMs only (tests/README.md):
 #
 #   sh scripts/vm-test.sh <entry> <agent> <ctl> \
-#       tests/integration/exec-sensor.sh -- sh exec-sensor.sh <object sha256>
+#       tests/integration/exec-sensor.sh tests/integration/exec-sensor-lib.sh \
+#       -- sh exec-sensor.sh --in-disposable-vm <object sha256>
 #
 # Runs as root in the artifacts directory, which holds antimalware-agent
-# (built with ANTIMALWARE_EXEC_SENSOR_OBJECT/_SHA256), antimalware-ctl and
-# this script. The SHA-256 is the embedded object's, recorded when it was
-# built; the agent's startup line must name it.
+# (built with the require-exec-sensor feature), antimalware-ctl, this
+# script and exec-sensor-lib.sh. The SHA-256 is the embedded object's,
+# recorded when it was built; the agent's startup line must name it.
 #
 # Each check prints PASS, FAIL or GAP with its evidence. GAP is a known,
 # documented limit (LINUX-SENSORS.md, live exec records), never a pass:
@@ -21,15 +22,30 @@
 # 3 no FAIL but at least one GAP, 0 every check passed.
 set -u
 
-case ${1-} in
-*[!0-9a-f]* | '') bad=1 ;;
-*) bad=$((${#1} != 64)) ;;
-esac
-if [ $# -ne 1 ] || [ "$bad" -ne 0 ]; then
-	echo "usage: sh exec-sensor.sh <sha256 of the embedded exec-sensor object>" >&2
+if [ "${1-}" != --in-disposable-vm ] || [ $# -ne 2 ]; then
+	echo "usage: sh exec-sensor.sh --in-disposable-vm <sha256 of the embedded exec-sensor object>" >&2
+	echo "loads eBPF and runs the agent as root: disposable VMs only (tests/README.md)" >&2
 	exit 2
 fi
-SHA=$1
+SHA=$2
+case $SHA in
+*[!0-9a-f]* | '') bad=1 ;;
+*) bad=$((${#SHA} != 64)) ;;
+esac
+if [ "$bad" -ne 0 ]; then
+	echo "usage: the SHA-256 must be 64 lowercase hex digits" >&2
+	exit 2
+fi
+if [ "$(id -u)" != 0 ]; then
+	echo "FAIL not root"
+	exit 1
+fi
+if [ ! -r /sys/kernel/btf/vmlinux ]; then
+	echo "FAIL kernel BTF /sys/kernel/btf/vmlinux not readable"
+	exit 1
+fi
+# shellcheck source=tests/integration/exec-sensor-lib.sh
+. ./exec-sensor-lib.sh
 
 fails=0
 gaps=0
@@ -41,6 +57,14 @@ fail() {
 gap() {
 	printf 'GAP  %s\n' "$1"
 	gaps=$((gaps + 1))
+}
+# check VERDICT TEXT: PASS, GAP or FAIL as exe_verdict gives it.
+verdict() {
+	case $1 in
+	PASS) pass "$2" ;;
+	GAP) gap "$2" ;;
+	*) fail "$2" ;;
+	esac
 }
 show() { sed 's/^/    /'; }
 # Event lines can hold long command lines: evidence shows their start.
@@ -60,9 +84,12 @@ wait_for() {
 
 W=$(mktemp -d /tmp/exec-sensor.XXXXXX) || exit 1
 SOCK=$W/ctl.sock
+EVENTS=$W/events.jsonl
 AGENT=
 TAIL=
 CHILDREN=
+# Every background process is recorded here the moment it starts.
+track() { CHILDREN="$CHILDREN $1"; }
 
 ctl() { ./antimalware-ctl --socket "$SOCK" "$@"; }
 
@@ -86,7 +113,8 @@ wait_bounded() {
 # Stops everything this script started, within bounded waits.
 cleanup() {
 	for p in $CHILDREN $TAIL; do
-		kill "$p" 2>/dev/null && wait_bounded 5 "$p"
+		kill "$p" 2>/dev/null
+		wait_bounded 5 "$p"
 	done
 	if [ -n "$AGENT" ]; then
 		kill -TERM "$AGENT" 2>/dev/null
@@ -103,14 +131,6 @@ trap 'exit 1' INT TERM
 echo "--- system"
 grep '^PRETTY_NAME=' /etc/os-release
 echo "kernel: $(uname -r)"
-if [ "$(id -u)" != 0 ]; then
-	echo "FAIL not root"
-	exit 1
-fi
-if [ ! -r /sys/kernel/btf/vmlinux ]; then
-	echo "FAIL kernel BTF /sys/kernel/btf/vmlinux not readable"
-	exit 1
-fi
 sha256sum antimalware-agent antimalware-ctl
 
 echo "--- agent"
@@ -151,151 +171,179 @@ else
 	exit 1
 fi
 
-echo "--- events"
-ctl events tail --kind process.exec --json >"$W/events.jsonl" 2>"$W/tail.err" &
+echo "--- subscription"
+ctl events tail --kind process.exec --json >"$EVENTS" 2>"$W/tail.err" &
 TAIL=$!
-# The tail sends nothing before the first event; give the subscription
-# time to start.
-sleep 2
+subscribed() { [ "$(counter control.subscribers)" -ge 1 ] 2>/dev/null; }
+if ! wait_for 10 subscribed; then
+	fail "events tail not subscribed in 10 s"
+	exit 1
+fi
+# Positive proof that the stream carries exec events: a benign canary
+# with a per-run marker, retried until its event arrives (bounded).
+RUN=es$$x$(date +%s)
+SELF_START=$(($(sed 's/.*) //' /proc/$$/stat | awk '{ print $20 }') * 10000000))
+canary_seen() {
+	/bin/true "$RUN-canary" &
+	c=$!
+	track "$c"
+	wait "$c"
+	sleep 0.3
+	exec_events "$EVENTS" "$c" | grep -q -F "\"$RUN-canary\""
+}
+if wait_for 10 canary_seen; then
+	pass "stream live: canary exec event received"
+else
+	fail "no canary event in 10 s"
+	exit 1
+fi
 
+echo "--- events"
 # A long-lived command with known stdio: stdin /dev/null, stdout and
 # stderr a regular file.
 /bin/sleep 57 </dev/null >"$W/long.out" 2>&1 &
 LONG=$!
-# A fast command, identified by a marker argument.
-MARK=exec-sensor-$$-fast
-/bin/true "$MARK" &
+track "$LONG"
+# A fast command, identified by a per-run marker argument.
+/bin/true "$RUN-fast" &
 FAST=$!
+track "$FAST"
 wait "$FAST"
 # A pipe on stdin.
 : | /bin/sleep 58 &
 PIPED=$!
+track "$PIPED"
 # The same process execs twice (shell, then sleep): one key, two events.
 sh -c 'exec /bin/sleep 59' &
 REEXEC=$!
-# One argument over the 8448-byte argument area: cut and flagged.
-/bin/true "$(head -c 9000 /dev/zero | tr '\0' a)" &
+track "$REEXEC"
+# A marker, then one argument over the 8448-byte argument area: cut and
+# flagged, the marker inside the kept prefix.
+/bin/true "$RUN-long" "$(head -c 9000 /dev/zero | tr '\0' a)" &
 LONGARG=$!
+track "$LONGARG"
 wait "$LONGARG"
-CHILDREN="$LONG $PIPED $REEXEC"
-sleep 3
-kill "$TAIL" 2>/dev/null && wait_bounded 5 "$TAIL"
+# Bounded wait for the last expected event, then stop reading.
+long_seen() { exec_events "$EVENTS" "$LONGARG" | grep -q -F "\"$RUN-long\""; }
+wait_for 10 long_seen || true
+sleep 1
+kill "$TAIL" 2>/dev/null
+wait_bounded 5 "$TAIL"
 TAIL=
-echo "events read: $(wc -l <"$W/events.jsonl")"
+echo "events read: $(wc -l <"$EVENTS")"
 
 # stat_field PID N: field N of /proc/PID/stat (N >= 3, after the name).
 stat_field() {
 	sed 's/.*) //' "/proc/$1/stat" | awk -v n="$2" '{ print $(n - 2) }'
 }
-key_of() {
-	printf '"proc":{"key":{"pid":%s,"start_ns":"%s"}' "$1" "$(($(stat_field "$1" 22) * 10000000))"
-}
-events_of() {
-	grep -F "$1" "$W/events.jsonl"
-}
-# json_text LINE NAME: the string value of the first "NAME":"..." in LINE.
-json_text() {
-	printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\\([^\"]*\\)\".*/\\1/p" | head -n 1
-}
+start_of() { echo $(($(stat_field "$1" 22) * 10000000)); }
 
 echo "--- long-lived /bin/sleep 57 (pid $LONG)"
-key=$(key_of "$LONG")
-line=$(events_of "$key" | head -n 1)
+line=$(exec_events "$EVENTS" "$LONG" "$(start_of "$LONG")" | head -n 1)
 if [ -z "$line" ]; then
-	fail "no process.exec event with the key from /proc ($key)"
+	fail "no process.exec event with the subject key from /proc"
 else
-	pass "event with the /proc process key"
+	pass "event with the subject key from /proc"
 	printf '%s\n' "$line" | show_short
+	snap=$(snapshot_of "$line")
 	ppid=$(stat_field "$LONG" 4)
-	parent=$(printf '"parent":{"pid":%s,"start_ns":"%s"}' "$ppid" "$(($(stat_field "$ppid" 22) * 10000000))")
-	case $line in *"$parent"*) pass "parent key" ;; *) fail "parent key, expected $parent" ;; esac
+	if has_parent "$line" "$ppid" "$(start_of "$ppid")"; then pass "parent key"; else fail "parent key"; fi
 	read -r _ ruid euid suid fsuid <<EOF
 $(grep '^Uid:' "/proc/$LONG/status")
 EOF
 	creds=$(printf '"creds":{"uid":"%s","euid":"%s","suid":"%s","fsuid":"%s"' "$ruid" "$euid" "$suid" "$fsuid")
-	case $line in *"$creds"*) pass "real, effective, saved and fs uid" ;; *) fail "uids, expected $creds" ;; esac
-	case $line in *'"name":"sleep"'*) pass "name" ;; *) fail "name" ;; esac
-	case $line in *"\"session_id\":$(stat_field "$LONG" 6),"*) pass "session id" ;; *) fail "session id" ;; esac
+	case $snap in *"$creds"*) pass "real, effective, saved and fs uid" ;; *) fail "uids, expected $creds" ;; esac
+	if [ "$(text_field "$snap" name)" = sleep ]; then pass "name"; else fail "name"; fi
+	case $snap in *"\"session_id\":$(stat_field "$LONG" 6),"*) pass "session id" ;; *) fail "session id" ;; esac
 	if [ "$(stat_field "$LONG" 7)" = 0 ]; then tty=false; else tty=true; fi
-	case $line in *"\"has_tty\":$tty"*) pass "has_tty $tty" ;; *) fail "has_tty, expected $tty" ;; esac
-	case $line in
+	case $snap in *"\"has_tty\":$tty"*) pass "has_tty $tty" ;; *) fail "has_tty, expected $tty" ;; esac
+	case $(payload_of "$line") in
 	*'"stdio":{"stdin":"other","stdout":"file","stderr":"file"}'*) pass "stdio other/file/file" ;;
 	*) fail "stdio, expected other/file/file" ;;
 	esac
-	case $line in *'"argv":["/bin/sleep","57"]'*) pass "argv" ;; *) fail "argv" ;; esac
+	if argv_starts "$line" /bin/sleep 57; then pass "argv"; else fail "argv"; fi
 
 	exe=$(readlink "/proc/$LONG/exe")
 	ident=$(stat -L -c '%d:%i' "/proc/$LONG/exe")
 	echo "exe $exe, stat dev:ino $ident, filesystem $(findmnt -n -o FSTYPE,SOURCE --target "$exe")" | show
-	got_id=$(json_text "$line" exe_id)
+	got_id=$(text_field "$snap" exe_id)
 	if [ "$got_id" = "$ident" ]; then
-		pass "exe_id equals stat(2) of /proc/$LONG/exe"
-	elif [ "${got_id#*:}" = "${ident#*:}" ]; then
+		pass "exe_id equals stat(2) of the running exe"
+	elif [ -n "$got_id" ] && [ "${got_id#*:}" = "${ident#*:}" ]; then
 		gap "exe_id $got_id: same inode, superblock device differs from st_dev (P2.1.1)"
 	else
-		fail "exe_id $got_id, stat gives $ident"
+		fail "exe_id ${got_id:-absent}, stat gives $ident"
 	fi
-	got_exe=$(json_text "$line" exe)
-	if [ "$got_exe" = "$exe" ]; then
-		pass "exe path from /proc matches"
-	elif [ -z "$got_exe" ]; then
-		gap "exe path missing (enrichment skipped; see sensor.process.exe.*)"
-	else
-		fail "exe path $got_exe, /proc says $exe: wrong attribution"
-	fi
+	got=$(text_field "$snap" exe)
+	verdict "$(exe_verdict "$got" "$exe")" "exe path: event '${got:-absent}', /proc '$exe'"
 fi
 
 echo "--- fast /bin/true (pid $FAST)"
-line=$(events_of "\"pid\":$FAST," | grep -F "$MARK" | head -n 1)
+line=$(exec_events "$EVENTS" "$FAST" | grep -F "\"$RUN-fast\"" | head -n 1)
 if [ -z "$line" ]; then
-	fail "no event for the fast command"
+	fail "no event with this subject pid and the run's fast marker"
 else
 	pass "event for a process that already exited"
 	printf '%s\n' "$line" | show_short
-	case $line in *'"name":"true"'*) pass "name" ;; *) fail "name" ;; esac
-	got_exe=$(json_text "$line" exe)
-	if [ -z "$got_exe" ] || [ "$got_exe" = "$(readlink -f /bin/true)" ]; then
-		pass "no wrong exe path (\"$got_exe\")"
-	else
-		fail "exe path $got_exe for /bin/true: wrong attribution"
-	fi
+	if has_parent "$line" "$$" "$SELF_START"; then pass "parent is this script"; else fail "parent key"; fi
+	if argv_starts "$line" /bin/true "$RUN-fast"; then pass "argv"; else fail "argv"; fi
+	if [ "$(text_field "$(snapshot_of "$line")" name)" = true ]; then pass "name"; else fail "name"; fi
+	got=$(text_field "$(snapshot_of "$line")" exe)
+	case $(exe_verdict "$got" "$(readlink -f /bin/true)") in
+	FAIL) fail "exe path '$got' for /bin/true: wrong attribution" ;;
+	*) pass "no wrong exe path ('${got:-absent}'; absent is expected for a fast exit)" ;;
+	esac
 fi
 
 echo "--- stdin from a pipe (pid $PIPED)"
-line=$(events_of "$(key_of "$PIPED")" | head -n 1)
-case $line in
+line=$(exec_events "$EVENTS" "$PIPED" "$(start_of "$PIPED")" | head -n 1)
+case $(payload_of "$line") in
 *'"stdin":"pipe"'*) pass "stdin pipe" ;;
-'') fail "no event" ;;
-*) fail "stdin, expected pipe" ;;
+*) fail "stdin, expected pipe${line:+ in the event}" ;;
 esac
 
 echo "--- re-exec of one process (pid $REEXEC)"
-lines=$(events_of "$(key_of "$REEXEC")")
+lines=$(exec_events "$EVENTS" "$REEXEC" "$(start_of "$REEXEC")")
 printf '%s\n' "$lines" | show_short
-if [ "$(printf '%s\n' "$lines" | grep -c .)" -ge 2 ]; then
+first=$(printf '%s\n' "$lines" | sed -n 1p)
+second=$(printf '%s\n' "$lines" | sed -n 2p)
+if [ "$(printf '%s\n' "$lines" | grep -c .)" -eq 2 ]; then
 	pass "two events with one key"
-	first=$(printf '%s\n' "$lines" | head -n 1)
-	sleep_exe=$(readlink "/proc/$REEXEC/exe")
-	if [ "$(json_text "$first" exe)" = "$sleep_exe" ]; then
-		fail "the shell's event carries the later exe $sleep_exe: wrong attribution"
-	else
-		pass "the shell's event does not carry the later exe"
-	fi
 else
-	fail "expected two events for the re-exec"
+	fail "expected exactly two events for the re-exec"
 fi
+if argv_starts "$first" sh -c 'exec /bin/sleep 59' &&
+	[ "$(text_field "$(snapshot_of "$first")" name)" = sh ]; then
+	pass "first event: the shell (argv, name)"
+else
+	fail "first event is not the shell"
+fi
+if argv_starts "$second" /bin/sleep 59 &&
+	[ "$(text_field "$(snapshot_of "$second")" name)" = sleep ]; then
+	pass "second event: sleep (argv, name)"
+else
+	fail "second event is not sleep"
+fi
+sh_exe=$(readlink -f "$(command -v sh)")
+sleep_exe=$(readlink "/proc/$REEXEC/exe")
+verdict "$(exe_verdict "$(text_field "$(snapshot_of "$first")" exe)" "$sh_exe")" \
+	"shell event exe path (expected '$sh_exe' or absent)"
+verdict "$(exe_verdict "$(text_field "$(snapshot_of "$second")" exe)" "$sleep_exe")" \
+	"sleep event exe path (expected '$sleep_exe' or absent)"
 
 echo "--- argument over 8448 bytes (pid $LONGARG)"
-line=$(events_of "\"pid\":$LONGARG," | head -n 1)
-case $line in
-*'"argv":{"items":['*'"truncated":true}'*) pass "argv cut and flagged" ;;
-'') fail "no event" ;;
-*) fail "argv not flagged as cut" ;;
-esac
+line=$(exec_events "$EVENTS" "$LONGARG" | grep -F "\"$RUN-long\"" | head -n 1)
+if [ -z "$line" ]; then
+	fail "no event with this subject pid and the run's long marker"
+elif argv_starts "$line" /bin/true "$RUN-long" &&
+	payload_of "$line" | grep -q '^"argv":{"items":\[.*\],"truncated":true}'; then
+	pass "argv cut and flagged, marker kept"
+else
+	fail "argv not cut and flagged as expected"
+fi
 
 echo "--- counters"
-status=$(ctl status)
-printf '%s\n' "$status" | grep -E 'sensor\.process\.|^ *process ' | show
+ctl status | grep -E 'sensor\.process\.|^ *process ' | show
 for c in records.malformed records.no_key lost.ring lost.assembly shutdown.backlog_unknown; do
 	v=$(counter "sensor.process.$c")
 	if [ "$v" = 0 ]; then

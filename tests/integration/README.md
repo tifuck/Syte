@@ -130,36 +130,51 @@ limits: [../../docs/research/2026-12-15-ebpf-core-kernel-matrix.md](../../docs/r
 
 ## exec-sensor.sh
 
-P1.3.1: the production process sensor end to end. Runs the release agent
-(built with the exec-sensor object embedded, `crates/agent` README,
-"Process sensor") on a private configuration in a temp directory (state
-directory, control socket, empty rule directories), checks that its
-startup line names the expected object digest and that
-`sensor.process.attached` becomes 1, follows
-`antimalware-ctl events tail --kind process.exec --json` and starts
-benign commands:
+P1.3.1: the production process sensor end to end. Refuses to start
+without `--in-disposable-vm` (before any side effect), then checks root
+and kernel BTF. Runs the release agent (built with the
+`require-exec-sensor` feature, `crates/agent` README, "Process sensor")
+on a private configuration in a temp directory (state directory, control
+socket, empty rule directories), checks that its startup line names the
+expected object digest and that `sensor.process.attached` becomes 1,
+starts `antimalware-ctl events tail --kind process.exec --json` and
+proves the stream live before measuring: `control.subscribers` reaches
+1 and a canary exec with a per-run marker shows up (both bounded). Then
+it starts benign commands; every event is matched by its subject's
+process key (the key that directly follows the event kind, never a bare
+pid elsewhere in the line), plus the known parent and the per-run marker
+where the process is gone:
 
-- `/bin/sleep 57` (stdin `/dev/null`, stdout and stderr a file): its
-  event must carry the process key, parent key, the four uids, name,
-  session id, has-terminal value and argv that `/proc` gives, and stdio
-  `other`/`file`/`file`. The exe's path, `stat` device and inode and
-  backing filesystem (`findmnt`) are printed; the event's `exe_id` and
-  `exe` are compared with them: equal is PASS, an exe path left out or a
-  device number that differs from `st_dev` with the same inode is GAP
-  (documented limits), any other value is FAIL (wrong attribution).
-- `/bin/true <marker>`, which exits at once: an event with its kernel
-  facts must exist; an exe path, if any, must be `/bin/true`'s.
+- `/bin/sleep 57` (stdin `/dev/null`, stdout and stderr a file): key,
+  parent key, the four uids, name, session id, has-terminal value, argv
+  and stdio `other`/`file`/`file` against `/proc`. The exe's path,
+  `stat` device and inode and backing filesystem (`findmnt`) are
+  printed; the event's `exe_id` and `exe` are compared with them: equal
+  is PASS, an exe path left out or a device number that differs from
+  `st_dev` with the same inode is GAP (documented limits), any other
+  value is FAIL (wrong attribution).
+- `/bin/true <marker>`, which exits at once: an event with this script
+  as parent, its argv and name; an exe path, if any, must be
+  `/bin/true`'s (absent is expected).
 - `/bin/sleep` with stdin from a pipe: stdin `pipe`.
-- `sh -c 'exec /bin/sleep 59'`: two events with one key; the shell's
-  must not carry the sleep's exe path.
-- `/bin/true` with one 9000-byte argument: argv cut and flagged.
+- `sh -c 'exec /bin/sleep 59'`: exactly two events with one key, the
+  first the shell (argv, name, exe path the resolved shell or absent),
+  the second sleep (argv, name, exe path the running exe or absent).
+- `/bin/true <marker> <9000 bytes>`: argv cut and flagged, the marker
+  kept.
 
 Then `sensor.process.records.malformed`, `records.no_key`,
 `lost.ring`, `lost.assembly` and `shutdown.backlog_unknown` must be
-0 (all counters are printed). Every wait is bounded; the agent, the tail
-and the commands are stopped and reaped on every path, and the temp
-directory is removed. Exit status: 0 all PASS, 3 only GAPs, 1 any FAIL or
-failed precondition, 2 usage. A GAP is not a pass.
+0 (all counters are printed). Every wait is bounded; every background
+process is recorded as it starts and stopped and reaped on every path,
+and the temp directory is removed. Exit status: 0 all PASS, 3 only GAPs,
+1 any FAIL or failed precondition, 2 usage. A GAP is not a pass.
+
+The matching helpers are in `exec-sensor-lib.sh`;
+`sh tests/integration/exec-sensor-lib-test.sh` checks them on
+hand-written lines (a pid that is only a parent, another kind, a reused
+pid, a wrong parent start, a wrong exe, a missing exe, cut argument
+lists) and needs no agent, root or kernel.
 
 Not covered here: sockets on stdio (needs a client tool in the guest),
 btrfs or overlayfs layouts the guest image does not have (no disk or
@@ -176,7 +191,8 @@ ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
 cargo build --release --locked -p antimalware-ctl
 B="${CARGO_TARGET_DIR:?see AGENTS.md section 10}/release"
 sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
-    tests/integration/exec-sensor.sh -- sh exec-sensor.sh "$SHA"
+    tests/integration/exec-sensor.sh tests/integration/exec-sensor-lib.sh \
+    -- sh exec-sensor.sh --in-disposable-vm "$SHA"
 ```
 
 Repeat on `fedora` with the same binaries. Record with the results the
