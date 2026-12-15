@@ -15,9 +15,9 @@ and outputs.
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
 configuration reload (P1.4.6), rule loader (P3.1.6), the process
-sensor (P1.3.1) when its eBPF program is embedded at build time
-(below, "Process sensor"); without it the pipeline runs with no sensor
-and says so. `alerts.list`, `alerts.get` and
+sensor (P1.3.1) when its eBPF program is embedded at build time and the
+namespace checks pass (below, "Process sensor"); otherwise the pipeline
+runs with no sensor and says so. `alerts.list`, `alerts.get` and
 `alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
 `control::server` module docs): lists in small chunks by change
 position, acknowledgements as the peer's uid at the agent's time.
@@ -54,6 +54,7 @@ A library plus a thin binary, so the pipeline is unit-tested:
   health flags), `AlertClient` and `Pending` (control side, answers by
   value with an `eventfd` wake-up); bounded writes and reads.
 - `identity`: boot id, host id file in `agent.state_dir`.
+- `probe`: startup checks for the initial pid and time namespaces (P1.4.10).
 - `reload`: SIGHUP reload: refuse or apply all at once, the shared
   running configuration (`ConfigState::current`) and rule set
   (`ConfigState::rules`) and their counters.
@@ -204,7 +205,9 @@ that the systemd unit and the code agree. The unit runs for real in
 `flood`, or `burst`: a counted burst on each write of the trigger file
 `ANTIMALWARE_TEST_BURST`) adds a mock sensor and `ANTIMALWARE_TEST_CONTROL`
 (`request=,idle=,write=,too_slow=` in milliseconds) shortens the control
-timeouts. Release builds and builds without the feature have neither.
+timeouts. `ANTIMALWARE_TEST_PROC` points only the namespace probe at a
+fixture directory instead of `/proc`. All three hooks require a debug
+build with `test-hooks`; release builds ignore them.
 
 ## Dependencies
 
@@ -220,11 +223,23 @@ timeouts. Release builds and builds without the feature have neither.
 - `signal-hook` (MIT OR Apache-2.0; `libc`, `signal-hook-registry`):
   signal handling without `unsafe` in this crate.
 - `rustix` (already in the workspace) with `std`, `fs`, `rand`, `net`,
-  `event` and `time`: `O_NOFOLLOW` opens, `getrandom(2)`, socket setup
-  and `SO_PEERCRED`, `poll(2)` and `eventfd` (ADR-0020),
-  `CLOCK_MONOTONIC` for the reload notification.
+  `event` and `time`: `O_NOFOLLOW` opens, `getrandom(2)`, socket setup,
+  `poll(2)` and `eventfd` (ADR-0020), `CLOCK_MONOTONIC` for the reload
+  notification.
+- `libc`: `getsockopt(2)` reads `SO_PEERCRED` into a type that can hold
+  pid 0 (a peer invisible in the agent's pid namespace). Before assigning a
+  role, the control socket refuses a failed read, a wrong reply length
+  or a nonpositive pid.
 
 ## Process sensor
+
+At startup `ctl status` reports `namespace.pid.initial` and
+`namespace.time.initial` independently. Each is available for the initial
+namespace or when the kernel lacks that namespace type. If either is
+non-initial or unknown, the agent starts without registering the process
+sensor. An embedded sensor then shows `sensor.process.built_in` 1 and
+`sensor.process.attached` 0 and raises `agent:sensor-failed`. The startup
+`/proc` snapshot is not wired in yet (P1.3.4).
 
 `build.rs` embeds the exec-sensor eBPF object when the build names it;
 the agent never loads an eBPF object from a path at runtime. A wrong

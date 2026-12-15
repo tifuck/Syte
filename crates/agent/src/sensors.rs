@@ -15,11 +15,10 @@
 //! (`sensor.process.built_in` 0); it never claims the coverage. Test-hook
 //! builds run the mock sensor instead (`test_hooks`).
 //!
-//! With the object the sensor is always registered; whether it runs shows
-//! in the sensor's state (a run that cannot load or attach, or runs
-//! unprivileged, fails with the reason logged at error level), in
-//! `sensor.process.attached` and, since the build promises the coverage,
-//! in a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
+//! The daemon registers the embedded sensor when both namespace checks
+//! pass. Its state and `sensor.process.attached` show whether it runs.
+//! Running unprivileged or failing to load or attach logs an error and
+//! raises a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
 //! clean stop raises none; builds without the object, and mock sensors,
 //! never raise it.
 //!
@@ -39,7 +38,7 @@
 //! sensor is not registered at all, so its eBPF program never loads (the
 //! startup `/proc` snapshot walk is not wired into the agent yet; it will
 //! sit behind the same gate). The start is logged at error level, `status`
-//! shows the namespace capabilities unavailable, `sensor.process.built_in`
+//! reports each namespace capability separately, `sensor.process.built_in`
 //! 1 (the build has the sensor) with `sensor.process.attached` 0, and,
 //! since the build promised the coverage, the health alert
 //! `agent:sensor-failed` is raised. Builds without the object and the
