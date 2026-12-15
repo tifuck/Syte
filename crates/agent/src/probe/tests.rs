@@ -9,8 +9,10 @@ const ANCHOR: NsFile = NsFile::Nsfs { ino: 0xEFFF_FFF8 };
 fn the_initial_inodes_are_the_kernel_constants() {
     assert_eq!(PID_NS_INIT_INO, 4_026_531_836);
     assert_eq!(TIME_NS_INIT_INO, 4_026_531_834);
-    assert!(PID_NS_INIT_INO < DYNAMIC_FIRST_INO);
-    assert!(TIME_NS_INIT_INO < DYNAMIC_FIRST_INO);
+    const {
+        assert!(PID_NS_INIT_INO < DYNAMIC_FIRST_INO);
+        assert!(TIME_NS_INIT_INO < DYNAMIC_FIRST_INO);
+    }
 }
 
 #[test]
@@ -41,7 +43,10 @@ fn another_types_initial_inode_is_unknown() {
 #[test]
 fn a_missing_time_file_is_not_built_only_with_a_working_directory() {
     // CONFIG_TIME_NS=n: the directory works (mnt on nsfs), time is absent.
-    assert_eq!(classify(&ANCHOR, &NsFile::Missing, TIME_NS_INIT_INO), NsState::NotBuilt);
+    assert_eq!(
+        classify(&ANCHOR, &NsFile::Missing, TIME_NS_INIT_INO),
+        NsState::NotBuilt
+    );
     assert!(NsState::NotBuilt.is_initial());
     // /proc not mounted, or /proc/self not resolvable: everything missing.
     for anchor in [
@@ -59,7 +64,10 @@ fn a_missing_time_file_is_not_built_only_with_a_working_directory() {
 fn a_missing_pid_file_is_not_built_only_with_a_working_directory() {
     // CONFIG_PID_NS=n (not on the ADR-0011 matrix): only the initial pid
     // namespace exists.
-    assert_eq!(classify(&ANCHOR, &NsFile::Missing, PID_NS_INIT_INO), NsState::NotBuilt);
+    assert_eq!(
+        classify(&ANCHOR, &NsFile::Missing, PID_NS_INIT_INO),
+        NsState::NotBuilt
+    );
     for anchor in [
         NsFile::Missing,
         NsFile::Unreadable("permission denied".to_owned()),
@@ -117,7 +125,10 @@ fn capabilities_are_available_only_for_initial_namespaces() {
             (TIME_NS_CAPABILITY.to_owned(), time),
         ]
     };
-    assert_eq!(caps(NsState::Initial, NsState::NotBuilt), expect(true, true));
+    assert_eq!(
+        caps(NsState::Initial, NsState::NotBuilt),
+        expect(true, true)
+    );
     let other = NsState::NonInitial { ino: 4_026_532_900 };
     assert_eq!(caps(other.clone(), NsState::Initial), expect(false, true));
     let unknown = NsState::Unknown("x".to_owned());
@@ -169,6 +180,9 @@ fn the_test_processs_own_files_are_read_from_nsfs() {
     assert!(!matches!(read.pid, NsState::Unknown(_)), "{read:?}");
     assert!(!matches!(read.time, NsState::Unknown(_)), "{read:?}");
     if read.pid == NsState::Initial {
-        assert_eq!(fs::metadata(dir.join("pid")).unwrap().ino(), PID_NS_INIT_INO);
+        assert_eq!(
+            fs::metadata(dir.join("pid")).unwrap().ino(),
+            PID_NS_INIT_INO
+        );
     }
 }

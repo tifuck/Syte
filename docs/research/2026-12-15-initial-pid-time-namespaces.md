@@ -153,7 +153,7 @@ control socket's peer pid (P1.4.4) depend on the answer.
   `value.assume_init()` with no check of the pid
   (https://raw.githubusercontent.com/bytecodealliance/rustix/v1.1.6/src/backend/linux_raw/net/sockopt.rs).
   A kernel answer with pid 0 makes an invalid `NonZeroI32`: undefined
-  behaviour, not an error. The agent's `control/server.rs` reads
+  behaviour, not an error. Before P1.4.10, `control/server.rs` read
   `cred.pid.as_raw_nonzero()` after this call.
 
 ## Implications
@@ -170,12 +170,13 @@ control socket's peer pid (P1.4.4) depend on the answer.
   (`crates/agent/src/control/server.rs`, `getsockopt(2)` through `libc`)
   and refuses a peer with pid 0 or an answer of the wrong length before
   any role decision.
-- The process sensor and the `/proc` snapshot need both namespaces
-  initial; with either one non-initial or unknown, process keys are not
-  comparable and `process.*` coverage must not be claimed. Step 2 keeps
-  the process sensor unregistered then, raises `agent:sensor-failed` for
-  a build that embeds it, and lists `namespace.pid.initial` and
-  `namespace.time.initial` in `status`.
+- The startup `/proc` snapshot is not wired in yet (P1.3.4). Joining
+  its process keys to the process sensor's requires both namespaces to
+  be initial. If either is non-initial or unknown, step 2 keeps the
+  sensor unregistered. A build that embeds it reports
+  `sensor.process.built_in` 1 and `sensor.process.attached` 0 and raises
+  `agent:sensor-failed`. `status` reports `namespace.pid.initial` and
+  `namespace.time.initial` independently.
 
 ## Follow-up
 

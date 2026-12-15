@@ -2,10 +2,10 @@
 //! agent runs in the initial pid and time namespaces (P1.4.10).
 //!
 //! The daemon runs [`startup`] once, before it registers the process
-//! sensor: the sensor (and its `/proc` snapshot) starts only when both
-//! namespaces are initial (`sensors` module docs), and `status` lists the
-//! result as the capabilities [`PID_NS_CAPABILITY`] and
-//! [`TIME_NS_CAPABILITY`].
+//! sensor. The sensor starts only when both namespaces are initial
+//! (`sensors` module docs). The startup `/proc` snapshot is not wired in
+//! yet (P1.3.4). `status` reports each result separately through
+//! [`PID_NS_CAPABILITY`] and [`TIME_NS_CAPABILITY`].
 //!
 //! # Why
 //!
@@ -156,15 +156,18 @@ impl Namespaces {
     /// [`TIME_NS_CAPABILITY`], available only for an initial (or not
     /// built) namespace.
     pub fn capabilities(&self) -> Vec<Capability> {
-        [(PID_NS_CAPABILITY, &self.pid), (TIME_NS_CAPABILITY, &self.time)]
-            .into_iter()
-            .filter_map(|(name, state)| {
-                Some(Capability {
-                    name: Ident::new(name).ok()?,
-                    available: state.is_initial(),
-                })
+        [
+            (PID_NS_CAPABILITY, &self.pid),
+            (TIME_NS_CAPABILITY, &self.time),
+        ]
+        .into_iter()
+        .filter_map(|(name, state)| {
+            Some(Capability {
+                name: Ident::new(name).ok()?,
+                available: state.is_initial(),
             })
-            .collect()
+        })
+        .collect()
     }
 }
 
