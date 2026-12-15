@@ -234,7 +234,9 @@ const S_IFSOCK: u16 = 0o140_000;
 /// The kind of an open descriptor from its inode's mode, its socket family
 /// and its device number. A socket's family comes from the socket itself,
 /// so it holds in any network namespace; a family other than unix, IPv4 and
-/// IPv6, or 0 (not read), is [`StdioKind::Socket`]. Other files follow
+/// IPv6, or 0 (not read), is [`StdioKind::Socket`]. The family counts only
+/// when the mode says socket. A mode without a known file type is
+/// [`StdioKind::Other`]: open, so never `closed`, and never a socket. Other files follow
 /// the startup snapshot's rule ([`path_kind`]) without a path, so a
 /// character device is a terminal by its number or as the controlling
 /// terminal, not by its name.
@@ -497,6 +499,30 @@ mod tests {
         };
         let bad = Err(Rejected::Malformed(DecodeError::Inconsistent));
         assert_eq!(convert(&record(h, b"", b"")), bad);
+    }
+
+    #[test]
+    fn an_unknown_descriptor_type_keeps_the_event() {
+        // An open descriptor without recognizable file type bits, and a
+        // family next to a non-socket mode: the event stays, only that
+        // stream is `other` (or its type), never closed or a socket.
+        let h = ExecHeader {
+            stdio_mode: [0, 0o644, S_IFIFO],
+            stdio_family: [AF_INET, 0, AF_INET6],
+            stdio_rdev: [0; 3],
+            ..with(flags::START | flags::STDIO_READ | (flags::STDIO_OPEN * 0b111))
+        };
+        let facts = convert(&record(h, b"", b"")).unwrap();
+        assert_eq!(facts.key, ProcessKey::new(4242, 12_340_000_000));
+        assert_eq!(facts.stdio_state, StdioState::Complete);
+        assert_eq!(
+            facts.exec.stdio,
+            Some(Stdio {
+                stdin: StdioKind::Other,
+                stdout: StdioKind::Other,
+                stderr: StdioKind::Pipe,
+            })
+        );
     }
 
     #[test]

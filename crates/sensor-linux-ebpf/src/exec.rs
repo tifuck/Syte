@@ -165,11 +165,13 @@ pub struct ExecHeader {
     /// Bytes of the argument area as the kernel has it (`arg_end -
     /// arg_start`, at most `u32::MAX`), before any cut.
     pub args_size: u32,
-    /// `i_mode` of the inode open on descriptors 0, 1 and 2; it always has
-    /// a file type when open, and is 0 otherwise.
+    /// `i_mode` of the inode open on descriptors 0, 1 and 2, as read (the
+    /// host does not rely on a file type being present); 0 for a
+    /// descriptor that is not open or not read.
     pub stdio_mode: [u16; 3],
     /// For a socket on descriptors 0, 1 and 2, `sk->sk_family`; 0 when not
-    /// a socket or not read.
+    /// a socket or not read. The host uses it only when `stdio_mode` says
+    /// socket.
     pub stdio_family: [u16; 3],
     /// Bytes of the file name that follow the header.
     pub filename_len: u16,
@@ -197,8 +199,8 @@ pub enum DecodeError {
     /// Nonzero padding.
     Padding,
     /// A value that contradicts its flag: an unread value that is not 0, a
-    /// terminal device of 0, or a standard-descriptor slot that does not
-    /// match its state.
+    /// terminal device of 0, or a filled slot for a standard descriptor
+    /// that is not open.
     Inconsistent,
 }
 
@@ -284,10 +286,6 @@ fn check_lengths(h: &ExecHeader) -> Result<(), DecodeError> {
     Ok(())
 }
 
-// `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
-const S_IFMT: u16 = 0o170_000;
-const S_IFSOCK: u16 = 0o140_000;
-
 fn check_values(h: &ExecHeader) -> Result<(), DecodeError> {
     // Whether a value is consistent with its read bit: anything when read,
     // only 0 when not.
@@ -315,11 +313,10 @@ fn check_values(h: &ExecHeader) -> Result<(), DecodeError> {
     }
     let slots = h.stdio_mode.iter().zip(h.stdio_family).zip(h.stdio_rdev);
     for (fd, ((&mode, family), rdev)) in slots.enumerate() {
-        let ok = if h.flags & (flags::STDIO_OPEN << fd) != 0 {
-            mode & S_IFMT != 0 && (family == 0 || mode & S_IFMT == S_IFSOCK)
-        } else {
-            mode == 0 && family == 0 && rdev == 0
-        };
+        // An open descriptor's slot is taken as read: a mode without a
+        // known file type or a family on a non-socket is the host's to
+        // classify (as `other`), not a reason to drop the exec.
+        let ok = h.flags & (flags::STDIO_OPEN << fd) != 0 || (mode, family, rdev) == (0, 0, 0);
         if !ok {
             return Err(DecodeError::Inconsistent);
         }
@@ -453,6 +450,7 @@ mod tests {
 
     const S_IFCHR: u16 = 0o020_000;
     const S_IFIFO: u16 = 0o010_000;
+    const S_IFSOCK: u16 = 0o140_000;
 
     /// A header whose every field holds a distinct value, everything read.
     fn full() -> ExecHeader {
@@ -721,6 +719,11 @@ mod tests {
         };
         let open = flags::STDIO_OPEN;
         for good in [
+            // Open with no known file type (kept, classified by the host),
+            // and a family on a non-socket (ignored by the host).
+            fd0(open, 0o644, 0, 0),
+            fd0(open, 0, 0, 0),
+            fd0(open, S_IFIFO, 2, 0),
             fd0(open, S_IFSOCK, 2, 0),
             fd0(open, S_IFSOCK, 0, 0),
             fd0(open, S_IFCHR, 0, 1),
@@ -731,9 +734,6 @@ mod tests {
             assert!(decode(&good).is_ok(), "{good:?}");
         }
         for bad in [
-            // Open without a file type; a family on a non-socket.
-            fd0(open, 0o644, 0, 0),
-            fd0(open, S_IFIFO, 2, 0),
             // Closed or failed with a slot filled in.
             fd0(0, S_IFIFO, 0, 0),
             fd0(0, 0, 0, 1),

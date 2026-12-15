@@ -194,7 +194,9 @@ stay as they are.
   descriptor table was inspected, so three outcomes stay apart: not
   inspected (no `stdio`), partly (a descriptor unreadable, no `stdio`)
   and fully (each open with its kind, or `closed`). The conversion
-  reports which (`StdioState`) for counters. Without a path, a
+  reports which (`StdioState`) for counters. An open descriptor whose
+  mode has no known file type is `other`, never `closed` or a socket, and
+  the event is kept; the family counts only for a socket mode. Without a path, a
   character device is a terminal by its major number or as the
   controlling terminal, not by its name.
 - **Not in the record.** The resolved exe path and the working directory
