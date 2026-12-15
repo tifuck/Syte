@@ -6,10 +6,10 @@
 //! - One thread per sensor, named `sensor-<name>`: waits on its source
 //!   with a timeout of at most [`MAX_POLL_TIMEOUT`](crate::runner::MAX_POLL_TIMEOUT).
 //! - One consumer thread: blocks on the queue's condition variable while
-//!   the queue is empty.
+//!   the queue is empty, up to its next health or exit-retention deadline.
 //! - The caller (the daemon's main thread) blocks on its own channel.
 //!
-//! No thread polls or sleeps in a loop, so an idle pipeline uses no CPU.
+//! Without pending work or deadlines an idle consumer stays asleep.
 //!
 //! # Start and stop order
 //!
@@ -42,8 +42,8 @@ use crate::stage::{Consumer, ConsumerStage, StageStats};
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Counters a part outside the pipeline adds to its counters, and so to
-/// the `pipeline` list of `status`: a sensor's own losses
-/// (`crate::sensors`). Read from any thread; never blocks.
+/// the `pipeline` list of `status`: sensor losses and process-tree totals.
+/// Read from any thread; never blocks.
 pub trait CounterSource: fmt::Debug + Send + Sync {
     /// Appends the counters now.
     fn counters(&self, out: &mut Vec<Counter>);

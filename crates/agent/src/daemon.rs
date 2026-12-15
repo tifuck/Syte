@@ -109,6 +109,7 @@ use crate::rules;
 use crate::sensors;
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
+use crate::stage::lineage::Lineage;
 use crate::stage::{Consumer, CountingConsumer, Observed};
 use crate::test_hooks;
 
@@ -226,6 +227,19 @@ fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
             );
             None
         }
+    }
+}
+
+/// Keep the same live lineage and tap when the store is unavailable.
+fn live_consumer(path: Option<AlertPath>, hub: &Arc<Hub>, lineage: Lineage) -> Box<dyn Consumer> {
+    let tap = Box::new(EventTap::new(Arc::clone(hub)));
+    match path {
+        Some(path) => Box::new(Observed::new(path).with_lineage(lineage).with(tap)),
+        None => Box::new(
+            Observed::new(CountingConsumer::new())
+                .with_lineage(lineage)
+                .with(tap),
+        ),
     }
 }
 
@@ -472,18 +486,10 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
-    let tap = Box::new(EventTap::new(Arc::clone(&hub)));
-    let (alerts, consumer): (Option<AlertService>, Box<dyn Consumer>) =
-        match start_alerts(state_dir) {
-            Some((service, path)) => (
-                Some(service),
-                Box::new(Observed::new(path).with(tap)) as Box<dyn Consumer>,
-            ),
-            None => (
-                None,
-                Box::new(Observed::new(CountingConsumer::new()).with(tap)) as Box<dyn Consumer>,
-            ),
-        };
+    let (alerts, path) = start_alerts(state_dir).unzip();
+    let lineage = Lineage::new();
+    let tree_counters = lineage.stats();
+    let consumer = live_consumer(path, &hub, lineage);
     let alert_stats = alerts.as_ref().map(AlertService::stats);
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
@@ -528,6 +534,7 @@ fn run_pipeline(
     for source in sensor_counters {
         pipeline.add_counters(source);
     }
+    pipeline.add_counters(tree_counters);
     let stats = pipeline.stats();
     sensor_health.connect(pipeline.stats());
     raise_rule_health(&stats, &reloader.state.rules());
@@ -621,6 +628,61 @@ fn run_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_or_without_a_store_lineage_tracks_even_when_the_tap_has_no_client() {
+        use antimalware_common::{BootId, HostId, Priority, RequestId, SharedBody};
+
+        use crate::alerts::HealthFlags;
+        use crate::control::tap::Item;
+        use crate::test_support::{TempDir, WAIT, event};
+
+        let tmp = TempDir::new("daemon-lineage");
+        for store in [false, true] {
+            let (service, path) = store
+                .then(|| AlertService::start(&tmp.path().join("state")).unwrap())
+                .unzip();
+            let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
+            let lineage = Lineage::new();
+            let stats = lineage.stats();
+            let mut consumer = live_consumer(path, &hub, lineage);
+            let mut ids =
+                EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
+            consumer.consume(ids.stamp(event(Priority::Low, 3)).unwrap());
+            let sub = hub.subscribe(RequestId::new(7), None);
+            assert_eq!(sub.next_event_id().get(), 1);
+            let exit = ids.stamp(event(Priority::Normal, 4)).unwrap();
+            let expected = SharedBody::event(&exit).unwrap();
+            consumer.consume(exit);
+            assert_eq!(hub.take_all(&sub), [Item::Event(expected)]);
+            let mut counters = Vec::new();
+            stats.counters(&mut counters);
+            assert_eq!(counters.len(), 5);
+            for (name, value) in [("tree.live_events", 2), ("tree.exit_visible", 1)] {
+                assert!(
+                    counters
+                        .iter()
+                        .any(|c| c.name.as_str() == name && c.value == value)
+                );
+            }
+            let flags = HealthFlags::default();
+            flags.raise(AgentAlert::QueueLoss);
+            consumer.finish(&flags, &mut ids);
+            let next = ids.stamp(event(Priority::Normal, 5)).unwrap();
+            assert_eq!(next.event_id.get(), 2 + u64::from(store));
+            drop(consumer);
+            if let Some(service) = service {
+                let stats = service.stats();
+                assert!(service.shutdown(Instant::now() + WAIT));
+                assert!(
+                    stats
+                        .counters()
+                        .iter()
+                        .any(|c| c.name.as_str() == "alerts.stored" && c.value == 1)
+                );
+            }
+        }
+    }
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         parse_args(args.iter().map(OsString::from))

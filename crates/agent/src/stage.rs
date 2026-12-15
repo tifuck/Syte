@@ -30,20 +30,20 @@
 //! stamper, so health alerts get ids from the same counter and are raised
 //! also while no event arrives. When a set flag is gated,
 //! [`Consumer::health`] says how long until its gate opens and the next
-//! wait on the queue's condition variable lasts at most that long; with
-//! no gated flag the wait has no timeout, so an idle stage stays asleep.
+//! wait on the queue's condition variable lasts at most that long. The
+//! daemon also bounds this wait while exits need idle reclamation.
+//! [`Consumer::idle`] handles wakes without advancing the event id.
 //! Once the queue is closed and drained, [`Consumer::finish`] raises
 //! what is still set, gates ignored, so a loss right before shutdown is
 //! not lost; the pipeline's shutdown deadline covers it.
 //!
 //! # Composition
 //!
-//! The daemon runs one consumer: [`Observed`], which shows each event to
-//! a list of [`Observer`]s by reference (the `events.tail` tap of
-//! P1.4.4) and then hands it to one final consumer by value (the
-//! [`CountingConsumer`] until the engine takes its place in P1.6.1, which
-//! adds the counter as an observer or wraps the engine). Observers follow
-//! the same rule as consumers: return quickly, never block.
+//! The daemon runs one [`Observed`] consumer. It updates the process
+//! tree, shows the event to [`Observer`]s by reference (`events.tail`),
+//! then passes the event and a borrow of that tree to the alert path
+//! (or [`CountingConsumer`] without a store). Observers follow the same
+//! rule as consumers: return quickly, never block.
 //!
 //! # Waiting and failure
 //!
@@ -63,9 +63,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use antimalware_common::{Counter, Event, EventStamper, Ident};
+use antimalware_engine::process_tree::ProcessTree;
 
-use crate::alerts::HealthFlags;
+use crate::alerts::{HealthFlags, health_clock};
 use crate::queue::{Queue, Taken};
+
+pub(crate) mod lineage;
+use lineage::Lineage;
 
 /// Receives every stamped event, in order, on the consumer thread.
 ///
@@ -74,10 +78,19 @@ pub trait Consumer: Send {
     /// Takes one event.
     fn consume(&mut self, event: Event);
 
+    /// Takes one event with its already updated lineage. Consumers which
+    /// do not evaluate rules need only implement [`Self::consume`].
+    fn consume_with_tree(&mut self, event: Event, _tree: &ProcessTree) {
+        self.consume(event);
+    }
+
+    /// Called on a queue wake without an event, before [`Self::health`].
+    fn idle(&mut self) {}
+
     /// Raises the health alerts set in `flags`, stamping them with
-    /// `stamper` (module docs). Returns how long until a set but gated
-    /// flag can be raised, or `None`. Same rule: never block. The default
-    /// does nothing.
+    /// `stamper` (module docs). Returns how long until the next health
+    /// gate or idle maintenance deadline, or `None`. Same rule: never
+    /// block. The default does nothing.
     fn health(&mut self, _flags: &HealthFlags, _stamper: &mut EventStamper) -> Option<Duration> {
         None
     }
@@ -105,6 +118,7 @@ pub trait Observer: Send {
 /// were added, then hands it to `consumer`.
 pub struct Observed<C> {
     observers: Vec<Box<dyn Observer>>,
+    lineage: Option<Lineage>,
     consumer: C,
 }
 
@@ -121,8 +135,14 @@ impl<C: Consumer> Observed<C> {
     pub fn new(consumer: C) -> Self {
         Self {
             observers: Vec::new(),
+            lineage: None,
             consumer,
         }
+    }
+
+    pub(crate) fn with_lineage(mut self, lineage: Lineage) -> Self {
+        self.lineage = Some(lineage);
+        self
     }
 
     /// Adds an observer after the ones already added.
@@ -134,14 +154,28 @@ impl<C: Consumer> Observed<C> {
 
 impl<C: Consumer> Consumer for Observed<C> {
     fn consume(&mut self, event: Event) {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.observe(&event);
+        }
         for observer in &mut self.observers {
             observer.observe(&event);
         }
-        self.consumer.consume(event);
+        match &self.lineage {
+            Some(lineage) => self.consumer.consume_with_tree(event, &lineage.tree),
+            None => self.consumer.consume(event),
+        }
+    }
+
+    fn idle(&mut self) {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.idle(health_clock().0);
+        }
+        self.consumer.idle();
     }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
-        self.consumer.health(flags, stamper)
+        let wait = self.consumer.health(flags, stamper);
+        self.lineage.as_ref().map_or(wait, |tree| tree.wait(wait))
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
@@ -232,6 +266,8 @@ impl ConsumerStage {
                                     }
                                 }
                             }
+                        } else {
+                            consumer.idle();
                         }
                         retry = consumer
                             .health(queue.health_flags(), &mut stamper)
@@ -354,6 +390,10 @@ mod tests {
             let _ = self.0.send("consume");
         }
 
+        fn idle(&mut self) {
+            let _ = self.0.send("idle");
+        }
+
         fn health(
             &mut self,
             _flags: &HealthFlags,
@@ -386,6 +426,23 @@ mod tests {
         assert!(stage.join(Instant::now() + test_support::WAIT));
         let calls: Vec<&str> = rx.try_iter().collect();
         assert_eq!(calls, ["consume", "health", "finish"]);
+    }
+
+    #[test]
+    fn a_queue_wake_runs_idle_work_then_health_without_an_event() {
+        let queue = Arc::new(Queue::new(4, 1));
+        let (tx, rx) = mpsc::channel();
+        queue.raise_health(antimalware_engine::alert::AgentAlert::QueueLoss);
+        queue.close();
+        let stage = ConsumerStage::start(
+            &queue,
+            EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16])),
+            Box::new(Observed::new(Calls(tx)).with_lineage(Lineage::new())),
+            Box::new(|| panic!("the consumer must not fail")),
+        )
+        .unwrap();
+        assert!(stage.join(Instant::now() + test_support::WAIT));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["idle", "health", "finish"]);
     }
 
     #[test]
