@@ -77,9 +77,11 @@
 //! Every lost event (refused or evicted) marks the queue as losing for
 //! [`HEALTH_WINDOW`]; [`QueueSnapshot::losing`] reports it. The first loss
 //! after a quiet window, and then at most one per window, writes a warn
-//! record with the count lost since the previous one. The alert model
-//! (P3.2.1) replaces that record with an agent health alert raised from
-//! the same place (`Queue::note_loss`).
+//! record with the count lost since the previous one. Every loss also
+//! raises the `agent:queue-loss` health flag ([`Queue::raise_health`]):
+//! the queue holds the agent's [`HealthFlags`], and a flag that was not
+//! set yet wakes the consumer, which raises the health alert
+//! (`alerts` module docs). Health alerts never enter the queue.
 //!
 //! # Memory
 //!
@@ -120,7 +122,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use antimalware_common::{Counter, EventSink, Ident, Priority, QueueBytes, SendError, SensorEvent};
+use antimalware_engine::alert::AgentAlert;
 
+use crate::alerts::HealthFlags;
 use crate::service::watchdog::Heartbeat;
 
 /// How long one lost event keeps the queue in the losing state, and the
@@ -165,6 +169,8 @@ struct Inner {
     class_bytes: [usize; CLASSES],
     next_seq: u64,
     closed: bool,
+    /// A health flag was raised since the consumer last looked.
+    woken: bool,
 }
 
 impl Inner {
@@ -261,6 +267,20 @@ pub struct Queue {
     bytes_consumed: AtomicU64,
     bytes_full: AtomicU64,
     health: Health,
+    signals: HealthFlags,
+}
+
+/// What [`Queue::take`] returns.
+#[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "returned and matched at once, never stored; boxing would add an allocation per event"
+)]
+pub enum Taken {
+    /// The oldest event and the index of the sensor that sent it.
+    Event(usize, SensorEvent),
+    /// A health flag was raised ([`Queue::raise_health`]).
+    Wake,
 }
 
 impl fmt::Debug for Queue {
@@ -286,6 +306,7 @@ impl Queue {
                 class_bytes: [0; CLASSES],
                 next_seq: 0,
                 closed: false,
+                woken: false,
             }),
             ready: Condvar::new(),
             consumer: Heartbeat::new(),
@@ -305,6 +326,7 @@ impl Queue {
             bytes_consumed: AtomicU64::new(0),
             bytes_full: AtomicU64::new(0),
             health: Health::new(),
+            signals: HealthFlags::default(),
         }
     }
 
@@ -414,6 +436,19 @@ impl Queue {
     /// `None` once the queue is closed and empty. Every event and every
     /// wake-up beats the consumer's heartbeat ([`Queue::consumer`]).
     pub fn pop(&self) -> Option<(usize, SensorEvent)> {
+        loop {
+            if let Taken::Event(source, event) = self.take(None)? {
+                return Some((source, event));
+            }
+        }
+    }
+
+    /// [`pop`](Queue::pop) that also returns [`Taken::Wake`] once after
+    /// a health flag was raised, when no event is queued, and when
+    /// `until` passes with nothing queued: the consumer stage's loop, so
+    /// flags raised while it waits are handled at once and gated ones when
+    /// their gate opens.
+    pub fn take(&self, until: Option<Instant>) -> Option<Taken> {
         let mut inner = self.lock();
         loop {
             if let Some(entry) = inner.pop_oldest() {
@@ -425,15 +460,30 @@ impl Queue {
                     .fetch_add(to_u64(entry.size), Ordering::Relaxed);
                 self.consumer.beat();
                 let Entry { source, event, .. } = *entry;
-                return Some((source, event));
+                return Some(Taken::Event(source, event));
+            }
+            if inner.woken {
+                inner.woken = false;
+                return Some(Taken::Wake);
             }
             if inner.closed {
                 return None;
             }
-            inner = self
-                .ready
-                .wait(inner)
-                .unwrap_or_else(PoisonError::into_inner);
+            inner = match until {
+                None => self
+                    .ready
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(until) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Some(Taken::Wake);
+                    }
+                    self.ready
+                        .wait_timeout(inner, left)
+                        .map_or_else(|e| e.into_inner().0, |(inner, _)| inner)
+                }
+            };
             self.consumer.beat();
         }
     }
@@ -445,6 +495,21 @@ impl Queue {
     pub fn probe(&self) {
         drop(self.lock());
         self.ready.notify_one();
+    }
+
+    /// Raises the health flag of `alert`. If it was not set, wakes the
+    /// consumer; under the lock, like [`probe`](Queue::probe), so the
+    /// wake-up is not lost. Never waits beyond the short queue lock.
+    pub fn raise_health(&self, alert: AgentAlert) {
+        if self.signals.raise(alert) {
+            self.lock().woken = true;
+            self.ready.notify_one();
+        }
+    }
+
+    /// The health flags, for the consumer.
+    pub fn health_flags(&self) -> &HealthFlags {
+        &self.signals
     }
 
     /// The consumer's heartbeat: beaten by [`pop`](Queue::pop), ended by
@@ -514,9 +579,10 @@ impl Queue {
     }
 
     /// Records one lost event for the health signal: marks the queue as
-    /// losing and writes a rate-limited warning. The alert model (P3.2.1)
-    /// raises its health alert here.
+    /// losing, writes a rate-limited warning and raises the queue-loss
+    /// health flag. Called with the lock released.
     fn note_loss(&self) {
+        self.raise_health(AgentAlert::QueueLoss);
         let lost = || self.refused.load(Ordering::Relaxed) + self.evicted.load(Ordering::Relaxed);
         if let Some(since) = self.health.loss(lost) {
             log::warn!(

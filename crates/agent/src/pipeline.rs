@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antimalware_common::{Counter, EventStamper, Ident, Sensor, SensorStatus};
+use antimalware_engine::alert::AgentAlert;
 
 use crate::queue::{Queue, QueueSnapshot};
 use crate::runner::{SensorRunner, SensorSnapshot, SensorStats};
@@ -158,6 +159,12 @@ pub struct PipelineStats {
 }
 
 impl PipelineStats {
+    /// Raises an agent health flag and wakes the consumer if it was not
+    /// set (`Queue::raise_health`). Any thread; never waits on the disk.
+    pub fn raise_health(&self, alert: AgentAlert) {
+        self.queue.raise_health(alert);
+    }
+
     /// The counters now.
     pub fn snapshot(&self) -> PipelineSnapshot {
         PipelineSnapshot {

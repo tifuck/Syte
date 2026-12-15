@@ -10,9 +10,9 @@
 //! # Exit codes
 //!
 //! - [`EXIT_OK`] (0): stopped cleanly, or a check or `--version` succeeded.
-//! - [`EXIT_UNCLEAN`] (1): stopped, but a sensor, the consumer or the
-//!   control thread did not finish within the shutdown deadline, or the
-//!   consumer failed.
+//! - [`EXIT_UNCLEAN`] (1): stopped, but a sensor, the consumer, the
+//!   control thread or the `alerts` thread did not finish within the
+//!   shutdown deadline, or the consumer failed.
 //! - [`EXIT_USAGE`] (2): unknown or incomplete arguments.
 //! - [`EXIT_CONFIG`] (3): the configuration file was refused.
 //! - [`EXIT_UNREADABLE`] (5): with `--check-config` only, the file could
@@ -51,6 +51,20 @@
 //! A reload is framed by `RELOADING=1` (with `MONOTONIC_USEC=`) and
 //! `READY=1`, whose status text says whether it applied or was refused.
 //!
+//! # Alerts
+//!
+//! The `alerts` thread opens the store in `agent.state_dir` before the
+//! pipeline starts and is its only owner (`alerts` module docs); the
+//! consumer reaches it through its `AlertPath`. A store that does not
+//! open is logged at error level and the agent runs without stored
+//! alerts (`alerts.store_available` is 0 in `ctl status`): protection
+//! does not depend on the store. A refused rule pack or skipped local rule
+//! files, at start or on a reload, raise their health flags once the
+//! pipeline runs; the consumer turns them into health alerts. Shutdown
+//! stops the pipeline, then the control thread, then the `alerts` thread,
+//! all within the one deadline, of which the `alerts` thread keeps
+//! `alerts::SHUTDOWN_RESERVE` for itself.
+//!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
 //! so once at warn level, and sensors that need root fail on their own.
@@ -66,22 +80,24 @@ use std::path::Path;
 use std::sync::Arc;
 
 use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, Sensor};
+use antimalware_engine::alert::AgentAlert;
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use crate::alerts::{AlertPath, AlertService};
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
 use crate::control::tap::{EventTap, Hub};
 use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
-use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
 use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::rules;
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
-use crate::stage::{CountingConsumer, Observed};
+use crate::stage::{Consumer, CountingConsumer, Observed};
 use crate::test_hooks;
 
 /// Clean stop, or a successful check or `--version`.
@@ -192,6 +208,31 @@ fn control_socket(config: &Config, euid: u32) -> Result<ControlSocket, SocketErr
         None => log::info!("control socket {shown}: mode 0600"),
     }
     Ok(socket)
+}
+
+/// Opens the store and starts the `alerts` thread; `None`, logged, when
+/// either fails (module docs, alerts).
+fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
+    match AlertService::start(state_dir) {
+        Ok(started) => Some(started),
+        Err(e) => {
+            log::error!(
+                "alert store unavailable: {e}; alerts are not stored until the agent restarts \
+                 with a usable store"
+            );
+            None
+        }
+    }
+}
+
+/// Raises the rule health flags `rules` calls for.
+fn raise_rule_health(stats: &PipelineStats, rules: &rules::Rules) {
+    if rules.pack_refused() {
+        stats.raise_health(AgentAlert::PackRefused);
+    }
+    if rules.local_skipped() > 0 {
+        stats.raise_health(AgentAlert::LocalRulesSkipped);
+    }
 }
 
 /// Starts the watchdog thread if systemd asks for keep-alives
@@ -348,11 +389,13 @@ struct Reloader<'a> {
 
 impl Reloader<'_> {
     /// Runs one reload if one is pending (`reload` module docs);
-    /// `status` is the service status text without it.
-    fn run(&self, hub: &Hub, notifier: &Notifier, status: &str) {
+    /// `status` is the service status text without it. Raises the rule
+    /// health flags the reload calls for.
+    fn run(&self, hub: &Hub, notifier: &Notifier, status: &str, stats: &PipelineStats) {
         if !self.requests.take() {
             return;
         }
+        let refusals = self.state.pack_refusals();
         log::info!("SIGHUP: reloading the configuration");
         notifier.reloading(&format!("{status}; reloading the configuration"));
         let path = &self.options.config;
@@ -364,6 +407,12 @@ impl Reloader<'_> {
             let buffer = config.control().client_buffer_bytes.get();
             hub.set_limit(usize::try_from(buffer).unwrap_or(usize::MAX));
         });
+        if self.state.pack_refusals() > refusals {
+            stats.raise_health(AgentAlert::PackRefused);
+        }
+        if matches!(outcome, Outcome::Reloaded { .. }) && self.state.rules().local_skipped() > 0 {
+            stats.raise_health(AgentAlert::LocalRulesSkipped);
+        }
         let text = match outcome {
             Outcome::Reloaded { .. } => format!("{status}; configuration reloaded"),
             Outcome::Refused(_) => format!(
@@ -419,8 +468,19 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
-    let consumer =
-        Observed::new(CountingConsumer::new()).with(Box::new(EventTap::new(Arc::clone(&hub))));
+    let tap = Box::new(EventTap::new(Arc::clone(&hub)));
+    let (alerts, consumer): (Option<AlertService>, Box<dyn Consumer>) =
+        match start_alerts(state_dir) {
+            Some((service, path)) => (
+                Some(service),
+                Box::new(Observed::new(path).with(tap)) as Box<dyn Consumer>,
+            ),
+            None => (
+                None,
+                Box::new(Observed::new(CountingConsumer::new()).with(tap)) as Box<dyn Consumer>,
+            ),
+        };
+    let alert_stats = alerts.as_ref().map(AlertService::stats);
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
@@ -431,7 +491,7 @@ fn run_pipeline(
         usize::try_from(queue_bytes).unwrap_or(usize::MAX),
         sensors,
         EventStamper::new(boot_id, host_id),
-        Box::new(consumer),
+        consumer,
         Box::new(move || {
             let _ = failure_tx.send(Wake::ConsumerFailed);
         }),
@@ -443,15 +503,21 @@ fn run_pipeline(
             if let Some(socket) = socket {
                 socket.remove();
             }
+            if let Some(alerts) = alerts {
+                alerts.shutdown(Instant::now() + SHUTDOWN_DEADLINE);
+            }
             return EXIT_STARTUP;
         }
     };
+    let stats = pipeline.stats();
+    raise_rule_health(&stats, &reloader.state.rules());
     let status = StatusSource {
         stats: pipeline.stats(),
         host_id,
         boot_id,
         started,
         config: Arc::clone(reloader.state),
+        alerts: alert_stats,
     };
     let limits = test_hooks::control_limits(Limits::default());
     let control = socket.and_then(|socket| {
@@ -479,7 +545,7 @@ fn run_pipeline(
 
     loop {
         match wake.recv() {
-            Ok(Wake::Reload) => reloader.run(&hub, notifier, &running),
+            Ok(Wake::Reload) => reloader.run(&hub, notifier, &running, &stats),
             Ok(Wake::Signal(name)) => {
                 log::info!("{name}: shutting down");
                 break;
@@ -499,9 +565,17 @@ fn run_pipeline(
     }
     notifier.stopping("shutting down");
     let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    // The alerts thread keeps its reserve of the one deadline.
+    let others = if alerts.is_some() {
+        crate::alerts::others_deadline(deadline)
+    } else {
+        deadline
+    };
     // The pipeline first, so subscribers get every event before `end`.
-    let report = pipeline.shutdown(deadline);
-    let control_finished = control.is_none_or(|control| control.shutdown(deadline));
+    let report = pipeline.shutdown(others);
+    let control_finished = control.is_none_or(|control| control.shutdown(others));
+    // Last: the consumer's queued alert writes are stored before it ends.
+    let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
     let queue = &report.snapshot.queue;
     log::info!(
         "stopped: {} events accepted, {} consumed, {} evicted, {} refused, {} left",
@@ -511,7 +585,7 @@ fn run_pipeline(
         queue.refused,
         queue.length
     );
-    if report.is_clean() && control_finished {
+    if report.is_clean() && control_finished && alerts_finished {
         EXIT_OK
     } else {
         log::error!("unclean shutdown");

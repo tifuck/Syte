@@ -97,7 +97,8 @@ I/O, no lookups; no dependency on the store.
   resolved: lineage chain, target process, account name, digests);
   `build_known_bad_alert(&KnownBad)` for an IOC hash match (rule id
   `ioc:<list id>`); `build_agent_alert(AgentAlert, ..)` for health alerts
-  (`agent:queue-loss`). Each returns a `SensorEvent` the pipeline stamps.
+  (`agent:queue-loss`, `agent:pack-refused`,
+  `agent:local-rules-skipped`; `AgentAlert::ALL`). Each returns a `SensorEvent` the pipeline stamps.
 - `Alerter`: the builders behind a bounded dedupe table (`Deduper`):
   key = rule id, process key, object (RULES.md 8.3); window 10 minutes
   fixed from the first match; at most 1024 keys, expired first evicted, a

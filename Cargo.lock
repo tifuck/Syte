@@ -18,6 +18,7 @@ dependencies = [
  "antimalware-agent",
  "antimalware-common",
  "antimalware-engine",
+ "antimalware-store",
  "antimalware-trusted-files",
  "log",
  "rustix",
