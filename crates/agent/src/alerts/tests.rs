@@ -953,6 +953,85 @@ fn a_suspend_on_the_health_clock_opens_the_gate_and_the_dedupe_window() {
     assert_eq!(alerts[0].event.ts_mono_ns, mono(715));
 }
 
+/// P1.3.1: live exec events and health alerts stamp `ts_mono_ns` on one
+/// clock (`CLOCK_BOOTTIME`), so across a suspend they still order as they
+/// happened and the dedupe window counts the time suspended. The exec
+/// records go through the production conversion and wall-time derivation;
+/// the suspend is a gap in the injected readings, no real clock is touched.
+/// The process key's start tick is a separate value that neither moves.
+#[test]
+fn exec_events_and_health_alerts_share_the_boot_clock_across_a_suspend() {
+    use antimalware_common::{EventPayload, ProcessKey};
+    use antimalware_sensor_linux::exec::{convert, wall_ns};
+    use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
+
+    const MS: u64 = 1_000_000;
+    // One process, started 9.876543210 s after boot, exec'd at `boot_ns`
+    // and read by the sensor at `read_ns` (both clocks read together, the
+    // injected wall clock `wall(t)` for boot time `t`).
+    let exec_at = |boot_ns: u64, read_ns: u64| {
+        let bytes = ExecHeader {
+            abi: EXEC_ABI,
+            flags: flags::START,
+            ktime_boot_ns: boot_ns,
+            start_boottime_ns: 9_876_543_210,
+            tgid: 4242,
+            ..ExecHeader::default()
+        }
+        .to_bytes();
+        let facts = convert(&bytes).unwrap();
+        let reading = wall(0).as_unix_nanos() + read_ns;
+        let event = facts.into_event(WallTime::from_unix_nanos(wall_ns(
+            boot_ns, read_ns, reading,
+        )));
+        assert!(matches!(event.payload, EventPayload::ProcessExec(_)));
+        event
+    };
+    let mut fx = Fixture::new("exec-clock");
+    fx.health_at(AgentAlert::QueueLoss, 10);
+    let before = exec_at(10 * SEC + 200 * MS, 10 * SEC + 250 * MS);
+    // Suspended for 700 s, longer than the dedupe window: CLOCK_MONOTONIC
+    // would resume near 10.3 s, the boot clock resumes past 710 s.
+    let after = exec_at(710 * SEC + 300 * MS, 710 * SEC + 400 * MS);
+    fx.health_at(AgentAlert::QueueLoss, 715);
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), 2, "the suspend closed the dedupe window");
+    let (h_before, h_after) = (&alerts[1].event, &alerts[0].event);
+    assert_eq!(count_of(&alerts[1]), 1);
+
+    // Event times keep full resolution on the boot clock, gap included,
+    // and the derived wall times are apart by the same 700.1 s.
+    assert_eq!(before.ts_mono_ns, MonoTime::from_nanos(10 * SEC + 200 * MS));
+    assert_eq!(after.ts_mono_ns, MonoTime::from_nanos(710 * SEC + 300 * MS));
+    assert_eq!(
+        before.ts_wall,
+        WallTime::from_unix_nanos(wall(10).as_unix_nanos() + 200 * MS)
+    );
+    assert_eq!(
+        after.ts_wall.as_unix_nanos() - before.ts_wall.as_unix_nanos(),
+        after.ts_mono_ns.as_nanos() - before.ts_mono_ns.as_nanos()
+    );
+    // The key is the start tick, the same before and after the suspend and
+    // not any event time.
+    let key = |e: &SensorEvent| e.proc.as_ref().unwrap().key;
+    assert_eq!(key(&before), ProcessKey::new(4242, 9_870_000_000));
+    assert_eq!(key(&after), key(&before));
+
+    // One timeline: by the boot clock and by the wall clock the order is
+    // health, exec, (suspend), exec, health.
+    let mut timeline = [
+        ("exec after", after.ts_mono_ns, after.ts_wall),
+        ("health after", h_after.ts_mono_ns, h_after.ts_wall),
+        ("exec before", before.ts_mono_ns, before.ts_wall),
+        ("health before", h_before.ts_mono_ns, h_before.ts_wall),
+    ];
+    let order = ["health before", "exec before", "exec after", "health after"];
+    timeline.sort_by_key(|t| t.1);
+    assert_eq!(timeline.map(|t| t.0), order);
+    timeline.sort_by_key(|t| t.2);
+    assert_eq!(timeline.map(|t| t.0), order);
+}
+
 fn feed_hub(limit: usize) -> Arc<Hub> {
     Arc::new(Hub::new(limit, usize::MAX).unwrap())
 }

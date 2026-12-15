@@ -19,6 +19,7 @@ dependencies = [
  "antimalware-common",
  "antimalware-engine",
  "antimalware-sensor-linux",
+ "antimalware-sensor-linux-ebpf",
  "antimalware-store",
  "antimalware-trusted-files",
  "log",

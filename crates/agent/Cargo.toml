@@ -46,6 +46,9 @@ require-exec-sensor = []
 agent-test-hooks = { package = "antimalware-agent", path = ".", features = ["test-hooks"] }
 # Manifest digests of the test packs.
 sha2.workspace = true
+# Exec records for the clock-domain test of exec events and health alerts
+# (P1.3.1).
+antimalware-sensor-linux-ebpf.workspace = true
 
 [lints]
 workspace = true
