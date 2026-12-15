@@ -14,7 +14,7 @@
 //! [`start_ns_from_boottime`] for the live sensors.
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 pub mod limits;
 mod maps;
 mod net;
@@ -25,6 +25,7 @@ mod walk;
 pub use maps::{Mapping, MappingKind, Maps, parse_maps, parse_maps_line};
 pub use net::{NetEntry, SocketRecord, parse_net_line, parse_socket_link, parse_unix_line};
 pub use stdio::{FdLink, parse_fd_link, path_kind, socket_kind};
+pub(crate) use walk::read_bounded;
 pub use walk::{Counters, ProcessRecord, Snapshot, walk};
 
 /// The kernel's `USER_HZ`: the clock ticks per second of every `/proc` time

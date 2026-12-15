@@ -10,11 +10,12 @@ license.workspace = true
 antimalware-common.workspace = true
 # The record layouts the eBPF programs write (no dependencies of its own).
 antimalware-sensor-linux-ebpf.workspace = true
-aya = { workspace = true, optional = true }
+# Userspace eBPF loader for the exec sensor (P1.3.1).
+aya.workspace = true
 
 [features]
 # P1.1.1 spike: the exec record check and the VM-only loader example.
-exec-spike = ["dep:aya"]
+exec-spike = []
 
 [[example]]
 name = "exec_spike"

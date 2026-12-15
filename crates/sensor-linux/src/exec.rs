@@ -12,7 +12,14 @@
 //! working directory (`d_path` is not available to tracepoints), the
 //! environment (never read: it holds secrets), the fileless flag (a memory
 //! file and a deleted file both have no links; P2.3.2), login origin and
-//! container.
+//! container. [`enrich`] adds the exe path and working directory from
+//! `/proc` where it can prove they belong to the record; [`sensor`] is the
+//! live reader.
+
+pub use sensor::{ExecCounters, ExecCountersSnapshot, ExecSensor};
+
+pub mod enrich;
+pub mod sensor;
 
 use std::sync::Arc;
 

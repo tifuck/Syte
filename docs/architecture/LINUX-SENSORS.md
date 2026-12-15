@@ -172,6 +172,24 @@ check stay as they are.
   an earlier record: it compares the exe identity from the record with the
   one it reads, and discards its result when a newer exec record for the
   key has arrived meanwhile.
+- **Reader (`ExecSensor`, `crates/sensor-linux/src/exec/sensor.rs`).**
+  Loads the object from bytes the caller supplies (never a path it is
+  given), attaches the tracepoint and drains at most 256 records per pass;
+  an idle pass sleeps 10 ms, so stop is seen within about 10 ms plus one
+  batch. An event is emitted one pass after its record, so a later record
+  for the same key can still remove the `/proc` enrichment. Counters,
+  each apart: malformed and no-key records (read, never sent), ring and
+  assembly losses (the program's per-CPU counter, read about once a
+  second and at stop), and enrichment kept or skipped by reason. Records
+  left in the ring at stop are lost with the program. Wall time uses
+  `/proc/uptime` (10 ms) for the record's age.
+- **Enrichment (`exec/enrich.rs`).** Exe path and cwd from `/proc/<pid>`,
+  kept only when `stat` read first and last shows the key's start time
+  and the file behind `exe` is the record's exe before and after the
+  links are read. Without an exe id in the record, nothing is read. On
+  btrfs and overlayfs `st_dev` and `s_dev` differ (both anonymous,
+  major 0); those compare by inode number alone, a residual risk until
+  the shared volume encoding (P2.1.1).
 - **File name.** Its `__data_loc` word is read through the tracepoint
   record's BTF type (`trace_event_raw_sched_process_exec`), so the loader
   relocates its offset. A `FILENAME` bit tells a name read (possibly
