@@ -70,6 +70,10 @@ pub struct Process {
     id: Id,
     parent: Option<Link>,
     creator_known: bool,
+    // Exec changes the image, not the lifetime. Another sensor can
+    // supply a later snapshot before the exec arrives.
+    lifetime_since: MonoTime,
+    exec_at: MonoTime,
     updated: Option<MonoTime>,
     bytes: usize,
 }
@@ -146,7 +150,7 @@ impl ProcessTree {
             self.counters.seeds_rejected += 1;
             return false;
         }
-        let mut process = self.take(key, false);
+        let mut process = self.take(key, None);
         self.set_parent(&mut process, snapshot.parent);
         process.snapshot = Some(Arc::new(snapshot));
         process.exec = Some(exec);
@@ -169,18 +173,36 @@ impl ProcessTree {
         }
     }
 
+    fn stale(&self, key: ProcessKey, at: MonoTime) -> bool {
+        self.slots
+            .get(&key)
+            .and_then(|slot| self.records.get(&slot.id))
+            .is_some_and(|p| at < p.exited_at.unwrap_or(p.lifetime_since))
+    }
+
     /// Apply a stamped event. A fork describes both the creator (actor)
     /// and the new child. A key-only exit preserves the last image; an
     /// exec replaces it wholesale, including fields now unknown.
     pub fn observe(&mut self, event: &Event) {
         let at = event.ts_mono_ns;
         self.expire(at);
+        // Validate both ends before either insertion can displace the other.
+        if let EventPayload::ProcessFork(fork) = &event.payload {
+            self.live(fork.child);
+            if self.stale(fork.child, at) {
+                return;
+            }
+        }
         if let Some(actor) = &event.proc {
+            self.live(actor.key);
+            if self.stale(actor.key, at) {
+                return;
+            }
             self.observe_actor(actor, &event.payload, at);
         }
         if let EventPayload::ProcessFork(fork) = &event.payload {
-            self.live(fork.child);
-            let mut child = self.take(fork.child, true);
+            let mut child = self.take(fork.child, Some(at));
+            child.lifetime_since = at;
             if child.updated.is_none() {
                 // A walk may have arrived before the live fork. Its image
                 // is not evidence about the new lifetime.
@@ -201,17 +223,16 @@ impl ProcessTree {
     }
 
     fn observe_actor(&mut self, actor: &ProcessRef, payload: &EventPayload, at: MonoTime) {
-        self.live(actor.key);
         let restart = matches!(payload, EventPayload::ProcessFork(_) | EventPayload::ProcessExec(_));
         let exit = matches!(payload, EventPayload::ProcessExit(_));
         if !restart && !exit && actor.snapshot.is_none() {
             return;
         }
-        let mut process = self.take(actor.key, restart);
+        let mut process = self.take(actor.key, restart.then_some(at));
         if process.exited_at.is_none() {
             // Other sensors may deliver older snapshots late.
-            if matches!(payload, EventPayload::ProcessExec(_))
-                || (actor.snapshot.is_some() && process.updated <= Some(at))
+            if process.updated <= Some(at)
+                && (matches!(payload, EventPayload::ProcessExec(_)) || actor.snapshot.is_some())
             {
                 process.snapshot = actor.snapshot.clone();
                 process.updated = Some(at);
@@ -220,10 +241,13 @@ impl ProcessTree {
                     self.set_parent(&mut process, parent);
                 }
             }
-            if let EventPayload::ProcessExec(image) = payload {
+            if let EventPayload::ProcessExec(image) = payload
+                && process.exec_at <= at
+            {
+                process.exec_at = at;
                 process.exec = Some(image.clone());
             }
-            if exit {
+            if exit && process.updated <= Some(at) {
                 process.exited_at = Some(at);
             }
         }
@@ -318,11 +342,15 @@ impl ProcessTree {
 
     // Take for update, keeping links intact. On reuse leave the exited
     // record and its expiry in place for existing descendants only.
-    fn take(&mut self, key: ProcessKey, restart: bool) -> Process {
+    fn take(&mut self, key: ProcessKey, restart: Option<MonoTime>) -> Process {
         let mut id = self.slot(key).id;
-        if restart && self.records.get(&id).is_some_and(|p| p.exited_at.is_some()) {
+        let mut lifetime_since = MonoTime::from_nanos(0);
+        if let Some(at) = restart
+            && self.records.get(&id).is_some_and(|p| p.exited_at.is_some())
+        {
             self.slots.remove(&key);
             id = self.slot(key).id;
+            lifetime_since = at;
         }
         if let Some(process) = self.detach(id) {
             return process;
@@ -336,6 +364,8 @@ impl ProcessTree {
             id,
             parent: None,
             creator_known: false,
+            lifetime_since,
+            exec_at: MonoTime::from_nanos(0),
             updated: None,
             bytes: 0,
         }
@@ -369,6 +399,11 @@ impl ProcessTree {
     }
 
     fn store(&mut self, mut process: Process, seed: bool) -> bool {
+        if process.exited_at.is_some_and(|at| self.expired(at)) {
+            self.counters.expired += 1;
+            self.discard(process);
+            return false;
+        }
         process.bytes = process.estimate();
         while self.records.len() >= self.max_processes
             || process.bytes > self.max_bytes - self.bytes

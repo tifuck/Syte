@@ -1,4 +1,4 @@
-use antimalware_common::{Argv, BootId, EventId, Fork, HostId, NameText};
+use antimalware_common::{Argv, BootId, EventId, Fork, HostId, NameText, Rename};
 
 use super::*;
 
@@ -42,6 +42,16 @@ fn event(at: u64, actor: ProcessKey, payload: EventPayload) -> Event {
 fn exec(at: u64, actor: ProcessKey, parent: Option<ProcessKey>, name: &str) -> Event {
     let mut event = event(at, actor, EventPayload::ProcessExec(image(name)));
     event.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(snapshot(parent, name))));
+    event
+}
+
+fn rename(at: u64, actor: ProcessKey, name: &str) -> Event {
+    let rename = Rename {
+        old: None,
+        new: NameText::from(name),
+    };
+    let mut event = event(at, actor, EventPayload::ProcessRename(rename));
+    event.proc = Some(ProcessRef::with_snapshot(actor, Arc::new(snapshot(None, name))));
     event
 }
 
@@ -137,6 +147,96 @@ fn reuse_does_not_retarget_old_children_or_expire_the_new_image() {
     let reused = tree.get(parent).unwrap();
     assert!(reused.exec.is_none() && reused.snapshot.is_none() && reused.exited_at.is_none());
     assert_eq!(chain(&tree, parent), [key(6)]);
+}
+
+#[test]
+fn delayed_facts_cannot_cross_a_fork_or_roll_back_an_exec() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let (creator, child) = (key(2), key(3));
+    tree.observe(&exit(10, child));
+    tree.observe(&exec(9, child, None, "old"));
+    assert_eq!(tree.get(child).unwrap().exited_at, Some(MonoTime::from_nanos(10)));
+    tree.observe(&fork(20, creator, child));
+    tree.observe(&rename(9, child, "old"));
+    tree.observe(&exit(10, child));
+    tree.observe(&exec(19, child, None, "before fork"));
+    let reused = tree.get(child).unwrap();
+    assert!(reused.snapshot.is_none() && reused.exec.is_none() && reused.exited_at.is_none());
+
+    tree.observe(&exec(21, child, None, "first"));
+    tree.observe(&exec(25, child, None, "second"));
+    tree.observe(&fork(19, child, key(4)));
+    tree.observe(&fork(23, child, key(5)));
+    assert!(tree.get(key(4)).is_none());
+    assert_eq!(chain(&tree, key(5)), [child, creator]);
+    tree.observe(&exec(22, child, None, "late"));
+    tree.observe(&exit(24, child));
+    tree.observe(&rename(9, child, "old"));
+    let current = tree.get(child).unwrap();
+    assert!(current.exited_at.is_none());
+    assert_eq!(current.snapshot.as_deref(), Some(&snapshot(None, "second")));
+    assert_eq!(current.exec.as_ref(), Some(&image("second")));
+    assert_eq!(chain(&tree, child), [creator]);
+
+    tree.observe(&exit(30, child));
+    tree.observe(&exec(30, child, None, "reused"));
+    tree.observe(&exec(32, child, None, "latest"));
+    tree.observe(&fork(29, child, key(6)));
+    assert!(tree.get(key(6)).is_none());
+    assert_eq!(tree.get(child).unwrap().exec.as_ref(), Some(&image("latest")));
+}
+
+#[test]
+fn late_exec_adds_image_facts_without_replacing_a_newer_snapshot() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let child = key(3);
+    tree.observe(&fork(20, key(2), child));
+    tree.observe(&rename(30, child, "renamed"));
+    tree.observe(&exec(25, child, None, "image"));
+    tree.observe(&rename(27, child, "older"));
+    let process = tree.get(child).unwrap();
+    assert_eq!(process.snapshot.as_deref(), Some(&snapshot(None, "renamed")));
+    assert_eq!(process.exec.as_ref(), Some(&image("image")));
+    assert_eq!(chain(&tree, child), [key(2)]);
+    tree.expire(MonoTime::from_nanos(50));
+    tree.observe(&exit(31, child));
+    assert_eq!(tree.get(child).unwrap().exited_at, Some(MonoTime::from_nanos(31)));
+}
+
+#[test]
+fn already_expired_exit_does_not_displace_a_live_record() {
+    let mut tree = ProcessTree::new(1, 64 * 1024);
+    let live = key(2);
+    tree.observe(&exec(1, live, None, "live"));
+    let bytes = tree.bytes;
+    tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
+    tree.observe(&exit(10, key(3)));
+    assert_eq!(tree.counters().expired, 1);
+    assert_eq!(tree.counters().evicted, 0);
+    assert_eq!(tree.bytes, bytes);
+    assert!(tree.exits.is_empty() && tree.get(key(3)).is_none());
+    assert_eq!(tree.get(live).unwrap().exec.as_ref(), Some(&image("live")));
+
+    tree.observe(&exit(10, live));
+    assert_eq!(tree.counters().expired, 2);
+    assert_eq!(tree.counters().evicted, 0);
+    assert_eq!(tree.bytes, 0);
+    assert!(tree.get(live).is_none() && tree.slots.is_empty());
+}
+
+#[test]
+fn late_exit_at_exact_window_is_retained_and_expired_exit_blocks_seeding() {
+    let mut tree = ProcessTree::new(2, 64 * 1024);
+    tree.expire(MonoTime::from_nanos(10 + WINDOW_NS));
+    tree.observe(&exit(9, key(2)));
+    assert!(!tree.seed(key(2), snapshot(None, "old"), image("old")));
+    tree.observe(&exit(10, key(3)));
+    assert_eq!(tree.get(key(3)).unwrap().exited_at, Some(MonoTime::from_nanos(10)));
+    assert_eq!(tree.counters().expired, 1);
+    assert_eq!(tree.counters().guard_overflow, 0);
+    tree.expire(MonoTime::from_nanos(11 + WINDOW_NS));
+    assert!(tree.get(key(3)).is_none());
+    assert_eq!(tree.counters().expired, 2);
 }
 
 #[test]
