@@ -363,6 +363,88 @@ check stay as they are.
   absent and counted. The exe file id is `st_dev:st_ino` (exe identity above), or absent
   where the volume is not proven (overlayfs, modular btrfs; P2.1.1).
 
+### Fork and exit records (P1.3.2, in progress)
+
+Status: record layout, decoder and conversion written with host unit
+tests (`crates/sensor-linux-ebpf/src/lifecycle.rs`,
+`crates/sensor-linux/src/lifecycle.rs`), not yet compiled or run. The
+kernel programs, the reader and the agent wiring below are the plan,
+not code.
+
+- **Hooks (planned).** `sched_process_fork` as a raw tracepoint (its
+  arguments are the parent and child `task_struct`; the classic
+  tracepoint record holds only pids and names, so the child's tgid and
+  start would be unreadable) and `sched/sched_process_exit` as a classic
+  tracepoint, read through `bpf_get_current_task` (the exiting task is
+  current), so the program does not depend on the tracepoint's
+  arguments, which gained `group_dead` in recent mainline. Both in the
+  `exec-sensor` object, CO-RE reads in its shim, read-only, audit-only.
+  The fork tracepoint fires in `kernel_clone` before the child is first
+  woken ("Do this prior waking up the new thread",
+  [kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)),
+  so the child cannot exec or exit before its fork record exists.
+- **One ring, one order.** Fork and exit records go to the exec
+  program's ring (`EXEC_RECORDS`), so the reader gets fork, exec and exit
+  in the order the kernel reserved them: a fork before the child's exec,
+  an exec before its exit, with no merge or wait in userspace. Trade-off:
+  the three kinds share one 4 MiB ring, so a fork flood can make the ring
+  refuse exec records; each kind gets its own drop counter (planned map
+  `LIFECYCLE_COUNTS`, beside the unchanged `EXEC_RECORD_DROPS`).
+- **Record.** One fixed 88-byte record for both kinds, first word
+  `LIFECYCLE_ABI` (family 1 in the high 16 bits, version 1), a value no
+  exec layout version uses, so the reader tells the layouts apart by that
+  word; the exec layout and `EXEC_ABI` 2 stay unchanged. A bit per value
+  read, unread values and the other kind's fields 0, padding 0, `live`
+  never negative; anything else is refused as malformed.
+- **Keys.** Fork: the child's key is `child->tgid` plus
+  `child->group_leader->start_boottime` cut to ticks; the creator's is
+  the current tgid plus its group leader's start; the child's
+  `real_parent` key is kept apart, since after `CLONE_PARENT` it is the
+  creator's own parent. A creator or parent that started after the child
+  is dropped, as for exec. Exit: the current tgid plus its group leader's
+  start. No pid is ever looked up in `/proc`.
+- **Threads.** A fork whose child has `pid != tgid` created a thread; an
+  exit is a process death only when `signal->live`, read after this
+  thread's decrement (`atomic_dec_and_test` before the tracepoint,
+  [kernel/exit.c](https://github.com/torvalds/linux/blob/master/kernel/exit.c)),
+  is 0. The program filters the others and counts them (planned); the
+  conversion refuses them too (`ThreadCreated`, `ThreadExited`). A leader
+  that exits first (`pthread_exit` in `main`) is not a death. An unread
+  `live` gives no death (`LastThreadUnknown`, counted), never an assumed
+  one.
+- **Racing last threads.** Two threads that exit together can both read
+  `live` 0, so one death can give two records (common after
+  `exit_group`). The reader emits the first per tgid and raw
+  (nanosecond) start and counts the rest (`RecentExits`, the last 4096
+  deaths); a pid reused later, even in the same 10 ms tick, has another
+  raw start and is never suppressed.
+- **Exit status.** As `wait` reports it (`wait_task_zombie`): the
+  group exit code when `signal->flags` has `SIGNAL_GROUP_EXIT` (0x4 in
+  v5.14 and mainline,
+  [sched/signal.h](https://github.com/torvalds/linux/blob/master/include/linux/sched/signal.h)),
+  else the leader's exit code when the last thread is the leader. When the
+  last thread is not the leader and there was no group exit (plain
+  thread exits on kernels before `synchronize_group_exit`), the leader
+  may not have written its code yet: the status is left absent
+  (`StatusSource::Unknown`). A word that is not a termination status is
+  absent too. The core-dump bit is dropped (`Exit` has no field).
+- **Events.** `process.fork`: `proc` the creator (absent when its key is
+  not known; the event is kept), payload the child's key. `process.exit`:
+  `proc` the process, payload `code` or `signal`, each absent when not
+  known. Both stamped on `CLOCK_BOOTTIME` like exec. No snapshot is
+  attached: nothing beyond the keys is read.
+- **Reader (planned).** `ExecSensor` dispatches each ring record on its
+  first word, keeps per-kind counters (malformed, no key, thread records,
+  unknown last thread, duplicate deaths, unknown status, `CLONE_PARENT`
+  parents) and declares `process.fork` and `process.exit` too. An object
+  without the fork and exit programs is refused at load with a message
+  naming what is missing; an older reader that loads a newer object never
+  attaches them, so it sees exec records only.
+- **Limits.** Kernel threads are reported like other processes.
+  Processes created by `create_io_thread` (io_uring workers) are threads
+  and never hit the fork tracepoint. Kernel-skipped program runs are
+  unmeasured, as for exec.
+
 
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
 returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`

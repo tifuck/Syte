@@ -35,6 +35,11 @@ What exists (P1.3.3, P1.3.5):
     (`ExecCounters`). Registered by the agent (`crates/agent`,
     `sensors`) when its program is embedded.
 
+- `lifecycle` (P1.3.2, in progress): converts one fork or exit record
+  into a `process.fork` or `process.exit` event: thread records refused,
+  exit status as `wait` reports it or absent, `RecentExits` for the
+  duplicate records of racing last threads. Not yet read by a sensor.
+
 - `exec_spike` (feature `exec-spike`, P1.1.1 spike): checks one live exec
   record of the `exec-spike` eBPF program against `/proc`;
   `examples/exec_spike.rs` loads the object with aya and reads its ring

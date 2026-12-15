@@ -23,6 +23,10 @@ What exists (P1.1.1 spike):
   read through the tracepoint record's BTF type
   (`trace_event_raw_sched_process_exec`), so its offset is relocated, not
   assumed. Never reads the environment. Not yet loaded.
+- `src/lifecycle.rs` (P1.3.2, in progress): the fork and exit record
+  layout (`LifecycleRecord`, 88 bytes, first word `LIFECYCLE_ABI`) and its
+  decoder, with host unit tests. The programs that write it are planned
+  (docs/architecture/LINUX-SENSORS.md, fork and exit records).
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family).
