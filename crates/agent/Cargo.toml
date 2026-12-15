@@ -13,6 +13,8 @@ antimalware-engine.workspace = true
 # The alert store, owned by the `alerts` thread (P1.6.2).
 antimalware-store = { path = "../store" }
 antimalware-trusted-files.workspace = true
+# The process sensor (P1.3.1): the exec reader and its record layout.
+antimalware-sensor-linux = { path = "../sensor-linux" }
 log.workspace = true
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
 # `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
@@ -22,16 +24,33 @@ log.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event", "time"] }
 signal-hook.workspace = true
 
+[build-dependencies]
+# build.rs checks the embedded exec-sensor object's SHA-256 (P1.3.1).
+sha2.workspace = true
+
 [features]
 # Mock sensor and short control-socket timeouts for the integration tests
 # (src/test_hooks.rs). Inert in release builds; never enabled by packaging.
 test-hooks = []
+# Packaging builds: refuse to build without the verified exec-sensor object
+# (ANTIMALWARE_EXEC_SENSOR_OBJECT and _SHA256) or together with test-hooks
+# (build.rs), so no package ships without the process sensor (P1.3.1).
+require-exec-sensor = []
 
 [dev-dependencies]
-# Enables the test hooks in the binary the integration tests run.
-antimalware-agent = { path = ".", features = ["test-hooks"] }
+# Enables the test hooks in the binary the integration tests run. Renamed
+# so that `--features antimalware-agent/<feature>` names this package, not
+# this dev-dependency: under its own name it captured the qualified form and
+# `--features antimalware-agent/require-exec-sensor` silently enabled
+# nothing in a build (P1.3.1). The new name is the library's own crate
+# name: cargo metadata reports a self dev-dependency under that name, and
+# cargo-deny refuses any other rename of it.
+antimalware_agent = { package = "antimalware-agent", path = ".", features = ["test-hooks"] }
 # Manifest digests of the test packs.
 sha2.workspace = true
+# Exec records for the clock-domain test of exec events and health alerts
+# (P1.3.1).
+antimalware-sensor-linux-ebpf.workspace = true
 
 [lints]
 workspace = true

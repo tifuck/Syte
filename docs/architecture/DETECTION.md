@@ -70,7 +70,10 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
   loss episode into one alert. `agent:pack-refused` (severity
   `critical`) when the configured rule pack is refused at start or
   reload, and `agent:local-rules-skipped` (severity `low`) when local
-  rule entries or files are skipped (P1.6.2). Other health signals
+  rule entries or files are skipped (P1.6.2), and `agent:sensor-failed`
+  (severity `high`) when a sensor the build promises (the process sensor
+  of a build with its eBPF program) cannot start or stops with an error
+  or a panic (P1.3.1). Other health signals
   (skipped list files, state evictions) get their `agent:` names when
   they are wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
 - Incidents: alerts of the same process tree, or else the same login

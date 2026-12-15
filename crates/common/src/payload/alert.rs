@@ -709,6 +709,7 @@ pub(crate) mod tests {
             creds: None,
             session_id: Some(u32::MAX),
             tty: Some(bad_text::<NAME_MAX_BYTES>()),
+            has_tty: Some(true),
             login_ip: Some("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()),
             cgroup_id: Some(u64::MAX),
             container: Some(Container {

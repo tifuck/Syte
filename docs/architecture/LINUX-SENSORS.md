@@ -127,12 +127,242 @@ eBPF reads `start_boottime` raw, also without an offset. An agent started
 inside a non-initial time namespace would produce keys that do not match;
 the capability probe (P1.4.3) should refuse or report that.
 
-**Timestamps.** The snapshot emits no timestamps of its own; the caller
-stamps snapshot-derived events. Which clock `ts_mono_ns` uses stays with
-P1.3.1; `CLOCK_BOOTTIME` (`bpf_ktime_get_boot_ns`) would make it directly
-comparable with `start_ns`.
+**Timestamps (decided in P1.3.1).** On Linux `ts_mono_ns` is
+`CLOCK_BOOTTIME` in nanoseconds, for every sensor and for every event the
+agent raises itself (health alerts included). The snapshot emits no
+timestamps of its own; the caller stamps snapshot-derived events.
 
-### Startup snapshot (P1.3.3)
+- `CLOCK_BOOTTIME` keeps counting during suspend, so dedupe and incident
+  windows measure real elapsed time across suspend and resume, and one
+  clock serves kernel records and agent-made events alike. `CLOCK_MONOTONIC`
+  stops during suspend: mixing the two would reorder events after the
+  first suspend.
+- It is the clock of the process-key start time, at full resolution:
+  `start_ns` is cut to 10 ms ticks, `ts_mono_ns` is not. Compare the two
+  only at tick resolution (`start_ns <= ts_mono_ns` holds).
+- eBPF reads it with `bpf_ktime_get_boot_ns` (kernel 5.8, below the
+  ADR-0011 floor), userspace with `clock_gettime(CLOCK_BOOTTIME)`.
+  `CLOCK_MONOTONIC` stays only where an outside protocol asks for it
+  (systemd `MONOTONIC_USEC=`), never in an event.
+- The wall time of a kernel record is a wall-clock reading minus the
+  record's age on `CLOCK_BOOTTIME`, both clocks read once when the record
+  is read (`exec::wall_ns`).
+- Test (no real clock touched): `crates/agent/src/alerts/tests.rs`
+  converts exec records with the production code and polls health alerts
+  across an injected 700 s suspend gap; both order on one timeline (boot
+  and wall clock), the dedupe window counts the gap, and the process key's
+  start tick stays apart from both. The clock id the exec sensor reads is
+  the typed constant `exec::sensor::EVENT_CLOCK`; unit tests in
+  `sensor-linux` and the agent assert it is `ClockId::Boottime` (not
+  `Monotonic`), and a live reading lies between two boot clock readings.
+  No machine was suspended in any test: on a host never suspended the two
+  clocks read about the same, so the live reading alone does not tell
+  them apart; the constant does. The kernel side
+  (`bpf_ktime_get_boot_ns`) is not checked by a test here.
+
+### Live exec records (P1.3.1)
+
+The record layout and its decoder (`crates/sensor-linux-ebpf/src/exec.rs`),
+the program that writes it (`src/exec_sensor.rs` with the CO-RE shim
+`shim/exec_record.c`, built by `scripts/ebpf-build.sh`) and the conversion
+into a `process.exec` event (`crates/sensor-linux/src/exec.rs`). The
+reader (`ExecSensor`) and the agent's registration are below; record
+layout version 2 was loaded and checked through `ctl` in disposable Rocky
+9 and Fedora 45 VMs (results and limits:
+../../tests/integration/README.md, "exec-sensor.sh results"). The P1.1.1 spike program and its VM
+check stay as they are.
+
+- **Producer.** One record per exec, assembled in a per-CPU scratch
+  buffer; only the bytes written for this record are copied to the 4 MiB
+  ring (`bpf_ringbuf_output`); a full ring is counted, never waited on.
+  The file name comes from the tracepoint's `__data_loc` field, the
+  arguments from `mm->arg_start..arg_end` through `bpf_probe_read_user`
+  (a page not present fails the read, and the record says so). Every
+  pointer that may be NULL (terminal, descriptor file, socket) is checked
+  in Rust before the shim follows it.
+- **Same key, several execs.** A process can exec again without a new
+  start time, so several exec records share one key. Userspace enrichment
+  must not attach `/proc` data read after a later exec of the same key to
+  an earlier record: it compares the exe identity from the record with the
+  one it reads, and discards its result when a newer exec record for the
+  key has arrived meanwhile.
+- **Reader (`ExecSensor`, `crates/sensor-linux/src/exec/sensor.rs`).**
+  Loads the object from bytes the caller supplies (never a path it is
+  given) and attaches the tracepoint. It waits on the ring buffer's
+  descriptor (`poll`), at most 100 ms and never past the next drop-counter
+  read, so stop is seen within about 100 ms plus one pass; while records
+  flow it does not sleep. A pass drains at most 256 records. Counters,
+  each apart: malformed and no-key records (read, never sent), ring and
+  assembly losses (the program's per-CPU counter, read about once a
+  second and at stop), enrichment kept or skipped by reason, and
+  shutdowns with a backlog that could not be counted. Wall time is the
+  wall clock minus the record's age on `CLOCK_BOOTTIME`.
+- **Object and reader must match.** Before attaching, the reader checks
+  that the program's scratch buffer has the size of one largest record of
+  its own layout version; a record of an earlier version that still
+  arrives (recognised by that version's own size rule) stops the sensor.
+  Both are sensor failures naming the two versions or sizes (no record
+  content), so `sensor.process.attached` returns to 0 and
+  `agent:sensor-failed` is raised; garbage records stay counted as
+  malformed and do not stop it.
+- **Shutdown.** The program is detached first, then the ring is drained
+  (at most 32768 records) and every record emitted. A failed detach or a
+  drain that hits the bound leaves a backlog that cannot be counted, and
+  `backlog_unknown` says so.
+- **Enrichment (`exec/enrich.rs`).** Only the exe path, from
+  `/proc/<pid>/exe`, kept only when `stat` read first and last shows the
+  key's start time and the file behind `exe` has the record's device and
+  inode before and after the link is read. Records are enriched only when
+  their drain emptied the ring, and the ring is drained once more before
+  they are emitted: a later record for the same key, or a full drain
+  (more may follow), removes the path; a full batch and the shutdown drain
+  spend no `/proc` reads (`busy`). The event keeps its kernel facts in
+  every case.
+- **Residual limits.** The working directory is not reported: `/proc`
+  shows only the current one, which a process can change right after its
+  exec. Overlayfs layers, network and FUSE filesystems, and btrfs where
+  the kernel's BTF lacks the btrfs types (btrfs a module) give no
+  `exe_id` and so no path (`exe.id_unverified`), never one matched by
+  inode alone or by a mountinfo device.
+  A same-file re-exec whose record is not yet in the ring when
+  the reader checks (the window between the exe switch and the
+  tracepoint) is not caught. A pid reused within the same 10 ms tick
+  (only root can steer pids) passes the start-time check.
+- **File name.** Its `__data_loc` word is read through the tracepoint
+  record's BTF type (`trace_event_raw_sched_process_exec`), so the loader
+  relocates its offset. A `FILENAME` bit tells a name read (possibly
+  empty) from one not read; an unread name keeps the event.
+- **Drops.** `EXEC_RECORD_DROPS` counts records not sent, per CPU: index
+  0 the ring refused them (full or another output error), index 1 the
+  program could not assemble them. Missing values are not drops.
+- **Kernel-skipped runs (unmeasured).** Runs of the program that the
+  kernel skips before it starts are in neither drop counter. Two causes in
+  the upstream sources: perf recursion (`perf_trace_buf_alloc` gives NULL;
+  never counted on any checked version) and another BPF program active on
+  the CPU (`trace_call_bpf`; counted in the program's `recursion_misses`
+  only from upstream v6.7, not in v5.14 to v6.6). The agent does not read
+  `recursion_misses` yet. If it does, a nonzero value is a lower bound;
+  the field present, 0, missing or malformed proves nothing, vendor
+  kernels included. No total exec loss is ever reported as verified 0.
+  Research: ../research/2026-12-15-bpf-tracepoint-recursion-misses.md.
+- **Exe identity.** `exe_id` means what `stat(2)` gives for the exe
+  (`st_dev`, `st_ino`), as in the startup snapshot. The program reads the
+  superblock device, inode and filesystem magic; on btrfs it also reads
+  the subvolume's anonymous device, which `btrfs_getattr` reports as
+  `st_dev`, through local `___am` types guarded by
+  `bpf_core_type_exists` (relocated against vmlinux BTF; unavailable
+  where btrfs is a module). Userspace takes the superblock device only for
+  ext2/3/4, xfs and tmpfs, the subvolume device on btrfs, and nothing
+  otherwise. Research: ../research/2026-12-15-btrfs-exec-identity.md. Fedora
+  45 (btrfs root subvolume, 2026-12-15): layout version 1 gave the
+  superblock device (record 33:3573, `stat` 35:3573) and so no exe path;
+  layout version 2 gave 35:3573, equal to `stat`, with the exe path.
+  Rocky 9 (xfs): equal to `stat` with both versions.
+- **Registration (`crates/agent/src/sensors.rs`).** The agent embeds the
+  exec program at build time (`ANTIMALWARE_EXEC_SENSOR_OBJECT` and
+  `ANTIMALWARE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
+  a non-eBPF file) and never reads one from a path at runtime. A build
+  without it registers no process sensor, logs that `process.exec` is not
+  covered and reports `sensor.process.built_in` 0. With it the sensor
+  runs on its own thread; a missing BTF, an unprivileged agent or a failed
+  load or attach makes it fail with the reason logged and its kinds
+  uncovered, and `sensor.process.attached` stays 0. A ring buffer that
+  can no longer be waited on (a `poll` error, hang-up or invalid
+  descriptor) ends the run as a failure after the usual shutdown. Its
+  counters follow the pipeline's in `status` (`sensor.process.*`).
+  Initial pid and time namespaces are not checked yet (P1.4.3).
+- **VM evidence (Rocky 9 and current Fedora).** Done 2026-12-15 with
+  layout version 2, one run each (tests/integration/README.md): object
+  digest checked, loaded and attached; key, parent, uids, name, session,
+  `has_tty`, stdio (file, pipe), argv and its cut flag, a fast exit and a
+  re-exec match `/proc`; the exe path and `exe_id` match the long-lived
+  `sleep` on xfs and btrfs (default subvolume); malformed, no-key, ring
+  and assembly losses read and 0; a version 1 object is refused (Rocky
+  9). A second run each (`exec-sensor-idle.sh`, `exec-sensor-context.sh`)
+  measured one 30 s idle window (CPU about 0.03 % of one core, `VmRSS`
+  about 21 to 22 MB) and matched a non-root (65534) exec and a unix socket
+  on stdin against `/proc`. `exec-sensor-context.sh` also has an exec
+  of the installed `/usr/bin/sleep` through a file descriptor
+  (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`), run once
+  each at 8995562: exit 0, exe path and `exe_id` equal the file's, name
+  the descriptor number, descriptor closed, no observed losses. Still open from the list
+  below: a TCP socket on stdio, the kept verifier log, the startup
+  snapshot's file id (no `ctl` view of the snapshot), the
+  same-inode different-volume case, overlayfs and modular btrfs, and cost
+  and drops under exec load (P1.5.1). The full requirement: the same
+  object, not rebuilt, with its SHA-256 and the tested git revision and
+  working diff recorded: the verifier accepts `sched_process_exec` (log
+  kept); the loader resolves every CO-RE record, `__data_loc_filename`
+  included; for benign execs (an unprivileged `sleep`, a shell with stdio
+  on a pipe, a unix socket and a TCP socket, a process that exits at
+  once, a re-exec of the same pid, a command line over 8448 bytes) every
+  decoded field matches `/proc` or the known setup, the cut flags are
+  right, malformed and no-key counts are 0, and both drop counters are
+  read and reported. For the exe path: a long-lived benign executable
+  started for the test, with its backing filesystem (`findmnt`) and
+  `stat` identity recorded next to the matching record, the startup
+  snapshot's file id and the trusted path; path absent and wrong path
+  reported apart. A short-lived command is no proof of enrichment. A
+  same-inode, different-volume negative case, and support on btrfs or
+  overlayfs claimed only with evidence from a guest-provided test
+  filesystem (existing disks and mounts unchanged).
+- **Record.** `crates/sensor-linux-ebpf/src/exec.rs` (layout version 2): a 200-byte header
+  (ABI version, a bit per value read, ids, times, credentials,
+  capabilities, exe identity, tty, the three standard descriptors), then
+  the file name passed to exec (at most 4096 bytes) and the argument area
+  `mm->arg_start..arg_end` (at most 8448 bytes, the userspace argv budget
+  with its NULs), each only as long as used. The decoder accepts exactly
+  one self-consistent record and never panics: size, ABI version, defined
+  and non-contradicting flag bits, padding, every unread value 0, the
+  argument length equal to `min(args_size, 8448)` with the cut flag set
+  exactly when `args_size` is larger (both 0 when the read failed), a
+  cut file name exactly 4096 bytes, and a read terminal device never 0.
+- **Everything from the kernel at the exec.** Values are read in the
+  context of the task that exec'd, so a process that exits at once still
+  gets a full event and nothing is read through a pid that may already be
+  reused. The process key is the tgid plus
+  `group_leader->start_boottime` cut to ticks; the parent key is
+  `real_parent->tgid` plus `real_parent->group_leader->start_boottime`,
+  dropped when the parent started later than the child.
+- **Missing is explicit.** A value the program could not read has its bit
+  clear and stays absent; 0 is never a sentinel (uid 0, session 0). A
+  record without a start time or tgid has no trustworthy key and gives no
+  event (counted). An unread argument area gives an empty argv flagged
+  truncated; a cut one is flagged truncated; an empty one that was read
+  is complete. Bytes that are not UTF-8 are
+  kept as bytes.
+- **Credentials.** All eight ids (real, effective, saved, file system)
+  and the four capability sets after the exec, from `task->cred`, so a
+  set-user-id exec shows real and effective ids apart.
+- **Terminal.** A has-terminal value (`signal->tty` present) separate from
+  the name, which is set only where the kernel fixes it (`pts/<n>`,
+  `tty<n>`, `ttyS<n>`) as in the snapshot. The flag is
+  `ProcessSnapshot.has_tty`, absent when not read, so unknown stays apart
+  from false (RULES.md B.2, item 8).
+- **Standard streams.** From the open file of descriptors 0 to 2: the
+  inode mode and device, and for a socket `sk->sk_family`, so the family
+  holds in any network namespace (`net_socket` for IPv4 and IPv6,
+  `unix_socket`, otherwise `socket`). A `STDIO_READ` bit says the
+  descriptor table was inspected, so three outcomes stay apart: not
+  inspected (no `stdio`), partly (a descriptor unreadable, no `stdio`)
+  and fully (each open with its kind, or `closed`). The conversion
+  reports which (`StdioState`) for counters. An open descriptor whose
+  mode has no known file type is `other`, never `closed` or a socket, and
+  the event is kept; the family counts only for a socket mode. Without a path, a
+  character device is a terminal by its major number or as the
+  controlling terminal, not by its name.
+- **Not in the record.** The resolved exe path and the working directory
+  (no `d_path` in tracepoints), the environment (never read: it holds
+  secrets; `LD_PRELOAD` and `PATH` checks need a bounded in-kernel scan
+  later), the fileless flag (a memory file and a deleted file both have no
+  links; P2.3.2), login origin and container. They are never inferred
+  from the exec file name or from `/proc` without a key check: the name is
+  unresolved, and a fast-exiting process's pid may already be reused.
+  Enrichment from `/proc` (next steps) reads `stat` before and after and
+  keeps a value only when both show this key's start time, else leaves it
+  absent and counted. The exe file id is `st_dev:st_ino` (exe identity above), or absent
+  where the volume is not proven (overlayfs, modular btrfs; P2.1.1).
+
 
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
 returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`
@@ -181,6 +411,8 @@ walk panic or allocate without bound.
   to a prefix inside that delegated subtree. Container resolution is P2.5.2.
 - **Tty.** Named only where the kernel fixes the name: `pts/<n>` (136:n),
   `tty<n>` and `ttyS<n>` (major 4). Other terminals are left empty.
+  `has_tty` is set from `tty_nr` (nonzero means a controlling terminal),
+  and left absent for a process already exiting.
 - **Not in `/proc`.** Login origin (P2.4.2), container (P2.5.2), argv as
   executed (a process can rewrite its `cmdline`). The environment is in
   `/proc` but not read: `Exec.env` stays empty.

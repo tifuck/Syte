@@ -168,11 +168,21 @@ pub enum AgentAlert {
     /// Local rule entries or files were skipped (RULES.md 11.3): some of
     /// the operator's rules do not run.
     LocalRulesSkipped,
+    /// A sensor the build promises (the process sensor of a build with its
+    /// eBPF program) could not start or stopped with an error or a panic:
+    /// the activity it watches is not monitored (P1.3.1). A clean stop is
+    /// not a failure.
+    SensorFailed,
 }
 
 impl AgentAlert {
     /// Every health alert, in declaration order.
-    pub const ALL: [Self; 3] = [Self::QueueLoss, Self::PackRefused, Self::LocalRulesSkipped];
+    pub const ALL: [Self; 4] = [
+        Self::QueueLoss,
+        Self::PackRefused,
+        Self::LocalRulesSkipped,
+        Self::SensorFailed,
+    ];
 
     /// The rule id on the alert.
     pub const fn rule_id(self) -> &'static str {
@@ -180,6 +190,7 @@ impl AgentAlert {
             Self::QueueLoss => "agent:queue-loss",
             Self::PackRefused => "agent:pack-refused",
             Self::LocalRulesSkipped => "agent:local-rules-skipped",
+            Self::SensorFailed => "agent:sensor-failed",
         }
     }
 
@@ -189,25 +200,30 @@ impl AgentAlert {
             Self::QueueLoss => "Events were lost: the event queue was full",
             Self::PackRefused => "The rule pack was refused: packaged rules are not running",
             Self::LocalRulesSkipped => "Local rule files were skipped",
+            Self::SensorFailed => "A sensor failed: the activity it watches is not monitored",
         }
     }
 
     /// The severity: `medium` for lost events, a gap in visibility an
     /// attacker may have caused on purpose (THREAT-MODEL.md, floods);
     /// `critical` for a refused pack, which leaves the host without its
-    /// packaged detection; `low` for skipped local rules.
+    /// packaged detection; `low` for skipped local rules; `high` for a
+    /// failed sensor, a whole kind of activity unseen.
     pub const fn severity(self) -> Severity {
         match self {
             Self::QueueLoss => Severity::Medium,
             Self::PackRefused => Severity::Critical,
             Self::LocalRulesSkipped => Severity::Low,
+            Self::SensorFailed => Severity::High,
         }
     }
 
     /// The confidence: `high`, the agent observed the problem itself.
     pub const fn confidence(self) -> Confidence {
         match self {
-            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped => Confidence::High,
+            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped | Self::SensorFailed => {
+                Confidence::High
+            }
         }
     }
 
@@ -215,7 +231,9 @@ impl AgentAlert {
     /// eligible by default (RULES.md 9.2).
     pub const fn category(self) -> Category {
         match self {
-            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped => Category::Anomaly,
+            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped | Self::SensorFailed => {
+                Category::Anomaly
+            }
         }
     }
 }

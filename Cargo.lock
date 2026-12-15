@@ -18,6 +18,8 @@ dependencies = [
  "antimalware-agent",
  "antimalware-common",
  "antimalware-engine",
+ "antimalware-sensor-linux",
+ "antimalware-sensor-linux-ebpf",
  "antimalware-store",
  "antimalware-trusted-files",
  "log",
@@ -70,6 +72,7 @@ dependencies = [
  "antimalware-common",
  "antimalware-sensor-linux-ebpf",
  "aya",
+ "rustix",
 ]
 
 [[package]]

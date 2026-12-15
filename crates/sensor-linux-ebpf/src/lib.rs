@@ -4,7 +4,12 @@
 //! This library holds the record layouts shared by the eBPF programs (built
 //! for `bpfel-unknown-none`) and the userspace reader (built for the host).
 //! It has no dependencies, so the host build never compiles `aya-ebpf`.
+//!
+//! - [`ExecEvent`]: the P1.1.1 spike record, kept for its VM check.
+//! - [`exec`]: the production exec record (P1.3.1).
 #![cfg_attr(not(test), no_std)]
+
+pub mod exec;
 
 use core::mem::{offset_of, size_of};
 

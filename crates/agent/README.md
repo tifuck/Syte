@@ -14,9 +14,10 @@ and outputs.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
-configuration reload (P1.4.6), rule loader (P3.1.6). No sensor is
-wired yet: the agent runs the pipeline idle until P1.3.1 registers the
-process sensor in `daemon::sensors`. `alerts.list`, `alerts.get` and
+configuration reload (P1.4.6), rule loader (P3.1.6), the process
+sensor (P1.3.1) when its eBPF program is embedded at build time
+(below, "Process sensor"); without it the pipeline runs with no sensor
+and says so. `alerts.list`, `alerts.get` and
 `alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
 `control::server` module docs): lists in small chunks by change
 position, acknowledgements as the peer's uid at the agent's time.
@@ -45,7 +46,9 @@ A library plus a thin binary, so the pipeline is unit-tested:
   `MAX_POLL_TIMEOUT` for sensor authors.
 - `stage`: the consumer thread, stamping, the `Consumer` trait,
   `Observer` and `Observed` (composition for the tap and the engine).
-- `pipeline`: the three together; counters for `ctl status`.
+- `pipeline`: the three together; counters for `ctl status`, including
+  those of added sources (`CounterSource`).
+- `sensors`: the sensors of this build and their counters (below).
 - `alerts`: the `alerts` thread, the only owner of the store in
   `agent.state_dir`; `AlertPath` (consumer side: alerter, stamping,
   health flags), `AlertClient` and `Pending` (control side, answers by
@@ -144,7 +147,8 @@ content"; formats: PACKS.md, RULES.md).
   `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
   `rules.pack_refusals` and `rules.last_pack_refused`. A refused pack
   also raises the `agent:pack-refused` health alert (critical), skipped
-  local entries `agent:local-rules-skipped` (P1.6.2).
+  local entries `agent:local-rules-skipped` (P1.6.2); a failed process
+  sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
 
 ## Service integration
 
@@ -219,3 +223,63 @@ timeouts. Release builds and builds without the feature have neither.
   `event` and `time`: `O_NOFOLLOW` opens, `getrandom(2)`, socket setup
   and `SO_PEERCRED`, `poll(2)` and `eventfd` (ADR-0020),
   `CLOCK_MONOTONIC` for the reload notification.
+
+## Process sensor
+
+`build.rs` embeds the exec-sensor eBPF object when the build names it;
+the agent never loads an eBPF object from a path at runtime. A wrong
+digest, a non-eBPF file or only one of the two variables fails the
+build.
+
+Development and test builds need neither variable: there is no process
+sensor, startup logs a warning that `process.exec` is not covered and
+`ctl status` shows `sensor.process.built_in` 0. Test-hook builds that
+ask for the mock sensor run only that.
+
+Packaging builds enable `require-exec-sensor`, which fails the build
+without both variables or together with `test-hooks`, so a package
+cannot ship without the sensor. The canonical desktop build, with
+absolute paths (no package yet: P5.3.2, P5.3.5):
+
+```sh
+OBJ=/abs/path/to/ebpf-target/bpfel-unknown-none/release/exec-sensor
+SHA=<SHA-256 recorded when the object was built and verified>
+export CARGO_TARGET_DIR=/abs/path/to/host-target
+ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
+    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
+cargo build --release --locked -p antimalware-ctl
+```
+
+The feature can be named plain or package-qualified
+(`--features antimalware-agent/require-exec-sensor`). The agent's
+self dev-dependency that enables `test-hooks` for its integration tests
+is renamed (`antimalware_agent`, the library's crate name) so the
+qualified form names the package; under its own name it captured that
+form, and a build then enabled nothing and shipped without the sensor
+(found in P1.3.1). Any other rename breaks `cargo-deny`: cargo metadata
+reports the self dev-dependency under the library's name.
+`sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]` checks the
+guard: no object, half-set variables, a wrong digest, the verified object,
+absent again after a valid build, and `test-hooks`.
+
+The object comes from `sh scripts/ebpf-build.sh exec-sensor` (nightly
+toolchain, `crates/sensor-linux-ebpf` README); record its SHA-256 there
+and pass the same value here.
+
+The digest pins the exact object; it does not say which record layout
+the object writes. Build the object and the agent from the same commit
+(`scripts/ebpf-build.sh exec-sensor`, then the command above with that
+object's SHA-256). An object of another layout version is refused before
+it attaches, or at its first record (sensor failure, `agent:sensor-failed`).
+
+With the object, `sensor.process.attached` is 1 while the program runs;
+the sensor fails (state and error log) without BTF, without root, or
+when loading or attaching fails, and the failure (an error or a panic,
+not a clean stop) also raises the `agent:sensor-failed` health alert
+(severity high) through the usual health flags: bounded, once per start,
+stored by the `alerts` thread. Its other counters
+(`sensor.process.records.*`, `lost.*`, `shutdown.*`, `exe.*`) are
+those of `antimalware_sensor_linux::exec::ExecCounters`. All of them
+are in the `pipeline` list of `status`, about 70 counters in all with
+the queue, consumer, control, configuration, rules and alerts ones,
+under the list's limit of 128.

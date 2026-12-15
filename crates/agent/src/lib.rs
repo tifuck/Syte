@@ -14,6 +14,8 @@
 //!   bounded paths to it from the consumer and the control thread.
 //! - [`pipeline`]: the three together, start and bounded shutdown,
 //!   counters for `ctl status`.
+//! - [`sensors`]: the sensors this build runs (the process sensor when
+//!   its eBPF program is embedded) and their counters.
 //! - [`identity`]: boot id and the persisted host id.
 //! - [`logger`]: single-line records on stderr with sd-daemon priorities.
 //! - [`reload`]: configuration reload on SIGHUP, the shared running
@@ -44,6 +46,7 @@ pub mod queue;
 pub mod reload;
 pub mod rules;
 pub mod runner;
+pub mod sensors;
 pub mod service;
 pub mod stage;
 
