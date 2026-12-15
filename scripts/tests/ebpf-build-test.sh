@@ -1,0 +1,60 @@
+#!/bin/sh
+# Exercise the listing check without building or loading a BPF object.
+# Run from the repository root: sh scripts/tests/ebpf-build-test.sh
+set -eu
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fields() {
+	for member in "$@"; do
+		printf '  0000000000000010: CO-RE <byte_off> [6] struct %s::%s (0:1)\n' "$type" "$member"
+	done
+}
+
+{
+	printf '%s\n' 'Disassembly of section tracepoint:' '0000000000000000 <sched_process_exec>:'
+	type=trace_event_raw_sched_process_exec fields __data_loc_filename
+	type=task_struct fields group_leader start_boottime real_parent tgid real_cred mm signal files
+	type=cred fields uid euid fsgid cap_effective cap_ambient
+	type=mm_struct fields '<anon 0>.exe_file' arg_start arg_end
+	type=file fields f_inode private_data
+	type=inode fields i_ino i_sb i_mode i_rdev __i_nlink
+	type=super_block fields s_dev s_magic
+	type=btrfs_inode___am fields root vfs_inode
+	type=btrfs_root___am fields anon_dev
+	type=signal_struct fields pids tty
+	type=pid fields numbers
+	type=tty_struct fields driver index
+	type=tty_driver fields major minor_start
+	type=files_struct fields fdt
+	type=fdtable fields fd max_fds
+	type=socket fields sk
+	type=sock fields __sk_common.skc_family
+	printf '%s\n' 'Disassembly of section raw_tp/sched_process_fork:' '0000000000000000 <sched_process_fork>:'
+	type=task_struct fields pid tgid group_leader start_boottime real_parent
+	printf '%s\n' 'Disassembly of section tracepoint/sched/sched_process_exit:' '0000000000000000 <sched_process_exit>:'
+	type=task_struct fields signal exit_code exit_state group_leader start_boottime
+	type=signal_struct fields live.counter group_exit_code flags
+	# A shared shim with the right field but no call from any program.
+	printf '%s\n' 'Disassembly of section .text:' '0000000000000000 <am_exec_start>:'
+	type=task_struct fields group_leader start_boottime
+} >"$tmp/full"
+
+sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/full" >/dev/null
+for scope in sensor fork exit; do
+	case $scope in
+	sensor) program=exec ;;
+	*) program=$scope ;;
+	esac
+	awk -v name="<sched_process_$program>:" '
+		/^[0-9a-f]+ </ { omit = ($2 == name) }
+		!omit || !/task_struct::start_boottime /
+	' "$tmp/full" >"$tmp/missing"
+	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
+		echo "FAIL: sched_process_$program borrowed a relocation" >&2
+		exit 1
+	fi
+	grep -Fxq "ebpf-build: no CO-RE record for task_struct::start_boottime ($scope)" "$tmp/error"
+done
+echo 'PASS: complete sensor listing and three program-local missing fields'

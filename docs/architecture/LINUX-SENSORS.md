@@ -368,12 +368,15 @@ check stay as they are.
 Status: record layout, decoder and conversion written with host unit
 tests (`crates/sensor-linux-ebpf/src/lifecycle.rs`,
 `crates/sensor-linux/src/lifecycle.rs`), compiled and unit-tested on the
-host. The kernel programs are written in `src/exec_sensor.rs` and the
-shim, not yet built for BPF, verified or loaded. The reader and the agent
-wiring below are the plan, not code.
+host. The `exec-sensor` BPF object builds with the shim reads inlined:
+`llvm-objdump -dr` shows 69 CO-RE records in exec, 10 in fork and 11 in
+exit. The only BPF-to-BPF call target is `memset` (global BTF linkage).
+These are static checks, not kernel verification. The three-program object
+has not yet been loaded. Reader and agent wiring below are planned.
 
 - **Hooks.** `sched_process_fork` as a raw tracepoint (its
-  arguments are the parent and child `task_struct`; the classic
+  [arguments](https://github.com/torvalds/linux/blob/master/include/trace/events/sched.h)
+  are the parent and child `task_struct`; the classic
   tracepoint record holds only pids and names, so the child's tgid and
   start would be unreadable) and `sched/sched_process_exit` as a classic
   tracepoint, read through `bpf_get_current_task` (the exiting task is
@@ -387,7 +390,7 @@ wiring below are the plan, not code.
   The fork tracepoint fires in `kernel_clone` before the child is first
   woken ("Do this prior waking up the new thread",
   [kernel/fork.c](https://github.com/torvalds/linux/blob/master/kernel/fork.c)),
-  so the child cannot exec or exit before its fork record exists.
+  so a successful fork record precedes the child's first exec or exit.
 - **One ring, one order.** Fork and exit records go to the exec
   program's ring (`EXEC_RECORDS`), so the reader gets fork, exec and exit
   in the order the kernel reserved them: a fork before the child's exec,
@@ -428,10 +431,12 @@ wiring below are the plan, not code.
   one.
 - **Racing last threads.** Two threads that exit together can both read
   `live` 0, so one death can give two records (common after
-  `exit_group`). The reader emits the first per tgid and raw
+  `exit_group`). The planned reader emits the first per tgid and raw
   (nanosecond) start and counts the rest (`RecentExits`, the last 4096
   deaths); a pid reused later, even in the same 10 ms tick, has another
-  raw start and is never suppressed.
+  raw start and is not suppressed. There is no wait or correction: if
+  the first record lacks a status and a later duplicate has one, the
+  event keeps the unknown status.
 - **Exit status.** As `wait` reports it (`wait_task_zombie`): the
   group exit code when `signal->flags` has `SIGNAL_GROUP_EXIT` (0x4 in
   v5.14 and mainline,
@@ -439,13 +444,14 @@ wiring below are the plan, not code.
   else the leader's exit code when the last thread is the leader. When the
   last thread is not the leader and there was no group exit (plain
   thread exits on kernels before `synchronize_group_exit`), the leader
-  may not have written its code yet. The exit program then reads the
-  leader's `exit_state` and, only when it is `EXIT_ZOMBIE` (0x20,
-  [sched.h](https://github.com/torvalds/linux/blob/master/include/linux/sched.h)),
-  its `exit_code` (`LEADER_STATUS`, `leader_exit_code`): `do_exit` writes
+  may not have written its code yet. The exit program reads the leader's
+  `exit_state` and then its `exit_code`. It records the latter only for
+  `EXIT_ZOMBIE` (0x20,
+  [sched.h](https://github.com/torvalds/linux/blob/master/include/linux/sched.h))
+  as `leader_exit_code` with `LEADER_STATUS`. `do_exit` writes
   the code before `exit_notify` makes the task a zombie, and a leader with
   threads left stays a zombie until they are gone
-  ([kernel/exit.c](https://github.com/torvalds/linux/blob/master/kernel/exit.c)),
+  ([v5.14 kernel/exit.c](https://github.com/torvalds/linux/blob/v5.14/kernel/exit.c)),
   so that code is the one `wait` reports. Otherwise the status is left
   absent (`StatusSource::Unknown`). The two reads carry no read barrier:
   exact on x86-64; a weakly ordered CPU could in theory reorder them, an

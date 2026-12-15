@@ -29,10 +29,9 @@
 # object built contains none of the local build paths, the spike has CO-RE
 # records for all four field accesses of its shim inside sched_process_exec,
 # and the sensor object has a CO-RE record for each field in SENSOR_FIELDS
-# inside sched_process_exec or a shim function (am_exec_*), for each field
-# in FORK_FIELDS inside sched_process_fork or am_fork_* / am_exec_*, and
-# for each field in EXIT_FIELDS inside sched_process_exit or am_exit_* /
-# am_exec_*, whichever holds the shim code after linking. The LLVM versions
+# inside sched_process_exec, for each field in FORK_FIELDS inside
+# sched_process_fork, and for each field in EXIT_FIELDS inside
+# sched_process_exit. This requires inlined shim reads. The LLVM versions
 # of the nightly and bpf-linker must match; the script does not check it,
 # as bpf-linker does not report its LLVM version.
 set -eu
@@ -55,36 +54,26 @@ btrfs_inode___am::root btrfs_inode___am::vfs_inode btrfs_root___am::anon_dev sig
 pid::numbers tty_struct::driver tty_struct::index tty_driver::major
 tty_driver::minor_start files_struct::fdt fdtable::fd fdtable::max_fds
 socket::sk sock::__sk_common"
-# The fork and exit programs in the same object (P1.3.2), each checked in
-# its own program or the shim functions it may call, never in the exec
-# program.
+# The fork and exit programs in the same object (P1.3.2).
 FORK_FIELDS="task_struct::pid task_struct::tgid task_struct::group_leader
 task_struct::start_boottime task_struct::real_parent"
 EXIT_FIELDS="task_struct::signal task_struct::exit_code
 task_struct::exit_state task_struct::group_leader task_struct::start_boottime
 signal_struct::live signal_struct::group_exit_code signal_struct::flags"
 
-# check_core LISTING SCOPE FIELDS: prints the CO-RE lines of an
-# `llvm-objdump -dr` listing, those of sched_process_exec in the tracepoint
-# section when SCOPE is `program`, also those of the shim functions
-# (am_exec_*) when it is `sensor`; those of sched_process_fork in its
-# raw_tp section and of am_fork_* and am_exec_* when it is `fork`; those
-# of sched_process_exit in its tracepoint section and of am_exit_* and
-# am_exec_* when it is `exit`; fails unless each <struct>::<member> in
-# FIELDS has its own record.
+# check_core LISTING SCOPE FIELDS: print CO-RE records only from the
+# expected program and section. Fail if a required field is missing, even
+# if it occurs in a standalone shim: its name does not prove a call.
 check_core() {
 	core=$(awk -v scope="$2" '
 		/^Disassembly of section / { sec = $4; sub(/:$/, "", sec); fn = ""; next }
 		/^[0-9a-f]+ <[^>]+>:$/ { fn = $2; gsub(/[<>:]/, "", fn); next }
 		/CO-RE/ && (((scope == "program" || scope == "sensor") &&
 				sec == "tracepoint" && fn == "sched_process_exec") ||
-			(scope == "sensor" && fn ~ /^am_exec_/) ||
 			(scope == "fork" && sec == "raw_tp/sched_process_fork" &&
 				fn == "sched_process_fork") ||
-			(scope == "fork" && fn ~ /^am_(fork|exec)_/) ||
 			(scope == "exit" && sec == "tracepoint/sched/sched_process_exit" &&
-				fn == "sched_process_exit") ||
-			(scope == "exit" && fn ~ /^am_(exit|exec)_/)) { print }
+				fn == "sched_process_exit")) { print }
 	' "$1")
 	printf '%s\n' "$core"
 	ok=0
