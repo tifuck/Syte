@@ -196,11 +196,18 @@ The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
   Neither does a failed or refused write, or a stale update.
 - While an incident is open: `Incidents::expire` on the health clock
   (`CLOCK_BOOTTIME`, the clock of `ts_mono_ns`) every minute
-  (`INCIDENT_CHECK`), idle or busy; with none open the thread only waits
-  for requests.
+  (`INCIDENT_CHECK`), idle or busy: a due check runs before the next
+  queued request is taken. With none open the thread only waits for
+  requests. The check is a monotonic deadline, which stops during a
+  suspend while the health clock does not, so after a resume an incident
+  past its limit closes at the next check, at most a minute later, with
+  that check's wall time.
 - A failed `record_incident` is counted
   (`alerts.incidents_record_failed`) and logged once until one
-  succeeds. `ctl status` shows the tracker's counters
+  succeeds. The alert stays stored; the next change of the incident
+  writes its whole state, so only the failed call's link is lost. A
+  failed restart close leaves the incidents open until a later start
+  closes them. `ctl status` shows the tracker's counters
   (`alerts.incidents_opened`, `_joined`, `_closed`, `_overflow`), the
   open incidents (`alerts.incidents_open`), writes
   (`alerts.incidents_recorded`) and `alerts.incidents_restart_closed`.

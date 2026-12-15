@@ -189,12 +189,23 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 - The new set goes into one slot the consumer checks before every match
   with a flag and `try_lock`: no I/O, no wait on the event path, at most
   three sets alive at once.
-- A failed read or removal keeps the set in force (empty at start, so
-  nothing is suppressed), is counted (`alerts.allowlist_load_failed`,
+- A failed read or removal is counted (`alerts.allowlist_load_failed`,
   `alerts.allowlist_expire_failed`) and logged, and the refresh runs
-  again after 60 seconds.
+  again after 60 seconds. A failed read keeps the set in force (empty at
+  start, so nothing is suppressed); after a failed removal the set is
+  built from the rows read, expired ones included. A retry mends a
+  passing failure (a lock, an I/O error); a database SQLite opened
+  read-only refuses every write until the agent restarts.
+- An expired entry never suppresses, however late its row is removed:
+  the engine compares the expiry with the alert's wall time (section 6).
+  Only the removal, its `allowlist.expire` audit record and the counters
+  can lag: behind a failure until a retry succeeds, and behind a
+  suspend, since the thread's wake-ups are monotonic deadlines that stop
+  while suspended. After a resume it finishes the wait it had left, at
+  most one hour (or 60 seconds after a failure).
 - `alerts.suppressed` counts suppressed matches in all; per-entry counts
-  for `ctl allowlist list` are left to P5.1.5.
+  for `ctl allowlist list` and the rebuild after `ctl allowlist` add or
+  remove are left to P5.1.5.
 
 ## 10. Points left by earlier tasks
 

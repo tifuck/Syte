@@ -35,7 +35,10 @@ blocking it (P1.6.5, `alerts` module docs, ALLOWLISTS.md section 9);
 stored alerts and their repeats into incidents, writes each change,
 closes quiet incidents on a timer while one is open and, at start, those
 a previous run left open (P1.6.5, INCIDENTS.md section 6); `ctl status`
-shows them as `alerts.incidents_*`.
+shows them as `alerts.incidents_*`. A failed expiry, restart close or
+incident write is counted and logged; a failed expiry runs again after
+60 seconds. An expired entry never suppresses (the engine checks the alert's wall
+time), and a stored alert stays stored whatever its incident write did.
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
 `alerts.store_available` 0 in `ctl status` and the alert requests

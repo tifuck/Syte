@@ -1,4 +1,6 @@
+use std::fs::{self, Permissions};
 use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt;
 
 use antimalware_common::{
     BootId, Decoded, EventId, EventStamper, HostId, NameText, Priority, Response, ResponseLine,
@@ -1074,6 +1076,11 @@ fn write_rule() -> antimalware_engine::rules::Rule {
 /// `LOCAL-WRITE` matching a write of event `id` (its wall time is in
 /// 1970, before every expiry these tests set).
 fn write_match(alerter: &mut Alerter, id: u64) -> AlertOutcome {
+    write_match_at(alerter, id, WallTime::from_unix_nanos(10_000 + id))
+}
+
+/// [`write_match`] of an event at wall time `ts_wall`.
+fn write_match_at(alerter: &mut Alerter, id: u64, ts_wall: WallTime) -> AlertOutcome {
     use antimalware_common::{
         EventPayload, FileEvent, PathText, ProcessKey, ProcessRef, ProcessSnapshot,
     };
@@ -1083,7 +1090,7 @@ fn write_match(alerter: &mut Alerter, id: u64) -> AlertOutcome {
         boot_id: BOOT,
         host_id: HOST,
         ts_mono_ns: MonoTime::from_nanos(id),
-        ts_wall: WallTime::from_unix_nanos(10_000 + id),
+        ts_wall,
         proc: Some(ProcessRef::with_snapshot(
             ProcessKey::new(4242, 1),
             Arc::new(ProcessSnapshot::default()),
@@ -1550,4 +1557,236 @@ fn the_alerts_thread_closes_a_quiet_incident_while_idle() {
     assert_eq!(shared.incidents_open.load(Ordering::Relaxed), 0);
     requests.send(Request::Stop).unwrap();
     thread.join().unwrap();
+}
+
+/// Runs `open` while the database in the state directory `dir` has mode
+/// `0400`, then sets `0600` again. SQLite opens a connection made then
+/// read-only and keeps it so: its reads work and every write fails with
+/// a real `SQLITE_READONLY`. A writable connection to the same file must
+/// be open meanwhile, so the WAL files exist. `None` as root, whom the
+/// mode does not stop.
+fn read_only<T>(dir: &Path, open: impl FnOnce() -> T) -> Option<T> {
+    if rustix::process::geteuid().is_root() {
+        return None;
+    }
+    let db = dir.join("store.db");
+    fs::set_permissions(&db, Permissions::from_mode(0o400)).unwrap();
+    let opened = open();
+    fs::set_permissions(&db, Permissions::from_mode(0o600)).unwrap();
+    Some(opened)
+}
+
+#[test]
+fn a_failed_expiry_keeps_the_set_by_wall_time_and_the_retry_removes_the_row() {
+    let tmp = TempDir::new("allowlist-expire-failed");
+    let dir = tmp.path().join("state");
+    let (mut path, _client, _receiver, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    allow(&mut worker.store, "rule", b"LOCAL-WRITE", Some(wall(10)));
+    allow(&mut worker.store, "path", b"/opt/tool/", None);
+    let Some(refusing) = read_only(&dir, || Store::open(&dir).unwrap()) else {
+        return;
+    };
+    let writable = std::mem::replace(&mut worker.store, refusing);
+
+    let before = Instant::now();
+    worker.refresh_allowlist(wall(20));
+    assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
+    assert_eq!(counter(&stats, "alerts.allowlist_expired"), 0);
+    assert_eq!(counter(&stats, "alerts.allowlist_load_failed"), 0);
+    // The rows are still read: the expired one is in the new set.
+    assert_eq!(counter(&stats, "alerts.allowlist_entries"), 2);
+    assert_eq!(worker.store.list_allowlist_entries().unwrap().len(), 2);
+    // A retry is planned one interval ahead, not at the expiry.
+    let retry = worker.refresh_at.expect("a retry is planned");
+    assert!(retry >= before + ALLOWLIST_RETRY);
+    assert!(retry <= Instant::now() + ALLOWLIST_RETRY);
+    // While the row lags, the engine checks expiry by the alert's wall
+    // time: it suppresses before the expiry and never after.
+    assert_eq!(
+        write_match_at(path.alerter(), 1, wall(9)),
+        AlertOutcome::Suppressed(EntryId::new(1))
+    );
+    assert!(matches!(
+        write_match_at(path.alerter(), 2, wall(11)),
+        AlertOutcome::Raise(_)
+    ));
+
+    // Writes succeed again: the retry removes the row once and rebuilds.
+    worker.store = writable;
+    worker.refresh_allowlist(wall(20));
+    assert_eq!(counter(&stats, "alerts.allowlist_expired"), 1);
+    assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
+    assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
+    assert!(worker.refresh_at.is_none(), "nothing left to expire");
+    let rows = worker.store.list_allowlist_entries().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id.get(), 2);
+    assert!(!matches!(
+        write_match_at(path.alerter(), 3, wall(9)),
+        AlertOutcome::Suppressed(_)
+    ));
+}
+
+#[test]
+fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
+    let tmp = TempDir::new("incidents-restart-failed");
+    let state = tmp.path().join("state");
+    let mut keeper = Store::open(&state).unwrap();
+    let alert = write_alert(&mut stamper(), 1);
+    let key = alert.key();
+    keeper.store_alert(&alert, &[]).unwrap();
+    let open = IncidentRecord {
+        id: key,
+        severity: antimalware_common::Severity::Medium,
+        first_seen: alert.ts_wall,
+        last_seen: alert.ts_wall,
+        root: None,
+        session: None,
+        closed: None,
+    };
+    keeper.record_incident(&open, Some(key)).unwrap();
+    allow(&mut keeper, "rule", b"LOCAL-WRITE", Some(wall(10)));
+    let Some(started) = read_only(&state, || AlertService::start(&state).unwrap()) else {
+        return;
+    };
+    let (service, mut path) = started;
+    let stats = service.stats();
+    assert_eq!(counter(&stats, "alerts.incidents_restart_failed"), 1);
+    assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 0);
+    assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
+    assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
+    assert_eq!(counter(&stats, "alerts.failed"), 0, "the thread runs");
+    assert_eq!(
+        write_match(path.alerter(), 2),
+        AlertOutcome::Suppressed(EntryId::new(1))
+    );
+    assert!(matches!(
+        write_match_at(path.alerter(), 3, wall(11)),
+        AlertOutcome::Raise(_)
+    ));
+    assert!(service.shutdown(Instant::now() + WAIT));
+    // Nothing changed: the incident is open, the alert and the row stay.
+    let kept = keeper.get_incident(key).unwrap().unwrap();
+    assert!(kept.incident.closed.is_none());
+    assert!(keeper.get_alert(key).unwrap().is_some());
+    assert_eq!(keeper.list_allowlist_entries().unwrap().len(), 1);
+    drop(keeper);
+
+    let (service, _path) = AlertService::start(&state).unwrap();
+    let stats = service.stats();
+    assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 1);
+    assert_eq!(counter(&stats, "alerts.incidents_restart_failed"), 0);
+    assert_eq!(counter(&stats, "alerts.allowlist_expired"), 1);
+    assert_eq!(counter(&stats, "alerts.allowlist_entries"), 0);
+    assert!(service.shutdown(Instant::now() + WAIT));
+    let closed = Store::open(&state)
+        .unwrap()
+        .get_incident(key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        closed.incident.closed.unwrap().reason,
+        antimalware_store::RESTART_REASON
+    );
+    assert_eq!(closed.alerts, [key], "the link stays");
+}
+
+#[test]
+fn a_failed_incident_write_keeps_the_alert_and_a_later_change_records_the_incident() {
+    let tmp = TempDir::new("incidents-record-failed");
+    let dir = tmp.path().join("state");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let Some(refusing) = read_only(&dir, || Store::open(&dir).unwrap()) else {
+        return;
+    };
+    let mut writable = std::mem::replace(&mut worker.store, refusing);
+    let mut stamper = stamper();
+    let s = Arc::clone(&worker.shared);
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+
+    // Two alerts committed as `Worker::store` commits them, then their
+    // incident changes meet a store that refuses writes.
+    let first = write_alert(&mut stamper, 1);
+    let id = first.key();
+    let second = write_alert(&mut stamper, 2);
+    for alert in [&first, &second] {
+        writable.store_alert(alert, &[]).unwrap();
+        let changes = worker.incidents.raised(alert);
+        worker.group(changes);
+    }
+    assert!(worker.incidents_failing, "logged once, then counted");
+    assert_eq!(load(&s.incidents_record_failed), 2);
+    assert_eq!(load(&s.incidents_recorded), 0);
+    assert_eq!(load(&s.incidents_opened), 1);
+    assert_eq!(load(&s.incidents_joined), 1);
+    assert_eq!(load(&s.incidents_open), 1);
+    assert!(worker.incidents_at.is_some(), "expiry stays planned");
+    assert!(worker.store.get_incident(id).unwrap().is_none());
+    for alert in [&first, &second] {
+        assert!(worker.store.get_alert(alert.key()).unwrap().is_some());
+    }
+
+    // Writes succeed again: the next change carries the whole incident.
+    // Only the links of the failed calls are lost (INCIDENTS.md section 6).
+    worker.store = writable;
+    let third = write_alert(&mut stamper, 3);
+    store(&mut worker, &third);
+    assert!(!worker.incidents_failing);
+    assert_eq!(load(&s.incidents_recorded), 1);
+    let stored = incident(&worker, id);
+    assert_eq!(stored.alerts, [third.key()]);
+    assert_eq!(stored.incident.first_seen, first.ts_wall);
+    assert!(stored.incident.closed.is_none());
+
+    worker.clock = an_hour_later;
+    worker.expire_incidents();
+    let closed = incident(&worker, id).incident.closed.unwrap();
+    assert_eq!(closed.reason, "idle");
+    assert_eq!(load(&s.incidents_recorded), 2);
+    assert_eq!(load(&s.incidents_record_failed), 2);
+    assert_eq!(load(&s.incidents_open), 0);
+}
+
+#[test]
+fn due_timers_run_between_queued_requests() {
+    let tmp = TempDir::new("timers-queued");
+    let dir = tmp.path().join("state");
+    let (mut worker, _forgotten) = worker(&tmp);
+    allow(&mut worker.store, "rule", b"LOCAL-WRITE", Some(wall(10)));
+    // Both timers due as soon as they are checked.
+    worker.refresh_at = Some(Instant::now());
+    worker.incident_check = Duration::ZERO;
+    worker.clock = an_hour_later;
+    let shared = Arc::clone(&worker.shared);
+    let mut stamper = stamper();
+    let first = write_alert(&mut stamper, 1);
+    let second = write_alert(&mut stamper, 2);
+    // Everything is queued before the thread runs, so the channel is
+    // never empty until the stop request is taken.
+    let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+    for alert in [&first, &second] {
+        requests
+            .send(Request::Store {
+                alert: Box::new(alert.clone()),
+                cited: Vec::new(),
+                then: None,
+                bytes: 0,
+            })
+            .unwrap();
+    }
+    requests.send(Request::Stop).unwrap();
+    test_support::within("serve", move || serve(worker, receiver));
+
+    assert_eq!(shared.allowlist_expired.load(Ordering::Relaxed), 1);
+    // The first incident closed before the second alert was taken, so
+    // the second opened its own instead of joining it.
+    assert_eq!(shared.incidents_opened.load(Ordering::Relaxed), 2);
+    assert_eq!(shared.incidents_joined.load(Ordering::Relaxed), 0);
+    let store = Store::open(&dir).unwrap();
+    let closed = store.get_incident(first.key()).unwrap().unwrap();
+    assert_eq!(closed.alerts, [first.key()]);
+    assert_eq!(closed.incident.closed.unwrap().reason, "idle");
+    let own = store.get_incident(second.key()).unwrap().unwrap();
+    assert_eq!(own.alerts, [second.key()]);
 }

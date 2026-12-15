@@ -124,10 +124,19 @@
 //!   removes what expired and rebuilds the set; with no expiring row it
 //!   waits only for requests. A failed removal or read is counted
 //!   (`alerts.allowlist_expire_failed`, `alerts.allowlist_load_failed`)
-//!   and logged, the set in force stays (empty at start, so nothing is
-//!   suppressed) and the whole refresh runs again after
-//!   [`ALLOWLIST_RETRY`]. Between expiry runs the engine already ignores
-//!   an expired entry by the alert's wall time.
+//!   and logged, and the whole refresh runs again after
+//!   [`ALLOWLIST_RETRY`]. After a failed removal the set is still built
+//!   from the rows read, the expired ones included; after a failed read
+//!   the set in force stays (empty at start, so nothing is suppressed). A
+//!   retry mends a passing failure (a lock, an I/O error); a store SQLite
+//!   opened read-only refuses every write until the agent restarts.
+//! - The engine checks each entry's expiry against the alert's wall
+//!   time, so an expired entry never suppresses, however late its row is
+//!   removed. Only the removal, its `allowlist.expire` audit record and
+//!   the counters can lag: behind a failure until a retry succeeds, and
+//!   behind a suspend, since the wake-ups are [`Instant`] deadlines that
+//!   stop while suspended. After a resume the thread finishes the wait it
+//!   had left, at most [`EXPIRY_CHECK_MAX`] or [`ALLOWLIST_RETRY`].
 //! - A suppressed match is counted (`alerts.suppressed`) and nothing is
 //!   stored. A later change to the entries (`ctl allowlist`, P5.1.5)
 //!   runs on this thread and rebuilds the set the same way.
@@ -154,10 +163,17 @@
 //! - While an incident is open the thread wakes every [`INCIDENT_CHECK`]
 //!   and calls [`Incidents::expire`] on the health clock, so a quiet
 //!   incident closes (`idle`, `span`) without a later alert, whether the
-//!   thread is idle or busy; with none open it waits only for requests.
+//!   thread is idle or busy: a due check runs before the next queued
+//!   request is taken. With none open it waits only for requests. The
+//!   check is an [`Instant`] deadline, which stops during a suspend; the
+//!   health clock does not, so after a resume an incident past its limit
+//!   closes at the next check, at most [`INCIDENT_CHECK`] later, with
+//!   that check's wall time.
 //! - A failed incident write is counted (`alerts.incidents_record_failed`)
-//!   and logged once until one succeeds; the next change of that incident
-//!   carries its whole state. The tracker's [`IncidentCounters`] and the
+//!   and logged once until one succeeds; the alert stays stored. The next
+//!   change of that incident carries its whole state, so only the failed
+//!   call's link to its alert is lost. An incident whose close cannot be
+//!   written stays open in the store until the next start closes it. The tracker's [`IncidentCounters`] and the
 //!   open incidents are reported as `alerts.incidents_*`. The tracker
 //!   bounds its own state (INCIDENTS.md section 5).
 //!
