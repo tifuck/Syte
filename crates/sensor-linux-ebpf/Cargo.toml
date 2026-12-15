@@ -1,6 +1,7 @@
-# Placeholder until P1.1.1 makes it a no_std aya-ebpf crate for the BPF
-# target. Today it is an empty host library so the workspace builds; it is a
-# member but not a default member, as in the aya template.
+# No_std eBPF programs for the BPF target (`scripts/ebpf-build.sh`) plus a
+# dependency-free library of record layouts that the host reads. It is a
+# member but not a default member, as in the aya template. `aya-ebpf` is a
+# BPF-target-only dependency, so host builds never compile it.
 [package]
 name = "antimalware-sensor-linux-ebpf"
 version.workspace = true
@@ -9,6 +10,16 @@ rust-version.workspace = true
 publish.workspace = true
 # ADR-0009: kernel-side code is dual MIT and GPL-2.0.
 license = "MIT OR GPL-2.0-only"
+
+[target.'cfg(target_arch = "bpf")'.dependencies]
+aya-ebpf.workspace = true
+
+# P1.1.1 spike: `sched_process_exec` with the CO-RE shim `shim/exec_task.c`.
+[[bin]]
+name = "exec-spike"
+path = "src/main.rs"
+test = false
+bench = false
 
 [lints]
 workspace = true
