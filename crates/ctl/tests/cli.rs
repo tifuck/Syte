@@ -2801,7 +2801,7 @@ fn an_explicit_too_slow_end_is_final_and_a_bare_close_is_retried() {
                 "reconnected to the same agent run; events with ids 8 to 9 were not received \
                  (the dropped events reported above are among them)",
             ][..],
-            &["read too slowly", "at most"][..],
+            &["ended the stream", "at most"][..],
         ),
     ] {
         let tmp = TempDir::new(&format!("final-events-{label}"));
@@ -2844,7 +2844,7 @@ fn an_explicit_too_slow_end_is_final_and_a_bare_close_is_retried() {
                 "the agent closed the stream without ending it; reconnecting (--reconnect)",
                 "changed after 'c-7'",
             ][..],
-            &["read too slowly", "to resume"][..],
+            &["ended the stream", "to resume"][..],
         ),
     ] {
         let tmp = TempDir::new(&format!("final-alerts-{label}"));
