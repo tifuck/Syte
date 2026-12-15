@@ -20,7 +20,8 @@
 //!   kinds; `flood` emits as fast as the queue takes them, in batches of
 //!   256 with a 1 ms pause between batches.
 //! - [`CONTROL_VAR`] (`ANTIMALWARE_TEST_CONTROL`): comma-separated
-//!   `name=milliseconds` for `request`, `idle`, `write` and `too_slow`
+//!   `name=milliseconds` for `request`, `idle`, `write`, `too_slow` and
+//!   `store`
 //!   ([`Limits`]).
 //!
 //! The agent logs at warn level which hooks are active.
@@ -89,6 +90,7 @@ pub fn control_limits(mut limits: Limits) -> Limits {
             "idle" => limits.idle_timeout = value,
             "write" => limits.write_timeout = value,
             "too_slow" => limits.too_slow_after = value,
+            "store" => limits.store_timeout = value,
             _ => {}
         }
     }

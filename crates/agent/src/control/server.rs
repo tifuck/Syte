@@ -130,6 +130,7 @@ pub struct Counters {
     denied: AtomicU64,
     unavailable: AtomicU64,
     timeouts: AtomicU64,
+    store_timeouts: AtomicU64,
     too_slow: AtomicU64,
     panics: AtomicU64,
 }
@@ -145,7 +146,9 @@ fn bump(counter: &AtomicU64) {
 /// decode, or an unknown cursor), `control.requests.denied`,
 /// `control.requests.unavailable` (alert requests without an alert
 /// store, `alerts.tail` before P1.6.3), `control.timeouts` (connections
-/// closed by a timeout), `control.subscribers.too_slow` (dropped with
+/// closed by a timeout), `control.alerts.store_timeouts` (alert requests
+/// the `alerts` thread did not answer within `store_timeout`; their
+/// connections are closed), `control.subscribers.too_slow` (dropped with
 /// `end` reason `too_slow`), `control.events.encoded`,
 /// `control.events.lost` (dropped for full subscribers),
 /// `control.buffered_bytes` (subscriber buffers now),
@@ -163,6 +166,7 @@ pub fn control_counters(hub: &Hub, counters: &Counters, clients: usize) -> Vec<C
         ("control.requests.denied", load(&counters.denied)),
         ("control.requests.unavailable", load(&counters.unavailable)),
         ("control.timeouts", load(&counters.timeouts)),
+        ("control.alerts.store_timeouts", load(&counters.store_timeouts)),
         ("control.subscribers", size(hub.subscribers())),
         ("control.subscribers.too_slow", load(&counters.too_slow)),
         ("control.events.encoded", load(&tap.encoded)),
@@ -276,6 +280,9 @@ struct AlertOp {
     id: RequestId,
     /// The answer waited for; dropped once taken, or with the connection.
     pending: Option<Pending>,
+    /// When `pending` was asked for: it expires [`Limits::store_timeout`]
+    /// later. Writing to the client does not count.
+    asked: Instant,
     work: AlertWork,
 }
 
@@ -438,7 +445,11 @@ impl Client {
             Mode::Subscribed(sub) => hub
                 .overflowing_since(sub)
                 .map(|since| since + limits.too_slow_after),
-            Mode::Alerts(_) | Mode::Closing => writing,
+            Mode::Alerts(op) => {
+                let store = op.pending.as_ref().map(|_| op.asked + limits.store_timeout);
+                [writing, store].into_iter().flatten().min()
+            }
+            Mode::Closing => writing,
         }
     }
 
@@ -738,9 +749,14 @@ impl Client {
                     self.flush(now);
                 }
             }
-            Mode::Alerts(_) => {
+            Mode::Alerts(op) => {
+                let id = op.id;
+                let ack = matches!(op.work, AlertWork::Ack);
+                let expired = op.pending.is_some() && now >= op.asked + limits.store_timeout;
                 if write_stalled {
                     self.time_out(ctx, "answers not read");
+                } else if expired {
+                    self.store_timed_out(id, ack, ctx, now);
                 }
             }
             Mode::Closing => {
@@ -797,6 +813,7 @@ impl Client {
                 self.mode = Mode::Alerts(Box::new(AlertOp {
                     id,
                     pending: Some(pending),
+                    asked: now,
                     work,
                 }));
             }
@@ -854,6 +871,29 @@ impl Client {
             }
         };
         self.respond(&error_line(id, code, message), now);
+    }
+
+    /// The `alerts` thread did not answer in time: `busy`, after any lines
+    /// already buffered, then the connection closes and the answer place
+    /// is given back (dropping the `Pending`). Nothing is retried; for an
+    /// acknowledgement the outcome is unknown and said so.
+    fn store_timed_out(&mut self, id: RequestId, ack: bool, ctx: &Ctx<'_>, now: Instant) {
+        bump(&ctx.counters.store_timeouts);
+        log::warn!(
+            "control socket: the alert store did not answer request {id} of uid {} pid {} \
+             within {:?}; connection closed",
+            self.peer.uid,
+            self.peer.pid,
+            ctx.limits.store_timeout
+        );
+        let message = if ack {
+            "the alert store did not answer in time: whether the alert is acknowledged is \
+             unknown; check with alerts.get (acknowledging again is safe)"
+        } else {
+            "the alert store did not answer in time; try again"
+        };
+        self.respond(&error_line(id, ErrorCode::Busy, message), now);
+        self.close_after_writing();
     }
 
     fn internal(&mut self, id: RequestId, message: &str, now: Instant) {
@@ -977,6 +1017,7 @@ impl Client {
                 match client.request(request) {
                     Ok(pending) => {
                         op.pending = Some(pending);
+                        op.asked = now;
                         Some(op)
                     }
                     Err(refused) => {

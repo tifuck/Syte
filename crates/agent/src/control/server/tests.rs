@@ -535,6 +535,69 @@ fn the_admin_group_reads_alerts_but_cannot_acknowledge_them() {
 }
 
 #[test]
+fn a_store_answer_not_taken_in_time_ends_the_request_and_frees_its_read() {
+    let (fx, keys) = Fixture::with_store("server-stalled", 1);
+    let limit = fx.limits.store_timeout;
+    let started = |c: &mut Client, line: &str| {
+        let line = RequestLine::decode(line.trim_end().as_bytes());
+        c.handle(line, &fx.ctx(), Instant::now());
+        match &c.mode {
+            Mode::Alerts(op) => op.asked,
+            _ => panic!("not waiting for the store"),
+        }
+    };
+    // Never stepped: to this connection the store does not answer.
+    let (mut stalled, _w, mut stalled_r) = pair_with_writer(Access::Full);
+    let asked = started(
+        &mut stalled,
+        &request(7, "alerts.ack", &key_body(keys[0])),
+    );
+    assert_eq!(stalled.deadline(&fx.hub, &fx.limits), Some(asked + limit));
+
+    // Another connection is served meanwhile.
+    let (mut other, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(&mut other, &w, &fx, request(1, "alerts.list", "{}").as_bytes());
+    assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
+    end_of(&read_line(&mut r));
+
+    // Waiting for its client to read, not for the store: no store deadline.
+    let (mut writing, _w2, _r2) = pair_with_writer(Access::Full);
+    started(&mut writing, &request(1, "alerts.list", "{}"));
+    if let Mode::Alerts(op) = &mut writing.mode {
+        op.pending = None;
+    }
+    assert_eq!(writing.deadline(&fx.hub, &fx.limits), None);
+    writing.check(&fx.ctx(), asked + limit * 2);
+    assert!(matches!(writing.mode, Mode::Alerts(_)));
+
+    // Just before the deadline nothing happens; at it, `busy`, then close.
+    stalled.check(&fx.ctx(), asked + limit - Duration::from_millis(1));
+    assert!(matches!(stalled.mode, Mode::Alerts(_)));
+    stalled.check(&fx.ctx(), asked + limit);
+    assert!(matches!(stalled.mode, Mode::Closing), "the Pending is dropped");
+    stalled.flush(Instant::now());
+    let line = read_line(&mut stalled_r);
+    assert_eq!(line.id, Some(RequestId::new(7)));
+    let Response::Error(body) = &line.response else {
+        panic!("{line:?}");
+    };
+    assert_eq!(body.code, ErrorCode::Busy);
+    let message = body.message.to_string();
+    assert!(message.contains("acknowledged is unknown"), "{message}");
+    assert_eq!(fx.counters.store_timeouts.load(Ordering::Relaxed), 1);
+    stalled.check(&fx.ctx(), Instant::now());
+    assert!(stalled.done, "closed once its lines are written");
+
+    // Every read place is back.
+    let mut waiting = Vec::new();
+    for _ in 0..READS_MAX {
+        let (mut c, w, reader) = pair_with_writer(Access::Full);
+        started(&mut c, &request(1, "alerts.list", "{}"));
+        waiting.push((c, w, reader));
+    }
+}
+
+#[test]
 fn unknown_alerts_are_not_found_and_reads_are_bounded() {
     let (fx, keys) = Fixture::with_store("server-missing", 1);
     let missing = EventKey {
@@ -847,6 +910,7 @@ fn each_deadline_is_its_own_timeout_after_its_start() {
         idle_timeout: Duration::from_secs(2),
         write_timeout: Duration::from_secs(3),
         too_slow_after: Duration::from_secs(4),
+        store_timeout: Duration::from_secs(5),
     };
     let fx = Fixture::new();
     let t = Instant::now();

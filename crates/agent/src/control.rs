@@ -44,6 +44,12 @@
 //!   that make no write progress for [`Limits::write_timeout`] close the
 //!   connection: a client that sends requests and never reads holds
 //!   neither a thread nor more than one answer beyond that buffer.
+//! - An alert request waits at most [`Limits::store_timeout`] for each
+//!   answer of the `alerts` thread (time spent writing to a slow client
+//!   does not count). Then the request gets `busy` (for `alerts.ack`: the
+//!   outcome is unknown, never reported as failed), the connection is
+//!   closed after its buffered lines and the answer place is given back;
+//!   nothing is retried.
 //! - At most [`MAX_REQUESTS_PER_SECOND`] requests per connection; above
 //!   that the server stops reading from it until the next second.
 //! - Panics while serving a client are caught, counted
@@ -124,6 +130,9 @@ pub struct Limits {
     /// with `end` reason `too_slow`. Default 30 s: long enough for a
     /// terminal paused by the user to resume with a `lost` count instead.
     pub too_slow_after: Duration,
+    /// The longest an alert request waits for one answer of the `alerts`
+    /// thread. Default 5 s: below `ctl`'s 10 s, so a client learns why.
+    pub store_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -133,6 +142,7 @@ impl Default for Limits {
             idle_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(10),
             too_slow_after: Duration::from_secs(30),
+            store_timeout: Duration::from_secs(5),
         }
     }
 }
