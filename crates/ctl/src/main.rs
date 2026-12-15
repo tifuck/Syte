@@ -22,8 +22,8 @@ use std::time::Duration;
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
-    CONFIG_PATH, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams, KindFilter, NAME, PageSize, Request, Response,
-    SCHEMA_VERSION, SkipReason, StatusParams,
+    CONFIG_PATH, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams, KindFilter, NAME,
+    PageSize, Request, Response, SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -111,11 +111,12 @@ commands:
                                   alert changes (stored, repeated,
                                   acknowledged, reopened) as they happen,
                                   until the agent stops or ctl is
-                                  interrupted; --since first sends every
-                                  change after a cursor ctl printed;
-                                  --json prints each alert line as received;
-                                  a gap or an end names the --since that
-                                  continues without one
+                                  interrupted; --since first sends the
+                                  latest state of each alert changed after
+                                  a cursor ctl printed; --json prints each
+                                  alert and lost line as received; a loss
+                                  or an end names the --since to resume
+                                  from (from before the first loss)
   alerts ack <alert id> [--json]
                                   acknowledge one alert as yourself (root
                                   only); acknowledging again keeps the first
@@ -452,15 +453,18 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
     }
 }
 
-/// The command that continues an alert stream from `cursor` without a
-/// gap.
-fn continue_with(cursor: &Cursor) -> String {
-    format!("alerts tail --since {}", shell_quoted(cursor.as_str()))
+/// How to resume an alert stream from `cursor`. The agent then sends the
+/// latest state of every alert changed after it, not each change in
+/// between, so the advice never promises more.
+fn resume_hint(cursor: &Cursor) -> String {
+    format!(
+        "to resume: alerts tail --since {} (sends the latest state of each alert changed since)",
+        shell_quoted(cursor.as_str())
+    )
 }
 
 /// `alerts tail`: `alerts.tail`, each alert change as it arrives. A
-/// failure after `subscribed` names the `--since` that continues the
-/// stream without a gap.
+/// failure after `subscribed` names the `--since` to resume from.
 fn alerts_tail(options: &Options, params: &AlertsTailParams, json: bool) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
     conn.set_timeout(Some(status_timeout()))?;
@@ -469,9 +473,9 @@ fn alerts_tail(options: &Options, params: &AlertsTailParams, json: bool) -> Resu
     alert_stream(&mut conn, params, json, &mut resume).map_err(|failure| match &resume {
         Some(cursor) if !failure.message.is_empty() => Failure {
             message: format!(
-                "{}\nantimalware-ctl: continue without a gap: {}",
+                "{}\nantimalware-ctl: {}",
                 failure.message,
-                continue_with(cursor)
+                resume_hint(cursor)
             ),
             ..failure
         },
@@ -480,9 +484,12 @@ fn alerts_tail(options: &Options, params: &AlertsTailParams, json: bool) -> Resu
 }
 
 /// Reads the stream of `alerts tail`. `resume` is `None` until
-/// `subscribed`, then the cursor after the last change printed: `since`
-/// when given (the agent sends every change after it), else the
-/// acknowledgement's cursor.
+/// `subscribed`, then the checkpoint: the cursor of the last alert line
+/// printed, else `since` when given (the agent replays the changes after
+/// it first), else the acknowledgement's cursor (the live boundary). The
+/// first `lost` freezes it: later lines are past the gap, so all advice
+/// from then on names the cursor from before the first loss. Cursors are
+/// opaque: kept, never compared.
 fn alert_stream(
     conn: &mut Conn,
     params: &AlertsTailParams,
@@ -490,6 +497,7 @@ fn alert_stream(
     resume: &mut Option<Cursor>,
 ) -> Result<u8, Failure> {
     let mut out = io::stdout().lock();
+    let mut gap = false;
     loop {
         let (raw, line) = match conn.next_item()? {
             Some((raw, Item::Message(line))) => (raw, line),
@@ -530,22 +538,32 @@ fn alert_stream(
                 };
                 bytes.push(b'\n');
                 write_out(&mut out, &bytes)?;
-                at.clone_from(&item.cursor);
+                if !gap {
+                    at.clone_from(&item.cursor);
+                }
             }
-            Response::Lost(lost) => eprintln!(
-                "antimalware-ctl: the agent dropped {} alert changes for this client (it read too \
-                 slowly); they stay stored: alerts list --since {}",
-                lost.count,
-                shell_quoted(at.as_str())
-            ),
+            Response::Lost(lost) => {
+                gap = true;
+                if json {
+                    let mut bytes = raw;
+                    bytes.push(b'\n');
+                    write_out(&mut out, &bytes)?;
+                }
+                eprintln!(
+                    "antimalware-ctl: the agent dropped {} alert changes for this client (it read \
+                     too slowly); only the latest state of each alert is stored: alerts list \
+                     --since {} (from before the first loss)",
+                    lost.count,
+                    shell_quoted(at.as_str())
+                );
+            }
             Response::End(end) => {
                 return match end.reason {
                     EndReason::Complete => Ok(EXIT_OK),
                     EndReason::Shutdown => {
                         eprintln!(
-                            "antimalware-ctl: the agent is shutting down; stream ended; continue \
-                             without a gap: {}",
-                            continue_with(at)
+                            "antimalware-ctl: the agent is shutting down; stream ended; {}",
+                            resume_hint(at)
                         );
                         Ok(EXIT_OK)
                     }

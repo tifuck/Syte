@@ -1757,8 +1757,20 @@ fn alerts_subscribed(cursor: &str) -> String {
     )
 }
 
+/// A case of `alerts tail`: label, arguments after `alerts tail`, the
+/// reply, exit code, stdout, text on stderr, text never on stderr.
+type TailCase<'a> = (
+    &'a str,
+    &'a [&'a str],
+    String,
+    i32,
+    String,
+    &'a [&'a str],
+    &'a [&'a str],
+);
+
 #[test]
-fn alerts_tail_prints_changes_and_names_where_to_continue() {
+fn alerts_tail_prints_changes_and_names_where_to_resume() {
     let a7 = alert_line(alert_item(7, Some(AlertState::default())));
     let a8 = alert_line(alert_item(8, Some(acked())));
     let line_7 = format!(
@@ -1773,20 +1785,90 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
     let sub = alerts_subscribed("c-5");
     let lost = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"2\"}}\n";
     let note = "{\"v\":1,\"id\":\"1\",\"type\":\"note\",\"body\":{}}\n";
-    let cases: [(&str, &[&str], String, i32, String, &[&str]); 11] = [
+    let lost_1 = "{\"v\":1,\"id\":\"1\",\"type\":\"lost\",\"body\":{\"count\":\"1\"}}\n";
+    let a9 = alert_line(alert_item(9, Some(AlertState::default())));
+    let shutdown = end_line("shutdown", None);
+    let resume_7 = "to resume: alerts tail --since 'c-7'";
+    let line_8 = line_7
+        .replace("/7 ", "/8 ")
+        .replace("open        ", "acknowledged");
+    let cases: [TailCase<'_>; 15] = [
+        // Two losses: the first fixes the checkpoint at alert 7 for every
+        // advice after it; --json prints the lost records in order.
         (
-            "json",
+            "losses-json",
             &["--json"],
-            format!("{sub}{a7}{lost}{a8}{}", end_line("shutdown", None)),
+            format!("{sub}{a7}{lost}{a8}{lost_1}{a9}{shutdown}"),
             0,
-            format!("{a7}{a8}"),
+            format!("{a7}{lost}{a8}{lost_1}{a9}"),
             &[
                 "dropped 2 alert changes for this client",
+                "dropped 1 alert changes for this client",
                 "alerts list --since 'c-7'",
-                "continue without a gap: alerts tail --since 'c-8'",
+                resume_7,
             ],
+            &["'c-8'", "'c-9'", "'c-5'"],
         ),
-        ("text", &[], format!("{sub}{a7}{END_COMPLETE}"), 0, line_7, &[]),
+        (
+            "losses-closed",
+            &["--json"],
+            format!("{sub}{a7}{lost}{a8}"),
+            5,
+            format!("{a7}{lost}{a8}"),
+            &["closed the stream without ending it", resume_7],
+            &["'c-8'", "'c-5'"],
+        ),
+        (
+            "losses-too-slow",
+            &[],
+            format!("{sub}{a7}{lost}{a8}{}", end_line("too_slow", None)),
+            7,
+            format!("{line_7}{line_8}"),
+            &["this client read too slowly", resume_7],
+            &["'c-8'", "'c-5'"],
+        ),
+        // A loss before the first replayed alert: --since stays the
+        // checkpoint, not a later alert and not the live boundary.
+        (
+            "loss-before-replay",
+            &["--json", "--since", "c-3"],
+            format!("{sub}{lost}{a7}{shutdown}"),
+            0,
+            format!("{lost}{a7}"),
+            &[
+                "alerts list --since 'c-3'",
+                "to resume: alerts tail --since 'c-3'",
+            ],
+            &["'c-7'", "'c-5'"],
+        ),
+        // Without --since the stream starts at the live boundary.
+        (
+            "loss-at-boundary",
+            &["--json"],
+            format!("{sub}{lost}{a7}{shutdown}"),
+            0,
+            format!("{lost}{a7}"),
+            &["to resume: alerts tail --since 'c-5'"],
+            &["'c-7'"],
+        ),
+        (
+            "no-loss",
+            &[],
+            format!("{sub}{a7}{a8}{shutdown}"),
+            0,
+            format!("{line_7}{line_8}"),
+            &["to resume: alerts tail --since 'c-8'"],
+            &["dropped"],
+        ),
+        (
+            "text",
+            &[],
+            format!("{sub}{a7}{END_COMPLETE}"),
+            0,
+            line_7.clone(),
+            &[],
+            &[],
+        ),
         // A line type newer than this ctl is skipped, also before
         // `subscribed`.
         (
@@ -1796,18 +1878,7 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             0,
             a7.clone(),
             &[],
-        ),
-        // Without a printed change, `--since` is where to continue.
-        (
-            "too-slow",
-            &["--since", "c-3"],
-            format!("{sub}{}", end_line("too_slow", None)),
-            7,
-            String::new(),
-            &[
-                "this client read too slowly",
-                "continue without a gap: alerts tail --since 'c-3'",
-            ],
+            &[],
         ),
         (
             "unended",
@@ -1817,8 +1888,9 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             String::new(),
             &[
                 "closed the stream without ending it",
-                "alerts tail --since 'c-5'",
+                "to resume: alerts tail --since 'c-5'",
             ],
+            &[],
         ),
         (
             "event-line",
@@ -1827,6 +1899,7 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             5,
             String::new(),
             &["unexpected `event` line", "alerts tail --since 'c-5'"],
+            &[],
         ),
         (
             "not-an-alert",
@@ -1835,6 +1908,7 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             5,
             String::new(),
             &["carries a file.create event", "alerts tail --since 'c-5'"],
+            &[],
         ),
         // The `events.tail` acknowledgement has no cursor.
         (
@@ -1844,6 +1918,7 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             5,
             String::new(),
             &["acknowledged the alert stream without a cursor"],
+            &["--since"],
         ),
         (
             "alert-first",
@@ -1852,6 +1927,7 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             5,
             String::new(),
             &["unexpected `alert` line"],
+            &["--since"],
         ),
         (
             "unavailable",
@@ -1860,6 +1936,7 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             1,
             String::new(),
             &["this agent cannot serve the request: alert store not wired"],
+            &["--since"],
         ),
         (
             "busy",
@@ -1868,9 +1945,10 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
             10,
             String::new(),
             &["the agent is busy, try again later: at a limit"],
+            &["--since"],
         ),
     ];
-    for (label, extra, reply, code, stdout, messages) in cases {
+    for (label, extra, reply, code, stdout, messages, absent) in cases {
         let args = [&["alerts", "tail"][..], extra].concat();
         let (status, out, err) = against_fake(&format!("tail-{label}"), &args, &reply);
         assert_eq!(status, Some(code), "{label}: {err}");
@@ -1881,8 +1959,8 @@ fn alerts_tail_prints_changes_and_names_where_to_continue() {
         for message in messages {
             assert!(err.contains(message), "{label}: {err}");
         }
-        if code != 0 && !messages.iter().any(|m| m.contains("--since")) {
-            assert!(!err.contains("continue without a gap"), "{label}: {err}");
+        for message in absent {
+            assert!(!err.contains(message), "{label}: {err}");
         }
     }
     // No `subscribed` in time: a timeout, with nothing to continue from.

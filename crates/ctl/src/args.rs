@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use antimalware_common::{
-    AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize, SOCKET_PATH,
+    AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize,
+    SOCKET_PATH,
 };
 
 /// What to do.
