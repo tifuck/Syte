@@ -299,6 +299,7 @@ fn status_reports_identity_and_counters() {
     assert_eq!(status.host_id, fx.status.host_id);
     assert_eq!(status.boot_id, fx.status.boot_id);
     assert!(status.sensors.items().is_empty());
+    assert!(status.rule_health.is_none());
     assert!(status.capabilities.items().is_empty());
     let names: Vec<&str> = status
         .pipeline
@@ -502,7 +503,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         &fx,
         request(1, "status", "{}").as_bytes(),
     );
-    let Response::Status(status) = read_line(&mut reader).response else {
+    let Response::Status(mut status) = read_line(&mut reader).response else {
         panic!("expected status");
     };
     assert!(!status.pipeline.is_truncated());
@@ -532,6 +533,19 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     ] {
         assert!(counters.iter().any(|c| c.name.as_str() == name), "{name}");
     }
+
+    // Round-trip the full daemon snapshot with synthetic rule counters.
+    let health = status.rule_health.get_or_insert_default();
+    health.homes_dropped = 1;
+    health.homes_unresolved = 2;
+    health.home_read_failures = 3;
+    health.evaluations_exhausted = u64::MAX;
+    let line = ResponseLine {
+        id: Some(RequestId::new(1)),
+        response: Response::Status(status),
+    };
+    let encoded = line.encode().unwrap();
+    assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
 }
 
 #[test]

@@ -790,8 +790,9 @@ impl SharedBody {
 /// Wire form: `{"agent_version":<Text>,"schema_version":1,
 /// "host_id":"<uuid>","boot_id":"<uuid>","uptime_ns":"<decimal>",
 /// "sensors":[<SensorStatus>,...],"pipeline":[<Counter>,...],
-/// "capabilities":[<Capability>,...]}`. Lists are always written; a missing
-/// list decodes as empty; unknown fields are ignored.
+/// "capabilities":[<Capability>,...],"rule_health":<RuleHealth>}`.
+/// `rule_health` is optional. Lists are always written; a missing list
+/// decodes as empty; unknown fields are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// The agent's version, for example `0.1.0`.
@@ -815,6 +816,28 @@ pub struct Status {
     /// Kernel capability probe results; names are the probe's (P1.4.3).
     #[serde(default)]
     pub capabilities: List<Capability, STATUS_CAPABILITIES_MAX>,
+    /// Rule counters outside the full pipeline list. Absent means the
+    /// agent does not report them, not that there were no failures. Boxed
+    /// to keep every other control response small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_health: Option<Box<RuleHealth>>,
+}
+
+/// Rule input and evaluation counters since startup, as decimal strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHealth {
+    /// Home input dropped at the limits in RULES.md 5.6.
+    #[serde(with = "wire::decimal_u64")]
+    pub homes_dropped: u64,
+    /// Homes that could not be resolved to a canonical path.
+    #[serde(with = "wire::decimal_u64")]
+    pub homes_unresolved: u64,
+    /// Failed reads of the home directory list.
+    #[serde(with = "wire::decimal_u64")]
+    pub home_read_failures: u64,
+    /// Evaluations that ran out of work budget, not queue drops.
+    #[serde(with = "wire::decimal_u64")]
+    pub evaluations_exhausted: u64,
 }
 
 /// One sensor's counters since the agent started (LINUX-SENSORS.md,
@@ -1447,6 +1470,7 @@ mod tests {
                     available: false,
                 },
             ]),
+            rule_health: None,
         }
     }
 
@@ -2627,7 +2651,7 @@ mod tests {
         };
         let invalid = |e: serde_json::Error| json_error(&e, LineError::InvalidBody);
         let known = match &*header.ty {
-            "status" => read_body::<Status>(text).map(|_| "status"),
+            "status" => read_body::<OldStatus>(text).map(|_| "status"),
             "error" => read_body::<OldErrorBody>(text).map(|_| "error"),
             "lost" => read_body::<Lost>(text).map(|_| "lost"),
             "end" => read_body::<End>(text).map(|_| "end"),
@@ -2661,6 +2685,59 @@ mod tests {
             NotFound => "not_found",
             /// -
             Internal => "internal",
+        }
+    }
+
+    /// The reader before `rule_health`, including the original list limits.
+    #[derive(Deserialize, Serialize)]
+    struct OldStatus {
+        agent_version: NameText,
+        schema_version: u32,
+        host_id: HostId,
+        boot_id: BootId,
+        #[serde(with = "wire::decimal_u64")]
+        uptime_ns: u64,
+        #[serde(default)]
+        sensors: List<SensorStatus, STATUS_SENSORS_MAX>,
+        #[serde(default)]
+        pipeline: List<Counter, 128>,
+        #[serde(default)]
+        capabilities: List<Capability, STATUS_CAPABILITIES_MAX>,
+    }
+
+    #[test]
+    fn rule_health_is_optional_and_old_readers_keep_the_original_status() {
+        let mut body = status();
+        assert_eq!(serde_json::from_str::<Status>(STATUS_JSON).unwrap(), body);
+        body.rule_health = Some(Box::new(RuleHealth {
+            homes_dropped: 1,
+            homes_unresolved: 2,
+            home_read_failures: 3,
+            evaluations_exhausted: u64::MAX,
+        }));
+        let line = ResponseLine {
+            id: Some(id(1)),
+            response: Response::Status(body),
+        };
+        let encoded = line.encode().unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains(concat!(
+            r#""rule_health":{"homes_dropped":"1","homes_unresolved":"2","#,
+            r#""home_read_failures":"3","evaluations_exhausted":"18446744073709551615"}"#
+        )));
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        let old: OldStatus = read_body(text).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), STATUS_JSON);
+
+        for bad in ["1", r#""-1""#, r#""18446744073709551616""#] {
+            let malformed = text.replace(
+                r#""homes_dropped":"1""#,
+                &format!(r#""homes_dropped":{bad}"#),
+            );
+            assert_eq!(
+                ResponseLine::decode(malformed.as_bytes()),
+                Err(LineError::InvalidBody)
+            );
         }
     }
 

@@ -165,6 +165,11 @@ content"; formats: PACKS.md, RULES.md).
   also raises the `agent:pack-refused` health alert (critical), skipped
   local entries `agent:local-rules-skipped` (P1.6.2); a failed process
   sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
+- The daemon omits `rule_health` until home input (P3.1.9) and live
+  evaluation (P1.6.4) supply the counts. The alert path has separate
+  one-second gates for dropped home input, home list read failures and
+  exhausted evaluations, independent of queue loss. Unresolved homes
+  count only; they have no alert.
 
 ### Home input for `~` (P3.1.10)
 

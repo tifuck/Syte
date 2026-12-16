@@ -270,6 +270,8 @@ impl StatusSource {
             sensors: List::from_items(snapshot.sensor_statuses()),
             pipeline: List::from_items(pipeline),
             capabilities: List::from_items(self.capabilities.iter().cloned()),
+            // No home or evaluation counters until P3.1.9 and P1.6.4.
+            rule_health: None,
         }
     }
 }
