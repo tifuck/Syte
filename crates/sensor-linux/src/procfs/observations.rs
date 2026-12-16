@@ -106,7 +106,13 @@ pub fn observe(
     keys: &[ProcessKey],
     cancelled: impl FnMut() -> bool,
 ) -> Option<Observations> {
-    observe_with(proc_root, keys, rustix::param::page_size() as u64, cancelled, || {})
+    observe_with(
+        proc_root,
+        keys,
+        rustix::param::page_size() as u64,
+        cancelled,
+        || {},
+    )
 }
 
 fn observe_with(
@@ -240,7 +246,9 @@ fn usage(stat: &[u8], page_size: u64) -> Option<(u64, u64)> {
 
 fn service(dir: &Path, gaps: &mut ObservationGaps) -> Option<String> {
     let bytes = gaps.bounded(&dir.join("cgroup"), OBSERVE_CGROUP_BYTES)?;
-    let path = parse_cgroup(&bytes).map_err(|_| gaps.malformed += 1).ok()??;
+    let path = parse_cgroup(&bytes)
+        .map_err(|_| gaps.malformed += 1)
+        .ok()??;
     let name = path
         .rsplit(|&b| b == b'/')
         .find(|n| n.ends_with(b".service"))?;
@@ -480,6 +488,23 @@ mod tests {
             assert!(result.is_none());
             assert_eq!(calls, stop);
         }
+    }
+
+    #[test]
+    fn cancellation_after_the_last_read_discards_the_sample() {
+        let (tree, dir) = fixture();
+        fs::remove_file(dir.join("stat")).unwrap();
+        // No process survives the first pass. Only the final check can
+        // observe cancellation after the last read, regardless of poll count.
+        let cancelled = std::cell::Cell::new(false);
+        let result = observe_with(
+            &tree.root,
+            &[KEY],
+            4096,
+            || cancelled.get(),
+            || cancelled.set(true),
+        );
+        assert!(result.is_none());
     }
 
     #[test]
