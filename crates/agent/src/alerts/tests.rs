@@ -254,7 +254,9 @@ fn rule_failures_are_gated_and_flushed_apart_from_queue_loss() {
     // Queue loss has its own gate and can still raise while all three wait.
     fx.flags.raise(AgentAlert::QueueLoss);
     let half = || (MonoTime::from_nanos(10 * SEC + SEC / 2), wall(10));
-    let retry = fx.path.poll_health(&fx.flags, half, |e| fx.stamper.stamp(e));
+    let retry = fx
+        .path
+        .poll_health(&fx.flags, half, |e| fx.stamper.stamp(e));
     assert_eq!(retry, Some(Duration::from_millis(500)));
     let alerts = fx.alerts();
     assert_eq!(alerts.len(), kinds.len() + 1);
