@@ -583,8 +583,8 @@ boundary; its crate docs have the details.
 The agent's rule loader (`crates/agent`, module `rules`) reads the
 packaged pack (`rules.packaged_dir`) and the local directory
 (`rules.local_dir`), verifies the pack with the engine (`verify_pack`,
-`decide`), builds one rule set with `load_rule_set` and publishes it
-together with the running configuration. The engine does no file I/O;
+`decide`), compiles one generation with `load_compiled_rules` (P3.1.9)
+and publishes it with the configuration. The engine does no file I/O;
 the formats and the failure policy are [PACKS.md](PACKS.md) (section 8,
 the loading sequence) and [RULES.md](RULES.md) (2.3, 11.3).
 
@@ -617,24 +617,25 @@ pack, any finding refuses the pack (PACKS.md 2.3); symlinks and other
 irregular entries also reach the verifier as entries that are not
 regular files (P015). In `rules.d` an entry with a finding is skipped and
 the rest loads (RULES.md 2.3, 11.3); hidden names and regular files
-without the `.rules.yaml` suffix are skipped silently. Every finding and
-every rule diagnostic is logged with its path, escaped, at most 100 lines
-per load.
+without the `.rules.yaml` suffix are skipped silently. Finding and rule
+diagnostic lines include escaped paths. The agent logs up to 100 per load
+and counts omitted lines, separate from the 100 findings per rule file.
 
-Sequence (PACKS.md 8): walk both directories; verify the pack; `decide`
-it against the running pack with `Request::Install`; `load_rule_set` with
-the pack's behavior files (`VerifiedPack::rule_files`) and the local
-files, from the bytes already read. The pack counts as refused when the
+Sequence (PACKS.md 8): take one bounded, canonical home snapshot for `~`
+(RULES.md 5.6); walk both directories; verify the pack; `decide` against
+the running pack with `Request::Install`. Compile the verified behavior
+files (`VerifiedPack::rule_files`) and local files from the captured bytes
+with the candidate `response.mode` and homes. The pack is refused when the
 walk has a finding, verification fails, `decide` refuses it, or a rule of
 the pack is invalid (`PackStatus::Failed`). The IOC (P3.3.7) and FIM
 (P3.4.1) loaders plug into the same step: they take their files from the
 same `VerifiedPack`, and the pack activates only if every kind loads.
 
-Start. A refused pack never stops the agent: it starts with the local
-rules only, no pack, an error line naming the reason and every finding,
-and `rules.last_pack_refused` 1 in `ctl status` (RULES.md 11.3: a packaged
-pack that fails at startup loads no pack rules). A missing packaged
-directory is a refused pack.
+Start. A refused pack (including a missing directory) leaves only local
+rules, an error line naming the reason and `rules.last_pack_refused` 1 in
+`ctl status`. A generation-wide compilation failure, including exhaustion
+of the 16 matcher build attempts (RULES.md 11.3), prevents startup or
+refuses a reload. It does not by itself count as a pack refusal.
 
 Reload (SIGHUP). The rule directories are read again from the reloaded
 configuration's `rules.*` keys, and the new set is published in the same
@@ -644,8 +645,11 @@ configuration and rule set stay, the reload counts as a failure
 (`config.reload_failures`), and the error line names the pack's reason.
 If no pack is active (it was already refused before), the reload goes on
 with the local rules only, as at start. Skipped local files never refuse
-a reload. Readers take the published set with `ConfigState::rules()`; a
-set taken stays whole.
+a reload. Even a mode-only reload recompiles. `ConfigState::rules()`
+returns an `Arc` holding the matchers, effective settings, home snapshot
+and pack record. Existing readers keep the old generation across a swap.
+A failed home read uses the last good published list or, without one,
+`/root` alone. A passwd change does not itself request a reload.
 
 Health signal: an error line for a refused pack, a warning per skipped
 local entry or file, and the counters `rules.loaded`,
@@ -752,8 +756,9 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   128 counters unchanged. It contains four counts since startup as decimal
   strings: `homes_dropped`, `homes_unresolved`, `home_read_failures` and
   `evaluations_exhausted`. Older clients ignore the object. Its absence
-  means unreported, not zero. The daemon omits it pending home input
-  (P3.1.9) and live evaluation (P1.6.4). Unlike pack and local rule alerts,
+  means unreported, not zero. The daemon counts every home lookup once,
+  even on refused reloads. `evaluations_exhausted` stays zero until live
+  evaluation (P1.6.4). Unlike pack and local rule alerts,
   dropped home input, read failures and exhausted evaluations each have
   their own one-second gate, separate from queue loss. Unresolved homes
   are counted without raising an alert.
@@ -851,11 +856,12 @@ least one line of the longest size (1 MiB).
   whose reloadable paths overlap the running value of a restart-only path
   changes nothing: one error line names the file, key and line (the text
   `--check-config` prints), and `ctl status` counts it
-  (`config.reload_failures`, `config.last_reload_failed`). Otherwise
-  every reloadable key takes the file's value at once, each change logged
+  (`config.reload_failures`, `config.last_reload_failed`). Once the rule
+  generation also passes ("Loading detection content"), every reloadable
+  key takes the file's value at once, each change logged
   with old and new value, and every restart-only key keeps its start-up
   value with a warning that names it. The running configuration is always
-  the last valid file's reloadable keys plus the start-up values of the
+  last accepted file's reloadable keys plus the start-up values of the
   others, held in one shared handle later consumers read. Values of secret
   keys are never logged. Sensors, the queue, the consumer and the control
   thread keep running; signals during a reload cause one more reload at

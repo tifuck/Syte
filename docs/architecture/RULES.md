@@ -2,8 +2,8 @@
 
 Status: specification v1 (P3.1.1). The engine parses rules (P3.1.2),
 resolves typed fields (P3.1.8) and evaluates single events with lineage
-(P3.1.3). Stateful evaluation (P3.1.4), publication of compiled generations
-(P3.1.9) and live consumption (P1.6.4) are pending.
+(P3.1.3). The agent publishes compiled generations (P3.1.9). Stateful
+evaluation (P3.1.4) and live consumption (P1.6.4) are pending.
 
 Decisions: ADR-0004 (our own YAML format, no embedded scripting), ADR-0006
 (audit by default, no automatic kill in the built-in pack). Context:
@@ -677,18 +677,18 @@ A glob matches the whole value, from the first byte to the last, on bytes.
   homes in file order and return them in byte order. Count each later
   entry outside that set, not aliases of retained homes.
 - A successful read can yield an empty set, even when every eligible home
-  was unresolved. That set replaces the previous one. A read failure
-  (including a non-regular file, final symlink, file over 4 MiB or byte
-  count differing from the initial size) uses no partial input. Keep the
-  last good set, even if empty. Only if no read has succeeded does a
-  failure fall back to the literal `/root` alone.
-- Expansion happens at compilation. The caller (P3.1.9, not yet wired)
-  must report failures, fallback, unresolved homes and drops as health
-  diagnostics. Filesystem calls can stall despite the size limits: load
-  off the event path and outside publication locks. When `/etc/passwd`
-  changes (sensitive FIM watchlist), recompile matchers that use `~` and
-  publish them atomically with their home snapshot. Events use the old
-  generation until the swap.
+  was unresolved. It replaces the previous list only on publication. A read
+  failure (including a non-regular file, final symlink, file over 4 MiB or
+  byte count differing from the initial size) uses no partial input. Keep
+  the last successfully read and published list, even if empty. Without
+  one, a failure falls back to the literal `/root` alone.
+- Expansion happens at compilation. Startup and SIGHUP reload each take
+  one snapshot per candidate, outside publication locks and off the event
+  path because filesystem calls can stall. The agent logs which fallback
+  it uses and counts drops, unresolved entries and read failures in
+  `rule_health`, even for a refused candidate. A change to `/etc/passwd`
+  alone does not trigger a rebuild. A future FIM watcher should request a
+  reload so matchers and homes still change together.
 - Expanded patterns count toward the compiled-set limits (section 10), not
   toward the per-rule pattern limits.
 - Accounts from other name services (LDAP, sssd, systemd-homed) are not in
@@ -1370,7 +1370,11 @@ Each finding carries the file path, line and column, the rule id when
 known, the key path (for example `sequence.steps[1].match.process.exe_id`),
 a code from 11.2 and a message. The parser keeps going after an error to
 report up to 100 findings per file, but any error makes the document
-invalid. Messages never echo more than 64 bytes of the offending value.
+invalid. If warnings fill the cap, the first error displaces the last
+warning, including when a later document or load check rejects the file.
+The agent separately logs at most 100 finding lines per load and counts
+omitted lines. Messages never echo more than 64 bytes of the offending
+value.
 
 ### 11.2 Codes
 
@@ -1445,12 +1449,20 @@ Warnings (the document still loads):
   (R014, R036). Overrides are then checked against the rules that load
   (R033); the files that fail are skipped together and the rest is checked
   again without them. A skipped file holds no id, override or total.
-- Reload (SIGHUP, `ctl`): the new rule set is compiled completely before
-  it replaces the running one. If the new pack fails, the running set
-  stays. `ctl config check` (P1.4.6) runs the same validation without
-  loading. The agent refuses the whole reload then, configuration
-  included; skipped local files do not refuse it (OVERVIEW.md, "Loading
-  detection content").
+- `load_compiled_rules` checks expansion limits and rejects unsupported
+  forms (sequence and threshold, R012) even when off. Healthy input needs
+  one shared matcher build. A failed build is isolated by testing prefixes
+  of enabled contributions, keeping disables in effect. An override that
+  enables an otherwise off rule owns its activation. Skip the responsible
+  local file or reject the pack and reconsider locals without it. All
+  builds, including probes and retries, share 16 attempts. Exhaustion
+  rejects the entire candidate, not the pack by default.
+- Reload (SIGHUP): publish the complete generation and configuration
+  together. A refused pack blocks the reload if a pack is active. With
+  no active pack, startup or reload can publish a local-only generation.
+  Skipped local files do not block publication. A generation-wide failure
+  prevents startup or leaves the running configuration and generation
+  unchanged (OVERVIEW.md, "Loading detection content").
 
 ### 11.4 Format versions
 

@@ -286,12 +286,17 @@ impl Diagnostics {
         key_path: &str,
         message: String,
     ) {
-        if code.level() == Level::Error {
+        let is_error = code.level() == Level::Error;
+        if is_error {
             self.errors += 1;
         }
         if self.list.len() >= FINDINGS_PER_FILE_MAX {
             self.dropped += 1;
-            return;
+            if !is_error || self.errors > 1 {
+                return;
+            }
+            // Displace only the last warning to keep the first rejection reason.
+            self.list.pop();
         }
         self.list.push(Diagnostic {
             code,

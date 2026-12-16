@@ -54,7 +54,7 @@ The pack root holds the manifest and one directory per content kind.
 
 | Kind | Directory | Files | Path form | Format | Parser |
 |---|---|---|---|---|---|
-| `behavior` | `behavior/` | behavior rules | `behavior/<tactic-dir>/<ID>.yaml` | RULES.md | `load_rule_set` |
+| `behavior` | `behavior/` | behavior rules | `behavior/<tactic-dir>/<ID>.yaml` | RULES.md | `load_compiled_rules` |
 | `ioc` | `ioc/` | IOC lists | `ioc/<id>.ioc.txt` | IOC-LISTS.md | `IocSetBuilder` |
 | `fim` | `fim/` | FIM watchlists | `fim/<id>.yaml` | FIM-WATCHLISTS.md | P3.4.1 |
 | `yara` | `yara/` | YARA rules | `yara/<name>.yar` | YARA-X rule syntax | P3.3.2 |
@@ -398,8 +398,9 @@ reload behavior: [OVERVIEW.md](OVERVIEW.md), "Loading detection content".
 4. `decide` (6.2, 6.3).
 5. Parse every kind from the verified pack's bytes, without reading the
    files again: the behavior files as `RuleFile`s of the pack source
-   (paths relative to `behavior/`) into `load_rule_set` with the local
-   files; the IOC files (paths relative to `ioc/`) into `IocSetBuilder`;
+   (paths relative to `behavior/`) into `load_compiled_rules` with the
+   local files, candidate mode and home snapshot; the IOC files (paths
+   relative to `ioc/`) into `IocSetBuilder`;
    the watchlists (relative to `fim/`) into the P3.4.1 loader. Each format
    keeps its own all-or-nothing policy for its pack files.
 6. The pack becomes active only if every kind loaded

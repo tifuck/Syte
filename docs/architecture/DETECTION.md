@@ -93,8 +93,9 @@ validation errors.
 The engine can compile single-event rules with lineage (P3.1.3). It indexes
 by event kind and shares matchers by field. After process-tree observation,
 `CompiledRules::rule_matches` returns all matches with shared evidence or
-`WorkExhausted` for the entire event (RULES.md 12.1). The daemon does not
-publish compiled generations (P3.1.9) or run this consumer (P1.6.4) yet.
+`WorkExhausted` for the entire event (RULES.md 12.1). The daemon publishes
+compiled generations at startup and on SIGHUP (P3.1.9). Running this
+consumer on live events is pending (P1.6.4).
 
 The format uses YAML, one rule per document, one rule per file in a pack.
 Rules name their event kinds explicitly. `process.*` is the acting process

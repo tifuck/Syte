@@ -676,13 +676,32 @@ fn globs(count: usize) -> String {
     format!("match:\n  process.exe: {{glob: [{patterns}]}}\n")
 }
 
-#[test]
-fn saturated_parse_warnings_leave_room_for_the_compiler_rejection() {
+fn saturated_warnings() -> String {
     let fields = "    - file.path: /x\n".repeat(50);
     let warn = format!(
         "{HEAD}event: [process.exec, file.create]\nstatus: disabled\nmatch:\n  any:\n{fields}"
     );
-    let warnings = format!("{warn}---\n{}", warn.replace("LOCAL-T", "LOCAL-W"));
+    format!("{warn}---\n{}", warn.replace("LOCAL-T", "LOCAL-W"))
+}
+
+#[test]
+fn saturated_warnings_keep_the_first_parser_error() {
+    let warnings = saturated_warnings();
+    let parsed = local(&format!(
+        "{warnings}---\nformat: 2\nid: LOCAL-X\n---\nformat: 1\n"
+    ));
+    assert!(parsed.has_errors());
+    assert_eq!(parsed.dropped_findings(), 2);
+    let (error, kept) = parsed.diagnostics().split_last().unwrap();
+    assert_eq!(error.code(), Code::R008);
+    assert_eq!(error.key_path(), "format");
+    assert_eq!(kept.len(), FINDINGS_PER_FILE_MAX - 1);
+    assert!(kept.iter().all(|d| d.code() == Code::W002));
+}
+
+#[test]
+fn saturated_parse_warnings_leave_room_for_the_compiler_rejection() {
+    let warnings = saturated_warnings();
     assert_eq!(local(&warnings).diagnostics().len(), FINDINGS_PER_FILE_MAX);
     let line = u32::try_from(warnings.lines().count() + 1).unwrap();
     let preflight = format!(

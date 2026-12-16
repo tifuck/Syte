@@ -704,6 +704,18 @@ fn unsupported_rules_are_isolated_and_pack_fallback_keeps_source_diagnostics() {
             .iter()
             .any(|d| d.path() == "execution/LNX-EXEC-0001.yaml" && d.code() == Code::R012)
     );
+
+    // Without an active pack, reload still publishes the local generation.
+    let state = ConfigState::new(dirs.config.clone(), Origin::File, fallback);
+    let held = state.rules();
+    let next = fixture_config(dirs.tmp.path(), "protect");
+    assert!(matches!(publish(&state, next), Outcome::Reloaded { .. }));
+    let active = state.rules();
+    assert_eq!(state.pack_refusals(), 2);
+    assert_eq!(state.rule_health().home_read_failures, 2);
+    assert_eq!(counter(&active, "rules.local_skipped"), Some(1));
+    assert_eq!(matches(&active, "/root"), [("LOCAL-A", Mode::Protect)]);
+    assert_eq!(matches(&held, "/root"), [("LOCAL-A", Mode::Audit)]);
 }
 
 #[test]
