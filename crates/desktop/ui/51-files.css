@@ -1,0 +1,2 @@
+.obs-files .obs-tag { background: transparent; border: 1px solid var(--line); }
+.obs-files .obs-detail h2, .obs-files .obs-detail dd { white-space: pre-wrap; }

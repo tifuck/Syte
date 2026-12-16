@@ -1,0 +1,294 @@
+// Network and Files are two projections of the same bounded local sample.
+const observationScreen = (() => {
+  'use strict';
+  const { el, button, icon, items, text, announce } = Desktop;
+  const causes = {
+    missing: 'Missing', denied: 'Access denied', failed: 'Read failed', stale: 'Changed or ambiguous',
+    limited: 'Limit reached', malformed: 'Malformed', unmatched: 'Unmatched', other_namespace: 'Other namespace'
+  };
+
+  function check(ok) {
+    if (!ok) throw Object.assign(new Error('The agent returned an invalid observation sample.'), { title: 'Invalid response' });
+  }
+
+  function list(value, limit) {
+    check(Array.isArray(value) || (Array.isArray(value?.items) && value.truncated === true));
+    check(items(value).length <= limit);
+    return items(value);
+  }
+
+  const decimal = value => typeof value === 'string' && /^\d{1,20}$/.test(value);
+
+  function key(k) {
+    check(Number.isSafeInteger(k?.pid) && k.pid >= 0 && k.pid <= 4294967295 && decimal(k.start_ns));
+    return `${k.pid}@${k.start_ns}`;
+  }
+
+  function gaps(counters) {
+    const labels = [];
+    for (const [name, label] of Object.entries(causes)) {
+      const count = counters?.[name];
+      check(Number.isSafeInteger(count) && count >= 0);
+      if (count) labels.push(`${label}: ${count}`);
+    }
+    return labels.join(' · ');
+  }
+
+  function coverage(page, sample, screen, processes, rows) {
+    const processGaps = gaps(sample.gaps);
+    const socketGaps = gaps(sample.socket_gaps);
+    const notes = [];
+    if (sample.processes.truncated) notes.push('Process list truncated');
+    if (sample.sockets.truncated) notes.push('Socket list truncated');
+    const missing = processes.filter(p => !p.executable).length;
+    if (missing) notes.push(`Without executable metadata: ${missing}`);
+    if (processes.some(p => p.executable?.path?.truncated || p.executable?.id?.truncated)) notes.push('File text truncated');
+    if (rows.some(row => !row.process)) notes.push('Some holders lack process details');
+    const partial = Boolean(sample.incomplete || processGaps || socketGaps || notes.length);
+    const state = [sample.stale && 'Stale', partial && 'Partial'].filter(Boolean).join(' · ');
+    const info = el('details', 'obs-coverage');
+    const heading = el('summary', state ? 'obs-warning' : '');
+    heading.append(icon('right', 14), state ? `${state} sample` : 'Sample details',
+      el('span', 'muted', `${processes.length} processes`));
+    info.append(heading, el('p', '', screen.scope), el('p', 'mono', `Observed (ns): ${sample.observed_ns}`));
+    if (notes.length) info.append(el('p', '', notes.join(' · ')));
+    if (processGaps) info.append(el('p', '', `Process gaps — ${processGaps}`));
+    if (socketGaps) info.append(el('p', '', `Socket gaps — ${socketGaps}`));
+    if (processGaps || socketGaps) info.append(el('p', '', 'Counts are gaps, not missing rows. Unmatched sockets may include non-IP sockets.'));
+    info.append(el('p', '', 'Reads are not simultaneous. A process can change or reuse a PID within one clock tick.'));
+    page.append(info);
+    return state;
+  }
+
+  function inspect(panel, row, screen, stale, back) {
+    const head = el('header');
+    const heading = el('h2', 'mono', row.title);
+    heading.tabIndex = -1;
+    const label = el('div', 'obs-caption', stale ? 'Stale sample' : screen.detail);
+    label.prepend(icon(screen.route));
+    head.append(label, heading);
+    function facts(pairs) {
+      const dl = el('dl');
+      for (const [name, value] of pairs) dl.append(el('dt', '', name), el('dd', 'mono', value));
+      return dl;
+    }
+    const process = row.process;
+    const owner = el('section');
+    owner.append(el('h3', '', `Process ${row.key.pid}`));
+    const identity = [['Start (ns)', row.key.start_ns]];
+    if (process) identity.push(['Service', row.service || 'Not reported'],
+      ['CPU ticks', process.cpu_ticks], ['RSS (bytes)', process.rss_bytes]);
+    owner.append(facts(identity));
+    if (!process) owner.append(el('p', 'muted', 'No process details for this exact start time.'));
+    const actions = el('footer');
+    if (!stale) {
+      const open = button('View process', () => Desktop.go('processes', { ...row.key }), 'shell-link');
+      open.prepend(icon('processes'));
+      actions.append(open);
+    } else owner.append(el('p', 'obs-warning', 'Refresh before comparing this stale sample with Processes.'));
+    actions.append(button('Back to list', back));
+    panel.replaceChildren(head, facts(row.fields), el('p', 'muted', screen.note), owner, actions);
+    panel.scrollTop = 0;
+    return heading;
+  }
+
+  function browse(page, detail, screen, rows, filters, stale, state) {
+    const bar = el('div', 'obs-bar');
+    const search = el('input');
+    search.type = 'search';
+    search.placeholder = screen.search;
+    search.setAttribute('aria-label', screen.search);
+    search.maxLength = 160;
+    search.value = filters.query;
+    const sort = el('select');
+    sort.setAttribute('aria-label', 'Sort records by');
+    const orders = { ...screen.orders, PID: (a, b) => a.key.pid - b.key.pid };
+    for (const name of Object.keys(orders)) sort.append(new Option(`Sort: ${name}`, name));
+    sort.value = filters.order;
+    const group = button('Group by service', () => { filters.group = !filters.group; draw(); });
+    bar.append(search, sort, group);
+    const chips = el('div', 'obs-chips');
+    const tests = { All: () => true, ...screen.tests };
+    for (const name of Object.keys(tests)) chips.append(button(name, () => { filters.test = name; draw(); }));
+    const count = el('span', 'muted');
+    chips.append(count);
+    const list = el('div', 'obs-list');
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', `${screen.title}. Use Up and Down to browse, Enter for details, Escape to return.`);
+    const cells = new Map();
+    let selected, current;
+    page.append(bar, chips, list);
+
+    function select(row, open) {
+      const cell = cells.get(row);
+      if (selected) {
+        selected.tabIndex = -1;
+        selected.setAttribute('aria-pressed', 'false');
+      }
+      current = row;
+      selected = cell;
+      cell.tabIndex = 0;
+      cell.setAttribute('aria-pressed', 'true');
+      const heading = inspect(detail, row, screen, stale, () => cell.focus());
+      if (open) heading.focus();
+    }
+    detail.addEventListener('keydown', e => { if (e.key === 'Escape') selected?.focus(); });
+    list.addEventListener('keydown', e => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const records = [...cells.keys()];
+      const i = [...cells.values()].indexOf(e.target);
+      const index = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: records.length - 1 }[e.key];
+      if (index === undefined || i < 0) return;
+      e.preventDefault();
+      if (records[index]) {
+        select(records[index], false);
+        selected.focus();
+      }
+    });
+
+    function draw() {
+      const query = filters.query.trim().toLowerCase();
+      const hits = rows.filter(r => tests[filters.test](r) && r.search.includes(query));
+      hits.sort((a, b) => (filters.group && a.service.localeCompare(b.service)) || orders[filters.order](a, b));
+      group.setAttribute('aria-pressed', String(filters.group));
+      for (const chip of chips.querySelectorAll('button')) chip.setAttribute('aria-pressed', String(chip.textContent === filters.test));
+      count.textContent = `${hits.length} of ${rows.length}`;
+      announce(`${state} ${screen.title}: ${count.textContent}`);
+      list.replaceChildren();
+      list.scrollTop = 0;
+      cells.clear();
+      selected = null;
+      detail.hidden = !hits.length;
+      if (!hits.length) {
+        detail.replaceChildren();
+        list.append(el('p', 'muted', 'No matches in this sample.'), button('Clear filters', () => {
+          filters.query = search.value = '';
+          filters.test = 'All';
+          draw();
+          search.focus();
+        }));
+        return;
+      }
+      let service;
+      for (const row of hits) {
+        if (filters.group && service !== row.service) {
+          service = row.service;
+          list.append(el('h3', 'obs-group mono', service || 'No service reported'));
+        }
+        const cell = button('', () => select(row, true), 'obs-record');
+        const main = el('span', 'obs-main');
+        main.append(el('strong', 'mono', row.title), el('small', 'mono', row.subtitle));
+        const owner = el('span', 'obs-owner');
+        owner.append(el('span', 'mono', `PID ${row.key.pid}`), el('small', 'mono', row.service || 'Not reported'));
+        cell.append(el('span', 'obs-tag mono', row.tag), main, owner, icon('right', 14));
+        cell.tabIndex = -1;
+        cell.setAttribute('aria-pressed', 'false');
+        list.append(cell);
+        cells.set(row, cell);
+      }
+      select(cells.has(current) ? current : hits[0], false);
+      const bounds = list.getBoundingClientRect();
+      const row = selected.getBoundingClientRect();
+      if (row.bottom > bounds.bottom) list.scrollTop = row.top - bounds.top;
+    }
+    search.addEventListener('input', () => { filters.query = search.value; draw(); });
+    sort.addEventListener('change', () => { filters.order = sort.value; draw(); });
+    draw();
+  }
+
+  return screen => {
+    const filters = { query: '', test: 'All', order: Object.keys(screen.orders)[0], group: false };
+    Desktop.register(screen.route, async (root, ctx) => {
+      const frame = el('div', `obs-view obs-${screen.route}`);
+      const page = el('section', 'panel obs-page');
+      const title = el('header');
+      title.append(el('h2', '', screen.title), el('p', 'muted', screen.source));
+      const loading = el('p', 'muted', 'Reading the local sample…');
+      page.append(title, loading);
+      frame.append(page);
+      root.append(frame);
+      if (typeof Desktop.observations !== 'function') {
+        loading.textContent = 'Observations unavailable. This desktop version cannot read local samples.';
+        announce(loading.textContent);
+        return;
+      }
+      const sample = await Desktop.observations();
+      if (ctx.signal.aborted) return;
+      check(typeof sample?.boot_id === 'string' && decimal(sample.observed_ns) &&
+        typeof sample.stale === 'boolean' && typeof sample.incomplete === 'boolean');
+      loading.remove();
+      if (sample.boot_id !== ctx.status.boot_id) {
+        Desktop.markStale?.();
+        page.append(el('p', 'obs-warning', 'Boot changed. Refresh before comparing observations.'), button('Refresh', Desktop.refresh));
+        announce('Boot changed. Sample unavailable.');
+        return;
+      }
+      const processes = list(sample.processes, 128);
+      const sockets = list(sample.sockets, 1024);
+      for (const p of processes) {
+        check(decimal(p?.cpu_ticks) && decimal(p.rss_bytes));
+        const file = p.executable;
+        check(file === null || (Number.isSafeInteger(file?.mode) && file.mode >= 0 && file.mode <= 4294967295 &&
+          decimal(file.size_bytes) && typeof file.mtime_secs === 'string' && /^-?\d{1,19}$/.test(file.mtime_secs)));
+      }
+      const port = value => Number.isInteger(value) && value >= 0 && value <= 65535;
+      for (const s of sockets) {
+        check(['tcp', 'udp'].includes(s?.protocol) && typeof s.listening === 'boolean' &&
+          typeof s.local_ip === 'string' && port(s.local_port) &&
+          (s.remote_ip === null ? s.remote_port === null : typeof s.remote_ip === 'string' && port(s.remote_port)));
+      }
+      const owners = new Map(processes.map(p => [key(p.key), p]));
+      check(owners.size === processes.length);
+      const rows = screen.rows(processes, sockets, owner => owners.get(key(owner)));
+      for (const row of rows) {
+        row.service = row.process?.service ? text(row.process.service) : '';
+        row.search = [key(row.key), row.service, row.tag, row.title, row.subtitle, ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
+      }
+      const state = coverage(page, sample, screen, processes, rows);
+      if (!rows.length) {
+        const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
+        page.append(el('p', 'muted', message), button('Refresh', Desktop.refresh));
+        announce(`${state} ${screen.title}. ${message}`);
+        return;
+      }
+      const detail = el('aside', 'panel obs-detail');
+      detail.setAttribute('aria-label', screen.detail);
+      frame.append(detail);
+      browse(page, detail, screen, rows, filters, sample.stale, state);
+    });
+  };
+})();
+
+(() => {
+  'use strict';
+  const endpoint = (ip, port) => ip.includes(':') ? `[${Desktop.text(ip)}]:${port}` : `${Desktop.text(ip)}:${port}`;
+  observationScreen({
+    route: 'network', title: 'Socket holders', detail: 'Local endpoint',
+    source: 'Local TCP and UDP sample · Agent network namespace',
+    scope: 'Each row starts with a local address and port. One record per sampled socket holder. A shared socket can appear more than once.',
+    note: 'A peer does not indicate traffic direction or activity. Only TCP listeners are marked as listening.',
+    empty: 'No socket holders in this sample. Short-lived sockets and other namespaces may not appear.',
+    search: 'Address, port, PID, service or path',
+    orders: {
+      'Local port': (a, b) => a.socket.local_port - b.socket.local_port,
+      'Peer port': (a, b) => (a.socket.remote_port ?? 65536) - (b.socket.remote_port ?? 65536)
+    },
+    tests: {
+      TCP: r => r.tag === 'TCP', UDP: r => r.tag === 'UDP',
+      'TCP listeners': r => r.tag === 'TCP' && r.socket.listening,
+      'With peer': r => r.socket.remote_ip !== null
+    },
+    rows: (_, sockets, owner) => sockets.map(socket => {
+      const process = owner(socket.owner);
+      const local = endpoint(socket.local_ip, socket.local_port);
+      const peer = socket.remote_ip === null ? 'None reported' : endpoint(socket.remote_ip, socket.remote_port);
+      const tag = socket.protocol.toUpperCase();
+      const status = tag === 'TCP' && socket.listening ? 'Listening' : socket.remote_ip === null ? 'No peer' : 'Peer listed';
+      return {
+        socket, process, tag, key: socket.owner, title: local,
+        subtitle: socket.remote_ip === null ? status : `Peer ${peer}`,
+        fields: [['Protocol', tag], ['State', status], ['Peer', peer], ['Executable', Desktop.text(process?.executable?.path)]]
+      };
+    })
+  });
+})();
