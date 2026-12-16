@@ -11,6 +11,7 @@
   let filter = 'All';
   let currentId;
   let currentTab = 0;
+  let currentRaw;
 
   const titleCase = s => s.charAt(0).toUpperCase() + s.slice(1);
   const tone = severity => ['high', 'critical'].includes(severity) ? 'hot' : severity === 'medium' ? 'warm' : '';
@@ -255,10 +256,10 @@
     return section;
   }
 
-  function timeline({ alert, events }, compact) {
+  function timeline(alert, cited, compact) {
     const evt = alert.body.alert;
     const ev = evt.payload.evidence;
-    const cited = items(ev.events).slice(0, 32);
+    const headerDate = wall(ev.last_seen ?? evt.ts_wall).slice(0, 10);
     const section = card('Timeline', 'UTC · evidence order');
     const severity = tone(alert.severity);
     if (severity) section.classList.add(severity);
@@ -267,7 +268,7 @@
       const item = el('li', highlighted ? 'alert-match' : '');
       const date = wall(ns);
       const stamp = el('time', 'mono', date === 'Unavailable' ? 'No time' : date.slice(11));
-      if (date !== 'Unavailable' && (!compact || date.slice(0, 10) !== wall(evt.ts_wall).slice(0, 10))) {
+      if (date !== 'Unavailable' && (!compact || date.slice(0, 10) !== headerDate)) {
         stamp.prepend(el('small', '', date.slice(0, 10)));
       }
       const content = el('div', '', label);
@@ -276,9 +277,7 @@
       list.append(item);
     }
     const visible = compact ? cited.slice(0, 4) : cited;
-    for (const ref of visible) {
-      const event = events.find(({ body }) => body.boot_id === ref?.boot_id && body.event_id === ref?.event_id &&
-        body.host_id === evt.host_id)?.body;
+    for (const { ref, event } of visible) {
       if (!event) {
         add(null, 'Cited event unavailable', `${text(ref?.boot_id)}/${text(ref?.event_id)}`);
         continue;
@@ -333,23 +332,46 @@
     return section;
   }
 
-  function raw({ alert, events }) {
+  function raw(evt, cited) {
     const section = card('Raw event', 'Formatted JSON');
-    const records = [alert.body.alert, ...events.map(line => line.body)];
+    const records = new Map();
     const picker = el('select');
     picker.setAttribute('aria-label', 'Event to inspect');
-    for (const record of records) picker.append(el('option', '', `${text(record.kind)} · #${text(record.event_id)}`));
+    for (const record of [evt, ...cited.map(c => c.event)]) {
+      if (!record) continue;
+      const key = JSON.stringify([record.host_id, record.boot_id, record.event_id]);
+      if (records.has(key)) continue;
+      records.set(key, record);
+      const boot = record.boot_id === evt.boot_id ? '' : ` · ${text(record.boot_id)}`;
+      const option = el('option', '', `${text(record.kind)} · #${text(record.event_id)}${boot}`);
+      option.value = key;
+      picker.append(option);
+    }
+    const missing = warning('The selected event is no longer available. Choose another event.');
+    missing.setAttribute('role', 'status');
     const output = el('pre', 'mono');
     output.tabIndex = 0;
     function update() {
+      const record = records.get(picker.value);
+      missing.hidden = Boolean(record);
+      output.hidden = !record;
+      if (!record) return;
+      currentRaw = picker.value;
       // Escape directional overrides even in JSON, keeping the original value recoverable.
-      output.textContent = JSON.stringify(records[picker.selectedIndex], null, 2).replace(
+      output.textContent = JSON.stringify(record, null, 2).replace(
         /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
         ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
     }
+    if (currentRaw && !records.has(currentRaw)) {
+      const removed = el('option', '', 'Event unavailable');
+      removed.value = currentRaw;
+      removed.disabled = true;
+      picker.prepend(removed);
+    }
+    if (currentRaw) picker.value = currentRaw;
     picker.addEventListener('change', update);
     update();
-    section.append(picker, output);
+    section.append(picker, missing, output);
     return section;
   }
 
@@ -357,6 +379,13 @@
     const evt = data.alert.body.alert;
     const ev = evt.payload.evidence;
     const nodes = evidenceNodes(evt);
+    const cited = items(ev.events).slice(0, 32).map(ref => {
+      const ids = [evt.host_id, ref?.boot_id, ref?.event_id];
+      if (!ids.every(id => typeof id === 'string' && id.length)) return { ref };
+      const event = data.events.find(({ body }) => body.host_id === evt.host_id &&
+        body.boot_id === ref.boot_id && body.event_id === ref.event_id)?.body;
+      return { ref, event };
+    });
     const cut = [['processes', ev.processes, 16], ['files', ev.files, 16], ['connections', ev.connections, 16],
       ['events', ev.events, 32], ['techniques', evt.payload.attack, 16], ['match fields', ev.dedupe?.object, 4]]
       .filter(([, list, limit]) => list?.truncated || items(list).length > limit).map(([name]) => name);
@@ -377,7 +406,7 @@
       panel.setAttribute('aria-labelledby', strip.children[index].id);
       if (index === 0) {
         const pair = el('div', 'alert-pair');
-        pair.append(timeline(data, true), explanation(evt));
+        pair.append(timeline(data.alert, cited, true), explanation(evt));
         panel.replaceChildren(graph(nodes, data.alert.severity), pair);
         const subject = panel.querySelector('.alert-node.subject');
         if (subject) {
@@ -386,8 +415,8 @@
           view.scrollTop = subject.offsetTop + subject.offsetHeight / 2 - view.clientHeight / 2;
         }
       } else if (index === 1) panel.replaceChildren(tree(nodes));
-      else if (index === 2) panel.replaceChildren(timeline(data, false));
-      else panel.replaceChildren(raw(data));
+      else if (index === 2) panel.replaceChildren(timeline(data.alert, cited, false));
+      else panel.replaceChildren(raw(evt, cited));
     }
     tabs.forEach((label, i) => {
       const tab = button(label, () => select(i));
@@ -409,7 +438,10 @@
       rows = ctx.alerts;
     }
     const id = ctx.selected ?? rows.find(a => a.id === currentId)?.id ?? rows[0]?.id;
-    if (id !== currentId) currentTab = 0;
+    if (id !== currentId) {
+      currentTab = 0;
+      currentRaw = undefined;
+    }
     currentId = id;
     const page = el('div', ctx.selected ? 'alert-page selected' : 'alert-page');
     root.append(page);
