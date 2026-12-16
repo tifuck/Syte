@@ -1,6 +1,6 @@
 #pack-manifest 1
 #pack: default
-#version: 2
+#version: 3
 #min_agent: 0.0.0
 #created: 2026-12-16
 #format_behavior: 1
@@ -9,6 +9,6 @@
 # Format: docs/architecture/PACKS.md. Inventory: SHA-256, size in bytes,
 # path, sorted by path. Regenerate it as rules/README.md says, and raise
 # #version with every change to it.
-2c43499dde145c16665e12cb01727c62af5565d736f4b0d37a2bf98bae7542be 917 behavior/execution/LNX-EXEC-0004.yaml
+e10ad10251edb7f39995f8bad37c202e5528477664e59dc603f3e1aebe3c5468 908 behavior/execution/LNX-EXEC-0004.yaml
 76546d6f041a00572b27fb094e3c7d0ba167aab0aef3649cbf6d863f83e4f319 12320 fim/sensitive.yaml
 a6aba9daec8791c58230f0738a52c7a501c856dab85a7d92f6150ea28a007aaa 2445 fim/system.yaml

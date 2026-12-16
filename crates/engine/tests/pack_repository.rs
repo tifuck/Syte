@@ -85,7 +85,7 @@ fn repository_rules() -> RuleSet {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 2);
+    assert_eq!(verified.manifest().version(), 3);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
     let fim: Vec<&str> = verified
         .files_of(ContentKind::Fim)
