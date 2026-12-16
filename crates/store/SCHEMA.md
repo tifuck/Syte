@@ -195,6 +195,16 @@ alert retention.
   actions taken for one alert, for `ctl alerts show` (P5.1.1): the
   history newest first by `seq` and the reopened state (P5.1.7).
 
+`list_action_audit` (P10.1.6) seeks the `seq` primary key at or below the
+last eligible position (`before - 1` for a positive cursor), descending,
+with `LIMIT` capped at 64. It needs no offset, join or new index. Labels
+are restricted to known names. Only allowlist targets are read, capped at
+128 KiB before JSON decoding, to recover the entry id and scope without
+looking up a possibly deleted entry. Duplicate top-level target keys are
+rejected, including escaped spellings. The query omits `actor_rule`,
+`actor_user` and `detail` entirely. The response label spelling must be
+checked against the writer when P4.1.3 lands.
+
 ## `fim_baseline`
 
 The accepted state of each watched path (DETECTION.md, file integrity

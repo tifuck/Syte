@@ -1,0 +1,677 @@
+//! Socket pairs and fake delivery. Only the timeout test starts a child,
+//! a stand-in for a hung notifier. No session bus, agent or desktop.
+
+use std::io::{BufRead, BufReader};
+use std::net::Shutdown;
+use std::num::NonZeroU32;
+use std::os::unix::fs::DirBuilderExt;
+
+use antimalware_common::{
+    Acknowledged, Alert, AlertState, BootId, Category, Confidence, End, ErrorBody, Event, EventId,
+    EventPayload, Evidence, HostId, List, Lost, MessageText, MonoTime, NameText, Subscribed,
+    TitleText, User, WallTime,
+};
+
+use super::*;
+
+fn cursor(text: &str) -> Cursor {
+    Cursor::new(text).unwrap()
+}
+
+fn alert(id: u64, severity: Severity) -> AlertItem {
+    AlertItem {
+        cursor: cursor(&format!("change-{id}")),
+        alert: Event {
+            event_id: EventId::new(id),
+            boot_id: BootId::from_bytes([1; 16]),
+            host_id: HostId::from_bytes([2; 16]),
+            ts_mono_ns: MonoTime::from_nanos(100),
+            ts_wall: WallTime::from_unix_nanos(200),
+            proc: None,
+            payload: EventPayload::AlertRaise(Alert {
+                rule_id: NameText::from("--icon=private"),
+                title: TitleText::from("<b>private</b>\n\u{202e}\u{1b}"),
+                category: Category::Behavior,
+                severity,
+                confidence: Confidence::Medium,
+                attack: List::new(),
+                count: NonZeroU32::MIN,
+                evidence: Evidence::default(),
+            }),
+        },
+        state: Some(AlertState::default()),
+    }
+}
+
+fn ack(mut item: AlertItem) -> AlertItem {
+    item.cursor = cursor("acked");
+    item.state = Some(AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(300),
+            by: User {
+                id: None,
+                name: None,
+            },
+        }),
+        ..AlertState::default()
+    });
+    item
+}
+
+fn subscribed() -> Response {
+    Response::Subscribed(Subscribed {
+        boot_id: BootId::from_bytes([3; 16]),
+        next_event_id: None,
+        cursor: Some(cursor("live-boundary")),
+    })
+}
+
+fn page_end() -> Response {
+    Response::End(End {
+        reason: EndReason::Complete,
+        cursor: Some(cursor("page-end")),
+    })
+}
+
+fn error(code: ErrorCode) -> Response {
+    Response::Error(ErrorBody {
+        code,
+        message: MessageText::from("private"),
+    })
+}
+
+fn change(item: AlertItem) -> Response {
+    Response::Alert(Box::new(item))
+}
+
+fn scripted_pair(
+    replies: impl IntoIterator<Item = (RequestId, Response)>,
+) -> (UnixStream, UnixStream) {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let mut bytes = Vec::new();
+    for (id, response) in replies {
+        let reply = ResponseLine {
+            id: Some(id),
+            response,
+        };
+        bytes.extend(reply.encode().unwrap());
+    }
+    peer.set_write_timeout(Some(TIMEOUT)).unwrap();
+    peer.write_all(&bytes).unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    (client, peer)
+}
+
+fn exchange(
+    session: &mut Session,
+    replies: impl IntoIterator<Item = (RequestId, Response)>,
+    stop: Stop,
+) -> Vec<Request> {
+    let (client, peer) = scripted_pair(replies);
+    // Hold the deadline beyond this exchange. Drive flush with the exact
+    // deadline in each test rather than sleeping or racing the reader.
+    session.next_allowed = Some(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(session.follow(client, |_, _| unreachable!()), Err(stop));
+    requests(peer)
+}
+
+fn requests(peer: UnixStream) -> Vec<Request> {
+    BufReader::new(peer)
+        .lines()
+        .map(|line| {
+            RequestLine::decode(line.unwrap().as_bytes())
+                .unwrap()
+                .request
+        })
+        .collect()
+}
+
+fn flush(session: &mut Session, success: bool) -> (Severity, usize) {
+    let mut notices = Vec::new();
+    session.flush(session.due.unwrap(), |severity, count| {
+        notices.push((severity, count));
+        success
+    });
+    assert_eq!(notices.len(), 1);
+    notices[0]
+}
+
+#[test]
+fn catch_up_then_resume_before_loss_not_at_the_live_boundary() {
+    let mut session = Session::default();
+    let mut replies = (1..=32)
+        .map(|id| (LIST, change(alert(id, Severity::High))))
+        .collect::<Vec<_>>();
+    replies.extend([
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(alert(33, Severity::High))),
+        (TAIL, change(alert(34, Severity::Critical))),
+        (TAIL, Response::Lost(Lost { count: 1 })),
+    ]);
+    let requests = exchange(&mut session, replies, Stop::Gap);
+    assert_eq!(
+        requests,
+        [
+            Request::AlertsList(AlertsListParams {
+                since: None,
+                limit: PageSize::new(LOGIN_LIMIT),
+                acknowledged: Some(false),
+            }),
+            Request::AlertsTail(AlertsTailParams {
+                since: Some(cursor("page-end")),
+            }),
+        ]
+    );
+    assert_eq!(session.checkpoint, None);
+    let due = session.due.unwrap();
+    session.flush(due - Duration::from_nanos(1), |_, _| unreachable!());
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 34));
+    assert_eq!(session.next_allowed, Some(due + NOTICE_INTERVAL));
+    let resumed = exchange(&mut session, [(TAIL, subscribed())], Stop::Link);
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("change-34")),
+        })]
+    );
+    assert_eq!(session.checkpoint, Some(cursor("change-34")));
+}
+
+#[test]
+fn pending_ack_removes_the_highest_and_a_final_ack_cancels_delivery() {
+    let mut session = Session::default();
+    let critical = alert(9, Severity::Critical);
+    exchange(
+        &mut session,
+        [
+            (LIST, change(critical.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(alert(8, Severity::High))),
+            (TAIL, change(ack(critical.clone()))),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(critical.clone())),
+            (TAIL, change(ack(critical))),
+        ],
+        Stop::Link,
+    );
+    assert!(session.due.is_none());
+    assert!(session.pending.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("acked")));
+}
+
+#[test]
+fn failed_delivery_retries_without_committing_or_suppressing_replay() {
+    let mut session = Session::default();
+    exchange(
+        &mut session,
+        [
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(alert(1, Severity::Critical))),
+            (TAIL, change(alert(2, Severity::Medium))),
+        ],
+        Stop::Link,
+    );
+    let due = session.due.unwrap();
+    assert_eq!(flush(&mut session, false), (Severity::Critical, 1));
+    assert_eq!(session.due, Some(due + NOTICE_INTERVAL));
+    assert!(session.recent.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("page-end")));
+    let resumed = exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(alert(1, Severity::Critical))),
+            (TAIL, change(alert(2, Severity::Medium))),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("page-end")),
+        })]
+    );
+    assert_eq!(flush(&mut session, false), (Severity::Critical, 1));
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    assert_eq!(session.checkpoint, Some(cursor("change-2")));
+}
+
+#[test]
+fn dedupe_uses_alert_boot_and_id_and_notifies_on_reopen() {
+    let mut session = Session::default();
+    let item = alert(7, Severity::High);
+    let mut repeat = item.clone();
+    repeat.cursor = cursor("repeat");
+    let mut other = item.clone();
+    other.alert.boot_id = BootId::from_bytes([4; 16]);
+    let mut unknown = alert(8, Severity::High);
+    unknown.state = None;
+    exchange(
+        &mut session,
+        [
+            (LIST, change(item.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(repeat)),
+            (TAIL, change(other)),
+            (TAIL, change(unknown)),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 2));
+    let mut reopened = item.clone();
+    reopened.state.as_mut().unwrap().reopened = true;
+    reopened.cursor = cursor("reopened");
+    // The acknowledgement happened offline. The first reopen is visible.
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(item)),
+            (TAIL, change(reopened.clone())),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+    // Another offline cycle looks just like a repeat, but an observed
+    // acknowledgement makes the next reopen identifiable again.
+    exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, change(reopened.clone()))],
+        Stop::Link,
+    );
+    assert!(session.due.is_none());
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(ack(reopened.clone()))),
+            (TAIL, change(reopened)),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+}
+
+#[test]
+fn threshold_and_burst_deadlines_do_not_slide() {
+    let mut session = Session::default();
+    let now = Instant::now();
+    for severity in [Severity::Info, Severity::Low, Severity::Medium] {
+        session.change(&alert(1, severity)).unwrap();
+        session.schedule(now);
+        assert!(session.due.is_none());
+    }
+    session.change(&alert(1, Severity::High)).unwrap();
+    session.schedule(now);
+    session.change(&alert(1, Severity::Critical)).unwrap();
+    session.schedule(now + COALESCE / 2);
+    assert_eq!(session.due, Some(now + COALESCE));
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    session.change(&alert(2, Severity::High)).unwrap();
+    session.schedule(now + COALESCE);
+    assert_eq!(session.due, Some(now + COALESCE + NOTICE_INTERVAL));
+}
+
+#[test]
+fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
+    let mut session = Session::default();
+    for id in 1..=BATCH_LIMIT as u64 {
+        let item = alert(id, Severity::High);
+        session.change(&item).unwrap();
+        session.advance(item.cursor);
+    }
+    let critical = alert(999, Severity::Critical);
+    assert_eq!(session.change(&critical), Err(Stop::Full));
+    assert_eq!(session.pending.len(), BATCH_LIMIT);
+    assert!(session.checkpoint.is_none());
+    session.schedule(Instant::now());
+    assert_eq!(flush(&mut session, true), (Severity::High, BATCH_LIMIT));
+    assert_eq!(session.recent.len(), BATCH_LIMIT);
+    assert_eq!(session.checkpoint, Some(cursor("change-256")));
+    exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, change(critical))],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    assert_eq!(session.recent.len(), BATCH_LIMIT);
+    assert_eq!(session.checkpoint, Some(cursor("change-999")));
+    let command = notification(Severity::Critical, 1);
+    assert_eq!(command.get_program(), "/usr/bin/notify-send");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [
+            "--urgency=critical",
+            "--app-name=Antimalware",
+            "--",
+            "Antimalware",
+            "1 alert. Highest severity: critical. Open Antimalware to review.",
+        ]
+    );
+}
+
+#[test]
+fn deadline_wakes_a_quiet_stream_and_additive_replies_do_not_end_it() {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let mut reader = Reader::new(client);
+    assert_eq!(reader.next(TAIL, true, Some(Instant::now())), Ok(None));
+    let new_type = br#"{"v":1,"id":"2","type":"progress","body":{}}"#;
+    peer.write_all(new_type).unwrap();
+    peer.write_all(b"\n").unwrap();
+    let line = ResponseLine {
+        id: Some(TAIL),
+        response: subscribed(),
+    };
+    peer.write_all(&line.encode().unwrap()).unwrap();
+    assert_eq!(reader.reply(TAIL), Ok(subscribed()));
+    assert_eq!(reader.skipped, 1);
+    assert_eq!(decode(new_type, LIST, false), Err(Stop::Protocol));
+    let bad_alert = br#"{"v":1,"id":"2","type":"alert","body":{}}"#;
+    assert_eq!(decode(bad_alert, TAIL, true), Err(Stop::Protocol));
+}
+
+#[test]
+fn shutdown_during_login_restarts_the_list_until_there_is_a_safe_cursor() {
+    let mut session = Session::default();
+    let shutdown = Response::End(End {
+        reason: EndReason::Shutdown,
+        cursor: None,
+    });
+    let first = (LIST, change(alert(1, Severity::High)));
+    exchange(
+        &mut session,
+        [first.clone(), (LIST, shutdown.clone())],
+        Stop::Link,
+    );
+    assert!(session.checkpoint.is_none() && session.due.is_none());
+    let retry = exchange(
+        &mut session,
+        [first, (LIST, page_end()), (TAIL, shutdown.clone())],
+        Stop::Link,
+    );
+    assert!(matches!(retry[0], Request::AlertsList(_)));
+    assert!(session.checkpoint.is_none() && session.due.is_none());
+    // No pending items on the next page: its end is safe even without
+    // a subscription. Neither interruption may dispatch the old batch.
+    exchange(
+        &mut session,
+        [(LIST, page_end()), (TAIL, shutdown)],
+        Stop::Link,
+    );
+    assert!(session.pending.is_empty() && session.due.is_none());
+    let resumed = exchange(&mut session, [(TAIL, subscribed())], Stop::Link);
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("page-end")),
+        })]
+    );
+}
+
+#[test]
+fn interrupted_frame_replays_from_last_complete_change() {
+    let mut session = Session::default();
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    for (id, response) in [
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(alert(4, Severity::Low))),
+    ] {
+        peer.write_all(
+            &ResponseLine {
+                id: Some(id),
+                response,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let critical = change(alert(5, Severity::Critical));
+    let line = ResponseLine {
+        id: Some(TAIL),
+        response: critical.clone(),
+    }
+    .encode()
+    .unwrap();
+    peer.write_all(line.trim_ascii_end()).unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(
+        session.follow(client, |_, _| unreachable!()),
+        Err(Stop::Link)
+    );
+    assert!(session.pending.is_empty());
+    let resumed = exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, critical)],
+        Stop::Link,
+    );
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("change-4")),
+        })]
+    );
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    assert_eq!(session.checkpoint, Some(cursor("change-5")));
+}
+
+#[test]
+fn deadline_drains_buffered_ack_but_never_refills_before_dispatch() {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let mut reader = Reader::new(client);
+    let mut session = Session::default();
+    let critical = alert(7, Severity::Critical);
+    session.change(&critical).unwrap();
+    session.change(&alert(8, Severity::High)).unwrap();
+    session.due = Some(Instant::now());
+    let line = ResponseLine {
+        id: Some(TAIL),
+        response: change(ack(critical)),
+    }
+    .encode()
+    .unwrap();
+    reader.lines.push(&line);
+    reader.lines.push(&line[..5]);
+    peer.write_all(&line[5..]).unwrap();
+    let Some(Response::Alert(item)) = reader.next(TAIL, true, session.due).unwrap() else {
+        unreachable!()
+    };
+    session.change(&item).unwrap();
+    session.advance(item.cursor.clone());
+    assert_eq!(reader.next(TAIL, true, session.due), Ok(None));
+    assert!(reader.lines.has_partial());
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+    assert_eq!(reader.reply(TAIL), Ok(change(*item)));
+}
+
+#[test]
+fn wrong_request_and_oversize_are_terminal_but_partial_eof_retries() {
+    let mut session = Session {
+        checkpoint: Some(cursor("previous")),
+        ..Session::default()
+    };
+    exchange(&mut session, [(LIST, subscribed())], Stop::Protocol);
+    exchange(
+        &mut session,
+        [(TAIL, change(alert(9, Severity::High)))],
+        Stop::Protocol,
+    );
+    assert_eq!(session.checkpoint, Some(cursor("previous")));
+    let (client, peer) = UnixStream::pair().unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    let mut reader = Reader::new(client);
+    reader.lines.push(&vec![b'a'; LINE_MAX_BYTES + 100]);
+    assert_eq!(reader.reply(TAIL), Err(Stop::Protocol));
+    reader.lines.push(b"\n{\"v\":1");
+    assert_eq!(reader.reply(TAIL), Err(Stop::Link));
+}
+
+#[test]
+fn denial_is_terminal_even_without_an_id_and_never_delivers_the_list() {
+    for id in [None, Some(TAIL)] {
+        for (code, stop) in [
+            (ErrorCode::PermissionDenied, Stop::Denied),
+            (ErrorCode::Unavailable, Stop::Unavailable),
+            (ErrorCode::Busy, Stop::Busy),
+        ] {
+            let raw = ResponseLine {
+                id,
+                response: error(code),
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(decode(raw.trim_ascii_end(), TAIL, false), Err(stop));
+        }
+    }
+    let mut session = Session::default();
+    exchange(
+        &mut session,
+        [
+            (LIST, change(alert(1, Severity::Critical))),
+            (LIST, page_end()),
+            (TAIL, error(ErrorCode::PermissionDenied)),
+        ],
+        Stop::Denied,
+    );
+    assert!(session.due.is_none());
+    assert!(session.checkpoint.is_none());
+    exchange(
+        &mut session,
+        [(LIST, page_end()), (TAIL, error(ErrorCode::InvalidRequest))],
+        Stop::Reset,
+    );
+    assert_eq!(session.checkpoint, Some(cursor("page-end")));
+}
+
+#[test]
+fn login_coalesces_offline_and_live_alerts_then_reconnects_until_denied() {
+    let (login, login_peer) = scripted_pair([
+        (LIST, change(alert(1, Severity::High))),
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(alert(2, Severity::Critical))),
+        (
+            TAIL,
+            Response::End(End {
+                reason: EndReason::Shutdown,
+                cursor: None,
+            }),
+        ),
+    ]);
+    let (restart, restart_peer) = scripted_pair([
+        (TAIL, subscribed()),
+        (TAIL, change(ack(alert(2, Severity::Critical)))),
+    ]);
+    let mut connections = [
+        Err(ErrorKind::ConnectionRefused.into()),
+        Ok(login),
+        Ok(restart),
+        Err(ErrorKind::PermissionDenied.into()),
+    ]
+    .into_iter();
+    let mut notices = Vec::new();
+    let mut delays = Vec::new();
+    let exit = run(
+        || connections.next().unwrap(),
+        |severity, count| {
+            notices.push((severity, count));
+            true
+        },
+        |delay| delays.push(delay.as_secs()),
+    );
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(connections.next().is_none());
+    assert_eq!(delays, [1, 2, 4]);
+    assert_eq!(notices, [(Severity::Critical, 2)]);
+    assert!(matches!(
+        requests(login_peer).as_slice(),
+        [Request::AlertsList(_), Request::AlertsTail(_)]
+    ));
+    assert_eq!(
+        requests(restart_peer),
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("change-2")),
+        })]
+    );
+}
+
+#[test]
+fn hung_notifier_is_killed_and_reaped_before_retry() {
+    use std::os::unix::process::ExitStatusExt;
+
+    use rustix::process::{Pid, Signal, WaitOptions, waitpid};
+
+    let mut child = Command::new("/usr/bin/sleep")
+        .arg("5")
+        .env_clear()
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_child(&child);
+    assert!(!wait_for_notification(&mut child, Instant::now()));
+    assert_eq!(
+        waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
+    );
+    assert_eq!(
+        child.try_wait().unwrap().unwrap().signal(),
+        Some(Signal::KILL.as_raw())
+    );
+}
+
+#[test]
+fn graphical_launchers_start_the_same_standalone_helper() {
+    let xdg = include_str!("../../../../../packaging/session/antimalware-session.desktop");
+    let unit = include_str!("../../../../../packaging/session/antimalware-session.service");
+    for entry in [
+        "Type=Application",
+        "TryExec=/usr/bin/antimalware-session",
+        "Exec=/usr/bin/antimalware-session",
+        "Terminal=false",
+    ] {
+        assert!(xdg.lines().any(|line| line == entry));
+    }
+    assert!(!xdg.lines().any(|line| line == "Hidden=true"));
+    for entry in [
+        "PartOf=graphical-session.target",
+        "WantedBy=graphical-session.target",
+        "ExecStart=/usr/bin/antimalware-session",
+        "Restart=on-abnormal",
+        "NoNewPrivileges=yes",
+    ] {
+        assert!(unit.lines().any(|line| line == entry));
+    }
+}
+
+#[test]
+fn runtime_lock_excludes_a_second_launcher_until_exit() {
+    let dir = std::env::temp_dir().join(format!("session-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let first = instance(&dir).unwrap().unwrap();
+    assert!(instance(&dir).unwrap().is_none());
+    drop(first);
+    assert!(instance(&dir).unwrap().is_some());
+    fs::remove_dir(dir.join("antimalware-session")).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn retry_waits_double_but_stay_bounded() {
+    let mut delay = FIRST_RETRY;
+    for seconds in [1, 2, 4, 8, 16, 30, 30] {
+        assert_eq!(delay, Duration::from_secs(seconds));
+        delay = next_delay(delay);
+    }
+}
