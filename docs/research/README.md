@@ -10,6 +10,7 @@ becomes an ADR in `../decisions/`.
 
 Newest first. Add one line per note.
 
+- 2026-12-16 [installer-vm-images](2026-12-16-installer-vm-images.md): signed Arch cloud checksum, CentOS Stream 9 digest pin and NoCloud boot evidence.
 - 2026-12-15 [linux-process-lifecycle](2026-12-15-linux-process-lifecycle.md): fork creator versus real parent, exec identity, racing thread exits, wait status and shared ring ordering.
 - 2026-12-15 [initial-pid-time-namespaces](2026-12-15-initial-pid-time-namespaces.md): the initial pid and time namespaces have fixed inodes (0xEFFFFFFC, 0xEFFFFFFA) that no other namespace can get; read `/proc/self/ns` on nsfs, `mnt` tells `CONFIG_TIME_NS=n` from a broken `/proc`; `SO_PEERCRED` pid 0 is invalid in rustix `UCred`.
 - 2026-12-15 [bpf-tracepoint-recursion-misses](2026-12-15-bpf-tracepoint-recursion-misses.md): fdinfo `recursion_misses` of our tracepoint program needs no profiling but counts `trace_call_bpf` skips only from v6.7 and never perf-recursion skips; nonzero is a lower bound, 0 proves nothing.
