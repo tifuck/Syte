@@ -374,14 +374,19 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 ### P10.1 Foundations
 
 - [~] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Owner requested Linux GUI and installer before v1; record the updated sequencing and use the working name pending Q18. Needs: P0.1.11, P0.1.13, P0.1.14. → [task](tasks/P10.1.1.md)
-- [ ] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Needs: P10.1.1, P5.1.5.
+- [ ] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Reuse existing status and alerts and the live process API; separate actions from read access. Needs: P10.1.1, P5.1.3, P1.6.1.
+- [ ] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. Needs: P0.2.7, P0.1.11.
 
 ### P10.2 Screens
 
-- [ ] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Needs: P10.1.2.
+- [ ] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Build the independently testable shell before connecting data providers. Needs: P10.1.1.
 - [ ] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. Needs: P10.2.1.
 - [ ] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. Needs: P10.2.1.
 - [ ] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1.
+- [ ] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1.
+- [ ] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1.
+- [ ] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1.
+- [ ] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7.
 
 ### P10.3 Desktop integration and release
 
