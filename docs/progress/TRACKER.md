@@ -379,7 +379,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [~] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Reuse existing status and alerts and the live process API; separate actions from read access. Needs: P10.1.1, P5.1.3, P1.6.1. → [task](tasks/P10.1.2.md)
 - [x] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. → [task](tasks/P10.1.3.md) (done 2026-12-16)
 - [x] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. → [task](tasks/P10.1.4.md) (done 2026-12-16)
-- [~] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. Needs: P1.3.3, P5.1.3. → [task](tasks/P10.1.5.md)
+- [x] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. → [task](tasks/P10.1.5.md) (done 2026-12-16)
 - [x] P10.1.6 Bounded store-backed action history for the desktop and CLI. → [task](tasks/P10.1.6.md) (done 2026-12-16)
 - [~] P10.1.7 Per-action polkit authorization for desktop alert acknowledgement (ADR-0021), with a bounded helper, explicit cancellation and refusal, no generic command runner and no automatic retries. Needs: P10.1.4, P5.1.1. → [task](tasks/P10.1.7.md)
 
