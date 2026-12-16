@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antimalware_common::{
-    Argv, BootId, EventPayload, EventStamper, Exec, HostId, Priority, Sha256,
+    Argv, BootId, EventPayload, EventStamper, Exec, HostId, Priority, RuleHealth, Sha256,
 };
+use antimalware_engine::alert::AgentAlert;
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::{Code, EvaluationScratch};
 use antimalware_trusted_files::config_file::Origin;
@@ -601,7 +602,13 @@ fn mode_only_reload_recompiles_and_held_readers_keep_their_homes_and_settings() 
     let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
     let held = state.rules();
     let next = fixture_config(root, "protect");
-    let Outcome::Reloaded { changes } = publish(&state, next.clone()) else {
+    let cwd = format!("{}/work", home.display());
+    let outcome = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| publish(&state, next.clone()));
+        assert_eq!(matches(&held, &cwd), [("LOCAL-HOME", Mode::Audit)]);
+        writer.join().unwrap()
+    });
+    let Outcome::Reloaded { changes } = outcome else {
         panic!("mode-only reload refused")
     };
     assert_eq!(changes.len(), 1);
@@ -609,7 +616,7 @@ fn mode_only_reload_recompiles_and_held_readers_keep_their_homes_and_settings() 
     let active = state.rules();
     assert_eq!(active.mode(), Mode::Protect);
     assert_eq!(active.pack(), held.pack());
-    let cwd = format!("{}/work", home.display());
+    assert!(!Arc::ptr_eq(&held, &active));
     assert_eq!(matches(&active, &cwd), [("LOCAL-HOME", Mode::Protect)]);
     assert!(matches(&active, &format!("{}/work", alias.display())).is_empty());
 
@@ -699,7 +706,7 @@ fn unsupported_rules_are_isolated_and_pack_fallback_keeps_source_diagnostics() {
 #[test]
 fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
     let dirs = Dirs::new("exhausted");
-    dirs.good_pack(1);
+    dirs.good_pack(2);
     let start = load_at_start(&dirs.config);
     let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
     let config = state.current();
@@ -720,13 +727,95 @@ fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
         put(&dirs.local(), &format!("{i}.rules.yaml"), rule.as_bytes());
     }
     let next = fixture_config(dirs.tmp.path(), "protect");
-    let Outcome::Refused(why) = publish(&state, next) else {
+    let Outcome::Refused(why) = publish(&state, next.clone()) else {
         panic!("partial candidate published")
     };
     assert!(why.contains("IsolationExhausted"), "{why}");
     assert_eq!(state.pack_refusals(), 0);
     assert!(Arc::ptr_eq(&config, &state.current()));
     assert!(Arc::ptr_eq(&rules, &state.rules()));
+
+    // A refused downgrade leaves the same local inputs. Their failure must
+    // not hide the pack decision or turn it into a second refusal.
+    dirs.good_pack(1);
+    let Outcome::Refused(why) = publish(&state, next) else {
+        panic!("downgrade published")
+    };
+    assert!(why.contains("older than the active pack"), "{why}");
+    assert!(why.contains("IsolationExhausted"), "{why}");
+    assert_eq!(state.pack_refusals(), 1);
+    assert!(Arc::ptr_eq(&config, &state.current()));
+    assert!(Arc::ptr_eq(&rules, &state.rules()));
+}
+
+#[test]
+fn home_health_counts_each_lookup_even_when_the_pack_is_refused() {
+    use crate::control::access::DB_LINE_MAX_BYTES;
+
+    let dirs = Dirs::new("home-health");
+    dirs.good_pack(2);
+    let db = passwd(&dirs.config);
+    let start = load_at_start(&dirs.config);
+    assert!(start.home_diagnostics().fallback);
+    let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
+    let mut before = RuleHealth::default();
+    let mut check = |dropped, unresolved, failures, expected: &[AgentAlert]| {
+        let mut alerts = Vec::new();
+        state.raise_home_health(&before, |kind| alerts.push(kind));
+        assert_eq!(alerts, expected);
+        before = state.rule_health();
+        assert_eq!(
+            before,
+            RuleHealth {
+                homes_dropped: dropped,
+                homes_unresolved: unresolved,
+                home_read_failures: failures,
+                evaluations_exhausted: 0,
+            }
+        );
+    };
+    check(0, 0, 1, &[AgentAlert::RuleHomesReadFailed]);
+
+    let missing = format!(
+        "service:x:1:1::{}:\n",
+        dirs.tmp.path().join("missing").display()
+    );
+    fs::write(&db, &missing).unwrap();
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Reloaded { .. }
+    ));
+    check(0, 1, 1, &[]);
+
+    let oversized = "x".repeat(DB_LINE_MAX_BYTES + 1);
+    fs::write(&db, format!("{oversized}\n{missing}")).unwrap();
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Reloaded { .. }
+    ));
+    check(1, 2, 1, &[AgentAlert::RuleHomesDropped]);
+    let active = state.rules();
+    dirs.good_pack(1);
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Refused(_)
+    ));
+    check(2, 3, 1, &[AgentAlert::RuleHomesDropped]);
+    fs::remove_file(&db).unwrap();
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Refused(_)
+    ));
+    check(2, 3, 2, &[AgentAlert::RuleHomesReadFailed]);
+    assert!(Arc::ptr_eq(&active, &state.rules()));
+
+    dirs.good_pack(3);
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Reloaded { .. }
+    ));
+    check(2, 3, 3, &[AgentAlert::RuleHomesReadFailed]);
+    assert!(!state.rules().home_diagnostics().fallback);
 }
 
 #[test]

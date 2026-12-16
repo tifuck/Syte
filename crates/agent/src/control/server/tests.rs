@@ -3,7 +3,9 @@ use std::net::Shutdown;
 use std::time::Instant;
 
 use antimalware_common::limits::STATUS_COUNTERS_MAX;
-use antimalware_common::{Decoded, EventKey, EventStamper, MonoTime, Priority, Severity, WallTime};
+use antimalware_common::{
+    Decoded, EventKey, EventStamper, MonoTime, Priority, RuleHealth, Severity, WallTime,
+};
 use antimalware_engine::alert::{AgentAlert, build_agent_alert};
 use antimalware_store::{IncidentRecord, Store};
 
@@ -299,7 +301,7 @@ fn status_reports_identity_and_counters() {
     assert_eq!(status.host_id, fx.status.host_id);
     assert_eq!(status.boot_id, fx.status.boot_id);
     assert!(status.sensors.items().is_empty());
-    assert!(status.rule_health.is_none());
+    assert_eq!(status.rule_health.as_deref(), Some(&RuleHealth::default()));
     assert!(status.capabilities.items().is_empty());
     let names: Vec<&str> = status
         .pipeline
@@ -537,8 +539,16 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         assert!(counters.iter().any(|c| c.name.as_str() == name), "{name}");
     }
 
+    // The missing fixture home list was counted once, outside the full pipeline.
+    let health = status.rule_health.as_mut().unwrap();
+    assert_eq!(
+        **health,
+        RuleHealth {
+            home_read_failures: 1,
+            ..RuleHealth::default()
+        }
+    );
     // Round-trip the full daemon snapshot with synthetic rule counters.
-    let health = status.rule_health.get_or_insert_default();
     health.homes_dropped = 1;
     health.homes_unresolved = 2;
     health.home_read_failures = 3;

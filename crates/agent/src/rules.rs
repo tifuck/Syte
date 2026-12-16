@@ -312,6 +312,14 @@ pub(crate) fn load(
     let active = running.and_then(Rules::pack);
     let previous = running.map(|rules| rules.homes.clone()).unwrap_or_default();
     let (homes, home_diagnostics) = previous.load(passwd);
+    if home_diagnostics.failure.is_some() {
+        let action = if home_diagnostics.fallback {
+            "using the root-only fallback"
+        } else {
+            "keeping the last good home list"
+        };
+        log::warn!("rules: home list read failed; {action}");
+    }
     let mut report = Report::default();
     let pack = walk::walk(dirs.packaged_dir.as_path(), PACK_BOUNDS, &pack_want);
     let mut local = walk::walk(dirs.local_dir.as_path(), LOCAL_BOUNDS, &local_want);
@@ -353,8 +361,13 @@ pub(crate) fn load(
         Ok(generation) => generation,
         Err(error) => {
             report.end();
+            let mut reason = format!("rule generation compilation failed: {error:?}");
+            if let Some(why) = &refusal {
+                let dir = shown(dirs.packaged_dir.as_path());
+                reason = format!("rule pack {dir}: refused: {why}; {reason}");
+            }
             return Err(LoadError {
-                reason: format!("rule generation compilation failed: {error:?}"),
+                reason,
                 pack_refused: refusal.is_some(),
                 home_diagnostics,
             });

@@ -56,7 +56,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload};
+use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload, RuleHealth};
+use antimalware_engine::alert::AgentAlert;
 use antimalware_trusted_files::config_file::{LoadError, Origin};
 
 use crate::logger;
@@ -80,6 +81,7 @@ struct Running {
     config: Arc<Config>,
     origin: Origin,
     rules: Arc<Rules>,
+    rule_health: RuleHealth,
 }
 
 fn now_unix_s() -> u64 {
@@ -93,11 +95,14 @@ impl ConfigState {
     /// `rules` with it.
     pub fn new(config: Config, origin: Origin, rules: Rules) -> Self {
         let refused = rules.pack_refused();
+        let mut rule_health = RuleHealth::default();
+        rules.home_diagnostics().record(&mut rule_health);
         Self {
             running: Mutex::new(Running {
                 config: Arc::new(config),
                 origin,
                 rules: Arc::new(rules),
+                rule_health,
             }),
             reloads: AtomicU64::new(0),
             failures: AtomicU64::new(0),
@@ -133,6 +138,22 @@ impl ConfigState {
     /// it here; a set taken stays whole.
     pub fn rules(&self) -> Arc<Rules> {
         Arc::clone(&self.lock().rules)
+    }
+
+    /// Cumulative findings, including attempts that did not replace the rules.
+    pub(crate) fn rule_health(&self) -> RuleHealth {
+        self.lock().rule_health.clone()
+    }
+
+    /// Raise only new findings. Unresolved directories count without an alert.
+    pub(crate) fn raise_home_health(&self, before: &RuleHealth, mut raise: impl FnMut(AgentAlert)) {
+        let after = self.rule_health();
+        if after.homes_dropped > before.homes_dropped {
+            raise(AgentAlert::RuleHomesDropped);
+        }
+        if after.home_read_failures > before.home_read_failures {
+            raise(AgentAlert::RuleHomesReadFailed);
+        }
     }
 
     /// Loads, start included, that refused the configured pack
@@ -276,6 +297,7 @@ pub fn reload(
         Ok(rules) => rules,
         Err(error) => {
             state.note_pack(error.pack_refused);
+            error.home_diagnostics.record(&mut state.lock().rule_health);
             return refuse(error.reason);
         }
     };
@@ -286,11 +308,16 @@ pub fn reload(
         log::log!(level, "{line}");
     }
     apply(&next);
-    *state.lock() = Running {
-        config: Arc::new(next),
-        origin,
-        rules: Arc::new(rules),
-    };
+    {
+        let mut running = state.lock();
+        rules.home_diagnostics().record(&mut running.rule_health);
+        *running = Running {
+            config: Arc::new(next),
+            origin,
+            rules: Arc::new(rules),
+            rule_health: running.rule_health.clone(),
+        };
+    }
     state.reloads.fetch_add(1, Ordering::Relaxed);
     state.last_failed.store(false, Ordering::Relaxed);
     state.loaded_unix_s.store(now_unix_s(), Ordering::Relaxed);

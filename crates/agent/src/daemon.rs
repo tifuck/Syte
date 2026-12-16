@@ -89,7 +89,7 @@ use std::time::Instant;
 use std::path::Path;
 use std::sync::Arc;
 
-use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel};
+use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth};
 use antimalware_engine::alert::AgentAlert;
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -420,6 +420,7 @@ impl Reloader<'_> {
             return;
         }
         let refusals = self.state.pack_refusals();
+        let homes = self.state.rule_health();
         log::info!("SIGHUP: reloading the configuration");
         notifier.reloading(&format!("{status}; reloading the configuration"));
         let path = &self.options.config;
@@ -432,6 +433,8 @@ impl Reloader<'_> {
             let buffer = config.control().client_buffer_bytes.get();
             hub.set_limit(usize::try_from(buffer).unwrap_or(usize::MAX));
         });
+        self.state
+            .raise_home_health(&homes, |kind| stats.raise_health(kind));
         if self.state.pack_refusals() > refusals {
             stats.raise_health(AgentAlert::PackRefused);
         }
@@ -548,6 +551,9 @@ fn run_pipeline(
     let stats = pipeline.stats();
     sensor_health.connect(pipeline.stats());
     raise_rule_health(&stats, &reloader.state.rules());
+    reloader
+        .state
+        .raise_home_health(&RuleHealth::default(), |kind| stats.raise_health(kind));
     let status = StatusSource {
         stats: pipeline.stats(),
         host_id,
