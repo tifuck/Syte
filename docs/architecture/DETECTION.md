@@ -65,8 +65,8 @@ Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
   last seen; to stop repeats, the operator adds an allowlist entry
   ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - Health alerts: `agent:queue-loss` (category `anomaly`, severity
-  `medium`, confidence `high`) when the event queue loses events; P1.6.1
-  raises it from `Queue::note_loss`, and dedupe folds the repeats of one
+  `medium`, confidence `high`) when the event queue loses events;
+  `Queue::note_loss` flags it and dedupe folds the repeats of one
   loss episode into one alert. `agent:pack-refused` (severity
   `critical`) when the configured rule pack is refused at start or
   reload, and `agent:local-rules-skipped` (severity `low`) when local
@@ -94,8 +94,34 @@ The engine can compile single-event rules with lineage (P3.1.3). It indexes
 by event kind and shares matchers by field. After process-tree observation,
 `CompiledRules::rule_matches` returns all matches with shared evidence or
 `WorkExhausted` for the entire event (RULES.md 12.1). The daemon publishes
-compiled generations at startup and on SIGHUP (P3.1.9). Running this
-consumer on live events is pending (P1.6.4).
+compiled generations at startup and on SIGHUP (P3.1.9).
+
+The live consumer (P1.6.4) calls `rule_matches` once per stamped input,
+after observation and the event tap. It borrows the same tree, keeps one
+generation through all matches and reuses bounded scratch. Missing sensor
+fields and unknown ancestors stay absent (RULES.md 5.10, 6); the consumer
+neither waits for enrichment nor replays earlier events after seeding.
+Stateful sequences and thresholds remain deferred (P3.1.4).
+
+With storage, each hit goes through `Alerter::rule_match`: allowlist
+suppression precedes dedupe. Two rules can raise separate alerts citing
+the same input, even if the tap dropped it. Each new alert and its cited
+event travel together in one bounded write. The consumer never waits for
+storage. Refusing a new alert forgets its dedupe key so a later match can
+raise again. `off` rules do not run; neither `audit` nor `protect` invokes
+response actions here (ADR-0006).
+
+Exhaustion discards even earlier hits for the input. It counts once in
+`rule_health.evaluations_exhausted` and, with storage, flags
+`agent:rule-evaluation-exhausted`. The consumer checks that flag after
+the event. Its one-second gate coalesces reports, not the status count;
+shutdown flushes pending flags. Health alerts are not evaluated as inputs.
+Without storage, only aggregate diagnostics are logged (OVERVIEW.md,
+"Local storage").
+
+Tests feed synthetic exec events to the consumer with pack v3 and its
+experimental `LNX-EXEC-0004` rule. The rule matches an invocation, not
+proof of script execution. Real telemetry acceptance is P1.6.1.
 
 The format uses YAML, one rule per document, one rule per file in a pack.
 Rules name their event kinds explicitly. `process.*` is the acting process

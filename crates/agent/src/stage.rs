@@ -12,7 +12,7 @@
 //!
 //! # The consumer boundary
 //!
-//! [`Consumer::consume`] runs on the consumer thread for every event. It
+//! [`Consumer::consume_stamped`] runs on the consumer thread for every event. It
 //! must return quickly: no blocking I/O, no lock held by a client, no
 //! waiting on a client (ADR-0016). Work that can block (store writes,
 //! outputs, the `events.tail` tap of P1.4.4) goes behind its own bounded
@@ -41,9 +41,9 @@
 //!
 //! The daemon runs one [`Observed`] consumer. It updates the process
 //! tree, shows the event to [`Observer`]s by reference (`events.tail`),
-//! then passes the event and a borrow of that tree to the alert path
-//! (or [`CountingConsumer`] without a store). Observers follow the same
-//! rule as consumers: return quickly, never block.
+//! then passes the event and a borrow of that tree to the live rule
+//! evaluator, with or without a store. Observers follow the same rule as
+//! consumers: return quickly, never block.
 //!
 //! # Waiting and failure
 //!
@@ -82,6 +82,21 @@ pub trait Consumer: Send {
     /// do not evaluate rules need only implement [`Self::consume`].
     fn consume_with_tree(&mut self, event: Event, _tree: &ProcessTree) {
         self.consume(event);
+    }
+
+    /// Live delivery. The stage lends its flags and stamper so derived
+    /// alerts take their own ids without entering the sensor queue.
+    fn consume_stamped(
+        &mut self,
+        event: Event,
+        tree: Option<&ProcessTree>,
+        _flags: &HealthFlags,
+        _stamper: &mut EventStamper,
+    ) {
+        match tree {
+            Some(tree) => self.consume_with_tree(event, tree),
+            None => self.consume(event),
+        }
     }
 
     /// Called on a queue wake without an event, before [`Self::health`].
@@ -150,20 +165,36 @@ impl<C: Consumer> Observed<C> {
         self.observers.push(observer);
         self
     }
+
+    fn observe(&mut self, event: &Event) {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.observe(event);
+        }
+        for observer in &mut self.observers {
+            observer.observe(event);
+        }
+    }
 }
 
 impl<C: Consumer> Consumer for Observed<C> {
     fn consume(&mut self, event: Event) {
-        if let Some(lineage) = &mut self.lineage {
-            lineage.observe(&event);
-        }
-        for observer in &mut self.observers {
-            observer.observe(&event);
-        }
+        self.observe(&event);
         match &self.lineage {
             Some(lineage) => self.consumer.consume_with_tree(event, &lineage.tree),
             None => self.consumer.consume(event),
         }
+    }
+
+    fn consume_stamped(
+        &mut self,
+        event: Event,
+        tree: Option<&ProcessTree>,
+        flags: &HealthFlags,
+        stamper: &mut EventStamper,
+    ) {
+        self.observe(&event);
+        let tree = self.lineage.as_ref().map(|l| &l.tree).or(tree);
+        self.consumer.consume_stamped(event, tree, flags, stamper);
     }
 
     fn idle(&mut self) {
@@ -189,8 +220,7 @@ impl<C: Consumer> Consumer for Observed<C> {
     }
 }
 
-/// A consumer that only counts: the agent's final consumer until the
-/// engine is wired in (P1.6.1).
+/// A consumer that only counts.
 #[derive(Debug, Clone, Default)]
 pub struct CountingConsumer {
     count: Arc<AtomicU64>,
@@ -262,7 +292,12 @@ impl ConsumerStage {
                     while let Some(taken) = queue.take(retry) {
                         if let Taken::Event(_, event) = taken {
                             match stamper.stamp(event) {
-                                Some(event) => consumer.consume(event),
+                                Some(event) => consumer.consume_stamped(
+                                    event,
+                                    None,
+                                    queue.health_flags(),
+                                    &mut stamper,
+                                ),
                                 None => {
                                     if shared.unstamped.fetch_add(1, Ordering::Relaxed) == 0 {
                                         log::error!(

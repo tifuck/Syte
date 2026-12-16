@@ -208,6 +208,8 @@ use antimalware_common::{
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
 use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
+use antimalware_engine::process_tree::ProcessTree;
+use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
     AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose, IncidentRecord, ListedAlert,
     Store, StoredAlert, StoredAllowlistEntry,
@@ -215,6 +217,7 @@ use antimalware_store::{
 
 use crate::control::server::alert_item;
 use crate::control::tap::{Hub, Subscription};
+use crate::reload::ConfigState;
 use crate::stage::Consumer;
 
 /// Alert writes and updates the channel holds at once; their bytes are
@@ -885,9 +888,115 @@ impl AlertPath {
     }
 }
 
-/// The daemon's final consumer: events need nothing from the path until
-/// the evaluator (P1.6.4) matches them here; set health flags become
-/// alerts at the health clock ([`health_clock`]).
+/// Without a store, keep only aggregate activity. The main thread drains
+/// these counters so logging never holds up the consumer.
+#[derive(Default)]
+pub(crate) struct LocalActivity {
+    matches: AtomicU64,
+    exhausted: AtomicU64,
+}
+
+impl LocalActivity {
+    fn take(&self) -> Option<(u64, u64)> {
+        let matches = self.matches.swap(0, Ordering::Relaxed);
+        let exhausted = self.exhausted.swap(0, Ordering::Relaxed);
+        (matches != 0 || exhausted != 0).then_some((matches, exhausted))
+    }
+
+    pub(crate) fn report(&self) {
+        if let Some((matches, exhausted)) = self.take() {
+            log::warn!(
+                "alert store unavailable: {matches} rule matches without allowlist checks, \
+                 {exhausted} events exhausted the evaluation budget; no alerts stored"
+            );
+        }
+    }
+}
+
+/// Live matches use the observed tree and one published generation. The
+/// evaluator excludes disabled rules; both audit and protect only report
+/// here. Derived alerts go straight to the store, not back into evaluation.
+pub(crate) struct LiveRules {
+    state: Arc<ConfigState>,
+    scratch: EvaluationScratch,
+    output: Result<AlertPath, Arc<LocalActivity>>,
+}
+
+impl LiveRules {
+    pub(crate) fn new(
+        state: Arc<ConfigState>,
+        path: Option<AlertPath>,
+    ) -> (Self, Option<Arc<LocalActivity>>) {
+        let output = path.ok_or_else(Arc::default);
+        let local = output.as_ref().err().cloned();
+        (
+            Self {
+                state,
+                scratch: EvaluationScratch::default(),
+                output,
+            },
+            local,
+        )
+    }
+}
+
+impl Consumer for LiveRules {
+    fn consume(&mut self, _event: Event) {}
+
+    fn consume_stamped(
+        &mut self,
+        event: Event,
+        tree: Option<&ProcessTree>,
+        flags: &HealthFlags,
+        stamper: &mut EventStamper,
+    ) {
+        let Some(tree) = tree else { return };
+        let rules = self.state.rules();
+        let Ok(matches) = rules
+            .generation()
+            .rule_matches(&event, tree, &mut self.scratch)
+        else {
+            self.state.note_evaluation_exhausted();
+            match &self.output {
+                Ok(_) => {
+                    flags.raise(AgentAlert::RuleEvaluationExhausted);
+                }
+                Err(local) => bump(&local.exhausted),
+            }
+            return;
+        };
+        let path = match &mut self.output {
+            Ok(path) => path,
+            Err(local) => {
+                let count = matches.iter().len();
+                if count != 0 {
+                    local.matches.fetch_add(count as u64, Ordering::Relaxed);
+                }
+                return;
+            }
+        };
+        for (_, hit) in matches.iter() {
+            let outcome = path.alerter().rule_match(&hit);
+            let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+                vec![event.clone()]
+            } else {
+                Vec::new()
+            };
+            path.handle(outcome, cited, |alert| stamper.stamp(alert));
+        }
+    }
+
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.output.as_mut().ok()?.health(flags, stamper)
+    }
+
+    fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        if let Ok(path) = &mut self.output {
+            path.finish(flags, stamper);
+        }
+    }
+}
+
 impl Consumer for AlertPath {
     fn consume(&mut self, _event: Event) {}
 

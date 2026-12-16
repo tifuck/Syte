@@ -2,8 +2,8 @@
 
 Status: specification v1 (P3.1.1). The engine parses rules (P3.1.2),
 resolves typed fields (P3.1.8) and evaluates single events with lineage
-(P3.1.3). The agent publishes compiled generations (P3.1.9). Stateful
-evaluation (P3.1.4) and live consumption (P1.6.4) are pending.
+(P3.1.3). The agent publishes compiled generations (P3.1.9) and evaluates
+live inputs for alerts only (P1.6.4). Stateful evaluation (P3.1.4) is pending.
 
 Decisions: ADR-0004 (our own YAML format, no embedded scripting), ADR-0006
 (audit by default, no automatic kill in the built-in pack). Context:
@@ -1551,9 +1551,9 @@ short returns `WorkExhausted` for the **whole event**, never a missing
 field, a false predicate under `none` or a partial list of matches. Even
 under `any`, exhaustion aborts before a later true alternative and discards
 earlier rule hits. Both allowances reset on the next evaluation. The live
-consumer (P1.6.4) must count an exhausted evaluation once and use the
-separate health alert gate (OVERVIEW.md); it must not emit behavior alerts
-from the failed evaluation.
+consumer (P1.6.4) counts an exhausted evaluation once and emits no behavior
+alerts from it. It uses the separate health alert gate with a store and
+aggregate logging without one (OVERVIEW.md).
 
 ### 12.2 Scoped release sample
 

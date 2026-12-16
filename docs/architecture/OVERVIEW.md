@@ -20,8 +20,9 @@ Status: design draft (P0). Update this file when the implementation diverges.
 
 ## Data flow on one host
 
-Target design. The live process path currently updates the tree and tap,
-not the rule evaluator or response stages.
+Target design. The live process path updates the tree and tap, evaluates
+single-event behavior rules and sends alerts to the local store. It runs
+no response actions, even in `protect` mode.
 
 ```text
  kernel                                  agent daemon (root)
@@ -66,7 +67,8 @@ not the rule evaluator or response stages.
   the queue is empty; one `signals` thread, blocked reading signal-hook's
   pipe; the `control` thread (P1.4.4), blocked in `poll`; the `alerts`
   thread (P1.6.2), blocked on its request channel; the main thread,
-  blocked on a channel until a shutdown or reload request. A one-shot
+  waiting for shutdown or reload, with a one-second reporting deadline
+  only when the store could not start. A one-shot
   `process-seed` worker waits for exec attachment before reading `/proc`.
   The consumer does not poll for it. While exits need reclamation the
   consumer wakes after at most 1 s of idle time to expire records on
@@ -138,8 +140,16 @@ latest exec is stale: the tree does not reconstruct reordered lifecycles.
 **Process tree** (`engine::process_tree`, P1.3.6; `stage::lineage`, P1.3.4).
 The daemon's consumer owns one tree. It observes each stamped event in
 queue order, shows the event to `events.tail`, then passes the event and
-a borrow of the updated tree to `AlertPath` or, without a store, to
-`CountingConsumer`. Neither runs live rule evaluation yet (P1.6.4).
+a borrow of the updated tree to `LiveRules` (P1.6.4). Neither tap loss
+nor the absence of a subscriber or store prevents evaluation. The consumer
+takes one `ConfigState::rules()` snapshot per event and reuses bounded
+scratch. A concurrent reload cannot split one event across generations.
+
+With a store, each complete match goes through `Alerter::rule_match` and
+`AlertPath`. New alerts take ids from the sensor event stamper and carry
+the trigger as cited evidence. They bypass the sensor queue and tap;
+`alerts.tail` follows committed changes, not attempts. A slow subscriber
+cannot block evaluation or writes. See [DETECTION.md](DETECTION.md).
 
 **Startup handoff.** The daemon arms seeding before intake only when
 both namespace checks pass and it registers the embedded process
@@ -362,8 +372,8 @@ boundary; its crate docs have the details.
   restart leaves no silent gap. `events tail` compares the boot id and
   `next_event_id` of the new acknowledgement with the last event and
   names the ids not received; within one agent run and without a kind
-  filter it bounds their number from above, never exactly, since health
-  alerts take ids from the same counter and never reach `events.tail`
+  filter it bounds their number from above, never exactly, since behavior
+  and health alerts share the counter but never reach `events.tail`
   (crates/ctl/README.md).
 - Absent, disconnected and frozen clients cost the agent nothing beyond
   their limits (P1.4.7). An alert raised while no client is connected is
@@ -470,7 +480,7 @@ boundary; its crate docs have the details.
 - A subscription takes its connection over (the last request on it). Its
   first line is `subscribed`, sent once the stream is live, before any
   item: the agent's boot id and, for `events.tail`, `next_event_id`:
-  every event from that id on that the filter selects is sent in id
+  every sensor event from that id on that the filter selects is sent in id
   order or counted in `lost`, and no earlier one is sent, so a client
   knows exactly which events it may have missed around the subscription
   (`alerts.tail` carries the live boundary as `cursor`: the store's
@@ -734,8 +744,9 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
 - **Health alerts.** A thread that notices a problem (queue loss, a
   refused pack, skipped local rules) sets an atomic flag and wakes the
   consumer once; the consumer stamps the health alert and submits it.
-  Queue loss is raised at most once per second, the rule kinds whenever
-  set; a flag held back by the gate is raised when its gate opens or, at
+  Queue loss, dropped homes, home read failures and evaluation exhaustion
+  have independent one-second gates. Pack, skipped local rule and sensor
+  failures are raised whenever set. A gated flag is raised when due or, at
   the latest, when the queue closes at shutdown. Health alerts and their
   gates use `CLOCK_BOOTTIME`, so a suspend counts. Linux sensors must stamp
   `ts_mono_ns` on the same clock for health alerts to order and dedupe
@@ -746,6 +757,12 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
 - **Degraded mode.** A store that does not open is logged at error level;
   the agent runs without stored alerts and `ctl status` shows
   `alerts.store_available` 0. Detection does not depend on the store.
+  Until restart, the consumer counts only complete rule hits and exhausted
+  events, without allowlist checks, dedupe or stamping alerts. The main
+  thread drains these counts once per second and at shutdown, logging a
+  warning only for nonzero activity, without event details. There are no
+  stored health alerts or incident changes; alert requests, including
+  `alerts.tail`, return `unavailable`.
 - **Status.** `alerts.store_available`, the dedupe counters
   (`alerts.raised`, `merged`, `dedupe_evicted`, `dedupe_full`,
   `suppressed`) and the write and read outcomes (`alerts.stored`,
@@ -757,11 +774,9 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   strings: `homes_dropped`, `homes_unresolved`, `home_read_failures` and
   `evaluations_exhausted`. Older clients ignore the object. Its absence
   means unreported, not zero. The daemon counts every home lookup once,
-  even on refused reloads. `evaluations_exhausted` stays zero until live
-  evaluation (P1.6.4). Unlike pack and local rule alerts,
-  dropped home input, read failures and exhausted evaluations each have
-  their own one-second gate, separate from queue loss. Unresolved homes
-  are counted without raising an alert.
+  even on refused reloads. Unresolved homes are counted without raising
+  an alert. `evaluations_exhausted` counts each event rejected by the
+  evaluator's work limits once, independent of health gates and storage.
 
 ## Outputs
 
