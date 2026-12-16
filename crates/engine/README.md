@@ -104,8 +104,8 @@ I/O; the agent reads the directories.
   `Err(WorkExhausted)`, never a nonmatch or earlier partial hits. Reuse the
   scratch on the next event. See [RULES.md](../../docs/architecture/RULES.md)
   section 12 for calibration and scoped measurements. The daemon publishes
-  compiled generations (P3.1.9); live evaluation and exhaustion reporting
-  (P1.6.4) are pending.
+  compiled generations (P3.1.9) and calls `rule_matches` once per live
+  input, counting exhaustion per event (P1.6.4, [agent](../agent/README.md)).
 
 Files: `limits.rs` (every section 10 limit), `diag.rs` (codes and
 diagnostics), `yaml.rs` (YAML subset), `fields.rs` (field table),

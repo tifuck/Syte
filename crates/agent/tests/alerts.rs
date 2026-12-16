@@ -5,6 +5,8 @@
 //! opened only while no agent runs, so it never has a second owner.
 //! Stored allowlist entries load at start and expire while the agent runs,
 //! and incidents left open by a run are closed at the next start (P1.6.5).
+//! A single mock event also exercises live evaluation, cited evidence over
+//! the control socket and aggregate logging when the store cannot open.
 //! Unprivileged; every wait ends after `support::WAIT`.
 #![cfg(test)]
 
@@ -311,6 +313,82 @@ fn key_body(key: EventKey) -> String {
         r#"{{"alert":{{"boot_id":"{}","event_id":"{}"}}}}"#,
         key.boot_id, key.event_id
     )
+}
+
+fn one_file_event(tmp: &TempDir) -> Agent {
+    let config = tmp.config("", 0o600);
+    put(
+        &tmp.local(),
+        "file.rules.yaml",
+        b"format: 1\nid: LOCAL-FILE\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
+          severity: low\nconfidence: low\nevent: file.create\nresponse: []\n",
+    );
+    let trigger = tmp.0.join("burst");
+    fs::write(&trigger, "1").unwrap();
+    let mut agent = Agent::start_with(
+        &config,
+        &[
+            ("ANTIMALWARE_TEST_SENSOR", "burst"),
+            ("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap()),
+        ],
+    );
+    agent.wait_for(READY);
+    agent
+}
+
+#[test]
+fn live_rule_evidence_round_trips_through_the_socket_and_reopened_store() {
+    let tmp = TempDir::new("alerts-live");
+    let agent = one_file_event(&tmp);
+    let socket = tmp.socket();
+    wait_stored(&socket, 1);
+    let listed = ask(&socket, "alerts.list", "{}");
+    let alert = &item(&listed[0]).alert;
+    let payload = alert.alert().unwrap();
+    assert_eq!(payload.rule_id.as_bytes(), b"LOCAL-FILE");
+    let shown = ask(&socket, "alerts.get", &key_body(alert.key()));
+    assert_eq!(item(&shown[0]).alert, *alert);
+    let Response::Event(event) = &shown[1].response else {
+        panic!("missing cited event: {shown:#?}");
+    };
+    assert_eq!(event.kind().as_str(), "file.create");
+    assert_eq!(payload.evidence.events.items(), [event.key()]);
+    assert!(matches!(shown[2].response, Response::End(_)));
+    stop(agent);
+    let store = Store::open(&tmp.0.join("state")).unwrap();
+    let detail = store.get_alert(alert.key()).unwrap().unwrap();
+    assert_eq!(detail.alert.event, *alert);
+    assert_eq!(
+        detail.events.as_slice(),
+        std::slice::from_ref(event.as_ref())
+    );
+}
+
+#[test]
+fn live_match_without_a_store_logs_only_counts_and_offers_no_feed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("alerts-live-local");
+    let state = tmp.0.join("state");
+    fs::create_dir_all(state.join("store.db")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut agent = one_file_event(&tmp);
+    let socket = tmp.socket();
+    assert_eq!(counter(&status(&socket), "alerts.store_available"), Some(0));
+    assert_eq!(
+        error_code(&ask(&socket, "alerts.tail", "{}")),
+        ErrorCode::Unavailable
+    );
+    agent.wait_for("1 rule matches without allowlist checks, 0 events exhausted");
+    let lines = stop(agent);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("no alerts stored"))
+            .count(),
+        1
+    );
+    assert!(!lines.iter().any(|l| l.contains("/tmp/burst-")));
 }
 
 #[test]

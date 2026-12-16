@@ -8,9 +8,10 @@ shuts down within a deadline on SIGTERM or SIGINT, and reloads its
 configuration on SIGHUP without stopping anything. Under systemd it
 reports readiness and stopping and feeds the watchdog. It loads the
 detection rules (the packaged pack and `rules.d`) at start and on
-reload. It owns the local store on its `alerts` thread and stores
-health alerts (P1.6.2). It publishes compiled rules (P3.1.9); evaluating
-live events (P1.6.4) and outputs come later.
+reload. The consumer checks live events against compiled behavior rules
+(P1.6.4). The `alerts` thread owns the local store and writes behavior
+and health alerts. Detection is audit-only; response actions and external
+alert outputs are not wired.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
@@ -42,10 +43,15 @@ time), and a stored alert stays stored whatever its incident write did.
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
 `alerts.store_available` 0 in `ctl status` and the alert requests
-answering `unavailable`. Every accepted
-`events.tail` starts with a `subscribed` line that names the first event
-id the stream may carry; a connection over the limit gets `busy` without
-an id (P1.2.6).
+answering `unavailable`. Rule evaluation continues until restart without
+stored allowlists, dedupe, alert ids, incidents or a live alert feed.
+The main thread logs a warning with aggregate rule matches and exhausted
+events once per active one-second interval and drains any remainder on
+shutdown. These are raw counts, not alerts or event details.
+
+Every accepted `events.tail` starts with a `subscribed` line that names
+the first event id the stream may carry; a connection over the limit gets
+`busy` without an id (P1.2.6).
 Design: docs/architecture/OVERVIEW.md (process and thread model, local
 IPC, pipeline and efficiency rules), ADR-0020 (I/O model). Each module's
 docs state its rules.
@@ -65,7 +71,8 @@ A library plus a thin binary, so the pipeline is unit-tested:
   those of added sources (`CounterSource`).
 - `sensors`: the sensors of this build and their counters (below).
 - `alerts`: the `alerts` thread, the only owner of the store in
-  `agent.state_dir`; `AlertPath` (consumer side: alerter, stamping,
+  `agent.state_dir`; `LiveRules` (evaluation and output selection),
+  `AlertPath` (consumer side: alerter, stamping,
   health flags), `AlertClient` and `Pending` (control side, answers by
   value with an `eventfd` wake-up); bounded writes and reads.
 - `identity`: boot id, host id file in `agent.state_dir`.
@@ -174,8 +181,27 @@ content"; formats: PACKS.md, RULES.md).
 - Status reports `rule_health` outside the 128 pipeline counters. It counts
   `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
   lookup, even on refused reloads. Drops and read failures have separate
-  one-second alert gates; unresolved entries only count. Until live
-  evaluation (P1.6.4), `evaluations_exhausted` stays zero.
+  one-second alert gates; unresolved entries only count.
+
+### Live rule matches (P1.6.4)
+
+For each stamped sensor event the consumer updates lineage, offers the
+input to `events.tail`, then evaluates one published generation against
+that event and tree. A lost tap item does not drop a match. `off` rules
+are excluded; `audit` and `protect` both only report. With a store,
+`Alerter::rule_match` checks allowlists before dedupe. Each new alert gets
+its own id and cites the same triggering event, available via `alerts.get`.
+Repeats keep the first evidence. Derived alerts never reenter the queue.
+
+An exhausted work budget discards all matches for that event and increments
+`rule_health.evaluations_exhausted` once, even without a store. With a
+store, `agent:rule-evaluation-exhausted` has its own one-second gate;
+several exhausted events can share one health report. Missing inputs stay
+absent. Sequences and thresholds are not evaluated yet (P3.1.4).
+
+Consumer tests load pack v3 and supply synthetic exec events for
+`LNX-EXEC-0004`. The socket tests use a mock sensor and a local rule.
+Real sensor acceptance of the benign scenario is P1.6.1.
 
 ### Home input for `~` (P3.1.10)
 
@@ -229,7 +255,8 @@ trees in a temp directory, each refusal class, symlinks, bounds,
 reload); `tests/daemon.rs`, `tests/control.rs`, `tests/reload.rs`
 (SIGHUP with `ctl events tail` attached) and `tests/rules.rs` (rules
 at start, swapped and kept on reload, status counters), `tests/alerts.rs`
-(health alerts from rule loading read back from the store after a
+(a mock file event with cited evidence over the socket and aggregate
+logging without a store; health alerts from rule loading read back after a
 clean stop and a restart, and listed, shown and acknowledged over the
 socket, and followed by `alerts.tail` across its live boundary, through
 abrupt client disconnects and a shutdown while attached; stored
@@ -252,7 +279,7 @@ build with `test-hooks`; release builds ignore them.
 
 - `antimalware-trusted-files` (workspace): the `agent.toml` reader.
 - `antimalware-engine` (workspace): pack verification and the rule
-  compiler for the rule loader; the alert builder and dedupe.
+  compiler, process tree, live evaluator, alert builder and dedupe.
 - `antimalware-store` (path): the local SQLite store, owned by the
   `alerts` thread.
 - `sha2` (workspace, dev-dependency only): manifest digests of the test
@@ -350,9 +377,7 @@ retains the initial results, not live coverage. Check `ctl status` under
 ## Process lineage (P1.3.4)
 
 The consumer updates one in-memory tree from each stamped event before
-`events.tail` and the alert path. If the store cannot open, a counting
-consumer replaces the alert path; the tree and tap still run, even with
-no subscriber. This does not yet run rules against live events (P1.6.4).
+`events.tail` and rule evaluation, with or without a store or subscribers.
 
 Only the exec attachment callback releases the `process-seed` worker,
 even if fork or exit failed. The worker hands the consumer one bounded

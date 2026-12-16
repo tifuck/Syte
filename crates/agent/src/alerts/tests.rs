@@ -306,6 +306,64 @@ fn live_packaged_match_cites_the_tapped_event_and_its_observed_parent() {
 }
 
 #[test]
+fn live_matches_share_the_citation_even_when_the_event_tap_loses_it() {
+    let fx = Fixture::new("live-shared");
+    let config = live_config(&fx.tmp, &exhaustion_rules());
+    let hub = feed_hub(1);
+    let tap = hub.subscribe(RequestId::new(1), None);
+    let trigger = bash(42, None, SCRIPT);
+    let cited = stamper().stamp(trigger.clone()).unwrap();
+    let (tmp, service) = run_live(fx, &hub, &config, &[trigger]);
+    assert_eq!(hub.take_all(&tap), [Item::Lost(1)]);
+    assert!(service.shutdown(Instant::now() + WAIT));
+
+    let store = Store::open(&tmp.path().join("state")).unwrap();
+    let mut rules = Vec::new();
+    for id in [1, 2] {
+        let detail = store.get_alert(key(id)).unwrap().unwrap();
+        rules.push(rule_of(&detail.alert));
+        assert_eq!(
+            detail.alert.alert().unwrap().evidence.events.items(),
+            [key(0)]
+        );
+        assert_eq!(detail.events.as_slice(), std::slice::from_ref(&cited));
+    }
+    rules.sort();
+    assert_eq!(rules, [b"LNX-EXEC-0004".as_slice(), b"LOCAL-FIRST"]);
+}
+
+#[test]
+fn live_refusal_forgets_the_key_and_the_next_match_stores_its_own_trigger() {
+    let tmp = TempDir::new("live-refusal");
+    let config = live_config(&tmp, "");
+    let shared = Arc::new(Shared::default());
+    let (mut worker, forgotten) = worker_with(&tmp, Arc::clone(&shared));
+    // Leave the only slot occupied until after the second match.
+    let (requests, receiver) = mpsc::sync_channel(1);
+    let path = AlertPath::new(requests, forgotten, Arc::clone(&shared));
+    let stats = AlertStats { shared };
+    let (mut consumer, _) = live_consumer(Some(path), &feed_hub(1), Lineage::new(None), &config);
+    let mut ids = stamper();
+    let flags = HealthFlags::default();
+    let mut send = |pid| {
+        let event = ids.stamp(bash(pid, None, SCRIPT)).unwrap();
+        consumer.consume_stamped(event, None, &flags, &mut ids);
+    };
+    send(41);
+    send(42);
+    assert_eq!(counter(&stats, "alerts.store_refused"), 1);
+    worker.run(receiver.try_recv().unwrap());
+    send(42);
+    worker.run(receiver.try_recv().unwrap());
+    assert_eq!(counter(&stats, "alerts.stored"), 2);
+    assert_eq!(counter(&stats, "alerts.merged"), 0);
+    assert!(worker.store.get_alert(key(3)).unwrap().is_none());
+    let retry = worker.store.get_alert(key(5)).unwrap().unwrap();
+    assert_eq!(retry.events[0].key(), key(4));
+    assert_eq!(count_of(&retry.alert), 1);
+}
+
+#[test]
 fn live_evidence_suppression_precedes_both_a_raise_and_a_repeat() {
     use antimalware_common::{Credentials, GroupId};
 
