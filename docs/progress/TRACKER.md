@@ -377,6 +377,8 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [~] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Reuse existing status and alerts and the live process API; separate actions from read access. Needs: P10.1.1, P5.1.3, P1.6.1. → [task](tasks/P10.1.2.md)
 - [~] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. Needs: P0.2.7, P0.1.11. → [task](tasks/P10.1.3.md)
 - [~] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. Needs: P10.1.1. → [task](tasks/P10.1.4.md)
+- [ ] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. Needs: P1.3.3, P5.1.3.
+- [ ] P10.1.6 Bounded store-backed action history for the desktop and CLI. Needs: P1.6.5, P5.1.1.
 
 ### P10.2 Screens
 
