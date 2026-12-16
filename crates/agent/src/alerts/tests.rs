@@ -232,6 +232,47 @@ fn health_kinds_are_gated_apart_and_a_gated_flag_waits() {
 }
 
 #[test]
+fn rule_failures_are_gated_and_flushed_apart_from_queue_loss() {
+    let mut fx = Fixture::new("rule-health");
+    let kinds = [
+        AgentAlert::RuleHomesDropped,
+        AgentAlert::RuleHomesReadFailed,
+        AgentAlert::RuleEvaluationExhausted,
+    ];
+    for kind in kinds {
+        fx.health_at(kind, 10);
+        assert!(fx.flags.raise(kind));
+        assert!(!fx.flags.raise(kind), "already pending");
+    }
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), kinds.len());
+    for kind in kinds {
+        let id = kind.rule_id().as_bytes();
+        assert!(alerts.iter().any(|a| rule_of(a) == id));
+    }
+
+    // Queue loss has its own gate and can still raise while all three wait.
+    fx.flags.raise(AgentAlert::QueueLoss);
+    let half = || (MonoTime::from_nanos(10 * SEC + SEC / 2), wall(10));
+    let retry = fx.path.poll_health(&fx.flags, half, |e| fx.stamper.stamp(e));
+    assert_eq!(retry, Some(Duration::from_millis(500)));
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), kinds.len() + 1);
+    assert!(alerts.iter().all(|a| count_of(a) == 1));
+
+    fx.path
+        .flush_health(&fx.flags, half, |e| fx.stamper.stamp(e));
+    fx.path
+        .flush_health(&fx.flags, || panic!("already flushed"), |_| None);
+    let alerts = fx.alerts();
+    assert_eq!(alerts.len(), kinds.len() + 1);
+    for alert in &alerts {
+        let loss = rule_of(alert) == AgentAlert::QueueLoss.rule_id().as_bytes();
+        assert_eq!(count_of(alert), if loss { 1 } else { 2 });
+    }
+}
+
+#[test]
 fn an_unstamped_alert_is_abandoned_and_the_next_match_raises_again() {
     let mut fx = Fixture::new("unstamped");
     fx.flags.raise(AgentAlert::QueueLoss);
