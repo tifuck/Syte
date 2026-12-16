@@ -5,7 +5,16 @@ set -eu
 [ "$(id -u)" != 0 ] || { echo 'run unprivileged' >&2; exit 1; }
 umask 077
 repo=$(pwd -P)
-work=$(mktemp -d /tmp/antimalware-portable.XXXXXXXX)
+case $#:${1-} in
+	0:) suite=full ;;
+	1:--desktop-removal) suite=removal ;;
+	*) echo 'usage: sh packaging/install-test.sh [--desktop-removal]' >&2; exit 2 ;;
+esac
+case ${TMPDIR:-/tmp} in
+	/tmp|/tmp/*) ;;
+	*) echo 'TMPDIR must be under /tmp' >&2; exit 2 ;;
+esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/am.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 stage=$work/root
@@ -135,6 +144,180 @@ RECORDER
 	cmp "$work/expected" "$record"
 }
 
+admin_link() {
+	admin=$stage/etc/systemd/system/local.target.wants/${unit##*/}
+	mkdir -p "${admin%/*}"
+	ln -s "$(readlink "$wanted")" "$admin"
+	admin_inode=$(stat -c %i "$admin")
+}
+
+desktop_fixture() {
+	printf 'ID=centos\nNAME="CentOS Stream"\nVERSION_ID="9"\n' > "$os"
+	cp "$ctl" usr/bin/antimalware-desktop
+	cp "$ctl" usr/bin/antimalware-session
+	for f in usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop usr/share/icons/hicolor/scalable/apps/antimalware.svg; do
+		mkdir -p "${f%/*}"
+		echo fixture > "$f"
+	done
+	hook=$unit.d/50-portable-desktop.conf
+	helper=usr/lib/antimalware/desktop-access.sh
+	enrollment=$stage/usr/lib/antimalware/desktop-user
+	install -Dm 0644 "$repo/packaging/desktop-access.sh" "$helper"
+	install -Dm 0644 "$repo/packaging/desktop-access.conf" "$hook"
+	manifest 0.0.2
+	passwd=$stage/etc/passwd
+	group=$stage/etc/group
+	printf '%s\n' 'root:x:0:0::/:/bin/sh' 'reader:x:1001:1001::/:/bin/sh' 'other:x:1002:1001::/:/bin/sh' > "$passwd"
+	printf '%s\n' 'root:x:0:' 'users:x:1001:' 'antimalware:x:901:reader' > "$group"
+	cp "$passwd" "$work/passwd"
+	cp "$group" "$work/group"
+}
+
+desktop() { apply --desktop --user reader; }
+
+check_removal() {
+	service_inodes=$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")
+	sh "$remove" --stage "$stage" </dev/null
+	[ "$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")" = "$service_inodes" ]
+	[ ! -e "$stage/usr/bin/antimalware-desktop" ]
+	[ ! -e "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
+	[ ! -e "$enrollment" ] && [ ! -e "$stage/$hook" ] && [ ! -e "$stage/$helper" ] || exit 1
+	cmp "$work/group" "$group"
+
+	# A private installer copy substitutes only the account writers. Reads,
+	# ownership decisions, receipt checks and rollback use the real functions.
+	cat > "$work/account-recorder" <<'RECORDER'
+create_group() {
+	[ -n "$root" ] && [ "$reader_gid" = missing ] || exit 1
+	echo 'antimalware:x:901:' >> "$root/etc/group"
+}
+change_member() {
+	[ -n "$root" ] && [ "$reader" = reader ] || exit 1
+	names=$(awk -F: '$1=="antimalware" { print $4 }' "$root/etc/group")
+	case $1:$names in yes:) names=reader ;; yes:other) names=other,reader ;;
+		no:reader) names= ;; no:other,reader) names=other ;; *) return 1 ;; esac
+	printf '%s\n' 'root:x:0:' 'users:x:1001:' "antimalware:x:901:$names" > "$root/etc/group"
+}
+RECORDER
+	sed '/^create_group() {$/r ../account-recorder
+		/^create_group() {$/,/^}$/d
+		/^change_member() {$/,/^}$/d' "$repo/packaging/install.sh" > "$work/with-accounts"
+
+	# Failed stop: the replacement may still be alive. Its hook must lose
+	# access even when the login already belonged to the dedicated group.
+	cat > "$work/blocked-recorder" <<'RECORDER'
+desktop_acl() {
+	[ -n "$root" ] || exit 1
+	case $1 in
+		bare) [ "$(cat "$root$socket")" = bare ] ;;
+		revoke) [ "$(cat "$root$socket")" = "$reader_uid" ] && echo bare > "$root$socket" ;;
+		*) return 1 ;;
+	esac
+}
+system() {
+	[ -n "$root" ] || exit 1
+	if [ "$1" = start ]; then
+		mkdir -p "$root/run/antimalware"
+		echo "$reader_uid" > "$root$socket"
+	fi
+	return 1
+}
+start_replacement
+RECORDER
+	sed '/^finish() {$/r ../blocked-recorder' "$work/with-accounts" > install.sh
+	manifest 0.0.2
+	for membership in existing added; do (
+		stage=$work/blocked-$membership
+		mkdir -p "$stage/usr/lib" "$stage/etc"
+		cp "$os" "$stage/usr/lib/os-release"
+		cp "$passwd" "$stage/etc/passwd"
+		cp "$group" "$stage/etc/group"
+		if [ "$membership" = added ]; then sed 's/:reader$/:other/' "$group" > "$stage/etc/group"; fi
+		cp "$stage/etc/group" "$work/before-group"
+		refuse desktop
+		grep -Fq 'rollback blocked' "$work/out"
+		cmp "$work/before-group" "$stage/etc/group"
+		[ "$(cat "$stage/run/antimalware/ctl.sock")" = bare ]
+		[ ! -e "$stage/usr/lib/antimalware/desktop-user" ]
+		grep -Fxq "reader 1001 1001 901 $membership" "$stage/usr/lib/antimalware/desktop-user.portable-new"
+	); done
+	sed 's/:reader$/:other/' "$work/group" > "$group"
+	cp "$group" "$work/original-group"
+	interrupt_copy "$work/with-accounts" install.sh
+	manifest 0.0.2
+	interrupted desktop
+	cmp "$group" "$work/original-group"
+	cp "$work/with-accounts" install.sh
+	manifest 0.0.2
+	desktop
+	desktop
+	[ "$(cat "$enrollment")" = 'reader 1001 1001 901 added' ]
+	grep -Fxq 'antimalware:x:901:other,reader' "$group"
+	cp "$work/original-group" "$group"
+	unchanged 'desktop membership revoked' desktop
+	sh "$remove" --stage "$stage" --desktop </dev/null
+	cmp "$group" "$work/original-group"
+	desktop
+	interrupt_copy "$remove" "$work/remove.sh"
+	interrupted sh "$work/remove.sh" --stage "$stage" --all
+	sed '/^finish() {$/a\
+		echo interrupting-transaction; kill -TERM $$' "$remove" > "$work/remove.sh"
+	interrupted sh "$work/remove.sh" --stage "$stage" --desktop
+	grep -Fxq 'antimalware:x:901:other,reader' "$group"
+	sh "$remove" --stage "$stage" --desktop </dev/null
+	cmp "$group" "$work/original-group"
+
+	# A failed enrollment rolls back only membership, not group creation.
+	sed '/^antimalware:/d' "$work/group" > "$group"
+	interrupt_copy "$work/with-accounts" install.sh
+	manifest 0.0.2
+	refuse desktop
+	grep -Fxq interrupting-transaction "$work/out"
+	grep -Fxq 'antimalware:x:901:' "$group"
+	[ ! -e "$enrollment" ]
+	sed '/^antimalware:/d' "$work/group" > "$group"
+	cp "$work/with-accounts" install.sh
+	manifest 0.0.2
+	desktop
+	grep -Fxq 'antimalware:x:901:reader' "$group"
+	grep -Fxq 'reader 1001 1001 901 added' "$enrollment"
+	sh "$remove" --stage "$stage" --desktop </dev/null
+	grep -Fxq 'antimalware:x:901:' "$group"
+	[ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
+	cmp "$agent" "$stage/$agent"
+	cmp "$unit" "$stage/$unit"
+	refuse sh "$remove" --stage "$stage"
+	sh "$remove" --stage "$stage" --all
+	for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest"; do
+		[ ! -e "$f" ] || exit 1
+	done
+	[ ! -L "$wanted" ]
+	[ -L "$admin" ] && [ "$(stat -c %i "$admin")" = "$admin_inode" ] || exit 1
+	echo retained > "$stage/var/lib/antimalware/store.db"
+	unchanged 'unmanaged store' desktop
+	[ "$(cat "$stage/$config")" = '# local' ]
+	[ "$(cat "$stage/var/lib/antimalware/state")" = retained ]
+}
+
+# Rebuild the managed CLI, administrator link and local data needed by
+# the removal checks. Let the staged installer create its own receipts.
+if [ "$suite" = removal ]; then
+	ln -s usr/lib "$stage/lib"
+	printf 'ID=arch\n' > "$os"
+	printf 'upgrade' >> "$ctl"
+	manifest 0.0.2
+	apply --cli
+	admin_link
+	mkdir -p "$stage/var/lib/antimalware"
+	echo retained > "$stage/var/lib/antimalware/state"
+	echo '# local' > "$stage/$config"
+	desktop_fixture
+	desktop
+	check_removal
+	echo 'PASS portable staged-root desktop removal'
+	exit 0
+fi
+
 # Parser fixtures only. They cannot attest to a running agent or service.
 sed -n '/^healthy() {$/,/^}$/p; /^webkit_floor() {$/,/^}$/p' install.sh > "$work/healthy.sh"
 . "$work/healthy.sh"
@@ -252,10 +435,7 @@ ln -s missing "$runtime/ctl.sock"
 unchanged 'unmanaged runtime directory' apply
 rm "$runtime/ctl.sock"
 rmdir "$runtime"
-admin=$stage/etc/systemd/system/local.target.wants/${unit##*/}
-mkdir -p "${admin%/*}"
-ln -s "$(readlink "$wanted")" "$admin"
-admin_inode=$(stat -c %i "$admin")
+admin_link
 mv "$wanted" "$work/boot"
 ln -s "$(readlink "$work/boot")" "$wanted"
 unchanged 'unowned or replaced enablement link' apply
@@ -402,25 +582,7 @@ RECORDER
 	unchanged 'unmanaged store' apply
 )
 
-printf 'ID=centos\nNAME="CentOS Stream"\nVERSION_ID="9"\n' > "$os"
-cp "$ctl" usr/bin/antimalware-desktop
-cp "$ctl" usr/bin/antimalware-session
-for f in usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop usr/share/icons/hicolor/scalable/apps/antimalware.svg; do
-	mkdir -p "${f%/*}"
-	echo fixture > "$f"
-done
-hook=$unit.d/50-portable-desktop.conf
-helper=usr/lib/antimalware/desktop-access.sh
-enrollment=$stage/usr/lib/antimalware/desktop-user
-install -Dm 0644 "$repo/packaging/desktop-access.sh" "$helper"
-install -Dm 0644 "$repo/packaging/desktop-access.conf" "$hook"
-manifest 0.0.2
-passwd=$stage/etc/passwd
-group=$stage/etc/group
-printf '%s\n' 'root:x:0:0::/:/bin/sh' 'reader:x:1001:1001::/:/bin/sh' 'other:x:1002:1001::/:/bin/sh' > "$passwd"
-printf '%s\n' 'root:x:0:' 'users:x:1001:' 'antimalware:x:901:reader' > "$group"
-cp "$passwd" "$work/passwd"
-cp "$group" "$work/group"
+desktop_fixture
 
 # Exercise the ACL policy with fixture-only I/O. No real socket, user or
 # setfacl invocation. Re-read membership and identity on every grant.
@@ -480,7 +642,6 @@ cp "$group" "$work/group"
 	numeric_name=users listed=other; refuse check_nss
 	listed=reader ids=1001; refuse check_nss
 )
-desktop() { apply --desktop --user reader; }
 unchanged 'desktop bundle requires' apply
 unchanged 'desktop bundle requires' apply --cli
 unchanged 'requires --user' apply --desktop
@@ -522,125 +683,5 @@ refuse apply --cli
 [ -f "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
 interrupt_copy "$remove" "$work/remove.sh"
 interrupted sh "$work/remove.sh" --stage "$stage" --all
-service_inodes=$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")
-sh "$remove" --stage "$stage" </dev/null
-[ "$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")" = "$service_inodes" ]
-[ ! -e "$stage/usr/bin/antimalware-desktop" ]
-[ ! -e "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
-[ ! -e "$enrollment" ] && [ ! -e "$stage/$hook" ] && [ ! -e "$stage/$helper" ] || exit 1
-cmp "$work/group" "$group"
-
-# A private installer copy substitutes only the account writers. Reads,
-# ownership decisions, receipt checks and rollback use the real functions.
-cat > "$work/account-recorder" <<'RECORDER'
-create_group() {
-	[ -n "$root" ] && [ "$reader_gid" = missing ] || exit 1
-	echo 'antimalware:x:901:' >> "$root/etc/group"
-}
-change_member() {
-	[ -n "$root" ] && [ "$reader" = reader ] || exit 1
-	names=$(awk -F: '$1=="antimalware" { print $4 }' "$root/etc/group")
-	case $1:$names in yes:) names=reader ;; yes:other) names=other,reader ;;
-		no:reader) names= ;; no:other,reader) names=other ;; *) return 1 ;; esac
-	printf '%s\n' 'root:x:0:' 'users:x:1001:' "antimalware:x:901:$names" > "$root/etc/group"
-}
-RECORDER
-sed '/^create_group() {$/r ../account-recorder
-	/^create_group() {$/,/^}$/d
-	/^change_member() {$/,/^}$/d' "$repo/packaging/install.sh" > "$work/with-accounts"
-
-# Failed stop: the replacement may still be alive. Its hook must lose
-# access even when the login already belonged to the dedicated group.
-cat > "$work/blocked-recorder" <<'RECORDER'
-desktop_acl() {
-	[ -n "$root" ] || exit 1
-	case $1 in
-		bare) [ "$(cat "$root$socket")" = bare ] ;;
-		revoke) [ "$(cat "$root$socket")" = "$reader_uid" ] && echo bare > "$root$socket" ;;
-		*) return 1 ;;
-	esac
-}
-system() {
-	[ -n "$root" ] || exit 1
-	if [ "$1" = start ]; then
-		mkdir -p "$root/run/antimalware"
-		echo "$reader_uid" > "$root$socket"
-	fi
-	return 1
-}
-start_replacement
-RECORDER
-sed '/^finish() {$/r ../blocked-recorder' "$work/with-accounts" > install.sh
-manifest 0.0.2
-for membership in existing added; do (
-	stage=$work/blocked-$membership
-	mkdir -p "$stage/usr/lib" "$stage/etc"
-	cp "$os" "$stage/usr/lib/os-release"
-	cp "$passwd" "$stage/etc/passwd"
-	cp "$group" "$stage/etc/group"
-	if [ "$membership" = added ]; then sed 's/:reader$/:other/' "$group" > "$stage/etc/group"; fi
-	cp "$stage/etc/group" "$work/before-group"
-	refuse desktop
-	grep -Fq 'rollback blocked' "$work/out"
-	cmp "$work/before-group" "$stage/etc/group"
-	[ "$(cat "$stage/run/antimalware/ctl.sock")" = bare ]
-	[ ! -e "$stage/usr/lib/antimalware/desktop-user" ]
-	grep -Fxq "reader 1001 1001 901 $membership" "$stage/usr/lib/antimalware/desktop-user.portable-new"
-); done
-sed 's/:reader$/:other/' "$work/group" > "$group"
-cp "$group" "$work/original-group"
-interrupt_copy "$work/with-accounts" install.sh
-manifest 0.0.2
-interrupted desktop
-cmp "$group" "$work/original-group"
-cp "$work/with-accounts" install.sh
-manifest 0.0.2
-desktop
-desktop
-[ "$(cat "$enrollment")" = 'reader 1001 1001 901 added' ]
-grep -Fxq 'antimalware:x:901:other,reader' "$group"
-cp "$work/original-group" "$group"
-unchanged 'desktop membership revoked' desktop
-sh "$remove" --stage "$stage" --desktop </dev/null
-cmp "$group" "$work/original-group"
-desktop
-interrupt_copy "$remove" "$work/remove.sh"
-interrupted sh "$work/remove.sh" --stage "$stage" --all
-sed '/^finish() {$/a\
-	echo interrupting-transaction; kill -TERM $$' "$remove" > "$work/remove.sh"
-interrupted sh "$work/remove.sh" --stage "$stage" --desktop
-grep -Fxq 'antimalware:x:901:other,reader' "$group"
-sh "$remove" --stage "$stage" --desktop </dev/null
-cmp "$group" "$work/original-group"
-
-# A failed enrollment rolls back only membership, not group creation.
-sed '/^antimalware:/d' "$work/group" > "$group"
-interrupt_copy "$work/with-accounts" install.sh
-manifest 0.0.2
-refuse desktop
-grep -Fxq interrupting-transaction "$work/out"
-grep -Fxq 'antimalware:x:901:' "$group"
-[ ! -e "$enrollment" ]
-sed '/^antimalware:/d' "$work/group" > "$group"
-cp "$work/with-accounts" install.sh
-manifest 0.0.2
-desktop
-grep -Fxq 'antimalware:x:901:reader' "$group"
-grep -Fxq 'reader 1001 1001 901 added' "$enrollment"
-sh "$remove" --stage "$stage" --desktop </dev/null
-grep -Fxq 'antimalware:x:901:' "$group"
-[ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
-cmp "$agent" "$stage/$agent"
-cmp "$unit" "$stage/$unit"
-refuse sh "$remove" --stage "$stage"
-sh "$remove" --stage "$stage" --all
-for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest"; do
-	[ ! -e "$f" ] || exit 1
-done
-[ ! -L "$wanted" ]
-[ -L "$admin" ] && [ "$(stat -c %i "$admin")" = "$admin_inode" ] || exit 1
-echo retained > "$stage/var/lib/antimalware/store.db"
-unchanged 'unmanaged store' desktop
-[ "$(cat "$stage/$config")" = '# local' ]
-[ "$(cat "$stage/var/lib/antimalware/state")" = retained ]
+check_removal
 echo 'PASS portable staged-root lifecycle'

@@ -233,7 +233,11 @@ Both modes include `/usr/bin/antimalware-agent`,
 
 ### Install and remove in a disposable guest only
 
-Run `sh packaging/install-test.sh` unprivileged for the fixture lifecycle.
+Run `sh packaging/install-test.sh` unprivileged for the full fixture lifecycle.
+To check desktop removal, enrollment rollback and retained state alone, run
+`sh packaging/install-test.sh --desktop-removal`. Both use a fresh private
+directory under `/tmp` (or set `TMPDIR` to a private directory under `/tmp`).
+
 For real verification use a disposable guest, never a workstation. As root,
 place the archive in a private directory and set `ARCHIVE_SHA` and
 `MANIFEST_SHA` from the trusted builder, **not** from the received files.
