@@ -48,7 +48,8 @@ button:hover:not(:disabled), select:hover { background-color: var(--raise); colo
 button:active:not(:disabled) { border-color: var(--muted); }
 button:disabled, button[aria-disabled="true"] { color: var(--muted); cursor: not-allowed; }
 :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-:focus:not(:focus-visible), #screen-title:focus, #main:focus { outline: none; }
+:focus:not(:focus-visible), #screen-title:focus { outline: none; }
+#main:focus-visible { outline-offset: -3px; }
 .sr-only {
   position: absolute;
   width: 1px;
@@ -56,6 +57,7 @@ button:disabled, button[aria-disabled="true"] { color: var(--muted); cursor: not
   overflow: hidden;
   clip-path: inset(50%);
 }
+#announce { top: 0; left: 0; }
 .icon { flex: none; vertical-align: middle; }
 .icon-button { display: grid; place-items: center; flex: none; width: 32px; padding: 0; }
 .panel {
@@ -165,6 +167,7 @@ kbd { margin-left: auto; font: 11px/1.6 Geist, system-ui, sans-serif; border: 1p
 }
 #main { flex: 1; overflow: auto; }
 #notice { color: var(--mid); padding: 10px var(--gutter); border-bottom: 1px solid var(--line); }
+#notice button { margin-left: 8px; color: var(--text); }
 #screen { min-height: 100%; }
 #notice:not([hidden]) + #screen { min-height: auto; }
 .shell-page { padding: 20px var(--gutter); display: grid; gap: var(--gap); }
@@ -199,7 +202,9 @@ dialog::backdrop { background: rgb(0 0 0 / 60%); }
 .shell-results button { display: flex; gap: 10px; align-items: center; text-align: left; border-color: transparent; padding: 8px; }
 .shell-results button span { flex: 1; }
 .shell-results button small { display: block; }
-#commands { width: 100%; background: var(--bg); padding: 10px; }
+#commands { width: 100%; background: var(--bg); padding: 10px; margin-bottom: 6px; }
+#commands::placeholder { color: var(--muted); opacity: 1; }
+#commands + small { font-size: 12px; }
 @media (max-width: 1120px) {
   :root { --rail: 200px; --gutter: 16px; --gap: 12px; }
   #topbar { gap: 8px; }
@@ -221,7 +226,7 @@ dialog::backdrop { background: rgb(0 0 0 / 60%); }
   #search, #menu { display: grid; place-items: center; width: 32px; padding: 0; }
   #topbar { gap: 6px; }
 }
-@media (max-height: 410px) {
+@media (max-height: 200px) {
   #workspace { overflow-y: auto; }
   #main { overflow: visible; }
 }

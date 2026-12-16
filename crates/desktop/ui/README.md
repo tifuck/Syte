@@ -43,9 +43,13 @@ usable. No background polling, command execution or mutations in screens.
 - `ctx.status`: validated status body. `ctx.now`: snapshot epoch ms.
   `ctx.hours`: 1, 24, 168 or 0 (all loaded); `ctx.from`: epoch ms or null.
   Range applies to alert last-seen **only**, not cumulative counters or uptime.
-- `ctx.allAlerts`: first page in reverse change order, maximum 100;
-  `ctx.alerts`: those in range. `ctx.partial` means the page filled and newer
-  records might be missing. `ctx.alertError` is null or an Error with `title`
+- `ctx.allAlerts`: latest 200 loaded alerts in reverse change order;
+  `ctx.alerts`: those in range. Each refresh takes **one** page (up to 100)
+  after the last opaque cursor. Later rows replace earlier ones by alert ID.
+  A host or boot change, a lower uptime or a failed read resets this window.
+  `ctx.partial` means the page filled and newer records might be missing;
+  the shell offers Load newer alerts. `ctx.truncated` means older rows were
+  evicted. `ctx.alertError` is null or an Error with `title`
   and `message`; on error the arrays are empty, **not** evidence of zero alerts.
   No timestamp is passed as `--since`: it accepts opaque change cursors only.
 - Each row is `{id, title, rule, severity, state, lastSeen, body}`. `id` is
@@ -55,7 +59,11 @@ usable. No background polling, command execution or mutations in screens.
 - `ctx.selected`: null, or the selection passed to `Desktop.go(name, selection)`;
   use the full alert id for Alerts. Range changes clear selection. Navigation
   and command search work with the same route names. `Desktop.refresh()` rereads
-  status then alerts. `Desktop.announce(message)` updates the polite status region.
+  status then alerts. The shell also refreshes after a minute when visible,
+  deferring while a screen control or another dialog is in use. Keep screen
+  filters in module state across renders. The shell preserves the route, range,
+  selection and active search. `Desktop.announce(message)` updates the polite
+  status region.
 - `await Desktop.show(id)` returns `{alert, events}`: normalized row and raw
   `type: 'event'` lines (the event is in `.body`). `await Desktop.processes()`
   returns a one-element array containing the CLI snapshot. Compare its boot

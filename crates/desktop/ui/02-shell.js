@@ -39,6 +39,27 @@ window.Desktop = (() => {
   let snapshot = null;
   let staleTimer;
   let stale = false;
+  let viewError = null;
+  let updateSearch;
+
+  // Optional reads can lose the agent after status succeeds, even if a screen
+  // handles its own failure. Ignore late errors from a replaced snapshot.
+  function viewRead(read) {
+    return async (...args) => {
+      const current = snapshot;
+      try {
+        return await read(...args);
+      } catch (error) {
+        if (current && current === snapshot) {
+          viewError = error;
+          showStatus();
+        }
+        throw error;
+      }
+    };
+  }
+  const show = viewRead(Agent.show);
+  const processes = viewRead(Agent.processes);
 
   function register(name, render) {
     if (!Object.hasOwn(titles, name) || routes.has(name) || typeof render !== 'function') {
@@ -96,8 +117,9 @@ window.Desktop = (() => {
       el('p', '', 'This is a definition, not the current mode. The agent does not report the effective mode here. Changes are unavailable.'));
   }
 
-  function result(symbol, title, detail, run) {
+  function result(symbol, title, detail, run, key = title) {
     const row = button('', run);
+    row.dataset.result = key;
     const label = el('span', '', title);
     if (detail) label.append(el('small', '', detail));
     row.append(icon(symbol), label, icon('right', 14));
@@ -106,18 +128,17 @@ window.Desktop = (() => {
 
   const isOpen = a => a.state === 'open' || a.state === 'reopened';
   const summary = a => `${a.severity} · ${a.state} · ${new Date(a.lastSeen).toLocaleString()}`;
-  const alertRow = a => result('alerts', a.title, summary(a), () => go('alerts', a.id));
+  const alertRow = a => result('alerts', a.title, summary(a), () => go('alerts', a.id), a.id);
 
   function alertList(openOnly) {
     const list = el('div', 'shell-results');
-    const { alerts, alertError, partial, allAlerts } = snapshot;
+    const { alerts, alertError, allAlerts } = snapshot;
     if (alertError) {
       list.append(el('p', '', `${alertError.title}. ${alertError.message}`), button('Retry', refresh));
       return list;
     }
     const rows = openOnly ? alerts.filter(isOpen) : alerts;
     if (openOnly) list.append(el('p', '', `Open and reopened alerts · ${range.selectedOptions[0].textContent}`));
-    if (partial) list.append(el('p', '', 'Only the first page is loaded. Newer alerts may be missing.'));
     if (openOnly && alerts.some(a => a.state === 'unknown')) list.append(el('p', '', 'Alerts with unknown state are excluded.'));
     if (!rows.length) {
       const empty = !allAlerts.length ? 'The agent returned no alerts.' : !alerts.length ?
@@ -130,25 +151,27 @@ window.Desktop = (() => {
 
   function notifications() {
     modal('Notifications', alertList(true));
+    if (snapshot.truncated) content.prepend(el('p', '', 'Older alerts omitted.'));
+    if (snapshot.partial) content.prepend(button('Load newer alerts', refresh));
   }
 
-  function search(query = '') {
+  function search() {
     const input = el('input');
     input.id = 'commands';
     input.type = 'search';
     input.placeholder = 'Search commands, alert titles, rule IDs…';
     input.setAttribute('aria-label', 'Search commands and loaded alerts');
     input.maxLength = 128;
-    input.value = query;
     const list = el('div', 'shell-results');
     const count = el('small');
     count.setAttribute('role', 'status');
-    const commands = Object.entries(titles).map(([id, title]) =>
-      [id, title, !routes.has(id) && missing[id] ? 'View availability' : 'Go to section', () => go(id)]);
-    if (!loading) commands.push(['refresh', problem ? 'Reconnect' : 'Refresh', 'Read local data', refresh]);
-    if (snapshot) commands.push(['host', 'Local host', 'Agent details', host], ['bell', 'Notifications', 'Open alerts', notifications]);
-    for (const mode of Object.keys(modes)) commands.push(['info', `${mode} mode`, 'View definition', () => describe(mode)]);
     function update() {
+      const focused = document.activeElement.dataset.result;
+      const commands = Object.entries(titles).map(([id, title]) =>
+        [id, title, !routes.has(id) && missing[id] ? 'View availability' : 'Go to section', () => go(id)]);
+      if (!loading) commands.push(['refresh', problem ? 'Reconnect' : 'Refresh', 'Read local data', refresh]);
+      if (snapshot) commands.push(['host', 'Local host', 'Agent details', host], ['bell', 'Notifications', 'Open alerts', notifications]);
+      for (const mode of Object.keys(modes)) commands.push(['info', `${mode} mode`, 'View definition', () => describe(mode)]);
       const needle = input.value.trim().toLowerCase();
       const matches = value => value.toLowerCase().includes(needle);
       list.replaceChildren();
@@ -159,7 +182,8 @@ window.Desktop = (() => {
       const n = list.childElementCount;
       count.textContent = n ? `${n} result${n === 1 ? '' : 's'}` : 'No matches';
       if (snapshot?.alertError || !snapshot) count.textContent += ' · Alerts unavailable';
-      else count.textContent += snapshot.partial ? ' · Partial alert page' : ' · Alerts in selected range';
+      else count.textContent += snapshot.partial || snapshot.truncated ? ' · Partial alert history' : ' · Alerts in selected range';
+      if (focused) ([...list.children].find(row => row.dataset.result === focused) || input).focus();
     }
     input.addEventListener('input', update);
     const body = el('div', 'shell-results');
@@ -174,6 +198,7 @@ window.Desktop = (() => {
       rows[(index + rows.length) % rows.length].focus();
     });
     modal('Command search', body);
+    updateSearch = update;
     update();
     input.focus();
   }
@@ -211,10 +236,12 @@ window.Desktop = (() => {
     page.append(panel);
     if (route === 'processes') {
       panel.append(el('p', '', 'Reading observed processes…'));
-      const [data] = await Agent.processes();
+      const [data] = await processes();
       if (ctx.signal.aborted) return;
       panel.replaceChildren(el('h2', '', 'Observed processes'));
       if (data.boot_id !== ctx.status.boot_id) {
+        viewError = { title: 'Stale snapshot' };
+        showStatus();
         panel.append(el('p', '', 'Agent restarted. Refresh before comparing observations.'), button('Refresh', refresh));
         return;
       }
@@ -229,7 +256,7 @@ window.Desktop = (() => {
       }
     } else if (route === 'alerts' && selected) {
       panel.append(el('p', '', 'Reading alert…'));
-      const { alert } = await Agent.show(selected);
+      const { alert } = await show(selected);
       if (ctx.signal.aborted) return;
       panel.replaceChildren(el('h2', '', alert.title), el('p', 'muted', summary(alert)),
         facts([['Rule', alert.rule], ['Alert ID', alert.id], ['Matches', alert.body.alert.payload.count]]),
@@ -239,12 +266,13 @@ window.Desktop = (() => {
     }
   }
 
-  async function renderScreen() {
+  async function renderScreen(keepScroll = false) {
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
     const root = byId('screen');
     const tools = byId('screen-tools');
+    const scroll = keepScroll ? main.scrollTop : 0;
     root.replaceChildren();
     tools.replaceChildren();
     main.scrollTop = 0;
@@ -254,7 +282,7 @@ window.Desktop = (() => {
     }
     byId('screen-title').textContent = titles[route];
     byId('range-control').hidden = !['overview', 'alerts'].includes(route);
-    if (loading) {
+    if (loading && !snapshot) {
       root.append(message('refresh', 'Reading local data…', 'Checking the agent and loading alert records.'));
     } else if (problem) {
       root.append(message('host', problem.title, problem.message, button('Reconnect', refresh)));
@@ -262,6 +290,7 @@ window.Desktop = (() => {
       const render = routes.get(route) || basic;
       try {
         await render(root, { ...snapshot, selected, signal, tools });
+        if (!signal.aborted) main.scrollTop = scroll;
       } catch (error) {
         if (signal.aborted) return;
         tools.replaceChildren();
@@ -275,15 +304,22 @@ window.Desktop = (() => {
   function showStatus() {
     const notes = [];
     const s = snapshot?.status;
-    if (stale) notes.push('Snapshot over a minute old. Refresh for current data.');
+    if (stale) notes.push('Snapshot at least a minute old. Refresh for current data.');
     if (snapshot?.alertError) notes.push(`Alerts: ${snapshot.alertError.title}.`);
-    if (snapshot?.partial) notes.push('First alert page only. Newer changes may be missing.');
+    if (viewError) notes.push(`Last read: ${viewError.title}. Refresh to retry.`);
+    if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
+    if (snapshot?.truncated) notes.push(`Older alerts omitted. Showing the latest ${snapshot.allAlerts.length} loaded alerts.`);
     if ([s?.pipeline, s?.sensors, s?.capabilities].some(list => list?.truncated)) notes.push('Agent status truncated.');
-    byId('notice').textContent = notes.join(' ');
+    byId('notice-text').textContent = notes.join(' ');
+    const newer = byId('newer');
+    if (!snapshot?.partial && document.activeElement === newer) main.focus();
+    newer.hidden = !snapshot?.partial;
+    newer.setAttribute('aria-disabled', String(loading));
     byId('notice').hidden = !notes.length;
-    const interrupted = snapshot?.alertError?.title === 'Disconnected';
-    const connected = Boolean(s) && !stale && !interrupted;
-    const state = loading ? 'Connecting…' : problem?.title || (stale ? 'Stale snapshot' : interrupted ? 'Disconnected' : 'Connected');
+    const failures = [problem, snapshot?.alertError, viewError].filter(Boolean);
+    const error = failures.find(e => e.title === 'Disconnected') || failures[0];
+    const state = error?.title || (stale ? 'Stale snapshot' : loading ? 'Connecting…' : 'Connected');
+    const connected = Boolean(s) && !stale && !error && !loading;
     byId('connection').textContent = state;
     const open = snapshot?.alerts.filter(isOpen).length || 0;
     badge.hidden = !open;
@@ -298,44 +334,68 @@ window.Desktop = (() => {
     announce([state, ...notes].join('. '));
   }
 
-  function applyRange() {
+  function applyRange(keepScroll = false) {
     const hours = Number(range.value);
     const from = hours ? snapshot.now - hours * 3600000 : null;
     const alerts = snapshot.allAlerts.filter(a => from === null || (a.lastSeen >= from && a.lastSeen <= snapshot.now));
     Object.assign(snapshot, { hours, from, alerts });
     showStatus();
-    renderScreen();
+    renderScreen(keepScroll);
   }
 
-  async function refresh() {
+  function canUpdate() {
+    return !document.hidden && (!overlay.open || byId('commands')) &&
+      !document.activeElement.closest('#screen, #screen-tools');
+  }
+
+  function expire() {
+    stale = Boolean(snapshot);
+    showStatus();
+    if (canUpdate()) readSnapshot(true);
+    else staleTimer = setTimeout(expire, 60000);
+  }
+
+  function refresh() {
+    return readSnapshot(false);
+  }
+
+  async function readSnapshot(background) {
     if (loading) return;
-    overlay.close();
+    if (!background && overlay.open && !byId('commands')) overlay.close();
     clearTimeout(staleTimer);
     loading = true;
-    stale = false;
-    snapshot = problem = null;
-    if (document.activeElement !== document.body) byId('refresh').focus();
-    renderScreen();
+    if (!snapshot) renderScreen();
     showStatus();
+    let next = null;
+    let failure = null;
     try {
       const status = await Agent.status();
-      let data = { rows: [], partial: false };
-      let alertError = null;
-      try { data = await Agent.alerts(); } catch (error) { alertError = error; }
-      snapshot = { status, now: Date.now(), allAlerts: data.rows, partial: data.partial, alertError };
+      const previous = snapshot?.status.host_id === status.host_id && snapshot.status.boot_id === status.boot_id &&
+        BigInt(status.uptime_ns) >= BigInt(snapshot.status.uptime_ns) ? snapshot : null;
+      next = { status, now: Date.now(), allAlerts: [], partial: false, truncated: false, alertError: null };
+      try { Object.assign(next, await Agent.alerts(previous)); } catch (error) { next.alertError = error; }
     } catch (error) {
-      problem = error;
+      failure = error;
     }
     loading = false;
-    const query = overlay.open ? byId('commands')?.value : undefined;
-    if (snapshot) {
-      applyRange();
-      staleTimer = setTimeout(() => { stale = true; showStatus(); }, 60000);
-    } else {
+    staleTimer = setTimeout(expire, 60000);
+    // Do not replace a control the user began editing during a background read.
+    if (background && !canUpdate()) {
+      viewError = failure || next?.alertError || viewError;
+      showStatus();
+      return;
+    }
+    if (document.activeElement.closest('#screen, #screen-tools')) byId('refresh').focus();
+    snapshot = next;
+    problem = failure;
+    viewError = null;
+    stale = false;
+    if (snapshot) applyRange(true);
+    else {
       showStatus();
       renderScreen();
     }
-    if (query !== undefined) search(query);
+    if (overlay.open && byId('commands')) updateSearch();
   }
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -366,13 +426,14 @@ window.Desktop = (() => {
     for (const [id, name, run] of [
       ['host', 'down', host], ['refresh', 'refresh', refresh], ['bell', 'bell', notifications],
       ['close', 'close', () => overlay.close()], ['close-nav', 'close', () => menu.close()],
-      ['menu', 'menu', () => { menu.append(byId('sidebar')); menu.showModal(); }]
+      ['menu', 'menu', () => { menu.append(byId('sidebar')); menu.showModal(); byId('close-nav').focus(); }]
     ]) {
       byId(id).append(icon(name));
       byId(id).addEventListener('click', run);
     }
     menu.addEventListener('close', () => byId('console').prepend(byId('sidebar')));
     window.addEventListener('resize', () => { if (menu.open && !byId('menu').offsetWidth) menu.close(); });
+    byId('newer').addEventListener('click', refresh);
     byId('range-control').append(icon('down', 14));
     range.addEventListener('change', () => {
       selected = null;
@@ -390,5 +451,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, ...Controls, text, items, show: Agent.show, processes: Agent.processes });
+  return Object.freeze({ register, go, refresh, announce, ...Controls, text, items, show, processes });
 })();

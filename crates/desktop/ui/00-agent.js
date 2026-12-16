@@ -24,6 +24,9 @@ window.Agent = (() => {
       [/bridge/, 'Bridge unavailable', 'Open the installed desktop client to contact the local agent.'],
       [/ended the response early/, 'Incomplete read', 'The agent ended the response early. Records may be missing.'],
       [/cannot start/, 'CLI unavailable', 'Check the local antimalware-ctl installation.'],
+      [/cannot read antimalware|antimalware ctl failed/, 'CLI read failed', 'The local CLI could not return a response.'],
+      [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
+      [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
       [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
       [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
       [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
@@ -90,7 +93,8 @@ window.Agent = (() => {
     const event = body?.alert;
     const payload = event?.payload;
     const ns = payload?.evidence?.last_seen ?? event?.ts_wall;
-    check(line?.type === 'alert' && typeof body?.cursor === 'string' && event?.kind === 'alert.raise' &&
+    check(line?.type === 'alert' && typeof body?.cursor === 'string' && /^[!-~]{1,128}$/.test(body.cursor) &&
+      event?.kind === 'alert.raise' &&
       uuid(event.boot_id) && decimal(event.event_id) && decimal(ns) && record(payload) &&
       typeof payload.severity === 'string' && record(payload.evidence));
     const state = body.state;
@@ -104,11 +108,20 @@ window.Agent = (() => {
     };
   }
 
-  async function alerts() {
-    const lines = await read('alerts.list', { limit });
+  async function alerts(previous) {
+    // ctl lists changes oldest first. Advance only by the last returned cursor.
+    const since = previous?.cursor;
+    const lines = await read('alerts.list', { limit, since });
     check(lines.length <= limit);
     const rows = lines.map(alertRecord);
-    return { rows: rows.reverse(), partial: rows.length === limit };
+    const cursor = rows.at(-1)?.body.cursor ?? since;
+    check(!rows.length || cursor !== since);
+    const latest = new Map();
+    for (const row of [...rows.reverse(), ...(previous?.allAlerts ?? [])]) {
+      if (!latest.has(row.id)) latest.set(row.id, row);
+    }
+    const truncated = Boolean(previous?.truncated) || latest.size > 2 * limit;
+    return { allAlerts: [...latest.values()].slice(0, 2 * limit), cursor, truncated, partial: lines.length === limit };
   }
 
   async function show(id) {
