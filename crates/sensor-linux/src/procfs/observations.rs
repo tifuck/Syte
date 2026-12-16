@@ -95,20 +95,32 @@ pub struct ExecutableMetadata {
 
 /// Sample at most [`OBSERVE_MAX_KEYS`] keys from the agent's process tree.
 /// Use the agent's own `/proc`, after pid and time namespace checks. Call on
-/// a worker at most once per five seconds; no scheduling or caching here.
-pub fn observe(proc_root: &Path, keys: &[ProcessKey]) -> Observations {
-    observe_with(proc_root, keys, rustix::param::page_size() as u64, || {})
+/// a single-flight worker at most once per five seconds, never on the event path.
+///
+/// `Some` can have process or socket gaps. `None` discards the entire sample
+/// on cancellation. Check shutdown and a monotonic deadline in `cancelled`,
+/// and recheck before publishing. A check between reads cannot interrupt a
+/// blocked syscall. Scheduling and caching belong to the caller.
+pub fn observe(
+    proc_root: &Path,
+    keys: &[ProcessKey],
+    cancelled: impl FnMut() -> bool,
+) -> Option<Observations> {
+    observe_with(proc_root, keys, rustix::param::page_size() as u64, cancelled, || {})
 }
 
 fn observe_with(
     root: &Path,
     keys: &[ProcessKey],
     page_size: u64,
+    mut cancelled: impl FnMut() -> bool,
     between: impl FnOnce(),
-) -> Observations {
+) -> Option<Observations> {
+    let mut check = || (!cancelled()).then_some(());
+    check()?;
     let mut out = Observations::default();
     if keys.is_empty() {
-        return out;
+        return Some(out);
     }
     let gaps = &mut out.gaps;
     let net = &mut out.socket_gaps;
@@ -123,11 +135,13 @@ fn observe_with(
             continue;
         }
         let dir = root.join(key.pid().to_string());
+        check()?;
         if activity(&dir, key, page_size, gaps).is_none() {
             continue;
         }
+        check()?;
         let holders = if local_namespace(&dir, namespace, net) {
-            descriptors(&dir, &mut remaining, net)
+            descriptors(&dir, &mut remaining, net, &mut check)?
         } else {
             Vec::new()
         };
@@ -137,18 +151,20 @@ fn observe_with(
         pending.push((key, holders));
     }
     if !rows.is_empty() {
-        tables(root, &mut rows, net);
+        tables(root, &mut rows, net, &mut check)?;
     }
     between();
     for (key, holders) in pending {
         let dir = root.join(key.pid().to_string());
+        check()?;
         let service = service(&dir, gaps);
-        let executable = executable(&dir, gaps);
+        let executable = executable(&dir, gaps, &mut check)?;
         let before = out.sockets.len();
         for (fd, inode) in holders {
             match rows.get(&inode) {
                 Some(Row::Found(protocol, entry)) => {
                     let path = dir.join("fd").join(fd.to_string());
+                    check()?;
                     if socket_inode(&path, net) == Some(inode) {
                         out.sockets.push(entry.record(key, protocol.clone()));
                     } else {
@@ -159,9 +175,13 @@ fn observe_with(
                 _ => net.unmatched += 1,
             }
         }
-        if out.sockets.len() != before && !local_namespace(&dir, namespace, net) {
-            out.sockets.truncate(before);
+        if out.sockets.len() != before {
+            check()?;
+            if !local_namespace(&dir, namespace, net) {
+                out.sockets.truncate(before);
+            }
         }
+        check()?;
         let Some((state, cpu_ticks, rss_bytes)) = activity(&dir, key, page_size, gaps) else {
             out.sockets.truncate(before);
             continue;
@@ -175,7 +195,8 @@ fn observe_with(
             executable,
         });
     }
-    out
+    check()?;
+    Some(out)
 }
 
 fn activity(
@@ -230,27 +251,43 @@ fn service(dir: &Path, gaps: &mut ObservationGaps) -> Option<String> {
     std::str::from_utf8(name).ok().map(str::to_owned)
 }
 
-fn executable(dir: &Path, gaps: &mut ObservationGaps) -> Option<ExecutableMetadata> {
+// Only cancellation stops the sample. A field gap returns Some(None).
+fn executable(
+    dir: &Path,
+    gaps: &mut ObservationGaps,
+    check: &mut dyn FnMut() -> Option<()>,
+) -> Option<Option<ExecutableMetadata>> {
     let path = dir.join("exe");
-    let id = file_id(&gaps.read(fs::metadata(&path))?);
+    check()?;
+    let Some(before) = gaps.read(fs::metadata(&path)) else {
+        return Some(None);
+    };
+    let id = file_id(&before);
     let mut buf = [0; PATH_MAX_BYTES + 1];
-    let len = gaps.read(readlinkat_raw(CWD, path.as_path(), &mut buf[..]).map_err(Into::into))?;
+    check()?;
+    let link = readlinkat_raw(CWD, path.as_path(), &mut buf[..]);
+    let Some(len) = gaps.read(link.map_err(Into::into)) else {
+        return Some(None);
+    };
     if len > PATH_MAX_BYTES {
         gaps.limited += 1;
-        return None;
+        return Some(None);
     }
-    let meta = gaps.read(fs::metadata(&path))?;
+    check()?;
+    let Some(meta) = gaps.read(fs::metadata(&path)) else {
+        return Some(None);
+    };
     if !meta.is_file() || file_id(&meta) != id {
         gaps.stale += 1;
-        return None;
+        return Some(None);
     }
-    Some(ExecutableMetadata {
+    Some(Some(ExecutableMetadata {
         id,
-        path: PathText::from_bytes(buf.get(..len)?),
+        path: PathText::from_bytes(&buf[..len]),
         size_bytes: meta.len(),
         mode: meta.mode(),
         mtime_secs: meta.mtime(),
-    })
+    }))
 }
 
 fn namespace_id(dir: &Path, gaps: &mut ObservationGaps) -> Option<FileId> {
@@ -284,12 +321,22 @@ fn socket_inode(path: &Path, gaps: &mut ObservationGaps) -> Option<u64> {
     inode
 }
 
-fn descriptors(dir: &Path, remaining: &mut usize, gaps: &mut ObservationGaps) -> Vec<(u32, u64)> {
+fn descriptors(
+    dir: &Path,
+    remaining: &mut usize,
+    gaps: &mut ObservationGaps,
+    check: &mut dyn FnMut() -> Option<()>,
+) -> Option<Vec<(u32, u64)>> {
     let mut found = Vec::new();
-    let Some(entries) = gaps.read(fs::read_dir(dir.join("fd"))) else {
-        return found;
+    check()?;
+    let Some(mut entries) = gaps.read(fs::read_dir(dir.join("fd"))) else {
+        return Some(found);
     };
-    for (count, entry) in entries.enumerate() {
+    for count in 0..=OBSERVE_MAX_FDS {
+        check()?;
+        let Some(entry) = entries.next() else {
+            break;
+        };
         if count == OBSERVE_MAX_FDS || *remaining == 0 {
             gaps.limited += 1;
             break;
@@ -301,6 +348,7 @@ fn descriptors(dir: &Path, remaining: &mut usize, gaps: &mut ObservationGaps) ->
             gaps.malformed += 1;
             continue;
         };
+        check()?;
         if let Some(inode) = socket_inode(&entry.path(), gaps)
             && !found.iter().any(|&(_, seen)| seen == inode)
         {
@@ -308,7 +356,7 @@ fn descriptors(dir: &Path, remaining: &mut usize, gaps: &mut ObservationGaps) ->
             *remaining -= 1;
         }
     }
-    found
+    Some(found)
 }
 
 enum Row {
@@ -317,8 +365,14 @@ enum Row {
     Ambiguous,
 }
 
-fn tables(root: &Path, rows: &mut HashMap<u64, Row>, gaps: &mut ObservationGaps) {
+fn tables(
+    root: &Path,
+    rows: &mut HashMap<u64, Row>,
+    gaps: &mut ObservationGaps,
+    check: &mut dyn FnMut() -> Option<()>,
+) -> Option<()> {
     for (name, protocol, v6) in TABLES {
+        check()?;
         let path = root.join("net").join(name);
         let Some((bytes, cut)) = gaps.read(read_bounded(&path, OBSERVE_TABLE_BYTES)) else {
             continue;
@@ -354,6 +408,7 @@ fn tables(root: &Path, rows: &mut HashMap<u64, Row>, gaps: &mut ObservationGaps)
             }
         }
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -394,12 +449,57 @@ mod tests {
         (tree, dir)
     }
 
+    fn sample(
+        root: &Path,
+        keys: &[ProcessKey],
+        page_size: u64,
+        between: impl FnOnce(),
+    ) -> Observations {
+        observe_with(root, keys, page_size, || false, between).unwrap()
+    }
+
+    #[test]
+    fn cancellation_discards_even_a_finished_partial_sample() {
+        let (tree, dir) = fixture();
+        fs::remove_file(dir.join("cgroup")).unwrap();
+        let mut checks = 0;
+        let partial = observe(&tree.root, &[KEY], || {
+            checks += 1;
+            false
+        })
+        .unwrap();
+        assert!(checks > 1);
+        assert_eq!(partial.gaps.missing, 1);
+        assert_eq!((partial.processes.len(), partial.sockets.len()), (1, 1));
+        for stop in 1..=checks {
+            let mut calls = 0;
+            let result = observe(&tree.root, &[KEY], || {
+                calls += 1;
+                calls == stop
+            });
+            assert!(result.is_none());
+            assert_eq!(calls, stop);
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_between_network_tables() {
+        let (tree, _) = fixture();
+        fs::remove_file(tree.root.join("net/tcp6")).unwrap();
+        let mut rows = HashMap::from([(41, Row::Missing)]);
+        let mut gaps = ObservationGaps::default();
+        let mut first = Some(());
+        assert!(tables(&tree.root, &mut rows, &mut gaps, &mut || first.take()).is_none());
+        assert!(matches!(rows.get(&41), Some(Row::Found(Protocol::Tcp, _))));
+        assert!(!gaps.is_partial());
+    }
+
     #[test]
     fn samples_ticks_rss_unit_and_executable_for_exact_key() {
         let (tree, dir) = fixture();
         fs::write(dir.join("stat"), stat_line(70, b") S (\n", 1, 5)).unwrap();
         fs::write(dir.join("cgroup"), b"0::/a.service/b.service/child\n").unwrap();
-        let out = observe_with(&tree.root, &[KEY, KEY], 65536, || {});
+        let out = sample(&tree.root, &[KEY, KEY], 65536, || {});
         assert!(!out.gaps.is_partial());
         assert_eq!(out.processes.len(), 1);
         let p = &out.processes[0];
@@ -417,7 +517,7 @@ mod tests {
     fn rejects_reused_pid_before_and_after_socket_join() {
         let (tree, dir) = fixture();
         let stale = ProcessKey::new(KEY.pid(), KEY.start_ns() + NS_PER_TICK);
-        let out = observe_with(&tree.root, &[stale, KEY], 4096, || {
+        let out = sample(&tree.root, &[stale, KEY], 4096, || {
             fs::write(dir.join("stat"), stat_line(70, b"next", 1, 6)).unwrap();
         });
         assert_eq!(out.gaps.stale, 2);
@@ -431,7 +531,7 @@ mod tests {
         tree.link(&dir, "fd/5", Path::new("socket:[42]"));
         let udp = row("[2001:db8::1]:53", "[::]:0", 42);
         fs::write(tree.root.join("net/udp6"), format!("{HEADER}{udp}")).unwrap();
-        let out = observe_with(&tree.root, &[KEY], 4096, || {});
+        let out = sample(&tree.root, &[KEY], 4096, || {});
         assert!(!out.socket_gaps.is_partial());
         assert_eq!(out.sockets.len(), 2);
         assert!(out.sockets.iter().all(|s| s.owner == KEY));
@@ -446,7 +546,7 @@ mod tests {
     #[test]
     fn drops_changed_fd_foreign_namespace_and_ambiguous_inode() {
         let (tree, dir) = fixture();
-        let out = observe_with(&tree.root, &[KEY], 4096, || {
+        let out = sample(&tree.root, &[KEY], 4096, || {
             fs::remove_file(dir.join("fd/3")).unwrap();
             tree.link(&dir, "fd/3", Path::new("socket:[42]"));
         });
@@ -454,12 +554,12 @@ mod tests {
         assert_eq!(out.socket_gaps.stale, 1);
         tree.link(&dir, "fd/4", Path::new("socket:[41]"));
         fs::copy(tree.root.join("net/tcp"), tree.root.join("net/udp")).unwrap();
-        let out = observe_with(&tree.root, &[KEY], 4096, || {});
+        let out = sample(&tree.root, &[KEY], 4096, || {});
         assert!(out.sockets.is_empty());
         assert_eq!((out.socket_gaps.stale, out.socket_gaps.unmatched), (1, 1));
         fs::remove_file(dir.join("ns/net")).unwrap();
         fs::write(dir.join("ns/net"), []).unwrap();
-        let out = observe_with(&tree.root, &[KEY], 4096, || {});
+        let out = sample(&tree.root, &[KEY], 4096, || {});
         assert!(out.sockets.is_empty());
         assert_eq!(out.socket_gaps.other_namespace, 1);
         assert_eq!(out.processes.len(), 1);
@@ -474,7 +574,8 @@ mod tests {
         }
         let mut gaps = ObservationGaps::default();
         let mut remaining = 1;
-        assert_eq!(descriptors(&dir, &mut remaining, &mut gaps).len(), 1);
+        let found = descriptors(&dir, &mut remaining, &mut gaps, &mut || Some(())).unwrap();
+        assert_eq!(found.len(), 1);
         assert_eq!((remaining, gaps.limited), (0, 1));
         let mut table = HEADER.to_owned();
         table.push_str(&"x".repeat(OBSERVE_TABLE_BYTES));
@@ -482,7 +583,7 @@ mod tests {
         table.push_str(&row("192.0.2.1:3210", "198.51.100.1:443", 41));
         fs::write(tree.root.join("net/tcp"), table).unwrap();
         let keys = [KEY; OBSERVE_MAX_KEYS + 1];
-        let out = observe_with(&tree.root, &keys, 4096, || {});
+        let out = sample(&tree.root, &keys, 4096, || {});
         assert_eq!(out.gaps.limited, 1);
         assert_eq!(out.socket_gaps.limited, 2);
         assert!(out.sockets.is_empty());
@@ -493,7 +594,7 @@ mod tests {
         let (tree, dir) = fixture();
         fs::remove_file(dir.join("exe")).unwrap();
         fs::write(dir.join("cgroup"), b"0::/x.service\n0::/y.service\n").unwrap();
-        let out = observe_with(&tree.root, &[KEY], 4096, || {});
+        let out = sample(&tree.root, &[KEY], 4096, || {});
         assert_eq!((out.gaps.missing, out.gaps.malformed), (1, 1));
         assert!(out.processes[0].service.is_none());
         assert!(out.processes[0].executable.is_none());
@@ -506,7 +607,7 @@ mod tests {
         let text = String::from_utf8(stat_line(70, b"tool", 1, 5)).unwrap();
         let bad = text.replace(" 1937 ", " 18446744073709551615 ");
         fs::write(dir.join("stat"), bad).unwrap();
-        let out = observe_with(&tree.root, &[KEY], 4096, || {});
+        let out = sample(&tree.root, &[KEY], 4096, || {});
         assert!(out.processes.is_empty() && out.sockets.is_empty());
         assert_eq!(out.gaps.malformed, 1);
     }

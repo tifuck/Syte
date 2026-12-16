@@ -80,7 +80,8 @@ pub const PROCESSES_MAX: usize = 1 << 22;
 /// Maximum number of supplied process keys examined per observation.
 pub const OBSERVE_MAX_KEYS: usize = 128;
 
-/// Maximum descriptor entries examined per observed process.
+/// Initial fd link reads per key. At most this many matches per key are
+/// rechecked, also subject to the global [`OBSERVE_MAX_SOCKETS`] cap.
 pub const OBSERVE_MAX_FDS: usize = 64;
 
 /// Maximum socket holders retained and rechecked across all observed processes.
