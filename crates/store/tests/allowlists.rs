@@ -490,6 +490,36 @@ fn expiry_removes_entries_at_or_before_now() {
 }
 
 #[test]
+fn allowlist_pages_seek_backwards_and_reject_oversized_values() {
+    use antimalware_store::ALLOWLIST_PAGE_MAX;
+
+    let tmp = TempDir::new();
+    let (mut store, dir) = open(&tmp);
+    for n in 0..=ALLOWLIST_PAGE_MAX {
+        store
+            .add_allowlist_entry(&new("user", n.to_string().as_bytes()), &operator(), at(1))
+            .unwrap();
+    }
+    let page = store.list_allowlist_page(Some(u64::MAX), usize::MAX).unwrap();
+    assert_eq!(page.len(), ALLOWLIST_PAGE_MAX);
+    assert_eq!(page.last().unwrap().id.get(), 2);
+    assert!(page.windows(2).all(|pair| pair[0].id > pair[1].id));
+    store
+        .add_allowlist_entry(&new("path", b"/a"), &operator(), at(2))
+        .unwrap();
+    let last = store.list_allowlist_page(Some(2), 2).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].id.get(), 1);
+    assert!(store.list_allowlist_page(Some(1), 2).unwrap().is_empty());
+    assert!(store.list_allowlist_page(None, 0).unwrap().is_empty());
+    raw(&dir)
+        .execute("UPDATE allowlists SET value = zeroblob(16388) WHERE id = 1", [])
+        .unwrap();
+    assert!(store.list_allowlist_page(Some(2), 2).is_err());
+    assert_eq!(store.list_allowlist_page(None, 1).unwrap().len(), 1);
+}
+
+#[test]
 fn tampered_rows_are_malformed_errors() {
     let tmp = TempDir::new();
     let (mut store, dir) = open(&tmp);

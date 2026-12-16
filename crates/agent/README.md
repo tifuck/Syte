@@ -26,6 +26,12 @@ position, acknowledgements as the peer's uid at the agent's time.
 `alerts` thread read while attaching the subscriber, replays the latest
 state of alerts changed after `since` up to that boundary, then streams
 live changes through the subscriber's bounded buffer (`lost`, `too_slow`).
+`allowlist.list` and `actions.list` use the same serialized store owner,
+queue limits and deadlines. Each returns one page, with one lookahead row
+used only to decide whether to send a continuation cursor. Read-only peers
+get no free-form operator notes or names on stored exemptions. Audit pages
+contain only public action metadata; see the
+[CLI contract](../ctl/README.md#stored-allowlist-and-action-history).
 The `alerts` thread also builds the allowlist set from the store at
 start, leaves out and counts rows the engine refuses, removes expired
 rows when they are due and hands each new set to the consumer without

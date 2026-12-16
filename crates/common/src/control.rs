@@ -229,6 +229,10 @@ requests! {
     RulesList(RulesListParams) => "rules.list", Read, One;
     /// `config.show`: one `config` line with public running settings only.
     ConfigShow(ConfigShowParams) => "config.show", Read, One;
+    /// `allowlist.list`: one `allowlist` page ordered by descending entry id.
+    AllowlistList(RecordsParams) => "allowlist.list", Read, One;
+    /// `actions.list`: one `actions` page ordered by descending audit sequence.
+    ActionsList(RecordsParams) => "actions.list", Read, One;
     /// `events.tail`: live events, optionally of some kinds only. Answer:
     /// `event` lines as events leave the pipeline and `lost` lines. Live
     /// only: past events are not replayed.
@@ -474,6 +478,98 @@ pub struct RuleList {
 
 /// Maximum rules per `rules.list` answer.
 pub const RULE_PAGE_SIZE: usize = 64;
+
+/// Parameters of `allowlist.list` and `actions.list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordsParams {
+    /// Exclusive entry id or audit sequence. Omit for the newest page.
+    #[serde(default, with = "wire::opt_decimal_u64", skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+}
+
+/// Eight maximum-size lineage values fit even with six-byte JSON escapes.
+pub const ALLOWLIST_PAGE_SIZE: usize = 8;
+/// Maximum action records per `actions.list` answer.
+pub const ACTIONS_PAGE_SIZE: usize = 32;
+
+/// A stored exemption, not necessarily active in the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistRow {
+    /// Stable entry id.
+    #[serde(with = "wire::decimal_u64")]
+    pub id: u64,
+    /// Scope name.
+    pub scope: Ident,
+    /// Full stored bytes, including lineage separators.
+    pub value: Text<16_387>,
+    /// Optional restriction to one rule.
+    pub rule: Option<NameText>,
+    /// Wall clock expiry, or no expiry.
+    pub expires: Option<WallTime>,
+    /// When the operator added the entry.
+    pub added: WallTime,
+    /// Operator identity; no name for read-only peers.
+    pub added_by: User,
+    /// Operator note; redacted for read-only peers.
+    pub reason: MessageText,
+}
+
+/// One `allowlist` line, newest id first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistPage {
+    /// Agent answering the request, not necessarily the writer.
+    pub boot_id: BootId,
+    /// Last returned id when older rows exist.
+    #[serde(with = "wire::opt_decimal_u64")]
+    pub next_before: Option<u64>,
+    /// Stored entries, including any awaiting expiry removal.
+    pub entries: List<AllowlistRow, ALLOWLIST_PAGE_SIZE>,
+}
+
+/// The only allowlist target metadata published in action history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionAllowlist {
+    /// Entry id, even if the entry has been removed.
+    #[serde(with = "wire::decimal_u64")]
+    pub id: u64,
+    /// Scope name, not the stored value.
+    pub scope: Ident,
+}
+
+/// Public action metadata; no operator identities, free text or raw targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRow {
+    /// Store sequence, independent of alert change positions.
+    #[serde(with = "wire::decimal_u64")]
+    pub seq: u64,
+    /// When the action was recorded.
+    pub at: WallTime,
+    /// Stored action name.
+    pub action: AuditAction,
+    /// Actor kind only.
+    pub actor: ActorKind,
+    /// Recorded result.
+    pub outcome: Ident,
+    /// Whether the action was requested as a simulation.
+    pub dry_run: bool,
+    /// Related alert, if any, including the originating boot.
+    pub alert: Option<EventKey>,
+    /// Subject of an allowlist change, otherwise absent.
+    pub allowlist: Option<ActionAllowlist>,
+}
+
+/// One `actions` line, newest sequence first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionsPage {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// Last returned sequence when older rows exist.
+    #[serde(with = "wire::opt_decimal_u64")]
+    pub next_before: Option<u64>,
+    /// Action history in store order, not wall time.
+    pub actions: List<ActionRow, ACTIONS_PAGE_SIZE>,
+}
 
 /// Parameters of `events.tail`.
 ///
@@ -795,6 +891,10 @@ pub enum Response {
     Rules(RuleList),
     /// Wire type `config`: the answer to `config.show`.
     Config(PublicConfig),
+    /// Wire type `allowlist`: one page of `allowlist.list`.
+    Allowlist(AllowlistPage),
+    /// Wire type `actions`: one page of `actions.list`.
+    Actions(ActionsPage),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -820,6 +920,8 @@ impl Response {
             Self::Processes(_) => "processes",
             Self::Rules(_) => "rules",
             Self::Config(_) => "config",
+            Self::Allowlist(_) => "allowlist",
+            Self::Actions(_) => "actions",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -842,6 +944,8 @@ impl Serialize for ResponseBody<'_> {
             Response::Processes(body) => body.serialize(s),
             Response::Rules(body) => body.serialize(s),
             Response::Config(body) => body.serialize(s),
+            Response::Allowlist(body) => body.serialize(s),
+            Response::Actions(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -891,6 +995,8 @@ impl ResponseLine {
             "processes" => Response::Processes(read_body(text).map_err(invalid)?),
             "rules" => Response::Rules(read_body(text).map_err(invalid)?),
             "config" => Response::Config(read_body(text).map_err(invalid)?),
+            "allowlist" => Response::Allowlist(read_body(text).map_err(invalid)?),
+            "actions" => Response::Actions(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -1564,6 +1670,14 @@ mod tests {
                 r#"{"v":1,"id":"12","type":"config.show","body":{}}"#.to_owned(),
             ),
             (
+                line(13, Request::AllowlistList(RecordsParams::default())),
+                r#"{"v":1,"id":"13","type":"allowlist.list","body":{}}"#.to_owned(),
+            ),
+            (
+                line(14, Request::ActionsList(RecordsParams { before: Some(8) })),
+                r#"{"v":1,"id":"14","type":"actions.list","body":{"before":"8"}}"#.to_owned(),
+            ),
+            (
                 line(3, Request::EventsTail(EventsTailParams::default())),
                 r#"{"v":1,"id":"3","type":"events.tail","body":{}}"#.to_owned(),
             ),
@@ -1645,7 +1759,9 @@ mod tests {
                 RequestType::Status
                 | RequestType::ProcessesList
                 | RequestType::RulesList
-                | RequestType::ConfigShow => (Role::Read, Reply::One),
+                | RequestType::ConfigShow
+                | RequestType::AllowlistList
+                | RequestType::ActionsList => (Role::Read, Reply::One),
                 RequestType::EventsTail | RequestType::AlertsTail => {
                     (Role::Read, Reply::Subscription)
                 }
@@ -1683,6 +1799,10 @@ mod tests {
     #[test]
     fn operator_reads_reject_selectors_and_invalid_offsets() {
         for (ty, body) in [
+            ("actions.list", r#"{"before":1}"#),
+            ("actions.list", r#"{"before":"01"}"#),
+            ("allowlist.list", r#"{"before":"18446744073709551616"}"#),
+            ("allowlist.list", r#"{"limit":1000}"#),
             ("rules.list", r#"{"offset":-1}"#),
             ("rules.list", r#"{"offset":4294967296}"#),
             ("rules.list", r#"{"limit":1}"#),
@@ -1691,6 +1811,59 @@ mod tests {
         ] {
             let json = format!(r#"{{"v":1,"id":"1","type":"{ty}","body":{body}}}"#);
             assert_eq!(request_error(&json).code(), ErrorCode::InvalidRequest);
+        }
+    }
+
+    #[test]
+    fn largest_records_pages_with_escaped_text_fit_one_line() {
+        let boot_id = BOOT.parse().unwrap();
+        let last = Some(u64::MAX);
+        let at = WallTime::from_unix_nanos(u64::MAX);
+        let row = AllowlistRow {
+            id: u64::MAX,
+            scope: ident("lineage"),
+            value: Text::from_partial_bytes(&[0; 16_387]),
+            rule: Some(NameText::from_partial_bytes(&[0; 256])),
+            expires: Some(at),
+            added: at,
+            added_by: User {
+                id: Some(UserId::from_uid(u32::MAX)),
+                name: Some(NameText::from_partial_bytes(&[0; 256])),
+            },
+            reason: MessageText::from_partial_bytes(&[0; 512]),
+        };
+        let action = ActionRow {
+            seq: u64::MAX,
+            at,
+            action: AuditAction::Acknowledge,
+            actor: ActorKind::Operator,
+            outcome: ident("ok"),
+            dry_run: false,
+            alert: Some(EventKey {
+                boot_id,
+                event_id: EventId::new(u64::MAX),
+            }),
+            allowlist: None,
+        };
+        for response in [
+            Response::Allowlist(AllowlistPage {
+                boot_id,
+                next_before: last,
+                entries: List::from_items(std::iter::repeat_n(row, ALLOWLIST_PAGE_SIZE)),
+            }),
+            Response::Actions(ActionsPage {
+                boot_id,
+                next_before: last,
+                actions: List::from_items(std::iter::repeat_n(action, ACTIONS_PAGE_SIZE)),
+            }),
+        ] {
+            let line = ResponseLine {
+                id: Some(id(u64::MAX)),
+                response,
+            };
+            let encoded = line.encode().unwrap();
+            assert!(encoded.len() <= LINE_MAX_BYTES);
+            assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
         }
     }
 

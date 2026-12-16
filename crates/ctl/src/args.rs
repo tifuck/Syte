@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use antimalware_common::{
     AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize,
-    RulesListParams, SOCKET_PATH,
+    RecordsParams, RulesListParams, SOCKET_PATH,
 };
 
 /// What to do.
@@ -26,6 +26,10 @@ pub enum Command {
     Processes { json: bool },
     /// `rules list [--offset <n>] [--json]`.
     RulesList { params: RulesListParams, json: bool },
+    /// `allowlist list [--before <id>] [--json]`.
+    AllowlistList { params: RecordsParams, json: bool },
+    /// `actions list [--before <seq>] [--json]`.
+    ActionsList { params: RecordsParams, json: bool },
     /// `config show [--json]`.
     ConfigShow { json: bool },
     /// `events tail [--kind <name>]... [--json] [--reconnect]`.
@@ -197,6 +201,7 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 )),
             }
         }
+        name @ ("allowlist" | "actions") => parse_records_list(args, name),
         "rules" => {
             let sub = args.next().ok_or("`rules` needs a subcommand: list")?;
             match text(&sub)? {
@@ -239,6 +244,46 @@ fn parse_json(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<b
         }
     }
     Ok(json)
+}
+
+fn parse_records_list(
+    args: &mut impl Iterator<Item = OsString>,
+    name: &str,
+) -> Result<Command, String> {
+    let sub = args
+        .next()
+        .ok_or_else(|| format!("`{name}` needs a subcommand: list"))?;
+    let sub = text(&sub)?;
+    if sub != "list" {
+        return Err(format!(
+            "unknown subcommand `{name} {}`; known: list",
+            crate::output::escape(sub)
+        ));
+    }
+    let mut params = RecordsParams::default();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--before" => {
+                if params.before.is_some() {
+                    return Err("--before given twice".to_owned());
+                }
+                let value = args.next().ok_or("--before needs a number")?;
+                let value = text(&value)?;
+                let before = decimal(value)
+                    .filter(|n| n.to_string() == value)
+                    .ok_or("--before takes a decimal cursor")?;
+                params.before = Some(before);
+            }
+            other => return Err(unknown(&format!("{name} list"), other)),
+        }
+    }
+    Ok(if name == "allowlist" {
+        Command::AllowlistList { params, json }
+    } else {
+        Command::ActionsList { params, json }
+    })
 }
 
 fn parse_rules_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -737,6 +782,24 @@ mod tests {
                     "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
                 ][..],
                 "unexpected argument 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
+            ),
+            (&["actions"][..], "`actions` needs a subcommand: list"),
+            (
+                &["allowlist", "add"][..],
+                "unknown subcommand `allowlist add`; known: list",
+            ),
+            (&["actions", "list", "--before"][..], "--before needs a number"),
+            (
+                &["actions", "list", "--before", "18446744073709551616"][..],
+                "--before takes a decimal cursor",
+            ),
+            (
+                &["allowlist", "list", "--before", "01"][..],
+                "--before takes a decimal cursor",
+            ),
+            (
+                &["allowlist", "list", "--before", "1", "--before", "2"][..],
+                "--before given twice",
             ),
             (&["rules"][..], "`rules` needs a subcommand: list"),
             (

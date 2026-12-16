@@ -100,6 +100,11 @@ commands:
                                   one page of up to 64 loaded rules and
                                   effective modes, starting at index n
   config show [--json]            public running settings and capabilities
+  allowlist list [--before <id>] [--json]
+                                  up to 8 stored entries, newest id first
+  actions list [--before <seq>] [--json]
+                                  up to 32 audit records, newest sequence first;
+                                  both lists exclude the --before cursor
   events tail [--kind <kind>]... [--json] [--reconnect]
                                   live events, one line each, until the agent
                                   stops or ctl is interrupted; --kind selects
@@ -189,6 +194,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::RulesList { params, json } => {
             snapshot(&options, Request::RulesList(params.clone()), *json)
         }
+        Command::AllowlistList { params, json } => {
+            snapshot(&options, Request::AllowlistList(*params), *json)
+        }
+        Command::ActionsList { params, json } => {
+            snapshot(&options, Request::ActionsList(*params), *json)
+        }
         Command::ConfigShow { json } => {
             snapshot(&options, Request::ConfigShow(ConfigShowParams {}), *json)
         }
@@ -254,6 +265,18 @@ fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failu
                 return print(&output::rules(&list));
             }
             serde_json::to_string(&list)
+        }
+        (RequestType::AllowlistList, Response::Allowlist(page)) if !page.entries.is_truncated() => {
+            if !json {
+                return print(&output::allowlist(&page));
+            }
+            serde_json::to_string(&page)
+        }
+        (RequestType::ActionsList, Response::Actions(page)) if !page.actions.is_truncated() => {
+            if !json {
+                return print(&output::actions(&page));
+            }
+            serde_json::to_string(&page)
         }
         (RequestType::ConfigShow, Response::Config(config)) => {
             if !json {

@@ -724,6 +724,9 @@ fn usage_and_help() {
         "config check",
         "config show",
         "rules list",
+        "allowlist list",
+        "actions list",
+        "--before",
         "--reconnect",
         "--socket",
         "  7  ",
@@ -1681,6 +1684,75 @@ fn rules_list_requests_a_page_and_preserves_policy_and_execution_modes() {
     let (code, stdout, _) = against_fake("wrong-config", &["config", "show", "--json"], &line);
     assert_eq!(code, Some(5));
     assert!(stdout.is_empty());
+}
+
+#[test]
+fn allowlist_list_preserves_bytes_and_large_decimal_cursors() {
+    let reply = serde_json::json!({
+        "v":1,"id":"1","type":"allowlist","body":{
+            "boot_id":BOOT,"next_before":"9007199254740993","entries":[{
+                "id":"9007199254740993","scope":"path","value":{"hex":"2fff"},
+                "rule":"rule\n1","expires":null,"added":"18446744073709551615",
+                "added_by":{"id":"42"},"reason":"[redacted]"
+            }]
+        }
+    });
+    let line = format!("{reply}\n");
+    let tmp = TempDir::new("allowlist-page");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["allowlist", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "allowlist request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"allowlist.list\",\"body\":{}}\n"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, reply["body"]);
+    let (code, shown, err) = against_fake("allowlist-text", &["allowlist", "list"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(shown.contains("path /\\xff rule=rule\\n1"));
+    assert!(shown.contains("Next page: allowlist list --before 9007199254740993"));
+}
+
+#[test]
+fn actions_list_requests_an_exclusive_sequence_and_only_prints_metadata() {
+    let mut reply = serde_json::json!({
+        "v":1,"id":"1","type":"actions","body":{
+            "boot_id":BOOT,"next_before":null,"actions":[{
+                "seq":"9007199254740993","at":"1","action":"alert.acknowledge",
+                "actor":"operator","outcome":"ok","dry_run":false,
+                "alert":{"boot_id":BOOT,"event_id":"18446744073709551615"},"allowlist":null
+            },{
+                "seq":"2","at":"3","action":"allowlist.expire","actor":"agent",
+                "outcome":"ok","dry_run":false,"alert":null,"allowlist":{"id":"7","scope":"user"}
+            }]
+        }
+    });
+    let expected = reply["body"].clone();
+    reply["body"]["actions"][0]["actor_user"] = serde_json::json!({"name":"private-name"});
+    reply["body"]["actions"][1]["allowlist"]["reason"] = serde_json::json!("private-note");
+    let line = format!("{reply}\n");
+    let tmp = TempDir::new("actions-page");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["actions", "list", "--json", "--before", "9007199254740994"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "actions request"),
+        concat!(
+            r#"{"v":1,"id":"1","type":"actions.list","body":{"before":"9007199254740994"}}"#,
+            "\n"
+        )
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, expected);
+    let (code, shown, err) = against_fake("actions-text", &["actions", "list"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(shown.contains("alert.acknowledge actor=operator outcome=ok dry_run=false"));
+    assert!(shown.contains("allowlist=7 scope=user"));
+    assert!(!shown.contains("private-") && !shown.contains("Next page"));
+    let (code, shown, _) = against_fake("wrong-list", &["allowlist", "list", "--json"], &line);
+    assert_eq!(code, Some(5));
+    assert!(shown.is_empty());
 }
 
 #[test]

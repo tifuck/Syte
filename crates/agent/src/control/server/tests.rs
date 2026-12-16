@@ -364,6 +364,8 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::ProcessesList
             | RequestType::RulesList
             | RequestType::ConfigShow
+            | RequestType::AllowlistList
+            | RequestType::ActionsList
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
@@ -663,6 +665,115 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     let encoded = line.encode().unwrap();
     assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+}
+
+#[test]
+fn stored_records_require_read_access_and_an_available_store() {
+    let fx = Fixture::new();
+    let input = request(1, "allowlist.list", "{}") + &request(2, "actions.list", "{}");
+    for (access, code) in [
+        (Access::None, ErrorCode::PermissionDenied),
+        (Access::ReadOnly, ErrorCode::Unavailable),
+    ] {
+        let (mut c, w, mut r) = pair_with_writer(access);
+        serve_input(&mut c, &w, &fx, input.as_bytes());
+        for id in 1..=2 {
+            let line = read_line(&mut r);
+            assert_eq!(line.id, Some(RequestId::new(id)));
+            assert_eq!(error_code(&line), code);
+        }
+    }
+}
+
+#[test]
+fn stored_records_page_by_id_and_sequence_without_private_audit_data() {
+    let by = User {
+        id: Some(UserId::from_uid(42)),
+        name: Some(NameText::from("private-operator")),
+    };
+    let (fx, keys) = Fixture::with_store_and("records", 1, |store, keys| {
+        for n in 1..=33 {
+            let value = format!("/opt/example/{n}");
+            let entry = antimalware_store::NewAllowlistEntry {
+                scope: "path",
+                value: value.as_bytes(),
+                rule: None,
+                expires: None,
+                reason: "private-note",
+            };
+            store
+                .add_allowlist_entry(&entry, &by, WallTime::from_unix_nanos(100 - n))
+                .unwrap();
+        }
+        store
+            .acknowledge_alert(keys[0], &by, WallTime::from_unix_nanos(3))
+            .unwrap();
+    });
+    for access in [Access::ReadOnly, Access::Full] {
+        let (mut c, w, mut r) = pair_with_writer(access);
+        let input = [
+            request(1, "allowlist.list", "{}"),
+            request(2, "allowlist.list", r#"{"before":"9"}"#),
+            request(3, "actions.list", "{}"),
+            request(4, "actions.list", r#"{"before":"3"}"#),
+        ]
+        .concat();
+        serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+        let Response::Allowlist(page) = read_line(&mut r).response else {
+            panic!("expected allowlist page");
+        };
+        assert_eq!(page.boot_id, fx.status.boot_id);
+        assert_eq!(page.next_before, Some(26));
+        assert_eq!(page.entries.items().len(), 8);
+        assert!(!page.entries.is_truncated());
+        let first = &page.entries.items()[0];
+        assert_eq!(first.id, 33);
+        assert_eq!(first.value.as_str(), Some("/opt/example/33"));
+        assert_eq!(first.added_by.id, by.id);
+        if access == Access::ReadOnly {
+            assert_eq!(first.added_by.name, None);
+            assert_eq!(first.reason.as_str(), Some("[redacted]"));
+        } else {
+            assert_eq!(first.added_by, by);
+            assert_eq!(first.reason.as_str(), Some("private-note"));
+        }
+        let Response::Allowlist(last) = read_line(&mut r).response else {
+            panic!("expected final allowlist page");
+        };
+        assert_eq!(last.next_before, None);
+        assert_eq!(last.entries.items().len(), 8);
+        assert_eq!(last.entries.items()[0].id, 8);
+        let mut json = String::new();
+        r.read_line(&mut json).unwrap();
+        assert!(!json.contains("private-") && !json.contains("/opt/example"));
+        let Decoded::Message(line) = ResponseLine::decode(json.as_bytes()).unwrap() else {
+            panic!("skipped action page");
+        };
+        let Response::Actions(page) = line.response else {
+            panic!("expected actions page");
+        };
+        assert_eq!(page.boot_id, fx.status.boot_id);
+        assert_eq!(page.next_before, Some(3));
+        assert_eq!(page.actions.items().len(), 32);
+        assert!(!page.actions.is_truncated());
+        let first = &page.actions.items()[0];
+        assert_eq!(first.seq, 34);
+        assert_eq!(first.action, AuditAction::Acknowledge);
+        assert_eq!(first.actor, ActorKind::Operator);
+        assert_eq!(first.alert, Some(keys[0]));
+        assert_eq!(first.allowlist, None);
+        let second = &page.actions.items()[1];
+        assert_eq!(second.action.as_str(), "allowlist.add");
+        let subject = second.allowlist.as_ref().unwrap();
+        assert_eq!(subject.id, 33);
+        assert_eq!(subject.scope.as_str(), "path");
+        let Response::Actions(last) = read_line(&mut r).response else {
+            panic!("expected final actions page");
+        };
+        assert_eq!(last.actions.items().len(), 2);
+        assert_eq!(last.actions.items()[0].seq, 2);
+        assert_eq!(last.next_before, None);
+    }
 }
 
 #[test]

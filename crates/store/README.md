@@ -182,6 +182,10 @@ Design: docs/architecture/ALLOWLISTS.md (section 8).
   is the engine's `allowlist::Entry::parse`, which the agent runs first.
 - `list_allowlist_entries()`: every entry by id, expired ones too, at
   most 4096.
+- `list_allowlist_page(before, limit)`: newest id first, strictly below
+  `before` (`None` to start). At most `ALLOWLIST_PAGE_MAX` (64) rows,
+  including entries pending expiry. Bounds variable-width fields in SQL
+  and checks stored fields before returning the page.
 - `remove_allowlist_entry(id, by, at)`: `false` and nothing written
   for an unknown id.
 - `expire_allowlist_entries(now)`: removes entries with `expires <=

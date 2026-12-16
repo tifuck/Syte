@@ -39,8 +39,9 @@
 //! dropped [`Pending`] does not free it), and one answer place from
 //! [`AlertClient::request`] until its [`Pending`] is dropped, answered or
 //! not. So a stalled or vanished client holds at most [`READS_MAX`]
-//! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts or one alert
-//! with its cited events, and never more channel room. Queued writes are
+//! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts, one alert
+//! with its cited events, or one bounded page of actions or allowlist rows
+//! plus one lookahead row, and never more channel room. Queued writes are
 //! also capped at [`WRITE_BYTES_MAX`] estimated bytes ([`write_cost`]);
 //! the bytes are given back once the write is done. The feedback channel
 //! back to the consumer holds at most [`FEEDBACK_MAX`] keys.
@@ -202,8 +203,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{
-    AlertHistory, Counter, Event, EventKey, EventStamper, Ident, MonoTime, RequestId, SensorEvent,
-    SharedBody, User, WallTime,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey,
+    EventStamper, Ident, MonoTime, RequestId, SensorEvent, SharedBody, User, WallTime,
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
@@ -211,8 +212,8 @@ use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, I
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
-    AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose, IncidentRecord, ListedAlert,
-    Store, StoredAlert, StoredAllowlistEntry,
+    ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose,
+    IncidentRecord, ListedAlert, Store, StoredAlert, StoredAllowlistEntry,
 };
 
 use crate::control::server::alert_item;
@@ -369,6 +370,10 @@ pub enum ClientRequest {
         /// Most alerts to return.
         limit: usize,
     },
+    /// One allowlist page before an optional entry id, plus one lookahead row.
+    Allowlist(Option<u64>),
+    /// One action page before an optional audit sequence, plus one lookahead row.
+    Actions(Option<u64>),
     /// One alert by its exact key, with its state ([`AlertState`]).
     Get(EventKey),
     /// Acknowledges one alert by its exact key and reads its state back in
@@ -435,6 +440,10 @@ pub struct Acknowledged {
 pub enum ClientAnswer {
     /// The page.
     List(antimalware_store::Result<AlertPage>),
+    /// Stored entries in descending id order.
+    Allowlist(antimalware_store::Result<Vec<StoredAllowlistEntry>>),
+    /// Public action metadata in descending sequence order.
+    Actions(antimalware_store::Result<Vec<ActionAuditRecord>>),
     /// The alert's state, or `None` for an unknown key.
     Get(antimalware_store::Result<Option<Box<AlertState>>>),
     /// The acknowledgement and the state after it, or `None` for an
@@ -1282,6 +1291,12 @@ impl Worker {
                     }
                 }))
             }
+            ClientRequest::Allowlist(before) => ClientAnswer::Allowlist(
+                self.store.list_allowlist_page(before, ALLOWLIST_PAGE_SIZE + 1),
+            ),
+            ClientRequest::Actions(before) => ClientAnswer::Actions(
+                self.store.list_action_audit(before, ACTIONS_PAGE_SIZE + 1),
+            ),
             ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
             ClientRequest::Acknowledge { alert, by, at } => {
                 ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))

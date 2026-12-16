@@ -33,8 +33,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use antimalware_common::{
-    Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence, ProcessKey,
-    ProcessList, PublicConfig, RuleList, Status, Text, User, WallTime,
+    ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey,
+    EventPayload, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status,
+    Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -213,6 +214,65 @@ pub fn config(config: &PublicConfig) -> String {
     }
     if config.capabilities.is_truncated() {
         out.push_str("(capabilities list cut at its limit)\n");
+    }
+    out
+}
+
+/// Stored entries, not a claim about which exemptions are in force.
+pub fn allowlist(page: &AllowlistPage) -> String {
+    let mut out = format!(
+        "Boot {}  stored allowlist entries on this page: {}\n",
+        page.boot_id,
+        page.entries.items().len()
+    );
+    for entry in page.entries.items() {
+        let _ = write!(out, "{} {} {}", entry.id, entry.scope, text(&entry.value));
+        if let Some(rule) = &entry.rule {
+            let _ = write!(out, " rule={}", text(rule));
+        }
+        let _ = writeln!(
+            out,
+            " added={} by={} expires={} reason={}",
+            wall(entry.added),
+            user(&entry.added_by),
+            entry.expires.map(wall).unwrap_or_else(|| "never".to_owned()),
+            text(&entry.reason)
+        );
+    }
+    if let Some(next) = page.next_before {
+        let _ = writeln!(out, "Next page: allowlist list --before {next}");
+    }
+    out
+}
+
+/// Keep audit sequence order even when the wall clock moved backwards.
+pub fn actions(page: &ActionsPage) -> String {
+    let mut out = format!(
+        "Boot {}  action records on this page: {}\n",
+        page.boot_id,
+        page.actions.items().len()
+    );
+    for row in page.actions.items() {
+        let _ = write!(
+            out,
+            "{} {} {} actor={} outcome={} dry_run={}",
+            row.seq,
+            wall(row.at),
+            row.action,
+            row.actor,
+            row.outcome,
+            row.dry_run
+        );
+        if let Some(alert) = row.alert {
+            let _ = write!(out, " alert={alert}");
+        }
+        if let Some(entry) = &row.allowlist {
+            let _ = write!(out, " allowlist={} scope={}", entry.id, entry.scope);
+        }
+        out.push('\n');
+    }
+    if let Some(next) = page.next_before {
+        let _ = writeln!(out, "Next page: actions list --before {next}");
     }
     out
 }

@@ -438,6 +438,16 @@ boundary; its crate docs have the details.
   alert changes, optionally after a cursor first, with no gap; answers
   `unavailable` until P1.6.3 connects it). Other commands come with their tasks
   (P5.1.x) as new request types.
+- `allowlist.list` and `actions.list` (read role) each return one line,
+  `allowlist` or `actions`, via the same serialized store queue as alerts.
+  Each request optionally takes `before`, a decimal string. The store
+  seeks strictly older ids or sequences in descending order, reading one
+  extra row beyond the 8 entries or 32 actions to decide if `next_before`
+  is the last visible key or `null`. The serving boot id does not replace
+  any originating alert key. Read-only peers get no allowlist operator name
+  or free-form note. Action pages expose actor kind and subject identifiers,
+  never raw targets, operator identities or arbitrary details. See the
+  [CLI examples](../../crates/ctl/README.md#stored-allowlist-and-action-history).
 - Alert requests (P5.1.1) are served by the `alerts` thread, the
   store's only owner: the control thread submits them without waiting
   and reads no further request on that connection until the answer is

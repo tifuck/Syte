@@ -20,7 +20,8 @@
 //!   `subscribed` with the agent's boot id and the subscription's first
 //!   event id ([`Subscription::next_event_id`]); lines the client sent
 //!   after it are discarded, and so is anything it sends later.
-//! - `alerts.list`, `alerts.get` and `alerts.ack` are served by the
+//! - `allowlist.list`, `actions.list`, `alerts.list`, `alerts.get` and
+//!   `alerts.ack` are served by the
 //!   `alerts` thread ([`AlertClient`]): the request goes out without
 //!   waiting, the connection reads no further request, and its answer is
 //!   taken with [`Pending::try_take`] when the `alerts` thread wakes the
@@ -86,13 +87,18 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES};
 use antimalware_common::{
-    Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams,
-    AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody,
-    ErrorCode, Event, HostId, Ident, LineHead, LineSplitter, List, Lost, MessageText, NameText,
-    PageSize, ParseError, PublicConfig, Request, RequestError, RequestId, RequestLine, RequestType,
-    Response, ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, Acknowledged, ActionAllowlist, ActionRow,
+    ActionsPage, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams,
+    AllowlistPage, AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter,
+    Cursor, End, EndReason, ErrorBody, ErrorCode, Event, HostId, Ident, LineHead, LineSplitter,
+    List, Lost, MessageText, NameText, PageSize, ParseError, PublicConfig, Request,
+    RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
+    SCHEMA_VERSION, Status, Subscribed, Text, User, UserId,
 };
-use antimalware_store::{AlertAuditRecord, ChangeSeq, ListedAlert, StoredAlert};
+use antimalware_store::{
+    ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
+    StoredAllowlistEntry,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::access::{self, Access, Peer};
@@ -338,8 +344,7 @@ enum Mode {
     Closing,
 }
 
-/// An alert request the `alerts` thread serves (`alerts.list`,
-/// `alerts.get`, `alerts.ack`), in steps. The connection reads no other
+/// A store request the `alerts` thread serves in steps. The connection reads no other
 /// request until its last line is buffered, so answers stay in order.
 struct AlertOp {
     id: RequestId,
@@ -362,6 +367,8 @@ struct AlertOp {
 pub const CHUNK_RETRY: Duration = Duration::from_millis(25);
 
 enum AlertWork {
+    Allowlist,
+    Actions,
     List(ListOp),
     /// `alerts.get`: the cited events still to write after the alert.
     Get(VecDeque<Event>),
@@ -716,6 +723,20 @@ impl Client {
                 self.lines_pending = false;
                 self.partial_since = None;
             }
+            Request::AllowlistList(params) => self.start_alerts(
+                line.id,
+                AlertWork::Allowlist,
+                ClientRequest::Allowlist(params.before),
+                ctx,
+                now,
+            ),
+            Request::ActionsList(params) => self.start_alerts(
+                line.id,
+                AlertWork::Actions,
+                ClientRequest::Actions(params.before),
+                ctx,
+                now,
+            ),
             Request::AlertsList(params) => self.start_list(line.id, params, ctx, now),
             Request::AlertsGet(params) => self.start_alerts(
                 line.id,
@@ -1255,7 +1276,7 @@ impl Client {
                 Some(op)
             }
             // Answered in full by `take_answer`.
-            AlertWork::Ack => None,
+            AlertWork::Ack | AlertWork::Allowlist | AlertWork::Actions => None,
         }
     }
 
@@ -1307,6 +1328,19 @@ impl Client {
         self.lines_pending = false;
         self.partial_since = None;
         self.more_stream = true;
+    }
+
+    fn records(&mut self, id: RequestId, response: Result<Response, ParseError>, now: Instant) {
+        match response {
+            Ok(response) => self.respond(
+                &ResponseLine {
+                    id: Some(id),
+                    response,
+                },
+                now,
+            ),
+            Err(_) => self.internal(id, "the stored records cannot be shown", now),
+        }
     }
 
     /// Applies the `alerts` thread's answer to `op`; `false` once the
@@ -1388,6 +1422,32 @@ impl Client {
                 tail.rows = rows.into();
                 true
             }
+            (ClientAnswer::Allowlist(Ok(mut rows)), AlertWork::Allowlist) => {
+                let next_before = trim_page(&mut rows, ALLOWLIST_PAGE_SIZE, |row| row.id.get());
+                let entries = rows.into_iter().map(|row| allowlist_row(row, self.access));
+                let response = entries.collect::<Result<_, _>>().map(|entries| {
+                    Response::Allowlist(AllowlistPage {
+                        boot_id: ctx.status.boot_id,
+                        next_before,
+                        entries,
+                    })
+                });
+                self.records(id, response, now);
+                false
+            }
+            (ClientAnswer::Actions(Ok(mut rows)), AlertWork::Actions) => {
+                let next_before = trim_page(&mut rows, ACTIONS_PAGE_SIZE, |row| row.seq);
+                let actions = rows.into_iter().map(action_row).collect::<Result<_, _>>();
+                let response = actions.map(|actions| {
+                    Response::Actions(ActionsPage {
+                        boot_id: ctx.status.boot_id,
+                        next_before,
+                        actions,
+                    })
+                });
+                self.records(id, response, now);
+                false
+            }
             (ClientAnswer::List(Ok(page)), AlertWork::List(list)) => {
                 let advanced = list.after.is_none_or(|after| page.next > after);
                 if !page.exhausted && (!advanced || page.alerts.is_empty()) {
@@ -1440,6 +1500,8 @@ impl Client {
             }
             (
                 ClientAnswer::List(Err(e))
+                | ClientAnswer::Allowlist(Err(e))
+                | ClientAnswer::Actions(Err(e))
                 | ClientAnswer::Get(Err(e))
                 | ClientAnswer::Acknowledge(Err(e))
                 | ClientAnswer::Subscribe(Err(e)),
@@ -1455,6 +1517,65 @@ impl Client {
             }
         }
     }
+}
+
+/// Discard the lookahead row. Resume strictly before the last visible row.
+fn trim_page<T>(rows: &mut Vec<T>, size: usize, key: impl FnOnce(&T) -> u64) -> Option<u64> {
+    if rows.len() <= size {
+        return None;
+    }
+    rows.truncate(size);
+    rows.last().map(key)
+}
+
+fn allowlist_row(
+    mut row: StoredAllowlistEntry,
+    access: Access,
+) -> Result<AllowlistRow, ParseError> {
+    let reason = if access.is_privileged() {
+        MessageText::from(row.reason.as_str())
+    } else {
+        row.added_by.name = None;
+        MessageText::from("[redacted]")
+    };
+    Ok(AllowlistRow {
+        id: row.id.get(),
+        scope: Ident::new(&row.scope)?,
+        value: Text::from_bytes(&row.value),
+        rule: row.rule.as_deref().map(NameText::from_bytes),
+        expires: row.expires,
+        added: row.added,
+        added_by: row.added_by,
+        reason,
+    })
+}
+
+fn action_row(row: ActionAuditRecord) -> Result<ActionRow, ParseError> {
+    let (name, alert, entry) = match row.action {
+        AuditedAction::Acknowledge(key) => ("alert.acknowledge", Some(key), None),
+        AuditedAction::Reopen(key) => ("alert.reopen", Some(key), None),
+        AuditedAction::AllowlistAdd(entry) => ("allowlist.add", None, Some(entry)),
+        AuditedAction::AllowlistRemove(entry) => ("allowlist.remove", None, Some(entry)),
+        AuditedAction::AllowlistExpire(entry) => ("allowlist.expire", None, Some(entry)),
+        AuditedAction::Response { kind, alert } => (kind.as_str(), alert, None),
+    };
+    let allowlist = match entry {
+        Some(entry) => Some(ActionAllowlist {
+            id: entry.id.get(),
+            scope: Ident::new(entry.scope)?,
+        }),
+        None => None,
+    };
+    Ok(ActionRow {
+        seq: row.seq,
+        at: row.at,
+        action: AuditAction::from_name(name)?,
+        actor: ActorKind::from_name(row.actor_kind)?,
+        outcome: Ident::new(row.outcome)?,
+        dry_run: row.dry_run,
+        alert,
+        allowlist,
+    })
 }
 
 /// The cursor of change position `seq`: `c` and the decimal number.

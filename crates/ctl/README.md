@@ -1,7 +1,8 @@
 # crates/ctl
 
-Local CLI for the Linux audit agent. `status`, `processes`, `events tail` and
-`alerts list`, `show` and `tail` are read-only requests over a
+Local CLI for the Linux audit agent. `status`, `processes`, `events tail`,
+`actions list`, `allowlist list` and `alerts list`, `show` and `tail` are
+read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
 The configured admin group has read access. `alerts ack` changes stored
 state and requires root on the production agent. `config check` reads a
@@ -13,6 +14,8 @@ command.
 ```text
 antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] processes [--json]
+antimalware-ctl [--socket <path>] allowlist list [--before <id>] [--json]
+antimalware-ctl [--socket <path>] actions list [--before <seq>] [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
@@ -78,6 +81,42 @@ counters. The command does not return arguments, environment or login data.
 - Name and tty are limited to 32 bytes each; exe to 192. These use common
   `Text`: a string, `{"str":"prefix","truncated":true}`, or for non-UTF-8
   `{"hex":"ff"}` with optional `"truncated":true`. Treat as untrusted text.
+
+## Stored allowlist and action history
+
+`allowlist list` and `actions list` each fetch one page. Start without
+`--before`. Pass `next_before` unchanged to `--before` on the same command
+for strictly older rows; stop at `null`. Order is descending by entry id or
+by audit sequence, not by time. New writes do not shift later pages. Rows
+can disappear between reads. A store failure is not an empty page.
+
+`--json` writes one typed response body. Identifiers, cursors and wall
+clock times (Unix nanoseconds) are decimal strings, except boot UUIDs.
+`boot_id` names the serving agent; an alert can be from an earlier boot.
+
+`allowlist list` shows up to 8 stored entries, not the engine's effective
+set. Entries can be awaiting expiry removal or rejected by the engine.
+`value`, `rule` and `reason` use `Text` as above; absent rule or expiry is
+`null`. Read-only peers get the operator uid when stored, not the name,
+and a redacted note. Full access includes the stored `User` and note.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","next_before":null,
+ "entries":[{"id":"7","scope":"path","value":"/opt/example/worker","rule":null,
+             "expires":null,"added":"200","added_by":{"id":"0"},"reason":"[redacted]"}]}
+```
+
+`actions list` shows up to 32 records, including acknowledgements, reopens
+and allowlist changes. `actor` is a kind (`agent`, `operator`, `rule`), not
+an identity. No notes, operator details, paths or raw targets. `alert` is
+an event key (`boot_id`, `event_id`) or `null`; `allowlist` is the entry id
+and scope or `null`. This history does not imply response is enabled.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","next_before":null,
+ "actions":[{"seq":"19","at":"200","action":"allowlist.add","actor":"operator",
+             "outcome":"ok","dry_run":false,"alert":null,"allowlist":{"id":"7","scope":"path"}}]}
+```
 
 ## Inspect alerts
 
