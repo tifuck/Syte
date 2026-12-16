@@ -51,10 +51,12 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-use antimalware_common::{Event, EventId, EventKind, KindFilter, LineHead, RequestId, SharedBody};
+use antimalware_common::{
+    Event, EventId, EventKind, KindFilter, LineHead, ProcessList, RequestId, SharedBody,
+};
 use rustix::event::{EventfdFlags, eventfd};
 
 use crate::stage::Observer;
@@ -170,10 +172,17 @@ impl Subscription {
     }
 }
 
+#[derive(Debug)]
+struct ProcessPage {
+    list: ProcessList,
+    encoded: OnceLock<Option<SharedBody>>,
+}
+
 /// The subscribers and their buffers, shared by the tap (consumer thread)
 /// and the server (control thread).
 #[derive(Debug)]
 pub struct Hub {
+    processes: Mutex<Option<Arc<ProcessPage>>>,
     subs: Mutex<Vec<Arc<Subscription>>>,
     active: AtomicUsize,
     /// `alerts.tail` subscribers: fed by the `alerts` thread
@@ -196,6 +205,7 @@ impl Hub {
     /// `total_limit` together.
     pub fn new(limit: usize, total_limit: usize) -> io::Result<Self> {
         Ok(Self {
+            processes: Mutex::new(None),
             subs: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
             alert_subs: Mutex::new(Vec::new()),
@@ -207,6 +217,29 @@ impl Hub {
             waker: Waker::new()?,
             counters: TapCounters::default(),
         })
+    }
+
+    // Swap only the pointer. The consumer never waits for a client or
+    // encodes a page, and dropping the old page happens outside the lock.
+    pub(crate) fn publish_processes(&self, list: ProcessList) -> bool {
+        let page = Arc::new(ProcessPage {
+            list,
+            encoded: OnceLock::new(),
+        });
+        let Ok(mut slot) = self.processes.try_lock() else {
+            return false;
+        };
+        let old = slot.replace(page);
+        drop(slot);
+        drop(old);
+        true
+    }
+
+    pub(super) fn processes(&self) -> Option<SharedBody> {
+        let page = lock(&self.processes).clone()?;
+        page.encoded
+            .get_or_init(|| SharedBody::processes(&page.list).ok())
+            .clone()
     }
 
     /// The `eventfd` the control thread polls.

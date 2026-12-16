@@ -67,14 +67,14 @@ What exists (P1.2.1 to P1.2.4):
   docs give the conventions for new keys and what a reader of the file
   must check.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
-  (`status`, `events.tail`, `alerts.list`, `alerts.get`,
+  (`status`, `processes.list`, `events.tail`, `alerts.list`, `alerts.get`,
   `alerts.tail`, `alerts.ack`, the only one of the change role), each with its `Role` and `Reply` from one table;
   `ResponseLine` and `Response` (results, `error` with an `ErrorCode`,
   `subscribed` first on every subscription, stream items, `lost`,
   `end`); `RequestError`, which turns a request line that does not
   decode into the error to answer; `ConnectionError`, the only lines
   without an id (`malformed`, `busy`); `LineHead` and `SharedBody`,
-  which encode one event or alert once for the lines of many requests;
+  which encode one event, process list or alert once for the lines of many requests;
   `AlertState` on `alert` lines (acknowledgement, reopened, and an
   `AlertHistory`: the store's window of the latest audit records of
   `AuditAction` and `ActorKind`, in audit order, with a flag for earlier

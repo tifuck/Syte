@@ -29,11 +29,12 @@
 //! audit order as received, never sorted by time) and the cited events. These are for people and may change; `--json` is the
 //! stable form for scripts.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use antimalware_common::{
     Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence, ProcessKey,
-    Status, Text, User, WallTime,
+    ProcessList, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -125,6 +126,70 @@ pub fn uptime(nanos: u64) -> String {
     } else {
         clock
     }
+}
+
+/// Render a forest by full lifetime key, including parents outside the
+/// page as unresolved links. Visit rootless cycles once, without recursion.
+pub fn processes(list: &ProcessList) -> String {
+    let mut out = format!("Observed processes (boot {})\n", list.boot_id);
+    if list.seeding {
+        out.push_str("Startup scan pending\n");
+    }
+    if list.incomplete {
+        out.push_str("Coverage incomplete\n");
+    }
+    if list.processes.is_truncated() {
+        let _ = writeln!(
+            out,
+            "List truncated to {} processes",
+            list.processes.items().len()
+        );
+    }
+    let mut rows: Vec<_> = list.processes.items().iter().collect();
+    if rows.is_empty() {
+        out.push_str("No live processes observed\n");
+        return out;
+    }
+    rows.sort_by_key(|p| (p.key.pid(), p.key.start_ns()));
+    let keys: HashSet<_> = rows.iter().map(|p| p.key).collect();
+    let mut children = HashMap::new();
+    let mut roots = Vec::new();
+    for &p in &rows {
+        if let Some(parent) = p.parent.filter(|key| keys.contains(key)) {
+            children.entry(parent).or_insert_with(Vec::new).push(p);
+        } else {
+            roots.push(p);
+        }
+    }
+    let mut seen = HashSet::new();
+    for root in roots.into_iter().chain(rows) {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((p, depth)) = stack.pop() {
+            if !seen.insert(p.key) {
+                continue;
+            }
+            let name = p.name.as_ref().map(text).unwrap_or_else(|| "?".into());
+            let exe = p.exe.as_ref().map(text).unwrap_or_else(|| "?".into());
+            let uid = p.uid.map_or_else(|| "?".into(), |id| id.to_string());
+            let tty = p.tty.as_ref().map(text).unwrap_or_else(|| match p.has_tty {
+                Some(true) => "present".into(),
+                Some(false) => "none".into(),
+                None => "?".into(),
+            });
+            let parent = p.parent.map_or_else(|| "?".into(), |key| key.to_string());
+            let _ = writeln!(
+                out,
+                "{}{} {name}  parent={parent} uid={uid} tty={tty} observed_ns={} exe={exe}",
+                "  ".repeat(depth),
+                p.key,
+                p.observed_ns.as_nanos()
+            );
+            if let Some(kids) = children.remove(&p.key) {
+                stack.extend(kids.into_iter().rev().map(|kid| (kid, depth + 1)));
+            }
+        }
+    }
+    out
 }
 
 /// The human-readable `status`.

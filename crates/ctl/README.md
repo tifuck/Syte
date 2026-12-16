@@ -1,6 +1,6 @@
 # crates/ctl
 
-Local CLI for the Linux audit agent. `status`, `events tail` and
+Local CLI for the Linux audit agent. `status`, `processes`, `events tail` and
 `alerts list`, `show` and `tail` are read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
 The configured admin group has read access. `alerts ack` changes stored
@@ -12,6 +12,7 @@ command.
 
 ```text
 antimalware-ctl [--socket <path>] status [--json]
+antimalware-ctl [--socket <path>] processes [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
@@ -39,6 +40,44 @@ so (exit 9). Without `--file` a missing default file means the defaults,
 as at the agent's start; a running agent that read a file keeps its
 configuration when the file is removed. It does not compare the file
 with the running configuration (the journal lines of the reload do).
+
+## Observed processes
+
+`processes` prints the live records observed by the agent as a tree. It
+uses `processes.list` (read role), not a local process scan. Changes are
+coalesced at one-second intervals. Missing events can leave stale records
+or gaps: this is not proof of liveness. Check `status` for sensor and loss
+counters. The command does not return arguments, environment or login data.
+
+`processes --json` writes one document. Each row contains its own details:
+
+```json
+{
+  "boot_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+  "seeding": false, "incomplete": false, "truncated": false,
+  "processes": [{
+    "key": {"pid": 42, "start_ns": "10000000"},
+    "parent": {"pid": 1, "start_ns": "0"},
+    "name": "worker", "exe": "/opt/example/worker", "uid": "1000",
+    "tty": null, "has_tty": false, "observed_ns": "20000000"
+  }]
+}
+```
+
+- Match `key` and `parent` by both fields within `boot_id`, never by pid.
+  `parent` is the bound live creator, or the live snapshot parent if no
+  creator is known. Missing parents are roots. A parent can be outside the
+  returned rows. Unknown details are `null`.
+- `uid` is the effective uid. `observed_ns` is the image observation on
+  the sensor clock (Linux BOOTTIME), the startup handoff upper bound for
+  seeds, or first sighting without an image. Nanoseconds are decimal strings.
+- `seeding` means startup collection is pending. `incomplete` flags an
+  absent or incomplete startup walk, rejected tree seeds or tree pressure.
+  `processes` is always an array, newest slots first, limited to 512;
+  `truncated` means further rows were omitted.
+- Name and tty are limited to 32 bytes each; exe to 192. These use common
+  `Text`: a string, `{"str":"prefix","truncated":true}`, or for non-UTF-8
+  `{"hex":"ff"}` with optional `"truncated":true`. Treat as untrusted text.
 
 ## Inspect alerts
 
@@ -301,7 +340,7 @@ killed and reaped on unwind (`support::KillOnDrop`).
 
 `antimalware-common` (protocol types), `antimalware-trusted-files` (the
 agent's configuration reader, for `config check`; it brings `rustix`),
-`serde_json` (`status --json`) and `rustix` (`poll(2)` on stdout for
+`serde_json` (`status --json`, `processes --json`) and `rustix` (`poll(2)` on stdout for
 `--reconnect` and quiet streams; a dev-dependency before P1.4.7), all
 already in the workspace. Tests: `rustix` (signals) and the agent
 binary that `cargo test --workspace` builds.

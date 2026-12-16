@@ -209,7 +209,7 @@ impl<C: Consumer> Consumer for Observed<C> {
             lineage.seed_batch();
         }
         let wait = self.consumer.health(flags, stamper);
-        self.lineage.as_ref().map_or(wait, |tree| tree.wait(wait))
+        self.lineage.as_mut().map_or(wait, |tree| tree.wait(wait))
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {

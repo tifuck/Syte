@@ -26,7 +26,8 @@ use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
     CONFIG_PATH, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams, KindFilter, NAME,
-    PageSize, Request, Response, ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
+    PageSize, ProcessesListParams, Request, Response, ResponseLine, SCHEMA_VERSION, SkipReason,
+    StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -93,6 +94,8 @@ usage: antimalware-ctl [--socket <path>] <command> [options]
 commands:
   status [--json]                 the agent's identity, uptime and counters;
                                   --json prints the response body as JSON
+  processes [--json]              observed live process tree (up to 512);
+                                  --json prints the list and coverage flags
   events tail [--kind <kind>]... [--json] [--reconnect]
                                   live events, one line each, until the agent
                                   stops or ctl is interrupted; --kind selects
@@ -179,6 +182,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             env!("CARGO_PKG_VERSION")
         )),
         Command::Status { json } => status(&options, *json),
+        Command::Processes { json } => processes(&options, *json),
         Command::EventsTail {
             kinds,
             json,
@@ -241,6 +245,28 @@ fn status(options: &Options, json: bool) -> Result<u8, Failure> {
         }
         other => Err(Failure::unexpected(&other)),
     }
+}
+
+fn processes(options: &Options, json: bool) -> Result<u8, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(Request::ProcessesList(ProcessesListParams {}))?;
+    let (_, line) = conn.next()?.ok_or_else(Failure::closed)?;
+    let Response::Processes(list) = line.response else {
+        return Err(Failure::unexpected(&line.response));
+    };
+    if !json {
+        return print(&output::processes(&list));
+    }
+    // Keep the array shape stable even when common's List is truncated.
+    let document = serde_json::json!({
+        "boot_id": list.boot_id,
+        "seeding": list.seeding,
+        "incomplete": list.incomplete,
+        "truncated": list.processes.is_truncated(),
+        "processes": list.processes.items(),
+    });
+    print(&format!("{document}\n"))
 }
 
 /// How a stream ended without a failure.

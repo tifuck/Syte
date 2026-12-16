@@ -1,0 +1,67 @@
+# Isolated desktop UI checks
+
+Not a native build, installed-window test or live agent. Run from the worktree
+root with a POSIX shell and OpenSSL. Write the document into a private temporary
+directory outside the repository. Do not ship either output.
+
+```sh
+out=$(mktemp -d)
+sh tests/desktop-ui/assemble.sh > "$out/console.html"
+sh tests/desktop-ui/assemble.sh --fixture > "$out/fixture.html"
+```
+
+Open the files locally in an isolated browser, without a server. The first
+uses only the [product assets](../../crates/desktop/ui/README.md) and should
+report a missing bridge outside the client. The second explicitly adds a
+synthetic bridge, a fixed snapshot clock and the visible **Fixture** label.
+Use UTC and a fixed browser locale for reproducible timestamps. There is no
+fixture switch in the native client. Process fixtures follow the P5.1.3
+CLI snapshot. Use `?case=seeding` or `?case=unsupported` for startup and CLI
+compatibility checks.
+
+## Capture plan (not results)
+
+At 1280×800 and 900×600, then at enlarged text/zoom (including 200%), compare
+against all three [design references](../../docs/design/DESKTOP-APP.md).
+Record build, browser, locale, viewport, scale, reduced-motion setting, case,
+route, overlay and filename. Keep captures outside the tree and mark missing
+screen modules unverified. Check the console for CSP errors, no network traffic,
+text wrapping, contrast, no horizontal page overflow, and vertical scroll reach.
+
+Append `?case=NAME` to `fixture.html`:
+
+- `populated` (default): exercise every navigation item, host details, mode
+  definitions and bell. Check loaded/open counts: last hour 1/1, last 24 hours
+  3/2, last 7 days 4/2, all loaded 5/3. Unknown state must not count as open.
+  Select a notification and check the matching alert detail. Refresh the route.
+- `long`: confirm literal angle brackets, Unicode, truncation and wrapping.
+  `empty`: successful empty lists, not failed reads. `partial` and `truncated`:
+  verify coverage notices for a full alert page and truncated status respectively.
+- `paged`: use **Load newer alerts** twice. Expect 100, then 200, then 199
+  open alerts. There are 205 unique IDs plus a later acknowledgement of 95.
+  Look for the older-records notice; the Alerts list retains 200 distinct IDs,
+  with Updated finding first and no old copy of 95. The bell starts at 205.
+  Refresh again: no changes must not reset to the oldest page. Cursors contain
+  punctuation so deriving an offset from the alert ID cannot work.
+- `changing`: select Last hour, open Ctrl+K, type `TEST-` and arrow down to
+  Review local activity. The next refresh inserts New observation above it.
+  Check the time filter and focused result do not change. Refresh with a
+  selection in the search input too: check both ends of the selection.
+- `slow`, `silent`, `timeout`, `busy`, `disconnected`, `denied`, `incompatible`,
+  `malformed`, `invalid`, `incomplete`, `oversized`, `refused`, `cli`: verify
+  loading, bounded waiting and distinct failure notices.
+  `alerts-denied`: keep status, not a zero-alert result. `vanished`: select a
+  listed alert and check the missing-record error. `reconnect`: retry the failed
+  first read. `drop`: refresh twice to exercise loss then recovery without old data.
+  `alerts-drop`, `detail-drop`, `processes-drop`, `processes-timeout`: fail a
+  list, selected alert or Processes read after status succeeds. Check the
+  connection label and absence of the green dot. Focus a review row for a
+  minute to defer refresh; check staleness clears after manual refresh.
+- With keyboard only, test Tab/Shift+Tab, Ctrl+K, arrows, Enter, Escape, search
+  by title or rule ID, no matches, focus return, drawer at narrow widths,
+  disabled controls, announced updates and motion suppression. At 760×600 and
+  450×300 with scale 2, open navigation with Enter and tab from Close through
+  Protect. Check Escape returns to the menu. Scroll the main panel, drawer
+  and search to the end. The document itself must have no vertical or
+  horizontal overflow. Check the actual GTK/WebKit client separately per the
+  design acceptance matrix.
