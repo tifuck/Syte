@@ -4,5 +4,8 @@ YAML behavior rules, one rule per file: `<tactic-dir>/<ID>.yaml`, for example `p
 
 Format specification: docs/architecture/RULES.md (rule format v1, P3.1.1).
 
-Status: not started. See docs/progress/TRACKER.md (P3.5).
+The default pack contains one original rule, [LNX-EXEC-0004](execution/README.md)
+(T1059.004), experimental and audit only. The repository pack test verifies
+the manifest, parses the verified bytes and checks the resulting alerts:
+`cargo test --locked -p antimalware-engine --test pack_repository`.
 Design: docs/architecture/DETECTION.md

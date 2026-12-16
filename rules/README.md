@@ -40,6 +40,7 @@ or edited) updates the manifest in the same commit:
    fails while the manifest and the files differ, and its message prints
    the inventory of the files present.
 
-Status: default FIM watchlists in `fim/` (P2.1.3); pack manifest
-`pack.manifest` (P3.5.6); behavior, YARA and IOC content not started. See docs/progress/TRACKER.md (P3.5).
+Status: the default pack contains the [experimental execution audit rule](behavior/execution/README.md)
+and both default [FIM watchlists](fim/README.md). YARA and IOC content
+not started. See docs/progress/TRACKER.md (P3.5).
 Design: docs/architecture/DETECTION.md, docs/architecture/PACKS.md
