@@ -53,6 +53,64 @@ refuse() {
 }
 ubuntu() { printf 'ID=ubuntu\nVERSION_ID="22.04"\n' > "$os"; }
 
+# Inject a signal into a private copy at the last reversible point. No
+# runtime hooks in the installer, no systemctl or staged binary execution.
+interrupt_copy() {
+	awk '
+		{ print }
+		/^finish\(\) \{$/ {
+			print "[ -n \"$root\" ] || exit 1"
+			print "if [ -n \"$old\" ]; then"
+			print "  [ -f \"$root/$receipt.portable-old\" ]"
+			print "  [ -f \"$root/$unitfile.portable-old\" ]"
+			print "  [ -f \"$root/$pack.pack.manifest.portable-old\" ]"
+			print "fi"
+			print "echo interrupting-transaction"
+			print "kill -TERM $$"
+		}
+	' "$1" > "$2"
+}
+snapshot() (
+	cd "$stage"
+	find . -type f -printf '%i %m %n %p\n' | sort
+	find . -type f -exec sha256sum '{}' + | sort
+)
+interrupted() {
+	snapshot > "$work/before"
+	refuse "$@"
+	grep -Fxq interrupting-transaction "$work/out"
+	snapshot > "$work/after"
+	cmp "$work/before" "$work/after"
+}
+
+# Parser fixtures only. They cannot attest to a running agent or service.
+sed -n '/^healthy() {$/,/^}$/p' install.sh > "$work/healthy.sh"
+. "$work/healthy.sh"
+version=0.0.1
+cat > "$work/status" <<'STATUS'
+agent version   0.0.1
+
+counters
+  rules.pack.default.version  3
+  rules.loaded  1
+  rules.last_pack_refused  0
+  sensor.process.built_in  1
+  sensor.process.attached  1
+  sensor.process.fork.attached  1
+  sensor.process.exit.attached  1
+  alerts.store_available  1
+STATUS
+healthy < "$work/status"
+for key in rules.pack.default.version rules.loaded sensor.process.built_in sensor.process.attached \
+	sensor.process.fork.attached sensor.process.exit.attached alerts.store_available; do
+	awk -v key="$key" '$1 != key' "$work/status" > "$work/bad"
+	refuse healthy < "$work/bad"
+	echo "$key  0" >> "$work/bad"
+	refuse healthy < "$work/bad"
+done
+printf '  alerts.store_available  1\n' >> "$work/status"
+refuse healthy < "$work/status"
+
 manifest 0.0.1
 printf 'ID=ubuntu\nVERSION_ID="20.04"\n' > "$os"
 refuse apply
@@ -93,8 +151,33 @@ echo foreign > "$stage/$ctl"
 refuse apply
 [ "$(cat "$stage/$ctl")" = foreign ] && [ ! -e "$stage/$agent" ] || exit 1
 rm "$stage/$ctl"
+ln "$agent" "$work/linked-agent"
+refuse apply
+rm "$work/linked-agent"
+mkdir "$pack/unexpected"
+refuse apply
+rmdir "$pack/unexpected"
 
+printf 'ID=debian\nVERSION_ID="11"\n' > "$os"
+refuse apply
+printf 'ID=debian\nVERSION_ID="12"\n' > "$os"
+mkdir -p "$stage/lib/systemd/system"
+ln -s missing "$stage/${unit#usr/}"
+refuse apply
+rm "$stage/${unit#usr/}"
+rmdir "$stage/lib/systemd/system" "$stage/lib/systemd" "$stage/lib"
+ln -s "$work" "$stage/lib"
+refuse apply
+rm "$stage/lib"
+ln -s usr/lib "$stage/lib"
+interrupt_copy "$repo/packaging/install.sh" install.sh
+manifest 0.0.1
+interrupted apply
+[ ! -e "$stage/$config" ] && [ ! -e "$stage/$unit" ] && [ ! -e "$receipt" ] || exit 1
+install -m 0755 "$repo/packaging/install.sh" install.sh
+manifest 0.0.1
 apply
+[ "$stage/${unit#usr/}" -ef "$stage/$unit" ]
 cmp "$config" "$stage/$config"
 cmp "$agent" "$stage/$agent"
 cmp "$unit" "$stage/$unit"
@@ -104,6 +187,17 @@ cmp "$unit" "$stage/$unit"
 echo '# local' > "$stage/$config"
 mkdir -p "$stage/var/lib/antimalware"
 echo retained > "$stage/var/lib/antimalware/state"
+for target in "$stage/$config" "$stage/$unit" "$stage/$ctl" "$receipt" "$stage/$pack/pack.manifest"; do
+	ln "$target" "$work/linked-file"
+	refuse apply
+	if [ "$target" != "$stage/$config" ]; then refuse sh "$remove" --stage "$stage" --all; fi
+	rm "$work/linked-file"
+done
+mkdir "$stage/$pack/fim/extra"
+refuse apply
+refuse sh "$remove" --stage "$stage" --all
+rmdir "$stage/$pack/fim/extra"
+ubuntu
 apply --cli
 ln -s "$work/missing" "$stage/$ctl.portable-new"
 refuse apply
@@ -111,6 +205,20 @@ refuse apply
 rm "$stage/$ctl.portable-new"
 printf 'ID=arch\n' > "$os"
 printf 'upgrade' >> "$ctl"
+# Fail after linking the old unit, when both binaries have been replaced
+# but the old unit and its backup still refer to the same inode.
+awk '
+	{ print }
+	/ln -T "\$dst" "\$backup"/ {
+		print "if [ -n \"$root\" ] && [ \"$1\" = \"$unitfile\" ]; then echo interrupting-transaction; exit 1; fi"
+	}
+' "$repo/packaging/install.sh" > install.sh
+manifest 0.0.2
+interrupted apply
+interrupt_copy "$repo/packaging/install.sh" install.sh
+manifest 0.0.2
+interrupted apply
+install -m 0755 "$repo/packaging/install.sh" install.sh
 manifest 0.0.2
 apply
 cmp "$ctl" "$stage/$ctl"
@@ -137,7 +245,11 @@ apply --desktop
 refuse apply --cli
 [ -x "$stage/usr/bin/antimalware-desktop" ]
 [ -f "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
+interrupt_copy "$remove" "$work/remove.sh"
+interrupted sh "$work/remove.sh" --stage "$stage" --all
+service_inodes=$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")
 sh "$remove" --stage "$stage" </dev/null
+[ "$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")" = "$service_inodes" ]
 [ ! -e "$stage/usr/bin/antimalware-desktop" ]
 [ ! -e "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
 cmp "$agent" "$stage/$agent"

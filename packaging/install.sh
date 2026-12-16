@@ -15,7 +15,7 @@ umask 022
 
 die() { echo "antimalware: $*" >&2; exit 1; }
 need() { for tool do command -v "$tool" >/dev/null || die "missing $tool"; done; }
-need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir
+need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir readlink
 uid=$(id -u)
 root=
 if [ "${1-}" = --stage ]; then
@@ -65,11 +65,12 @@ flock -n 9 || die 'another operation is in progress'
 
 agent=usr/bin/antimalware-agent
 unit=antimalware-agent.service
+unitfile=usr/lib/systemd/system/$unit
 config=etc/antimalware/agent.toml
 pack=usr/share/antimalware/rules
 receipt=usr/lib/antimalware/portable.sha256
 remover=usr/lib/antimalware/remove.sh
-core="$agent usr/bin/antimalware-ctl usr/lib/systemd/system/$unit
+core="$agent usr/bin/antimalware-ctl $unitfile
 $pack/pack.manifest $pack/behavior/execution/LNX-EXEC-0004.yaml
 $pack/fim/sensitive.yaml $pack/fim/system.yaml $remover"
 desktop='usr/bin/antimalware-desktop usr/bin/antimalware-session
@@ -100,51 +101,130 @@ if ! absent "$root/$receipt"; then
 	[ "$actual" = "$(cat "$root/$receipt")" ] || die 'modified installation; refusing to replace or delete'
 fi
 
+# The four required regular files were checked individually (or the tree
+# must be empty). Count everything except the exact permitted directories.
+check_tree() {
+	[ -d "$1" ] || return 0
+	entries=$(find "$1" -mindepth 1 ! \( -type d \( -path "$1/behavior" -o \
+		-path "$1/behavior/execution" -o -path "$1/fim" \) \) -prune -printf .)
+	[ "$entries" = "$2" ] || die "foreign packaged content: $1"
+}
+parents "$root/$pack"
+check_tree "$root/$pack" "${old:+....}"
+
+# Debian may report /lib even when the installed path is under /usr.
+# Never follow a staged absolute symlink into the host filesystem.
+parents "$root/${unitfile%/*}"
+if [ -L "$root/lib" ]; then
+	case $(readlink "$root/lib") in usr/lib|/usr/lib) ;; *) die 'unexpected /lib alias' ;; esac
+	if [ -z "$root" ]; then [ /lib -ef /usr/lib ] || die 'unresolved /lib alias'; fi
+else
+	parents "$root/lib/systemd/system"
+	absent "$root/lib/systemd/system/$unit" || die 'foreign /lib unit'
+fi
 system() { env -i PATH="$PATH" LC_ALL=C systemctl --system --no-pager "$@"; }
+property() { system show --property="$1" --value "$unit"; }
+check_unit() {
+	fragment=$(property FragmentPath)
+	case $fragment in
+		"/$unitfile"|"/lib/systemd/system/$unit")
+			[ "$fragment" -ef "/$unitfile" ] && [ "$(property LoadState)" = loaded ] && return 0 ;;
+	esac
+	die "missing or shadowed unit: $fragment"
+}
 if [ -z "$root" ]; then
-	need env systemctl
+	need env systemctl sleep
 	[ -d /run/systemd/system ] && [ "$(cat /proc/1/comm)" = systemd ] || die 'systemd required'
-	fragment=$(system show --property=FragmentPath --value "$unit")
-	case $old:$fragment in
-		:|cli:/usr/lib/systemd/system/"$unit"|desktop:/usr/lib/systemd/system/"$unit") ;;
-		*) die "foreign or shadowed unit: $fragment" ;;
+	wanted=/etc/systemd/system/multi-user.target.wants/$unit
+	was_enabled=disabled
+	was_active=$(property ActiveState)
+	case $was_active in active|inactive|failed) ;; *) die 'unit changing state' ;; esac
+	if [ -n "$old" ]; then
+		check_unit
+		was_enabled=$(property UnitFileState)
+	else
+		[ "$(property LoadState)" = not-found ] && [ "$was_active" = inactive ] || die 'foreign unit'
+	fi
+	case $was_enabled in
+		enabled) [ -L "$wanted" ] && [ "$wanted" -ef "/$unitfile" ] || die 'unexpected enablement link' ;;
+		disabled) absent "$wanted" || die 'foreign enablement link' ;;
+		*) die "unsupported enablement: $was_enabled" ;;
 	esac
 fi
 
-# Stage on the destination filesystem and retain old inodes through the
-# receipt update. Reject unfinished transactions rather than guessing.
+# Stage on the destination filesystem. The verified tree cannot contain
+# even temporary files. Its four fixed members have distinct basenames.
+locations() {
+	dst=$root/$1
+	case $1 in
+		"$pack"/*) side=$root/$pack.${1##*/} ;;
+		*) side=$dst ;;
+	esac
+	backup=$side.portable-old
+	staged=$side.portable-new
+}
 rollback() {
+	trap '' HUP INT TERM
 	set +e
-	for f in $changed; do
-		dst=$root/$f
-		if [ -f "$dst.portable-old" ]; then
-			if [ "$dst.portable-old" -ef "$dst" ]; then rm "$dst.portable-old"
-			else mv -fT "$dst.portable-old" "$dst"; fi
+	failed=
+	# Undo a partial start and any new boot link while the new unit still
+	# exists. A failed initial start must not leave a failed unit loaded.
+	if [ -n "$starting" ]; then
+		system stop "$unit" || failed=yes
+		if system is-failed --quiet "$unit"; then system reset-failed "$unit" || failed=yes; fi
+	fi
+	if [ "$link_change" = enable ]; then
+		system disable "$unit" || failed=yes
+		if [ -L "$wanted" ] && [ "$wanted" -ef "/$unitfile" ]; then rm "$wanted" || failed=yes; fi
+	fi
+	for f in $pending; do
+		locations "$f"
+		if [ -f "$backup" ]; then
+			if [ "$backup" -ef "$dst" ]; then rm "$backup" || failed=yes
+			else mv -fT "$backup" "$dst" || failed=yes; fi
 		else
-			rm -f "$dst"
+			case " $added " in *" $f "*) rm -f "$dst" || failed=yes ;; esac
 		fi
+		rm -f "$staged" || failed=yes
 	done
-	for f in $pending; do rm -f "$root/$f.portable-new"; done
+	if [ -n "$reload" ]; then
+		system daemon-reload || failed=yes
+		if [ "$link_change" = disable ]; then system enable "$unit" || failed=yes; fi
+		if [ "$was_active" = active ]; then
+			system start "$unit" && system is-active --quiet "$unit" || failed=yes
+		else
+			case $(property ActiveState) in inactive|failed) ;; *) failed=yes ;; esac
+		fi
+		if [ -n "$old" ]; then
+			[ "$(property UnitFileState)" = "$was_enabled" ] || failed=yes
+		else
+			absent "$wanted" && [ "$(property LoadState)" = not-found ] || failed=yes
+		fi
+	fi
+	if [ -n "$failed" ]; then echo 'antimalware: rollback incomplete; inspect files and service' >&2; fi
 }
 begin() {
 	pending="$1 $receipt"
-	changed=
+	added= reload= starting= link_change=
 	for f in $pending; do
-		absent "$root/$f.portable-new" && absent "$root/$f.portable-old" || die "unfinished transaction: /$f"
+		locations "$f"
+		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
 	done
 	trap rollback EXIT
 	trap 'exit 1' HUP INT TERM
 }
 replace() {
-	dst=$root/$1
-	if [ -f "$dst" ]; then ln "$dst" "$dst.portable-old"; fi
-	changed="$1 $changed"
+	locations "$1"
+	# Watch all pending backups, including a signal between ln and mv.
+	if absent "$dst"; then added="$1 $added"; else ln -T "$dst" "$backup"; fi
+	if [ -z "$root" ] && [ "$1" = "$unitfile" ]; then reload=yes; fi
 	if [ "${2-}" = remove ]; then rm "$dst"
-	else mv -fT "$dst.portable-new" "$dst"; fi
+	else mv -fT "$staged" "$dst"; fi
 }
 finish() {
-	trap - EXIT HUP INT TERM
-	for f in $changed; do rm -f "$root/$f.portable-old"; done
+	trap '' HUP INT TERM
+	trap - EXIT
+	for f in $pending; do locations "$f"; rm -f "$backup"; done
 }
 
 case ${0##*/} in
@@ -162,16 +242,28 @@ case ${0##*/} in
 		esac
 		if [ "${1-}" = --all ]; then
 			begin "$owned"
-			if [ -z "$root" ]; then system disable --now "$unit"; fi
+			if [ -z "$root" ]; then
+				reload=yes
+				system stop "$unit"
+				if [ "$was_enabled" = enabled ]; then
+					link_change=disable
+					system disable "$unit"
+					absent "$wanted" || die 'unit still enabled'
+				fi
+			fi
 			for f in $pending; do replace "$f" remove; done
+			if [ -z "$root" ]; then
+				system daemon-reload
+				[ "$(property LoadState)" = not-found ] || die 'unit still loaded'
+			fi
 			finish
-			if [ -z "$root" ]; then system daemon-reload; fi
 			echo 'Removed portable files. Configuration, group and state retained.'
 		else
 			begin "$desktop"
 			inventory "$previous" cli $core > "$root/$receipt.portable-new"
 			for f in $desktop; do replace "$f" remove; done
 			replace "$receipt"
+			if [ -z "$root" ] && [ -e /sys/fs/selinux/enforce ]; then restorecon "/$receipt"; fi
 			finish
 			echo "Service retained. To remove it run /$remover --all."
 		fi
@@ -256,10 +348,7 @@ while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"
 done < "$pack/pack.manifest"
-if [ -d "$root/$pack" ]; then
-	entries=$(find "$root/$pack" ! -type d -printf .)
-	case $old:$entries in :|cli:....|desktop:....) ;; *) die 'foreign packaged content' ;; esac
-fi
+check_tree "$pack" ....
 
 # Parse only fixed ELF header fields, without running the binaries or ldd.
 elf() {
@@ -280,16 +369,17 @@ if [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; then
 	grep -q '^antimalware:' /etc/group || die 'missing local read-only group'
 fi
 for f in $files; do
-	dst=$root/$f
+	locations "$f"
 	mkdir -p "${dst%/*}"
 	case $f in usr/bin/*|"$remover") perms=0755 ;; "$config") perms=0600 ;; *) perms=0644 ;; esac
-	install -m "$perms" "$(source_for "$f")" "$dst.portable-new"
+	install -m "$perms" "$(source_for "$f")" "$staged"
 done
 for f in $files; do replace "$f"; done
 inventory "$version" "$mode" $managed > "$root/$receipt.portable-new"
 replace "$receipt"
-finish
+check_tree "$root/$pack" ....
 if [ -n "$root" ]; then
+	finish
 	echo "Staged $version ($mode); no service or account changes."
 	exit 0
 fi
@@ -297,7 +387,49 @@ if [ -e /sys/fs/selinux/enforce ]; then
 	for f in $files "$receipt"; do restorecon "/$f"; done
 fi
 system daemon-reload
-system enable "$unit"
-system restart "$unit"
+check_unit
+if [ "$was_enabled" = disabled ]; then
+	link_change=enable
+	system enable "$unit"
+fi
+[ "$(property UnitFileState)" = enabled ] && [ "$wanted" -ef "/$unitfile" ] || die 'unit not enabled'
+starting=yes
+if [ "$was_active" = active ]; then system restart "$unit"; else system start "$unit"; fi
+
+# READY=1 precedes hook attachment. Never infer coverage from systemd, a
+# successful CLI exit alone, or counters collected across multiple samples.
+healthy() {
+	awk -v version="$version" '
+		function expect(key, value) {
+			if (seen[key] != 1 || c[key] != value) bad=1
+		}
+		$1 == "agent" && $2 == "version" && NF == 3 { agent=$3; versions++ }
+		/^counters$/ { counters=1; next }
+		/^$/ { counters=0 }
+		counters && NF == 2 { seen[$1]++; c[$1]=$2 }
+		END {
+			expect("rules.pack.default.version", "3")
+			expect("rules.last_pack_refused", "0")
+			expect("sensor.process.built_in", "1")
+			expect("sensor.process.attached", "1")
+			expect("sensor.process.fork.attached", "1")
+			expect("sensor.process.exit.attached", "1")
+			expect("alerts.store_available", "1")
+			exit (bad || versions != 1 || agent != version || seen["rules.loaded"] != 1 ||
+				c["rules.loaded"] !~ /^[1-9][0-9]*$/)
+		}'
+}
+pid=$(property MainPID)
+[ "$pid" -gt 0 ] && [ "/proc/$pid/exe" -ef "/$agent" ] || die 'unexpected running agent'
+attempt=0
+while :; do
+	status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/antimalware-ctl status) || die 'installed ctl status failed'
+	if printf '%s\n' "$status" | healthy; then break; fi
+	attempt=$((attempt + 1))
+	[ "$attempt" -lt 10 ] || die 'agent version, rule pack, process hooks or store not healthy'
+	sleep 1
+done
 system is-active --quiet "$unit"
+[ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'
+finish
 echo "Installed $version ($mode); $unit active."
