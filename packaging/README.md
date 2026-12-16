@@ -168,7 +168,11 @@ provenance or the record ABI.
 
 ```sh
 set -eu
-export OBJ="${OBJ:?verified production object}" SHA="${SHA:?recorded sensor SHA-256}"
+# BPF_TARGET is the absolute CARGO_TARGET_DIR of the successful sensor build.
+OBJ=${BPF_TARGET:?verified production build}/bpfel-unknown-none/release/exec-sensor
+read -r SHA sensor < "$BPF_TARGET/ebpf-shim/exec-sensor.sha256"
+[ "$sensor" = exec-sensor ] || exit 1
+export OBJ SHA
 base="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(pwd -P)")"
 mkdir -p "$base"
 CARGO_TARGET_DIR=$(mktemp -d "$base/portable.XXXXXXXX")
@@ -207,11 +211,18 @@ version and weak references separately. It rejects a hard requirement above
 on older guests. Check startup and stderr there before accepting a build;
 ELF inspection does not verify transitive dependencies or guest support.
 
-`--cli` needs no GUI inputs. `sh packaging/bundle.sh --desktop` requires
-an integrated checkout with the native app, embedded UI, session binary and
-GTK/WebKit link dependencies. It builds both clients with the same release
-flags and takes their entries and icon from `packaging/desktop/` and
-`packaging/session/`. It adds these files to the archive and destination:
+`--cli` builds only the agent and `antimalware-ctl`. It needs no GUI inputs.
+For desktop, repeat the recipe with a fresh host target and replace the last
+command with `sh packaging/bundle.sh --desktop`. The integrated checkout
+must include `crates/desktop/ui/`, `packaging/desktop/` and `packaging/session/`.
+The app embeds its UI and links the runtime SONAMEs of GTK 3, GLib, GObject,
+GIO, WebKitGTK 4.1 (2.40+) and JavaScriptCoreGTK 4.1. The session helper is
+an additional binary of `antimalware-ctl`, not a separate Cargo package.
+
+The portable bundle uses the XDG login entry. The optional
+`antimalware-session.service` is for native packages with graphical systemd
+**user** sessions, not a system service or a portable payload file. The
+following files are added only in desktop mode:
 
 ```text
 usr/bin/antimalware-desktop
