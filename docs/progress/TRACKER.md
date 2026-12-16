@@ -379,6 +379,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [x] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. → [task](tasks/P10.1.4.md) (done 2026-12-16)
 - [~] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. Needs: P1.3.3, P5.1.3. → [task](tasks/P10.1.5.md)
 - [x] P10.1.6 Bounded store-backed action history for the desktop and CLI. → [task](tasks/P10.1.6.md) (done 2026-12-16)
+- [ ] P10.1.7 Per-action polkit authorization for desktop alert acknowledgement (ADR-0021), with a bounded helper, explicit cancellation and refusal, no generic command runner and no automatic retries. Needs: P10.1.4, P5.1.1.
 
 ### P10.2 Screens
 
