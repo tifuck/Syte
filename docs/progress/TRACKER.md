@@ -250,7 +250,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P5.1.5 `ctl` rules, allowlist, mode, resume and unblock commands. From P3.5.6: implement RULES.md 9.5 (managed `ctl-<ID>.rules.yaml`, the refusals, validate then rename then reload). From P3.2.3: validate with `Entry::parse` before `add_allowlist_entry`. From P1.6.5: refresh the live allowlist on successful changes and surface per-entry suppression accounting. Needs: P5.1.1, P3.2.3, P3.5.6, P4.1.1, P4.2.1, P4.3.1.
 - [ ] P5.1.6 `ctl` incident list and show, and an incident cursor in the alert list and tail requests (found in P3.2.2; the store has `get_incident` and `list_incident_changes`, no lookup of the incident of an alert yet). Needs: P5.1.1, P3.2.2.
 - [x] P5.1.7 Alert store queries for P5.1.1: filter change pages by acknowledgement state, expose reopened state and bounded per-alert acknowledgement and reopen history. Preserve change cursor order and existing store callers. → [task](tasks/P5.1.7.md) (done 2026-12-15)
-- [ ] P5.1.8 Conditional acknowledgement for desktop confirmation: check the expected agent boot, alert revision and unacknowledged state atomically, preserving legacy CLI behaviour and refusing unsupported agents. Needs: P5.1.1, P5.1.7.
+- [~] P5.1.8 Conditional acknowledgement for desktop confirmation: check the expected agent boot, alert revision and unacknowledged state atomically, preserving legacy CLI behaviour and refusing unsupported agents. Needs: P5.1.1, P5.1.7. → [task](tasks/P5.1.8.md)
 
 ### P5.2 Outputs
 
