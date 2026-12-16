@@ -56,7 +56,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P0.2.9 Run shellcheck on `scripts/`, fix its findings and make the CI shellcheck step blocking (it has never run; not installed on the dev machine). → [task](tasks/P0.2.9.md) (done 2026-12-12)
 - [ ] P0.2.10 Keep pinned CI actions and tool versions current (dependabot for `github-actions` or a documented manual routine; owner choice at publishing). Needs: P0.1.10.
 - [ ] P0.2.11 Verify the real linked Linux eBPF object in CI, including toolchain identity and CO-RE records, in addition to the host build. Keep privileged load tests in disposable VMs. Needs: P0.2.3, P1.1.2.
-- [~] P0.2.12 Extend the disposable installer test matrix to verified Arch Linux and CentOS Stream guests, retaining existing Ubuntu and signed-image checks. Needs: P0.2.7. → [task](tasks/P0.2.12.md)
+- [x] P0.2.12 Extend the disposable installer test matrix to verified Arch Linux and CentOS Stream guests, retaining existing Ubuntu and signed-image checks. → [task](tasks/P0.2.12.md) (done 2026-12-16)
 
 ## P1 Telemetry spike and event pipeline (Linux)
 
