@@ -5,18 +5,13 @@ use std::collections::BTreeSet;
 use antimalware_common::limits::PATH_MAX_BYTES;
 use antimalware_common::{EventKind, Mode, Severity};
 
-use super::limits::{HOME_DIRS_MAX, LITERAL_BYTES_TOTAL_MAX, Limit};
+use super::limits::{
+    HOME_DIRS_MAX, HOME_INPUTS_MAX, LITERAL_BYTES_TOTAL_MAX, Limit, MATCHER_INPUTS_MAX,
+};
 use super::{
     Condition, Entry, Field, Form, Glob, GlobOp, KindSet, Op, Override, Rule, RuleId, RuleSet,
     Single, TextOp,
 };
-
-// Even repeated paths must come from a bounded input (RULES.md 5.6).
-const HOME_INPUTS_MAX: usize = 65_536;
-// Separate implementation guard: empty literals cost no bytes, and one
-// pattern can require a matcher link in every kind. At most 16 MiB of
-// two-word links on a 64-bit host, before building any automata.
-const MATCHER_INPUTS_MAX: usize = 1 << 20;
 
 /// Why a candidate set could not be planned. No partial plan is returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,11 +65,7 @@ impl<'a> CompilationPlan<'a> {
     /// Check the complete loaded set before allocating matcher storage.
     /// The caller resolves symlinks and handles passwd read failures. An
     /// empty list means no homes, not an implicit fallback to `/root`.
-    pub fn new(
-        set: &'a RuleSet,
-        global: Mode,
-        homes: &[&'a [u8]],
-    ) -> Result<Self, CompileError> {
+    pub fn new(set: &'a RuleSet, global: Mode, homes: &[&'a [u8]]) -> Result<Self, CompileError> {
         let homes = Homes::new(homes)?;
         let mut budget = Budget::default();
         let mut rules = Vec::with_capacity(set.rules().len());

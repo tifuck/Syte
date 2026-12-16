@@ -1272,11 +1272,11 @@ comment: "disabled with ctl"
 
 ## 10. Limits
 
-The parser enforces every limit and reports the limit's name when one is
-exceeded (R005, R027, R037). The numbers fit the catalog (Appendix A) with
-margin; the largest expected rules are the data-stealer path lists (about
-100 globs) and the recon command list (about 40 names). A format revision
-can raise them.
+The parser and loader report source limits by name (R005, R027, R037).
+The compiler checks expansion and matcher budgets before publication.
+The numbers fit the catalog (Appendix A) with margin; the largest expected
+rules are the data-stealer path lists (about 100 globs) and the recon
+command list (about 40 names). A format revision can raise them.
 
 | Limit | Value | Reason |
 |---|---|---|
@@ -1301,7 +1301,11 @@ can raise them.
 | Compiled size per regex | 256 KiB (`size_limit`) | rejects patterns with huge automata |
 | Compiled regex size, all rules | 32 MiB | memory budget (PLAN.md section 8) |
 | Literal pattern bytes after `~` expansion, all rules | 16 MiB | Aho-Corasick and glob set memory |
+| Home inputs before deduplication | 65536 | passwd line bound (5.6) |
 | Home directories in `~` expansion | 4096 | 5.6 |
+| Matcher links, all rules | 1048576 | includes empty patterns and kind fanout |
+| Matcher construction, enabled rules | 64 MiB | aggregate reservations, not process memory |
+| RegexSet reservations, enabled rules | 32 MiB | within the construction budget, includes globs |
 | Sequence steps | 2 to 8 | catalog needs 2 or 3 |
 | `by` fields | 0 to 4 | state key size |
 | References per step | 4 | partial identity size |
@@ -1310,6 +1314,27 @@ can raise them.
 | Actions per rule | 4 | one per kind of target |
 | `block_ip` `expiry` | 1m to 30d | blocks always expire |
 | State | 7.7 | bounded memory |
+
+Single-event compilation checks **all** loaded rules, even `off` ones
+(9.3). The 16 MiB total counts each expanded literal or glob once, not
+once per kind. The separate 1,048,576-link cap counts each expanded text
+pattern (including regexes, duplicates and empty strings) once per rule
+kind supporting its field. A `~` pattern with no homes adds no links.
+The caller supplies canonical, absolute, non-root home paths (5.6); the
+compiler rejects invalid or excessive inputs rather than trimming them.
+
+Unlike the loaded-set totals in 9.3, construction budgets apply only to
+matchers actually built (no `off` rules). Before copying expanded inputs
+the compiler charges every enabled kind and field against one 64 MiB
+budget for operators, literal keys, links and automata. Within it, the
+sum of byte `RegexSet` builder size limits is at most 32 MiB, including
+generated globs and both forms of a final `/**`. This is separate from
+the compiled regex total checked by the loader for all rules. Before
+building each Aho-Corasick automaton the compiler also reserves for its
+deduplicated needles and inherited suffix matches from the same 64 MiB.
+These are accounting bounds, not a peak RSS guarantee. A failed
+reservation or build rejects the candidate as a whole; no partial matcher
+set is returned (reload policy in 11.3).
 
 ## 11. Validation and versioning
 

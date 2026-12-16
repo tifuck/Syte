@@ -3,7 +3,7 @@ use antimalware_common::Argv;
 use super::*;
 use crate::rules::{Code, FieldValue, RuleFile, Source, load_rule_set, parse_file};
 
-fn rule(id: &str, body: &str) -> String {
+pub(super) fn rule(id: &str, body: &str) -> String {
     format!(
         "format: 1
 id: LOCAL-{id}
@@ -16,7 +16,7 @@ confidence: low
     )
 }
 
-fn load(text: &str) -> RuleSet {
+pub(super) fn load(text: &str) -> RuleSet {
     let set = load_rule_set(&[RuleFile {
         source: Source::Local,
         path: "plan.rules.yaml",
@@ -49,7 +49,13 @@ fn dispatch_uses_candidate_mode_status_and_overrides() {
     let plan = CompilationPlan::new(&set, Mode::Protect, &[]).unwrap();
     assert_eq!(
         plan.rules().iter().map(|r| r.mode).collect::<Vec<_>>(),
-        [Mode::Protect, Mode::Audit, Mode::Protect, Mode::Off, Mode::Off]
+        [
+            Mode::Protect,
+            Mode::Audit,
+            Mode::Protect,
+            Mode::Off,
+            Mode::Off
+        ]
     );
     assert_eq!(plan.rules()[1].severity_override, Some(Severity::Critical));
     assert_eq!(
@@ -78,7 +84,10 @@ fn stateful_forms_fail_even_when_off_and_reserved_fields_stay_errors() {
             CompileError::UnsupportedForm(set.rules()[0].id().clone())
         );
     }
-    let text = rule("T", "event: net.connect\nmatch:\n  net.remote.ioc: {exists: false}");
+    let text = rule(
+        "T",
+        "event: net.connect\nmatch:\n  net.remote.ioc: {exists: false}",
+    );
     let parsed = parse_file(Source::Local, "t.rules.yaml", text.as_bytes());
     assert!(parsed.documents().is_empty());
     assert_eq!(parsed.diagnostics()[0].code(), Code::R019);
@@ -101,7 +110,13 @@ match:
     let Entry::Field(test) = &condition.entries()[0] else {
         panic!()
     };
-    let [Op::Text(eq), Op::Text(prefix), Op::Glob(globs), Op::Text(suffix)] = test.ops() else {
+    let [
+        Op::Text(eq),
+        Op::Text(prefix),
+        Op::Glob(globs),
+        Op::Text(suffix),
+    ] = test.ops()
+    else {
         panic!()
     };
     let join = |(a, b): (&[u8], &[u8])| [a, b].concat();
@@ -109,7 +124,10 @@ match:
         plan.literals(eq).map(join).collect::<Vec<_>>(),
         [raw.to_vec(), b"/b".to_vec(), b"/etc".to_vec()]
     );
-    assert_eq!(plan.literals(prefix).map(join).next().unwrap(), b"/a*\xff/x");
+    assert_eq!(
+        plan.literals(prefix).map(join).next().unwrap(),
+        b"/a*\xff/x"
+    );
     assert_eq!(plan.literals(suffix).map(join).next().unwrap(), b"~/x");
     let (home, glob) = plan.globs(globs).next().unwrap();
     assert_eq!(home, raw);
@@ -125,8 +143,20 @@ match:
 
 #[test]
 fn reject_noncanonical_homes_and_overlong_expanded_literals() {
-    let set = load(&rule("T", "event: process.exec\nmatch:\n  process.exe: '~/x'"));
-    for home in [b"".as_slice(), b"/", b"a", b"/a/", b"//a", b"/.", b"/a/..", b"/\0"] {
+    let set = load(&rule(
+        "T",
+        "event: process.exec\nmatch:\n  process.exe: '~/x'",
+    ));
+    for home in [
+        b"".as_slice(),
+        b"/",
+        b"a",
+        b"/a/",
+        b"//a",
+        b"/.",
+        b"/a/..",
+        b"/\0",
+    ] {
         assert_eq!(
             CompilationPlan::new(&set, Mode::Audit, &[home]).unwrap_err(),
             CompileError::InvalidHome
@@ -138,7 +168,8 @@ fn reject_noncanonical_homes_and_overlong_expanded_literals() {
         CompileError::InvalidHome
     );
     assert_eq!(
-        CompilationPlan::new(&set, Mode::Off, &[&path.as_bytes()[..PATH_MAX_BYTES - 1]]).unwrap_err(),
+        CompilationPlan::new(&set, Mode::Off, &[&path.as_bytes()[..PATH_MAX_BYTES - 1]])
+            .unwrap_err(),
         CompileError::PathTooLong(set.rules()[0].id().clone())
     );
     let mut repeated = vec![b"/a".as_slice(); HOME_INPUTS_MAX];
@@ -150,7 +181,7 @@ fn reject_noncanonical_homes_and_overlong_expanded_literals() {
     );
 }
 
-fn paths() -> Vec<String> {
+pub(super) fn paths() -> Vec<String> {
     (0..HOME_DIRS_MAX).map(|i| format!("/{i:04}")).collect()
 }
 
@@ -198,7 +229,9 @@ fn fanout_counts_kinds_and_expansions_before_allocating_matcher_inputs() {
     let patterns = vec!["'~'"; count].join(", ");
     let text = rule(
         "A",
-        &format!("event: [process.exec, process.fork]\nmatch:\n  process.exe: {{glob: [{patterns}]}}"),
+        &format!(
+            "event: [process.exec, process.fork]\nmatch:\n  process.exe: {{glob: [{patterns}]}}"
+        ),
     );
     let set = load(&text);
     let plan = CompilationPlan::new(&set, Mode::Protect, &homes).unwrap();
@@ -228,7 +261,10 @@ fn value(bytes: &[u8], truncated: bool) -> FieldValue<'_> {
 #[test]
 fn shared_hits_keep_rule_test_and_operator_identity_across_overlaps() {
     let text = [
-        rule("OFF", "status: disabled\nevent: process.exec\nmatch:\n  process.name: ababa"),
+        rule(
+            "OFF",
+            "status: disabled\nevent: process.exec\nmatch:\n  process.name: ababa",
+        ),
         rule(
             "A",
             "event: [process.exec, file.create]
@@ -239,7 +275,10 @@ match:
     - process.name: {exists: true, eq: [ababa, ababa], prefix: ab, contains: bab, suffix: aba}
     - process.name: {contains: aba, suffix: aba}",
         ),
-        rule("B", "event: process.exec\nmatch:\n  process.name: {eq: ababa, contains: aba}"),
+        rule(
+            "B",
+            "event: process.exec\nmatch:\n  process.name: {eq: ababa, contains: aba}",
+        ),
     ]
     .join("---\n");
     let m = matchers(&text, &[]).unwrap();
@@ -379,8 +418,14 @@ fn budget_rejects_replicated_globs_and_excess_ac_suffix_fanout() {
         "A",
         "event: [process.exec, process.fork]\nmatch:\n  process.exe: {glob: '~/abcdefghijklmnopqrstuvwxyz*'}",
     );
-    assert_eq!(matchers(&globs, &homes).unwrap_err(), CompileError::MatcherMemory);
-    let patterns = (1..=256).map(|i| "a".repeat(i)).collect::<Vec<_>>().join(", ");
+    assert_eq!(
+        matchers(&globs, &homes).unwrap_err(),
+        CompileError::MatcherMemory
+    );
+    let patterns = (1..=256)
+        .map(|i| "a".repeat(i))
+        .collect::<Vec<_>>()
+        .join(", ");
     let ac = rule(
         "B",
         &format!("event: process.exec\nmatch:\n  process.name: {{contains: [{patterns}]}}"),

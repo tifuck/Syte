@@ -7,12 +7,10 @@ use antimalware_common::EventKind;
 use regex::bytes::{RegexSet, RegexSetBuilder};
 
 use super::{CompilationPlan, CompileError};
-use crate::rules::limits::REGEX_COMPILED_TOTAL_MAX_BYTES;
-use crate::rules::{Condition, Entry, Field, FieldTest, FieldValue, Glob, GlobToken, Op, TextMatch};
-
-// Independent of the format's source limits: dispatch can replicate one
-// pattern across many kinds. Include links, hash entries and automata.
-const MATCHER_BYTES_MAX: usize = 64 << 20;
+use crate::rules::limits::{MATCHER_BYTES_MAX, MATCHER_REGEX_BYTES_MAX};
+use crate::rules::{
+    Condition, Entry, Field, FieldTest, FieldValue, Glob, GlobToken, Op, TextMatch,
+};
 
 type Predicate = (usize, usize, usize);
 
@@ -43,32 +41,8 @@ impl TextHits<'_> {
 impl TextMatchers {
     /// Compile all enabled text operators or reject the entire candidate.
     pub fn new(plan: &CompilationPlan<'_>) -> Result<Self, CompileError> {
-        let mut budget = Memory {
-            remaining: MATCHER_BYTES_MAX,
-            regex: REGEX_COMPILED_TOTAL_MAX_BYTES,
-        };
-        // Preflight the fanout before copying any expanded patterns. Keep
-        // just one reference per operator, not one per home or list item.
-        let mut groups = HashMap::<(EventKind, Field), Inputs<'_>>::new();
-        for kind in EventKind::ALL.iter().copied() {
-            for &rule in &plan.buckets[kind as usize] {
-                if let Some(condition) = plan.rules[rule].single.condition() {
-                    visit(condition, &mut 0, &mut |index, test| {
-                        let field = test.field();
-                        if field.kinds().contains(kind) {
-                            for (i, op) in test.ops().iter().enumerate() {
-                                if let Some(limit) = budget.reserve(plan, op)? {
-                                    let inputs = groups.entry((kind, field)).or_default();
-                                    inputs.limit += limit;
-                                    inputs.ops.push(((rule, index, i), op));
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
-        }
+        let mut budget = Memory::new();
+        let groups = budget.group(plan)?;
         let mut kinds = std::array::from_fn(|_| HashMap::new());
         for ((kind, field), inputs) in groups {
             kinds[kind as usize].insert(field, inputs.build(plan, field, &mut budget)?);
@@ -126,6 +100,42 @@ struct Memory {
 }
 
 impl Memory {
+    fn new() -> Self {
+        Self {
+            remaining: MATCHER_BYTES_MAX,
+            regex: MATCHER_REGEX_BYTES_MAX,
+        }
+    }
+
+    fn group<'a>(
+        &mut self,
+        plan: &'a CompilationPlan<'a>,
+    ) -> Result<HashMap<(EventKind, Field), Inputs<'a>>, CompileError> {
+        // Preflight the fanout before copying any expanded patterns. Keep
+        // just one reference per operator, not one per home or list item.
+        let mut groups = HashMap::<(EventKind, Field), Inputs<'_>>::new();
+        for kind in EventKind::ALL.iter().copied() {
+            for &rule in &plan.buckets[kind as usize] {
+                if let Some(condition) = plan.rules[rule].single.condition() {
+                    visit(condition, &mut 0, &mut |index, test| {
+                        let field = test.field();
+                        if field.kinds().contains(kind) {
+                            for (i, op) in test.ops().iter().enumerate() {
+                                if let Some(limit) = self.reserve(plan, op)? {
+                                    let inputs = groups.entry((kind, field)).or_default();
+                                    inputs.limit += limit;
+                                    inputs.ops.push(((rule, index, i), op));
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        Ok(groups)
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), CompileError> {
         self.remaining = self
             .remaining
@@ -345,7 +355,9 @@ impl Search {
         // length per trie state. Reserve before AC builds its failure links.
         let lengths: BTreeSet<_> = patterns.keys().map(Vec::len).collect();
         let bytes: usize = patterns.keys().map(Vec::len).sum();
-        let reservation = bytes.saturating_mul(64 + 8 * lengths.len()).saturating_add(4096);
+        let reservation = bytes
+            .saturating_mul(64 + 8 * lengths.len())
+            .saturating_add(4096);
         budget.charge(reservation)?;
         let (keys, targets): (Vec<_>, Vec<_>) = patterns.into_iter().unzip();
         let ac = AhoCorasick::builder()
@@ -422,4 +434,59 @@ fn glob_regex(home: &[u8], glob: &Glob, nocase: bool) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use antimalware_common::Mode;
+    use antimalware_common::limits::PATH_MAX_BYTES;
+
+    use super::*;
+    use crate::rules::compile::tests::{load, paths, rule};
+    use crate::rules::limits::{LITERAL_BYTES_TOTAL_MAX, MATCHER_INPUTS_MAX};
+
+    #[test]
+    fn construction_and_regex_reservations_accept_exact_limits_only() {
+        let mut budget = Memory::new();
+        budget.nfa(MATCHER_REGEX_BYTES_MAX - 1).unwrap();
+        budget.nfa(1).unwrap();
+        assert_eq!(budget.nfa(1), Err(CompileError::MatcherMemory));
+        budget
+            .charge(MATCHER_BYTES_MAX - MATCHER_REGEX_BYTES_MAX)
+            .unwrap();
+        assert_eq!(budget.charge(1), Err(CompileError::MatcherMemory));
+    }
+
+    #[test]
+    fn replicated_literals_fail_before_any_keys_are_copied() {
+        let paths = paths();
+        let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
+        let tail = "x".repeat(PATH_MAX_BYTES - homes[0].len() - 1);
+        let kinds = Field::ProcessExe
+            .kinds()
+            .iter()
+            .map(EventKind::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let set = load(&rule(
+            "A",
+            &format!("event: [{kinds}]\nmatch:\n  process.exe: '~/{tail}'"),
+        ));
+        // The 16 MiB source total and link count both fit. Exercise only
+        // the borrowing pass, never materialize the cross product.
+        let plan = CompilationPlan::new(&set, Mode::Audit, &homes).unwrap();
+        assert_eq!(plan.literal_bytes(), LITERAL_BYTES_TOTAL_MAX);
+        assert!(plan.budget.inputs < MATCHER_INPUTS_MAX);
+        assert_eq!(
+            Memory::new().group(&plan).err(),
+            Some(CompileError::MatcherMemory)
+        );
+
+        let off = CompilationPlan::new(&set, Mode::Off, &homes).unwrap();
+        assert_eq!(off.budget.inputs, plan.budget.inputs);
+        assert_eq!(off.literal_bytes(), plan.literal_bytes());
+        let mut budget = Memory::new();
+        assert!(budget.group(&off).unwrap().is_empty());
+        assert_eq!(budget.remaining, MATCHER_BYTES_MAX);
+    }
 }
