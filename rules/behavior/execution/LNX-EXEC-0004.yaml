@@ -1,0 +1,25 @@
+format: 1
+id: LNX-EXEC-0004
+title: Bash invocation with a script path under /dev/shm
+description: >
+  Bash was invoked with a single .sh path in a subdirectory of /dev/shm.
+  This writable area is an unusual location for persistent scripts. The
+  arguments do not establish that Bash opened the path, ran any commands
+  or encountered malicious content.
+false_positives:
+  - Build systems running generated scripts from a temporary workspace.
+  - Administrators staging maintenance scripts in shared memory.
+attack: [T1059.004]
+severity: low
+confidence: low
+status: experimental
+event: process.exec
+match:
+  process.exe: /usr/bin/bash
+  # The joined line has exactly one space. Require a real argument there.
+  process.args:
+    truncated: false
+    prefix: /dev/shm/
+  process.cmdline:
+    regex: '^(?:bash|/bin/bash|/usr/bin/bash) /dev/shm/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*\.sh$'
+response: []
