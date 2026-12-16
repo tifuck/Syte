@@ -47,7 +47,8 @@ multi-host server is out of scope (ADR-0007). Linux and Linux CLI first; Windows
 │   ├── response/             actions: kill, suspend, quarantine, block, isolate
 │   ├── store/                local SQLite store: alerts, FIM baseline, first-seen, scan history, quarantine, allowlists, action audit
 │   ├── agent/                daemon binary: sensors -> engine -> response -> store -> outputs
-│   └── ctl/                  admin CLI, talks to the agent over a unix socket
+│   ├── ctl/                  admin CLI, talks to the agent over a unix socket
+│   └── desktop/              unprivileged GTK/WebKit window, read-only ctl bridge
 ├── rules/                    detection content (data, not code)
 │   ├── behavior/             YAML behavior rules
 │   ├── yara/                 YARA rules

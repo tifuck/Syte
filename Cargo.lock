@@ -49,6 +49,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "antimalware-desktop"
+version = "0.0.0"
+dependencies = [
+ "antimalware-common",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "antimalware-engine"
 version = "0.0.0"
 dependencies = [
