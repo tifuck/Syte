@@ -289,8 +289,9 @@
     search.type = 'search';
     search.maxLength = 128;
     search.value = state.query;
-    search.placeholder = 'Filter by name, UID, PID';
-    search.setAttribute('aria-label', 'Filter processes by name, binary, UID, PID, key, service or terminal');
+    search.placeholder = 'Filter processes';
+    search.title = 'Filter processes by name, binary, UID, PID, key, service or terminal';
+    search.setAttribute('aria-label', search.title);
     field.append(icon('search', 14), search);
     const group = el('select');
     group.setAttribute('aria-label', 'Group processes by');
