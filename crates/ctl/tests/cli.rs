@@ -320,6 +320,24 @@ fn status_shows_identity_and_counters() {
 }
 
 #[test]
+fn status_json_keeps_rule_health_outside_the_pipeline() {
+    let reply = concat!(
+        r#"{"v":1,"id":"1","type":"status","body":{"agent_version":"1","schema_version":1,"#,
+        r#""host_id":"01234567-89ab-cdef-0123-456789abcdef","#,
+        r#""boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","uptime_ns":"0","#,
+        r#""rule_health":{"homes_dropped":"1","homes_unresolved":"2","#,
+        r#""home_read_failures":"3","evaluations_exhausted":"18446744073709551615"}}}"#,
+        "\n"
+    );
+    let (code, out, err) = against_fake("rule-health", &["status", "--json"], reply);
+    assert_eq!(code, Some(0), "{err}");
+    let sent: serde_json::Value = serde_json::from_str(reply).unwrap();
+    let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(printed["rule_health"], sent["body"]["rule_health"]);
+    assert!(printed["pipeline"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn tail_json_streams_events_in_order_until_shutdown() {
     let tmp = TempDir::new("tail");
     let agent = Agent::start(&tmp, Some("tick"));
@@ -624,6 +642,7 @@ fn a_status_wait_survives_a_stop_and_continue() {
             sensors: List::new(),
             pipeline: List::new(),
             capabilities: List::new(),
+            rule_health: None,
         };
         let line = ResponseLine {
             id: Some(RequestId::new(1)),

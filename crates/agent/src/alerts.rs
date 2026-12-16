@@ -86,9 +86,9 @@
 //! [`HealthFlags`]: one atomic operation, no allocation.
 //! [`AlertPath::poll_health`] turns set flags into [`AgentAlert`]s on the
 //! consumer thread, reading the clock only when a flag is set. Each kind
-//! has its own gate: queue loss, which a flood raises for every lost
-//! event, at most once per [`HEALTH_INTERVAL`]; the rule health kinds,
-//! raised once per start or reload, whenever set. A gated flag stays set
+//! has its own gate: queue loss, rule home input failures and evaluation
+//! exhaustion at most once per [`HEALTH_INTERVAL`] each; pack, local
+//! rule and sensor failures whenever set. A gated flag stays set
 //! for a later poll, and [`AlertPath::poll_health`] says when its gate
 //! opens, so the consumer stage waits on the queue at most that long
 //! (`stage` module docs): a loss right before the queue goes idle is
@@ -248,7 +248,7 @@ pub const CLIENT_AUDIT_MAX: usize = 16;
 /// [`Alerter::forget`] before it drains them.
 pub const FEEDBACK_MAX: usize = 64;
 
-/// The shortest time between two queue-loss health alerts.
+/// The minimum interval per gated health kind, except at shutdown.
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// [`HEALTH_INTERVAL`] in nanoseconds.
@@ -277,10 +277,12 @@ const HEALTH_KINDS: [AgentAlert; AgentAlert::ALL.len()] = AgentAlert::ALL;
 
 /// The shortest time between two health alerts of `kind` (module docs).
 fn interval_ns(kind: AgentAlert) -> u64 {
-    if kind == AgentAlert::QueueLoss {
-        HEALTH_INTERVAL_NS
-    } else {
-        0
+    match kind {
+        AgentAlert::QueueLoss
+        | AgentAlert::RuleHomesDropped
+        | AgentAlert::RuleHomesReadFailed
+        | AgentAlert::RuleEvaluationExhausted => HEALTH_INTERVAL_NS,
+        _ => 0,
     }
 }
 

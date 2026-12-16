@@ -7,7 +7,7 @@ use antimalware_common::{
     BootId, Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId,
     Evidence, Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule,
     List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
-    SensorStatus, Severity, TitleText, User,
+    RuleHealth, SensorStatus, Severity, TitleText, User,
 };
 
 use super::*;
@@ -102,7 +102,7 @@ fn times_are_readable() {
 
 #[test]
 fn status_is_aligned_and_escaped() {
-    let status = Status {
+    let mut status = Status {
         agent_version: NameText::from("0.1.0\u{1b}[31m"),
         schema_version: 1,
         host_id: HOST.parse().unwrap(),
@@ -129,6 +129,7 @@ fn status_is_aligned_and_escaped() {
             name: ident("btf"),
             available: true,
         }]),
+        rule_health: None,
     };
     let expected = "\
 agent version   0.1.0\\x1b[31m
@@ -149,6 +150,21 @@ capabilities
   btf  available
 ";
     assert_eq!(output_status(&status), expected);
+
+    status.rule_health = Some(Box::new(RuleHealth {
+        homes_dropped: 1,
+        homes_unresolved: 2,
+        home_read_failures: 3,
+        evaluations_exhausted: u64::MAX,
+    }));
+    let section = "
+rule health
+  homes_dropped                     1
+  homes_unresolved                  2
+  home_read_failures                3
+  evaluations_exhausted  18446744073709551615
+";
+    assert!(output_status(&status).contains(section));
 
     let empty = Status {
         sensors: List::new(),

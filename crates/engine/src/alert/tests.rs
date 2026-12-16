@@ -1594,6 +1594,9 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
         AgentAlert::PackRefused => 1,
         AgentAlert::LocalRulesSkipped => 2,
         AgentAlert::SensorFailed => 3,
+        AgentAlert::RuleHomesDropped => 4,
+        AgentAlert::RuleHomesReadFailed => 5,
+        AgentAlert::RuleEvaluationExhausted => 6,
     };
     for (i, a) in AgentAlert::ALL.into_iter().enumerate() {
         assert_eq!(index(a), i, "{a:?}");
@@ -1612,6 +1615,24 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
     assert_eq!(AgentAlert::LocalRulesSkipped.severity(), Severity::Low);
     assert_eq!(AgentAlert::SensorFailed.rule_id(), "agent:sensor-failed");
     assert_eq!(AgentAlert::SensorFailed.severity(), Severity::High);
+    assert_eq!(
+        AgentAlert::RuleHomesDropped.rule_id(),
+        "agent:rule-homes-dropped"
+    );
+    assert_eq!(AgentAlert::RuleHomesDropped.severity(), Severity::Low);
+    assert_eq!(
+        AgentAlert::RuleHomesReadFailed.rule_id(),
+        "agent:rule-homes-read-failed"
+    );
+    assert_eq!(AgentAlert::RuleHomesReadFailed.severity(), Severity::Low);
+    assert_eq!(
+        AgentAlert::RuleEvaluationExhausted.rule_id(),
+        "agent:rule-evaluation-exhausted"
+    );
+    assert_eq!(
+        AgentAlert::RuleEvaluationExhausted.severity(),
+        Severity::Medium
+    );
 }
 
 #[test]

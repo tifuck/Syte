@@ -165,6 +165,25 @@ content"; formats: PACKS.md, RULES.md).
   also raises the `agent:pack-refused` health alert (critical), skipped
   local entries `agent:local-rules-skipped` (P1.6.2); a failed process
   sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
+- The daemon omits `rule_health` until home input (P3.1.9) and live
+  evaluation (P1.6.4) supply the counts. The alert path has separate
+  one-second gates for dropped home input, home list read failures and
+  exhausted evaluations, independent of queue loss. Unresolved homes
+  count only; they have no alert.
+
+### Home input for `~` (P3.1.10)
+
+`rules::homes` supplies compiler input, not yet wired into reload. Start
+with `Homes::default()` and call `previous.load(passwd_path)` to get a
+candidate snapshot and per-load `Diagnostics`. Pass `&candidate.paths()`
+to the compiler. A successful read replaces the input even if empty or
+all homes were unresolved. A failed read retains the previous input, or
+uses `/root` alone if no read has succeeded (RULES.md 5.6).
+
+Filesystem lookups can stall. The caller (P3.1.9) must load off the event
+path and outside publication locks, report diagnostics and publish the
+snapshot and compiled matchers together. A rejected generation must not
+replace the snapshot used for the next reload.
 
 ## Service integration
 

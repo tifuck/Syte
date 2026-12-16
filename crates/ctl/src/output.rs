@@ -183,6 +183,18 @@ pub fn status(status: &Status) -> String {
         out.push_str("  (none)\n");
     }
 
+    if let Some(health) = &status.rule_health {
+        out.push_str("\nrule health\n");
+        for (name, value) in [
+            ("homes_dropped", health.homes_dropped),
+            ("homes_unresolved", health.homes_unresolved),
+            ("home_read_failures", health.home_read_failures),
+            ("evaluations_exhausted", health.evaluations_exhausted),
+        ] {
+            let _ = writeln!(out, "  {name:<21}  {value:>12}");
+        }
+    }
+
     let capabilities = status.capabilities.items();
     out.push_str("\ncapabilities\n");
     if capabilities.is_empty() {

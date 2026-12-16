@@ -59,6 +59,7 @@ use antimalware_engine::rules::{Level, PackStatus, RuleFile, RuleSet, Source, lo
 
 use crate::logger;
 
+pub mod homes;
 pub(crate) mod walk;
 
 use walk::{Bounds, Tree, Want};

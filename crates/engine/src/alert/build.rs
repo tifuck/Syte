@@ -173,15 +173,24 @@ pub enum AgentAlert {
     /// the activity it watches is not monitored (P1.3.1). A clean stop is
     /// not a failure.
     SensorFailed,
+    /// Home input exceeded a limit for rule compilation (RULES.md 5.6).
+    RuleHomesDropped,
+    /// The home list for rule compilation could not be read (RULES.md 5.6).
+    RuleHomesReadFailed,
+    /// The evaluator ran out of work budget for an event it received.
+    RuleEvaluationExhausted,
 }
 
 impl AgentAlert {
     /// Every health alert, in declaration order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::QueueLoss,
         Self::PackRefused,
         Self::LocalRulesSkipped,
         Self::SensorFailed,
+        Self::RuleHomesDropped,
+        Self::RuleHomesReadFailed,
+        Self::RuleEvaluationExhausted,
     ];
 
     /// The rule id on the alert.
@@ -191,6 +200,9 @@ impl AgentAlert {
             Self::PackRefused => "agent:pack-refused",
             Self::LocalRulesSkipped => "agent:local-rules-skipped",
             Self::SensorFailed => "agent:sensor-failed",
+            Self::RuleHomesDropped => "agent:rule-homes-dropped",
+            Self::RuleHomesReadFailed => "agent:rule-homes-read-failed",
+            Self::RuleEvaluationExhausted => "agent:rule-evaluation-exhausted",
         }
     }
 
@@ -201,19 +213,26 @@ impl AgentAlert {
             Self::PackRefused => "The rule pack was refused: packaged rules are not running",
             Self::LocalRulesSkipped => "Local rule files were skipped",
             Self::SensorFailed => "A sensor failed: the activity it watches is not monitored",
+            Self::RuleHomesDropped => "Home directory input exceeded the rule expansion limits",
+            Self::RuleHomesReadFailed => "The home directory list for rules could not be read",
+            Self::RuleEvaluationExhausted => "Rule evaluation exhausted its work budget",
         }
     }
 
-    /// The severity: `medium` for lost events, a gap in visibility an
-    /// attacker may have caused on purpose (THREAT-MODEL.md, floods);
+    /// The severity: `medium` for lost events or exhausted evaluations,
+    /// a gap in visibility an attacker may have caused on purpose
+    /// (THREAT-MODEL.md, floods);
     /// `critical` for a refused pack, which leaves the host without its
-    /// packaged detection; `low` for skipped local rules; `high` for a
-    /// failed sensor, a whole kind of activity unseen.
+    /// packaged detection; `low` for skipped local rules or incomplete
+    /// home input; `high` for a failed sensor, a whole kind of activity
+    /// unseen.
     pub const fn severity(self) -> Severity {
         match self {
-            Self::QueueLoss => Severity::Medium,
+            Self::QueueLoss | Self::RuleEvaluationExhausted => Severity::Medium,
             Self::PackRefused => Severity::Critical,
-            Self::LocalRulesSkipped => Severity::Low,
+            Self::LocalRulesSkipped | Self::RuleHomesDropped | Self::RuleHomesReadFailed => {
+                Severity::Low
+            }
             Self::SensorFailed => Severity::High,
         }
     }
@@ -221,9 +240,13 @@ impl AgentAlert {
     /// The confidence: `high`, the agent observed the problem itself.
     pub const fn confidence(self) -> Confidence {
         match self {
-            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped | Self::SensorFailed => {
-                Confidence::High
-            }
+            Self::QueueLoss
+            | Self::PackRefused
+            | Self::LocalRulesSkipped
+            | Self::SensorFailed
+            | Self::RuleHomesDropped
+            | Self::RuleHomesReadFailed
+            | Self::RuleEvaluationExhausted => Confidence::High,
         }
     }
 
@@ -231,9 +254,13 @@ impl AgentAlert {
     /// eligible by default (RULES.md 9.2).
     pub const fn category(self) -> Category {
         match self {
-            Self::QueueLoss | Self::PackRefused | Self::LocalRulesSkipped | Self::SensorFailed => {
-                Category::Anomaly
-            }
+            Self::QueueLoss
+            | Self::PackRefused
+            | Self::LocalRulesSkipped
+            | Self::SensorFailed
+            | Self::RuleHomesDropped
+            | Self::RuleHomesReadFailed
+            | Self::RuleEvaluationExhausted => Category::Anomaly,
         }
     }
 }

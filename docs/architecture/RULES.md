@@ -661,18 +661,33 @@ A glob matches the whole value, from the first byte to the last, on bytes.
   is `~` or starts with `~/` stands for one pattern per home directory:
   `~` is replaced by each. Anywhere else `~` is a literal byte. `~user` is
   an error. In `text` and `args` fields `~` is always literal.
-- Home directories: the sixth field of every line of `/etc/passwd` that is
-  an absolute path other than `/`, without a trailing `/`, deduplicated.
-  This includes `/root` and service accounts (DETECTION.md: every local
-  user, not only `/home/*`). The file is parsed as hostile input: at most
-  65536 lines and 4096 home directories; the rest is dropped, counted and
-  reported as a health signal.
-- Expansion happens when rules are compiled. The engine must recompile the
-  matchers that use `~` when `/etc/passwd` changes (it is on the sensitive
-  FIM watchlist, so the agent sees every change) and swap them in
-  atomically; events are matched against the old set until the swap. If
-  `/etc/passwd` cannot be read, the last good set stays; at startup with
-  no good set, `~` expands to `/root` only and a health signal is raised.
+- The agent's `rules::homes` loader (P3.1.10) reads `/etc/passwd` as
+  bytes, not UTF-8. Only the first 65536 physical lines are eligible.
+  Count and drop later lines and lines over 64 KiB excluding LF. Ignore
+  blank lines, lines starting with `#`, `+` or `-`, and entries without
+  an absolute path in the sixth colon-separated field. Include service
+  accounts and `/root`, not only `/home/*` (DETECTION.md).
+- Resolve directory aliases, including ordinary symlinks, before removing
+  duplicates. Use canonical path bytes without a trailing slash; exclude
+  `/` and aliases of `/`. Resolution uses `openat2` without magic links
+  and the directory's `/proc/self/fd` link. Count and skip unresolved
+  entries, including missing directories, NULs, input paths of 4096 bytes
+  or more and resolved names over 4096 bytes. Keep the first 4096 distinct
+  homes in file order and return them in byte order. Count each later
+  entry outside that set, not aliases of retained homes.
+- A successful read can yield an empty set, even when every eligible home
+  was unresolved. That set replaces the previous one. A read failure
+  (including a non-regular file, final symlink, file over 4 MiB or byte
+  count differing from the initial size) uses no partial input. Keep the
+  last good set, even if empty. Only if no read has succeeded does a
+  failure fall back to the literal `/root` alone.
+- Expansion happens at compilation. The caller (P3.1.9, not yet wired)
+  must report failures, fallback, unresolved homes and drops as health
+  diagnostics. Filesystem calls can stall despite the size limits: load
+  off the event path and outside publication locks. When `/etc/passwd`
+  changes (sensitive FIM watchlist), recompile matchers that use `~` and
+  publish them atomically with their home snapshot. Events use the old
+  generation until the swap.
 - Expanded patterns count toward the compiled-set limits (section 10), not
   toward the per-rule pattern limits.
 - Accounts from other name services (LDAP, sssd, systemd-homed) are not in
