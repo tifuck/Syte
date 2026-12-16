@@ -19,8 +19,9 @@ use crate::line::{
 };
 use crate::payload::{is_name, open_enum};
 use crate::{
-    BootId, Event, EventId, EventKey, EventKind, HostId, LineError, List, MessageText, NameText,
-    ParseError, RequestId, SCHEMA_VERSION, User, WallTime, wire,
+    BootId, Event, EventId, EventKey, EventKind, HostId, LineError, List, MessageText, MonoTime,
+    NameText, ParseError, ProcessKey, RequestId, SCHEMA_VERSION, Text, User, UserId, WallTime,
+    wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -221,6 +222,8 @@ macro_rules! requests {
 requests! {
     /// `status`: the agent's state. Answer: one `status` line ([`Status`]).
     Status(StatusParams) => "status", Read, One;
+    /// `processes.list`: one `processes` line with the observed live tree.
+    ProcessesList(ProcessesListParams) => "processes.list", Read, One;
     /// `events.tail`: live events, optionally of some kinds only. Answer:
     /// `event` lines as events leave the pipeline and `lost` lines. Live
     /// only: past events are not replayed.
@@ -271,6 +274,47 @@ impl Request {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusParams {}
+
+/// Parameters of `processes.list`: none. Unknown fields are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessesListParams {}
+
+/// One observed lifetime. No command line, environment or login data.
+/// Shorter text limits than events keep even worst-case escaping within
+/// one response line. Unknown facts are `null`, not inferred from a pid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    /// The full identity within this agent boot.
+    pub key: ProcessKey,
+    /// Live creator, or live snapshot parent without a known creator.
+    pub parent: Option<ProcessKey>,
+    /// Kernel name.
+    pub name: Option<Text<32>>,
+    /// Executable path.
+    pub exe: Option<Text<192>>,
+    /// Effective user.
+    pub uid: Option<UserId>,
+    /// Controlling terminal name, when available.
+    pub tty: Option<Text<32>>,
+    /// A terminal can be present even when its name is unknown.
+    pub has_tty: Option<bool>,
+    /// Observation of the image, or first sighting without an image.
+    pub observed_ns: MonoTime,
+}
+
+/// A single bounded view of the daemon's observations, not a system census.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessList {
+    /// Compare process keys only within one boot.
+    pub boot_id: BootId,
+    /// The startup walk is still pending.
+    pub seeding: bool,
+    /// Startup was incomplete or the tree has encountered pressure.
+    pub incomplete: bool,
+    /// Live records; the list and each text value flag their own truncation.
+    pub processes: List<ProcessInfo, 512>,
+}
 
 /// Parameters of `events.tail`.
 ///
@@ -586,6 +630,8 @@ impl std::error::Error for ConnectionError {}
 pub enum Response {
     /// Wire type `status`: the answer to `status`.
     Status(Status),
+    /// Wire type `processes`: the answer to `processes.list`.
+    Processes(ProcessList),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -608,6 +654,7 @@ impl Response {
     pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Status(_) => "status",
+            Self::Processes(_) => "processes",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -627,6 +674,7 @@ impl Serialize for ResponseBody<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             Response::Status(body) => body.serialize(s),
+            Response::Processes(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -673,6 +721,7 @@ impl ResponseLine {
         let invalid = |e: serde_json::Error| json_error(&e, LineError::InvalidBody);
         let response = match &*header.ty {
             "status" => Response::Status(read_body(text).map_err(invalid)?),
+            "processes" => Response::Processes(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -722,7 +771,7 @@ impl LineHead {
     }
 }
 
-/// One `event` or `alert` message encoded once, for the lines of any
+/// One `event`, `alert` or `processes` message encoded once, for the lines of any
 /// number of requests: `"type":"<type>","body":<body>}` and `\n`, the
 /// part of the line after its [`LineHead`].
 ///
@@ -740,6 +789,11 @@ impl SharedBody {
     /// in one line, which the limits on event values rule out.
     pub fn event(event: &Event) -> Result<Self, LineError> {
         Self::encode(EVENT, event)
+    }
+
+    /// A `processes` body shared by clients reading the same generation.
+    pub fn processes(list: &ProcessList) -> Result<Self, LineError> {
+        Self::encode("processes", list)
     }
 
     /// The body of an `alert` line. Fails only if the item does not fit in
@@ -1329,6 +1383,10 @@ mod tests {
                 .to_owned(),
             ),
             (
+                line(10, Request::ProcessesList(ProcessesListParams {})),
+                r#"{"v":1,"id":"10","type":"processes.list","body":{}}"#.to_owned(),
+            ),
+            (
                 line(3, Request::EventsTail(EventsTailParams::default())),
                 r#"{"v":1,"id":"3","type":"events.tail","body":{}}"#.to_owned(),
             ),
@@ -1407,7 +1465,7 @@ mod tests {
         for ty in RequestType::ALL {
             // No wildcard: a new request type must choose its role here.
             let (role, reply) = match ty {
-                RequestType::Status => (Role::Read, Reply::One),
+                RequestType::Status | RequestType::ProcessesList => (Role::Read, Reply::One),
                 RequestType::EventsTail | RequestType::AlertsTail => {
                     (Role::Read, Reply::Subscription)
                 }
@@ -1440,6 +1498,47 @@ mod tests {
             assert_eq!(String::from_utf8(encoded).unwrap(), format!("{json}\n"));
             assert_eq!(RequestLine::decode(json.as_bytes()), Ok(line));
         }
+    }
+
+    #[test]
+    fn processes_wire_form_and_worst_case_fit_one_line() {
+        assert_eq!(
+            request_error(r#"{"v":1,"id":"1","type":"processes.list","body":{"pid":1}}"#).code(),
+            ErrorCode::InvalidRequest
+        );
+        let json = format!(
+            r#"{{"v":1,"id":"1","type":"processes","body":{{"boot_id":"{BOOT}","seeding":false,"incomplete":false,"processes":[{{"key":{{"pid":2,"start_ns":"3"}},"parent":null,"name":"sh","exe":"/bin/sh","uid":"0","tty":null,"has_tty":false,"observed_ns":"9"}}]}}}}"#
+        );
+        let Decoded::Message(line) = ResponseLine::decode(json.as_bytes()).unwrap() else {
+            panic!("processes skipped");
+        };
+        assert_eq!(line.encode().unwrap(), format!("{json}\n").as_bytes());
+        let Response::Processes(mut list) = line.response else {
+            panic!("wrong type");
+        };
+        let key = ProcessKey::new(u32::MAX, u64::MAX);
+        let row = ProcessInfo {
+            key,
+            parent: Some(key),
+            name: Some(Text::from_partial_bytes(&[0; 32])),
+            exe: Some(Text::from_partial_bytes(&[0; 192])),
+            uid: Some(UserId::from_uid(u32::MAX)),
+            tty: Some(Text::from_partial_bytes(&[0; 32])),
+            has_tty: Some(false),
+            observed_ns: MonoTime::from_nanos(u64::MAX),
+        };
+        list.processes = List::from_items(std::iter::repeat_n(row, 513));
+        assert_eq!(list.processes.items().len(), 512);
+        assert!(list.processes.is_truncated());
+        let bytes = SharedBody::processes(&list)
+            .unwrap()
+            .line(&LineHead::new(id(u64::MAX)))
+            .unwrap();
+        let expected = ResponseLine {
+            id: Some(id(u64::MAX)),
+            response: Response::Processes(list),
+        };
+        assert_eq!(ResponseLine::decode(&bytes), Ok(Decoded::Message(expected)));
     }
 
     fn status() -> Status {

@@ -188,8 +188,9 @@ pub use control::{
     Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsAckParams,
     AlertsGetParams, AlertsListParams, AlertsTailParams, AuditAction, Capability, ConnectionError,
     Counter, Cursor, End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter,
-    LineHead, Lost, PageSize, Reply, Request, RequestError, RequestLine, RequestType, Response,
-    ResponseLine, Role, RuleHealth, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
+    LineHead, Lost, PageSize, ProcessInfo, ProcessList, ProcessesListParams, Reply, Request,
+    RequestError, RequestLine, RequestType, Response, ResponseLine, Role, RuleHealth, SensorStatus,
+    SharedBody, Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
