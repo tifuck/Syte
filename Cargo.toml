@@ -10,7 +10,9 @@ members = [
     "crates/store",
     "crates/agent",
     "crates/ctl",
+    "crates/desktop",
 ]
+# The desktop links the system GUI runtime; opt in with -p antimalware-desktop.
 # The eBPF crate is built for the BPF target, not the host (ADR-0002, P1.1.1),
 # so a plain `cargo build` leaves it out. `--workspace` still includes it.
 default-members = [
