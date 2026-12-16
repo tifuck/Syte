@@ -23,9 +23,9 @@
 //!    at warn with the value still in use. Values of secret keys are never
 //!    shown ([`Config::changes`]).
 //! 4. Load the rule set from the new configuration's `rules.*`
-//!    directories (`rules` module docs). A pack refused while a pack is
-//!    active refuses the whole reload, as in step 2: the configuration and
-//!    the rule set stay as they were.
+//!    directories, response mode and a fresh home lookup. A compilation
+//!    failure or pack refusal with an active pack keeps the configuration and
+//!    the rule set as they were.
 //! 5. Apply: every step is an infallible in-memory store (the log filter,
 //!    the client buffer limit for new subscribers), then the shared handle
 //!    ([`ConfigState::current`]) is swapped to the new configuration and
@@ -60,7 +60,7 @@ use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Relo
 use antimalware_trusted_files::config_file::{LoadError, Origin};
 
 use crate::logger;
-use crate::rules::Rules;
+use crate::rules::{self, Rules};
 
 /// The running configuration as later consumers read it, and the reload
 /// counters for `status`.
@@ -238,7 +238,7 @@ pub fn reload(
     state: &ConfigState,
     path: &Path,
     loaded: Result<(Config, Origin), LoadError>,
-    load_rules: impl FnOnce(&Config, &Rules) -> Result<Rules, String>,
+    load_rules: impl FnOnce(&Config, &Rules) -> Result<Rules, rules::LoadError>,
     apply: impl FnOnce(&Config),
 ) -> Outcome {
     let (running, running_origin, running_rules) = {
@@ -274,9 +274,9 @@ pub fn reload(
     };
     let rules = match load_rules(&next, &running_rules) {
         Ok(rules) => rules,
-        Err(why) => {
-            state.note_pack(true);
-            return refuse(why);
+        Err(error) => {
+            state.note_pack(error.pack_refused);
+            return refuse(error.reason);
         }
     };
     state.note_pack(rules.pack_refused());

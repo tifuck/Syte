@@ -336,7 +336,13 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         }
     };
     logger::set_level(config.agent().log_level);
-    let rules = rules::load_at_start(config.rules());
+    let rules = match rules::load(&config, None, Path::new(access::PASSWD_FILE)) {
+        Ok(rules) => rules,
+        Err(error) => {
+            log::error!("startup refused: {}", error.reason);
+            return EXIT_STARTUP;
+        }
+    };
     serve(&options, Arc::new(ConfigState::new(config, origin, rules)))
 }
 
@@ -418,8 +424,9 @@ impl Reloader<'_> {
         notifier.reloading(&format!("{status}; reloading the configuration"));
         let path = &self.options.config;
         let loaded = config_file::load(path, self.options.explicit_config);
-        let load_rules =
-            |config: &Config, running: &rules::Rules| rules::reload(config.rules(), running);
+        let load_rules = |config: &Config, running: &rules::Rules| {
+            rules::load(config, Some(running), Path::new(access::PASSWD_FILE))
+        };
         let outcome = reload::reload(self.state, path, loaded, load_rules, |config| {
             logger::set_level(config.agent().log_level);
             let buffer = config.control().client_buffer_bytes.get();

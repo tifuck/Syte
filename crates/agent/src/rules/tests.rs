@@ -2,13 +2,20 @@ use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use antimalware_common::{AbsPath, Sha256};
+use antimalware_common::{
+    Argv, BootId, EventPayload, EventStamper, Exec, HostId, Priority, Sha256,
+};
+use antimalware_engine::process_tree::ProcessTree;
+use antimalware_engine::rules::{Code, EvaluationScratch};
+use antimalware_trusted_files::config_file::Origin;
 use sha2::Digest;
 
 use super::walk::{Bounds, Problem, open_dir, open_file, walk};
 use super::*;
-use crate::test_support::TempDir;
+use crate::reload::{ConfigState, Outcome};
+use crate::test_support::{TempDir, event};
 
 /// A pack rule with id `id` (`LNX-<TACTIC>-<n>`), valid in a pack.
 fn pack_rule(id: &str) -> String {
@@ -79,7 +86,7 @@ fn write_pack(root: &Path, version: u64, files: &[(&str, &[u8])]) {
 /// both `0755`.
 struct Dirs {
     tmp: TempDir,
-    config: RulesConfig,
+    config: Config,
 }
 
 impl Dirs {
@@ -88,11 +95,7 @@ impl Dirs {
         fs::set_permissions(tmp.path(), Permissions::from_mode(0o755)).unwrap();
         mkdirs(tmp.path(), "pack");
         mkdirs(tmp.path(), "rules.d");
-        let abs = |name: &str| AbsPath::new(&tmp.path().join(name).to_string_lossy()).unwrap();
-        let config = RulesConfig {
-            packaged_dir: abs("pack"),
-            local_dir: abs("rules.d"),
-        };
+        let config = fixture_config(tmp.path(), "audit");
         Self { tmp, config }
     }
 
@@ -119,6 +122,31 @@ impl Dirs {
         put(&self.pack(), "README.md", b"# docs\n");
         put(&self.pack(), "behavior/README.md", b"# docs\n");
     }
+}
+
+fn fixture_config(root: &Path, mode: &str) -> Config {
+    Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {:?}\nlocal_dir = {:?}\n[response]\nmode = {mode:?}\n",
+        root.join("pack"),
+        root.join("rules.d")
+    ))
+    .unwrap()
+}
+
+fn passwd(config: &Config) -> PathBuf {
+    config
+        .rules()
+        .packaged_dir
+        .as_path()
+        .with_file_name("passwd")
+}
+
+fn load_at_start(config: &Config) -> Rules {
+    load(config, None, &passwd(config)).unwrap()
+}
+
+fn reload(config: &Config, running: &Rules) -> Result<Rules, String> {
+    load(config, Some(running), &passwd(config)).map_err(|error| error.reason)
 }
 
 fn ids(rules: &Rules) -> Vec<&str> {
@@ -149,8 +177,9 @@ fn refused_at_start(dirs: &Dirs) -> Rules {
 
 /// The reason `load` gives for refusing the pack.
 fn refusal(dirs: &Dirs) -> String {
-    let (_, why) = load(&dirs.config, None);
-    why.expect("the pack is refused")
+    load_at_start(&dirs.config)
+        .pack_refusal
+        .expect("the pack is refused")
 }
 
 #[test]
@@ -519,6 +548,185 @@ fn reload_without_an_active_pack_goes_on_with_local_rules() {
     dirs.good_pack(1);
     let next = reload(&dirs.config, &next).unwrap();
     assert_eq!(ids(&next), ["LNX-EXEC-0001", "LOCAL-A", "LOCAL-B"]);
+}
+
+fn publish(state: &ConfigState, config: Config) -> Outcome {
+    crate::reload::reload(
+        state,
+        Path::new("agent.toml"),
+        Ok((config, Origin::File)),
+        |next, running| load(next, Some(running), &passwd(next)),
+        |_| {},
+    )
+}
+
+fn matches<'a>(rules: &'a Rules, cwd: &str) -> Vec<(&'a str, Mode)> {
+    let mut input = event(Priority::Normal, 1);
+    input.payload = EventPayload::ProcessExec(Exec {
+        argv: Argv::from_args(["example"]),
+        cwd: Some(cwd.into()),
+        env: None,
+        stdio: None,
+        fileless: None,
+        caps: None,
+    });
+    let event = EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]))
+        .stamp(input)
+        .unwrap();
+    let mut tree = ProcessTree::new(4, 1 << 16);
+    tree.observe(&event);
+    rules
+        .generation()
+        .evaluate(&event, &tree, &mut EvaluationScratch::default())
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.rule.id().as_str(), hit.mode))
+        .collect()
+}
+
+#[test]
+fn mode_only_reload_recompiles_and_held_readers_keep_their_homes_and_settings() {
+    let dirs = Dirs::new("generation");
+    let root = dirs.tmp.path();
+    mkdirs(root, "home");
+    let home = fs::canonicalize(root.join("home")).unwrap();
+    let alias = root.join("alias");
+    symlink(&home, &alias).unwrap();
+    let db = passwd(&dirs.config);
+    fs::write(&db, format!("service:x:1:1::{}:\n", alias.display())).unwrap();
+    let rule = local_rule("HOME") + "match:\n  process.cwd: '~/work'\n";
+    put(&dirs.local(), "home.rules.yaml", rule.as_bytes());
+    write_pack(&dirs.pack(), 1, &[("fim/demo.yaml", b"ok")]);
+    let start = load_at_start(&dirs.config);
+    let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
+    let held = state.rules();
+    let next = fixture_config(root, "protect");
+    let Outcome::Reloaded { changes } = publish(&state, next.clone()) else {
+        panic!("mode-only reload refused")
+    };
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].key, "response.mode");
+    let active = state.rules();
+    assert_eq!(active.mode(), Mode::Protect);
+    assert_eq!(active.pack(), held.pack());
+    let cwd = format!("{}/work", home.display());
+    assert_eq!(matches(&active, &cwd), [("LOCAL-HOME", Mode::Protect)]);
+    assert!(matches(&active, &format!("{}/work", alias.display())).is_empty());
+
+    // A refused candidate's empty home set must not replace the good snapshot.
+    fs::write(&db, b"").unwrap();
+    let bad = pack_rule("LNX-EXEC-0001").replace("event: process.exec", THRESHOLD);
+    write_pack(
+        &dirs.pack(),
+        2,
+        &[
+            ("behavior/execution/LNX-EXEC-0001.yaml", bad.as_bytes()),
+            ("fim/demo.yaml", b"ok"),
+        ],
+    );
+    let before = state.current();
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Refused(_)
+    ));
+    assert!(Arc::ptr_eq(&before, &state.current()));
+    assert!(Arc::ptr_eq(&active, &state.rules()));
+    assert_eq!(state.pack_refusals(), 1);
+
+    fs::remove_file(&db).unwrap();
+    fs::remove_file(dirs.pack().join("behavior/execution/LNX-EXEC-0001.yaml")).unwrap();
+    write_pack(&dirs.pack(), 3, &[("fim/demo.yaml", b"ok")]);
+    assert!(matches!(
+        publish(&state, next.clone()),
+        Outcome::Reloaded { .. }
+    ));
+    let recovered = state.rules();
+    assert!(recovered.home_diagnostics().failure.is_some());
+    assert!(!recovered.home_diagnostics().fallback);
+    assert_eq!(matches(&recovered, &cwd), [("LOCAL-HOME", Mode::Protect)]);
+    fs::write(&db, b"").unwrap();
+    assert!(matches!(publish(&state, next), Outcome::Reloaded { .. }));
+    assert!(matches(&state.rules(), &cwd).is_empty());
+    assert_eq!(matches(&held, &cwd), [("LOCAL-HOME", Mode::Audit)]);
+}
+
+const THRESHOLD: &str = "threshold:\n  event: auth.login\n  by: []\n  window: 1m\n  count: 2";
+
+#[test]
+fn unsupported_rules_are_isolated_and_pack_fallback_keeps_source_diagnostics() {
+    let dirs = Dirs::new("unsupported");
+    let bad = local_rule("A").replace("event: process.exec", THRESHOLD);
+    put(&dirs.local(), "a.rules.yaml", bad.as_bytes());
+    let good = local_rule("A") + "match:\n  process.cwd: '~'\n";
+    put(&dirs.local(), "b.rules.yaml", good.as_bytes());
+    dirs.good_pack(1);
+    let rules = load_at_start(&dirs.config);
+    assert!(rules.home_diagnostics().fallback);
+    assert!(!rules.pack_refused());
+    assert_eq!(rules.local_skipped(), 1);
+    assert_eq!(ids(&rules), ["LNX-EXEC-0001", "LOCAL-A"]);
+    assert_eq!(rules.set().skipped_files(), [Box::from("a.rules.yaml")]);
+    assert!(
+        rules
+            .set()
+            .diagnostics()
+            .iter()
+            .any(|d| d.path() == "a.rules.yaml" && d.code() == Code::R012)
+    );
+
+    let bad = pack_rule("LNX-EXEC-0001").replace("event: process.exec", THRESHOLD);
+    write_pack(
+        &dirs.pack(),
+        2,
+        &[
+            ("behavior/execution/LNX-EXEC-0001.yaml", bad.as_bytes()),
+            ("fim/demo.yaml", b"ok"),
+        ],
+    );
+    let fallback = refused_at_start(&dirs);
+    assert_eq!(fallback.set().pack(), PackStatus::Failed);
+    assert_eq!(fallback.local_skipped(), 1);
+    assert_eq!(matches(&fallback, "/root"), [("LOCAL-A", Mode::Audit)]);
+    assert!(
+        fallback
+            .set()
+            .diagnostics()
+            .iter()
+            .any(|d| d.path() == "execution/LNX-EXEC-0001.yaml" && d.code() == Code::R012)
+    );
+}
+
+#[test]
+fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
+    let dirs = Dirs::new("exhausted");
+    dirs.good_pack(1);
+    let start = load_at_start(&dirs.config);
+    let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
+    let config = state.current();
+    let rules = state.rules();
+    // Each file exceeds the shared matcher reservation during preflight,
+    // without allocating large automata. All retries share one budget.
+    let mut db = String::new();
+    for i in 0..16 {
+        let home = dirs.tmp.path().join(format!("{}-{i}", "h".repeat(200)));
+        fs::create_dir(&home).unwrap();
+        db.push_str(&format!("service:x:1:1::{}:\n", home.display()));
+    }
+    fs::write(passwd(&dirs.config), db).unwrap();
+    let patterns = vec!["'~/**'"; 32].join(", ");
+    for i in 0..8 {
+        let rule = local_rule(&format!("A{i}"))
+            + &format!("match:\n  process.exe: {{glob: [{patterns}]}}\n");
+        put(&dirs.local(), &format!("{i}.rules.yaml"), rule.as_bytes());
+    }
+    let next = fixture_config(dirs.tmp.path(), "protect");
+    let Outcome::Refused(why) = publish(&state, next) else {
+        panic!("partial candidate published")
+    };
+    assert!(why.contains("IsolationExhausted"), "{why}");
+    assert_eq!(state.pack_refusals(), 0);
+    assert!(Arc::ptr_eq(&config, &state.current()));
+    assert!(Arc::ptr_eq(&rules, &state.rules()));
 }
 
 #[test]
