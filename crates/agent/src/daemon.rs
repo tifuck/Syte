@@ -687,6 +687,92 @@ mod tests {
         }
     }
 
+    fn queued_exits(store: bool, pids: [u32; 4], rejected: u64) {
+        use antimalware_common::{
+            BootId, HostId, MonoTime, Priority, ProcessKey, ProcessRef, RequestId, SharedBody,
+        };
+        use antimalware_sensor_linux::procfs::NS_PER_TICK;
+
+        use crate::control::tap::Item;
+        use crate::queue::Queue;
+        use crate::stage::ConsumerStage;
+        use crate::stage::lineage::startup::Startup;
+        use crate::test_support::{WAIT, event, seed_fixture, wait_until};
+
+        let tmp = seed_fixture();
+        // A regular file in place of the state directory fails even as root.
+        let state = tmp.path().join(if store { "state" } else { "1/stat" });
+        let (service, path) = start_alerts(&state).unzip();
+        assert_eq!(path.is_some(), store);
+        let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
+        let sub = hub.subscribe(RequestId::new(7), None);
+        let queue = Arc::new(Queue::new(pids.len(), 1));
+        let startup = Arc::<Startup>::default();
+        let lineage = Lineage::new(Some(Arc::clone(&startup)));
+        let stats = lineage.stats();
+        let count = |name: &str| {
+            let mut counters = Vec::new();
+            stats.counters(&mut counters);
+            counters
+                .iter()
+                .find(|c| c.name.as_str() == name)
+                .unwrap()
+                .value
+        };
+        let worker = Arc::clone(&startup)
+            .start(tmp.path().to_owned(), &queue)
+            .unwrap();
+        let boot = BootId::from_bytes([1; 16]);
+        let host = HostId::from_bytes([2; 16]);
+        let mut ids = EventStamper::new(boot, host);
+        let expected = pids.map(|pid| {
+            let mut exit = event(Priority::Normal, pid);
+            exit.proc = Some(ProcessRef::new(ProcessKey::new(pid, NS_PER_TICK)));
+            exit.ts_mono_ns = MonoTime::from_nanos(NS_PER_TICK + u64::from(pid));
+            queue.try_send(0, exit.clone()).unwrap();
+            Item::Event(SharedBody::event(&ids.stamp(exit).unwrap()).unwrap())
+        });
+        // Both the FIFO and the publication are ready before the first take.
+        startup.attached();
+        assert!(worker.join(Instant::now() + WAIT));
+        assert_eq!(count("tree.seed_pending"), 1);
+        let stage = ConsumerStage::start(
+            &queue,
+            EventStamper::new(boot, host),
+            live_consumer(path, &hub, lineage),
+            Box::new(|| panic!("consumer failed")),
+        )
+        .unwrap();
+        wait_until("queued exits and completed seed", || {
+            count("tree.live_events") == 4 && count("tree.seed_pending") == 0
+        });
+        assert_eq!(count("tree.seed_incomplete"), 0);
+        queue.close();
+        let stage_stats = stage.stats();
+        assert!(stage.join(Instant::now() + WAIT));
+        assert!(!stage_stats.failed());
+        assert_eq!(count("tree.seeds_rejected"), rejected, "{pids:?}");
+        assert_eq!(count("tree.seeded"), 40 - rejected);
+        assert_eq!(count("tree.exit_visible"), 4);
+        let snapshot = queue.snapshot();
+        assert_eq!((snapshot.accepted, snapshot.consumed), (4, 4));
+        assert_eq!(hub.take_all(&sub), expected);
+        if let Some(service) = service {
+            assert!(service.shutdown(Instant::now() + WAIT));
+        }
+    }
+
+    #[test]
+    fn queued_exits_interleave_seed_batches_with_and_without_a_store() {
+        for store in [true, false] {
+            // One batch after each exit: 1..=16, 17..=32, 33..=40.
+            // Pid 1 is a zombie. Exits for 2, 17 and 33 beat their seeds;
+            // those for 16, 32 and 40 arrive after admission instead.
+            queued_exits(store, [2, 17, 33, 40], 4);
+            queued_exits(store, [2, 16, 32, 40], 2);
+        }
+    }
+
     fn parse(args: &[&str]) -> Result<Options, String> {
         parse_args(args.iter().map(OsString::from))
     }

@@ -457,7 +457,6 @@ mod tests {
 
     #[test]
     fn only_the_exec_callback_releases_the_walk_and_wakes_an_idle_consumer() {
-        use std::fs;
         use std::time::Instant;
 
         use antimalware_common::{BootId, EventStamper, HostId};
@@ -465,17 +464,9 @@ mod tests {
         use crate::pipeline::Pipeline;
         use crate::stage::lineage::Lineage;
         use crate::stage::{CountingConsumer, Observed};
-        use crate::test_support::{TempDir, WAIT, wait_until};
+        use crate::test_support::{WAIT, seed_fixture, wait_until};
 
-        let tmp = TempDir::new("seed");
-        // More than two batches and one zombie. Only stat is mandatory.
-        for pid in 1..=40 {
-            let dir = tmp.path().join(pid.to_string());
-            let state = if pid == 1 { 'Z' } else { 'S' };
-            fs::create_dir(&dir).unwrap();
-            let stat = format!("{pid} (unit) {state} {}1\n", "0 ".repeat(18));
-            fs::write(dir.join("stat"), stat).unwrap();
-        }
+        let tmp = seed_fixture();
         for case in [
             "early failure",
             "never attached",
