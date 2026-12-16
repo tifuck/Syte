@@ -337,8 +337,10 @@ Only the exec attachment callback releases the `process-seed` worker,
 even if fork or exit failed. The worker hands the consumer one bounded
 [process snapshot](../../docs/architecture/LINUX-SENSORS.md#startup-lineage-p134),
 not events. The consumer applies up to 16 records after each event or
-idle wake. A live observation wins over a late seed. Missing hooks,
-dropped events and unreadable processes can leave gaps or stale records.
+idle wake. The consumer takes one BOOTTIME reading at handoff. Rules do
+not see seed facts on earlier queued events. Live observations win over
+seeds. Missing hooks, dropped events and unreadable processes can leave
+gaps or stale records.
 
 `ctl status` lists these counters with the `tree.` prefix. The full status
 fixture (embedded sensor, verified pack and alerts) uses all 128
@@ -352,9 +354,11 @@ fixture (embedded sensor, verified pack and alerts) uses all 128
   earlier to pressure and `refused` live updates too large to keep.
 - `seed_pending` is 1 while awaiting attachment, walking or draining.
   `seed_incomplete` is 1 if seeding hit a walk limit, failed or was
-  cancelled. Both are 0 when no walk was requested. Neither
-  reports individual read gaps or guarantees complete coverage.
+  cancelled. Both are 0 when no walk was requested. Neither reports
+  individual read gaps or guarantees complete coverage. The worker logs
+  aggregate counts for denied, malformed or failed reads and missing
+  stdio classifications separately.
 - `seeded` counts accepted images; `seeds_rejected` counts attempted
   images rejected for zombie state, live precedence or tree limits, not
-  skipped reads or an unprocessed tail. `guard_overflow` is 1 if either
+  skipped reads or an unprocessed tail. `guard_overflow` is 1 if the
   live-key guard overflowed and stopped seeding.

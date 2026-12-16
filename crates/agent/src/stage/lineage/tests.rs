@@ -203,6 +203,38 @@ fn live_traffic_interleaves_batches_without_spending_ids_or_overwriting_unknown_
 }
 
 #[test]
+fn a_published_seed_is_not_visible_to_earlier_queued_events() {
+    use antimalware_engine::rules::{EventFields, Field, FieldValue};
+
+    let startup = Arc::<Startup>::default();
+    let mut lineage = Lineage::new(Some(Arc::clone(&startup)));
+    let mut ids = stamper();
+    publish(&startup, vec![seed(CREATOR)]);
+    lineage.seed_batch();
+    let after = crate::alerts::health_clock().0;
+    let mut fork = event(Priority::Low, 3);
+    fork.proc = Some(ProcessRef::new(CREATOR));
+    lineage.observe(&ids.stamp(fork).unwrap());
+    for (at, visible) in [(MonoTime::from_nanos(4), false), (after, true)] {
+        let mut child = event(Priority::High, 4);
+        child.ts_mono_ns = at;
+        child.proc = Some(ProcessRef::new(CHILD));
+        child.payload = EventPayload::ProcessExec(seed(CHILD).exec);
+        let child = ids.stamp(child).unwrap();
+        lineage.observe(&child);
+        let fields = EventFields::new(&child, &lineage.tree).unwrap();
+        assert_eq!(
+            fields.values(Field::ProcessParentKey).next().unwrap(),
+            Some(FieldValue::ProcKey(CREATOR))
+        );
+        assert_eq!(
+            fields.values(Field::ParentArgs).next().unwrap().is_some(),
+            visible
+        );
+    }
+}
+
+#[test]
 fn a_stale_fork_still_guards_both_keys_after_the_child_exit_expires() {
     let startup = Arc::<Startup>::default();
     let mut lineage = Lineage::new(Some(Arc::clone(&startup)));
@@ -221,7 +253,11 @@ fn a_stale_fork_still_guards_both_keys_after_the_child_exit_expires() {
     assert!(lineage.tree.get(REAPER).is_some());
     assert_eq!(counter(&*lineage.stats(), "tree.seeds_rejected"), 2);
     let late = seed(ProcessKey::new(100, 0));
-    assert!(!lineage.tree.seed(late.key, late.snapshot, late.exec));
+    assert!(
+        !lineage
+            .tree
+            .seed(MonoTime::from_nanos(20), late.key, late.snapshot, late.exec)
+    );
 }
 
 #[test]
@@ -241,6 +277,44 @@ fn cancellation_during_a_drain_discards_the_tail_and_clears_the_retry() {
     assert_eq!(lineage.wait(None), None);
     let stats = lineage.stats();
     assert_eq!(counter(&*stats, "tree.seeded"), SEED_BATCH as u64);
+    assert_eq!(counter(&*stats, "tree.seed_pending"), 0);
+    assert_eq!(counter(&*stats, "tree.seed_incomplete"), 1);
+}
+
+#[test]
+fn guard_overflow_after_a_batch_discards_the_tail_even_after_eviction() {
+    let startup = Arc::<Startup>::default();
+    let mut lineage = Lineage::bounded(2, MAX_BYTES, Some(Arc::clone(&startup)));
+    let mut ids = stamper();
+    let mut exit = event(Priority::Normal, 1);
+    exit.proc = Some(ProcessRef::new(CHILD));
+    lineage.observe(&ids.stamp(exit).unwrap());
+    let mut records: Vec<_> = (10..)
+        .take(SEED_BATCH)
+        .map(|pid| seed(ProcessKey::new(pid, 0)))
+        .collect();
+    records.extend([seed(CHILD), seed(REAPER)]);
+    publish(&startup, records);
+    lineage.seed_batch();
+    assert_eq!(lineage.wait(None), Some(Duration::ZERO));
+    for key in [CREATOR, ProcessKey::new(4, 0)] {
+        let mut exit = event(Priority::Normal, 2);
+        exit.proc = Some(ProcessRef::new(key));
+        lineage.observe(&ids.stamp(exit).unwrap());
+        assert!(lineage.tree.get(CHILD).is_none());
+    }
+    assert!(startup.cancelled());
+    lineage.idle(MonoTime::from_nanos(u64::MAX));
+    lineage.seed_batch();
+    assert!(lineage.tree.get(CHILD).is_none());
+    assert!(lineage.tree.get(REAPER).is_none());
+    let stats = lineage.stats();
+    assert_eq!(counter(&*stats, "tree.seeded"), 1);
+    assert_eq!(
+        counter(&*stats, "tree.seeds_rejected"),
+        SEED_BATCH as u64 - 1
+    );
+    assert_eq!(counter(&*stats, "tree.guard_overflow"), 1);
     assert_eq!(counter(&*stats, "tree.seed_pending"), 0);
     assert_eq!(counter(&*stats, "tree.seed_incomplete"), 1);
 }

@@ -538,6 +538,8 @@ has to succeed. The sensor does not wait for the walk. Registration,
   reads and lost lifecycle events can still leave mixed or stale facts.
 - **Handoff.** Only the records and whether a limit was hit go to the
   [consumer](OVERVIEW.md#event-model), not the walk's detailed counters.
+  The worker logs those counters once on denied, malformed or failed reads
+  or unknown stdio. Normal process exits and pid reuse alone do not warn.
   Cancellation before opening the root, between entries or during the
   parent join discards the walk (`Ok(None)`). It cannot interrupt a
   blocked filesystem call. A root open error fails the walk, not intake.

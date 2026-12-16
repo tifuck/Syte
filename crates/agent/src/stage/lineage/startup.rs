@@ -114,6 +114,22 @@ impl Startup {
                         if let Some(limit) = snapshot.limit {
                             log::warn!("startup process walk reached {limit:?} limit");
                         }
+                        let c = snapshot.counters;
+                        if [
+                            c.denied,
+                            c.malformed,
+                            c.failed,
+                            c.files_denied,
+                            c.files_malformed,
+                            c.files_failed,
+                            c.stdio_denied,
+                            c.stdio_unknown,
+                        ]
+                        .into_iter()
+                        .any(|count| count != 0)
+                        {
+                            log::warn!("startup process walk had read gaps: {c:?}");
+                        }
                         startup.publish(snapshot);
                     }
                     result => {

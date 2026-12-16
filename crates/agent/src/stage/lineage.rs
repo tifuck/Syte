@@ -1,12 +1,11 @@
 //! Consumer-local process state. Only counters and the one startup snapshot
 //! cross thread boundaries.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use antimalware_common::{Counter, Event, EventPayload, Ident, MonoTime, ProcessKey};
+use antimalware_common::{Counter, Event, EventPayload, Ident, MonoTime};
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::limits::WINDOW_MAX;
 use antimalware_sensor_linux::procfs::SeedRecord;
@@ -64,9 +63,7 @@ impl CounterSource for Totals {
 struct Pending {
     startup: Arc<Startup>,
     records: std::vec::IntoIter<SeedRecord>,
-    // A stale fork can return from ProcessTree::observe at the child's
-    // lifetime check, before the actor reaches the tree's live-key guard.
-    creators: HashSet<ProcessKey>,
+    observed_at: MonoTime,
 }
 
 pub(crate) struct Lineage {
@@ -95,7 +92,7 @@ impl Lineage {
             pending: startup.map(|startup| Pending {
                 startup,
                 records: Default::default(),
-                creators: HashSet::new(),
+                observed_at: MonoTime::from_nanos(u64::MAX),
             }),
             latest_exit: None,
         }
@@ -107,23 +104,9 @@ impl Lineage {
 
     pub(super) fn observe(&mut self, event: &Event) {
         self.tree.observe(event);
-        if let Some(pending) = &mut self.pending {
-            let mut overflow = self.tree.counters().guard_overflow != 0;
-            // A retained creator was already guarded by a live observation
-            // or has already consumed its one seed. Only remember misses.
-            if let (EventPayload::ProcessFork(_), Some(actor)) = (&event.payload, &event.proc)
-                && self.tree.get(actor.key).is_none()
-            {
-                if pending.creators.len() == MAX_PROCESSES {
-                    overflow |= !pending.creators.contains(&actor.key);
-                } else {
-                    pending.creators.insert(actor.key);
-                }
-            }
-            if overflow {
-                self.totals.guard_overflow.store(1, Ordering::Relaxed);
-                self.finish();
-            }
+        if self.pending.is_some() && self.tree.counters().guard_overflow != 0 {
+            self.totals.guard_overflow.store(1, Ordering::Relaxed);
+            self.finish();
         }
         self.totals.live_events.fetch_add(1, Ordering::Relaxed);
         if let EventPayload::ProcessExit(_) = &event.payload
@@ -147,6 +130,9 @@ impl Lineage {
             return;
         };
         if let Some((records, incomplete)) = pending.startup.take() {
+            // One BOOTTIME upper bound for the whole walk, including parent
+            // links across batches. Queued events can predate its publication.
+            pending.observed_at = crate::alerts::health_clock().0;
             pending.records = records.into_iter();
             self.totals
                 .seed_incomplete
@@ -156,8 +142,12 @@ impl Lineage {
         }
         for record in pending.records.by_ref().take(SEED_BATCH) {
             let accepted = !record.zombie
-                && !pending.creators.contains(&record.key)
-                && self.tree.seed(record.key, record.snapshot, record.exec);
+                && self.tree.seed(
+                    pending.observed_at,
+                    record.key,
+                    record.snapshot,
+                    record.exec,
+                );
             if accepted {
                 self.totals.seeded.fetch_add(1, Ordering::Relaxed);
             } else {

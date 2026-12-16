@@ -770,6 +770,12 @@ remains available. A refused restart cannot reopen a shared exit instant:
 either retained side records the ambiguity, including on readmission.
 Once both sides are gone the tree has no history of that boundary.
 
+The startup walk supplies current facts, not history. A seed's snapshot,
+parent link and exec facts are available only at or after the consumer's
+handoff time on the event clock. An earlier fork can prove the creator's
+identity, not its seeded image. The handoff time does not order live
+updates: an earlier queued exec or exit takes precedence over the seed.
+
 ### 6.2 Parent means creator
 
 - The parent is the process that created the acting process (the actor

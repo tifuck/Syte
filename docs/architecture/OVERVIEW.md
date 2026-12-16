@@ -152,14 +152,19 @@ enter the event queue, take ids or reach the tap. After each event or
 idle wake the consumer tries up to 16 seeds, then checks health. It
 retries immediately only while records remain; queued events go first.
 
-A guard remembers live keys so they block late seeds even after expiry,
-eviction or refusal. A second covers missing fork actors when a stale child
-causes an early return. Each guard holds at most 16384 keys outside the
-tree byte budget. Overflow of either cancels the seed rather than risk
-resurrecting stale records. Sensor return (even before attachment), worker
-failure or shutdown also cancels pending work. Cancellation discards the
+The consumer reads `CLOCK_BOOTTIME` once when taking the completed walk.
+All batches share this upper bound on read time. Seed images and their
+parent links are absent for earlier queued events. A live fork can still
+prove identity, and earlier live execs and exits take precedence.
+
+The tree guards both fork keys before checking either for staleness.
+Its single guard remembers up to 16384 live keys outside the byte budget,
+blocking late seeds even after expiry, eviction or refusal. Overflow
+cancels seeding to prevent stale records from returning. Sensor return
+(even before attachment), worker failure or shutdown also cancels pending
+work. Cancellation discards the
 remaining batches, not previously applied records. Completion or
-cancellation releases both guards and closes seeding for this run.
+cancellation releases the guard and closes seeding for this run.
 
 `get(key)` returns the latest lifetime. Rule field reads instead look up
 the actor and target at `ts_mono_ns` in an ordered index of retained
@@ -180,7 +185,7 @@ time supplied, reclaiming up to 64 exits per pass. Expired records are
 invisible even with a backlog. The daemon allows 16384 live and exited
 records combined and 16 MiB estimated for records, heap and indexes.
 This excludes allocator and collection overhead, the startup walk and
-the guards; it is not an RSS cap. Seeds never evict. Live updates evict
+the guard; it is not an RSS cap. Seeds never evict. Live updates evict
 earliest exits first, then oldest live records. An oversized update drops
 the old image rather than leaving stale facts. Count evictions, refusals,
 expiry, seed rejections and guard overflow separately (see the
