@@ -190,6 +190,12 @@ window.Desktop = (() => {
     body.append(input, count, list);
     body.addEventListener('keydown', e => {
       if (e.isComposing) return;
+      // WebKit consumes Escape in a search field before the dialog can dismiss.
+      if (e.target === input && e.key === 'Escape') {
+        e.preventDefault();
+        overlay.close();
+        return;
+      }
       if (e.target === input && e.key === 'Enter') list.firstElementChild?.click();
       if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
       e.preventDefault();
