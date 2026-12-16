@@ -22,6 +22,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/migrate.rs`: the migration list and runner.
 - `src/alerts.rs`: the alert API.
 - `src/allowlists.rs`: the allowlist API.
+- `src/audit.rs`: bounded read-only action history (P10.1.6).
 - `src/incidents.rs`: the incident API.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
@@ -150,6 +151,22 @@ grows with the database size (retention keeps that bounded, P5.3.3).
   first in audit order (`action_audit.seq`, not wall time), with
   `truncated` when older ones exist. Other actions on the alert are
   left out until their tasks add them.
+
+## Action history
+
+`list_action_audit(before, limit)` returns up to `ACTION_AUDIT_PAGE_MAX`
+(64) `ActionAuditRecord`s, newest first by audit `seq`, not time. Start
+with `None`, then use the last record's `seq` as the exclusive `before`.
+Stop on an empty page. New writes do not shift older pages. Zero limit
+returns no rows. This cursor is independent of `ChangeSeq`.
+
+Each record has a time, actor kind, outcome, dry-run flag and `AuditedAction`:
+an alert key for an acknowledgement or reopen, or an entry id and scope for
+an allowlist addition, removal or expiry. The reader also recognizes common
+`ActionKind` names and an optional triggering alert; the response writer is
+pending P4.1.3. No actor names, rule ids, paths, reasons, raw targets or
+extra details are returned. Malformed projected metadata fails the page.
+The agent owns the store; desktop and CLI clients do not open the database.
 
 ## Allowlists
 
