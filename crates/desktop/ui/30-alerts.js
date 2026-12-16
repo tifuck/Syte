@@ -35,7 +35,10 @@
   function facts(entries) {
     const list = el('dl');
     for (const [key, value] of entries) {
-      if (value != null) list.append(el('dt', '', key), el('dd', 'mono', value));
+      if (value == null) continue;
+      const field = el('dd', 'mono', value);
+      if (key === 'SHA-256' && /^[0-9a-f]{64}$/i.test(value)) field.firstChild.splitText(32).before(el('wbr'));
+      list.append(el('dt', '', key), field);
     }
     return list;
   }
@@ -212,6 +215,7 @@
     inspector.hidden = true;
     let selected;
     function inspect(node, branch) {
+      const reveal = () => choice.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       const choice = button('', () => {
         selected?.setAttribute('aria-pressed', 'false');
         selected = selected === choice ? null : choice;
@@ -219,9 +223,13 @@
         if (selected) {
           choice.setAttribute('aria-pressed', 'true');
           inspector.replaceChildren(el('h3', '', node.role), facts(node.fields));
+          reveal();
           announce(`${node.role} details below the chain`);
         }
       }, branch ? 'alert-branch' : 'alert-node');
+      choice.addEventListener('focus', () => {
+        if (choice.matches(':focus-visible')) reveal();
+      });
       choice.setAttribute('aria-pressed', 'false');
       if (node.role === 'Alert process') choice.classList.add('subject');
       const label = el('span');
