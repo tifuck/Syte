@@ -37,6 +37,11 @@
   ];
   if (scenario === 'empty') rows = [];
   if (scenario === 'partial') rows = Array.from({ length: 100 }, (_, i) => row(i + 1, `Test record ${i + 1}`, 100 - i, {}));
+  if (scenario === 'paged') {
+    rows = Array.from({ length: 205 }, (_, i) => row(i + 1, `Review record ${i + 1}`, 206 - i, {}));
+    rows.push(row(95, 'Updated finding', 0, { acknowledged: {}, history: [] }));
+    rows.forEach(({ body }, i) => { body.cursor = `page:${i + 1}!`; });
+  }
   if (scenario === 'long') rows.push(row(6, { str: '<tag> 東京 / ' + 'longsegment'.repeat(18), truncated: true }, 1, {}));
   const processes = Array.from({ length: scenario === 'empty' ? 0 : 48 }, (_, i) => ({
     key: { pid: 501 + i, start_ns: String(i + 1) },
@@ -46,7 +51,11 @@
     uid: '1000', tty: null, has_tty: false, observed_ns: String(100 + i)
   })).reverse();
   const errors = {
-    disconnected: 'disconnected', denied: 'permission_denied', busy: 'busy', incompatible: 'incompatible', timeout: 'timeout'
+    disconnected: 'Agent is not running', denied: 'Permission denied on the agent socket',
+    busy: 'Agent is busy', incompatible: 'Installed antimalware-ctl does not support this request',
+    timeout: 'Agent timed out', incomplete: 'Agent ended the response early; records may be missing',
+    oversized: 'Response too large; request fewer records', refused: 'Agent refused the request or the data is unavailable',
+    invalid: 'Invalid response from antimalware-ctl', cli: 'Cannot start the installed antimalware-ctl'
   };
   let reads = 0;
   function postMessage(message) {
@@ -57,21 +66,29 @@
       case 'status':
         reads++;
         if (Object.hasOwn(errors, scenario)) error = errors[scenario];
-        if (scenario === 'reconnect' && reads === 1) error = 'disconnected';
-        if (scenario === 'drop' && reads === 2) error = 'disconnected';
+        if (scenario === 'reconnect' && reads === 1) error = errors.disconnected;
+        if (scenario === 'drop' && reads === 2) error = errors.disconnected;
+        if (scenario === 'changing' && reads === 2) rows.push(row(6, 'New observation', 0, {}));
         if (scenario === 'silent') return;
         data = [scenario === 'malformed' ? {} : status];
         break;
-      case 'alerts.list':
-        if (scenario === 'alerts-denied') error = 'permission_denied';
-        data = rows.slice(0, args.limit);
+      case 'alerts.list': {
+        if (scenario === 'alerts-denied') error = errors.denied;
+        if (scenario === 'alerts-drop') error = errors.disconnected;
+        const start = args.since === undefined ? 0 : rows.findIndex(r => r.body.cursor === args.since) + 1;
+        if (args.since !== undefined && !start) error = 'Invalid desktop request';
+        data = rows.slice(start, start + args.limit);
         break;
+      }
       case 'alerts.show':
-        data = rows.filter(r => `${r.body.alert.boot_id}/${r.body.alert.event_id}` === args.id);
+        if (scenario === 'detail-drop') error = errors.disconnected;
+        data = rows.filter(r => `${r.body.alert.boot_id}/${r.body.alert.event_id}` === args.id).slice(-1);
         if (!data.length || scenario === 'vanished') error = 'not_found';
         break;
       case 'processes':
-        if (scenario === 'unsupported') error = 'Installed antimalware-ctl does not support this request';
+        if (scenario === 'unsupported') error = errors.incompatible;
+        if (scenario === 'processes-drop') error = errors.disconnected;
+        if (scenario === 'processes-timeout') error = 'Request timed out; data may be stale';
         data = [{
           boot_id: status.boot_id, seeding: scenario === 'seeding', incomplete: scenario === 'partial',
           truncated: scenario === 'truncated', processes
