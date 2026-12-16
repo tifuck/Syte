@@ -192,6 +192,9 @@ fn the_repository_pack_loads() {
     let rules = load_at_start(&dirs.config);
     assert!(!rules.pack_refused());
     assert_eq!(rules.pack().map(PackRecord::pack), Some("default"));
+    assert_eq!(rules.pack().map(PackRecord::version), Some(3));
+    assert_eq!(ids(&rules), ["LNX-EXEC-0004"]);
+    assert_eq!(counter(&rules, "rules.loaded"), Some(1));
 }
 
 #[test]
