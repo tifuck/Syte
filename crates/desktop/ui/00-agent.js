@@ -1,0 +1,134 @@
+// ctl --json: status is a body, alert operations return protocol lines.
+window.Agent = (() => {
+  'use strict';
+  const pending = new Map();
+  let nextId = 1;
+  const limit = 100;
+  const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+  const uuid = x => typeof x === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(x);
+  const decimal = x => typeof x === 'string' && /^\d{1,20}$/.test(x) && BigInt(x) <= 18446744073709551615n;
+  const items = list => Array.isArray(list) ? list : Array.isArray(list?.items) ? list.items : [];
+
+  function text(value) {
+    const raw = typeof value === 'string' ? value : value?.str;
+    const bytes = typeof value?.hex === 'string' && /^(?:[\da-f]{2})+$/i.test(value.hex);
+    const s = typeof raw === 'string' ? raw : bytes ? `hex: ${value.hex}` : 'Unavailable';
+    return s.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '�') +
+      (value?.truncated === true ? ' … (truncated)' : '');
+  }
+
+  function failure(reason) {
+    const code = typeof reason === 'string' ? reason.toLowerCase().replace(/[_-]/g, ' ') : '';
+    const errors = [
+      [/permission|denied|forbidden|unauthorized/, 'Access denied', 'Ask an administrator for read access to the local agent.'],
+      [/bridge/, 'Bridge unavailable', 'Open the installed desktop client to contact the local agent.'],
+      [/ended the response early/, 'Incomplete read', 'The agent ended the response early. Records may be missing.'],
+      [/cannot start/, 'CLI unavailable', 'Check the local antimalware-ctl installation.'],
+      [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
+      [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
+      [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
+      [/busy/, 'Agent busy', 'The request could not be served. Wait a moment and retry.'],
+      [/timeout|timed out/, 'Timed out', 'The local request did not finish in time.'],
+      [/truncated|too large|limit|oversize/, 'Response too large', 'The read exceeded the local response limit.'],
+      [/invalid|malformed|parse/, 'Invalid response', 'The local response did not match the expected format.']
+    ];
+    const [, title, message] = errors.find(([pattern]) => pattern.test(code)) ||
+      [null, 'Read unavailable', 'The local agent or CLI could not provide this data.'];
+    return Object.assign(new Error(message), { title });
+  }
+
+  function check(condition) {
+    if (!condition) throw failure('invalid');
+  }
+
+  window.agentReply = reply => {
+    const request = pending.get(reply?.id);
+    if (!request) return;
+    pending.delete(reply.id);
+    clearTimeout(request.timer);
+    if (reply.ok === false) request.reject(failure(reply.error));
+    else if (reply.ok === true && Array.isArray(reply.data)) request.resolve(reply.data);
+    else request.reject(failure('invalid'));
+  };
+
+  function read(op, args = {}) {
+    if (pending.size >= 4) return Promise.reject(failure('busy'));
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const fail = error => window.agentReply({ id, ok: false, error });
+      const timer = setTimeout(() => fail('timeout'), 15000);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        window.webkit.messageHandlers.agent.postMessage(JSON.stringify({ id, op, args }));
+      } catch {
+        fail('bridge');
+      }
+    });
+  }
+
+  async function status() {
+    const data = await read('status');
+    const s = data[0];
+    check(data.length === 1 && uuid(s?.host_id) && uuid(s.boot_id) && decimal(s.uptime_ns) &&
+      Number.isSafeInteger(s.schema_version) && s.schema_version > 0 && text(s.agent_version) !== 'Unavailable');
+    for (const [name, max] of [['sensors', 64], ['pipeline', 128], ['capabilities', 128]]) {
+      const list = s[name];
+      if (list === undefined) continue;
+      check((Array.isArray(list) || Array.isArray(list?.items)) && items(list).length <= max);
+      for (const row of items(list)) {
+        check(typeof row?.name === 'string');
+        if (name === 'sensors') check(['seen', 'sent', 'filtered', 'dropped'].every(k => decimal(row[k])));
+        if (name === 'pipeline') check(decimal(row.value));
+        if (name === 'capabilities') check(typeof row.available === 'boolean');
+      }
+    }
+    return s;
+  }
+
+  function alertRecord(line) {
+    const body = line?.body;
+    const event = body?.alert;
+    const payload = event?.payload;
+    const ns = payload?.evidence?.last_seen ?? event?.ts_wall;
+    check(line?.type === 'alert' && typeof body?.cursor === 'string' && event?.kind === 'alert.raise' &&
+      uuid(event.boot_id) && decimal(event.event_id) && decimal(ns) && record(payload) &&
+      typeof payload.severity === 'string' && record(payload.evidence));
+    const state = body.state;
+    check(state == null || (record(state) && (state.acknowledged == null || record(state.acknowledged)) &&
+      (state.reopened === undefined || typeof state.reopened === 'boolean')));
+    return {
+      id: `${event.boot_id}/${event.event_id}`, body,
+      title: text(payload.title), rule: text(payload.rule_id), severity: text(payload.severity),
+      lastSeen: Number(BigInt(ns) / 1000000n),
+      state: !state ? 'unknown' : state.acknowledged ? 'acknowledged' : state.reopened ? 'reopened' : 'open'
+    };
+  }
+
+  async function alerts() {
+    const lines = await read('alerts.list', { limit });
+    check(lines.length <= limit);
+    const rows = lines.map(alertRecord);
+    return { rows: rows.reverse(), partial: rows.length === limit };
+  }
+
+  async function show(id) {
+    const [boot, event] = typeof id === 'string' ? id.split('/') : [];
+    check(uuid(boot) && decimal(event) && id === `${boot}/${event}`);
+    const lines = await read('alerts.show', { id });
+    const alert = alertRecord(lines[0]);
+    const events = lines.slice(1);
+    check(alert.id === id && events.length <= 32 && events.every(line => line?.type === 'event' && record(line.body)));
+    return { alert, events };
+  }
+
+  async function processes() {
+    const data = await read('processes');
+    const s = data[0];
+    check(data.length === 1 && uuid(s?.boot_id) && Array.isArray(s.processes) && s.processes.length <= 512 &&
+      ['incomplete', 'seeding', 'truncated'].every(k => typeof s[k] === 'boolean') &&
+      s.processes.every(p => Number.isSafeInteger(p?.key?.pid) && decimal(p.key.start_ns)));
+    return data;
+  }
+
+  return Object.freeze({ status, alerts, show, processes, items, text });
+})();

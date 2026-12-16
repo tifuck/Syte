@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>antimalware</title>
+<!--STYLE-->
+</head>
+<body>
+<div id="console">
+  <aside id="sidebar" aria-label="Local console">
+    <div class="brand">
+      <svg id="watcher" viewBox="0 0 48 48" width="24" height="24" fill="currentColor" aria-hidden="true">
+        <circle cx="38" cy="24" r="4"/><circle cx="31" cy="36.12" r="4"/>
+        <circle cx="17" cy="36.12" r="4"/><circle cx="10" cy="24" r="4"/>
+        <circle cx="17" cy="11.88" r="4"/><circle cx="31" cy="11.88" r="4"/>
+        <g class="eye"><circle cx="24" cy="24" r="6.6" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="24" cy="24" r="2.6"/></g>
+      </svg>
+      antimalware
+      <button id="close-nav" class="icon-button" aria-label="Close navigation"></button>
+    </div>
+    <button id="host" aria-haspopup="dialog">
+      <span class="host-dot"></span>
+      <span><strong>Local host</strong><small id="connection">Connecting…</small></span>
+    </button>
+    <nav id="sections" aria-label="Sections"></nav>
+    <section id="modes" aria-label="Response modes">
+      <strong>Response mode</strong>
+      <p>Not reported. View definitions:</p>
+      <div></div>
+    </section>
+  </aside>
+  <div id="workspace">
+    <header id="topbar">
+      <button id="menu" class="icon-button" aria-label="Open navigation" aria-haspopup="dialog"></button>
+      <h1 id="screen-title" tabindex="-1">Overview</h1>
+      <button id="search" aria-label="Search commands and loaded alerts" aria-keyshortcuts="Control+k" aria-haspopup="dialog">
+        <span>Search commands, alerts</span><kbd>Ctrl K</kbd>
+      </button>
+      <div id="screen-tools"></div>
+      <label id="range-control">
+        <select id="range" aria-label="Filter loaded alerts by last seen">
+          <option value="1">Last hour</option>
+          <option value="24" selected>Last 24 hours</option>
+          <option value="168">Last 7 days</option>
+          <option value="0">All loaded</option>
+        </select>
+      </label>
+      <button id="refresh" class="icon-button" title="Refresh" aria-label="Refresh"></button>
+      <button id="bell" class="icon-button" aria-label="Notifications" title="Notifications" aria-haspopup="dialog"></button>
+    </header>
+    <main id="main" tabindex="-1" aria-labelledby="screen-title">
+      <div id="notice" hidden></div>
+      <div id="screen"></div>
+    </main>
+  </div>
+</div>
+<div id="announce" class="sr-only" role="status"></div>
+<dialog id="drawer" aria-label="Navigation"></dialog>
+<dialog id="overlay" aria-labelledby="overlay-title">
+  <header><h2 id="overlay-title"></h2><button id="close" class="icon-button" aria-label="Close"></button></header>
+  <div id="overlay-body"></div>
+</dialog>
+<!--SCRIPTS-->
+</body>
+</html>
