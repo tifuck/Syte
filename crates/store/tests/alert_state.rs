@@ -369,17 +369,19 @@ fn conditional_ack_checks_the_exact_key_before_taking_a_position() {
     let reviewed = f.store.last_change().unwrap();
     let other = key_on(OTHER_BOOT, 10);
     store(&mut f, other);
-    store(&mut f, key(11));
-    // Even an attempted counter update followed by rollback would fail.
+    // Give the last alert the final SQLite integer position. Even an
+    // attempted increment followed by rollback would fail in the STRICT table.
     raw(&f.dir)
-        .execute_batch(
-            "CREATE TRIGGER no_position BEFORE UPDATE ON alert_change_counter \
-             BEGIN SELECT RAISE(ABORT, 'unexpected position'); END;",
+        .execute(
+            "UPDATE alert_change_counter SET last_seq = ?1",
+            [i64::MAX - 1],
         )
         .unwrap();
+    store(&mut f, key(11));
     stale(&mut f, other, reviewed);
     stale(&mut f, key(11), reviewed);
     stale(&mut f, k, ChangeSeq::new(u64::MAX));
+    stale(&mut f, key(11), ChangeSeq::new(u64::MAX));
     let missing = key(12);
     let err = f
         .store
