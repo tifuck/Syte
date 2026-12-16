@@ -32,12 +32,17 @@ signed Fedora image (one VM for the entire sequence):
 ```sh
 set -eu
 : "${B:?release directory}" "${SHA:?object digest}" "${VM_TEST_CACHE:?private VM cache}"
-set -- "$B"/deps/libserde_json-*.rlib
+set -- "$B"/build/serde_json/*/out/libserde_json-*.rlib
 [ "$#" = 1 ] && [ -f "$1" ] || exit 1
-art=$(mktemp -d)
+serde_json=$1
+set --
+for dir in "$B"/build/*/*/out; do
+    set -- "$@" -L "dependency=$dir"
+done
+art=$(mktemp -d "$B/../guest-XXXXXXXX")
 trap 'rm -rf "$art"' EXIT
 rustc --edition=2024 --crate-name live_alert_json -O -D warnings \
-    -L "dependency=$B/deps" --extern "serde_json=$1" \
+    "$@" --extern "serde_json=$serde_json" \
     tests/integration/live-alert-json.rs -o "$art/live-alert-json"
 cp "$B/antimalware-agent" "$B/antimalware-ctl" \
     tests/integration/live-alert.sh tests/integration/exec-sensor-lib.sh \

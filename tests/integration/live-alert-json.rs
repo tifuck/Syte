@@ -16,7 +16,7 @@ fn read(path: &str) -> String {
         .take(LIMIT + 1)
         .read_to_string(&mut text)
         .unwrap();
-    assert!(size <= LIMIT, "{path} too large");
+    assert!(size as u64 <= LIMIT, "{path} too large");
     text
 }
 
@@ -32,7 +32,12 @@ fn rows(path: &str) -> Vec<Value> {
 // checked by the harness. Snapshot both keys while Bash waits for EOF.
 fn process(pid: u32) -> (Value, u32) {
     let stat = read(&format!("/proc/{pid}/stat"));
-    let fields: Vec<_> = stat.rsplit_once(") ").unwrap().1.split_whitespace().collect();
+    let fields: Vec<_> = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
     assert!(!matches!(fields[0], "Z" | "X" | "T"));
     let start = fields[19].parse::<u64>().unwrap() * 10_000_000;
     let key = json!({"pid": pid, "start_ns": start.to_string()});
@@ -143,7 +148,9 @@ fn check(case: &str) {
     assert_eq!(snapshot["parent"], facts["parent"]);
     assert_eq!(snapshot["exe"], "/usr/bin/bash");
     assert_eq!(snapshot["exe_id"], facts["exe_id"]);
-    for field in ["uid", "euid", "suid", "fsuid", "gid", "egid", "sgid", "fsgid"] {
+    for field in [
+        "uid", "euid", "suid", "fsuid", "gid", "egid", "sgid", "fsgid",
+    ] {
         assert_eq!(snapshot["creds"][field], "65534");
     }
     let argv = json!(["/usr/bin/bash", facts["fifo"]]);
@@ -218,7 +225,11 @@ fn main() {
         "observe" => observe(&args[2], &args[3], &args[4]),
         "id" => {
             let item = listed(&args[2]);
-            println!("{} {}", id(&item["alert"]), item["cursor"].as_str().unwrap());
+            println!(
+                "{} {}",
+                id(&item["alert"]),
+                item["cursor"].as_str().unwrap()
+            );
         }
         "check" => check(&args[2]),
         "stream" => stream(&args[2]),
