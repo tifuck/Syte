@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use antimalware_common::EventKind;
+use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 
 use super::{CompilationPlan, CompileError};
@@ -19,39 +20,60 @@ type Predicate = (usize, usize, usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkExhausted;
 
-/// One shared allowance for an event, including every field and ancestor.
-/// Scratch storage is reused between candidates; exhaustion is sticky.
+// Provisional scan weight: a 32 KiB reservation (16 simple regexes at
+// 2 KiB each or four 40-byte argv globs) over a full argv. Each
+// argument has an end position; joining replaces all but one with spaces.
+// This also covers 128 ten-byte homes with ~/** (819,200) at 82 positions.
+pub(super) const EVENT_SCAN_LIMIT: u64 = (32 << 10) * (ARGV_MAX_BYTES + ARGV_MAX_ARGS) as u64;
+
+/// Shared work and regex scan allowances across all fields and ancestors.
+/// Scratch storage is reused between candidates; either failure is sticky.
 #[derive(Debug)]
 pub struct EventBudget {
-    remaining: Option<usize>,
+    remaining: Option<(usize, u64)>,
     seen: Vec<bool>,
     folded: Vec<u8>,
 }
 
 impl EventBudget {
-    /// Units account for calls, scratch slots, scanned bytes, occurrences,
-    /// and target visits. Regex bytes are weighted by the NFA reservation.
+    /// Units account for calls, scratch slots, literal scans, occurrences
+    /// and target visits. Regexes and globs share a separate scan limit.
     pub fn new(units: usize) -> Self {
         Self {
-            remaining: Some(units),
+            remaining: Some((units, EVENT_SCAN_LIMIT)),
             seen: Vec::new(),
             folded: Vec::new(),
         }
     }
 
-    pub(super) fn reset(&mut self, units: usize) {
-        self.remaining = Some(units);
+    pub(super) fn reset(&mut self, units: usize, scan: u64) {
+        self.remaining = Some((units, scan.min(EVENT_SCAN_LIMIT)));
     }
 
-    /// Zero is a valid exact fit. An overrun invalidates the whole event.
-    pub fn remaining(&self) -> Result<usize, WorkExhausted> {
+    pub(super) fn balances(&self) -> Result<(usize, u64), WorkExhausted> {
         self.remaining.ok_or(WorkExhausted)
+    }
+
+    /// Ordinary work remaining. An overrun invalidates both allowances.
+    pub fn remaining(&self) -> Result<usize, WorkExhausted> {
+        self.balances().map(|(work, _)| work)
     }
 
     /// Charge before doing work, propagating failure out of evaluation.
     pub fn charge(&mut self, units: usize) -> Result<(), WorkExhausted> {
-        self.remaining = self.remaining()?.checked_sub(units);
-        self.remaining().map(|_| ())
+        let (work, scan) = self.balances()?;
+        self.remaining = work.checked_sub(units).map(|left| (left, scan));
+        self.balances().map(|_| ())
+    }
+
+    fn charge_regex(&mut self, len: usize, reservation: usize) -> Result<(), WorkExhausted> {
+        let (work, scan) = self.balances()?;
+        self.remaining = (len as u64)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(reservation as u64))
+            .and_then(|weight| scan.checked_sub(weight))
+            .map(|left| (work, left));
+        self.balances().map(|_| ())
     }
 
     // Include the end position: even empty strings cost work to search.
@@ -406,7 +428,7 @@ impl FieldMatcher {
         if let Some(set) = &self.regex {
             // Bound O(m * n) by the builder's NFA size limit, not source
             // length. Prepay the result bitmap and its entire iteration.
-            budget.charge_scan(bytes.len(), self.regex_work)?;
+            budget.charge_regex(bytes.len(), self.regex_work)?;
             budget.charge(self.targets.len())?;
             for i in set.matches(bytes).iter() {
                 let (when, lane) = &self.targets[i];
@@ -600,7 +622,23 @@ mod tests {
             let mut budget = EventBudget::new(usize::MAX);
             assert_eq!(budget.charge_scan(len, 2), Err(WorkExhausted));
             assert_eq!(budget.charge(0), Err(WorkExhausted));
+            assert_eq!(budget.charge_regex(0, 0), Err(WorkExhausted));
+
+            let mut budget = EventBudget::new(usize::MAX);
+            assert_eq!(budget.charge_regex(len, 2), Err(WorkExhausted));
+            assert_eq!(budget.charge(0), Err(WorkExhausted));
         }
+    }
+
+    #[test]
+    fn empty_scan_costs_one_position_even_at_the_event_limit() {
+        let mut budget = EventBudget::new(1);
+        budget
+            .charge_regex(ARGV_MAX_BYTES + ARGV_MAX_ARGS - 1, 32 << 10)
+            .unwrap();
+        assert_eq!(budget.balances(), Ok((1, 0)));
+        assert_eq!(budget.charge_regex(0, 1), Err(WorkExhausted));
+        assert_eq!(budget.charge(1), Err(WorkExhausted));
     }
 
     #[test]
@@ -618,16 +656,22 @@ mod tests {
         assert!(matcher.regex_work >= set.rules()[0].regex_bytes());
         // Two scans of two positions, two result slots per scan, but only
         // two target visits. Duplicate sources still count at construction.
-        let units = (1 + 2 + 2) + 2 * (1 + 2 * matcher.regex_work + 2) + 2;
+        let units = (1 + 2 + 2) + 2 * (1 + 2) + 2;
+        let scan = 4 * matcher.regex_work as u64;
         let argv = Argv::from_args(["a", "a"]);
         let args = FieldValue::Args(&argv);
-        let mut exact = EventBudget::new(units);
-        let hits = m.matches(kind, field, &args, &mut exact).unwrap();
+        let mut budget = EventBudget::new(units);
+        for (work, weight) in [(units - 1, scan), (units, scan - 1)] {
+            budget.reset(work, weight);
+            let err = m.matches(kind, field, &args, &mut budget).unwrap_err();
+            assert_eq!(err, WorkExhausted);
+            assert_eq!(budget.charge(0), Err(WorkExhausted));
+            assert_eq!(budget.charge_regex(0, 0), Err(WorkExhausted));
+        }
+        budget.reset(units, scan);
+        let hits = m.matches(kind, field, &args, &mut budget).unwrap();
         assert!(hits.contains(0, 0, 0) && hits.contains(0, 0, 1));
-        assert_eq!(exact.remaining(), Ok(0));
-        let mut short = EventBudget::new(units - 1);
-        let err = m.matches(kind, field, &args, &mut short).unwrap_err();
-        assert_eq!(err, WorkExhausted);
+        assert_eq!(budget.balances(), Ok((0, 0)));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use antimalware_common::{Event, EventKind, Mode, ProcessEvidence, Severity};
 
+use super::matcher::EVENT_SCAN_LIMIT;
 use super::{
     CompilationPlan, CompileError, EventBudget, PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
@@ -19,9 +20,8 @@ use crate::rules::{
     Values,
 };
 
-// Provisional work units, not bytes of memory or a deadline. A regex scan
-// alone costs (input length + 1) times the group's construction reservation.
-const EVENT_WORK_LIMIT: usize = 64 << 20;
+// Ordinary work only. Neither this nor the regex scan weight is a deadline.
+pub(super) const EVENT_WORK_LIMIT: usize = 64 << 20;
 
 /// Immutable generation. Only indices and effective settings survive the
 /// borrowed compilation plan; the canonical home inputs may be dropped.
@@ -79,6 +79,13 @@ impl Default for EvaluationScratch {
     }
 }
 
+#[cfg(test)]
+impl EvaluationScratch {
+    pub(super) fn balances(&self) -> Result<(usize, u64), WorkExhausted> {
+        self.budget.balances()
+    }
+}
+
 impl CompiledRules {
     /// Plan and build a generation together so a bucket can never be paired
     /// with matchers from another rule set, mode or home snapshot.
@@ -130,21 +137,22 @@ impl CompiledRules {
         tree: &ProcessTree,
         scratch: &mut EvaluationScratch,
     ) -> Result<Vec<PlannedRule<'_>>, WorkExhausted> {
-        self.evaluate_with_limit(event, tree, scratch, EVENT_WORK_LIMIT)
+        self.evaluate_with_limits(event, tree, scratch, EVENT_WORK_LIMIT, EVENT_SCAN_LIMIT)
     }
 
-    pub(crate) fn evaluate_with_limit(
+    pub(super) fn evaluate_with_limits(
         &self,
         event: &Event,
         tree: &ProcessTree,
         scratch: &mut EvaluationScratch,
         units: usize,
+        scan: u64,
     ) -> Result<Vec<PlannedRule<'_>>, WorkExhausted> {
+        scratch.budget.reset(units.min(EVENT_WORK_LIMIT), scan);
         let mut matches = Vec::new();
         let Some(fields) = EventFields::new(event, tree) else {
             return Ok(matches);
         };
-        scratch.budget.reset(units.min(EVENT_WORK_LIMIT));
         let kind = event.kind();
         let mut state = Evaluation {
             fields,

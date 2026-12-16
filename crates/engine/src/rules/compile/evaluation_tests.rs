@@ -7,6 +7,8 @@ use antimalware_common::{
     Promisc, Protocol, SensitiveRead, WallTime,
 };
 
+use super::evaluate::EVENT_WORK_LIMIT;
+use super::matcher::EVENT_SCAN_LIMIT;
 use super::tests::{load, rule};
 use super::{CompiledRules, EvaluationScratch, Mode, WorkExhausted};
 use crate::alert::build_rule_alert;
@@ -196,6 +198,12 @@ match:
         "event: process.exit\nmatch:\n  process.ancestors.args: {eq: shell, contains: worker}",
         "event: process.exit\nmatch:\n  none: [{process.ancestors.name: shell}]",
     ]);
+    let (tree, exit) = child_exit();
+    assert_eq!(indices(&rules, &exit, &tree), [0]);
+    assert_eq!(indices(&rules, &exit, &ProcessTree::new(0, 0)), [3]);
+}
+
+fn child_exit() -> (ProcessTree, Event) {
     let mut tree = ProcessTree::new(4, 128 * 1024);
     for (pid, name, args) in [
         (1, "web", "web worker"),
@@ -217,17 +225,16 @@ match:
     }
     let exit = event(P::ProcessExit(Exit::default()));
     tree.observe(&exit);
-    assert_eq!(indices(&rules, &exit, &tree), [0]);
-    assert_eq!(indices(&rules, &exit, &ProcessTree::new(0, 0)), [3]);
+    (tree, exit)
 }
 
 fn exact(rules: &CompiledRules, event: &Event, units: usize, expected: &[usize]) {
     let mut scratch = EvaluationScratch::default();
     let tree = ProcessTree::new(0, 0);
-    let short = rules.evaluate_with_limit(event, &tree, &mut scratch, units - 1);
+    let short = rules.evaluate_with_limits(event, &tree, &mut scratch, units - 1, EVENT_SCAN_LIMIT);
     assert_eq!(short.unwrap_err(), WorkExhausted);
     let hits = rules
-        .evaluate_with_limit(event, &tree, &mut scratch, units)
+        .evaluate_with_limits(event, &tree, &mut scratch, units, EVENT_SCAN_LIMIT)
         .unwrap();
     assert_eq!(hits.iter().map(|r| r.index).collect::<Vec<_>>(), expected);
 }
@@ -296,7 +303,7 @@ match:
             ),
         ]);
         let hits = rules
-            .evaluate_with_limit(&exit, &tree, &mut scratch, 128)
+            .evaluate_with_limits(&exit, &tree, &mut scratch, 128, EVENT_SCAN_LIMIT)
             .unwrap();
         assert_eq!(hits.iter().map(|r| r.index).collect::<Vec<_>>(), [1, 2]);
     }
@@ -304,7 +311,7 @@ match:
     let required = compile(&[&format!(
         "event: process.exit\nmatch:\n  any: [{glob}, {{process.pid: 4}}]"
     )]);
-    let result = required.evaluate_with_limit(&exit, &tree, &mut scratch, 128);
+    let result = required.evaluate_with_limits(&exit, &tree, &mut scratch, 128, EVENT_SCAN_LIMIT);
     assert_eq!(result.unwrap_err(), WorkExhausted);
 }
 
@@ -502,8 +509,116 @@ fn regex_miss_under_none_aborts_even_after_an_earlier_match() {
     let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &[]).unwrap();
     let exec = event(P::ProcessExec(image(Argv::from_args(["abc"]))));
     // Two rules, two entries, candidate, operator; matcher call, predicate,
-    // lane, scan, four positions and the regex result slot (no target hit).
-    exact(&rules, &exec, 6 + 3 + 1 + 4 * reservation + 1, &[0, 1]);
+    // lane, scan and the regex result slot (no target hit). Independently
+    // prepay all four positions including the end on a miss.
+    exact(&rules, &exec, 6 + 3 + 1 + 1, &[0, 1]);
+    exact_scan(&rules, &exec, &ProcessTree::new(0, 0), 4 * reservation as u64);
+}
+
+fn exact_scan(rules: &CompiledRules, event: &Event, tree: &ProcessTree, scan: u64) {
+    let mut scratch = EvaluationScratch::default();
+    let short = rules.evaluate_with_limits(event, tree, &mut scratch, EVENT_WORK_LIMIT, scan - 1);
+    assert_eq!(short.unwrap_err(), WorkExhausted);
+    assert_eq!(scratch.balances(), Err(WorkExhausted));
+    let hits = rules
+        .evaluate_with_limits(event, tree, &mut scratch, EVENT_WORK_LIMIT, scan)
+        .unwrap();
+    assert_eq!(hits.iter().map(|r| r.index).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(scratch.balances().unwrap().1, 0);
+    let hits = rules.evaluate(event, tree, &mut scratch).unwrap();
+    assert_eq!(hits.iter().map(|r| r.index).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(scratch.balances().unwrap().1, EVENT_SCAN_LIMIT - scan);
+}
+
+#[test]
+fn scan_weight_spans_ancestor_candidates_arguments_and_joined_bytes() {
+    let body = "event: process.exit
+match:
+  none:
+    - process.ancestors.args: {regex: '^skip$'}
+    - process.ancestors.cmdline: {glob: 'skip *'}";
+    let set = load(&[rule("A", "event: process.exit"), rule("B", body)].join("---\n"));
+    let args = 512 + set.rules()[1].regex_bytes();
+    let joined = 512 + 192 * "skip *".len();
+    let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &[]).unwrap();
+    let (tree, exit) = child_exit();
+    // Each field visits both ancestors. Joining replaces the first end
+    // position in ["web", "worker"] with a space, retaining the final end.
+    let positions = ("shell".len() + 1) + ("web worker".len() + 1);
+    exact_scan(&rules, &exit, &tree, (positions * (args + joined)) as u64);
+}
+
+fn sample_scan(case: &str, rules: &CompiledRules, event: &Event, hit: bool, weight: u64) {
+    let mut tree = ProcessTree::new(0, 0);
+    tree.observe(event);
+    let mut scratch = EvaluationScratch::default();
+    let hits = rules.rule_matches(event, &tree, &mut scratch).unwrap();
+    assert_eq!(hits.iter().len(), usize::from(hit), "{case}");
+    let (work_left, scan_left) = scratch.balances().unwrap();
+    assert_eq!(EVENT_SCAN_LIMIT - scan_left, weight, "{case}");
+
+    // With --release -- --nocapture, report one warm rule_matches call.
+    // Parsing, compilation and observation are outside the timed region.
+    if !cfg!(debug_assertions) {
+        let start = std::time::Instant::now();
+        let sample = rules.rule_matches(event, &tree, &mut scratch).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(sample.iter().len(), hits.iter().len());
+        assert_eq!(scratch.balances(), Ok((work_left, scan_left)));
+        let work = EVENT_WORK_LIMIT - work_left;
+        eprintln!("{case} hit={hit} work={work} scan={weight} elapsed={elapsed:?}");
+    }
+}
+
+#[test]
+fn representative_scans_of_full_command_lines() {
+    let regexes = (0..16)
+        .map(|i| format!("'--job-{i:02}=[0-9]+'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let globs = "'*--job-12=*', '*--job-13=*', '*--job-14=*', '*--job-15=*'";
+    for (op, patterns) in [("regex", regexes.as_str()), ("glob", globs)] {
+        let body =
+            format!("event: process.exec\nmatch:\n  process.cmdline: {{{op}: [{patterns}]}}");
+        let set = load(&rule("A", &body));
+        let reservation = if op == "regex" {
+            16 * 512 + set.rules()[0].regex_bytes()
+        } else {
+            4 * (512 + 192 * "*--job-15=*".len())
+        };
+        let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &[]).unwrap();
+        for (job, hit) in [("--job-15=7", true), ("--job-16=7", false)] {
+            let data = "x".repeat(ARGV_MAX_BYTES - "runner  ".len() - job.len());
+            let argv = Argv::from_args(["runner", data.as_str(), job]);
+            let exec = event(P::ProcessExec(image(argv)));
+            let weight = (ARGV_MAX_BYTES + 1) as u64 * reservation as u64;
+            sample_scan(op, &rules, &exec, hit, weight);
+        }
+    }
+}
+
+#[test]
+fn representative_scans_of_expanded_home_glob() {
+    let paths: Vec<_> = (0..128).map(|i| format!("/srv/u{i:04}")).collect();
+    let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
+    let set = load(&rule(
+        "A",
+        "event: file.create\nmatch:\n  file.path: {glob: '~/**'}",
+    ));
+    let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &homes).unwrap();
+    let reservation = 128 * 2 * (512 + 192 * (10 + "~/**".len()));
+    for len in [80, 81] {
+        for (home, hit) in [("/srv/u0127", true), ("/srv/u0128", false)] {
+            let path = format!("{home}/{}", "x".repeat(len - home.len() - 1));
+            let create = event(P::FileCreate(FileEvent {
+                path: PathText::from_bytes(path.as_bytes()),
+                id: None,
+                meta: None,
+            }));
+            let weight = (len + 1) as u64 * reservation as u64;
+            sample_scan(&format!("homes/{len}"), &rules, &create, hit, weight);
+        }
+    }
 }
 
 #[test]
