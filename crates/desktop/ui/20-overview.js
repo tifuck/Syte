@@ -168,7 +168,7 @@
       const points = cluster(group.rows.length, groups.length === 1);
       const w = Math.max(...points.map(p => Math.abs(p.x))) + 11;
       const h = Math.max(...points.map(p => Math.abs(p.y))) + 12;
-      const image = svg('svg', { viewBox: `${-w} ${-h} ${2 * w} ${2 * h}`, width: w * 3, height: h * 3 });
+      const image = svg('svg', { viewBox: `${-w} ${-h} ${2 * w} ${2 * h}`, width: w * 2, height: h * 2 });
       group.rows.forEach((p, i) => {
         const { x, y } = points[i];
         const linked = links.has(keyOf(p.key));
@@ -333,6 +333,12 @@
   function sensorPanel(status, sensors) {
     const box = panel('Sensors', 'ov-sensors', el('small', '', 'Since agent start'));
     const list = el('div', 'ov-scroll');
+    list.tabIndex = 0;
+    list.setAttribute('role', 'region');
+    list.setAttribute('aria-label', 'Sensor details and loss counters');
+    list.addEventListener('toggle', ({ target }) => {
+      if (target.open && target.contains(document.activeElement)) target.scrollIntoView({ block: 'nearest' });
+    }, true);
     box.append(list);
     if (!sensors.length) list.append(el('p', 'ov-note', 'No sensor counters reported.'));
     if (status.sensors?.truncated) list.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
