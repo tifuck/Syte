@@ -1,0 +1,88 @@
+# Desktop UI
+
+Local presentation assets for the unprivileged client. The [design](../../../docs/design/DESKTOP-APP.md)
+and [ADR-0021](../../../docs/decisions/0021-linux-desktop-runtime.md) apply. No package
+manager, server, runtime downloads, remote fonts, plugins or external resources.
+`index.html` is a template, not the finished document. The native build concatenates
+top-level CSS and JS separately in bytewise filename order, appending a newline
+after every file. It inserts one style and one script element at
+`<!--STYLE-->` and `<!--SCRIPTS-->`. The hash-only CSP immediately follows
+`<head>` and covers the exact bytes inside each element. Use LF; avoid literal closing tags inside scripts/styles.
+Never include `tests/desktop-ui` in the native build.
+
+## Adding a screen
+
+Use `<number>-<name>.js` and `.css`, numbered 10 or above. Scope styles under
+one route-specific class. Register synchronously during script evaluation, once
+per route, before the shell's `DOMContentLoaded` handler. Example:
+
+```js
+(() => {
+  'use strict';
+  const { register, el, text } = window.Desktop;
+  register('overview', (root, ctx) => {
+    root.append(el('h2', 'overview-title', text(ctx.status.agent_version)));
+  });
+})();
+```
+
+Names: `overview`, `alerts`, `processes`, `network`, `files`, `quarantine`,
+`allowlist`, `response` (Response log), `rules`, `settings`. Without modules,
+Overview, Alerts and Processes provide basic reads; the other entries
+explicitly explain missing views. Never register a dummy render function.
+
+`render(root, ctx)` may return a promise. The shell owns loading, failed status,
+retry, stale and partial notices. Each successful refresh, route change and range
+change **replaces** the contents of `root` and `ctx.tools` (top bar slot) and
+aborts the previous `ctx.signal`. Treat inputs as read-only. Check
+`ctx.signal.aborted` after every await **before** touching the shared nodes;
+remove timers/listeners on abort. Uncaught render errors become a retry view.
+Handle failures of individual optional reads locally so working regions remain
+usable. No background polling, command execution or mutations in screens.
+
+- `ctx.status`: validated status body. `ctx.now`: snapshot epoch ms.
+  `ctx.hours`: 1, 24, 168 or 0 (all loaded); `ctx.from`: epoch ms or null.
+  Range applies to alert last-seen **only**, not cumulative counters or uptime.
+- `ctx.allAlerts`: latest 200 loaded alerts in reverse change order;
+  `ctx.alerts`: those in range. Each refresh takes **one** page (up to 100)
+  after the last opaque cursor. Later rows replace earlier ones by alert ID.
+  A host or boot change, a lower uptime or a failed read resets this window.
+  `ctx.partial` means the page filled and newer records might be missing;
+  the shell offers Load newer alerts. `ctx.truncated` means older rows were
+  evicted. `ctx.alertError` is null or an Error with `title`
+  and `message`; on error the arrays are empty, **not** evidence of zero alerts.
+  No timestamp is passed as `--since`: it accepts opaque change cursors only.
+- Each row is `{id, title, rule, severity, state, lastSeen, body}`. `id` is
+  `boot_id/event_id`; `state` is `open`, `reopened`, `acknowledged` or `unknown`.
+  `lastSeen` is epoch ms. `body` is the original `AlertItem` (`body.alert` is
+  the event, `body.alert.payload` is the finding). Do not equate unknown to open.
+- `ctx.selected`: null, or the selection passed to `Desktop.go(name, selection)`;
+  use the full alert id for Alerts. Range changes clear selection. Navigation
+  and command search work with the same route names. `Desktop.refresh()` rereads
+  status then alerts. The shell also refreshes after a minute when visible,
+  deferring while a screen control or another dialog is in use. Keep screen
+  filters in module state across renders. The shell preserves the route, range,
+  selection and active search. `Desktop.announce(message)` updates the polite
+  status region.
+- `await Desktop.show(id)` returns `{alert, events}`: normalized row and raw
+  `type: 'event'` lines (the event is in `.body`). `await Desktop.processes()`
+  returns a one-element array containing the CLI snapshot. Compare its boot
+  id before joining records and display seeding, incomplete and truncated flags. Both reject with `title` and `message`.
+  A missing process API is not an empty inventory. Only `00-agent.js` talks to
+  the native channel. The UI keeps four reads outstanding at most, ignores late
+  replies and times out after 15 seconds per request.
+- `Desktop.text(value)` formats wire Text (including hex/truncation),
+  `items(list)` reads wire arrays or `{items,truncated}` (surface truncation),
+  `uptime(ns)` formats decimal ns. `el(tag, className, content)` sets textContent,
+  `button(label, onClick, className)` creates a native button, `icon(name, size=16)`
+  returns decorative SVG. Icons: all route names plus `search`, `bell`, `refresh`,
+  `host`, `down`, `right`, `menu`, `close`, `info`. Supply accessible names on controls.
+- `#screen` fills the scrolling main region without padding. Use `--gutter`
+  horizontally, `--gap` between cards, `.panel`, `.muted`, `.mono`, `.sr-only`,
+  and the Monochrome variables in `00-shell.css`. Text tones are adjusted for
+  contrast; `--dim` is decorative only. Never put wire values into CSS, markup,
+  attributes controlling resources, icon names or executable code. Use local SVG
+  geometry with validated numeric inputs and keyboard alternatives.
+
+[Isolated visual QA](../../../tests/desktop-ui/README.md) is separate from
+installed-window acceptance.
