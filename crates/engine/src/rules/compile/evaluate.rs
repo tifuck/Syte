@@ -11,7 +11,7 @@ use super::{
     CompilationPlan, CompileError, EventBudget, PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
 use crate::process_tree::ProcessTree;
-use crate::rules::limits::FIELD_CONDITIONS_MAX;
+use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX};
 use crate::rules::resolve::cmdline;
 use crate::rules::{
     Cidr, Compare, Condition, Entry, EventFields, Field, FieldTest, FieldValue, Form, Op, RuleSet,
@@ -107,7 +107,7 @@ impl CompiledRules {
             if let Some(condition) = single.condition() {
                 let mut pass = Pass {
                     rule: index,
-                    results: [None; FIELD_CONDITIONS_MAX],
+                    results: [None; DECISIONS_MAX],
                     allow_tree: false,
                 };
                 let mut result = state.condition(condition, &mut pass)?;
@@ -142,9 +142,13 @@ struct Evaluation<'event, 'rules, 'scratch> {
     budget: &'scratch mut EventBudget,
 }
 
+// One root map, then at most one group and one child map per depth
+// on each field's path. Every validated branch ends in a field.
+const DECISIONS_MAX: usize = 1 + FIELD_CONDITIONS_MAX * (1 + 2 * COMBINATOR_DEPTH_MAX);
+
 struct Pass {
     rule: usize,
-    results: [Option<bool>; FIELD_CONDITIONS_MAX],
+    results: [Option<bool>; DECISIONS_MAX],
     allow_tree: bool,
 }
 
@@ -154,24 +158,33 @@ type Decision = Result<Option<bool>, WorkExhausted>;
 
 impl<'rules> Evaluation<'_, 'rules, '_> {
     fn condition(&mut self, condition: &Condition, pass: &mut Pass) -> Decision {
-        combine(condition.entries(), true, |entry| {
+        if let Some(result) = pass.results[condition.slot] {
+            return Ok(Some(result));
+        }
+        let entries = condition.entries().iter().enumerate();
+        let result = combine(entries, true, |(index, entry)| {
             self.budget.charge(1)?;
-            match entry {
-                Entry::Field(test) => {
-                    let slot = &mut pass.results[test.index()];
-                    if slot.is_none() && (pass.allow_tree || !needs_tree(test.field(), self.kind)) {
-                        *slot = Some(self.field(pass.rule, test)?);
-                    }
-                    Ok(*slot)
+            let slot = condition.slot + 1 + index;
+            if let Some(result) = pass.results[slot] {
+                return Ok(Some(result));
+            }
+            let result = match entry {
+                Entry::Field(test) if !pass.allow_tree && needs_tree(test.field(), self.kind) => {
+                    None
                 }
-                Entry::All(group) => combine(group, true, |c| self.condition(c, pass)),
-                Entry::Any(group) => combine(group, false, |c| self.condition(c, pass)),
+                Entry::Field(test) => Some(self.field(pass.rule, test)?),
+                Entry::All(group) => combine(group, true, |c| self.condition(c, pass))?,
+                Entry::Any(group) => combine(group, false, |c| self.condition(c, pass))?,
                 Entry::None(group) => {
                     let any = combine(group, false, |c| self.condition(c, pass))?;
-                    Ok(any.map(|v| !v))
+                    any.map(|v| !v)
                 }
-            }
-        })
+            };
+            pass.results[slot] = result;
+            Ok(result)
+        })?;
+        pass.results[condition.slot] = result;
+        Ok(result)
     }
 
     fn field(&mut self, rule: usize, test: &FieldTest) -> Result<bool, WorkExhausted> {
@@ -236,7 +249,11 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
 
 // AND starts true, OR starts false. An opposite child decides either one,
 // even if some earlier child needs the tree. Errors always propagate.
-fn combine<T>(items: &[T], all: bool, mut decide: impl FnMut(&T) -> Decision) -> Decision {
+fn combine<T>(
+    items: impl IntoIterator<Item = T>,
+    all: bool,
+    mut decide: impl FnMut(T) -> Decision,
+) -> Decision {
     let mut result = Some(all);
     for item in items {
         match decide(item)? {
@@ -251,11 +268,20 @@ fn combine<T>(items: &[T], all: bool, mut decide: impl FnMut(&T) -> Decision) ->
 fn needs_tree(field: Field, kind: EventKind) -> bool {
     use Field::*;
     match field {
-        ProcessArgs | ProcessCmdline | ProcessCwd | ProcessEnvLdPreload | ProcessEnvLdLibraryPath
-        | ProcessEnvPath | ProcessStdin | ProcessStdout | ProcessStderr | ProcessFileless
-        | ProcessCapsEffective | ProcessCapsPermitted | ProcessCapsInheritable | ProcessCapsAmbient => {
-            kind != antimalware_common::EventKind::ProcessExec
-        }
+        ProcessArgs
+        | ProcessCmdline
+        | ProcessCwd
+        | ProcessEnvLdPreload
+        | ProcessEnvLdLibraryPath
+        | ProcessEnvPath
+        | ProcessStdin
+        | ProcessStdout
+        | ProcessStderr
+        | ProcessFileless
+        | ProcessCapsEffective
+        | ProcessCapsPermitted
+        | ProcessCapsInheritable
+        | ProcessCapsAmbient => kind != antimalware_common::EventKind::ProcessExec,
         ProcessParentKey | ParentPid | ParentName | ParentExe | ParentExeId | ParentUid
         | ParentEuid | ParentTty | ParentArgs | ParentCmdline | AncestorsPid | AncestorsName
         | AncestorsExe | AncestorsExeId | AncestorsUid | AncestorsEuid | AncestorsTty

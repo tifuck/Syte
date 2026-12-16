@@ -422,6 +422,8 @@ impl Threshold {
 /// empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
+    // Rule-local decision slots: this map, then its entries in source order.
+    pub(crate) slot: usize,
     pub(crate) entries: Vec<Entry>,
 }
 

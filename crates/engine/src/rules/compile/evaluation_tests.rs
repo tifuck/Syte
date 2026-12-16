@@ -3,7 +3,8 @@ use std::sync::Arc;
 use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 use antimalware_common::{
     Argv, BootId, Connection, Event, EventId, EventPayload as P, Exec, Exit, FileEvent, HostId,
-    MonoTime, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Promisc, Protocol, WallTime,
+    MonoTime, PathText, ProcessAccess, ProcessKey, ProcessRef, ProcessSnapshot, Promisc, Protocol,
+    WallTime,
 };
 
 use super::tests::{load, rule};
@@ -150,13 +151,28 @@ match:
 
 #[test]
 fn truncated_paths_allow_only_proven_matches_below_a_home() {
-    let set = load(&[
-        rule("A", "event: file.create\nmatch:\n  file.path: {glob: '~/**', truncated: true}"),
-        rule("B", "event: file.create\nmatch:\n  file.path: {glob: '~/*'}"),
-        rule("C", "event: file.create\nmatch:\n  file.path: '~/data'"),
-    ].join("---\n"));
+    let set = load(
+        &[
+            rule(
+                "A",
+                "event: file.create\nmatch:\n  file.path: {glob: '~/**', truncated: true}",
+            ),
+            rule(
+                "B",
+                "event: file.create\nmatch:\n  file.path: {glob: '~/*'}",
+            ),
+            rule("C", "event: file.create\nmatch:\n  file.path: '~/data'"),
+        ]
+        .join("---\n"),
+    );
     let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &[b"/srv/app"]).unwrap();
-    let create = |path| event(P::FileCreate(FileEvent { path, id: None, meta: None }));
+    let create = |path| {
+        event(P::FileCreate(FileEvent {
+            path,
+            id: None,
+            meta: None,
+        }))
+    };
     let tree = ProcessTree::new(0, 0);
     let cut = create(PathText::from_partial_bytes(b"/srv/app/data"));
     assert_eq!(indices(&rules, &cut, &tree), [0]);
@@ -191,7 +207,12 @@ match:
             ..ProcessSnapshot::default()
         };
         let exec = image(Argv::from_args(args.split(' ')));
-        assert!(tree.seed(ProcessKey::new(pid, 1), snapshot, exec));
+        assert!(tree.seed(
+            MonoTime::from_nanos(1),
+            ProcessKey::new(pid, 1),
+            snapshot,
+            exec
+        ));
     }
     let exit = event(P::ProcessExit(Exit::default()));
     tree.observe(&exit);
@@ -223,11 +244,131 @@ match:
 }
 
 #[test]
+fn tree_pass_skips_decided_groups_and_maps_in_either_order() {
+    let mut tree = ProcessTree::new(4, 128 * 1024);
+    let parent = ProcessKey::new(2, 1);
+    let snapshot = ProcessSnapshot {
+        name: Some("parent".into()),
+        ..ProcessSnapshot::default()
+    };
+    // Joining the command line alone would exceed the whole event budget.
+    let image = image(Argv::from_args([[b'x'; 256]]));
+    assert!(tree.seed(MonoTime::from_nanos(1), parent, snapshot, image));
+    let mut exit = event(P::ProcessExit(Exit::default()));
+    exit.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(3, 1),
+        Arc::new(ProcessSnapshot {
+            parent: Some(parent),
+            ..ProcessSnapshot::default()
+        }),
+    ));
+    tree.observe(&exit);
+    let glob = "{process.parent.cmdline: {glob: 'x*'}}";
+    let pid = "{process.pid: 3}";
+    let mut scratch = EvaluationScratch::default();
+    for (first, second) in [(glob, pid), (pid, glob)] {
+        let rules = compile(&[
+            "event: process.exec",
+            &format!(
+                "event: process.exit
+match:
+  any: [{first}, {second}]
+  process.parent.pid: 2
+  process.parent.name: {{exists: true, eq: parent}}"
+            ),
+            &format!(
+                "event: process.exit
+match:
+  none:
+    - all: [{glob}, {{process.pid: 4}}]
+    - process.parent.cmdline: {{glob: 'x*'}}
+      process.pid: 4
+    - process.parent.pid: 1
+  process.parent.name: parent"
+            ),
+            &format!(
+                "event: process.exit
+match:
+  any:
+    - none: [{first}, {second}]
+    - process.parent.pid: 1"
+            ),
+        ]);
+        let hits = rules
+            .evaluate_with_limit(&exit, &tree, &mut scratch, 128)
+            .unwrap();
+        assert_eq!(hits.iter().map(|r| r.index).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    let required = compile(&[&format!(
+        "event: process.exit\nmatch:\n  any: [{glob}, {{process.pid: 4}}]"
+    )]);
+    let result = required.evaluate_with_limit(&exit, &tree, &mut scratch, 128);
+    assert_eq!(result.unwrap_err(), WorkExhausted);
+}
+
+#[test]
+fn decision_slots_cover_maximum_field_count_at_full_depth() {
+    use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX};
+
+    let mut branch = "{process.parent.pid: {exists: false}}".to_owned();
+    for _ in 1..COMBINATOR_DEPTH_MAX {
+        branch = format!("{{all: [{branch}]}}");
+    }
+    let branches = vec![branch; FIELD_CONDITIONS_MAX].join(", ");
+    let rules = compile(&[&format!("event: process.exit\nmatch:\n  all: [{branches}]")]);
+    let exit = event(P::ProcessExit(Exit::default()));
+    assert_eq!(indices(&rules, &exit, &ProcessTree::new(0, 0)), [0]);
+}
+
+#[test]
+fn target_image_is_visible_only_from_seed_handoff() {
+    let rules = compile(&[
+        "event: process.ptrace
+match:
+  process.pid: 3
+  target.pid: 2
+  target.key: {exists: true}",
+        "event: process.ptrace
+match:
+  target.name: {exists: false}
+  target.args: {exists: false}",
+        "event: process.ptrace
+match:
+  target.name: worker
+  target.args: job
+  target.cmdline: 'worker job'",
+    ]);
+    let target = ProcessKey::new(2, 1);
+    let mut tree = ProcessTree::new(4, 128 * 1024);
+    let snapshot = ProcessSnapshot {
+        name: Some("worker".into()),
+        ..ProcessSnapshot::default()
+    };
+    assert!(tree.seed(
+        MonoTime::from_nanos(40),
+        target,
+        snapshot,
+        image(Argv::from_args(["worker", "job"]))
+    ));
+    tree.finish_seeding();
+    let mut access = event(P::ProcessPtrace(ProcessAccess { target }));
+    for (at, expected) in [(39, [0, 1]), (40, [0, 2]), (41, [0, 2])] {
+        access.ts_mono_ns = MonoTime::from_nanos(at);
+        tree.observe(&access);
+        assert_eq!(indices(&rules, &access, &tree), expected);
+    }
+}
+
+#[test]
 fn regex_miss_under_none_aborts_even_after_an_earlier_match() {
     let set = load(&format!(
         "{}---\n{}",
         rule("A", "event: process.exec"),
-        rule("B", "event: process.exec\nmatch:\n  none: [{process.args: {regex: '^z'}}]")
+        rule(
+            "B",
+            "event: process.exec\nmatch:\n  none: [{process.args: {regex: '^z'}}]"
+        )
     ));
     let reservation = 512 + set.rules()[1].regex_bytes();
     let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &[]).unwrap();
