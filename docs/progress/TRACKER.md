@@ -375,8 +375,8 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 
 - [x] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Owner requested Linux GUI and installer before v1; record the updated sequencing and use the working name pending Q18. → [task](tasks/P10.1.1.md) (done 2026-12-16)
 - [~] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Reuse existing status and alerts and the live process API; separate actions from read access. Needs: P10.1.1, P5.1.3, P1.6.1. → [task](tasks/P10.1.2.md)
-- [~] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. Needs: P0.2.7, P0.1.11. → [task](tasks/P10.1.3.md)
-- [~] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. Needs: P10.1.1. → [task](tasks/P10.1.4.md)
+- [x] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. → [task](tasks/P10.1.3.md) (done 2026-12-16)
+- [x] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. → [task](tasks/P10.1.4.md) (done 2026-12-16)
 - [~] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. Needs: P1.3.3, P5.1.3. → [task](tasks/P10.1.5.md)
 - [~] P10.1.6 Bounded store-backed action history for the desktop and CLI. Needs: P1.6.5, P5.1.1. → [task](tasks/P10.1.6.md)
 
@@ -386,7 +386,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [~] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. Needs: P10.2.1. → [task](tasks/P10.2.2.md)
 - [~] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. Needs: P10.2.1. → [task](tasks/P10.2.3.md)
 - [~] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1. → [task](tasks/P10.2.4.md)
-- [ ] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1.
+- [~] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1. → [task](tasks/P10.2.5.md)
 - [ ] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1.
 - [~] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1. → [task](tasks/P10.2.7.md)
 - [ ] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7.
@@ -398,3 +398,4 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [ ] P10.3.4 One desktop install (ADR-0017): the single desktop download installs the app, the agent service, `ctl` and the session helper; enables and starts the service during install; the installing user can open the app and see status with no extra setup; changes from the app ask for administrator authentication (polkit). Acceptance: on a clean desktop VM, installing only the downloaded file leaves the agent running, the app in the menu and notifications working after the next login; closing the app leaves the agent running. Needs: P10.3.2, P5.3.6, P6.7.8.
 - [ ] P10.3.5 Desktop uninstall choice (Q16): uninstalling the app asks whether to remove the agent service as well or keep protection running; a non-interactive removal (no way to ask) keeps the service and prints how to remove it. Acceptance: in a VM, both answers leave the host in the chosen state with no orphaned units, sockets or session helper autostart entries. Needs: P10.3.4.
 - [ ] P10.3.2 Desktop app packaging: deb and rpm, desktop entry, icon set, AppStream metadata. Needs: P10.2.2, P10.2.3, P10.2.4, P10.3.1, P5.3.2.
+- [ ] P10.3.6 Installed Linux GUI acceptance (split from P10.1.3/P10.1.4): verify menu entry and actual agent-backed non-root client at first launch and after relogin, X11 and Wayland, Ctrl+K focus return, outstanding reads cancelled on close, service independence, notification and permission behavior. Capture installed views separately from isolated debug and fixture renders. Needs: P10.1.3, P10.1.4, P5.3.5, P6.7.6.
