@@ -59,7 +59,7 @@ usable. No background polling, command execution or mutations in screens.
 - `ctx.selected`: null, or the selection passed to `Desktop.go(name, selection)`;
   use the full alert id for Alerts. Range changes clear selection. Navigation
   and command search work with the same route names. `Desktop.refresh()` rereads
-  status then alerts. The shell also refreshes after a minute when visible,
+  status, alerts and running settings. It refreshes after a minute when visible,
   deferring while a screen control or another dialog is in use. Keep screen
   filters in module state across renders. The shell preserves the route, range,
   selection and active search. `Desktop.announce(message)` updates the polite
@@ -71,6 +71,14 @@ usable. No background polling, command execution or mutations in screens.
   A missing process API is not an empty inventory. Only `00-agent.js` talks to
   the native channel. The UI keeps four reads outstanding at most, ignores late
   replies and times out after 15 seconds per request.
+- `await Desktop.rules({offset})` returns one rule page. Use zero then the
+  returned `next_offset` until null. `await Desktop.config()` returns the
+  same public configuration body used by the sidebar for this refresh. Both
+  reject with `title` and `message` on failure, boot mismatch or a different
+  `config.reloads` value. Compare generation strings without converting to
+  numbers, including across pages if the status counter is absent. The sidebar
+  shows effective and configured modes only with a matching status counter.
+  Buttons explain modes; rule order and page size affect this window only.
 - `Desktop.text(value)` formats wire Text (including hex/truncation),
   `items(list)` reads wire arrays or `{items,truncated}` (surface truncation),
   `uptime(ns)` formats decimal ns. `el(tag, className, content)` sets textContent,

@@ -1,4 +1,4 @@
-// Browser-only supplement to ../fixture.js. Exercise the screen API, not the bridge.
+// Browser-only CLI reply supplement. Keep the real Agent and Desktop APIs.
 document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case');
@@ -14,15 +14,18 @@ document.addEventListener('DOMContentLoaded', () => {
     generation: '9007199254740993', configured_mode: off ? 'off' : 'protect'
   };
   // Feed the synthetic counter through the shell's normal status validator.
-  if (scenario?.startsWith('rules-') && scenario !== 'rules-reload') {
+  if (['rules-generation', 'rules-generation-truncated', 'rules-reload', 'rules-no-counter'].includes(scenario)) {
     const reply = window.agentReply;
     let first = true;
     window.agentReply = response => {
       const status = response.data?.[0];
       if (Array.isArray(status?.pipeline)) {
         const wrapped = scenario === 'rules-generation-truncated';
-        const stale = first && (scenario === 'rules-generation' || wrapped);
-        status.pipeline.push({ name: 'config.reloads', value: stale ? previous : shared.generation });
+        if (scenario === 'rules-reload' || scenario === 'rules-no-counter') {
+          status.pipeline = status.pipeline.filter(row => row.name !== 'config.reloads');
+        } else if (first) {
+          status.pipeline.find(row => row.name === 'config.reloads').value = previous;
+        }
         if (wrapped) status.pipeline = { items: status.pipeline, truncated: true };
         first = false;
       }
@@ -32,9 +35,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const attempts = new Set();
   async function read(name) {
     await new Promise(resolve => setTimeout(resolve, scenario === 'rules-slow' ? 1500 : 30));
+    if (scenario === 'rules-missing') throw new Error('Installed antimalware-ctl does not support this request');
     if (scenario === 'rules-denied' || (scenario === 'rules-retry' && !attempts.has(name))) {
       attempts.add(name);
-      throw Object.assign(new Error('No read access to this operation.'), { title: 'Access denied' });
+      throw new Error('Permission denied on the agent socket');
     }
   }
 
@@ -90,6 +94,16 @@ document.addEventListener('DOMContentLoaded', () => {
     return page;
   }
 
-  const missing = scenario === 'rules-missing';
-  window.Desktop = Object.freeze({ ...window.Desktop, rules: missing ? undefined : rules, config: missing ? undefined : config });
+  const bridge = window.webkit.messageHandlers.agent;
+  const post = bridge.postMessage;
+  bridge.postMessage = message => {
+    const { id, op, args } = JSON.parse(message);
+    if (op !== 'config.show' && op !== 'rules.list') return post(message);
+    const valid = op === 'config.show' ? Object.keys(args).length === 0 :
+      Object.keys(args).length === 1 && Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 0xffffffff;
+    if (!valid) return window.agentReply({ id, ok: false, data: [], error: 'Invalid desktop request' });
+    const result = op === 'config.show' ? config() : rules(args);
+    result.then(body => window.agentReply({ id, ok: true, data: [body], error: null }),
+      error => window.agentReply({ id, ok: false, data: [], error: error.message }));
+  };
 });

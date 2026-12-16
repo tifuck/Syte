@@ -1,4 +1,4 @@
-// ctl --json: status is a body, alert operations return protocol lines.
+// ctl --json: snapshots are bodies, alert operations return protocol lines.
 window.Agent = (() => {
   'use strict';
   const pending = new Map();
@@ -27,6 +27,7 @@ window.Agent = (() => {
       [/cannot read antimalware|antimalware ctl failed/, 'CLI read failed', 'The local CLI could not return a response.'],
       [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
       [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
+      [/stale snapshot/, 'Stale snapshot', 'The agent restarted or reloaded. Refresh to read a consistent snapshot.'],
       [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
       [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
       [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
@@ -88,6 +89,41 @@ window.Agent = (() => {
     return s;
   }
 
+  async function publication(op, args, status) {
+    const data = await read(op, args);
+    const body = data[0];
+    check(data.length === 1 && uuid(body?.boot_id) && decimal(body.generation) &&
+      (body.generation === '0' || !body.generation.startsWith('0')) &&
+      ['off', 'audit', 'protect'].includes(body.configured_mode));
+    if (body.boot_id !== status?.boot_id || items(status.pipeline).some(row =>
+      row.name === 'config.reloads' && row.value !== body.generation)) throw failure('stale snapshot');
+    return body;
+  }
+
+  async function rules(args, status, config) {
+    const offset = args?.offset;
+    if (!record(args) || Object.keys(args).length !== 1 || !Object.hasOwn(args, 'offset') ||
+        !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff) throw failure('invalid desktop request');
+    const page = await publication('rules.list', { offset }, status);
+    if (config && (page.generation !== config.generation || page.configured_mode !== config.configured_mode)) {
+      throw failure('stale snapshot');
+    }
+    check(page.offset === offset && Number.isInteger(page.total) && page.total >= 0 && page.total <= 8192 &&
+      Array.isArray(page.rules) && page.rules.length === Math.min(64, Math.max(0, page.total - offset)) &&
+      page.next_offset === (offset + 64 < page.total ? offset + 64 : null));
+    return page;
+  }
+
+  async function config(status) {
+    const body = await publication('config.show', {}, status);
+    check(body.enforcement_supported === false && body.effective_mode === (body.configured_mode === 'off' ? 'off' : 'audit') &&
+      ['error', 'warn', 'info', 'debug', 'trace'].includes(body.log_level) &&
+      [body.queue_capacity, body.queue_bytes, body.client_buffer_bytes].every(n => Number.isInteger(n) && n > 0 && n <= 0xffffffff) &&
+      (Array.isArray(body.capabilities) || Array.isArray(body.capabilities?.items)) && items(body.capabilities).length <= 128 &&
+      items(body.capabilities).every(row => typeof row?.name === 'string' && typeof row.available === 'boolean'));
+    return body;
+  }
+
   function alertRecord(line) {
     const body = line?.body;
     const event = body?.alert;
@@ -143,5 +179,5 @@ window.Agent = (() => {
     return data;
   }
 
-  return Object.freeze({ status, alerts, show, processes, items, text });
+  return Object.freeze({ status, alerts, show, processes, rules, config, items, text });
 })();

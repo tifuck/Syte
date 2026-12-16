@@ -1,7 +1,8 @@
 # Rules and Settings screen fixtures
 
-Isolated browser only. This replaces the two **screen reads** before the shell
-starts. It does not exercise the native bridge, CLI, access controls or live
+Isolated browser only. This supplies `rules.list` and `config.show` replies
+through the shared fixture channel, exercising the real JavaScript readers and
+shell. It does not exercise the native bridge, CLI, access controls or live
 agent. Keep the **Fixture** label and use the [shared capture plan](../README.md).
 From the worktree root, supplement the existing fixture in a temporary copy
 before hashing the scripts. Never add the supplement to product assets.
@@ -29,7 +30,7 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
 - `rules-empty`, `rules-long`, `rules-off`: pack refused and skipped entries;
   literal markup, Unicode and truncated text/probes; global off and off rules.
 - `rules-invalid`: reject non-advancing offsets. `rules-missing`, `rules-denied`,
-  `rules-retry`: missing methods, denial, and first-read denial followed by
+  `rules-retry`: unsupported CLI, denial, and first-read denial followed by
   successful retry. Preferences should still work. `rules-slow`: switch routes
   during a read; late replies must not restore an old screen.
 
@@ -38,11 +39,14 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
 Use a fresh document for each case. Check **both** Rules and Settings against
 one status before retrying. A stale read must show **Stale snapshot** and a
 retry button, not counters, rows, inspector, modes, running settings or probes.
-Window preferences must remain usable.
+Window preferences must remain usable. In the fixture console, check that
+`Desktop.rules({offset})` rejects `-1`, `0.5`, `4294967296`, `null` and `"0"`
+with **Invalid request** and no bridge message. Refresh before checking modes.
 
 | Case | Status and screen replies | Expected |
 | --- | --- | --- |
-| Default | No `config.reloads` | Both routes render; Load more works. |
+| Default | Matching `config.reloads` | Sidebar and Settings agree: effective `audit`, configured `protect`. One `config.show` per refresh. |
+| `rules-no-counter` | No `config.reloads` | No current sidebar mode. Both routes render; Load more works. |
 | `rules-stale` | Matching generation, different boot on first read | Both routes stale. |
 | `rules-generation` | Pipeline array; first status `9007199254740992`, both reads `9007199254740993` | Both stale despite equal JS Numbers. Refresh and retry restores both. |
 | `rules-generation-truncated` | Same mismatch in `{items,truncated:true}` | Same rejection and recovery; status truncation notice remains. |
@@ -53,7 +57,8 @@ Window preferences must remain usable.
 
 Use `rules-focus`, Settings → Title, 8 per page → View rules. The first 64
 rules share a title. Load more waits for **F8**; `TEST-65` then sorts first.
-Reopen Rules for each row. Start Load more by keyboard. While **Loading…**,
+Release within 15 seconds to avoid the reader timeout. Reopen Rules for each
+row. Start Load more by keyboard. While **Loading…**,
 move to search, press Down then End to select `TEST-8`. Complete the action
 below, then press F8. Expect `9–16 of 65 matches`, exactly one current row
 `TEST-8`, and the same inspector ID, except where noted.
