@@ -1,18 +1,16 @@
 # crates/ctl
 
-Admin CLI. Talks to the local agent over its unix control socket (JSON lines): status, alerts, scan profiles, reports, quarantine, rules, updates, allowlist, mode, resume, unblock, config check, event tail, process tree. Read-only commands for an admin group; changes need root.
-
-Status: `status` and `events tail` (P1.4.4), `config check` (P1.4.6),
-`alerts list`, `alerts show` and `alerts ack` (P5.1.1, served from the
-agent's store; `tests/cli.rs` runs them against the real agent),
-`alerts tail` (P1.6.3; `tests/cli.rs` runs it against fake agents, the
-agent's own tests serve it from a real store), `--reconnect` for both
-streams (P1.4.7). Later commands: P5.1.x. See docs/progress/TRACKER.md.
-Design: docs/architecture/OVERVIEW.md (local IPC), ADR-0020.
+Local CLI for the Linux audit agent. `status`, `events tail` and
+`alerts list`, `show` and `tail` are read-only requests over a
+[Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
+The configured admin group has read access. `alerts ack` changes stored
+state and requires root on the production agent. `config check` reads a
+local file without contacting the agent. There is no scan or enforcement
+command.
 
 ## Usage
 
-```sh
+```text
 antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
@@ -42,6 +40,36 @@ as at the agent's start; a running agent that read a file keeps its
 configuration when the file is removed. It does not compare the file
 with the running configuration (the journal lines of the reload do).
 
+## Inspect alerts
+
+For an already running guest agent, set `sock` to its `control.socket_path`.
+The [disposable VM run](../../tests/integration/README.md#live-alertsh)
+uses root for ctl and a private socket. It performs these checks itself;
+do not connect extra clients during that run.
+
+```sh
+antimalware-ctl --socket "${sock:?guest socket path}" status
+antimalware-ctl --socket "$sock" alerts list
+antimalware-ctl --socket "$sock" alerts list --json
+```
+
+Check [sensor, rule, store and loss counters](../agent/README.md#check-audit-coverage).
+Set `id` to an **alert** id (`<boot id>/<event id>` from the first column),
+not the cited exec id. Set `cursor` to the last processed JSON alert's
+`body.cursor` from the same store. It marks a change position, not an id.
+Run each tail separately; interrupt with Ctrl-C.
+
+```sh
+antimalware-ctl --socket "$sock" alerts show "${id:?alert id}"
+antimalware-ctl --socket "$sock" alerts tail --since "${cursor:?change cursor}" --reconnect
+antimalware-ctl --socket "$sock" events tail --json --reconnect
+```
+
+`show` includes the lineage and cited evidence. Alert replay gives the
+latest state per changed alert, then live changes. Omit `--since` to
+start live. The event tap has no replay: after a restart, reconnect
+reports a gap with both agent boot ids and an unknown count on stderr.
+
 ## Output
 
 - `status`: aligned `name  value` lines (identity, uptime, sensors,
@@ -56,9 +84,10 @@ with the running configuration (the journal lines of the reload do).
   which is the stable form: event lines only, one per line, nothing else
   on stdout. A `lost` line from the agent prints a notice on stderr with
   the count; the stream goes on.
-- `alerts list`: one page of stored alerts in change order (each
-  store, repeat or acknowledgement of an alert is a change; increasing,
-  not by event time), one line per change: id (`<boot id>/<event id>`,
+- `alerts list`: one page of current alert states in increasing order
+  of latest change (store, repeat or acknowledgement, not event time).
+  `--since` selects changes strictly after the cursor. Each line gives
+  the id (`<boot id>/<event id>`,
   what `alerts show` takes), severity, state (`open`, `acknowledged`, `reopened`, or `unknown`
   when the agent reports no state: never shown as open), count, first
   and last seen, rule id, title. `--limit` is 1 to 1000 (the agent's
@@ -67,12 +96,9 @@ with the running configuration (the journal lines of the reload do).
   acknowledged one in the answer (exit 5). An empty page prints `no
   alerts`. A full page prints on stderr the command for the next page,
   with the cursor quoted for a shell. `--json` prints each `alert` line
-  exactly as received (continue with the last line's `cursor` as
-  `--since`); nothing else on stdout. The same id can appear more
-  than once, also in one page: an alert that changed again (a repeat,
-  an acknowledgement) comes again at its later change. `ctl` prints
-  every line in the order received; the last line of an id is its
-  current state, and scripts keep the latest line per id.
+  exactly as received (continue with the last line's `body.cursor` as
+  `--since`); nothing else on stdout. An alert updated during paging
+  can appear again at a later position. Keep the latest line per id.
 - `alerts show`: `name  value` lines (rule, title, severity,
   confidence, category, ATT&CK ids, count, first and last seen, state
   with who acknowledged and when, process, user, login address), then
@@ -148,12 +174,13 @@ with the running configuration (the journal lines of the reload do).
   the same counter and never reach `events.tail`); with `--kind` or
   after a `lost`, the ids only; after a restart (a new
   boot id) both boot ids and the id ranges, never a number (event ids
-  count per run). Events are not replayed: the agent keeps none.
+  count per run). The tap cannot replay events. Cited events stored with
+  an alert remain available through `alerts show`.
 - `alerts tail --reconnect` subscribes again with the checkpoint as
   `--since`, so the agent replays the latest state of each alert
   changed after it, the changes stored while no client was connected
-  included, then streams live ones: no gap, and the checkpoint never
-  passes a loss or a replay not yet received. After a `lost` the
+  included, then streams live ones. The checkpoint never passes a loss
+  or a replay not yet received. After a `lost` the
   replay repeats the alerts printed past the loss in their latest
   state. stderr names the boot id and the cursor resumed from. A
   checkpoint the agent refuses (`invalid_request`: its store was
