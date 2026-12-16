@@ -388,7 +388,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [~] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1. → [task](tasks/P10.2.4.md)
 - [ ] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1.
 - [ ] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1.
-- [ ] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1.
+- [~] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1. → [task](tasks/P10.2.7.md)
 - [ ] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7.
 
 ### P10.3 Desktop integration and release
