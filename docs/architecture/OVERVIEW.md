@@ -344,9 +344,10 @@ boundary; its crate docs have the details.
 - `ctl`, the session helper and the desktop app are clients. They hold no
   sensors, rules or state; starting or closing them changes nothing in
   protection.
-- [Desktop acknowledgement](DESKTOP-ACK.md) is a proposal for one
-  polkit-authorized change, not a new control socket role or a privileged
-  window. The desktop remains read-only pending that work.
+- [Desktop acknowledgement](DESKTOP-ACK.md) proposes a separately supervised
+  [desktop-only helper](../decisions/0022-desktop-ack-helper.md) for one
+  polkit-authorized change. Neither service activates or depends on the
+  other. Socket roles are unchanged; the window remains read-only.
 - Alerts go to the store and configured outputs with or without a client
   connected. Clients read unacknowledged alerts on connect, so nothing raised
   while they were closed is lost.
