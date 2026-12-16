@@ -60,23 +60,26 @@ pub struct ActionAuditRecord {
 
 // Bound variable-width columns before SQLite materializes them. A full
 // allowlist entry fits in 128 KiB even with six-byte JSON escapes per byte.
-// Count both subject keys before serde_json::Value collapses duplicates.
-// The decoder requires one of each. CASE guards json_each on hostile input.
-const LIST: &str = "SELECT seq, at_ns, CASE WHEN octet_length(action) <= 32 THEN action END, \
+// Count top-level keys before serde_json collapses duplicates. CASE guards
+// json_each on hostile input and only passes it bounded allowlist targets.
+const LIST: &str = "SELECT page.*, CASE WHEN json_valid(subject) THEN \
+     (SELECT count(*) FROM json_each(subject)) END FROM (\
+     SELECT seq, at_ns, CASE WHEN octet_length(action) <= 32 THEN action END, \
      alert_boot_id, alert_event_id, CASE WHEN octet_length(actor_kind) <= 8 THEN actor_kind END, \
      CASE WHEN octet_length(outcome) <= 9 THEN outcome END, dry_run, \
      CASE WHEN octet_length(action) > 32 THEN NULL \
           WHEN action IN ('allowlist.add', 'allowlist.remove', 'allowlist.expire') \
-          AND octet_length(target) <= 131072 THEN \
-              CASE WHEN NOT json_valid(target) THEN NULL \
-                   WHEN (SELECT count(*) FROM json_each(target) \
-                         WHERE key IN ('id', 'scope')) = 2 THEN target END END \
-     FROM action_audit WHERE seq <= ?1 ORDER BY seq DESC LIMIT ?2";
+          AND octet_length(target) <= 131072 THEN target END AS subject \
+     FROM action_audit WHERE seq <= ?1) AS page ORDER BY seq DESC LIMIT ?2";
 
 fn allowlist(row: &Row<'_>) -> Result<AuditAllowlist> {
     let bad = || Error::Malformed("action_audit.target");
     let json = row.get_ref(8)?.as_str().map_err(|_| bad())?;
+    let keys = row.get_ref(9)?.as_i64().map_err(|_| bad())?;
     let target: Value = serde_json::from_str(json).map_err(|_| bad())?;
+    if i64::try_from(target.as_object().ok_or_else(bad)?.len()) != Ok(keys) {
+        return Err(bad());
+    }
     let raw_id = target["id"].as_str().ok_or_else(bad)?;
     let id = raw_id
         .parse::<u64>()
@@ -186,8 +189,8 @@ mod tests {
     use std::num::NonZeroU32;
 
     use antimalware_common::{
-        Alert, Category, Confidence, Event, EventPayload, Evidence, HostId, List, MonoTime, NameText,
-        Severity, TitleText, User,
+        Alert, Category, Confidence, Event, EventPayload, Evidence, HostId, List, MonoTime,
+        NameText, Severity, TitleText, User,
     };
     use rusqlite::Connection;
 
@@ -331,7 +334,10 @@ mod tests {
                 let row = page.unwrap()[0];
                 assert_eq!((row.outcome, row.dry_run), (outcome, dry_run));
             } else {
-                assert!(matches!(page, Err(Error::Malformed("action_audit.outcome"))));
+                assert!(matches!(
+                    page,
+                    Err(Error::Malformed("action_audit.outcome"))
+                ));
             }
         }
     }
@@ -364,6 +370,8 @@ mod tests {
             r#"{"id":"1","id":"2","scope":"path"}"#,
             r#"{"id":"1","scope":"private","scope":"path"}"#,
             r#"{"id":"1","\u0069d":"1","scope":"path"}"#,
+            r#"{"id":"1","scope":"path","\u0073cope":"path"}"#,
+            r#"{"id":"1","scope":"path","reason":"a","reason":"b"}"#,
             r#"{"id":"+1","scope":"path"}"#,
             r#"{"id":"01","scope":"path"}"#,
             r#"{"id":"9223372036854775808","scope":"path"}"#,
