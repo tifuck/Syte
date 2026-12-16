@@ -109,6 +109,7 @@ use crate::rules;
 use crate::sensors;
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
+use crate::stage::lineage::Lineage;
 use crate::stage::{Consumer, CountingConsumer, Observed};
 use crate::test_hooks;
 
@@ -226,6 +227,19 @@ fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
             );
             None
         }
+    }
+}
+
+/// Keep the same live lineage and tap when the store is unavailable.
+fn live_consumer(path: Option<AlertPath>, hub: &Arc<Hub>, lineage: Lineage) -> Box<dyn Consumer> {
+    let tap = Box::new(EventTap::new(Arc::clone(hub)));
+    match path {
+        Some(path) => Box::new(Observed::new(path).with_lineage(lineage).with(tap)),
+        None => Box::new(
+            Observed::new(CountingConsumer::new())
+                .with_lineage(lineage)
+                .with(tap),
+        ),
     }
 }
 
@@ -472,26 +486,15 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
-    let tap = Box::new(EventTap::new(Arc::clone(&hub)));
-    let (alerts, consumer): (Option<AlertService>, Box<dyn Consumer>) =
-        match start_alerts(state_dir) {
-            Some((service, path)) => (
-                Some(service),
-                Box::new(Observed::new(path).with(tap)) as Box<dyn Consumer>,
-            ),
-            None => (
-                None,
-                Box::new(Observed::new(CountingConsumer::new()).with(tap)) as Box<dyn Consumer>,
-            ),
-        };
+    let (alerts, path) = start_alerts(state_dir).unzip();
     let alert_stats = alerts.as_ref().map(AlertService::stats);
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
     // Before any sensor: process keys need the initial pid and time
-    // namespaces (module docs). This P1.4.10 gate covers the process
-    // sensor only; the startup /proc snapshot walk is not wired yet.
-    let namespaces = probe::startup(&probe::proc_root());
+    // namespaces for both the process sensor and the startup walk.
+    let proc_root = probe::proc_root();
+    let namespaces = probe::startup(&proc_root);
     // The sensors of this build (`sensors` module): the process sensor
     // when its program is embedded. The capability probe (P1.4.3, not
     // built yet) will choose backends and leave out sensors the host
@@ -501,6 +504,9 @@ fn run_pipeline(
         counters: sensor_counters,
         health: sensor_health,
     } = sensors::registered(&namespaces);
+    let lineage = Lineage::new(sensor_health.seed.clone());
+    let tree_counters = lineage.stats();
+    let consumer = live_consumer(path, &hub, lineage);
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -525,9 +531,13 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
+    if let Some(seed) = &sensor_health.seed {
+        pipeline.start_seed(Arc::clone(seed), proc_root);
+    }
     for source in sensor_counters {
         pipeline.add_counters(source);
     }
+    pipeline.add_counters(tree_counters);
     let stats = pipeline.stats();
     sensor_health.connect(pipeline.stats());
     raise_rule_health(&stats, &reloader.state.rules());
@@ -621,6 +631,147 @@ fn run_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_or_without_a_store_lineage_tracks_even_when_the_tap_has_no_client() {
+        use antimalware_common::{BootId, HostId, Priority, RequestId, SharedBody};
+
+        use crate::alerts::HealthFlags;
+        use crate::control::tap::Item;
+        use crate::test_support::{TempDir, WAIT, event};
+
+        let tmp = TempDir::new("daemon-lineage");
+        for store in [false, true] {
+            let (service, path) = store
+                .then(|| AlertService::start(&tmp.path().join("state")).unwrap())
+                .unzip();
+            let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
+            let lineage = Lineage::new(None);
+            let stats = lineage.stats();
+            let mut consumer = live_consumer(path, &hub, lineage);
+            let mut ids =
+                EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
+            consumer.consume(ids.stamp(event(Priority::Low, 3)).unwrap());
+            let sub = hub.subscribe(RequestId::new(7), None);
+            assert_eq!(sub.next_event_id().get(), 1);
+            let exit = ids.stamp(event(Priority::Normal, 4)).unwrap();
+            let expected = SharedBody::event(&exit).unwrap();
+            consumer.consume(exit);
+            assert_eq!(hub.take_all(&sub), [Item::Event(expected)]);
+            let mut counters = Vec::new();
+            stats.counters(&mut counters);
+            assert_eq!(counters.len(), 10);
+            for (name, value) in [("tree.live_events", 2), ("tree.exit_visible", 1)] {
+                assert!(
+                    counters
+                        .iter()
+                        .any(|c| c.name.as_str() == name && c.value == value)
+                );
+            }
+            let flags = HealthFlags::default();
+            flags.raise(AgentAlert::QueueLoss);
+            consumer.finish(&flags, &mut ids);
+            let next = ids.stamp(event(Priority::Normal, 5)).unwrap();
+            assert_eq!(next.event_id.get(), 2 + u64::from(store));
+            drop(consumer);
+            if let Some(service) = service {
+                let stats = service.stats();
+                assert!(service.shutdown(Instant::now() + WAIT));
+                assert!(
+                    stats
+                        .counters()
+                        .iter()
+                        .any(|c| c.name.as_str() == "alerts.stored" && c.value == 1)
+                );
+            }
+        }
+    }
+
+    fn queued_exits(store: bool, pids: [u32; 4], rejected: u64) {
+        use antimalware_common::{
+            BootId, HostId, MonoTime, Priority, ProcessKey, ProcessRef, RequestId, SharedBody,
+        };
+        use antimalware_sensor_linux::procfs::NS_PER_TICK;
+
+        use crate::control::tap::Item;
+        use crate::queue::Queue;
+        use crate::stage::ConsumerStage;
+        use crate::stage::lineage::startup::Startup;
+        use crate::test_support::{WAIT, event, seed_fixture, wait_until};
+
+        let tmp = seed_fixture();
+        // A regular file in place of the state directory fails even as root.
+        let state = tmp.path().join(if store { "state" } else { "1/stat" });
+        let (service, path) = start_alerts(&state).unzip();
+        assert_eq!(path.is_some(), store);
+        let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
+        let sub = hub.subscribe(RequestId::new(7), None);
+        let queue = Arc::new(Queue::new(pids.len(), 1));
+        let startup = Arc::<Startup>::default();
+        let lineage = Lineage::new(Some(Arc::clone(&startup)));
+        let stats = lineage.stats();
+        let count = |name: &str| {
+            let mut counters = Vec::new();
+            stats.counters(&mut counters);
+            counters
+                .iter()
+                .find(|c| c.name.as_str() == name)
+                .unwrap()
+                .value
+        };
+        let worker = Arc::clone(&startup)
+            .start(tmp.path().to_owned(), &queue)
+            .unwrap();
+        let boot = BootId::from_bytes([1; 16]);
+        let host = HostId::from_bytes([2; 16]);
+        let mut ids = EventStamper::new(boot, host);
+        let expected = pids.map(|pid| {
+            let mut exit = event(Priority::Normal, pid);
+            exit.proc = Some(ProcessRef::new(ProcessKey::new(pid, NS_PER_TICK)));
+            exit.ts_mono_ns = MonoTime::from_nanos(NS_PER_TICK + u64::from(pid));
+            queue.try_send(0, exit.clone()).unwrap();
+            Item::Event(SharedBody::event(&ids.stamp(exit).unwrap()).unwrap())
+        });
+        // Both the FIFO and the publication are ready before the first take.
+        startup.attached();
+        assert!(worker.join(Instant::now() + WAIT));
+        assert_eq!(count("tree.seed_pending"), 1);
+        let stage = ConsumerStage::start(
+            &queue,
+            EventStamper::new(boot, host),
+            live_consumer(path, &hub, lineage),
+            Box::new(|| panic!("consumer failed")),
+        )
+        .unwrap();
+        wait_until("queued exits and completed seed", || {
+            count("tree.live_events") == 4 && count("tree.seed_pending") == 0
+        });
+        assert_eq!(count("tree.seed_incomplete"), 0);
+        queue.close();
+        let stage_stats = stage.stats();
+        assert!(stage.join(Instant::now() + WAIT));
+        assert!(!stage_stats.failed());
+        assert_eq!(count("tree.seeds_rejected"), rejected, "{pids:?}");
+        assert_eq!(count("tree.seeded"), 40 - rejected);
+        assert_eq!(count("tree.exit_visible"), 4);
+        let snapshot = queue.snapshot();
+        assert_eq!((snapshot.accepted, snapshot.consumed), (4, 4));
+        assert_eq!(hub.take_all(&sub), expected);
+        if let Some(service) = service {
+            assert!(service.shutdown(Instant::now() + WAIT));
+        }
+    }
+
+    #[test]
+    fn queued_exits_interleave_seed_batches_with_and_without_a_store() {
+        for store in [true, false] {
+            // One batch after each exit: 1..=16, 17..=32, 33..=40.
+            // Pid 1 is a zombie. Exits for 2, 17 and 33 beat their seeds;
+            // those for 16, 32 and 40 arrive after admission instead.
+            queued_exits(store, [2, 17, 33, 40], 4);
+            queued_exits(store, [2, 16, 32, 40], 2);
+        }
+    }
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         parse_args(args.iter().map(OsString::from))

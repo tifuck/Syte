@@ -488,9 +488,12 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     fx.status.capabilities = namespaces.capabilities();
     // Use the daemon's real counter sources, never run the kernel programs.
-    for source in crate::sensors::with_embedded_object(&namespaces).counters {
+    let registered = crate::sensors::with_embedded_object(&namespaces);
+    let lineage = crate::stage::lineage::Lineage::new(registered.health.seed.clone());
+    for source in registered.counters {
         fx._pipeline.add_counters(source);
     }
+    fx._pipeline.add_counters(lineage.stats());
     fx.status.stats = fx._pipeline.stats();
     let (mut client, writer, mut reader) = pair_with_writer(Access::Full);
     serve_input(
@@ -504,10 +507,26 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 118);
+    assert_eq!(counters.len(), 128);
+    assert_eq!(counters.len(), STATUS_COUNTERS_MAX);
+    assert!(
+        counters
+            .iter()
+            .any(|c| c.name.as_str() == "tree.seed_pending" && c.value == 1)
+    );
     for name in [
         "sensor.process.fork.attached",
         "sensor.process.exit.attached",
+        "tree.live_events",
+        "tree.exit_visible",
+        "tree.expired",
+        "tree.evicted",
+        "tree.refused",
+        "tree.seeded",
+        "tree.seeds_rejected",
+        "tree.guard_overflow",
+        "tree.seed_pending",
+        "tree.seed_incomplete",
         "rules.pack.default.version",
         "alerts.failed",
     ] {

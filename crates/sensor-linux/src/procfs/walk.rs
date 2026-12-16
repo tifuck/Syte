@@ -21,6 +21,9 @@ use super::net::{self, NetEntry, SocketRecord};
 use super::parse::{self, DELETED_SUFFIX, Stat};
 use super::stdio::{self, FdLink};
 
+mod seed;
+pub use seed::{SeedLimit, SeedRecord, SeedSnapshot, walk_seed};
+
 /// What one walk over `/proc` found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -108,8 +111,8 @@ pub struct Counters {
     /// Processes skipped for another I/O error on `stat`, and directory
     /// entries that could not be read.
     pub failed: u64,
-    /// Processes not read because the snapshot already held
-    /// [`PROCESSES_MAX`] records.
+    /// Processes skipped at the snapshot limit. The seed walk stops at
+    /// the first such process rather than counting the remaining entries.
     pub processes_cut: u64,
     /// Other files of read processes (`exe`, `cwd`, `status`, `cgroup`,
     /// `maps`, `fd`, ...) that were not readable. Expected for other users'
@@ -190,18 +193,9 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
     let mut counters = Counters::default();
     let mut found = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else {
-            counters.failed += 1;
+        let Some((entry, pid)) = process_entry(entry, &mut counters) else {
             continue;
         };
-        let Ok(pid) = parse::parse_u32(entry.file_name().as_bytes()) else {
-            continue;
-        };
-        counters.seen += 1;
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            counters.malformed += 1;
-            continue;
-        }
         if found.len() >= PROCESSES_MAX {
             counters.processes_cut += 1;
             continue;
@@ -210,17 +204,12 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
             dir: entry.path(),
             counters: &mut counters,
         };
-        match reader.process(pid, cgroup_root.as_deref(), between) {
-            Ok(read) if read.record.mappings_truncated => {
-                counters.mappings_cut += 1;
+        match reader.process(pid, cgroup_root.as_deref(), between, Scope::Full) {
+            Ok(read) => {
+                counters.mappings_cut += u64::from(read.record.mappings_truncated);
                 found.push(read);
             }
-            Ok(read) => found.push(read),
-            Err(Skip::Exited) => counters.exited += 1,
-            Err(Skip::Reused) => counters.reused += 1,
-            Err(Skip::Denied) => counters.denied += 1,
-            Err(Skip::Malformed) => counters.malformed += 1,
-            Err(Skip::Failed) => counters.failed += 1,
+            Err(skip) => skip.count(&mut counters),
         }
     }
 
@@ -229,14 +218,10 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
         .map(|read| (read.record.key.pid(), read.record.key.start_ns()))
         .collect();
     for read in &mut found {
-        if let Some(ppid) = read.ppid {
-            match starts.get(&ppid) {
-                Some(&start) if start <= read.record.key.start_ns() => {
-                    read.record.snapshot.parent = Some(ProcessKey::new(ppid, start));
-                }
-                _ => counters.parents_unresolved += 1,
-            }
-        }
+        read.record.snapshot.parent =
+            parent_key(read.record.key, read.ppid, &mut counters, |pid| {
+                starts.get(&pid).copied()
+            });
     }
     found.sort_by_key(|read| read.record.key.pid());
 
@@ -275,6 +260,39 @@ pub(crate) fn walk_with(proc_root: &Path, between: &mut dyn FnMut(u32)) -> io::R
         sockets,
         counters,
     })
+}
+
+fn process_entry(
+    entry: io::Result<fs::DirEntry>,
+    counters: &mut Counters,
+) -> Option<(fs::DirEntry, u32)> {
+    let Ok(entry) = entry else {
+        counters.failed += 1;
+        return None;
+    };
+    let pid = parse::parse_u32(entry.file_name().as_bytes()).ok()?;
+    counters.seen += 1;
+    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        counters.malformed += 1;
+        return None;
+    }
+    Some((entry, pid))
+}
+
+fn parent_key(
+    child: ProcessKey,
+    ppid: Option<u32>,
+    counters: &mut Counters,
+    start: impl FnOnce(u32) -> Option<u64>,
+) -> Option<ProcessKey> {
+    let pid = ppid?;
+    match start(pid) {
+        Some(ns) if ns <= child.start_ns() => Some(ProcessKey::new(pid, ns)),
+        _ => {
+            counters.parents_unresolved += 1;
+            None
+        }
+    }
 }
 
 /// One process as read, before parents and sockets are joined.
@@ -425,6 +443,24 @@ enum Skip {
     Failed,
 }
 
+impl Skip {
+    fn count(self, counters: &mut Counters) {
+        match self {
+            Self::Exited => counters.exited += 1,
+            Self::Reused => counters.reused += 1,
+            Self::Denied => counters.denied += 1,
+            Self::Malformed => counters.malformed += 1,
+            Self::Failed => counters.failed += 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Full,
+    Seed,
+}
+
 /// How a read failed.
 enum Failure {
     /// The process or file is gone (`ENOENT`, `ESRCH`).
@@ -461,6 +497,7 @@ impl Reader<'_> {
         pid: u32,
         cgroup_root: Option<&Path>,
         between: &mut dyn FnMut(u32),
+        scope: Scope,
     ) -> Result<ReadProcess, Skip> {
         let stat = self.stat()?;
         if stat.pid != pid {
@@ -488,14 +525,17 @@ impl Reader<'_> {
         });
         let cwd = self.link("cwd");
         let cgroup_id = cgroup_root.and_then(|root| self.cgroup_id(root));
-        let maps = self.maps();
+        let maps = match scope {
+            Scope::Full => self.maps(),
+            Scope::Seed => maps::Maps::default(),
+        };
         let Fds {
             sockets,
             standard,
             complete,
-        } = self.fds();
+        } = self.fds(scope);
         let stdio_sockets = standard.each_ref().map(|found| match found {
-            Standard::Link(text) => net::parse_socket_link(text),
+            Standard::Link(text) if scope == Scope::Full => net::parse_socket_link(text),
             _ => None,
         });
         let stdio = (!stat.kernel_thread && !stat.exiting && stat.state != b'Z')
@@ -505,6 +545,9 @@ impl Reader<'_> {
             Skip::Exited | Skip::Malformed => Skip::Exited,
             other => other,
         })?;
+        if scope == Scope::Seed && again.pid != pid {
+            return Err(Skip::Malformed);
+        }
         if again.start_ticks != stat.start_ticks {
             return Err(Skip::Reused);
         }
@@ -554,7 +597,7 @@ impl Reader<'_> {
                 caps: status.and_then(|s| s.caps),
             },
             kernel_thread: stat.kernel_thread,
-            zombie: stat.state == b'Z',
+            zombie: stat.state == b'Z' || (scope == Scope::Seed && again.state == b'Z'),
             mappings: maps.mappings,
             mappings_truncated: maps.truncated,
         };
@@ -644,7 +687,7 @@ impl Reader<'_> {
     /// The open files in `fd`, looking at most at [`FDS_MAX`] entries: the
     /// distinct socket inodes (at most [`SOCKETS_MAX`]) and what was found
     /// for descriptors 0, 1 and 2. One pass, one `readlink` per entry.
-    fn fds(&mut self) -> Fds {
+    fn fds(&mut self, scope: Scope) -> Fds {
         let entries = match fs::read_dir(self.dir.join("fd")) {
             Ok(entries) => entries,
             Err(e) => {
@@ -665,6 +708,12 @@ impl Reader<'_> {
             standard: Default::default(),
             complete: true,
         };
+        if scope == Scope::Seed {
+            // The seed needs only standard streams. Do not enumerate fd or
+            // collect socket inodes for the network tables.
+            fds.standard = ["0", "1", "2"].map(|fd| self.fd_link(&self.dir.join("fd").join(fd)));
+            return fds;
+        }
         let mut seen = HashSet::new();
         for (count, entry) in entries.enumerate() {
             if count == FDS_MAX {
@@ -682,20 +731,12 @@ impl Reader<'_> {
                 b"2" => fds.standard.get_mut(2),
                 _ => None,
             };
-            // An fd closed since the listing is gone: not counted.
-            let target = match fs::read_link(entry.path()) {
-                Ok(target) => target.into_os_string().into_vec(),
-                Err(e) => {
-                    self.note(&e);
-                    if let Some(found) = standard {
-                        *found = match failure(&e) {
-                            Failure::Gone => Standard::Closed,
-                            Failure::Denied => Standard::Denied,
-                            Failure::Other => Standard::Failed,
-                        };
-                    }
-                    continue;
+            let link = self.fd_link(&entry.path());
+            let Standard::Link(target) = link else {
+                if let Some(found) = standard {
+                    *found = link;
                 }
+                continue;
             };
             if let Some(found) = standard {
                 *found = Standard::Link(target.clone());
@@ -714,6 +755,21 @@ impl Reader<'_> {
             fds.sockets.push(inode);
         }
         fds
+    }
+
+    // An fd closed since the listing is gone: not counted.
+    fn fd_link(&mut self, path: &Path) -> Standard {
+        match fs::read_link(path) {
+            Ok(target) => Standard::Link(target.into_os_string().into_vec()),
+            Err(e) => {
+                self.note(&e);
+                match failure(&e) {
+                    Failure::Gone => Standard::Closed,
+                    Failure::Denied => Standard::Denied,
+                    Failure::Other => Standard::Failed,
+                }
+            }
+        }
     }
 
     /// The kinds of descriptors 0, 1 and 2 (all three, or why not), given

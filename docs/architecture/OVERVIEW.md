@@ -20,16 +20,20 @@ Status: design draft (P0). Update this file when the implementation diverges.
 
 ## Data flow on one host
 
+Target design. The live process path currently updates the tree and tap,
+not the rule evaluator or response stages.
+
 ```text
  kernel                                  agent daemon (root)
 +-----------------------------+         +-----------------------------------------------+
 | eBPF programs               |  ring   | sensors: decode, enrich                       |
-|  tracepoints, kprobes/fentry| buffer  |  (process tree, users, provenance, containers,|
+|  tracepoints, kprobes/fentry| buffer  |  (users, provenance, containers,              |
 |  cgroup_skb, LSM (optional) +-------->|   DNS cache, clean-file verdict cache)        |
 | fanotify (file + exec perm) +-------->|                    |                          |
 | netlink, procfs, journald   +-------->|                    v  bounded queue           |
-| udev (USB), efivars (boot)  +-------->| engine: indexed rules, first-seen, IOC,       |
-+-----------------------------+         |         YARA-X, FIM, process-tree risk score  |
+| udev (USB), efivars (boot)  +-------->| consumer: stamp, update process tree, tap     |
++-----------------------------+         | engine: indexed rules, first-seen, IOC,       |
+                                        |         YARA-X, FIM, process-tree risk score  |
                                         |                    |  alerts                  |
                                         |                    v                          |
                                         | response: mode + guards -> kill, suspend,     |
@@ -62,18 +66,21 @@ Status: design draft (P0). Update this file when the implementation diverges.
   the queue is empty; one `signals` thread, blocked reading signal-hook's
   pipe; the `control` thread (P1.4.4), blocked in `poll`; the `alerts`
   thread (P1.6.2), blocked on its request channel; the main thread,
-  blocked on a channel until a shutdown or reload request. No thread
-  polls or sleeps in a loop, so an idle agent uses no CPU. The consumer
-  waits with a timeout only while a health flag is held back by its rate
-  gate (at most 1 s, section "Local storage").
+  blocked on a channel until a shutdown or reload request. A one-shot
+  `process-seed` worker waits for exec attachment before reading `/proc`.
+  The consumer does not poll for it. While exits need reclamation the
+  consumer wakes after at most 1 s of idle time to expire records on
+  `CLOCK_BOOTTIME`. An earlier health gate wins (section "Local storage").
+  With no pending work or deadline the consumer waits indefinitely.
 - Signals: SIGTERM and SIGINT shut down; SIGHUP reloads the
   configuration (P1.4.6): the `signals` thread only forwards the request,
   the main thread performs the reload (section "Configuration") and goes
-  back to waiting. Shutdown stops the sensors, closes the queue and lets the
-  consumer drain it and raise the health flags still set, then removes
-  the control socket, sends subscribers `end` (`shutdown`) and closes
-  every connection, then stores the alert writes still queued and closes
-  the store, all within `SHUTDOWN_DEADLINE` (5 s), of which the
+  back to waiting. Shutdown cancels seeding, stops the sensors, closes the
+  queue and lets the consumer drain it and flush outstanding health flags.
+  The pipeline joins the seed worker last, with no extra time for blocked
+  I/O. The daemon then removes the control socket, sends subscribers `end`
+  (`shutdown`) and closes every connection. It drains pending alert writes
+  and closes the store, all within `SHUTDOWN_DEADLINE` (5 s), of which the
   `alerts` thread keeps the last 1 s (`SHUTDOWN_RESERVE`); a thread still
   running then is logged and the process exits anyway with code 1 (a hung
   agent protects nothing; systemd restarts it). Exit codes: 0 clean, 1
@@ -128,12 +135,36 @@ within-sensor lifecycle order. A delayed fork can still prove an earlier
 creator identity without exposing a later exec. An exit predating the
 latest exec is stale: the tree does not reconstruct reordered lifecycles.
 
-**Process tree** (`engine::process_tree`, P1.3.6; daemon wiring is P1.3.4).
-Feed stamped events in queue order before evaluation, interleaving startup
-seeds (key, snapshot and exec). Live observations take precedence even
-after expiry, eviction or refusal. A separate guard holds at most
-`max_processes` live keys outside the record byte budget. Finishing the
-walk or overflowing the guard releases it and closes seeding.
+**Process tree** (`engine::process_tree`, P1.3.6; `stage::lineage`, P1.3.4).
+The daemon's consumer owns one tree. It observes each stamped event in
+queue order, shows the event to `events.tail`, then passes the event and
+a borrow of the updated tree to `AlertPath` or, without a store, to
+`CountingConsumer`. Neither runs live rule evaluation yet (P1.6.4).
+
+**Startup handoff.** The daemon arms seeding before intake only when
+both namespace checks pass and it registers the embedded process
+sensor. Its exec attachment callback releases the
+[bounded walk](LINUX-SENSORS.md#startup-lineage-p134). There is no
+separate timeout for attachment or collection.
+The worker moves one vector of process images through a single slot and
+latches a queue wake, even before the consumer's first wait. Seeds never
+enter the event queue, take ids or reach the tap. After each event or
+idle wake the consumer tries up to 16 seeds, then checks health. It
+retries immediately only while records remain; queued events go first.
+
+The consumer reads `CLOCK_BOOTTIME` once when taking the completed walk.
+All batches share this upper bound on read time. Seed images and their
+parent links are absent for earlier queued events. A live fork can still
+prove identity, and earlier live execs and exits take precedence.
+
+The tree guards both fork keys before checking either for staleness.
+Its single guard remembers up to 16384 live keys outside the byte budget,
+blocking late seeds even after expiry, eviction or refusal. Overflow
+cancels seeding to prevent stale records from returning. Sensor return
+(even before attachment), worker failure or shutdown also cancels pending
+work. Cancellation discards the
+remaining batches, not previously applied records. Completion or
+cancellation releases the guard and closes seeding for this run.
 
 `get(key)` returns the latest lifetime. Rule field reads instead look up
 the actor and target at `ts_mono_ns` in an ordered index of retained
@@ -151,12 +182,14 @@ before cycles or missing records; unknown fields are absent.
 Keep exits through the maximum legal rule window (one hour inclusive),
 even across reloads. Event and idle expiry use the greatest monotonic
 time supplied, reclaiming up to 64 exits per pass. Expired records are
-invisible even with a backlog. The caller bounds live and exited records
-by count and estimated bytes (records, heap and indexes, not allocator
-or collection overhead). Seeds never evict. Live updates evict earliest
-exits first, then oldest live records. An oversized update drops the old
-image rather than leaving stale facts. Count evictions, refusals, expiry,
-seed rejections and guard overflow separately.
+invisible even with a backlog. The daemon allows 16384 live and exited
+records combined and 16 MiB estimated for records, heap and indexes.
+This excludes allocator and collection overhead, the startup walk and
+the guard; it is not an RSS cap. Seeds never evict. Live updates evict
+earliest exits first, then oldest live records. An oversized update drops
+the old image rather than leaving stale facts. Count evictions, refusals,
+expiry, seed rejections and guard overflow separately (see the
+[agent counters](../../crates/agent/README.md#process-lineage-p134)).
 
 When present, the `proc` snapshot carries only part of that state:
 parent key, process name, exe path and file id, uids and gids,

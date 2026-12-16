@@ -191,6 +191,20 @@ impl Sensor for MockSensor {
     }
 }
 
+/// A proc root spanning three seed batches. Each pid starts at tick 1;
+/// pid 1 is a zombie. Only stat is mandatory.
+pub fn seed_fixture() -> TempDir {
+    let tmp = TempDir::new("seed");
+    for pid in 1..=40 {
+        let dir = tmp.path().join(pid.to_string());
+        let state = if pid == 1 { 'Z' } else { 'S' };
+        std::fs::create_dir(&dir).unwrap();
+        let stat = format!("{pid} (unit) {state} {}1\n", "0 ".repeat(18));
+        std::fs::write(dir.join("stat"), stat).unwrap();
+    }
+    tmp
+}
+
 /// A fresh directory under the system temp dir, removed on drop.
 pub struct TempDir(PathBuf);
 

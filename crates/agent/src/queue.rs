@@ -169,7 +169,7 @@ struct Inner {
     class_bytes: [usize; CLASSES],
     next_seq: u64,
     closed: bool,
-    /// A health flag was raised since the consumer last looked.
+    /// A health flag or startup work arrived since the consumer last looked.
     woken: bool,
 }
 
@@ -279,7 +279,7 @@ pub struct Queue {
 pub enum Taken {
     /// The oldest event and the index of the sensor that sent it.
     Event(usize, SensorEvent),
-    /// A health flag was raised ([`Queue::raise_health`]).
+    /// Health or startup work is pending, or a deadline passed.
     Wake,
 }
 
@@ -444,7 +444,7 @@ impl Queue {
     }
 
     /// [`pop`](Queue::pop) that also returns [`Taken::Wake`] once after
-    /// a health flag was raised, when no event is queued, and when
+    /// health or startup work arrived, when no event is queued, and when
     /// `until` passes with nothing queued: the consumer stage's loop, so
     /// flags raised while it waits are handled at once and gated ones when
     /// their gate opens.
@@ -502,9 +502,14 @@ impl Queue {
     /// wake-up is not lost. Never waits beyond the short queue lock.
     pub fn raise_health(&self, alert: AgentAlert) {
         if self.signals.raise(alert) {
-            self.lock().woken = true;
-            self.ready.notify_one();
+            self.wake();
         }
+    }
+
+    /// Latch work even if the consumer has not entered its first wait yet.
+    pub(crate) fn wake(&self) {
+        self.lock().woken = true;
+        self.ready.notify_one();
     }
 
     /// The health flags, for the consumer.

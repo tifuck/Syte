@@ -3,8 +3,8 @@
 //!
 //! The daemon runs [`startup`] once, before it registers the process
 //! sensor. The sensor starts only when both namespaces are initial
-//! (`sensors` module docs). The startup `/proc` snapshot is not wired in
-//! yet (P1.3.4). `status` reports each result separately through
+//! (`sensors` module docs). The startup `/proc` seed walk also requires
+//! confirmed exec attachment (P1.3.4). `status` reports each result through
 //! [`PID_NS_CAPABILITY`] and [`TIME_NS_CAPABILITY`].
 //!
 //! # Why
