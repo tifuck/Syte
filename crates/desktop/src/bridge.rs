@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::limits::{ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS};
 use antimalware_common::{
-    BootId, Cursor, Decoded, EventKey, HostId, MonoTime, ProcessKey, ProcessRef, Response,
-    ResponseLine, SCHEMA_VERSION, SkipReason, Status, Text, UserId, WallTime,
+    BootId, Cursor, Decoded, EventId, EventKey, HostId, MonoTime, ProcessInfo, ProcessRef,
+    Response, ResponseLine, SCHEMA_VERSION, SkipReason, Status, WallTime,
 };
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::{Deserialize, Serialize};
@@ -50,10 +50,6 @@ enum Operation {
     Show { id: String },
 }
 
-fn decimal(s: &str) -> bool {
-    s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
-}
-
 impl Operation {
     fn argv(&self) -> Result<Vec<String>> {
         let mut args = match self {
@@ -81,7 +77,12 @@ impl Operation {
             }
             Self::Show { id } => {
                 let (boot, event) = id.split_once('/').ok_or(INVALID)?;
-                if boot.parse::<BootId>().is_err() || !decimal(event) {
+                // The page indexes records by the exact key printed by ctl.
+                let key = EventKey {
+                    boot_id: boot.parse().map_err(|_| INVALID)?,
+                    event_id: EventId::new(event.parse().map_err(|_| INVALID)?),
+                };
+                if key.to_string() != *id {
                     return Err(INVALID);
                 }
                 vec!["alerts".into(), "show".into(), id.clone()]
@@ -113,6 +114,8 @@ impl Operation {
                 Self::Status {} if rows.is_empty() => {
                     let status: Status = serde_json::from_str(line).map_err(|_| PROTOCOL)?;
                     if status.schema_version != SCHEMA_VERSION
+                        || row["boot_id"] != status.boot_id.to_string()
+                        || row["host_id"] != status.host_id.to_string()
                         || ["sensors", "pipeline", "capabilities"]
                             .iter()
                             .any(|key| row.get(*key).is_none())
@@ -124,13 +127,13 @@ impl Operation {
                 Self::List { limit, unacked, .. }
                     if rows.len() < limit.unwrap_or(PAGE_MAX_ITEMS) as usize =>
                 {
-                    let item = alert(line)?;
+                    let item = alert(line, &row)?;
                     if *unacked && item.state.is_some_and(|s| s.acknowledged.is_some()) {
                         return Err(PROTOCOL);
                     }
                 }
                 Self::Show { id } if rows.is_empty() => {
-                    let item = alert(line)?;
+                    let item = alert(line, &row)?;
                     if item.alert.key().to_string() != *id {
                         return Err(PROTOCOL);
                     }
@@ -156,7 +159,7 @@ impl Operation {
 // ctl flattens the list truncation flag into the document. Validate the
 // observed lifetime and nullable image facts, not just the enclosing array.
 fn processes(row: &Value) -> bool {
-    BootId::deserialize(&row["boot_id"]).is_ok()
+    BootId::deserialize(&row["boot_id"]).is_ok_and(|boot| row["boot_id"] == boot.to_string())
         && ["incomplete", "seeding", "truncated"]
             .iter()
             .all(|key| row[*key].is_boolean())
@@ -164,26 +167,29 @@ fn processes(row: &Value) -> bool {
             list.len() <= 512
                 && list.iter().all(|p| {
                     p["key"].is_object()
-                        && ProcessKey::deserialize(&p["key"]).is_ok()
-                        && MonoTime::deserialize(&p["observed_ns"]).is_ok()
-                        && (p["parent"].is_null()
-                            || (p["parent"].is_object()
-                                && ProcessKey::deserialize(&p["parent"]).is_ok()))
-                        && Option::<Text<32>>::deserialize(&p["name"]).is_ok()
-                        && Option::<Text<192>>::deserialize(&p["exe"]).is_ok()
-                        && Option::<UserId>::deserialize(&p["uid"]).is_ok()
-                        && Option::<Text<32>>::deserialize(&p["tty"]).is_ok()
-                        && Option::<bool>::deserialize(&p["has_tty"]).is_ok()
+                        && (p["parent"].is_null() || p["parent"].is_object())
+                        && ProcessInfo::deserialize(p).is_ok()
                 })
         })
 }
 
-fn alert(line: &str) -> Result<Box<antimalware_common::AlertItem>> {
+fn canonical(body: &Value, key: EventKey, host: HostId) -> bool {
+    body["boot_id"] == key.boot_id.to_string()
+        && body["host_id"] == host.to_string()
+        && body["event_id"] == key.event_id.to_string()
+}
+
+fn alert(line: &str, row: &Value) -> Result<Box<antimalware_common::AlertItem>> {
+    let body = &row["body"]["alert"];
     match ResponseLine::decode(line.as_bytes()).map_err(|_| PROTOCOL)? {
         Decoded::Message(ResponseLine {
             id: Some(_),
             response: Response::Alert(item),
-        }) if item.alert.alert().is_some() => Ok(item),
+        }) if item.alert.alert().is_some()
+            && canonical(body, item.alert.key(), item.alert.host_id) =>
+        {
+            Ok(item)
+        }
         _ => Err(PROTOCOL),
     }
 }
@@ -194,7 +200,7 @@ fn event_key(line: &str, row: &Value) -> Result<EventKey> {
         Decoded::Message(ResponseLine {
             id: Some(_),
             response: Response::Event(event),
-        }) => Ok(event.key()),
+        }) if canonical(body, event.key(), event.host_id) => Ok(event.key()),
         // Like ctl, preserve future event kinds. Only their envelope is known.
         Decoded::Skipped(skipped)
             if skipped.id.is_some()
@@ -202,13 +208,14 @@ fn event_key(line: &str, row: &Value) -> Result<EventKey> {
                 && row["type"] == "event"
                 && body["kind"].as_str().is_some_and(|s| !s.is_empty())
                 && body["payload"].is_object()
-                && HostId::deserialize(&body["host_id"]).is_ok()
                 && MonoTime::deserialize(&body["ts_mono_ns"]).is_ok()
                 && WallTime::deserialize(&body["ts_wall"]).is_ok()
                 && body.get("proc").is_some()
                 && Option::<ProcessRef>::deserialize(&body["proc"]).is_ok() =>
         {
-            EventKey::deserialize(body).map_err(|_| PROTOCOL)
+            let key = EventKey::deserialize(body).map_err(|_| PROTOCOL)?;
+            let host = HostId::deserialize(&body["host_id"]).map_err(|_| PROTOCOL)?;
+            canonical(body, key, host).then_some(key).ok_or(PROTOCOL)
         }
         _ => Err(PROTOCOL),
     }
@@ -344,7 +351,11 @@ fn reply(bytes: &[u8], deadline: Instant, closed: &AtomicBool) -> Option<Deliver
     if encoded.len() > MAX_OUTPUT || Instant::now() >= deadline {
         response.ok = false;
         response.data.clear();
-        response.error = Some(if encoded.len() > MAX_OUTPUT { TOO_LARGE } else { TIMEOUT });
+        response.error = Some(if encoded.len() > MAX_OUTPUT {
+            TOO_LARGE
+        } else {
+            TIMEOUT
+        });
         encoded = serde_json::to_string(&response).ok()?;
     }
     let expires = Instant::now().min(deadline) + DELIVERY;

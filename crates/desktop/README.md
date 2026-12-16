@@ -44,7 +44,8 @@ an empty environment and the system default socket:
 - `alerts.list`, `{since?, limit?, unacked?}`: zero or more alert envelopes.
   `since` is an opaque returned cursor (pass it unchanged); `limit` is
   an integer from 1 to 1000; `unacked` is boolean. Omit unused fields.
-- `alerts.show`, `{id}`: a string `boot-uuid/decimal-event-id`; the alert
+- `alerts.show`, `{id}`: a canonical `boot-uuid/decimal-event-id` string
+  (lowercase hyphenated UUID, unsigned decimal without padding); the alert
   envelope followed by up to 32 cited event envelopes.
 
 `window.agentReply({id, ok, data, error})` receives an object. `data` is the

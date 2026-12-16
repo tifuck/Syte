@@ -50,7 +50,10 @@ fn status_requires_one_cli_document_with_real_counter_types() {
     });
     assert_eq!(one(&op, &status).unwrap(), [status.clone()]);
     assert_eq!(decode(&op, b""), Err(PROTOCOL));
-    assert_eq!(decode(&op, format!("{status}\n{status}").as_bytes()), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{status}\n{status}").as_bytes()),
+        Err(PROTOCOL)
+    );
     for key in ["boot_id", "sensors", "pipeline", "capabilities"] {
         let mut missing = status.clone();
         missing.as_object_mut().unwrap().remove(key);
@@ -90,12 +93,25 @@ fn processes_validate_nullable_facts_keys_observation_and_coverage() {
 
 #[test]
 fn list_validates_the_whole_alert_and_respects_requested_rows() {
-    let op = Operation::List { since: None, limit: Some(1), unacked: false };
+    let op = Operation::List {
+        since: None,
+        limit: Some(1),
+        unacked: false,
+    };
     let good = item();
     assert!(decode(&op, b"").unwrap().is_empty());
-    assert_eq!(one(&op, &good).unwrap(), [good.clone()]);
-    assert_eq!(decode(&op, format!("{good}\n{good}").as_bytes()), Err(PROTOCOL));
-    for field in ["/id", "/v", "/body/cursor", "/body/alert/payload/count", "/body/alert/kind"] {
+    assert_eq!(one(&op, &good).unwrap(), std::slice::from_ref(&good));
+    assert_eq!(
+        decode(&op, format!("{good}\n{good}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    for field in [
+        "/id",
+        "/v",
+        "/body/cursor",
+        "/body/alert/payload/count",
+        "/body/alert/kind",
+    ] {
         let mut bad = good.clone();
         *bad.pointer_mut(field).unwrap() = Value::Null;
         assert_eq!(one(&op, &bad), Err(PROTOCOL));
@@ -107,12 +123,22 @@ fn list_validates_the_whole_alert_and_respects_requested_rows() {
 
 #[test]
 fn show_accepts_missing_evidence_and_future_kinds_but_not_unrelated_or_invalid_events() {
-    let op = Operation::Show { id: format!("{BOOT}/7") };
+    let op = Operation::Show {
+        id: format!("{BOOT}/7"),
+    };
     let alert = item();
     let show = |e: &Value| decode(&op, format!("{alert}\n{e}\n").as_bytes());
     assert!(one(&op, &alert).is_ok());
     assert!(one(&op, &event()).is_err());
-    assert!(one(&Operation::Show { id: format!("{BOOT}/8") }, &alert).is_err());
+    assert!(
+        one(
+            &Operation::Show {
+                id: format!("{BOOT}/8")
+            },
+            &alert
+        )
+        .is_err()
+    );
     assert_eq!(show(&event()).unwrap(), [alert.clone(), event()]);
     let mut e = event();
     e["body"]["payload"] = json!({});
@@ -124,6 +150,29 @@ fn show_accepts_missing_evidence_and_future_kinds_but_not_unrelated_or_invalid_e
     e["body"]["event_id"] = json!("6");
     e["body"]["ts_wall"] = Value::Null;
     assert_eq!(show(&e), Err(PROTOCOL));
+}
+
+#[test]
+fn only_canonical_alert_ids_round_trip_through_ctl() {
+    let show = |id| Operation::Show { id }.argv();
+    let id = format!("{BOOT}/{}", u64::MAX);
+    assert_eq!(show(id.clone()).unwrap(), ["alerts", "show", &id, "--json"]);
+    for bad in [
+        format!("{}/7", BOOT.to_uppercase()),
+        format!("{}/7", BOOT.replace('-', "")),
+        format!("{BOOT}/+7"),
+        format!("{BOOT}/07"),
+        format!("{BOOT}/7/8"),
+        format!("{BOOT}/18446744073709551616"),
+    ] {
+        assert_eq!(show(bad), Err(INVALID));
+    }
+    let op = Operation::Show {
+        id: format!("{BOOT}/7"),
+    };
+    let mut alert = item();
+    alert["body"]["alert"]["boot_id"] = json!(BOOT.to_uppercase());
+    assert_eq!(one(&op, &alert), Err(PROTOCOL));
 }
 
 #[test]
@@ -145,7 +194,11 @@ fn request_bytes_queue_and_shutdown_are_bounded() {
     let (requests, input) = sync_channel(1);
     let (_, replies) = sync_channel(1);
     let closed = Arc::new(AtomicBool::new(false));
-    let bridge = Bridge { requests, replies, closed: Arc::clone(&closed) };
+    let bridge = Bridge {
+        requests,
+        replies,
+        closed: Arc::clone(&closed),
+    };
     bridge.submit(b"{}\0{}");
     bridge.submit(&[b'x'; MAX_REQUEST + 1]);
     assert!(input.try_recv().is_err());
@@ -165,7 +218,10 @@ fn malformed_or_oversized_output_never_returns_partial_data() {
     assert_eq!(decode(&op, &vec![b' '; LINE_MAX_BYTES + 1]), Err(TOO_LARGE));
     assert_eq!(decode(&op, &vec![b'\n'; MAX_OUTPUT + 1]), Err(TOO_LARGE));
     assert_eq!(check_exit(ExitStatus::from_raw(5 << 8)), Err(PROTOCOL));
-    assert_eq!(check_exit(ExitStatus::from_raw(3 << 8)), Err("Agent is not running"));
+    assert_eq!(
+        check_exit(ExitStatus::from_raw(3 << 8)),
+        Err("Agent is not running")
+    );
 }
 
 #[test]
@@ -183,10 +239,19 @@ fn expired_and_closed_requests_do_not_run_ctl() {
 
 #[test]
 fn chunks_are_bounded_utf8_and_round_trip_exactly() {
-    let text = format!("{}é{}", "a".repeat(CHUNK_BYTES - 1), "b".repeat(CHUNK_BYTES));
+    let text = format!(
+        "{}é{}",
+        "a".repeat(CHUNK_BYTES - 1),
+        "b".repeat(CHUNK_BYTES)
+    );
     let mut parts = Delivery::new(&text, Instant::now()).unwrap().parts;
     assert_eq!(parts.len(), 3);
-    assert!(parts.as_slice().iter().all(|p| p.as_bytes().len() <= CHUNK_BYTES));
+    assert!(
+        parts
+            .as_slice()
+            .iter()
+            .all(|p| p.as_bytes().len() <= CHUNK_BYTES)
+    );
     let joined: String = parts.by_ref().map(|p| p.into_string().unwrap()).collect();
     assert_eq!(joined, text);
 }

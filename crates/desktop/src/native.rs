@@ -305,7 +305,9 @@ extern "C" fn deliver(view: Ptr) -> c_int {
     if Instant::now() >= expires {
         return 1;
     }
-    let Some(json) = message.parts.next() else { return 1 };
+    let Some(json) = message.parts.next() else {
+        return 1;
+    };
     let last = message.parts.as_slice().is_empty();
     // SAFETY: the timer runs under our strong view reference. The fixed
     // format consumes one UTF-8 C string and two guint32 flags. WebKit
@@ -334,7 +336,8 @@ extern "C" fn deliver(view: Ptr) -> c_int {
             view,
             c"if(first) window.agentParts = []; window.agentParts.push(payload); \
               if(last) { const parts = window.agentParts; delete window.agentParts; \
-              window.agentReply(JSON.parse(parts.join(''))); } return true;".as_ptr(),
+              window.agentReply(JSON.parse(parts.join(''))); } return true;"
+                .as_ptr(),
             -1,
             args,
             null(),
