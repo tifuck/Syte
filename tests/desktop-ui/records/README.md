@@ -16,8 +16,10 @@ Keep the **Fixture** label visible. Do not include these providers in a product
 build. The proposed `Desktop.actions({before?})` and `Desktop.allowlist({before?})`
 return one page `{boot_id, next_before, actions}` or `{boot_id, next_before, entries}`.
 At most 64 records in descending key order. `before` is exclusive. `next_before`
-is the last key as a decimal string, or `null` at the end. Keys are positive;
-times are decimal Unix nanoseconds. Compare the page boot with status, not with
+is the last key as a decimal string, or `null` at the end. Record keys, allowlist
+references and cursors are positive signed 64-bit values. A page ending in `1`
+cannot have a continuation. Event IDs and Unix nanosecond timestamps use the
+full unsigned 64-bit range. Compare the page boot with status, not with
 historical alert IDs. Optional `truncated` or `incomplete` flags signal partial reads.
 
 - Actions: `seq`, `at`, `action` (store name), `actor_kind`, `outcome`, `dry_run`
@@ -49,6 +51,22 @@ list and refresh. No view offers mutations or treats actions as vault contents.
   refusal. `records-drop`: Older denies access; no stale detail. `records-retry`:
   first read times out, Refresh snapshot recovers. `records-slow`: change routes
   while pending; late results must not replace the new view.
+- `records-clock`: start on Allowlist and choose Older. Each older-page read
+  advances the fixture clock by 61 seconds without waiting. Entry 13 is expired;
+  open entry 12 (not yet expired). Refresh: the same older page and entry 12
+  stay selected, now expired with **Updated fixture reason**. Refresh again:
+  only entry 13 remains; no stale detail for 12. In a fresh document, repeat on
+  Response log and Quarantine with sequence 77. The same sequence stays selected.
+- `records-reboot`: choose Older and select a nonfirst row, then refresh. Status
+  and the records provider change boot together. Expect the newest page, first
+  matching record and reset filters, not a stale-snapshot error.
+- `records-bounds`: first page has key `9223372036854775807` and timestamp
+  `18446744073709551615`. Response log also has that maximum unsigned event ID.
+  Older uses the exact maximum key and returns key `1` without a continuation.
+  `records-zero` and `records-overflow`: reject keys and matching continuations
+  of `0` and `9223372036854775808`.
+  `records-reference`: reject the over-limit allowlist ID inside an action,
+  even on Quarantine. `records-last`: reject a continuation at key `1`.
 - `records-stale`: boot mismatch. `records-cursor`: invalid continuation.
   `records-invalid`: dry-run action with an impossible outcome. Check rejection
   rather than partial success, empty data or retained records.

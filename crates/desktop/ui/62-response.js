@@ -5,7 +5,7 @@ const RecordViews = (() => {
   const scopes = ['path', 'hash', 'lineage', 'user', 'rule'];
   const outcomes = ['ok', 'done', 'simulated', 'refused', 'failed'];
   const decimal = s => typeof s === 'string' && /^(0|[1-9]\d{0,19})$/.test(s) && BigInt(s) <= 18446744073709551615n;
-  const key = s => decimal(s) && s !== '0';
+  const key = s => decimal(s) && s !== '0' && BigInt(s) <= 9223372036854775807n;
   const wall = ns => new Date(Number(BigInt(ns) / 1000000n)).toISOString().slice(0, 23).replace('T', ' ') + ' UTC';
   const filters = { query: '', choice: '' };
 
@@ -47,7 +47,8 @@ const RecordViews = (() => {
     });
   }
 
-  function validate(data, before, spec, ctx) {
+  function validate(data, before, spec) {
+    const now = Date.now();
     const rows = data?.[spec.collection];
     if (!Array.isArray(rows) || rows.length > 64) return null;
     let last = before;
@@ -56,12 +57,12 @@ const RecordViews = (() => {
       const id = spec.collection === 'actions' ? row?.seq : row?.id;
       if (!key(id) || (last && BigInt(id) >= BigInt(last))) return null;
       last = id;
-      const record = spec.project(row, ctx.now);
+      const record = spec.project(row, now);
       if (!record) return null;
-      if (spec.name !== 'quarantine' || record.title === 'quarantine') records.push(record);
+      if (spec.name !== 'quarantine' || record.title === 'quarantine') records.push({ id, ...record });
     }
     // Cursor belongs to the entire source page, even when no quarantine rows matched.
-    if (data.next_before !== null && (!rows.length || data.next_before !== last)) return null;
+    if (data.next_before !== null && (!rows.length || data.next_before !== last || last === '1')) return null;
     return records;
   }
 
@@ -69,6 +70,12 @@ const RecordViews = (() => {
     const page = el('div', `records-page records-${spec.name}`);
     root.append(page);
     const { source } = spec;
+    const { host_id, boot_id } = ctx.status;
+    if (state.host !== host_id || state.boot !== boot_id) {
+      Object.assign(state, {
+        host: host_id, boot: boot_id, before: undefined, selected: undefined, open: false, query: '', choice: ''
+      });
+    }
     function failure(title, message) {
       const box = el('section', 'panel records-message');
       box.append(icon('info', 20), el('h2', '', `${source} unavailable`), el('strong', '', title), el('p', 'muted', message));
@@ -101,15 +108,17 @@ const RecordViews = (() => {
         return;
       }
       if (ctx.signal.aborted) return;
-      if (data?.boot_id && (data.boot_id !== ctx.status.boot_id || Date.now() - ctx.now >= 60000)) {
+      if (data?.boot_id && data.boot_id !== boot_id) {
         failure('Stale snapshot', 'Refresh before comparing records with the current agent.');
         return;
       }
-      const rows = data?.boot_id === ctx.status.boot_id && validate(data, before, spec, ctx);
+      const rows = data?.boot_id === boot_id && validate(data, before, spec);
       if (!rows) {
         failure('Invalid response', 'The page or its cursor did not match the expected format.');
         return;
       }
+      if (before !== state.before) state.selected = undefined;
+      state.before = before;
       const focus = document.activeElement === pending;
       render(rows, data, before);
       if (focus) page.querySelector('input').focus();
@@ -157,6 +166,7 @@ const RecordViews = (() => {
       let selected;
 
       function backToList() {
+        state.open = false;
         page.classList.remove('selected');
         selected.focus();
       }
@@ -164,7 +174,10 @@ const RecordViews = (() => {
         if (event.key === 'Escape' && selected) backToList();
       });
 
-      function inspect(record, item, open) {
+      function inspect(record, item, open, focus = open) {
+        state.selected = record?.id;
+        state.open = open;
+        page.classList.toggle('selected', open);
         selected?.removeAttribute('aria-current');
         if (selected) selected.tabIndex = -1;
         selected = item;
@@ -185,16 +198,12 @@ const RecordViews = (() => {
           panel.append(el('h3', '', 'Record details'), facts);
           if (record.alertId) panel.append(button('Open alert', () => go('alerts', record.alertId)));
           detail.append(tags, heading, panel, back);
-          if (open) {
-            page.classList.add('selected');
-            heading.focus();
-          }
+          if (focus) heading.focus();
         } else detail.append(el('h2', '', 'No record selected'));
         detail.append(el('p', 'muted', spec.note));
       }
 
-      function filter() {
-        page.classList.remove('selected');
+      function filter(event) {
         state.query = search.value;
         state.choice = select.value;
         const query = state.query.trim().toLowerCase();
@@ -212,7 +221,9 @@ const RecordViews = (() => {
         }
         count.textContent = !rows.length ? `No ${source.toLowerCase()} on this page.` : !matches.length ?
           'No matches on this page. Clear the search or filter.' : `${matches.length} of ${rows.length} on this page`;
-        inspect(matches[0], list.firstElementChild, false);
+        const previous = matches.findIndex(r => r.id === state.selected);
+        const index = Math.max(0, previous);
+        inspect(matches[index], list.children[index], !event && previous >= 0 && state.open, false);
       }
       search.addEventListener('input', filter);
       select.addEventListener('change', filter);
@@ -230,7 +241,7 @@ const RecordViews = (() => {
       filter();
       announce(`${source}. ${coverage}. ${count.textContent}`);
     }
-    return load();
+    return load(state.before);
   }
 
   function tag(record) {

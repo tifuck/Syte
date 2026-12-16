@@ -7,7 +7,17 @@
     window.Desktop = Object.freeze(shell);
     return;
   }
-  const boot_id = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
+  let boot_id = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
+  const otherBoot = '12345678-1234-1234-1234-123456789abc';
+  let reboot = false;
+  if (scenario === 'records-reboot') {
+    const { status } = window.Agent;
+    window.Agent = Object.freeze({ ...window.Agent, status: async () => {
+      const current = await status();
+      if (reboot) boot_id = otherBoot;
+      return { ...current, boot_id };
+    } });
+  }
   const at = minutes => String(BigInt(Date.now() - minutes * 60000) * 1000000n);
   const alert = { boot_id, event_id: '5' };
   const allowlist = { id: '24', scope: 'path' };
@@ -38,8 +48,29 @@
   }
   if (scenario === 'records-invalid') actions[0].outcome = 'done';
 
+  const maxKey = '9223372036854775807';
+  const overflow = '9223372036854775808';
+  const maxUnsigned = '18446744073709551615';
+  if (scenario === 'records-bounds') {
+    actions[0].at = entries[0].added = alert.event_id = maxUnsigned;
+    entries[0].expires = null;
+    allowlist.id = maxKey;
+  }
+  if (scenario === 'records-reference') allowlist.id = overflow;
+  let clock = Date.now();
+  if (scenario === 'records-clock') {
+    Date.now = () => clock;
+    entries[3].expires = at(-1);
+    entries[4].expires = at(-2);
+  }
+
   function provider(field, key, rows) {
     let reads = 0;
+    let olderReads = 0;
+    if (scenario === 'records-bounds') rows = [{ ...rows[0], [key]: maxKey }, { ...rows[2], [key]: '1' }];
+    if (scenario === 'records-overflow') rows[0][key] = overflow;
+    if (scenario === 'records-zero') rows[2][key] = '0';
+    if (scenario === 'records-last') rows[2][key] = '1';
     return async ({ before }) => {
       reads++;
       if (scenario === 'records-slow') await new Promise(resolve => setTimeout(resolve, 1500));
@@ -51,10 +82,18 @@
       }
       const start = before === undefined ? 0 : rows.findIndex(r => r[key] === before) + 1;
       if (before !== undefined && !start) throw new Error('Unexpected cursor');
-      const page = scenario === 'records-empty' ? [] : rows.slice(start, start + 3);
+      if (scenario === 'records-reboot' && before) reboot = true;
+      if (scenario === 'records-clock' && before) {
+        clock += 61000;
+        olderReads++;
+        if (field === 'entries' && olderReads === 2) entries[4].reason = 'Updated fixture reason';
+        if (field === 'entries' && olderReads === 3) entries.pop();
+      }
+      const size = scenario === 'records-bounds' || scenario === 'records-overflow' ? 1 : 3;
+      const page = scenario === 'records-empty' ? [] : rows.slice(start, start + size);
       const next = page.length && start + page.length < rows.length ? page.at(-1)[key] : null;
       return {
-        boot_id: scenario === 'records-stale' ? '12345678-1234-1234-1234-123456789abc' : boot_id,
+        boot_id: scenario === 'records-stale' ? otherBoot : boot_id,
         [field]: page, next_before: scenario === 'records-cursor' ? rows[0][key] : next,
         truncated: scenario === 'records-partial'
       };
