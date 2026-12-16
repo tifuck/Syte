@@ -1,5 +1,5 @@
 #!/bin/sh
-# Disposable VM test runner for the kernel matrix (P0.2.7, ADR-0019).
+# Disposable VM test runner for kernel and installer tests (ADR-0019).
 #
 # Usage: sh scripts/vm-test.sh [options] <entry> [<artifact>...] [-- <command> [<arg>...]]
 #        sh scripts/vm-test.sh --list
@@ -20,7 +20,7 @@
 #   --timeout SEC        command timeout (VM_TEST_TIMEOUT; default 600)
 #   --accel kvm|tcg|auto (VM_TEST_ACCEL; default auto: kvm if /dev/kvm is
 #                        readable and writable)
-#   --pin SHA            refuse the image unless its checksum is SHA
+#   --pin SHA            require SHA in addition to the table checks
 #   --check              run the in-VM checks of tests/README.md first
 #   --keep               keep the VM running; print how to connect and clean up
 #   --list               print the image table and exit
@@ -48,10 +48,11 @@ EX_TIMEOUT=92
 EX_RUNNER=93
 
 # Image table, the single source of truth. Fields:
-# name|image URL|checksum file URL|algorithm|signature|signature URL|key URL|key fingerprint
-# signature: detached (signature URL), clearsigned (in the checksum file) or
-# none (no vendor signature: HTTPS only; signature URL, key URL and
-# fingerprint are -). Sources: docs/research/2026-12-12-test-vm-images.md.
+# name|image URL|checksum file URL|algorithm|verification|signature URL|key URL|pin
+# detached and clearsigned pin the vendor key fingerprint; pinned requires
+# a repository digest as well as the live HTTPS checksum; none is HTTPS only.
+# Unused fields are -. See docs/research/2026-12-12-test-vm-images.md and
+# docs/research/2026-12-16-installer-vm-images.md.
 images() {
 	cat <<'EOF'
 rocky9|https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2|https://dl.rockylinux.org/pub/rocky/9/images/x86_64/CHECKSUM|sha256|detached|https://dl.rockylinux.org/pub/rocky/9/images/x86_64/CHECKSUM.asc|https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9|21CB256AE16FC54C6E652949702D426D350D275D
@@ -60,6 +61,8 @@ ubuntu2404|https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-a
 debian12|https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2|https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS|sha512|none|-|-|-
 debian13|https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2|https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS|sha512|none|-|-|-
 fedora|https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2|https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-45-1.4-x86_64-CHECKSUM|sha256|clearsigned|-|https://fedoraproject.org/fedora.gpg|4F50A6114CD5C6976A7F1179655A4B02F577861E
+arch|https://geo.mirror.pkgbuild.com/images/v20261215.640028/Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2|https://geo.mirror.pkgbuild.com/images/v20261215.640028/Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2.SHA256|sha256|detached|https://geo.mirror.pkgbuild.com/images/v20261215.640028/Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2.SHA256.sig|https://gitlab.archlinux.org/archlinux/arch-boxes/-/raw/master/README.md|1B9A16984A4E8CB448712D2AE0B78BF4326C6F8F
+centos9|https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-20261215.0.x86_64.qcow2|https://cloud.centos.org/centos/9-stream/x86_64/images/CentOS-Stream-GenericCloud-9-20261215.0.x86_64.qcow2.SHA256SUM|sha256|pinned|-|-|fd6b277f092cef6552f7163b8bcafa51e89e7b0524f029fea09f76e845afc7ca
 EOF
 }
 
@@ -167,9 +170,11 @@ verify_sig() {
 	return 1
 }
 
+# Bound retries together. Metadata defaults to 120 s and 4 MiB; disks
+# get a larger budget. Keep curl's size check even on HTTPS redirects.
 fetch() {
-	curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
-		--connect-timeout 30 -o "$2" "$1"
+	timeout -k 10 "${3:-120}" curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+		--connect-timeout 30 --max-filesize "${4:-4194304}" -o "$2" "$1"
 }
 
 # keyring URL FPR OUT: OUT is the vendor key file, dearmored, after checking
@@ -218,10 +223,16 @@ prepare_image() {
 	flock -w 3600 9 || die "$EX_IMAGE" "timed out waiting for $dir.lock"
 	sums=$run/${sums_url##*/}
 	fetch "$sums_url" "$sums" || die "$EX_IMAGE" "cannot fetch $sums_url"
-	if [ "$sig" = none ]; then
-		msg "$entry: no vendor signature; checksum file trusted over HTTPS only"
-		cp "$sums" "$run/sums.txt"
-	else
+	case $sig in
+	none | pinned)
+		if [ "$sig" = pinned ]; then
+			msg "$entry: no vendor signature; requiring the repository $algo pin"
+		else
+			msg "$entry: no vendor signature; checksum file trusted over HTTPS only"
+		fi
+		cp "$sums" "$run/sums.txt" ;;
+	detached | clearsigned)
+		fpr=$trust
 		kr=$cache/keys/$fpr.gpg
 		keyring "$key_url" "$fpr" "$kr" ||
 			die "$EX_IMAGE" "key $fpr not found in $key_url"
@@ -230,10 +241,14 @@ prepare_image() {
 		fi
 		verify_sig "$sig" "$sums" "$run/sums.sig" "$kr" "$fpr" "$run/sums.txt" ||
 			die "$EX_IMAGE" "bad signature on $sums_url (key $fpr)"
-		msg "$entry: checksum file signature good (key $fpr)"
-	fi
+		msg "$entry: checksum file signature good (key $fpr)" ;;
+	*) die "$EX_IMAGE" "unsupported verification mode '$sig'" ;;
+	esac
 	sha=$(sums_hash "$run/sums.txt" "$file" "$algo") ||
 		die "$EX_IMAGE" "no unique $algo checksum for $file in $sums_url"
+	if [ "$sig" = pinned ] && [ "$sha" != "$trust" ]; then
+		die "$EX_IMAGE" "$file: $algo $sha does not match repository pin $trust"
+	fi
 	if [ -n "$pin" ] && [ "$sha" != "$pin" ]; then
 		die "$EX_IMAGE" "checksum file lists $algo $sha for $file, pinned $pin"
 	fi
@@ -242,7 +257,7 @@ prepare_image() {
 		rm -rf "${dir:?}/$sha"
 		mkdir -p "$dir/$sha"
 		msg "$entry: downloading $img_url"
-		fetch "$img_url" "$base.part" || die "$EX_IMAGE" "cannot fetch $img_url"
+		fetch "$img_url" "$base.part" 1800 4294967296 || die "$EX_IMAGE" "cannot fetch $img_url"
 		got=$(file_hash "$algo" "$base.part")
 		if [ "$got" != "$sha" ]; then
 			rm -rf "${dir:?}/$sha"
@@ -428,7 +443,7 @@ main() {
 	entry=$1
 	shift
 	row=$(image_row "$entry") || usage "unknown entry '$entry' (see --list)"
-	IFS='|' read -r _ img_url sums_url algo sig sig_url key_url fpr <<EOF
+	IFS='|' read -r _ img_url sums_url algo sig sig_url key_url trust <<EOF
 $row
 EOF
 	check_uint --cpus "$cpus"

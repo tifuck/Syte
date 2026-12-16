@@ -80,11 +80,11 @@ expect "missing artifact" 2 "artifact not found" sh "$script" rocky9 "$tmp/none"
 expect "--list" 0 "fedora" sh "$script" --list
 expect "--help" 0 "Exit status" sh "$script" --help
 
-# 2. Image table: six entries, every field present and well formed.
+# 2. Image table: six kernel entries and two installer guests.
 lib images >"$tmp/table"
 bad=$(awk -F'|' '
 function vendor(u) {
-	return u ~ /^https:\/\/(dl\.rockylinux\.org|cloud-images\.ubuntu\.com|keyserver\.ubuntu\.com|cloud\.debian\.org|dl\.fedoraproject\.org|fedoraproject\.org)\//
+	return u ~ /^https:\/\/(dl\.rockylinux\.org|cloud-images\.ubuntu\.com|keyserver\.ubuntu\.com|cloud\.debian\.org|dl\.fedoraproject\.org|fedoraproject\.org|geo\.mirror\.pkgbuild\.com|gitlab\.archlinux\.org|cloud\.centos\.org)\//
 }
 {
 	e = ""
@@ -92,8 +92,16 @@ function vendor(u) {
 	if (seen[$1]++) e = e " duplicate"
 	if (!vendor($2) || !vendor($3)) e = e " url"
 	if ($4 != "sha256" && $4 != "sha512") e = e " algorithm"
+	if ($1 == "arch" && ($2 !~ /Arch-Linux-x86_64-cloudimg-[0-9.]+\.qcow2$/ ||
+	    $3 != $2 ".SHA256" || $5 != "detached" || $6 != $3 ".sig" ||
+	    $8 != "1B9A16984A4E8CB448712D2AE0B78BF4326C6F8F")) e = e " arch-signature"
+	if ($1 == "centos9" && ($2 !~ /CentOS-Stream-GenericCloud-9-[0-9.]+\.x86_64\.qcow2$/ ||
+	    $3 != $2 ".SHA256SUM" || $5 != "pinned")) e = e " centos-pin"
 	if ($5 == "none") {
-		if ($6 != "-" || $7 != "-" || $8 != "-") e = e " unsigned-fields"
+		if ($1 !~ /^debian(12|13)$/ || $6 != "-" || $7 != "-" || $8 != "-") e = e " unsigned-fields"
+	} else if ($5 == "pinned") {
+		if ($1 != "centos9" || $4 != "sha256" || $6 != "-" || $7 != "-" ||
+		    length($8) != 64 || $8 !~ /^[0-9a-f]+$/) e = e " digest-pin"
 	} else if ($5 == "detached" || $5 == "clearsigned") {
 		if ($5 == "detached" && !vendor($6)) e = e " signature-url"
 		if ($5 == "clearsigned" && $6 != "-") e = e " signature-url"
@@ -104,7 +112,7 @@ function vendor(u) {
 }' "$tmp/table")
 names=$(cut -d'|' -f1 "$tmp/table" | sort | tr '\n' ' ')
 if [ -z "$bad" ] &&
-	[ "$names" = "debian12 debian13 fedora rocky9 ubuntu2204 ubuntu2404 " ]; then
+	[ "$names" = "arch centos9 debian12 debian13 fedora rocky9 ubuntu2204 ubuntu2404 " ]; then
 	pass "image table complete, https vendor URLs"
 else
 	printf '%s\n' "$bad" "entries: $names" >"$tmp/out"
@@ -131,6 +139,25 @@ expect "checksum conflicting lines fail" 1 "" lib "sums_hash '$tmp/conflict' img
 printf 'tampered\n' >>"$tmp/img.qcow2"
 expect "tampered image does not match" 1 "" lib \
 	"[ \"\$(sums_hash '$tmp/gnu256' img.qcow2 sha256)\" = \"\$(file_hash sha256 '$tmp/img.qcow2')\" ]"
+
+# Exercise prepare_image with local files only, including cache hits.
+mkdir "$tmp/vendor" "$tmp/run"
+printf 'pretend image\n' >"$tmp/vendor/img.qcow2"
+# shellcheck disable=SC2016 # evaluated inside lib
+fixture='fetch() { cp "$1" "$2"; }
+cache=$tmp/image-cache run=$tmp/run pin=
+img_url=$tmp/vendor/img.qcow2 algo=sha256
+entry=centos9 sig=pinned trust=$h256 sums_url=$tmp/bsd256'
+expect "CentOS: matching repository pin" 0 "image img.qcow2 sha256 $h256 verified" lib \
+	"$fixture; prepare_image"
+expect "CentOS: missing sums even on cache hit" 90 "cannot fetch" lib \
+	"$fixture; sums_url=\$tmp/missing; prepare_image"
+changed=$(sha256sum <"$tmp/img.qcow2" | cut -d' ' -f1)
+printf 'SHA256 (img.qcow2) = %s\n' "$changed" >"$tmp/changed"
+expect "CentOS: --pin cannot override repository pin" 90 "does not match repository pin" lib \
+	"$fixture; sums_url=\$tmp/changed pin=$changed; prepare_image"
+expect "CentOS: --pin also enforced" 90 "pinned $changed" lib \
+	"$fixture; pin=$changed; prepare_image"
 
 # 4. Signatures with throwaway keys made now (never committed).
 if command -v gpg >/dev/null 2>&1 && command -v gpgv >/dev/null 2>&1; then
@@ -167,6 +194,16 @@ if command -v gpg >/dev/null 2>&1 && command -v gpgv >/dev/null 2>&1; then
 	expect "tampered clearsigned file fails" 1 "" lib \
 		"verify_sig clearsigned '$tmp/sums.clear.bad' - '$kr' $good '$tmp/o5'"
 	expect "no output left after a failure" 1 "" test -e "$tmp/o5"
+	# Like arch-boxes, publish the armored key inside a README.
+	{ printf '# Releases\n```\n'; cat "$tmp/good.asc"; printf '```\n'; } >"$tmp/README.md"
+	arch="$fixture; entry=arch sig=detached trust=$good key_url=\$tmp/README.md
+	sums_url=\$tmp/sums sig_url=\$tmp/sums.sig"
+	expect "Arch: signed sums and embedded key" 0 "image img.qcow2 sha256 $h256 verified" lib \
+		"$arch; prepare_image"
+	expect "Arch: cached disk still needs signature" 90 "cannot fetch" lib \
+		"$arch; sig_url=\$tmp/missing; prepare_image"
+	expect "Arch: altered sums rejected before cache reuse" 90 "bad signature" lib \
+		"$arch; sums_url=\$tmp/sums.bad; prepare_image"
 	# keyring() with fetch replaced by a local copy.
 	expect "keyring keeps a key with the pinned fingerprint" 0 "" lib \
 		"fetch() { cp \"\$1\" \"\$2\"; }; keyring '$tmp/good.asc' $good '$tmp/k1.gpg' && test -s '$tmp/k1.gpg'"
