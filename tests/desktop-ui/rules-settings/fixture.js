@@ -7,10 +7,28 @@ document.addEventListener('DOMContentLoaded', () => {
   const off = scenario === 'rules-off';
   const empty = scenario === 'rules-empty';
   const long = scenario === 'rules-long';
+  const focus = scenario === 'rules-focus';
+  const previous = '9007199254740992';
   const shared = {
     boot_id: scenario === 'rules-stale' ? restarted : boot,
     generation: '9007199254740993', configured_mode: off ? 'off' : 'protect'
   };
+  // Feed the synthetic counter through the shell's normal status validator.
+  if (scenario?.startsWith('rules-') && scenario !== 'rules-reload') {
+    const reply = window.agentReply;
+    let first = true;
+    window.agentReply = response => {
+      const status = response.data?.[0];
+      if (Array.isArray(status?.pipeline)) {
+        const wrapped = scenario === 'rules-generation-truncated';
+        const stale = first && (scenario === 'rules-generation' || wrapped);
+        status.pipeline.push({ name: 'config.reloads', value: stale ? previous : shared.generation });
+        if (wrapped) status.pipeline = { items: status.pipeline, truncated: true };
+        first = false;
+      }
+      reply(response);
+    };
+  }
   const attempts = new Set();
   async function read(name) {
     await new Promise(resolve => setTimeout(resolve, scenario === 'rules-slow' ? 1500 : 30));
@@ -36,7 +54,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const severity = ['low', 'medium', 'info', 'high', 'critical'][index % 5];
     return {
       id: `TEST-${index + 1}`,
-      title: long && !index ? { str: '<tag> 東京\n' + 'segment'.repeat(22), truncated: true } :
+      title: focus ? (index === 64 ? 'Earlier rule' : 'Same title') :
+        long && !index ? { str: '<tag> 東京\n' + 'segment'.repeat(22), truncated: true } :
         `${['Review local activity', 'Process observation', 'File change', 'Earlier policy'][index % 4]} ${index + 1}`,
       description: long ? { str: 'Bounded preview '.repeat(20), truncated: true } : 'Synthetic rule for the isolated desktop fixture.',
       source: index < 64 ? 'packaged' : 'local', techniques: index % 2 ? [] : ['T1059.004'], status,
@@ -47,6 +66,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function rules({ offset }) {
+    // Release the pending page without moving focus or racing a timer.
+    if (focus && offset) await new Promise(resolve => {
+      function release(event) {
+        if (event.key !== 'F8') return;
+        event.preventDefault();
+        document.removeEventListener('keydown', release);
+        resolve();
+      }
+      document.addEventListener('keydown', release);
+    });
     await read('rules');
     const total = empty ? 0 : 65;
     const page = {
@@ -55,7 +84,7 @@ document.addEventListener('DOMContentLoaded', () => {
       overrides: empty || off ? 0 : 1, offset, total, next_offset: total > offset + 64 ? offset + 64 : null,
       rules: Array.from({ length: Math.min(64, total - offset) }, (_, i) => rule(i + offset))
     };
-    if (offset && scenario === 'rules-reload') page.generation = '9007199254740992';
+    if (offset && ['rules-reload', 'rules-reload-reported'].includes(scenario)) page.generation = previous;
     if (offset && scenario === 'rules-restart') page.boot_id = restarted;
     if (scenario === 'rules-invalid') page.next_offset = offset;
     return page;

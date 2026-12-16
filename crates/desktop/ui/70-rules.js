@@ -1,6 +1,21 @@
 // Shared with 71-settings.js for this window only. Never part of an agent request.
 const rulePreferences = { order: 'Load order', pageSize: 8 };
 
+function checkRuleSnapshot(status, snapshot, first) {
+  const generation = snapshot?.generation;
+  if (!snapshot?.boot_id || typeof generation !== 'string' || !/^(0|[1-9]\d{0,19})$/.test(generation) ||
+      BigInt(generation) > 18446744073709551615n) {
+    throw new Error('The agent snapshot has a missing or invalid boot ID or generation.');
+  }
+  const counters = Desktop.items(status.pipeline);
+  if (snapshot.boot_id !== status.boot_id ||
+      counters.some(row => row.name === 'config.reloads' && row.value !== generation) ||
+      (first && (snapshot.boot_id !== first.boot_id || generation !== first.generation))) {
+    throw Object.assign(new Error('The agent restarted or reloaded. Refresh to read a consistent snapshot.'),
+      { title: 'Stale snapshot' });
+  }
+}
+
 (() => {
   'use strict';
   const { el, button, icon, text, items, register, refresh, announce } = window.Desktop;
@@ -114,10 +129,7 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
     }
     const page = await Desktop.rules({ offset });
     if (ctx.signal.aborted) return;
-    if (!page?.boot_id || !counter(page.generation)) throw new Error('The rule generation is missing or invalid.');
-    if (page.boot_id !== ctx.status.boot_id || (first && page.generation !== first.generation)) {
-      throw new Error('The agent restarted or reloaded its rules. Refresh to read the new generation.');
-    }
+    checkRuleSnapshot(ctx.status, page, first);
     const rows = items(page.rules);
     const end = offset + rows.length;
     // RULE_PAGE_SIZE and LOADED_RULES_MAX bound one read and the searchable window.
@@ -126,7 +138,8 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
         ![page.diagnostics, page.overrides, page.local_skipped].every(count) || typeof page.pack_refused !== 'boolean' ||
         !Array.isArray(page.rules) || rows.length > 64 || end > page.total ||
         (end < page.total ? !rows.length || page.next_offset !== end : page.next_offset !== null) ||
-        rows.some(r => !['audit', 'off'].includes(r?.effective_mode) || !severities.includes(r.severity) ||
+        rows.some(r => typeof r?.id !== 'string' || !r.id || !['audit', 'off'].includes(r.effective_mode) ||
+          !severities.includes(r.severity) ||
           !['off', 'audit', 'protect'].includes(r.policy_mode) || !severities.includes(r.base_severity) ||
           !['stable', 'experimental', 'disabled', 'deprecated'].includes(r.status) ||
           !['local', 'packaged', 'updated'].includes(r.source) ||
@@ -147,9 +160,11 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
     function failed(error) {
       const notice = el('section', 'panel rules-notice');
       notice.setAttribute('role', 'alert');
-      notice.append(el('h2', '', error.title || 'Rules unavailable'), el('p', 'muted', error.message),
-        button('Refresh and retry', refresh));
+      const retry = button('Refresh and retry', refresh);
+      const hadFocus = view.contains(document.activeElement);
+      notice.append(el('h2', '', error.title || 'Rules unavailable'), el('p', 'muted', error.message), retry);
       view.replaceChildren(notice);
+      if (hadFocus) retry.focus();
     }
 
     let first;
@@ -173,6 +188,7 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
     let next;
     let start = 0;
     let active;
+    let selected;
     const { pageSize, order } = rulePreferences;
     const columns = el('div', 'rules-columns');
     const browser = el('section', 'panel rules-browser');
@@ -213,7 +229,7 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
       if (order === 'Severity') loaded.sort((a, b) => severities.indexOf(a.severity) - severities.indexOf(b.severity));
       if (order === 'Title') loaded.sort((a, b) => text(a.title).localeCompare(text(b.title)));
       next = page.next_offset;
-      update(start);
+      update();
     }
 
     function changePage(offset) {
@@ -248,15 +264,22 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
       active = item;
       active.tabIndex = 0;
       active.setAttribute('aria-current', 'true');
-      inspect(detail, rule, () => active.focus());
+      // Appending a sorted page can move the row without changing its inspector.
+      if (selected !== rule) {
+        selected = rule;
+        inspect(detail, rule, () => active.focus());
+      }
     }
 
-    function update(offset = 0) {
-      start = offset;
+    function update(offset) {
+      const focused = document.activeElement;
+      const inList = list.contains(focused);
       const needle = filters.search.trim().toLowerCase();
       const matches = loaded.filter(r => (!filters.status || filters.status === r.status) &&
         (!filters.mode || filters.mode === r.effective_mode) && (!needle ||
           [r.title, r.id, r.source, ...items(r.techniques)].some(s => text(s).toLowerCase().includes(needle))));
+      const index = offset ?? Math.max(0, matches.findIndex(rule => rule.id === selected?.id));
+      start = index - index % pageSize;
       coverage.textContent = `${loaded.length} of ${first.total} loaded`;
       more.hidden = next === null;
       const end = Math.min(matches.length, start + pageSize);
@@ -267,6 +290,7 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
       list.replaceChildren();
       list.scrollTop = 0;
       if (!matches.length) {
+        active = selected = undefined;
         const reset = button('Clear filters', () => {
           filters.search = search.value = '';
           filters.status = filters.mode = '';
@@ -275,6 +299,7 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
           search.focus();
         });
         list.append(el('p', 'muted', next === null ? 'No rules match these filters.' : 'No matches yet. Load more rules or clear filters.'), reset);
+        if (inList) reset.focus();
         return;
       }
       for (const rule of matches.slice(start, end)) {
@@ -286,7 +311,8 @@ const rulePreferences = { order: 'Load order', pageSize: 8 };
         item.addEventListener('focus', () => choose(item, rule));
         list.append(item);
       }
-      choose(list.firstElementChild, matches[start]);
+      choose(list.children[index - start], matches[index]);
+      if (inList || (focused === forward && forward.disabled) || (focused === prev && prev.disabled)) active.focus();
     }
 
     search.addEventListener('keydown', event => {

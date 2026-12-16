@@ -101,13 +101,9 @@
       }
       const config = await Desktop.config();
       if (ctx.signal.aborted) return;
-      if (!config?.boot_id) throw new Error('The agent returned an invalid configuration. Check the client and agent versions.');
-      if (config.boot_id !== ctx.status.boot_id) {
-        throw new Error('The configuration does not match the latest agent status. Refresh to read both again.');
-      }
+      checkRuleSnapshot(ctx.status, config);
       const probes = config.capabilities;
-      if (typeof config.generation !== 'string' || !/^\d{1,20}$/.test(config.generation) ||
-          !['off', 'audit', 'protect'].includes(config.configured_mode) || !['off', 'audit'].includes(config.effective_mode) ||
+      if (!['off', 'audit', 'protect'].includes(config.configured_mode) || !['off', 'audit'].includes(config.effective_mode) ||
           typeof config.enforcement_supported !== 'boolean' || !['error', 'warn', 'info', 'debug', 'trace'].includes(config.log_level) ||
           ![config.queue_capacity, config.queue_bytes, config.client_buffer_bytes].every(n => Number.isSafeInteger(n) && n > 0) ||
           !(Array.isArray(probes) || Array.isArray(probes?.items)) || items(probes).length > 128 ||

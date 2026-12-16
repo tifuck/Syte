@@ -28,10 +28,44 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
   Preferences survive refresh and navigation, not reopening the document.
 - `rules-empty`, `rules-long`, `rules-off`: pack refused and skipped entries;
   literal markup, Unicode and truncated text/probes; global off and off rules.
-- `rules-reload`, `rules-restart`: Load more must discard the snapshot rather
-  than combine generations or boots. Generation strings differ beyond JS integer
-  precision. `rules-invalid`: reject non-advancing offsets.
-- `rules-stale`, `rules-missing`, `rules-denied`, `rules-retry`: mismatched boot,
-  missing methods, denial, and first-read denial followed by successful retry.
-  Preferences should still work. `rules-slow`: switch routes during a read;
-  late replies must not restore an old screen.
+- `rules-invalid`: reject non-advancing offsets. `rules-missing`, `rules-denied`,
+  `rules-retry`: missing methods, denial, and first-read denial followed by
+  successful retry. Preferences should still work. `rules-slow`: switch routes
+  during a read; late replies must not restore an old screen.
+
+## Snapshot checks (planned)
+
+Use a fresh document for each case. Check **both** Rules and Settings against
+one status before retrying. A stale read must show **Stale snapshot** and a
+retry button, not counters, rows, inspector, modes, running settings or probes.
+Window preferences must remain usable.
+
+| Case | Status and screen replies | Expected |
+| --- | --- | --- |
+| Default | No `config.reloads` | Both routes render; Load more works. |
+| `rules-stale` | Matching generation, different boot on first read | Both routes stale. |
+| `rules-generation` | Pipeline array; first status `9007199254740992`, both reads `9007199254740993` | Both stale despite equal JS Numbers. Refresh and retry restores both. |
+| `rules-generation-truncated` | Same mismatch in `{items,truncated:true}` | Same rejection and recovery; status truncation notice remains. |
+| `rules-reload`, `rules-reload-reported` | Second page changes generation, without/with status counter | Load more discards the entire Rules view and shows stale. |
+| `rules-restart` | Second page changes boot only | Same rejection; keyboard focus moves from Load more to retry. |
+
+## Late page focus checks (planned)
+
+Use `rules-focus`, Settings → Title, 8 per page → View rules. The first 64
+rules share a title. Load more waits for **F8**; `TEST-65` then sorts first.
+Reopen Rules for each row. Start Load more by keyboard. While **Loading…**,
+move to search, press Down then End to select `TEST-8`. Complete the action
+below, then press F8. Expect `9–16 of 65 matches`, exactly one current row
+`TEST-8`, and the same inspector ID, except where noted.
+
+| Action before F8 | Focus after reply |
+| --- | --- |
+| Stay on the row | `TEST-8` on the new page. |
+| Enter the inspector | Its heading. Escape returns to `TEST-8`. |
+| Enter, then Tab | Back to list. Activating it focuses `TEST-8`. |
+| Enter, Escape, Up | `TEST-7` and its inspector, `1–8 of 65 matches`. |
+| Escape to search | Search, without changing selection. |
+| Open Ctrl K | Command search; no focus theft by the list. |
+
+Also release with focus still on Load more: when it disappears, focus must
+move to search. Switch routes before F8 and verify the reply is ignored.
