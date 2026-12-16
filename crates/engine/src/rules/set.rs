@@ -13,7 +13,11 @@ use std::collections::{HashMap, HashSet};
 
 use antimalware_common::Mode;
 
-use crate::rules::diag::{Code, Diagnostic, Diagnostics, excerpt};
+mod compiled;
+pub use compiled::load_compiled_rules;
+
+use crate::rules::compile::{Budget, Homes};
+use crate::rules::diag::{Code, Diagnostic, Diagnostics, Level, excerpt};
 use crate::rules::limits::{
     FINDINGS_PER_FILE_MAX, LITERAL_BYTES_TOTAL_MAX, LOADED_RULES_MAX, LOCAL_DOCUMENTS_MAX, Limit,
     PACK_RULES_MAX, REGEX_COMPILED_TOTAL_MAX_BYTES,
@@ -136,12 +140,14 @@ struct Totals {
     rules: usize,
     regex_bytes: usize,
     literal_bytes: usize,
+    expanded: Budget,
 }
 
 impl Totals {
     fn add(self, rule: &Rule) -> Self {
         Self {
             rules: self.rules + 1,
+            expanded: self.expanded,
             regex_bytes: self.regex_bytes.saturating_add(rule.regex_bytes()),
             literal_bytes: self.literal_bytes.saturating_add(rule.literal_bytes()),
         }
@@ -199,9 +205,18 @@ impl Parsed {
     }
 }
 
-/// The parse findings of a file followed by `more`, capped as if both
-/// were one list.
-fn findings(parse: Vec<Diagnostic>, more: Option<Diagnostics>) -> impl Iterator<Item = Diagnostic> {
+/// The parse findings followed by the load checks. Parse warnings must
+/// leave room for the first error that explains why the file was skipped.
+fn findings(
+    mut parse: Vec<Diagnostic>,
+    more: Option<Diagnostics>,
+) -> impl Iterator<Item = Diagnostic> {
+    if parse.len() == FINDINGS_PER_FILE_MAX
+        && more.as_ref().is_some_and(|d| d.errors() > 0)
+        && parse.iter().all(|d| d.level() == Level::Warning)
+    {
+        parse.pop();
+    }
     parse
         .into_iter()
         .chain(more.into_iter().flat_map(|d| d.into_parts().0))
@@ -217,8 +232,8 @@ enum Outcome {
     Skipped(Diagnostics),
     /// Loads, unless its overrides do not fit their rules.
     Loaded,
-    /// Rejected in an earlier pass for an override that does not fit its
-    /// rule (R033).
+    /// Rejected in an earlier pass for an incompatible override (R033)
+    /// or a matcher construction failure.
     Rejected,
 }
 
@@ -233,6 +248,7 @@ fn local_pass<'a>(
     rejected: &[Option<Diagnostics>],
     pack_ids: &HashMap<&str, &Rule>,
     pack_totals: Totals,
+    homes: Option<&Homes<'_>>,
 ) -> (Vec<Outcome>, Vec<(usize, Diagnostics)>) {
     let mut outcomes = Vec::with_capacity(files.len());
     let mut loaded: Vec<(usize, &'a Parsed)> = Vec::new();
@@ -275,6 +291,13 @@ fn local_pass<'a>(
                         ok = false;
                     }
                     file_totals = file_totals.add(rule);
+                    if ok
+                        && let Some(homes) = homes
+                        && let Err(error) = file_totals.expanded.check_rule(rule, homes)
+                    {
+                        compiled::diagnose(&mut diags, rule, None, &error);
+                        ok = false;
+                    }
                 }
                 Document::Override(item) => {
                     let id = item.rule_id().as_str();
@@ -383,6 +406,22 @@ fn local_pass<'a>(
 /// pass more than there are local files. A pass is linear in the documents; a file
 /// is parsed again only when the regex budget left for it changed.
 pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
+    let mut assembly = prepare(files, None);
+    let outcomes = assembly.resolve(None);
+    finish(assembly, outcomes)
+}
+
+struct Assembly<'a> {
+    local_files: Vec<&'a RuleFile<'a>>,
+    parsed: Vec<Option<Parsed>>,
+    rejected: Vec<Option<Diagnostics>>,
+    pack_rules: Vec<Rule>,
+    totals: Totals,
+    pack: PackStatus,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn prepare<'a>(files: &'a [RuleFile<'a>], homes: Option<&Homes<'_>>) -> Assembly<'a> {
     let has_update = files.iter().any(|f| f.source == Source::UpdatedPack);
     let pack_source = if has_update {
         Source::UpdatedPack
@@ -429,6 +468,12 @@ pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
                 continue;
             }
             totals = totals.add(&rule);
+            if let Some(homes) = homes
+                && let Err(error) = totals.expanded.check_rule(&rule, homes)
+            {
+                compiled::diagnose(&mut diags, &rule, None, &error);
+                pack_failed = true;
+            }
             pack_rules.push(rule);
         }
         let exceeded = totals.exceeded(PACK_RULES_MAX, Limit::RulesPerPack);
@@ -452,23 +497,54 @@ pub fn load_rule_set(files: &[RuleFile<'_>]) -> RuleSet {
         totals = Totals::default();
     }
 
-    // Local files: each on its own, in passes until no override fails.
-    let mut parsed: Vec<Option<Parsed>> = local_files.iter().map(|_| None).collect();
-    let mut rejected: Vec<Option<Diagnostics>> = local_files.iter().map(|_| None).collect();
-    let pack_ids: HashMap<&str, &Rule> = pack_rules
-        .iter()
-        .map(|rule| (rule.id().as_str(), rule))
-        .collect();
-    let outcomes = loop {
-        let (outcomes, bad) = local_pass(&local_files, &mut parsed, &rejected, &pack_ids, totals);
-        if bad.is_empty() {
-            break outcomes;
-        }
-        for (index, diags) in bad {
-            rejected[index] = Some(diags);
-        }
-    };
+    Assembly {
+        parsed: local_files.iter().map(|_| None).collect(),
+        rejected: local_files.iter().map(|_| None).collect(),
+        local_files,
+        pack_rules,
+        totals,
+        pack,
+        diagnostics,
+    }
+}
 
+impl Assembly<'_> {
+    // Local files: each on its own, in passes until no override fails.
+    fn resolve(&mut self, homes: Option<&Homes<'_>>) -> Vec<Outcome> {
+        let pack_ids = self
+            .pack_rules
+            .iter()
+            .map(|rule| (rule.id().as_str(), rule))
+            .collect();
+        loop {
+            let (outcomes, bad) = local_pass(
+                &self.local_files,
+                &mut self.parsed,
+                &self.rejected,
+                &pack_ids,
+                self.totals,
+                homes,
+            );
+            if bad.is_empty() {
+                return outcomes;
+            }
+            for (index, diags) in bad {
+                self.rejected[index] = Some(diags);
+            }
+        }
+    }
+}
+
+fn finish(assembly: Assembly<'_>, outcomes: Vec<Outcome>) -> RuleSet {
+    let Assembly {
+        local_files,
+        parsed,
+        rejected,
+        pack_rules,
+        pack,
+        mut diagnostics,
+        ..
+    } = assembly;
     let mut rules = pack_rules;
     let mut overrides = Vec::new();
     let mut skipped: Vec<Box<str>> = Vec::new();
@@ -562,6 +638,7 @@ mod tests {
     fn totals_fail_only_over_their_limits() {
         let at = Totals {
             rules: LOADED_RULES_MAX,
+            expanded: Budget::default(),
             regex_bytes: REGEX_COMPILED_TOTAL_MAX_BYTES,
             literal_bytes: LITERAL_BYTES_TOTAL_MAX,
         };

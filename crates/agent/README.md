@@ -9,8 +9,8 @@ configuration on SIGHUP without stopping anything. Under systemd it
 reports readiness and stopping and feeds the watchdog. It loads the
 detection rules (the packaged pack and `rules.d`) at start and on
 reload. It owns the local store on its `alerts` thread and stores
-health alerts (P1.6.2). Later tasks add the evaluator (P3.1.3, P1.6.4)
-and outputs.
+health alerts (P1.6.2). It publishes compiled rules (P3.1.9); evaluating
+live events (P1.6.4) and outputs come later.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
@@ -125,10 +125,10 @@ thread only forwards it, and signals during a reload give one more reload
 at most. A file that cannot be read, is invalid or unsafe, or was removed
 changes nothing: one error line (`reload: configuration refused: ...`,
 the `--check-config` text) and the counters `config.reload_failures` and
-`config.last_reload_failed` in `ctl status`. Otherwise the reloadable
-keys apply at once (`agent.log_level`; `control.client_buffer_bytes` for
-subscribers that attach later; `response.mode` and `rules.*` in the
-shared configuration for their consumers, P4.1.1 and P3.1.6), each change
+`config.last_reload_failed` in `ctl status`. Once the rule generation
+also passes the checks below, reloadable keys apply at once
+(`agent.log_level`; `control.client_buffer_bytes` for subscribers that
+attach later; `response.mode` and `rules.*` for compilation), each change
 logged with old and new value, and restart-only keys keep their values
 with a warning. Sensors, queue, consumer and control thread are not
 touched. The `RELOAD` table in `crates/common` says which key is which;
@@ -138,8 +138,11 @@ the `reload` module docs give the full rule.
 
 At start and on every reload the agent reads `rules.packaged_dir` (the
 pack root, with `pack.manifest`) and `rules.local_dir` (`rules.d`,
-`*.rules.yaml`), verifies the pack against its manifest and builds one
-rule set (design: docs/architecture/OVERVIEW.md, "Loading detection
+`*.rules.yaml`), verifies the pack against its manifest and compiles the
+captured bytes. Even a mode-only change rebuilds the matchers. The agent
+publishes the configuration and generation together. `ConfigState::rules()`
+returns a snapshot: readers keep their matchers, mode, homes and pack
+record across a reload (docs/architecture/OVERVIEW.md, "Loading detection
 content"; formats: PACKS.md, RULES.md).
 
 - No symlink is followed below the configured path; symlinks, nested
@@ -148,42 +151,41 @@ content"; formats: PACKS.md, RULES.md).
   and read errors are findings. Bounds: pack 3 levels, 16384 entries,
   256 MiB, 64 MiB per file (manifest 1 MiB); `rules.d` 1 level, 8192
   entries, 64 MiB, 1 MiB per file.
-- Any finding, a failed verification, an older or conflicting pack
+- Any pack walk finding, a failed verification, an older or conflicting pack
   (`decide`) or an invalid pack rule refuses the pack. At start the
   agent then runs with the local rules only. On reload a refused pack
   refuses the whole reload while a pack is active (configuration and
   rules stay); with no active pack the reload goes on with the local
   rules.
-- A local entry with a finding, or a local file the parser rejects, is
-  skipped; the rest loads.
+- A bad local entry or file is skipped, including a file that enables a
+  rule beyond the matcher budget. A generation-wide compilation failure
+  stops startup or refuses the entire reload; it is not a pack refusal.
 - Logged: one `rules loaded:` line with the pack id, version, manifest
   digest and the rule counts; an error line for a refused pack; one line
-  per finding or rule diagnostic (escaped, at most 100 per load).
+  per finding or rule diagnostic (escaped, at most 100 per load, then a
+  count of omitted lines). This log limit is separate from the parser's
+  100 findings per file.
 - `ctl status` counters: `rules.loaded`, `rules.overrides`,
   `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
   `rules.pack_refusals` and `rules.last_pack_refused`. A refused pack
   also raises the `agent:pack-refused` health alert (critical), skipped
   local entries `agent:local-rules-skipped` (P1.6.2); a failed process
   sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
-- The daemon omits `rule_health` until home input (P3.1.9) and live
-  evaluation (P1.6.4) supply the counts. The alert path has separate
-  one-second gates for dropped home input, home list read failures and
-  exhausted evaluations, independent of queue loss. Unresolved homes
-  count only; they have no alert.
+- Status reports `rule_health` outside the 128 pipeline counters. It counts
+  `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
+  lookup, even on refused reloads. Drops and read failures have separate
+  one-second alert gates; unresolved entries only count. Until live
+  evaluation (P1.6.4), `evaluations_exhausted` stays zero.
 
 ### Home input for `~` (P3.1.10)
 
-`rules::homes` supplies compiler input, not yet wired into reload. Start
-with `Homes::default()` and call `previous.load(passwd_path)` to get a
-candidate snapshot and per-load `Diagnostics`. Pass `&candidate.paths()`
-to the compiler. A successful read replaces the input even if empty or
-all homes were unresolved. A failed read retains the previous input, or
-uses `/root` alone if no read has succeeded (RULES.md 5.6).
-
-Filesystem lookups can stall. The caller (P3.1.9) must load off the event
-path and outside publication locks, report diagnostics and publish the
-snapshot and compiled matchers together. A rejected generation must not
-replace the snapshot used for the next reload.
+Startup and SIGHUP reload read `/etc/passwd` once per candidate, off the
+event path and outside publication locks. Changes to the file alone do
+not trigger a reload. `rules::homes` keeps up to 4096 distinct canonical
+directories (RULES.md 5.6). A successful read can yield an empty set.
+On read failure the agent logs a warning and uses the last successfully
+published list, even if empty, or `/root` alone if there is none. A
+refused reload never replaces that list.
 
 ## Service integration
 
@@ -250,7 +252,7 @@ build with `test-hooks`; release builds ignore them.
 
 - `antimalware-trusted-files` (workspace): the `agent.toml` reader.
 - `antimalware-engine` (workspace): pack verification and the rule
-  parser for the rule loader; the alert builder and dedupe.
+  compiler for the rule loader; the alert builder and dedupe.
 - `antimalware-store` (path): the local SQLite store, owned by the
   `alerts` thread.
 - `sha2` (workspace, dev-dependency only): manifest digests of the test

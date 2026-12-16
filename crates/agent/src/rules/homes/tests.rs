@@ -158,4 +158,7 @@ fn aliases_do_not_consume_slots_or_count_as_excess_at_the_limit() {
     assert!(!homes.paths().contains(&b"/extra".as_slice()));
     assert_eq!(report.dropped_homes, 1);
     assert_eq!(report.dropped_lines, 0);
+    let mut health = RuleHealth::default();
+    report.record(&mut health);
+    assert_eq!(health.homes_dropped, 1);
 }

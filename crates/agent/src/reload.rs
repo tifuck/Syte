@@ -23,9 +23,9 @@
 //!    at warn with the value still in use. Values of secret keys are never
 //!    shown ([`Config::changes`]).
 //! 4. Load the rule set from the new configuration's `rules.*`
-//!    directories (`rules` module docs). A pack refused while a pack is
-//!    active refuses the whole reload, as in step 2: the configuration and
-//!    the rule set stay as they were.
+//!    directories, response mode and a fresh home lookup. A compilation
+//!    failure or pack refusal with an active pack keeps the configuration and
+//!    the rule set as they were.
 //! 5. Apply: every step is an infallible in-memory store (the log filter,
 //!    the client buffer limit for new subscribers), then the shared handle
 //!    ([`ConfigState::current`]) is swapped to the new configuration and
@@ -56,11 +56,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload};
+use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload, RuleHealth};
+use antimalware_engine::alert::AgentAlert;
 use antimalware_trusted_files::config_file::{LoadError, Origin};
 
 use crate::logger;
-use crate::rules::Rules;
+use crate::rules::{self, Rules};
 
 /// The running configuration as later consumers read it, and the reload
 /// counters for `status`.
@@ -80,6 +81,7 @@ struct Running {
     config: Arc<Config>,
     origin: Origin,
     rules: Arc<Rules>,
+    rule_health: RuleHealth,
 }
 
 fn now_unix_s() -> u64 {
@@ -93,11 +95,14 @@ impl ConfigState {
     /// `rules` with it.
     pub fn new(config: Config, origin: Origin, rules: Rules) -> Self {
         let refused = rules.pack_refused();
+        let mut rule_health = RuleHealth::default();
+        rules.home_diagnostics().record(&mut rule_health);
         Self {
             running: Mutex::new(Running {
                 config: Arc::new(config),
                 origin,
                 rules: Arc::new(rules),
+                rule_health,
             }),
             reloads: AtomicU64::new(0),
             failures: AtomicU64::new(0),
@@ -133,6 +138,22 @@ impl ConfigState {
     /// it here; a set taken stays whole.
     pub fn rules(&self) -> Arc<Rules> {
         Arc::clone(&self.lock().rules)
+    }
+
+    /// Cumulative findings, including attempts that did not replace the rules.
+    pub(crate) fn rule_health(&self) -> RuleHealth {
+        self.lock().rule_health.clone()
+    }
+
+    /// Raise only new findings. Unresolved directories count without an alert.
+    pub(crate) fn raise_home_health(&self, before: &RuleHealth, mut raise: impl FnMut(AgentAlert)) {
+        let after = self.rule_health();
+        if after.homes_dropped > before.homes_dropped {
+            raise(AgentAlert::RuleHomesDropped);
+        }
+        if after.home_read_failures > before.home_read_failures {
+            raise(AgentAlert::RuleHomesReadFailed);
+        }
     }
 
     /// Loads, start included, that refused the configured pack
@@ -238,7 +259,7 @@ pub fn reload(
     state: &ConfigState,
     path: &Path,
     loaded: Result<(Config, Origin), LoadError>,
-    load_rules: impl FnOnce(&Config, &Rules) -> Result<Rules, String>,
+    load_rules: impl FnOnce(&Config, &Rules) -> Result<Rules, rules::LoadError>,
     apply: impl FnOnce(&Config),
 ) -> Outcome {
     let (running, running_origin, running_rules) = {
@@ -274,9 +295,10 @@ pub fn reload(
     };
     let rules = match load_rules(&next, &running_rules) {
         Ok(rules) => rules,
-        Err(why) => {
-            state.note_pack(true);
-            return refuse(why);
+        Err(error) => {
+            state.note_pack(error.pack_refused);
+            error.home_diagnostics.record(&mut state.lock().rule_health);
+            return refuse(error.reason);
         }
     };
     state.note_pack(rules.pack_refused());
@@ -286,11 +308,16 @@ pub fn reload(
         log::log!(level, "{line}");
     }
     apply(&next);
-    *state.lock() = Running {
-        config: Arc::new(next),
-        origin,
-        rules: Arc::new(rules),
-    };
+    {
+        let mut running = state.lock();
+        rules.home_diagnostics().record(&mut running.rule_health);
+        *running = Running {
+            config: Arc::new(next),
+            origin,
+            rules: Arc::new(rules),
+            rule_health: running.rule_health.clone(),
+        };
+    }
     state.reloads.fetch_add(1, Ordering::Relaxed);
     state.last_failed.store(false, Ordering::Relaxed);
     state.loaded_unix_s.store(now_unix_s(), Ordering::Relaxed);

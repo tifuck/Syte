@@ -46,11 +46,20 @@ I/O; the agent reads the directories.
 - `parse_file(source, path, bytes)`: one file into documents and
   diagnostics. Every finding has the RULES.md 11.2 code, the path, line and
   column, the rule id when known, the key path and a bounded, escaped
-  message. At most 100 findings per file are kept.
+  message. At most 100 findings per file are kept. If warnings fill all
+  slots, the first error replaces the last warning. `dropped_findings()`
+  counts discarded findings, including that warning.
 - `load_rule_set(files)`: the files of the active pack and of `rules.d`
   under the 11.3 failure policy: the pack loads all or nothing, a local file
   with an error is skipped. Checks ids across files, one override per id,
   overrides against their rules (W003, W004, R033) and the totals (R037).
+- `load_compiled_rules(files, global, homes)` applies the source policy
+  with expansion checks and builds one shared matcher set on healthy input.
+  `CompiledRules::set()` retains diagnostics and skipped paths. A failed
+  pack yields a local-only generation (`PackStatus::Failed`); a local
+  activation failure skips its owning file, including an enabling override.
+  All builds, isolation probes and retries share 16 attempts. `Err` rejects
+  the whole candidate; never publish a partial result.
 - `RuleSet::effective_mode(rule, global)` and `effective_mode(override
   mode, status, global)`: the 9.3 mode of a rule (deprecated stays off,
   then the override's mode, then the status); `RuleSet::override_for`.
@@ -94,13 +103,15 @@ I/O; the agent reads the directories.
   even on a miss or empty argument. Either overrun returns
   `Err(WorkExhausted)`, never a nonmatch or earlier partial hits. Reuse the
   scratch on the next event. See [RULES.md](../../docs/architecture/RULES.md)
-  section 12 for calibration and scoped measurements. Daemon publication
-  (P3.1.9) and live evaluation and exhaustion reporting (P1.6.4) are pending.
+  section 12 for calibration and scoped measurements. The daemon publishes
+  compiled generations (P3.1.9); live evaluation and exhaustion reporting
+  (P1.6.4) are pending.
 
 Files: `limits.rs` (every section 10 limit), `diag.rs` (codes and
 diagnostics), `yaml.rs` (YAML subset), `fields.rs` (field table),
 `literal.rs`, `glob.rs`, `pattern.rs` (operands), `model.rs`,
-`parse.rs` (document schema), `set.rs` (rule set and failure policy).
+`parse.rs` (document schema), `set.rs` (rule set and failure policy),
+`set/compiled.rs` (generation assembly and failure isolation).
 Tests in `tests/` extract every YAML example from RULES.md and
 DETECTION.md, cover each code at its position, each limit at its boundary
 and a set of hostile files, and compare the code, field and limit tables
@@ -162,7 +173,7 @@ one. Pure: the loader reads the manifest and the entries; no clock.
   to P018, at most 100, quoting at most 64 escaped bytes). Each listed
   file is hashed once, only when its size matches; unlisted files never.
 - Glue: `VerifiedPack::rule_files(source)` gives `RuleFile`s for
-  `load_rule_set`, `files_of(kind)` the IOC and watchlist files with
+  `load_compiled_rules`, `files_of(kind)` the IOC and watchlist files with
   paths relative to their kind directory.
 - `decide(active, candidate, Request)`: replace, same, or refuse (other
   pack, older, conflict, not the previous pack). Older packs pass only as

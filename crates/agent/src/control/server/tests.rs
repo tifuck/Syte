@@ -3,7 +3,9 @@ use std::net::Shutdown;
 use std::time::Instant;
 
 use antimalware_common::limits::STATUS_COUNTERS_MAX;
-use antimalware_common::{Decoded, EventKey, EventStamper, MonoTime, Priority, Severity, WallTime};
+use antimalware_common::{
+    Decoded, EventKey, EventStamper, MonoTime, Priority, RuleHealth, Severity, WallTime,
+};
 use antimalware_engine::alert::{AgentAlert, build_agent_alert};
 use antimalware_store::{IncidentRecord, Store};
 
@@ -299,7 +301,7 @@ fn status_reports_identity_and_counters() {
     assert_eq!(status.host_id, fx.status.host_id);
     assert_eq!(status.boot_id, fx.status.boot_id);
     assert!(status.sensors.items().is_empty());
-    assert!(status.rule_health.is_none());
+    assert_eq!(status.rule_health.as_deref(), Some(&RuleHealth::default()));
     assert!(status.capabilities.items().is_empty());
     let names: Vec<&str> = status
         .pipeline
@@ -450,7 +452,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
 
-    use antimalware_common::{AbsPath, Config, RulesConfig, Sha256};
+    use antimalware_common::{Config, Sha256};
     use antimalware_trusted_files::config_file::Origin;
     use sha2::Digest;
 
@@ -458,7 +460,8 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
 
     // A verified pack adds a version counter that Rules::empty() lacks.
     let tmp = TempDir::new("status-pack");
-    let root = tmp.path();
+    let root = tmp.path().join("pack");
+    fs::create_dir(&root).unwrap();
     let content = b"# watchlist\n";
     let digest = Sha256::from_bytes(sha2::Sha256::digest(content).into());
     let manifest = format!(
@@ -474,15 +477,17 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         let mode = if path.is_dir() { 0o755 } else { 0o644 };
         fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
     }
-    let rules = crate::rules::load_at_start(&RulesConfig {
-        packaged_dir: AbsPath::new(&root.to_string_lossy()).unwrap(),
-        local_dir: AbsPath::new(&root.join("local").to_string_lossy()).unwrap(),
-    });
+    let config = Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {root:?}\nlocal_dir = {:?}\n",
+        tmp.path().join("local")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
     assert!(rules.pack().is_some());
 
     let (mut fx, _) = Fixture::with_store("status-full", 0);
     fx.status.alerts = fx._service.as_ref().map(AlertService::stats);
-    fx.status.config = Arc::new(ConfigState::new(Config::default(), Origin::File, rules));
+    fx.status.config = Arc::new(ConfigState::new(config, Origin::File, rules));
     let namespaces = Namespaces {
         pid: NsState::Initial,
         time: NsState::Initial,
@@ -534,8 +539,16 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         assert!(counters.iter().any(|c| c.name.as_str() == name), "{name}");
     }
 
+    // The missing fixture home list was counted once, outside the full pipeline.
+    let health = status.rule_health.as_mut().unwrap();
+    assert_eq!(
+        **health,
+        RuleHealth {
+            home_read_failures: 1,
+            ..RuleHealth::default()
+        }
+    );
     // Round-trip the full daemon snapshot with synthetic rule counters.
-    let health = status.rule_health.get_or_insert_default();
     health.homes_dropped = 1;
     health.homes_unresolved = 2;
     health.home_read_failures = 3;

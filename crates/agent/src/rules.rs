@@ -20,21 +20,22 @@
 //! # Sequence
 //!
 //! Walk both directories, verify the pack ([`verify_pack`]), [`decide`]
-//! against the running pack, then [`load_rule_set`] with the pack's
+//! against the running pack, then [`load_compiled_rules`] with the pack's
 //! behavior files and the local files, from the bytes already read. The
 //! pack is refused when its walk has a finding, verification fails,
 //! `decide` refuses it or a pack rule is invalid. The IOC (P3.3.7) and FIM
 //! (P3.4.1) loaders take their files from the same [`VerifiedPack`] in
-//! [`verify_and_build`]; the pack activates only if every kind loads
+//! `load`; the pack activates only if every kind loads
 //! (PACKS.md 8, step 6).
 //!
 //! # Start and reload
 //!
 //! At start a refused pack leaves the agent running with the local rules
-//! only ([`load_at_start`]). On reload ([`reload`]) a refused pack refuses
+//! only. On reload a refused pack refuses
 //! the whole reload while a pack is active, so the running configuration
 //! and rule set stay; with no active pack the reload goes on with the
 //! local rules, as at start. Skipped local files never refuse anything.
+//! A generation-wide compiler error refuses the entire candidate.
 //!
 //! # Health signal
 //!
@@ -46,7 +47,7 @@
 
 use std::path::Path;
 
-use antimalware_common::{Counter, Ident, RulesConfig};
+use antimalware_common::{Config, Counter, Ident, Mode, RulesConfig};
 use antimalware_engine::pack::limits::{
     CONTENT_FILE_MAX_BYTES, FILES_MAX, MANIFEST_MAX_BYTES, PACK_MAX_BYTES,
 };
@@ -55,7 +56,9 @@ use antimalware_engine::pack::{
     verify_pack,
 };
 use antimalware_engine::rules::limits::FILE_MAX_BYTES;
-use antimalware_engine::rules::{Level, PackStatus, RuleFile, RuleSet, Source, load_rule_set};
+use antimalware_engine::rules::{
+    CompiledRules, Level, PackStatus, RuleFile, RuleSet, Source, load_compiled_rules,
+};
 
 use crate::logger;
 
@@ -88,29 +91,62 @@ pub const LOG_LINES_MAX: usize = 100;
 /// The suffix of local rule files (RULES.md 2.3).
 const LOCAL_SUFFIX: &str = ".rules.yaml";
 
-/// The rule set the agent runs with, and where it came from.
-#[derive(Debug, Clone)]
+/// The immutable generation, its compilation inputs and source metadata.
+#[derive(Debug)]
 pub struct Rules {
-    set: RuleSet,
+    generation: CompiledRules,
+    mode: Mode,
+    homes: homes::Homes,
+    home_diagnostics: homes::Diagnostics,
     pack: Option<PackRecord>,
     local_skipped: usize,
-    pack_refused: bool,
+    pack_refusal: Option<String>,
+}
+
+/// Refusal of the whole candidate, not necessarily of the pack itself.
+#[derive(Debug)]
+pub struct LoadError {
+    /// Explanation for the startup or reload error log.
+    pub reason: String,
+    /// Whether this attempt also refused the configured pack.
+    pub pack_refused: bool,
+    /// Home lookup findings even though no new generation was published.
+    pub home_diagnostics: homes::Diagnostics,
 }
 
 impl Rules {
-    /// No rules: no pack, no local files.
-    pub fn empty() -> Self {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        let homes = homes::Homes::default();
         Self {
-            set: load_rule_set(&[]),
+            generation: load_compiled_rules(&[], Mode::Audit, &homes.paths()).unwrap(),
+            mode: Mode::Audit,
+            homes,
+            home_diagnostics: homes::Diagnostics::default(),
             pack: None,
             local_skipped: 0,
-            pack_refused: false,
+            pack_refusal: None,
         }
     }
 
-    /// The rule set.
+    /// Matchers and effective per-rule settings for this generation.
+    pub fn generation(&self) -> &CompiledRules {
+        &self.generation
+    }
+
+    /// The global response mode used to compile this generation.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Findings from the home lookup for this generation.
+    pub fn home_diagnostics(&self) -> &homes::Diagnostics {
+        &self.home_diagnostics
+    }
+
+    /// The rule set owned by the matchers.
     pub fn set(&self) -> &RuleSet {
-        &self.set
+        self.generation.set()
     }
 
     /// The record of the active pack; `None` when the set has no pack.
@@ -126,7 +162,7 @@ impl Rules {
 
     /// Whether the configured pack was refused when this set was built.
     pub const fn pack_refused(&self) -> bool {
-        self.pack_refused
+        self.pack_refusal.is_some()
     }
 
     /// The counters `status` lists for this set: `rules.loaded`,
@@ -134,10 +170,10 @@ impl Rules {
     /// `rules.pack.<id>.version`.
     pub fn counters(&self) -> Vec<Counter> {
         let mut counters = vec![
-            ("rules.loaded".to_owned(), len(self.set.rules().len())),
+            ("rules.loaded".to_owned(), len(self.set().rules().len())),
             (
                 "rules.overrides".to_owned(),
-                len(self.set.overrides().len()),
+                len(self.set().overrides().len()),
             ),
             ("rules.local_skipped".to_owned(), len(self.local_skipped)),
         ];
@@ -163,40 +199,6 @@ fn len(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// Loads the rules at start: never fails; a refused pack leaves the local
-/// rules only (RULES.md 11.3).
-pub fn load_at_start(dirs: &RulesConfig) -> Rules {
-    let (rules, refused) = load(dirs, None);
-    if let Some(why) = refused {
-        log::error!(
-            "rule pack {}: refused: {why}; no pack rules loaded, running with the local rules \
-             only",
-            shown(dirs.packaged_dir.as_path())
-        );
-    }
-    log_summary(&rules);
-    rules
-}
-
-/// Loads the rules for a reload, with `running` the published set. `Err`
-/// with the reason when the pack is refused while `running` has a pack:
-/// the reload must keep the running set.
-pub fn reload(dirs: &RulesConfig, running: &Rules) -> Result<Rules, String> {
-    let (rules, refused) = load(dirs, running.pack());
-    if let Some(why) = refused {
-        let shown = shown(dirs.packaged_dir.as_path());
-        if running.pack.is_some() {
-            return Err(format!("rule pack {shown}: refused: {why}"));
-        }
-        log::error!(
-            "rule pack {shown}: refused: {why}; no pack rules loaded, running with the local \
-             rules only"
-        );
-    }
-    log_summary(&rules);
-    Ok(rules)
-}
-
 fn shown(path: &Path) -> String {
     logger::escape(&path.to_string_lossy())
 }
@@ -204,7 +206,7 @@ fn shown(path: &Path) -> String {
 fn log_summary(rules: &Rules) {
     let rules_of = |source: Source| {
         rules
-            .set
+            .set()
             .rules()
             .iter()
             .filter(|r| r.source() == source)
@@ -225,7 +227,7 @@ fn log_summary(rules: &Rules) {
     log::info!(
         "rules loaded: {pack}, {} local rules, {} overrides, {} local files skipped",
         rules_of(Source::Local),
-        rules.set.overrides().len(),
+        rules.set().overrides().len(),
         rules.local_skipped
     );
 }
@@ -244,16 +246,11 @@ impl Report {
         self.lines += 1;
     }
 
-    /// The rule diagnostics of `set`; with `pack_only`, those of pack files
-    /// only. Errors in pack files are errors, everything else (local files
-    /// skipped, warnings) is a warning.
-    fn diagnostics(&mut self, set: &RuleSet, pack_only: bool, dirs: &RulesConfig) {
+    /// Pack errors are errors; local skips and other findings are warnings.
+    fn diagnostics(&mut self, set: &RuleSet, dirs: &RulesConfig) {
         for diag in set.diagnostics() {
             // Pack paths are `<tactic>/<ID>.yaml`; local paths are names.
             let in_pack = diag.path().contains('/');
-            if pack_only && !in_pack {
-                continue;
-            }
             let (level, dir) = match (in_pack, diag.level()) {
                 (true, Level::Error) => (
                     log::Level::Error,
@@ -303,9 +300,26 @@ fn local_want(path: &str) -> Want {
     }
 }
 
-/// Reads both directories and builds the rules: the full set, or the local
-/// rules only with the reason the pack was refused.
-fn load(dirs: &RulesConfig, active: Option<&PackRecord>) -> (Rules, Option<String>) {
+/// Build one candidate outside the publication lock. Only the last published
+/// generation supplies a pack baseline and a fallback home snapshot.
+pub(crate) fn load(
+    config: &Config,
+    running: Option<&Rules>,
+    passwd: &Path,
+) -> Result<Rules, LoadError> {
+    let dirs = config.rules();
+    let mode = config.response().mode;
+    let active = running.and_then(Rules::pack);
+    let previous = running.map(|rules| rules.homes.clone()).unwrap_or_default();
+    let (homes, home_diagnostics) = previous.load(passwd);
+    if home_diagnostics.failure.is_some() {
+        let action = if home_diagnostics.fallback {
+            "using the root-only fallback"
+        } else {
+            "keeping the last good home list"
+        };
+        log::warn!("rules: home list read failed; {action}");
+    }
     let mut report = Report::default();
     let pack = walk::walk(dirs.packaged_dir.as_path(), PACK_BOUNDS, &pack_want);
     let mut local = walk::walk(dirs.local_dir.as_path(), LOCAL_BOUNDS, &local_want);
@@ -328,48 +342,84 @@ fn load(dirs: &RulesConfig, active: Option<&PackRecord>) -> (Rules, Option<Strin
             ),
         );
     }
-    let local_files: Vec<RuleFile<'_>> = local
-        .items
-        .iter()
-        .filter_map(|item| {
-            Some(RuleFile {
-                source: Source::Local,
-                path: &item.path,
-                bytes: item.bytes.as_deref()?,
-            })
-        })
-        .collect();
-
-    let outcome = verify_and_build(&pack, &local_files, active, dirs, &mut report);
-    let (set, record, refused) = match outcome {
-        Ok((set, record)) => (set, Some(record), None),
-        Err(why) => (load_rule_set(&local_files), None, Some(why)),
+    let (mut files, mut record, mut refusal) = match verify(&pack, active, dirs, &mut report) {
+        Ok(verified) => (
+            verified.rule_files(Source::PackagedPack),
+            Some(verified.record()),
+            None,
+        ),
+        Err(why) => (Vec::new(), None, Some(why)),
     };
-    report.diagnostics(&set, false, dirs);
+    files.extend(local.items.iter().filter_map(|item| {
+        Some(RuleFile {
+            source: Source::Local,
+            path: &item.path,
+            bytes: item.bytes.as_deref()?,
+        })
+    }));
+    let generation = match load_compiled_rules(&files, mode, &homes.paths()) {
+        Ok(generation) => generation,
+        Err(error) => {
+            report.end();
+            let mut reason = format!("rule generation compilation failed: {error:?}");
+            if let Some(why) = &refusal {
+                let dir = shown(dirs.packaged_dir.as_path());
+                reason = format!("rule pack {dir}: refused: {why}; {reason}");
+            }
+            return Err(LoadError {
+                reason,
+                pack_refused: refusal.is_some(),
+                home_diagnostics,
+            });
+        }
+    };
+    let set = generation.set();
+    report.diagnostics(set, dirs);
     report.end();
+    // A failed pack already yielded a complete local-only generation.
+    if set.pack() == PackStatus::Failed
+        && let Some(pack) = record.take()
+    {
+        refusal = Some(format!(
+            "pack {} version {}: a rule file of the pack is invalid",
+            pack.pack(),
+            pack.version()
+        ));
+    }
+    if let Some(why) = &refusal {
+        let dir = shown(dirs.packaged_dir.as_path());
+        if active.is_some() {
+            return Err(LoadError {
+                reason: format!("rule pack {dir}: refused: {why}"),
+                pack_refused: true,
+                home_diagnostics,
+            });
+        }
+        log::error!(
+            "rule pack {dir}: refused: {why}; no pack rules loaded, running with the local \
+             rules only"
+        );
+    }
     let rules = Rules {
         local_skipped: local.findings.len() + set.skipped_files().len(),
-        pack_refused: refused.is_some(),
-        set,
+        generation,
+        mode,
+        homes,
+        home_diagnostics,
         pack: record,
+        pack_refusal: refusal,
     };
-    (rules, refused)
+    log_summary(&rules);
+    Ok(rules)
 }
 
-/// Verifies the walked pack, decides it against `active` and builds the
-/// rule set with the local files (PACKS.md 8). `Err` says why the pack is
-/// refused; its findings are logged.
-///
-/// The IOC (P3.3.7) and FIM (P3.4.1) loaders parse
-/// `verified.files_of(..)` here, and the pack is refused unless every
-/// kind loads.
-fn verify_and_build(
-    pack: &Tree,
-    local: &[RuleFile<'_>],
+/// Verify the walked bytes and check the pack against `active` (PACKS.md 8).
+fn verify<'a>(
+    pack: &'a Tree,
     active: Option<&PackRecord>,
     dirs: &RulesConfig,
     report: &mut Report,
-) -> Result<(RuleSet, PackRecord), String> {
+) -> Result<VerifiedPack<'a>, String> {
     let dir = shown(dirs.packaged_dir.as_path());
     for finding in &pack.findings {
         report.line(
@@ -414,18 +464,7 @@ fn verify_and_build(
             record.version()
         ));
     }
-    let mut files = verified.rule_files(Source::PackagedPack);
-    files.extend_from_slice(local);
-    let set = load_rule_set(&files);
-    if set.pack() == PackStatus::Failed {
-        report.diagnostics(&set, true, dirs);
-        return Err(format!(
-            "pack {} version {}: a rule file of the pack is invalid",
-            record.pack(),
-            record.version()
-        ));
-    }
-    Ok((set, record))
+    Ok(verified)
 }
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ pub enum CompileError {
     MatcherMemory,
     /// A field's automaton could not be built within its reservation.
     MatcherBuild(Field),
+    /// Isolation ran out of attempts; refuse the entire load, not just the pack.
+    IsolationExhausted,
     /// Sequence and threshold rules require a stateful evaluator.
     UnsupportedForm(RuleId),
     /// No resolver for this field on any of the rule's kinds.
@@ -58,7 +60,7 @@ pub struct PlannedRule<'a> {
 #[derive(Debug)]
 pub struct CompilationPlan<'a> {
     rules: Vec<PlannedRule<'a>>,
-    buckets: [Vec<usize>; EventKind::ALL.len()],
+    pub(super) buckets: [Vec<usize>; EventKind::ALL.len()],
     homes: Homes<'a>,
     budget: Budget,
 }
@@ -68,22 +70,31 @@ impl<'a> CompilationPlan<'a> {
     /// The caller resolves symlinks and handles passwd read failures. An
     /// empty list means no homes, not an implicit fallback to `/root`.
     pub fn new(set: &'a RuleSet, global: Mode, homes: &[&'a [u8]]) -> Result<Self, CompileError> {
-        let homes = Homes::new(homes)?;
+        Self::from_rules(
+            set.rules().iter(),
+            |id| set.override_for(id),
+            global,
+            Homes::new(homes)?,
+        )
+    }
+
+    pub(super) fn from_rules(
+        input: impl Iterator<Item = &'a Rule>,
+        override_for: impl Fn(&RuleId) -> Option<&'a Override>,
+        global: Mode,
+        homes: Homes<'a>,
+    ) -> Result<Self, CompileError> {
         let mut budget = Budget::default();
-        let mut rules = Vec::with_capacity(set.rules().len());
-        for (index, rule) in set.rules().iter().enumerate() {
-            let Form::Single(single) = rule.form() else {
-                return Err(CompileError::UnsupportedForm(rule.id().clone()));
-            };
-            if let Some(condition) = single.condition() {
-                budget.check(condition, rule.id(), single.kinds(), &homes)?;
-            }
+        let mut rules = Vec::with_capacity(input.size_hint().0);
+        for (index, rule) in input.enumerate() {
+            let single = budget.check_rule(rule, &homes)?;
+            let item = override_for(rule.id());
             rules.push(PlannedRule {
                 index,
                 rule,
                 single,
-                mode: set.effective_mode(rule, global),
-                severity_override: set.override_for(rule.id()).and_then(Override::severity),
+                mode: super::effective_mode(item.and_then(Override::mode), rule.status(), global),
+                severity_override: item.and_then(Override::severity),
             });
         }
         let mut buckets = std::array::from_fn(|_| Vec::new());
@@ -138,15 +149,15 @@ impl<'a> CompilationPlan<'a> {
     }
 }
 
-#[derive(Debug)]
-struct Homes<'a> {
+#[derive(Debug, Clone)]
+pub(super) struct Homes<'a> {
     paths: Vec<&'a [u8]>,
     bytes: usize,
     longest: usize,
 }
 
 impl<'a> Homes<'a> {
-    fn new(inputs: &[&'a [u8]]) -> Result<Self, CompileError> {
+    pub(super) fn new(inputs: &[&'a [u8]]) -> Result<Self, CompileError> {
         if inputs.len() > HOME_INPUTS_MAX {
             return Err(CompileError::HomeInputs);
         }
@@ -179,13 +190,27 @@ impl<'a> Homes<'a> {
     }
 }
 
-#[derive(Debug, Default)]
-struct Budget {
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Budget {
     bytes: usize,
     inputs: usize,
 }
 
 impl Budget {
+    pub(super) fn check_rule<'a>(
+        &mut self,
+        rule: &'a Rule,
+        homes: &Homes<'_>,
+    ) -> Result<&'a Single, CompileError> {
+        let Form::Single(single) = rule.form() else {
+            return Err(CompileError::UnsupportedForm(rule.id().clone()));
+        };
+        if let Some(condition) = single.condition() {
+            self.check(condition, rule.id(), single.kinds(), homes)?;
+        }
+        Ok(single)
+    }
+
     // Depth and field count are bounded by the validated model. Charge a
     // home pattern in constant time, not by constructing its cross product.
     fn check(
@@ -275,6 +300,7 @@ impl Budget {
 }
 
 mod evaluate;
+pub(super) use evaluate::Dispatch;
 mod matcher;
 pub use evaluate::{CompiledRules, EvaluationScratch, EventMatches};
 pub use matcher::{EventBudget, TextHits, TextMatchers, WorkExhausted};

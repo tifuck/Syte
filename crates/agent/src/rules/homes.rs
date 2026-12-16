@@ -13,6 +13,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use antimalware_common::RuleHealth;
 use antimalware_common::limits::PATH_MAX_BYTES;
 use antimalware_engine::ioc::open_regular;
 use antimalware_engine::rules::limits::HOME_DIRS_MAX;
@@ -41,6 +42,20 @@ pub struct Diagnostics {
     pub dropped_homes: usize,
     /// Absolute home fields that could not be resolved to a usable directory.
     pub unresolved: usize,
+}
+
+impl Diagnostics {
+    /// Add this lookup once, whether or not the candidate was published.
+    pub(crate) fn record(&self, health: &mut RuleHealth) {
+        let dropped = self.dropped_lines.saturating_add(self.dropped_homes);
+        health.homes_dropped = health.homes_dropped.saturating_add(super::len(dropped));
+        health.homes_unresolved = health
+            .homes_unresolved
+            .saturating_add(super::len(self.unresolved));
+        if self.failure.is_some() {
+            health.home_read_failures = health.home_read_failures.saturating_add(1);
+        }
+    }
 }
 
 impl Homes {
