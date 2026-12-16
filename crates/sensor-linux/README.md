@@ -29,6 +29,35 @@ What exists:
     (32768 entries), `SeedSnapshot.limit` identifies the cut; counters cover
     only the prefix examined. Cancellation between entries or in the join
     discards the result (`Ok(None)`); it cannot interrupt a blocked syscall.
+  - `procfs::observe(proc_root, keys: &[ProcessKey]) -> Observations`
+    (`procfs/observations.rs`): one read-only sample of up to 128 supplied
+    keys, in input order, duplicates skipped. The agent worker supplies
+    its trusted proc root and known keys after pid and time namespace
+    checks. Rotate larger sets, sample at most every five seconds, record
+    the sample time and publish only to authorized readers. No scheduler,
+    IPC, proc-root enumeration or startup walk here.
+    - Both `stat` reads must match pid and start tick and a non-exiting
+      process. Use deltas of `cpu_ticks` (user + system, `USER_HZ` per
+      second) for the same full key only. RSS is field 24 times the host
+      page size. The cgroup v2 service component is a display hint. Exe
+      metadata brackets readlink with device and inode checks. Never open
+      the binary, resolve its link text as a path, or read argv or env.
+    - At most 64 fd links per key, 1024 distinct holder/inode pairs in
+      all, one 256 KiB prefix per local TCP/UDP IPv4/IPv6 table. Match
+      only complete rows and recheck descriptor inode and network namespace.
+      Ambiguous matches are dropped. Shared sockets can have several
+      holders. No probes, other namespaces, direction or traffic history.
+    - `gaps.is_partial()` reports process and field gaps. Also check
+      `socket_gaps.is_partial()` for sockets. Missing, denied, malformed,
+      changed, unmatched and cut reads are not proof of inactivity. Even a
+      clean sample is not atomic: same-tick pid reuse, exec, inode reuse
+      and changes between reads remain possible. Never use it to enforce.
+    - Two 4 KiB stat reads and one 8 KiB cgroup read per key, plus one
+      overflow byte per bounded file read (including network tables).
+      Retain at most 128 paths of 4096 bytes and service labels of 255
+      bytes. Only one table buffer at a time; its index contains only
+      requested inodes. These bounds exclude allocator overhead, directory
+      buffering and time blocked in a syscall. Cost not yet measured.
   - `procfs/limits.rs`: every read limit.
   - `procfs/mod.rs`: the process-key start-time conversion shared with the
     live sensors (`start_ns_from_ticks`, `start_ns_from_boottime`).
@@ -80,7 +109,7 @@ What exists:
 
 Dependencies: `antimalware-common`, the record layouts of
 `antimalware-sensor-linux-ebpf`, `aya` (the userspace loader) and `rustix`
-(`poll` and `CLOCK_BOOTTIME`). `/proc` is parsed with std.
+(`poll`, `CLOCK_BOOTTIME`, fixed-buffer `readlinkat` and the page size).
 
 Tests: unit tests on hand-written fixture text and a fake proc tree in a
 temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.
