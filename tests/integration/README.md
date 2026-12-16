@@ -9,6 +9,86 @@ Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <comm
 
 Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
+## portable-cli.sh
+
+P5.3.5: **real install and removal in a fresh disposable VM only**. This is
+not a staged-root test. Use `scripts/vm-test.sh` without `--keep`; the
+explicit opt-in, root, VM detection, systemd PID 1, runner NoCloud instance
+ID (`run.XXXXXX`) and clean product paths are all required. Never run it
+on the builder, a persistent VM or a machine with existing product data.
+
+Start with a trusted, inspected [portable CLI build](../../packaging/README.md#build-offline).
+Use `ARCHIVE` (absolute `.tar.gz` path), the builder's separately authenticated
+`ARCHIVE_SHA` and `MANIFEST_SHA`, and `SHA` from the same revision's
+production sensor record. These unsigned artifacts are for private tests.
+Build **only the assertion helper** `live-alert-json` as in [live-alert.sh](#live-alertsh)
+below through the `rustc` command, with `B` the CLI target's
+`x86_64-unknown-linux-gnu/release` directory. Set `JSON_HELPER` to its
+absolute path. Keep the helper outside the bundle. It must run on the guest's
+glibc too. Use the same trusted source revision for all files.
+
+Supply a private `VM_TEST_CACHE`, `ENTRY` (e.g. `ubuntu2404`, `ubuntu2204`,
+`arch` or `centos9`) and the corresponding verified image checksum
+`IMAGE_PIN` in the runner table's algorithm. See [image notes](../../docs/research/2026-12-16-installer-vm-images.md).
+Use only with permission for the runner, including any image downloads.
+The guest needs the installer prerequisites, journal access, `ldd`, `tar`,
+`gzip`, executable `/tmp` for the helper, and the live-alert fixture
+prerequisites below. No guest package installation or desktop session.
+From the repository root, one entry per run:
+
+```sh
+(
+set -eu
+: "${ARCHIVE:?}" "${ARCHIVE_SHA:?}" "${MANIFEST_SHA:?}" "${SHA:?}" "${JSON_HELPER:?}"
+: "${VM_TEST_CACHE:?}" "${ENTRY:?}" "${IMAGE_PIN:?}"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cp "$ARCHIVE" "$stage/bundle.tar.gz"
+cp "$JSON_HELPER" "$stage/live-alert-json"
+cp tests/integration/portable-cli.sh tests/integration/exec-sensor-lib.sh \
+    tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest "$stage/"
+(
+    cd "$stage"
+    printf '%s  bundle.tar.gz\n' "$ARCHIVE_SHA" | sha256sum --strict -c -
+    sha256sum portable-cli.sh exec-sensor-lib.sh live-alert-json LNX-EXEC-0004.sh \
+        pack.manifest bundle.tar.gz >stage.sha256
+    cat stage.sha256
+)
+stage_sha=$(sha256sum <"$stage/stage.sha256" | cut -d' ' -f1)
+driver_sha=$(sha256sum <"$stage/portable-cli.sh" | cut -d' ' -f1)
+sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --check --pin "$IMAGE_PIN" \
+    --timeout 400 "$ENTRY" "$stage"/*.sh "$stage/live-alert-json" \
+    "$stage/pack.manifest" "$stage/bundle.tar.gz" -- timeout -k 15 360 sh -ec '
+        driver=$(mktemp /tmp/portable-driver.XXXXXXXX)
+        trap "rm -f $driver" EXIT
+        cp portable-cli.sh "$driver"
+        printf "%s  %s\n" "$1" "$driver" | sha256sum --strict -c -
+        shift
+        sh "$driver" --in-disposable-vm "$@"
+    ' sh "$driver_sha" "$stage_sha" "$ARCHIVE_SHA" "$MANIFEST_SHA" "$SHA"
+)
+```
+
+The guest checks the driver before execution, then the six private copies,
+archive before extraction, release manifest, payload and reference pack.
+Each start must show the installed bytes, enabled system unit, current
+invocation's embedded object and default v3 pack digests, three process
+hooks without observed loss, one rule and a healthy store. Both installed
+binaries' loader reports are checked for GUI libraries and missing
+dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
+as uid/gid 65534. No client stays connected during it. Two status snapshots
+bracket the scenario; the only additional connection must be the second
+status. `alerts list` and `show` must match the observed Bash process,
+rule and cited event. Restart and reinstall of the **identical** bundle
+must preserve this evidence. Full removal must leave the original config,
+group and nonempty database but no managed payload, unit, boot link or socket.
+
+Save hashes, guest checks, loader and journal output, PASS lines, exit code
+and runner summary. A timeout or missing prerequisite is not a pass. On
+failure do not attempt another install or forced cleanup; discard the
+overlay and confirm runner teardown. This does not test reboot, a changed
+agent, desktop login or failure rollback. No guest result recorded yet.
+
 ## live-alert.sh
 
 P1.6.1: one disposable x86_64 guest, one private audit configuration and
