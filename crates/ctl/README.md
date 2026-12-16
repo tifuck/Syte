@@ -262,6 +262,45 @@ without an id (`busy` when the agent is at its client limit) exits 10;
 the agent served no request then. Read commands keep 1 for
 `unavailable` and 10 for `busy`.
 
+## Desktop notifications
+
+`src/bin/antimalware-session.rs` builds a separate, unprivileged client.
+`cargo run -p antimalware-ctl` still selects the CLI. The session binary
+uses the default socket directly, not a CLI subprocess or journald. See
+[desktop packaging](../../packaging/session/README.md) for launchers and
+prerequisites. Closing the app does not stop the helper.
+
+On login it lists the first 32 unacknowledged alerts and subscribes from
+that page's end cursor, even on an empty page. Replay covers later changes.
+Only known-open **high** and **critical** alerts qualify. After subscription,
+the first qualifying alert starts a one-second window. Later changes do not
+postpone delivery. At most once every ten seconds, `notify-send` gets fixed
+text, the number of distinct pending alerts and their highest severity.
+An acknowledgement received before dispatch removes that alert. It cannot
+recall an already dispatched notification. The helper stops a child still
+running after three seconds. A successful exit means submission, not proof
+that the desktop displayed it.
+
+A failed submission keeps the batch for retry. No resume checkpoint passes
+pending alerts until submission succeeds or they are no longer eligible.
+At 256 pending keys a new key ends the stream before its cursor; the helper
+finishes the batch and reconnects for replay. It also reconnects on loss,
+disconnect or `busy` (1 s doubling to 30 s). A refused cursor starts a new
+list. Denial, `unavailable` or a malformed response ends the helper. Unknown
+additive response types for the current request are skipped, not malformed
+alerts. The checkpoint and the last 256 delivered marks are in memory only.
+
+Dedupe uses alert boot id, event id, severity and the `reopened` flag.
+Seeing an acknowledgement clears the mark. Replay sends only the latest
+state, not acknowledgement history. An initial offline reopen changes the
+flag, but another offline acknowledge/reopen cycle with the flag already
+set looks like a repeat and can be suppressed. Eviction or a fresh login
+can notify again. The store, not the desktop, is the alert record.
+
+`cargo test --locked -p antimalware-ctl --bin antimalware-session` uses
+socket pairs, fake delivery and a temporary runtime directory, not a real
+notification service.
+
 ## Layout
 
 - `main.rs`: commands, exit codes, help text.

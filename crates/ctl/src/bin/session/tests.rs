@@ -1,8 +1,10 @@
-//! In-memory protocol fixtures and a socket pair. No session bus, agent,
-//! subprocess, root privileges or desktop required.
+//! Socket pairs and fake delivery. No session bus, agent, subprocess,
+//! root privileges or desktop required.
 
+use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
 use std::num::NonZeroU32;
+use std::os::unix::fs::DirBuilderExt;
 
 use antimalware_common::{
     Acknowledged, Alert, AlertState, BootId, Category, Confidence, End, ErrorBody, Event, EventId,
@@ -16,7 +18,7 @@ fn cursor(text: &str) -> Cursor {
     Cursor::new(text).unwrap()
 }
 
-fn alert(id: u64) -> AlertItem {
+fn alert(id: u64, severity: Severity) -> AlertItem {
     AlertItem {
         cursor: cursor(&format!("change-{id}")),
         alert: Event {
@@ -30,7 +32,7 @@ fn alert(id: u64) -> AlertItem {
                 rule_id: NameText::from("--icon=private"),
                 title: TitleText::from("<b>private</b>\n\u{202e}\u{1b}"),
                 category: Category::Behavior,
-                severity: Severity::High,
+                severity,
                 confidence: Confidence::Medium,
                 attack: List::new(),
                 count: NonZeroU32::MIN,
@@ -41,6 +43,21 @@ fn alert(id: u64) -> AlertItem {
     }
 }
 
+fn ack(mut item: AlertItem) -> AlertItem {
+    item.cursor = cursor("acked");
+    item.state = Some(AlertState {
+        acknowledged: Some(Acknowledged {
+            at: WallTime::from_unix_nanos(300),
+            by: User {
+                id: None,
+                name: None,
+            },
+        }),
+        ..AlertState::default()
+    });
+    item
+}
+
 fn subscribed() -> Response {
     Response::Subscribed(Subscribed {
         boot_id: BootId::from_bytes([3; 16]),
@@ -49,22 +66,45 @@ fn subscribed() -> Response {
     })
 }
 
+fn page_end() -> Response {
+    Response::End(End {
+        reason: EndReason::Complete,
+        cursor: Some(cursor("page-end")),
+    })
+}
+
+fn error(code: ErrorCode) -> Response {
+    Response::Error(ErrorBody {
+        code,
+        message: MessageText::from("private"),
+    })
+}
+
+fn change(item: AlertItem) -> Response {
+    Response::Alert(Box::new(item))
+}
+
 fn exchange(
     session: &mut Session,
-    tx: &SyncSender<Severity>,
     replies: impl IntoIterator<Item = (RequestId, Response)>,
     stop: Stop,
 ) -> Vec<Request> {
     let (client, mut peer) = UnixStream::pair().unwrap();
+    let mut bytes = Vec::new();
     for (id, response) in replies {
         let reply = ResponseLine {
             id: Some(id),
             response,
         };
-        peer.write_all(&reply.encode().unwrap()).unwrap();
+        bytes.extend(reply.encode().unwrap());
     }
+    peer.set_write_timeout(Some(TIMEOUT)).unwrap();
+    peer.write_all(&bytes).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(session.follow(client, tx), Err(stop));
+    // Hold the deadline beyond this exchange. Drive flush with the exact
+    // deadline in each test rather than sleeping or racing the reader.
+    session.next_allowed = Some(Instant::now() + Duration::from_secs(3600));
+    assert_eq!(session.follow(client, |_, _| unreachable!()), Err(stop));
     BufReader::new(peer)
         .lines()
         .map(|line| {
@@ -75,26 +115,30 @@ fn exchange(
         .collect()
 }
 
+fn flush(session: &mut Session, success: bool) -> (Severity, usize) {
+    let mut notices = Vec::new();
+    session.flush(session.due.unwrap(), |severity, count| {
+        notices.push((severity, count));
+        success
+    });
+    assert_eq!(notices.len(), 1);
+    notices[0]
+}
+
 #[test]
 fn catch_up_then_resume_before_loss_not_at_the_live_boundary() {
     let mut session = Session::default();
-    let (tx, rx) = sync_channel(4);
-    let end = Response::End(End {
-        reason: EndReason::Complete,
-        cursor: Some(cursor("page-end")),
-    });
-    let requests = exchange(
-        &mut session,
-        &tx,
-        [
-            (LIST, Response::Alert(Box::new(alert(1)))),
-            (LIST, end),
-            (TAIL, subscribed()),
-            (TAIL, Response::Alert(Box::new(alert(2)))),
-            (TAIL, Response::Lost(Lost { count: 1 })),
-        ],
-        Stop::Gap,
-    );
+    let mut replies = (1..=32)
+        .map(|id| (LIST, change(alert(id, Severity::High))))
+        .collect::<Vec<_>>();
+    replies.extend([
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(alert(33, Severity::High))),
+        (TAIL, change(alert(34, Severity::Critical))),
+        (TAIL, Response::Lost(Lost { count: 1 })),
+    ]);
+    let requests = exchange(&mut session, replies, Stop::Gap);
     assert_eq!(
         requests,
         [
@@ -108,63 +152,191 @@ fn catch_up_then_resume_before_loss_not_at_the_live_boundary() {
             }),
         ]
     );
-    assert_eq!(rx.try_iter().count(), 2);
-    let resumed = exchange(&mut session, &tx, [(TAIL, subscribed())], Stop::Link);
+    assert_eq!(session.checkpoint, None);
+    let due = session.due.unwrap();
+    session.flush(due - Duration::from_nanos(1), |_, _| unreachable!());
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 34));
+    assert_eq!(session.next_allowed, Some(due + NOTICE_INTERVAL));
+    let resumed = exchange(&mut session, [(TAIL, subscribed())], Stop::Link);
     assert_eq!(
         resumed,
         [Request::AlertsTail(AlertsTailParams {
-            since: Some(cursor("change-2")),
+            since: Some(cursor("change-34")),
         })]
     );
+    assert_eq!(session.checkpoint, Some(cursor("change-34")));
+}
+
+#[test]
+fn pending_ack_removes_the_highest_and_a_final_ack_cancels_delivery() {
+    let mut session = Session::default();
+    let critical = alert(9, Severity::Critical);
+    exchange(
+        &mut session,
+        [
+            (LIST, change(critical.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(alert(8, Severity::High))),
+            (TAIL, change(ack(critical.clone()))),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(critical.clone())),
+            (TAIL, change(ack(critical))),
+        ],
+        Stop::Link,
+    );
+    assert!(session.due.is_none());
+    assert!(session.pending.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("acked")));
+}
+
+#[test]
+fn failed_delivery_retries_without_committing_or_suppressing_replay() {
+    let mut session = Session::default();
+    exchange(
+        &mut session,
+        [
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(alert(1, Severity::Critical))),
+            (TAIL, change(alert(2, Severity::Medium))),
+        ],
+        Stop::Link,
+    );
+    let due = session.due.unwrap();
+    assert_eq!(flush(&mut session, false), (Severity::Critical, 1));
+    assert_eq!(session.due, Some(due + NOTICE_INTERVAL));
+    assert!(session.recent.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("page-end")));
+    let resumed = exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(alert(1, Severity::Critical))),
+            (TAIL, change(alert(2, Severity::Medium))),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("page-end")),
+        })]
+    );
+    assert_eq!(flush(&mut session, false), (Severity::Critical, 1));
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
     assert_eq!(session.checkpoint, Some(cursor("change-2")));
 }
 
 #[test]
-fn dedupe_uses_alert_boot_and_id_not_cursor_or_subscription_boot() {
+fn dedupe_uses_alert_boot_and_id_and_notifies_on_reopen() {
     let mut session = Session::default();
-    let (tx, rx) = sync_channel(8);
-    let mut item = alert(7);
-    session.change(&item, &tx).unwrap();
-    item.cursor = cursor("repeat");
-    session.change(&item, &tx).unwrap();
-    assert_eq!(rx.try_iter().count(), 1);
-    item.alert.boot_id = BootId::from_bytes([4; 16]);
-    session.change(&item, &tx).unwrap();
-    assert_eq!(rx.try_iter().count(), 1);
-    item.state = None;
-    session.change(&item, &tx).unwrap();
-    item.state = Some(AlertState {
-        acknowledged: Some(Acknowledged {
-            at: WallTime::from_unix_nanos(300),
-            by: User {
-                id: None,
-                name: None,
-            },
-        }),
-        ..AlertState::default()
-    });
-    session.change(&item, &tx).unwrap();
-    assert!(rx.try_recv().is_err());
-    item.state = Some(AlertState {
-        reopened: true,
-        ..AlertState::default()
-    });
-    session.change(&item, &tx).unwrap();
-    session.change(&item, &tx).unwrap();
-    assert_eq!(rx.try_iter().count(), 1);
+    let item = alert(7, Severity::High);
+    let mut repeat = item.clone();
+    repeat.cursor = cursor("repeat");
+    let mut other = item.clone();
+    other.alert.boot_id = BootId::from_bytes([4; 16]);
+    let mut unknown = alert(8, Severity::High);
+    unknown.state = None;
+    exchange(
+        &mut session,
+        [
+            (LIST, change(item.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(repeat)),
+            (TAIL, change(other)),
+            (TAIL, change(unknown)),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 2));
+    let mut reopened = item.clone();
+    reopened.state.as_mut().unwrap().reopened = true;
+    reopened.cursor = cursor("reopened");
+    // The acknowledgement happened offline. The first reopen is visible.
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(item)),
+            (TAIL, change(reopened.clone())),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+    // Another offline cycle looks just like a repeat, but an observed
+    // acknowledgement makes the next reopen identifiable again.
+    exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, change(reopened.clone()))],
+        Stop::Link,
+    );
+    assert!(session.due.is_none());
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(ack(reopened.clone()))),
+            (TAIL, change(reopened)),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
 }
 
 #[test]
-fn burst_bounds_memory_and_passes_only_fixed_text_and_severity() {
+fn threshold_and_burst_deadlines_do_not_slide() {
     let mut session = Session::default();
-    let (tx, rx) = sync_channel(1);
-    for id in 1..=RECENT_LIMIT as u64 + 10 {
-        session.change(&alert(id), &tx).unwrap();
+    let now = Instant::now();
+    for severity in [Severity::Info, Severity::Low, Severity::Medium] {
+        session.change(&alert(1, severity)).unwrap();
+        session.schedule(now);
+        assert!(session.due.is_none());
     }
-    assert_eq!(session.recent.len(), RECENT_LIMIT);
-    assert_eq!(session.suppressed, RECENT_LIMIT as u64 + 9);
-    let command = notification(rx.try_recv().unwrap());
-    assert!(rx.try_recv().is_err());
+    session.change(&alert(1, Severity::High)).unwrap();
+    session.schedule(now);
+    session.change(&alert(1, Severity::Critical)).unwrap();
+    session.schedule(now + COALESCE / 2);
+    assert_eq!(session.due, Some(now + COALESCE));
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    session.change(&alert(2, Severity::High)).unwrap();
+    session.schedule(now + COALESCE);
+    assert_eq!(session.due, Some(now + COALESCE + NOTICE_INTERVAL));
+}
+
+#[test]
+fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
+    let mut session = Session::default();
+    for id in 1..=BATCH_LIMIT as u64 {
+        let item = alert(id, Severity::High);
+        session.change(&item).unwrap();
+        session.advance(item.cursor);
+    }
+    let critical = alert(999, Severity::Critical);
+    assert_eq!(session.change(&critical), Err(Stop::Full));
+    assert_eq!(session.pending.len(), BATCH_LIMIT);
+    assert!(session.checkpoint.is_none());
+    session.schedule(Instant::now());
+    assert_eq!(flush(&mut session, true), (Severity::High, BATCH_LIMIT));
+    assert_eq!(session.recent.len(), BATCH_LIMIT);
+    assert_eq!(session.checkpoint, Some(cursor("change-256")));
+    exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, change(critical))],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    assert_eq!(session.recent.len(), BATCH_LIMIT);
+    assert_eq!(session.checkpoint, Some(cursor("change-999")));
+    let command = notification(Severity::Critical, 1);
     assert_eq!(command.get_program(), "/usr/bin/notify-send");
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
@@ -172,9 +344,29 @@ fn burst_bounds_memory_and_passes_only_fixed_text_and_severity() {
             "--app-name=Antimalware",
             "--",
             "Antimalware",
-            "high severity alert. Open Antimalware to review alerts.",
+            "1 alert. Highest severity: critical. Open Antimalware to review.",
         ]
     );
+}
+
+#[test]
+fn deadline_wakes_a_quiet_stream_and_additive_replies_do_not_end_it() {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let mut reader = Reader::new(client);
+    assert_eq!(reader.next(TAIL, true, Some(Instant::now())), Ok(None));
+    let new_type = br#"{"v":1,"id":"2","type":"progress","body":{}}"#;
+    peer.write_all(new_type).unwrap();
+    peer.write_all(b"\n").unwrap();
+    let line = ResponseLine {
+        id: Some(TAIL),
+        response: subscribed(),
+    };
+    peer.write_all(&line.encode().unwrap()).unwrap();
+    assert_eq!(reader.reply(TAIL), Ok(subscribed()));
+    assert_eq!(reader.skipped, 1);
+    assert_eq!(decode(new_type, LIST, false), Err(Stop::Protocol));
+    let bad_alert = br#"{"v":1,"id":"2","type":"alert","body":{}}"#;
+    assert_eq!(decode(bad_alert, TAIL, true), Err(Stop::Protocol));
 }
 
 #[test]
@@ -183,53 +375,69 @@ fn reject_wrong_request_truncation_and_oversize_without_advancing() {
         checkpoint: Some(cursor("previous")),
         ..Session::default()
     };
-    let (tx, rx) = sync_channel(1);
-    exchange(&mut session, &tx, [(LIST, subscribed())], Stop::Protocol);
+    exchange(&mut session, [(LIST, subscribed())], Stop::Protocol);
     exchange(
         &mut session,
-        &tx,
-        [(TAIL, Response::Alert(Box::new(alert(9))))],
+        [(TAIL, change(alert(9, Severity::High)))],
         Stop::Protocol,
     );
     assert_eq!(session.checkpoint, Some(cursor("previous")));
-    assert!(rx.try_recv().is_err());
-    let mut huge = vec![b'a'; LINE_MAX_BYTES + 100];
-    huge.push(b'\n');
-    let mut input = huge.as_slice();
-    assert_eq!(next(&mut input, TAIL, true), Err(Stop::Protocol));
-    assert!(!input.is_empty());
-    let mut partial = &b"{\"v\":1"[..];
-    assert_eq!(next(&mut partial, TAIL, true), Err(Stop::Protocol));
+    let (client, peer) = UnixStream::pair().unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    let mut reader = Reader::new(client);
+    reader.lines.push(&vec![b'a'; LINE_MAX_BYTES + 100]);
+    assert_eq!(reader.reply(TAIL), Err(Stop::Protocol));
+    reader.lines.push(b"\n{\"v\":1");
+    assert_eq!(reader.reply(TAIL), Err(Stop::Protocol));
 }
 
 #[test]
-fn empty_list_still_checkpoints_and_denial_is_not_a_store_reset() {
+fn denial_is_terminal_even_without_an_id_and_never_delivers_the_list() {
+    for id in [None, Some(TAIL)] {
+        for (code, stop) in [
+            (ErrorCode::PermissionDenied, Stop::Denied),
+            (ErrorCode::Unavailable, Stop::Unavailable),
+            (ErrorCode::Busy, Stop::Busy),
+        ] {
+            let raw = ResponseLine {
+                id,
+                response: error(code),
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(decode(raw.trim_ascii_end(), TAIL, false), Err(stop));
+        }
+    }
     let mut session = Session::default();
-    let (tx, rx) = sync_channel(1);
-    let error = |code| {
-        Response::Error(ErrorBody {
-            code,
-            message: MessageText::from("private"),
-        })
-    };
-    let end = Response::End(End {
-        reason: EndReason::Complete,
-        cursor: Some(cursor("empty")),
-    });
     exchange(
         &mut session,
-        &tx,
-        [(LIST, end), (TAIL, error(ErrorCode::PermissionDenied))],
+        [
+            (LIST, change(alert(1, Severity::Critical))),
+            (LIST, page_end()),
+            (TAIL, error(ErrorCode::PermissionDenied)),
+        ],
         Stop::Denied,
     );
-    assert_eq!(session.checkpoint, Some(cursor("empty")));
+    assert!(session.due.is_none());
+    assert!(session.checkpoint.is_none());
     exchange(
         &mut session,
-        &tx,
-        [(TAIL, error(ErrorCode::InvalidRequest))],
+        [(LIST, page_end()), (TAIL, error(ErrorCode::InvalidRequest))],
         Stop::Reset,
     );
-    assert!(rx.try_recv().is_err());
+    assert_eq!(session.checkpoint, Some(cursor("page-end")));
+}
+
+#[test]
+fn runtime_lock_excludes_a_second_launcher_until_exit() {
+    let dir = std::env::temp_dir().join(format!("session-test-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let first = instance(&dir).unwrap().unwrap();
+    assert!(instance(&dir).unwrap().is_none());
+    drop(first);
+    assert!(instance(&dir).unwrap().is_some());
+    fs::remove_dir(dir.join("antimalware-session")).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 #[test]

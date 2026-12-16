@@ -14,7 +14,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors; the platform boundary: sensor and response traits and types, provenance (P1.2.4) |
 | Trusted files | `crates/trusted-files` | library, in agent and ctl | Unix files the agent trusts, read with owner, mode and type checks: the `agent.toml` reader (P1.4.9) |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
-| Session helper | v1 (P6.7.6) | each graphical user, systemd user unit | Desktop notifications and tray state; client of the control socket |
+| Session helper | `crates/ctl` (`antimalware-session`) | graphical user, user unit or XDG autostart | Desktop notifications from committed alerts; tray state later (P10.3.1) |
 | Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional; its one install also installs and starts the agent (ADR-0017) |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
@@ -788,7 +788,14 @@ threshold. Webhook URLs and mail credentials are secrets: root-only config,
 never logged. The JSON lines alert file is `0640` (root and the admin group).
 Remote outputs (webhooks, email) redact likely secrets in command lines by
 default (for example password and token arguments, credentials in URLs);
-the redaction can be turned off per output. Local outputs keep full data.
+the redaction can be turned off per output. Local logs keep full data.
+
+The [session helper](../../crates/ctl/README.md#desktop-notifications)
+lists unacknowledged alerts and follows `alerts.tail` independently of
+journald and the app. Its minimum severity is **high**. It groups up to
+256 pending alerts, reporting only their count and highest severity. An
+acknowledgement cancels pending delivery for that alert. The resume cursor
+stays behind unsent alerts, including on notification failure or overflow.
 
 ## Filesystem layout on a host
 
