@@ -6,9 +6,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use antimalware_common::ActionKind;
+use antimalware_common::{ActionKind, Mode};
 use antimalware_engine::rules::{
-    Code, PackStatus, RuleFile, RuleSet, Source, Target, load_rule_set, parse_file,
+    Code, PackStatus, RuleFile, RuleSet, Source, Target, load_compiled_rules, load_rule_set,
+    parse_file,
 };
 use common::{HEAD, codes, exec_rule, local, pack_path};
 
@@ -575,4 +576,186 @@ fn a_chain_of_files_skipped_for_their_overrides_ends() {
         .map(|path| (path.as_str(), Code::R033, 9))
         .collect();
     assert_eq!(findings(&set), expected);
+}
+
+#[test]
+fn compiled_preflight_rejects_whole_files_even_when_off() {
+    let stateful =
+        format!("{HEAD}threshold:\n  event: auth.login\n  by: []\n  window: 1m\n  count: 2\n");
+    let local = local_rule("LOCAL-X", "");
+    let over = "format: 1\noverride: LOCAL-X\nmode: off\n";
+    let bad = format!("{local}---\n{over}---\n{stateful}");
+    let good = format!("{local}---\n{over}");
+    let a = file(Source::Local, "a.rules.yaml", &bad);
+    let b = file(Source::Local, "b.rules.yaml", &good);
+    assert_eq!(ids(&load_rule_set(&[a, b])), ["LOCAL-X", "LOCAL-T"]);
+    for files in [[a, b], [b, a]] {
+        let compiled = load_compiled_rules(&files, Mode::Off, &[]).unwrap();
+        let set = compiled.set();
+        assert_eq!(ids(set), ["LOCAL-X"]);
+        assert_eq!(set.rules()[0].path(), b.path);
+        assert_eq!(set.overrides()[0].path(), b.path);
+        assert_eq!(set.skipped_files(), [Box::from(a.path)]);
+        assert_eq!(findings(set), [(a.path, Code::R012, 13)]);
+        assert_eq!(set.diagnostics()[0].rule_id(), Some("LOCAL-T"));
+    }
+}
+
+#[test]
+fn expanded_budget_is_transactional_and_counts_disabled_rules() {
+    // 256 patterns * 256 homes: 256-byte paths fill 16 MiB, 16 kinds fill
+    // the link budget. Both cases stay off; no cross product is built.
+    let kinds = antimalware_engine::rules::Field::ProcessExe
+        .kinds()
+        .iter()
+        .take(16)
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (width, events, limit) in [
+        (255, "process.exec", "literal byte"),
+        (3, kinds.as_str(), "matcher link"),
+    ] {
+        let paths: Vec<_> = (0..256).map(|n| format!("/{n:0width$}")).collect();
+        let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
+        let patterns = vec!["'~'"; 256].join(", ");
+        let full = format!(
+            "{HEAD}event: [{events}]\nstatus: disabled\nmatch:\n  process.exe: [{patterns}]\n"
+        );
+        let extra = local_rule("LOCAL-X", "match:\n  process.name: x\n");
+        let bad = format!("{full}---\n{extra}");
+        let compiled = load_compiled_rules(
+            &[
+                file(Source::Local, "a.rules.yaml", &bad),
+                file(Source::Local, "b.rules.yaml", &full),
+                file(Source::Local, "c.rules.yaml", &extra),
+            ],
+            Mode::Audit,
+            &homes,
+        )
+        .unwrap();
+        let set = compiled.set();
+        assert_eq!(ids(set), ["LOCAL-T"]);
+        assert_eq!(set.rules()[0].path(), "b.rules.yaml");
+        assert_eq!(
+            findings(set),
+            [
+                ("a.rules.yaml", Code::R037, 12),
+                ("c.rules.yaml", Code::R037, 1)
+            ]
+        );
+        assert!(set.diagnostics()[0].message().contains(limit));
+    }
+}
+
+#[test]
+fn disabled_pack_preflight_fails_as_a_unit_on_expanded_path() {
+    let bad = pack_text(
+        "LNX-EXEC-0001",
+        "status: disabled\nmatch:\n  process.exe: '~/x'\n",
+    );
+    let good = pack_text("LNX-EXEC-0002", "");
+    let local = exec_rule("");
+    let home = format!("/{}", "h".repeat(4095));
+    let files = [
+        file(Source::PackagedPack, "execution/LNX-EXEC-0001.yaml", &bad),
+        file(Source::PackagedPack, "execution/LNX-EXEC-0002.yaml", &good),
+        file(Source::Local, "a.rules.yaml", &local),
+    ];
+    let compiled = load_compiled_rules(&files, Mode::Audit, &[home.as_bytes()]).unwrap();
+    assert_eq!(compiled.set().pack(), PackStatus::Failed);
+    assert_eq!(ids(compiled.set()), ["LOCAL-T"]);
+    assert_eq!(findings(compiled.set()), [(files[0].path, Code::R022, 1)]);
+}
+
+// Each repeated glob reserves two NFAs for one 3901-byte home. Twelve
+// fit, twenty-four exceed 32 MiB. Duplicates build just one regex pair.
+fn globs(count: usize) -> String {
+    let patterns = vec!["'~/**'"; count].join(", ");
+    format!("match:\n  process.exe: {{glob: [{patterns}]}}\n")
+}
+
+#[test]
+fn activation_belongs_to_the_enabling_file_not_the_disabled_definition() {
+    let home = format!("/{}", "h".repeat(3900));
+    for (source, path, id, status, global) in [
+        (
+            Source::PackagedPack,
+            "execution/LNX-EXEC-0001.yaml",
+            "LNX-EXEC-0001",
+            "disabled",
+            Mode::Audit,
+        ),
+        (
+            Source::Local,
+            "z.rules.yaml",
+            "LOCAL-LATER",
+            "disabled",
+            Mode::Protect,
+        ),
+        (
+            Source::Local,
+            "z.rules.yaml",
+            "LOCAL-LATER",
+            "stable",
+            Mode::Off,
+        ),
+    ] {
+        let def = pack_text(id, &format!("status: {status}\n{}", globs(24)));
+        let another = local_rule("LOCAL-X", "");
+        let enable = format!("{another}---\nformat: 1\noverride: {id}\nmode: protect\n");
+        let retry = format!("{another}---\nformat: 1\noverride: {id}\nmode: off\n");
+        let a = file(Source::Local, "a.rules.yaml", &enable);
+        let b = file(Source::Local, "b.rules.yaml", &retry);
+        let z = file(source, path, &def);
+        for files in [[z, a, b], [b, a, z]] {
+            let compiled = load_compiled_rules(&files, global, &[home.as_bytes()]).unwrap();
+            let set = compiled.set();
+            assert_ne!(set.pack(), PackStatus::Failed);
+            assert_eq!(set.rules().len(), 2);
+            assert_eq!(set.overrides()[0].path(), b.path);
+            assert_eq!(set.skipped_files(), [Box::from(a.path)]);
+            assert_eq!(findings(set), [(a.path, Code::R037, 9)]);
+            let diag = &set.diagnostics()[0];
+            assert_eq!(diag.rule_id(), Some(id));
+            assert_eq!(diag.key_path(), "mode");
+            assert!(diag.message().contains(path));
+        }
+    }
+}
+
+#[test]
+fn combined_construction_limit_keeps_disables_and_releases_rejected_ids() {
+    let home = format!("/{}", "h".repeat(3900));
+    let large = pack_text("LNX-EXEC-0001", &globs(24));
+    let half = pack_text("LNX-EXEC-0002", &globs(12));
+    let off = "format: 1\noverride: LNX-EXEC-0001\nmode: off\n";
+    let extra = exec_rule(&globs(12));
+    let small = exec_rule("match:\n  process.name: example\n");
+    let p = file(Source::UpdatedPack, "execution/LNX-EXEC-0001.yaml", &large);
+    let q = file(Source::UpdatedPack, "execution/LNX-EXEC-0002.yaml", &half);
+    let a = file(Source::Local, "a.rules.yaml", off);
+    let b = file(Source::Local, "b.rules.yaml", &extra);
+    let c = file(Source::Local, "c.rules.yaml", &small);
+    for files in [[p, q, a, b, c], [c, b, q, p, a]] {
+        let compiled = load_compiled_rules(&files, Mode::Audit, &[home.as_bytes()]).unwrap();
+        let set = compiled.set();
+        assert_eq!(set.pack(), PackStatus::Loaded);
+        assert_eq!(ids(set), ["LNX-EXEC-0001", "LNX-EXEC-0002", "LOCAL-T"]);
+        assert_eq!(set.rules()[2].path(), c.path);
+        assert_eq!(set.overrides()[0].path(), a.path);
+        assert_eq!(findings(set), [(b.path, Code::R037, 1)]);
+    }
+
+    // Without the disable the effective pack fails. No partial pack or
+    // stale local decision from the failed load survives.
+    let compiled = load_compiled_rules(&[p, q, b, c], Mode::Audit, &[home.as_bytes()]).unwrap();
+    let set = compiled.set();
+    assert_eq!(set.pack(), PackStatus::Failed);
+    assert_eq!(ids(set), ["LOCAL-T"]);
+    assert_eq!(set.rules()[0].path(), b.path);
+    assert_eq!(
+        findings(set),
+        [(p.path, Code::R037, 1), (c.path, Code::R014, 1)]
+    );
 }

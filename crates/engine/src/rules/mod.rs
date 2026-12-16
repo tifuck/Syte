@@ -6,8 +6,9 @@
 //! Rule files are hostile input (THREAT-MODEL.md, malicious rule content).
 //! [`parse_file`] reads one file into validated documents and findings;
 //! [`load_rule_set`] checks the files of the active pack and of `rules.d`
-//! together under the failure policy of RULES.md 11.3. Both are pure: the
-//! caller reads the files.
+//! together under the failure policy of RULES.md 11.3. [`load_compiled_rules`]
+//! also checks expansion and constructs an immutable generation. All three
+//! are pure: the caller reads the files.
 //!
 //! What the evaluator receives is fully validated: every field exists on
 //! its rule's or step's kinds (or W002 says where it is absent), every
@@ -68,7 +69,7 @@ pub use model::{
     Values,
 };
 pub use resolve::{EventFields, FieldValue};
-pub use set::{PackStatus, RuleFile, RuleSet, effective_mode, load_rule_set};
+pub use set::{PackStatus, RuleFile, RuleSet, effective_mode, load_compiled_rules, load_rule_set};
 
 /// The result of [`parse_file`]: the file's valid documents and every
 /// finding.

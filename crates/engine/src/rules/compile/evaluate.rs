@@ -28,6 +28,11 @@ pub(super) const EVENT_WORK_LIMIT: usize = 64 << 20;
 #[derive(Debug)]
 pub struct CompiledRules {
     set: Arc<RuleSet>,
+    dispatch: Dispatch,
+}
+
+#[derive(Debug)]
+pub(in crate::rules) struct Dispatch {
     settings: Vec<(Mode, Option<Severity>)>,
     buckets: [Vec<usize>; EventKind::ALL.len()],
     text: TextMatchers,
@@ -86,23 +91,40 @@ impl EvaluationScratch {
     }
 }
 
+impl Dispatch {
+    pub(in crate::rules) fn new(plan: CompilationPlan<'_>, text: TextMatchers) -> Self {
+        let settings = plan
+            .rules()
+            .iter()
+            .map(|r| (r.mode, r.severity_override))
+            .collect();
+        Self {
+            buckets: plan.buckets,
+            settings,
+            text,
+        }
+    }
+
+    pub(in crate::rules) fn finish(self, set: Arc<RuleSet>) -> CompiledRules {
+        CompiledRules {
+            set,
+            dispatch: self,
+        }
+    }
+}
+
 impl CompiledRules {
     /// Plan and build a generation together so a bucket can never be paired
     /// with matchers from another rule set, mode or home snapshot.
     pub fn new(set: Arc<RuleSet>, global: Mode, homes: &[&[u8]]) -> Result<Self, CompileError> {
         let plan = CompilationPlan::new(&set, global, homes)?;
         let text = TextMatchers::new(&plan)?;
-        let settings = plan
-            .rules()
-            .iter()
-            .map(|r| (r.mode, r.severity_override))
-            .collect();
-        Ok(Self {
-            buckets: plan.buckets,
-            set,
-            settings,
-            text,
-        })
+        Ok(Dispatch::new(plan, text).finish(set))
+    }
+
+    /// Validated sources, overrides and diagnostics for this generation.
+    pub fn set(&self) -> &RuleSet {
+        &self.set
     }
 
     /// Evaluate after `tree.observe(event)` and resolve alert evidence only
@@ -157,11 +179,11 @@ impl CompiledRules {
         let mut state = Evaluation {
             fields,
             kind,
-            text: &self.text,
+            text: &self.dispatch.text,
             hits: HashMap::new(),
             budget: &mut scratch.budget,
         };
-        for &index in &self.buckets[kind as usize] {
+        for &index in &self.dispatch.buckets[kind as usize] {
             state.budget.charge(1)?;
             let rule = &self.set.rules()[index];
             // CompilationPlan rejects every other form before publication.
@@ -183,7 +205,7 @@ impl CompiledRules {
                     continue;
                 }
             }
-            let (mode, severity_override) = self.settings[index];
+            let (mode, severity_override) = self.dispatch.settings[index];
             matches.push(PlannedRule {
                 index,
                 rule,

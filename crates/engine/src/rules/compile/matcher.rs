@@ -1,6 +1,6 @@
 //! Shared byte matchers for one generation (RULES.md 5, 12).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use antimalware_common::EventKind;
@@ -114,7 +114,9 @@ impl TextMatchers {
     /// Compile all enabled text operators or reject the entire candidate.
     pub fn new(plan: &CompilationPlan<'_>) -> Result<Self, CompileError> {
         let mut budget = Memory::new();
-        let groups = budget.group(plan)?;
+        // Construction order must be reproducible for failure attribution.
+        let mut groups: Vec<_> = budget.group(plan)?.into_iter().collect();
+        groups.sort_unstable_by_key(|&((kind, field), _)| (kind as usize, field as usize));
         let mut kinds = std::array::from_fn(|_| HashMap::new());
         for ((kind, field), inputs) in groups {
             kinds[kind as usize].insert(field, inputs.build(plan, field, &mut budget)?);
@@ -284,7 +286,7 @@ struct FieldMatcher {
     targets: Vec<(When, Lane)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum When {
     Always,
     Complete,
@@ -299,8 +301,8 @@ impl<'a> Inputs<'a> {
         budget: &mut Memory,
     ) -> Result<FieldMatcher, CompileError> {
         let mut out = FieldMatcher::default();
-        let mut needles: [HashMap<Vec<u8>, Targets>; 2] = std::array::from_fn(|_| HashMap::new());
-        let mut regexes = HashMap::<(String, When), Lane>::new();
+        let mut needles: [BTreeMap<Vec<u8>, Targets>; 2] = std::array::from_fn(|_| BTreeMap::new());
+        let mut regexes = BTreeMap::<(String, When), Lane>::new();
         for (slot, (predicate, op)) in self.ops.into_iter().enumerate() {
             out.predicates.push(predicate);
             match op {
@@ -521,7 +523,7 @@ struct Search {
 
 impl Search {
     fn build(
-        patterns: HashMap<Vec<u8>, Targets>,
+        patterns: BTreeMap<Vec<u8>, Targets>,
         nocase: bool,
         field: Field,
         budget: &mut Memory,
