@@ -68,6 +68,15 @@ within 15 seconds. The late mismatch must remove already visible settings and
 probes. Repeat in a fresh document, refreshing Settings before F8: the late
 reply must not invalidate the replacement snapshot.
 
+With `rules-boot-invalid`, start Load more and switch to Processes. The first
+process reply after Load more has a different boot. Wait for **Stale snapshot**
+and no sidebar modes, then press F8 within 15 seconds. The pending Rules page
+returns an invalid offset. Expect **Last read: Invalid response** alongside the
+stale notice, never the old modes. Check `Desktop.config()` rejects with
+**Stale snapshot** and both routes stay stale. Refresh and retry: Settings,
+both probes, sidebar modes and all 65 rules after Load more must return.
+Compare `rules-invalid` alone: its invalid offset must not invalidate Settings.
+
 ## Late page focus checks (planned)
 
 Use `rules-focus`, Settings → Title, 8 per page → View rules. The first 64

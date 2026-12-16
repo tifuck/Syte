@@ -53,14 +53,11 @@ window.Desktop = (() => {
       } catch (error) {
         if (current && current === snapshot) {
           if (read === Agent.rules && error.title === 'Stale snapshot') {
-            // A different publication invalidates both views until refresh.
-            current.config = null;
-            current.configError = error;
-            if (route === 'settings' || (route === 'rules' && origin !== controller)) renderScreen(true);
+            markStale(error, origin);
           } else {
             viewError = error;
+            showStatus();
           }
-          showStatus();
         }
         throw error;
       }
@@ -239,6 +236,16 @@ window.Desktop = (() => {
     return frame;
   }
 
+  // A confirmed boot or publication change outlives unrelated read errors.
+  function markStale(error, origin) {
+    if (!snapshot) return;
+    snapshot.config = null;
+    snapshot.configError = error ?? Object.assign(new Error('The agent restarted. Refresh to read a consistent snapshot.'),
+      { title: 'Stale snapshot' });
+    if (route === 'settings' || (route === 'rules' && origin !== controller)) renderScreen(true);
+    showStatus();
+  }
+
   // Shell-only builds expose real reads without simulating missing screens.
   async function basic(root, ctx) {
     if (missing[route]) {
@@ -267,8 +274,7 @@ window.Desktop = (() => {
       if (ctx.signal.aborted) return;
       panel.replaceChildren(el('h2', '', 'Observed processes'));
       if (data.boot_id !== ctx.status.boot_id) {
-        viewError = { title: 'Stale snapshot' };
-        showStatus();
+        markStale();
         panel.append(el('p', '', 'Agent restarted. Refresh before comparing observations.'), button('Refresh', refresh));
         return;
       }
@@ -350,7 +356,7 @@ window.Desktop = (() => {
     const connected = Boolean(s) && !stale && !error && !loading;
     byId('connection').textContent = state;
     const running = snapshot?.config;
-    const current = running && !stale && !loading && viewError?.title !== 'Stale snapshot' && error?.title !== 'Disconnected' &&
+    const current = running && !stale && !loading && error?.title !== 'Disconnected' &&
       items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
     document.querySelector('#modes p').textContent = current ?
       `Effective: ${running.effective_mode} · Configured: ${running.configured_mode}` : 'Not reported. View definitions:';
@@ -485,5 +491,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, ...Controls, text, items, show, processes, rules, config });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, rules, config });
 })();

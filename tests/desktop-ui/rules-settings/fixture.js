@@ -70,8 +70,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function rules({ offset }) {
+    const invalid = offset && scenario === 'rules-boot-invalid' && !attempts.has('invalid');
+    if (invalid) attempts.add('invalid');
     // Release the pending page without moving focus or racing a timer.
-    if (offset && (focus || scenario === 'rules-reload-late')) await new Promise(resolve => {
+    if (offset && (focus || scenario === 'rules-reload-late' || invalid)) await new Promise(resolve => {
       function release(event) {
         if (event.key !== 'F8') return;
         event.preventDefault();
@@ -93,7 +95,7 @@ document.addEventListener('DOMContentLoaded', () => {
       page.generation = previous;
     }
     if (offset && scenario === 'rules-restart') page.boot_id = restarted;
-    if (scenario === 'rules-invalid') page.next_offset = offset;
+    if (scenario === 'rules-invalid' || invalid) page.next_offset = offset;
     return page;
   }
 
@@ -101,6 +103,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const post = bridge.postMessage;
   bridge.postMessage = message => {
     const { id, op, args } = JSON.parse(message);
+    if (op === 'processes' && attempts.has('invalid') && !attempts.has('restart')) {
+      attempts.add('restart');
+      const body = { boot_id: restarted, seeding: false, incomplete: false, truncated: false, processes: [] };
+      return window.agentReply({ id, ok: true, data: [body], error: null });
+    }
     if (op !== 'config.show' && op !== 'rules.list') return post(message);
     const valid = op === 'config.show' ? Object.keys(args).length === 0 :
       Object.keys(args).length === 1 && Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 0xffffffff;
