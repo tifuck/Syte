@@ -274,8 +274,12 @@ impl Budget {
     }
 }
 
+mod evaluate;
 mod matcher;
+pub use evaluate::{CompiledRules, EvaluationScratch};
 pub use matcher::{EventBudget, TextHits, TextMatchers, WorkExhausted};
 
+#[cfg(test)]
+mod evaluation_tests;
 #[cfg(test)]
 mod tests;

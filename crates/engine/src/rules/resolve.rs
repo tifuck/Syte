@@ -50,7 +50,7 @@ fn text<const N: usize>(value: &Text<N>) -> FieldValue<'_> {
     }
 }
 
-fn cmdline(argv: &Argv) -> FieldValue<'_> {
+pub(super) fn cmdline(argv: &Argv) -> FieldValue<'_> {
     let args = argv.args();
     // Argv's byte budget excludes separators. Keep all the bytes, even
     // when adding the spaces takes the result past that budget.

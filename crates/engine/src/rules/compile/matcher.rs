@@ -39,6 +39,10 @@ impl EventBudget {
         }
     }
 
+    pub(super) fn reset(&mut self, units: usize) {
+        self.remaining = Some(units);
+    }
+
     /// Zero is a valid exact fit. An overrun invalidates the whole event.
     pub fn remaining(&self) -> Result<usize, WorkExhausted> {
         self.remaining.ok_or(WorkExhausted)

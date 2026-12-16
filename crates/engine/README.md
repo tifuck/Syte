@@ -2,7 +2,7 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: process tree (P1.3.6, module `process_tree`); behavior rule parser, typed field resolution and single-event matcher compilation (P3.1.2, P3.1.8, P3.1.3, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Status: process tree (P1.3.6, module `process_tree`); behavior rule parser, typed field resolution and single-event evaluation (P3.1.2, P3.1.8, P3.1.3, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
 Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md, docs/architecture/INCIDENTS.md
 
 ## Process tree (`src/process_tree.rs`)
@@ -67,8 +67,23 @@ I/O; the agent reads the directories.
   reservations for regexes and globs. Aho-Corasick suffix fanout is charged
   before each build. These are accounting limits, not a peak RSS bound.
   Over-budget or failed builds return `CompileError`, never partial sets.
-  `matches` returns `TextHits` for one candidate, keyed by rule, field
-  test and operator indices. See RULES.md sections 9.3, 10 and 12.
+  `matches(kind, field, &value, &mut budget)` returns
+  `Result<TextHits<'_>, WorkExhausted>` for one candidate, keyed by rule,
+  field test and operator indices. See RULES.md sections 9.3, 10 and 12.
+- `CompiledRules::new(Arc<RuleSet>, global, homes)` owns a generation's
+  rules, dispatch buckets, effective settings and shared matchers. After
+  `tree.observe(&event)`, call `evaluate(&event, &tree, &mut scratch)`
+  with one reusable `EvaluationScratch::default()` per consumer. It returns
+  `Result<Vec<PlannedRule<'_>>, WorkExhausted>` in load order. Direct
+  conditions can decide nested groups before any tree reads. Each field
+  and ancestor depth has separate text hits, reused only within the event.
+- One provisional allowance of 67,108,864 work units covers the event:
+  rules, condition entries, candidates, operators, scalar list visits,
+  command-line joins and matcher work. Regex and glob searches prepay
+  `(input bytes + 1) * group reservation` per scan, even on a miss and
+  for each empty argument. Units are not time or memory measurements.
+  On exhaustion discard the entire event's results, even under `none` or
+  after earlier matches. No partial matches are returned.
 
 Files: `limits.rs` (every section 10 limit), `diag.rs` (codes and
 diagnostics), `yaml.rs` (YAML subset), `fields.rs` (field table),
@@ -98,7 +113,7 @@ with RULES.md.
 
 After `tree.observe(&event)`, `EventFields::new(&event, &tree)` borrows
 both inputs. It rejects `alert.raise`. This is field resolution only:
-no I/O, operator evaluation (P3.1.3) or live rule publication (P3.1.9).
+no I/O, operator evaluation or live rule publication (P3.1.9).
 
 - `values(Field)` yields one `Option<FieldValue>` per candidate: one for
   ordinary fields, one per ancestor nearest first, or one `None` if the
