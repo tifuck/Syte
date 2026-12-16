@@ -41,6 +41,8 @@ pub enum CompileError {
 /// One rule in load order, with the candidate configuration applied.
 #[derive(Debug, Clone, Copy)]
 pub struct PlannedRule<'a> {
+    /// Zero-based load index, independent of kind and effective mode.
+    pub index: usize,
     /// The original validated rule, including alert metadata.
     pub rule: &'a Rule,
     /// The supported form, without a second form check at dispatch.
@@ -69,7 +71,7 @@ impl<'a> CompilationPlan<'a> {
         let homes = Homes::new(homes)?;
         let mut budget = Budget::default();
         let mut rules = Vec::with_capacity(set.rules().len());
-        for rule in set.rules() {
+        for (index, rule) in set.rules().iter().enumerate() {
             let Form::Single(single) = rule.form() else {
                 return Err(CompileError::UnsupportedForm(rule.id().clone()));
             };
@@ -77,6 +79,7 @@ impl<'a> CompilationPlan<'a> {
                 budget.check(condition, rule.id(), single.kinds(), &homes)?;
             }
             rules.push(PlannedRule {
+                index,
                 rule,
                 single,
                 mode: set.effective_mode(rule, global),
@@ -84,10 +87,10 @@ impl<'a> CompilationPlan<'a> {
             });
         }
         let mut buckets = std::array::from_fn(|_| Vec::new());
-        for (index, planned) in rules.iter().enumerate() {
+        for planned in &rules {
             if planned.mode != Mode::Off {
                 for kind in planned.single.kinds().iter() {
-                    buckets[kind as usize].push(index);
+                    buckets[kind as usize].push(planned.index);
                 }
             }
         }
@@ -272,7 +275,7 @@ impl Budget {
 }
 
 mod matcher;
-pub use matcher::{TextHits, TextMatchers};
+pub use matcher::{EventBudget, TextHits, TextMatchers, WorkExhausted};
 
 #[cfg(test)]
 mod tests;

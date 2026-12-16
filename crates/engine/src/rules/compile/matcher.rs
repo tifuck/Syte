@@ -14,6 +14,52 @@ use crate::rules::{
 
 type Predicate = (usize, usize, usize);
 
+/// Discard the entire event's results, including earlier hits. Never treat
+/// this as a missing field or a false predicate (notably under `none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkExhausted;
+
+/// One shared allowance for an event, including every field and ancestor.
+/// Scratch storage is reused between candidates; exhaustion is sticky.
+#[derive(Debug)]
+pub struct EventBudget {
+    remaining: Option<usize>,
+    seen: Vec<bool>,
+    folded: Vec<u8>,
+}
+
+impl EventBudget {
+    /// Units account for calls, scratch slots, scanned bytes, occurrences,
+    /// and target visits. Regex bytes are weighted by the NFA reservation.
+    pub fn new(units: usize) -> Self {
+        Self {
+            remaining: Some(units),
+            seen: Vec::new(),
+            folded: Vec::new(),
+        }
+    }
+
+    /// Zero is a valid exact fit. An overrun invalidates the whole event.
+    pub fn remaining(&self) -> Result<usize, WorkExhausted> {
+        self.remaining.ok_or(WorkExhausted)
+    }
+
+    /// Charge before doing work, propagating failure out of evaluation.
+    pub fn charge(&mut self, units: usize) -> Result<(), WorkExhausted> {
+        self.remaining = self.remaining()?.checked_sub(units);
+        self.remaining().map(|_| ())
+    }
+
+    // Include the end position: even empty strings cost work to search.
+    fn charge_scan(&mut self, len: usize, width: usize) -> Result<(), WorkExhausted> {
+        let Some(cost) = len.checked_add(1).and_then(|n| n.checked_mul(width)) else {
+            self.remaining = None;
+            return Err(WorkExhausted);
+        };
+        self.charge(cost)
+    }
+}
+
 /// Owned matchers. No references to the plan, rule set or passwd snapshot.
 #[derive(Debug)]
 pub struct TextMatchers {
@@ -52,41 +98,51 @@ impl TextMatchers {
 
     /// Test a present candidate once for every rule sharing its field.
     /// Arguments contribute independently to the same operator hit flags.
-    pub fn matches(&self, kind: EventKind, field: Field, value: &FieldValue<'_>) -> TextHits<'_> {
+    /// Pass the same budget to every call for the event and abort on error.
+    pub fn matches(
+        &self,
+        kind: EventKind,
+        field: Field,
+        value: &FieldValue<'_>,
+        budget: &mut EventBudget,
+    ) -> Result<TextHits<'_>, WorkExhausted> {
+        budget.charge(1)?;
         let Some(matcher) = self.kinds[kind as usize].get(&field) else {
-            return TextHits::default();
+            return Ok(TextHits::default());
         };
+        budget.charge(matcher.predicates.len())?;
+        budget.charge(matcher.lanes)?;
+        budget.seen.clear();
+        budget.seen.resize(matcher.lanes, false);
         let mut hits = vec![false; matcher.predicates.len()];
         match value {
-            FieldValue::Text { bytes, truncated } => matcher.scan(bytes, *truncated, &mut hits),
+            FieldValue::Text { bytes, truncated } => {
+                matcher.scan(bytes, *truncated, &mut hits, budget)?;
+            }
             FieldValue::Args(argv) => {
                 for arg in argv.args() {
-                    matcher.scan(arg.as_bytes(), arg.is_truncated(), &mut hits);
+                    matcher.scan(arg.as_bytes(), arg.is_truncated(), &mut hits, budget)?;
                 }
             }
-            _ => return TextHits::default(),
+            _ => return Ok(TextHits::default()),
         }
-        TextHits {
+        Ok(TextHits {
             predicates: &matcher.predicates,
             hits,
-        }
+        })
     }
 }
 
 fn visit<'a>(
     condition: &'a Condition,
-    index: &mut usize,
-    f: &mut impl FnMut(usize, &'a FieldTest) -> Result<(), CompileError>,
+    f: &mut impl FnMut(&'a FieldTest) -> Result<(), CompileError>,
 ) -> Result<(), CompileError> {
     for entry in condition.entries() {
         match entry {
-            Entry::Field(test) => {
-                f(*index, test)?;
-                *index += 1;
-            }
+            Entry::Field(test) => f(test)?,
             Entry::All(children) | Entry::Any(children) | Entry::None(children) => {
                 for child in children {
-                    visit(child, index, f)?;
+                    visit(child, f)?;
                 }
             }
         }
@@ -115,16 +171,16 @@ impl Memory {
         // just one reference per operator, not one per home or list item.
         let mut groups = HashMap::<(EventKind, Field), Inputs<'_>>::new();
         for kind in EventKind::ALL.iter().copied() {
-            for &rule in &plan.buckets[kind as usize] {
-                if let Some(condition) = plan.rules[rule].single.condition() {
-                    visit(condition, &mut 0, &mut |index, test| {
+            for rule in plan.bucket(kind) {
+                if let Some(condition) = rule.single.condition() {
+                    visit(condition, &mut |test| {
                         let field = test.field();
                         if field.kinds().contains(kind) {
-                            for (i, op) in test.ops().iter().enumerate() {
+                            for (i, op) in test.indexed_ops() {
                                 if let Some(limit) = self.reserve(plan, op)? {
                                     let inputs = groups.entry((kind, field)).or_default();
                                     inputs.limit += limit;
-                                    inputs.ops.push(((rule, index, i), op));
+                                    inputs.ops.push(((rule.index, test.index(), i), op));
                                 }
                             }
                         }
@@ -196,11 +252,13 @@ struct Inputs<'a> {
 struct FieldMatcher {
     predicates: Vec<Predicate>,
     literals: [Literals; 2],
+    lanes: usize,
     regex: Option<RegexSet>,
-    targets: Vec<(usize, When)>,
+    regex_work: usize,
+    targets: Vec<(When, Lane)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum When {
     Always,
     Complete,
@@ -216,7 +274,7 @@ impl<'a> Inputs<'a> {
     ) -> Result<FieldMatcher, CompileError> {
         let mut out = FieldMatcher::default();
         let mut needles: [HashMap<Vec<u8>, Targets>; 2] = std::array::from_fn(|_| HashMap::new());
-        let mut sources = Vec::new();
+        let mut regexes = HashMap::<(String, When), Lane>::new();
         for (slot, (predicate, op)) in self.ops.into_iter().enumerate() {
             out.predicates.push(predicate);
             match op {
@@ -230,43 +288,57 @@ impl<'a> Inputs<'a> {
                         }
                         if text.kind() == TextMatch::Eq {
                             literals.max_eq = literals.max_eq.max(key.len());
-                            literals.eq.entry(key).or_default().push(slot);
-                        } else if key.is_empty() {
-                            literals.empty.push((slot, text.kind()));
-                        } else {
-                            needles[case]
-                                .entry(key)
-                                .or_default()
-                                .push((slot, text.kind()));
+                            let lane = literals.eq.entry(key).or_default();
+                            lane.push(slot, &mut out.lanes);
+                            continue;
                         }
+                        let targets = if key.is_empty() {
+                            &mut literals.empty
+                        } else {
+                            needles[case].entry(key).or_default()
+                        };
+                        let lane = match text.kind() {
+                            TextMatch::Contains => &mut targets.contains,
+                            TextMatch::Prefix => &mut targets.prefix,
+                            TextMatch::Suffix => &mut targets.suffix,
+                            TextMatch::Eq => continue,
+                        };
+                        lane.push(slot, &mut out.lanes);
                     }
                 }
                 Op::Regex(patterns) => {
                     for pattern in patterns {
-                        sources.push(pattern.source().to_owned());
                         let when = if pattern.is_end_anchored() {
                             When::Complete
                         } else {
                             When::Always
                         };
-                        out.targets.push((slot, when));
+                        regexes
+                            .entry((pattern.source().to_owned(), when))
+                            .or_default()
+                            .push(slot, &mut out.lanes);
                     }
                 }
                 Op::Glob(globs) => {
                     for (home, glob) in plan.globs(globs) {
                         let mut source = glob_regex(home, glob, globs.nocase());
-                        if glob.ends_with_any_below() {
+                        let when = if glob.ends_with_any_below() {
                             // P/ at the cut is enough; a complete path must
                             // have at least one byte after the slash.
-                            sources.push(format!(r"{source}\z"));
-                            out.targets.push((slot, When::Truncated));
+                            regexes
+                                .entry((format!(r"{source}\z"), When::Truncated))
+                                .or_default()
+                                .push(slot, &mut out.lanes);
                             source.push_str(".+");
-                            out.targets.push((slot, When::Always));
+                            When::Always
                         } else {
-                            out.targets.push((slot, When::Complete));
-                        }
+                            When::Complete
+                        };
                         source.push_str(r"\z");
-                        sources.push(source);
+                        regexes
+                            .entry((source, when))
+                            .or_default()
+                            .push(slot, &mut out.lanes);
                     }
                 }
                 _ => continue,
@@ -278,7 +350,13 @@ impl<'a> Inputs<'a> {
                     Some(Search::build(patterns, case == 1, field, budget)?);
             }
         }
-        if !sources.is_empty() {
+        if !regexes.is_empty() {
+            let mut sources = Vec::with_capacity(regexes.len());
+            for ((source, when), lane) in regexes {
+                sources.push(source);
+                out.targets.push((when, lane));
+            }
+            out.regex_work = self.limit;
             out.regex = Some(
                 RegexSetBuilder::new(sources)
                     .size_limit(self.limit)
@@ -292,51 +370,122 @@ impl<'a> Inputs<'a> {
 }
 
 impl FieldMatcher {
-    fn scan(&self, bytes: &[u8], truncated: bool, hits: &mut [bool]) {
+    fn scan(
+        &self,
+        bytes: &[u8],
+        truncated: bool,
+        hits: &mut [bool],
+        budget: &mut EventBudget,
+    ) -> Result<(), WorkExhausted> {
+        budget.charge(1)?;
         for (case, literals) in self.literals.iter().enumerate() {
             if !truncated && bytes.len() <= literals.max_eq && !literals.eq.is_empty() {
-                let folded;
+                // Hash and compare; nocase also copies and folds the key.
+                budget.charge_scan(bytes.len(), 2 + 2 * case)?;
                 let key = if case == 1 {
-                    folded = bytes.to_ascii_lowercase();
-                    &folded[..]
+                    budget.folded.clear();
+                    budget.folded.extend_from_slice(bytes);
+                    budget.folded.make_ascii_lowercase();
+                    &budget.folded[..]
                 } else {
                     bytes
                 };
-                if let Some(slots) = literals.eq.get(key) {
-                    for &slot in slots {
-                        hits[slot] = true;
-                    }
+                if let Some(lane) = literals.eq.get(key) {
+                    lane.hit(hits, budget)?;
                 }
             }
-            for &(slot, kind) in &literals.empty {
-                hits[slot] |= !truncated || kind != TextMatch::Suffix;
-            }
+            literals.empty.hit(true, !truncated, hits, budget)?;
             if let Some(search) = &literals.search {
-                search.scan(bytes, truncated, hits);
+                search.scan(bytes, truncated, hits, budget)?;
             }
         }
         if let Some(set) = &self.regex {
+            // Bound O(m * n) by the builder's NFA size limit, not source
+            // length. Prepay the result bitmap and its entire iteration.
+            budget.charge_scan(bytes.len(), self.regex_work)?;
+            budget.charge(self.targets.len())?;
             for i in set.matches(bytes).iter() {
-                let (slot, when) = self.targets[i];
-                hits[slot] |= match when {
+                let (when, lane) = &self.targets[i];
+                let applies = match when {
                     When::Always => true,
                     When::Complete => !truncated,
                     When::Truncated => truncated,
                 };
+                if applies {
+                    lane.hit(hits, budget)?;
+                }
             }
         }
+        Ok(())
     }
 }
 
 #[derive(Debug, Default)]
 struct Literals {
-    eq: HashMap<Vec<u8>, Vec<usize>>,
+    eq: HashMap<Vec<u8>, Lane>,
     max_eq: usize,
-    empty: Vec<(usize, TextMatch)>,
+    empty: Targets,
     search: Option<Search>,
 }
 
-type Targets = Vec<(usize, TextMatch)>;
+/// One distinct pattern and acceptance condition. Assign flags only to
+/// populated lanes, shared by all arguments of a single candidate.
+#[derive(Debug, Default)]
+struct Lane {
+    flag: usize,
+    slots: Vec<usize>,
+}
+
+impl Lane {
+    fn push(&mut self, slot: usize, lanes: &mut usize) {
+        if self.slots.is_empty() {
+            self.flag = *lanes;
+            *lanes += 1;
+        }
+        // Inputs arrive in predicate order, even after folding/expansion.
+        if self.slots.last() != Some(&slot) {
+            self.slots.push(slot);
+        }
+    }
+
+    fn hit(&self, hits: &mut [bool], budget: &mut EventBudget) -> Result<(), WorkExhausted> {
+        if self.slots.is_empty() || budget.seen[self.flag] {
+            return Ok(());
+        }
+        budget.charge(self.slots.len())?;
+        budget.seen[self.flag] = true;
+        for &slot in &self.slots {
+            hits[slot] = true;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+struct Targets {
+    contains: Lane,
+    prefix: Lane,
+    suffix: Lane,
+}
+
+impl Targets {
+    fn hit(
+        &self,
+        prefix: bool,
+        suffix: bool,
+        hits: &mut [bool],
+        budget: &mut EventBudget,
+    ) -> Result<(), WorkExhausted> {
+        self.contains.hit(hits, budget)?;
+        if prefix {
+            self.prefix.hit(hits, budget)?;
+        }
+        if suffix {
+            self.suffix.hit(hits, budget)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 struct Search {
@@ -372,26 +521,22 @@ impl Search {
         Ok(Self { ac, targets })
     }
 
-    fn scan(&self, bytes: &[u8], truncated: bool, hits: &mut [bool]) {
-        // Never collect occurrences. Fan out a repeated needle only on
-        // its first hit and at the suffix boundary.
-        let mut seen = vec![false; self.targets.len()];
+    fn scan(
+        &self,
+        bytes: &[u8],
+        truncated: bool,
+        hits: &mut [bool],
+        budget: &mut EventBudget,
+    ) -> Result<(), WorkExhausted> {
+        budget.charge_scan(bytes.len(), 1)?;
         for found in self.ac.find_overlapping_iter(bytes) {
-            let i = found.pattern().as_usize();
+            // Overlapping occurrences cost work even with no new targets.
+            budget.charge(1)?;
+            let targets = &self.targets[found.pattern().as_usize()];
             let suffix = !truncated && found.end() == bytes.len();
-            if seen[i] && !suffix {
-                continue;
-            }
-            seen[i] = true;
-            for &(slot, kind) in &self.targets[i] {
-                hits[slot] |= match kind {
-                    TextMatch::Prefix => found.start() == 0,
-                    TextMatch::Suffix => suffix,
-                    TextMatch::Contains => true,
-                    TextMatch::Eq => false,
-                };
-            }
+            targets.hit(found.start() == 0, suffix, hits, budget)?;
         }
+        Ok(())
     }
 }
 
@@ -438,12 +583,48 @@ fn glob_regex(home: &[u8], glob: &Glob, nocase: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use antimalware_common::Mode;
     use antimalware_common::limits::PATH_MAX_BYTES;
+    use antimalware_common::{Argv, Mode};
 
     use super::*;
     use crate::rules::compile::tests::{load, paths, rule};
     use crate::rules::limits::{LITERAL_BYTES_TOTAL_MAX, MATCHER_INPUTS_MAX};
+
+    #[test]
+    fn overflow_invalidates_even_an_otherwise_unused_budget() {
+        for len in [usize::MAX, usize::MAX / 2] {
+            let mut budget = EventBudget::new(usize::MAX);
+            assert_eq!(budget.charge_scan(len, 2), Err(WorkExhausted));
+            assert_eq!(budget.charge(0), Err(WorkExhausted));
+        }
+    }
+
+    #[test]
+    fn regex_work_scales_with_reservation_and_arguments_but_not_fanout() {
+        let set = load(&rule(
+            "A",
+            "event: process.exec\nmatch:\n  process.args: {regex: [a, a], glob: [a, a]}",
+        ));
+        let plan = CompilationPlan::new(&set, Mode::Audit, &[]).unwrap();
+        let m = TextMatchers::new(&plan).unwrap();
+        let kind = EventKind::ProcessExec;
+        let field = Field::ProcessArgs;
+        let matcher = &m.kinds[kind as usize][&field];
+        assert_eq!(matcher.targets.len(), 2);
+        assert!(matcher.regex_work >= set.rules()[0].regex_bytes());
+        // Two scans of two positions, two result slots per scan, but only
+        // two target visits. Duplicate sources still count at construction.
+        let units = (1 + 2 + 2) + 2 * (1 + 2 * matcher.regex_work + 2) + 2;
+        let argv = Argv::from_args(["a", "a"]);
+        let args = FieldValue::Args(&argv);
+        let mut exact = EventBudget::new(units);
+        let hits = m.matches(kind, field, &args, &mut exact).unwrap();
+        assert!(hits.contains(0, 0, 0) && hits.contains(0, 0, 1));
+        assert_eq!(exact.remaining(), Ok(0));
+        let mut short = EventBudget::new(units - 1);
+        let err = m.matches(kind, field, &args, &mut short).unwrap_err();
+        assert_eq!(err, WorkExhausted);
+    }
 
     #[test]
     fn construction_and_regex_reservations_accept_exact_limits_only() {

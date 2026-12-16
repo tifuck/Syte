@@ -1386,7 +1386,11 @@ impl Parser<'_> {
             }
             Value::Map(entries) => self.operators(field, node.pos, entries, scope)?,
         };
-        Some(FieldTest { field, ops })
+        Some(FieldTest {
+            index: self.counts.fields - 1,
+            field,
+            ops,
+        })
     }
 
     /// An operator map (5.2): every operator holds.

@@ -251,11 +251,56 @@ fn matchers(text: &str, homes: &[&[u8]]) -> Result<TextMatchers, CompileError> {
     TextMatchers::new(&plan)
 }
 
+fn scan<'a>(
+    m: &'a TextMatchers,
+    kind: EventKind,
+    field: Field,
+    value: &FieldValue<'_>,
+) -> TextHits<'a> {
+    m.matches(kind, field, value, &mut EventBudget::new(1 << 24))
+        .unwrap()
+}
+
 fn value(bytes: &[u8], truncated: bool) -> FieldValue<'_> {
     FieldValue::Text {
         bytes: bytes.into(),
         truncated,
     }
+}
+
+#[test]
+fn dispatch_ids_survive_skipped_rules_subtrees_and_operators() {
+    let text = [
+        rule("A", "event: process.exec\nstatus: disabled"),
+        rule("B", "event: process.fork"),
+        rule(
+            "C",
+            "event: process.exec
+match:
+  any:
+    - process.pid: 7
+    - none:
+        - process.name: x
+        - process.exe: /bin/x
+  process.name: {exists: true, prefix: x, suffix: y}",
+        ),
+    ]
+    .join("---\n");
+    let set = load(&text);
+    let plan = CompilationPlan::new(&set, Mode::Audit, &[]).unwrap();
+    let kind = EventKind::ProcessExec;
+    let planned = plan.bucket(kind).next().unwrap();
+    // Visit the last field and last operator first, without a running count.
+    let entries = planned.single.condition().unwrap().entries();
+    let Entry::Field(test) = &entries[1] else {
+        panic!()
+    };
+    let (op, _) = test.indexed_ops().next_back().unwrap();
+    assert_eq!((planned.index, test.index(), op), (2, 3, 2));
+    let m = TextMatchers::new(&plan).unwrap();
+    let hits = scan(&m, kind, test.field(), &value(b"y", false));
+    assert!(hits.contains(planned.index, test.index(), op));
+    assert!(!hits.contains(planned.index, test.index(), 1));
 }
 
 #[test]
@@ -282,7 +327,7 @@ match:
     ]
     .join("---\n");
     let m = matchers(&text, &[]).unwrap();
-    let hits = |kind, cut| m.matches(kind, Field::ProcessName, &value(b"ababa", cut));
+    let hits = |kind, cut| scan(&m, kind, Field::ProcessName, &value(b"ababa", cut));
     let full = hits(EventKind::ProcessExec, false);
     assert!(!full.contains(0, 0, 0));
     assert!(!full.contains(1, 2, 0));
@@ -313,7 +358,7 @@ match:
     let m = matchers(&text, &[]).unwrap();
     let hits = |s: &str| {
         let name = value(s.as_bytes(), false);
-        m.matches(EventKind::ProcessExec, Field::ProcessName, &name)
+        scan(&m, EventKind::ProcessExec, Field::ProcessName, &name)
     };
     let folded = hits("éfOO");
     assert!((0..5).all(|op| folded.contains(0, 0, op) && !folded.contains(0, 1, op)));
@@ -336,7 +381,7 @@ match:
     );
     let home = b"/a.*\xff";
     let m = matchers(&text, &[home, b"/b"]).unwrap();
-    let hits = |s: &[u8], cut| m.matches(EventKind::FileCreate, Field::FilePath, &value(s, cut));
+    let hits = |s: &[u8], cut| scan(&m, EventKind::FileCreate, Field::FilePath, &value(s, cut));
     assert!(hits(home, false).contains(0, 0, 0));
     assert!(!hits(b"/abc\xff/file", false).contains(0, 1, 0));
     let full = hits(b"/a.*\xff/a/b/x.\xff*tail", false);
@@ -353,7 +398,7 @@ match:
     assert!(hits(b"/b/\n", true).contains(0, 1, 0));
     assert!(!hits(b"/b", true).contains(0, 1, 0));
     let empty = matchers(&text, &[]).unwrap();
-    let absent = empty.matches(EventKind::FileCreate, Field::FilePath, &value(b"/b/", true));
+    let absent = scan(&empty, EventKind::FileCreate, Field::FilePath, &value(b"/b/", true));
     assert!(!absent.contains(0, 1, 0));
 }
 
@@ -375,7 +420,7 @@ match:
     let m = matchers(&text, &[]).unwrap();
     let hits = |cut| {
         let name = value(b"\xfftail", cut);
-        m.matches(EventKind::ProcessExec, Field::ProcessName, &name)
+        scan(&m, EventKind::ProcessExec, Field::ProcessName, &name)
     };
     for (cut, expected) in [
         (false, [true, true, true, true, false, true, true]),
@@ -399,15 +444,89 @@ match:
     let m = matchers(&text, &[]).unwrap();
     let hits = |args: &Argv| {
         let args = FieldValue::Args(args);
-        m.matches(EventKind::ProcessExec, Field::ProcessArgs, &args)
+        scan(&m, EventKind::ProcessExec, Field::ProcessArgs, &args)
     };
     let long = [b'x'; antimalware_common::limits::ARGV_MAX_BYTES];
     let partial = hits(&Argv::from_args([b"a".as_slice(), &long]));
     assert!(partial.contains(0, 0, 0) && partial.contains(0, 0, 1));
     assert!(!partial.contains(0, 0, 2) && !partial.contains(0, 0, 3));
-    assert!(!hits(&Argv::default()).contains(0, 1, 1));
+    let missing = hits(&Argv::default());
+    assert!((0..4).all(|op| !missing.contains(0, 1, op)));
     let empty = hits(&Argv::from_partial_args([b""]));
     assert!((0..4).all(|op| empty.contains(0, 1, op)));
+}
+
+#[test]
+fn repeated_arguments_walk_each_distinct_target_lane_once() {
+    let text = rule(
+        "A",
+        "event: process.exec
+match:
+  process.args: {eq: [a, A], contains: [a, A], prefix: [A, a], suffix: [a, A], nocase: true}
+  all:
+    - process.args: {contains: [A, a], nocase: true}",
+    );
+    let m = matchers(&text, &[]).unwrap();
+    let kind = EventKind::ProcessExec;
+    let field = Field::ProcessArgs;
+    let later = Argv::from_args(["xax", "ax", "xa"]);
+    let hits = scan(&m, kind, field, &FieldValue::Args(&later));
+    assert!(!hits.contains(0, 0, 0));
+    assert!((1..4).all(|op| hits.contains(0, 0, op)));
+
+    let argv = Argv::from_args(["xax", "ax", "xa", "a", "a"]);
+    // Dispatch, predicates, lanes; five scans, AC bytes with ends, two
+    // folded equality lookups; five occurrences but just five links total.
+    let units = (1 + 5 + 4) + (5 + 14 + 2 * 8) + (5 + 5);
+    let mut budget = EventBudget::new(units);
+    let args = FieldValue::Args(&argv);
+    let full = m.matches(kind, field, &args, &mut budget).unwrap();
+    assert!((0..4).all(|op| full.contains(0, 0, op)));
+    assert!(full.contains(0, 1, 0));
+    assert_eq!(budget.remaining(), Ok(0));
+    let mut short = EventBudget::new(units - 1);
+    let err = m.matches(kind, field, &args, &mut short).unwrap_err();
+    assert_eq!(err, WorkExhausted);
+}
+
+#[test]
+fn one_event_charges_all_candidates_and_even_seen_overlaps_under_none() {
+    let text = rule(
+        "A",
+        "event: process.exec
+match:
+  process.ancestors.name: a
+  none:
+    - process.name: {contains: [a, aa]}",
+    );
+    let m = matchers(&text, &[]).unwrap();
+    let kind = EventKind::ProcessExec;
+    let evaluate = |budget: &mut EventBudget| -> Result<bool, WorkExhausted> {
+        let ancestor = |s: &[u8], b: &mut EventBudget| {
+            let name = value(s, false);
+            m.matches(kind, Field::AncestorsName, &name, b)
+        };
+        let first = ancestor(b"a", budget)?;
+        let second = ancestor(b"b", budget)?;
+        let third = ancestor(b"a", budget)?;
+        assert!(first.contains(0, 0, 0) && third.contains(0, 0, 0));
+        assert!(!second.contains(0, 0, 0));
+        let name = value(b"aaa", false);
+        let hits = m.matches(kind, Field::ProcessName, &name, budget)?;
+        Ok(!hits.contains(0, 1, 0))
+    };
+    // Equality hits cost nine, misses eight. AC: dispatch, predicate, two
+    // lanes, scan, four positions, five overlapping occurrences, two links.
+    let units = (9 + 8 + 9) + (1 + 1 + 2 + 1 + 4 + 5 + 2);
+    let mut exact = EventBudget::new(units);
+    assert_eq!(evaluate(&mut exact), Ok(false));
+    assert_eq!(exact.remaining(), Ok(0));
+    let mut short = EventBudget::new(units - 1);
+    assert_eq!(evaluate(&mut short), Err(WorkExhausted));
+    assert_eq!(short.remaining(), Err(WorkExhausted));
+    // Even a field with no matcher must not turn exhaustion into absence.
+    let none = m.matches(kind, Field::ProcessPid, &FieldValue::Int(7), &mut short);
+    assert_eq!(none.unwrap_err(), WorkExhausted);
 }
 
 #[test]

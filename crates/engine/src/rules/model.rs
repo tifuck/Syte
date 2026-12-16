@@ -449,11 +449,22 @@ pub enum Entry {
 /// scalar or list value is one `eq` operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldTest {
+    pub(crate) index: usize,
     pub(crate) field: Field,
     pub(crate) ops: Vec<Op>,
 }
 
 impl FieldTest {
+    /// Zero-based depth-first source index among all field tests in this rule.
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Source indices paired with operators before filtering or reordering.
+    pub fn indexed_ops(&self) -> impl DoubleEndedIterator<Item = (usize, &Op)> {
+        self.ops.iter().enumerate()
+    }
+
     /// The field.
     pub const fn field(&self) -> Field {
         self.field
