@@ -3,13 +3,17 @@
 use std::ffi::CString;
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use antimalware_common::limits::{ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS};
-use antimalware_common::{BootId, Status};
+use antimalware_common::{
+    BootId, Cursor, Decoded, EventKey, HostId, MonoTime, ProcessKey, ProcessRef, Response,
+    ResponseLine, SCHEMA_VERSION, SkipReason, Status, Text, UserId, WallTime,
+};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +22,9 @@ const CTL: &str = "/usr/bin/antimalware-ctl";
 pub const MAX_REQUEST: usize = 1024;
 const MAX_OUTPUT: usize = 4 << 20;
 const DEADLINE: Duration = Duration::from_secs(10);
+const DELIVERY: Duration = Duration::from_secs(3);
+const CHUNK_BYTES: usize = 256 << 10;
+const TIMEOUT: &str = "Request timed out; data may be stale";
 const INVALID: &str = "Invalid desktop request";
 const PROTOCOL: &str = "Invalid response from antimalware-ctl";
 const TOO_LARGE: &str = "Response too large; request fewer records";
@@ -34,7 +41,7 @@ enum Operation {
     Processes {},
     #[serde(rename = "alerts.list")]
     List {
-        since: Option<String>,
+        since: Option<Cursor>,
         limit: Option<u32>,
         #[serde(default)]
         unacked: bool,
@@ -59,10 +66,7 @@ impl Operation {
             } => {
                 let mut args = vec!["alerts".into(), "list".into()];
                 if let Some(cursor) = since {
-                    if !cursor.strip_prefix('c').is_some_and(decimal) {
-                        return Err(INVALID);
-                    }
-                    args.extend(["--since".into(), cursor.clone()]);
+                    args.extend(["--since".into(), cursor.as_str().to_owned()]);
                 }
                 if let Some(n) = limit {
                     if !(1..=PAGE_MAX_ITEMS).contains(n) {
@@ -87,40 +91,58 @@ impl Operation {
         Ok(args)
     }
 
-    fn decode(&self, output: &[u8]) -> Result<Vec<Value>> {
+    fn decode(&self, output: &[u8], deadline: Instant, closed: &AtomicBool) -> Result<Vec<Value>> {
+        if output.len() > MAX_OUTPUT {
+            return Err(TOO_LARGE);
+        }
         let text = std::str::from_utf8(output).map_err(|_| PROTOCOL)?;
         let mut rows = Vec::new();
+        let mut cited = Vec::new();
         for line in text.lines() {
+            check_time(deadline, closed)?;
             if line.len() > LINE_MAX_BYTES {
                 return Err(TOO_LARGE);
             }
+            // Keep additive fields for newer screens, but validate the original
+            // line, not a re-encoding that loses duplicate fields or precision.
             let row: Value = serde_json::from_str(line).map_err(|_| PROTOCOL)?;
-            let valid = match self {
-                Self::Status {} => rows.is_empty() && serde_json::from_str::<Status>(line).is_ok(),
-                Self::Processes {} => {
-                    rows.is_empty()
-                        && row["boot_id"]
-                            .as_str()
-                            .is_some_and(|s| s.parse::<BootId>().is_ok())
-                        && row["processes"].as_array().is_some_and(|list| {
-                            list.len() <= 512 && list.iter().all(Value::is_object)
-                        })
-                        && ["incomplete", "seeding", "truncated"]
-                            .iter()
-                            .all(|key| row[*key].is_boolean())
-                }
-                Self::List { limit, .. } => {
-                    rows.len() < limit.unwrap_or(PAGE_MAX_ITEMS) as usize && alert(&row)
-                }
-                Self::Show { .. } if rows.is_empty() => alert(&row),
-                Self::Show { .. } => {
-                    rows.len() <= ALERT_EVENTS_MAX
-                        && row["type"] == "event"
-                        && row["body"].is_object()
-                }
-            };
-            if !valid || !row.is_object() {
+            if !row.is_object() {
                 return Err(PROTOCOL);
+            }
+            match self {
+                Self::Status {} if rows.is_empty() => {
+                    let status: Status = serde_json::from_str(line).map_err(|_| PROTOCOL)?;
+                    if status.schema_version != SCHEMA_VERSION
+                        || ["sensors", "pipeline", "capabilities"]
+                            .iter()
+                            .any(|key| row.get(*key).is_none())
+                    {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Processes {} if rows.is_empty() && processes(&row) => {}
+                Self::List { limit, unacked, .. }
+                    if rows.len() < limit.unwrap_or(PAGE_MAX_ITEMS) as usize =>
+                {
+                    let item = alert(line)?;
+                    if *unacked && item.state.is_some_and(|s| s.acknowledged.is_some()) {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Show { id } if rows.is_empty() => {
+                    let item = alert(line)?;
+                    if item.alert.key().to_string() != *id {
+                        return Err(PROTOCOL);
+                    }
+                    let finding = item.alert.alert().ok_or(PROTOCOL)?;
+                    cited.extend_from_slice(finding.evidence.events.items());
+                }
+                Self::Show { .. } if rows.len() <= ALERT_EVENTS_MAX => {
+                    let key = event_key(line, &row)?;
+                    let index = cited.iter().position(|k| *k == key).ok_or(PROTOCOL)?;
+                    cited.swap_remove(index);
+                }
+                _ => return Err(PROTOCOL),
             }
             rows.push(row);
         }
@@ -131,8 +153,65 @@ impl Operation {
     }
 }
 
-fn alert(row: &Value) -> bool {
-    row["type"] == "alert" && row["body"]["cursor"].is_string() && row["body"]["alert"].is_object()
+// ctl flattens the list truncation flag into the document. Validate the
+// observed lifetime and nullable image facts, not just the enclosing array.
+fn processes(row: &Value) -> bool {
+    BootId::deserialize(&row["boot_id"]).is_ok()
+        && ["incomplete", "seeding", "truncated"]
+            .iter()
+            .all(|key| row[*key].is_boolean())
+        && row["processes"].as_array().is_some_and(|list| {
+            list.len() <= 512
+                && list.iter().all(|p| {
+                    p["key"].is_object()
+                        && ProcessKey::deserialize(&p["key"]).is_ok()
+                        && MonoTime::deserialize(&p["observed_ns"]).is_ok()
+                        && (p["parent"].is_null()
+                            || (p["parent"].is_object()
+                                && ProcessKey::deserialize(&p["parent"]).is_ok()))
+                        && Option::<Text<32>>::deserialize(&p["name"]).is_ok()
+                        && Option::<Text<192>>::deserialize(&p["exe"]).is_ok()
+                        && Option::<UserId>::deserialize(&p["uid"]).is_ok()
+                        && Option::<Text<32>>::deserialize(&p["tty"]).is_ok()
+                        && Option::<bool>::deserialize(&p["has_tty"]).is_ok()
+                })
+        })
+}
+
+fn alert(line: &str) -> Result<Box<antimalware_common::AlertItem>> {
+    match ResponseLine::decode(line.as_bytes()).map_err(|_| PROTOCOL)? {
+        Decoded::Message(ResponseLine {
+            id: Some(_),
+            response: Response::Alert(item),
+        }) if item.alert.alert().is_some() => Ok(item),
+        _ => Err(PROTOCOL),
+    }
+}
+
+fn event_key(line: &str, row: &Value) -> Result<EventKey> {
+    let body = &row["body"];
+    match ResponseLine::decode(line.as_bytes()).map_err(|_| PROTOCOL)? {
+        Decoded::Message(ResponseLine {
+            id: Some(_),
+            response: Response::Event(event),
+        }) => Ok(event.key()),
+        // Like ctl, preserve future event kinds. Only their envelope is known.
+        Decoded::Skipped(skipped)
+            if skipped.id.is_some()
+                && skipped.reason == SkipReason::UnknownKind
+                && row["type"] == "event"
+                && body["kind"].as_str().is_some_and(|s| !s.is_empty())
+                && body["payload"].is_object()
+                && HostId::deserialize(&body["host_id"]).is_ok()
+                && MonoTime::deserialize(&body["ts_mono_ns"]).is_ok()
+                && WallTime::deserialize(&body["ts_wall"]).is_ok()
+                && body.get("proc").is_some()
+                && Option::<ProcessRef>::deserialize(&body["proc"]).is_ok() =>
+        {
+            EventKey::deserialize(body).map_err(|_| PROTOCOL)
+        }
+        _ => Err(PROTOCOL),
+    }
 }
 
 fn check_exit(status: ExitStatus) -> Result<()> {
@@ -161,15 +240,15 @@ impl Drop for Reader {
     }
 }
 
-fn check_time(start: Instant, closed: &AtomicBool) -> Result<()> {
-    if closed.load(Ordering::Relaxed) || start.elapsed() >= DEADLINE {
-        return Err("Request timed out; data may be stale");
+fn check_time(deadline: Instant, closed: &AtomicBool) -> Result<()> {
+    if closed.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return Err(TIMEOUT);
     }
     Ok(())
 }
 
-fn read_ctl(op: &Operation, start: Instant, closed: &AtomicBool) -> Result<Vec<Value>> {
-    check_time(start, closed)?;
+fn read_ctl(op: &Operation, deadline: Instant, closed: &AtomicBool) -> Result<Vec<Value>> {
+    check_time(deadline, closed)?;
     let child = Command::new(CTL)
         .args(op.argv()?)
         .env_clear()
@@ -185,12 +264,12 @@ fn read_ctl(op: &Operation, start: Instant, closed: &AtomicBool) -> Result<Vec<V
     let mut output = Vec::new();
     let mut chunk = [0; 16384];
     loop {
-        check_time(start, closed)?;
+        check_time(deadline, closed)?;
         match pipe.read(&mut chunk) {
             Ok(0) => {
                 if let Some(status) = reader.0.try_wait().map_err(|_| IO)? {
                     check_exit(status)?;
-                    return op.decode(&output);
+                    return op.decode(&output, deadline, closed);
                 }
             }
             Ok(n) => {
@@ -216,19 +295,44 @@ struct Reply {
     error: Option<&'static str>,
 }
 
-fn reply(bytes: &[u8], start: Instant, closed: &AtomicBool) -> Option<CString> {
+// Split on the worker, not in a GTK callback. A tick hands WebKit at most
+// one chunk; the document parses only a complete, successful sequence.
+pub struct Delivery {
+    pub expires: Instant,
+    pub parts: std::vec::IntoIter<CString>,
+}
+
+impl Delivery {
+    fn new(mut json: &str, expires: Instant) -> Option<Self> {
+        let mut parts = Vec::new();
+        while !json.is_empty() {
+            let (head, tail) = json.split_at(json.floor_char_boundary(CHUNK_BYTES));
+            parts.push(CString::new(head).ok()?);
+            json = tail;
+        }
+        Some(Self {
+            expires,
+            parts: parts.into_iter(),
+        })
+    }
+}
+
+fn reply(bytes: &[u8], deadline: Instant, closed: &AtomicBool) -> Option<Delivery> {
+    check_time(deadline + DELIVERY, closed).ok()?;
     let mut value: Value = serde_json::from_slice(bytes).ok()?;
     let id = value.as_object_mut()?.remove("id")?.as_u64()?;
     if !(1..=9_007_199_254_740_991).contains(&id) {
         return None;
     }
-    let result = (|| {
+    let result: Result<Vec<Value>> = (|| {
         let args = value["args"].as_object().ok_or(INVALID)?;
         if args.values().any(Value::is_null) {
             return Err(INVALID);
         }
         let op: Operation = serde_json::from_value(value).map_err(|_| INVALID)?;
-        read_ctl(&op, start, closed)
+        let data = read_ctl(&op, deadline, closed)?;
+        check_time(deadline, closed)?;
+        Ok(data)
     })();
     let mut response = Reply {
         id,
@@ -236,55 +340,71 @@ fn reply(bytes: &[u8], start: Instant, closed: &AtomicBool) -> Option<CString> {
         error: result.as_ref().err().copied(),
         data: result.unwrap_or_default(),
     };
-    let mut encoded = serde_json::to_vec(&response).ok()?;
-    if encoded.len() > MAX_OUTPUT {
+    let mut encoded = serde_json::to_string(&response).ok()?;
+    if encoded.len() > MAX_OUTPUT || Instant::now() >= deadline {
         response.ok = false;
         response.data.clear();
-        response.error = Some(TOO_LARGE);
-        encoded = serde_json::to_vec(&response).ok()?;
+        response.error = Some(if encoded.len() > MAX_OUTPUT { TOO_LARGE } else { TIMEOUT });
+        encoded = serde_json::to_string(&response).ok()?;
     }
-    CString::new(encoded).ok()
+    let expires = Instant::now().min(deadline) + DELIVERY;
+    check_time(expires, closed).ok()?;
+    Delivery::new(&encoded, expires)
 }
 
 pub struct Bridge {
     requests: SyncSender<(Instant, Vec<u8>)>,
-    pub replies: Receiver<CString>,
+    pub replies: Receiver<Delivery>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        // Stop the worker at window destruction, before GTK teardown or join.
+        self.closed.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Bridge {
     pub fn submit(&self, bytes: &[u8]) {
-        if bytes.len() <= MAX_REQUEST {
+        if (1..=MAX_REQUEST).contains(&bytes.len()) && !bytes.contains(&0) {
             // Never wait or build an unbounded error queue for a flooding page.
-            let _ = self.requests.try_send((Instant::now(), bytes.to_vec()));
+            let deadline = Instant::now() + DEADLINE;
+            let _ = self.requests.try_send((deadline, bytes.to_vec()));
         }
     }
 }
 
 pub fn with_worker(run: impl FnOnce(Bridge) -> Result<()>) -> Result<()> {
-    let closed = AtomicBool::new(false);
+    let closed = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
         let (requests, input) = sync_channel(8);
-        let (output, replies) = sync_channel(2);
-        let bridge = Bridge { requests, replies };
-        let stop = &closed;
+        let (output, replies) = sync_channel(4);
+        let bridge = Bridge {
+            requests,
+            replies,
+            closed: Arc::clone(&closed),
+        };
         let worker = thread::Builder::new()
             .spawn_scoped(scope, move || {
-                for (start, bytes) in input {
-                    if stop.load(Ordering::Relaxed) {
+                for (deadline, bytes) in input {
+                    if closed.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Some(message) = reply(&bytes, start, stop)
-                        && output.send(message).is_err()
-                    {
-                        break;
+                    // A stalled renderer cannot block the reader. The UI caps
+                    // outstanding requests at four and expires missing replies.
+                    if let Some(message) = reply(&bytes, deadline, &closed) {
+                        let _ = output.try_send(message);
                     }
                 }
             })
             .map_err(|_| "Cannot start the desktop reader")?;
         // The GUI has returned and dropped both channel ends before joining.
         let result = run(bridge);
-        closed.store(true, Ordering::Relaxed);
         worker.join().map_err(|_| "Desktop reader stopped")?;
         result
     })
 }
+
+#[cfg(test)]
+mod tests;

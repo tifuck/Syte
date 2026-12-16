@@ -1,0 +1,192 @@
+use std::os::unix::process::ExitStatusExt;
+
+use antimalware_common::limits::CURSOR_MAX_BYTES;
+use serde_json::json;
+
+use super::*;
+
+const BOOT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+const HOST: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+fn decode(op: &Operation, output: &[u8]) -> Result<Vec<Value>> {
+    op.decode(output, Instant::now() + DEADLINE, &AtomicBool::new(false))
+}
+
+fn one(op: &Operation, row: &Value) -> Result<Vec<Value>> {
+    decode(op, row.to_string().as_bytes())
+}
+
+fn event() -> Value {
+    json!({"v": 1, "id": "1", "type": "event", "body": {
+        "event_id": "6", "boot_id": BOOT, "host_id": HOST, "ts_mono_ns": "100",
+        "ts_wall": "200", "proc": null, "kind": "file.create", "payload": {"path": "/tmp/x"}
+    }})
+}
+
+fn item() -> Value {
+    let mut alert = event()["body"].take();
+    alert["kind"] = json!("alert.raise");
+    alert["event_id"] = json!("7");
+    alert["payload"] = json!({
+        "rule_id": "TEST", "title": "Example", "category": "behavior",
+        "severity": "high", "confidence": "medium", "attack": [], "count": 1,
+        "evidence": {"events": [{"boot_id": BOOT, "event_id": "6"}],
+                     "processes": [], "files": [], "connections": []}
+    });
+    json!({"v": 1, "id": "1", "type": "alert", "body": {
+        "cursor": "next:A-7/9", "alert": alert, "future": true
+    }})
+}
+
+#[test]
+fn status_requires_one_cli_document_with_real_counter_types() {
+    let op = Operation::Status {};
+    let mut status = json!({
+        "agent_version": "0.1.0", "schema_version": 1, "host_id": HOST,
+        "boot_id": BOOT, "uptime_ns": "5000000000", "future": {},
+        "sensors": [{"name":"process","seen":"10","filtered":"2","sent":"8","dropped":"0"}],
+        "pipeline": [{"name":"queue.engine.dropped","value":"0"}],
+        "capabilities": [{"name":"btf","available":true}]
+    });
+    assert_eq!(one(&op, &status).unwrap(), [status.clone()]);
+    assert_eq!(decode(&op, b""), Err(PROTOCOL));
+    assert_eq!(decode(&op, format!("{status}\n{status}").as_bytes()), Err(PROTOCOL));
+    for key in ["boot_id", "sensors", "pipeline", "capabilities"] {
+        let mut missing = status.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert_eq!(one(&op, &missing), Err(PROTOCOL));
+    }
+    status["pipeline"][0]["value"] = json!(0);
+    assert_eq!(one(&op, &status), Err(PROTOCOL));
+}
+
+#[test]
+fn processes_validate_nullable_facts_keys_observation_and_coverage() {
+    let op = Operation::Processes {};
+    let row = json!({
+        "key":{"pid":2,"start_ns":"3"}, "parent": null, "name":"sh", "exe":"/bin/sh",
+        "uid":"0", "tty": null, "has_tty":false, "observed_ns":"9", "future":1
+    });
+    let mut doc = json!({"boot_id": BOOT, "seeding":false, "incomplete":true,
+                         "truncated":false, "processes":[row]});
+    assert_eq!(one(&op, &doc).unwrap(), [doc.clone()]);
+    for (key, bad) in [
+        ("key", json!({"pid":2})),
+        ("observed_ns", json!(9)),
+        ("parent", json!({"pid":"2","start_ns":"3"})),
+        ("exe", json!(false)),
+        ("has_tty", json!(1)),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["processes"][0][key] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    doc["processes"] = json!(vec![row; 513]);
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
+    doc["processes"] = json!([]);
+    doc["truncated"] = Value::Null;
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
+}
+
+#[test]
+fn list_validates_the_whole_alert_and_respects_requested_rows() {
+    let op = Operation::List { since: None, limit: Some(1), unacked: false };
+    let good = item();
+    assert!(decode(&op, b"").unwrap().is_empty());
+    assert_eq!(one(&op, &good).unwrap(), [good.clone()]);
+    assert_eq!(decode(&op, format!("{good}\n{good}").as_bytes()), Err(PROTOCOL));
+    for field in ["/id", "/v", "/body/cursor", "/body/alert/payload/count", "/body/alert/kind"] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(field).unwrap() = Value::Null;
+        assert_eq!(one(&op, &bad), Err(PROTOCOL));
+    }
+    let mut bad = good;
+    bad["body"]["alert"] = event()["body"].take();
+    assert_eq!(one(&op, &bad), Err(PROTOCOL));
+}
+
+#[test]
+fn show_accepts_missing_evidence_and_future_kinds_but_not_unrelated_or_invalid_events() {
+    let op = Operation::Show { id: format!("{BOOT}/7") };
+    let alert = item();
+    let show = |e: &Value| decode(&op, format!("{alert}\n{e}\n").as_bytes());
+    assert!(one(&op, &alert).is_ok());
+    assert!(one(&op, &event()).is_err());
+    assert!(one(&Operation::Show { id: format!("{BOOT}/8") }, &alert).is_err());
+    assert_eq!(show(&event()).unwrap(), [alert.clone(), event()]);
+    let mut e = event();
+    e["body"]["payload"] = json!({});
+    assert_eq!(show(&e), Err(PROTOCOL));
+    e["body"]["kind"] = json!("future.kind");
+    assert_eq!(show(&e).unwrap(), [alert.clone(), e.clone()]);
+    e["body"]["event_id"] = json!("8");
+    assert_eq!(show(&e), Err(PROTOCOL));
+    e["body"]["event_id"] = json!("6");
+    e["body"]["ts_wall"] = Value::Null;
+    assert_eq!(show(&e), Err(PROTOCOL));
+}
+
+#[test]
+fn cursor_is_one_opaque_argument_with_common_limits() {
+    let parse = |s: &str| {
+        serde_json::from_value::<Operation>(json!({"op":"alerts.list","args":{"since":s}}))
+    };
+    for cursor in ["--json", "a/:?'&;", &"x".repeat(CURSOR_MAX_BYTES)] {
+        let argv = parse(cursor).unwrap().argv().unwrap();
+        assert_eq!(argv, ["alerts", "list", "--since", cursor, "--json"]);
+    }
+    for cursor in ["", "a b", "c\0x", &"x".repeat(CURSOR_MAX_BYTES + 1)] {
+        assert!(parse(cursor).is_err());
+    }
+}
+
+#[test]
+fn request_bytes_queue_and_shutdown_are_bounded() {
+    let (requests, input) = sync_channel(1);
+    let (_, replies) = sync_channel(1);
+    let closed = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge { requests, replies, closed: Arc::clone(&closed) };
+    bridge.submit(b"{}\0{}");
+    bridge.submit(&[b'x'; MAX_REQUEST + 1]);
+    assert!(input.try_recv().is_err());
+    bridge.submit(&[b'x'; MAX_REQUEST]);
+    bridge.submit(b"{}");
+    assert_eq!(input.try_recv().unwrap().1.len(), MAX_REQUEST);
+    assert!(input.try_recv().is_err());
+    drop(bridge);
+    assert!(closed.load(Ordering::Relaxed));
+    assert_eq!(check_time(Instant::now() + DEADLINE, &closed), Err(TIMEOUT));
+}
+
+#[test]
+fn malformed_or_oversized_output_never_returns_partial_data() {
+    let op = Operation::Status {};
+    assert_eq!(decode(&op, b"\xff"), Err(PROTOCOL));
+    assert_eq!(decode(&op, &vec![b' '; LINE_MAX_BYTES + 1]), Err(TOO_LARGE));
+    assert_eq!(decode(&op, &vec![b'\n'; MAX_OUTPUT + 1]), Err(TOO_LARGE));
+    assert_eq!(check_exit(ExitStatus::from_raw(5 << 8)), Err(PROTOCOL));
+    assert_eq!(check_exit(ExitStatus::from_raw(3 << 8)), Err("Agent is not running"));
+}
+
+#[test]
+fn expired_and_closed_requests_do_not_run_ctl() {
+    let bytes = br#"{"id":3,"op":"status","args":{}}"#;
+    let closed = AtomicBool::new(false);
+    let now = Instant::now();
+    let response = reply(bytes, now, &closed).unwrap().parts.next().unwrap();
+    let body: Value = serde_json::from_slice(response.as_bytes()).unwrap();
+    assert_eq!(body, json!({"id":3,"ok":false,"data":[],"error":TIMEOUT}));
+    assert!(reply(bytes, now - DELIVERY, &closed).is_none());
+    closed.store(true, Ordering::Relaxed);
+    assert!(reply(bytes, now + DEADLINE, &closed).is_none());
+}
+
+#[test]
+fn chunks_are_bounded_utf8_and_round_trip_exactly() {
+    let text = format!("{}é{}", "a".repeat(CHUNK_BYTES - 1), "b".repeat(CHUNK_BYTES));
+    let mut parts = Delivery::new(&text, Instant::now()).unwrap().parts;
+    assert_eq!(parts.len(), 3);
+    assert!(parts.as_slice().iter().all(|p| p.as_bytes().len() <= CHUNK_BYTES));
+    let joined: String = parts.by_ref().map(|p| p.into_string().unwrap()).collect();
+    assert_eq!(joined, text);
+}

@@ -8,7 +8,7 @@ The window neither starts nor stops the agent. See [ADR-0021](../../docs/decisio
 ## Build and install boundary
 
 `cargo build --locked -p antimalware-desktop` links the GTK 3, GLib, GObject,
-WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 **runtime SONAMEs**, not development
+GIO, WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 **runtime SONAMEs**, not development
 symlinks. WebKit must provide the 2.40+ async JavaScript function API, its
 matching subprocess helpers and sandbox. Keep the system engine patched.
 A plain workspace-root `cargo build` omits the GUI; `--workspace` includes it.
@@ -42,7 +42,7 @@ an empty environment and the system default socket:
 - `processes`, `{}`: one observed process document, including `seeding`,
   `incomplete` and `truncated`. An older CLI can report unsupported.
 - `alerts.list`, `{since?, limit?, unacked?}`: zero or more alert envelopes.
-  `since` is a returned cursor string (`c` and decimal digits); `limit` is
+  `since` is an opaque returned cursor (pass it unchanged); `limit` is
   an integer from 1 to 1000; `unacked` is boolean. Omit unused fields.
 - `alerts.show`, `{id}`: a string `boot-uuid/decimal-event-id`; the alert
   envelope followed by up to 32 cited event envelopes.
@@ -50,13 +50,25 @@ an empty environment and the system default socket:
 `window.agentReply({id, ok, data, error})` receives an object. `data` is the
 array of [CLI JSON lines](../ctl/README.md), never partial output. `error`
 is null on success, otherwise a message with `ok: false` and `data: []`.
-The only native script body is constant; WebKit receives JSON as a separate
-string argument. Treat all returned fields as untrusted text, never markup.
+The native script body is constant; WebKit receives UTF-8 chunks and first/last
+flags as separate arguments. Only the final chunk triggers parsing and dispatch.
+Treat all returned fields as untrusted text, never markup.
 
-The worker serializes reads, with a 10-second deadline including queue time,
-a 1 MiB line limit and a 4 MiB output and reply limit. There are eight queued
-requests, two queued replies and at most one reply in flight. A missing or
-invalid id, a non-string or malformed message, a request over 1024 UTF-8
-bytes, or a full input queue can yield no callback. Expire pending ids in
-the UI and ignore late replies. Closing drops the channels and cancels and
-reaps any outstanding child on the worker. Access denial never elevates.
+The worker uses `antimalware-common` for cursor validation, status and control
+line decoding, lifetime keys and bounded image fields. The CLI projects process
+truncation into a separate boolean and always emits the three status lists.
+An alert detail must match the requested key. Cited events may be absent;
+new event kinds still need a valid envelope. Additive fields survive validation.
+
+Only primitive strings enter the channel. Check their immutable length before
+UTF-8 conversion, then reject embedded NULs and requests over 1024 bytes.
+Reads are serial, with a 10-second deadline including queue time, a 1 MiB line
+limit and a 4 MiB output and reply limit. There are eight queued requests and
+four queued replies. Neither channel waits for space. Delivery has a separate
+three-second budget including queue time. GTK submits at most one 256 KiB
+chunk per 25 ms tick and waits asynchronously for completion. Expiry cancels
+an outstanding call; no new call starts until WebKit releases the old one.
+Malformed messages, full queues and failed or expired deliveries can yield no
+callback. Expire pending ids in the UI and ignore late replies. Closing drops
+the channels, cancels delivery and signals the worker to kill and reap any
+outstanding child. Access denial never elevates.

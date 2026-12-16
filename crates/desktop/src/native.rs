@@ -5,8 +5,9 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr::{null, null_mut};
+use std::time::Instant;
 
-use crate::bridge::{Bridge, MAX_REQUEST};
+use crate::bridge::{Bridge, Delivery, MAX_REQUEST};
 
 // Opaque borrowed handles unless noted. gboolean is a C int, not a Rust bool.
 type Ptr = *mut c_void;
@@ -43,6 +44,12 @@ unsafe extern "C" {
     ) -> c_ulong;
 }
 
+#[link(name = "libgio-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    fn g_cancellable_new() -> Ptr;
+    fn g_cancellable_cancel(cancellable: Ptr);
+}
+
 #[link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn g_set_prgname(name: Text);
@@ -62,6 +69,8 @@ unsafe extern "C" {
 )]
 unsafe extern "C" {
     fn jsc_value_is_string(value: Ptr) -> c_int;
+    fn jsc_value_object_get_property(value: Ptr, name: Text) -> Ptr;
+    fn jsc_value_to_double(value: Ptr) -> f64;
     fn jsc_value_to_string_as_bytes(value: Ptr) -> Ptr;
 }
 
@@ -109,12 +118,25 @@ unsafe extern "C" {
         callback: extern "C" fn(Ptr, Ptr, Ptr),
         data: Ptr,
     );
+    fn webkit_web_view_call_async_javascript_function_finish(
+        view: Ptr,
+        result: Ptr,
+        error: *mut Ptr,
+    ) -> Ptr;
+}
+
+#[derive(Clone, Copy)]
+enum Flight {
+    Idle,
+    Sending { expires: Instant, cancel: Ptr },
+    Cancelling,
 }
 
 thread_local! {
     static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
     static COMMITTED: Cell<bool> = const { Cell::new(false) };
-    static SENDING: Cell<bool> = const { Cell::new(false) };
+    static FLIGHT: Cell<Flight> = const { Cell::new(Flight::Idle) };
+    static REST: Cell<Option<Delivery>> = const { Cell::new(None) };
 }
 
 extern "C" fn loaded(_: Ptr, event: c_int, _: Ptr) {
@@ -174,8 +196,12 @@ extern "C" fn menu(_: Ptr, _: Ptr, _: Ptr, _: Ptr, _: Ptr) -> c_int {
     1 // No browser actions (reload, save, open in another window).
 }
 
+fn valid_units(units: f64) -> bool {
+    (1.0..=MAX_REQUEST as f64).contains(&units)
+}
+
 extern "C" fn message(_: Ptr, result: Ptr, _: Ptr) {
-    if !COMMITTED.get() || result.is_null() {
+    if !COMMITTED.get() || result.is_null() || matches!(FLIGHT.get(), Flight::Cancelling) {
         return;
     }
     // SAFETY: the non-reply 4.1 signal lends a WebKitJavascriptResult, not
@@ -184,6 +210,18 @@ extern "C" fn message(_: Ptr, result: Ptr, _: Ptr) {
     unsafe {
         let value = webkit_javascript_result_get_js_value(result);
         if value.is_null() || jsc_value_is_string(value) == 0 {
+            return;
+        }
+        // Only a primitive string: its own immutable length cannot be a JS
+        // getter. Bound UTF-16 units before JSC allocates UTF-8 (at most
+        // three bytes per unit), then enforce the actual byte cap below.
+        let length = jsc_value_object_get_property(value, c"length".as_ptr());
+        if length.is_null() {
+            return;
+        }
+        let units = jsc_value_to_double(length);
+        g_object_unref(length);
+        if !valid_units(units) {
             return;
         }
         let bytes = jsc_value_to_string_as_bytes(value);
@@ -204,43 +242,116 @@ extern "C" fn message(_: Ptr, result: Ptr, _: Ptr) {
     }
 }
 
-extern "C" fn sent(_: Ptr, _: Ptr, _: Ptr) {
-    // No callback data or window reference; safe even after destruction.
-    SENDING.set(false);
+fn cancel_delivery() {
+    REST.take();
+    if let Flight::Sending { cancel, .. } = FLIGHT.get() {
+        // Do not queue another call until WebKit completes this one. Even
+        // a renderer that never responds retains at most one callback.
+        FLIGHT.set(Flight::Cancelling);
+        // SAFETY: take our sole reference out of FLIGHT before signalling;
+        // a completion during cancellation cannot release it a second time.
+        unsafe {
+            g_cancellable_cancel(cancel);
+            g_object_unref(cancel);
+        }
+    }
+}
+
+extern "C" fn sent(view: Ptr, result: Ptr, _: Ptr) {
+    // SAFETY: WebKit lends the source and result for this completion, even
+    // after window destruction. The finish result transfers one reference.
+    // No window, Rust userdata or channel is needed by a late callback.
+    unsafe {
+        let value = webkit_web_view_call_async_javascript_function_finish(view, result, null_mut());
+        if !value.is_null() {
+            g_object_unref(value);
+        }
+        complete(!value.is_null());
+    }
+}
+
+fn complete(success: bool) {
+    if !success {
+        REST.take();
+    }
+    if let Flight::Sending { cancel, .. } = FLIGHT.replace(Flight::Idle) {
+        // SAFETY: FLIGHT transferred its reference; cancellation did not run.
+        unsafe { g_object_unref(cancel) };
+    }
+}
+
+fn ready(now: Instant) -> bool {
+    match FLIGHT.get() {
+        Flight::Sending { expires, .. } => {
+            if now >= expires {
+                cancel_delivery();
+            }
+            false
+        }
+        Flight::Cancelling => false,
+        Flight::Idle => true,
+    }
 }
 
 extern "C" fn deliver(view: Ptr) -> c_int {
-    if SENDING.get() {
+    if !ready(Instant::now()) {
         return 1;
     }
-    let next = BRIDGE.with_borrow(|slot| slot.as_ref()?.replies.try_recv().ok());
-    if let Some(json) = next {
-        // SAFETY: the timer runs under our strong view reference. The fixed
-        // format consumes one NUL-terminated UTF-8 string, creating a{sv}.
-        // WebKit borrows the arguments during the call, not the Rust string.
-        unsafe {
-            let args = g_variant_new_parsed(c"{'payload': <%s>}".as_ptr(), json.as_ptr());
-            g_variant_ref_sink(args);
-            SENDING.set(true);
-            webkit_web_view_call_async_javascript_function(
-                view,
-                c"window.agentReply(JSON.parse(payload));".as_ptr(),
-                -1,
-                args,
-                null(),
-                null(),
-                null_mut(),
-                sent,
-                null_mut(),
-            );
-            g_variant_unref(args);
+    let rest = REST.take();
+    let first = rest.is_none();
+    let next = rest.or_else(|| BRIDGE.with_borrow(|slot| slot.as_ref()?.replies.try_recv().ok()));
+    let Some(mut message) = next else { return 1 };
+    let expires = message.expires;
+    if Instant::now() >= expires {
+        return 1;
+    }
+    let Some(json) = message.parts.next() else { return 1 };
+    let last = message.parts.as_slice().is_empty();
+    // SAFETY: the timer runs under our strong view reference. The fixed
+    // format consumes one UTF-8 C string and two guint32 flags. WebKit
+    // borrows the arguments during the call; FLIGHT owns the cancellable.
+    unsafe {
+        let cancel = g_cancellable_new();
+        if cancel.is_null() {
+            return 1;
         }
+        let args = g_variant_new_parsed(
+            c"{'payload': <%s>, 'first': <%u>, 'last': <%u>}".as_ptr(),
+            json.as_ptr(),
+            u32::from(first),
+            u32::from(last),
+        );
+        if args.is_null() {
+            g_object_unref(cancel);
+            return 1;
+        }
+        g_variant_ref_sink(args);
+        if !last {
+            REST.set(Some(message));
+        }
+        FLIGHT.set(Flight::Sending { expires, cancel });
+        webkit_web_view_call_async_javascript_function(
+            view,
+            c"if(first) window.agentParts = []; window.agentParts.push(payload); \
+              if(last) { const parts = window.agentParts; delete window.agentParts; \
+              window.agentReply(JSON.parse(parts.join(''))); } return true;".as_ptr(),
+            -1,
+            args,
+            null(),
+            null(),
+            cancel,
+            sent,
+            null_mut(),
+        );
+        g_variant_unref(args);
     }
     1
 }
 
 extern "C" fn destroy(_: Ptr, _: Ptr) {
     if BRIDGE.take().is_some() {
+        COMMITTED.set(false);
+        cancel_delivery();
         // SAFETY: only the top-level window with an active bridge owns gtk_main.
         unsafe { gtk_main_quit() };
     }
@@ -335,8 +446,57 @@ unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge) -> Result<(), &'static st
         gtk_main();
         g_source_remove(timer);
         BRIDGE.take();
+        cancel_delivery();
         webkit_user_content_manager_unregister_script_message_handler(manager, name);
         g_object_unref(manager);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn preflight_rejects_oversize_or_missing_length_before_conversion() {
+        assert!(valid_units(MAX_REQUEST as f64));
+        assert!(!valid_units(MAX_REQUEST as f64 + 1.0));
+        assert!(!valid_units(f64::NAN));
+        assert!(!valid_units(0.0));
+    }
+
+    #[test]
+    fn failed_expired_and_closed_deliveries_discard_the_rest() {
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(1);
+        for action in ["failed", "expired", "closed"] {
+            // SAFETY: GIO needs no GUI context here. Transfer this new
+            // reference to FLIGHT exactly as for a real asynchronous call.
+            let cancel = unsafe { g_cancellable_new() };
+            assert!(!cancel.is_null());
+            FLIGHT.set(Flight::Sending { expires, cancel });
+            REST.set(Some(Delivery {
+                expires,
+                parts: vec![c"part".to_owned()].into_iter(),
+            }));
+            assert!(!ready(now));
+            if action == "failed" {
+                complete(false);
+            } else {
+                if action == "closed" {
+                    cancel_delivery();
+                } else {
+                    assert!(!ready(expires));
+                }
+                assert!(matches!(FLIGHT.get(), Flight::Cancelling));
+                assert!(!ready(expires));
+                cancel_delivery();
+                complete(true); // late callback, no second release
+            }
+            assert!(REST.take().is_none());
+            assert!(ready(expires));
+        }
+    }
 }
