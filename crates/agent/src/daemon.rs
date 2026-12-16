@@ -58,9 +58,11 @@
 //! consumer reaches it through its `AlertPath`. A store that does not
 //! open is logged at error level and the agent runs without stored
 //! alerts (`alerts.store_available` is 0 in `ctl status`): protection
-//! does not depend on the store. A refused rule pack or skipped local rule
+//! does not depend on the store. Without it, the main thread reports
+//! aggregate rule matches and exhausted events at most once per health
+//! interval and once more on shutdown. A refused rule pack or skipped local
 //! files, at start or on a reload, raise their health flags once the
-//! pipeline runs; the consumer turns them into health alerts. Shutdown
+//! pipeline runs; with a store these become health alerts. Shutdown
 //! stops the pipeline, then the control thread, then the `alerts` thread,
 //! all within the one deadline, of which the `alerts` thread keeps
 //! `alerts::SHUTDOWN_RESERVE` for itself.
@@ -95,7 +97,7 @@ use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use crate::alerts::{AlertPath, AlertService};
+use crate::alerts::{AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity};
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
 use crate::control::tap::{EventTap, Hub};
@@ -110,7 +112,7 @@ use crate::sensors;
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::lineage::Lineage;
-use crate::stage::{Consumer, CountingConsumer, Observed};
+use crate::stage::{Consumer, Observed};
 use crate::test_hooks;
 
 /// Clean stop, or a successful check or `--version`.
@@ -222,34 +224,26 @@ fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
         Ok(started) => Some(started),
         Err(e) => {
             log::error!(
-                "alert store unavailable: {e}; live rule evaluation is disabled and alerts are \
-                 not stored until the agent restarts with a usable store"
+                "alert store unavailable: {e}; rule evaluation continues without allowlists \
+                 or stored alerts until restart"
             );
             None
         }
     }
 }
 
-/// Keep the same live lineage and tap when the store is unavailable.
+/// Observe, tap and evaluate in either mode. Only the output changes.
 pub(crate) fn live_consumer(
     path: Option<AlertPath>,
     hub: &Arc<Hub>,
     lineage: Lineage,
     state: &Arc<ConfigState>,
-) -> Box<dyn Consumer> {
-    let tap = Box::new(EventTap::new(Arc::clone(hub)));
-    match path {
-        Some(path) => Box::new(
-            Observed::new(path.with_rules(Arc::clone(state)))
-                .with_lineage(lineage)
-                .with(tap),
-        ),
-        None => Box::new(
-            Observed::new(CountingConsumer::new())
-                .with_lineage(lineage)
-                .with(tap),
-        ),
-    }
+) -> (Box<dyn Consumer>, Option<Arc<LocalActivity>>) {
+    let (rules, local) = LiveRules::new(Arc::clone(state), path);
+    let consumer = Observed::new(rules)
+        .with_lineage(lineage)
+        .with(Box::new(EventTap::new(Arc::clone(hub))));
+    (Box::new(consumer), local)
 }
 
 /// Raises the rule health flags `rules` calls for.
@@ -525,7 +519,7 @@ fn run_pipeline(
     } = sensors::registered(&namespaces);
     let lineage = Lineage::new(sensor_health.seed.clone());
     let tree_counters = lineage.stats();
-    let consumer = live_consumer(path, &hub, lineage, reloader.state);
+    let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state);
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -600,8 +594,20 @@ fn run_pipeline(
     }
     let watchdog = start_watchdog(notifier, watches);
 
+    let mut next_report = Instant::now() + HEALTH_INTERVAL;
     loop {
-        match wake.recv() {
+        let message = if let Some(activity) = &local {
+            let now = Instant::now();
+            if now >= next_report {
+                activity.report();
+                next_report = now + HEALTH_INTERVAL;
+            }
+            wake.recv_timeout(next_report.saturating_duration_since(now))
+        } else {
+            wake.recv().map_err(mpsc::RecvTimeoutError::from)
+        };
+        match message {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(Wake::Reload) => reloader.run(&hub, notifier, &running, &stats),
             Ok(Wake::Signal(name)) => {
                 log::info!("{name}: shutting down");
@@ -633,6 +639,9 @@ fn run_pipeline(
     let control_finished = control.is_none_or(|control| control.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
     let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
+    if let Some(activity) = local {
+        activity.report();
+    }
     let queue = &report.snapshot.queue;
     log::info!(
         "stopped: {} events accepted, {} consumed, {} evicted, {} refused, {} left",
@@ -678,7 +687,8 @@ mod tests {
             let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
             let lineage = Lineage::new(None);
             let stats = lineage.stats();
-            let mut consumer = live_consumer(path, &hub, lineage, &empty_config());
+            let (mut consumer, local) = live_consumer(path, &hub, lineage, &empty_config());
+            assert_eq!(local.is_none(), store);
             let mut ids =
                 EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
             consumer.consume(ids.stamp(event(Priority::Low, 3)).unwrap());
@@ -769,7 +779,7 @@ mod tests {
         let stage = ConsumerStage::start(
             &queue,
             EventStamper::new(boot, host),
-            live_consumer(path, &hub, lineage, &empty_config()),
+            live_consumer(path, &hub, lineage, &empty_config()).0,
             Box::new(|| panic!("consumer failed")),
         )
         .unwrap();

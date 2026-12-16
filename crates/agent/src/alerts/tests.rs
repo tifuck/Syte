@@ -241,10 +241,12 @@ fn run_live(
         queue.try_send(0, event.clone()).unwrap();
     }
     queue.close();
+    let (consumer, local) = live_consumer(Some(fx.path), hub, Lineage::new(None), state);
+    assert!(local.is_none());
     let stage = ConsumerStage::start(
         &queue,
         fx.stamper,
-        live_consumer(Some(fx.path), hub, Lineage::new(None), state),
+        consumer,
         Box::new(|| panic!("consumer failed")),
     )
     .unwrap();
@@ -447,7 +449,7 @@ fn live_evidence_reload_applies_overrides_and_keeps_the_last_good_generation() {
     };
     let hub = feed_hub(1 << 20);
     let tap = hub.subscribe(RequestId::new(1), None);
-    let mut consumer = live_consumer(Some(fx.path), &hub, Lineage::new(None), &config);
+    let (mut consumer, _) = live_consumer(Some(fx.path), &hub, Lineage::new(None), &config);
     let mut ids = fx.stamper;
     // Drive one consumer synchronously so reloads fall exactly between events.
     let mut send = |pid, mode| {
@@ -498,8 +500,42 @@ fn live_evidence_reload_applies_overrides_and_keeps_the_last_good_generation() {
 }
 
 #[test]
-fn live_exhaustion_discards_earlier_hits_counts_events_and_recovers() {
-    let fx = Fixture::new("live-exhaustion");
+fn live_without_store_reports_only_packaged_matches_and_keeps_the_tap() {
+    let tmp = TempDir::new("live-local-matches");
+    let config = live_config(&tmp, "");
+    // A regular file cannot serve as the store directory, even as root.
+    let started = AlertService::start(&tmp.path().join("passwd")).ok();
+    assert!(started.is_none());
+    let (service, path) = started.unzip();
+    let status = status_counters(service.as_ref().map(AlertService::stats).as_ref());
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].name.as_str(), "alerts.store_available");
+    assert_eq!(status[0].value, 0);
+
+    let hub = feed_hub(1 << 20);
+    let tap = hub.subscribe(RequestId::new(1), None);
+    let (mut consumer, local) = live_consumer(path, &hub, Lineage::new(None), &config);
+    let local = local.unwrap();
+    let mut ids = stamper();
+    let flags = HealthFlags::default();
+    let mut send = |pid, arg| {
+        let event = ids.stamp(bash(pid, None, arg)).unwrap();
+        let body = SharedBody::event(&event).unwrap();
+        consumer.consume_stamped(event, None, &flags, &mut ids);
+        consumer.health(&flags, &mut ids);
+        assert_eq!(hub.pop(&tap), Some(Item::Event(body)));
+    };
+    send(41, "/dev/shm/job.01234567/input.sh.txt");
+    assert_eq!(local.take(), None);
+    send(42, SCRIPT);
+    send(43, SCRIPT);
+    consumer.finish(&flags, &mut ids);
+    assert_eq!(local.take(), Some((2, 0)));
+    assert_eq!(local.take(), None);
+    assert_eq!(ids.stamp(bash(44, None, SCRIPT)).unwrap().key(), key(3));
+}
+
+fn exhaustion_rules() -> String {
     let rule = |name| {
         format!(
             "format: 1\nid: LOCAL-{name}\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
@@ -508,13 +544,45 @@ fn live_exhaustion_discards_earlier_hits_counts_events_and_recovers() {
     };
     // FIRST always matches. A long command line times this glob's scan
     // reservation exceeds the event budget; a short one still fits.
-    let local = format!(
+    format!(
         "{}---\n{}match:\n  process.cmdline: {{glob: '*{}*'}}\n",
         rule("FIRST"),
         rule("WORK"),
         "x".repeat(200)
-    );
-    let config = live_config(&fx.tmp, &local);
+    )
+}
+
+#[test]
+fn live_without_store_counts_exhausted_events_and_recovers() {
+    let tmp = TempDir::new("live-without-store");
+    let config = live_config(&tmp, &exhaustion_rules());
+    let hub = feed_hub(1 << 20);
+    let tap = hub.subscribe(RequestId::new(1), None);
+    let (mut consumer, local) = live_consumer(None, &hub, Lineage::new(None), &config);
+    let local = local.unwrap();
+    let mut ids = stamper();
+    let flags = HealthFlags::default();
+    let long = "x".repeat(8100);
+    for (pid, arg) in [(1, long.as_str()), (2, long.as_str()), (3, SCRIPT)] {
+        let event = ids.stamp(bash(pid, None, arg)).unwrap();
+        let body = SharedBody::event(&event).unwrap();
+        consumer.consume_stamped(event, None, &flags, &mut ids);
+        consumer.health(&flags, &mut ids);
+        assert_eq!(hub.pop(&tap), Some(Item::Event(body)));
+        if pid == 2 {
+            assert_eq!(local.take(), Some((0, 2)), "no partial FIRST hits");
+        }
+    }
+    consumer.finish(&flags, &mut ids);
+    assert_eq!(config.rule_health().evaluations_exhausted, 2);
+    assert_eq!(local.take(), Some((2, 0)), "FIRST and LNX-EXEC-0004");
+    assert_eq!(ids.stamp(bash(4, None, SCRIPT)).unwrap().key(), key(3));
+}
+
+#[test]
+fn live_exhaustion_discards_earlier_hits_counts_events_and_recovers() {
+    let fx = Fixture::new("live-exhaustion");
+    let config = live_config(&fx.tmp, &exhaustion_rules());
     let long = "x".repeat(8100);
     let events = [
         bash(1, None, &long),

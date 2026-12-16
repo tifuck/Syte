@@ -41,9 +41,9 @@
 //!
 //! The daemon runs one [`Observed`] consumer. It updates the process
 //! tree, shows the event to [`Observer`]s by reference (`events.tail`),
-//! then passes the event and a borrow of that tree to the alert path
-//! (or [`CountingConsumer`] without a store). Observers follow the same
-//! rule as consumers: return quickly, never block.
+//! then passes the event and a borrow of that tree to the live rule
+//! evaluator, with or without a store. Observers follow the same rule as
+//! consumers: return quickly, never block.
 //!
 //! # Waiting and failure
 //!
@@ -220,7 +220,7 @@ impl<C: Consumer> Consumer for Observed<C> {
     }
 }
 
-/// A consumer that only counts, used when the alert store is unavailable.
+/// A consumer that only counts.
 #[derive(Debug, Clone, Default)]
 pub struct CountingConsumer {
     count: Arc<AtomicU64>,

@@ -685,8 +685,6 @@ impl Drop for Pending {
 /// store.
 pub struct AlertPath {
     alerter: Alerter,
-    rules: Option<Arc<ConfigState>>,
-    scratch: EvaluationScratch,
     requests: SyncSender<Request>,
     forget: Receiver<EventKey>,
     /// Per health kind, no alert before this time on the health clock
@@ -709,19 +707,12 @@ impl AlertPath {
     fn new(requests: SyncSender<Request>, forget: Receiver<EventKey>, shared: Arc<Shared>) -> Self {
         Self {
             alerter: Alerter::new(),
-            rules: None,
-            scratch: EvaluationScratch::default(),
             requests,
             forget,
             next_health: [0; HEALTH_KINDS.len()],
             write_bytes_max: WRITE_BYTES_MAX,
             shared,
         }
-    }
-
-    pub(crate) fn with_rules(mut self, state: Arc<ConfigState>) -> Self {
-        self.rules = Some(state);
-        self
     }
 
     /// The alerter, for a match ([`Alerter::rule_match`],
@@ -897,10 +888,59 @@ impl AlertPath {
     }
 }
 
+/// Without a store, keep only aggregate activity. The main thread drains
+/// these counters so logging never holds up the consumer.
+#[derive(Default)]
+pub(crate) struct LocalActivity {
+    matches: AtomicU64,
+    exhausted: AtomicU64,
+}
+
+impl LocalActivity {
+    fn take(&self) -> Option<(u64, u64)> {
+        let matches = self.matches.swap(0, Ordering::Relaxed);
+        let exhausted = self.exhausted.swap(0, Ordering::Relaxed);
+        (matches != 0 || exhausted != 0).then_some((matches, exhausted))
+    }
+
+    pub(crate) fn report(&self) {
+        if let Some((matches, exhausted)) = self.take() {
+            log::warn!(
+                "alert store unavailable: {matches} rule matches without allowlist checks, \
+                 {exhausted} events exhausted the evaluation budget; no alerts stored"
+            );
+        }
+    }
+}
+
 /// Live matches use the observed tree and one published generation. The
 /// evaluator excludes disabled rules; both audit and protect only report
 /// here. Derived alerts go straight to the store, not back into evaluation.
-impl Consumer for AlertPath {
+pub(crate) struct LiveRules {
+    state: Arc<ConfigState>,
+    scratch: EvaluationScratch,
+    output: Result<AlertPath, Arc<LocalActivity>>,
+}
+
+impl LiveRules {
+    pub(crate) fn new(
+        state: Arc<ConfigState>,
+        path: Option<AlertPath>,
+    ) -> (Self, Option<Arc<LocalActivity>>) {
+        let output = path.ok_or_else(Arc::default);
+        let local = output.as_ref().err().cloned();
+        (
+            Self {
+                state,
+                scratch: EvaluationScratch::default(),
+                output,
+            },
+            local,
+        )
+    }
+}
+
+impl Consumer for LiveRules {
     fn consume(&mut self, _event: Event) {}
 
     fn consume_stamped(
@@ -910,29 +950,55 @@ impl Consumer for AlertPath {
         flags: &HealthFlags,
         stamper: &mut EventStamper,
     ) {
-        let (Some(state), Some(tree)) = (&self.rules, tree) else {
-            return;
-        };
-        let rules = state.rules();
+        let Some(tree) = tree else { return };
+        let rules = self.state.rules();
         let Ok(matches) = rules
             .generation()
             .rule_matches(&event, tree, &mut self.scratch)
         else {
-            state.note_evaluation_exhausted();
-            // The stage polls these flags immediately after this event.
-            flags.raise(AgentAlert::RuleEvaluationExhausted);
+            self.state.note_evaluation_exhausted();
+            match &self.output {
+                Ok(_) => {
+                    flags.raise(AgentAlert::RuleEvaluationExhausted);
+                }
+                Err(local) => bump(&local.exhausted),
+            }
             return;
         };
+        let path = match &mut self.output {
+            Ok(path) => path,
+            Err(local) => {
+                let count = matches.iter().len();
+                if count != 0 {
+                    local.matches.fetch_add(count as u64, Ordering::Relaxed);
+                }
+                return;
+            }
+        };
         for (_, hit) in matches.iter() {
-            let outcome = self.alerter().rule_match(&hit);
+            let outcome = path.alerter().rule_match(&hit);
             let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
                 vec![event.clone()]
             } else {
                 Vec::new()
             };
-            self.handle(outcome, cited, |alert| stamper.stamp(alert));
+            path.handle(outcome, cited, |alert| stamper.stamp(alert));
         }
     }
+
+    fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.output.as_mut().ok()?.health(flags, stamper)
+    }
+
+    fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        if let Ok(path) = &mut self.output {
+            path.finish(flags, stamper);
+        }
+    }
+}
+
+impl Consumer for AlertPath {
+    fn consume(&mut self, _event: Event) {}
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.poll_health(flags, health_clock, |e| stamper.stamp(e))
