@@ -222,8 +222,8 @@ fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
         Ok(started) => Some(started),
         Err(e) => {
             log::error!(
-                "alert store unavailable: {e}; alerts are not stored until the agent restarts \
-                 with a usable store"
+                "alert store unavailable: {e}; live rule evaluation is disabled and alerts are \
+                 not stored until the agent restarts with a usable store"
             );
             None
         }
@@ -231,10 +231,19 @@ fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
 }
 
 /// Keep the same live lineage and tap when the store is unavailable.
-fn live_consumer(path: Option<AlertPath>, hub: &Arc<Hub>, lineage: Lineage) -> Box<dyn Consumer> {
+pub(crate) fn live_consumer(
+    path: Option<AlertPath>,
+    hub: &Arc<Hub>,
+    lineage: Lineage,
+    state: &Arc<ConfigState>,
+) -> Box<dyn Consumer> {
     let tap = Box::new(EventTap::new(Arc::clone(hub)));
     match path {
-        Some(path) => Box::new(Observed::new(path).with_lineage(lineage).with(tap)),
+        Some(path) => Box::new(
+            Observed::new(path.with_rules(Arc::clone(state)))
+                .with_lineage(lineage)
+                .with(tap),
+        ),
         None => Box::new(
             Observed::new(CountingConsumer::new())
                 .with_lineage(lineage)
@@ -516,7 +525,7 @@ fn run_pipeline(
     } = sensors::registered(&namespaces);
     let lineage = Lineage::new(sensor_health.seed.clone());
     let tree_counters = lineage.stats();
-    let consumer = live_consumer(path, &hub, lineage);
+    let consumer = live_consumer(path, &hub, lineage, reloader.state);
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -645,6 +654,14 @@ fn run_pipeline(
 mod tests {
     use super::*;
 
+    fn empty_config() -> Arc<ConfigState> {
+        Arc::new(ConfigState::new(
+            Config::default(),
+            Origin::Defaults,
+            rules::Rules::empty(),
+        ))
+    }
+
     #[test]
     fn with_or_without_a_store_lineage_tracks_even_when_the_tap_has_no_client() {
         use antimalware_common::{BootId, HostId, Priority, RequestId, SharedBody};
@@ -661,7 +678,7 @@ mod tests {
             let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
             let lineage = Lineage::new(None);
             let stats = lineage.stats();
-            let mut consumer = live_consumer(path, &hub, lineage);
+            let mut consumer = live_consumer(path, &hub, lineage, &empty_config());
             let mut ids =
                 EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
             consumer.consume(ids.stamp(event(Priority::Low, 3)).unwrap());
@@ -752,7 +769,7 @@ mod tests {
         let stage = ConsumerStage::start(
             &queue,
             EventStamper::new(boot, host),
-            live_consumer(path, &hub, lineage),
+            live_consumer(path, &hub, lineage, &empty_config()),
             Box::new(|| panic!("consumer failed")),
         )
         .unwrap();

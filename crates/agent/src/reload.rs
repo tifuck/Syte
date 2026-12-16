@@ -145,6 +145,13 @@ impl ConfigState {
         self.lock().rule_health.clone()
     }
 
+    /// Count events, not matching rules or gated health notifications.
+    pub(crate) fn note_evaluation_exhausted(&self) {
+        let mut running = self.lock();
+        let count = &mut running.rule_health.evaluations_exhausted;
+        *count = count.saturating_add(1);
+    }
+
     /// Raise only new findings. Unresolved directories count without an alert.
     pub(crate) fn raise_home_health(&self, before: &RuleHealth, mut raise: impl FnMut(AgentAlert)) {
         let after = self.rule_health();

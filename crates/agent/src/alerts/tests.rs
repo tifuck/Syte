@@ -3,14 +3,19 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
 
 use antimalware_common::{
-    BootId, Decoded, EventId, EventStamper, HostId, NameText, Priority, Response, ResponseLine,
-    UserId,
+    Argv, BootId, Config, Decoded, EventId, EventPayload, EventStamper, Exec, HostId, NameText,
+    Priority, ProcessKey, ProcessRef, ProcessSnapshot, Response, ResponseLine, Severity, UserId,
 };
 use antimalware_engine::alert::build_agent_alert;
 use antimalware_store::AlertQuery;
+use antimalware_trusted_files::config_file::Origin;
 
 use super::*;
 use crate::control::tap::Item;
+use crate::daemon::live_consumer;
+use crate::queue::Queue;
+use crate::stage::ConsumerStage;
+use crate::stage::lineage::Lineage;
 use crate::test_support::{self, TempDir, WAIT};
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
@@ -150,6 +155,190 @@ fn reopened(state: &Path) -> Vec<StoredAlert> {
         .unwrap()
         .list_alerts(&AlertQuery::default())
         .unwrap()
+}
+
+// The checkout itself can be group-writable. Load the unmodified pack
+// through the daemon reader from a private tree, including a private passwd.
+fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
+    let root = tmp.path();
+    let pack = root.join("pack");
+    let overrides = root.join("rules.d");
+    for dir in [
+        pack.clone(),
+        pack.join("behavior"),
+        pack.join("behavior/execution"),
+        pack.join("fim"),
+        overrides.clone(),
+    ] {
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+    }
+    let put = |path: &Path, bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    };
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+    for name in [
+        "pack.manifest",
+        "behavior/execution/LNX-EXEC-0004.yaml",
+        "fim/sensitive.yaml",
+        "fim/system.yaml",
+    ] {
+        put(&pack.join(name), &fs::read(repository.join(name)).unwrap());
+    }
+    if !local.is_empty() {
+        put(&overrides.join("test.rules.yaml"), local.as_bytes());
+    }
+    let passwd = root.join("passwd");
+    put(&passwd, b"root:x:0:0::/root:/bin/sh\n");
+    let config = Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {pack:?}\nlocal_dir = {overrides:?}\n"
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &passwd).unwrap();
+    assert_eq!(rules.pack().unwrap().version(), 3);
+    assert_eq!(rules.local_skipped(), 0);
+    Arc::new(ConfigState::new(config, Origin::File, rules))
+}
+
+fn bash(pid: u32, parent: Option<ProcessKey>, arg: &str) -> SensorEvent {
+    let snapshot = ProcessSnapshot {
+        parent,
+        exe: Some("/usr/bin/bash".into()),
+        ..ProcessSnapshot::default()
+    };
+    SensorEvent {
+        ts_mono_ns: mono(pid.into()),
+        ts_wall: wall(pid.into()),
+        proc: Some(ProcessRef::with_snapshot(
+            ProcessKey::new(pid, 1),
+            Arc::new(snapshot),
+        )),
+        payload: EventPayload::ProcessExec(Exec {
+            argv: Argv::from_args(["/usr/bin/bash", arg]),
+            cwd: None,
+            env: None,
+            stdio: None,
+            fileless: None,
+            caps: None,
+        }),
+    }
+}
+
+fn run_live(
+    fx: Fixture,
+    hub: &Arc<Hub>,
+    state: &Arc<ConfigState>,
+    events: &[SensorEvent],
+) -> (TempDir, AlertService) {
+    let queue = Arc::new(Queue::new(events.len(), 1));
+    for event in events {
+        queue.try_send(0, event.clone()).unwrap();
+    }
+    queue.close();
+    let stage = ConsumerStage::start(
+        &queue,
+        fx.stamper,
+        live_consumer(Some(fx.path), hub, Lineage::new(None), state),
+        Box::new(|| panic!("consumer failed")),
+    )
+    .unwrap();
+    let stats = stage.stats();
+    assert!(stage.join(Instant::now() + WAIT));
+    assert!(!stats.failed());
+    assert_eq!(queue.snapshot().consumed, events.len() as u64);
+    (fx.tmp, fx.service)
+}
+
+#[test]
+fn live_packaged_match_cites_the_tapped_event_and_its_observed_parent() {
+    let fx = Fixture::new("live-match");
+    let config = live_config(&fx.tmp, "");
+    let hub = feed_hub(1 << 20);
+    let events = hub.subscribe(RequestId::new(1), None);
+    let client = fx.service.client(Some(Arc::clone(&hub)));
+    let feed = subscribe(&client, 2);
+    let parent = ProcessKey::new(41, 1);
+    let negative = bash(41, None, "/dev/shm/job.01234567/input.sh.txt");
+    let trigger = bash(42, Some(parent), "/dev/shm/job.01234567/input.sh");
+    let mut ids = stamper();
+    let first = ids.stamp(negative.clone()).unwrap();
+    let cited = ids.stamp(trigger.clone()).unwrap();
+    let (_tmp, service) = run_live(fx, &hub, &config, &[negative, trigger]);
+    assert_eq!(
+        hub.take_all(&events),
+        [first, cited.clone()].map(|event| Item::Event(SharedBody::event(&event).unwrap()))
+    );
+    let pending = client.request(ClientRequest::Get(key(2))).unwrap();
+    let ClientAnswer::Get(Ok(Some(detail))) = answer(&pending) else {
+        panic!("missing live alert")
+    };
+    let event = &detail.alert.event;
+    assert_eq!(event.key(), key(2));
+    assert_eq!(event.host_id, HOST);
+    assert_eq!((event.ts_mono_ns, event.ts_wall), (mono(42), wall(42)));
+    assert_eq!(detail.events, [cited]);
+    let alert = event.alert().unwrap();
+    assert_eq!(alert.rule_id.as_str(), Some("LNX-EXEC-0004"));
+    assert_eq!(alert.severity, Severity::Low);
+    assert_eq!(alert.evidence.events.items(), [key(1)]);
+    let chain = alert.evidence.processes.items();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(
+        (chain[0].key, chain[1].key),
+        (parent, ProcessKey::new(42, 1))
+    );
+    assert_eq!(fed(&hub, &feed).unwrap().alert, *event);
+    assert!(fed(&hub, &feed).is_none());
+    let stats = service.stats();
+    assert_eq!(counter(&stats, "alerts.raised"), 1);
+    assert_eq!(counter(&stats, "alerts.stored"), 1);
+    assert_eq!(counter(&stats, "alerts.incidents_opened"), 1);
+    assert_eq!(config.rule_health().evaluations_exhausted, 0);
+    assert!(service.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn live_exhaustion_discards_earlier_hits_counts_events_and_recovers() {
+    let fx = Fixture::new("live-exhaustion");
+    let rule = |name| {
+        format!(
+            "format: 1\nid: LOCAL-{name}\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
+         severity: low\nconfidence: low\nevent: process.exec\n"
+        )
+    };
+    // FIRST always matches. A long command line times this glob's scan
+    // reservation exceeds the event budget; a short one still fits.
+    let local = format!(
+        "{}---\n{}match:\n  process.cmdline: {{glob: '*{}*'}}\n",
+        rule("FIRST"),
+        rule("WORK"),
+        "x".repeat(200)
+    );
+    let config = live_config(&fx.tmp, &local);
+    let long = "x".repeat(8100);
+    let events = [
+        bash(1, None, &long),
+        bash(2, None, &long),
+        bash(3, None, "ok"),
+    ];
+    let (_tmp, service) = run_live(fx, &feed_hub(1 << 20), &config, &events);
+    assert_eq!(config.rule_health().evaluations_exhausted, 2);
+    let pending = service.client(None).request(list_all()).unwrap();
+    let ClientAnswer::List(Ok(page)) = answer(&pending) else {
+        panic!("list answer")
+    };
+    assert_eq!(page.alerts.len(), 2);
+    for listed in &page.alerts {
+        let alert = &listed.alert;
+        match rule_of(alert).as_slice() {
+            b"agent:rule-evaluation-exhausted" => assert_eq!(count_of(alert), 2),
+            b"LOCAL-FIRST" => assert_eq!(alert.event.ts_wall, wall(3)),
+            other => panic!("unexpected rule {other:?}"),
+        }
+    }
+    assert_eq!(counter(&service.stats(), "alerts.updated"), 1);
+    assert!(service.shutdown(Instant::now() + WAIT));
 }
 
 #[test]

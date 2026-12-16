@@ -208,6 +208,8 @@ use antimalware_common::{
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
 use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
+use antimalware_engine::process_tree::ProcessTree;
+use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
     AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose, IncidentRecord, ListedAlert,
     Store, StoredAlert, StoredAllowlistEntry,
@@ -215,6 +217,7 @@ use antimalware_store::{
 
 use crate::control::server::alert_item;
 use crate::control::tap::{Hub, Subscription};
+use crate::reload::ConfigState;
 use crate::stage::Consumer;
 
 /// Alert writes and updates the channel holds at once; their bytes are
@@ -682,6 +685,8 @@ impl Drop for Pending {
 /// store.
 pub struct AlertPath {
     alerter: Alerter,
+    rules: Option<Arc<ConfigState>>,
+    scratch: EvaluationScratch,
     requests: SyncSender<Request>,
     forget: Receiver<EventKey>,
     /// Per health kind, no alert before this time on the health clock
@@ -704,12 +709,19 @@ impl AlertPath {
     fn new(requests: SyncSender<Request>, forget: Receiver<EventKey>, shared: Arc<Shared>) -> Self {
         Self {
             alerter: Alerter::new(),
+            rules: None,
+            scratch: EvaluationScratch::default(),
             requests,
             forget,
             next_health: [0; HEALTH_KINDS.len()],
             write_bytes_max: WRITE_BYTES_MAX,
             shared,
         }
+    }
+
+    pub(crate) fn with_rules(mut self, state: Arc<ConfigState>) -> Self {
+        self.rules = Some(state);
+        self
     }
 
     /// The alerter, for a match ([`Alerter::rule_match`],
@@ -885,11 +897,42 @@ impl AlertPath {
     }
 }
 
-/// The daemon's final consumer: events need nothing from the path until
-/// the evaluator (P1.6.4) matches them here; set health flags become
-/// alerts at the health clock ([`health_clock`]).
+/// Live matches use the observed tree and one published generation. The
+/// evaluator excludes disabled rules; both audit and protect only report
+/// here. Derived alerts go straight to the store, not back into evaluation.
 impl Consumer for AlertPath {
     fn consume(&mut self, _event: Event) {}
+
+    fn consume_stamped(
+        &mut self,
+        event: Event,
+        tree: Option<&ProcessTree>,
+        flags: &HealthFlags,
+        stamper: &mut EventStamper,
+    ) {
+        let (Some(state), Some(tree)) = (&self.rules, tree) else {
+            return;
+        };
+        let rules = state.rules();
+        let Ok(matches) = rules
+            .generation()
+            .rule_matches(&event, tree, &mut self.scratch)
+        else {
+            state.note_evaluation_exhausted();
+            // The stage polls these flags immediately after this event.
+            flags.raise(AgentAlert::RuleEvaluationExhausted);
+            return;
+        };
+        for (_, hit) in matches.iter() {
+            let outcome = self.alerter().rule_match(&hit);
+            let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+                vec![event.clone()]
+            } else {
+                Vec::new()
+            };
+            self.handle(outcome, cited, |alert| stamper.stamp(alert));
+        }
+    }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.poll_health(flags, health_clock, |e| stamper.stamp(e))
