@@ -245,12 +245,44 @@ sh ./install.sh --cli --sha256 "${MANIFEST_SHA:?}"
 antimalware-ctl status
 ```
 
-Use `--desktop` for a desktop install or upgrade. Reinstall with the new
-trusted digests to update. The installer creates the local `antimalware`
-group if absent, preserves existing config, enables and restarts the unit.
-Check `sensor.process.built_in` and `sensor.process.attached` as well as
-service readiness and logs. Unit changes belong in a drop-in:
-`systemctl edit antimalware-agent`.
+Use `--desktop` for a desktop install or update. The installer creates the
+local `antimalware` group if absent, preserves configuration and state, and
+starts the service. It checks the running executable, version, process
+hooks, default v3 pack and store through systemd and `ctl`. Review the guest
+logs too. This does not enroll desktop users.
+
+**Portable preflight limits.** Reinstall with independently trusted digests
+only within these boundaries:
+
+- `portable-v1` cannot prove store compatibility. An update requires the
+  exact same agent bytes, even at the same version. This permits client and
+  installer changes, not agent upgrades. A retained `store.db` or SQLite
+  side file without a portable receipt also blocks install. Do not remove
+  the receipt or database to bypass this check. Future agent upgrades need
+  authenticated schema metadata and a tested migration/recovery plan.
+- The installer accepts only the pinned default `agent.toml`, no file, or
+  empty/ASCII comment-only configuration. It checks the default socket
+  `/run/antimalware/ctl.sock` explicitly. Other configuration blocks an
+  install or update before any changes. `ctl config check` validates but
+  does not return effective paths. Supporting custom paths needs a trusted
+  query using that reader for `control.socket_path` and `agent.state_dir`;
+  the installer neither sources TOML nor guesses a path.
+- The receipt records the inode and birth time (when available) of the
+  installer-created `multi-user.target.wants` symlink. Only that exact
+  relative link can be removed. Older receipts without ownership data,
+  replaced links, foreign units, drop-ins, activation triggers and aliases
+  are unsupported. Other administrator links are not removed. Do not edit
+  the unit, configuration or links concurrently with an operation.
+
+After staging, the installer explicitly stops the old unit before replacing
+any files. A failed start or health check stops the replacement first, then
+restores files, receipt and boot link, reloads systemd and starts the old
+unit only if it was active. Recovery does not revert database writes, group
+creation or newly created directories. If the replacement cannot be stopped,
+recovery leaves `.portable-old` backups for manual intervention. A power
+loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
+the unprivileged fixtures exercise file transactions and a service recorder,
+not systemd, SELinux or a running agent.
 
 `/usr/lib/antimalware/remove.sh` is the installed copy of `install.sh`.
 `sh /usr/lib/antimalware/remove.sh --desktop` asks whether to remove the

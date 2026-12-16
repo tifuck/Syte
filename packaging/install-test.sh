@@ -16,6 +16,7 @@ agent=usr/bin/antimalware-agent
 ctl=usr/bin/antimalware-ctl
 config=etc/antimalware/agent.toml
 unit=usr/lib/systemd/system/antimalware-agent.service
+wanted=$stage/etc/systemd/system/multi-user.target.wants/${unit##*/}
 pack=usr/share/antimalware/rules
 remove=$stage/usr/lib/antimalware/remove.sh
 receipt=$stage/usr/lib/antimalware/portable.sha256
@@ -72,15 +73,66 @@ interrupt_copy() {
 }
 snapshot() (
 	cd "$stage"
-	find . -type f -printf '%i %m %n %p\n' | sort
+	find . \( -type f -o -type l \) -printf '%i %m %n %p %l\n' | sort
 	find . -type f -exec sha256sum '{}' + | sort
 )
-interrupted() {
+unchanged() {
+	reason=$1
+	shift
 	snapshot > "$work/before"
 	refuse "$@"
-	grep -Fxq interrupting-transaction "$work/out"
+	grep -Fq "$reason" "$work/out"
 	snapshot > "$work/after"
 	cmp "$work/before" "$work/after"
+}
+interrupted() {
+	unchanged interrupting-transaction "$@"
+	grep -Fxq interrupting-transaction "$work/out"
+}
+
+# Only the private copy runs the service transaction against a recorder.
+# Fail the start after the receipt switches; ensure rollback stops the
+# replacement before restoring files and starts only a previously active unit.
+failed_start() {
+	cat > "$work/recorder" <<'RECORDER'
+was_active=$prior
+property() {
+	case $1 in
+		ActiveState) echo inactive ;;
+		UnitFileState) echo enabled ;;
+		MainPID) echo 1 ;;
+		*) return 1 ;;
+	esac
+}
+running_agent() { [ -x "$root/$agent" ]; }
+system() {
+	generation=old
+	if [ -e "$root/$agent.portable-old" ]; then generation=new; fi
+	echo "$1 $generation" >> "$record"
+	if [ "$1:$generation" = start:new ]; then
+		[ -f "$root/$receipt.portable-old" ] && echo interrupting-transaction
+		return 1
+	fi
+}
+RECORDER
+	sed '
+		/^system() /d
+		/^property() /d
+		/^running_agent() /r ../recorder
+		/^quiesce() {$/,/^}$/s/\[ -z "\$root" \] || return 0/[ -n "$root" ] || exit 1/
+		/^finish() {$/a\
+		start_replacement
+	' "$repo/packaging/install.sh" > install.sh
+	manifest 0.0.2
+	prior=$1
+	record=$work/calls
+	export prior record
+	: > "$record"
+	interrupted apply
+	if grep -Fq 'rollback incomplete' "$work/out"; then exit 1; fi
+	printf '%s\n' 'stop old' 'start new' 'stop new' 'reset-failed new' 'daemon-reload old' > "$work/expected"
+	if [ "$prior" = active ]; then printf '%s\n' 'start old' 'is-active old' >> "$work/expected"; fi
+	cmp "$work/expected" "$record"
 }
 
 # Parser fixtures only. They cannot attest to a running agent or service.
@@ -178,15 +230,53 @@ install -m 0755 "$repo/packaging/install.sh" install.sh
 manifest 0.0.1
 apply
 [ "$stage/${unit#usr/}" -ef "$stage/$unit" ]
+[ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
+admin=$stage/etc/systemd/system/local.target.wants/${unit##*/}
+mkdir -p "${admin%/*}"
+ln -s "$(readlink "$wanted")" "$admin"
+admin_inode=$(stat -c %i "$admin")
+mv "$wanted" "$work/boot"
+ln -s "$(readlink "$work/boot")" "$wanted"
+unchanged 'unowned or replaced enablement link' apply
+unchanged 'unowned or replaced enablement link' sh "$remove" --stage "$stage" --all
+rm "$wanted"
+interrupt_copy "$repo/packaging/install.sh" install.sh
+manifest 0.0.1
+interrupted apply
+[ ! -L "$wanted" ]
+mv "$work/boot" "$wanted"
+install -m 0755 "$repo/packaging/install.sh" install.sh
+manifest 0.0.1
+override=$stage/etc/systemd/system/${unit##*/}
+ln -s missing "$override"
+unchanged 'foreign unit' apply
+rm "$override"
+mkdir "$override.d"
+unchanged 'unsupported unit overrides' apply
+rmdir "$override.d"
 cmp "$config" "$stage/$config"
 cmp "$agent" "$stage/$agent"
 cmp "$unit" "$stage/$unit"
 [ "$(stat -c %a "$stage/$config")" = 600 ]
 [ "$(stat -c %a "$stage/$ctl")" = 755 ]
 [ ! -e "$stage/usr/bin/antimalware-desktop" ]
-echo '# local' > "$stage/$config"
 mkdir -p "$stage/var/lib/antimalware"
 echo retained > "$stage/var/lib/antimalware/state"
+printf '%s\n' '[control]' 'socket_path="/run/example/$(touch unexpected)ctl.sock"' > "$stage/$config"
+unchanged 'cannot safely resolve control.socket_path' apply
+[ ! -e unexpected ]
+printf '%s\n' 'agent.state_dir = "/var/lib/example"' > "$stage/$config"
+unchanged 'cannot safely resolve control.socket_path' apply
+echo '# local' > "$stage/$config"
+# Same version, same sensor, different agent: no store compatibility proof.
+printf 'new build' >> "$agent"
+manifest 0.0.1
+unchanged 'migration unsupported' apply
+cp "$work/agent" "$agent"
+manifest 0.0.1
+chmod 0644 "$stage/$agent"
+unchanged 'not executable' apply
+chmod 0755 "$stage/$agent"
 for target in "$stage/$config" "$stage/$unit" "$stage/$ctl" "$receipt" "$stage/$pack/pack.manifest"; do
 	ln "$target" "$work/linked-file"
 	refuse apply
@@ -205,11 +295,13 @@ refuse apply
 rm "$stage/$ctl.portable-new"
 printf 'ID=arch\n' > "$os"
 printf 'upgrade' >> "$ctl"
+failed_start active
+failed_start inactive
 # Fail after linking the old unit, when both binaries have been replaced
 # but the old unit and its backup still refer to the same inode.
 awk '
 	{ print }
-	/ln -T "\$dst" "\$backup"/ {
+	/ln -PT "\$dst" "\$backup"/ {
 		print "if [ -n \"$root\" ] && [ \"$1\" = \"$unitfile\" ]; then echo interrupting-transaction; exit 1; fi"
 	}
 ' "$repo/packaging/install.sh" > install.sh
@@ -259,6 +351,10 @@ sh "$remove" --stage "$stage" --all
 for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest"; do
 	[ ! -e "$f" ] || exit 1
 done
+[ ! -L "$wanted" ]
+[ -L "$admin" ] && [ "$(stat -c %i "$admin")" = "$admin_inode" ] || exit 1
+echo retained > "$stage/var/lib/antimalware/store.db"
+unchanged 'unmanaged store' apply
 [ "$(cat "$stage/$config")" = '# local' ]
 [ "$(cat "$stage/var/lib/antimalware/state")" = retained ]
 echo 'PASS portable staged-root lifecycle'

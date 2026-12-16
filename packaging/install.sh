@@ -66,7 +66,11 @@ flock -n 9 || die 'another operation is in progress'
 agent=usr/bin/antimalware-agent
 unit=antimalware-agent.service
 unitfile=usr/lib/systemd/system/$unit
+bootpath=etc/systemd/system/multi-user.target.wants/$unit
+wanted=$root/$bootpath
+boot_target=../../../../$unitfile
 config=etc/antimalware/agent.toml
+socket=/run/antimalware/ctl.sock
 pack=usr/share/antimalware/rules
 receipt=usr/lib/antimalware/portable.sha256
 remover=usr/lib/antimalware/remove.sh
@@ -81,22 +85,28 @@ usr/share/icons/hicolor/scalable/apps/antimalware.svg'
 # checksum of that exact set, never a list of instructions or pathnames.
 inventory() (
 	cd "$root/" || exit 1
-	printf '%s %s\n' "$1" "$2"
+	printf '%s %s %s\n' "$1" "$2" "$boot"
 	shift 2
 	sha256sum "$@"
 )
 parents "$root/${receipt%/*}"
 old=
 owned=
+boot=
 if ! absent "$root/$receipt"; then
 	regular "$root/$receipt"
-	read -r previous old < "$root/$receipt"
+	read -r previous old boot < "$root/$receipt"
+	case $boot in [0-9]*:*) ;; *) die 'unknown boot link ownership; unsupported receipt' ;; esac
 	case $old in
 		cli) owned=$core ;;
 		desktop) owned="$core $desktop" ;;
 		*) die 'invalid portable receipt' ;;
 	esac
-	for f in $owned; do parents "$root/${f%/*}"; regular "$root/$f"; done
+	for f in $owned; do
+		parents "$root/${f%/*}"
+		regular "$root/$f"
+		case $f in usr/bin/*|"$remover") [ -x "$root/$f" ] || die "not executable: /$f" ;; esac
+	done
 	actual=$(inventory "$previous" "$old" $owned)
 	[ "$actual" = "$(cat "$root/$receipt")" ] || die 'modified installation; refusing to replace or delete'
 fi
@@ -122,9 +132,37 @@ else
 	parents "$root/lib/systemd/system"
 	absent "$root/lib/systemd/system/$unit" || die 'foreign /lib unit'
 fi
+# Only the exact link we created belongs to this transaction. Never use
+# systemctl disable: it can remove unrelated administrator-created links.
+boot_id() { TZ=UTC0 stat -c '%i:%w' "$1"; }
+owned_link() {
+	[ -L "$wanted" ] && [ "$(stat -c '%u:%h' "$wanted")" = "$uid:1" ] &&
+	[ "$(readlink "$wanted")" = "$boot_target" ] && [ "$(boot_id "$wanted")" = "$boot" ]
+}
+parents "${wanted%/*}"
+was_enabled=disabled
+if ! absent "$wanted"; then
+	[ -n "$old" ] && owned_link || die 'unowned or replaced enablement link'
+	was_enabled=enabled
+fi
+for dir in etc/systemd/system run/systemd/system usr/local/lib/systemd/system usr/lib/systemd/system; do
+	parents "$root/$dir"
+	if [ "$dir/$unit" != "$unitfile" ]; then
+		absent "$root/$dir/$unit" || die "foreign unit: /$dir/$unit"
+	fi
+	absent "$root/$dir/$unit.d" || die "unsupported unit overrides: /$dir/$unit.d"
+done
 system() { env -i PATH="$PATH" LC_ALL=C systemctl --system --no-pager "$@"; }
 property() { system show --property="$1" --value "$unit"; }
+running_agent() { [ "$1" -gt 0 ] && [ "/proc/$1/exe" -ef "/$agent" ]; }
+check_topology() {
+	dropins=$(property DropInPaths)
+	triggers=$(property TriggeredBy)
+	[ -z "$dropins$triggers" ] && [ "$(property Names)" = "$unit" ] &&
+		[ "$(property NeedDaemonReload)" = no ] || die 'unsupported unit overrides, activation, aliases or pending reload'
+}
 check_unit() {
+	check_topology
 	fragment=$(property FragmentPath)
 	case $fragment in
 		"/$unitfile"|"/lib/systemd/system/$unit")
@@ -135,21 +173,16 @@ check_unit() {
 if [ -z "$root" ]; then
 	need env systemctl sleep
 	[ -d /run/systemd/system ] && [ "$(cat /proc/1/comm)" = systemd ] || die 'systemd required'
-	wanted=/etc/systemd/system/multi-user.target.wants/$unit
-	was_enabled=disabled
 	was_active=$(property ActiveState)
 	case $was_active in active|inactive|failed) ;; *) die 'unit changing state' ;; esac
 	if [ -n "$old" ]; then
 		check_unit
-		was_enabled=$(property UnitFileState)
+		[ "$(property UnitFileState)" = "$was_enabled" ] || die 'unsupported unit enablement'
+		if [ "$was_active" = active ]; then running_agent "$(property MainPID)" || die 'unexpected running agent'; fi
 	else
 		[ "$(property LoadState)" = not-found ] && [ "$was_active" = inactive ] || die 'foreign unit'
+		check_topology
 	fi
-	case $was_enabled in
-		enabled) [ -L "$wanted" ] && [ "$wanted" -ef "/$unitfile" ] || die 'unexpected enablement link' ;;
-		disabled) absent "$wanted" || die 'foreign enablement link' ;;
-		*) die "unsupported enablement: $was_enabled" ;;
-	esac
 fi
 
 # Stage on the destination filesystem. The verified tree cannot contain
@@ -163,23 +196,38 @@ locations() {
 	backup=$side.portable-old
 	staged=$side.portable-new
 }
+# Arm recovery before the synchronous stop. Restart=always must never see
+# a partially replaced installation, even if the old process crashes.
+quiesce() {
+	[ -z "$root" ] || return 0
+	reload=yes
+	if [ -n "$old" ]; then
+		system stop "$unit"
+		[ "$(property ActiveState)" = inactive ] || die 'unit did not stop'
+	fi
+}
+start_replacement() {
+	starting=yes
+	system start "$unit"
+}
 rollback() {
 	trap '' HUP INT TERM
 	set +e
 	failed=
-	# Undo a partial start and any new boot link while the new unit still
-	# exists. A failed initial start must not leave a failed unit loaded.
+	# An unsuccessful start can still have a pending automatic restart.
+	# Keep backups rather than switching files under a running replacement.
 	if [ -n "$starting" ]; then
-		system stop "$unit" || failed=yes
-		if system is-failed --quiet "$unit"; then system reset-failed "$unit" || failed=yes; fi
-	fi
-	if [ "$link_change" = enable ]; then
-		system disable "$unit" || failed=yes
-		if [ -L "$wanted" ] && [ "$wanted" -ef "/$unitfile" ]; then rm "$wanted" || failed=yes; fi
+		if ! system stop "$unit" || [ "$(property ActiveState)" != inactive ]; then
+			echo 'antimalware: rollback blocked; stop replacement and recover portable backups manually' >&2
+			return 1
+		fi
+		system reset-failed "$unit" || echo 'antimalware: could not clear service start limits' >&2
 	fi
 	for f in $pending; do
 		locations "$f"
-		if [ -f "$backup" ]; then
+		if [ "$f" = "$bootpath" ] && [ "$was_enabled" = disabled ]; then
+			if owned_link; then rm "$wanted" || failed=yes; fi
+		elif [ -f "$backup" ] || [ -L "$backup" ]; then
 			if [ "$backup" -ef "$dst" ]; then rm "$backup" || failed=yes
 			else mv -fT "$backup" "$dst" || failed=yes; fi
 		else
@@ -189,14 +237,15 @@ rollback() {
 	done
 	if [ -n "$reload" ]; then
 		system daemon-reload || failed=yes
-		if [ "$link_change" = disable ]; then system enable "$unit" || failed=yes; fi
 		if [ "$was_active" = active ]; then
-			system start "$unit" && system is-active --quiet "$unit" || failed=yes
+			[ -z "$failed" ] && system start "$unit" && system is-active --quiet "$unit" &&
+				running_agent "$(property MainPID)" || failed=yes
 		else
 			case $(property ActiveState) in inactive|failed) ;; *) failed=yes ;; esac
 		fi
 		if [ -n "$old" ]; then
 			[ "$(property UnitFileState)" = "$was_enabled" ] || failed=yes
+			if [ "$was_enabled" = enabled ]; then owned_link || failed=yes; fi
 		else
 			absent "$wanted" && [ "$(property LoadState)" = not-found ] || failed=yes
 		fi
@@ -204,8 +253,8 @@ rollback() {
 	if [ -n "$failed" ]; then echo 'antimalware: rollback incomplete; inspect files and service' >&2; fi
 }
 begin() {
-	pending="$1 $receipt"
-	added= reload= starting= link_change=
+	pending="$1 $receipt ${2-}"
+	added= reload= starting=
 	for f in $pending; do
 		locations "$f"
 		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
@@ -215,9 +264,16 @@ begin() {
 }
 replace() {
 	locations "$1"
+	if [ "$1" = "$bootpath" ]; then
+		if [ "${2-}" != remove ]; then
+			mv -nT "$staged" "$dst"
+			absent "$staged" || die 'enablement link appeared during install'
+			return 0
+		fi
+		owned_link || die 'enablement link changed during removal'
+	fi
 	# Watch all pending backups, including a signal between ln and mv.
-	if absent "$dst"; then added="$1 $added"; else ln -T "$dst" "$backup"; fi
-	if [ -z "$root" ] && [ "$1" = "$unitfile" ]; then reload=yes; fi
+	if absent "$dst"; then added="$1 $added"; else ln -PT "$dst" "$backup"; fi
 	if [ "${2-}" = remove ]; then rm "$dst"
 	else mv -fT "$staged" "$dst"; fi
 }
@@ -241,16 +297,10 @@ case ${0##*/} in
 			*) die 'usage: remove.sh [--stage ROOT] [--desktop|--all]' ;;
 		esac
 		if [ "${1-}" = --all ]; then
-			begin "$owned"
-			if [ -z "$root" ]; then
-				reload=yes
-				system stop "$unit"
-				if [ "$was_enabled" = enabled ]; then
-					link_change=disable
-					system disable "$unit"
-					absent "$wanted" || die 'unit still enabled'
-				fi
-			fi
+			unlink_boot=
+			if [ "$was_enabled" = enabled ]; then unlink_boot=$bootpath; fi
+			begin "$owned" "$unlink_boot"
+			quiesce
 			for f in $pending; do replace "$f" remove; done
 			if [ -z "$root" ]; then
 				system daemon-reload
@@ -304,7 +354,6 @@ if [ -z "$root" ]; then
 	uname -r | awk -F. 'NR==1 { ok=($1+0>5 || ($1==5 && $2+0>=14)) } END {exit !ok}' || die 'kernel 5.14+ required'
 	getconf GNU_LIBC_VERSION | awk -F'[ .]' 'END {exit !($1=="glibc" && $2==2 && $3+0>=34)}' || die 'glibc 2.34+ required'
 	if [ -e /sys/fs/selinux/enforce ]; then need restorecon; fi
-	parents /var/lib/antimalware
 	parents /run/antimalware
 	if getent group antimalware >/dev/null; then
 		grep -q '^antimalware:' /etc/group || die 'antimalware must be a local group'
@@ -342,6 +391,34 @@ for f in $files "$config"; do
 	fi
 done
 
+# portable-v1 has no authenticated store compatibility field. Even equal
+# versions can be different development builds. Do not open a retained
+# database with an unknown agent, or attempt to undo SQLite migrations.
+state=$root/var/lib/antimalware
+parents "$state"
+if [ -n "$old" ]; then
+	[ "$(hash "$agent")" = "$(hash "$root/$agent")" ] || die 'agent changed; store schema compatibility unknown, migration unsupported'
+else
+	for db in store.db store.db-wal store.db-shm store.db-journal; do
+		absent "$state/$db" || die 'unmanaged store; migration unsupported'
+	done
+fi
+
+# Only allow the known defaults or inert ASCII comments. ctl config check
+# does not expose the effective paths; never try to parse TOML here.
+default_config=3331ebff770740b000a5ed4a85e27f3d85bd5c3374c564cffbf1573d616b0b71
+[ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
+if ! absent "$root/$config"; then
+	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
+	if [ "$(hash "$root/$config")" != "$default_config" ]; then
+		if grep -aEv '^[[:blank:]]*(#[[:print:][:blank:]]*)?$' "$root/$config" >/dev/null; then
+			die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install'
+		else
+			[ "$?" = 1 ] || die 'cannot read configuration'
+		fi
+	fi
+fi
+
 # Pin the default v3 inventory before reading its paths.
 [ "$(hash "$pack/pack.manifest")" = c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647 ] || die 'expected the default v3 pack'
 while read -r want bytes path; do
@@ -363,7 +440,9 @@ embedded=$(dd if="$agent" iflag=skip_bytes,count_bytes skip="$offset" count="$si
 
 managed=$files
 if absent "$root/$config"; then files="$files $config"; fi
-begin "$files"
+add_boot=
+if [ "$was_enabled" = disabled ]; then add_boot=$bootpath; fi
+begin "$files" "$add_boot"
 if [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; then
 	groupadd --system antimalware
 	grep -q '^antimalware:' /etc/group || die 'missing local read-only group'
@@ -374,7 +453,14 @@ for f in $files; do
 	case $f in usr/bin/*|"$remover") perms=0755 ;; "$config") perms=0600 ;; *) perms=0644 ;; esac
 	install -m "$perms" "$(source_for "$f")" "$staged"
 done
-for f in $files; do replace "$f"; done
+if [ -n "$add_boot" ]; then
+	mkdir -p "${wanted%/*}"
+	ln -sT "$boot_target" "$wanted.portable-new"
+	boot=$(boot_id "$wanted.portable-new")
+fi
+quiesce
+for f in $files $add_boot; do replace "$f"; done
+owned_link || die 'invalid enablement link'
 inventory "$version" "$mode" $managed > "$root/$receipt.portable-new"
 replace "$receipt"
 check_tree "$root/$pack" ....
@@ -384,17 +470,12 @@ if [ -n "$root" ]; then
 	exit 0
 fi
 if [ -e /sys/fs/selinux/enforce ]; then
-	for f in $files "$receipt"; do restorecon "/$f"; done
+	for f in $files $add_boot "$receipt"; do restorecon "/$f"; done
 fi
 system daemon-reload
 check_unit
-if [ "$was_enabled" = disabled ]; then
-	link_change=enable
-	system enable "$unit"
-fi
-[ "$(property UnitFileState)" = enabled ] && [ "$wanted" -ef "/$unitfile" ] || die 'unit not enabled'
-starting=yes
-if [ "$was_active" = active ]; then system restart "$unit"; else system start "$unit"; fi
+[ "$(property UnitFileState)" = enabled ] && owned_link && [ "$wanted" -ef "/$unitfile" ] || die 'unit not enabled'
+start_replacement
 
 # READY=1 precedes hook attachment. Never infer coverage from systemd, a
 # successful CLI exit alone, or counters collected across multiple samples.
@@ -420,10 +501,10 @@ healthy() {
 		}'
 }
 pid=$(property MainPID)
-[ "$pid" -gt 0 ] && [ "/proc/$pid/exe" -ef "/$agent" ] || die 'unexpected running agent'
+running_agent "$pid" || die 'unexpected running agent'
 attempt=0
 while :; do
-	status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/antimalware-ctl status) || die 'installed ctl status failed'
+	status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/antimalware-ctl --socket "$socket" status) || die 'installed ctl status failed'
 	if printf '%s\n' "$status" | healthy; then break; fi
 	attempt=$((attempt + 1))
 	[ "$attempt" -lt 10 ] || die 'agent version, rule pack, process hooks or store not healthy'
