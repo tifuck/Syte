@@ -8,7 +8,8 @@ X11 layout checks, not Wayland, compositor, installer or accessibility tests.
 
 Use an Ubuntu test environment with the GTK and WebKit runtimes, Xvfb and
 `xvfb-run`, matching `xserver-common`, `xauth`, `mcookie`, `xkbcomp`,
-`dbus-run-session`, `xdotool`, GNU `timeout` and FFmpeg with `x11grab`.
+`dbus-run-session`, `xdotool`, `setsid`, `pgrep`, `pkill`, GNU `timeout`
+and FFmpeg with `x11grab`.
 The client must already be built; this script needs no development headers.
 
 If Xvfb is missing, use a private directory outside the repository. Check
@@ -53,38 +54,49 @@ agent, privileged operation or enforcement test belongs in a disposable VM
 (see [test policy](../README.md)). Keep the WebKit sandbox enabled.
 
 ```sh
-client=/path/to/native-client
+client=/path/to/antimalware-desktop
 sh tests/desktop/capture.sh 1280x800 "$client"
 sh tests/desktop/capture.sh 1024x768 "$client"
+sh tests/desktop/capture.sh 1280x800 "$client" search Tab Escape
 ```
 
-The script starts with an empty environment for the session, a private
-home, temporary and XDG directories, and a fresh `dbus-run-session` bus.
-Ubuntu `xvfb-run` generates a new cookie in the private authority file and
-disables TCP by default. A display collision fails the run. The client must
-map a visible window carrying its PID within 20 seconds. With no window
-manager, `xdotool` positions, resizes and focuses that window. FFmpeg captures
-the entire virtual screen so separate popovers and dialogs remain visible.
-The session has a 60-second limit. The script removes temporary state on
-exit and prints the private output directory for each run.
+Use a trusted native binary named `antimalware-desktop` with command search
+implemented. Arguments after the path are **actions**, not shell commands or
+client arguments. Supply up to 12: `search` (Ctrl+K), `Escape`, `Tab`, `Return`,
+`Up`, `Down`, `Left`, `Right` or `click:X:Y` (decimal coordinates inside the
+window). Choose actions with visible effects. All input runs inside the
+private display; never send `xdotool` input from the login session.
 
-1. Inspect `client.log`, `xvfb.log`, `initial.geometry` and `initial.png`.
-   Check the origin and dimensions. A successful capture or a mapped window
-   does not prove WebKit has painted. Reject blank, partial or stale frames.
-2. For each surface, add the reproducible input sequence **inside** the
-   script just before the final `SESSION` line. Never run these commands in
-   a login shell. For example, once command search is available:
+The session starts with an empty environment, private home, temporary and XDG
+directories and a fresh `dbus-run-session` bus. The script redirects standard
+streams and rejects extra inherited sockets. Ubuntu `xvfb-run` uses a private
+cookie and disables TCP. A collision fails the run. The X lock must identify
+this session's Xvfb. The client must map a visible top-level window with its
+PID within 20 seconds. `xdotool` positions, sizes and focuses it without a
+window manager. Every frame requires screen 0, origin (0,0) and exact size.
+FFmpeg captures the screen including popovers. Up to 30 attempts per state
+check a 128x80 interior grayscale sample for Monochrome contrast and changes
+from the previous state. The default search and dismissal exercise repaint:
+a static splash cannot pass. Animations or partial paint can still mislead
+this heuristic. Check each image manually.
 
-   ```sh
-   xdotool key ctrl+k
-   capture search
-   xdotool key Escape
-   capture dismissed
-   ```
+The session times out after 60 seconds (5 seconds to escalate). On exit,
+HUP, INT or TERM, the wrapper checks its private session, including helper
+process groups, escalating TERM to KILL after 20 of 40 checks 100 ms apart.
+Failure to confirm cleanup fails the run and leaves `state/` for inspection.
+This cannot contain helpers that detach into a new session or handle SIGKILL
+of the wrapper. Use a disposable environment with no daemonizing launchers.
 
-   Use `xdotool mousemove --window "$window" X Y click 1` for pointer input,
-   substituting coordinates from the corresponding layout. Use distinct
-   capture names and short runs. Include both keyboard and pointer paths.
+1. Inspect `client.log`, `xvfb.log` and `session.log` in the printed private
+   `/tmp/desktop-capture.XXXXXXXX` directory. A failed run may leave partial
+   output. On success check that `state/` is gone. Also test interrupting a
+   run. Check the logged session ID with `pgrep -s ID` (expect exit 1), and
+   verify no capture processes remain before reusing the environment.
+2. Each state produces a `.geometry` and `.png` pair. Expect `initial`,
+   `search` and `dismissed` on every successful run, then numbered actions
+   (`01-search`, `02-Tab`, `03-Escape` in the example; `01-click` for a
+   first click). Reject blank, partial or stale frames. Include keyboard
+   and pointer paths.
 3. At both sizes review every screen, tab, menu, dialog, filter and state
    (including empty, offline, loading and error). Check focus, long strings,
    contrast, clipping, overlap and scrolling against the
