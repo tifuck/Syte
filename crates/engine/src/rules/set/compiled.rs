@@ -37,7 +37,16 @@ fn compile(
     homes: Homes<'_>,
     remaining: &mut usize,
 ) -> Result<CompiledRules, CompileError> {
-    let mut assembly = prepare(files, Some(&homes));
+    let assembly = prepare(files, Some(&homes));
+    compile_prepared(assembly, global, homes, remaining)
+}
+
+fn compile_prepared(
+    mut assembly: super::Assembly<'_>,
+    global: Mode,
+    homes: Homes<'_>,
+    remaining: &mut usize,
+) -> Result<CompiledRules, CompileError> {
     loop {
         let outcomes = assembly.resolve(Some(&homes));
         // Borrow exactly the documents finish() will move, in the same order.
@@ -191,6 +200,7 @@ pub(super) fn diagnose(
     enabling: Option<&Override>,
     error: &CompileError,
 ) {
+    let build_error;
     let (code, message) = match error {
         CompileError::PathTooLong(_) => (Code::R022, "expanded literal exceeds the path limit"),
         CompileError::UnsupportedForm(_) => (
@@ -201,6 +211,11 @@ pub(super) fn diagnose(
         CompileError::UnsupportedRef(_) => (Code::R021, "step reference in a single-event rule"),
         CompileError::MatcherInputs(_) => (Code::R037, "expanded matcher link limit exceeded"),
         CompileError::Limit(_) => (Code::R037, "expanded literal byte limit exceeded"),
+        CompileError::MatcherMemory => (Code::R037, "shared matcher memory budget exceeded"),
+        CompileError::MatcherBuild(field) => {
+            build_error = format!("shared matcher build failed for field `{}`", field.name());
+            (Code::R037, build_error.as_str())
+        }
         _ => (
             Code::R037,
             "shared matcher construction failed or exceeded its budget",
@@ -225,7 +240,7 @@ pub(super) fn diagnose(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::Source;
+    use crate::rules::{Entry, Form, Op, Source};
 
     const PACK: &str = "format: 1
 id: LNX-EXEC-0001
@@ -238,6 +253,54 @@ event: process.exec
 match:
   process.name: example
 ";
+
+    #[test]
+    fn builder_failure_names_the_field_and_rejects_only_the_enabling_override() {
+        let disabled = PACK.replace("example", "{regex: example}") + "status: disabled\n";
+        let files = [
+            RuleFile {
+                path: "execution/LNX-EXEC-0001.yaml",
+                source: Source::PackagedPack,
+                bytes: disabled.as_bytes(),
+            },
+            RuleFile {
+                path: "enable.rules.yaml",
+                source: Source::Local,
+                bytes: b"format: 1\noverride: LNX-EXEC-0001\nmode: audit\n",
+            },
+        ];
+        let homes = Homes::new(&[]).unwrap();
+        let mut assembly = prepare(&files, Some(&homes));
+        // Inject a syntax error after validation to fail the real RegexSet
+        // builder independently of memory limits and regex crate sizing.
+        let Form::Single(single) = &mut assembly.pack_rules[0].form else {
+            panic!()
+        };
+        let Entry::Field(test) = &mut single.condition.as_mut().unwrap().entries[0] else {
+            panic!()
+        };
+        let Op::Regex(patterns) = &mut test.ops[0] else {
+            panic!()
+        };
+        patterns[0].source = "(".into();
+
+        let mut attempts = 2;
+        let compiled = compile_prepared(assembly, Mode::Audit, homes, &mut attempts).unwrap();
+        assert_eq!(attempts, 0);
+        let set = compiled.set();
+        assert_eq!(set.pack(), PackStatus::Loaded);
+        assert_eq!(set.rules().len(), 1);
+        assert!(set.overrides().is_empty());
+        assert_eq!(set.skipped_files(), [Box::from(files[1].path)]);
+        let [diag] = set.diagnostics() else { panic!() };
+        assert_eq!(diag.code(), Code::R037);
+        assert_eq!(diag.path(), files[1].path);
+        assert_eq!(diag.rule_id(), Some("LNX-EXEC-0001"));
+        assert_eq!(diag.key_path(), "mode");
+        assert!(diag.message().contains("build failed"));
+        assert!(diag.message().contains("`process.name`"));
+        assert!(diag.message().contains(files[0].path));
+    }
 
     #[test]
     fn one_build_when_healthy_and_no_fallback_when_isolation_exhausted() {

@@ -17,7 +17,7 @@ mod compiled;
 pub use compiled::load_compiled_rules;
 
 use crate::rules::compile::{Budget, Homes};
-use crate::rules::diag::{Code, Diagnostic, Diagnostics, excerpt};
+use crate::rules::diag::{Code, Diagnostic, Diagnostics, Level, excerpt};
 use crate::rules::limits::{
     FINDINGS_PER_FILE_MAX, LITERAL_BYTES_TOTAL_MAX, LOADED_RULES_MAX, LOCAL_DOCUMENTS_MAX, Limit,
     PACK_RULES_MAX, REGEX_COMPILED_TOTAL_MAX_BYTES,
@@ -205,9 +205,18 @@ impl Parsed {
     }
 }
 
-/// The parse findings of a file followed by `more`, capped as if both
-/// were one list.
-fn findings(parse: Vec<Diagnostic>, more: Option<Diagnostics>) -> impl Iterator<Item = Diagnostic> {
+/// The parse findings followed by the load checks. Parse warnings must
+/// leave room for the first error that explains why the file was skipped.
+fn findings(
+    mut parse: Vec<Diagnostic>,
+    more: Option<Diagnostics>,
+) -> impl Iterator<Item = Diagnostic> {
+    if parse.len() == FINDINGS_PER_FILE_MAX
+        && more.as_ref().is_some_and(|d| d.errors() > 0)
+        && parse.iter().all(|d| d.level() == Level::Warning)
+    {
+        parse.pop();
+    }
     parse
         .into_iter()
         .chain(more.into_iter().flat_map(|d| d.into_parts().0))

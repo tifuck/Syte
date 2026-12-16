@@ -7,6 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use antimalware_common::{ActionKind, Mode};
+use antimalware_engine::rules::limits::FINDINGS_PER_FILE_MAX;
 use antimalware_engine::rules::{
     Code, PackStatus, RuleFile, RuleSet, Source, Target, load_compiled_rules, load_rule_set,
     parse_file,
@@ -673,6 +674,50 @@ fn disabled_pack_preflight_fails_as_a_unit_on_expanded_path() {
 fn globs(count: usize) -> String {
     let patterns = vec!["'~/**'"; count].join(", ");
     format!("match:\n  process.exe: {{glob: [{patterns}]}}\n")
+}
+
+#[test]
+fn saturated_parse_warnings_leave_room_for_the_compiler_rejection() {
+    let fields = "    - file.path: /x\n".repeat(50);
+    let warn = format!(
+        "{HEAD}event: [process.exec, file.create]\nstatus: disabled\nmatch:\n  any:\n{fields}"
+    );
+    let warnings = format!("{warn}---\n{}", warn.replace("LOCAL-T", "LOCAL-W"));
+    assert_eq!(local(&warnings).diagnostics().len(), FINDINGS_PER_FILE_MAX);
+    let line = u32::try_from(warnings.lines().count() + 1).unwrap();
+    let preflight = format!(
+        "{warnings}---\n{}threshold:\n  event: auth.login\n  by: []\n  window: 1m\n  count: 2\n",
+        HEAD.replace("LOCAL-T", "LOCAL-X")
+    );
+    let enable = format!("{warnings}---\nformat: 1\noverride: LNX-EXEC-0001\nmode: audit\n");
+    let pack = pack_text("LNX-EXEC-0001", &format!("status: disabled\n{}", globs(24)));
+    let p = file(Source::PackagedPack, "execution/LNX-EXEC-0001.yaml", &pack);
+    let a = file(Source::Local, "a.rules.yaml", &preflight);
+    let b = file(Source::Local, "b.rules.yaml", &enable);
+    let home = format!("/{}", "h".repeat(3900));
+    let compiled = load_compiled_rules(&[p, a, b], Mode::Audit, &[home.as_bytes()]).unwrap();
+    let set = compiled.set();
+    assert_eq!(set.pack(), PackStatus::Loaded);
+    assert_eq!(ids(set), ["LNX-EXEC-0001"]);
+    assert!(set.overrides().is_empty());
+    assert_eq!(set.skipped_files(), [Box::from(a.path), Box::from(b.path)]);
+    assert_eq!(set.diagnostics().len(), 2 * FINDINGS_PER_FILE_MAX);
+    for (path, code, id, key, reason) in [
+        (a.path, Code::R012, "LOCAL-X", "", "threshold"),
+        (b.path, Code::R037, "LNX-EXEC-0001", "mode", "memory budget"),
+    ] {
+        let mut diags = set.diagnostics().iter().filter(|d| d.path() == path);
+        for _ in 1..FINDINGS_PER_FILE_MAX {
+            assert_eq!(diags.next().unwrap().code(), Code::W002);
+        }
+        let error = diags.next().unwrap();
+        assert_eq!(error.code(), code);
+        assert_eq!(error.rule_id(), Some(id));
+        assert_eq!(error.key_path(), key);
+        assert_eq!(error.position().unwrap().line(), line);
+        assert_eq!(error.position().unwrap().column(), 1);
+        assert!(error.message().contains(reason));
+    }
 }
 
 #[test]
