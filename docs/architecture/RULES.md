@@ -793,7 +793,8 @@ updates: an earlier queued exec or exit takes precedence over the seed.
 - Only without a known creator does the tree follow `ProcessSnapshot.parent`
   (for example the current parent in a `/proc` seed). This link also needs
   a retained record; a younger lifetime cannot fill an older snapshot's
-  link.
+  link. A live snapshot naming the full key can establish the seeded
+  parent's identity before handoff, but not its image or parent link.
 
 ### 6.3 Ancestors
 

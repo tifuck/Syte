@@ -260,6 +260,49 @@ fn fork_proves_the_creator_before_its_first_snapshot_even_after_a_split() {
 }
 
 #[test]
+fn snapshot_fallback_binds_a_seeded_parent_before_its_image_is_visible() {
+    for seed_first in [true, false] {
+        let mut tree = ProcessTree::new(8, 64 * 1024);
+        let seed = |tree: &mut ProcessTree| {
+            assert!(tree.seed(
+                MonoTime::from_nanos(40),
+                key(3),
+                snapshot("parent", None),
+                image("seed")
+            ));
+            tree.finish_seeding();
+        };
+        if seed_first {
+            seed(&mut tree);
+        }
+        let mut child = event(10, 4, P::ProcessExec(image("child")));
+        child.proc = Some(ProcessRef::with_snapshot(
+            key(4),
+            Arc::new(snapshot("child", Some(key(3)))),
+        ));
+        tree.observe(&child);
+        if !seed_first {
+            let fields = EventFields::new(&child, &tree).unwrap();
+            assert_eq!(one(fields, F::ProcessParentKey), None);
+            seed(&mut tree);
+        }
+        let fields = EventFields::new(&child, &tree).unwrap();
+        assert_eq!(one(fields, F::ParentName), None);
+        assert_eq!(one(fields, F::ParentArgs), None);
+        assert_eq!(one(fields, F::AncestorsCmdline), None);
+
+        let exit = event(50, 4, P::ProcessExit(Exit::default()));
+        tree.observe(&exit);
+        let fields = EventFields::new(&exit, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::ParentName), bytes(b"parent", false));
+        assert_eq!(one(fields, F::AncestorsCmdline), bytes(b"seed", false));
+        let earlier = EventFields::new(&child, &tree).unwrap();
+        assert_eq!(one(earlier, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+    }
+}
+
+#[test]
 fn startup_seed_cannot_backdate_a_creators_image_into_the_fifo_backlog() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     // The walk saw the parent's new image at 40, ahead of all three events.

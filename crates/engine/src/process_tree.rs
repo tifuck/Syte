@@ -144,7 +144,12 @@ impl Process {
     }
 
     fn known_by(&self, at: MonoTime) -> bool {
-        self.first_seen <= at
+        // A bound full-key link can establish a seeded parent's identity
+        // before handoff, never before its start tick or observed birth.
+        // Actor and target lookups still index by first_seen.
+        let linked_before_seed =
+            at < self.seed_at && self.key.start_ns() <= at.as_nanos() && self.lifetime_since <= at;
+        (self.first_seen <= at || linked_before_seed)
             && self.previous_exit.is_none_or(|exit| exit < at)
             && !(self.shared_exit && self.exited_at == Some(at))
     }

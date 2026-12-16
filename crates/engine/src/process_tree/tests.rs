@@ -134,6 +134,30 @@ fn snapshot_fallback_can_resolve_later_but_never_by_pid_alone() {
 }
 
 #[test]
+fn a_seeded_fallback_cannot_cross_a_later_start_tick_or_fork() {
+    for parent in [ProcessKey::new(3, 20), key(3)] {
+        let mut tree = ProcessTree::new(4, 64 * 1024);
+        let child = key(4);
+        tree.observe(&exec(10, child, Some(parent), "child"));
+        assert!(tree.seed(
+            MonoTime::from_nanos(40),
+            parent,
+            snapshot(None, "parent"),
+            image("parent")
+        ));
+        if parent == key(3) {
+            tree.observe(&fork(20, key(2), parent));
+        }
+        tree.observe(&exit(50, child));
+        assert!(
+            tree.ancestors_at(child, MonoTime::from_nanos(50))
+                .next()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn ancestors_stop_at_init_cycles_and_sixteen() {
     let mut tree = ProcessTree::new(32, 64 * 1024);
     for pid in 1..=20 {
