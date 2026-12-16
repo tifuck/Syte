@@ -2,13 +2,14 @@
 document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case');
-  if (!['hive', 'reuse', 'boot-change', 'filtered', 'same-tick', 'evidence', 'alerts-loss'].includes(scenario)) return;
+  if (!['hive', 'reuse', 'boot-change', 'boot-links', 'filtered', 'same-tick', 'evidence', 'alerts-loss'].includes(scenario)) return;
   const receive = window.agentReply;
   const otherBoot = '01234567-89ab-cdef-0123-456789abcdef';
   const first = { pid: 501, start_ns: '9007199254740992' };
   const replacement = { pid: 501, start_ns: '9007199254740993' };
   const second = { pid: 502, start_ns: '502' };
   let reads = 0;
+  let boot;
 
   function inventory() {
     const rows = [];
@@ -46,6 +47,10 @@ document.addEventListener('DOMContentLoaded', () => {
       return receive({ id: reply.id, ok: false, error: 'Access denied' });
     }
     const snapshot = reply.data[0];
+    if (scenario === 'boot-links' && snapshot?.boot_id) {
+      boot ??= snapshot.boot_id;
+      snapshot.boot_id = boot;
+    }
     if (Array.isArray(snapshot?.processes)) {
       reads++;
       if (scenario === 'boot-change') snapshot.boot_id = otherBoot;
@@ -83,16 +88,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const assert = (ok, message) => { if (!ok) throw new Error(message); };
     const selected = () => get('.proc-cell[aria-pressed=true]');
     const original = `row-${first.pid}@${first.start_ns}`;
-    const refresh = async () => {
-      await Desktop.refresh();
+    const refresh = async (action = Desktop.refresh, expected = '.proc-detail') => {
+      await action();
       await new Promise((resolve, reject) => {
         const observer = new MutationObserver(() => {
-          if (!get('.proc-detail')) return;
+          if (!get(expected)) return;
           observer.disconnect();
           clearTimeout(timer);
           resolve();
         });
-        const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Missing inspector')); }, 3000);
+        const timer = setTimeout(() => { observer.disconnect(); reject(new Error(`Missing ${expected}`)); }, 3000);
         observer.observe(get('#screen'), { childList: true, subtree: true });
       });
     };
@@ -107,7 +112,26 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     assert(selected() === control(original) && get('.proc-key-note').textContent.includes('Same-tick'), 'Initial correlation');
     assert(document.querySelectorAll('.proc-link').length === 3, 'Expected all three matching loaded alerts');
-    if (scenario === 'evidence') {
+    if (scenario === 'boot-links') {
+      const link = (target, expected) => refresh(() => Desktop.go('processes', target), expected);
+      const warning = '.proc-message .proc-warning';
+      const rejected = () => assert(!get('.proc-cell, .proc-inspector') && get(warning).textContent.includes('another boot'), 'Stale link');
+      const oldBoot = boot;
+      await link(second);
+      assert(selected() === control('row-502@502'), 'Overview link');
+      await refresh();
+      assert(selected() === control('row-502@502'), 'Same-boot refresh');
+      // The first process read for a fresh Overview link races a reboot.
+      boot = otherBoot;
+      await link({ ...second }, warning);
+      assert(get(warning).textContent.includes('Boot changed'), 'Snapshot boot mismatch');
+      await refresh(Desktop.refresh, warning);
+      rejected();
+      await link({ ...second, boot_id: oldBoot }, warning);
+      rejected();
+      await link({ ...second, boot_id: boot });
+      assert(selected() === control('row-502@502'), 'Current boot link');
+    } else if (scenario === 'evidence') {
       assert(get('#range-control').hidden && get('#range').value === '1', 'Choose Last hour before entering Processes');
       assert(get('.proc-chart .proc-warning') && get('.proc-detail .proc-warning'), 'Missing chain truncation');
       assert(get('.proc-link').dataset.focus.endsWith('/4') && get('.proc-inspector footer button').dataset.focus.endsWith('/4'), 'Latest detection');

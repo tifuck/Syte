@@ -240,6 +240,9 @@
     message.append(el('p', 'muted', 'Reading observed processes…'));
     page.append(message);
     root.append(page);
+    // The shell retains the selection on refresh, even if this read fails or is aborted.
+    const next = `${ctx.status.host_id}/${ctx.status.boot_id}`;
+    if (request?.selection !== ctx.selected) request = { selection: ctx.selected, session: next };
     const [data] = await Desktop.processes();
     if (ctx.signal.aborted) return;
     if (data.boot_id !== ctx.status.boot_id) {
@@ -248,24 +251,24 @@
         button('Refresh', Desktop.refresh));
       return;
     }
-    if (ctx.selected && (!key(ctx.selected) || (ctx.selected.boot_id != null && ctx.selected.boot_id !== data.boot_id))) {
+    if (ctx.selected && (!key(ctx.selected) || request.session !== next ||
+      (Object.hasOwn(ctx.selected, 'boot_id') && ctx.selected.boot_id !== data.boot_id))) {
       message.replaceChildren(el('p', 'proc-warning', 'This process key is incomplete or from another boot.'),
         button('Show processes', () => Desktop.go('processes')));
       return;
     }
     const { rows, chainTruncated } = inventory(data, ctx);
     const all = [...rows.values()];
-    const next = `${ctx.status.host_id}/${data.boot_id}`;
     const changed = session && session !== next;
     if (changed) clearChoice('Host or boot changed');
     session = next;
-    if (ctx.selected && request !== ctx.selected) {
+    if (ctx.selected && !request.applied) {
+      request.applied = true;
       state.choice = { id: key(ctx.selected) };
       state.query = '';
       state.filter = 'All';
       saved = null;
     }
-    request = ctx.selected;
     if (!state.choice && !changed && all.length) remember(all.find(row => row.links.length) || all[0]);
     if (state.choice?.id) {
       const row = rows.get(state.choice.id);
