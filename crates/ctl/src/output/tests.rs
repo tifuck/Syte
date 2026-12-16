@@ -7,7 +7,7 @@ use antimalware_common::{
     BootId, Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId,
     Evidence, Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule,
     List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
-    SensorStatus, Severity, TitleText, User,
+    RuleHealth, SensorStatus, Severity, TitleText, User,
 };
 
 use super::*;
@@ -151,11 +151,12 @@ capabilities
 ";
     assert_eq!(output_status(&status), expected);
 
-    let health = status.rule_health.get_or_insert_default();
-    health.homes_dropped = 1;
-    health.homes_unresolved = 2;
-    health.home_read_failures = 3;
-    health.evaluations_exhausted = u64::MAX;
+    status.rule_health = Some(Box::new(RuleHealth {
+        homes_dropped: 1,
+        homes_unresolved: 2,
+        home_read_failures: 3,
+        evaluations_exhausted: u64::MAX,
+    }));
     let section = "
 rule health
   homes_dropped                     1

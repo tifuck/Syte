@@ -748,6 +748,15 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   `store_failed`, `store_refused`, `updated`, `update_stale`,
   `update_failed`, `update_refused`, `unstamped`, `forget_lost`,
   `reads`, `read_refused`, `failed`).
+  The optional `rule_health` object sits beside `pipeline`, leaving its
+  128 counters unchanged. It contains four counts since startup as decimal
+  strings: `homes_dropped`, `homes_unresolved`, `home_read_failures` and
+  `evaluations_exhausted`. Older clients ignore the object. Its absence
+  means unreported, not zero. The daemon omits it pending home input
+  (P3.1.9) and live evaluation (P1.6.4). Unlike pack and local rule alerts,
+  dropped home input, read failures and exhausted evaluations each have
+  their own one-second gate, separate from queue loss. Unresolved homes
+  are counted without raising an alert.
 
 ## Outputs
 

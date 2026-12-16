@@ -46,7 +46,10 @@ with the running configuration (the journal lines of the reload do).
 
 - `status`: aligned `name  value` lines (identity, uptime, sensors,
   counters, capabilities). `--json` prints the response body as one JSON
-  document: the protocol's `Status` form, stable for scripts.
+  document: the protocol's `Status` form, stable for scripts. If the agent
+  supplies `rule_health`, `status` shows a separate `rule health` section.
+  JSON keeps the four counts as decimal strings in `rule_health`, outside
+  `pipeline`.
 - `events tail`: one line per event: wall time (UTC, milliseconds), kind,
   pid, process name and the main payload fields. For people; it may
   change. `--json` prints each event line exactly as the agent sent it,
