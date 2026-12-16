@@ -190,6 +190,45 @@ fn cursor_is_one_opaque_argument_with_common_limits() {
 }
 
 #[test]
+fn requests_reject_changes_extra_arguments_and_invalid_limits() {
+    for request in [
+        json!({"op":"alerts.ack", "args":{"id":format!("{BOOT}/7")}}),
+        json!({"op":"status", "args":{"socket":"other"}}),
+        json!({"op":"processes", "args":{}, "command":"other"}),
+        json!({"op":"alerts.list", "args":{"limit":0}}),
+        json!({"op":"alerts.list", "args":{"limit":PAGE_MAX_ITEMS + 1}}),
+    ] {
+        assert!(
+            serde_json::from_value::<Operation>(request)
+                .map_err(|_| INVALID)
+                .and_then(|op| op.argv())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn dropping_reader_reaps_a_blocked_child() {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+
+    // Keep stdin open so the child cannot finish by receiving EOF.
+    let mut reader = Reader(
+        Command::new("/usr/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let _input = reader.0.stdin.take().unwrap();
+    let pid = Pid::from_child(&reader.0);
+    assert!(reader.0.try_wait().unwrap().is_none());
+    drop(reader);
+    assert_eq!(
+        waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
+    );
+}
+
+#[test]
 fn request_bytes_queue_and_shutdown_are_bounded() {
     let (requests, input) = sync_channel(1);
     let (_, replies) = sync_channel(1);
