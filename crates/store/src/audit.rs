@@ -60,22 +60,28 @@ pub struct ActionAuditRecord {
 
 // Bound variable-width columns before SQLite materializes them. A full
 // allowlist entry fits in 128 KiB even with six-byte JSON escapes per byte.
+// Count both subject keys before serde_json::Value collapses duplicates.
+// The decoder requires one of each. CASE guards json_each on hostile input.
 const LIST: &str = "SELECT seq, at_ns, CASE WHEN octet_length(action) <= 32 THEN action END, \
      alert_boot_id, alert_event_id, CASE WHEN octet_length(actor_kind) <= 8 THEN actor_kind END, \
      CASE WHEN octet_length(outcome) <= 9 THEN outcome END, dry_run, \
      CASE WHEN octet_length(action) > 32 THEN NULL \
           WHEN action IN ('allowlist.add', 'allowlist.remove', 'allowlist.expire') \
-          AND octet_length(target) <= 131072 THEN target END \
+          AND octet_length(target) <= 131072 THEN \
+              CASE WHEN NOT json_valid(target) THEN NULL \
+                   WHEN (SELECT count(*) FROM json_each(target) \
+                         WHERE key IN ('id', 'scope')) = 2 THEN target END END \
      FROM action_audit WHERE seq <= ?1 ORDER BY seq DESC LIMIT ?2";
 
 fn allowlist(row: &Row<'_>) -> Result<AuditAllowlist> {
     let bad = || Error::Malformed("action_audit.target");
     let json = row.get_ref(8)?.as_str().map_err(|_| bad())?;
     let target: Value = serde_json::from_str(json).map_err(|_| bad())?;
-    let id = target["id"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&id| id > 0 && i64::try_from(id).is_ok())
+    let raw_id = target["id"].as_str().ok_or_else(bad)?;
+    let id = raw_id
+        .parse::<u64>()
+        .ok()
+        .filter(|&id| id > 0 && i64::try_from(id).is_ok() && id.to_string() == raw_id)
         .ok_or_else(bad)?;
     let scope = ALLOWLIST_SCOPES
         .into_iter()
@@ -111,14 +117,6 @@ fn record(row: &Row<'_>) -> Result<ActionAuditRecord> {
         Ok("rule") => "rule",
         _ => return Err(Error::Malformed("action_audit.actor_kind")),
     };
-    let outcome = match row.get_ref(6)?.as_str() {
-        Ok("ok") => "ok",
-        Ok("done") => "done",
-        Ok("simulated") => "simulated",
-        Ok("refused") => "refused",
-        Ok("failed") => "failed",
-        _ => return Err(Error::Malformed("action_audit.outcome")),
-    };
     let name = row
         .get_ref(2)?
         .as_str()
@@ -135,13 +133,28 @@ fn record(row: &Row<'_>) -> Result<ActionAuditRecord> {
             alert,
         },
     };
+    let dry_run = match row.get::<_, i64>(7)? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Malformed("action_audit.dry_run")),
+    };
+    // A guard can refuse even a dry run; a failed action was attempted.
+    let response = matches!(action, AuditedAction::Response { .. });
+    let outcome = match (response, row.get_ref(6)?.as_str(), dry_run) {
+        (false, Ok("ok"), false) => "ok",
+        (true, Ok("done"), false) => "done",
+        (true, Ok("simulated"), true) => "simulated",
+        (true, Ok("refused"), _) => "refused",
+        (true, Ok("failed"), false) => "failed",
+        _ => return Err(Error::Malformed("action_audit.outcome")),
+    };
     Ok(ActionAuditRecord {
         seq,
         at: WallTime::from_unix_nanos(u64_from_sql(row.get(1)?)),
         action,
         actor_kind,
         outcome,
-        dry_run: row.get(7)?,
+        dry_run,
     })
 }
 
@@ -291,13 +304,94 @@ mod tests {
     }
 
     #[test]
+    fn response_outcomes_match_the_requested_mode() {
+        let store = fixture();
+        store.conn.execute(RESPONSE, []).unwrap();
+        for (outcome, dry_run, valid) in [
+            ("ok", false, false),
+            ("ok", true, false),
+            ("done", false, true),
+            ("done", true, false),
+            ("simulated", false, false),
+            ("simulated", true, true),
+            ("refused", false, true),
+            ("refused", true, true),
+            ("failed", false, true),
+            ("failed", true, false),
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE action_audit SET outcome = ?1, dry_run = ?2",
+                    (outcome, dry_run),
+                )
+                .unwrap();
+            let page = store.list_action_audit(None, 1);
+            if valid {
+                let row = page.unwrap()[0];
+                assert_eq!((row.outcome, row.dry_run), (outcome, dry_run));
+            } else {
+                assert!(matches!(page, Err(Error::Malformed("action_audit.outcome"))));
+            }
+        }
+    }
+
+    #[test]
+    fn administrative_actions_require_a_real_success() {
+        let store = fixture();
+        store.conn.execute(RESPONSE, []).unwrap();
+        for change in [
+            "UPDATE action_audit SET actor_kind = 'operator', action = 'alert.acknowledge', \
+             alert_boot_id = zeroblob(16), alert_event_id = 1",
+            "UPDATE action_audit SET outcome = 'ok'",
+            "UPDATE action_audit SET outcome = 'done', dry_run = 0",
+            "UPDATE action_audit SET action = 'allowlist.add', alert_boot_id = NULL, \
+             alert_event_id = NULL, target = json_object('id','1','scope','path')",
+            "UPDATE action_audit SET outcome = 'ok', dry_run = 1",
+        ] {
+            store.conn.execute(change, []).unwrap();
+            let err = store.list_action_audit(None, 1).unwrap_err();
+            assert!(matches!(err, Error::Malformed("action_audit.outcome")));
+            assert!(!format!("{err:?}").contains("private"));
+        }
+    }
+
+    #[test]
+    fn allowlist_subject_requires_unique_keys_and_a_canonical_id() {
+        let store = fixture();
+        store.conn.execute(RESPONSE, []).unwrap();
+        for target in [
+            r#"{"id":"1","id":"2","scope":"path"}"#,
+            r#"{"id":"1","scope":"private","scope":"path"}"#,
+            r#"{"id":"1","\u0069d":"1","scope":"path"}"#,
+            r#"{"id":"+1","scope":"path"}"#,
+            r#"{"id":"01","scope":"path"}"#,
+            r#"{"id":"9223372036854775808","scope":"path"}"#,
+            r#"{"id":1,"scope":"path"}"#,
+            r#"{"id":"1","scope":"path","private":}"#,
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE action_audit SET action = 'allowlist.add', actor_kind = 'operator', \
+                     outcome = 'ok', dry_run = 0, target = ?1",
+                    [target],
+                )
+                .unwrap();
+            let err = store.list_action_audit(None, 1).unwrap_err();
+            assert!(matches!(err, Error::Malformed("action_audit.target")));
+            assert!(!format!("{err:?}").contains("private"));
+        }
+    }
+
+    #[test]
     fn malformed_metadata_fails_without_echoing_values() {
         let store = fixture();
         store.conn.execute(RESPONSE, []).unwrap();
         for change in [
             "UPDATE action_audit SET actor_kind = 'private'",
             "UPDATE action_audit SET actor_kind = 'operator', outcome = 'private'",
-            "UPDATE action_audit SET outcome = 'ok', action = 'private'",
+            "UPDATE action_audit SET outcome = 'ok', dry_run = 0, action = 'private'",
             "UPDATE action_audit SET action = 'alert.acknowledge'",
             "UPDATE action_audit SET action = 'allowlist.add'",
             r#"UPDATE action_audit SET target = '{"id":"0","scope":"path"}'"#,
