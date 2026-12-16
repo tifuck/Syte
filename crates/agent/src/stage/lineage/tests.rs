@@ -61,7 +61,7 @@ impl Consumer for Inspect {
 
 #[test]
 fn observe_before_tap_and_forward_the_same_lifetime_aware_tree() {
-    let lineage = Lineage::new();
+    let lineage = Lineage::new(None);
     let tap = Tap(lineage.stats());
     let mut consumer = Observed::new(Inspect)
         .with_lineage(lineage)
@@ -103,7 +103,7 @@ fn observe_before_tap_and_forward_the_same_lifetime_aware_tree() {
 
 #[test]
 fn idle_expiry_is_inclusive_batched_and_stops_waking_after_the_last_batch() {
-    let mut lineage = Lineage::new();
+    let mut lineage = Lineage::new(None);
     let stats = lineage.stats();
     let mut ids = stamper();
     assert_eq!(lineage.wait(None), None);
@@ -129,7 +129,7 @@ fn idle_expiry_is_inclusive_batched_and_stops_waking_after_the_last_batch() {
 #[test]
 fn pressure_is_reported_without_holding_a_live_only_seed_guard() {
     for (bytes, evicted, refused) in [(MAX_BYTES, 1, 0), (0, 0, 2)] {
-        let mut lineage = Lineage::bounded(1, bytes);
+        let mut lineage = Lineage::bounded(1, bytes, None);
         let mut ids = stamper();
         lineage.observe(&ids.stamp(event(Priority::Low, 2)).unwrap());
         let stats = lineage.stats();
@@ -137,6 +137,128 @@ fn pressure_is_reported_without_holding_a_live_only_seed_guard() {
         assert_eq!(counter(&*stats, "tree.refused"), refused);
         assert_eq!(lineage.tree.counters().guard_overflow, 0);
     }
+}
+
+fn seed(key: ProcessKey) -> SeedRecord {
+    SeedRecord {
+        key,
+        snapshot: ProcessSnapshot::default(),
+        exec: Exec {
+            argv: Argv::from_args(["seed"]),
+            cwd: None,
+            env: None,
+            stdio: None,
+            fileless: None,
+            caps: None,
+        },
+        zombie: false,
+    }
+}
+
+fn publish(startup: &Startup, processes: Vec<SeedRecord>) {
+    startup.attached();
+    startup.publish(antimalware_sensor_linux::procfs::SeedSnapshot {
+        processes,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn live_traffic_interleaves_batches_without_spending_ids_or_overwriting_unknown_exits() {
+    let startup = Arc::<Startup>::default();
+    let lineage = Lineage::new(Some(Arc::clone(&startup)));
+    let stats = lineage.stats();
+    let mut consumer = Observed::new(Gated(IDLE_SWEEP)).with_lineage(lineage);
+    let mut ids = stamper();
+    let flags = HealthFlags::default();
+    assert_eq!(consumer.health(&flags, &mut ids), Some(IDLE_SWEEP));
+    let mut records: Vec<_> = (10..)
+        .take(SEED_BATCH)
+        .map(|pid| seed(ProcessKey::new(pid, 0)))
+        .collect();
+    records.extend([seed(CHILD), seed(CREATOR)]);
+    publish(&startup, records);
+    publish(&startup, vec![]); // A duplicate cannot replace the first publication.
+    for (id, key) in [CHILD, CREATOR].into_iter().enumerate() {
+        let mut exit = event(Priority::Normal, 1);
+        exit.proc = Some(ProcessRef::new(key));
+        let stamped = ids.stamp(exit).unwrap();
+        assert_eq!(stamped.event_id.get(), id as u64);
+        consumer.consume(stamped);
+        let retry = consumer.health(&flags, &mut ids);
+        assert_eq!(
+            retry,
+            Some(if id == 0 { Duration::ZERO } else { IDLE_SWEEP })
+        );
+        assert_eq!(counter(&*stats, "tree.seeded"), SEED_BATCH as u64);
+        assert_eq!(counter(&*stats, "tree.seed_pending"), u64::from(id == 0));
+    }
+    let tree = &consumer.lineage.as_ref().unwrap().tree;
+    for key in [CHILD, CREATOR] {
+        let process = tree.get(key).unwrap();
+        assert_eq!(process.exited_at, Some(MonoTime::from_nanos(1)));
+        assert!(process.exec.is_none() && process.snapshot.is_none());
+    }
+    assert_eq!(counter(&*stats, "tree.seeds_rejected"), 2);
+}
+
+#[test]
+fn a_stale_fork_still_guards_both_keys_after_the_child_exit_expires() {
+    let startup = Arc::<Startup>::default();
+    let mut lineage = Lineage::new(Some(Arc::clone(&startup)));
+    let mut ids = stamper();
+    let mut exit = event(Priority::Normal, 10);
+    exit.proc = Some(ProcessRef::new(CHILD));
+    lineage.observe(&ids.stamp(exit).unwrap());
+    let mut stale = event(Priority::Low, 3);
+    stale.proc = Some(ProcessRef::new(CREATOR));
+    lineage.observe(&ids.stamp(stale).unwrap());
+    lineage.idle(MonoTime::from_nanos(u64::MAX));
+    publish(&startup, vec![seed(CHILD), seed(CREATOR), seed(REAPER)]);
+    lineage.seed_batch();
+    assert!(lineage.tree.get(CHILD).is_none());
+    assert!(lineage.tree.get(CREATOR).is_none());
+    assert!(lineage.tree.get(REAPER).is_some());
+    assert_eq!(counter(&*lineage.stats(), "tree.seeds_rejected"), 2);
+    let late = seed(ProcessKey::new(100, 0));
+    assert!(!lineage.tree.seed(late.key, late.snapshot, late.exec));
+}
+
+#[test]
+fn cancellation_during_a_drain_discards_the_tail_and_clears_the_retry() {
+    let startup = Arc::<Startup>::default();
+    let mut lineage = Lineage::new(Some(Arc::clone(&startup)));
+    assert_eq!(lineage.wait(None), None);
+    let records = (10..)
+        .take(SEED_BATCH + 1)
+        .map(|pid| seed(ProcessKey::new(pid, 0)))
+        .collect();
+    publish(&startup, records);
+    lineage.seed_batch();
+    assert_eq!(lineage.wait(None), Some(Duration::ZERO));
+    startup.cancel();
+    lineage.seed_batch();
+    assert_eq!(lineage.wait(None), None);
+    let stats = lineage.stats();
+    assert_eq!(counter(&*stats, "tree.seeded"), SEED_BATCH as u64);
+    assert_eq!(counter(&*stats, "tree.seed_pending"), 0);
+    assert_eq!(counter(&*stats, "tree.seed_incomplete"), 1);
+}
+
+#[test]
+fn guard_overflow_cancels_a_walk_and_rejects_late_publication() {
+    let startup = Arc::<Startup>::default();
+    let mut lineage = Lineage::bounded(1, MAX_BYTES, Some(Arc::clone(&startup)));
+    lineage.observe(&stamper().stamp(event(Priority::Low, 3)).unwrap());
+    assert!(startup.cancelled());
+    publish(&startup, vec![seed(REAPER)]);
+    lineage.seed_batch();
+    assert!(lineage.tree.get(REAPER).is_none());
+    assert_eq!(lineage.wait(None), None);
+    let stats = lineage.stats();
+    assert_eq!(counter(&*stats, "tree.guard_overflow"), 1);
+    assert_eq!(counter(&*stats, "tree.seed_pending"), 0);
+    assert_eq!(counter(&*stats, "tree.seed_incomplete"), 1);
 }
 
 struct Gated(Duration);
@@ -154,7 +276,7 @@ fn the_earlier_of_health_and_retention_wins() {
     let flags = HealthFlags::default();
     let mut ids = stamper();
     for gate in [IDLE_SWEEP / 2, IDLE_SWEEP * 2] {
-        let mut consumer = Observed::new(Gated(gate)).with_lineage(Lineage::new());
+        let mut consumer = Observed::new(Gated(gate)).with_lineage(Lineage::new(None));
         assert_eq!(consumer.health(&flags, &mut ids), Some(gate));
         consumer.consume(ids.stamp(event(Priority::Normal, 1)).unwrap());
         assert_eq!(

@@ -1,20 +1,27 @@
-//! Consumer-local process state. Only the counters cross thread boundaries.
+//! Consumer-local process state. Only counters and the one startup snapshot
+//! cross thread boundaries.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use antimalware_common::{Counter, Event, EventPayload, Ident, MonoTime};
+use antimalware_common::{Counter, Event, EventPayload, Ident, MonoTime, ProcessKey};
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::limits::WINDOW_MAX;
+use antimalware_sensor_linux::procfs::SeedRecord;
 
 use crate::pipeline::CounterSource;
+
+pub(crate) mod startup;
+use startup::Startup;
 
 // Count includes retained exits; bytes include the tree's estimates for
 // images and indexes, not collection or allocator overhead.
 const MAX_PROCESSES: usize = 16_384;
 const MAX_BYTES: usize = 16 << 20;
 const IDLE_SWEEP: Duration = Duration::from_secs(1);
+const SEED_BATCH: usize = 16;
 
 #[derive(Debug, Default)]
 struct Totals {
@@ -23,6 +30,11 @@ struct Totals {
     expired: AtomicU64,
     evicted: AtomicU64,
     refused: AtomicU64,
+    seeded: AtomicU64,
+    seeds_rejected: AtomicU64,
+    guard_overflow: AtomicU64,
+    seed_pending: AtomicU64,
+    seed_incomplete: AtomicU64,
 }
 
 impl CounterSource for Totals {
@@ -33,6 +45,11 @@ impl CounterSource for Totals {
             ("tree.expired", &self.expired),
             ("tree.evicted", &self.evicted),
             ("tree.refused", &self.refused),
+            ("tree.seeded", &self.seeded),
+            ("tree.seeds_rejected", &self.seeds_rejected),
+            ("tree.guard_overflow", &self.guard_overflow),
+            ("tree.seed_pending", &self.seed_pending),
+            ("tree.seed_incomplete", &self.seed_incomplete),
         ] {
             if let Ok(name) = Ident::new(name) {
                 out.push(Counter {
@@ -44,24 +61,42 @@ impl CounterSource for Totals {
     }
 }
 
+struct Pending {
+    startup: Arc<Startup>,
+    records: std::vec::IntoIter<SeedRecord>,
+    // A stale fork can return from ProcessTree::observe at the child's
+    // lifetime check, before the actor reaches the tree's live-key guard.
+    creators: HashSet<ProcessKey>,
+}
+
 pub(crate) struct Lineage {
     pub(super) tree: ProcessTree,
     totals: Arc<Totals>,
     latest_exit: Option<MonoTime>,
+    pending: Option<Pending>,
 }
 
 impl Lineage {
-    pub(crate) fn new() -> Self {
-        Self::bounded(MAX_PROCESSES, MAX_BYTES)
+    pub(crate) fn new(startup: Option<Arc<Startup>>) -> Self {
+        Self::bounded(MAX_PROCESSES, MAX_BYTES, startup)
     }
 
-    fn bounded(max_processes: usize, max_bytes: usize) -> Self {
+    fn bounded(max_processes: usize, max_bytes: usize, startup: Option<Arc<Startup>>) -> Self {
         let mut tree = ProcessTree::new(max_processes, max_bytes);
-        // A live-only consumer has no startup records to guard against.
-        tree.finish_seeding();
+        let totals = Arc::new(Totals::default());
+        if startup.is_none() {
+            tree.finish_seeding();
+        } else {
+            totals.seed_pending.store(1, Ordering::Relaxed);
+        }
         Self {
             tree,
-            totals: Arc::default(),
+            totals,
+            pending: startup.map(|startup| Pending {
+                startup,
+                records: Default::default(),
+                creators: HashSet::new(),
+            }),
             latest_exit: None,
         }
     }
@@ -72,6 +107,24 @@ impl Lineage {
 
     pub(super) fn observe(&mut self, event: &Event) {
         self.tree.observe(event);
+        if let Some(pending) = &mut self.pending {
+            let mut overflow = self.tree.counters().guard_overflow != 0;
+            // A retained creator was already guarded by a live observation
+            // or has already consumed its one seed. Only remember misses.
+            if let (EventPayload::ProcessFork(_), Some(actor)) = (&event.payload, &event.proc)
+                && self.tree.get(actor.key).is_none()
+            {
+                if pending.creators.len() == MAX_PROCESSES {
+                    overflow |= !pending.creators.contains(&actor.key);
+                } else {
+                    pending.creators.insert(actor.key);
+                }
+            }
+            if overflow {
+                self.totals.guard_overflow.store(1, Ordering::Relaxed);
+                self.finish();
+            }
+        }
         self.totals.live_events.fetch_add(1, Ordering::Relaxed);
         if let EventPayload::ProcessExit(_) = &event.payload
             && let Some(actor) = &event.proc
@@ -85,6 +138,49 @@ impl Lineage {
             }
         }
         self.publish();
+    }
+
+    // Called after each event and on every wake, never before observing
+    // a dequeued event. Retry immediately only while records remain.
+    pub(super) fn seed_batch(&mut self) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        if let Some((records, incomplete)) = pending.startup.take() {
+            pending.records = records.into_iter();
+            self.totals
+                .seed_incomplete
+                .store(u64::from(incomplete), Ordering::Relaxed);
+        } else if pending.records.len() == 0 {
+            return;
+        }
+        for record in pending.records.by_ref().take(SEED_BATCH) {
+            let accepted = !record.zombie
+                && !pending.creators.contains(&record.key)
+                && self.tree.seed(record.key, record.snapshot, record.exec);
+            if accepted {
+                self.totals.seeded.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.totals.seeds_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if pending.records.len() == 0 {
+            self.close_seed();
+        }
+    }
+
+    fn close_seed(&mut self) {
+        self.pending = None;
+        self.tree.finish_seeding();
+        self.totals.seed_pending.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn finish(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.startup.cancel();
+            self.totals.seed_incomplete.store(1, Ordering::Relaxed);
+            self.close_seed();
+        }
     }
 
     fn publish(&self) {
@@ -110,11 +206,21 @@ impl Lineage {
     }
 
     pub(super) fn wait(&self, health: Option<Duration>) -> Option<Duration> {
+        if self.pending.as_ref().is_some_and(|p| p.records.len() != 0) {
+            return Some(Duration::ZERO);
+        }
         if self.latest_exit.is_some() {
             Some(health.map_or(IDLE_SWEEP, |gate| gate.min(IDLE_SWEEP)))
         } else {
             health
         }
+    }
+}
+
+impl Drop for Lineage {
+    fn drop(&mut self) {
+        // Also release a waiting worker if the consumer unwinds.
+        self.finish();
     }
 }
 

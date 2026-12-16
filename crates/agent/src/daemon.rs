@@ -487,17 +487,14 @@ fn run_pipeline(
         }
     };
     let (alerts, path) = start_alerts(state_dir).unzip();
-    let lineage = Lineage::new();
-    let tree_counters = lineage.stats();
-    let consumer = live_consumer(path, &hub, lineage);
     let alert_stats = alerts.as_ref().map(AlertService::stats);
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
     // Before any sensor: process keys need the initial pid and time
-    // namespaces (module docs). This P1.4.10 gate covers the process
-    // sensor only; the startup /proc snapshot walk is not wired yet.
-    let namespaces = probe::startup(&probe::proc_root());
+    // namespaces for both the process sensor and the startup walk.
+    let proc_root = probe::proc_root();
+    let namespaces = probe::startup(&proc_root);
     // The sensors of this build (`sensors` module): the process sensor
     // when its program is embedded. The capability probe (P1.4.3, not
     // built yet) will choose backends and leave out sensors the host
@@ -507,6 +504,9 @@ fn run_pipeline(
         counters: sensor_counters,
         health: sensor_health,
     } = sensors::registered(&namespaces);
+    let lineage = Lineage::new(sensor_health.seed.clone());
+    let tree_counters = lineage.stats();
+    let consumer = live_consumer(path, &hub, lineage);
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -531,6 +531,9 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
+    if let Some(seed) = &sensor_health.seed {
+        pipeline.start_seed(Arc::clone(seed), proc_root);
+    }
     for source in sensor_counters {
         pipeline.add_counters(source);
     }
@@ -643,7 +646,7 @@ mod tests {
                 .then(|| AlertService::start(&tmp.path().join("state")).unwrap())
                 .unzip();
             let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
-            let lineage = Lineage::new();
+            let lineage = Lineage::new(None);
             let stats = lineage.stats();
             let mut consumer = live_consumer(path, &hub, lineage);
             let mut ids =
@@ -657,7 +660,7 @@ mod tests {
             assert_eq!(hub.take_all(&sub), [Item::Event(expected)]);
             let mut counters = Vec::new();
             stats.counters(&mut counters);
-            assert_eq!(counters.len(), 5);
+            assert_eq!(counters.len(), 10);
             for (name, value) in [("tree.live_events", 2), ("tree.exit_visible", 1)] {
                 assert!(
                     counters

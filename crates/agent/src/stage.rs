@@ -174,11 +174,17 @@ impl<C: Consumer> Consumer for Observed<C> {
     }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.seed_batch();
+        }
         let wait = self.consumer.health(flags, stamper);
         self.lineage.as_ref().map_or(wait, |tree| tree.wait(wait))
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.finish();
+        }
         self.consumer.finish(flags, stamper);
     }
 }
@@ -437,7 +443,7 @@ mod tests {
         let stage = ConsumerStage::start(
             &queue,
             EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16])),
-            Box::new(Observed::new(Calls(tx)).with_lineage(Lineage::new())),
+            Box::new(Observed::new(Calls(tx)).with_lineage(Lineage::new(None))),
             Box::new(|| panic!("the consumer must not fail")),
         )
         .unwrap();

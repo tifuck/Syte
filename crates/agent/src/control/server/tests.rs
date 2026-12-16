@@ -492,7 +492,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         fx._pipeline.add_counters(source);
     }
     fx._pipeline
-        .add_counters(crate::stage::lineage::Lineage::new().stats());
+        .add_counters(crate::stage::lineage::Lineage::new(None).stats());
     fx.status.stats = fx._pipeline.stats();
     let (mut client, writer, mut reader) = pair_with_writer(Access::Full);
     serve_input(
@@ -506,8 +506,8 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 123);
-    assert_eq!(STATUS_COUNTERS_MAX - counters.len(), 5);
+    assert_eq!(counters.len(), 128);
+    assert_eq!(counters.len(), STATUS_COUNTERS_MAX);
     for name in [
         "sensor.process.fork.attached",
         "sensor.process.exit.attached",
@@ -516,6 +516,11 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         "tree.expired",
         "tree.evicted",
         "tree.refused",
+        "tree.seeded",
+        "tree.seeds_rejected",
+        "tree.guard_overflow",
+        "tree.seed_pending",
+        "tree.seed_incomplete",
         "rules.pack.default.version",
         "alerts.failed",
     ] {

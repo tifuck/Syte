@@ -39,9 +39,8 @@
 //! (LINUX-SENSORS.md); they match only in the initial pid and time
 //! namespaces (`probe` module docs). The daemon probes them before it
 //! registers sensors. Unless both are initial (or not built), the process
-//! sensor is not registered at all, so its eBPF program never loads (the
-//! startup `/proc` snapshot walk is not wired into the agent yet; it will
-//! sit behind the same gate). The start is logged at error level, `status`
+//! sensor is not registered at all, so neither its eBPF program nor the
+//! startup `/proc` walk runs. The start is logged at error level, `status`
 //! reports each namespace capability separately, `sensor.process.built_in`
 //! 1 (the build has the sensor) with `sensor.process.attached` 0, and,
 //! since the build promised the coverage, the health alert
@@ -62,6 +61,7 @@ use antimalware_sensor_linux::exec::{
 
 use crate::pipeline::{CounterSource, PipelineStats};
 use crate::probe::Namespaces;
+use crate::stage::lineage::startup::Startup;
 use crate::test_hooks;
 
 #[cfg(all(feature = "require-exec-sensor", not(exec_sensor_object)))]
@@ -99,6 +99,7 @@ pub struct HealthRelay {
     stats: Mutex<Option<PipelineStats>>,
     pending: AtomicBool,
     process_startup: OnceLock<ProcessAttachment>,
+    pub(crate) seed: Option<Arc<Startup>>,
 }
 
 impl fmt::Debug for HealthRelay {
@@ -141,6 +142,9 @@ impl HealthRelay {
             self.sensor_failed();
         }
         let _ = self.process_startup.set(report);
+        if let Some(seed) = &self.seed {
+            seed.attached();
+        }
     }
 
     fn sensor_failed(&self) {
@@ -170,7 +174,12 @@ impl Sensor for Promised {
     }
 
     fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
-        match panic::catch_unwind(AssertUnwindSafe(|| self.inner.run(ctx))) {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| self.inner.run(ctx)));
+        // Even a clean return may precede the attach callback.
+        if let Some(seed) = &self.health.seed {
+            seed.cancel();
+        }
+        match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 self.health.sensor_failed();
@@ -212,8 +221,8 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
             health: Arc::default(),
         };
     };
-    let health = Arc::<HealthRelay>::default();
     if !namespaces.is_initial() {
+        let health = Arc::<HealthRelay>::default();
         // The build promised the sensor: its absence is a failure.
         log::error!(
             "process sensor not started: pid namespace {}, time namespace {}; process keys \
@@ -231,6 +240,10 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
     match ExecSensor::new(bytes.to_vec()) {
         Ok(sensor) => {
             log::info!("process sensor: exec-sensor object sha256 {digest}");
+            let health = Arc::new(HealthRelay {
+                seed: Some(Arc::default()),
+                ..HealthRelay::default()
+            });
             let relay = Arc::clone(&health);
             let sensor = sensor.on_attach(move |report| relay.process_attached(report));
             let counters = sensor.counters();
@@ -245,6 +258,7 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
         }
         Err(e) => {
             // The build promised the sensor: its absence is a failure.
+            let health = Arc::<HealthRelay>::default();
             log::error!("process sensor not registered: {e}");
             health.sensor_failed();
             Registered {
@@ -402,7 +416,7 @@ mod tests {
                 Ok(())
             }
         }
-        let health = Arc::<HealthRelay>::default();
+        let health = with_embedded_object(&initial()).health;
         let mut sensor = Promised {
             inner: Box::new(Ends(Ident::new("process").unwrap(), end)),
             health: Arc::clone(&health),
@@ -410,6 +424,7 @@ mod tests {
         let (counters, stop) = (SensorCounters::new(), StopSignal::new());
         let ctx = SensorContext::new(&Null, &counters, &stop);
         let _ = panic::catch_unwind(AssertUnwindSafe(|| sensor.run(ctx)));
+        assert!(health.seed.as_ref().unwrap().cancelled());
         health.pending.load(Ordering::Acquire)
     }
 
@@ -441,6 +456,91 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exec_callback_releases_the_walk_and_wakes_an_idle_consumer() {
+        use std::fs;
+        use std::time::Instant;
+
+        use antimalware_common::{BootId, EventStamper, HostId};
+
+        use crate::pipeline::Pipeline;
+        use crate::stage::lineage::Lineage;
+        use crate::stage::{CountingConsumer, Observed};
+        use crate::test_support::{TempDir, WAIT, wait_until};
+
+        let tmp = TempDir::new("seed");
+        // More than two batches and one zombie. Only stat is mandatory.
+        for pid in 1..=40 {
+            let dir = tmp.path().join(pid.to_string());
+            let state = if pid == 1 { 'Z' } else { 'S' };
+            fs::create_dir(&dir).unwrap();
+            let stat = format!("{pid} (unit) {state} {}1\n", "0 ".repeat(18));
+            fs::write(dir.join("stat"), stat).unwrap();
+        }
+        for case in [
+            "early failure",
+            "never attached",
+            "read error",
+            "early attach",
+            "attach",
+        ] {
+            // Discard the placeholder sensor without ever running it.
+            let health = with_embedded_object(&initial()).health;
+            let seed = health.seed.clone().unwrap();
+            let lineage = Lineage::new(Some(Arc::clone(&seed)));
+            let stats = lineage.stats();
+            let count = |name| {
+                names(&*stats)
+                    .into_iter()
+                    .find(|(n, _)| n == name)
+                    .unwrap()
+                    .1
+            };
+            let mut pipeline = Pipeline::start(
+                4,
+                vec![],
+                EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16])),
+                Box::new(Observed::new(CountingConsumer::new()).with_lineage(lineage)),
+                Box::new(|| panic!("consumer failed")),
+            )
+            .unwrap();
+            let attach = || {
+                health.process_attached(ProcessAttachment {
+                    fork: Err(SensorError::Unavailable(Ident::new("fork").unwrap())),
+                    exit: Ok(()),
+                })
+            };
+            if case == "early failure" {
+                seed.cancel();
+            } else if case == "early attach" {
+                attach();
+            }
+            let root = if case == "read error" {
+                tmp.path().join("missing")
+            } else {
+                tmp.path().to_owned()
+            };
+            pipeline.start_seed(Arc::clone(&seed), root);
+            if matches!(case, "attach" | "read error") {
+                assert_eq!(count("tree.seed_pending"), 1);
+                assert!(health.process_startup().is_none());
+                attach();
+            }
+            if case != "never attached" {
+                wait_until(case, || count("tree.seed_pending") == 0);
+            }
+            let report = pipeline.shutdown(Instant::now() + WAIT);
+            assert!(report.is_clean(), "{case}: {report:?}");
+            let success = matches!(case, "early attach" | "attach");
+            assert_eq!(count("tree.seed_pending"), 0);
+            assert_eq!(count("tree.seed_incomplete"), u64::from(!success));
+            assert_eq!(count("tree.seeded"), if success { 39 } else { 0 });
+            assert_eq!(count("tree.seeds_rejected"), u64::from(success));
+            assert_eq!(count("tree.live_events"), 0);
+            assert_eq!(report.snapshot.queue.accepted, 0);
+        }
+    }
+
+    #[test]
     fn registration_alone_raises_nothing() {
         assert!(
             !register(None, &initial())
@@ -460,6 +560,7 @@ mod tests {
     fn a_build_without_the_object_registers_nothing_and_says_so() {
         let registered = register(None, &initial());
         assert!(registered.sensors.is_empty());
+        assert!(registered.health.seed.is_none());
         assert!(registered.health.process_startup().is_none());
         assert_eq!(registered.counters.len(), 1);
         assert_eq!(
@@ -509,6 +610,7 @@ mod tests {
             let namespaces = Namespaces { pid, time };
             let registered = with_embedded_object(&namespaces);
             assert!(registered.sensors.is_empty(), "{namespaces:?}");
+            assert!(registered.health.seed.is_none());
             assert!(registered.health.process_startup().is_none());
             assert_eq!(registered.counters.len(), 1);
             let counters = names(registered.counters[0].as_ref());
