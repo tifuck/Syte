@@ -2730,8 +2730,10 @@ mod tests {
         assert_eq!(serde_json::to_string(&old).unwrap(), STATUS_JSON);
 
         for bad in ["1", r#""-1""#, r#""18446744073709551616""#] {
-            let malformed =
-                text.replace(r#""homes_dropped":"1""#, &format!(r#""homes_dropped":{bad}"#));
+            let malformed = text.replace(
+                r#""homes_dropped":"1""#,
+                &format!(r#""homes_dropped":{bad}"#),
+            );
             assert_eq!(
                 ResponseLine::decode(malformed.as_bytes()),
                 Err(LineError::InvalidBody)
