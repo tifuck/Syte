@@ -97,7 +97,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
-        let tmp = TempDir::new(label);
+        Self::start(TempDir::new(label))
+    }
+
+    fn start(tmp: TempDir) -> Self {
         let state = tmp.path().join("state");
         let (service, path) = AlertService::start(&state).unwrap();
         Self {
@@ -201,6 +204,8 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }
 
+const SCRIPT: &str = "/dev/shm/job.01234567/input.sh";
+
 fn bash(pid: u32, parent: Option<ProcessKey>, arg: &str) -> SensorEvent {
     let snapshot = ProcessSnapshot {
         parent,
@@ -260,7 +265,7 @@ fn live_packaged_match_cites_the_tapped_event_and_its_observed_parent() {
     let feed = subscribe(&client, 2);
     let parent = ProcessKey::new(41, 1);
     let negative = bash(41, None, "/dev/shm/job.01234567/input.sh.txt");
-    let trigger = bash(42, Some(parent), "/dev/shm/job.01234567/input.sh");
+    let trigger = bash(42, Some(parent), SCRIPT);
     let mut ids = stamper();
     let first = ids.stamp(negative.clone()).unwrap();
     let cited = ids.stamp(trigger.clone()).unwrap();
@@ -296,6 +301,200 @@ fn live_packaged_match_cites_the_tapped_event_and_its_observed_parent() {
     assert_eq!(counter(&stats, "alerts.incidents_opened"), 1);
     assert_eq!(config.rule_health().evaluations_exhausted, 0);
     assert!(service.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn live_evidence_suppression_precedes_both_a_raise_and_a_repeat() {
+    use antimalware_common::{Credentials, GroupId};
+
+    let tmp = TempDir::new("live-suppression");
+    let state = tmp.path().join("state");
+    allow(&mut Store::open(&state).unwrap(), "user", b"1001", None);
+    let fx = Fixture::start(tmp);
+    let config = live_config(&fx.tmp, "");
+    let hub = feed_hub(1 << 20);
+    let feed = subscribe(&fx.service.client(Some(Arc::clone(&hub))), 1);
+    // The real uid changes, but rule, process key and executable do not.
+    let exec = |secs, id| {
+        let mut event = bash(42, None, SCRIPT);
+        (event.ts_mono_ns, event.ts_wall) = at(secs)();
+        let snapshot = event.proc.as_mut().unwrap().snapshot.as_mut().unwrap();
+        let uid = UserId::from_uid(id);
+        let gid = GroupId::from_gid(id);
+        Arc::make_mut(snapshot).creds = Some(Credentials {
+            uid,
+            euid: uid,
+            suid: uid,
+            fsuid: uid,
+            gid,
+            egid: gid,
+            sgid: gid,
+            fsgid: gid,
+        });
+        event
+    };
+    let events = [exec(1, 1001), exec(2, 1002), exec(3, 1001)];
+    let (_tmp, service) = run_live(fx, &hub, &config, &events);
+    let stats = service.stats();
+    assert!(service.shutdown(Instant::now() + WAIT));
+    assert_eq!(counter(&stats, "alerts.suppressed"), 2);
+    assert_eq!(counter(&stats, "alerts.raised"), 1);
+    assert_eq!(counter(&stats, "alerts.merged"), 0);
+    assert_eq!(counter(&stats, "alerts.updated"), 0);
+    let stored = reopened(&state);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(count_of(&stored[0]), 1);
+    assert_eq!(stored[0].last_seen, wall(2));
+    let evidence = &stored[0].alert().unwrap().evidence;
+    assert_eq!(evidence.events.items(), [key(1)]);
+    assert_eq!(
+        evidence.user.as_ref().unwrap().id,
+        Some(UserId::from_uid(1002))
+    );
+    assert_eq!(fed(&hub, &feed).unwrap().alert, stored[0].event);
+    assert!(fed(&hub, &feed).is_none());
+}
+
+#[test]
+fn live_evidence_repeats_keep_the_first_trigger_and_separate_process_lifetimes() {
+    let fx = Fixture::new("live-repeats");
+    let config = live_config(&fx.tmp, "");
+    let hub = feed_hub(1 << 20);
+    let feed = subscribe(&fx.service.client(Some(Arc::clone(&hub))), 1);
+    let first = bash(42, None, SCRIPT);
+    let cited = stamper().stamp(first.clone()).unwrap();
+    let mut repeat = bash(42, None, "/dev/shm/job.01234567/second.sh");
+    (repeat.ts_mono_ns, repeat.ts_wall) = at(43)();
+    let mut reused = bash(42, None, SCRIPT);
+    reused.proc.as_mut().unwrap().key = ProcessKey::new(42, 44 * SEC);
+    (reused.ts_mono_ns, reused.ts_wall) = at(44)();
+    let events = [first, repeat, reused, bash(45, None, SCRIPT)];
+    let (tmp, service) = run_live(fx, &hub, &config, &events);
+    let stats = service.stats();
+    assert!(service.shutdown(Instant::now() + WAIT));
+    assert_eq!(counter(&stats, "alerts.raised"), 3);
+    assert_eq!(counter(&stats, "alerts.merged"), 1);
+    assert_eq!(counter(&stats, "alerts.updated"), 1);
+    let store = Store::open(&tmp.path().join("state")).unwrap();
+    assert_eq!(store.list_alerts(&AlertQuery::default()).unwrap().len(), 3);
+    let original = fed(&hub, &feed).unwrap();
+    assert_eq!(original.alert.key(), key(1));
+    assert_eq!(original.alert.alert().unwrap().count.get(), 1);
+    let detail = store.get_alert(key(1)).unwrap().unwrap();
+    assert_eq!(detail.events, [cited]);
+    assert_eq!(count_of(&detail.alert), 2);
+    assert_eq!(detail.alert.first_seen, wall(42));
+    assert_eq!(detail.alert.last_seen, wall(43));
+    let evidence = &detail.alert.alert().unwrap().evidence;
+    assert_eq!(evidence.events.items(), [key(0)]);
+    assert_eq!(evidence.first_seen, Some(wall(42)));
+    assert_eq!(evidence.last_seen, Some(wall(43)));
+    assert_eq!(
+        evidence.files.items()[0].path.as_str(),
+        Some("/usr/bin/bash")
+    );
+    let actor = &evidence.processes.items()[0];
+    assert_eq!(actor.argv, Some(Argv::from_args(["/usr/bin/bash", SCRIPT])));
+    assert_eq!(
+        actor.snapshot,
+        detail.events[0].proc.as_ref().unwrap().snapshot
+    );
+    for (id, process) in [
+        (1, ProcessKey::new(42, 1)),
+        (4, ProcessKey::new(42, 44 * SEC)),
+        (6, ProcessKey::new(45, 1)),
+    ] {
+        let item = fed(&hub, &feed).unwrap();
+        let stored = store.get_alert(key(id)).unwrap().unwrap().alert;
+        assert_eq!(item.alert, stored.event);
+        assert_eq!(position(&item), stored.changed.get());
+        assert!(position(&item) > position(&original));
+        assert_eq!(item.alert.proc.as_ref().unwrap().key, process);
+        let alert = item.alert.alert().unwrap();
+        assert_eq!(
+            alert.evidence.dedupe.as_ref().unwrap().process,
+            Some(process)
+        );
+        assert_eq!(alert.count.get(), if id == 1 { 2 } else { 1 });
+    }
+    assert!(fed(&hub, &feed).is_none());
+}
+
+#[test]
+fn live_evidence_reload_applies_overrides_and_keeps_the_last_good_generation() {
+    use crate::reload::{Outcome, reload};
+    use antimalware_common::Mode;
+
+    let fx = Fixture::new("live-reload");
+    let root = fx.tmp.path();
+    let settings = |mode, severity| {
+        format!("format: 1\noverride: LNX-EXEC-0004\nmode: {mode}\nseverity: {severity}\n")
+    };
+    let config = live_config(&fx.tmp, &settings("off", "low"));
+    let publish = |mode, severity| {
+        fs::write(
+            root.join("rules.d/test.rules.yaml"),
+            settings(mode, severity),
+        )
+        .unwrap();
+        reload(
+            &config,
+            &root.join("agent.toml"),
+            Ok(((*config.current()).clone(), Origin::File)),
+            |next, running| crate::rules::load(next, Some(running), &root.join("passwd")),
+            |_| {},
+        )
+    };
+    let hub = feed_hub(1 << 20);
+    let tap = hub.subscribe(RequestId::new(1), None);
+    let mut consumer = live_consumer(Some(fx.path), &hub, Lineage::new(None), &config);
+    let mut ids = fx.stamper;
+    // Drive one consumer synchronously so reloads fall exactly between events.
+    let mut send = |pid, mode| {
+        let active = config.rules();
+        let set = active.set();
+        let rule = &set.rules()[0];
+        assert_eq!(set.effective_mode(rule, active.mode()), mode);
+        assert!(rule.response().is_empty());
+        assert!(set.overrides()[0].response().is_none());
+        let event = ids.stamp(bash(pid, None, SCRIPT)).unwrap();
+        let body = SharedBody::event(&event).unwrap();
+        consumer.consume_stamped(event, None, &fx.flags, &mut ids);
+        assert_eq!(hub.pop(&tap), Some(Item::Event(body)));
+        assert_eq!(hub.pop(&tap), None);
+    };
+    send(41, Mode::Off);
+    assert!(matches!(
+        publish("audit", "medium"),
+        Outcome::Reloaded { .. }
+    ));
+    send(42, Mode::Audit);
+    assert!(matches!(
+        publish("protect", "high"),
+        Outcome::Reloaded { .. }
+    ));
+    send(43, Mode::Protect);
+    let before = config.rules();
+    fs::write(root.join("pack/pack.manifest"), b"invalid").unwrap();
+    assert!(matches!(publish("off", "low"), Outcome::Refused(_)));
+    assert_eq!(config.pack_refusals(), 1);
+    assert!(Arc::ptr_eq(&before, &config.rules()));
+    send(44, Mode::Protect);
+    consumer.finish(&fx.flags, &mut ids);
+    // Only the four inputs and three alerts took ids, even in protect mode.
+    assert_eq!(ids.stamp(bash(45, None, SCRIPT)).unwrap().key(), key(7));
+    assert!(fx.service.shutdown(Instant::now() + WAIT));
+    let store = Store::open(&fx.state).unwrap();
+    assert_eq!(store.list_alerts(&AlertQuery::default()).unwrap().len(), 3);
+    for (id, severity) in [
+        (2, Severity::Medium),
+        (4, Severity::High),
+        (6, Severity::High),
+    ] {
+        let detail = store.get_alert(key(id)).unwrap().unwrap();
+        assert_eq!(detail.alert.alert().unwrap().severity, severity);
+        assert_eq!(detail.events[0].key(), key(id - 1));
+    }
 }
 
 #[test]
