@@ -703,7 +703,38 @@ plus up to 388 overflow bytes. This excludes link reads (128 executable,
 and allocations. These are work limits, not measured overhead or a wall
 clock bound. A blocked syscall can outlast cancellation.
 
-**Guest cost test (pending).** In a disposable Linux guest compare the
+**Standalone sampler cost (2026-12-16).** One idle Fedora 45 Cloud KVM
+guest (7.2.11-300.fc45.x86_64, 2 vCPUs, 2 GiB) ran a single-threaded
+harness linked to the unoptimized Rust 1.100.0 dev library. Before each
+window it selected live userspace keys from guest `stat` files in PID
+order. The timed five seconds covered zero or one `observe` call and a
+sleep for the balance. Calls were at least five seconds apart with a
+five-second deadline. Key selection, reading RSS, logging and dropping the
+result were outside the timing. Only aggregate measurements were emitted.
+
+| Cap | Offered / eligible | Call wall (ms) | Call CPU (ms) | Window CPU (ms) | RSS before / after (KiB) |
+| --- | --- | --- | --- | --- | --- |
+| No call | 0 / 29 | — | — | 0.020 | 2712 / 2716 |
+| 8 | 8 / 28 | 2.334 | 2.314 | 2.328 | 2724 / 2756 |
+| 8 | 8 / 28 | 1.531 | 1.529 | 1.547 | 2756 / 2768 |
+| 128 | 28 / 28 | 5.016 | 4.985 | 5.000 | 2768 / 2804 |
+| 128 | 28 / 28 | 3.784 | 3.763 | 3.781 | 2804 / 2812 |
+
+Relative to the no-call window, process CPU time (`CLOCK_PROCESS_CPUTIME_ID`)
+added 0.031–0.046% of one core for eight keys and 0.075–0.100% for 28.
+RSS (`smaps_rollup`) includes the harness and retained result, not peak
+memory. The same process ran all windows in order, so page faults, cache
+warming and allocator reuse can affect both CPU and RSS.
+
+All four calls finished before deadline and returned executable metadata
+for every offered key. Process gaps were zero. Each eight-key call returned
+eight socket records with one limit hit and 75 unmatched holders. Each
+28-key call returned 15 socket records with one limit hit, two namespace
+mismatches and 170 unmatched holders. All other socket counters were
+zero. Two calls per size do not establish percentiles, worst-case cost
+for 128 keys or production agent overhead.
+
+**Integrated agent comparison (pending).** In a disposable Linux guest compare the
 same release agent with no reader and with authorized refreshes every five
 seconds. Run idle and fixed-build workloads with both a small window and a
 full window reaching the descriptor, holder and table limits. Record sample
