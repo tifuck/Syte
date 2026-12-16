@@ -130,9 +130,9 @@ How it works:
 ## VM test runner
 
 `vm-test.sh` runs one command as root in a disposable VM of one kernel
-matrix entry (ADR-0011, ADR-0019) and destroys the VM. It automates the
-test VM guide in `tests/README.md`; the guide is the reference for what
-it does and the fallback when it cannot run.
+matrix entry or installer guest (ADR-0011, ADR-0019) and destroys the VM.
+It automates the test VM guide in `tests/README.md`; the guide is the
+reference for what it does and the fallback when it cannot run.
 
 ```sh
 sh scripts/vm-test.sh --list                         # matrix entries
@@ -142,7 +142,8 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 
 - Arguments: `[options] <entry> [<artifact>...] [-- <command> [<arg>...]]`.
   Entries: `rocky9`, `ubuntu2204`, `ubuntu2404`, `debian12`,
-  `debian13`, `fedora`. The header of the script lists every option and
+  `debian13`, `fedora`, plus `arch` and `centos9` for installer tests.
+  The header of the script lists every option and
   its environment variable: cache directory, CPUs, memory, boot and command
   timeouts, accelerator, `--pin`, `--check`, `--keep`.
 - Artifacts are copied with `scp -p` into `~tester/artifacts` in the guest;
@@ -152,14 +153,20 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
   quotes. For pipes or redirections pass a shell:
   `-- sh -c 'dmesg | tail -n 5'`.
 - Images: a table at the top of the script (image URL, checksum file,
-  algorithm, signature, key URL, pinned fingerprint) is the only source.
+  algorithm, verification mode, key URL and pin) is the only source.
   Images are downloaded once into the cache
   (`${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms` by default), kept
   read-only under their checksum, and verified on every run against the
-  checksum file fetched in that run. Rocky, Ubuntu and Fedora checksum files
-  must carry a good signature from the pinned key (`gpgv`); Debian
-  publishes none, so Debian relies on HTTPS. An unverified image is never
-  booted.
+  checksum file fetched in that run. Rocky, Ubuntu, Fedora and Arch require
+  a good signature from the pinned key (`gpgv`). Debian relies on HTTPS.
+  Downloads including retries use `timeout` (120 s for metadata, 1800 s
+  for disks, 10 s kill grace) and curl size limits (4 MiB and 4 GiB).
+- Installer guests use dated x86_64 builds. Arch signs the dated `.SHA256`
+  file; the release key is embedded in the arch-boxes README. CentOS Stream 9
+  does not sign its cloud checksum: both the live `.SHA256SUM` and the disk
+  must match the repository digest. `--pin` adds a check, never replaces it.
+  If a build disappears, refresh the row using the [vendor evidence](../docs/research/2026-12-16-installer-vm-images.md);
+  do not fall back to an unsigned moving alias.
 - "latest" URLs move. Every run prints a summary line on stderr with the
   entry, kernel release, OS release, image file and checksum, accelerator,
   result and duration; keep it with test results. To repeat a run on an
@@ -205,9 +212,9 @@ lock wait and timeout, and 16 parallel `step` and `log` runs plus a merge
 followed by `git fsck`. Same output and exit status.
 
 `vm-test-test.sh` needs no network and no VM: usage errors, the image
-table, checksum and signature checks with throwaway files and a throwaway
-GnuPG key, free-port selection, quoting of the guest command, and whole
-runs against fake QEMU, ssh and scp (exit status, command and boot
+table, checksum, signature and pin checks (including cached disks) with
+throwaway files and GnuPG keys, free-port selection, guest command quoting,
+and whole runs against fake QEMU, ssh and scp (exit status, command and boot
 timeouts, cleanup after failure and SIGTERM). Same output and exit status.
 
 `ebpf-build-test.sh` checks `ebpf-build.sh --check-sensor-listing` with
