@@ -17,9 +17,11 @@ die() { echo "antimalware: $*" >&2; exit 1; }
 need() { for tool do command -v "$tool" >/dev/null || die "missing $tool"; done; }
 need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir readlink
 uid=$(id -u)
+service_gid=0
 root=
 if [ "${1-}" = --stage ]; then
 	[ "$uid" != 0 ] || die 'staging is unprivileged only'
+	service_gid=$(id -g)
 	root=${2-}
 	case $root in /tmp/?*) ;; *) die 'stage in a private directory under /tmp' ;; esac
 	case $root/ in *//*|*/../*|*/./*|*[!a-zA-Z0-9._/-]*) die 'unsafe stage path' ;; esac
@@ -138,9 +140,14 @@ else
 fi
 # Only the exact link we created belongs to this transaction. Never use
 # systemctl disable: it can remove unrelated administrator-created links.
-boot_id() { TZ=UTC0 stat -c '%i:%w' "$1"; }
+boot_id() {
+	identity=$(TZ=UTC0 stat -c '%i:%w' "$1") || return 1
+	# An inode can be reused immediately after an administrator unlinks it.
+	case $identity in *:-|*:) return 1 ;; esac
+	printf '%s\n' "$identity"
+}
 owned_link() {
-	[ -L "$wanted" ] && [ "$(stat -c '%u:%h' "$wanted")" = "$uid:1" ] &&
+	[ -n "$boot" ] && [ -L "$wanted" ] && [ "$(stat -c '%u:%h' "$wanted")" = "$uid:1" ] &&
 	[ "$(readlink "$wanted")" = "$boot_target" ] && [ "$(boot_id "$wanted")" = "$boot" ]
 }
 parents "${wanted%/*}"
@@ -203,6 +210,16 @@ if [ -z "$root" ]; then
 	fi
 fi
 
+# systemd removes RuntimeDirectory recursively on stop. Do not let a start,
+# update or removal take ownership of an unrelated directory or its contents.
+runtime=$root/run/antimalware
+parents "$runtime"
+if ! absent "$runtime"; then
+	foreign=$(find "$runtime" -mindepth 1 ! \( -path "$root$socket" -type s -uid "$uid" -links 1 \) -print -quit)
+	[ -z "$foreign" ] && [ -n "$old" ] && [ "${was_active-}" = active ] &&
+		[ "$(stat -c '%g:%a' "$runtime")" = "$service_gid:711" ] || die 'unmanaged runtime directory or contents'
+fi
+
 # Never infer a login from an environment variable, tty or home directory.
 # The root caller names one account. Updates cannot transfer enrollment.
 resolve_reader() {
@@ -211,7 +228,7 @@ resolve_reader() {
 	read -r reader_uid primary reader_gid member <<EOF
 $account
 EOF
-	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" || die 'local desktop account and NSS disagree'
+	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" "$member" || die 'local desktop account and NSS disagree'
 	if [ "$old" = desktop ]; then
 		read -r saved saved_uid saved_primary saved_gid ownership < "$root/$enrollment"
 		[ "$saved $saved_uid $saved_primary $saved_gid" = "$reader $reader_uid $primary $reader_gid" ] || die 'desktop identity changed'
@@ -219,6 +236,10 @@ EOF
 	else
 		ownership=existing
 	fi
+}
+create_group() {
+	[ -z "$root" ] || return 1
+	groupadd --system antimalware
 }
 change_member() {
 	[ -z "$root" ] || return 1
@@ -230,11 +251,12 @@ ensure_member() {
 	current=$(desktop_account "$reader") || return 1
 	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" || return 1
 	case $current in
-		"$reader_uid $primary $reader_gid $1") return 0 ;;
-		"$reader_uid $primary $reader_gid "*) ;;
+		"$reader_uid $primary $reader_gid $1") ;;
+		"$reader_uid $primary $reader_gid "*) change_member "$1" || return 1 ;;
 		*) return 1 ;;
 	esac
-	change_member "$1" && [ "$(desktop_account "$reader")" = "$reader_uid $primary $reader_gid $1" ]
+	[ "$(desktop_account "$reader")" = "$reader_uid $primary $reader_gid $1" ] &&
+		desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" "$1"
 }
 withdraw_reader() {
 	if [ "$ownership:$member" = added:yes ]; then
@@ -265,9 +287,20 @@ quiesce() {
 	fi
 }
 start_replacement() {
+	# ExecStartPost can grant before systemctl returns, even to an existing member.
+	if [ "$mode" = desktop ]; then provisional_acl=yes; fi
 	starting=yes
 	system start "$unit"
 }
+withdraw_provisional_acl() (
+	# Serialize with the hook and put its input back in staging so a pending
+	# automatic restart cannot immediately grant again. Retain it for recovery.
+	exec 8<"$root/usr/lib/antimalware" || exit 1
+	flock -w 5 8 || exit 1
+	mv -nT "$root/$enrollment" "$root/$enrollment.portable-new" && absent "$root/$enrollment" ||
+		echo 'antimalware: disable the desktop hook manually' >&2
+	absent "$root$socket" || desktop_acl bare || desktop_acl revoke
+)
 rollback() {
 	trap '' HUP INT TERM
 	set +e
@@ -278,12 +311,17 @@ rollback() {
 		if ! system stop "$unit" || [ "$(property ActiveState)" != inactive ]; then
 			if [ "$undo_member" = no ]; then
 				ensure_member no || echo 'antimalware: remove provisional membership manually' >&2
-				desktop_acl bare || desktop_acl revoke || echo 'antimalware: inspect provisional ACL' >&2
+			fi
+			if [ -n "$provisional_acl" ]; then
+				withdraw_provisional_acl || echo 'antimalware: inspect provisional ACL and desktop hook manually' >&2
 			fi
 			echo 'antimalware: rollback blocked; stop replacement and recover portable backups manually' >&2
 			return 1
 		fi
 		system reset-failed "$unit" || echo 'antimalware: could not clear service start limits' >&2
+		if [ -z "$old" ]; then
+			save_retry || { failed=yes; echo 'antimalware: cannot record retained store; manual recovery required' >&2; }
+		fi
 	fi
 	access_failed=
 	if [ -n "$undo_member" ]; then ensure_member "$undo_member" || access_failed=yes; fi
@@ -321,7 +359,7 @@ rollback() {
 }
 begin() {
 	pending="$1 $receipt ${2-}"
-	added= reload= starting= undo_member= undo_acl=
+	added= reload= starting= undo_member= undo_acl= provisional_acl=
 	for f in $pending; do
 		locations "$f"
 		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
@@ -348,8 +386,10 @@ finish() {
 	trap '' HUP INT TERM
 	trap - EXIT
 	for f in $pending; do locations "$f"; rm -f "$backup"; done
+	if [ -n "$retrying" ]; then rm "$retry"; fi
 }
 
+retrying=
 case ${0##*/} in
 	remove.sh)
 		[ -n "$old" ] || die 'no portable installation'
@@ -443,12 +483,11 @@ awk -F= '
 	}' "$os" || die 'unsupported distribution or version'
 
 if [ -z "$root" ]; then
-	need getconf getent groupadd
+	need getconf getent groupadd sync
 	[ "$(uname -s)" = Linux ] && [ -r /sys/kernel/btf/vmlinux ] && [ -s /sys/kernel/btf/vmlinux ] || die 'Linux with kernel BTF required'
 	uname -r | awk -F. 'NR==1 { ok=($1+0>5 || ($1==5 && $2+0>=14)) } END {exit !ok}' || die 'kernel 5.14+ required'
 	getconf GNU_LIBC_VERSION | awk -F'[ .]' 'END {exit !($1=="glibc" && $2==2 && $3+0>=34)}' || die 'glibc 2.34+ required'
 	if [ -e /sys/fs/selinux/enforce ]; then need restorecon; fi
-	parents /run/antimalware
 	if getent group antimalware >/dev/null; then
 		grep -q '^antimalware:' /etc/group || die 'antimalware must be a local group'
 	fi
@@ -459,6 +498,9 @@ bundle=$(pwd -P)
 parents "$bundle"
 regular release.manifest
 [ "${#2}" = 64 ] && [ "$(hash release.manifest)" = "$2" ] || die 'untrusted release manifest'
+if [ "$mode" = cli ] && grep -Fq '  usr/bin/antimalware-desktop' release.manifest; then
+	die 'desktop bundle requires --desktop --user LOCAL_LOGIN'
+fi
 read -r format version arch offset size sensor extra < release.manifest
 [ "$format" = portable-v1 ] && [ -z "$extra" ] && [ "$arch" = "$(uname -m)" ] || die 'wrong release format or architecture'
 printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die 'invalid release version'
@@ -490,10 +532,45 @@ done
 # database with an unknown agent, or attempt to undo SQLite migrations.
 state=$root/var/lib/antimalware
 parents "$state"
+if ! absent "$state"; then
+	[ "$(stat -c '%g:%a' "$state")" = "$service_gid:700" ] || die 'systemd would change state directory permissions'
+fi
+# After a failed first start, a successful stop leaves the database at rest.
+# Bind a retry to that exact SQLite file set and agent, never to a pathname
+# alone. This is not a general import path for stores left after removal.
+retry=$root/usr/lib/antimalware/portable-retry.sha256
+store_files='store.db store.db-wal store.db-shm store.db-journal'
+agent_hash=$(hash "$agent")
+store_snapshot() (
+	parents "$state"
+	for db in $store_files; do
+		absent "$state/$db" && continue
+		regular "$state/$db"
+		digest=$(hash "$state/$db") || exit 1
+		printf '%s  %s\n' "$digest" "$db" || exit 1
+	done
+)
+save_retry() (
+	snapshot=$(store_snapshot) || exit 1
+	[ -n "$snapshot" ] || exit 0
+	install -m 0600 /dev/null "$retry.portable-new" || exit 1
+	printf '%s\n%s\n' "$agent_hash" "$snapshot" > "$retry.portable-new" &&
+		mv -fT "$retry.portable-new" "$retry" && sync "$retry" "${retry%/*}" || exit 1
+	echo 'antimalware: retained store recorded; retry with the same agent' >&2
+)
+absent "$retry.portable-new" || die 'unfinished store recovery'
 if [ -n "$old" ]; then
-	[ "$(hash "$agent")" = "$(hash "$root/$agent")" ] || die 'agent changed; store schema compatibility unknown, migration unsupported'
+	absent "$retry" || die 'conflicting installation and recovery receipts'
+	[ "$agent_hash" = "$(hash "$root/$agent")" ] || die 'agent changed; store schema compatibility unknown, migration unsupported'
+elif ! absent "$retry"; then
+	regular "$retry"
+	[ "$(stat -c %a "$retry")" = 600 ] && [ "$(stat -c %s "$retry")" -le 512 ] || die 'unsafe store recovery receipt'
+	snapshot=$(store_snapshot)
+	[ -n "$snapshot" ] && [ "$(cat "$retry")" = "$agent_hash
+$snapshot" ] || die 'agent or retained store changed since failed activation'
+	retrying=yes
 else
-	for db in store.db store.db-wal store.db-shm store.db-journal; do
+	for db in $store_files; do
 		absent "$state/$db" || die 'unmanaged store; migration unsupported'
 	done
 fi
@@ -578,11 +655,8 @@ if [ "$mode" = desktop ]; then
 	. "./$access"
 	if [ "$old" != desktop ]; then absent "$root/$enrollment" || die 'unowned desktop enrollment'; fi
 	resolve_reader
-	if [ -z "$root" ]; then
-		desktop_runtime
-	else
-		[ "$reader_gid" != missing ] || die 'stage needs a local group fixture'
-	fi
+	[ "$old:$member" != desktop:no ] || die 'desktop membership revoked; refusing to re-enroll on update'
+	if [ -z "$root" ]; then desktop_runtime; fi
 	files="$files $enrollment"
 fi
 managed=$files
@@ -590,9 +664,14 @@ if absent "$root/$config"; then files="$files $config"; fi
 add_boot=
 if [ "$was_enabled" = disabled ]; then add_boot=$bootpath; fi
 begin "$files" "$add_boot"
-if [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; then
-	groupadd --system antimalware
-	grep -q '^antimalware:' /etc/group || die 'missing local read-only group'
+if [ -n "$add_boot" ]; then
+	mkdir -p "${wanted%/*}"
+	ln -sT "$boot_target" "$wanted.portable-new"
+	boot=$(boot_id "$wanted.portable-new") || die 'enablement link birth time unavailable'
+fi
+if { [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; } || { [ "$mode" = desktop ] && [ "$reader_gid" = missing ]; }; then
+	create_group || die 'cannot create local read-only group'
+	grep -q '^antimalware:' "$root/etc/group" || die 'missing local read-only group'
 fi
 if [ "$mode" = desktop ]; then
 	if [ "$reader_gid" = missing ]; then
@@ -617,11 +696,6 @@ for f in $files; do
 	case $f in usr/bin/*|"$remover") perms=0755 ;; "$config") perms=0600 ;; *) perms=0644 ;; esac
 	install -m "$perms" "$(source_for "$f")" "$staged"
 done
-if [ -n "$add_boot" ]; then
-	mkdir -p "${wanted%/*}"
-	ln -sT "$boot_target" "$wanted.portable-new"
-	boot=$(boot_id "$wanted.portable-new")
-fi
 quiesce
 for f in $files $add_boot; do replace "$f"; done
 owned_link || die 'invalid enablement link'

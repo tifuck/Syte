@@ -252,7 +252,8 @@ antimalware-ctl status
 ```
 
 For a desktop install or update, authenticate the **desktop** archive and
-manifest instead. As root explicitly name the installing login:
+manifest instead. A desktop manifest cannot be used for a CLI install,
+even by omission of the mode flag. As root explicitly name the installing login:
 
 ```sh
 sh ./install.sh --desktop --user "${INSTALLING_LOGIN:?}" --sha256 "${MANIFEST_SHA:?}"
@@ -260,12 +261,15 @@ sh ./install.sh --desktop --user "${INSTALLING_LOGIN:?}" --sha256 "${MANIFEST_SH
 
 No environment or session discovery selects the recipient. Require one
 local interactive user (uid ≥ 1000, not nobody), unique uid, primary gid
-and dedicated `antimalware` gid, and matching NSS lookups. The default
+and dedicated `antimalware` gid. Require matching NSS lookups by name and
+number for both groups, and matching membership from local files, the NSS
+group record and `id -G`. The default
 `antimalware` group is reserved for this product; do not repurpose another
 group. Install creates it if absent. No other group is modified. Only the
 named user's missing membership is added. A root-only, receipted
 `/usr/lib/antimalware/desktop-user` records the name, ids and whether
-membership was added. Updates cannot silently transfer it.
+membership was added. Updates cannot transfer it or re-enroll a revoked
+member. Remove the desktop first to make a new enrollment decision.
 
 Desktop preflight requires `gpasswd`, `setpriv`, `timeout`, `getfacl`,
 `setfacl`, `readelf`, the native package database, GTK 3, WebKitGTK 4.1
@@ -291,8 +295,9 @@ Repeat after an agent restart. Verify an unrelated user cannot read, a
 revoked or reassigned account gets no new ACL, and a failing hook leaves
 protection active. Check notifications on the next login with the UI closed.
 Use disposable guests for these checks, failure rollback and SELinux.
-Staging uses local fixtures and a private membership recorder; it does not
-run host account commands, the hook, binaries or the graphical runtime.
+Staging uses local fixtures and private recorders for NSS, missing group
+creation, membership, failed starts and stops. It does not run host account
+writers, the hook, binaries or the graphical runtime.
 
 **Portable preflight limits.** Reinstall with independently trusted digests
 only within these boundaries:
@@ -300,8 +305,9 @@ only within these boundaries:
 - `portable-v1` cannot prove store compatibility. An update requires the
   exact same agent bytes, even at the same version. This permits client and
   installer changes, not agent upgrades. A retained `store.db` or SQLite
-  side file without a portable receipt also blocks install. Do not remove
-  the receipt or database to bypass this check. Future agent upgrades need
+  side file without a portable receipt also blocks install, except for the
+  verified first-start retry described below. Do not remove the receipt or
+  database to bypass this check. Future agent upgrades need
   authenticated schema metadata and a tested migration/recovery plan.
 - The installer accepts only the pinned default `agent.toml`, no file, or
   empty/ASCII comment-only configuration. It checks the default socket
@@ -314,21 +320,37 @@ only within these boundaries:
   Desktop clients still require the default socket and dedicated group;
   never enroll into a different configured group. The installer neither
   sources TOML nor guesses a path.
-- The receipt records the inode and birth time (when available) of the
-  installer-created `multi-user.target.wants` symlink. Only that exact
+- The receipt records the inode and birth time of the installer-created
+  `multi-user.target.wants` symlink. Both are required: without birth time
+  the installer refuses to create or claim the link. Only that exact
   relative link can be removed. Older receipts without ownership data,
   replaced links, foreign units, other drop-ins, activation triggers and
   aliases are unsupported. Other administrator links are not removed. Do
   not edit accounts, the unit, configuration, ACLs or links concurrently.
+- systemd deletes `/run/antimalware` on stop. An existing directory is
+  accepted only for the active managed service, root-owned at `0711`, with
+  no contents except its optional root-owned control socket. An existing
+  `/var/lib/antimalware` must already be root-owned at `0700`; the installer
+  refuses to have systemd change its ownership or permissions.
 
 After staging, the installer explicitly stops the old unit before replacing
 any files. A failed start or health check stops the replacement first, then
 restores files, receipt and boot link, reloads systemd and starts the old
 unit only if it was active. Recovery reverses membership changes, not
 database writes, dedicated group creation or newly created directories.
-If the replacement cannot be stopped,
-recovery leaves `.portable-old` backups for manual intervention. A power
-loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
+If the first start fails but the replacement stops, a newly created store
+stays in place. A root-only `/usr/lib/antimalware/portable-retry.sha256`
+records the agent digest and stopped SQLite file set and hashes. Retry the
+same authenticated install after fixing the activation problem. A changed
+agent or store is refused. A successful retry removes the recovery receipt;
+normal removal does not create one.
+
+If the replacement cannot be stopped, recovery leaves `.portable-old`
+backups for manual intervention. Under the hook lock it moves provisional
+enrollment to `desktop-user.portable-new` to prevent another grant and
+revokes the matching socket ACL even for a pre-existing member. Check the
+hook, ACL and group before restoring files after a blocked rollback. A
+power loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
 the unprivileged fixtures exercise file transactions and a service recorder,
 not systemd, SELinux or a running agent.
 
