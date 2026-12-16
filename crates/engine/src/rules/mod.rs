@@ -52,7 +52,7 @@ mod resolve;
 mod set;
 mod yaml;
 
-pub use compile::{CompilationPlan, CompileError, PlannedRule};
+pub use compile::{CompilationPlan, CompileError, PlannedRule, TextHits, TextMatchers};
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};
 pub use model::{

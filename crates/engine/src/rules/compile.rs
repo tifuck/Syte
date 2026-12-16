@@ -31,6 +31,10 @@ pub enum CompileError {
     PathTooLong(RuleId),
     /// More than 1,048,576 pattern-to-kind links after expansion.
     MatcherInputs(RuleId),
+    /// The shared matchers exceed the compilation memory budget.
+    MatcherMemory,
+    /// A field's automaton could not be built within its reservation.
+    MatcherBuild(Field),
     /// Sequence and threshold rules require a stateful evaluator.
     UnsupportedForm(RuleId),
     /// No resolver for this field on any of the rule's kinds.
@@ -275,6 +279,9 @@ impl Budget {
         Ok(())
     }
 }
+
+mod matcher;
+pub use matcher::{TextHits, TextMatchers};
 
 #[cfg(test)]
 mod tests;

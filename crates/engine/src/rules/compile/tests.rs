@@ -1,5 +1,7 @@
+use antimalware_common::Argv;
+
 use super::*;
-use crate::rules::{Code, RuleFile, Source, load_rule_set, parse_file};
+use crate::rules::{Code, FieldValue, RuleFile, Source, load_rule_set, parse_file};
 
 fn rule(id: &str, body: &str) -> String {
     format!(
@@ -208,4 +210,180 @@ fn fanout_counts_kinds_and_expansions_before_allocating_matcher_inputs() {
         CompilationPlan::new(&over, Mode::Off, &homes).unwrap_err(),
         CompileError::MatcherInputs(over.rules()[1].id().clone())
     );
+}
+
+fn matchers(text: &str, homes: &[&[u8]]) -> Result<TextMatchers, CompileError> {
+    let set = load(text);
+    let plan = CompilationPlan::new(&set, Mode::Audit, homes)?;
+    TextMatchers::new(&plan)
+}
+
+fn value(bytes: &[u8], truncated: bool) -> FieldValue<'_> {
+    FieldValue::Text {
+        bytes: bytes.into(),
+        truncated,
+    }
+}
+
+#[test]
+fn shared_hits_keep_rule_test_and_operator_identity_across_overlaps() {
+    let text = [
+        rule("OFF", "status: disabled\nevent: process.exec\nmatch:\n  process.name: ababa"),
+        rule(
+            "A",
+            "event: [process.exec, file.create]
+match:
+  file.path: /tmp/x
+  process.pid: 7
+  all:
+    - process.name: {exists: true, eq: [ababa, ababa], prefix: ab, contains: bab, suffix: aba}
+    - process.name: {contains: aba, suffix: aba}",
+        ),
+        rule("B", "event: process.exec\nmatch:\n  process.name: {eq: ababa, contains: aba}"),
+    ]
+    .join("---\n");
+    let m = matchers(&text, &[]).unwrap();
+    let hits = |kind, cut| m.matches(kind, Field::ProcessName, &value(b"ababa", cut));
+    let full = hits(EventKind::ProcessExec, false);
+    assert!(!full.contains(0, 0, 0));
+    assert!(!full.contains(1, 2, 0));
+    assert!((1..5).all(|op| full.contains(1, 2, op)));
+    assert!((0..2).all(|op| full.contains(1, 3, op) && full.contains(2, 0, op)));
+    let cut = hits(EventKind::ProcessExec, true);
+    assert!(!cut.contains(1, 2, 1));
+    assert!(cut.contains(1, 2, 2));
+    assert!(cut.contains(1, 2, 3));
+    assert!(!cut.contains(1, 2, 4));
+    let file = hits(EventKind::FileCreate, false);
+    assert!(file.contains(1, 3, 0));
+    assert!(!file.contains(2, 0, 0));
+    assert!(!hits(EventKind::ProcessFork, false).contains(1, 2, 1));
+}
+
+#[test]
+fn nocase_is_ascii_only_and_does_not_change_other_predicates() {
+    let text = rule(
+        "A",
+        "event: process.exec
+match:
+  any:
+    - process.name: {eq: éFoo, prefix: éF, suffix: Oo, contains: Fo, glob: 'é[F-H]?[!Z]', nocase: true}
+    - process.name: {eq: éFoo, prefix: éF, suffix: Oo, contains: Fo, glob: 'é[F-H]?[!Z]'}
+    - process.name: {regex: '(?i)éfoo'}",
+    );
+    let m = matchers(&text, &[]).unwrap();
+    let hits = |s: &str| {
+        let name = value(s.as_bytes(), false);
+        m.matches(EventKind::ProcessExec, Field::ProcessName, &name)
+    };
+    let folded = hits("éfOO");
+    assert!((0..5).all(|op| folded.contains(0, 0, op) && !folded.contains(0, 1, op)));
+    assert!(!hits("Éfoo").contains(0, 0, 0));
+    assert!(!hits("Éfoo").contains(0, 0, 4));
+    assert!(hits("Éfoo").contains(0, 2, 0));
+    assert!(!hits("éfoz").contains(0, 0, 4));
+}
+
+#[test]
+fn home_bytes_are_literal_and_globs_are_anchored_on_bytes() {
+    let text = rule(
+        "A",
+        r"event: file.create
+match:
+  file.path: {eq: '~', prefix: '~/', glob: '~/**/x[.-0]?\**'}
+  any:
+    - file.path: {glob: '~/**'}
+    - file.path: {glob: '~/**'}",
+    );
+    let home = b"/a.*\xff";
+    let m = matchers(&text, &[home, b"/b"]).unwrap();
+    let hits = |s: &[u8], cut| m.matches(EventKind::FileCreate, Field::FilePath, &value(s, cut));
+    assert!(hits(home, false).contains(0, 0, 0));
+    assert!(!hits(b"/abc\xff/file", false).contains(0, 1, 0));
+    let full = hits(b"/a.*\xff/a/b/x.\xff*tail", false);
+    assert!(full.contains(0, 0, 1));
+    assert!(full.contains(0, 0, 2));
+    assert!(full.contains(0, 1, 0) && full.contains(0, 2, 0));
+    assert!(hits(b"/b/x0\n*", false).contains(0, 0, 2));
+    for miss in [b"/b/x/1*".as_slice(), b"/b/x0/*", b"/b/x01*/", b"/d/b/x01*"] {
+        assert!(!hits(miss, false).contains(0, 0, 2));
+    }
+    assert!(!hits(b"/b/x01*", true).contains(0, 0, 2));
+    assert!(!hits(b"/b/", false).contains(0, 1, 0));
+    assert!(hits(b"/b/", true).contains(0, 1, 0));
+    assert!(hits(b"/b/\n", true).contains(0, 1, 0));
+    assert!(!hits(b"/b", true).contains(0, 1, 0));
+    let empty = matchers(&text, &[]).unwrap();
+    let absent = empty.matches(EventKind::FileCreate, Field::FilePath, &value(b"/b/", true));
+    assert!(!absent.contains(0, 1, 0));
+}
+
+#[test]
+fn raw_regex_uses_parser_end_assertions_and_unicode_defaults() {
+    let text = rule(
+        "A",
+        r"event: process.exec
+match:
+  any:
+    - process.name: {regex: 'tail$'}
+    - process.name: {regex: 'tail\z'}
+    - process.name: {regex: '(?m)tail$'}
+    - process.name: {regex: '(?-u:\xFF)'}
+    - process.name: {regex: '^.tail'}
+    - process.name: {regex: ['tail', 'tail$']}
+    - process.name: {regex: 'tail'}",
+    );
+    let m = matchers(&text, &[]).unwrap();
+    let hits = |cut| {
+        let name = value(b"\xfftail", cut);
+        m.matches(EventKind::ProcessExec, Field::ProcessName, &name)
+    };
+    for (cut, expected) in [
+        (false, [true, true, true, true, false, true, true]),
+        (true, [false, false, true, true, false, true, true]),
+    ] {
+        let got = hits(cut);
+        assert_eq!(std::array::from_fn(|i| got.contains(0, i, 0)), expected);
+    }
+}
+
+#[test]
+fn arguments_union_hits_using_each_arguments_own_cut_flag() {
+    let text = rule(
+        "A",
+        "event: process.exec
+match:
+  process.args: {eq: a, prefix: x, suffix: x, contains: ax}
+  any:
+    - process.args: {eq: '', prefix: '', suffix: '', contains: ''}",
+    );
+    let m = matchers(&text, &[]).unwrap();
+    let hits = |args: &Argv| {
+        let args = FieldValue::Args(args);
+        m.matches(EventKind::ProcessExec, Field::ProcessArgs, &args)
+    };
+    let long = [b'x'; antimalware_common::limits::ARGV_MAX_BYTES];
+    let partial = hits(&Argv::from_args([b"a".as_slice(), &long]));
+    assert!(partial.contains(0, 0, 0) && partial.contains(0, 0, 1));
+    assert!(!partial.contains(0, 0, 2) && !partial.contains(0, 0, 3));
+    assert!(!hits(&Argv::default()).contains(0, 1, 1));
+    let empty = hits(&Argv::from_partial_args([b""]));
+    assert!((0..4).all(|op| empty.contains(0, 1, op)));
+}
+
+#[test]
+fn budget_rejects_replicated_globs_and_excess_ac_suffix_fanout() {
+    let paths = paths();
+    let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
+    let globs = rule(
+        "A",
+        "event: [process.exec, process.fork]\nmatch:\n  process.exe: {glob: '~/abcdefghijklmnopqrstuvwxyz*'}",
+    );
+    assert_eq!(matchers(&globs, &homes).unwrap_err(), CompileError::MatcherMemory);
+    let patterns = (1..=256).map(|i| "a".repeat(i)).collect::<Vec<_>>().join(", ");
+    let ac = rule(
+        "B",
+        &format!("event: process.exec\nmatch:\n  process.name: {{contains: [{patterns}]}}"),
+    );
+    assert_eq!(matchers(&ac, &[]).unwrap_err(), CompileError::MatcherMemory);
 }
