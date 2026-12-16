@@ -175,35 +175,46 @@ fn check(case: &str) {
     );
 }
 
-fn tap(path: &str) {
-    let show = rows("A.show");
-    let exec = &show[1]["body"];
-    let mut seen = 0;
-    for row in rows(path) {
+fn tap(events: &[Value], exec: &Value) {
+    let cited = id(exec);
+    let mut found = None;
+    for row in events {
         assert_eq!(row["type"], "event");
         let event = &row["body"];
-        let same_exec = event["kind"] == "process.exec"
-            && event["proc"]["key"] == exec["proc"]["key"]
-            && event["payload"]["argv"] == exec["payload"]["argv"];
-        if id(event) == id(exec) || same_exec {
-            assert_eq!(event, exec, "tap differs from stored evidence");
-            seen += 1;
+        let marked =
+            event["kind"] == "process.exec" && event["payload"]["argv"] == exec["payload"]["argv"];
+        if id(event) == cited {
+            assert!(marked, "cited id reused for a different event");
+        }
+        if marked {
+            assert!(found.is_none(), "duplicate marker argv");
+            found = Some(event);
         }
     }
-    assert_eq!(seen, 1);
+    assert_eq!(found, Some(exec), "tap differs from stored evidence");
+}
+
+fn next_cursor(text: &str, previous: u64) -> Option<u64> {
+    let digits = text.strip_prefix('c')?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|seq| *seq > previous)
 }
 
 fn stream(cases: &str) {
     let tail = rows("alerts");
     assert_eq!(tail.len(), cases.len(), "wrong alert stream length");
     let mut ids = HashSet::new();
-    let mut cursors = HashSet::new();
+    let mut previous = 0;
     let mut keys = HashSet::new();
     for (case, line) in cases.chars().zip(&tail) {
         let item = listed(&case.to_string());
         assert_eq!(line["type"], "alert");
         assert_eq!(line["body"], item);
-        assert!(cursors.insert(item["cursor"].as_str().unwrap().to_owned()));
+        let cursor = item["cursor"].as_str().unwrap();
+        previous = next_cursor(cursor, previous)
+            .unwrap_or_else(|| panic!("{case}: invalid cursor {cursor:?} after c{previous}"));
         let alert = &item["alert"];
         assert!(keys.insert(alert["proc"]["key"].to_string()));
         assert!(ids.insert(id(alert)));
@@ -225,15 +236,50 @@ fn main() {
         "observe" => observe(&args[2], &args[3], &args[4]),
         "id" => {
             let item = listed(&args[2]);
-            println!(
-                "{} {}",
-                id(&item["alert"]),
-                item["cursor"].as_str().unwrap()
+            let cursor = item["cursor"].as_str().unwrap();
+            assert!(
+                next_cursor(cursor, 0).is_some(),
+                "invalid cursor {cursor:?}"
             );
+            println!("{} {cursor}", id(&item["alert"]));
         }
         "check" => check(&args[2]),
         "stream" => stream(&args[2]),
-        "tap" => tap(&args[2]),
+        "tap" => tap(&rows(&args[2]), &rows("A.show")[1]["body"]),
         _ => panic!("unknown check"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_increasing_positions() {
+        for bad in ["c0", "c", "1", "C1", "c+1", "c01", "c18446744073709551616"] {
+            assert_eq!(next_cursor(bad, 0), None, "{bad}");
+        }
+        assert_eq!(next_cursor("c10", 9), Some(10));
+        assert_eq!(next_cursor("c10", 10), None);
+        assert_eq!(next_cursor("c9", 10), None);
+    }
+
+    fn marked(pid: u32) -> Value {
+        json!({"type":"event", "body":{
+            "boot_id":"boot", "event_id":pid.to_string(), "kind":"process.exec",
+            "proc":{"key":{"pid":pid}}, "payload":{"argv":["bash", "marker"]}
+        }})
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate marker argv")]
+    fn duplicate_marker_under_another_identity() {
+        tap(&[marked(1), marked(2)], &marked(1)["body"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "tap differs from stored evidence")]
+    fn unique_marker_but_wrong_exec() {
+        tap(&[marked(2)], &marked(1)["body"]);
     }
 }

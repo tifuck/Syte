@@ -13,6 +13,7 @@ for hash in "$2" "$3"; do
 	case $hash in *[!0-9a-f]*) usage ;; esac
 done
 [ "$(id -u)" = 0 ] || fail 'not root'
+command -v setpriv >/dev/null 2>&1 || fail 'setpriv required'
 systemd-detect-virt --quiet --vm || fail 'disposable VM required'
 [ -r /sys/kernel/btf/vmlinux ] || fail 'kernel BTF unreadable'
 [ "$(getconf CLK_TCK)" = 100 ] || fail 'expected 10 ms process ticks'

@@ -54,25 +54,27 @@ manifest=$(sha256sum <"$art/live.sha256" | cut -d' ' -f1)
 pin=50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
 sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$pin" \
     --boot-timeout 60 --timeout 120 fedora "$art"/* \
-    -- timeout --foreground -k 18 100 sh live-alert.sh --in-disposable-vm "$SHA" "$manifest"
+    -- timeout --foreground -k 32 80 sh live-alert.sh --in-disposable-vm "$SHA" "$manifest"
 ```
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
 pack v3 (including both FIM files) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
-count, hooks, store and loss counters. Only the copied fixture is readable
-through a group-traversable directory by uid/gid 65534, with supplementary
-groups cleared. The [fixture](../scenarios/README.md) checks the VM and
-non-root uid again. No bytes go into the FIFO. Each time, while Bash is
-held, the helper checks the FIFO, argv, credentials, `/proc` executable
-path and device/inode and records actor and parent pid/start-time pairs.
+count, hooks, store and loss counters. The agent and all ctl calls run as
+root. Only the scenario runs as uid/gid 65534 with supplementary groups
+cleared. It can read the copied fixture but not the private state. The
+[fixture](../scenarios/README.md) checks the VM and non-root uid again.
+No bytes go into the FIFO. While Bash is held, the helper checks the
+FIFO, argv, credentials, `/proc` executable path and device/inode and
+records actor and parent pid/start-time pairs.
 
 1. Register both `--json --reconnect` tails, require a marked exec canary
    and stop the actual events ctl with SIGSTOP. A must reach the live
    alert tail within 3 s of launching the fixture. List and show A before
-   continuing the event client. Match the exact stored exec body once on
-   the drained event tap.
+   continuing the event client. Require exactly one exec with the marker
+   argv on the drained tap regardless of PID, then match its entire body
+   against the cited exec.
 2. Cleanly restart. Require the same host id, a new agent boot id, a gap
    naming both boots and **unknown** event count, alert resume from A,
    another canary, and unchanged `show` evidence. Stop the events ctl and
@@ -84,7 +86,8 @@ path and device/inode and records actor and parent pid/start-time pairs.
    and `show`, then resume and require B once from A's checkpoint. Run C
    after replay; require one new live publication, list and show. The final
    stream and complete list must agree in order: three different process
-   keys, alert ids, cited exec ids and cursors, each count one.
+   keys, alert ids and cited exec ids, each count one. Require canonical
+   `c<decimal>` cursors in numeric order `0 < A < B < C`.
 
 All checks require the packaged rule metadata, non-root Bash, parent
 immediately before actor in lineage and one exact citation. Audit mode,
@@ -92,7 +95,10 @@ empty rule response, empty operator history and successful fixture exit
 are checked; this is not a test of an enforcement backend. Kernel loss
 counters are sampled live, not proof of complete capture. The shutdown
 log must report a drained queue. Calls have a 3 s timeout, handshakes
-10 s, guest command 120 s including cleanup. Save the build and image
+10 s. The harness gets 80 s plus 32 s kill grace inside the runner's
+120 s command limit. This covers 12 s for the fixture and 3 s per tracked
+child (at most four: agent, two tails and a fixture or canary), with
+margin for a pending call and cleanup. Save the build and image
 identities, signature result, PASS lines, counters and runner summary;
 verify the run directory and VM are gone. No load or drop test here.
 
