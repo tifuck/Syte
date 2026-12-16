@@ -90,6 +90,38 @@ fn chain(tree: &ProcessTree, key: ProcessKey) -> Vec<ProcessKey> {
 }
 
 #[test]
+fn processes_exclude_retained_exits_and_never_rebind_an_old_creator() {
+    let mut tree = ProcessTree::new(4, 64 * 1024);
+    let (parent, child) = (key(2), key(3));
+    let mut seed = snapshot(None, "parent");
+    seed.exe = Some(Text::from_bytes(&[b'x'; 193]));
+    seed.tty = Some(Text::from_partial_bytes(b"pts/"));
+    assert!(tree.seed(
+        MonoTime::from_nanos(1),
+        parent,
+        seed,
+        image("private argument")
+    ));
+    tree.observe(&fork(2, parent, child));
+    let rows: Vec<_> = tree.live_processes().collect();
+    assert_eq!(rows[0].parent, Some(parent));
+    assert_eq!(rows[0].observed_ns.as_nanos(), 2);
+    assert_eq!(rows[0].name, None);
+    assert_eq!(rows[1].observed_ns.as_nanos(), 1);
+    assert!(rows[1].exe.as_ref().unwrap().is_truncated());
+    assert!(rows[1].tty.as_ref().unwrap().is_truncated());
+    tree.observe(&exit(3, parent));
+    tree.observe(&exec(4, parent, None, "other"));
+    tree.observe(&exec(5, ProcessKey::new(3, 5), None, "same pid"));
+    let rows: Vec<_> = tree.live_processes().collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].key, ProcessKey::new(3, 5));
+    assert_eq!(rows[1].name.as_ref().unwrap().as_str(), Some("other"));
+    assert_eq!(rows[2].key, child);
+    assert_eq!(rows[2].parent, None);
+}
+
+#[test]
 fn creator_survives_reparenting_and_ancestors_show_only_the_latest_image() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     let (server, middle, child) = (key(2), key(3), key(4));
@@ -782,6 +814,7 @@ fn churn_does_not_accumulate_parent_slots_or_stale_exit_entries() {
         tree.observe(&exec(3, key(pid), None, "y"));
         assert!(tree.records.len() <= 3);
         assert!(tree.exits.len() <= tree.records.len());
+        assert_eq!(tree.live_ids.len() + tree.exits.len(), tree.records.len());
         assert_eq!(tree.lifetimes.len(), tree.records.len());
         assert!(tree.slots.len() <= 2 * tree.records.len());
     }

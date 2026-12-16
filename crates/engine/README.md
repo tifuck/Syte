@@ -18,6 +18,10 @@ integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
   before stale checks. Live keys block stale seeds even after eviction,
   expiry or refusal. The guard holds up to `max_processes` extra keys
   outside the byte budget; overflow closes seeding early.
+- `live_processes()` projects only active lifetimes, newest slot first,
+  from an index of live ids instead of walking retained exits. A record
+  occupies either that index or the larger exit index already charged to
+  its byte budget. Only a bound, still-live parent is reported.
 - `get(key)` returns the latest lifetime. A snapshot newer than an incoming
   exit stays separate from the exited record and its descendants. For a
   key-only exit the tree recovers the latest retained snapshot at or before

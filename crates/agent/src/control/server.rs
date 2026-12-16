@@ -88,9 +88,9 @@ use antimalware_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MA
 use antimalware_common::{
     Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams,
     AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody,
-    ErrorCode, Event, HostId, Ident, LineSplitter, List, Lost, MessageText, NameText, PageSize,
-    ParseError, Request, RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine,
-    Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
+    ErrorCode, Event, HostId, Ident, LineHead, LineSplitter, List, Lost, MessageText, NameText,
+    PageSize, ParseError, Request, RequestError, RequestId, RequestLine, RequestType, Response,
+    ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
 };
 use antimalware_store::{AlertAuditRecord, ChangeSeq, ListedAlert, StoredAlert};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -657,6 +657,18 @@ impl Client {
                     },
                     now,
                 );
+            }
+            Request::ProcessesList(_) => {
+                bump(&ctx.counters.served);
+                let head = LineHead::new(line.id);
+                if let Some(body) = ctx.hub.processes().filter(|b| b.fits(&head)) {
+                    self.push(
+                        Chunk::Shared(Arc::clone(head.bytes()), Arc::clone(body.bytes())),
+                        now,
+                    );
+                } else {
+                    self.internal(line.id, "cannot encode the process list", now);
+                }
             }
             Request::EventsTail(params) => {
                 bump(&ctx.counters.served);

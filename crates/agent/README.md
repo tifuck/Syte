@@ -420,6 +420,15 @@ not see seed facts on earlier queued events. Live observations win over
 seeds. Missing hooks, dropped events and unreadable processes can leave
 gaps or stale records.
 
+The read-only `processes.list` request gets one immutable view of the
+observed live records. The consumer coalesces changes at one-second
+intervals, even when the last event leaves the queue idle. It copies at
+most 512 rows plus a truncation probe from the live index and swaps the
+view with a nonblocking lock, retrying on contention. Only the control
+thread encodes it, once per requested generation outside the lock. No
+request walks the tree, reads /proc or waits on the pipeline. See the
+[CLI output](../ctl/README.md#observed-processes) for limits and fields.
+
 `ctl status` lists these counters with the `tree.` prefix. The full status
 fixture (embedded sensor, verified pack and alerts) uses all 128
 `pipeline` slots without truncation, including 40 process sensor and

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use antimalware_common::limits::ALERT_PROCESSES_MAX;
 use antimalware_common::{
-    Event, EventPayload, Exec, Exit, MonoTime, ProcessKey, ProcessRef, ProcessSnapshot,
-    SensorEvent, WallTime,
+    Event, EventPayload, Exec, Exit, MonoTime, ProcessInfo, ProcessKey, ProcessRef,
+    ProcessSnapshot, SensorEvent, Text, WallTime,
 };
 
 use crate::rules::limits::WINDOW_MAX;
@@ -203,6 +203,8 @@ pub struct ProcessTree {
     slots: HashMap<ProcessKey, Slot>,
     records: BTreeMap<Id, Process>,
     lifetimes: BTreeSet<Lifetime>,
+    // Live ids or exits, never both. A bounded read must not scan retained exits.
+    live_ids: BTreeSet<Id>,
     exits: BTreeSet<(MonoTime, Id)>,
     next_id: Id,
     now: MonoTime,
@@ -222,6 +224,7 @@ impl ProcessTree {
             slots: HashMap::new(),
             records: BTreeMap::new(),
             lifetimes: BTreeSet::new(),
+            live_ids: BTreeSet::new(),
             exits: BTreeSet::new(),
             next_id: 0,
             now: MonoTime::from_nanos(0),
@@ -469,6 +472,40 @@ impl ProcessTree {
         process.snapshot = snapshot;
     }
 
+    /// Active lifetimes in descending slot order, without scanning historical
+    /// records or copying exec-only facts. Stop at the caller's list limit.
+    pub fn live_processes(&self) -> impl Iterator<Item = ProcessInfo> {
+        fn shorten<const N: usize, const M: usize>(value: &Text<N>) -> Text<M> {
+            if value.is_truncated() {
+                Text::from_partial_bytes(value.as_bytes())
+            } else {
+                Text::from_bytes(value.as_bytes())
+            }
+        }
+        self.live_ids.iter().rev().filter_map(|id| {
+            let process = self.records.get(id)?;
+            let snapshot = process.snapshot.as_deref();
+            // Follow the bound lifetime, not a recycled snapshot parent key.
+            let parent = self
+                .ancestors(process.key)
+                .next()
+                .filter(|p| p.exited_at.is_none());
+            Some(ProcessInfo {
+                key: process.key,
+                parent: parent.map(|p| p.key),
+                name: snapshot.and_then(|s| s.name.as_ref()).map(shorten),
+                exe: snapshot.and_then(|s| s.exe.as_ref()).map(shorten),
+                uid: snapshot.and_then(ProcessSnapshot::effective_user),
+                tty: snapshot.and_then(|s| s.tty.as_ref()).map(shorten),
+                has_tty: snapshot.and_then(|s| s.has_tty),
+                observed_ns: process
+                    .snapshot_at
+                    .unwrap_or(process.seed_at)
+                    .max(process.first_seen),
+            })
+        })
+    }
+
     /// Latest lifetime of this full key, including a retained exit.
     pub fn get(&self, key: ProcessKey) -> Option<&Process> {
         self.by_id(self.slots.get(&key)?.id)
@@ -644,6 +681,8 @@ impl ProcessTree {
         self.lifetimes.remove(&process.lifetime());
         if let Some(at) = process.exited_at {
             self.exits.remove(&(at, id));
+        } else {
+            self.live_ids.remove(&id);
         }
         Some(process)
     }
@@ -710,6 +749,8 @@ impl ProcessTree {
         self.bytes += process.bytes;
         if let Some(at) = process.exited_at {
             self.exits.insert((at, process.id));
+        } else {
+            self.live_ids.insert(process.id);
         }
         self.lifetimes.insert(process.lifetime());
         self.records.insert(process.id, process);

@@ -102,6 +102,22 @@ fn observe_before_tap_and_forward_the_same_lifetime_aware_tree() {
 }
 
 #[test]
+fn processes_final_update_schedules_one_idle_refresh() {
+    let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    let mut lineage = Lineage::new(None).with_view(hub, BootId::from_bytes([1; 16]));
+    let mut ids = stamper();
+    lineage.observe(&ids.stamp(event(Priority::Low, 7)).unwrap());
+    assert_eq!(lineage.wait(None), None);
+    lineage.view.as_mut().unwrap().next = Instant::now() + Duration::from_secs(60);
+    lineage.observe(&ids.stamp(event(Priority::Low, 8)).unwrap());
+    assert!(lineage.wait(None).is_some());
+    assert_eq!(lineage.wait(Some(Duration::ZERO)), Some(Duration::ZERO));
+    lineage.view.as_mut().unwrap().next = Instant::now();
+    assert_eq!(lineage.wait(None), None);
+    assert!(!lineage.view.as_ref().unwrap().dirty);
+}
+
+#[test]
 fn idle_expiry_is_inclusive_batched_and_stops_waking_after_the_last_batch() {
     let mut lineage = Lineage::new(None);
     let stats = lineage.stats();

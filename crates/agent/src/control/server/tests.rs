@@ -224,6 +224,43 @@ fn admission_reserves_slots_for_root() {
 }
 
 #[test]
+fn processes_read_only_clients_get_real_observed_lifetimes() {
+    use crate::alerts::HealthFlags;
+    use crate::stage::lineage::Lineage;
+    use crate::stage::{Consumer, Observed};
+    use antimalware_common::ProcessKey;
+
+    let fx = Fixture::new();
+    let boot = fx.status.boot_id;
+    let lineage = Lineage::new(None).with_view(Arc::clone(&fx.hub), boot);
+    let mut consumer = Observed::new(CountingConsumer::new()).with_lineage(lineage);
+    let mut ids = EventStamper::new(boot, fx.status.host_id);
+    consumer.consume(ids.stamp(test_support::event(Priority::Low, 23)).unwrap());
+    consumer.health(&HealthFlags::default(), &mut ids);
+    let input = request(9, "processes.list", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(9)));
+    let Response::Processes(list) = line.response else {
+        panic!("wrong response");
+    };
+    assert_eq!(list.boot_id, boot);
+    assert!(list.incomplete);
+    assert_eq!(list.processes.items().len(), 2);
+    let child = &list.processes.items()[0];
+    assert_eq!(child.key, ProcessKey::new(23, 0));
+    assert_eq!(child.parent, Some(ProcessKey::new(1, 1)));
+    assert_eq!(child.observed_ns.as_nanos(), 23);
+    let first = fx.hub.processes().unwrap();
+    let second = fx.hub.processes().unwrap();
+    assert!(Arc::ptr_eq(first.bytes(), second.bytes()));
+}
+
+#[test]
 fn every_request_is_checked_against_the_role() {
     let fx = Fixture::new();
     let (mut c, w, mut r) = pair_with_writer(Access::None);
@@ -260,6 +297,7 @@ fn every_request_is_checked_against_the_role() {
     for ty in RequestType::ALL {
         let role = match ty {
             RequestType::Status
+            | RequestType::ProcessesList
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
