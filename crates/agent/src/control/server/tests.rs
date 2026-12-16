@@ -261,6 +261,67 @@ fn processes_read_only_clients_get_real_observed_lifetimes() {
 }
 
 #[test]
+fn operator_reads_share_the_published_generation_and_exclude_private_config() {
+    use antimalware_common::{Config, LogLevel, Mode as ResponseMode};
+    use antimalware_trusted_files::config_file::Origin;
+
+    let mut fx = Fixture::new();
+    let config = Config::from_toml_str(
+        "[agent]\nstate_dir = '/srv/private-state'\nlog_level = 'warn'\n\
+         [pipeline]\nqueue_capacity = 2048\n\
+         [control]\nadmin_group = 'private-group'\nsocket_path = '/run/private-socket'\n\
+         [rules]\npackaged_dir = '/srv/private-pack'\nlocal_dir = '/srv/private-local'\n",
+    )
+    .unwrap();
+    fx.status.config = Arc::new(ConfigState::new(
+        config,
+        Origin::File,
+        crate::rules::Rules::empty(),
+    ));
+    fx.status.capabilities.push(Capability {
+        name: Ident::new("namespace.pid.initial").unwrap(),
+        available: false,
+    });
+    let input = request(1, "config.show", "{}") + &request(2, "rules.list", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    for _ in 0..2 {
+        assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    }
+    for access in [Access::ReadOnly, Access::Full] {
+        let (mut c, w, mut r) = pair_with_writer(access);
+        serve_input(&mut c, &w, &fx, input.as_bytes());
+        let mut json = String::new();
+        r.read_line(&mut json).unwrap();
+        assert!(!json.contains("private-"), "{json}");
+        let Decoded::Message(config) = ResponseLine::decode(json.as_bytes()).unwrap() else {
+            panic!("skipped config");
+        };
+        assert_eq!(config.id, Some(RequestId::new(1)));
+        let Response::Config(config) = config.response else {
+            panic!("wrong config response");
+        };
+        assert_eq!(config.boot_id, fx.status.boot_id);
+        assert_eq!(config.generation, 0);
+        assert_eq!(config.configured_mode, ResponseMode::Audit);
+        assert_eq!(config.effective_mode, ResponseMode::Audit);
+        assert!(!config.enforcement_supported);
+        assert_eq!(config.log_level, LogLevel::Warn);
+        assert_eq!(config.queue_capacity, 2048);
+        assert_eq!(config.capabilities.items(), fx.status.capabilities.as_slice());
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(2)));
+        let Response::Rules(page) = line.response else {
+            panic!("wrong rules response");
+        };
+        assert_eq!(page.boot_id, config.boot_id);
+        assert_eq!(page.generation, config.generation);
+        assert!(page.rules.items().is_empty());
+        assert_eq!(page.next_offset, None);
+    }
+}
+
+#[test]
 fn every_request_is_checked_against_the_role() {
     let fx = Fixture::new();
     let (mut c, w, mut r) = pair_with_writer(Access::None);
@@ -298,6 +359,8 @@ fn every_request_is_checked_against_the_role() {
         let role = match ty {
             RequestType::Status
             | RequestType::ProcessesList
+            | RequestType::RulesList
+            | RequestType::ConfigShow
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet

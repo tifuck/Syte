@@ -89,8 +89,8 @@ use antimalware_common::{
     Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams,
     AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody,
     ErrorCode, Event, HostId, Ident, LineHead, LineSplitter, List, Lost, MessageText, NameText,
-    PageSize, ParseError, Request, RequestError, RequestId, RequestLine, RequestType, Response,
-    ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
+    PageSize, ParseError, PublicConfig, Request, RequestError, RequestId, RequestLine, RequestType,
+    Response, ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
 };
 use antimalware_store::{AlertAuditRecord, ChangeSeq, ListedAlert, StoredAlert};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -253,6 +253,23 @@ pub struct StatusSource {
 }
 
 impl StatusSource {
+    fn public_config(&self) -> PublicConfig {
+        let (generation, config, _) = self.config.published();
+        let configured_mode = config.response().mode;
+        PublicConfig {
+            boot_id: self.boot_id,
+            generation,
+            configured_mode,
+            effective_mode: crate::rules::runtime_mode(configured_mode),
+            enforcement_supported: false,
+            log_level: config.agent().log_level,
+            queue_capacity: config.pipeline().queue_capacity.get(),
+            queue_bytes: config.pipeline().queue_bytes.get(),
+            client_buffer_bytes: config.control().client_buffer_bytes.get(),
+            capabilities: List::from_items(self.capabilities.iter().cloned()),
+        }
+    }
+
     /// The `status` body now; the capabilities are those found at
     /// startup.
     pub fn status(&self, hub: &Hub, counters: &Counters, clients: usize) -> Status {
@@ -646,17 +663,26 @@ impl Client {
             );
             return;
         }
+        let reply = |response| ResponseLine {
+            id: Some(line.id),
+            response,
+        };
         match line.request {
             Request::Status(_) => {
                 bump(&ctx.counters.served);
                 let status = ctx.status.status(ctx.hub, ctx.counters, ctx.clients);
-                self.respond(
-                    &ResponseLine {
-                        id: Some(line.id),
-                        response: Response::Status(status),
-                    },
-                    now,
-                );
+                self.respond(&reply(Response::Status(status)), now);
+            }
+            Request::RulesList(params) => {
+                bump(&ctx.counters.served);
+                let (generation, _, rules) = ctx.status.config.published();
+                let offset = params.offset.unwrap_or_default();
+                let page = rules.page(ctx.status.boot_id, generation, offset);
+                self.respond(&reply(Response::Rules(page)), now);
+            }
+            Request::ConfigShow(_) => {
+                bump(&ctx.counters.served);
+                self.respond(&reply(Response::Config(ctx.status.public_config())), now);
             }
             Request::ProcessesList(_) => {
                 bump(&ctx.counters.served);

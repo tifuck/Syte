@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use antimalware_common::{
     AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize,
-    SOCKET_PATH,
+    RulesListParams, SOCKET_PATH,
 };
 
 /// What to do.
@@ -24,6 +24,10 @@ pub enum Command {
     },
     /// `processes [--json]`: observed live tree or machine-readable list.
     Processes { json: bool },
+    /// `rules list [--offset <n>] [--json]`.
+    RulesList { params: RulesListParams, json: bool },
+    /// `config show [--json]`.
+    ConfigShow { json: bool },
     /// `events tail [--kind <name>]... [--json] [--reconnect]`.
     EventsTail {
         /// Only these kinds; every kind when empty.
@@ -155,13 +159,7 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
     };
     match text(&first)? {
         name @ ("status" | "processes") => {
-            let mut json = false;
-            for arg in args {
-                match text(&arg)? {
-                    "--json" => json = true,
-                    other => return Err(unknown(name, other)),
-                }
-            }
+            let json = parse_json(args, name)?;
             Ok(if name == "status" {
                 Command::Status { json }
             } else {
@@ -199,12 +197,25 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 )),
             }
         }
+        "rules" => {
+            let sub = args.next().ok_or("`rules` needs a subcommand: list")?;
+            match text(&sub)? {
+                "list" => parse_rules_list(args),
+                other => Err(format!(
+                    "unknown subcommand `rules {}`; known: list",
+                    crate::output::escape(other)
+                )),
+            }
+        }
         "config" => {
-            let sub = args.next().ok_or("`config` needs a subcommand: check")?;
+            let sub = args.next().ok_or("`config` needs a subcommand: check, show")?;
             match text(&sub)? {
                 "check" => parse_config_check(args),
+                "show" => Ok(Command::ConfigShow {
+                    json: parse_json(args, "config show")?,
+                }),
                 other => Err(format!(
-                    "unknown subcommand `config {}`; known: check",
+                    "unknown subcommand `config {}`; known: check, show",
                     crate::output::escape(other)
                 )),
             }
@@ -215,6 +226,39 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
             crate::output::escape(other)
         )),
     }
+}
+
+fn parse_json(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<bool, String> {
+    let mut json = false;
+    for arg in args {
+        match text(&arg)? {
+            "--json" => json = true,
+            other => return Err(unknown(name, other)),
+        }
+    }
+    Ok(json)
+}
+
+fn parse_rules_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut params = RulesListParams::default();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--offset" => {
+                if params.offset.is_some() {
+                    return Err("--offset given twice".to_owned());
+                }
+                let value = args.next().ok_or("--offset needs a number")?;
+                let offset = decimal(text(&value)?)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("--offset takes 0 to 4294967295")?;
+                params.offset = Some(offset);
+            }
+            other => return Err(unknown("rules list", other)),
+        }
+    }
+    Ok(Command::RulesList { params, json })
 }
 
 fn parse_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -692,10 +736,24 @@ mod tests {
                 ][..],
                 "unexpected argument 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
             ),
-            (&["config"][..], "`config` needs a subcommand: check"),
+            (&["rules"][..], "`rules` needs a subcommand: list"),
+            (&["rules", "list", "--offset"][..], "--offset needs a number"),
+            (
+                &["rules", "list", "--offset", "4294967296"][..],
+                "--offset takes 0 to 4294967295",
+            ),
+            (
+                &["rules", "list", "--offset", "0", "--offset", "1"][..],
+                "--offset given twice",
+            ),
+            (&["config"][..], "`config` needs a subcommand: check, show"),
+            (
+                &["config", "show", "--file"][..],
+                "unknown option --file for `config show`",
+            ),
             (
                 &["config", "reload"][..],
-                "unknown subcommand `config reload`; known: check",
+                "unknown subcommand `config reload`; known: check, show",
             ),
             (&["config", "check", "--file"][..], "--file needs a path"),
             (

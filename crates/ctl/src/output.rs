@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 
 use antimalware_common::{
     Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence, ProcessKey,
-    ProcessList, Status, Text, User, WallTime,
+    ProcessList, PublicConfig, RuleList, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -188,6 +188,89 @@ pub fn processes(list: &ProcessList) -> String {
                 stack.extend(kids.into_iter().rev().map(|kid| (kid, depth + 1)));
             }
         }
+    }
+    out
+}
+
+/// Public running settings, not the candidate file on disk.
+pub fn config(config: &PublicConfig) -> String {
+    let mut out = format!(
+        "Boot {} generation {}\nConfigured mode: {}\nEffective mode: {}\n\
+         Enforcement supported: {}\nLog level: {}\nQueue capacity: {}\nQueue bytes: {}\n\
+         Client buffer bytes: {}\n",
+        config.boot_id,
+        config.generation,
+        config.configured_mode,
+        config.effective_mode,
+        config.enforcement_supported,
+        config.log_level,
+        config.queue_capacity,
+        config.queue_bytes,
+        config.client_buffer_bytes,
+    );
+    for capability in config.capabilities.items() {
+        let _ = writeln!(out, "{}: {}", capability.name, capability.available);
+    }
+    if config.capabilities.is_truncated() {
+        out.push_str("(capabilities list cut at its limit)\n");
+    }
+    out
+}
+
+/// One page of loaded rules; an off rule is not an active detector.
+pub fn rules(list: &RuleList) -> String {
+    let mut out = format!(
+        "Boot {} generation {} configured={}\n\
+         Loaded: {} offset: {} overrides: {} skipped: {} diagnostics: {} pack refused: {}\n",
+        list.boot_id,
+        list.generation,
+        list.configured_mode,
+        list.total,
+        list.offset,
+        list.overrides,
+        list.local_skipped,
+        list.diagnostics,
+        list.pack_refused,
+    );
+    if let Some(pack) = &list.pack {
+        let _ = writeln!(
+            out,
+            "Pack: {} version {} manifest {}",
+            text(&pack.id), pack.version, pack.manifest_sha256
+        );
+    }
+    for rule in list.rules.items() {
+        let _ = writeln!(
+            out,
+            "{} {} [{} {}] severity={} policy={} effective={}\n  {}",
+            text(&rule.id), text(&rule.title), rule.source, rule.status, rule.severity,
+            rule.policy_mode, rule.effective_mode, text(&rule.description)
+        );
+        if let Some(settings) = &rule.overrides {
+            let fields = join([
+                opt("mode", settings.mode),
+                opt("severity", settings.severity),
+                opt("min_confidence", settings.min_confidence),
+                opt("response_replaced", Some(settings.response_replaced)),
+            ]);
+            let _ = writeln!(out, "  override: {fields}");
+        }
+        if !rule.techniques.items().is_empty() {
+            out.push_str("  techniques:");
+            for technique in rule.techniques.items() {
+                let _ = write!(out, " {technique}");
+            }
+            if rule.techniques.is_truncated() {
+                out.push_str(" …");
+            }
+            out.push('\n');
+        }
+    }
+    if list.rules.is_truncated() {
+        out.push_str("(rule page cut at its limit)\n");
+    }
+    if let Some(next) = list.next_offset {
+        let _ = writeln!(out, "Next page: rules list --offset {next}");
     }
     out
 }

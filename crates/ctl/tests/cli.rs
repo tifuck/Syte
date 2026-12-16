@@ -722,6 +722,8 @@ fn usage_and_help() {
         "alerts show",
         "alerts ack",
         "config check",
+        "config show",
+        "rules list",
         "--reconnect",
         "--socket",
         "  7  ",
@@ -1637,6 +1639,81 @@ fn fake_agent_seeing(tmp: &TempDir, reply: String) -> (PathBuf, Receiver<String>
         let _ = stream.write_all(reply.as_bytes());
     });
     (path, seen)
+}
+
+#[test]
+fn rules_list_requests_a_page_and_preserves_policy_and_execution_modes() {
+    let reply = serde_json::json!({
+        "v":1,"id":"1","type":"rules","body":{
+            "boot_id":BOOT,"generation":"9007199254740993","configured_mode":"audit",
+            "pack":{"id":"default","version":"3","manifest_sha256":"ab".repeat(32)},
+            "pack_refused":false,"local_skipped":1,"diagnostics":2,"overrides":1,
+            "offset":64,"next_offset":null,"total":65,"rules":[{
+                "id":"LOCAL-EXAMPLE","title":"One\nline\u{1b}",
+                "description":{"str":"Preview","truncated":true},
+                "status":"stable","source":"local","techniques":["T1059.004"],
+                "base_severity":"low","severity":"high",
+                "overrides":{"mode":"protect","severity":"high","min_confidence":null,
+                             "response_replaced":false},
+                "policy_mode":"protect","effective_mode":"audit"
+            }]
+        }
+    });
+    let line = format!("{reply}\n");
+    let tmp = TempDir::new("rules-page");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["rules", "list", "--offset", "64", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "rules request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"rules.list\",\"body\":{\"offset\":64}}\n"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, reply["body"]);
+    let (code, shown, err) =
+        against_fake("rules-text", &["rules", "list", "--offset", "64"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(shown.contains("One\\nline\\x1b"));
+    assert!(shown.contains("Preview…"));
+    assert!(shown.contains("severity=high policy=protect effective=audit"));
+    assert!(shown.contains("T1059.004"));
+    assert!(!shown.contains('\u{1b}'));
+    let (code, stdout, _) = against_fake("wrong-config", &["config", "show", "--json"], &line);
+    assert_eq!(code, Some(5));
+    assert!(stdout.is_empty());
+}
+
+#[test]
+fn config_show_prints_only_typed_running_settings() {
+    let mut reply = serde_json::json!({
+        "v":1,"id":"1","type":"config","body":{
+            "boot_id":BOOT,"generation":"0","configured_mode":"protect",
+            "effective_mode":"audit","enforcement_supported":false,"log_level":"info",
+            "queue_capacity":16384,"queue_bytes":25165824,"client_buffer_bytes":2097152,
+            "capabilities":[{"name":"namespace.pid.initial","available":true}]
+        }
+    });
+    let expected = reply["body"].clone();
+    reply["body"]["state_dir"] = serde_json::json!("/srv/private-state");
+    let line = format!("{reply}\n");
+    let tmp = TempDir::new("config-show");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["config", "show", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "config request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"config.show\",\"body\":{}}\n"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, expected);
+    let (code, shown, err) = against_fake("config-text", &["config", "show"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(shown.contains("Configured mode: protect\nEffective mode: audit"));
+    assert!(shown.contains("Enforcement supported: false"));
+    assert!(!shown.contains("private-state"));
+    let (code, stdout, _) = against_fake("wrong-rules", &["rules", "list", "--json"], &line);
+    assert_eq!(code, Some(5));
+    assert!(stdout.is_empty());
 }
 
 #[test]

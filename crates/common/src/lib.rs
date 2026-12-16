@@ -186,11 +186,12 @@ pub use config::{
 };
 pub use control::{
     Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsAckParams,
-    AlertsGetParams, AlertsListParams, AlertsTailParams, AuditAction, Capability, ConnectionError,
-    Counter, Cursor, End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident, KindFilter,
-    LineHead, Lost, PageSize, ProcessInfo, ProcessList, ProcessesListParams, Reply, Request,
-    RequestError, RequestLine, RequestType, Response, ResponseLine, Role, RuleHealth, SensorStatus,
-    SharedBody, Status, StatusParams, Subscribed,
+    AlertsGetParams, AlertsListParams, AlertsTailParams, AuditAction, Capability, ConfigShowParams,
+    ConnectionError, Counter, Cursor, End, EndReason, ErrorBody, ErrorCode, EventsTailParams, Ident,
+    KindFilter, LineHead, Lost, PageSize, ProcessInfo, ProcessList, ProcessesListParams,
+    PublicConfig, RULE_PAGE_SIZE, Reply, Request, RequestError, RequestLine, RequestType, Response,
+    ResponseLine, Role, RuleHealth, RuleInfo, RuleList, RuleOverrides, RulePack, RuleSource,
+    RuleStatus, RulesListParams, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
