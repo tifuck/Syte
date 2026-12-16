@@ -55,9 +55,8 @@ agent, privileged operation or enforcement test belongs in a disposable VM
 
 ```sh
 client=/path/to/antimalware-desktop
-sh tests/desktop/capture.sh 1280x800 "$client"
-sh tests/desktop/capture.sh 1024x768 "$client"
 sh tests/desktop/capture.sh 1280x800 "$client" search Tab Escape
+sh tests/desktop/capture.sh 1024x768 "$client" search Tab Escape
 ```
 
 Use a trusted native binary named `antimalware-desktop` with command search
@@ -77,8 +76,15 @@ window manager. Every frame requires screen 0, origin (0,0) and exact size.
 FFmpeg captures the screen including popovers. Up to 30 attempts per state
 check a 128x80 interior grayscale sample for Monochrome contrast and changes
 from the previous state. The default search and dismissal exercise repaint:
-a static splash cannot pass. Animations or partial paint can still mislead
-this heuristic. Check each image manually.
+a static splash cannot pass. The `dismissed` sample must also be closer to
+`initial` than to `search` by changed pixel count. A fading scrollbar alone
+can otherwise look like dismissal. Check each image manually: the overlay
+must be gone after Escape, including when the search field has focus.
+In the numbered sequence, Tab should focus the first result before Escape.
+
+With `/usr/bin/antimalware-ctl` absent, expect **CLI unavailable**. This
+exercises the native error callback, not an installed CLI reporting an
+unreachable agent. Do not label that capture **Disconnected**.
 
 The session times out after 60 seconds (5 seconds to escalate). On exit,
 HUP, INT or TERM, the wrapper checks its private session, including helper

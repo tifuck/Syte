@@ -132,6 +132,7 @@ geometry() {
 # Judge the same frame we save. Ignore window edges and require interior
 # contrast plus a visible response to input, not just a mapped GTK window.
 : >previous
+: >baseline
 capture() {
 	printf 'Waiting for %s\n' "$1"
 	tries=0
@@ -142,15 +143,21 @@ capture() {
 				-video_size "$size" -i "$DISPLAY" -frames:v 1 -threads 1 -f rawvideo -pix_fmt bgr0 frame \
 				-vf 'crop=iw-48:ih-96,scale=128:80:flags=area,format=gray' -frames:v 1 -threads 1 -f rawvideo sample
 			od -An -v -tu1 sample >current
-			if awk -v change="$2" '
+			if awk -v change="$2" -v stage="$1" '
 				FILENAME == ARGV[1] { for (i=1; i<=NF; i++) old[++n]=$i; next }
+				FILENAME == ARGV[2] { for (i=1; i<=NF; i++) start[++b]=$i; next }
 				{ for (i=1; i<=NF; i++) {
 					if ($i < 32) dark++
 					if ($i > 55) light++
 					d=$i-old[++k]; if (d > 3 || d < -3) changed++
+					d=$i-start[k]; if (d > 3 || d < -3) from_start++
 				} }
-				END { exit !(k == 10240 && dark >= 100 && light >= 20 && (!n || changed >= change)) }
-			' previous current && geometry; then
+				END {
+					# A fading scrollbar can change enough pixels while search is still open.
+					if (stage == "dismissed" && (b != k || from_start >= changed)) exit 1
+					exit !(k == 10240 && dark >= 100 && light >= 20 && (!n || changed >= change))
+				}
+			' previous baseline current && geometry; then
 				ffmpeg -nostdin -v error -filter_threads 1 -f rawvideo -video_size "$size" \
 					-pixel_format bgr0 -i frame -frames:v 1 -threads 1 -update 1 frame.png
 				test -s frame.png
@@ -167,6 +174,7 @@ capture() {
 }
 
 capture initial 0
+cp previous baseline
 # A non-uniform but frozen splash must not pass as a working WebView.
 xdotool key ctrl+k
 capture search 32
