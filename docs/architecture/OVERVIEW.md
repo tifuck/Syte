@@ -794,8 +794,10 @@ The [session helper](../../crates/ctl/README.md#desktop-notifications)
 lists unacknowledged alerts and follows `alerts.tail` independently of
 journald and the app. Its minimum severity is **high**. It groups up to
 256 pending alerts, reporting only their count and highest severity. An
-acknowledgement cancels pending delivery for that alert. The resume cursor
-stays behind unsent alerts, including on notification failure or overflow.
+acknowledgement cancels pending delivery for that alert. Critical batches
+request critical urgency. The resume cursor stays behind unsent alerts,
+including on notification failure or overflow. Shutdown or EOF during
+login or replay retries from that cursor, or lists again if none is safe.
 
 ## Filesystem layout on a host
 

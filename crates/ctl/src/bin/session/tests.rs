@@ -341,6 +341,7 @@ fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
         [
+            "--urgency=critical",
             "--app-name=Antimalware",
             "--",
             "Antimalware",
@@ -370,7 +371,122 @@ fn deadline_wakes_a_quiet_stream_and_additive_replies_do_not_end_it() {
 }
 
 #[test]
-fn reject_wrong_request_truncation_and_oversize_without_advancing() {
+fn shutdown_during_login_restarts_the_list_until_there_is_a_safe_cursor() {
+    let mut session = Session::default();
+    let shutdown = Response::End(End {
+        reason: EndReason::Shutdown,
+        cursor: None,
+    });
+    let first = (LIST, change(alert(1, Severity::High)));
+    exchange(
+        &mut session,
+        [first.clone(), (LIST, shutdown.clone())],
+        Stop::Link,
+    );
+    assert!(session.checkpoint.is_none() && session.due.is_none());
+    let retry = exchange(
+        &mut session,
+        [first, (LIST, page_end()), (TAIL, shutdown.clone())],
+        Stop::Link,
+    );
+    assert!(matches!(retry[0], Request::AlertsList(_)));
+    assert!(session.checkpoint.is_none() && session.due.is_none());
+    // No pending items on the next page: its end is safe even without
+    // a subscription. Neither interruption may dispatch the old batch.
+    exchange(
+        &mut session,
+        [(LIST, page_end()), (TAIL, shutdown)],
+        Stop::Link,
+    );
+    assert!(session.pending.is_empty() && session.due.is_none());
+    let resumed = exchange(&mut session, [(TAIL, subscribed())], Stop::Link);
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("page-end")),
+        })]
+    );
+}
+
+#[test]
+fn interrupted_frame_replays_from_last_complete_change() {
+    let mut session = Session::default();
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    for (id, response) in [
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(alert(4, Severity::Low))),
+    ] {
+        peer.write_all(
+            &ResponseLine {
+                id: Some(id),
+                response,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let critical = change(alert(5, Severity::Critical));
+    let line = ResponseLine {
+        id: Some(TAIL),
+        response: critical.clone(),
+    }
+    .encode()
+    .unwrap();
+    peer.write_all(line.trim_ascii_end()).unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(
+        session.follow(client, |_, _| unreachable!()),
+        Err(Stop::Link)
+    );
+    assert!(session.pending.is_empty());
+    let resumed = exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, critical)],
+        Stop::Link,
+    );
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("change-4")),
+        })]
+    );
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
+    assert_eq!(session.checkpoint, Some(cursor("change-5")));
+}
+
+#[test]
+fn deadline_drains_buffered_ack_but_never_refills_before_dispatch() {
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let mut reader = Reader::new(client);
+    let mut session = Session::default();
+    let critical = alert(7, Severity::Critical);
+    session.change(&critical).unwrap();
+    session.change(&alert(8, Severity::High)).unwrap();
+    session.due = Some(Instant::now());
+    let line = ResponseLine {
+        id: Some(TAIL),
+        response: change(ack(critical)),
+    }
+    .encode()
+    .unwrap();
+    reader.lines.push(&line);
+    reader.lines.push(&line[..5]);
+    peer.write_all(&line[5..]).unwrap();
+    let Some(Response::Alert(item)) = reader.next(TAIL, true, session.due).unwrap() else {
+        unreachable!()
+    };
+    session.change(&item).unwrap();
+    session.advance(item.cursor.clone());
+    assert_eq!(reader.next(TAIL, true, session.due), Ok(None));
+    assert!(reader.lines.has_partial());
+    assert_eq!(flush(&mut session, true), (Severity::High, 1));
+    assert_eq!(reader.reply(TAIL), Ok(change(*item)));
+}
+
+#[test]
+fn wrong_request_and_oversize_are_terminal_but_partial_eof_retries() {
     let mut session = Session {
         checkpoint: Some(cursor("previous")),
         ..Session::default()
@@ -388,7 +504,7 @@ fn reject_wrong_request_truncation_and_oversize_without_advancing() {
     reader.lines.push(&vec![b'a'; LINE_MAX_BYTES + 100]);
     assert_eq!(reader.reply(TAIL), Err(Stop::Protocol));
     reader.lines.push(b"\n{\"v\":1");
-    assert_eq!(reader.reply(TAIL), Err(Stop::Protocol));
+    assert_eq!(reader.reply(TAIL), Err(Stop::Link));
 }
 
 #[test]

@@ -276,7 +276,9 @@ Only known-open **high** and **critical** alerts qualify. After subscription,
 the first qualifying alert starts a one-second window. Later changes do not
 postpone delivery. At most once every ten seconds, `notify-send` gets fixed
 text, the number of distinct pending alerts and their highest severity.
-An acknowledgement received before dispatch removes that alert. It cannot
+Critical batches request critical urgency. Before dispatch the helper
+processes complete lines already buffered by the last 8 KiB read without
+waiting for more. An acknowledgement removes that pending alert. It cannot
 recall an already dispatched notification. The helper stops a child still
 running after three seconds. A successful exit means submission, not proof
 that the desktop displayed it.
@@ -285,8 +287,10 @@ A failed submission keeps the batch for retry. No resume checkpoint passes
 pending alerts until submission succeeds or they are no longer eligible.
 At 256 pending keys a new key ends the stream before its cursor; the helper
 finishes the batch and reconnects for replay. It also reconnects on loss,
-disconnect or `busy` (1 s doubling to 30 s). A refused cursor starts a new
-list. Denial, `unavailable` or a malformed response ends the helper. Unknown
+shutdown (including during login), disconnect (including a partial last
+line) or `busy` (1 s doubling to 30 s). It resumes from a safe checkpoint
+or lists again if none exists or the agent refused it. Denial, `unavailable`
+or a malformed complete response ends the helper. Unknown
 additive response types for the current request are skipped, not malformed
 alerts. The checkpoint and the last 256 delivered marks are in memory only.
 
