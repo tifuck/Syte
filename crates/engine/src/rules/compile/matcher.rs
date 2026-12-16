@@ -20,7 +20,7 @@ type Predicate = (usize, usize, usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkExhausted;
 
-// Provisional scan weight: a 32 KiB reservation (16 simple regexes at
+// Scan weight (RULES.md 12): a 32 KiB reservation (16 regexes at
 // 2 KiB each or four 40-byte argv globs) over a full argv. Each
 // argument has an end position; joining replaces all but one with spaces.
 // This also covers 128 ten-byte homes with ~/** (819,200) at 82 positions.

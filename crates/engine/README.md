@@ -75,20 +75,27 @@ I/O; the agent reads the directories.
   `matches(kind, field, &value, &mut budget)` returns
   `Result<TextHits<'_>, WorkExhausted>` for one candidate, keyed by rule,
   field test and operator indices. See RULES.md sections 9.3, 10 and 12.
-- `CompiledRules::new(Arc<RuleSet>, global, homes)` owns a generation's
-  rules, dispatch buckets, effective settings and shared matchers. After
-  `tree.observe(&event)`, call `evaluate(&event, &tree, &mut scratch)`
-  with one reusable `EvaluationScratch::default()` per consumer. It returns
-  `Result<Vec<PlannedRule<'_>>, WorkExhausted>` in load order. Direct
-  conditions can decide nested groups before any tree reads. Each field
-  and ancestor depth has separate text hits, reused only within the event.
-- One provisional allowance of 67,108,864 work units covers the event:
-  rules, condition entries, candidates, operators, scalar list visits,
-  command-line joins and matcher work. Regex and glob searches prepay
-  `(input bytes + 1) * group reservation` per scan, even on a miss and
-  for each empty argument. Units are not time or memory measurements.
-  On exhaustion discard the entire event's results, even under `none` or
-  after earlier matches. No partial matches are returned.
+- `CompiledRules::new(Arc<RuleSet>, global, homes)` builds a generation's
+  rules, dispatch buckets, effective settings and shared matchers together
+  or returns `CompileError`. The caller can drop the home slices afterward.
+  Direct conditions can decide nested groups before tree reads. Text hits
+  are cached by field and ancestor depth for this event only.
+- Reuse one `EvaluationScratch::default()` per consumer. After
+  `tree.observe(&event)`, call `rule_matches(&event, &tree, &mut scratch)`
+  once. On success `EventMatches::iter()` yields `(Mode, RuleMatch)` in
+  load order. Pass each `RuleMatch` by reference to `Alerter::rule_match`.
+  It carries the severity override, stamped event and shared lineage and
+  target evidence.
+  For matches without evidence use `evaluate` **instead**; it returns
+  `Result<Vec<PlannedRule<'_>>, WorkExhausted>`. Neither API runs actions.
+- Each event has 67,108,864 ordinary work units and a separate 276,824,064
+  units for regex and glob scans. Each such scan charges the group
+  reservation times the input length in bytes plus one end position,
+  even on a miss or empty argument. Either overrun returns
+  `Err(WorkExhausted)`, never a nonmatch or earlier partial hits. Reuse the
+  scratch on the next event. See [RULES.md](../../docs/architecture/RULES.md)
+  section 12 for calibration and scoped measurements. Daemon publication
+  (P3.1.9) and live evaluation and exhaustion reporting (P1.6.4) are pending.
 
 Files: `limits.rs` (every section 10 limit), `diag.rs` (codes and
 diagnostics), `yaml.rs` (YAML subset), `fields.rs` (field table),

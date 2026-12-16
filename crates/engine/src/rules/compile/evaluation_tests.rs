@@ -233,10 +233,12 @@ fn exact(rules: &CompiledRules, event: &Event, units: usize, expected: &[usize])
     let tree = ProcessTree::new(0, 0);
     let short = rules.evaluate_with_limits(event, &tree, &mut scratch, units - 1, EVENT_SCAN_LIMIT);
     assert_eq!(short.unwrap_err(), WorkExhausted);
+    assert_eq!(scratch.balances(), Err(WorkExhausted));
     let hits = rules
         .evaluate_with_limits(event, &tree, &mut scratch, units, EVENT_SCAN_LIMIT)
         .unwrap();
     assert_eq!(hits.iter().map(|r| r.index).collect::<Vec<_>>(), expected);
+    assert_eq!(scratch.balances().unwrap().0, 0);
 }
 
 #[test]
@@ -512,7 +514,12 @@ fn regex_miss_under_none_aborts_even_after_an_earlier_match() {
     // lane, scan and the regex result slot (no target hit). Independently
     // prepay all four positions including the end on a miss.
     exact(&rules, &exec, 6 + 3 + 1 + 1, &[0, 1]);
-    exact_scan(&rules, &exec, &ProcessTree::new(0, 0), 4 * reservation as u64);
+    exact_scan(
+        &rules,
+        &exec,
+        &ProcessTree::new(0, 0),
+        4 * reservation as u64,
+    );
 }
 
 fn exact_scan(rules: &CompiledRules, event: &Event, tree: &ProcessTree, scan: u64) {
