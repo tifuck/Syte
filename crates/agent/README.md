@@ -23,9 +23,9 @@ runs with no sensor and says so. `alerts.list`, `alerts.get` and
 `control::server` module docs): lists in small chunks by change
 position, acknowledgements as the peer's uid at the agent's time.
 `alerts.tail` (P1.6.3) sends `subscribed` with the live boundary the
-`alerts` thread read while attaching the subscriber, replays the changes
-after `since` up to it, then streams every committed change through the
-subscriber's bounded buffer (`lost`, `too_slow`).
+`alerts` thread read while attaching the subscriber, replays the latest
+state of alerts changed after `since` up to that boundary, then streams
+live changes through the subscriber's bounded buffer (`lost`, `too_slow`).
 The `alerts` thread also builds the allowlist set from the store at
 start, leaves out and counts rows the engine refuses, removes expired
 rows when they are due and hands each new set to the consumer without
@@ -96,7 +96,7 @@ A library plus a thin binary, so the pipeline is unit-tested:
 
 ## Running it
 
-```sh
+```text
 antimalware-agent [--config <path>] [--check-config] [--version]
 ```
 
@@ -123,6 +123,32 @@ Exit codes: 0 clean stop, 1 unclean shutdown, 2 usage, 3 configuration
 refused, 4 startup error (including another agent on the socket);
 `--check-config` exits 5 when it cannot read the file (at start that is
 3).
+
+## Check audit coverage
+
+For the [disposable guest validation](../../tests/integration/README.md#live-alertsh),
+check `antimalware-ctl --socket "$sock" status` against the guest's
+`control.socket_path`. The service can report ready without a sensor,
+pack or store. Check again after restart:
+
+- `sensor.process.built_in` and all three live gauges must be 1:
+  `sensor.process.attached` (exec), `sensor.process.fork.attached` and
+  `sensor.process.exit.attached`. Check the logged object SHA-256 too.
+- Expect `rules.pack.default.version` 3, `rules.loaded` 1, no overrides,
+  skipped files or pack refusals. Match the logged manifest SHA-256 to
+  the verified pack. The count alone does not identify the rule.
+- Require `alerts.store_available` 1. Compare `alerts.raised` and
+  `alerts.stored` across the trigger; `alerts.published` can stay zero
+  with no alert subscriber. Check `alerts.store_refused`,
+  `alerts.store_failed`, `alerts.publish_failed` and `evaluations_exhausted`.
+- Look for loss at each hook (`lost.ring`), `sensor.process.lost.assembly`,
+  `sensor.process.count_read_failed`, `queue.refused`, `queue.evicted`,
+  `control.events.lost` and `control.alerts.lost`. The clean run expects
+  zero; a sample cannot establish complete capture.
+
+Use [list, show and tail](../ctl/README.md#inspect-alerts) to confirm
+`LNX-EXEC-0004`, the process chain and the cited `process.exec`. The
+rule reports an invocation, not script execution or malicious content.
 
 ## Reload
 
@@ -201,7 +227,8 @@ absent. Sequences and thresholds are not evaluated yet (P3.1.4).
 
 Consumer tests load pack v3 and supply synthetic exec events for
 `LNX-EXEC-0004`. The socket tests use a mock sensor and a local rule.
-Real sensor acceptance of the benign scenario is P1.6.1.
+[Real sensor results](../../tests/integration/README.md#live-alertsh-results-2026-12-16)
+cover the packaged rule with a benign, non-root Bash invocation.
 
 ### Home input for `~` (P3.1.10)
 
@@ -320,16 +347,21 @@ ask for the mock sensor run only that.
 
 Packaging builds enable `require-exec-sensor`, which fails the build
 without both variables or together with `test-hooks`, so a package
-cannot ship without the sensor. The canonical desktop build, with
-absolute paths (no package yet: P5.3.2, P5.3.5):
+cannot ship without the sensor. For the release binaries, set `OBJ` to
+the absolute path of the [production object](../sensor-linux-ebpf/README.md#building-the-bpf-object)
+(`bpfel-unknown-none/release/exec-sensor` under the eBPF target), `SHA` to
+its recorded SHA-256 and `CARGO_TARGET_DIR` to a fresh absolute host
+build directory outside the repository. From the repository root:
 
 ```sh
-OBJ=/abs/path/to/ebpf-target/bpfel-unknown-none/release/exec-sensor
-SHA=<SHA-256 recorded when the object was built and verified>
-export CARGO_TARGET_DIR=/abs/path/to/host-target
+set -eu
+: "${OBJ:?verified exec-sensor object}" "${SHA:?recorded object digest}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?host build directory}"
 ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
-    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
-cargo build --release --locked -p antimalware-ctl
+    cargo build --release --locked -p antimalware-agent -p antimalware-ctl \
+    --features require-exec-sensor
+B="$CARGO_TARGET_DIR/release"
+sha256sum "$B/antimalware-agent" "$B/antimalware-ctl"
 ```
 
 The feature can be named plain or package-qualified

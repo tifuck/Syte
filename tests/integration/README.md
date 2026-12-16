@@ -1,12 +1,13 @@
 # tests/integration
 
-Integration tests that load sensors and exercise enforcement. They need root and must run in a disposable VM, never on a workstation with real enforcement on.
+Privileged integration tests for Linux sensors, the daemon and CLI.
+Run only in a disposable VM, never on a workstation.
 
 How to create, use and destroy the VM, the distribution matrix and the safety rules: [../README.md#test-vm-guide](../README.md#test-vm-guide).
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `live-alert.sh` (P1.6.1, guest run pending); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## live-alert.sh
 
@@ -17,8 +18,9 @@ response actions or generated traffic load. Requires VM recognition by
 ticks, `/usr/bin/bash` and writable `/dev/shm`. Missing prerequisites
 fail the run.
 
-Use the locked release agent with **all three hooks** (`require-exec-sensor`)
-and release ctl from the same revision and build as under `exec-sensor.sh`.
+Use the [locked release agent and ctl](../../crates/agent/README.md#process-sensor)
+from the same revision, with the production object (`require-exec-sensor`).
+The run requires **all three hooks** to attach.
 Set `B` to that build's absolute release directory, `SHA` to the previously
 verified embedded object SHA-256. Check both binaries against the recorded
 build hashes before staging. `live-alert-json.rs` is a standalone guest
@@ -101,6 +103,62 @@ child (at most four: agent, two tails and a fixture or canary), with
 margin for a pending call and cleanup. Save the build and image
 identities, signature result, PASS lines, counters and runner summary;
 verify the run directory and VM are gone. No load or drop test here.
+
+### live-alert.sh results (2026-12-16)
+
+Both x86_64 KVM runs passed with the same locked release binaries
+(`1d22aca`, code `e7ed495`, Rust 1.100.0, `require-exec-sensor`, no
+test hooks) and harness `f67d1da`. The embedded object matched the
+verified sensor byte for byte. Both guests checked `live.sha256` and
+all ten staged files. SHA-256 values for this run:
+
+- `antimalware-agent`: `cd692fd7dc5ca50b95f4575b88f06804dc01fbfb9c6ff15049fc30057484a070`
+- `antimalware-ctl`: `efb4fe847906a9ad171ebf3dff60bb588558a912c6e1b828106ce373e515a93d`
+- `exec-sensor`: `c5a94fde1e8314da5cc2f5988d0f3af5b8ffb31f464c017bd7f3b534f090a23b`
+- `pack.manifest`: `c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647`
+- `live-alert-json`: `2ae45244558bf0d22555797f36b46e8cd5ef32c6aaaeda999e49f2ccabeb1ff1`
+- `live.sha256`: `b025f84be6d1fe23ca57e427b2349538599042f7589d5e0aeb047dbe19b74387`
+
+The full [default v3 inventory](../../rules/pack.manifest) matched in
+size and digest: `LNX-EXEC-0004.yaml`, `sensitive.yaml` and `system.yaml`.
+Each start loaded one behavior rule, no local rules or overrides, with
+all three hooks attached and the store available. The FIM files were
+verified as pack content, not exercised as sensors.
+
+The runner verified both signed vendor checksum files and pinned image
+digests. Runner and wrapper exited 0 on each:
+
+- Fedora Linux 45 Cloud, `7.2.11-300.fc45.x86_64`, 32 s; image SHA-256
+  `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0`.
+- Rocky Linux 9.9, `5.14.0-741.22.1.el9_9.x86_64`, 30 s; image SHA-256
+  `4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e`.
+
+Each guest produced three distinct count-one alerts. List, show and
+alert tail agreed on the process keys, alert ids and cited execs. Each
+lineage ended with the observed parent and Bash actor, matched by PID
+and start time. The observed cursors below are positions, not alert ids
+or a promise of consecutive numbers.
+
+- **A (`c1`):** With the events client frozen, the alert arrived live
+  and was listed and shown. Once resumed, the tap yielded exactly one
+  matching exec; its whole event body equalled the stored citation.
+  Fixture launch to observed alert took 210 ms on Fedora and 170 ms on
+  Rocky. These times include fixture startup and polling. Neither is a
+  p99 latency measurement.
+- **Clean restart:** `alerts show` for A returned byte-identical JSON. Alert tail resumed
+  from `c1`; event tail reported both boot ids and an unknown gap count,
+  then received a fresh canary. Across both restarts the host id stayed
+  fixed and each agent run had a new boot id.
+- **B (`c4`):** After the second restart, B was stored with no connected
+  client and zero live publications. Alert tail reconnected from `c1`
+  and replayed B once. **C (`c6`)** arrived live after replay.
+
+No sampled loss or store failure was observed. All six shutdowns drained
+the queue with zero evicted, refused or left. Children were reaped,
+guest state removed and no runner VM or private scratch remained.
+The agent and ctl ran as root; only the benign empty-FIFO trigger ran
+as a non-root user. This did not test admin-group access, high load,
+desktop deployment or enforcement. A match is not a malware verdict.
 
 ## systemd-unit.sh
 

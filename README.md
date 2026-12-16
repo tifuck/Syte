@@ -1,12 +1,36 @@
 # antimalware (working name)
 
-Real-time, behavior-based malware detection and response for Linux desktops
-and servers.
+Linux daemon and local CLI for **audit-only** process monitoring. With the
+production eBPF hooks attached, the daemon observes exec, fork and exit,
+tracks lineage and stores alerts with the events that triggered them.
 
-> **Status: planning.** No code yet. Plan: [docs/PLAN.md](docs/PLAN.md).
-> Progress: [docs/progress/TRACKER.md](docs/progress/TRACKER.md).
+The default pack has one experimental behavior rule:
+[**LNX-EXEC-0004**](rules/behavior/execution/LNX-EXEC-0004.yaml) flags a
+Bash invocation with a single script path like `/dev/shm/job/input.sh`.
+This low-confidence alert does not prove that Bash opened the script,
+ran commands or encountered malware. This is not broad endpoint protection.
+There is no enforcement, desktop UI or installer.
+
+## Verify a first alert
+
+1. Build the [production eBPF object](crates/sensor-linux-ebpf/README.md#building-the-bpf-object)
+   with `sh scripts/ebpf-build.sh exec-sensor`. Record its SHA-256. Use the
+   [release build](crates/agent/README.md#process-sensor) to embed it with
+   `require-exec-sensor` and build the matching CLI. An ordinary build
+   without the object has no process sensor.
+2. Follow the [pinned disposable VM run](tests/integration/README.md#live-alertsh).
+   It checks the full pack, a benign empty FIFO, stored evidence and
+   reconnects on restart. Run privileged checks **only in a disposable VM**,
+   never on a workstation.
+3. For a separate running guest agent, check [audit coverage](crates/agent/README.md#check-audit-coverage)
+   with `antimalware-ctl --socket "$sock" status`, not just readiness. Use the
+   [read-only CLI examples](crates/ctl/README.md#inspect-alerts) to list,
+   inspect and follow alerts on its socket.
 
 ## Goals
+
+The [plan](docs/PLAN.md) describes the intended product, not current
+coverage. See the [tracker](docs/progress/TRACKER.md) for progress.
 
 - Watch processes, files, network activity, logins and kernel changes in real time.
 - Detect malicious behavior while it happens, not only known-bad files.
