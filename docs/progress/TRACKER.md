@@ -378,7 +378,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [~] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. Needs: P0.2.7, P0.1.11. → [task](tasks/P10.1.3.md)
 - [~] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. Needs: P10.1.1. → [task](tasks/P10.1.4.md)
 - [~] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. Needs: P1.3.3, P5.1.3. → [task](tasks/P10.1.5.md)
-- [ ] P10.1.6 Bounded store-backed action history for the desktop and CLI. Needs: P1.6.5, P5.1.1.
+- [~] P10.1.6 Bounded store-backed action history for the desktop and CLI. Needs: P1.6.5, P5.1.1. → [task](tasks/P10.1.6.md)
 
 ### P10.2 Screens
 
