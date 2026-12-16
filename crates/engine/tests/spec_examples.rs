@@ -4,11 +4,19 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use antimalware_common::{ActionKind, Category, Confidence, EventKind, Mode, Severity};
+use antimalware_common::{
+    ActionKind, Argv, BootId, Category, Confidence, Event, EventId, EventKind, EventPayload, Exec,
+    HostId, Mode, MonoTime, ProcessKey, ProcessRef, ProcessSnapshot, Severity, Stdio, StdioKind,
+    WallTime,
+};
+use antimalware_engine::alert::{AlertOutcome, Alerter, Matched, build_rule_alert};
+use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::{
-    Document, Entry, Field, Form, Op, RuleClass, Source, Target, parse_file,
+    CompiledRules, Document, Entry, EvaluationScratch, Field, Form, Op, RuleClass, RuleFile,
+    Source, Target, load_rule_set, parse_file,
 };
 use common::{pack_path, read_doc, yaml_blocks};
 
@@ -197,6 +205,132 @@ fn every_rules_md_example_parses() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), 11);
+}
+
+#[test]
+fn linux_exec_examples_raise_with_one_shared_chain_and_the_stamped_event() {
+    let blocks = yaml_blocks(&read_doc("RULES.md"));
+    let example = |id: &str| {
+        let line = format!("id: {id}");
+        blocks
+            .iter()
+            .find(|(_, text)| text.lines().any(|l| l == line))
+            .unwrap()
+            .1
+            .as_bytes()
+    };
+    let set = load_rule_set(&[
+        RuleFile {
+            source: Source::PackagedPack,
+            path: "execution/LNX-EXEC-0001.yaml",
+            bytes: example("LNX-EXEC-0001"),
+        },
+        RuleFile {
+            source: Source::PackagedPack,
+            path: "execution/LNX-EXEC-0006.yaml",
+            bytes: example("LNX-EXEC-0006"),
+        },
+        RuleFile {
+            source: Source::Local,
+            path: "web.rules.yaml",
+            bytes: b"format: 1\noverride: LNX-EXEC-0006\nmode: audit\nseverity: critical\n",
+        },
+    ]);
+    assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
+    let rules = CompiledRules::new(Arc::new(set), Mode::Protect, &[]).unwrap();
+    let mut scratch = EvaluationScratch::default();
+    let mut tree = ProcessTree::new(8, 128 * 1024);
+    let key = |pid| ProcessKey::new(pid, 1);
+    let image = |argv, stdio| Exec {
+        argv,
+        cwd: None,
+        env: None,
+        stdio,
+        fileless: None,
+        caps: None,
+    };
+    for (pid, name) in [(1, "init"), (2, "nginx")] {
+        assert!(tree.seed(
+            MonoTime::from_nanos(2),
+            key(pid),
+            ProcessSnapshot {
+                name: Some(name.into()),
+                parent: (pid > 1).then(|| key(pid - 1)),
+                ..ProcessSnapshot::default()
+            },
+            image(Argv::from_args([name]), None),
+        ));
+    }
+    let shell = |parent, socket| Event {
+        event_id: EventId::new(77),
+        boot_id: BootId::from_bytes([42; 16]),
+        host_id: HostId::from_bytes([5; 16]),
+        ts_mono_ns: MonoTime::from_nanos(30),
+        ts_wall: WallTime::from_unix_nanos(900),
+        proc: Some(ProcessRef::with_snapshot(
+            key(3),
+            Arc::new(ProcessSnapshot {
+                name: Some("sh".into()),
+                parent: Some(key(parent)),
+                session_id: Some(2),
+                ..ProcessSnapshot::default()
+            }),
+        )),
+        payload: EventPayload::ProcessExec(image(
+            Argv::from_partial_args(["sh"]),
+            Some(Stdio {
+                stdin: socket,
+                stdout: socket,
+                stderr: StdioKind::Closed,
+            }),
+        )),
+    };
+    let local = shell(1, StdioKind::UnixSocket);
+    tree.observe(&local);
+    assert_eq!(
+        rules
+            .rule_matches(&local, &tree, &mut scratch)
+            .unwrap()
+            .iter()
+            .len(),
+        0
+    );
+
+    let exec = shell(2, StdioKind::NetSocket);
+    tree.observe(&exec);
+    let matches = rules.rule_matches(&exec, &tree, &mut scratch).unwrap();
+    let mut hits = matches.iter();
+    assert_eq!(hits.len(), 2);
+    let mut alerter = Alerter::new();
+    let mut lineage = None;
+    for (id, mode, severity) in [
+        ("LNX-EXEC-0001", Mode::Protect, Severity::High),
+        ("LNX-EXEC-0006", Mode::Audit, Severity::Critical),
+    ] {
+        let (effective, hit) = hits.next().unwrap();
+        assert_eq!(effective, mode);
+        assert!(matches!(hit.matched, Matched::Single(e) if std::ptr::eq(e, &exec)));
+        let chain = hit.context.lineage;
+        assert!(std::ptr::eq(*lineage.get_or_insert(chain), chain));
+        assert_eq!(
+            chain.iter().map(|p| p.key).collect::<Vec<_>>(),
+            [key(2), key(3)]
+        );
+        assert_eq!(chain[0].argv, Some(Argv::from_args(["nginx"])));
+        assert!(chain[1].argv.as_ref().unwrap().is_truncated());
+        let AlertOutcome::Raise(raise) = alerter.rule_match(&hit) else {
+            panic!()
+        };
+        assert_eq!(raise.event, build_rule_alert(&hit));
+        assert_eq!(raise.event.proc, exec.proc);
+        let EventPayload::AlertRaise(alert) = raise.event.payload else {
+            panic!()
+        };
+        assert_eq!(alert.rule_id.as_bytes(), id.as_bytes());
+        assert_eq!(alert.severity, severity);
+        assert_eq!(alert.evidence.events.items(), [exec.key()]);
+        assert_eq!(alert.evidence.processes.items(), chain);
+    }
 }
 
 #[test]

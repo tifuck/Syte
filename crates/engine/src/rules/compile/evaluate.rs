@@ -5,11 +5,12 @@ use std::collections::hash_map::Entry as Slot;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use antimalware_common::{Event, EventKind, Mode, Severity};
+use antimalware_common::{Event, EventKind, Mode, ProcessEvidence, Severity};
 
 use super::{
     CompilationPlan, CompileError, EventBudget, PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
+use crate::alert::{Context, Matched, RuleMatch};
 use crate::process_tree::ProcessTree;
 use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX};
 use crate::rules::resolve::cmdline;
@@ -30,6 +31,37 @@ pub struct CompiledRules {
     settings: Vec<(Mode, Option<Severity>)>,
     buckets: [Vec<usize>; EventKind::ALL.len()],
     text: TextMatchers,
+}
+
+/// Completed matches for one stamped event. The event and generation are
+/// borrowed; the bounded evidence is shared by all matches, not by the tree.
+#[derive(Debug)]
+pub struct EventMatches<'a> {
+    event: &'a Event,
+    rules: Vec<PlannedRule<'a>>,
+    lineage: Vec<ProcessEvidence>,
+    target: Option<ProcessEvidence>,
+}
+
+impl EventMatches<'_> {
+    /// Effective mode and alert input in load order. Pass the latter to
+    /// [`crate::alert::Alerter::rule_match`] or [`crate::alert::build_rule_alert`].
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (Mode, RuleMatch<'_>)> {
+        let context = Context {
+            lineage: &self.lineage,
+            target: self.target.as_ref(),
+            ..Context::default()
+        };
+        self.rules.iter().map(move |hit| {
+            let matched = RuleMatch {
+                rule: hit.rule,
+                severity_override: hit.severity_override,
+                matched: Matched::Single(self.event),
+                context,
+            };
+            (hit.mode, matched)
+        })
+    }
 }
 
 /// Reusable matcher buffers for one consumer. No event or generation
@@ -64,6 +96,30 @@ impl CompiledRules {
             settings,
             text,
         })
+    }
+
+    /// Evaluate after `tree.observe(event)` and resolve alert evidence only
+    /// after the whole event succeeds. No response action is taken.
+    pub fn rule_matches<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+    ) -> Result<EventMatches<'a>, WorkExhausted> {
+        let rules = self.evaluate(event, tree, scratch)?;
+        let mut matches = EventMatches {
+            event,
+            rules,
+            lineage: Vec::new(),
+            target: None,
+        };
+        if !matches.rules.is_empty()
+            && let Some(fields) = EventFields::new(event, tree)
+        {
+            matches.lineage = fields.lineage();
+            matches.target = fields.target_evidence();
+        }
+        Ok(matches)
     }
 
     /// Evaluate after `tree.observe(event)`. Return enabled matches in load

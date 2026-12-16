@@ -18,6 +18,8 @@
 //! rules against caller-supplied homes and indexes enabled rules by kind
 //! before matcher construction. [`CompiledRules`] owns the resulting
 //! generation and evaluates one event with consumer-local [`EvaluationScratch`].
+//! [`CompiledRules::rule_matches`] gives the alert consumer [`EventMatches`]
+//! with shared evidence and the effective mode for each match.
 //!
 //! ```
 //! use antimalware_engine::rules::{Document, Form, Source, parse_file};
@@ -54,8 +56,8 @@ mod set;
 mod yaml;
 
 pub use compile::{
-    CompilationPlan, CompileError, CompiledRules, EvaluationScratch, EventBudget, PlannedRule,
-    TextHits, TextMatchers, WorkExhausted,
+    CompilationPlan, CompileError, CompiledRules, EvaluationScratch, EventBudget, EventMatches,
+    PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};

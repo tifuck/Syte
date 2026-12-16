@@ -2,9 +2,11 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use antimalware_common::{
-    Argv, Event, EventPayload as P, FileId, FileMeta, PathText, ProcessKey, Text,
+    Argv, Event, EventPayload as P, Exec, FileId, FileMeta, MonoTime, PathText, ProcessEvidence,
+    ProcessKey, Text,
 };
 
 use super::fields::RULE_KINDS;
@@ -134,6 +136,53 @@ impl<'a> EventFields<'a> {
             .map(move |record| self.value(field, record))
     }
 
+    fn actor_exec(self) -> Option<&'a Exec> {
+        match &self.event.payload {
+            P::ProcessExec(image) => Some(image),
+            _ => self
+                .tree
+                .get_at(self.event.proc.as_ref()?.key, self.event.ts_mono_ns)?
+                .exec_at(self.event.ts_mono_ns),
+        }
+    }
+
+    /// Build once per matching event. Keep the tree's one extra ancestor
+    /// so the alert builder can flag truncation after including the actor.
+    pub(super) fn lineage(self) -> Vec<ProcessEvidence> {
+        let Some(actor) = &self.event.proc else {
+            return Vec::new();
+        };
+        let mut chain = vec![ProcessEvidence {
+            key: actor.key,
+            snapshot: actor.snapshot.clone(),
+            argv: self.actor_exec().map(|image| image.argv.clone()),
+            provenance: None,
+        }];
+        let session = actor.snapshot.as_ref().and_then(|s| s.session_id);
+        if session != Some(actor.key.pid()) {
+            let at = self.event.ts_mono_ns;
+            for parent in self.tree.ancestors_at(actor.key, at) {
+                chain.push(relative_evidence(parent, at));
+                if session == Some(parent.key.pid()) {
+                    break;
+                }
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
+    pub(super) fn target_evidence(self) -> Option<ProcessEvidence> {
+        // Fork children are evidence, not a source for target.* conditions.
+        let key = match &self.event.payload {
+            P::ProcessFork(fork) => fork.child,
+            _ => self.target()?,
+        };
+        let at = self.event.ts_mono_ns;
+        // Without a retained image the builder still cites the payload key.
+        self.tree.get_at(key, at).map(|p| relative_evidence(p, at))
+    }
+
     fn target(self) -> Option<ProcessKey> {
         match &self.event.payload {
             P::ProcessPtrace(p) | P::ProcessVmWrite(p) => Some(p.target),
@@ -167,13 +216,7 @@ impl<'a> EventFields<'a> {
 
         let actor = self.event.proc.as_ref();
         let snapshot = actor.and_then(|p| p.snapshot.as_deref());
-        let exec = || match &self.event.payload {
-            P::ProcessExec(image) => Some(image),
-            _ => self
-                .tree
-                .get_at(actor?.key, self.event.ts_mono_ns)?
-                .exec_at(self.event.ts_mono_ns),
-        };
+        let exec = || self.actor_exec();
         let relative = record.and_then(|p| p.snapshot_at(self.event.ts_mono_ns));
         let image = record.and_then(|p| p.exec_at(self.event.ts_mono_ns));
         let connection = || match &self.event.payload {
@@ -329,6 +372,15 @@ impl<'a> EventFields<'a> {
             F::KernelMountTarget => text(&payload!(KernelMount).target),
             F::KernelMountFsType => text(payload!(KernelMount).fs_type.as_ref()?),
         })
+    }
+}
+
+fn relative_evidence(process: &Process, at: MonoTime) -> ProcessEvidence {
+    ProcessEvidence {
+        key: process.key,
+        snapshot: process.snapshot_at(at).cloned().map(Arc::new),
+        argv: process.exec_at(at).map(|image| image.argv.clone()),
+        provenance: None,
     }
 }
 

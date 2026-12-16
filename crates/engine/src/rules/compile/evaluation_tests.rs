@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
-use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES};
+use antimalware_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 use antimalware_common::{
-    Argv, BootId, Connection, Event, EventId, EventPayload as P, Exec, Exit, FileEvent, HostId,
-    MonoTime, PathText, ProcessAccess, ProcessKey, ProcessRef, ProcessSnapshot, Promisc, Protocol,
-    WallTime,
+    Argv, BootId, Connection, Event, EventId, EventPayload as P, Evidence, Exec, Exit, FileEvent,
+    Fork, HostId, MonoTime, PathText, ProcessAccess, ProcessKey, ProcessRef, ProcessSnapshot,
+    Promisc, Protocol, SensitiveRead, WallTime,
 };
 
 use super::tests::{load, rule};
 use super::{CompiledRules, EvaluationScratch, Mode, WorkExhausted};
+use crate::alert::build_rule_alert;
 use crate::process_tree::ProcessTree;
 
 fn compile(bodies: &[&str]) -> CompiledRules {
@@ -358,6 +359,133 @@ match:
         tree.observe(&access);
         assert_eq!(indices(&rules, &access, &tree), expected);
     }
+}
+
+fn evidence(rules: &CompiledRules, event: &Event, tree: &mut ProcessTree) -> Evidence {
+    tree.observe(event);
+    let hits = rules
+        .rule_matches(event, tree, &mut EvaluationScratch::default())
+        .unwrap();
+    assert_eq!(hits.iter().len(), 1);
+    let (_, hit) = hits.iter().next().unwrap();
+    let P::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+        panic!()
+    };
+    assert_eq!(alert.evidence.events.items(), [event.key()]);
+    alert.evidence
+}
+
+#[test]
+fn creator_link_survives_key_reuse_but_target_tracks_the_access_time() {
+    let rules = compile(&[
+        "event: process.fork",
+        "event: [process.ptrace, process.vm_write, file.sensitive_read]\nmatch:\n  process.parent.name: original",
+    ]);
+    let mut tree = ProcessTree::new(8, 128 * 1024);
+    let target = ProcessKey::new(2, 1);
+    let child = ProcessKey::new(3, 1);
+    let exec = |at, name: &str| {
+        let mut e = event(P::ProcessExec(image(Argv::from_args([name]))));
+        e.ts_mono_ns = MonoTime::from_nanos(at);
+        e.proc = Some(ProcessRef::with_snapshot(
+            target,
+            Arc::new(ProcessSnapshot {
+                name: Some(name.into()),
+                ..ProcessSnapshot::default()
+            }),
+        ));
+        e
+    };
+    tree.observe(&exec(1, "original"));
+    let mut fork = event(P::ProcessFork(Fork { child }));
+    fork.ts_mono_ns = MonoTime::from_nanos(2);
+    fork.proc = Some(ProcessRef::new(target));
+    let born = evidence(&rules, &fork, &mut tree);
+    assert_eq!(born.target.unwrap().key, child);
+    assert_eq!(
+        born.processes.items()[0].argv,
+        Some(Argv::from_args(["original"]))
+    );
+    let mut exit = event(P::ProcessExit(Exit::default()));
+    exit.ts_mono_ns = MonoTime::from_nanos(10);
+    exit.proc = Some(ProcessRef::new(target));
+    tree.observe(&exit);
+    tree.observe(&exec(20, "replacement"));
+    let access = ProcessAccess { target };
+    let read = P::FileSensitiveRead(SensitiveRead {
+        path: "/proc/2/mem".into(),
+        id: None,
+        target: Some(target),
+    });
+    for (at, payload, expected) in [
+        (9, P::ProcessPtrace(access), Some("original")),
+        (15, P::ProcessVmWrite(access), None),
+        (21, read, Some("replacement")),
+    ] {
+        let mut e = event(payload);
+        e.ts_mono_ns = MonoTime::from_nanos(at);
+        let facts = evidence(&rules, &e, &mut tree);
+        let [parent, actor] = facts.processes.items() else {
+            panic!()
+        };
+        assert_eq!((parent.key, actor.key), (target, child));
+        assert_eq!(parent.argv, Some(Argv::from_args(["original"])));
+        assert!(actor.snapshot.is_none() && actor.argv.is_none());
+        let second = facts.target.unwrap();
+        assert_eq!(second.key, target);
+        assert_eq!(
+            second.snapshot.and_then(|s| s.name.clone()),
+            expected.map(Into::into)
+        );
+        assert_eq!(second.argv, expected.map(|name| Argv::from_args([name])));
+    }
+}
+
+#[test]
+fn delayed_exec_uses_direct_facts_and_never_fills_in_missing_actor_data() {
+    let rules = compile(&["event: [process.exec, process.exit]"]);
+    let mut tree = ProcessTree::new(4, 128 * 1024);
+    let mut newer = event(P::ProcessExec(image(Argv::from_args(["later"]))));
+    newer.ts_mono_ns = MonoTime::from_nanos(30);
+    tree.observe(&newer);
+    let mut earlier = event(P::ProcessExec(image(Argv::default())));
+    let facts = evidence(&rules, &earlier, &mut tree);
+    let [actor] = facts.processes.items() else {
+        panic!()
+    };
+    assert_eq!(actor.argv, Some(Argv::default()));
+    assert!(actor.snapshot.is_none() && actor.provenance.is_none());
+    earlier.payload = P::ProcessExit(Exit::default());
+    let facts = evidence(&rules, &earlier, &mut tree);
+    assert!(facts.processes.items()[0].argv.is_none());
+    earlier.proc = None;
+    let facts = evidence(&rules, &earlier, &mut tree);
+    assert!(facts.processes.items().is_empty());
+    assert!(facts.user.is_none() && facts.target.is_none());
+}
+
+#[test]
+fn alert_chain_keeps_nearest_ancestors_and_flags_a_dropped_root() {
+    let rules = compile(&["event: process.exit"]);
+    let mut tree = ProcessTree::new(32, 256 * 1024);
+    let key = |pid| ProcessKey::new(pid, 1);
+    let last = u32::try_from(ALERT_PROCESSES_MAX).unwrap() + 1;
+    for pid in 1..=last {
+        assert!(tree.seed(
+            MonoTime::from_nanos(1),
+            key(pid),
+            ProcessSnapshot {
+                parent: (pid > 1).then(|| key(pid - 1)),
+                ..ProcessSnapshot::default()
+            },
+            image(Argv::default()),
+        ));
+    }
+    let mut exit = event(P::ProcessExit(Exit::default()));
+    exit.proc = Some(ProcessRef::new(key(last)));
+    let chain = evidence(&rules, &exit, &mut tree).processes;
+    assert!(chain.is_truncated());
+    assert!(chain.items().iter().map(|p| p.key).eq((2..=last).map(key)));
 }
 
 #[test]
