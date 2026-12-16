@@ -80,11 +80,11 @@ expect "missing artifact" 2 "artifact not found" sh "$script" rocky9 "$tmp/none"
 expect "--list" 0 "fedora" sh "$script" --list
 expect "--help" 0 "Exit status" sh "$script" --help
 
-# 2. Image table: six entries, every field present and well formed.
+# 2. Image table: six kernel entries and two installer guests.
 lib images >"$tmp/table"
 bad=$(awk -F'|' '
 function vendor(u) {
-	return u ~ /^https:\/\/(dl\.rockylinux\.org|cloud-images\.ubuntu\.com|keyserver\.ubuntu\.com|cloud\.debian\.org|dl\.fedoraproject\.org|fedoraproject\.org)\//
+	return u ~ /^https:\/\/(dl\.rockylinux\.org|cloud-images\.ubuntu\.com|keyserver\.ubuntu\.com|cloud\.debian\.org|dl\.fedoraproject\.org|fedoraproject\.org|geo\.mirror\.pkgbuild\.com|gitlab\.archlinux\.org|cloud\.centos\.org)\//
 }
 {
 	e = ""
@@ -92,8 +92,20 @@ function vendor(u) {
 	if (seen[$1]++) e = e " duplicate"
 	if (!vendor($2) || !vendor($3)) e = e " url"
 	if ($4 != "sha256" && $4 != "sha512") e = e " algorithm"
+	if ($1 == "arch" && ($2 !~ /Arch-Linux-x86_64-cloudimg-[0-9.]+\.qcow2$/ ||
+	    $3 != $2 ".SHA256" || $4 != "sha256" || $5 != "detached" || $6 != $3 ".sig" ||
+	    $7 != "https://gitlab.archlinux.org/archlinux/arch-boxes/-/raw/master/README.md" ||
+	    $8 != "1B9A16984A4E8CB448712D2AE0B78BF4326C6F8F")) e = e " arch-signature"
+	if ($1 == "centos9" && ($2 !~ /CentOS-Stream-GenericCloud-9-[0-9.]+\.x86_64\.qcow2$/ ||
+	    $3 != $2 ".SHA256SUM" || $5 != "pinned" ||
+	    $8 != "fd6b277f092cef6552f7163b8bcafa51e89e7b0524f029fea09f76e845afc7ca")) e = e " centos-pin"
+	if ($1 ~ /^ubuntu(2204|2404)$/ && ($4 != "sha256" || $5 != "detached" ||
+	    $6 != $3 ".gpg" || $8 != "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81")) e = e " ubuntu-signature"
 	if ($5 == "none") {
-		if ($6 != "-" || $7 != "-" || $8 != "-") e = e " unsigned-fields"
+		if ($1 !~ /^debian(12|13)$/ || $6 != "-" || $7 != "-" || $8 != "-") e = e " unsigned-fields"
+	} else if ($5 == "pinned") {
+		if ($1 != "centos9" || $4 != "sha256" || $6 != "-" || $7 != "-" ||
+		    length($8) != 64 || $8 !~ /^[0-9a-f]+$/) e = e " digest-pin"
 	} else if ($5 == "detached" || $5 == "clearsigned") {
 		if ($5 == "detached" && !vendor($6)) e = e " signature-url"
 		if ($5 == "clearsigned" && $6 != "-") e = e " signature-url"
@@ -104,7 +116,7 @@ function vendor(u) {
 }' "$tmp/table")
 names=$(cut -d'|' -f1 "$tmp/table" | sort | tr '\n' ' ')
 if [ -z "$bad" ] &&
-	[ "$names" = "debian12 debian13 fedora rocky9 ubuntu2204 ubuntu2404 " ]; then
+	[ "$names" = "arch centos9 debian12 debian13 fedora rocky9 ubuntu2204 ubuntu2404 " ]; then
 	pass "image table complete, https vendor URLs"
 else
 	printf '%s\n' "$bad" "entries: $names" >"$tmp/out"
@@ -131,6 +143,55 @@ expect "checksum conflicting lines fail" 1 "" lib "sums_hash '$tmp/conflict' img
 printf 'tampered\n' >>"$tmp/img.qcow2"
 expect "tampered image does not match" 1 "" lib \
 	"[ \"\$(sums_hash '$tmp/gnu256' img.qcow2 sha256)\" = \"\$(file_hash sha256 '$tmp/img.qcow2')\" ]"
+
+# Run main through image verification, never boot. Let the runner select and
+# parse the real row; only replace its trust field for throwaway images/keys.
+vendor=$tmp/vendor
+mkdir "$vendor" "$tmp/bin"
+for tool in qemu-system-x86_64 qemu-img curl; do
+	printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/$tool"
+	chmod +x "$tmp/bin/$tool"
+done
+image_run() (
+	PATH=$tmp/bin:$PATH
+	# shellcheck disable=SC2034 # read by the sourced script
+	VM_TEST_LIB=1
+	# shellcheck source=/dev/null
+	. "$script"
+	fixture_pin=$1
+	shift
+	images() {
+		awk -F'|' -v OFS='|' -v p="$fixture_pin" 'p != "-" { $8 = p } { print }' "$tmp/table"
+	}
+	fetch() { cp "$vendor/${1##*/}" "$2"; }
+	start_vm() { exit 0; }
+	main --cache "$tmp/image-cache" --accel tcg "$@" -- true
+)
+image_name() {
+	lib "image_row $1" | cut -d'|' -f2 | sed 's,.*/,,'
+}
+centos=$(image_name centos9)
+printf 'pretend image\n' >"$vendor/$centos"
+printf 'SHA256 (%s) = %s\n' "$centos" "$h256" >"$vendor/$centos.SHA256SUM"
+expect "CentOS: --pin cannot override real repository pin" 90 "does not match repository pin" \
+	image_run - --pin "$h256" centos9
+expect "CentOS: matching repository pin" 0 "image $centos sha256 $h256 verified" \
+	image_run "$h256" centos9
+rm "$vendor/$centos.SHA256SUM"
+expect "CentOS: missing sums even on cache hit" 90 "cannot fetch" image_run "$h256" centos9
+changed=$(sha256sum <"$tmp/img.qcow2" | cut -d' ' -f1)
+printf 'SHA256 (%s) = %s\n' "$centos" "$changed" >"$vendor/$centos.SHA256SUM"
+expect "CentOS: --pin cannot override repository pin" 90 "does not match repository pin" \
+	image_run "$h256" --pin "$changed" centos9
+printf 'SHA256 (%s) = %s\n' "$centos" "$h256" >"$vendor/$centos.SHA256SUM"
+expect "CentOS: --pin also enforced" 90 "pinned $changed" image_run "$h256" --pin "$changed" centos9
+cached=$tmp/image-cache/images/centos9/$h256/$centos
+rm "$cached"
+cp "$tmp/img.qcow2" "$cached"
+cp "$tmp/img.qcow2" "$vendor/$centos"
+expect "CentOS: corrupt cache and replacement rejected" 90 "$changed does not match $h256" \
+	image_run "$h256" centos9
+expect "CentOS: no corrupt cache left" 1 "" test -e "$cached"
 
 # 4. Signatures with throwaway keys made now (never committed).
 if command -v gpg >/dev/null 2>&1 && command -v gpgv >/dev/null 2>&1; then
@@ -167,6 +228,37 @@ if command -v gpg >/dev/null 2>&1 && command -v gpgv >/dev/null 2>&1; then
 	expect "tampered clearsigned file fails" 1 "" lib \
 		"verify_sig clearsigned '$tmp/sums.clear.bad' - '$kr' $good '$tmp/o5'"
 	expect "no output left after a failure" 1 "" test -e "$tmp/o5"
+	# Like arch-boxes, sign with a subkey and publish the primary in a README.
+	gk --quick-add-key "$good" ed25519 sign never
+	subkey=$(gk --with-colons --list-keys "$good" | awk -F: '$1 == "fpr" && ++n == 2 { print $10 }')
+	{ printf '# Releases\n```\n'; gk --export --armor "$good"; printf '```\n'; } >"$vendor/README.md"
+	arch=$(image_name arch)
+	printf '%s  %s\n' "$h256" "$arch" >"$vendor/$arch.SHA256"
+	gk --local-user "${subkey:?}!" --detach-sign "$vendor/$arch.SHA256"
+	expect "Arch: real pin rejects fixture key" 90 "not found in" image_run - arch
+	cp "$tmp/img.qcow2" "$vendor/$arch"
+	expect "Arch: signed sums do not excuse a corrupt disk" 90 "$changed does not match $h256" \
+		image_run "$good" arch
+	printf 'pretend image\n' >"$vendor/$arch"
+	expect "Arch: signing subkey and embedded primary" 0 "image $arch sha256 $h256 verified" \
+		image_run "$good" arch
+	mv "$vendor/$arch.SHA256.sig" "$tmp/arch.sig"
+	expect "Arch: cached disk still needs signature" 90 "cannot fetch" image_run "$good" arch
+	mv "$tmp/arch.sig" "$vendor/$arch.SHA256.sig"
+	printf '\n' >>"$vendor/$arch.SHA256"
+	expect "Arch: altered sums rejected before cache reuse" 90 "bad signature" image_run "$good" arch
+
+	rm "$tmp/image-cache/keys/$good.gpg"
+	gk --export --armor "$good" >"$vendor/lookup?op=get&search=0xD2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+	for ubuntu in ubuntu2204 ubuntu2404; do
+		img=$(image_name "$ubuntu")
+		printf 'pretend image\n' >"$vendor/$img"
+		printf '%s *%s\n' "$h256" "$img" >"$vendor/SHA256SUMS"
+		gk --local-user "$good" --detach-sign -o "$vendor/SHA256SUMS.gpg" "$vendor/SHA256SUMS"
+		expect "$ubuntu: signed image verified" 0 "image $img sha256 $h256 verified" image_run "$good" "$ubuntu"
+		rm "$vendor/SHA256SUMS.gpg"
+		expect "$ubuntu: missing signature on cache hit" 90 "cannot fetch" image_run "$good" "$ubuntu"
+	done
 	# keyring() with fetch replaced by a local copy.
 	expect "keyring keeps a key with the pinned fingerprint" 0 "" lib \
 		"fetch() { cp \"\$1\" \"\$2\"; }; keyring '$tmp/good.asc' $good '$tmp/k1.gpg' && test -s '$tmp/k1.gpg'"
@@ -177,7 +269,6 @@ else
 fi
 
 # 5. Free port: skips listening ports.
-mkdir "$tmp/bin"
 cat >"$tmp/bin/ss" <<'EOF'
 #!/bin/sh
 awk 'BEGIN { for (p = 20000; p < 60000; p++) if (p != 43210) print "LISTEN 0 4096 127.0.0.1:" p " 0.0.0.0:*" }'

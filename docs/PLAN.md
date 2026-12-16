@@ -67,7 +67,8 @@ Goals:
 - Response: kill, suspend, quarantine, pre-exec block, IP block, host
   isolation.
 - Full CLI for headless Linux servers and desktops; desktop notifications on
-  GUI hosts.
+  GUI hosts. Linux GUI and installer work runs alongside the CLI before v1
+  (owner update 2026-12-16, [ADR-0021](decisions/0021-linux-desktop-runtime.md)).
 
 Non-goals for now:
 
@@ -78,9 +79,6 @@ Non-goals for now:
 - Email or web-proxy scanning, vulnerability or patch management.
 - Mobile platforms.
 - Replacing a network firewall or a dedicated network IDS appliance.
-- A desktop GUI or tray app before v1; the CLI and desktop notifications
-  cover desktops (decided 2026-12-12). The desktop app follows after v1 as
-  P10; design in [design/DESKTOP-APP.md](design/DESKTOP-APP.md) (ADR-0015).
 - TLS plaintext inspection (decided 2026-12-12).
 - Non-systemd distributions and kernels below 5.14 in the MVP (ADR-0011).
 
@@ -264,7 +262,7 @@ One privileged daemon per host. Sensors feed a bounded event pipeline into the
 detection engine; alerts go to the response layer (gated by mode and guards),
 the local store and configured outputs. `ctl` talks to the daemon over a unix
 socket. The daemon is always on and never waits for a client; `ctl`, the
-session helper and the later desktop app (P10) connect to it and catch up on
+session helper and the desktop app (P10) connect to it and catch up on
 unacknowledged alerts when they start (ADR-0016). Details:
 
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC, efficiency pipeline
@@ -341,7 +339,7 @@ or split as implementation uncovers gaps:
 - **P8** Windows, after the v1 release.
 - **P9** macOS; its research can start with P8 because the Apple entitlement
   has a long lead time.
-- **P10** Desktop app for Linux, after the v1 release: toolkit choice, control-socket read API, app shell, Overview, Alert detail and Processes screens, status icon, packaging. Design in [design/DESKTOP-APP.md](design/DESKTOP-APP.md).
+- **P10** Desktop app for Linux, starting before v1: toolkit choice, control-socket read API, app shell, Overview, Alert detail and Processes screens, status icon, packaging. Design in [design/DESKTOP-APP.md](design/DESKTOP-APP.md).
 
 ## 10. Risks
 

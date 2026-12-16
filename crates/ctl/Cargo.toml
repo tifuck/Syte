@@ -1,5 +1,6 @@
 [package]
 name = "antimalware-ctl"
+default-run = "antimalware-ctl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

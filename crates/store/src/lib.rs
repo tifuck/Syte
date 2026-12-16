@@ -22,6 +22,7 @@
 
 mod alerts;
 mod allowlists;
+mod audit;
 mod error;
 mod incidents;
 mod migrate;
@@ -44,6 +45,7 @@ pub use allowlists::{
     ALLOWLIST_ENTRIES_MAX, ALLOWLIST_REASON_MAX_BYTES, ALLOWLIST_RULE_MAX_BYTES, ALLOWLIST_SCOPES,
     ALLOWLIST_VALUE_MAX_BYTES, AllowlistId, NewAllowlistEntry, StoredAllowlistEntry,
 };
+pub use audit::{ACTION_AUDIT_PAGE_MAX, ActionAuditRecord, AuditAllowlist, AuditedAction};
 pub use error::{Error, Result};
 pub use incidents::{
     INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RESTART_REASON, StoredIncident,

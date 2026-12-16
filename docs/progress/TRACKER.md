@@ -56,6 +56,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P0.2.9 Run shellcheck on `scripts/`, fix its findings and make the CI shellcheck step blocking (it has never run; not installed on the dev machine). → [task](tasks/P0.2.9.md) (done 2026-12-12)
 - [ ] P0.2.10 Keep pinned CI actions and tool versions current (dependabot for `github-actions` or a documented manual routine; owner choice at publishing). Needs: P0.1.10.
 - [ ] P0.2.11 Verify the real linked Linux eBPF object in CI, including toolchain identity and CO-RE records, in addition to the host build. Keep privileged load tests in disposable VMs. Needs: P0.2.3, P1.1.2.
+- [x] P0.2.12 Extend the disposable installer test matrix to verified Arch Linux and CentOS Stream guests, retaining existing Ubuntu and signed-image checks. → [task](tasks/P0.2.12.md) (done 2026-12-16)
 
 ## P1 Telemetry spike and event pipeline (Linux)
 
@@ -243,7 +244,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 - [x] P5.1.1 `ctl alerts` list, show, acknowledge. Adds the ack state on alert items, an unacknowledged-only filter and the `alerts.ack` request (change role), all additive (from P1.2.3). From P3.2.1: show count, first and last seen, the reopened state and audit history. From P1.2.6: new commands map `unavailable` to exit 1 and `busy` to exit 10. For integration after P1.6.2 and P5.1.7: acknowledge and read back the updated alert in one serialized store request (no intervening reopen), using peer identity and agent time; return the original acknowledgement on retry. Test concurrent repeat ordering. Fill IPC pages in increasing ChangeSeq order with byte-bounded reads; a later change to the same key can appear again, so preserve it and advance the cursor. Never wait on a client while holding the store. Take the latest 16 audit records in sequence order with truncation on get, and document that a filtered list is not a live mirror. → [task](tasks/P5.1.1.md) (done 2026-12-15)
 - [ ] P5.1.2 `ctl` scan (profiles) and quarantine commands. Needs: P5.1.1, P3.3.4, P4.2.2.
-- [ ] P5.1.3 `ctl` process tree view. Needs: P1.4.4, P1.3.4.
+- [x] P5.1.3 `ctl` process tree view. → [task](tasks/P5.1.3.md) (done 2026-12-16)
 - [ ] P5.1.4 `ctl report`: scan history and daily or weekly summary reports. Needs: P1.4.5, P3.3.4.
 - [ ] P5.1.5 `ctl` rules, allowlist, mode, resume and unblock commands. From P3.5.6: implement RULES.md 9.5 (managed `ctl-<ID>.rules.yaml`, the refusals, validate then rename then reload). From P3.2.3: validate with `Entry::parse` before `add_allowlist_entry`. From P1.6.5: refresh the live allowlist on successful changes and surface per-entry suppression accounting. Needs: P5.1.1, P3.2.3, P3.5.6, P4.1.1, P4.2.1, P4.3.1.
 - [ ] P5.1.6 `ctl` incident list and show, and an incident cursor in the alert list and tail requests (found in P3.2.2; the store has `get_incident` and `list_incident_changes`, no lookup of the incident of an alert yet). Needs: P5.1.1, P3.2.2.
@@ -319,7 +320,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P6.7.3 Automatic signed rule and signature updates: scheduled fetch, signature verification before parsing or deserializing, monotonic pack version (downgrade protection), atomic swap, ignore-mark flush, rollback on failure, `ctl update`. Source and signing per ADR-0012 (release assets, Ed25519 minisign signatures). From P3.5.6: verify the signature over the exact manifest bytes before `verify_pack`; store the active and previous `PackRecord` and use `Request::Rollback`; check `channel`; an archive transport needs its digest signed before unpacking (PACKS.md 12). Needs: P3.5.6, P3.5.9, P2.1.6, P5.1.5.
 - [ ] P6.7.4 Host isolation that keeps loopback, the allowlist and the operator's SSH access; auto-expiry; agent's own nftables table, re-applied after a flush; `ctl isolate` and `ctl unisolate`. Needs: P4.3.1, P2.4.2, P5.1.5.
 - [ ] P6.7.5 Email alert output, with the same secret redaction as webhooks. Needs: P5.2.1.
-- [ ] P6.7.6 Desktop notifications on GUI hosts through a per-user session helper (the root daemon has no session bus). Needs: P5.2.1.
+- [x] P6.7.6 Desktop notifications on GUI hosts through a per-user session helper (the root daemon has no session bus). Use committed alert subscriptions independently of journald output, per the accelerated desktop request. → [task](tasks/P6.7.6.md) (done 2026-12-16)
 - [ ] P6.7.8 Session helper lifecycle (ADR-0016): starts on every graphical login as a systemd user unit (XDG autostart fallback), independent of the desktop app; reconnects after agent restarts; on login shows unacknowledged alerts raised while the user was away. Needs: P6.7.6, P1.4.7.
 - [ ] P6.7.7 Degraded-mode backends for kernels below the support floor (netlink proc connector, sock_diag polling, inotify) and coverage-gap report in `ctl status` (moved from P2.5.1). Needs: P1.4.3, P1.4.4.
 
@@ -367,20 +368,29 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ## P10 Desktop app (Linux, advanced by owner request 2026-12-16)
 
-Design: `docs/design/DESKTOP-APP.md` (ADR-0015). No GUI before v1 (Q6); the app
+Design: `docs/design/DESKTOP-APP.md` (ADR-0015, ADR-0021). The Linux app
 is an unprivileged client of the agent's control socket, like `ctl`.
 
 ### P10.1 Foundations
 
-- [ ] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Owner requested Linux GUI and installer before v1; record the updated sequencing and use the working name pending Q18. Needs: P0.1.11, P0.1.13, P0.1.14.
-- [ ] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Needs: P10.1.1, P5.1.5.
+- [x] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Owner requested Linux GUI and installer before v1; record the updated sequencing and use the working name pending Q18. → [task](tasks/P10.1.1.md) (done 2026-12-16)
+- [~] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Reuse existing status and alerts and the live process API; separate actions from read access. Needs: P10.1.1, P5.1.3, P1.6.1. → [task](tasks/P10.1.2.md)
+- [x] P10.1.3 Isolated desktop visual test environment and reproducible capture recipe for the installed GTK/WebKit client on Ubuntu. → [task](tasks/P10.1.3.md) (done 2026-12-16)
+- [x] P10.1.4 Native unprivileged desktop runtime with isolated WebKit window, typed local-only bridge, and desktop entry. → [task](tasks/P10.1.4.md) (done 2026-12-16)
+- [~] P10.1.5 Bounded local socket, executable-file and resource observations for the desktop and CLI. Needs: P1.3.3, P5.1.3. → [task](tasks/P10.1.5.md)
+- [x] P10.1.6 Bounded store-backed action history for the desktop and CLI. → [task](tasks/P10.1.6.md) (done 2026-12-16)
+- [~] P10.1.7 Per-action polkit authorization for desktop alert acknowledgement (ADR-0021), with a bounded helper, explicit cancellation and refusal, no generic command runner and no automatic retries. Needs: P10.1.4, P5.1.1. → [task](tasks/P10.1.7.md)
 
 ### P10.2 Screens
 
-- [ ] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Needs: P10.1.2.
-- [ ] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. Needs: P10.2.1.
-- [ ] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. Needs: P10.2.1.
-- [ ] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1.
+- [x] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Build the independently testable shell before connecting data providers. → [task](tasks/P10.2.1.md) (done 2026-12-16)
+- [~] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. Needs: P10.2.1. → [task](tasks/P10.2.2.md)
+- [~] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. Needs: P10.2.1. → [task](tasks/P10.2.3.md)
+- [~] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1. → [task](tasks/P10.2.4.md)
+- [~] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1. → [task](tasks/P10.2.5.md)
+- [~] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1. → [task](tasks/P10.2.6.md)
+- [~] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1. → [task](tasks/P10.2.7.md)
+- [ ] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7.
 
 ### P10.3 Desktop integration and release
 
@@ -389,3 +399,4 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [ ] P10.3.4 One desktop install (ADR-0017): the single desktop download installs the app, the agent service, `ctl` and the session helper; enables and starts the service during install; the installing user can open the app and see status with no extra setup; changes from the app ask for administrator authentication (polkit). Acceptance: on a clean desktop VM, installing only the downloaded file leaves the agent running, the app in the menu and notifications working after the next login; closing the app leaves the agent running. Needs: P10.3.2, P5.3.6, P6.7.8.
 - [ ] P10.3.5 Desktop uninstall choice (Q16): uninstalling the app asks whether to remove the agent service as well or keep protection running; a non-interactive removal (no way to ask) keeps the service and prints how to remove it. Acceptance: in a VM, both answers leave the host in the chosen state with no orphaned units, sockets or session helper autostart entries. Needs: P10.3.4.
 - [ ] P10.3.2 Desktop app packaging: deb and rpm, desktop entry, icon set, AppStream metadata. Needs: P10.2.2, P10.2.3, P10.2.4, P10.3.1, P5.3.2.
+- [ ] P10.3.6 Installed Linux GUI acceptance (split from P10.1.3/P10.1.4): verify menu entry and actual agent-backed non-root client at first launch and after relogin, X11 and Wayland, Ctrl+K focus return, outstanding reads cancelled on close, service independence, notification and permission behavior. Capture installed views separately from isolated debug and fixture renders. Needs: P10.1.3, P10.1.4, P5.3.5, P6.7.6.

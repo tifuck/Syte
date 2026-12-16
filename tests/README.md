@@ -256,6 +256,12 @@ sh scripts/vm-test.sh --check rocky9 -- uname -r
 sh scripts/vm-test.sh fedora ./build/probe -- ./probe --once
 ```
 
+The additional `arch` (Arch Linux) and `centos9` (CentOS Stream 9) entries
+are for installer testing, not changes to the six-kernel matrix. Use the
+same NoCloud seed and disposable overlays. Allow about 1.3 GB for the
+CentOS disk alone. See [installer image provenance and refresh notes](../docs/research/2026-12-16-installer-vm-images.md).
+These guests still need boot and installer validation.
+
 `--check` runs the "Checks before testing" list and prints one line per
 check; record that output and the summary line with the test results. The
 cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms`

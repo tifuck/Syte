@@ -139,7 +139,8 @@ the entry to "Answered". Question numbers are permanent.
 - **Q6 Desktop GUI.** Answered 2026-12-12 (decided by the agent under the owner's delegation): no GUI or tray app before v1; the CLI and
   desktop notifications (P6.7.6) cover desktops. Update 2026-12-12: the
   owner chose the desktop app design (ADR-0015); the app is planned as P10,
-  after v1.
+  after v1. Update 2026-12-16: the owner explicitly requested the Linux
+  desktop and CLI together now. ADR-0021 supersedes the earlier timing.
 - **Q7 Packet payloads.** Answered 2026-12-12 (decided by the agent under the owner's delegation): packet metadata (P7.1.1) and an opt-in,
   local, size-capped pcap of flagged flows (P7.1.2) that is never sent to
   remote outputs. No TLS plaintext inspection (P7.4.1 dropped).

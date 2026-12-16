@@ -1,15 +1,18 @@
-//! Consumer-local process state. Only counters and the one startup snapshot
-//! cross thread boundaries.
+//! Consumer-local process state. Only counters, the startup snapshot and a
+//! bounded immutable view for readers cross thread boundaries.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use antimalware_common::{Counter, Event, EventPayload, Ident, MonoTime};
+use antimalware_common::{
+    BootId, Counter, Event, EventPayload, Ident, List, MonoTime, ProcessList,
+};
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::limits::WINDOW_MAX;
 use antimalware_sensor_linux::procfs::SeedRecord;
 
+use crate::control::tap::Hub;
 use crate::pipeline::CounterSource;
 
 pub(crate) mod startup;
@@ -66,8 +69,17 @@ struct Pending {
     observed_at: MonoTime,
 }
 
+struct View {
+    hub: Arc<Hub>,
+    boot_id: BootId,
+    next: Instant,
+    dirty: bool,
+    no_seed: bool,
+}
+
 pub(crate) struct Lineage {
     pub(super) tree: ProcessTree,
+    view: Option<View>,
     totals: Arc<Totals>,
     latest_exit: Option<MonoTime>,
     pending: Option<Pending>,
@@ -88,6 +100,7 @@ impl Lineage {
         }
         Self {
             tree,
+            view: None,
             totals,
             pending: startup.map(|startup| Pending {
                 startup,
@@ -98,12 +111,33 @@ impl Lineage {
         }
     }
 
+    pub(crate) fn with_view(mut self, hub: Arc<Hub>, boot_id: BootId) -> Self {
+        let no_seed = self.pending.is_none();
+        let dirty = !hub.publish_processes(ProcessList {
+            boot_id,
+            seeding: !no_seed,
+            incomplete: no_seed,
+            processes: List::new(),
+        });
+        self.view = Some(View {
+            hub,
+            boot_id,
+            next: Instant::now(),
+            dirty,
+            no_seed,
+        });
+        self
+    }
+
     pub(crate) fn stats(&self) -> Arc<dyn CounterSource> {
         self.totals.clone()
     }
 
     pub(super) fn observe(&mut self, event: &Event) {
         self.tree.observe(event);
+        if let Some(view) = &mut self.view {
+            view.dirty = true;
+        }
         if self.pending.is_some() && self.tree.counters().guard_overflow != 0 {
             self.totals.guard_overflow.store(1, Ordering::Relaxed);
             self.finish();
@@ -139,6 +173,9 @@ impl Lineage {
                 .store(u64::from(incomplete), Ordering::Relaxed);
         } else if pending.records.len() == 0 {
             return;
+        }
+        if let Some(view) = &mut self.view {
+            view.dirty = true;
         }
         for record in pending.records.by_ref().take(SEED_BATCH) {
             let accepted = !record.zombie
@@ -195,7 +232,32 @@ impl Lineage {
         }
     }
 
-    pub(super) fn wait(&self, health: Option<Duration>) -> Option<Duration> {
+    // Coalesce bursts, including the final update when the queue goes idle.
+    // Never scan retained exits or copy more than the list limit plus one.
+    fn refresh(&mut self) -> Option<Duration> {
+        let view = self.view.as_mut().filter(|v| v.dirty)?;
+        let now = Instant::now();
+        if now >= view.next {
+            let counts = self.tree.counters();
+            view.dirty = !view.hub.publish_processes(ProcessList {
+                boot_id: view.boot_id,
+                seeding: self.pending.is_some(),
+                incomplete: view.no_seed
+                    || self.totals.seed_incomplete.load(Ordering::Relaxed) != 0
+                    || counts.evicted != 0
+                    || counts.refused != 0
+                    || counts.seeds_rejected != 0,
+                processes: List::from_items(self.tree.live_processes()),
+            });
+            view.next = now + Duration::from_secs(1);
+        }
+        view.dirty.then(|| view.next.saturating_duration_since(now))
+    }
+
+    pub(super) fn wait(&mut self, mut health: Option<Duration>) -> Option<Duration> {
+        if let Some(wait) = self.refresh() {
+            health = Some(health.map_or(wait, |gate| gate.min(wait)));
+        }
         if self.pending.as_ref().is_some_and(|p| p.records.len() != 0) {
             return Some(Duration::ZERO);
         }

@@ -1,6 +1,6 @@
 # crates/ctl
 
-Local CLI for the Linux audit agent. `status`, `events tail` and
+Local CLI for the Linux audit agent. `status`, `processes`, `events tail` and
 `alerts list`, `show` and `tail` are read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
 The configured admin group has read access. `alerts ack` changes stored
@@ -12,6 +12,7 @@ command.
 
 ```text
 antimalware-ctl [--socket <path>] status [--json]
+antimalware-ctl [--socket <path>] processes [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
@@ -39,6 +40,44 @@ so (exit 9). Without `--file` a missing default file means the defaults,
 as at the agent's start; a running agent that read a file keeps its
 configuration when the file is removed. It does not compare the file
 with the running configuration (the journal lines of the reload do).
+
+## Observed processes
+
+`processes` prints the live records observed by the agent as a tree. It
+uses `processes.list` (read role), not a local process scan. Changes are
+coalesced at one-second intervals. Missing events can leave stale records
+or gaps: this is not proof of liveness. Check `status` for sensor and loss
+counters. The command does not return arguments, environment or login data.
+
+`processes --json` writes one document. Each row contains its own details:
+
+```json
+{
+  "boot_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+  "seeding": false, "incomplete": false, "truncated": false,
+  "processes": [{
+    "key": {"pid": 42, "start_ns": "10000000"},
+    "parent": {"pid": 1, "start_ns": "0"},
+    "name": "worker", "exe": "/opt/example/worker", "uid": "1000",
+    "tty": null, "has_tty": false, "observed_ns": "20000000"
+  }]
+}
+```
+
+- Match `key` and `parent` by both fields within `boot_id`, never by pid.
+  `parent` is the bound live creator, or the live snapshot parent if no
+  creator is known. Missing parents are roots. A parent can be outside the
+  returned rows. Unknown details are `null`.
+- `uid` is the effective uid. `observed_ns` is the image observation on
+  the sensor clock (Linux BOOTTIME), the startup handoff upper bound for
+  seeds, or first sighting without an image. Nanoseconds are decimal strings.
+- `seeding` means startup collection is pending. `incomplete` flags an
+  absent or incomplete startup walk, rejected tree seeds or tree pressure.
+  `processes` is always an array, newest slots first, limited to 512;
+  `truncated` means further rows were omitted.
+- Name and tty are limited to 32 bytes each; exe to 192. These use common
+  `Text`: a string, `{"str":"prefix","truncated":true}`, or for non-UTF-8
+  `{"hex":"ff"}` with optional `"truncated":true`. Treat as untrusted text.
 
 ## Inspect alerts
 
@@ -262,6 +301,51 @@ without an id (`busy` when the agent is at its client limit) exits 10;
 the agent served no request then. Read commands keep 1 for
 `unavailable` and 10 for `busy`.
 
+## Desktop notifications
+
+`src/bin/antimalware-session.rs` builds a separate, unprivileged client.
+`cargo run -p antimalware-ctl` still selects the CLI. The session binary
+uses the default socket directly, not a CLI subprocess or journald. See
+[desktop packaging](../../packaging/session/README.md) for launchers and
+prerequisites. Closing the app does not stop the helper.
+
+On login it lists the first 32 unacknowledged alerts and subscribes from
+that page's end cursor, even on an empty page. Replay covers later changes.
+Only known-open **high** and **critical** alerts qualify. After subscription,
+the first qualifying alert starts a one-second window. Later changes do not
+postpone delivery. At most once every ten seconds, `notify-send` gets fixed
+text, the number of distinct pending alerts and their highest severity.
+Critical batches request critical urgency. Before dispatch the helper
+processes complete lines already buffered by the last 8 KiB read without
+waiting for more. An acknowledgement removes that pending alert. It cannot
+recall an already dispatched notification. The helper stops a child still
+running after three seconds. A successful exit means submission, not proof
+that the desktop displayed it.
+
+A failed submission keeps the batch for retry. No resume checkpoint passes
+pending alerts until submission succeeds or they are no longer eligible.
+At 256 pending keys a new key ends the stream before its cursor; the helper
+finishes the batch and reconnects for replay. It also reconnects on loss,
+shutdown (including during login), disconnect (including a partial last
+line) or `busy` (1 s doubling to 30 s). It resumes from a safe checkpoint
+or lists again if none exists or the agent refused it. Denial, `unavailable`
+or a malformed complete response ends the helper. Unknown
+additive response types for the current request are skipped, not malformed
+alerts. The checkpoint and the last 256 delivered marks are in memory only.
+
+Dedupe uses alert boot id, event id, severity and the `reopened` flag.
+Seeing an acknowledgement clears the mark. Replay sends only the latest
+state, not acknowledgement history. An initial offline reopen changes the
+flag, but another offline acknowledge/reopen cycle with the flag already
+set looks like a repeat and can be suppressed. Eviction or a fresh login
+can notify again. The store, not the desktop, is the alert record.
+
+`cargo test --locked -p antimalware-ctl --bin antimalware-session` uses
+socket pairs, fake delivery and a temporary runtime directory. It checks
+the two launcher files without starting them and uses `/usr/bin/sleep` as
+a hung notifier to verify termination and reaping. Installed graphical
+login and logout checks belong to P6.7.8.
+
 ## Layout
 
 - `main.rs`: commands, exit codes, help text.
@@ -301,7 +385,7 @@ killed and reaped on unwind (`support::KillOnDrop`).
 
 `antimalware-common` (protocol types), `antimalware-trusted-files` (the
 agent's configuration reader, for `config check`; it brings `rustix`),
-`serde_json` (`status --json`) and `rustix` (`poll(2)` on stdout for
+`serde_json` (`status --json`, `processes --json`) and `rustix` (`poll(2)` on stdout for
 `--reconnect` and quiet streams; a dev-dependency before P1.4.7), all
 already in the workspace. Tests: `rustix` (signals) and the agent
 binary that `cargo test --workspace` builds.
