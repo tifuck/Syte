@@ -368,7 +368,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 
 ## P10 Desktop app (Linux, advanced by owner request 2026-12-16)
 
-Design: `docs/design/DESKTOP-APP.md` (ADR-0015). No GUI before v1 (Q6); the app
+Design: `docs/design/DESKTOP-APP.md` (ADR-0015, ADR-0021). The Linux app
 is an unprivileged client of the agent's control socket, like `ctl`.
 
 ### P10.1 Foundations
