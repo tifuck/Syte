@@ -60,6 +60,7 @@ A library plus a thin binary, so the pipeline is unit-tested:
   `MAX_POLL_TIMEOUT` for sensor authors.
 - `stage`: the consumer thread, stamping, the `Consumer` trait,
   `Observer` and `Observed` (composition for the tap and the engine).
+  `stage::lineage` owns the process tree and the startup handoff.
 - `pipeline`: the three together; counters for `ctl status`, including
   those of added sources (`CounterSource`).
 - `sensors`: the sensors of this build and their counters (below).
@@ -255,8 +256,9 @@ At startup `ctl status` reports `namespace.pid.initial` and
 namespace or when the kernel lacks that namespace type. If either is
 non-initial or unknown, the agent starts without registering the process
 sensor. An embedded sensor then shows `sensor.process.built_in` 1 and
-`sensor.process.attached` 0 and raises `agent:sensor-failed`. The startup
-`/proc` snapshot is not wired in yet (P1.3.4).
+`sensor.process.attached` 0 and raises `agent:sensor-failed`. The daemon skips
+the startup `/proc` walk if either check fails or the sensor is absent
+or mocked.
 
 `build.rs` embeds the exec-sensor eBPF object when the build names it;
 the agent never loads an eBPF object from a path at runtime. A wrong
@@ -320,8 +322,39 @@ retains the initial results, not live coverage. Check `ctl status` under
   through the bounded health flags, not a separate alert per hook.
 - `fork.records.accepted` and `exit.records.accepted` count events before
   queue drops. Check each hook's `lost.ring` and the shared
-  `count_read_failed` (failed reads retain the last values). The full status
-  fixture with the embedded sensor, rule pack and alerts uses 118 of the
-  `pipeline` list's 128 slots, including 40 process counters.
+  `count_read_failed` (failed reads retain the last values).
 
 [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
+
+## Process lineage (P1.3.4)
+
+The consumer updates one in-memory tree from each stamped event before
+`events.tail` and the alert path. If the store cannot open, a counting
+consumer replaces the alert path; the tree and tap still run, even with
+no subscriber. This does not yet run rules against live events (P1.6.4).
+
+Only the exec attachment callback releases the `process-seed` worker,
+even if fork or exit failed. The worker hands the consumer one bounded
+[process snapshot](../../docs/architecture/LINUX-SENSORS.md#startup-lineage-p134),
+not events. The consumer applies up to 16 records after each event or
+idle wake. A live observation wins over a late seed. Missing hooks,
+dropped events and unreadable processes can leave gaps or stale records.
+
+`ctl status` lists these counters with the `tree.` prefix. The full status
+fixture (embedded sensor, verified pack and alerts) uses all 128
+`pipeline` slots without truncation, including 40 process sensor and
+10 tree counters. These are not tree occupancy or memory measurements.
+
+- `live_events` counts stamped events observed, not distinct processes.
+  `exit_visible` counts exits whose timestamp matches the latest record's
+  exit by key just after observation. A later lifetime can hide an exit.
+- `expired` counts records removed after retention, `evicted` those lost
+  earlier to pressure and `refused` live updates too large to keep.
+- `seed_pending` is 1 while awaiting attachment, walking or draining.
+  `seed_incomplete` is 1 if seeding hit a walk limit, failed or was
+  cancelled. Both are 0 when no walk was requested. Neither
+  reports individual read gaps or guarantees complete coverage.
+- `seeded` counts accepted images; `seeds_rejected` counts attempted
+  images rejected for zombie state, live precedence or tree limits, not
+  skipped reads or an unprocessed tail. `guard_overflow` is 1 if either
+  live-key guard overflowed and stopped seeding.

@@ -4,8 +4,8 @@ Userspace side of the Linux sensors: loads and attaches eBPF programs, manages c
 
 What exists:
 
-- `procfs`: the startup snapshot. `procfs::walk(Path::new("/proc"))` returns
-  one record per running process (key, `ProcessSnapshot` fields, `Exec`
+- `procfs`: two walks. The full inventory, `procfs::walk(Path::new("/proc"))`,
+  returns one record per process read (key, `ProcessSnapshot` fields, `Exec`
   fields including what standard streams 0 to 2 are connected to,
   kernel-thread and zombie flags, executable mappings), the TCP and UDP
   sockets each process holds, and counters of what was skipped or cut.
@@ -18,9 +18,11 @@ What exists:
     tables: `net_socket`, `unix_socket` or `socket` when unknown).
   - `procfs/walk.rs`: the walk, records and counters.
   - `procfs::walk_seed(proc_root, cancelled)` (`procfs/walk/seed.rs`): for
-    lineage only, after namespace checks and process sensor attachment.
-    Returns keys, snapshots, exec facts and zombie flags in pid order.
-    Reads only standard descriptors (socket family unknown), no network
+    daemon lineage only, after the initial pid and time namespace checks
+    and confirmed exec attachment. Returns keys, snapshots, exec facts
+    and zombie flags in pid order. The consumer skips leaders seen in `Z`
+    at either `stat` read, even if other threads are alive. Reads only
+    standard descriptors (`StdioKind::Socket` for any socket), no network
     tables or mappings. The 8 MiB estimate pays for 4096 slots, parent
     indexes, retained heap and 1 MiB of read scratch, excluding allocator
     overhead. At the first excess process, byte charge or root entry
@@ -86,5 +88,7 @@ temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.
 Status: live exec, fork and exit checked on Rocky 9.9 and Fedora 45.
 [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 The snapshot library (P1.3.3) includes standard streams (P1.3.5) and
-socket families (P1.2.5); the daemon does not run the walk yet (P1.3.4).
+socket families (P1.2.5). The daemon runs only the bounded
+[startup seed](../../docs/architecture/LINUX-SENSORS.md#startup-lineage-p134),
+not the full inventory.
 Design: docs/architecture/LINUX-SENSORS.md

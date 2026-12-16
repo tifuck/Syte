@@ -36,9 +36,9 @@ the degraded backends land in v1 (P6.7.7).
   or pipes (reverse-shell signal), whether the exe is a memfd or deleted file,
   relevant environment flags (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH`
   anomalies when available).
-- Planned startup (P1.3.4): walk `/proc` to seed the tree with existing
-  processes, loaded shared libraries (`/proc/<pid>/maps`) and open sockets
-  (startup snapshot below).
+- Startup (P1.3.4): seed the tree from a bounded `/proc` walk of existing
+  processes. Loaded mappings and open socket inventory belong to the
+  separate full snapshot below.
 - Credential changes (`commit_creds`), capability changes, `setuid` family.
 - `ptrace`, `process_vm_writev`, `memfd_create`, `execveat` on a memfd,
   `init_module` / `finit_module`, `bpf()` program loads by other processes,
@@ -111,10 +111,10 @@ risk is pid steering: `clone3` with `set_tid` (or `ns_last_pid`) chooses the
 pid directly, which for the host pid namespace needs `CAP_SYS_ADMIN` or
 `CAP_CHECKPOINT_RESTORE` in the initial user namespace
 ([clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html)), so root.
-A root attacker can thus make two processes with one key; the live sensor
-still sees the exit before the second fork, so the process tree (P1.3.4)
-must start a new lifetime when a fork or exec arrives for a key that already
-exited. `start_ns` is an identifier, not a precise timestamp.
+A root attacker can thus make two processes with one key. When the tree
+observes the exit, a fork or exec at or after it starts a new lifetime
+(P1.3.4). A missed exit can hide this boundary. `start_ns` is an
+identifier, not a precise timestamp.
 
 **Time namespaces.** The offset added by `timens_add_boottime_ns` is that
 of the *reading* task's time namespace (`current->nsproxy->time_ns`,
@@ -124,8 +124,8 @@ namespace (offset 0), `/proc` gives host `CLOCK_BOOTTIME` values for every
 process, including processes in containers with a boot-time offset
 ([time_namespaces(7)](https://man7.org/linux/man-pages/man7/time_namespaces.7.html)).
 eBPF reads `start_boottime` raw, also without an offset. Joining process
-keys needs both the host pid and the unshifted start time. The startup
-`/proc` snapshot is not wired into the daemon yet (P1.3.4).
+keys needs both the host pid and the unshifted start time. The same
+namespace checks gate both live collection and startup seeding.
 
 **Namespace checks (P1.4.10).** Before registering sensors, `probe` checks
 `/proc/self/ns/{pid,time}` on nsfs against the initial namespace inodes.
@@ -140,8 +140,8 @@ including pid 0 for a peer invisible in the agent's pid namespace.
 
 **Timestamps (decided in P1.3.1).** On Linux `ts_mono_ns` is
 `CLOCK_BOOTTIME` in nanoseconds, for every sensor and for every event the
-agent raises itself (health alerts included). The snapshot emits no
-timestamps of its own; the caller stamps snapshot-derived events.
+agent raises itself (health alerts included). Startup seeds are tree
+state, not timestamped events.
 
 - `CLOCK_BOOTTIME` keeps counting during suspend, so dedupe and incident
   windows measure real elapsed time across suspend and resume, and one
@@ -509,16 +509,48 @@ exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
   and never hit the fork tracepoint. Kernel-skipped program runs are
   unmeasured, as for exec.
 
+### Startup lineage (P1.3.4)
+
+The daemon calls `procfs::walk_seed(proc_root, cancelled)` at most once on a
+worker, only after both namespace checks pass and `ExecSensor::on_attach`
+confirms exec. The callback follows both optional hook attempts; neither
+has to succeed. The sensor does not wait for the walk. Registration,
+`READY=1` and the first event are not attachment signals.
+
+- **Scope.** The seed shares the process reader below but skips `maps`,
+  descriptor enumeration and `/proc/net`. It checks only `fd/0` to `fd/2`.
+  A classified socket stays `StdioKind::Socket` (unknown family), even in
+  the agent's network namespace. There is no socket or mapping inventory.
+- **Bounds.** Stop at the first excess root entry (32768, including
+  non-process entries), process (4096 records) or byte charge (8 MiB
+  estimated). That estimate includes the record and parent-join arrays,
+  retained heap and 1 MiB of scratch for a candidate and read buffers,
+  not allocator overhead or an RSS guarantee. The cgroup mount lookup
+  also has a 1 MiB input limit. Join parent keys only within the retained
+  set, then return records in pid order. A cut keeps the prefix examined
+  in directory order, not necessarily the lowest pids. `SeedSnapshot.limit`
+  identifies the cut; file and stdio outcomes count only admitted records.
+- **Liveness.** Check pid and start ticks before and after the read. If
+  either `stat` shows `Z`, the consumer rejects the record rather than
+  assuming the process is live or inventing an exit. A zombie leader can
+  still have running threads, so this can miss a live group. `PF_EXITING`
+  alone suppresses stdio, not the whole seed. Same-key exec races, denied
+  reads and lost lifecycle events can still leave mixed or stale facts.
+- **Handoff.** Only the records and whether a limit was hit go to the
+  [consumer](OVERVIEW.md#event-model), not the walk's detailed counters.
+  Cancellation before opening the root, between entries or during the
+  parent join discards the walk (`Ok(None)`). It cannot interrupt a
+  blocked filesystem call. A root open error fails the walk, not intake.
+
 ### Startup snapshot (P1.3.3)
 
+The full inventory is a separate library API, not the daemon's seed.
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
-returns a `Snapshot`: one `ProcessRecord` per process, one `SocketRecord`
+returns a `Snapshot`: one `ProcessRecord` per process read, one `SocketRecord`
 per process and socket, and counters. It starts no threads, emits no events
-and caches nothing. The agent does not call it yet (P1.3.4).
-Parsers are pure functions over bytes, reusable by the degraded mode
-(P6.7.7) and the fuzz targets (P6.3.1). Every read has a limit
-(`procfs/limits.rs`); bounding peak memory for the entire snapshot is
-part of the planned integration.
+and caches nothing. Parsers are pure functions over bytes, reusable by the
+degraded mode (P6.7.7) and the fuzz targets (P6.3.1). Every read has a
+limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
 
 - **Per process.** `stat` (key, name, parent pid, session, tty, kernel
   thread flag, zombie), `status` (the eight POSIX ids, capability sets),
@@ -531,8 +563,8 @@ part of the planned integration.
   the process (the standard-stream stats included) between them; if the
   second read fails or shows another start time, the record is dropped
   and counted (`exited`, `reused`). An exec during the read can still mix
-  old and new fields under the same key; the live exec event for that key
-  corrects them.
+  old and new fields under the same key. A live exec observed by the
+  consumer takes precedence over the seed.
 - **Parent.** The parent key is the parent pid plus the parent's start time
   from the same walk, only if the parent started no later than the child.
   Otherwise none (counted). `stat` gives `real_parent`, so an orphan shows
@@ -649,9 +681,6 @@ part of the planned integration.
 - **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
   `fd` give `EACCES`; the record keeps what was readable and the
   `files_denied` and `stdio_denied` counters show the gap.
-- **Planned use.** Require initial namespaces and confirmed process sensor
-  attachment before the walk. Apply records only for keys no live event
-  has described yet; a stale snapshot must not resurrect an exited key.
 
 ## File sensor
 

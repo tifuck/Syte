@@ -352,13 +352,15 @@ A standard stream that is a socket has one of three values: `net_socket`
 another family such as netlink). `net_socket` alone is precise;
 `[net_socket, socket]` trades precision for coverage.
 
-The full Linux `procfs::walk` does not read the environment. It can
-supply stdio if it classifies all three descriptors. A closed descriptor
-is `closed`; incomplete classification leaves all three fields absent.
-The walk checks socket inodes against `/proc/net` in the agent's network
-namespace. An unresolved family gives `socket`, not absence. The bounded
-startup seed skips those tables and the environment, so sockets are
-generic `socket`. Agent integration is still pending (P1.3.4).
+The daemon's Linux [startup seed](LINUX-SENSORS.md#startup-lineage-p134)
+supplies current `/proc` facts, not an exec event. Neither Linux walk
+reads the environment. Both leave all three stdio fields absent unless
+they classify every descriptor. A closed descriptor is `closed`. The seed
+skips `/proc/net`, so every socket is `socket` (`StdioKind::Socket`). A
+`net_socket` condition alone therefore misses a seeded network socket.
+Only the full `procfs::walk` inventory checks socket inodes against the
+agent's network namespace tables; an unresolved family there also gives
+`socket`, not absence.
 
 ### 4.6 Lineage and target processes
 
