@@ -4,17 +4,32 @@
   const state = { query: '', filter: 'All', view: 'Map', group: '', choice: null };
   let session, request, saved;
 
-  // Keys are boot-local. Keep ns as wire strings, including beyond 2^53.
+  // Boot-local correlation only: Linux rounds starts to ticks. Keep wire strings beyond 2^53.
   function key(k) {
     return Number.isSafeInteger(k?.pid) && k.pid >= 0 && k.pid <= 4294967295 &&
       typeof k.start_ns === 'string' && /^\d{1,20}$/.test(k.start_ns) ? `${k.pid}@${k.start_ns}` : null;
   }
 
+  // A new image can also be an exec. Require reselection rather than guessing continuity.
+  function observation(p) {
+    return JSON.stringify([p.observed_ns, p.name, p.exe, p.uid, key(p.parent), p.tty, p.has_tty, p.unit]);
+  }
+
+  function remember(row) {
+    state.choice = { id: row.id, observation: observation(row.p) };
+  }
+
+  function clearChoice(reason) {
+    saved = null;
+    if (state.choice) state.choice = { previous: state.choice.id ?? state.choice.previous, reason };
+  }
+
   function inventory(data, ctx) {
     const rows = new Map();
+    let chainTruncated = false;
     for (const p of data.processes) {
       const id = key(p.key);
-      if (!id || rows.has(id)) throw Object.assign(new Error('Invalid or duplicate process identity.'), { title: 'Invalid snapshot' });
+      if (!id || rows.has(id)) throw Object.assign(new Error('Invalid or duplicate process key.'), { title: 'Invalid snapshot' });
       const name = text(p.name ?? p.exe);
       const binary = text(p.exe);
       const uid = text(p.uid);
@@ -31,20 +46,26 @@
       const event = alert.body.alert;
       if (event.boot_id !== data.boot_id || event.host_id !== ctx.status.host_id) continue;
       const evidence = event.payload.evidence;
+      if (evidence.processes?.truncated) chainTruncated = true;
+      const detected = BigInt(evidence.last_seen ?? event.ts_wall);
       const roles = new Map();
       for (const proc of items(evidence.processes)) roles.set(key(proc?.key), 'In chain');
       roles.set(key(evidence.target?.key), 'Target');
       roles.set(key(evidence.dedupe?.process), 'Actor');
       roles.set(key(event.proc?.key), 'Subject');
-      for (const [id, role] of roles) rows.get(id)?.links.push({ alert, role, evidence });
+      for (const [id, role] of roles) rows.get(id)?.links.push({ alert, role, evidence, detected });
     }
     // Shade by reported observation order, not inferred CPU activity or age.
     const times = [...new Set([...rows.values()].map(row => row.p.observed_ns)
       .filter(ns => typeof ns === 'string' && /^\d{1,20}$/.test(ns)))];
     times.sort((a, b) => Number(BigInt(a) - BigInt(b)));
     const tones = new Map(times.map((ns, i) => [ns, Math.round(4 * i / Math.max(1, times.length - 1))]));
-    for (const row of rows.values()) row.tone = tones.get(row.p.observed_ns);
-    return rows;
+    for (const row of rows.values()) {
+      row.tone = tones.get(row.p.observed_ns);
+      // The shell supplies change order, which includes acknowledgements.
+      row.links.sort((a, b) => Number(b.detected - a.detected));
+    }
+    return { rows, chainTruncated };
   }
 
   function groupsFor(rows) {
@@ -119,9 +140,9 @@
 
   function alertSection(row, ctx) {
     const section = el('section');
-    section.append(el('h3', '', 'Linked alerts'));
+    section.append(el('h3', '', 'Possible alert matches'));
     if (ctx.alertError || !row.links.length) {
-      section.append(el('p', 'muted', ctx.alertError ? 'Alerts unavailable.' : 'No links in loaded alerts.'));
+      section.append(el('p', 'muted', ctx.alertError ? 'Alerts unavailable.' : 'No matching keys in loaded alerts.'));
       return section;
     }
     for (const { alert, role, evidence } of row.links) {
@@ -131,6 +152,7 @@
       label.append(el('small', '', `${role} · ${alert.severity} · ${alert.state}`));
       open.append(label, icon('right', 14));
       section.append(open);
+      if (evidence.processes?.truncated) section.append(el('p', 'proc-warning', 'Process chain truncated.'));
       const files = items(evidence.files);
       const connections = items(evidence.connections);
       const truncated = evidence.files?.truncated || evidence.connections?.truncated;
@@ -156,17 +178,23 @@
     const header = el('header');
     panel.append(header);
     if (!row) {
-      const missing = state.choice && !rows.has(state.choice);
-      header.append(el('h2', '', missing ? 'Process not in snapshot' : 'No selection'),
-        el('p', 'muted', missing ? `${state.choice} may have exited or been omitted. Select another observation.` :
-          'Choose a process to inspect its identity and related activity.'));
+      const choice = state.choice;
+      if (choice?.reason) {
+        const returned = choice.reason === 'Process not in snapshot' && rows.has(choice.previous);
+        header.append(el('h2', '', returned ? 'Process key reappeared' : choice.reason),
+          el('p', 'muted', `Selection cleared for ${choice.previous}. Choose an observation to continue.`));
+      } else if (choice) {
+        header.append(el('h2', '', 'Selection hidden by filters'),
+          el('p', 'muted', `Clear filters to see ${choice.id} or select another observation.`));
+      } else header.append(el('h2', '', 'No selection'));
       return;
     }
     const { p, links } = row;
     const tags = el('div', 'proc-tags');
-    if (links.length) tags.append(el('span', badge(row), `${links.length} linked alert${links.length === 1 ? '' : 's'}`));
+    if (links.length) tags.append(el('span', badge(row), `${links.length} possible alert match${links.length === 1 ? '' : 'es'}`));
     tags.append(el('span', '', 'Selected'));
-    header.append(tags, el('h2', 'mono', row.name), el('p', 'muted', `Process ${p.key.pid}`));
+    header.append(tags, el('h2', 'mono', row.name), el('p', 'muted', `Process ${p.key.pid}`),
+      el('p', 'proc-key-note muted', 'Links use boot, PID and start tick. Same-tick PID reuse can match another process. Verify identity before acting.'));
     const facts = el('dl');
     function fact(label, value) {
       const dd = el('dd', 'mono');
@@ -215,6 +243,7 @@
     const [data] = await Desktop.processes();
     if (ctx.signal.aborted) return;
     if (data.boot_id !== ctx.status.boot_id) {
+      clearChoice('Boot changed');
       message.replaceChildren(el('p', 'proc-warning', 'Boot changed between reads. Refresh before comparing processes.'),
         button('Refresh', Desktop.refresh));
       return;
@@ -224,29 +253,32 @@
         button('Show processes', () => Desktop.go('processes')));
       return;
     }
-    const rows = inventory(data, ctx);
+    const { rows, chainTruncated } = inventory(data, ctx);
     const all = [...rows.values()];
     const next = `${ctx.status.host_id}/${data.boot_id}`;
     const changed = session && session !== next;
-    if (changed) {
-      saved = null;
-      state.choice = null;
-    }
+    if (changed) clearChoice('Host or boot changed');
     session = next;
     if (ctx.selected && request !== ctx.selected) {
-      state.choice = key(ctx.selected);
+      state.choice = { id: key(ctx.selected) };
       state.query = '';
       state.filter = 'All';
       saved = null;
     }
     request = ctx.selected;
-    if (!state.choice && !changed) state.choice = (all.find(row => row.links.length) || all[0])?.id;
+    if (!state.choice && !changed && all.length) remember(all.find(row => row.links.length) || all[0]);
+    if (state.choice?.id) {
+      const row = rows.get(state.choice.id);
+      if (!row) clearChoice('Process not in snapshot');
+      else if (!state.choice.observation) remember(row);
+      else if (state.choice.observation !== observation(row.p)) clearChoice('Process observation changed');
+    }
     const warnings = [];
     if (changed) warnings.push('Host or boot changed. Previous selection cleared.');
     if (data.seeding) warnings.push('Startup collection pending.');
     if (data.incomplete) warnings.push('Process coverage incomplete.');
     if (data.truncated) warnings.push('Snapshot truncated.');
-    if (ctx.alertError && state.filter === 'Alerts') state.filter = 'All';
+    if (chainTruncated) warnings.push('Some alert process chains are truncated. Matches may be missing.');
 
     const tools = el('div', 'proc-tools');
     const field = el('label');
@@ -302,7 +334,7 @@
       if (name === 'Alerts') {
         b.disabled = Boolean(ctx.alertError);
         b.textContent += b.disabled ? ' unavailable' : ` ${all.filter(tests.Alerts).length}`;
-        b.title = 'Processes linked to loaded alerts, including chain and target';
+        b.title = 'Possible process key matches in all loaded alerts, including chain and target';
       }
       b.dataset.focus = name;
       filters.append(b);
@@ -336,13 +368,15 @@
         cells.get(row.id).focus();
       });
     }
+    function resetFilters() {
+      state.filter = 'All';
+      search.value = state.query = '';
+      draw();
+    }
     function follow(row) {
-      state.choice = row.id;
-      if (!cells.has(row.id)) {
-        state.filter = 'All';
-        search.value = state.query = '';
-        draw();
-      } else select(row);
+      remember(row);
+      if (!cells.has(row.id)) resetFilters();
+      else select(row);
       cells.get(row.id)?.scrollIntoView({ block: 'nearest' });
       detail.focus();
       announce(`Selected ${describe(row)}`);
@@ -351,7 +385,7 @@
       cell.classList.add('proc-cell', badge(row));
       cell.dataset.focus = `row-${row.id}`;
       cell.setAttribute('aria-label', `${row.name}, ${row.id}, UID ${row.uid}` +
-        (ctx.alertError ? ', alerts unavailable' : `, ${row.links.length} linked alerts`));
+        (ctx.alertError ? ', alerts unavailable' : `, ${row.links.length} possible alert matches`));
       cell.setAttribute('aria-pressed', 'false');
       cell.setAttribute('tabindex', '-1');
       cells.set(row.id, cell);
@@ -360,7 +394,7 @@
       cell.addEventListener('mouseleave', () => preview(selected));
       cell.addEventListener('blur', () => preview(selected));
       function choose() {
-        state.choice = row.id;
+        remember(row);
         select(row);
         cell.focus({ preventScroll: true });
         announce(`Selected ${describe(row)}`);
@@ -387,8 +421,9 @@
       const map = state.view === 'Map';
       title.textContent = map ? 'Live process map' : 'Process list';
       legend.textContent = (map ? 'Brighter: later observation · ' : '') +
-        (ctx.alertError ? 'Alerts unavailable' : 'Marked: linked alert') + ' · Arrow keys to browse';
-      count.textContent = `${result.length === all.length ? '' : `${result.length} of `}${all.length} observed`;
+        (ctx.alertError ? 'Alerts unavailable' : 'Marked: possible match in all loaded alerts') + ' · Arrow keys to browse';
+      const unavailable = ctx.alertError && state.filter === 'Alerts';
+      count.textContent = `${unavailable || result.length === all.length ? '' : `${result.length} of `}${all.length} observed`;
       view.textContent = map ? 'List' : 'Map';
       view.prepend(icon(map ? 'rules' : 'processes', 15));
       [...filters.children].forEach((b, i) => b.setAttribute('aria-pressed', String(Object.keys(tests)[i] === state.filter)));
@@ -409,24 +444,28 @@
         cluster.append(section);
       }
       if (!result.length) {
-        cluster.append(el('p', 'muted', all.length ? 'No matching processes.' : 'No processes returned.'));
-        if (needle || state.filter !== 'All') cluster.append(button('Clear filters', () => {
-          state.filter = 'All';
-          search.value = state.query = '';
-          draw();
-          search.focus();
-        }));
+        cluster.append(el('p', 'muted', unavailable ? 'Alert filter unavailable.' :
+          all.length ? 'No matching processes.' : 'No processes returned.'));
       }
       body.append(cluster);
-      const shown = cells.has(state.choice) ? rows.get(state.choice) : rows.has(state.choice) ? result[0] : null;
+      const shown = cells.has(state.choice?.id) ? rows.get(state.choice.id) : null;
       select(shown);
+      if (!shown && (needle || state.filter !== 'All') && (!result.length || state.choice?.id)) {
+        const clear = button('Clear filters', () => {
+          resetFilters();
+          search.focus();
+        });
+        clear.dataset.focus = 'clear';
+        (result.length ? detail.firstElementChild : cluster).append(clear);
+      }
       body.scrollTop = 0;
       if (shown) {
         const rect = cells.get(shown.id).getBoundingClientRect();
         const bounds = body.getBoundingClientRect();
         if (rect.bottom > bounds.bottom) body.scrollTop = rect.top - bounds.top - bounds.height / 2;
       }
-      announce(`${title.textContent}, ${count.textContent}. ${warnings.join(' ')}`);
+      const notice = shown ? '' : detail.querySelector('h2').textContent;
+      announce(`${title.textContent}, ${count.textContent}. ${notice} ${warnings.join(' ')}`);
     }
     draw();
     search.dataset.focus = 'query';
@@ -434,7 +473,10 @@
     view.dataset.focus = 'view';
     detail.dataset.focus = 'inspector';
     if (saved) {
-      body.scrollTop = saved.map;
+      // Keep a visible selection in place even when the list has been reordered.
+      if (selected && selected.id === saved.selected && saved.offset != null) {
+        body.scrollTop += cells.get(selected.id).getBoundingClientRect().top - body.getBoundingClientRect().top - saved.offset;
+      } else if (saved.selected === selected?.id) body.scrollTop = saved.map;
       if (cells.has(saved.cursor)) tabStop(saved.cursor);
       if (saved.selected === selected?.id) {
         for (const item of detail.querySelectorAll('details')) item.open = saved.open.includes(item.dataset.disclosure);
@@ -443,7 +485,7 @@
       if (saved.focus && document.activeElement.id === 'refresh') {
         const targets = [...tools.querySelectorAll('[data-focus]'), ...page.querySelectorAll('[data-focus]')];
         const target = targets.find(node => node.dataset.focus === saved.focus);
-        target?.focus({ preventScroll: true });
+        target?.focus({ preventScroll: !target.classList.contains('proc-cell') });
         if (target === search) search.setSelectionRange(...saved.range);
       }
     }
@@ -459,7 +501,10 @@
     tools.addEventListener('focusout', leaving);
     ctx.signal.addEventListener('abort', () => {
       const open = [...detail.querySelectorAll('details[open]')].map(item => item.dataset.disclosure);
-      saved = { map: body.scrollTop, detail: detail.scrollTop, selected: selected?.id, cursor, open,
+      const rect = cells.get(selected?.id)?.getBoundingClientRect();
+      const bounds = body.getBoundingClientRect();
+      const offset = rect && rect.top >= bounds.top && rect.bottom <= bounds.bottom ? rect.top - bounds.top : null;
+      saved = { map: body.scrollTop, offset, detail: detail.scrollTop, selected: selected?.id, cursor, open,
         focus, range: [search.selectionStart, search.selectionEnd, search.selectionDirection] };
     }, { once: true });
   });
