@@ -175,7 +175,10 @@ impl Rules {
         let all = self.set().rules();
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         let remaining = all.get(start..).unwrap_or_default();
-        let page = remaining.iter().take(RULE_PAGE_SIZE).map(|rule| self.info(rule));
+        let page = remaining
+            .iter()
+            .take(RULE_PAGE_SIZE)
+            .map(|rule| self.info(rule));
         let next_offset = (remaining.len() > RULE_PAGE_SIZE)
             .then(|| offset.saturating_add(count(RULE_PAGE_SIZE)));
         RuleList {
@@ -199,12 +202,15 @@ impl Rules {
     }
 
     fn info(&self, rule: &Rule) -> RuleInfo {
-        let overrides = self.set().override_for(rule.id()).map(|item| RuleOverrides {
-            mode: item.mode(),
-            severity: item.severity(),
-            min_confidence: item.min_confidence(),
-            response_replaced: item.response().is_some(),
-        });
+        let overrides = self
+            .set()
+            .override_for(rule.id())
+            .map(|item| RuleOverrides {
+                mode: item.mode(),
+                severity: item.severity(),
+                min_confidence: item.min_confidence(),
+                response_replaced: item.response().is_some(),
+            });
         let policy_mode = self.set().effective_mode(rule, self.mode());
         RuleInfo {
             id: Text::from(rule.id().as_str()),
@@ -223,7 +229,10 @@ impl Rules {
             },
             techniques: List::from_items(rule.attack().iter().copied()),
             base_severity: rule.severity(),
-            severity: overrides.as_ref().and_then(|o| o.severity).unwrap_or(rule.severity()),
+            severity: overrides
+                .as_ref()
+                .and_then(|o| o.severity)
+                .unwrap_or(rule.severity()),
             overrides,
             policy_mode,
             effective_mode: runtime_mode(policy_mode),

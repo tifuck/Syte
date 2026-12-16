@@ -264,7 +264,10 @@ fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failu
         (_, other) => return Err(Failure::unexpected(&other)),
     };
     let mut text = body.map_err(|e| {
-        Failure::new(EXIT_ERROR, format!("cannot encode the {}: {e}", ty.as_str()))
+        Failure::new(
+            EXIT_ERROR,
+            format!("cannot encode the {}: {e}", ty.as_str()),
+        )
     })?;
     text.push('\n');
     print(&text)

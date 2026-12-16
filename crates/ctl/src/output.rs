@@ -236,15 +236,23 @@ pub fn rules(list: &RuleList) -> String {
         let _ = writeln!(
             out,
             "Pack: {} version {} manifest {}",
-            text(&pack.id), pack.version, pack.manifest_sha256
+            text(&pack.id),
+            pack.version,
+            pack.manifest_sha256
         );
     }
     for rule in list.rules.items() {
         let _ = writeln!(
             out,
             "{} {} [{} {}] severity={} policy={} effective={}\n  {}",
-            text(&rule.id), text(&rule.title), rule.source, rule.status, rule.severity,
-            rule.policy_mode, rule.effective_mode, text(&rule.description)
+            text(&rule.id),
+            text(&rule.title),
+            rule.source,
+            rule.status,
+            rule.severity,
+            rule.policy_mode,
+            rule.effective_mode,
+            text(&rule.description)
         );
         if let Some(settings) = &rule.overrides {
             let fields = join([

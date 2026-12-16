@@ -219,8 +219,16 @@ fn rule_pages_report_only_loaded_metadata_and_follow_successful_publications() {
     for n in 0..RULE_PAGE_SIZE {
         docs.push(local_rule(&format!("EXAMPLE{n}")) + "status: disabled\nattack: [T1059.004]\n");
     }
-    put(&dirs.local(), "private-local.rules.yaml", docs.join("---\n").as_bytes());
-    let state = ConfigState::new(dirs.config.clone(), Origin::File, load_at_start(&dirs.config));
+    put(
+        &dirs.local(),
+        "private-local.rules.yaml",
+        docs.join("---\n").as_bytes(),
+    );
+    let state = ConfigState::new(
+        dirs.config.clone(),
+        Origin::File,
+        load_at_start(&dirs.config),
+    );
     let boot = BootId::from_bytes([7; 16]);
     let (generation, config, rules) = state.published();
     let first = rules.page(boot, generation, 0);
@@ -265,12 +273,18 @@ fn rule_pages_report_only_loaded_metadata_and_follow_successful_publications() {
     assert!(!json.contains(dirs.tmp.path().to_str().unwrap()));
 
     dirs.good_pack(4);
-    assert!(matches!(publish(&state, dirs.config.clone()), Outcome::Reloaded { .. }));
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Reloaded { .. }
+    ));
     let (generation, _, current) = state.published();
     assert_eq!(generation, 1);
     assert_eq!(current.page(boot, generation, 0).pack.unwrap().version, 4);
     dirs.good_pack(2);
-    assert!(matches!(publish(&state, dirs.config.clone()), Outcome::Refused(_)));
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Refused(_)
+    ));
     let (retained, _, active) = state.published();
     assert_eq!(retained, generation);
     assert!(Arc::ptr_eq(&active, &current));

@@ -308,7 +308,10 @@ fn operator_reads_share_the_published_generation_and_exclude_private_config() {
         assert!(!config.enforcement_supported);
         assert_eq!(config.log_level, LogLevel::Warn);
         assert_eq!(config.queue_capacity, 2048);
-        assert_eq!(config.capabilities.items(), fx.status.capabilities.as_slice());
+        assert_eq!(
+            config.capabilities.items(),
+            fx.status.capabilities.as_slice()
+        );
         let line = read_line(&mut r);
         assert_eq!(line.id, Some(RequestId::new(2)));
         let Response::Rules(page) = line.response else {

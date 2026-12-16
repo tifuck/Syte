@@ -208,7 +208,9 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
             }
         }
         "config" => {
-            let sub = args.next().ok_or("`config` needs a subcommand: check, show")?;
+            let sub = args
+                .next()
+                .ok_or("`config` needs a subcommand: check, show")?;
             match text(&sub)? {
                 "check" => parse_config_check(args),
                 "show" => Ok(Command::ConfigShow {
@@ -737,7 +739,10 @@ mod tests {
                 "unexpected argument 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
             ),
             (&["rules"][..], "`rules` needs a subcommand: list"),
-            (&["rules", "list", "--offset"][..], "--offset needs a number"),
+            (
+                &["rules", "list", "--offset"][..],
+                "--offset needs a number",
+            ),
             (
                 &["rules", "list", "--offset", "4294967296"][..],
                 "--offset takes 0 to 4294967295",
