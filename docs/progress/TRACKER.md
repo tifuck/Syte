@@ -365,14 +365,14 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P9.1.2 Apply for the Endpoint Security entitlement (owner action; long lead time). Needs: P9.1.1.
 - [ ] P9.1.3 macOS sensor MVP: exec, file and network events into the shared engine. Needs: P9.1.2.
 
-## P10 Desktop app (Linux, after v1)
+## P10 Desktop app (Linux, advanced by owner request 2026-12-16)
 
 Design: `docs/design/DESKTOP-APP.md` (ADR-0015). No GUI before v1 (Q6); the app
 is an unprivileged client of the agent's control socket, like `ctl`.
 
 ### P10.1 Foundations
 
-- [ ] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Needs: P6.4.4.
+- [ ] P10.1.1 Research note and ADR: GUI toolkit (gtk4-rs with libadwaita, Tauri, iced, Slint) against the design, Wayland and X11 support, accessibility, packaging and binary size. Owner requested Linux GUI and installer before v1; record the updated sequencing and use the working name pending Q18. Needs: P0.1.11, P0.1.13, P0.1.14.
 - [ ] P10.1.2 Control-socket read API for the app: alert detail with process lineage, timeline and score breakdown; process snapshot grouped by service; sensor rates and overhead; streamed updates; same peer-credential roles as `ctl`. Needs: P10.1.1, P5.1.5.
 
 ### P10.2 Screens
