@@ -398,7 +398,12 @@ match:
     assert!(hits(b"/b/\n", true).contains(0, 1, 0));
     assert!(!hits(b"/b", true).contains(0, 1, 0));
     let empty = matchers(&text, &[]).unwrap();
-    let absent = scan(&empty, EventKind::FileCreate, Field::FilePath, &value(b"/b/", true));
+    let absent = scan(
+        &empty,
+        EventKind::FileCreate,
+        Field::FilePath,
+        &value(b"/b/", true),
+    );
     assert!(!absent.contains(0, 1, 0));
 }
 

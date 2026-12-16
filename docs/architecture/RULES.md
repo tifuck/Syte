@@ -1187,12 +1187,13 @@ What `off` means for loading and evaluation:
   file. Why: a pack is tested as a unit, so an invalid rule in it means
   corruption whatever its status, and a rule an operator enables later
   must not turn out to be broken then.
-- It holds its id (R014) and counts toward every total of section 10.
-  Totals then do not depend on the global mode or on overrides, which an
-  operator changes without changing the pack.
+- It holds its id (R014) and counts toward all loaded-set totals in
+  section 10, including compiled regex bytes, expanded literal and glob
+  bytes, and matcher links. These totals do not depend on mode.
 - The evaluator leaves it out of dispatch: it is not evaluated, gets no
-  matcher and keeps no state. A change of the global mode or of an
-  override takes effect on the next reload, which compiles a new set.
+  matcher and keeps no state. Only enabled rules consume the matcher
+  construction budget and its `RegexSet` allowance. A mode or override
+  change takes effect on reload, which checks both budgets again.
 
 ### 9.4 Override documents
 
@@ -1332,7 +1333,7 @@ generated globs and both forms of a final `/**`. This is separate from
 the compiled regex total checked by the loader for all rules. Before
 building each Aho-Corasick automaton the compiler also reserves for its
 deduplicated needles and inherited suffix matches from the same 64 MiB.
-These are accounting bounds, not a peak RSS guarantee. A failed
+These reservations do not bound parser scratch space or peak RSS. A failed
 reservation or build rejects the candidate as a whole; no partial matcher
 set is returned (reload policy in 11.3).
 

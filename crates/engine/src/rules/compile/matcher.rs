@@ -639,6 +639,37 @@ mod tests {
     }
 
     #[test]
+    fn group_reserves_regex_and_both_glob_forms_per_home_and_kind() {
+        let body = "event: [process.exec, process.fork]
+match:
+  process.exe: {regex: '^/x', glob: '~/**'}";
+        let set = load(&format!(
+            "{}---\n{}",
+            rule("A", body),
+            rule("B", &format!("status: disabled\n{body}"))
+        ));
+        let plan = CompilationPlan::new(&set, Mode::Audit, &[b"/a", b"/bb"]).unwrap();
+        assert_eq!(plan.budget.inputs, 2 * 2 * (1 + 2));
+
+        // Each home needs a complete and a truncated form of the glob.
+        let glob = |home: &str| 2 * (512 + 192 * (home.len() + "~/**".len()));
+        let per_kind = 512 + set.rules()[0].regex_bytes() + glob("/a") + glob("/bb");
+        let regex = 2 * per_kind;
+        let remaining = regex + 2 * (2 * 96 + 128 + "^/x".len());
+        let mut exact = Memory { remaining, regex };
+        let groups = exact.group(&plan).unwrap();
+        assert_eq!((exact.remaining, exact.regex), (0, 0));
+        assert_eq!(groups.len(), 2);
+        for kind in [EventKind::ProcessExec, EventKind::ProcessFork] {
+            assert_eq!(groups[&(kind, Field::ProcessExe)].limit, per_kind);
+        }
+        for (remaining, regex) in [(remaining - 1, regex), (remaining, regex - 1)] {
+            let mut short = Memory { remaining, regex };
+            assert_eq!(short.group(&plan).err(), Some(CompileError::MatcherMemory));
+        }
+    }
+
+    #[test]
     fn replicated_literals_fail_before_any_keys_are_copied() {
         let paths = paths();
         let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
