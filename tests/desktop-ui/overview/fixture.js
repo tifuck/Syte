@@ -2,7 +2,9 @@
 window.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case');
-  if (!['overview', 'quiet', 'reuse', 'reboot'].includes(scenario)) return;
+  if (!['overview', 'quiet', 'reuse', 'reboot', 'selection'].includes(scenario)) return;
+  let reads = 0;
+  const nextBoot = 'abababab-1111-2222-3333-444444444444';
   const reply = window.agentReply;
   const stored = new Map();
   const bridge = window.webkit.messageHandlers.agent;
@@ -16,13 +18,18 @@ window.addEventListener('DOMContentLoaded', () => {
   window.agentReply = result => {
     const row = result.data?.[0];
     if (row?.sensors) {
+      reads++;
+      if (scenario === 'selection' && reads >= 6) row.boot_id = nextBoot;
       row.sensors = [
-        ['process', 3200, 40, 4], ['file', 1400, 131, 0], ['network', 970, 2, 0],
-        ['login', 29, 4, 0], ['kernel', 36, 1, 7], ['scanner', 0, 0, 0]
-      ].map(([name, sent, filtered, dropped]) => ({
-        name, seen: String(sent + filtered + dropped), sent: String(sent), filtered: String(filtered), dropped: String(dropped)
+        ['process', 3240, 3200, 40, 4], ['file', 1531, 1400, 131, 0], ['network', 972, 970, 2, 0],
+        ['login', 33, 29, 4, 0], ['kernel', 44, 36, 1, 7], ['scanner', 0, 0, 0, 0]
+      ].map(([name, seen, sent, filtered, dropped]) => ({
+        name, seen: String(seen), sent: String(sent), filtered: String(filtered), dropped: String(dropped)
       }));
-      row.pipeline = [{ name: 'queue.refused', value: '11' }, { name: 'sensor.process.lost.ring', value: '1' }];
+      row.pipeline = [
+        { name: 'queue.refused', value: '7' }, { name: 'queue.evicted', value: '4' },
+        { name: 'sensor.process.lost.ring', value: '1' }
+      ];
     } else if (row?.processes) {
       const template = { ...row.processes[0], observed_ns: '1000' };
       const jobs = ['indexer', 'scheduler', 'worker', 'logger', 'sync'];
@@ -35,7 +42,13 @@ window.addEventListener('DOMContentLoaded', () => {
           row.processes.push({ ...template, name: `${jobs[i]}-${j}`, key: { pid, start_ns }, parent: parents[i].key });
         }
       }
-      if (scenario === 'reboot') row.boot_id = 'abababab-1111-2222-3333-444444444444';
+      if (scenario === 'reboot' && reads === 1) row.boot_id = nextBoot;
+      if (scenario === 'selection') {
+        if (reads === 2) row.processes.reverse();
+        if (reads === 3) row.processes.find(p => p.key.pid === 580).key.start_ns = '998';
+        if (reads === 4) row.processes = [];
+        if (reads >= 6) row.boot_id = nextBoot;
+      }
     } else if (row?.type === 'alert' && result.data.length === 5) {
       const [, template, , reopened, open] = result.data;
       const history = [];

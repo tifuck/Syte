@@ -21,6 +21,9 @@
     return box;
   }
 
+  const sensorFields = [['seen', 'Records seen'], ['sent', 'Accepted'], ['filtered', 'Filtered'], ['dropped', 'Dropped']];
+  const totalOf = (sensors, key) => sensors.reduce((sum, s) => sum + BigInt(s[key]), 0n);
+
   function strip(ctx, open, sensors) {
     const bar = el('section', 'ov-strip');
     const read = el('div', 'ov-read');
@@ -30,8 +33,8 @@
     read.append(el('h2', '', `Agent snapshot · ${clock.format(ctx.now)}`), summary);
     const stats = el('dl');
     stats.setAttribute('aria-label', 'Reported sensor totals since agent start');
-    for (const [key, label] of [['seen', 'Records seen'], ['sent', 'Sent'], ['filtered', 'Filtered'], ['dropped', 'Dropped']]) {
-      const total = sensors.reduce((sum, s) => sum + BigInt(s[key]), 0n);
+    for (const [key, label] of sensorFields) {
+      const total = totalOf(sensors, key);
       const stat = el('div');
       const value = el('dd', key === 'dropped' && total ? 'ov-threat' : '', sensors.length ? count(total) : '—');
       const note = sensors.length ? `${total.toLocaleString()} across reported sensors since start` : 'Not reported';
@@ -138,7 +141,9 @@
     return points.sort((a, b) => a.distance - b.distance).slice(0, n);
   }
 
-  function hive(rows, links) {
+  let selection = null;
+
+  function hive(rows, links, status, previous, missing) {
     const groups = families(rows);
     const map = el('div', `ov-hive ov-groups-${groups.length}`);
     map.setAttribute('aria-hidden', 'true');
@@ -146,7 +151,13 @@
     picker.setAttribute('aria-label', 'Select an observed process by parent');
     const parents = new Set(rows.map(row => keyOf(row.parent)));
     const cells = [];
-    const inspect = p => go('processes', { pid: p.key.pid, start_ns: p.key.start_ns });
+    function remember({ key: { pid, start_ns } }) {
+      selection = { host: status.host_id, boot: status.boot_id, pid, start_ns };
+    }
+    function inspect(p) {
+      remember(p);
+      go('processes', { pid: p.key.pid, start_ns: p.key.start_ns });
+    }
     for (const group of groups) {
       const region = el('div', 'ov-family');
       const label = el('small', '', `${group.name} · ${group.rows.length}`);
@@ -177,18 +188,31 @@
       region.append(label, image);
       map.append(region);
     }
-    let selected = cells.find(c => c.linked) || cells[0];
+    let selected = null;
+    if (missing) {
+      const placeholder = el('option', '', 'Choose another process');
+      placeholder.disabled = true;
+      picker.prepend(placeholder);
+      cells.unshift(null);
+    } else {
+      selected = previous ? cells.find(c => c.p === previous) : cells.find(c => c.linked) || cells[0];
+    }
+    const action = button('Inspect', () => inspect(selected.p));
     picker.selectedIndex = cells.indexOf(selected);
     function updateSelection() {
-      selected.cell.classList.remove('ov-selected');
+      selected?.cell.classList.remove('ov-selected');
       selected = cells[picker.selectedIndex];
+      action.disabled = !selected;
+      if (!selected) return;
+      missing?.remove();
+      remember(selected.p);
       selected.cell.classList.add('ov-selected');
       picker.title = picker.selectedOptions[0].textContent;
     }
     picker.addEventListener('change', updateSelection);
     updateSelection();
     const footer = el('div', 'ov-inspect');
-    footer.append(picker, button('Inspect', () => inspect(selected.p)));
+    footer.append(picker, action);
     return [map, footer];
   }
 
@@ -204,7 +228,8 @@
     if (ctx.signal.aborted) return;
     box.lastElementChild.remove();
     if (snapshot.boot_id !== ctx.status.boot_id) {
-      box.append(el('p', 'ov-note ov-warn', 'Agent restarted. Refresh before comparing processes.'), button('Refresh', refresh, 'ov-retry'));
+      Desktop.markStale();
+      box.append(el('p', 'ov-note ov-warn', 'Boot ID changed. Refresh before comparing processes.'), button('Refresh', refresh, 'ov-retry'));
       return;
     }
     const rows = snapshot.processes;
@@ -213,6 +238,15 @@
     if (snapshot.incomplete) flags.push('Incomplete coverage');
     if (snapshot.truncated) flags.push('Snapshot truncated');
     if (flags.length) box.append(el('small', 'ov-coverage ov-warn', flags.join(' · ')));
+    const sameBoot = selection && selection.host === ctx.status.host_id && selection.boot === snapshot.boot_id;
+    const previous = sameBoot && rows.find(p => p.key.pid === selection.pid && p.key.start_ns === selection.start_ns);
+    let missing;
+    if (selection && !previous) {
+      const reason = sameBoot ? 'not in this snapshot' : 'from a different host or boot';
+      missing = el('small', 'ov-coverage ov-warn', `Selected PID ${selection.pid} · start ${selection.start_ns} ns is ${reason}.`);
+      missing.setAttribute('role', 'status');
+      box.append(missing);
+    }
     if (!rows.length) {
       box.append(el('p', 'ov-note', 'No observed processes returned.'));
       return;
@@ -223,7 +257,7 @@
     const head = box.firstElementChild;
     head.append(el('small', '', countLabel), el('small', 'ov-legend ov-parent-key', 'Parent'));
     if (!ctx.alertError) head.append(el('small', 'ov-legend', 'Open alert'));
-    box.append(...hive(rows, links));
+    box.append(...hive(rows, links, ctx.status, previous, missing));
   }
 
   function activity(ctx) {
@@ -302,23 +336,24 @@
     box.append(list);
     if (!sensors.length) list.append(el('p', 'ov-note', 'No sensor counters reported.'));
     if (status.sensors?.truncated) list.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
+    const totalSeen = totalOf(sensors, 'seen');
     for (const s of sensors) {
       const details = el('details');
       details.open = sensors.length <= 2;
       const line = el('summary', 'ov-gauge');
-      const sent = BigInt(s.sent);
+      const seen = BigInt(s.seen);
       const dropped = BigInt(s.dropped);
-      const attempts = sent + dropped;
       const gauge = svg('svg', { viewBox: '0 0 100 4', preserveAspectRatio: 'none', 'aria-hidden': true });
-      if (attempts) gauge.append(svg('rect', { width: Number(sent * 10000n / attempts) / 100, height: 4 }));
-      const summary = dropped ? `${count(dropped)} dropped` : attempts ? `${count(sent)} sent` : 'No sends';
+      if (totalSeen) gauge.append(svg('rect', { width: Number(seen * 10000n / totalSeen) / 100, height: 4 }));
+      const summary = `${count(seen)} seen` + (dropped ? ` · ${count(dropped)} dropped` : '');
       line.append(el('span', '', text(s.name)), gauge, el('small', dropped ? 'ov-warn' : '', summary));
       const raw = el('dl');
-      for (const field of ['seen', 'filtered', 'sent', 'dropped']) raw.append(el('dt', '', field), el('dd', 'mono', BigInt(s[field]).toLocaleString()));
+      for (const [field, label] of sensorFields) raw.append(el('dt', '', label), el('dd', 'mono', BigInt(s[field]).toLocaleString()));
       details.append(line, raw);
       list.append(details);
     }
-    if (sensors.length) list.append(el('small', 'ov-note', 'Bars show sent / (sent + dropped), not sensor health.'));
+    if (sensors.length) list.append(el('small', 'ov-note',
+      'Bars show the share of all records seen by reported sensors. Drops include refusals and evictions. Evicted events also count as accepted.'));
     const losses = items(status.pipeline).filter(row => /(?:^|[._])(?:lost|dropped|refused|evicted|failed)(?:[._]|$)/.test(row.name));
     const warnings = losses.filter(row => BigInt(row.value) > 0n).length;
     const coverage = el('details');
