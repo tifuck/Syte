@@ -11,8 +11,11 @@ One `ProcessTree` per boot, with no clock, I/O or sensor dependency. Daemon
 integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
 
 - Call `observe(&Event)` in queue order before evaluation. Interleave
-  `seed(ProcessKey, ProcessSnapshot, Exec)` during startup, then call
-  `finish_seeding()`. Live keys block stale seeds even after eviction,
+  `seed(MonoTime, ProcessKey, ProcessSnapshot, Exec)` during startup, then
+  call `finish_seeding()`. Supply one observation upper bound on the event
+  clock for the entire walk. It limits reads, not live updates: an earlier
+  queued exec or exit still wins. Both fork keys enter the live-key guard
+  before stale checks. Live keys block stale seeds even after eviction,
   expiry or refusal. The guard holds up to `max_processes` extra keys
   outside the byte budget; overflow closes seeding early.
 - `get(key)` returns the latest lifetime. A snapshot newer than an incoming
@@ -22,7 +25,9 @@ integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
   A fork keeps only facts at or after birth and identifies the creator
   lifetime even when a snapshot names a previous holder of the same key.
   `ancestors(key)` follows creators across exec, using the snapshot parent
-  only without a known creator. It yields the latest images of up to 16 ancestors,
+  only without a known creator. A live snapshot can identify a seeded parent
+  by full key before handoff without backdating the image in timed lookups.
+  The untimed walk yields the latest images of up to 16 ancestors,
   stopping at pid 1 (included), a missing record or a cycle.
 - `expire(MonoTime)` advances time when idle. Exits remain visible through
   the one-hour maximum rule window unless evicted. `new(max_processes,

@@ -76,3 +76,16 @@ pub const NET_MAX_LINES: usize = 1 << 20;
 /// Most processes in one snapshot: the kernel's `PID_MAX_LIMIT` on 64-bit
 /// (4194304), so a real `/proc` never reaches it.
 pub const PROCESSES_MAX: usize = 1 << 22;
+
+/// Most processes collected for startup lineage (not the full snapshot).
+pub const SEED_MAX_PROCESSES: usize = 4096;
+
+/// Estimated peak bytes of the seed walk, including the join and read scratch.
+pub const SEED_MAX_BYTES: usize = 8 << 20;
+
+/// Root entries examined during seeding, including malformed and vanished ones.
+pub const SEED_MAX_ENTRIES: usize = 1 << 15;
+
+/// Total bytes examined for the cgroup mount in the seed walk. The line
+/// parser bounds storage, but must also stop skipping an overlong line.
+pub const SEED_MOUNTINFO_MAX_BYTES: u64 = 1 << 20;

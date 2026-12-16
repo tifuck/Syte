@@ -95,6 +95,9 @@ pub struct Process {
     first_seen: MonoTime,
     previous_exit: Option<MonoTime>,
     shared_exit: bool,
+    // Untimed facts (including saved snapshots) came from the startup walk.
+    // Bound reads, not live update order: a queued exec or exit still wins.
+    seed_at: MonoTime,
     exec_at: Option<MonoTime>,
     snapshot_at: Option<MonoTime>,
     bytes: usize,
@@ -115,15 +118,19 @@ impl Process {
     fn snapshot_by(
         &self,
         at: Option<MonoTime>,
-    ) -> Option<(&ProcessSnapshot, Option<Link>, Option<MonoTime>)> {
-        if at.is_none() || self.snapshot_at <= at {
-            return Some((self.snapshot.as_deref()?, self.parent, self.snapshot_at));
+    ) -> Option<(&ProcessSnapshot, Option<Link>, MonoTime)> {
+        let observed = self.snapshot_at.unwrap_or(self.seed_at);
+        if at.is_none_or(|t| observed <= t) {
+            return Some((self.snapshot.as_deref()?, self.parent, observed));
         }
-        let saved = [&self.previous, &self.image]
+        let at = at?;
+        [&self.previous, &self.image]
             .into_iter()
             .flatten()
-            .find(|s| s.at <= at)?;
-        Some((&saved.snapshot, saved.parent, saved.at))
+            .find_map(|saved| {
+                let observed = saved.at.unwrap_or(self.seed_at);
+                (observed <= at).then_some((saved.snapshot.as_ref(), saved.parent, observed))
+            })
     }
 
     pub(crate) fn snapshot_at(&self, at: MonoTime) -> Option<&ProcessSnapshot> {
@@ -131,11 +138,18 @@ impl Process {
     }
 
     pub(crate) fn exec_at(&self, at: MonoTime) -> Option<&Exec> {
-        self.exec.as_ref().filter(|_| self.exec_at <= Some(at))
+        self.exec
+            .as_ref()
+            .filter(|_| self.exec_at.unwrap_or(self.seed_at) <= at)
     }
 
     fn known_by(&self, at: MonoTime) -> bool {
-        self.first_seen <= at
+        // A bound full-key link can establish a seeded parent's identity
+        // before handoff, never before its start tick or observed birth.
+        // Actor and target lookups still index by first_seen.
+        let linked_before_seed =
+            at < self.seed_at && self.key.start_ns() <= at.as_nanos() && self.lifetime_since <= at;
+        (self.first_seen <= at || linked_before_seed)
             && self.previous_exit.is_none_or(|exit| exit < at)
             && !(self.shared_exit && self.exited_at == Some(at))
     }
@@ -223,12 +237,20 @@ impl ProcessTree {
 
     /// Insert one startup image only if no live event described this key.
     /// Return whether it was retained. The walk may supply parents later.
-    pub fn seed(&mut self, key: ProcessKey, snapshot: ProcessSnapshot, exec: Exec) -> bool {
+    /// `observed_at` is an upper bound on the read time, on the event clock.
+    pub fn seed(
+        &mut self,
+        observed_at: MonoTime,
+        key: ProcessKey,
+        snapshot: ProcessSnapshot,
+        exec: Exec,
+    ) -> bool {
         if self.seen.as_ref().is_none_or(|seen| seen.contains(&key)) || self.get(key).is_some() {
             self.counters.seeds_rejected += 1;
             return false;
         }
-        let mut process = self.take(key, MonoTime::from_nanos(0), false, None);
+        let mut process = self.take(key, observed_at, false, None);
+        process.seed_at = observed_at;
         self.set_parent(&mut process, snapshot.parent);
         process.snapshot = Some(Arc::new(snapshot));
         process.exec = Some(exec);
@@ -273,6 +295,10 @@ impl ProcessTree {
     pub fn observe(&mut self, event: &Event) {
         let at = event.ts_mono_ns;
         self.expire(at);
+        // A stale endpoint can reject the whole fork. Guard both keys first.
+        if let Some(actor) = &event.proc {
+            self.live(actor.key);
+        }
         let birth = if let EventPayload::ProcessFork(fork) = &event.payload {
             self.live(fork.child);
             let (since, previous_exit) = self.update_bounds(fork.child);
@@ -284,7 +310,6 @@ impl ProcessTree {
             None
         };
         let actor_id = if let Some(actor) = &event.proc {
-            self.live(actor.key);
             let (since, previous_exit) = self.update_bounds(actor.key);
             if at < since {
                 return;
@@ -334,13 +359,22 @@ impl ProcessTree {
         let id = process.id;
         // Fork and exec prove identity independently of the latest image.
         // Never move the image back or split it on a pre-exec exit.
-        if restart {
+        if restart || (process.snapshot_at.is_none() && at < process.seed_at) {
             process.first_seen = process.first_seen.min(at);
         }
         if process.exited_at.is_none() && process.exec_at <= Some(at) {
             if exit {
                 process.first_seen = process.first_seen.min(at);
                 process.exited_at = Some(at);
+                // A later seed cannot prove a successor or describe this exit.
+                if at < process.seed_at {
+                    if process.exec_at.is_none() {
+                        process.exec = None;
+                    }
+                    if process.snapshot_at.is_none() {
+                        self.set_snapshot(&mut process, None);
+                    }
+                }
                 if process.snapshot_at > Some(at) {
                     process = self.split_exit(process, actor, at);
                 } else {
@@ -401,9 +435,11 @@ impl ProcessTree {
         let snapshot = old.snapshot.take();
         let snapshot_at = old.snapshot_at.take();
         let parent = old.parent.take();
-        let previous = old.previous.take().filter(|s| s.at <= Some(at));
-        let image = old.image.take().filter(|s| s.at <= Some(at));
-        if let Some(saved) = previous.or(image) {
+        let saved = [old.previous.take(), old.image.take()]
+            .into_iter()
+            .flatten()
+            .find(|s| s.at.unwrap_or(old.seed_at) <= at);
+        if let Some(saved) = saved {
             old.snapshot = Some(saved.snapshot);
             old.snapshot_at = saved.at;
             old.parent = saved.parent;
@@ -495,7 +531,7 @@ impl ProcessTree {
             } else {
                 // A fallback cannot have started after the snapshot naming it.
                 let (_, link, snapshot) = process.snapshot_by(event_at)?;
-                if let (Some(bound), Some(snapshot)) = (at, snapshot) {
+                if let Some(bound) = at {
                     at = Some(bound.min(snapshot));
                 }
                 link?.id
@@ -595,6 +631,7 @@ impl ProcessTree {
             first_seen: at,
             previous_exit,
             shared_exit: false,
+            seed_at: MonoTime::from_nanos(0),
             exec_at: None,
             snapshot_at: None,
             bytes: 0,

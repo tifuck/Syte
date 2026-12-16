@@ -12,6 +12,8 @@ use antimalware_common::{
 use super::*;
 use crate::rules::{Code, RESERVED_FIELDS, Source, limits::WINDOW_MAX, parse_file};
 
+const START: MonoTime = MonoTime::from_nanos(0);
+
 fn key(pid: u32) -> ProcessKey {
     ProcessKey::new(pid, 1)
 }
@@ -143,7 +145,7 @@ fn snapshot_and_exec_payload_win_over_a_newer_tree_image() {
 #[test]
 fn stale_actor_keeps_event_facts_but_not_replacement_exec_or_creator() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
-    assert!(tree.seed(key(2), snapshot("creator", None), image("creator")));
+    assert!(tree.seed(START, key(2), snapshot("creator", None), image("creator")));
     tree.observe(&event(10, 3, P::ProcessExit(Exit::default())));
     tree.observe(&event(20, 2, P::ProcessFork(Fork { child: key(3) })));
     tree.observe(&event(21, 3, P::ProcessExec(image("replacement"))));
@@ -226,6 +228,7 @@ fn late_snapshot_parent_cannot_point_to_a_younger_lifetime() {
 fn fork_proves_the_creator_before_its_first_snapshot_even_after_a_split() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     assert!(tree.seed(
+        START,
         key(2),
         snapshot("future parent", None),
         image("future parent")
@@ -257,10 +260,127 @@ fn fork_proves_the_creator_before_its_first_snapshot_even_after_a_split() {
 }
 
 #[test]
+fn snapshot_fallback_binds_a_seeded_parent_before_its_image_is_visible() {
+    for seed_first in [true, false] {
+        let mut tree = ProcessTree::new(8, 64 * 1024);
+        let seed = |tree: &mut ProcessTree| {
+            assert!(tree.seed(
+                MonoTime::from_nanos(40),
+                key(3),
+                snapshot("parent", None),
+                image("seed")
+            ));
+            tree.finish_seeding();
+        };
+        if seed_first {
+            seed(&mut tree);
+        }
+        let mut child = event(10, 4, P::ProcessExec(image("child")));
+        child.proc = Some(ProcessRef::with_snapshot(
+            key(4),
+            Arc::new(snapshot("child", Some(key(3)))),
+        ));
+        tree.observe(&child);
+        if !seed_first {
+            let fields = EventFields::new(&child, &tree).unwrap();
+            assert_eq!(one(fields, F::ProcessParentKey), None);
+            seed(&mut tree);
+        }
+        let fields = EventFields::new(&child, &tree).unwrap();
+        assert_eq!(one(fields, F::ParentName), None);
+        assert_eq!(one(fields, F::ParentArgs), None);
+        assert_eq!(one(fields, F::AncestorsCmdline), None);
+
+        let exit = event(50, 4, P::ProcessExit(Exit::default()));
+        tree.observe(&exit);
+        let fields = EventFields::new(&exit, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::ParentName), bytes(b"parent", false));
+        assert_eq!(one(fields, F::AncestorsCmdline), bytes(b"seed", false));
+        let earlier = EventFields::new(&child, &tree).unwrap();
+        assert_eq!(one(earlier, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+    }
+}
+
+#[test]
+fn startup_seed_cannot_backdate_a_creators_image_into_the_fifo_backlog() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    // The walk saw the parent's new image at 40, ahead of all three events.
+    assert!(tree.seed(
+        MonoTime::from_nanos(40),
+        key(3),
+        snapshot("seed", None),
+        image("seed")
+    ));
+    tree.finish_seeding();
+    let fork = event(10, 3, P::ProcessFork(Fork { child: key(4) }));
+    tree.observe(&fork);
+    let child = event(20, 4, P::ProcessExec(image("child")));
+    tree.observe(&child);
+    let fields = EventFields::new(&child, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+    assert_eq!(one(fields, F::ProcessCmdline), bytes(b"child", false));
+    assert_eq!(one(fields, F::ParentName), None);
+    assert_eq!(one(fields, F::ParentArgs), None);
+    assert_eq!(one(fields, F::AncestorsCmdline), None);
+    let fields = EventFields::new(&fork, &tree).unwrap();
+    assert_eq!(one(fields, F::ProcessArgs), None);
+
+    let mut parent = event(30, 3, P::ProcessExec(image("live")));
+    parent.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("live", None)),
+    ));
+    tree.observe(&parent);
+    for at in [31, 41] {
+        let access = event(at, 4, P::ProcessPtrace(ProcessAccess { target: key(3) }));
+        tree.observe(&access);
+        let fields = EventFields::new(&access, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::ParentName), bytes(b"live", false));
+        assert_eq!(one(fields, F::TargetCmdline), bytes(b"live", false));
+    }
+}
+
+#[test]
+fn a_saved_seed_and_its_parent_link_are_visible_only_from_observation() {
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let observed = MonoTime::from_nanos(40);
+    assert!(tree.seed(
+        observed,
+        key(3),
+        snapshot("seed", Some(key(2))),
+        image("seed")
+    ));
+    assert!(tree.seed(observed, key(2), snapshot("root", None), image("root")));
+    tree.observe(&event(10, 3, P::ProcessFork(Fork { child: key(4) })));
+    let mut newer = event(50, 3, P::ProcessPtrace(ProcessAccess { target: key(2) }));
+    newer.proc = Some(ProcessRef::with_snapshot(
+        key(3),
+        Arc::new(snapshot("newer", None)),
+    ));
+    tree.observe(&newer);
+    for at in [39, 40, 41] {
+        let access = event(at, 4, P::ProcessPtrace(ProcessAccess { target: key(3) }));
+        tree.observe(&access);
+        let fields = EventFields::new(&access, &tree).unwrap();
+        assert_eq!(one(fields, F::ProcessParentKey), Some(V::ProcKey(key(3))));
+        assert_eq!(one(fields, F::TargetKey), Some(V::ProcKey(key(3))));
+        let seed = if at < 40 { None } else { bytes(b"seed", false) };
+        assert_eq!(one(fields, F::ParentName), seed);
+        assert_eq!(one(fields, F::TargetCmdline), seed);
+        assert_eq!(
+            fields.values(F::AncestorsPid).count(),
+            if at < 40 { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
 fn earlier_fork_proves_identity_but_not_a_future_exec() {
     for delayed_fork in [true, false] {
         let mut tree = ProcessTree::new(8, 64 * 1024);
-        assert!(tree.seed(key(2), snapshot("root", None), image("root")));
+        assert!(tree.seed(START, key(2), snapshot("root", None), image("root")));
         let fork = event(20, 3, P::ProcessFork(Fork { child: key(4) }));
         let mut exec = event(30, 3, P::ProcessExec(image("future")));
         exec.proc = Some(ProcessRef::with_snapshot(
@@ -308,8 +428,18 @@ fn earlier_fork_proves_identity_but_not_a_future_exec() {
 #[test]
 fn split_exit_and_delayed_access_resolve_the_retained_image_and_lineage() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
-    assert!(tree.seed(key(2), snapshot("old parent", None), image("old parent")));
-    assert!(tree.seed(key(5), snapshot("new parent", None), image("new parent")));
+    assert!(tree.seed(
+        START,
+        key(2),
+        snapshot("old parent", None),
+        image("old parent")
+    ));
+    assert!(tree.seed(
+        START,
+        key(5),
+        snapshot("new parent", None),
+        image("new parent")
+    ));
     let mut old = event(2, 3, P::ProcessExec(image("old argv")));
     old.proc = Some(ProcessRef::with_snapshot(
         key(3),
@@ -366,7 +496,12 @@ fn split_exit_and_delayed_access_resolve_the_retained_image_and_lineage() {
 #[test]
 fn split_exit_and_concurrent_access_never_see_the_later_snapshot() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
-    assert!(tree.seed(key(2), snapshot("new parent", None), image("new parent")));
+    assert!(tree.seed(
+        START,
+        key(2),
+        snapshot("new parent", None),
+        image("new parent")
+    ));
     let mut newer = event(30, 3, P::ProcessPtrace(ProcessAccess { target: key(4) }));
     newer.proc = Some(ProcessRef::with_snapshot(
         key(3),
@@ -395,8 +530,8 @@ fn split_exit_and_concurrent_access_never_see_the_later_snapshot() {
 #[test]
 fn creator_survives_reparenting_and_exit_but_not_expiry() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
-    assert!(tree.seed(key(1), snapshot("init", None), image("init")));
-    assert!(tree.seed(key(2), snapshot("server", None), image("server")));
+    assert!(tree.seed(START, key(1), snapshot("init", None), image("init")));
+    assert!(tree.seed(START, key(2), snapshot("server", None), image("server")));
     tree.observe(&event(1, 2, P::ProcessFork(Fork { child: key(3) })));
     tree.observe(&event(2, 3, P::ProcessFork(Fork { child: key(4) })));
     tree.observe(&event(3, 3, P::ProcessExec(image("helper"))));
@@ -433,7 +568,12 @@ fn snapshot_parent_walk_stops_at_pid_one_or_the_depth_cap() {
     let mut tree = ProcessTree::new(32, 128 * 1024);
     for pid in 1..=20 {
         let parent = if pid == 1 { 20 } else { pid - 1 };
-        assert!(tree.seed(key(pid), snapshot("p", Some(key(parent))), image("p")));
+        assert!(tree.seed(
+            START,
+            key(pid),
+            snapshot("p", Some(key(parent))),
+            image("p")
+        ));
     }
     for (pid, last) in [(4, 1), (20, 4)] {
         let event = event(1, pid, P::ProcessExit(Exit::default()));
@@ -454,7 +594,12 @@ fn snapshot_parent_walk_stops_at_pid_one_or_the_depth_cap() {
 fn target_key_and_pid_need_no_record_but_the_image_needs_the_full_key() {
     let mut tree = ProcessTree::new(8, 64 * 1024);
     let target = key(9);
-    assert!(tree.seed(ProcessKey::new(9, 0), snapshot("stale", None), image("old")));
+    assert!(tree.seed(
+        START,
+        ProcessKey::new(9, 0),
+        snapshot("stale", None),
+        image("old")
+    ));
     let read = SensitiveRead {
         path: "/proc/9/mem".into(),
         id: None,
@@ -471,7 +616,7 @@ fn target_key_and_pid_need_no_record_but_the_image_needs_the_full_key() {
         assert_eq!(one(fields, F::TargetPid), Some(V::Int(9)));
         assert_eq!(one(fields, F::TargetName), None);
     }
-    assert!(tree.seed(target, snapshot("target", None), image("current")));
+    assert!(tree.seed(START, target, snapshot("target", None), image("current")));
     let access = event(2, 8, P::FileSensitiveRead(read));
     let fields = EventFields::new(&access, &tree).unwrap();
     assert_eq!(one(fields, F::TargetName), bytes(b"target", false));

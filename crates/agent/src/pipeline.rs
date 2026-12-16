@@ -6,24 +6,26 @@
 //! - One thread per sensor, named `sensor-<name>`: waits on its source
 //!   with a timeout of at most [`MAX_POLL_TIMEOUT`](crate::runner::MAX_POLL_TIMEOUT).
 //! - One consumer thread: blocks on the queue's condition variable while
-//!   the queue is empty.
+//!   the queue is empty, up to its next health or exit-retention deadline.
 //! - The caller (the daemon's main thread) blocks on its own channel.
 //!
-//! No thread polls or sleeps in a loop, so an idle pipeline uses no CPU.
+//! Without pending work or deadlines an idle consumer stays asleep.
 //!
 //! # Start and stop order
 //!
 //! Start: the consumer first, then the sensors, so the queue drains from
-//! the first event. The startup `/proc` walk (P1.3.3) runs after the live
-//! sensors start (LINUX-SENSORS.md, startup snapshot).
+//! the first event. A startup worker waits for the exec attach callback
+//! before walking `/proc`. Publication wakes even an idle consumer.
 //!
-//! Stop, within one deadline: request the sensors' stop and wait for their
-//! threads; close the queue (late sends get `Closed`); let the consumer
+//! Stop, within one deadline: cancel the walk, stop the sensors and wait
+//! for their threads; close the queue (late sends get `Closed`); let the consumer
 //! drain what is left and wait for it. Events still queued when the
-//! deadline passes are lost with the process.
+//! deadline passes are lost with the process. Join the walk last; a blocked
+//! read never holds up event draining.
 
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,7 @@ use antimalware_engine::alert::AgentAlert;
 use crate::queue::{Queue, QueueSnapshot};
 use crate::runner::{SensorRunner, SensorSnapshot, SensorStats};
 use crate::service::watchdog::{Watch, Watched};
+use crate::stage::lineage::startup::{Startup, Worker};
 use crate::stage::{Consumer, ConsumerStage, StageStats};
 
 /// The longest a shutdown waits for the sensors to stop and the consumer
@@ -42,8 +45,8 @@ use crate::stage::{Consumer, ConsumerStage, StageStats};
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Counters a part outside the pipeline adds to its counters, and so to
-/// the `pipeline` list of `status`: a sensor's own losses
-/// (`crate::sensors`). Read from any thread; never blocks.
+/// the `pipeline` list of `status`: sensor losses and process-tree totals.
+/// Read from any thread; never blocks.
 pub trait CounterSource: fmt::Debug + Send + Sync {
     /// Appends the counters now.
     fn counters(&self, out: &mut Vec<Counter>);
@@ -54,6 +57,7 @@ pub struct Pipeline {
     queue: Arc<Queue>,
     runner: SensorRunner,
     stage: ConsumerStage,
+    seed: Option<Worker>,
     sources: Vec<Arc<dyn CounterSource>>,
 }
 
@@ -72,6 +76,8 @@ pub struct ShutdownReport {
     pub hung_sensors: Vec<Ident>,
     /// Whether the consumer drained the queue and ended in time.
     pub consumer_finished: bool,
+    /// Whether the startup walk stopped within the same deadline.
+    pub seed_finished: bool,
     /// Whether the consumer had panicked.
     pub consumer_failed: bool,
     /// The counters after the stop.
@@ -81,7 +87,10 @@ pub struct ShutdownReport {
 impl ShutdownReport {
     /// Whether everything stopped in time and nothing failed.
     pub fn is_clean(&self) -> bool {
-        self.hung_sensors.is_empty() && self.consumer_finished && !self.consumer_failed
+        self.hung_sensors.is_empty()
+            && self.consumer_finished
+            && self.seed_finished
+            && !self.consumer_failed
     }
 }
 
@@ -111,6 +120,7 @@ impl Pipeline {
             queue,
             runner,
             stage,
+            seed: None,
             sources: Vec::new(),
         })
     }
@@ -135,6 +145,10 @@ impl Pipeline {
         )
     }
 
+    pub(crate) fn start_seed(&mut self, startup: Arc<Startup>, root: PathBuf) {
+        self.seed = startup.start(root, &self.queue);
+    }
+
     /// Adds `source`'s counters to every later [`stats`](Self::stats)
     /// handle's snapshot, after the queue's and the stage's.
     pub fn add_counters(&mut self, source: Arc<dyn CounterSource>) {
@@ -155,12 +169,16 @@ impl Pipeline {
     /// all by `deadline`.
     pub fn shutdown(self, deadline: Instant) -> ShutdownReport {
         let stats = self.stats();
+        if let Some(worker) = &self.seed {
+            worker.startup.cancel();
+        }
         let hung_sensors = self.runner.stop(deadline);
         self.queue.close();
         let consumer_finished = self.stage.join(deadline);
         ShutdownReport {
             hung_sensors,
             consumer_finished,
+            seed_finished: self.seed.is_none_or(|worker| worker.join(deadline)),
             consumer_failed: stats.stage.failed(),
             snapshot: stats.snapshot(),
         }
