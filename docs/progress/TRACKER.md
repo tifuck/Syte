@@ -380,7 +380,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 
 ### P10.2 Screens
 
-- [ ] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Build the independently testable shell before connecting data providers. Needs: P10.1.1.
+- [~] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Build the independently testable shell before connecting data providers. Needs: P10.1.1. → [task](tasks/P10.2.1.md)
 - [ ] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. Needs: P10.2.1.
 - [ ] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. Needs: P10.2.1.
 - [ ] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1.
