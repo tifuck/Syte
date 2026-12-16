@@ -17,7 +17,9 @@ What exists:
   above it; the sections below summarise them.
 - `bundle.sh`: builds the guarded agent and matching CLI and assembles a
   portable tarball for offline testing. `install.sh` installs, updates and
-  removes it. `install-test.sh` exercises staging with non-running fixtures.
+  removes it. `desktop-access.conf` and `desktop-access.sh` provide a
+  desktop-only socket ACL after startup. `install-test.sh` exercises staging
+  with non-running fixtures.
 
 Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
 (P10) are separate work. See docs/progress/TRACKER.md.
@@ -205,9 +207,11 @@ version and weak references separately. It rejects a hard requirement above
 on older guests. Check startup and stderr there before accepting a build;
 ELF inspection does not verify transitive dependencies or guest support.
 
-`--cli` needs no GUI inputs. Future `sh packaging/bundle.sh --desktop STAGED_ROOT`
-adds exactly these trusted, previously built files, with the same relative
-paths inside the archive and on the destination:
+`--cli` needs no GUI inputs. `sh packaging/bundle.sh --desktop` requires
+an integrated checkout with the native app, embedded UI, session binary and
+GTK/WebKit link dependencies. It builds both clients with the same release
+flags and takes their entries and icon from `packaging/desktop/` and
+`packaging/session/`. It adds these files to the archive and destination:
 
 ```text
 usr/bin/antimalware-desktop
@@ -215,12 +219,14 @@ usr/bin/antimalware-session
 usr/share/applications/antimalware.desktop
 etc/xdg/autostart/antimalware-session.desktop
 usr/share/icons/hicolor/scalable/apps/antimalware.svg
+usr/lib/antimalware/desktop-access.sh
+usr/lib/systemd/system/antimalware-agent.service.d/50-portable-desktop.conf
 ```
 
 Embed local UI resources in the client. Additional loose files require a
-coordinated change to the installer, receipt, removal and tests. No desktop
-payload or runtime is provided here; verify the graphical dependencies on
-each target separately. Both modes include `/usr/bin/antimalware-agent`,
+coordinated change to the installer, receipt, removal and tests. The system
+provides the runtime; verify graphical support separately on each target.
+Both modes include `/usr/bin/antimalware-agent`,
 `/usr/bin/antimalware-ctl`, `/usr/lib/systemd/system/antimalware-agent.service`,
 `/etc/antimalware/agent.toml` and `/usr/share/antimalware/rules/` (manifest,
 `behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`).
@@ -245,11 +251,48 @@ sh ./install.sh --cli --sha256 "${MANIFEST_SHA:?}"
 antimalware-ctl status
 ```
 
-Use `--desktop` for a desktop install or update. The installer creates the
-local `antimalware` group if absent, preserves configuration and state, and
-starts the service. It checks the running executable, version, process
-hooks, default v3 pack and store through systemd and `ctl`. Review the guest
-logs too. This does not enroll desktop users.
+For a desktop install or update, authenticate the **desktop** archive and
+manifest instead. As root explicitly name the installing login:
+
+```sh
+sh ./install.sh --desktop --user "${INSTALLING_LOGIN:?}" --sha256 "${MANIFEST_SHA:?}"
+```
+
+No environment or session discovery selects the recipient. Require one
+local interactive user (uid ≥ 1000, not nobody), unique uid, primary gid
+and dedicated `antimalware` gid, and matching NSS lookups. The default
+`antimalware` group is reserved for this product; do not repurpose another
+group. Install creates it if absent. No other group is modified. Only the
+named user's missing membership is added. A root-only, receipted
+`/usr/lib/antimalware/desktop-user` records the name, ids and whether
+membership was added. Updates cannot silently transfer it.
+
+Desktop preflight requires `gpasswd`, `setpriv`, `timeout`, `getfacl`,
+`setfacl`, `readelf`, the native package database, GTK 3, WebKitGTK 4.1
+≥ 2.40 with its async JavaScript API, JavaScriptCoreGTK 4.1,
+`/usr/bin/notify-send` and a responding polkit authority (`pkaction`).
+There is no GUI fallback. The loader and package checks do not establish
+that display, sandbox, polkit prompts or session notifications work.
+
+The agent still authorizes read requests from local group records, not
+ACLs. The desktop-only, time-limited `ExecStartPost` rechecks local ids and
+membership on each start. It adds a numeric user ACL only on the root-owned
+`0660` socket, without recalculating the mask. This lets an existing session
+connect without refreshed groups. A later ACL failure does not fail the
+service. Installation requires the ACL and successful `ctl status` and
+`ctl alerts list` as that uid with no supplementary groups or elevated
+capabilities. Both modes verify the running executable, version, process
+hooks, default v3 pack and store through systemd and `ctl`.
+
+Also test from the actual **already logged-in** desktop session without
+sudo, `newgrp` or relogin: check `antimalware-ctl status --json` and
+`antimalware-ctl alerts list --limit 1 --json`, then open the menu entry.
+Repeat after an agent restart. Verify an unrelated user cannot read, a
+revoked or reassigned account gets no new ACL, and a failing hook leaves
+protection active. Check notifications on the next login with the UI closed.
+Use disposable guests for these checks, failure rollback and SELinux.
+Staging uses local fixtures and a private membership recorder; it does not
+run host account commands, the hook, binaries or the graphical runtime.
 
 **Portable preflight limits.** Reinstall with independently trusted digests
 only within these boundaries:
@@ -265,20 +308,25 @@ only within these boundaries:
   `/run/antimalware/ctl.sock` explicitly. Other configuration blocks an
   install or update before any changes. `ctl config check` validates but
   does not return effective paths. Supporting custom paths needs a trusted
-  query using that reader for `control.socket_path` and `agent.state_dir`;
-  the installer neither sources TOML nor guesses a path.
+  offline query using that reader for `control.socket_path`,
+  `control.admin_group` and `agent.state_dir`. Return effective defaults
+  too, in a bounded machine-readable format with unambiguous escaping.
+  Desktop clients still require the default socket and dedicated group;
+  never enroll into a different configured group. The installer neither
+  sources TOML nor guesses a path.
 - The receipt records the inode and birth time (when available) of the
   installer-created `multi-user.target.wants` symlink. Only that exact
   relative link can be removed. Older receipts without ownership data,
-  replaced links, foreign units, drop-ins, activation triggers and aliases
-  are unsupported. Other administrator links are not removed. Do not edit
-  the unit, configuration or links concurrently with an operation.
+  replaced links, foreign units, other drop-ins, activation triggers and
+  aliases are unsupported. Other administrator links are not removed. Do
+  not edit accounts, the unit, configuration, ACLs or links concurrently.
 
 After staging, the installer explicitly stops the old unit before replacing
 any files. A failed start or health check stops the replacement first, then
 restores files, receipt and boot link, reloads systemd and starts the old
-unit only if it was active. Recovery does not revert database writes, group
-creation or newly created directories. If the replacement cannot be stopped,
+unit only if it was active. Recovery reverses membership changes, not
+database writes, dedicated group creation or newly created directories.
+If the replacement cannot be stopped,
 recovery leaves `.portable-old` backups for manual intervention. A power
 loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
 the unprivileged fixtures exercise file transactions and a service recorder,
@@ -286,9 +334,13 @@ not systemd, SELinux or a running agent.
 
 `/usr/lib/antimalware/remove.sh` is the installed copy of `install.sh`.
 `sh /usr/lib/antimalware/remove.sh --desktop` asks whether to remove the
-service too (noninteractive default: keep it). `--all` removes the whole
-portable install, retaining configuration, group and state. A missing or
-modified managed file requires investigation, not a forced overwrite.
+service too (noninteractive default: keep it). Keeping the service removes
+only the matching socket ACL and desktop files, then reloads systemd without
+restarting the agent. `--all` removes the whole portable install, retaining
+configuration, group and state. Both withdraw only installer-added membership;
+pre-existing membership survives. Existing connections retain their roles
+until they close. A missing or modified managed file requires investigation,
+not a forced overwrite.
 
 ## Changing the configuration
 

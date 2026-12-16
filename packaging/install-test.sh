@@ -136,8 +136,10 @@ RECORDER
 }
 
 # Parser fixtures only. They cannot attest to a running agent or service.
-sed -n '/^healthy() {$/,/^}$/p' install.sh > "$work/healthy.sh"
+sed -n '/^healthy() {$/,/^}$/p; /^webkit_floor() {$/,/^}$/p' install.sh > "$work/healthy.sh"
 . "$work/healthy.sh"
+for version in 2.40.0 2.48.3-1 1:2.42.3-1; do echo "$version" | webkit_floor; done
+for version in 2.39.9 2.4 1.40.0 2.bad ''; do echo "$version" | refuse webkit_floor; done
 version=0.0.1
 cat > "$work/status" <<'STATUS'
 agent version   0.0.1
@@ -332,8 +334,84 @@ for f in usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalwar
 	mkdir -p "${f%/*}"
 	echo fixture > "$f"
 done
+hook=$unit.d/50-portable-desktop.conf
+helper=usr/lib/antimalware/desktop-access.sh
+enrollment=$stage/usr/lib/antimalware/desktop-user
+install -Dm 0644 "$repo/packaging/desktop-access.sh" "$helper"
+install -Dm 0644 "$repo/packaging/desktop-access.conf" "$hook"
 manifest 0.0.2
-apply --desktop
+passwd=$stage/etc/passwd
+group=$stage/etc/group
+printf '%s\n' 'root:x:0:0::/:/bin/sh' 'reader:x:1001:1001::/:/bin/sh' 'other:x:1002:1001::/:/bin/sh' > "$passwd"
+printf '%s\n' 'root:x:0:' 'users:x:1001:' 'antimalware:x:901:reader' > "$group"
+cp "$passwd" "$work/passwd"
+cp "$group" "$work/group"
+
+# Exercise the ACL policy with fixture-only I/O. No real socket, user or
+# setfacl invocation. Re-read membership and identity on every grant.
+(
+	. "$repo/packaging/desktop-access.sh"
+	root=$stage uid=$(id -u) socket=$work/acl
+	reader=reader reader_uid=1001 primary=1001 reader_gid=901
+	refuse desktop_socket
+	desktop_socket() { [ "$socket" = "$work/acl" ]; }
+	printf '%s\n' user::rw- group::rw- other::--- > "$work/base"
+	printf '%s\n' user::rw- user:1001:rw- group::rw- mask::rw- other::--- > "$work/grant"
+	getfacl() { [ "$*" = "-cpn $work/acl" ] && cat "$work/acl"; }
+	setfacl() {
+		case $* in
+			"-n -m u:1001:rw-,m::rw- $work/acl") cp "$work/grant" "$socket" ;;
+			"-n -x u:1001,m: $work/acl") cp "$work/base" "$socket" ;;
+			*) return 1 ;;
+		esac
+	}
+	cp "$work/base" "$socket"
+	desktop_acl grant
+	desktop_acl check
+	desktop_acl revoke
+	cmp "$socket" "$work/base"
+	sed 's/:reader$/:other/' "$work/group" > "$group"
+	refuse desktop_acl grant
+	cp "$work/group" "$group"
+	reader_uid=1002
+	refuse desktop_acl grant
+	cmp "$socket" "$work/base"
+	reader_uid=1001
+	sed 's/user:1001:/user:1002:/' "$work/grant" > "$socket"
+	refuse desktop_acl grant
+	refuse desktop_acl revoke
+	grep -Fxq user:1002:rw- "$socket"
+)
+desktop() { apply --desktop --user reader; }
+unchanged 'requires --user' apply --desktop
+for invalid in root missing -a 'reader,other' 1001; do
+	unchanged 'unique local desktop user' apply --desktop --user "$invalid"
+done
+for duplicate in 'othername:x:01001:1001::/:/bin/sh' 'reader:x:1003:1001::/:/bin/sh'; do
+	echo "$duplicate" >> "$passwd"
+	unchanged 'unique local desktop user' desktop
+	cp "$work/passwd" "$passwd"
+done
+for duplicate in 'wheel:x:0901:' 'admin:x:1001:' 'antimalware:x:902:'; do
+	echo "$duplicate" >> "$group"
+	unchanged 'unique local desktop user' desktop
+	cp "$work/group" "$group"
+done
+ln -s missing "$enrollment"
+unchanged 'unowned desktop enrollment' desktop
+rm "$enrollment"
+desktop
+[ "$(cat "$enrollment")" = 'reader 1001 1001 901 existing' ]
+[ "$(stat -c %a "$enrollment")" = 600 ]
+cmp "$stage/$hook" "$hook"
+cmp "$stage/$helper" "$helper"
+unchanged 'desktop identity changed' apply --desktop --user other
+sed 's/901/902/' "$work/group" > "$group"
+unchanged 'desktop identity changed' sh "$remove" --stage "$stage" --all
+cp "$work/group" "$group"
+echo foreign > "$stage/$unit.d/60-local.conf"
+unchanged 'unsupported unit overrides' desktop
+rm "$stage/$unit.d/60-local.conf"
 refuse apply --cli
 [ -x "$stage/usr/bin/antimalware-desktop" ]
 [ -f "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
@@ -344,6 +422,41 @@ sh "$remove" --stage "$stage" </dev/null
 [ "$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")" = "$service_inodes" ]
 [ ! -e "$stage/usr/bin/antimalware-desktop" ]
 [ ! -e "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
+[ ! -e "$enrollment" ] && [ ! -e "$stage/$hook" ] && [ ! -e "$stage/$helper" ] || exit 1
+cmp "$work/group" "$group"
+
+# A private installer copy substitutes only the account writer. Reads,
+# ownership decisions, receipt checks and rollback use the real functions.
+cat > "$work/account-recorder" <<'RECORDER'
+change_member() {
+	[ -n "$root" ] && [ "$reader" = reader ] || exit 1
+	case $1 in yes) names=other,reader ;; no) names=other ;; *) return 1 ;; esac
+	printf '%s\n' 'root:x:0:' 'users:x:1001:' "antimalware:x:901:$names" > "$root/etc/group"
+}
+RECORDER
+sed '/^change_member() {$/r ../account-recorder
+	/^change_member() {$/,/^}$/d' "$repo/packaging/install.sh" > "$work/with-accounts"
+sed 's/:reader$/:other/' "$work/group" > "$group"
+cp "$group" "$work/original-group"
+interrupt_copy "$work/with-accounts" install.sh
+manifest 0.0.2
+interrupted desktop
+cmp "$group" "$work/original-group"
+cp "$work/with-accounts" install.sh
+manifest 0.0.2
+desktop
+desktop
+[ "$(cat "$enrollment")" = 'reader 1001 1001 901 added' ]
+grep -Fxq 'antimalware:x:901:other,reader' "$group"
+interrupt_copy "$remove" "$work/remove.sh"
+interrupted sh "$work/remove.sh" --stage "$stage" --all
+sed '/^finish() {$/a\
+	echo interrupting-transaction; kill -TERM $$' "$remove" > "$work/remove.sh"
+interrupted sh "$work/remove.sh" --stage "$stage" --desktop
+grep -Fxq 'antimalware:x:901:other,reader' "$group"
+sh "$remove" --stage "$stage" --desktop </dev/null
+cmp "$group" "$work/original-group"
+[ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
 cmp "$agent" "$stage/$agent"
 cmp "$unit" "$stage/$unit"
 refuse sh "$remove" --stage "$stage"

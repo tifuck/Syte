@@ -77,9 +77,13 @@ remover=usr/lib/antimalware/remove.sh
 core="$agent usr/bin/antimalware-ctl $unitfile
 $pack/pack.manifest $pack/behavior/execution/LNX-EXEC-0004.yaml
 $pack/fim/sensitive.yaml $pack/fim/system.yaml $remover"
-desktop='usr/bin/antimalware-desktop usr/bin/antimalware-session
+access=usr/lib/antimalware/desktop-access.sh
+enrollment=usr/lib/antimalware/desktop-user
+hook=$unitfile.d/50-portable-desktop.conf
+desktop_files="usr/bin/antimalware-desktop usr/bin/antimalware-session
 usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop
-usr/share/icons/hicolor/scalable/apps/antimalware.svg'
+usr/share/icons/hicolor/scalable/apps/antimalware.svg $access $hook"
+desktop="$desktop_files $enrollment"
 
 # Only fixed paths can be installed or removed. A receipt is a
 # checksum of that exact set, never a list of instructions or pathnames.
@@ -150,7 +154,13 @@ for dir in etc/systemd/system run/systemd/system usr/local/lib/systemd/system us
 	if [ "$dir/$unit" != "$unitfile" ]; then
 		absent "$root/$dir/$unit" || die "foreign unit: /$dir/$unit"
 	fi
-	absent "$root/$dir/$unit.d" || die "unsupported unit overrides: /$dir/$unit.d"
+	if [ "$dir/$unit" = "$unitfile" ] && ! absent "$root/$unitfile.d"; then
+		parents "$root/$unitfile.d"
+		extra=$(find "$root/$unitfile.d" -mindepth 1 ! -path "$root/$hook" -print -quit)
+		[ -z "$extra" ] && { [ "$old" = desktop ] || absent "$root/$hook"; } || die 'unsupported unit overrides'
+	else
+		absent "$root/$dir/$unit.d" || die "unsupported unit overrides: /$dir/$unit.d"
+	fi
 done
 system() { env -i PATH="$PATH" LC_ALL=C systemctl --system --no-pager "$@"; }
 property() { system show --property="$1" --value "$unit"; }
@@ -158,11 +168,19 @@ running_agent() { [ "$1" -gt 0 ] && [ "/proc/$1/exe" -ef "/$agent" ]; }
 check_topology() {
 	dropins=$(property DropInPaths)
 	triggers=$(property TriggeredBy)
-	[ -z "$dropins$triggers" ] && [ "$(property Names)" = "$unit" ] &&
+	if [ "${1-}" = desktop ]; then
+		case $dropins in
+			"/$hook"|"/${hook#usr/}") [ "$dropins" -ef "/$hook" ] || die 'shadowed desktop hook' ;;
+			*) die 'unexpected desktop hook list' ;;
+		esac
+	else
+		[ -z "$dropins" ] || die 'unexpected unit override'
+	fi
+	[ -z "$triggers" ] && [ "$(property Names)" = "$unit" ] &&
 		[ "$(property NeedDaemonReload)" = no ] || die 'unsupported unit overrides, activation, aliases or pending reload'
 }
 check_unit() {
-	check_topology
+	check_topology "$1"
 	fragment=$(property FragmentPath)
 	case $fragment in
 		"/$unitfile"|"/lib/systemd/system/$unit")
@@ -176,7 +194,7 @@ if [ -z "$root" ]; then
 	was_active=$(property ActiveState)
 	case $was_active in active|inactive|failed) ;; *) die 'unit changing state' ;; esac
 	if [ -n "$old" ]; then
-		check_unit
+		check_unit "$old"
 		[ "$(property UnitFileState)" = "$was_enabled" ] || die 'unsupported unit enablement'
 		if [ "$was_active" = active ]; then running_agent "$(property MainPID)" || die 'unexpected running agent'; fi
 	else
@@ -184,6 +202,46 @@ if [ -z "$root" ]; then
 		check_topology
 	fi
 fi
+
+# Never infer a login from an environment variable, tty or home directory.
+# The root caller names one account. Updates cannot transfer enrollment.
+resolve_reader() {
+	parents "$root/etc"
+	account=$(desktop_account "$reader") || die 'expected a unique local desktop user and local groups'
+	read -r reader_uid primary reader_gid member <<EOF
+$account
+EOF
+	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" || die 'local desktop account and NSS disagree'
+	if [ "$old" = desktop ]; then
+		read -r saved saved_uid saved_primary saved_gid ownership < "$root/$enrollment"
+		[ "$saved $saved_uid $saved_primary $saved_gid" = "$reader $reader_uid $primary $reader_gid" ] || die 'desktop identity changed'
+		case $ownership in added|existing) ;; *) die 'unknown membership ownership' ;; esac
+	else
+		ownership=existing
+	fi
+}
+change_member() {
+	[ -z "$root" ] || return 1
+	case $1 in yes) opt=-a ;; no) opt=-d ;; *) return 1 ;; esac
+	gpasswd "$opt" "$reader" antimalware
+}
+# Called during rollback too: do not rely on errexit or act on a reused ID.
+ensure_member() {
+	current=$(desktop_account "$reader") || return 1
+	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" || return 1
+	case $current in
+		"$reader_uid $primary $reader_gid $1") return 0 ;;
+		"$reader_uid $primary $reader_gid "*) ;;
+		*) return 1 ;;
+	esac
+	change_member "$1" && [ "$(desktop_account "$reader")" = "$reader_uid $primary $reader_gid $1" ]
+}
+withdraw_reader() {
+	if [ "$ownership:$member" = added:yes ]; then
+		undo_member=yes
+		ensure_member no || die 'could not remove owned membership'
+	fi
+}
 
 # Stage on the destination filesystem. The verified tree cannot contain
 # even temporary files. Its four fixed members have distinct basenames.
@@ -218,11 +276,18 @@ rollback() {
 	# Keep backups rather than switching files under a running replacement.
 	if [ -n "$starting" ]; then
 		if ! system stop "$unit" || [ "$(property ActiveState)" != inactive ]; then
+			if [ "$undo_member" = no ]; then
+				ensure_member no || echo 'antimalware: remove provisional membership manually' >&2
+				desktop_acl bare || desktop_acl revoke || echo 'antimalware: inspect provisional ACL' >&2
+			fi
 			echo 'antimalware: rollback blocked; stop replacement and recover portable backups manually' >&2
 			return 1
 		fi
 		system reset-failed "$unit" || echo 'antimalware: could not clear service start limits' >&2
 	fi
+	access_failed=
+	if [ -n "$undo_member" ]; then ensure_member "$undo_member" || access_failed=yes; fi
+	if [ -n "$undo_acl" ]; then desktop_acl check || desktop_acl grant || access_failed=yes; fi
 	for f in $pending; do
 		locations "$f"
 		if [ "$f" = "$bootpath" ] && [ "$was_enabled" = disabled ]; then
@@ -235,7 +300,9 @@ rollback() {
 		fi
 		rm -f "$staged" || failed=yes
 	done
-	if [ -n "$reload" ]; then
+	if [ "$reload" = desktop ]; then
+		system daemon-reload || failed=yes
+	elif [ -n "$reload" ]; then
 		system daemon-reload || failed=yes
 		if [ "$was_active" = active ]; then
 			[ -z "$failed" ] && system start "$unit" && system is-active --quiet "$unit" &&
@@ -250,11 +317,11 @@ rollback() {
 			absent "$wanted" && [ "$(property LoadState)" = not-found ] || failed=yes
 		fi
 	fi
-	if [ -n "$failed" ]; then echo 'antimalware: rollback incomplete; inspect files and service' >&2; fi
+	if [ -n "$failed$access_failed" ]; then echo 'antimalware: rollback incomplete; inspect files, service and enrollment' >&2; fi
 }
 begin() {
 	pending="$1 $receipt ${2-}"
-	added= reload= starting=
+	added= reload= starting= undo_member= undo_acl=
 	for f in $pending; do
 		locations "$f"
 		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
@@ -296,11 +363,18 @@ case ${0##*/} in
 			1:--all) ;;
 			*) die 'usage: remove.sh [--stage ROOT] [--desktop|--all]' ;;
 		esac
+		if [ "$old" = desktop ]; then
+			. "$root/$access"
+			read -r reader _ < "$root/$enrollment"
+			if [ -z "$root" ]; then need gpasswd getent getfacl setfacl; fi
+			resolve_reader
+		fi
 		if [ "${1-}" = --all ]; then
 			unlink_boot=
 			if [ "$was_enabled" = enabled ]; then unlink_boot=$bootpath; fi
 			begin "$owned" "$unlink_boot"
 			quiesce
+			if [ "$old" = desktop ]; then withdraw_reader; fi
 			for f in $pending; do replace "$f" remove; done
 			if [ -z "$root" ]; then
 				system daemon-reload
@@ -310,10 +384,27 @@ case ${0##*/} in
 			echo 'Removed portable files. Configuration, group and state retained.'
 		else
 			begin "$desktop"
+			if [ -z "$root" ]; then
+				# Serialize with ExecStartPost without stopping the protected service.
+				exec 8</usr/lib/antimalware
+				flock -w 5 8
+				if [ "$was_active" = active ] && ! desktop_acl bare; then
+					desktop_acl check || die 'unexpected socket or ACL'
+					undo_acl=yes
+					desktop_acl revoke || die 'could not revoke desktop ACL'
+				fi
+				reload=desktop
+			fi
+			withdraw_reader
 			inventory "$previous" cli $core > "$root/$receipt.portable-new"
 			for f in $desktop; do replace "$f" remove; done
 			replace "$receipt"
-			if [ -z "$root" ] && [ -e /sys/fs/selinux/enforce ]; then restorecon "/$receipt"; fi
+			if [ -z "$root" ]; then
+				if [ -e /sys/fs/selinux/enforce ]; then restorecon "/$receipt"; fi
+				system daemon-reload
+				check_unit cli
+				[ "$(property ActiveState)" = "$was_active" ] || die 'service state changed during desktop removal'
+			fi
 			finish
 			echo "Service retained. To remove it run /$remover --all."
 		fi
@@ -325,10 +416,13 @@ esac
 mode=cli
 files=$core
 case ${1-} in
-	--desktop) mode=desktop; files="$core $desktop"; shift ;;
+	--desktop)
+		[ "${2-}" = --user ] && [ -n "${3-}" ] || die 'desktop requires --user LOCAL_LOGIN'
+		reader=$3
+		mode=desktop; files="$core $desktop_files"; shift 3 ;;
 	--cli) shift ;;
 esac
-[ "$#" = 2 ] && [ "$1" = --sha256 ] || die 'usage: ./install.sh [--stage ROOT] [--cli|--desktop] --sha256 TRUSTED_MANIFEST_DIGEST'
+[ "$#" = 2 ] && [ "$1" = --sha256 ] || die 'usage: ./install.sh [--stage ROOT] [--cli|--desktop --user LOCAL_LOGIN] --sha256 TRUSTED_MANIFEST_DIGEST'
 [ "$mode:$old" != cli:desktop ] || die 'upgrade with --desktop or remove the desktop first'
 
 # Read distribution metadata as data, never as shell code.
@@ -438,6 +532,59 @@ elf "$agent" "$offset" 247
 embedded=$(dd if="$agent" iflag=skip_bytes,count_bytes skip="$offset" count="$size" status=none | sha256sum)
 [ "${embedded%% *}" = "$sensor" ] && grep -aFq "$sensor" "$agent" || die 'embedded sensor mismatch'
 
+# No new login, supplementary groups, inherited root capabilities or
+# installer locks. Exercise the same default socket used by both clients.
+as_reader() (
+	cd / || exit 1
+	exec env -i PATH="$PATH" LC_ALL=C timeout -k 1s 10s setpriv --no-new-privs \
+		--bounding-set=-all --clear-groups --reuid "$reader_uid" --regid "$primary" \
+		"$@" 9<&- </dev/null
+)
+webkit_floor() {
+	awk -F. 'NR==1 { sub(/^[0-9]+:/,"",$1); ok=($1==2 && $2 ~ /^[0-9]+$/ && $2+0>=40) }
+		END { exit !(ok && NR==1) }'
+}
+desktop_runtime() {
+	need setpriv timeout getfacl setfacl gpasswd pkaction readelf
+	[ -x /usr/bin/timeout ] && [ -x /usr/bin/notify-send ] || die 'need /usr/bin/timeout and /usr/bin/notify-send'
+	[ "$(as_reader /usr/bin/id -u)" = "$reader_uid" ] || die 'cannot drop installer privileges'
+	as_reader /usr/bin/notify-send --version >/dev/null || die 'notify-send not usable'
+	as_reader /usr/bin/pkaction >/dev/null || die 'polkit authority unavailable'
+	case $arch in x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;; aarch64) loader=/lib/ld-linux-aarch64.so.1 ;; esac
+	# Ask the system loader for the authenticated executable's actual
+	# dependency tree. This never starts a window or runs the executable.
+	libs=$(env -i LC_ALL=C "$loader" --list "$bundle/usr/bin/antimalware-desktop") || die 'need GTK3, WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 runtimes'
+	for soname in libgtk-3.so.0 libjavascriptcoregtk-4.1.so.0 libwebkit2gtk-4.1.so.0; do
+		lib=$(printf '%s\n' "$libs" | awk -v so="$soname" '$1==so && $2=="=>" && $3 ~ /^\// { print $3; n++ } END { exit n!=1 }') || die "missing $soname"
+		if [ "$soname" = libwebkit2gtk-4.1.so.0 ]; then webkit=$(readlink -e "$lib"); fi
+	done
+	case $(awk -F= '$1=="ID" { gsub(/"/,"",$2); print $2 }' "$os") in
+		ubuntu|debian)
+			need dpkg-query
+			case $arch in x86_64) deb=amd64 ;; aarch64) deb=arm64 ;; esac
+			dpkg-query -L "libwebkit2gtk-4.1-0:$deb" | grep -Fxq "$webkit" || die 'unrecognized WebKitGTK runtime'
+			wk=$(dpkg-query -W -f='${Version}' "libwebkit2gtk-4.1-0:$deb") ;;
+		arch)
+			need pacman
+			pkg=$(pacman -Qqo "$webkit")
+			wk=$(pacman -Q "$pkg"); wk=${wk#* } ;;
+		*) need rpm; wk=$(rpm -qf --qf '%{VERSION}\n' "$webkit") ;;
+	esac
+	printf '%s\n' "$wk" | webkit_floor || die 'WebKitGTK 4.1 >= 2.40 required'
+	readelf -W --dyn-syms "$webkit" | awk '$7!="UND" && $8=="webkit_web_view_call_async_javascript_function" { found=1 }
+		END { exit !found }' || die 'WebKitGTK 4.1 lacks the 2.40 async JavaScript API'
+}
+if [ "$mode" = desktop ]; then
+	. "./$access"
+	if [ "$old" != desktop ]; then absent "$root/$enrollment" || die 'unowned desktop enrollment'; fi
+	resolve_reader
+	if [ -z "$root" ]; then
+		desktop_runtime
+	else
+		[ "$reader_gid" != missing ] || die 'stage needs a local group fixture'
+	fi
+	files="$files $enrollment"
+fi
 managed=$files
 if absent "$root/$config"; then files="$files $config"; fi
 add_boot=
@@ -447,9 +594,26 @@ if [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; then
 	groupadd --system antimalware
 	grep -q '^antimalware:' /etc/group || die 'missing local read-only group'
 fi
+if [ "$mode" = desktop ]; then
+	if [ "$reader_gid" = missing ]; then
+		before="$reader_uid $primary"
+		resolve_reader
+		[ "$before" = "$reader_uid $primary" ] && [ "$reader_gid" != missing ] && [ "$member" = no ] || die 'unexpected account after group creation'
+	fi
+	if [ "$member" = no ]; then
+		undo_member=no
+		ensure_member yes || die 'could not enroll desktop user'
+		ownership=added
+	fi
+fi
 for f in $files; do
 	locations "$f"
 	mkdir -p "${dst%/*}"
+	if [ "$f" = "$enrollment" ]; then
+		install -m 0600 /dev/null "$staged"
+		printf '%s %s %s %s %s\n' "$reader" "$reader_uid" "$primary" "$reader_gid" "$ownership" > "$staged"
+		continue
+	fi
 	case $f in usr/bin/*|"$remover") perms=0755 ;; "$config") perms=0600 ;; *) perms=0644 ;; esac
 	install -m "$perms" "$(source_for "$f")" "$staged"
 done
@@ -473,7 +637,7 @@ if [ -e /sys/fs/selinux/enforce ]; then
 	for f in $files $add_boot "$receipt"; do restorecon "/$f"; done
 fi
 system daemon-reload
-check_unit
+check_unit "$mode"
 [ "$(property UnitFileState)" = enabled ] && owned_link && [ "$wanted" -ef "/$unitfile" ] || die 'unit not enabled'
 start_replacement
 
@@ -510,6 +674,11 @@ while :; do
 	[ "$attempt" -lt 10 ] || die 'agent version, rule pack, process hooks or store not healthy'
 	sleep 1
 done
+if [ "$mode" = desktop ]; then
+	desktop_acl check || die 'desktop socket ACL missing or changed'
+	as_reader /usr/bin/antimalware-ctl status --json >/dev/null || die 'unelevated status unavailable'
+	as_reader /usr/bin/antimalware-ctl alerts list --limit 1 --json >/dev/null || die 'unelevated alerts unavailable'
+fi
 system is-active --quiet "$unit"
 [ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'
 finish

@@ -13,19 +13,10 @@ copy() {
 	install -Dm "$1" "$2" "$dir/$3"
 }
 
-ui='usr/bin/antimalware-desktop usr/bin/antimalware-session
-usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop
-usr/share/icons/hicolor/scalable/apps/antimalware.svg'
 case $#:${1-} in
 	1:--cli) mode=cli ;;
-	2:--desktop)
-		mode=desktop
-		assets=$(realpath -e -- "$2")
-		[ -d "$assets" ] || die 'expected a desktop staging directory'
-		actual=$(cd "$assets" && find . ! -type d -printf '%P\n')
-		[ "$(printf '%s\n' "$actual" | sort)" = "$(printf '%s\n' $ui | sort)" ] || die 'expected exactly the five desktop files'
-		;;
-	*) die 'usage: sh packaging/bundle.sh --cli | --desktop STAGED_ROOT' ;;
+	1:--desktop) mode=desktop ;;
+	*) die 'usage: sh packaging/bundle.sh --cli | --desktop' ;;
 esac
 [ "$(id -u)" != 0 ] && [ "$(uname -s)" = Linux ] || die 'build unprivileged on Linux'
 arch=$(uname -m)
@@ -68,12 +59,18 @@ while read -r want bytes path; do
 	copy 0644 "rules/$path" "$pack/$path"
 	[ "$(stat -c %s "$dir/$pack/$path")" = "$bytes" ] && [ "$(hash "$dir/$pack/$path")" = "$want" ] || die "invalid pack member: $path"
 done < "$dir/$pack/pack.manifest"
+bins='antimalware-agent antimalware-ctl'
+set -- -p antimalware-agent -p antimalware-ctl
 if [ "$mode" = desktop ]; then
-	for path in $ui; do
-		case $path in usr/bin/*) perm=0755 ;; *) perm=0644 ;; esac
-		copy "$perm" "$assets/$path" "$path"
-	done
+	copy 0644 packaging/desktop/antimalware.desktop usr/share/applications/antimalware.desktop
+	copy 0644 packaging/desktop/antimalware.svg usr/share/icons/hicolor/scalable/apps/antimalware.svg
+	copy 0644 packaging/session/antimalware-session.desktop etc/xdg/autostart/antimalware-session.desktop
+	copy 0644 packaging/desktop-access.sh usr/lib/antimalware/desktop-access.sh
+	copy 0644 packaging/desktop-access.conf usr/lib/systemd/system/antimalware-agent.service.d/50-portable-desktop.conf
+	bins="$bins antimalware-desktop antimalware-session"
+	set -- "$@" -p antimalware-desktop
 fi
+for bin in $bins; do set -- "$@" --bin "$bin"; done
 
 # Remap the panic locations of dependencies as well as our own source.
 # The bundled SQLite build also compiles C. Use paths safe for CFLAGS.
@@ -92,8 +89,8 @@ export SOURCE_DATE_EPOCH=0
 triple=$arch-unknown-linux-gnu
 ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
 	cargo build --release --locked --offline --target "$triple" \
-	-p antimalware-agent -p antimalware-ctl --features require-exec-sensor
-for bin in antimalware-agent antimalware-ctl; do
+	"$@" --features require-exec-sensor
+for bin in $bins; do
 	copy 0755 "$target/$triple/release/$bin" "usr/bin/$bin"
 done
 
@@ -140,7 +137,6 @@ reject() {
 	[ "$rc" = 1 ] || die 'test hooks, local path or failed scan'
 }
 reject -F -e "$root" -e "$HOME" -e "$target" -e "$cargo_home" -e "$sysroot" -e "$OBJ" -- "$@"
-if [ "$mode" = desktop ]; then reject -F -e "$assets" -- "$@"; fi
 reject -E 'ANTIMALWARE_TEST_|/(home|Users)/[^/[:space:]]+/|/\.(cargo|rustup)/|/(tmp|var/tmp|root)/[^[:cntrl:] ]+/[^[:cntrl:] ]+\.(rs|c|h)\b' -- "$@"
 
 agent=usr/bin/antimalware-agent
