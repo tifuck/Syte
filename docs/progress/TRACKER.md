@@ -208,7 +208,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P3.5.10 Persistence rules, part 2: `ld.so.preload` and `LD_PRELOAD` in services, kernel module load, PAM and polkit, apt/dnf hooks, rc scripts, XDG autostart, udev rules, new users or groups, sudoers (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.1.3, P2.3.3.
 - [ ] P3.5.11 Defense evasion rules: log and history tampering, timestomping, masquerading, direct `ld.so` exec, ptrace and `process_vm_writev`, stopping security tooling, eBPF loads by unexpected processes (each with scenario and test). Needs: P3.1.4, P2.1.2, P2.3.1, P2.3.3, P2.3.5, P3.4.1.
 - [ ] P3.5.12 Discovery and lateral movement rules: recon bursts from non-interactive parents, port scanning, outbound SSH from non-SSH clients, SSH brute force against this host (each with scenario and test). Needs: P3.1.4, P2.2.1, P2.4.1.
-- [ ] P3.5.13 First packaged Linux execution audit rule (split from P1.6.4): match narrowly scoped Bash invocations with a direct script-path argument under /dev/shm. Require verified actor identity, real-pack tests and close negatives, updated manifest and harmless offline guest scenario. Needs: P3.1.3, P3.5.6, P1.3.1.
+- [~] P3.5.13 First packaged Linux execution audit rule (split from P1.6.4): match narrowly scoped Bash invocations with a direct script-path argument under /dev/shm. Require verified actor identity, real-pack tests and close negatives, updated manifest and harmless offline guest scenario. Needs: P3.1.3, P3.5.6, P1.3.1. → [task](tasks/P3.5.13.md)
 
 ### P3.6 Provenance and lightweight anomaly
 
