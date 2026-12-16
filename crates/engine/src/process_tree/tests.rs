@@ -177,9 +177,17 @@ fn a_seeded_fallback_cannot_cross_a_later_start_tick_or_fork() {
             snapshot(None, "parent"),
             image("parent")
         ));
+        let live_parent = |tree: &ProcessTree| {
+            tree.live_processes()
+                .find(|p| p.key == child)
+                .unwrap()
+                .parent
+        };
         if parent == key(3) {
+            assert_eq!(live_parent(&tree), Some(parent));
             tree.observe(&fork(20, key(2), parent));
         }
+        assert_eq!(live_parent(&tree), None);
         tree.observe(&exit(50, child));
         assert!(
             tree.ancestors_at(child, MonoTime::from_nanos(50))
@@ -578,6 +586,9 @@ fn queued_exit_drops_future_seed_without_splitting_the_creator() {
     tree.observe(&fork(10, actor, child));
     let born = tree.get(child).unwrap();
     assert!(born.exec.is_none() && born.snapshot.is_none());
+    let row = tree.live_processes().find(|p| p.key == child).unwrap();
+    assert_eq!(row.observed_ns, MonoTime::from_nanos(10));
+    assert_eq!(row.parent, Some(actor));
     tree.observe(&exit(20, actor));
     let exited = tree.get(actor).unwrap();
     assert_eq!(exited.exited_at, Some(MonoTime::from_nanos(20)));

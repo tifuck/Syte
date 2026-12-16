@@ -484,10 +484,13 @@ impl ProcessTree {
         }
         self.live_ids.iter().rev().filter_map(|id| {
             let process = self.records.get(id)?;
-            let snapshot = process.snapshot.as_deref();
-            // Follow the bound lifetime, not a recycled snapshot parent key.
+            let (snapshot, observed_ns) = match process.snapshot_by(None) {
+                Some((snapshot, _, at)) => (Some(snapshot), at),
+                None => (None, process.first_seen),
+            };
+            // A fallback slot may have filled after the snapshot that named it.
             let parent = self
-                .ancestors(process.key)
+                .walk(Some(process), Some(observed_ns))
                 .next()
                 .filter(|p| p.exited_at.is_none());
             Some(ProcessInfo {
@@ -498,10 +501,7 @@ impl ProcessTree {
                 uid: snapshot.and_then(ProcessSnapshot::effective_user),
                 tty: snapshot.and_then(|s| s.tty.as_ref()).map(shorten),
                 has_tty: snapshot.and_then(|s| s.has_tty),
-                observed_ns: process
-                    .snapshot_at
-                    .unwrap_or(process.seed_at)
-                    .max(process.first_seen),
+                observed_ns,
             })
         })
     }
