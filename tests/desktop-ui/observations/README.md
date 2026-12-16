@@ -13,8 +13,30 @@ out=$(mktemp -d)
 
 Append `?case=obs-full`, open Network or Files and wait for the results.
 Run `window.checkObservations()` once on each fresh view via browser automation.
-It throws on failure and changes filters. Also run it in Network with
-`?case=obs-reused`. Reload for manual captures.
+It throws on failure and changes filters. Repeat on both routes for `obs-key`,
+`obs-expire`, `obs-stale`, `obs-boot`, `obs-socket-gap` and `obs-file-gap`;
+run `obs-reused` on Network. Reload for manual captures.
+
+## Process selection contract
+
+Both routes call `Desktop.go('processes', { pid, start_ns, boot_id })`. The
+receiver gets `ctx.selected`: a numeric PID, an exact decimal string in ns
+(never a JS number) and the observation sample's boot UUID. Check the UUID
+against both `ctx.status.boot_id` and the new process snapshot before matching
+PID and start together. Repeat across refreshes. A changed boot or missing
+key means the selection is unavailable, not permission to show another row.
+Same-tick reuse remains possible. The isolated fixture checks the sender;
+repeat with the actual Processes receiver and a reboot between reads.
+
+- `obs-key`: `501@9007199254740993` must match only the intended lifetime,
+  not a longer PID, longer start or a service containing that string. Check
+  the navigation payload and that a detached button cannot navigate.
+- `obs-expire`: advance the fixture clock one minute before activating View
+  process. Expect a stale warning, detail focus and Refresh, not navigation.
+- `obs-socket-gap` and `obs-file-gap`: only the affected list is partial and
+  empty. The other retains 16 records and shows unrelated limits
+  separately. Process or optional-field counters are shared: they
+  cannot distinguish a lost process from a missing field.
 
 ## Capture plan, not test results
 
@@ -28,7 +50,7 @@ using the [desktop design](../../../docs/design/DESKTOP-APP.md).
   search by PID and service, no matches and Clear filters. Check search and
   sort survive Refresh. Tab to the selected row; arrows, Home and End switch
   rows. Enter or Space focuses details. Escape and Back to list return focus.
-  View process should select the exact PID and start on the Processes route.
+  View process should select the exact boot, PID and start on the Processes route.
 - Network: expect 16 records, 8 TCP, 8 UDP, 4 TCP listeners and 7 peers. Two
   holders share `192.0.2.5:8080`. Check UDP with and without peer, IPv6 peer
   port zero on PID 508 and non-listening TCP without a peer on PID 515.

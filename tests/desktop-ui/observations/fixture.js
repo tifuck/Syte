@@ -44,6 +44,24 @@ document.addEventListener('DOMContentLoaded', () => {
         data.sockets = [];
         if (scenario === 'obs-gap-empty') data.gaps.denied = 3;
         break;
+      case 'obs-key':
+        processes[0].key.start_ns = '9007199254740993';
+        processes[0].key.extra = 'not-part-of-selection';
+        processes[1].key.pid = 1501;
+        processes[1].key.start_ns = '9007199254740993';
+        processes[2].key.pid = 501;
+        processes[2].key.start_ns = '90071992547409930';
+        processes[3].service = '501@9007199254740993.service';
+        break;
+      case 'obs-socket-gap':
+        data.incomplete = true;
+        data.socket_gaps.denied = 1;
+        data.sockets = [];
+        break;
+      case 'obs-file-gap':
+        data.incomplete = true;
+        for (const p of processes) p.executable = null;
+        break;
       case 'obs-reused':
         processes[0].key = { pid: 501, start_ns: '9007199254740992' };
         sockets[0].owner = { pid: 501, start_ns: '9007199254740993' };
@@ -93,7 +111,49 @@ document.addEventListener('DOMContentLoaded', () => {
       input.value = value;
       input.dispatchEvent(new Event('input'));
     };
-    if (scenario === 'obs-reused') {
+    const link = () => query('.obs-detail .shell-link');
+    const summary = query('.obs-coverage summary')?.textContent || '';
+    if (scenario === 'obs-key' || scenario === 'obs-expire') {
+      const original = window.Desktop;
+      const now = Date.now;
+      const calls = [];
+      window.Desktop = Object.freeze({ ...original, go: (...args) => calls.push(args) });
+      try {
+        const open = link();
+        if (scenario === 'obs-expire') {
+          Date.now = () => now() + 60000;
+          open.click();
+          assert(!calls.length && !link() && inspect().includes('Stale sample'), 'Expired navigation');
+          assert(document.activeElement === query('.obs-detail h2'), 'Lost focus on expiry');
+        } else {
+          search('501@900719925474099');
+          assert(!rows(), 'Partial start matched');
+          open.click();
+          assert(!calls.length, 'Detached selection navigated');
+          search(' 501@9007199254740993 ');
+          assert(rows() === 1 && inspect().includes('relay.service'), 'Matched PID suffix, start prefix or service');
+          link().click();
+          const [route, target] = calls[0] || [];
+          assert(calls.length === 1 && route === 'processes' && target.pid === 501 &&
+            target.start_ns === '9007199254740993' && target.boot_id === '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' &&
+            Object.keys(target).length === 3, 'Wrong process selection');
+        }
+      } finally {
+        window.Desktop = original;
+        Date.now = now;
+      }
+    } else if (scenario === 'obs-socket-gap' || scenario === 'obs-file-gap') {
+      const sockets = scenario === 'obs-socket-gap';
+      const affected = network === sockets;
+      assert(summary.includes(affected ? 'Partial' : 'Other sample limitations'), 'Wrong coverage label');
+      assert(rows() === (affected ? 0 : 16), 'Wrong records');
+      assert(query('.obs-coverage').textContent.includes(sockets ? 'Access denied: 1' : 'Without executable metadata: 16'), 'Missing gap');
+      assert(query('.obs-page').textContent.includes('Coverage is uncertain') === affected, 'Wrong empty state');
+    } else if (scenario === 'obs-stale' || scenario === 'obs-boot') {
+      assert(!link(), 'Stale or cross-boot process link');
+      if (scenario === 'obs-stale') assert(rows() === 16 && summary.includes('Stale'), 'Unmarked stale rows');
+      else assert(!rows() && query('.obs-page').textContent.includes('Boot changed'), 'Cross-boot records');
+    } else if (scenario === 'obs-reused') {
       assert(network && inspect().includes('9007199254740993') && !inspect().includes('relay.service'), 'Wrong lifetime joined');
     } else if (scenario === 'obs-full') {
       assert(rows() === 16, 'Expected 16 observations');
@@ -117,6 +177,6 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(!rows() && query('.obs-detail').hidden && !query('.obs-detail button'), 'Stale inspector');
       query('.obs-list button').click();
       assert(rows() === 16 && document.activeElement === query('.obs-bar input'), 'Reset and focus');
-    } else throw new Error('Use obs-full or Network with obs-reused');
+    } else throw new Error('Use an automated case from the observations README');
   };
 });

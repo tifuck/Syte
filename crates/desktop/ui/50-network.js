@@ -34,33 +34,39 @@ const observationScreen = (() => {
     return labels.join(' · ');
   }
 
-  function coverage(page, sample, screen, processes, rows) {
+  function coverage(page, sample, screen, processes, rows, stale) {
     const processGaps = gaps(sample.gaps);
     const socketGaps = gaps(sample.socket_gaps);
-    const notes = [];
-    if (sample.processes.truncated) notes.push('Process list truncated');
-    if (sample.sockets.truncated) notes.push('Socket list truncated');
+    const network = [];
+    const files = [];
+    if (socketGaps) network.push(`Socket gaps — ${socketGaps}`);
+    if (sample.sockets.truncated) network.push('Socket list truncated');
+    if (rows.some(row => !row.process)) network.push('Some holders lack process details');
     const missing = processes.filter(p => !p.executable).length;
-    if (missing) notes.push(`Without executable metadata: ${missing}`);
-    if (processes.some(p => p.executable?.path?.truncated || p.executable?.id?.truncated)) notes.push('File text truncated');
-    if (rows.some(row => !row.process)) notes.push('Some holders lack process details');
-    const partial = Boolean(sample.incomplete || processGaps || socketGaps || notes.length);
-    const state = [sample.stale && 'Stale', partial && 'Partial'].filter(Boolean).join(' · ');
+    if (missing) files.push(`Without executable metadata: ${missing}`);
+    if (processes.some(p => p.executable?.path?.truncated || p.executable?.id?.truncated)) files.push('File text truncated');
+    // Process counters include lost processes as well as optional fields. They can affect both routes.
+    const [here, other, label] = screen.route === 'network' ? [network, files, 'socket'] : [files, network, 'executable'];
+    const partial = processGaps || sample.processes.truncated || here.length || (sample.incomplete && !other.length);
+    const state = [stale && 'Stale sample', partial && `Partial ${label} coverage`].filter(Boolean).join(' · ');
     const info = el('details', 'obs-coverage');
     const heading = el('summary', state ? 'obs-warning' : '');
-    heading.append(icon('right', 14), state ? `${state} sample` : 'Sample details',
+    heading.append(icon('right', 14), state || (other.length ? 'Other sample limitations' : 'Sample details'),
       el('span', 'muted', `${processes.length} processes`));
     info.append(heading, el('p', '', screen.scope), el('p', 'mono', `Observed (ns): ${sample.observed_ns}`));
-    if (notes.length) info.append(el('p', '', notes.join(' · ')));
-    if (processGaps) info.append(el('p', '', `Process gaps — ${processGaps}`));
-    if (socketGaps) info.append(el('p', '', `Socket gaps — ${socketGaps}`));
+    if (sample.incomplete) info.append(el('p', '', 'The agent marked the overall sample incomplete.'));
+    if (sample.processes.truncated) info.append(el('p', '', 'Process list truncated'));
+    if (processGaps) info.append(el('p', '', `Process or field gaps — ${processGaps}`));
+    if (here.length) info.append(el('p', '', here.join(' · ')));
+    if (other.length) info.append(el('p', '', `Other sample limitations: ${other.join(' · ')}`));
     if (processGaps || socketGaps) info.append(el('p', '', 'Counts are gaps, not missing rows. Unmatched sockets may include non-IP sockets.'));
     info.append(el('p', '', 'Reads are not simultaneous. A process can change or reuse a PID within one clock tick.'));
     page.append(info);
     return state;
   }
 
-  function inspect(panel, row, screen, stale, back) {
+  function inspect(panel, row, screen, origin, back) {
+    const stale = origin.stale();
     const head = el('header');
     const heading = el('h2', 'mono', row.title);
     heading.tabIndex = -1;
@@ -82,17 +88,29 @@ const observationScreen = (() => {
     if (!process) owner.append(el('p', 'muted', 'No process details for this exact start time.'));
     const actions = el('footer');
     if (!stale) {
-      const open = button('View process', () => Desktop.go('processes', { ...row.key }), 'shell-link');
+      const open = button('View process', () => {
+        if (origin.signal.aborted || !open.isConnected) return;
+        if (origin.stale()) {
+          inspect(panel, row, screen, origin, back).focus();
+          announce('Stale sample. Refresh before viewing the process.');
+          return;
+        }
+        const { pid, start_ns } = row.key;
+        Desktop.go('processes', { pid, start_ns, boot_id: origin.boot_id });
+      }, 'shell-link');
       open.prepend(icon('processes'));
       actions.append(open);
-    } else owner.append(el('p', 'obs-warning', 'Refresh before comparing this stale sample with Processes.'));
+    } else {
+      owner.append(el('p', 'obs-warning', 'Refresh before comparing this stale sample with Processes.'));
+      actions.append(button('Refresh', Desktop.refresh));
+    }
     actions.append(button('Back to list', back));
     panel.replaceChildren(head, facts(row.fields), el('p', 'muted', screen.note), owner, actions);
     panel.scrollTop = 0;
     return heading;
   }
 
-  function browse(page, detail, screen, rows, filters, stale, state) {
+  function browse(page, detail, screen, rows, filters, origin, state) {
     const bar = el('div', 'obs-bar');
     const search = el('input');
     search.type = 'search';
@@ -129,7 +147,7 @@ const observationScreen = (() => {
       selected = cell;
       cell.tabIndex = 0;
       cell.setAttribute('aria-pressed', 'true');
-      const heading = inspect(detail, row, screen, stale, () => cell.focus());
+      const heading = inspect(detail, row, screen, origin, () => cell.focus());
       if (open) heading.focus();
     }
     detail.addEventListener('keydown', e => { if (e.key === 'Escape') selected?.focus(); });
@@ -148,7 +166,8 @@ const observationScreen = (() => {
 
     function draw() {
       const query = filters.query.trim().toLowerCase();
-      const hits = rows.filter(r => tests[filters.test](r) && r.search.includes(query));
+      const exact = /^\d+@\d+$/.test(query);
+      const hits = rows.filter(r => tests[filters.test](r) && (exact ? r.identity === query : r.search.includes(query)));
       hits.sort((a, b) => (filters.group && a.service.localeCompare(b.service)) || orders[filters.order](a, b));
       group.setAttribute('aria-pressed', String(filters.group));
       for (const chip of chips.querySelectorAll('button')) chip.setAttribute('aria-pressed', String(chip.textContent === filters.test));
@@ -242,9 +261,18 @@ const observationScreen = (() => {
       const rows = screen.rows(processes, sockets, owner => owners.get(key(owner)));
       for (const row of rows) {
         row.service = row.process?.service ? text(row.process.service) : '';
-        row.search = [key(row.key), row.service, row.tag, row.title, row.subtitle, ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
+        row.identity = key(row.key);
+        row.search = [row.identity, row.service, row.tag, row.title, row.subtitle, ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
       }
-      const state = coverage(page, sample, screen, processes, rows);
+      const origin = {
+        boot_id: sample.boot_id, signal: ctx.signal,
+        stale() {
+          // The shell defers its one-minute refresh while a control has focus.
+          const age = Date.now() - ctx.now;
+          return sample.stale || sample.boot_id !== ctx.status.boot_id || !(age >= 0 && age < 60000);
+        }
+      };
+      const state = coverage(page, sample, screen, processes, rows, origin.stale());
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
         page.append(el('p', 'muted', message), button('Refresh', Desktop.refresh));
@@ -254,7 +282,7 @@ const observationScreen = (() => {
       const detail = el('aside', 'panel obs-detail');
       detail.setAttribute('aria-label', screen.detail);
       frame.append(detail);
-      browse(page, detail, screen, rows, filters, sample.stale, state);
+      browse(page, detail, screen, rows, filters, origin, state);
     });
   };
 })();
