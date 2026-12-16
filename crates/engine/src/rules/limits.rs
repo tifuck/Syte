@@ -2,9 +2,8 @@
 //!
 //! The parser enforces the limits on a single file and rule; the rule set
 //! loader ([`load_rule_set`](crate::rules::load_rule_set)) enforces the
-//! totals. A few limits belong to later stages and are defined here so that
-//! all numbers live in one module: [`HOME_DIRS_MAX`] (home directory
-//! expansion, P3.1.3) and the state bounds of section 7.7 (P3.1.4).
+//! source totals. Compilation checks expansion and shared matcher limits;
+//! the stateful evaluator checks the state bounds of section 7.7 (P3.1.4).
 
 use std::time::Duration;
 
@@ -93,8 +92,20 @@ pub const REGEX_COMPILED_TOTAL_MAX_BYTES: usize = 32 << 20;
 /// compiler (P3.1.3) checks them after expansion.
 pub const LITERAL_BYTES_TOTAL_MAX: usize = 16 << 20;
 
+/// Most home inputs before deduplication (the passwd line bound, 5.6).
+pub const HOME_INPUTS_MAX: usize = 65_536;
+
 /// Most home directories a `~` expands to (5.6; P3.1.3).
 pub const HOME_DIRS_MAX: usize = 4096;
+
+/// Expanded pattern-to-kind links, including empty patterns and off rules.
+pub const MATCHER_INPUTS_MAX: usize = 1 << 20;
+
+/// Aggregate construction budget for enabled matchers (not an RSS bound).
+pub const MATCHER_BYTES_MAX: usize = 64 << 20;
+
+/// Sub-budget for all byte RegexSet builders, including generated globs.
+pub const MATCHER_REGEX_BYTES_MAX: usize = REGEX_COMPILED_TOTAL_MAX_BYTES;
 
 /// Fewest steps in a sequence.
 pub const SEQUENCE_STEPS_MIN: usize = 2;
@@ -197,8 +208,16 @@ pub enum Limit {
     RegexCompiledTotal,
     /// [`LITERAL_BYTES_TOTAL_MAX`].
     LiteralBytesTotal,
+    /// [`HOME_INPUTS_MAX`].
+    HomeInputs,
     /// [`HOME_DIRS_MAX`].
     HomeDirs,
+    /// [`MATCHER_INPUTS_MAX`].
+    MatcherInputs,
+    /// [`MATCHER_BYTES_MAX`].
+    MatcherBytes,
+    /// [`MATCHER_REGEX_BYTES_MAX`].
+    MatcherRegexBytes,
     /// [`SEQUENCE_STEPS_MIN`], [`SEQUENCE_STEPS_MAX`].
     SequenceSteps,
     /// [`BY_FIELDS_MAX`].
@@ -241,7 +260,11 @@ impl Limit {
         Self::RegexCompiledSize,
         Self::RegexCompiledTotal,
         Self::LiteralBytesTotal,
+        Self::HomeInputs,
         Self::HomeDirs,
+        Self::MatcherInputs,
+        Self::MatcherBytes,
+        Self::MatcherRegexBytes,
         Self::SequenceSteps,
         Self::ByFields,
         Self::RefsPerStep,
@@ -276,7 +299,11 @@ impl Limit {
             Self::RegexCompiledSize => "Compiled size per regex",
             Self::RegexCompiledTotal => "Compiled regex size, all rules",
             Self::LiteralBytesTotal => "Literal pattern bytes after `~` expansion, all rules",
+            Self::HomeInputs => "Home inputs before deduplication",
             Self::HomeDirs => "Home directories in `~` expansion",
+            Self::MatcherInputs => "Matcher links, all rules",
+            Self::MatcherBytes => "Matcher construction, enabled rules",
+            Self::MatcherRegexBytes => "RegexSet reservations, enabled rules",
             Self::SequenceSteps => "Sequence steps",
             Self::ByFields => "`by` fields",
             Self::RefsPerStep => "References per step",
@@ -321,7 +348,11 @@ impl Limit {
             }
             Self::RegexCompiledTotal => mib(REGEX_COMPILED_TOTAL_MAX_BYTES),
             Self::LiteralBytesTotal => mib(LITERAL_BYTES_TOTAL_MAX),
+            Self::HomeInputs => HOME_INPUTS_MAX.to_string(),
             Self::HomeDirs => HOME_DIRS_MAX.to_string(),
+            Self::MatcherInputs => MATCHER_INPUTS_MAX.to_string(),
+            Self::MatcherBytes => mib(MATCHER_BYTES_MAX),
+            Self::MatcherRegexBytes => mib(MATCHER_REGEX_BYTES_MAX),
             Self::SequenceSteps => format!("{SEQUENCE_STEPS_MIN} to {SEQUENCE_STEPS_MAX}"),
             Self::ByFields => format!("0 to {BY_FIELDS_MAX}"),
             Self::RefsPerStep => REFS_PER_STEP_MAX.to_string(),

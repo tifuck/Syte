@@ -97,6 +97,14 @@ pub(crate) fn parse_duration(text: &str, units: &[(&str, u64)]) -> Option<Durati
 /// The names of a closed enum domain, or of the known names of an open
 /// one.
 pub(crate) fn enum_names(domain: EnumDomain) -> Vec<&'static str> {
+    // Open enums expose the wire names but have no ALL list.
+    const PROTOCOLS: &[Protocol] = &[Protocol::Tcp, Protocol::Udp];
+    const SERVICES: &[AuthService] = &[
+        AuthService::Sshd,
+        AuthService::Sudo,
+        AuthService::Su,
+        AuthService::Login,
+    ];
     match domain {
         EnumDomain::EventKind => EventKind::ALL
             .iter()
@@ -105,10 +113,10 @@ pub(crate) fn enum_names(domain: EnumDomain) -> Vec<&'static str> {
             .collect(),
         EnumDomain::StdioKind => StdioKind::ALL.iter().map(|k| k.as_str()).collect(),
         EnumDomain::Fileless => Fileless::ALL.iter().map(|k| k.as_str()).collect(),
-        EnumDomain::Protocol => vec!["tcp", "udp"],
+        EnumDomain::Protocol => PROTOCOLS.iter().map(Protocol::as_str).collect(),
         EnumDomain::Direction => Direction::ALL.iter().map(|k| k.as_str()).collect(),
         EnumDomain::SocketFamily => SocketFamily::ALL.iter().map(|k| k.as_str()).collect(),
-        EnumDomain::AuthService => vec!["sshd", "sudo", "su", "login"],
+        EnumDomain::AuthService => SERVICES.iter().map(AuthService::as_str).collect(),
         EnumDomain::Outcome => Outcome::ALL.iter().map(|k| k.as_str()).collect(),
     }
 }
@@ -314,7 +322,17 @@ mod tests {
             parse_enum(EnumDomain::Protocol, "sctp"),
             Protocol::from_name("sctp").ok().map(EnumValue::Protocol)
         );
+        assert_eq!(enum_names(EnumDomain::Protocol), ["tcp", "udp"]);
         assert_eq!(parse_enum(EnumDomain::Protocol, "SCTP"), None);
+        assert_eq!(
+            enum_names(EnumDomain::AuthService),
+            ["sshd", "sudo", "su", "login"]
+        );
+        assert_eq!(
+            parse_enum(EnumDomain::AuthService, "cron"),
+            AuthService::from_name("cron").ok().map(EnumValue::Service)
+        );
+        assert_eq!(parse_enum(EnumDomain::AuthService, "Cron"), None);
         assert_eq!(parse_enum(EnumDomain::Direction, "sideways"), None);
         for domain in [
             EnumDomain::EventKind,

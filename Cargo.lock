@@ -52,6 +52,7 @@ dependencies = [
 name = "antimalware-engine"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
  "antimalware-common",
  "regex",
  "regex-automata",

@@ -1,4 +1,4 @@
-//! Behavior rule parsing and typed event fields (RULES.md).
+//! Behavior rule parsing, typed event fields and single-event evaluation (RULES.md).
 //!
 //! [`EventFields`] reads validated [`Field`]s against a stamped event and
 //! its process tree without matching operators or doing I/O.
@@ -14,9 +14,12 @@
 //! operator fits its field's class, literals are typed, globs are tokens
 //! of the dialect, regexes compile within their size limit, `ref`s point
 //! at earlier steps with matching classes, actions fit their targets, and
-//! every limit of section 10 holds. Left to the evaluator: expanding `~`
-//! from `/etc/passwd`, compiling matchers, and the totals after
-//! expansion.
+//! the pre-expansion limits hold. [`CompilationPlan`] checks single-event
+//! rules against caller-supplied homes and indexes enabled rules by kind
+//! before matcher construction. [`CompiledRules`] owns the resulting
+//! generation and evaluates one event with consumer-local [`EvaluationScratch`].
+//! [`CompiledRules::rule_matches`] gives the alert consumer [`EventMatches`]
+//! with shared evidence and the effective mode for each match.
 //!
 //! ```
 //! use antimalware_engine::rules::{Document, Form, Source, parse_file};
@@ -39,6 +42,7 @@
 //! assert!(matches!(rule.form(), Form::Single(_)));
 //! ```
 
+mod compile;
 pub(crate) mod diag;
 mod fields;
 mod glob;
@@ -51,6 +55,10 @@ mod resolve;
 mod set;
 mod yaml;
 
+pub use compile::{
+    CompilationPlan, CompileError, CompiledRules, EvaluationScratch, EventBudget, EventMatches,
+    PlannedRule, TextHits, TextMatchers, WorkExhausted,
+};
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};
 pub use model::{

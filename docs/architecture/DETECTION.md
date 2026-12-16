@@ -90,15 +90,18 @@ semantics on truncated and non-UTF-8 values, lineage, sequences and
 thresholds with bounded state, alerts, response and overrides, limits and
 validation errors.
 
-In short: YAML, one rule per document, one rule per file in a pack.
-Sigma-inspired but evaluated on our event schema, with lineage,
-provenance and sequences. Rules name their event kinds explicitly; at load
-time they are indexed by kind and their patterns are compiled into
-multi-pattern matchers (Aho-Corasick / RegexSet) so each event checks only
-relevant rules (P3.1.3). `process.*` is the acting process (snapshot plus
-exec facts), `process.parent.*` and `process.ancestors.*` its lineage, and
-`file.*`, `net.*`, `auth.*`, `kernel.*` the payload. A rule never sets its
-own mode, and no pack rule can contain `kill` (ADR-0006). Example:
+The engine can compile single-event rules with lineage (P3.1.3). It indexes
+by event kind and shares matchers by field. After process-tree observation,
+`CompiledRules::rule_matches` returns all matches with shared evidence or
+`WorkExhausted` for the entire event (RULES.md 12.1). The daemon does not
+publish compiled generations (P3.1.9) or run this consumer (P1.6.4) yet.
+
+The format uses YAML, one rule per document, one rule per file in a pack.
+Rules name their event kinds explicitly. `process.*` is the acting process
+(snapshot plus exec facts), `process.parent.*` and `process.ancestors.*`
+its lineage, and `file.*`, `net.*`, `auth.*`, `kernel.*` the payload. A rule
+never sets its own mode, and no pack rule can contain `kill` (ADR-0006).
+Example:
 
 ```yaml
 format: 1
@@ -120,7 +123,8 @@ match:
 response: []              # detect only
 ```
 
-Sequence example:
+Sequence example (parsed but rejected by the single-event compiler;
+stateful evaluation is P3.1.4):
 
 ```yaml
 format: 1
@@ -148,9 +152,9 @@ sequence:
 response: []
 ```
 
-`~` in rules and watchlists means the home directory of every local user listed
-in `/etc/passwd` (including `/root`), not only `/home/*`. File identity is the
-opaque `file.id` (OVERVIEW.md, event model), never a raw inode.
+For rules, `~` expands to canonical homes from the bounded `/etc/passwd`
+snapshot (RULES.md 5.6), not only `/home/*`. File identity is the opaque
+`file.id` (OVERVIEW.md, event model), never a raw inode.
 
 Rules live in `rules/behavior/<tactic>/<ID>.yaml` (RULES.md, section 2).
 Every rule needs a benign trigger scenario in `tests/scenarios/` and an

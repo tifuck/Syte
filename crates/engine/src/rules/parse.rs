@@ -171,6 +171,7 @@ pub(crate) fn is_local_id(id: &str) -> bool {
 /// Per-rule counters for the limits of section 10.
 #[derive(Default)]
 struct Counts {
+    decisions: usize,
     fields: usize,
     texts: usize,
     globs: usize,
@@ -1297,7 +1298,9 @@ impl Parser<'_> {
                 None => ok = false,
             }
         }
-        ok.then_some(Condition { entries: out })
+        let slot = self.counts.decisions;
+        self.counts.decisions += 1 + out.len();
+        ok.then_some(Condition { slot, entries: out })
     }
 
     fn combinator(
@@ -1386,7 +1389,11 @@ impl Parser<'_> {
             }
             Value::Map(entries) => self.operators(field, node.pos, entries, scope)?,
         };
-        Some(FieldTest { field, ops })
+        Some(FieldTest {
+            index: self.counts.fields - 1,
+            field,
+            ops,
+        })
     }
 
     /// An operator map (5.2): every operator holds.

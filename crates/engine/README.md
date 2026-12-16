@@ -2,7 +2,7 @@
 
 Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
 
-Status: process tree (P1.3.6, module `process_tree`); behavior rule parser and typed field resolution (P3.1.2, P3.1.8, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
+Status: process tree (P1.3.6, module `process_tree`); behavior rule parser, typed field resolution and single-event evaluation (P3.1.2, P3.1.8, P3.1.3, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
 Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md, docs/architecture/INCIDENTS.md
 
 ## Process tree (`src/process_tree.rs`)
@@ -59,9 +59,43 @@ I/O; the agent reads the directories.
   enum (one variant per name of RULES.md section 4, with class, kinds and
   absence); literals are typed; globs are tokens of the 5.5 dialect;
   regexes are kept as source, validated by compiling them.
-- Left to the evaluator (P3.1.3): `~` expansion from `/etc/passwd`,
-  matcher compilation, the literal byte total after expansion, the home
-  directory limit. Sequence and threshold state bounds are P3.1.4.
+- `CompilationPlan::new(&set, global, homes)` indexes enabled single-event
+  rules by kind with effective modes and override severities. The caller
+  supplies canonical home bytes (at most 65,536 inputs, 4,096 distinct);
+  the engine never reads `/etc/passwd`. Even `off` rules count toward
+  the 16 MiB expanded literal and glob total and the 1,048,576 matcher
+  links (expanded text patterns times applicable kinds). Stateful forms
+  are rejected until P3.1.4.
+- `TextMatchers::new(&plan)` groups enabled operators by kind and field.
+  Before copying expanded keys it charges replicated inputs against one
+  64 MiB construction budget, including up to 32 MiB of byte `RegexSet`
+  reservations for regexes and globs. Aho-Corasick suffix fanout is charged
+  before each build. These are accounting limits, not a peak RSS bound.
+  Over-budget or failed builds return `CompileError`, never partial sets.
+  `matches(kind, field, &value, &mut budget)` returns
+  `Result<TextHits<'_>, WorkExhausted>` for one candidate, keyed by rule,
+  field test and operator indices. See RULES.md sections 9.3, 10 and 12.
+- `CompiledRules::new(Arc<RuleSet>, global, homes)` builds a generation's
+  rules, dispatch buckets, effective settings and shared matchers together
+  or returns `CompileError`. The caller can drop the home slices afterward.
+  Direct conditions can decide nested groups before tree reads. Text hits
+  are cached by field and ancestor depth for this event only.
+- Reuse one `EvaluationScratch::default()` per consumer. After
+  `tree.observe(&event)`, call `rule_matches(&event, &tree, &mut scratch)`
+  once. On success `EventMatches::iter()` yields `(Mode, RuleMatch)` in
+  load order. Pass each `RuleMatch` by reference to `Alerter::rule_match`.
+  It carries the severity override, stamped event and shared lineage and
+  target evidence.
+  For matches without evidence use `evaluate` **instead**; it returns
+  `Result<Vec<PlannedRule<'_>>, WorkExhausted>`. Neither API runs actions.
+- Each event has 67,108,864 ordinary work units and a separate 276,824,064
+  units for regex and glob scans. Each such scan charges the group
+  reservation times the input length in bytes plus one end position,
+  even on a miss or empty argument. Either overrun returns
+  `Err(WorkExhausted)`, never a nonmatch or earlier partial hits. Reuse the
+  scratch on the next event. See [RULES.md](../../docs/architecture/RULES.md)
+  section 12 for calibration and scoped measurements. Daemon publication
+  (P3.1.9) and live evaluation and exhaustion reporting (P1.6.4) are pending.
 
 Files: `limits.rs` (every section 10 limit), `diag.rs` (codes and
 diagnostics), `yaml.rs` (YAML subset), `fields.rs` (field table),
@@ -81,6 +115,8 @@ with RULES.md.
   `serde_yaml` is archived. The reader stops at nesting 17 and the file
   size limit (1 MiB) bounds the rest; the hostile-input test parses each
   adversarial 1 MiB file in well under a second in release builds.
+- `aho-corasick` 1.1 (MIT OR Unlicense, already used by `regex`):
+  overlapping prefix, suffix and substring matches.
 - `regex` 1.13 (byte API, Unicode on), `regex-syntax` 0.8 (end-anchor
   analysis, 5.9) and `regex-automata` 0.4 (compiled NFA size for the
   totals), all MIT OR Apache-2.0 and one family.
@@ -89,7 +125,7 @@ with RULES.md.
 
 After `tree.observe(&event)`, `EventFields::new(&event, &tree)` borrows
 both inputs. It rejects `alert.raise`. This is field resolution only:
-no I/O, operator evaluation (P3.1.3) or live rule publication (P3.1.9).
+no I/O, operator evaluation or live rule publication (P3.1.9).
 
 - `values(Field)` yields one `Option<FieldValue>` per candidate: one for
   ordinary fields, one per ancestor nearest first, or one `None` if the
