@@ -6,7 +6,90 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `live-alert.sh` (P1.6.1, guest run pending); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+
+## live-alert.sh
+
+P1.6.1: one disposable x86_64 guest, one private audit configuration and
+state directory, three agent runs. No system installation, test hooks,
+response actions or generated traffic load. Requires VM recognition by
+`systemd-detect-virt --vm`, BTF, `setpriv`, GNU `timeout`, 100 Hz process
+ticks, `/usr/bin/bash` and writable `/dev/shm`. Missing prerequisites
+fail the run.
+
+Use the locked release agent with **all three hooks** (`require-exec-sensor`)
+and release ctl from the same revision and build as under `exec-sensor.sh`.
+Set `B` to that build's absolute release directory, `SHA` to the previously
+verified embedded object SHA-256. Check both binaries against the recorded
+build hashes before staging. `live-alert-json.rs` is a standalone guest
+assertion helper, not a workspace binary. Build it with the same pinned
+Rust and release `serde_json` as ctl, from a clean target directory with
+one matching rlib. No guest compiler, JSON package or network install.
+
+From the repository root, with a task-only `VM_TEST_CACHE` and a pinned
+signed Fedora image (one VM for the entire sequence):
+
+```sh
+set -eu
+: "${B:?release directory}" "${SHA:?object digest}" "${VM_TEST_CACHE:?private VM cache}"
+set -- "$B"/deps/libserde_json-*.rlib
+[ "$#" = 1 ] && [ -f "$1" ] || exit 1
+art=$(mktemp -d)
+trap 'rm -rf "$art"' EXIT
+rustc --edition=2024 --crate-name live_alert_json -O -D warnings \
+    -L "dependency=$B/deps" --extern "serde_json=$1" \
+    tests/integration/live-alert-json.rs -o "$art/live-alert-json"
+cp "$B/antimalware-agent" "$B/antimalware-ctl" \
+    tests/integration/live-alert.sh tests/integration/exec-sensor-lib.sh \
+    tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest \
+    rules/behavior/execution/LNX-EXEC-0004.yaml \
+    rules/fim/sensitive.yaml rules/fim/system.yaml "$art/"
+(cd "$art" && sha256sum * >live.sha256 && cat live.sha256)
+manifest=$(sha256sum <"$art/live.sha256" | cut -d' ' -f1)
+pin=50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
+sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$pin" \
+    --boot-timeout 60 --timeout 120 fedora "$art"/* \
+    -- timeout --foreground -k 18 100 sh live-alert.sh --in-disposable-vm "$SHA" "$manifest"
+```
+
+`vm-test.sh` transfers each file by basename as the guest login user.
+After checking hashes, the harness reconstructs the root-owned default
+pack v3 (including both FIM files) and an empty `rules.d`. At **each**
+start it checks the object and verified manifest digests, loaded rule
+count, hooks, store and loss counters. Only the copied fixture is readable
+through a group-traversable directory by uid/gid 65534, with supplementary
+groups cleared. The [fixture](../scenarios/README.md) checks the VM and
+non-root uid again. No bytes go into the FIFO. Each time, while Bash is
+held, the helper checks the FIFO, argv, credentials, `/proc` executable
+path and device/inode and records actor and parent pid/start-time pairs.
+
+1. Register both `--json --reconnect` tails, require a marked exec canary
+   and stop the actual events ctl with SIGSTOP. A must reach the live
+   alert tail within 3 s of launching the fixture. List and show A before
+   continuing the event client. Match the exact stored exec body once on
+   the drained event tap.
+2. Cleanly restart. Require the same host id, a new agent boot id, a gap
+   naming both boots and **unknown** event count, alert resume from A,
+   another canary, and unchanged `show` evidence. Stop the events ctl and
+   verify it releases its slot.
+3. Stop the agent again and freeze alerts ctl after it reports disconnect.
+   Start on the same state with a third boot id. Run B with no clients:
+   the two bracketing status calls count themselves, with no intervening
+   connection and one store but no publication. Check `list --since` A
+   and `show`, then resume and require B once from A's checkpoint. Run C
+   after replay; require one new live publication, list and show. The final
+   stream and complete list must agree in order: three different process
+   keys, alert ids, cited exec ids and cursors, each count one.
+
+All checks require the packaged rule metadata, non-root Bash, parent
+immediately before actor in lineage and one exact citation. Audit mode,
+empty rule response, empty operator history and successful fixture exit
+are checked; this is not a test of an enforcement backend. Kernel loss
+counters are sampled live, not proof of complete capture. The shutdown
+log must report a drained queue. Calls have a 3 s timeout, handshakes
+10 s, guest command 120 s including cleanup. Save the build and image
+identities, signature result, PASS lines, counters and runner summary;
+verify the run directory and VM are gone. No load or drop test here.
 
 ## systemd-unit.sh
 
