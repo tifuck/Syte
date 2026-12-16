@@ -1189,6 +1189,27 @@ fn a_peer_gone_while_its_alert_request_waits_is_closed_but_half_close_is_answere
 }
 
 #[test]
+fn shutdown_drops_pending_record_reads_without_an_end_line() {
+    let (fx, _) = Fixture::with_store("records-shutdown", 0);
+    for ty in ["allowlist.list", "actions.list"] {
+        let (mut c, _w, mut r) = pair_with_writer(Access::ReadOnly);
+        start_only(&mut c, &fx, &request(1, "status", "{}"));
+        start_only(&mut c, &fx, &request(2, ty, "{}"));
+        assert!(matches!(&c.mode, Mode::Alerts(op) if op.pending.is_some()));
+
+        c.shut_down(&fx.hub, Instant::now());
+        assert!(matches!(c.mode, Mode::Closing));
+        c.flush(Instant::now());
+        drop(c);
+
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(1)));
+        assert!(matches!(line.response, Response::Status(_)));
+        assert!(r.fill_buf().unwrap().is_empty(), "unexpected reply to {ty}");
+    }
+}
+
+#[test]
 fn shutdown_cuts_an_alert_answer_short_with_end_after_its_lines() {
     let (fx, keys) = Fixture::with_store("server-shutdown", 6);
     let (mut c, _w, mut r) = pair_with_writer(Access::Full);

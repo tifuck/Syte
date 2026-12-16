@@ -948,8 +948,8 @@ impl Client {
 
     /// At shutdown: a subscriber gets what is buffered and `end` with
     /// reason `shutdown`, an alert answer is cut short with the same `end`
-    /// after its lines so far (its `Pending` is dropped); then the
-    /// connection only writes.
+    /// after its lines so far (its `Pending` is dropped). Pending single-line
+    /// reads are dropped without `end`; then the connection only writes.
     fn shut_down(&mut self, hub: &Hub, now: Instant) {
         match std::mem::replace(&mut self.mode, Mode::Closing) {
             Mode::Subscribed(sub) => {
@@ -958,7 +958,12 @@ impl Client {
                 }
                 self.respond(&end_line(sub.id(), EndReason::Shutdown), now);
             }
-            Mode::Alerts(op) => self.respond(&end_line(op.id, EndReason::Shutdown), now),
+            Mode::Alerts(op) => match op.work {
+                AlertWork::Allowlist | AlertWork::Actions => {}
+                AlertWork::List(_) | AlertWork::Get(_) | AlertWork::Ack | AlertWork::Tail(_) => {
+                    self.respond(&end_line(op.id, EndReason::Shutdown), now);
+                }
+            },
             Mode::Requests | Mode::Closing => {}
         }
         self.lines_pending = false;
