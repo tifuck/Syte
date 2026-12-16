@@ -1527,12 +1527,21 @@ allowing a 32 KiB group over 8,448 positions (8,192 argument bytes plus
 path costs 67,174,400 scan units, already above the ordinary ceiling. Larger
 expansions or multiple fields can still exhaust the shared scan allowance.
 
+For those four 40-byte globs and that 128-home expansion together, the
+scan charge is `32768 × (cmdline bytes + 1) + 819200 × (cwd bytes + 1)`
+when both fields are searched. A 255-byte `cwd` leaves room for exactly
+2,047 command-line bytes. At 2,048 bytes the event exceeds the limit by
+32,768 units. An 8 KiB command line leaves room for only nine path bytes,
+not even a ten-byte home. These boundaries assume no other scans.
+
 An exact fit succeeds. Arithmetic overflow or either allowance running
 short returns `WorkExhausted` for the **whole event**, never a missing
-field, a false predicate under `none` or a partial list of matches. Both
-allowances reset on the next evaluation. The live consumer (P1.6.4) must
-count an exhausted evaluation once and use the separate health alert gate
-(OVERVIEW.md); it must not emit behavior alerts from the failed evaluation.
+field, a false predicate under `none` or a partial list of matches. Even
+under `any`, exhaustion aborts before a later true alternative and discards
+earlier rule hits. Both allowances reset on the next evaluation. The live
+consumer (P1.6.4) must count an exhausted evaluation once and use the
+separate health alert gate (OVERVIEW.md); it must not emit behavior alerts
+from the failed evaluation.
 
 ### 12.2 Scoped release sample
 
@@ -1543,7 +1552,9 @@ to microseconds; the scan charge is identical for a hit and a miss.
 | Input | Ordinary units (hit / miss) | Scan units | µs (hit / miss) |
 |---|---:|---:|---:|
 | 16 regexes, 8 KiB `cmdline` | 8239 / 8238 | 191388480 | 595 / 567 |
-| 4 globs, 8 KiB `cmdline` | 8215 / 8214 | 85993728 | 760 / 1006 |
+| 4 × 11-byte globs, 8 KiB `cmdline` | 8215 / 8214 | 85993728 | 760 / 1006 |
+| 4 × 40-byte globs, 8 KiB `cmdline` | 8215 / 8214 | 268468224 | 736 / 789 |
+| 4 × 40-byte globs, 2,047-byte `cmdline` hit, 128 homes, `~/**`, 255-byte `cwd` | 2589 / 2588 | 276824064 | 436 / 207 |
 | 128 homes, `~/**`, 80-byte path | 520 / 519 | 66355200 | 88 / 23 |
 | 128 homes, `~/**`, 81-byte path | 520 / 519 | 67174400 | 97 / 23 |
 

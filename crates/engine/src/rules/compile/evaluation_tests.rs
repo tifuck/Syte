@@ -605,6 +605,67 @@ fn representative_scans_of_full_command_lines() {
 }
 
 #[test]
+fn representative_scans_of_forty_byte_globs_and_mixed_fields() {
+    let job = |i| format!("--job-{i}=production-batch-linux-x86_64");
+    let globs = (12..16)
+        .map(|i| {
+            let glob = format!("*{}*", job(i));
+            assert_eq!(glob.len(), 40);
+            format!("'{glob}'")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cmd = format!("event: process.exec\nmatch:\n  process.cmdline: {{glob: [{globs}]}}");
+    let image_for = |len: usize, i| {
+        let job = job(i);
+        let data = "x".repeat(len - "runner  ".len() - job.len());
+        image(Argv::from_args(["runner", &data, &job]))
+    };
+    let rules = compile(&[&cmd]);
+    let group = 4 * (512 + 192 * 40);
+    for (i, hit) in [(15, true), (16, false)] {
+        let exec = event(P::ProcessExec(image_for(8192, i)));
+        sample_scan("glob40", &rules, &exec, hit, 8193 * group);
+    }
+
+    let paths: Vec<_> = (0..128).map(|i| format!("/srv/u{i:04}")).collect();
+    let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
+    let mixed = |len, home: &str| {
+        let mut exec = image_for(len, 15);
+        let path = format!("{home}/{}", "x".repeat(255 - home.len() - 1));
+        exec.cwd = Some(PathText::from_bytes(path.as_bytes()));
+        event(P::ProcessExec(exec))
+    };
+    let cwd = "process.cwd: {glob: '~/**'}";
+    let set = load(&rule("A", &format!("{cmd}\n  {cwd}")));
+    let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &homes).unwrap();
+    let weight = 2048 * group + 256 * 128 * 2 * (512 + 192 * 14);
+    assert_eq!(weight, EVENT_SCAN_LIMIT);
+    for (home, hit) in [("/srv/u0127", true), ("/srv/u0128", false)] {
+        sample_scan("mixed/255", &rules, &mixed(2047, home), hit, weight);
+    }
+
+    // One more command byte exhausts the event inside `any`, despite an
+    // earlier match and a later true alternative. Reuse scratch at exact fit.
+    let any = format!("event: process.exec\nmatch:\n  any:\n    - {cwd}\n    - process.pid: 3");
+    let set = load(&[rule("A", &cmd), rule("B", &any)].join("---\n"));
+    let rules = CompiledRules::new(Arc::new(set), Mode::Audit, &homes).unwrap();
+    let mut tree = ProcessTree::new(0, 0);
+    let mut scratch = EvaluationScratch::default();
+    let over = mixed(2048, "/srv/u0127");
+    tree.observe(&over);
+    let result = rules.rule_matches(&over, &tree, &mut scratch);
+    assert_eq!(result.unwrap_err(), WorkExhausted);
+    assert_eq!(scratch.balances(), Err(WorkExhausted));
+    let mut next = mixed(2047, "/srv/u0128");
+    next.event_id = EventId::new(2);
+    tree.observe(&next);
+    let hits = rules.rule_matches(&next, &tree, &mut scratch).unwrap();
+    assert_eq!(hits.iter().len(), 2);
+    assert_eq!(scratch.balances().unwrap().1, 0);
+}
+
+#[test]
 fn representative_scans_of_expanded_home_glob() {
     let paths: Vec<_> = (0..128).map(|i| format!("/srv/u{i:04}")).collect();
     let homes: Vec<_> = paths.iter().map(String::as_bytes).collect();
