@@ -363,6 +363,37 @@ mod tests {
     }
 
     #[test]
+    fn wrong_actor_or_subject_rejects_the_whole_page() {
+        let store = fixture();
+        store.conn.execute(RESPONSE, []).unwrap();
+        store.conn.execute(RESPONSE, []).unwrap();
+        for (name, actor, has_alert) in [
+            ("alert.acknowledge", "agent", true),
+            ("alert.reopen", "operator", true),
+            ("alert.reopen", "agent", false),
+            ("allowlist.add", "rule", false),
+            ("allowlist.remove", "operator", true),
+            ("allowlist.expire", "operator", false),
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE action_audit SET action = ?1, actor_kind = ?2, \
+                     alert_boot_id = CASE WHEN ?3 THEN zeroblob(16) END, \
+                     alert_event_id = CASE WHEN ?3 THEN 1 END, outcome = 'ok', dry_run = 0, \
+                     target = json_object('id','1','scope','path') WHERE seq = 1",
+                    (name, actor, has_alert),
+                )
+                .unwrap();
+            assert_eq!(store.list_action_audit(None, 1).unwrap()[0].seq, 2);
+            assert!(matches!(
+                store.list_action_audit(None, 2),
+                Err(Error::Malformed("action_audit.action"))
+            ));
+        }
+    }
+
+    #[test]
     fn allowlist_subject_requires_unique_keys_and_a_canonical_id() {
         let store = fixture();
         store.conn.execute(RESPONSE, []).unwrap();
