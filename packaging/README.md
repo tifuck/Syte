@@ -15,11 +15,13 @@ What exists:
 - `antimalware-agent.service`: the systemd unit of the agent (P5.3.1),
   named after the binary. Every directive has its reason in a comment
   above it; the sections below summarise them.
+- `bundle.sh`: builds the guarded agent and matching CLI and assembles a
+  portable tarball for offline testing. `install.sh` installs, updates and
+  removes it. `install-test.sh` exercises staging with non-running fixtures.
 
-Status: default configuration (P1.4.1), systemd unit (P5.3.1). Packages
-not started (P5.3.2); enabling the unit on install is P5.3.6. See
-docs/progress/TRACKER.md.
-Design: docs/architecture/OVERVIEW.md, ADR-0011, ADR-0016.
+Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
+(P10) are separate work. See docs/progress/TRACKER.md.
+Design: docs/architecture/OVERVIEW.md, ADR-0011, ADR-0016, ADR-0017.
 
 ## The unit
 
@@ -137,23 +139,124 @@ Deliberately not set, each with the reason in the unit:
 security agent with this feature set that is expected, and the score is
 information, not a target.
 
-## Installing by hand
+## Portable Linux test bundle
 
-Until packages exist (P5.3.2), as root:
+**Private testing only.** These artifacts are unsigned. A SHA-256 printed by
+an untrusted source authenticates nothing. Use a trusted build and deliver
+both digests independently of the archive over an authenticated channel.
+Do not publish this output. Release signing (P6.2.1) and signed rule updates
+(ADR-0012, P6.7.3) are separate; the assembler handles no keys.
+
+### Build offline
+
+Start unprivileged at a clean, trusted checkout on native x86_64 or aarch64
+Linux. Preinstall the pinned Rust toolchain and locked dependencies, GNU
+coreutils, grep, findutils, tar, gzip, binutils, Git, awk, cmp and a C
+compiler supporting `-ffile-prefix-map`. Use private build paths outside the
+repository without spaces or `=`. Use a controlled toolchain and Cargo
+configuration; Cargo offline mode is not a sandbox for build scripts.
+
+First follow the [production object recipe](../crates/sensor-linux-ebpf/README.md#building-the-bpf-object)
+for **this same commit** (`CARGO_NET_OFFLINE=true sh scripts/ebpf-build.sh exec-sensor`).
+Keep its checked CO-RE listing, tool and BTF identities and recorded digest.
+`OBJ` is the absolute path of `bpfel-unknown-none/release/exec-sensor`
+under that target. `SHA` is its recorded lowercase SHA-256, not a digest
+recomputed from the file at packaging time. A digest alone cannot establish
+provenance or the record ABI.
 
 ```sh
-install -m 0755 antimalware-agent antimalware-ctl /usr/bin/
-install -m 0644 packaging/antimalware-agent.service /usr/lib/systemd/system/
-install -d -m 0755 /etc/antimalware
-install -m 0600 packaging/agent.toml /etc/antimalware/agent.toml
-groupadd --system antimalware   # read-only ctl access for its members
-systemctl daemon-reload
-systemctl enable --now antimalware-agent
+set -eu
+export OBJ="${OBJ:?verified production object}" SHA="${SHA:?recorded sensor SHA-256}"
+base="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(pwd -P)")"
+mkdir -p "$base"
+CARGO_TARGET_DIR=$(mktemp -d "$base/portable.XXXXXXXX")
+export CARGO_TARGET_DIR
+sh packaging/bundle.sh --cli
 ```
 
-On SELinux systems run `restorecon` on the installed files. The release
-binary needs glibc 2.34 or later (every supported distribution has it).
-Local changes go in a drop-in: `systemctl edit antimalware-agent`.
+Each run needs a fresh, empty host target (0700). The script uses the
+[release guard](../crates/agent/README.md#process-sensor) with
+`--locked --offline`, `require-exec-sensor` and no `test-hooks`; there is
+no option to supply an ordinary agent. It checks the three lifecycle
+program symbols, the digest string and the complete embedded ELF byte range.
+It remaps build paths (including Cargo registry sources), scans the staged
+files for local paths and test hooks and checks the pinned default v3
+inventory, sizes and hashes. No loose BPF object is installed.
+
+Outputs under `CARGO_TARGET_DIR`: `antimalware-VERSION-linux-ARCH-MODE.tar.gz`,
+the same-named directory without `.tar.gz` and inspection files outside it.
+The script prints archive and manifest SHA-256 values. `release.manifest`
+starts with `portable-v1 VERSION ARCH OFFSET SIZE SENSOR_SHA256` followed by
+sorted `sha256sum` lines for `install.sh` and all installed inputs. The
+archive uses sorted paths, fixed modes, numeric uid/gid 0, epoch timestamps
+and `gzip -n`. To check reproducibility repeat in a second empty target with
+the same sources, object, environment, tools and optional assets; compare
+both hashes. No cross-toolchain reproducibility is assumed.
+
+### Compatibility and optional desktop
+
+The GNU target prefers static Rust libraries, not a fully static libc. The
+installer requires systemd, Linux 5.14+ with kernel BTF and glibc 2.34+
+(ADR-0011). Build against the oldest glibc baseline. For each executable
+`bundle.sh` prints direct shared libraries, the highest strong GLIBC symbol
+version and weak references separately. It rejects a hard requirement above
+2.34, dynamic Rust std and runtime search paths. Newer weak references
+(e.g. `GLIBC_2.39` from process spawning) can still cause loader warnings
+on older guests. Check startup and stderr there before accepting a build;
+ELF inspection does not verify transitive dependencies or guest support.
+
+`--cli` needs no GUI inputs. Future `sh packaging/bundle.sh --desktop STAGED_ROOT`
+adds exactly these trusted, previously built files, with the same relative
+paths inside the archive and on the destination:
+
+```text
+usr/bin/antimalware-desktop
+usr/bin/antimalware-session
+usr/share/applications/antimalware.desktop
+etc/xdg/autostart/antimalware-session.desktop
+usr/share/icons/hicolor/scalable/apps/antimalware.svg
+```
+
+Embed local UI resources in the client. Additional loose files require a
+coordinated change to the installer, receipt, removal and tests. No desktop
+payload or runtime is provided here; verify the graphical dependencies on
+each target separately. Both modes include `/usr/bin/antimalware-agent`,
+`/usr/bin/antimalware-ctl`, `/usr/lib/systemd/system/antimalware-agent.service`,
+`/etc/antimalware/agent.toml` and `/usr/share/antimalware/rules/` (manifest,
+`behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`).
+
+### Install and remove in a disposable guest only
+
+Run `sh packaging/install-test.sh` unprivileged for the fixture lifecycle.
+For real verification use a disposable guest, never a workstation. As root,
+place the archive in a private directory and set `ARCHIVE_SHA` and
+`MANIFEST_SHA` from the trusted builder, **not** from the received files.
+Authenticate before extracting or running anything. Example for the current
+x86_64 CLI bundle, from that directory:
+
+```sh
+set -eu
+name=antimalware-0.0.0-linux-x86_64-cli
+printf '%s  %s.tar.gz\n' "${ARCHIVE_SHA:?}" "$name" | sha256sum --strict -c -
+dest=$(mktemp -d /tmp/portable.XXXXXXXX)
+tar -xzf "$name.tar.gz" -C "$dest"
+cd "$dest/$name"
+sh ./install.sh --cli --sha256 "${MANIFEST_SHA:?}"
+antimalware-ctl status
+```
+
+Use `--desktop` for a desktop install or upgrade. Reinstall with the new
+trusted digests to update. The installer creates the local `antimalware`
+group if absent, preserves existing config, enables and restarts the unit.
+Check `sensor.process.built_in` and `sensor.process.attached` as well as
+service readiness and logs. Unit changes belong in a drop-in:
+`systemctl edit antimalware-agent`.
+
+`/usr/lib/antimalware/remove.sh` is the installed copy of `install.sh`.
+`sh /usr/lib/antimalware/remove.sh --desktop` asks whether to remove the
+service too (noninteractive default: keep it). `--all` removes the whole
+portable install, retaining configuration, group and state. A missing or
+modified managed file requires investigation, not a forced overwrite.
 
 ## Changing the configuration
 
