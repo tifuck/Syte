@@ -1640,6 +1640,60 @@ fn fake_agent_seeing(tmp: &TempDir, reply: String) -> (PathBuf, Receiver<String>
 }
 
 #[test]
+fn processes_json_and_tree_keep_full_keys_and_report_limits() {
+    let rows = serde_json::json!([
+        {"key":{"pid":5,"start_ns":"9007199254740993"},"parent":{"pid":2,"start_ns":"7"},
+         "name":"a\n\u{1b}","exe":{"str":"/a","truncated":true},"uid":"42","tty":"pts/3",
+         "has_tty":true,"observed_ns":"9007199254740999"},
+        {"key":{"pid":2,"start_ns":"4"},"observed_ns":"5"},
+        {"key":{"pid":2,"start_ns":"7"},"name":"creator","observed_ns":"8"},
+        {"key":{"pid":8,"start_ns":"9"},"parent":{"pid":8,"start_ns":"9"},"observed_ns":"9"}
+    ]);
+    let reply = serde_json::json!({
+        "v":1,"id":"1","type":"processes","body":{
+            "boot_id":BOOT,"seeding":true,"incomplete":false,
+            "processes":{"items":rows,"truncated":true}
+        }
+    });
+    let line = format!("{reply}\n");
+    let tmp = TempDir::new("processes-json");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["processes", "--json"]);
+    assert_eq!(
+        next_line(&seen, "process request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"processes.list\",\"body\":{}}\n"
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["boot_id"], BOOT);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["seeding"], true);
+    assert_eq!(result["incomplete"], false);
+    assert_eq!(result["processes"][0], rows[0]);
+    let (code, tree, err) = against_fake("processes-tree", &["processes"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(tree.contains("Startup scan pending\nList truncated to 4 processes"));
+    assert!(tree.contains("2@4 ?"));
+    let creator = tree.find("2@7 creator").unwrap();
+    assert!(tree[creator..].lines().nth(1).unwrap().starts_with("  5@9007199254740993 a\\n\\x1b  parent=2@7 uid=42 tty=pts/3 observed_ns=9007199254740999 exe=/a…"));
+    assert_eq!(tree.matches("8@9 ?").count(), 1);
+    assert!(!tree.contains('\u{1b}'));
+}
+
+#[test]
+fn processes_reject_wrong_answers_and_unknown_options() {
+    let (code, stdout, _) = against_fake(
+        "processes-bad",
+        &["processes", "--json"],
+        &end_line("complete", None),
+    );
+    assert_eq!(code, Some(5));
+    assert!(stdout.is_empty());
+    let out = output(Command::new(CTL).args(["processes", "--reconnect"]));
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
 fn alerts_requests_have_the_protocol_form() {
     let id = format!("{BOOT}/7");
     for (args, request) in [

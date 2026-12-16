@@ -517,7 +517,7 @@ fn run_pipeline(
         counters: sensor_counters,
         health: sensor_health,
     } = sensors::registered(&namespaces);
-    let lineage = Lineage::new(sensor_health.seed.clone());
+    let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
     let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state);
     let sensor_count = sensors.len();

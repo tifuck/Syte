@@ -22,6 +22,8 @@ pub enum Command {
         /// Print the response body as JSON.
         json: bool,
     },
+    /// `processes [--json]`: observed live tree or machine-readable list.
+    Processes { json: bool },
     /// `events tail [--kind <name>]... [--json] [--reconnect]`.
     EventsTail {
         /// Only these kinds; every kind when empty.
@@ -152,15 +154,19 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
         return Err("no command given".to_owned());
     };
     match text(&first)? {
-        "status" => {
+        name @ ("status" | "processes") => {
             let mut json = false;
             for arg in args {
                 match text(&arg)? {
                     "--json" => json = true,
-                    other => return Err(unknown("status", other)),
+                    other => return Err(unknown(name, other)),
                 }
             }
-            Ok(Command::Status { json })
+            Ok(if name == "status" {
+                Command::Status { json }
+            } else {
+                Command::Processes { json }
+            })
         }
         "events" => {
             let sub = args.next().ok_or("`events` needs a subcommand: tail")?;
