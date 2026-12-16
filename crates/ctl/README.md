@@ -302,8 +302,10 @@ set looks like a repeat and can be suppressed. Eviction or a fresh login
 can notify again. The store, not the desktop, is the alert record.
 
 `cargo test --locked -p antimalware-ctl --bin antimalware-session` uses
-socket pairs, fake delivery and a temporary runtime directory, not a real
-notification service.
+socket pairs, fake delivery and a temporary runtime directory. It checks
+the two launcher files without starting them and uses `/usr/bin/sleep` as
+a hung notifier to verify termination and reaping. Installed graphical
+login and logout checks belong to P6.7.8.
 
 ## Layout
 

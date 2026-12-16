@@ -1,5 +1,5 @@
-//! Socket pairs and fake delivery. No session bus, agent, subprocess,
-//! root privileges or desktop required.
+//! Socket pairs and fake delivery. Only the timeout test starts a child,
+//! a stand-in for a hung notifier. No session bus, agent or desktop.
 
 use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
@@ -84,11 +84,9 @@ fn change(item: AlertItem) -> Response {
     Response::Alert(Box::new(item))
 }
 
-fn exchange(
-    session: &mut Session,
+fn scripted_pair(
     replies: impl IntoIterator<Item = (RequestId, Response)>,
-    stop: Stop,
-) -> Vec<Request> {
+) -> (UnixStream, UnixStream) {
     let (client, mut peer) = UnixStream::pair().unwrap();
     let mut bytes = Vec::new();
     for (id, response) in replies {
@@ -101,10 +99,23 @@ fn exchange(
     peer.set_write_timeout(Some(TIMEOUT)).unwrap();
     peer.write_all(&bytes).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
+    (client, peer)
+}
+
+fn exchange(
+    session: &mut Session,
+    replies: impl IntoIterator<Item = (RequestId, Response)>,
+    stop: Stop,
+) -> Vec<Request> {
+    let (client, peer) = scripted_pair(replies);
     // Hold the deadline beyond this exchange. Drive flush with the exact
     // deadline in each test rather than sleeping or racing the reader.
     session.next_allowed = Some(Instant::now() + Duration::from_secs(3600));
     assert_eq!(session.follow(client, |_, _| unreachable!()), Err(stop));
+    requests(peer)
+}
+
+fn requests(peer: UnixStream) -> Vec<Request> {
     BufReader::new(peer)
         .lines()
         .map(|line| {
@@ -542,6 +553,106 @@ fn denial_is_terminal_even_without_an_id_and_never_delivers_the_list() {
         Stop::Reset,
     );
     assert_eq!(session.checkpoint, Some(cursor("page-end")));
+}
+
+#[test]
+fn login_coalesces_offline_and_live_alerts_then_reconnects_until_denied() {
+    let (login, login_peer) = scripted_pair([
+        (LIST, change(alert(1, Severity::High))),
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(alert(2, Severity::Critical))),
+        (
+            TAIL,
+            Response::End(End {
+                reason: EndReason::Shutdown,
+                cursor: None,
+            }),
+        ),
+    ]);
+    let (restart, restart_peer) = scripted_pair([
+        (TAIL, subscribed()),
+        (TAIL, change(ack(alert(2, Severity::Critical)))),
+    ]);
+    let mut connections = [
+        Err(ErrorKind::ConnectionRefused.into()),
+        Ok(login),
+        Ok(restart),
+        Err(ErrorKind::PermissionDenied.into()),
+    ]
+    .into_iter();
+    let mut notices = Vec::new();
+    let mut delays = Vec::new();
+    let exit = run(
+        || connections.next().unwrap(),
+        |severity, count| {
+            notices.push((severity, count));
+            true
+        },
+        |delay| delays.push(delay.as_secs()),
+    );
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(connections.next().is_none());
+    assert_eq!(delays, [1, 2, 4]);
+    assert_eq!(notices, [(Severity::Critical, 2)]);
+    assert!(matches!(
+        requests(login_peer).as_slice(),
+        [Request::AlertsList(_), Request::AlertsTail(_)]
+    ));
+    assert_eq!(
+        requests(restart_peer),
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("change-2")),
+        })]
+    );
+}
+
+#[test]
+fn hung_notifier_is_killed_and_reaped_before_retry() {
+    use std::os::unix::process::ExitStatusExt;
+
+    use rustix::process::{Pid, Signal, WaitOptions, waitpid};
+
+    let mut child = Command::new("/usr/bin/sleep")
+        .arg("5")
+        .env_clear()
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_child(&child);
+    assert!(!wait_for_notification(&mut child, Instant::now()));
+    assert_eq!(
+        waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
+    );
+    assert_eq!(
+        child.try_wait().unwrap().unwrap().signal(),
+        Some(Signal::KILL.as_raw())
+    );
+}
+
+#[test]
+fn graphical_launchers_start_the_same_standalone_helper() {
+    let xdg = include_str!("../../../../../packaging/session/antimalware-session.desktop");
+    let unit = include_str!("../../../../../packaging/session/antimalware-session.service");
+    for entry in [
+        "Type=Application",
+        "TryExec=/usr/bin/antimalware-session",
+        "Exec=/usr/bin/antimalware-session",
+        "Terminal=false",
+    ] {
+        assert!(xdg.lines().any(|line| line == entry));
+    }
+    assert!(!xdg.lines().any(|line| line == "Hidden=true"));
+    for entry in [
+        "PartOf=graphical-session.target",
+        "WantedBy=graphical-session.target",
+        "ExecStart=/usr/bin/antimalware-session",
+        "Restart=on-abnormal",
+        "NoNewPrivileges=yes",
+    ] {
+        assert!(unit.lines().any(|line| line == entry));
+    }
 }
 
 #[test]
