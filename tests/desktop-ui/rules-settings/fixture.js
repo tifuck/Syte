@@ -71,7 +71,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function rules({ offset }) {
     // Release the pending page without moving focus or racing a timer.
-    if (focus && offset) await new Promise(resolve => {
+    if (offset && (focus || scenario === 'rules-reload-late')) await new Promise(resolve => {
       function release(event) {
         if (event.key !== 'F8') return;
         event.preventDefault();
@@ -88,7 +88,10 @@ document.addEventListener('DOMContentLoaded', () => {
       overrides: empty || off ? 0 : 1, offset, total, next_offset: total > offset + 64 ? offset + 64 : null,
       rules: Array.from({ length: Math.min(64, total - offset) }, (_, i) => rule(i + offset))
     };
-    if (offset && ['rules-reload', 'rules-reload-reported'].includes(scenario)) page.generation = previous;
+    if (offset && ['rules-reload', 'rules-reload-reported', 'rules-reload-late'].includes(scenario) && !attempts.has('reload')) {
+      attempts.add('reload');
+      page.generation = previous;
+    }
     if (offset && scenario === 'rules-restart') page.boot_id = restarted;
     if (scenario === 'rules-invalid') page.next_offset = offset;
     return page;

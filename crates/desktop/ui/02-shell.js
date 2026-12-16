@@ -47,11 +47,19 @@ window.Desktop = (() => {
   function viewRead(read) {
     return async (...args) => {
       const current = snapshot;
+      const origin = controller;
       try {
         return await read(...args);
       } catch (error) {
         if (current && current === snapshot) {
-          viewError = error;
+          if (read === Agent.rules && error.title === 'Stale snapshot') {
+            // A different publication invalidates both views until refresh.
+            current.config = null;
+            current.configError = error;
+            if (route === 'settings' || (route === 'rules' && origin !== controller)) renderScreen(true);
+          } else {
+            viewError = error;
+          }
           showStatus();
         }
         throw error;
@@ -60,7 +68,12 @@ window.Desktop = (() => {
   }
   const show = viewRead(Agent.show);
   const processes = viewRead(Agent.processes);
-  const rules = viewRead(args => Agent.rules(args, snapshot?.status, snapshot?.config));
+  const readRules = viewRead(Agent.rules);
+
+  async function rules(args) {
+    if (snapshot?.configError?.title === 'Stale snapshot') throw snapshot.configError;
+    return readRules(args, snapshot?.status, snapshot?.config);
+  }
 
   // Settings and the mode label must describe the very same publication.
   async function config() {
@@ -337,7 +350,7 @@ window.Desktop = (() => {
     const connected = Boolean(s) && !stale && !error && !loading;
     byId('connection').textContent = state;
     const running = snapshot?.config;
-    const current = running && !stale && !loading && !viewError && error?.title !== 'Disconnected' &&
+    const current = running && !stale && !loading && viewError?.title !== 'Stale snapshot' && error?.title !== 'Disconnected' &&
       items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
     document.querySelector('#modes p').textContent = current ?
       `Effective: ${running.effective_mode} · Configured: ${running.configured_mode}` : 'Not reported. View definitions:';

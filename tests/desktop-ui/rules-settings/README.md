@@ -29,7 +29,9 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
   Preferences survive refresh and navigation, not reopening the document.
 - `rules-empty`, `rules-long`, `rules-off`: pack refused and skipped entries;
   literal markup, Unicode and truncated text/probes; global off and off rules.
-- `rules-invalid`: reject non-advancing offsets. `rules-missing`, `rules-denied`,
+- `rules-invalid`: reject non-advancing offsets. This is not a stale publication:
+  keep the sidebar modes, Settings configuration and startup probes.
+  `rules-missing`, `rules-denied`,
   `rules-retry`: unsupported CLI, denial, and first-read denial followed by
   successful retry. Preferences should still work. `rules-slow`: switch routes
   during a read; late replies must not restore an old screen.
@@ -52,6 +54,19 @@ with **Invalid request** and no bridge message. Refresh before checking modes.
 | `rules-generation-truncated` | Same mismatch in `{items,truncated:true}` | Same rejection and recovery; status truncation notice remains. |
 | `rules-reload`, `rules-reload-reported` | Second page changes generation, without/with status counter | Load more discards the entire Rules view and shows stale. |
 | `rules-restart` | Second page changes boot only | Same rejection; keyboard focus moves from Load more to retry. |
+
+With `rules-reload-reported`, check the sidebar starts at effective `audit`,
+configured `protect`. Load more returns generation `9007199254740992` instead
+of `9007199254740993` on the same boot, once. Without refreshing, navigate to
+Settings and back to Rules. Both must stay stale, with no sidebar modes,
+Settings probes or rule rows, even though another first page would match.
+Refresh and retry, load all 65 rules, then check Settings and the sidebar
+again: modes, generation `9007199254740993` and both probes must return.
+
+With `rules-reload-late`, start Load more, switch to Settings, then press F8
+within 15 seconds. The late mismatch must remove already visible settings and
+probes. Repeat in a fresh document, refreshing Settings before F8: the late
+reply must not invalidate the replacement snapshot.
 
 ## Late page focus checks (planned)
 
