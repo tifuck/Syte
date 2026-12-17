@@ -69,6 +69,8 @@ window.Desktop = (() => {
   const processes = viewRead(Agent.processes);
   const readRules = viewRead(Agent.rules);
   const observations = viewRead(() => Agent.observations());
+  // Not an agent read: a missing or failed record must not mark the view.
+  const updateStatus = () => Agent.updateStatus();
 
   async function rules(args) {
     if (snapshot?.configError?.title === 'Stale snapshot') throw snapshot.configError;
@@ -495,5 +497,5 @@ window.Desktop = (() => {
   });
 
   const { ackSupport, acknowledge } = Agent;
-  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, ackSupport, acknowledge });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, updateStatus, ackSupport, acknowledge });
 })();

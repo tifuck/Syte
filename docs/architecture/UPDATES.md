@@ -1,0 +1,180 @@
+# Release updates
+
+How a portable installation learns about, verifies and installs a newer
+release (ADR-0012 applied to the program bundles). Code:
+`crates/common/src/update.rs` (verification), `crates/ctl/src/update.rs`
+(`antimalware-ctl update`), `packaging/install.sh` (transaction),
+`packaging/antimalware-update.{service,timer}`.
+
+## Principles
+
+- **The agent stays offline.** It makes no outbound connection and never
+  reads `[updates]`. Fetching and installing is `antimalware-ctl update`,
+  a short-lived root process started by an administrator or the daily
+  timer.
+- **Fail closed.** No configured key, a bad signature, an unknown format,
+  an older version, another architecture or channel, a wrong size or
+  digest: nothing is installed, and the recorded status says why.
+- **Verify before reading.** The minisign signature is checked over the
+  exact manifest bytes before any field is parsed; the archive's exact
+  size and SHA-256 are checked before it is unpacked.
+- **No network code in our binaries.** `ctl` runs `/usr/bin/curl` through
+  posix_spawn(3): the system's TLS and CA store, no Rust HTTP or TLS
+  crate, and none of std's process spawning (whose glibc 2.39 symbols
+  the loaders of Ubuntu 22.04 and Rocky 9 warn about). `ctl` and the
+  desktop keep needing glibc 2.34 at most.
+
+## Release assets
+
+Every release carries, next to the two bundle archives:
+
+- `syte-release.manifest`: UTF-8, LF line ends, at most 64 KiB:
+
+  ```text
+  #syte-release-manifest 1
+  version: <MAJOR.MINOR.PATCH>
+  tag: <tag>
+  channel: <stable|beta>
+  arch: <x86_64|aarch64>
+  min_agent: <MAJOR.MINOR.PATCH>
+  cli_archive: <file name>
+  cli_sha256: <64 lowercase hex>
+  cli_size: <bytes>
+  desktop_archive: <file name>
+  desktop_sha256: <64 lowercase hex>
+  desktop_size: <bytes>
+  exec_sensor_sha256: <64 lowercase hex>
+  ```
+
+  Every key exactly once, any order, nothing else; `key: value` with one
+  space, no whitespace or control character in a value. Archive names are
+  1 to 128 bytes of `[A-Za-z0-9._+-]`, end in `.tar.gz`, never start with
+  `.` and never contain `..`, so they are plain file names and URL
+  segments. Sizes are 1 byte to 128 MiB.
+- `syte-release.manifest.minisig`: a detached minisign signature (at most
+  4 KiB) made with the maintainer's offline key. Only pre-hashed Ed25519
+  (`ED`, minisign's default since 0.8) is accepted; legacy (`Ed`) and
+  other algorithms are refused. The trusted comment is signed too.
+
+From GitHub, `ctl` reads the manifest and signature at
+`https://github.com/<repo>/releases/latest/download/<asset>` and the
+archive at `https://github.com/<repo>/releases/download/<tag>/<archive>`,
+by the tag of the verified manifest, so a release published in between
+cannot mix in. With `updates.base_url`, all files come from
+`<base_url>/<asset>` (an `https://` mirror, or a `file:///` directory for
+offline hosts and tests).
+
+## Configuration
+
+`[updates]` in `/etc/antimalware/agent.toml` (root-only, `0600`);
+OVERVIEW.md lists the keys. Defaults: disabled, no automatic install,
+channel `stable`, repository `tifuck/Syte`, GitHub, and no key, which
+refuses every release. A malformed key (not a 56-character `RW...` line)
+or more than two keys refuse the file, as for every other key.
+
+## Flow
+
+`update check`:
+
+1. Read the configuration with the agent's own reader.
+2. Fetch manifest and signature into a private directory (`0700`), each
+   with curl `--proto =https --proto-redir =https --tlsv1.2`, connect
+   timeout 20 s, total time and `--max-filesize` bounds; `ctl` also kills
+   curl when the file grows past the bound.
+3. Verify the signature with each configured key (at most two).
+4. Parse the manifest; compare with the installed version (the first
+   field of `/usr/lib/antimalware/portable.sha256`):
+   - other `arch` or `channel`: refused;
+   - `version` equal: up to date;
+   - `version` older: downgrade refused;
+   - installed older than `min_agent`: refused (upgrade by hand);
+   - otherwise: update available.
+5. Record `/var/lib/antimalware-update/status.json` (`0644`, written to a
+   temporary file and renamed; the directory must be root's and closed to
+   other writers) and print it.
+
+`update apply` (root) runs the check, then:
+
+1. Pick the bundle of the installed mode (receipt: `cli`, or `desktop`
+   with the user from `/usr/lib/antimalware/desktop-user`).
+2. Download it; refuse it unless size and SHA-256 equal the signed values.
+3. Unpack with `/usr/bin/tar` into the private directory; require exactly
+   the bundle's directory, then require its `release.manifest` to name the
+   signed version, architecture and exec-sensor digest.
+4. Run the bundle's `install.sh --cli|--desktop --user <user> --sha256
+   <digest of release.manifest>`; the signed archive digest authenticates
+   that file transitively.
+
+`update status` prints the record; it reads no configuration and needs no
+privilege. The desktop's Settings screen shows the same record
+(`update.status` bridge operation) and the commands an administrator runs;
+it never checks or installs.
+
+## Transactional upgrade
+
+`install.sh` replaces the installation as one transaction (it did before
+for equal agents). For a different agent binary it now also keeps the
+store:
+
+1. Stop the agent (the timer stops with it).
+2. Hard-link every existing store file (`store.db`, `-wal`, `-shm`,
+   `-journal`) into `/var/lib/antimalware.portable-old/` (`0700`), then put
+   a verified copy (`cp -p`, compared with `cmp`) in its place. The
+   originals keep their inodes and are never opened by the new agent.
+3. Replace the files, start the new agent and require the health gate:
+   `ctl status` reports the release version, the default pack, process
+   hooks attached and the store available.
+4. Success: delete the backups. Failure or a signal: stop the new agent,
+   restore the old files, move the original store files back, delete
+   store files the new agent created, then restart the old agent if it
+   was running. A rollback that cannot stop the new agent leaves the
+   backups for manual recovery and says so.
+
+`install-test.sh` covers this with staged roots: an agent change with a
+store, a failed start after a simulated migration (exact service call
+order, original inodes restored), an unfinished backup, and an upgrade
+from a receipt without the update units.
+
+`install.sh` accepts an existing `agent.toml` that holds only comments,
+the packaged section headers and keys of `[updates]`, so enabling updates
+does not block upgrades. A line starting with `[` must be one of those
+headers, unindented; anything else is still refused, since the installer
+must not guess `agent.state_dir` or `control.socket_path`.
+
+## Timer
+
+`antimalware-update.timer` (`OnCalendar=daily`, `RandomizedDelaySec=1h`,
+`Persistent=true`) starts `antimalware-update.service` (oneshot,
+`antimalware-ctl update apply --auto`, `PrivateTmp=yes`, 30 min start
+timeout). It has no enablement link: `antimalware-agent.service` wants it
+and it is `PartOf=` the agent unit, so it runs while the agent runs and
+stops with it, also on `remove.sh --all`, which also removes both units.
+`--auto` does nothing unless `updates.enabled`, only records a check
+unless also `updates.auto_apply`, and prints nothing when up to date.
+
+## Key rotation
+
+At most two keys are trusted at once (ADR-0012). To rotate: publish a
+release that ships an `agent.toml` note and documentation of the new key,
+signed by the old key; administrators add the new key next to the old
+one; later releases are signed with the new key; then the old key is
+removed. `ctl` tries each configured key; a third key is never used.
+
+## Threat model
+
+| Threat | Answer |
+|---|---|
+| Forged or modified manifest (mirror, CDN, TLS interception) | minisign signature over the exact bytes, checked first |
+| Rollback to an older, vulnerable release | strictly newer versions only; equal is "up to date" |
+| Release for another platform or channel | `arch` and `channel` must match |
+| Swapped or truncated archive | exact size and SHA-256 from the signed manifest before unpacking |
+| Path tricks in asset names | archive names are plain file names; tags `[A-Za-z0-9._-]` |
+| Oversized responses | manifest 64 KiB, signature 4 KiB, archive 128 MiB, enforced by curl and `ctl` |
+| Bundle inconsistent with the manifest | its `release.manifest` must name the signed version, arch and sensor digest |
+| Failed or crashing new agent | `install.sh` health gate and rollback of binaries and store |
+| Compromised CI | the signing key is offline, never in CI (ADR-0012) |
+| Unprivileged user | reads the status only; `apply` and the configuration need root |
+
+Not covered: a compromised signing key (rotate it; there is no
+revocation list), freeze attacks (a mirror withholding new releases: the
+status shows the last check time), and a compromised root on the host.

@@ -16,6 +16,9 @@ mod args;
 mod conn;
 mod follow;
 mod output;
+#[path = "bin/session/spawn.rs"]
+mod spawn;
+mod update;
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -193,6 +196,30 @@ commands:
                                   start and on reload (default
                                   /etc/antimalware/agent.toml); works with
                                   the agent stopped; run as root
+  update check [--config <path>] [--json]
+                                  fetch the latest release manifest (GitHub
+                                  Releases of updates.repo, or
+                                  updates.base_url) with curl, verify its
+                                  minisign signature with updates.public_keys
+                                  before reading it, compare versions and
+                                  record the result in
+                                  /var/lib/antimalware-update/status.json;
+                                  run as root (agent.toml is root-only)
+  update status [--json]          the recorded result of the last check
+                                  (never checked before one); any user
+  update apply [--auto] [--config <path>] [--json]
+                                  check, then download the bundle of this
+                                  installation (cli or desktop), verify its
+                                  size and SHA-256, unpack it privately and
+                                  run its install.sh, which restores the old
+                                  version and store if the new agent does
+                                  not come up healthy (root only); --auto
+                                  (the daily antimalware-update.timer) does
+                                  nothing unless updates.enabled, and only
+                                  checks unless updates.auto_apply
+                                  update options for tests and staging:
+                                  --root <dir> (an install.sh --stage
+                                  root), --status-file <path>
   help                            this text
 
 options:
@@ -219,6 +246,8 @@ exit codes:
      reopened since): do not retry automatically; check it with alerts show
   12 a change was saved but is not in force: the agent refused the reload,
      or is not running (mode: it applies at the next start)
+  (update: 1 when a release is refused, a download or install fails; 8 and
+  9 as for config check)
 
 Text from the agent is printed with control characters escaped.
 ";
@@ -293,6 +322,9 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         ),
         Command::Mode { mode, config } => set_mode(&options, *mode, config.as_deref()),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
+        Command::UpdateCheck { paths, json } => update::check(paths, *json),
+        Command::UpdateStatus { paths, json } => update::status(paths, *json),
+        Command::UpdateApply { paths, auto, json } => update::apply(paths, *auto, *json),
     };
     match result {
         Ok(code) => code,

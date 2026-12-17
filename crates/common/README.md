@@ -53,13 +53,19 @@ What exists (P1.2.1 to P1.2.4):
   per line; `Decoded` (a message, or a line to skip and count: unknown
   type or event kind); event lines for JSON lines files; `LineSplitter`,
   which cuts a byte stream into bounded lines without I/O.
+- `update.rs`: release manifests of the portable bundles: the minisign
+  (Ed25519, `minisign-verify`) signature over the exact bytes is verified
+  with one of at most two trusted keys before any field is parsed; strict
+  `#syte-release-manifest 1` parser (archive names, digests, sizes);
+  `Manifest::assess` refuses downgrades, other architectures and channels
+  and too old installations (docs/architecture/UPDATES.md).
 - `config.rs`: the agent configuration (`agent.toml`). `Config` with
   one section per component, `Config::from_toml_str` (size limit, TOML,
   unknown keys and sections refused, every value validated, checks across
   keys) and `ConfigError` (key path, line, bounded message; never the
   value of a secret key). Value types: `AbsPath`, `SocketPath`,
   `GroupName`, `QueueCapacity`, `QueueBytes`, `ClientBufferBytes`,
-  `LogLevel`. `RELOAD` says per key whether a change applies on reload
+  `LogLevel`, and for `[updates]` `RepoName`, `BaseUrl`, `PublicKeys`. `RELOAD` says per key whether a change applies on reload
   or needs a restart; `Config::reloaded` and `Config::changes` compute a
   reload's result and its differences (secret values hidden). `NAME`
   is the working name in one place; `CONFIG_PATH` the file and

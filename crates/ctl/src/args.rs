@@ -130,6 +130,29 @@ pub enum Command {
         /// The file; the agent's default path when `None`.
         file: Option<PathBuf>,
     },
+    /// `update check [--config <path>] [--root <dir>] [--status-file <path>] [--json]`.
+    UpdateCheck {
+        /// The configuration, staged root and status file.
+        paths: crate::update::Paths,
+        /// Print the status as JSON.
+        json: bool,
+    },
+    /// `update status [--root <dir>] [--status-file <path>] [--json]`.
+    UpdateStatus {
+        /// The staged root and status file.
+        paths: crate::update::Paths,
+        /// Print the status as JSON.
+        json: bool,
+    },
+    /// `update apply [--auto] [--config <path>] [--root <dir>] [--status-file <path>] [--json]`.
+    UpdateApply {
+        /// The configuration, staged root and status file.
+        paths: crate::update::Paths,
+        /// Run as the timer: only what `[updates]` allows, quietly.
+        auto: bool,
+        /// Print the status as JSON.
+        json: bool,
+    },
     /// `help`, `--help`, `-h`.
     Help,
     /// `--version`.
@@ -325,6 +348,18 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 }),
                 other => Err(format!(
                     "unknown subcommand `config {}`; known: check, show",
+                    crate::output::escape(other)
+                )),
+            }
+        }
+        "update" => {
+            let sub = args
+                .next()
+                .ok_or("`update` needs a subcommand: check, status, apply")?;
+            match text(&sub)? {
+                name @ ("check" | "status" | "apply") => parse_update(args, name),
+                other => Err(format!(
+                    "unknown subcommand `update {}`; known: check, status, apply",
                     crate::output::escape(other)
                 )),
             }
@@ -915,6 +950,44 @@ fn parse_config_check(args: &mut impl Iterator<Item = OsString>) -> Result<Comma
         }
     }
     Ok(Command::ConfigCheck { file })
+}
+
+/// The options of `update check`, `status` and `apply` (`name`).
+fn parse_update(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<Command, String> {
+    let mut paths = crate::update::Paths::default();
+    let (mut json, mut auto) = (false, false);
+    while let Some(arg) = args.next() {
+        let arg = text(&arg)?;
+        let slot = match arg {
+            "--json" => {
+                json = true;
+                continue;
+            }
+            "--auto" if name == "apply" => {
+                auto = true;
+                continue;
+            }
+            "--config" if name != "status" => &mut paths.config,
+            "--root" => &mut paths.root,
+            "--status-file" => &mut paths.status_file,
+            other => return Err(unknown(&format!("update {name}"), other)),
+        };
+        if slot.is_some() {
+            return Err(format!("{arg} given twice"));
+        }
+        let path = args.next().filter(|p| !p.is_empty());
+        *slot = Some(PathBuf::from(
+            path.ok_or_else(|| format!("{arg} needs a path"))?,
+        ));
+    }
+    if paths.root.as_deref().is_some_and(|r| !r.is_absolute()) {
+        return Err("--root needs an absolute path".to_owned());
+    }
+    Ok(match name {
+        "check" => Command::UpdateCheck { paths, json },
+        "status" => Command::UpdateStatus { paths, json },
+        _ => Command::UpdateApply { paths, auto, json },
+    })
 }
 
 fn unknown(command: &str, arg: &str) -> String {
@@ -1546,6 +1619,82 @@ mod tests {
                 config: Some(PathBuf::from("/root/a.toml"))
             }
         );
+    }
+
+    #[test]
+    fn update_commands_parse() {
+        use crate::update::Paths;
+        assert_eq!(
+            parse_str(&["update", "check"]).unwrap().command,
+            Command::UpdateCheck {
+                paths: Paths::default(),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&[
+                "update",
+                "apply",
+                "--auto",
+                "--config",
+                "/etc/a.toml",
+                "--root",
+                "/tmp/stage",
+                "--status-file",
+                "/tmp/s.json",
+                "--json"
+            ])
+            .unwrap()
+            .command,
+            Command::UpdateApply {
+                paths: Paths {
+                    config: Some(PathBuf::from("/etc/a.toml")),
+                    root: Some(PathBuf::from("/tmp/stage")),
+                    status_file: Some(PathBuf::from("/tmp/s.json")),
+                },
+                auto: true,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_str(&["update", "status", "--json"]).unwrap().command,
+            Command::UpdateStatus {
+                paths: Paths::default(),
+                json: true
+            }
+        );
+        for (args, message) in [
+            (
+                &["update"][..],
+                "`update` needs a subcommand: check, status, apply",
+            ),
+            (
+                &["update", "install"][..],
+                "unknown subcommand `update install`; known: check, status, apply",
+            ),
+            (
+                &["update", "check", "--auto"][..],
+                "unknown option --auto for `update check`",
+            ),
+            (
+                &["update", "status", "--config", "/a"][..],
+                "unknown option --config for `update status`",
+            ),
+            (
+                &["update", "apply", "--config"][..],
+                "--config needs a path",
+            ),
+            (
+                &["update", "apply", "--root", "a", "--root", "b"][..],
+                "--root given twice",
+            ),
+            (
+                &["update", "apply", "--root", "stage"][..],
+                "--root needs an absolute path",
+            ),
+        ] {
+            assert_eq!(parse_str(args).unwrap_err(), message, "{args:?}");
+        }
     }
 
     #[test]
