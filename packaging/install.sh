@@ -72,6 +72,8 @@ bootpath=etc/systemd/system/multi-user.target.wants/$unit
 wanted=$root/$bootpath
 boot_target=../../../../$unitfile
 config=etc/antimalware/agent.toml
+# rules.local_dir of the default agent.toml, where ctl rules set writes.
+rulesd=etc/antimalware/rules.d
 socket=/run/antimalware/ctl.sock
 pack=usr/share/antimalware/rules
 receipt=usr/lib/antimalware/portable.sha256
@@ -395,6 +397,11 @@ finish() {
 	for f in $pending; do locations "$f"; rm -f "$backup"; done
 	if [ -n "$retrying" ]; then rm "$retry"; fi
 }
+# Configuration like agent.toml: created after a successful install only,
+# never replaced, and kept by both removals.
+local_rules() {
+	if absent "$root/$rulesd"; then install -d -m 0755 "$root/$rulesd" || die "could not create /$rulesd"; fi
+}
 
 # Ubuntu 23.10+ (kernel.apparmor_restrict_unprivileged_userns=1) lets an
 # unprivileged process create a user namespace only under an AppArmor
@@ -596,6 +603,7 @@ done
 # database with an unknown agent, or attempt to undo SQLite migrations.
 state=$root/var/lib/antimalware
 parents "$state"
+parents "$root/$rulesd"
 if ! absent "$state"; then
 	[ "$(stat -c '%g:%a' "$state")" = "$service_gid:700" ] || die 'systemd would change state directory permissions'
 fi
@@ -774,6 +782,7 @@ replace "$receipt"
 check_tree "$root/$pack" ....
 if [ -n "$root" ]; then
 	finish
+	local_rules
 	if [ "$mode" = desktop ]; then refresh_desktop; fi
 	echo "Staged $version ($mode); no service or account changes."
 	exit 0
@@ -827,5 +836,6 @@ fi
 system is-active --quiet "$unit"
 [ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'
 finish
+local_rules
 if [ "$mode" = desktop ]; then refresh_desktop; fi
 echo "Installed $version ($mode); $unit active."

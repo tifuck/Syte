@@ -21,6 +21,10 @@ unsafe extern "C" {
     fn gtk_window_set_default_size(window: Ptr, width: c_int, height: c_int);
     fn gtk_window_set_title(window: Ptr, title: Text);
     fn gtk_window_set_icon_name(window: Ptr, name: Text);
+    fn gtk_window_set_titlebar(window: Ptr, titlebar: Ptr);
+    fn gtk_header_bar_new() -> Ptr;
+    fn gtk_header_bar_set_title(bar: Ptr, title: Text);
+    fn gtk_header_bar_set_show_close_button(bar: Ptr, setting: c_int);
     fn gtk_container_add(container: Ptr, widget: Ptr);
     fn gtk_widget_show_all(widget: Ptr);
     fn gtk_widget_grab_focus(widget: Ptr);
@@ -404,11 +408,15 @@ pub fn run(bridge: Bridge, reader: Bridge) -> Result<(), &'static str> {
         if gtk_init_check(null_mut(), null_mut()) == 0 {
             return Err("Cannot open the graphical session");
         }
-        // Dark window chrome to match the console; GTK copies the value.
+        // Dark window chrome to match the console; GTK copies the values.
+        // Built-in Adwaita: Ubuntu's Yaru GTK 3 theme ignores the dark
+        // preference, and the title bar is the only GTK widget shown.
         let settings = gtk_settings_get_default();
         if !settings.is_null() {
             g_object_set(
                 settings,
+                c"gtk-theme-name".as_ptr(),
+                c"Adwaita".as_ptr(),
                 c"gtk-application-prefer-dark-theme".as_ptr(),
                 1 as c_int,
                 null::<c_char>(),
@@ -475,6 +483,14 @@ unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge, reader: Bridge) -> Result
         }
         g_object_ref(manager);
         gtk_window_set_title(window, c"antimalware".as_ptr());
+        // Draw the title bar in GTK (dark theme) on X11 too: GNOME 46 on
+        // Xorg draws server-side frames light, ignoring the dark variant.
+        let titlebar = gtk_header_bar_new();
+        if !titlebar.is_null() {
+            gtk_header_bar_set_title(titlebar, c"antimalware".as_ptr());
+            gtk_header_bar_set_show_close_button(titlebar, 1);
+            gtk_window_set_titlebar(window, titlebar);
+        }
         gtk_window_set_icon_name(window, c"antimalware".as_ptr());
         gtk_window_set_default_size(window, 1280, 800);
         gtk_container_add(window, view);

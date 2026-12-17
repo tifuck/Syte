@@ -297,6 +297,7 @@ RECORDER
 	echo retained > "$stage/var/lib/antimalware/store.db"
 	unchanged 'unmanaged store' desktop
 	[ "$(cat "$stage/$config")" = '# local' ]
+	[ -d "$stage/etc/antimalware/rules.d" ] && [ "$(stat -c %a "$stage/etc/antimalware/rules.d")" = 755 ] || exit 1
 	[ "$(cat "$stage/var/lib/antimalware/state")" = retained ]
 }
 
@@ -540,6 +541,12 @@ install -m 0755 "$repo/packaging/install.sh" install.sh
 manifest 0.0.1
 apply
 [ "$stage/${unit#usr/}" -ef "$stage/$unit" ]
+rulesd=$stage/etc/antimalware/rules.d
+[ -d "$rulesd" ] && [ ! -L "$rulesd" ] && [ "$(stat -c %a "$rulesd")" = 755 ] || exit 1
+chmod 0777 "$rulesd"
+refuse apply
+grep -Fq "unsafe owner or permissions: $rulesd" "$work/out"
+chmod 0755 "$rulesd"
 [ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
 sed 's/%i:%w/%i:-/' "$remove" > "$work/remove.sh"
 unchanged 'unowned or replaced enablement link' sh "$work/remove.sh" --stage "$stage" --all

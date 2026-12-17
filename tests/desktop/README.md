@@ -111,3 +111,184 @@ of the wrapper. Use a disposable environment with no daemonizing launchers.
    fixes. A screenshot alone is not acceptance evidence.
 4. Keep output private and outside git. Remove the run directories and any
    temporary package cache when review is complete.
+
+# Installed Ubuntu desktop acceptance (P10.3.6)
+
+`installation.sh` is the installed-app check: real GNOME sessions (Xorg,
+then native Wayland after a relogin) in a disposable Ubuntu 24.04 KVM
+guest, the guarded `--desktop` bundle installed by its own `install.sh` as
+guest root, the login helper started by XDG autostart and the window opened
+from the GNOME application search. Unlike `capture.sh` above it uses no
+Xvfb, no fixture in the product and no host display, bus or session.
+
+| File | Runs | Role |
+| --- | --- | --- |
+| `installation.sh` | host, unprivileged | verify image, boot, stage, drive input and captures, collect, destroy |
+| `guest.sh` | guest root, via `sudo -n` | one operation per step (see its header) |
+| `qmp.sh` | host | fixed QMP actions: `screendump`, `key`, `type`, `click` |
+
+## Isolation
+
+Same transport as [ADR-0019](../../docs/decisions/0019-vm-test-runner-sh-qemu-cloud-init.md)
+and `scripts/vm-test.sh`:
+
+- Base image: Ubuntu `noble-server-cloudimg-amd64.img`, pinned by SHA-256
+  and checked against `SHA256SUMS` signed by key
+  `D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81` on every run. The base is
+  read-only; each run boots a fresh qcow2 overlay.
+- KVM, 2 vCPUs, 4 GiB, `virtio-vga` at 1280x800, `virtio-tablet`. User-mode
+  networking; SSH forwarded on `127.0.0.1` only. `-display none`: no host
+  window, VNC or SPICE. No host directory is shared.
+- NoCloud seed with two per-run test-only accounts, both with locked
+  passwords: `tester`, the desktop user, with no SSH key and no sudo, and
+  `driver`, which holds the per-run ed25519 key and passwordless sudo for
+  the runner. Keeping SSH off the desktop account matters: logout ends the
+  desktop user's systemd user manager only when no other session of that
+  user is open (see Logout below).
+- Input and screenshots go only through the private QMP socket in the run
+  directory. The run directory is removed on exit unless `--keep`.
+
+Inside the guest, `provision` installs from the signed Ubuntu archive only:
+`ubuntu-desktop-minimal`, the GTK 3 / WebKitGTK 4.1 runtimes, `bubblewrap`,
+`acl`, `polkitd`/`pkexec`, `binutils` (the installer checks the WebKit
+symbol with `readelf`), `xdotool`/`x11-utils` (read-only window checks),
+`apparmor-profiles` (the installer's source for Ubuntu's bwrap profile),
+`libnotify-bin` (`notify-send`), the AppIndicator and Ubuntu Dock shell
+extensions and `dbus-bin` (`dbus-monitor`, `dbus-run-session`). GDM
+auto-logs `tester` in; first-login tour, initial setup and update notifier
+are hidden through same-named user autostart overrides, the release-upgrade
+prompt is set to `never` (an upgrade dialog once took the keyboard focus
+from the window); the screen never blanks.
+
+The harness changes nothing in AppArmor. It checks the stock state
+(`kernel.apparmor_restrict_unprivileged_userns=1`, `/usr/bin/bwrap`
+unconfined, no `/etc/apparmor.d/bwrap-userns-restrict`) and leaves the
+profile to `install.sh --desktop`.
+
+## Run
+
+Build the same-revision production sensor and the guarded desktop bundle
+first (`scripts/ebpf-build.sh exec-sensor`, `packaging/bundle.sh --desktop`)
+and take the archive, `release.manifest` and sensor SHA-256 values from that
+build's output, not from the archive. Hold the shared heavy-work lock and
+keep load low:
+
+```sh
+nice -n 15 ionice -c 3 timeout -k 5s 715s sh tests/desktop/installation.sh \
+  --cache "$HOME/.cache/antimalware/target/<task>/vm-cache" --pin <image-sha256> \
+  --bundle <bundle.tar.gz> --archive-sha <sha> --manifest-sha <sha> \
+  --sensor-sha <sha> --boot-timeout 180 --timeout 600 <private-evidence-dir>
+```
+
+Exit status: 0 pass, 1 test failure (including no native Wayland session
+after the relogin), 2 usage, 90 image verification, 91 boot, 92 time
+budget, 93 runner error. One pass takes about 5 minutes including about
+1 minute of package download.
+
+## What a pass verifies
+
+In this order; each guest step prints `PASS` lines into its log.
+
+1. Signed image and pinned checksum; signed archive origins of the desktop
+   packages; stock AppArmor state as above.
+2. Install, with the desktop user not logged in:
+   `install.sh --desktop --user tester --sha256 <manifest>` from the
+   authenticated bundle. Binaries, launcher, autostart entry and icon;
+   enabled and active service; embedded sensor object hash and the v3
+   default pack in the journal; all three process hooks attached; no
+   restart; enrollment receipt `tester <uid> <gid> <antimalware-gid> added`.
+   AppArmor: the installer installed Ubuntu's `bwrap-userns-restrict`
+   (byte-identical to the `apparmor-profiles` copy), `bwrap` and
+   `unpriv_bwrap` are loaded, the sysctl is still `1` and the receipt mode
+   is `desktop-userns`. The hicolor icon cache contains `antimalware`.
+   Numeric socket ACL; `status`, `alerts list`, `processes` as `tester`
+   with no supplementary groups or capabilities; `nobody` refused; the
+   desktop binary refuses root.
+3. `/etc/antimalware/rules.d` exists (`root:root`, `0755`, created by the
+   installer), `rules set LNX-EXEC-0004 --severity high` (the login
+   helper notifies only high and critical alerts), then the benign
+   `LNX-EXEC-0004` scenario as `nobody` while `tester` is logged out:
+   one stored high, open alert.
+4. First login (GNOME on Xorg, logind `Type=x11`): exactly one
+   `antimalware-session` (from XDG autostart, an
+   `app-gnome-antimalware\x2dsession-<pid>.scope`), in the x11 session; a
+   second launch exits 0 at the runtime lock; journal line
+   `status indicator shown`; no delivery failure. The GNOME message tray
+   holds the catch-up notification for the alert stored while logged out.
+5. Real CLI as root: `status`, `processes`, `observations`, `rules list`,
+   `config show`, `incidents list`, `allowlist add --scope path --value
+   /opt/example/demo --reason "installed acceptance test"`, `allowlist
+   list`, `mode audit`, `actions list`, `alerts list`. The read commands
+   also as `tester`; `allowlist add` as `tester` is refused
+   (`permission_denied`). The allowlist entry and its action record stay
+   for the GUI.
+6. Menu launch: Super, type `antimalware`, click the Watcher launcher
+   tile. `/usr/bin/antimalware-desktop` of `tester`, `GDK_BACKEND` unset,
+   one X11 display connection and no Wayland one (socket peers), GTK 3 and
+   WebKitGTK 4.1 mapped, a `WebKitWebProcess` under the bwrap profile,
+   `WM_CLASS` `antimalware`, `_GTK_THEME_VARIANT` `dark`. Captures as
+   launched, restored and maximized, then all ten screens through the
+   app's own command search (Ctrl K, type the title, Return; each capture
+   must differ from the one before), the command
+   search itself and the screen after Escape (compared with the screen
+   before: under 1% of pixels changed).
+7. Alt+F4: the client exits by itself; agent PID and invocation and the
+   helper PID are unchanged. Then every open alert is acknowledged, the
+   scenario runs again and `dbus-monitor` on the user's bus sees the
+   helper's `Notify` (`1 alert. Highest severity: high. ...`) with the app
+   closed.
+8. Logout and native Wayland: GDM is set to the `ubuntu` Wayland session,
+   `gnome-session-quit --logout --no-prompt` runs as `tester`, the helper
+   ends (about 10 s, when the user manager stops) and the agent keeps its
+   PID. GDM restarts and auto-logs in on Wayland (`Type=wayland`): one
+   fresh helper, indicator shown. The window is launched from the search
+   (Return on the result) with `WAYLAND_DISPLAY` set, `GDK_BACKEND` unset,
+   `libwayland-client` mapped and exactly one connection to the Wayland
+   socket and none to an X11 (Xwayland) socket. Overview and Alerts
+   captures, Alt+F4, agent and helper keep running.
+9. Agent restart: the same helper logs `reconnecting` and keeps running.
+   Denial: `nobody` runs the helper on a private bus; it says `read access
+   to the agent denied` and stays up until stopped. `rules reset`.
+10. `remove.sh --desktop`: desktop files, enrollment and
+    `/etc/apparmor.d/bwrap-userns-restrict` gone, both bwrap profiles
+    unloaded, sysctl still `1`, receipt mode `cli`; agent active with the
+    same PID; alerts, the allowlist entry, `agent.toml` and `rules.d`
+    retained. The GNOME search no
+    longer lists the launcher.
+
+Screenshots (`screens/`, one line each in `index.tsv`: file, session,
+what it shows): `x11-login-desktop`, `x11-login-catchup`,
+`x11-menu-search`, `x11-00-window`, `x11-00-restored`, `x11-01-overview`
+to `x11-10-settings`, `x11-ctrlk-search`, `x11-ctrlk-dismissed`,
+`x11-after-close`, `x11-live-notification`, `wayland-login-desktop`,
+`wayland-menu-search`, `wayland-00-window`, `wayland-overview`,
+`wayland-alerts`, `wayland-after-close`, `after-remove-search`. They show
+only the disposable guest: generated IDs, the test accounts and benign
+scenario processes. Guest state (`desktop-acceptance/`, including every
+CLI output under `cli/`) and logs are copied to the evidence directory;
+keep it private and outside git.
+
+## Logout
+
+The helper is one process per user runtime directory, not per display
+(`packaging/session/README.md`). GNOME 46 starts it from XDG autostart in
+an app scope of the user's systemd manager, and logout does not stop that
+scope. It ends when the user manager stops, which happens at logout only
+if the user has no other session (SSH, a TTY) and no lingering. With
+another session open it survives the graphical logout, loses its session
+bus and keeps retrying; the next login's helper then exits at the runtime
+lock. Earlier runs of this harness, with SSH as the desktop user, showed
+exactly that.
+
+## Limits
+
+- GNOME on Wayland did not activate the launcher tile on a `virtio-tablet`
+  click; the Wayland launch uses Return on the same search result.
+- GNOME maximizes the window at launch on this 1280x800 display; Ubuntu's
+  tiling assistant makes Super+Up a toggle. Window sizes and placement are
+  GNOME's and not pixel-stable.
+- Not covered: the polkit acknowledgement helper (not installed by the
+  bundle; the Alerts view shows that acknowledgement is not set up),
+  authorization prompts, the indicator menu with a screen reader,
+  disabling the AppIndicator extension, the systemd user unit launcher,
+  accessibility, HiDPI and other distributions.
