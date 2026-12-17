@@ -67,7 +67,13 @@ What exists (P1.2.1 to P1.2.4):
   docs give the conventions for new keys and what a reader of the file
   must check.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
-  (`status`, `processes.list`, `events.tail`, `alerts.list`, `alerts.get`,
+  (`status`, `processes.list`, `rules.list` (`offset` pages of
+  `RULE_PAGE_SIZE`), `config.show` (`PublicConfig` only),
+  `allowlist.list` and `actions.list` (one bounded page each, exclusive
+  decimal `before`), `observations` (one `ObservationSample`: a window of
+  at most 128 processes and 1024 sockets with `ObservationGaps` for
+  processes and sockets kept apart; every gap field required, `u64` and
+  `i64` as decimal strings; the largest sample fits one line), `events.tail`, `alerts.list`, `alerts.get`,
   `alerts.tail`, `alerts.ack`, the only one of the change role), each with its `Role` and `Reply` from one table;
   `ResponseLine` and `Response` (results, `error` with an `ErrorCode`,
   `subscribed` first on every subscription, stream items, `lost`,

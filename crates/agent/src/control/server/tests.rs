@@ -51,6 +51,7 @@ impl Fixture {
             )),
             alerts: None,
             capabilities: Vec::new(),
+            observer: None,
         };
         Self {
             _pipeline: pipeline,
@@ -261,6 +262,70 @@ fn processes_read_only_clients_get_real_observed_lifetimes() {
 }
 
 #[test]
+fn operator_reads_share_the_published_generation_and_exclude_private_config() {
+    use antimalware_common::{Config, LogLevel, Mode as ResponseMode};
+    use antimalware_trusted_files::config_file::Origin;
+
+    let mut fx = Fixture::new();
+    let config = Config::from_toml_str(
+        "[agent]\nstate_dir = '/srv/private-state'\nlog_level = 'warn'\n\
+         [pipeline]\nqueue_capacity = 2048\n\
+         [control]\nadmin_group = 'private-group'\nsocket_path = '/run/private-socket'\n\
+         [rules]\npackaged_dir = '/srv/private-pack'\nlocal_dir = '/srv/private-local'\n",
+    )
+    .unwrap();
+    fx.status.config = Arc::new(ConfigState::new(
+        config,
+        Origin::File,
+        crate::rules::Rules::empty(),
+    ));
+    fx.status.capabilities.push(Capability {
+        name: Ident::new("namespace.pid.initial").unwrap(),
+        available: false,
+    });
+    let input = request(1, "config.show", "{}") + &request(2, "rules.list", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    for _ in 0..2 {
+        assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    }
+    for access in [Access::ReadOnly, Access::Full] {
+        let (mut c, w, mut r) = pair_with_writer(access);
+        serve_input(&mut c, &w, &fx, input.as_bytes());
+        let mut json = String::new();
+        r.read_line(&mut json).unwrap();
+        assert!(!json.contains("private-"), "{json}");
+        let Decoded::Message(config) = ResponseLine::decode(json.as_bytes()).unwrap() else {
+            panic!("skipped config");
+        };
+        assert_eq!(config.id, Some(RequestId::new(1)));
+        let Response::Config(config) = config.response else {
+            panic!("wrong config response");
+        };
+        assert_eq!(config.boot_id, fx.status.boot_id);
+        assert_eq!(config.generation, 0);
+        assert_eq!(config.configured_mode, ResponseMode::Audit);
+        assert_eq!(config.effective_mode, ResponseMode::Audit);
+        assert!(!config.enforcement_supported);
+        assert_eq!(config.log_level, LogLevel::Warn);
+        assert_eq!(config.queue_capacity, 2048);
+        assert_eq!(
+            config.capabilities.items(),
+            fx.status.capabilities.as_slice()
+        );
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(2)));
+        let Response::Rules(page) = line.response else {
+            panic!("wrong rules response");
+        };
+        assert_eq!(page.boot_id, config.boot_id);
+        assert_eq!(page.generation, config.generation);
+        assert!(page.rules.items().is_empty());
+        assert_eq!(page.next_offset, None);
+    }
+}
+
+#[test]
 fn every_request_is_checked_against_the_role() {
     let fx = Fixture::new();
     let (mut c, w, mut r) = pair_with_writer(Access::None);
@@ -298,6 +363,11 @@ fn every_request_is_checked_against_the_role() {
         let role = match ty {
             RequestType::Status
             | RequestType::ProcessesList
+            | RequestType::RulesList
+            | RequestType::ConfigShow
+            | RequestType::AllowlistList
+            | RequestType::ActionsList
+            | RequestType::Observations
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
@@ -597,6 +667,205 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     let encoded = line.encode().unwrap();
     assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+}
+
+#[test]
+fn stored_records_require_read_access_and_an_available_store() {
+    let fx = Fixture::new();
+    let input = request(1, "allowlist.list", "{}") + &request(2, "actions.list", "{}");
+    for (access, code) in [
+        (Access::None, ErrorCode::PermissionDenied),
+        (Access::ReadOnly, ErrorCode::Unavailable),
+    ] {
+        let (mut c, w, mut r) = pair_with_writer(access);
+        serve_input(&mut c, &w, &fx, input.as_bytes());
+        for id in 1..=2 {
+            let line = read_line(&mut r);
+            assert_eq!(line.id, Some(RequestId::new(id)));
+            assert_eq!(error_code(&line), code);
+        }
+    }
+}
+
+#[test]
+fn stored_records_page_by_id_and_sequence_without_private_audit_data() {
+    let by = User {
+        id: Some(UserId::from_uid(42)),
+        name: Some(NameText::from("private-operator")),
+    };
+    let (fx, keys) = Fixture::with_store_and("records", 1, |store, keys| {
+        for n in 1..=33 {
+            let value = format!("/opt/example/{n}");
+            let entry = antimalware_store::NewAllowlistEntry {
+                scope: "path",
+                value: value.as_bytes(),
+                rule: None,
+                expires: None,
+                reason: "private-note",
+            };
+            store
+                .add_allowlist_entry(&entry, &by, WallTime::from_unix_nanos(100 - n))
+                .unwrap();
+        }
+        store
+            .acknowledge_alert(keys[0], &by, WallTime::from_unix_nanos(3))
+            .unwrap();
+    });
+    for access in [Access::ReadOnly, Access::Full] {
+        let (mut c, w, mut r) = pair_with_writer(access);
+        let input = [
+            request(1, "allowlist.list", "{}"),
+            request(2, "allowlist.list", r#"{"before":"9"}"#),
+            request(3, "actions.list", "{}"),
+            request(4, "actions.list", r#"{"before":"3"}"#),
+        ]
+        .concat();
+        serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+        let Response::Allowlist(page) = read_line(&mut r).response else {
+            panic!("expected allowlist page");
+        };
+        assert_eq!(page.boot_id, fx.status.boot_id);
+        assert_eq!(page.next_before, Some(26));
+        assert_eq!(page.entries.items().len(), 8);
+        assert!(!page.entries.is_truncated());
+        let first = &page.entries.items()[0];
+        assert_eq!(first.id, 33);
+        assert_eq!(first.value.as_str(), Some("/opt/example/33"));
+        assert_eq!(first.added_by.id, by.id);
+        if access == Access::ReadOnly {
+            assert_eq!(first.added_by.name, None);
+            assert_eq!(first.reason.as_str(), Some("[redacted]"));
+        } else {
+            assert_eq!(first.added_by, by);
+            assert_eq!(first.reason.as_str(), Some("private-note"));
+        }
+        let Response::Allowlist(last) = read_line(&mut r).response else {
+            panic!("expected final allowlist page");
+        };
+        assert_eq!(last.next_before, None);
+        assert_eq!(last.entries.items().len(), 8);
+        assert_eq!(last.entries.items()[0].id, 8);
+        let mut json = String::new();
+        r.read_line(&mut json).unwrap();
+        assert!(!json.contains("private-") && !json.contains("/opt/example"));
+        let Decoded::Message(line) = ResponseLine::decode(json.as_bytes()).unwrap() else {
+            panic!("skipped action page");
+        };
+        let Response::Actions(page) = line.response else {
+            panic!("expected actions page");
+        };
+        assert_eq!(page.boot_id, fx.status.boot_id);
+        assert_eq!(page.next_before, Some(3));
+        assert_eq!(page.actions.items().len(), 32);
+        assert!(!page.actions.is_truncated());
+        let first = &page.actions.items()[0];
+        assert_eq!(first.seq, 34);
+        assert_eq!(first.action, AuditAction::Acknowledge);
+        assert_eq!(first.actor, ActorKind::Operator);
+        assert_eq!(first.alert, Some(keys[0]));
+        assert_eq!(first.allowlist, None);
+        let second = &page.actions.items()[1];
+        assert_eq!(second.action.as_str(), "allowlist.add");
+        let subject = second.allowlist.as_ref().unwrap();
+        assert_eq!(subject.id, 33);
+        assert_eq!(subject.scope.as_str(), "path");
+        let Response::Actions(last) = read_line(&mut r).response else {
+            panic!("expected final actions page");
+        };
+        assert_eq!(last.actions.items().len(), 2);
+        assert_eq!(last.actions.items()[0].seq, 2);
+        assert_eq!(last.next_before, None);
+    }
+}
+
+fn own_key() -> antimalware_common::ProcessKey {
+    let bytes = std::fs::read("/proc/self/stat").unwrap();
+    let stat = antimalware_sensor_linux::procfs::parse::parse_stat(&bytes).unwrap();
+    antimalware_common::ProcessKey::new(stat.pid, stat.start_ns().unwrap())
+}
+
+fn publish_own_process(hub: &Hub, boot_id: BootId) {
+    let own = antimalware_common::ProcessInfo {
+        key: own_key(),
+        parent: None,
+        name: None,
+        exe: None,
+        uid: None,
+        tty: None,
+        has_tty: None,
+        observed_ns: MonoTime::from_nanos(1),
+    };
+    assert!(hub.publish_processes(antimalware_common::ProcessList {
+        boot_id,
+        seeding: false,
+        incomplete: false,
+        processes: List::from_items([own]),
+    }));
+}
+
+#[test]
+fn observations_need_read_access_and_a_sample() {
+    let mut fx = Fixture::new();
+    let input = request(1, "observations", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::Unavailable);
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 1);
+    // A sampler whose refresh never finishes: the request waits without
+    // reading on, then gets `unavailable`, never an empty sample.
+    fx.status.observer = Some(Arc::new(Observer::new(Arc::clone(&fx.hub), "/proc".into())));
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let Mode::Observe { asked, .. } = c.mode else {
+        panic!("not waiting");
+    };
+    assert_eq!(c.interest(), PollFlags::empty());
+    assert!(!c.busy(Instant::now()));
+    assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(asked + observe::WAIT));
+    c.service(PollFlags::empty(), &fx.ctx(), asked + observe::WAIT);
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(1)));
+    assert_eq!(error_code(&line), ErrorCode::Unavailable);
+    assert!(matches!(c.mode, Mode::Requests));
+    // Shutdown drops a waiting single-line read without `end`.
+    serve_input(&mut c, &w, &fx, request(2, "observations", "{}").as_bytes());
+    c.shut_down(&fx.hub, Instant::now());
+    assert!(matches!(c.mode, Mode::Closing) && c.out.is_empty());
+}
+
+#[test]
+fn observations_share_one_sample_of_the_live_list() {
+    let mut fx = Fixture::new();
+    publish_own_process(&fx.hub, fx.status.boot_id);
+    let (observer, thread) = Observer::start(Arc::clone(&fx.hub), "/proc".into()).unwrap();
+    fx.status.observer = Some(observer);
+    let input = request(1, "observations", "{}") + &request(2, "observations", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    let samples: Vec<_> = (1..=2)
+        .map(|id| {
+            let line = read_line(&mut r);
+            assert_eq!(line.id, Some(RequestId::new(id)));
+            let Response::Observations(sample) = line.response else {
+                panic!("{line:?}");
+            };
+            sample
+        })
+        .collect();
+    let first = &samples[0];
+    assert_eq!(first.boot_id, fx.status.boot_id);
+    assert_eq!((first.eligible, first.offered), (1, 1));
+    assert_eq!(first.processes.items()[0].key, own_key());
+    assert!(!first.stale);
+    assert_eq!(
+        samples[1].observed_ns, first.observed_ns,
+        "cached within the interval"
+    );
+    assert!(thread.shutdown(Instant::now() + WAIT));
 }
 
 #[test]
@@ -1009,6 +1278,27 @@ fn a_peer_gone_while_its_alert_request_waits_is_closed_but_half_close_is_answere
     serve_until_answered(&mut half, &w, &fx, b"");
     assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
     end_of(&read_line(&mut r));
+}
+
+#[test]
+fn shutdown_drops_pending_record_reads_without_an_end_line() {
+    let (fx, _) = Fixture::with_store("records-shutdown", 0);
+    for ty in ["allowlist.list", "actions.list"] {
+        let (mut c, _w, mut r) = pair_with_writer(Access::ReadOnly);
+        start_only(&mut c, &fx, &request(1, "status", "{}"));
+        start_only(&mut c, &fx, &request(2, ty, "{}"));
+        assert!(matches!(&c.mode, Mode::Alerts(op) if op.pending.is_some()));
+
+        c.shut_down(&fx.hub, Instant::now());
+        assert!(matches!(c.mode, Mode::Closing));
+        c.flush(Instant::now());
+        drop(c);
+
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(1)));
+        assert!(matches!(line.response, Response::Status(_)));
+        assert!(r.fill_buf().unwrap().is_empty(), "unexpected reply to {ty}");
+    }
 }
 
 #[test]

@@ -25,9 +25,9 @@ use std::time::Duration;
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
-    CONFIG_PATH, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams, KindFilter, NAME,
-    PageSize, ProcessesListParams, Request, Response, ResponseLine, SCHEMA_VERSION, SkipReason,
-    StatusParams,
+    CONFIG_PATH, ConfigShowParams, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams,
+    KindFilter, NAME, ObservationsParams, PageSize, ProcessesListParams, Request, RequestType,
+    Response, ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -96,6 +96,19 @@ commands:
                                   --json prints the response body as JSON
   processes [--json]              observed live process tree (up to 512);
                                   --json prints the list and coverage flags
+  rules list [--offset <n>] [--json]
+                                  one page of up to 64 loaded rules and
+                                  effective modes, starting at index n
+  config show [--json]            public running settings and capabilities
+  observations [--json]           one sample of up to 128 live processes:
+                                  resources, executable metadata, TCP and UDP
+                                  sockets and both gap counts; refreshed at
+                                  most every 5 s, stale samples flagged
+  allowlist list [--before <id>] [--json]
+                                  up to 8 stored entries, newest id first
+  actions list [--before <seq>] [--json]
+                                  up to 32 audit records, newest sequence first;
+                                  both lists exclude the --before cursor
   events tail [--kind <kind>]... [--json] [--reconnect]
                                   live events, one line each, until the agent
                                   stops or ctl is interrupted; --kind selects
@@ -181,7 +194,24 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             "antimalware-ctl {} (protocol v{SCHEMA_VERSION})\n",
             env!("CARGO_PKG_VERSION")
         )),
-        Command::Status { json } => status(&options, *json),
+        Command::Status { json } => snapshot(&options, Request::Status(StatusParams {}), *json),
+        Command::RulesList { params, json } => {
+            snapshot(&options, Request::RulesList(params.clone()), *json)
+        }
+        Command::AllowlistList { params, json } => {
+            snapshot(&options, Request::AllowlistList(*params), *json)
+        }
+        Command::ActionsList { params, json } => {
+            snapshot(&options, Request::ActionsList(*params), *json)
+        }
+        Command::ConfigShow { json } => {
+            snapshot(&options, Request::ConfigShow(ConfigShowParams {}), *json)
+        }
+        Command::Observations { json } => snapshot(
+            &options,
+            Request::Observations(ObservationsParams {}),
+            *json,
+        ),
         Command::Processes { json } => processes(&options, *json),
         Command::EventsTail {
             kinds,
@@ -225,26 +255,63 @@ fn print(text: &str) -> Result<u8, Failure> {
     write_out(&mut io::stdout().lock(), text.as_bytes()).map(|()| EXIT_OK)
 }
 
-fn status(options: &Options, json: bool) -> Result<u8, Failure> {
+fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
     conn.set_timeout(Some(status_timeout()))?;
-    conn.send(Request::Status(StatusParams {}))?;
+    let ty = request.request_type();
+    conn.send(request)?;
     let (_, line) = conn.next()?.ok_or_else(Failure::closed)?;
-    match line.response {
-        Response::Status(status) => {
-            let text = if json {
-                let mut text = serde_json::to_string(&status).map_err(|e| {
-                    Failure::new(EXIT_ERROR, format!("cannot encode the status: {e}"))
-                })?;
-                text.push('\n');
-                text
-            } else {
-                output::status(&status)
-            };
-            print(&text)
+    // Re-encode typed bodies, not arbitrary fields from the socket.
+    let body = match (ty, line.response) {
+        (RequestType::Status, Response::Status(status)) => {
+            if !json {
+                return print(&output::status(&status));
+            }
+            serde_json::to_string(&status)
         }
-        other => Err(Failure::unexpected(&other)),
-    }
+        (RequestType::RulesList, Response::Rules(list)) => {
+            if !json {
+                return print(&output::rules(&list));
+            }
+            serde_json::to_string(&list)
+        }
+        (RequestType::AllowlistList, Response::Allowlist(page)) if !page.entries.is_truncated() => {
+            if !json {
+                return print(&output::allowlist(&page));
+            }
+            serde_json::to_string(&page)
+        }
+        (RequestType::ActionsList, Response::Actions(page)) if !page.actions.is_truncated() => {
+            if !json {
+                return print(&output::actions(&page));
+            }
+            serde_json::to_string(&page)
+        }
+        // The agent never cuts these lists: a cut one is not its answer.
+        (RequestType::Observations, Response::Observations(sample))
+            if !sample.processes.is_truncated() && !sample.sockets.is_truncated() =>
+        {
+            if !json {
+                return print(&output::observations(&sample));
+            }
+            serde_json::to_string(&sample)
+        }
+        (RequestType::ConfigShow, Response::Config(config)) => {
+            if !json {
+                return print(&output::config(&config));
+            }
+            serde_json::to_string(&config)
+        }
+        (_, other) => return Err(Failure::unexpected(&other)),
+    };
+    let mut text = body.map_err(|e| {
+        Failure::new(
+            EXIT_ERROR,
+            format!("cannot encode the {}: {e}", ty.as_str()),
+        )
+    })?;
+    text.push('\n');
+    print(&text)
 }
 
 fn processes(options: &Options, json: bool) -> Result<u8, Failure> {

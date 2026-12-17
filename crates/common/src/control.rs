@@ -10,18 +10,19 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::limits::{
-    ALERT_HISTORY_MAX, CURSOR_MAX_BYTES, KIND_FILTER_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS,
-    REQUEST_LINE_MAX_BYTES, STATUS_CAPABILITIES_MAX, STATUS_COUNTERS_MAX, STATUS_SENSORS_MAX,
+    ALERT_ATTACK_MAX, ALERT_HISTORY_MAX, CURSOR_MAX_BYTES, KIND_FILTER_MAX, LINE_MAX_BYTES,
+    PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES, STATUS_CAPABILITIES_MAX, STATUS_COUNTERS_MAX,
+    STATUS_SENSORS_MAX,
 };
 use crate::line::{
     self, Decoded, EVENT, EventBody, KindProbe, Line, SkipReason, Skipped, json_error, read_body,
     read_event_body, read_header,
 };
-use crate::payload::{is_name, open_enum};
+use crate::payload::{closed_enum, is_name, open_enum};
 use crate::{
-    BootId, Event, EventId, EventKey, EventKind, HostId, LineError, List, MessageText, MonoTime,
-    NameText, ParseError, ProcessKey, RequestId, SCHEMA_VERSION, Text, User, UserId, WallTime,
-    wire,
+    BootId, Confidence, Connection, Event, EventId, EventKey, EventKind, FileId, HostId, LineError,
+    List, LogLevel, MessageText, Mode, MonoTime, NameText, ParseError, ProcessKey, RequestId,
+    SCHEMA_VERSION, Severity, Sha256, TechniqueId, Text, TitleText, User, UserId, WallTime, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -224,6 +225,17 @@ requests! {
     Status(StatusParams) => "status", Read, One;
     /// `processes.list`: one `processes` line with the observed live tree.
     ProcessesList(ProcessesListParams) => "processes.list", Read, One;
+    /// `rules.list`: one `rules` page from the published generation.
+    RulesList(RulesListParams) => "rules.list", Read, One;
+    /// `config.show`: one `config` line with public running settings only.
+    ConfigShow(ConfigShowParams) => "config.show", Read, One;
+    /// `allowlist.list`: one `allowlist` page ordered by descending entry id.
+    AllowlistList(RecordsParams) => "allowlist.list", Read, One;
+    /// `actions.list`: one `actions` page ordered by descending audit sequence.
+    ActionsList(RecordsParams) => "actions.list", Read, One;
+    /// `observations`: one `observations` sample of the live process list:
+    /// cached, or refreshed on demand at most once per five seconds.
+    Observations(ObservationsParams) => "observations", Read, One;
     /// `events.tail`: live events, optionally of some kinds only. Answer:
     /// `event` lines as events leave the pipeline and `lost` lines. Live
     /// only: past events are not replayed.
@@ -314,6 +326,374 @@ pub struct ProcessList {
     pub incomplete: bool,
     /// Live records; the list and each text value flag their own truncation.
     pub processes: List<ProcessInfo, 512>,
+}
+
+/// Parameters of `rules.list`. Omit `offset` to start at the first rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesListParams {
+    /// Index in load order. Past the end returns an empty page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+}
+
+/// Parameters of `config.show`: none. In particular no file or key selector.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigShowParams {}
+
+/// An allowlist, not a serialization of the configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicConfig {
+    /// Changes on every daemon start.
+    pub boot_id: BootId,
+    /// Successful reload count, scoped to `boot_id`.
+    #[serde(with = "wire::decimal_u64")]
+    pub generation: u64,
+    /// Running global setting before per-rule policy or execution limits.
+    pub configured_mode: Mode,
+    /// Global mode limited by this agent's execution support.
+    pub effective_mode: Mode,
+    /// Whether the running agent can execute automatic response actions.
+    pub enforcement_supported: bool,
+    /// Least severe record logged.
+    pub log_level: LogLevel,
+    /// Event queue count limit.
+    pub queue_capacity: u32,
+    /// Event queue memory budget.
+    pub queue_bytes: u32,
+    /// Control client buffer budget.
+    pub client_buffer_bytes: u32,
+    /// Host probes as in `status`, not a claim of sensor coverage.
+    pub capabilities: List<Capability, STATUS_CAPABILITIES_MAX>,
+}
+
+/// Verified manifest of the active pack, independent of local rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulePack {
+    /// Pack name, never its location.
+    pub id: Text<32>,
+    /// Pack version.
+    #[serde(with = "wire::decimal_u64")]
+    pub version: u64,
+    /// Digest of the verified manifest bytes.
+    pub manifest_sha256: Sha256,
+}
+
+closed_enum! {
+    /// Origin of a loaded rule, without the file name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    RuleSource {
+        /// Shipped with the package.
+        Packaged => "packaged",
+        /// Installed update.
+        Updated => "updated",
+        /// Local rule.
+        Local => "local",
+    }
+}
+
+closed_enum! {
+    /// Declared rule status, before overrides.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    RuleStatus {
+        /// Normally follows the global mode.
+        Stable => "stable",
+        /// Normally capped at audit.
+        Experimental => "experimental",
+        /// Normally off.
+        Disabled => "disabled",
+        /// Always off.
+        Deprecated => "deprecated",
+    }
+}
+
+/// Public settings of one loaded override. No comments or action arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleOverrides {
+    /// Configured mode override, if set.
+    pub mode: Option<Mode>,
+    /// Replacement severity, if set.
+    pub severity: Option<Severity>,
+    /// Configured response threshold, if set.
+    pub min_confidence: Option<Confidence>,
+    /// The override supplies a replacement action list.
+    pub response_replaced: bool,
+}
+
+/// Public metadata, not match expressions or raw rule documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleInfo {
+    /// Rule identifier.
+    pub id: Text<46>,
+    /// Rule title.
+    pub title: TitleText,
+    /// Description preview; the text flags truncation.
+    pub description: Text<512>,
+    /// Declared status, distinct from the effective mode.
+    pub status: RuleStatus,
+    /// Location class.
+    pub source: RuleSource,
+    /// ATT&CK techniques.
+    pub techniques: List<TechniqueId, ALERT_ATTACK_MAX>,
+    /// Severity as written.
+    pub base_severity: Severity,
+    /// Severity used for alerts.
+    pub severity: Severity,
+    /// Matching local override, if present.
+    pub overrides: Option<RuleOverrides>,
+    /// Compiled policy after status, global mode and override resolution.
+    pub policy_mode: Mode,
+    /// Runtime mode after accounting for execution support.
+    pub effective_mode: Mode,
+}
+
+/// A bounded page, small enough for one line even with all text escaped.
+/// Only combine pages with the same (`boot_id`, `generation`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleList {
+    /// Agent run.
+    pub boot_id: BootId,
+    /// Successful reload count, scoped to `boot_id`.
+    #[serde(with = "wire::decimal_u64")]
+    pub generation: u64,
+    /// Global mode used to compile the generation.
+    pub configured_mode: Mode,
+    /// Absent for a local-only generation.
+    pub pack: Option<RulePack>,
+    /// Pack refused when this generation was built.
+    pub pack_refused: bool,
+    /// Skipped local entries and files.
+    pub local_skipped: u32,
+    /// Rule set findings; no paths, excerpts or messages.
+    pub diagnostics: u32,
+    /// Loaded overrides, including ones without a matching rule.
+    pub overrides: u32,
+    /// All loaded rules, including off rules.
+    pub total: u32,
+    /// Requested start index.
+    pub offset: u32,
+    /// First omitted index, or `null` at the end.
+    pub next_offset: Option<u32>,
+    /// One page in load order.
+    pub rules: List<RuleInfo, RULE_PAGE_SIZE>,
+}
+
+/// Maximum rules per `rules.list` answer.
+pub const RULE_PAGE_SIZE: usize = 64;
+
+/// Parameters of `allowlist.list` and `actions.list`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordsParams {
+    /// Exclusive entry id or audit sequence. Omit for the newest page.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub before: Option<u64>,
+}
+
+/// Eight maximum-size lineage values fit even with six-byte JSON escapes.
+pub const ALLOWLIST_PAGE_SIZE: usize = 8;
+/// Maximum action records per `actions.list` answer.
+pub const ACTIONS_PAGE_SIZE: usize = 32;
+
+/// A stored exemption, not necessarily active in the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistRow {
+    /// Stable entry id.
+    #[serde(with = "wire::decimal_u64")]
+    pub id: u64,
+    /// Scope name.
+    pub scope: Ident,
+    /// Full stored bytes, including lineage separators.
+    pub value: Text<16_387>,
+    /// Optional restriction to one rule.
+    pub rule: Option<NameText>,
+    /// Wall clock expiry, or no expiry.
+    pub expires: Option<WallTime>,
+    /// When the operator added the entry.
+    pub added: WallTime,
+    /// Operator identity; no name for read-only peers.
+    pub added_by: User,
+    /// Operator note; redacted for read-only peers.
+    pub reason: MessageText,
+}
+
+/// One `allowlist` line, newest id first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistPage {
+    /// Agent answering the request, not necessarily the writer.
+    pub boot_id: BootId,
+    /// Last returned id when older rows exist.
+    #[serde(with = "wire::opt_decimal_u64")]
+    pub next_before: Option<u64>,
+    /// Stored entries, including any awaiting expiry removal.
+    pub entries: List<AllowlistRow, ALLOWLIST_PAGE_SIZE>,
+}
+
+/// The only allowlist target metadata published in action history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionAllowlist {
+    /// Entry id, even if the entry has been removed.
+    #[serde(with = "wire::decimal_u64")]
+    pub id: u64,
+    /// Scope name, not the stored value.
+    pub scope: Ident,
+}
+
+/// Public action metadata; no operator identities, free text or raw targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRow {
+    /// Store sequence, independent of alert change positions.
+    #[serde(with = "wire::decimal_u64")]
+    pub seq: u64,
+    /// When the action was recorded.
+    pub at: WallTime,
+    /// Stored action name.
+    pub action: AuditAction,
+    /// Actor kind only.
+    pub actor: ActorKind,
+    /// Recorded result.
+    pub outcome: Ident,
+    /// Whether the action was requested as a simulation.
+    pub dry_run: bool,
+    /// Related alert, if any, including the originating boot.
+    pub alert: Option<EventKey>,
+    /// Subject of an allowlist change, otherwise absent.
+    pub allowlist: Option<ActionAllowlist>,
+}
+
+/// One `actions` line, newest sequence first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionsPage {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// Last returned sequence when older rows exist.
+    #[serde(with = "wire::opt_decimal_u64")]
+    pub next_before: Option<u64>,
+    /// Action history in store order, not wall time.
+    pub actions: List<ActionRow, ACTIONS_PAGE_SIZE>,
+}
+
+/// Parameters of `observations`: none. Unknown fields are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationsParams {}
+
+/// Most processes in one `observations` sample: one sampler window.
+pub const OBSERVATION_PROCESSES_MAX: usize = 128;
+/// Most socket holders in one `observations` sample.
+pub const OBSERVATION_SOCKETS_MAX: usize = 1024;
+
+/// Metadata of the file behind `/proc/<pid>/exe`; the file itself is never
+/// opened. Untrusted and private: the path is the link text, not checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedExecutable {
+    /// Device and inode, unchanged across the link read.
+    pub id: FileId,
+    /// Link text; shorter than events so a full sample fits one line.
+    pub path: Text<512>,
+    /// Size in bytes.
+    #[serde(with = "wire::decimal_u64")]
+    pub size_bytes: u64,
+    /// `st_mode`, file type bits included.
+    pub mode: u32,
+    /// Modification time in seconds since the epoch, possibly negative.
+    #[serde(with = "wire::decimal_i64")]
+    pub mtime_secs: i64,
+}
+
+/// One sampled process. Unknown facts are `null`, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedProcess {
+    /// The exact lifetime both `stat` reads matched.
+    pub key: ProcessKey,
+    /// Kernel state letter.
+    pub state: char,
+    /// User plus system time in clock ticks (100 per second), cumulative;
+    /// compare only within the same key.
+    #[serde(with = "wire::decimal_u64")]
+    pub cpu_ticks: u64,
+    /// Resident set size.
+    #[serde(with = "wire::decimal_u64")]
+    pub rss_bytes: u64,
+    /// Innermost cgroup v2 `.service` name: a display hint, not authority.
+    pub service: Option<Text<255>>,
+    /// Executable metadata, `null` when not read (see `gaps`).
+    pub executable: Option<ObservedExecutable>,
+}
+
+/// One TCP or UDP socket held by a sampled process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedSocket {
+    /// The holder. A shared socket has one entry per holder.
+    pub owner: ProcessKey,
+    /// The socket inode, the same for every holder.
+    #[serde(with = "wire::decimal_u64")]
+    pub inode: u64,
+    /// Protocol and addresses; never a direction.
+    pub connection: Connection,
+    /// A TCP listener or a UDP socket without a peer.
+    pub listening: bool,
+}
+
+/// Reads that did not count, by cause. Counts of causes, not of distinct
+/// processes; never proof of inactivity. Every field is required.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationGaps {
+    /// Gone before or during the read.
+    pub missing: u32,
+    /// Permission denied.
+    pub denied: u32,
+    /// Other read errors.
+    pub failed: u32,
+    /// Content that did not parse.
+    pub malformed: u32,
+    /// Identity changed, exiting, or an ambiguous socket match.
+    pub stale: u32,
+    /// Limits reached, not the size of the unseen part.
+    pub limited: u32,
+    /// Sockets of another network namespace, not listed.
+    pub other_namespace: u32,
+    /// Socket holders not found in the tables (also non-Internet sockets).
+    pub unmatched: u32,
+}
+
+/// Body of `observations`: one sample of a window of the live process
+/// list, not a census and not a history.
+///
+/// `gaps` covers processes and executable metadata, `socket_gaps` the
+/// additional descriptor and table reads; both stay separate. `incomplete`
+/// is true whenever anything was not covered: fewer keys offered than
+/// eligible, an incomplete or truncated process list, or any gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationSample {
+    /// Process keys are valid only within this boot.
+    pub boot_id: BootId,
+    /// When the sample started, on `CLOCK_BOOTTIME` like `processes`.
+    pub observed_ns: MonoTime,
+    /// Age when answered.
+    #[serde(with = "wire::decimal_u64")]
+    pub age_ns: u64,
+    /// The last refresh failed or the sample is older than two intervals.
+    pub stale: bool,
+    /// Coverage is partial (see the type docs).
+    pub incomplete: bool,
+    /// Keys in the live process list when the sample started.
+    pub eligible: u32,
+    /// Keys sampled: at most 128, rotating through larger lists.
+    pub offered: u32,
+    /// Processes whose reads matched their key, in sample order.
+    pub processes: List<ObservedProcess, OBSERVATION_PROCESSES_MAX>,
+    /// Sockets of the sampled processes.
+    pub sockets: List<ObservedSocket, OBSERVATION_SOCKETS_MAX>,
+    /// Process and executable gaps.
+    pub gaps: ObservationGaps,
+    /// Descriptor and network table gaps.
+    pub socket_gaps: ObservationGaps,
 }
 
 /// Parameters of `events.tail`.
@@ -632,6 +1012,16 @@ pub enum Response {
     Status(Status),
     /// Wire type `processes`: the answer to `processes.list`.
     Processes(ProcessList),
+    /// Wire type `rules`: one page of `rules.list`.
+    Rules(RuleList),
+    /// Wire type `config`: the answer to `config.show`.
+    Config(PublicConfig),
+    /// Wire type `allowlist`: one page of `allowlist.list`.
+    Allowlist(AllowlistPage),
+    /// Wire type `actions`: one page of `actions.list`.
+    Actions(ActionsPage),
+    /// Wire type `observations`: the answer to `observations`.
+    Observations(Box<ObservationSample>),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -655,6 +1045,11 @@ impl Response {
         match self {
             Self::Status(_) => "status",
             Self::Processes(_) => "processes",
+            Self::Rules(_) => "rules",
+            Self::Config(_) => "config",
+            Self::Allowlist(_) => "allowlist",
+            Self::Actions(_) => "actions",
+            Self::Observations(_) => "observations",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -675,6 +1070,11 @@ impl Serialize for ResponseBody<'_> {
         match self.0 {
             Response::Status(body) => body.serialize(s),
             Response::Processes(body) => body.serialize(s),
+            Response::Rules(body) => body.serialize(s),
+            Response::Config(body) => body.serialize(s),
+            Response::Allowlist(body) => body.serialize(s),
+            Response::Actions(body) => body.serialize(s),
+            Response::Observations(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -722,6 +1122,11 @@ impl ResponseLine {
         let response = match &*header.ty {
             "status" => Response::Status(read_body(text).map_err(invalid)?),
             "processes" => Response::Processes(read_body(text).map_err(invalid)?),
+            "rules" => Response::Rules(read_body(text).map_err(invalid)?),
+            "config" => Response::Config(read_body(text).map_err(invalid)?),
+            "allowlist" => Response::Allowlist(read_body(text).map_err(invalid)?),
+            "actions" => Response::Actions(read_body(text).map_err(invalid)?),
+            "observations" => Response::Observations(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -1387,6 +1792,26 @@ mod tests {
                 r#"{"v":1,"id":"10","type":"processes.list","body":{}}"#.to_owned(),
             ),
             (
+                line(11, Request::RulesList(RulesListParams::default())),
+                r#"{"v":1,"id":"11","type":"rules.list","body":{}}"#.to_owned(),
+            ),
+            (
+                line(12, Request::ConfigShow(ConfigShowParams {})),
+                r#"{"v":1,"id":"12","type":"config.show","body":{}}"#.to_owned(),
+            ),
+            (
+                line(13, Request::AllowlistList(RecordsParams::default())),
+                r#"{"v":1,"id":"13","type":"allowlist.list","body":{}}"#.to_owned(),
+            ),
+            (
+                line(14, Request::ActionsList(RecordsParams { before: Some(8) })),
+                r#"{"v":1,"id":"14","type":"actions.list","body":{"before":"8"}}"#.to_owned(),
+            ),
+            (
+                line(15, Request::Observations(ObservationsParams {})),
+                r#"{"v":1,"id":"15","type":"observations","body":{}}"#.to_owned(),
+            ),
+            (
                 line(3, Request::EventsTail(EventsTailParams::default())),
                 r#"{"v":1,"id":"3","type":"events.tail","body":{}}"#.to_owned(),
             ),
@@ -1465,7 +1890,13 @@ mod tests {
         for ty in RequestType::ALL {
             // No wildcard: a new request type must choose its role here.
             let (role, reply) = match ty {
-                RequestType::Status | RequestType::ProcessesList => (Role::Read, Reply::One),
+                RequestType::Status
+                | RequestType::ProcessesList
+                | RequestType::RulesList
+                | RequestType::ConfigShow
+                | RequestType::AllowlistList
+                | RequestType::ActionsList
+                | RequestType::Observations => (Role::Read, Reply::One),
                 RequestType::EventsTail | RequestType::AlertsTail => {
                     (Role::Read, Reply::Subscription)
                 }
@@ -1498,6 +1929,198 @@ mod tests {
             assert_eq!(String::from_utf8(encoded).unwrap(), format!("{json}\n"));
             assert_eq!(RequestLine::decode(json.as_bytes()), Ok(line));
         }
+    }
+
+    #[test]
+    fn operator_reads_reject_selectors_and_invalid_offsets() {
+        for (ty, body) in [
+            ("actions.list", r#"{"before":1}"#),
+            ("actions.list", r#"{"before":"01"}"#),
+            ("allowlist.list", r#"{"before":"18446744073709551616"}"#),
+            ("allowlist.list", r#"{"limit":1000}"#),
+            ("observations", r#"{"pid":1}"#),
+            ("rules.list", r#"{"offset":-1}"#),
+            ("rules.list", r#"{"offset":4294967296}"#),
+            ("rules.list", r#"{"limit":1}"#),
+            ("config.show", r#"{"file":"other"}"#),
+            ("config.show", r#"{"key":"agent.state_dir"}"#),
+        ] {
+            let json = format!(r#"{{"v":1,"id":"1","type":"{ty}","body":{body}}}"#);
+            assert_eq!(request_error(&json).code(), ErrorCode::InvalidRequest);
+        }
+    }
+
+    #[test]
+    fn largest_records_pages_with_escaped_text_fit_one_line() {
+        let boot_id = BOOT.parse().unwrap();
+        let last = Some(u64::MAX);
+        let at = WallTime::from_unix_nanos(u64::MAX);
+        let row = AllowlistRow {
+            id: u64::MAX,
+            scope: ident("lineage"),
+            value: Text::from_partial_bytes(&[0; 16_387]),
+            rule: Some(NameText::from_partial_bytes(&[0; 256])),
+            expires: Some(at),
+            added: at,
+            added_by: User {
+                id: Some(UserId::from_uid(u32::MAX)),
+                name: Some(NameText::from_partial_bytes(&[0; 256])),
+            },
+            reason: MessageText::from_partial_bytes(&[0; 512]),
+        };
+        let action = ActionRow {
+            seq: u64::MAX,
+            at,
+            action: AuditAction::Acknowledge,
+            actor: ActorKind::Operator,
+            outcome: ident("ok"),
+            dry_run: false,
+            alert: Some(EventKey {
+                boot_id,
+                event_id: EventId::new(u64::MAX),
+            }),
+            allowlist: None,
+        };
+        for response in [
+            Response::Allowlist(AllowlistPage {
+                boot_id,
+                next_before: last,
+                entries: List::from_items(std::iter::repeat_n(row, ALLOWLIST_PAGE_SIZE)),
+            }),
+            Response::Actions(ActionsPage {
+                boot_id,
+                next_before: last,
+                actions: List::from_items(std::iter::repeat_n(action, ACTIONS_PAGE_SIZE)),
+            }),
+        ] {
+            let line = ResponseLine {
+                id: Some(id(u64::MAX)),
+                response,
+            };
+            let encoded = line.encode().unwrap();
+            assert!(encoded.len() <= LINE_MAX_BYTES);
+            assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        }
+    }
+
+    #[test]
+    fn largest_observation_sample_with_escaped_text_fits_one_line() {
+        let key = ProcessKey::new(u32::MAX, u64::MAX);
+        let v6 = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
+        let process = ObservedProcess {
+            key,
+            state: '\u{1}',
+            cpu_ticks: u64::MAX,
+            rss_bytes: u64::MAX,
+            service: Some(Text::from_partial_bytes(&[0; 255])),
+            executable: Some(ObservedExecutable {
+                id: FileId::new(u64::MAX, u128::MAX),
+                path: Text::from_partial_bytes(&[0; 512]),
+                size_bytes: u64::MAX,
+                mode: u32::MAX,
+                mtime_secs: i64::MIN,
+            }),
+        };
+        let socket = ObservedSocket {
+            owner: key,
+            inode: u64::MAX,
+            connection: Connection {
+                protocol: crate::Protocol::Tcp,
+                direction: None,
+                local: Some(v6.parse().unwrap()),
+                remote: Some(v6.parse().unwrap()),
+            },
+            listening: false,
+        };
+        let gaps = ObservationGaps {
+            missing: u32::MAX,
+            denied: u32::MAX,
+            failed: u32::MAX,
+            malformed: u32::MAX,
+            stale: u32::MAX,
+            limited: u32::MAX,
+            other_namespace: u32::MAX,
+            unmatched: u32::MAX,
+        };
+        let sample = ObservationSample {
+            boot_id: BOOT.parse().unwrap(),
+            observed_ns: MonoTime::from_nanos(u64::MAX),
+            age_ns: u64::MAX,
+            stale: true,
+            incomplete: true,
+            eligible: u32::MAX,
+            offered: u32::MAX,
+            processes: List::from_items(std::iter::repeat_n(process, OBSERVATION_PROCESSES_MAX)),
+            sockets: List::from_items(std::iter::repeat_n(socket, OBSERVATION_SOCKETS_MAX)),
+            gaps,
+            socket_gaps: gaps,
+        };
+        let line = ResponseLine {
+            id: Some(id(u64::MAX)),
+            response: Response::Observations(Box::new(sample)),
+        };
+        let encoded = line.encode().unwrap();
+        assert!(encoded.len() <= LINE_MAX_BYTES, "{}", encoded.len());
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+    }
+
+    #[test]
+    fn observation_gaps_are_never_defaulted_to_zero() {
+        let full = r#"{"missing":1,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,"other_namespace":0,"unmatched":0}"#;
+        let gaps: ObservationGaps = serde_json::from_str(full).unwrap();
+        assert_eq!(gaps.missing, 1);
+        let partial = r#"{"missing":1,"denied":0}"#;
+        assert!(serde_json::from_str::<ObservationGaps>(partial).is_err());
+    }
+
+    #[test]
+    fn largest_rule_page_with_escaped_text_fits_one_line() {
+        let row = RuleInfo {
+            id: Text::from_partial_bytes(&[0; 46]),
+            title: TitleText::from_partial_bytes(&[0; 256]),
+            description: Text::from_partial_bytes(&[0; 512]),
+            status: RuleStatus::Experimental,
+            source: RuleSource::Packaged,
+            techniques: List::from_items(std::iter::repeat_n(
+                "T1059.004".parse().unwrap(),
+                ALERT_ATTACK_MAX + 1,
+            )),
+            base_severity: Severity::Critical,
+            severity: Severity::Critical,
+            overrides: Some(RuleOverrides {
+                mode: Some(Mode::Protect),
+                severity: Some(Severity::Critical),
+                min_confidence: Some(Confidence::Medium),
+                response_replaced: false,
+            }),
+            policy_mode: Mode::Protect,
+            effective_mode: Mode::Audit,
+        };
+        let page = RuleList {
+            boot_id: BOOT.parse().unwrap(),
+            generation: u64::MAX,
+            configured_mode: Mode::Protect,
+            pack: Some(RulePack {
+                id: Text::from_partial_bytes(&[0; 32]),
+                version: u64::MAX,
+                manifest_sha256: Sha256::from_bytes([255; 32]),
+            }),
+            pack_refused: false,
+            local_skipped: u32::MAX,
+            diagnostics: u32::MAX,
+            overrides: u32::MAX,
+            total: u32::MAX,
+            offset: u32::MAX - 100,
+            next_offset: Some(u32::MAX - 36),
+            rules: List::from_items(std::iter::repeat_n(row, RULE_PAGE_SIZE + 1)),
+        };
+        assert!(page.rules.is_truncated());
+        let line = ResponseLine {
+            id: Some(id(u64::MAX)),
+            response: Response::Rules(page),
+        };
+        let encoded = line.encode().unwrap();
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
     }
 
     #[test]
