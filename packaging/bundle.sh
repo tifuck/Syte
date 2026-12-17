@@ -107,7 +107,7 @@ inspect() {
 		/\(NEEDED\)/ { print "  " $NF; if ($NF ~ /^\[libstd-/) bad=1 }
 		/\((RPATH|RUNPATH)\)/ { bad=1 }
 		# Weak references count too: glibc older than their version warns on
-		# every start (std's Command::spawn once pulled in GLIBC_2.39).
+		# every start (Command::spawn in std once pulled in GLIBC_2.39).
 		$7=="UND" && $8 ~ /@GLIBC_/ {
 			split($8,a,"@GLIBC_"); split(a[2],v,"[.]")
 			if (v[1]!=2 || v[2]+0>34) bad=1
