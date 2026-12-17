@@ -1550,7 +1550,19 @@ fn a_store_answer_not_taken_in_time_ends_the_request_and_frees_its_read() {
     stalled.check(&fx.ctx(), Instant::now());
     assert!(stalled.done, "closed once its lines are written");
 
-    // Every read place is back.
+    // Every read place is back. The `alerts` thread still has to take the
+    // two dropped requests off its channel (a dropped `Pending` does not
+    // free that place); it takes requests in order, so one answered after
+    // them means it has.
+    let (mut last, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(
+        &mut last,
+        &w,
+        &fx,
+        request(2, "alerts.list", "{}").as_bytes(),
+    );
+    assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
+    end_of(&read_line(&mut r));
     let mut waiting = Vec::new();
     for _ in 0..READS_MAX {
         let (mut c, w, reader) = pair_with_writer(Access::Full);
