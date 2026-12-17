@@ -57,7 +57,6 @@ const observationScreen = (() => {
     if (fewer) info.append(el('p', '', 'Fewer process keys were offered than were eligible; others are not in this window.'));
     if (unread) info.append(el('p', '', `${sample.offered - processes.length} offered process keys could not be read.`));
     if (processGaps) info.append(el('p', '', `Process or field gaps — ${processGaps}`));
-    if (socketGaps) info.append(el('p', '', `Socket gaps — ${socketGaps}`));
     if (here.length) info.append(el('p', '', here.join(' · ')));
     if (other.length) info.append(el('p', '', `Other sample limitations: ${other.join(' · ')}`));
     if (processGaps || socketGaps) info.append(el('p', '', 'Counts are gaps, not missing rows. Unmatched sockets may include non-IP sockets.'));

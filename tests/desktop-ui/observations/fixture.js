@@ -198,6 +198,7 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(coverageText.includes('Process or field gaps') && coverageText.includes('Access denied: 1') &&
         coverageText.includes('Limit reached: 1') && coverageText.includes('Unmatched: 5') &&
         coverageText.includes('Other namespace: 3'), coverageText);
+      assert(coverageText.split('Socket gaps').length === 2, 'Socket gaps listed more than once');
     } else if (scenario === 'obs-full' || scenario === 'obs-long') {
       assert(rows() === 42, 'Expected 42 observations ' + rows());
       if (network) {
