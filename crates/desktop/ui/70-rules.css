@@ -37,7 +37,7 @@
 .rules-view .rules-row {
   width: 100%;
   display: grid;
-  grid-template-columns: 60px minmax(0, 1fr) auto;
+  grid-template-columns: 68px minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
   text-align: left;
@@ -48,7 +48,7 @@
 }
 .rules-view .rules-row small { display: block; margin-top: 2px; }
 .rules-view .rules-row[aria-current] { background: var(--raise); box-shadow: inset 2px 0 var(--text); }
-.rules-view .rules-tag { padding: 2px 8px; font-size: 11.5px; border-radius: 99px; background: var(--raise); text-align: center; }
+.rules-view .rules-tag { padding: 2px 8px; font-size: 11.5px; border-radius: 99px; background: var(--raise); text-align: center; white-space: nowrap; }
 .rules-view .rules-row[aria-current] .rules-tag { box-shadow: inset 0 0 0 1px var(--line); }
 .rules-view .rules-high { color: #ff8585; background: rgb(255 79 79 / 14%); }
 .rules-view .rules-medium { color: var(--mid); background: rgb(242 179 61 / 12%); }

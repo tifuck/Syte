@@ -15,8 +15,8 @@ use antimalware_common::limits::{
 use antimalware_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
     List, LogLevel, Mode, MonoTime, ProcessInfo, ProcessRef, QueueBytes, QueueCapacity, Response,
-    ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status, TechniqueId, Text, TitleText,
-    WallTime,
+    ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status, TechniqueId, Text,
+    TitleText, WallTime,
 };
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::{Deserialize, Serialize};
