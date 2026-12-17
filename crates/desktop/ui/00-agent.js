@@ -13,7 +13,8 @@ window.Agent = (() => {
     const raw = typeof value === 'string' ? value : value?.str;
     const bytes = typeof value?.hex === 'string' && /^(?:[\da-f]{2})+$/i.test(value.hex);
     const s = typeof raw === 'string' ? raw : bytes ? `hex: ${value.hex}` : 'Unavailable';
-    return s.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '�') +
+    return s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+      ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`) +
       (value?.truncated === true ? ' … (truncated)' : '');
   }
 
