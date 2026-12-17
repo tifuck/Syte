@@ -20,8 +20,9 @@
 //!   `subscribed` with the agent's boot id and the subscription's first
 //!   event id ([`Subscription::next_event_id`]); lines the client sent
 //!   after it are discarded, and so is anything it sends later.
-//! - `allowlist.list`, `actions.list`, `alerts.list`, `alerts.get` and
-//!   `alerts.ack` are served by the
+//! - `allowlist.list`, `actions.list`, `incidents.list`,
+//!   `incidents.show`, `alerts.list`, `alerts.get` and `alerts.ack` are
+//!   served by the
 //!   `alerts` thread ([`AlertClient`]): the request goes out without
 //!   waiting, the connection reads no further request, and its answer is
 //!   taken with [`Pending::try_take`] when the `alerts` thread wakes the
@@ -103,14 +104,15 @@ use antimalware_common::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, Acknowledged, ActionAllowlist, ActionRow, ActionsPage,
     ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams, AllowlistPage,
     AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End,
-    EndReason, ErrorBody, ErrorCode, Event, HostId, Ident, LineHead, LineSplitter, List, Lost,
-    MessageText, NameText, PageSize, ParseError, PublicConfig, Request, RequestError, RequestId,
-    RequestLine, RequestType, Response, ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed,
-    Text, User, UserId,
+    EndReason, ErrorBody, ErrorCode, Event, HostId, INCIDENTS_PAGE_SIZE, Ident, IncidentClosed,
+    IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage, LineHead, LineSplitter, List,
+    Lost, MessageText, NameText, PageSize, ParseError, PublicConfig, Request, RequestError,
+    RequestId, RequestLine, RequestType, Response, ResponseLine, Role, SCHEMA_VERSION, Status,
+    Subscribed, Text, User, UserId,
 };
 use antimalware_store::{
     ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
-    StoredAllowlistEntry,
+    StoredAllowlistEntry, StoredIncident,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -406,6 +408,12 @@ pub const CHUNK_RETRY: Duration = Duration::from_millis(25);
 enum AlertWork {
     Allowlist,
     Actions,
+    /// `incidents.list`: the `since` asked for and the page size.
+    Incidents {
+        since: Option<Cursor>,
+        limit: usize,
+    },
+    Incident,
     List(ListOp),
     /// `alerts.get`: the cited events still to write after the alert.
     Get(VecDeque<Event>),
@@ -802,6 +810,14 @@ impl Client {
                 now,
             ),
             Request::AlertsList(params) => self.start_list(line.id, params, ctx, now),
+            Request::IncidentsList(params) => self.start_incidents(line.id, params, ctx, now),
+            Request::IncidentsShow(params) => self.start_alerts(
+                line.id,
+                AlertWork::Incident,
+                ClientRequest::Incident(params.incident),
+                ctx,
+                now,
+            ),
             Request::AlertsGet(params) => self.start_alerts(
                 line.id,
                 AlertWork::Get(VecDeque::new()),
@@ -1043,7 +1059,10 @@ impl Client {
                 self.respond(&end_line(sub.id(), EndReason::Shutdown), now);
             }
             Mode::Alerts(op) => match op.work {
-                AlertWork::Allowlist | AlertWork::Actions => {}
+                AlertWork::Allowlist
+                | AlertWork::Actions
+                | AlertWork::Incidents { .. }
+                | AlertWork::Incident => {}
                 AlertWork::List(_) | AlertWork::Get(_) | AlertWork::Ack | AlertWork::Tail(_) => {
                     self.respond(&end_line(op.id, EndReason::Shutdown), now);
                 }
@@ -1198,6 +1217,28 @@ impl Client {
             exhausted: false,
         };
         self.start_alerts(id, AlertWork::List(list), request, ctx, now);
+    }
+
+    fn start_incidents(
+        &mut self,
+        id: RequestId,
+        params: IncidentsListParams,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) {
+        let Some(after) = self.since(id, params.since.as_ref(), ctx, now) else {
+            return;
+        };
+        let limit = params.limit.map_or(INCIDENTS_PAGE_SIZE, |l| {
+            usize::try_from(l.get()).unwrap_or(usize::MAX)
+        });
+        let limit = limit.min(INCIDENTS_PAGE_SIZE);
+        let work = AlertWork::Incidents {
+            since: params.since,
+            limit,
+        };
+        let request = ClientRequest::Incidents { after, limit };
+        self.start_alerts(id, work, request, ctx, now);
     }
 
     /// The answer to a request the `alerts` thread did not take or did
@@ -1410,7 +1451,11 @@ impl Client {
                 Some(op)
             }
             // Answered in full by `take_answer`.
-            AlertWork::Ack | AlertWork::Allowlist | AlertWork::Actions => None,
+            AlertWork::Ack
+            | AlertWork::Allowlist
+            | AlertWork::Actions
+            | AlertWork::Incidents { .. }
+            | AlertWork::Incident => None,
         }
     }
 
@@ -1629,6 +1674,51 @@ impl Client {
                 self.respond(&error_line(id, ErrorCode::Stale, STALE_REVISION), now);
                 false
             }
+            (ClientAnswer::Incidents(Ok(rows)), AlertWork::Incidents { since, limit }) => {
+                if rows.len() > *limit {
+                    self.internal(
+                        id,
+                        "the alert store sent more incidents than asked for",
+                        now,
+                    );
+                    return false;
+                }
+                let more = rows.len() == *limit;
+                let incidents = rows.iter().map(incident_row).collect::<Result<Vec<_>, _>>();
+                let response = incidents.map(|incidents| {
+                    let cursor = incidents.last().map(|r| r.cursor.clone());
+                    Response::Incidents(IncidentsPage {
+                        boot_id: ctx.status.boot_id,
+                        cursor: cursor.or_else(|| since.take()),
+                        more,
+                        incidents: List::from_items(incidents),
+                    })
+                });
+                self.records(id, response, now);
+                false
+            }
+            (ClientAnswer::Incident(Ok(Some(stored))), AlertWork::Incident) => {
+                let response = incident_row(&stored).map(|incident| {
+                    Response::Incident(Box::new(IncidentDetail {
+                        boot_id: ctx.status.boot_id,
+                        incident,
+                        alerts: List::from_items(stored.alerts),
+                    }))
+                });
+                self.records(id, response, now);
+                false
+            }
+            (ClientAnswer::Incident(Ok(None)), _) => {
+                self.respond(
+                    &error_line(
+                        id,
+                        ErrorCode::NotFound,
+                        "no incident with this id is stored",
+                    ),
+                    now,
+                );
+                false
+            }
             (ClientAnswer::Get(Ok(None)) | ClientAnswer::Acknowledge(Ok(None)), _) => {
                 self.respond(
                     &error_line(id, ErrorCode::NotFound, "no alert with this key is stored"),
@@ -1642,7 +1732,9 @@ impl Client {
                 | ClientAnswer::Actions(Err(e))
                 | ClientAnswer::Get(Err(e))
                 | ClientAnswer::Acknowledge(Err(e))
-                | ClientAnswer::Subscribe(Err(e)),
+                | ClientAnswer::Subscribe(Err(e))
+                | ClientAnswer::Incidents(Err(e))
+                | ClientAnswer::Incident(Err(e)),
                 _,
             ) => {
                 log::error!("control socket: alert request failed: {e}");
@@ -1685,6 +1777,29 @@ fn allowlist_row(
         added: row.added,
         added_by: row.added_by,
         reason,
+    })
+}
+
+/// An incident as the protocol shows it, with its alert count only.
+fn incident_row(stored: &StoredIncident) -> Result<IncidentRow, ParseError> {
+    let incident = &stored.incident;
+    let closed = match &incident.closed {
+        Some(close) => Some(IncidentClosed {
+            at: close.at,
+            reason: Ident::new(&close.reason)?,
+        }),
+        None => None,
+    };
+    Ok(IncidentRow {
+        id: incident.id,
+        cursor: change_cursor(stored.changed)?,
+        severity: incident.severity,
+        first_seen: incident.first_seen,
+        last_seen: incident.last_seen,
+        root: incident.root,
+        session: incident.session,
+        closed,
+        alert_count: u64::try_from(stored.alerts.len()).unwrap_or(u64::MAX),
     })
 }
 

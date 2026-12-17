@@ -2,8 +2,8 @@
 
 Local CLI for the Linux audit agent. `status`, `processes`,
 `observations`, `rules list`, `config show`, `events tail`,
-`actions list`, `allowlist list` and `alerts list`, `show` and `tail` are
-read-only requests over a
+`actions list`, `allowlist list`, `incidents list` and `show`, and
+`alerts list`, `show` and `tail` are read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
 The configured admin group has read access. `alerts ack` changes stored
 state and requires root on the production agent. `config check` reads a
@@ -25,6 +25,8 @@ antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json] [--reconnect]
+antimalware-ctl [--socket <path>] incidents list [--since <cursor>] [--limit <n>] [--json]
+antimalware-ctl [--socket <path>] incidents show <boot id>/<event id> [--json]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -211,6 +213,40 @@ antimalware-ctl --socket "$sock" events tail --json --reconnect
 latest state per changed alert, then live changes. Omit `--since` to
 start live. The event tap has no replay: after a restart, reconnect
 reports a gap with both agent boot ids and an unknown count on stderr.
+
+## Incidents
+
+An incident groups the alerts of one process tree or login session
+([INCIDENTS.md](../../docs/architecture/INCIDENTS.md)). Its id is the key
+of the alert that opened it, so it looks like an alert id.
+
+`incidents list` fetches one page of at most `--limit` incidents (1 to
+100, the default), oldest change first: an incident moves to a later
+position whenever an alert joins it, its severity rises or it closes. Start
+without `--since`; when the page is full, `ctl` names the `--since` to
+continue from on stderr. Cursors come from the same counter as
+`alerts list`, so one cursor serves both lists. Each line shows the id,
+severity, `open` or `closed:<reason>` (`idle`, `span`, `full`,
+`overflow`, `restart`), the alert count, first and last seen and the
+root process's pid.
+
+`incidents show <id>` prints the incident with its root process and
+session leader keys and the ids of its alerts (at most 64) in store
+order; pass each to `alerts show`. An unknown id exits 1 with
+`not_found`.
+
+`--json` prints the typed body: `incidents` (`boot_id`, `cursor`,
+`more`, `incidents`) or `incident` (`boot_id`, `incident`,
+`alerts`). Event ids, times, `start_ns` and `alert_count` are decimal
+strings.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","cursor":"c9","more":false,
+ "incidents":[{"id":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"7"},
+   "cursor":"c9","severity":"high","first_seen":"100","last_seen":"200",
+   "root":{"pid":42,"start_ns":"9000"},"session":null,
+   "closed":{"at":"300","reason":"idle"},"alert_count":"2"}]}
+```
 
 ## Output
 

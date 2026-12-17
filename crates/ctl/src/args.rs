@@ -10,8 +10,9 @@ use std::path::PathBuf;
 
 use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use antimalware_common::{
-    AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize,
-    RecordsParams, RulesListParams, SOCKET_PATH,
+    AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind,
+    INCIDENTS_PAGE_SIZE, IncidentsListParams, PageSize, RecordsParams, RulesListParams,
+    SOCKET_PATH,
 };
 
 /// What to do.
@@ -71,6 +72,20 @@ pub enum Command {
         /// The alert's key, given as `<boot id>/<event id>`.
         alert: EventKey,
         /// Print the alert line as received.
+        json: bool,
+    },
+    /// `incidents list [--since <cursor>] [--limit <n>] [--json]`.
+    IncidentsList {
+        /// The request: where to start, the page size.
+        params: IncidentsListParams,
+        /// Print the page as JSON.
+        json: bool,
+    },
+    /// `incidents show <incident id> [--json]`.
+    IncidentsShow {
+        /// The incident's id, given as `<boot id>/<event id>`.
+        incident: EventKey,
+        /// Print the incident as JSON.
         json: bool,
     },
     /// `config check [--file <path>]`.
@@ -199,6 +214,23 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 }
                 other => Err(format!(
                     "unknown subcommand `alerts {}`; known: list, show, ack, tail",
+                    crate::output::escape(other)
+                )),
+            }
+        }
+        "incidents" => {
+            let sub = args
+                .next()
+                .ok_or("`incidents` needs a subcommand: list, show")?;
+            match text(&sub)? {
+                "list" => parse_incidents_list(args),
+                "show" => {
+                    let (incident, json) =
+                        parse_key(args, "incidents show", "an incident", "incidents list")?;
+                    Ok(Command::IncidentsShow { incident, json })
+                }
+                other => Err(format!(
+                    "unknown subcommand `incidents {}`; known: list, show",
                     crate::output::escape(other)
                 )),
             }
@@ -381,6 +413,42 @@ fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
     Ok(Command::AlertsList { params, json })
 }
 
+fn parse_incidents_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut params = IncidentsListParams::default();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--since" => {
+                if params.since.is_some() {
+                    return Err("--since given twice".to_owned());
+                }
+                params.since = Some(since(args)?);
+            }
+            "--limit" => {
+                if params.limit.is_some() {
+                    return Err("--limit given twice".to_owned());
+                }
+                let value = args.next().ok_or("--limit needs a number")?;
+                let value = text(&value)?;
+                let limit = decimal(value)
+                    .filter(|&n| n <= INCIDENTS_PAGE_SIZE as u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .and_then(PageSize::new)
+                    .ok_or_else(|| {
+                        format!(
+                            "--limit takes 1 to {INCIDENTS_PAGE_SIZE}, not `{}`",
+                            crate::output::escape(value)
+                        )
+                    })?;
+                params.limit = Some(limit);
+            }
+            other => return Err(unknown("incidents list", other)),
+        }
+    }
+    Ok(Command::IncidentsList { params, json })
+}
+
 fn parse_alerts_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut params = AlertsTailParams::default();
     let mut json = false;
@@ -422,6 +490,17 @@ fn parse_alert_id(
     args: &mut impl Iterator<Item = OsString>,
     command: &str,
 ) -> Result<(EventKey, bool), String> {
+    parse_key(args, command, "an alert", "alerts list")
+}
+
+/// One id (`<boot id>/<event id>`) of `what` (`an alert`), as
+/// `lister` prints it, and `--json`.
+fn parse_key(
+    args: &mut impl Iterator<Item = OsString>,
+    command: &str,
+    what: &str,
+    lister: &str,
+) -> Result<(EventKey, bool), String> {
     let mut alert = None;
     let mut json = false;
     for arg in args {
@@ -435,12 +514,12 @@ fn parse_alert_id(
                         crate::output::escape(other)
                     ));
                 }
-                alert = Some(alert_key(other)?);
+                alert = Some(event_key(other, what, lister)?);
             }
         }
     }
     let alert =
-        alert.ok_or_else(|| format!("`{command}` needs an alert id: <boot id>/<event id>"))?;
+        alert.ok_or_else(|| format!("`{command}` needs {what} id: <boot id>/<event id>"))?;
     Ok((alert, json))
 }
 
@@ -452,12 +531,13 @@ fn decimal(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// An alert id as `alerts list` prints it: `<boot id>/<event id>`, the
-/// text form of the alert's [`EventKey`].
-fn alert_key(value: &str) -> Result<EventKey, String> {
+/// An id of `what` (`an alert`) as `lister` prints it:
+/// `<boot id>/<event id>`, the text form of an [`EventKey`].
+fn event_key(value: &str, what: &str, lister: &str) -> Result<EventKey, String> {
+    let noun = what.split_once(' ').map_or(what, |(_, noun)| noun);
     let invalid = || {
         format!(
-            "invalid alert id `{}`: expected <boot id>/<event id>, as `alerts list` prints it",
+            "invalid {noun} id `{}`: expected <boot id>/<event id>, as `{lister}` prints it",
             crate::output::escape(value)
         )
     };
@@ -645,6 +725,42 @@ mod tests {
                 json: true
             }
         );
+        assert_eq!(
+            parse_str(&["incidents", "list"]).unwrap().command,
+            Command::IncidentsList {
+                params: IncidentsListParams::default(),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&[
+                "incidents",
+                "list",
+                "--since",
+                "c7",
+                "--limit",
+                "100",
+                "--json"
+            ])
+            .unwrap()
+            .command,
+            Command::IncidentsList {
+                params: IncidentsListParams {
+                    since: Some(Cursor::new("c7").unwrap()),
+                    limit: PageSize::new(100),
+                },
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_str(&["incidents", "show", shown.as_str(), "--json"])
+                .unwrap()
+                .command,
+            Command::IncidentsShow {
+                incident: key,
+                json: true
+            }
+        );
         assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
@@ -784,6 +900,38 @@ mod tests {
                     "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
                 ][..],
                 "unexpected argument 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
+            ),
+            (
+                &["incidents"][..],
+                "`incidents` needs a subcommand: list, show",
+            ),
+            (
+                &["incidents", "ack"][..],
+                "unknown subcommand `incidents ack`; known: list, show",
+            ),
+            (
+                &["incidents", "list", "--limit", "101"][..],
+                "--limit takes 1 to 100, not `101`",
+            ),
+            (
+                &["incidents", "list", "--limit", "0"][..],
+                "--limit takes 1 to 100, not `0`",
+            ),
+            (
+                &["incidents", "list", "--unacked"][..],
+                "unknown option --unacked for `incidents list`",
+            ),
+            (
+                &["incidents", "list", "--since", "a b"][..],
+                "invalid cursor `a b`: pass a cursor ctl printed, unchanged",
+            ),
+            (
+                &["incidents", "show"][..],
+                "`incidents show` needs an incident id: <boot id>/<event id>",
+            ),
+            (
+                &["incidents", "show", "42"][..],
+                "invalid incident id `42`: expected <boot id>/<event id>, as `incidents list` prints it",
             ),
             (&["actions"][..], "`actions` needs a subcommand: list"),
             (

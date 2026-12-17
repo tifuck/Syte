@@ -40,8 +40,9 @@
 //! [`AlertClient::request`] until its [`Pending`] is dropped, answered or
 //! not. So a stalled or vanished client holds at most [`READS_MAX`]
 //! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts, one alert
-//! with its cited events, or one bounded page of actions or allowlist rows
-//! plus one lookahead row, and never more channel room. Queued writes are
+//! with its cited events, one bounded page of actions or allowlist rows
+//! plus one lookahead row, or one page of at most 100 incidents (or one
+//! incident) with their alert keys, and never more channel room. Queued writes are
 //! also capped at [`WRITE_BYTES_MAX`] estimated bytes ([`write_cost`]);
 //! the bytes are given back once the write is done. The feedback channel
 //! back to the consumer holds at most [`FEEDBACK_MAX`] keys.
@@ -214,6 +215,7 @@ use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
     ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, ChangeSeq, ConditionalAck,
     IncidentClose, IncidentRecord, ListedAlert, Store, StoredAlert, StoredAllowlistEntry,
+    StoredIncident,
 };
 
 use crate::control::server::alert_item;
@@ -395,6 +397,17 @@ pub enum ClientRequest {
     /// requester's hub (the one [`AlertService::client`] was given) and
     /// reads the live boundary in the same request ([`AlertFeed`]).
     Subscribe(RequestId),
+    /// One page of incidents by change position
+    /// ([`Store::list_incident_changes`]): at most `limit` (lowered to
+    /// the store's page), each with its alert keys.
+    Incidents {
+        /// The previous page's last change position; `None` to start.
+        after: Option<ChangeSeq>,
+        /// Most incidents to return.
+        limit: usize,
+    },
+    /// One incident by id with its alert keys.
+    Incident(EventKey),
 }
 
 /// One page of [`ClientRequest::List`].
@@ -458,6 +471,10 @@ pub enum ClientAnswer {
     Stale,
     /// The new subscriber, or `None` for a client without a hub.
     Subscribe(antimalware_store::Result<Option<AlertFeed>>),
+    /// Incidents, oldest change first.
+    Incidents(antimalware_store::Result<Vec<StoredIncident>>),
+    /// The incident, or `None` for an unknown id.
+    Incident(antimalware_store::Result<Option<Box<StoredIncident>>>),
 }
 
 /// An `alerts.tail` subscriber attached by the `alerts` thread
@@ -1328,6 +1345,12 @@ impl Worker {
                 Err(e) => ClientAnswer::Acknowledge(self.acknowledged(alert, Err(e))),
             },
             ClientRequest::Subscribe(id) => ClientAnswer::Subscribe(self.subscribe(id, hub)),
+            ClientRequest::Incidents { after, limit } => {
+                ClientAnswer::Incidents(self.store.list_incident_changes(after, limit))
+            }
+            ClientRequest::Incident(id) => {
+                ClientAnswer::Incident(self.store.get_incident(id).map(|i| i.map(Box::new)))
+            }
         }
     }
 
