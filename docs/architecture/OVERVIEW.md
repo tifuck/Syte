@@ -66,7 +66,10 @@ no response actions, even in `protect` mode.
   `consumer` thread, which blocks on the queue's condition variable while
   the queue is empty; one `signals` thread, blocked reading signal-hook's
   pipe; the `control` thread (P1.4.4), blocked in `poll`; the `alerts`
-  thread (P1.6.2), blocked on its request channel; the main thread,
+  thread (P1.6.2), blocked on its request channel; the `observe` thread
+  (P10.1.2), blocked on its condition variable until a reader asks for
+  an `observations` sample (only in the initial pid and time
+  namespaces); the main thread,
   waiting for shutdown or reload, with a one-second reporting deadline
   only when the store could not start. A one-shot
   `process-seed` worker waits for exec attachment before reading `/proc`.
@@ -438,6 +441,31 @@ boundary; its crate docs have the details.
   alert changes, optionally after a cursor first, with no gap; answers
   `unavailable` until P1.6.3 connects it). Other commands come with their tasks
   (P5.1.x) as new request types.
+- `processes.list`, `rules.list`, `config.show` and `observations` (read
+  role) each answer one line from state the agent already holds: the live
+  process view, the running rule generation (64 rules per `offset` page,
+  `next_offset` or `null`), public running settings (no paths, group
+  names or secrets) and a sample of up to 128 live processes. The
+  `observe` thread takes that sample on demand, one at a time for every
+  client, starting at most once per 5 s with a 2 s deadline; the control
+  thread never reads `/proc` and waits at most 3 s for a sample in
+  flight without reading further requests. A sample carries `boot_id`,
+  `observed_ns` (BOOTTIME), `age_ns`, `stale` (a refresh failed or
+  older than 10 s), `eligible` and `offered` counts and the process and
+  socket gap counts as two separate groups. `incomplete` is set for any
+  missing coverage on its own, whichever group it falls in. Without a
+  sample the answer is `unavailable`, never an empty sample. See the
+  [CLI contract](../../crates/ctl/README.md#process-observations).
+- `allowlist.list` and `actions.list` (read role) each return one line,
+  `allowlist` or `actions`, via the same serialized store queue as alerts.
+  Each request optionally takes `before`, a decimal string. The store
+  seeks strictly older ids or sequences in descending order, reading one
+  extra row beyond the 8 entries or 32 actions to decide if `next_before`
+  is the last visible key or `null`. The serving boot id does not replace
+  any originating alert key. Read-only peers get no allowlist operator name
+  or free-form note. Action pages expose actor kind and subject identifiers,
+  never raw targets, operator identities or arbitrary details. See the
+  [CLI examples](../../crates/ctl/README.md#stored-allowlist-and-action-history).
 - Alert requests (P5.1.1) are served by the `alerts` thread, the
   store's only owner: the control thread submits them without waiting
   and reads no further request on that connection until the answer is
