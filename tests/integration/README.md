@@ -7,7 +7,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch and centos9, fails on ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
 
 ## portable-cli.sh
 
@@ -56,8 +56,8 @@ cp tests/integration/portable-cli.sh tests/integration/exec-sensor-lib.sh \
 )
 stage_sha=$(sha256sum <"$stage/stage.sha256" | cut -d' ' -f1)
 driver_sha=$(sha256sum <"$stage/portable-cli.sh" | cut -d' ' -f1)
-sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --check --pin "$IMAGE_PIN" \
-    --timeout 400 "$ENTRY" "$stage"/*.sh "$stage/live-alert-json" \
+sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE_PIN" \
+    --boot-timeout 240 --timeout 400 "$ENTRY" "$stage"/*.sh "$stage/live-alert-json" \
     "$stage/pack.manifest" "$stage/bundle.tar.gz" -- timeout -k 15 360 sh -ec '
         driver=$(mktemp /tmp/portable-driver.XXXXXXXX)
         trap "rm -f $driver" EXIT
@@ -87,7 +87,42 @@ Save hashes, guest checks, loader and journal output, PASS lines, exit code
 and runner summary. A timeout or missing prerequisite is not a pass. On
 failure do not attempt another install or forced cleanup; discard the
 overlay and confirm runner teardown. This does not test reboot, a changed
-agent, desktop login or failure rollback. No guest result recorded yet.
+agent, desktop login or failure rollback.
+
+### Portable CLI results (2026-12-17)
+
+One x86_64 CLI bundle from commit 10c8230, built twice in fresh targets with
+identical digests: archive
+`4338bdd267ff9d4c263ee9f10688f2ed2044df103e62d3639aff8d21992994d6`, manifest
+`0674eb0ac7fe4705c33a51017b202d42f364f2e99ee9e040b0320dea28f006af`,
+embedded object
+`d2a741891fa4fc001a424ff27579ef241e542a4a6214e90691a7250456b412fc` (same
+commit, `ebpf-build.sh exec-sensor`, 90 CO-RE check lines). Both binaries:
+highest strong GLIBC 2.34, weak references up to 2.30. The recipe above ran
+once per entry, one VM at a time, with `--accel kvm`. Images were verified
+against the vendor signature (Ubuntu, Arch) or the repository pin (CentOS),
+plus `--pin`.
+
+- `ubuntu2404` (6.8.0-155-generic, systemd 255): exit 0, all six PASS lines
+  (install, alert A, stored, restart, reinstall, removal), 25 s.
+- `arch` (7.3.8-arch1-1, systemd 262): exit 0, all six PASS lines, 66 s.
+- `centos9` (5.14.0-775.el9, systemd 252): exit 0, all six PASS lines, 41 s.
+- `ubuntu2204` (5.15.0-208-generic, systemd 249): exit 1. The installer
+  refused the start: `agent version, rule pack, process hooks or store not
+  healthy`, `retained store recorded; retry with the same agent`. The
+  journal shows `sched_process_exec verifier: ... Permission denied`.
+  A separate guest loaded the same object with aya 0.16 and a full verbose
+  verifier log. `sched_process_exec` fails at `call bpf_ringbuf_output` with
+  `R3 min value is negative, either use unsigned or 'var &= const'`: the
+  5.15 verifier loses the bounds of the record length. `sched_process_fork`
+  and `sched_process_exit` loaded. The sensor needs a fix before Ubuntu
+  22.04 with its GA kernel is supported.
+
+Every runner summary reported teardown; no run directory or QEMU process
+remained. In separate guests, the desktop bundle's `antimalware-session`
+(weak `GLIBC_2.39` references) made the loader print
+``weak version `GLIBC_2.39' not found`` in `ldd` and at every start on
+Ubuntu 22.04 (glibc 2.35) and CentOS Stream 9 (glibc 2.34).
 
 ## live-alert.sh
 
