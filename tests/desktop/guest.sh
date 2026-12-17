@@ -189,6 +189,7 @@ EOF
 user-db:user
 system-db:local
 EOF
+	chmod 0644 /etc/dconf/db/local.d/00-acceptance /etc/dconf/profile/user
 	dconf update || fail 'dconf update failed'
 	systemctl set-default graphical.target
 	# Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor.

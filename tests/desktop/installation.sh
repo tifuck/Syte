@@ -403,7 +403,9 @@ menu_launch() {
 	rm -f "$run/menu-probe.ppm"
 	sleep 0.5
 	shoot "$1-menu-search" 'GNOME application search for antimalware: Watcher launcher icon'
-	click 672 190
+	# Pointer click on Xorg; Return (first result) on Wayland, where the
+	# virtio tablet click on the tile did not activate it.
+	if [ "$1" = x11 ]; then click 672 190; else kp ret; fi
 	tries=0
 	until num_ssh 15 'pgrep -u tester -x antimalware-des >/dev/null' </dev/null >/dev/null 2>&1; do
 		tries=$((tries + 1))
