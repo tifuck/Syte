@@ -52,6 +52,7 @@ impl Fixture {
             alerts: None,
             capabilities: Vec::new(),
             observer: None,
+            policy: None,
         };
         Self {
             _pipeline: pipeline,
@@ -356,7 +357,8 @@ fn every_request_is_checked_against_the_role() {
     serve_input(&mut c, &w, &fx, request(11, "status", "{}").as_bytes());
     let line = read_line(&mut r);
     assert!(matches!(line.response, Response::Status(_)), "{line:?}");
-    // Every request type is read-only except acknowledging an alert,
+    // Every request type is read-only except acknowledging an alert and
+    // the local policy changes,
     // which the admin group is denied by the same check. No wildcard: a
     // new request type must choose its role here.
     for ty in RequestType::ALL {
@@ -371,8 +373,15 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
-            | RequestType::AlertsTail => Role::Read,
-            RequestType::AlertsAck => Role::Change,
+            | RequestType::AlertsTail
+            | RequestType::IncidentsList
+            | RequestType::IncidentsShow => Role::Read,
+            RequestType::AlertsAck
+            | RequestType::AllowlistAdd
+            | RequestType::AllowlistRemove
+            | RequestType::RulesSet
+            | RequestType::RulesReset
+            | RequestType::ConfigReload => Role::Change,
         };
         assert_eq!(ty.role(), role, "{}", ty.as_str());
     }
@@ -672,14 +681,21 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
 #[test]
 fn stored_records_require_read_access_and_an_available_store() {
     let fx = Fixture::new();
-    let input = request(1, "allowlist.list", "{}") + &request(2, "actions.list", "{}");
+    let show = r#"{"incident":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"1"}}"#;
+    let input = [
+        request(1, "allowlist.list", "{}"),
+        request(2, "actions.list", "{}"),
+        request(3, "incidents.list", "{}"),
+        request(4, "incidents.show", show),
+    ]
+    .concat();
     for (access, code) in [
         (Access::None, ErrorCode::PermissionDenied),
         (Access::ReadOnly, ErrorCode::Unavailable),
     ] {
         let (mut c, w, mut r) = pair_with_writer(access);
         serve_input(&mut c, &w, &fx, input.as_bytes());
-        for id in 1..=2 {
+        for id in 1..=4 {
             let line = read_line(&mut r);
             assert_eq!(line.id, Some(RequestId::new(id)));
             assert_eq!(error_code(&line), code);
@@ -776,6 +792,309 @@ fn stored_records_page_by_id_and_sequence_without_private_audit_data() {
         assert_eq!(last.actions.items()[0].seq, 2);
         assert_eq!(last.next_before, None);
     }
+}
+
+#[test]
+fn incidents_page_by_change_position_and_show_their_alerts() {
+    let root = antimalware_common::ProcessKey::new(7, 70);
+    let (fx, keys) = Fixture::with_store_and("incidents", 4, |store, keys| {
+        for (n, key) in keys.iter().take(3).enumerate() {
+            let n = n as u64;
+            let incident = IncidentRecord {
+                id: *key,
+                severity: Severity::Medium,
+                first_seen: WallTime::from_unix_nanos(10 + n),
+                last_seen: WallTime::from_unix_nanos(20 + n),
+                root: Some(root),
+                session: None,
+                closed: None,
+            };
+            store.record_incident(&incident, Some(*key)).unwrap();
+        }
+        // The last alert joins the first incident, which then closes.
+        let joined = IncidentRecord {
+            id: keys[0],
+            severity: Severity::High,
+            first_seen: WallTime::from_unix_nanos(10),
+            last_seen: WallTime::from_unix_nanos(30),
+            root: Some(root),
+            session: None,
+            closed: Some(antimalware_store::IncidentClose {
+                at: WallTime::from_unix_nanos(40),
+                reason: "idle".to_owned(),
+            }),
+        };
+        store.record_incident(&joined, Some(keys[3])).unwrap();
+    });
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(
+        &mut c,
+        &w,
+        &fx,
+        request(1, "incidents.list", r#"{"limit":2}"#).as_bytes(),
+    );
+    let Response::Incidents(page) = read_line(&mut r).response else {
+        panic!("expected an incidents page");
+    };
+    assert_eq!(page.boot_id, fx.status.boot_id);
+    assert!(page.more);
+    // The service closed the two open incidents at start: they changed
+    // last, after the joined one.
+    let ids: Vec<_> = page.incidents.items().iter().map(|i| i.id).collect();
+    assert_eq!(ids, [keys[0], keys[1]]);
+    let joined = &page.incidents.items()[0];
+    assert_eq!(joined.severity, Severity::High);
+    assert_eq!(joined.alert_count, 2);
+    assert_eq!(joined.root, Some(root));
+    assert_eq!(joined.closed.as_ref().unwrap().reason.as_str(), "idle");
+    assert_eq!(page.incidents.items()[1].alert_count, 1);
+    assert_eq!(
+        page.cursor.as_ref(),
+        Some(&page.incidents.items()[1].cursor)
+    );
+
+    let next = format!(
+        r#"{{"since":"{}","limit":2}}"#,
+        page.cursor.unwrap().as_str()
+    );
+    serve_until_answered(
+        &mut c,
+        &w,
+        &fx,
+        request(2, "incidents.list", &next).as_bytes(),
+    );
+    let Response::Incidents(last) = read_line(&mut r).response else {
+        panic!("expected the last incidents page");
+    };
+    assert!(!last.more);
+    let [restarted] = last.incidents.items() else {
+        panic!("{last:?}");
+    };
+    assert_eq!(restarted.id, keys[2]);
+    assert_eq!(
+        restarted.closed.as_ref().unwrap().reason.as_str(),
+        "restart"
+    );
+    assert_eq!(last.cursor.as_ref(), Some(&restarted.cursor));
+
+    // Past the last change: an empty page keeps the cursor.
+    let after = format!(r#"{{"since":"{}"}}"#, restarted.cursor.as_str());
+    serve_until_answered(
+        &mut c,
+        &w,
+        &fx,
+        request(3, "incidents.list", &after).as_bytes(),
+    );
+    let Response::Incidents(empty) = read_line(&mut r).response else {
+        panic!("expected an empty page");
+    };
+    assert!(empty.incidents.items().is_empty() && !empty.more);
+    assert_eq!(empty.cursor.as_ref(), Some(&restarted.cursor));
+
+    let show = |key: EventKey| {
+        format!(
+            r#"{{"incident":{{"boot_id":"{}","event_id":"{}"}}}}"#,
+            key.boot_id, key.event_id
+        )
+    };
+    serve_until_answered(
+        &mut c,
+        &w,
+        &fx,
+        request(4, "incidents.show", &show(keys[0])).as_bytes(),
+    );
+    let Response::Incident(detail) = read_line(&mut r).response else {
+        panic!("expected an incident");
+    };
+    assert_eq!(detail.incident, *joined);
+    assert_eq!(detail.boot_id, fx.status.boot_id);
+    assert_eq!(detail.alerts.items(), [keys[0], keys[3]]);
+    assert!(!detail.alerts.is_truncated());
+
+    serve_until_answered(
+        &mut c,
+        &w,
+        &fx,
+        request(5, "incidents.show", &show(keys[3])).as_bytes(),
+    );
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+    serve_input(
+        &mut c,
+        &w,
+        &fx,
+        request(6, "incidents.list", r#"{"since":"x1"}"#).as_bytes(),
+    );
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::InvalidRequest);
+    assert!(
+        matches!(c.mode, Mode::Requests),
+        "the connection stays usable"
+    );
+}
+
+#[test]
+fn allowlist_changes_need_root_are_checked_and_audited_as_the_peer() {
+    let (fx, _) = Fixture::with_store("allowlist-change", 0);
+    let add = |body: &str| request(1, "allowlist.add", body);
+    // The admin group may read but not change.
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let body = r#"{"scope":"rule","value":"LOCAL-X","reason":"ticket 1"}"#;
+    for line in [add(body), request(2, "allowlist.remove", r#"{"id":"1"}"#)] {
+        serve_input(&mut c, &w, &fx, line.as_bytes());
+        assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    }
+
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    for bad in [
+        r#"{"scope":"user","value":"0","reason":"root"}"#,
+        r#"{"scope":"path","value":"/","reason":"everything"}"#,
+        r#"{"scope":"rule","value":"agent:queue-loss","reason":"x"}"#,
+        r#"{"scope":"rule","value":"LOCAL-X","reason":""}"#,
+        r#"{"scope":"rule","value":"LOCAL-X","reason":"  "}"#,
+        r#"{"scope":"path","value":"/opt/a","reason":"r","expires":"1"}"#,
+        r#"{"scope":"nope","value":"x","reason":"r"}"#,
+    ] {
+        serve_until_answered(&mut c, &w, &fx, add(bad).as_bytes());
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+    serve_until_answered(&mut c, &w, &fx, add(body).as_bytes());
+    let Response::AllowlistChanged(added) = read_line(&mut r).response else {
+        panic!("expected allowlist_changed");
+    };
+    assert!(!added.removed);
+    assert_eq!(added.boot_id, fx.status.boot_id);
+    assert_eq!(added.entry.scope.as_str(), "rule");
+    assert_eq!(added.entry.value.as_str(), Some("LOCAL-X"));
+    assert_eq!(added.entry.reason.as_str(), Some("ticket 1"));
+    assert_eq!(added.entry.added_by, operator(&c.peer));
+    let id = added.entry.id;
+    // A duplicate is refused, naming the stored entry.
+    serve_until_answered(&mut c, &w, &fx, add(body).as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::InvalidRequest);
+
+    let remove = request(3, "allowlist.remove", &format!(r#"{{"id":"{id}"}}"#));
+    serve_until_answered(&mut c, &w, &fx, remove.as_bytes());
+    let Response::AllowlistChanged(removed) = read_line(&mut r).response else {
+        panic!("expected allowlist_changed");
+    };
+    assert!(removed.removed);
+    assert_eq!(removed.entry, added.entry);
+    serve_until_answered(&mut c, &w, &fx, remove.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+
+    let actions = request(4, "actions.list", "{}");
+    serve_until_answered(&mut c, &w, &fx, actions.as_bytes());
+    let Response::Actions(page) = read_line(&mut r).response else {
+        panic!("expected actions");
+    };
+    let names: Vec<_> = page
+        .actions
+        .items()
+        .iter()
+        .map(|a| a.action.as_str().to_owned())
+        .collect();
+    assert_eq!(names, ["allowlist.remove", "allowlist.add"]);
+}
+
+#[test]
+fn policy_changes_go_to_the_main_thread_one_at_a_time() {
+    let mut fx = Fixture::new();
+    for (ty, body) in [
+        ("rules.set", r#"{"rule":"LOCAL-X","mode":"off"}"#),
+        ("rules.reset", r#"{"rule":"LOCAL-X"}"#),
+        ("config.reload", "{}"),
+    ] {
+        let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+        serve_input(&mut c, &w, &fx, request(1, ty, body).as_bytes());
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::PermissionDenied,
+            "{ty}"
+        );
+        let (mut c, w, mut r) = pair_with_writer(Access::Full);
+        serve_input(&mut c, &w, &fx, request(1, ty, body).as_bytes());
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::Unavailable,
+            "{ty}"
+        );
+    }
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&woken);
+    let desk = Arc::new(Desk::new(Arc::clone(&fx.hub), move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    fx.status.policy = Some(Arc::clone(&desk));
+
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    serve_input(
+        &mut c,
+        &w,
+        &fx,
+        request(1, "rules.set", r#"{"rule":"LOCAL-X"}"#).as_bytes(),
+    );
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::InvalidRequest);
+    let set = request(
+        2,
+        "rules.set",
+        r#"{"rule":"LOCAL-X","mode":"off","severity":"low"}"#,
+    );
+    serve_input(&mut c, &w, &fx, set.as_bytes());
+    assert!(matches!(c.mode, Mode::Policy { .. }));
+    assert_eq!(woken.load(Ordering::Relaxed), 1);
+    // A second client waits its turn.
+    let (mut other, ow, mut or) = pair_with_writer(Access::Full);
+    serve_input(
+        &mut other,
+        &ow,
+        &fx,
+        request(1, "config.reload", "{}").as_bytes(),
+    );
+    assert_eq!(error_code(&read_line(&mut or)), ErrorCode::Busy);
+
+    let (ticket, job) = desk.take().unwrap();
+    assert_eq!(
+        job,
+        PolicyRequest::RulesSet {
+            rule: "LOCAL-X".to_owned(),
+            mode: Some(antimalware_common::Mode::Off),
+            severity: Some(Severity::Low),
+            by: c.peer.uid,
+        }
+    );
+    let changed = antimalware_common::PolicyChanged {
+        boot_id: fx.status.boot_id,
+        file: Some(NameText::from("ctl-LOCAL-X.rules.yaml")),
+        file_change: Ident::new("written").ok(),
+        reloaded: true,
+        refused: None,
+        generation: 1,
+    };
+    desk.finish(ticket, Ok(changed.clone()));
+    serve_until_answered(&mut c, &w, &fx, b"");
+    assert_eq!(read_line(&mut r).response, Response::Policy(changed));
+
+    // No answer in time: busy, outcome unknown; a late answer is dropped.
+    serve_input(
+        &mut c,
+        &w,
+        &fx,
+        request(3, "config.reload", "{}").as_bytes(),
+    );
+    let (ticket, _) = desk.take().unwrap();
+    let Mode::Policy { asked, .. } = c.mode else {
+        panic!("not waiting");
+    };
+    c.step_policy(&fx.ctx(), asked + POLICY_WAIT);
+    c.flush(Instant::now());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::Busy);
+    desk.finish(ticket, Err((ErrorCode::Internal, "late".to_owned())));
+    assert!(desk.answer(ticket).is_none());
 }
 
 fn own_key() -> antimalware_common::ProcessKey {
@@ -1383,7 +1702,7 @@ fn a_peer_gone_while_its_alert_request_waits_is_closed_but_half_close_is_answere
 #[test]
 fn shutdown_drops_pending_record_reads_without_an_end_line() {
     let (fx, _) = Fixture::with_store("records-shutdown", 0);
-    for ty in ["allowlist.list", "actions.list"] {
+    for ty in ["allowlist.list", "actions.list", "incidents.list"] {
         let (mut c, _w, mut r) = pair_with_writer(Access::ReadOnly);
         start_only(&mut c, &fx, &request(1, "status", "{}"));
         start_only(&mut c, &fx, &request(2, ty, "{}"));

@@ -8,7 +8,8 @@ repo=$(pwd -P)
 case $#:${1-} in
 	0:) suite=full ;;
 	1:--desktop-removal) suite=removal ;;
-	*) echo 'usage: sh packaging/install-test.sh [--desktop-removal]' >&2; exit 2 ;;
+	1:--desktop-userns) suite=userns ;;
+	*) echo 'usage: sh packaging/install-test.sh [--desktop-removal|--desktop-userns]' >&2; exit 2 ;;
 esac
 case ${TMPDIR:-/tmp} in
 	/tmp|/tmp/*) ;;
@@ -299,8 +300,127 @@ RECORDER
 	[ "$(cat "$stage/var/lib/antimalware/state")" = retained ]
 }
 
+# AppArmor userns restriction (Ubuntu 24.04) and desktop cache refresh.
+# Fixture sysctl, LSM state and kernel profile list under the stage; a
+# recorder stands in for apparmor_parser and the cache tools.
+userns_suite() (
+	grep -Fxq StartupWMClass=antimalware "$repo/packaging/desktop/antimalware.desktop"
+	record=$work/apparmor-calls
+	export record
+	cat > "$work/apparmor-recorder" <<'RECORDER'
+apparmor() {
+	[ -n "$root" ] || exit 1
+	echo "$*" >> "$record"
+	case $1 in
+		-r) printf '%s\n' 'bwrap (enforce)' 'unpriv_bwrap (enforce)' > "$root/sys/kernel/security/apparmor/profiles" ;;
+		-R) : > "$root/sys/kernel/security/apparmor/profiles" ;;
+		*) return 1 ;;
+	esac
+}
+refresh_desktop() { echo refresh >> "$record"; }
+RECORDER
+	sed '/^apparmor() /r ../apparmor-recorder
+		/^apparmor() /d
+		/^refresh_desktop() {$/,/^}$/d' "$repo/packaging/install.sh" > install.sh
+	manifest 0.0.2
+	stage=$work/userns
+	remove=$stage/usr/lib/antimalware/remove.sh
+	receipt=$stage/usr/lib/antimalware/portable.sha256
+	profile=$stage/etc/apparmor.d/bwrap-userns-restrict
+	source=$stage/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+	loaded=$stage/sys/kernel/security/apparmor/profiles
+	fresh() {
+		rm -rf "$stage"
+		mkdir -p "$stage/usr/lib" "$stage/etc"
+		cp "$os" "$stage/usr/lib/os-release"
+		cp "$work/passwd" "$stage/etc/passwd"
+		cp "$work/group" "$stage/etc/group"
+		: > "$record"
+		if [ "${1-}" = restricted ]; then
+			mkdir -p "$stage/proc/sys/kernel" "$stage/sys/module/apparmor/parameters" "${loaded%/*}" "$stage/usr/bin" "${source%/*}"
+			echo 1 > "$stage/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+			echo Y > "$stage/sys/module/apparmor/parameters/enabled"
+			: > "$loaded"
+			echo bwrap > "$stage/usr/bin/bwrap"
+			echo 'profile bwrap /usr/bin/bwrap {}' > "$source"
+		fi
+	}
+	mode() { read -r _ m _ < "$receipt"; [ "$m" = "$1" ]; }
+	calls() { printf '%s\n' "$@" | cmp - "$record"; : > "$record"; }
+
+	# No restriction, or AppArmor off, or bwrap already confined: no profile.
+	fresh
+	desktop
+	mode desktop && [ ! -e "$profile" ] || exit 1
+	calls refresh
+	sh "$remove" --stage "$stage" --desktop </dev/null
+	calls refresh
+	fresh restricted
+	echo N > "$stage/sys/module/apparmor/parameters/enabled"
+	desktop
+	mode desktop && [ ! -e "$profile" ] || exit 1
+	fresh restricted
+	echo 'bwrap (enforce)' > "$loaded"
+	desktop
+	mode desktop && [ ! -e "$profile" ] || exit 1
+	calls refresh
+
+	# Restricted: refuse without Ubuntu's profile or over a foreign file.
+	fresh restricted
+	rm "$source"
+	unchanged 'install apparmor-profiles' desktop
+	[ ! -s "$record" ]
+	fresh restricted
+	mkdir -p "${profile%/*}"
+	echo foreign > "$profile"
+	unchanged "unloaded /etc/apparmor.d/bwrap-userns-restrict exists" desktop
+
+	# An interrupted install unloads the profile it loaded and deletes it.
+	fresh restricted
+	cp install.sh "$work/userns-install.sh"
+	interrupt_copy "$work/userns-install.sh" install.sh
+	manifest 0.0.2
+	interrupted desktop
+	calls '-r /etc/apparmor.d/bwrap-userns-restrict' '-R /etc/apparmor.d/bwrap-userns-restrict'
+	[ ! -e "$profile" ] && [ ! -e "$receipt" ] && [ ! -s "$loaded" ] || exit 1
+	cp "$work/userns-install.sh" install.sh
+	manifest 0.0.2
+
+	# Install, update, desktop removal and full removal own exactly that file.
+	desktop
+	mode desktop-userns && cmp "$source" "$profile" || exit 1
+	grep -Fxq 'bwrap (enforce)' "$loaded"
+	calls '-r /etc/apparmor.d/bwrap-userns-restrict' refresh
+	echo '# updated' >> "$source"
+	desktop
+	mode desktop-userns && cmp "$source" "$profile" || exit 1
+	calls '-r /etc/apparmor.d/bwrap-userns-restrict' refresh
+	echo foreign >> "$profile"
+	unchanged 'modified installation' sh "$remove" --stage "$stage" --desktop
+	cp "$source" "$profile"
+	sh "$remove" --stage "$stage" --desktop </dev/null
+	calls '-R /etc/apparmor.d/bwrap-userns-restrict' refresh
+	mode cli && [ ! -e "$profile" ] && [ ! -s "$loaded" ] && [ -f "$source" ] || exit 1
+	desktop
+	calls '-r /etc/apparmor.d/bwrap-userns-restrict' refresh
+	interrupt_copy "$remove" "$work/remove.sh"
+	interrupted sh "$work/remove.sh" --stage "$stage" --all
+	calls '-R /etc/apparmor.d/bwrap-userns-restrict' '-r /etc/apparmor.d/bwrap-userns-restrict'
+	mode desktop-userns && [ -f "$profile" ] && [ -s "$loaded" ] || exit 1
+	sh "$remove" --stage "$stage" --all
+	calls '-R /etc/apparmor.d/bwrap-userns-restrict' refresh
+	[ ! -e "$profile" ] && [ ! -e "$receipt" ] && [ ! -s "$loaded" ] && [ -f "$source" ] || exit 1
+)
+
 # Rebuild the managed CLI, administrator link and local data needed by
 # the removal checks. Let the staged installer create its own receipts.
+if [ "$suite" = userns ]; then
+	mkdir -p "$stage/etc"
+	desktop_fixture
+	userns_suite
+	echo 'PASS portable staged-root desktop userns sandbox'
+	exit 0
+fi
 if [ "$suite" = removal ]; then
 	ln -s usr/lib "$stage/lib"
 	printf 'ID=arch\n' > "$os"
@@ -642,6 +762,9 @@ desktop_fixture
 	numeric_name=users listed=other; refuse check_nss
 	listed=reader ids=1001; refuse check_nss
 )
+userns_suite
+install -m 0755 "$repo/packaging/install.sh" install.sh
+manifest 0.0.2
 unchanged 'desktop bundle requires' apply
 unchanged 'desktop bundle requires' apply --cli
 unchanged 'requires --user' apply --desktop

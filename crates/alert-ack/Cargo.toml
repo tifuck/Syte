@@ -1,0 +1,17 @@
+[package]
+name = "antimalware-alert-ack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+antimalware-common.workspace = true
+# `net`: the agent socket without blocking connect and SO_PEERCRED;
+# `rand`: getrandom(2) for tokens; `process`: the effective uid; `std`:
+# OwnedFd into UnixStream. Already in the tree (agent, ctl, desktop).
+rustix = { workspace = true, features = ["std", "net", "rand", "process"] }
+
+[lints]
+workspace = true

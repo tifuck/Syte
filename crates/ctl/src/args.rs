@@ -10,8 +10,10 @@ use std::path::PathBuf;
 
 use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use antimalware_common::{
-    AlertsListParams, AlertsTailParams, BootId, Cursor, EventId, EventKey, EventKind, PageSize,
-    RecordsParams, RulesListParams, SOCKET_PATH,
+    AlertsListParams, AlertsTailParams, AllowlistAddParams, BootId, Cursor, EventId, EventKey,
+    EventKind, INCIDENTS_PAGE_SIZE, Ident, IncidentsListParams, MessageText, Mode, NameText,
+    PageSize, RecordsParams, RulesListParams, RulesSetParams, SOCKET_PATH, Severity, Text,
+    WallTime,
 };
 
 /// What to do.
@@ -72,6 +74,56 @@ pub enum Command {
         alert: EventKey,
         /// Print the alert line as received.
         json: bool,
+    },
+    /// `incidents list [--since <cursor>] [--limit <n>] [--json]`.
+    IncidentsList {
+        /// The request: where to start, the page size.
+        params: IncidentsListParams,
+        /// Print the page as JSON.
+        json: bool,
+    },
+    /// `incidents show <incident id> [--json]`.
+    IncidentsShow {
+        /// The incident's id, given as `<boot id>/<event id>`.
+        incident: EventKey,
+        /// Print the incident as JSON.
+        json: bool,
+    },
+    /// `allowlist add --scope <s> --value <v>... [--rule <id>] [--expires
+    /// <when>] --reason <text> [--json]`.
+    AllowlistAdd {
+        /// The request; `expires` already resolved against the clock.
+        params: AllowlistAddParams,
+        /// Print the answer as JSON.
+        json: bool,
+    },
+    /// `allowlist remove <id> [--json]`.
+    AllowlistRemove {
+        /// The entry id.
+        id: u64,
+        /// Print the answer as JSON.
+        json: bool,
+    },
+    /// `rules set <id> [--mode <m>] [--severity <s>] [--json]`.
+    RulesSet {
+        /// The request.
+        params: RulesSetParams,
+        /// Print the answer as JSON.
+        json: bool,
+    },
+    /// `rules reset <id> [--json]`.
+    RulesReset {
+        /// The rule id.
+        rule: NameText,
+        /// Print the answer as JSON.
+        json: bool,
+    },
+    /// `mode <off|audit|protect> [--config <path>]`.
+    Mode {
+        /// The global response mode to write.
+        mode: Mode,
+        /// The file; the agent's default path when `None`.
+        config: Option<PathBuf>,
     },
     /// `config check [--file <path>]`.
     ConfigCheck {
@@ -203,17 +255,65 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 )),
             }
         }
-        name @ ("allowlist" | "actions") => parse_records_list(args, name),
-        "rules" => {
-            let sub = args.next().ok_or("`rules` needs a subcommand: list")?;
+        "incidents" => {
+            let sub = args
+                .next()
+                .ok_or("`incidents` needs a subcommand: list, show")?;
             match text(&sub)? {
-                "list" => parse_rules_list(args),
+                "list" => parse_incidents_list(args),
+                "show" => {
+                    let (incident, json) =
+                        parse_key(args, "incidents show", "an incident", "incidents list")?;
+                    Ok(Command::IncidentsShow { incident, json })
+                }
                 other => Err(format!(
-                    "unknown subcommand `rules {}`; known: list",
+                    "unknown subcommand `incidents {}`; known: list, show",
                     crate::output::escape(other)
                 )),
             }
         }
+        "allowlist" => {
+            let sub = args
+                .next()
+                .ok_or("`allowlist` needs a subcommand: list, add, remove")?;
+            match text(&sub)? {
+                "list" => parse_records(args, "allowlist"),
+                "add" => parse_allowlist_add(args, now()),
+                "remove" => {
+                    let (id, json) = parse_one(args, "allowlist remove", "an entry id")?;
+                    let id = decimal(&id).filter(|n| n.to_string() == id).ok_or(
+                        "`allowlist remove` takes a decimal entry id, as allowlist list shows it",
+                    )?;
+                    Ok(Command::AllowlistRemove { id, json })
+                }
+                other => Err(format!(
+                    "unknown subcommand `allowlist {}`; known: list, add, remove",
+                    crate::output::escape(other)
+                )),
+            }
+        }
+        name @ "actions" => parse_records_list(args, name),
+        "rules" => {
+            let sub = args
+                .next()
+                .ok_or("`rules` needs a subcommand: list, set, reset")?;
+            match text(&sub)? {
+                "list" => parse_rules_list(args),
+                "set" => parse_rules_set(args),
+                "reset" => {
+                    let (rule, json) = parse_one(args, "rules reset", "a rule id")?;
+                    Ok(Command::RulesReset {
+                        rule: NameText::from(rule.as_str()),
+                        json,
+                    })
+                }
+                other => Err(format!(
+                    "unknown subcommand `rules {}`; known: list, set, reset",
+                    crate::output::escape(other)
+                )),
+            }
+        }
+        "mode" => parse_mode(args),
         "config" => {
             let sub = args
                 .next()
@@ -262,6 +362,11 @@ fn parse_records_list(
             crate::output::escape(sub)
         ));
     }
+    parse_records(args, name)
+}
+
+/// The options of `allowlist list` and `actions list` (`name`).
+fn parse_records(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<Command, String> {
     let mut params = RecordsParams::default();
     let mut json = false;
     while let Some(arg) = args.next() {
@@ -286,6 +391,283 @@ fn parse_records_list(
     } else {
         Command::ActionsList { params, json }
     })
+}
+
+/// The wall clock now.
+fn now() -> WallTime {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    WallTime::from_unix_nanos(nanos)
+}
+
+/// One positional argument (`what`, for the message) and `--json`.
+fn parse_one(
+    args: &mut impl Iterator<Item = OsString>,
+    command: &str,
+    what: &str,
+) -> Result<(String, bool), String> {
+    let mut value = None;
+    let mut json = false;
+    for arg in args {
+        match text(&arg)? {
+            "--json" => json = true,
+            other if other.starts_with('-') => return Err(unknown(command, other)),
+            other => {
+                if value.is_some() {
+                    return Err(format!(
+                        "unexpected argument {}",
+                        crate::output::escape(other)
+                    ));
+                }
+                value = Some(other.to_owned());
+            }
+        }
+    }
+    let value = value.ok_or_else(|| format!("`{command}` needs {what}"))?;
+    Ok((value, json))
+}
+
+/// The value of an option given once.
+fn once(
+    slot: &mut Option<String>,
+    args: &mut impl Iterator<Item = OsString>,
+    name: &str,
+    what: &str,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{name} given twice"));
+    }
+    let value = args.next().ok_or_else(|| format!("{name} needs {what}"))?;
+    *slot = Some(text(&value)?.to_owned());
+    Ok(())
+}
+
+fn parse_allowlist_add(
+    args: &mut impl Iterator<Item = OsString>,
+    now: WallTime,
+) -> Result<Command, String> {
+    let (mut scope, mut rule, mut expires, mut reason) = (None, None, None, None);
+    let mut values: Vec<String> = Vec::new();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--scope" => once(&mut scope, args, "--scope", "a scope")?,
+            "--rule" => once(&mut rule, args, "--rule", "a rule id")?,
+            "--expires" => once(&mut expires, args, "--expires", "a duration or a time")?,
+            "--reason" => once(&mut reason, args, "--reason", "a text")?,
+            "--value" => {
+                let value = args.next().ok_or("--value needs a value")?;
+                values.push(text(&value)?.to_owned());
+            }
+            other => return Err(unknown("allowlist add", other)),
+        }
+    }
+    let scope = scope.ok_or("`allowlist add` needs --scope: path, hash, lineage, user or rule")?;
+    let scope = Ident::new(&scope)
+        .ok()
+        .filter(|s| ["path", "hash", "lineage", "user", "rule"].contains(&s.as_str()))
+        .ok_or_else(|| {
+            format!(
+                "unknown scope `{}`; known: path, hash, lineage, user, rule",
+                crate::output::escape(&scope)
+            )
+        })?;
+    let value = match (scope.as_str(), values.as_slice()) {
+        (_, []) => return Err("`allowlist add` needs --value".to_owned()),
+        // A lineage is 2 to 4 paths, oldest first, joined by NUL.
+        ("lineage", paths) => paths.join("\0"),
+        (_, [one]) => one.clone(),
+        _ => return Err("--value given twice (only a lineage takes 2 to 4)".to_owned()),
+    };
+    let reason = reason.ok_or("`allowlist add` needs --reason: why the exemption is safe")?;
+    if reason.trim().is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
+        return Err("--reason takes 1 to 512 bytes of text without control characters".to_owned());
+    }
+    let value = Text::from_bytes(value.as_bytes());
+    if value.is_truncated() {
+        return Err("--value is longer than 16387 bytes".to_owned());
+    }
+    let expires = expires.map(|e| expiry(&e, now)).transpose()?;
+    Ok(Command::AllowlistAdd {
+        params: AllowlistAddParams {
+            scope,
+            value,
+            rule: rule.map(|r| NameText::from(r.as_str())),
+            expires,
+            reason: MessageText::from(reason.as_str()),
+        },
+        json,
+    })
+}
+
+/// `--expires`: a duration from `now` (`90s`, `30m`, `12h`, `7d`) or a
+/// UTC time `YYYY-MM-DDTHH:MM:SSZ`.
+fn expiry(value: &str, now: WallTime) -> Result<WallTime, String> {
+    let invalid = || {
+        format!(
+            "invalid --expires `{}`: a duration such as 30m, 12h or 7d, or a UTC time such as \
+             2027-01-31T00:00:00Z",
+            crate::output::escape(value)
+        )
+    };
+    let unit = match value.as_bytes().last() {
+        Some(b's') => Some(1),
+        Some(b'm') => Some(60),
+        Some(b'h') => Some(3600),
+        Some(b'd') => Some(86_400),
+        _ => None,
+    };
+    if let (Some(unit), Some(n)) = (unit, value.get(..value.len() - 1).and_then(decimal)) {
+        let nanos = n
+            .checked_mul(unit)
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .filter(|&n| n > 0)
+            .and_then(|n| now.as_unix_nanos().checked_add(n))
+            .ok_or_else(invalid)?;
+        return Ok(WallTime::from_unix_nanos(nanos));
+    }
+    rfc3339_utc(value).ok_or_else(invalid)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` as a wall time; `None` for any other text.
+fn rfc3339_utc(value: &str) -> Option<WallTime> {
+    let b = value.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| decimal(value.get(range)?);
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if y < 1970
+        || !(1..=12).contains(&mo)
+        || d == 0
+        || d > days_in[usize::try_from(mo - 1).ok()?]
+        || h > 23
+        || mi > 59
+        || s > 59
+    {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y, m) = if mo <= 2 {
+        (y - 1, mo + 9)
+    } else {
+        (y, mo - 3)
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + s;
+    secs.checked_mul(1_000_000_000)
+        .map(WallTime::from_unix_nanos)
+}
+
+fn parse_rules_set(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let (mut rule, mut mode, mut severity) = (None, None, None);
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--mode" => once(&mut mode, args, "--mode", "off, audit or protect")?,
+            "--severity" => once(&mut severity, args, "--severity", "a severity")?,
+            other if other.starts_with('-') => return Err(unknown("rules set", other)),
+            other => {
+                if rule.is_some() {
+                    return Err(format!(
+                        "unexpected argument {}",
+                        crate::output::escape(other)
+                    ));
+                }
+                rule = Some(other.to_owned());
+            }
+        }
+    }
+    let rule = rule.ok_or("`rules set` needs a rule id")?;
+    if mode.is_none() && severity.is_none() {
+        return Err("`rules set` needs --mode or --severity".to_owned());
+    }
+    let mode = mode.map(|m| mode_name(&m)).transpose()?;
+    let severity = severity
+        .map(|s| {
+            Severity::from_name(&s).map_err(|_| {
+                format!(
+                    "unknown severity `{}`; known: info, low, medium, high, critical",
+                    crate::output::escape(&s)
+                )
+            })
+        })
+        .transpose()?;
+    Ok(Command::RulesSet {
+        params: RulesSetParams {
+            rule: NameText::from(rule.as_str()),
+            mode,
+            severity,
+        },
+        json,
+    })
+}
+
+fn mode_name(name: &str) -> Result<Mode, String> {
+    Mode::from_name(name).map_err(|_| {
+        format!(
+            "unknown mode `{}`; known: off, audit, protect",
+            crate::output::escape(name)
+        )
+    })
+}
+
+fn parse_mode(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut mode = None;
+    let mut config = None;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--config" => {
+                if config.is_some() {
+                    return Err("--config given twice".to_owned());
+                }
+                let path = args.next().filter(|p| !p.is_empty());
+                config = Some(PathBuf::from(path.ok_or("--config needs a path")?));
+            }
+            other if other.starts_with('-') => return Err(unknown("mode", other)),
+            other => {
+                if mode.is_some() {
+                    return Err(format!(
+                        "unexpected argument {}",
+                        crate::output::escape(other)
+                    ));
+                }
+                mode = Some(mode_name(other)?);
+            }
+        }
+    }
+    let mode = mode.ok_or("`mode` needs a mode: off, audit or protect")?;
+    Ok(Command::Mode { mode, config })
 }
 
 fn parse_rules_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -381,6 +763,42 @@ fn parse_alerts_list(args: &mut impl Iterator<Item = OsString>) -> Result<Comman
     Ok(Command::AlertsList { params, json })
 }
 
+fn parse_incidents_list(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut params = IncidentsListParams::default();
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--since" => {
+                if params.since.is_some() {
+                    return Err("--since given twice".to_owned());
+                }
+                params.since = Some(since(args)?);
+            }
+            "--limit" => {
+                if params.limit.is_some() {
+                    return Err("--limit given twice".to_owned());
+                }
+                let value = args.next().ok_or("--limit needs a number")?;
+                let value = text(&value)?;
+                let limit = decimal(value)
+                    .filter(|&n| n <= INCIDENTS_PAGE_SIZE as u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .and_then(PageSize::new)
+                    .ok_or_else(|| {
+                        format!(
+                            "--limit takes 1 to {INCIDENTS_PAGE_SIZE}, not `{}`",
+                            crate::output::escape(value)
+                        )
+                    })?;
+                params.limit = Some(limit);
+            }
+            other => return Err(unknown("incidents list", other)),
+        }
+    }
+    Ok(Command::IncidentsList { params, json })
+}
+
 fn parse_alerts_tail(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut params = AlertsTailParams::default();
     let mut json = false;
@@ -422,6 +840,17 @@ fn parse_alert_id(
     args: &mut impl Iterator<Item = OsString>,
     command: &str,
 ) -> Result<(EventKey, bool), String> {
+    parse_key(args, command, "an alert", "alerts list")
+}
+
+/// One id (`<boot id>/<event id>`) of `what` (`an alert`), as
+/// `lister` prints it, and `--json`.
+fn parse_key(
+    args: &mut impl Iterator<Item = OsString>,
+    command: &str,
+    what: &str,
+    lister: &str,
+) -> Result<(EventKey, bool), String> {
     let mut alert = None;
     let mut json = false;
     for arg in args {
@@ -435,12 +864,12 @@ fn parse_alert_id(
                         crate::output::escape(other)
                     ));
                 }
-                alert = Some(alert_key(other)?);
+                alert = Some(event_key(other, what, lister)?);
             }
         }
     }
     let alert =
-        alert.ok_or_else(|| format!("`{command}` needs an alert id: <boot id>/<event id>"))?;
+        alert.ok_or_else(|| format!("`{command}` needs {what} id: <boot id>/<event id>"))?;
     Ok((alert, json))
 }
 
@@ -452,12 +881,13 @@ fn decimal(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// An alert id as `alerts list` prints it: `<boot id>/<event id>`, the
-/// text form of the alert's [`EventKey`].
-fn alert_key(value: &str) -> Result<EventKey, String> {
+/// An id of `what` (`an alert`) as `lister` prints it:
+/// `<boot id>/<event id>`, the text form of an [`EventKey`].
+fn event_key(value: &str, what: &str, lister: &str) -> Result<EventKey, String> {
+    let noun = what.split_once(' ').map_or(what, |(_, noun)| noun);
     let invalid = || {
         format!(
-            "invalid alert id `{}`: expected <boot id>/<event id>, as `alerts list` prints it",
+            "invalid {noun} id `{}`: expected <boot id>/<event id>, as `{lister}` prints it",
             crate::output::escape(value)
         )
     };
@@ -645,6 +1075,42 @@ mod tests {
                 json: true
             }
         );
+        assert_eq!(
+            parse_str(&["incidents", "list"]).unwrap().command,
+            Command::IncidentsList {
+                params: IncidentsListParams::default(),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&[
+                "incidents",
+                "list",
+                "--since",
+                "c7",
+                "--limit",
+                "100",
+                "--json"
+            ])
+            .unwrap()
+            .command,
+            Command::IncidentsList {
+                params: IncidentsListParams {
+                    since: Some(Cursor::new("c7").unwrap()),
+                    limit: PageSize::new(100),
+                },
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_str(&["incidents", "show", shown.as_str(), "--json"])
+                .unwrap()
+                .command,
+            Command::IncidentsShow {
+                incident: key,
+                json: true
+            }
+        );
         assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
         assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
@@ -785,11 +1251,134 @@ mod tests {
                 ][..],
                 "unexpected argument 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/2",
             ),
+            (
+                &["incidents"][..],
+                "`incidents` needs a subcommand: list, show",
+            ),
+            (
+                &["incidents", "ack"][..],
+                "unknown subcommand `incidents ack`; known: list, show",
+            ),
+            (
+                &["incidents", "list", "--limit", "101"][..],
+                "--limit takes 1 to 100, not `101`",
+            ),
+            (
+                &["incidents", "list", "--limit", "0"][..],
+                "--limit takes 1 to 100, not `0`",
+            ),
+            (
+                &["incidents", "list", "--unacked"][..],
+                "unknown option --unacked for `incidents list`",
+            ),
+            (
+                &["incidents", "list", "--since", "a b"][..],
+                "invalid cursor `a b`: pass a cursor ctl printed, unchanged",
+            ),
+            (
+                &["incidents", "show"][..],
+                "`incidents show` needs an incident id: <boot id>/<event id>",
+            ),
+            (
+                &["incidents", "show", "42"][..],
+                "invalid incident id `42`: expected <boot id>/<event id>, as `incidents list` prints it",
+            ),
             (&["actions"][..], "`actions` needs a subcommand: list"),
             (
-                &["allowlist", "add"][..],
-                "unknown subcommand `allowlist add`; known: list",
+                &["allowlist", "frob"][..],
+                "unknown subcommand `allowlist frob`; known: list, add, remove",
             ),
+            (
+                &["allowlist", "add", "--value", "/opt/a", "--reason", "r"][..],
+                "`allowlist add` needs --scope: path, hash, lineage, user or rule",
+            ),
+            (
+                &[
+                    "allowlist",
+                    "add",
+                    "--scope",
+                    "file",
+                    "--value",
+                    "/a",
+                    "--reason",
+                    "r",
+                ][..],
+                "unknown scope `file`; known: path, hash, lineage, user, rule",
+            ),
+            (
+                &["allowlist", "add", "--scope", "path", "--value", "/opt/a"][..],
+                "`allowlist add` needs --reason: why the exemption is safe",
+            ),
+            (
+                &[
+                    "allowlist",
+                    "add",
+                    "--scope",
+                    "path",
+                    "--value",
+                    "/a",
+                    "--reason",
+                    " ",
+                ][..],
+                "--reason takes 1 to 512 bytes of text without control characters",
+            ),
+            (
+                &[
+                    "allowlist",
+                    "add",
+                    "--scope",
+                    "path",
+                    "--value",
+                    "/a",
+                    "--value",
+                    "/b",
+                    "--reason",
+                    "r",
+                ][..],
+                "--value given twice (only a lineage takes 2 to 4)",
+            ),
+            (
+                &[
+                    "allowlist",
+                    "add",
+                    "--scope",
+                    "path",
+                    "--value",
+                    "/a",
+                    "--reason",
+                    "r",
+                    "--expires",
+                    "5y",
+                ][..],
+                "invalid --expires `5y`: a duration such as 30m, 12h or 7d, or a UTC time such as 2027-01-31T00:00:00Z",
+            ),
+            (
+                &["allowlist", "remove"][..],
+                "`allowlist remove` needs an entry id",
+            ),
+            (
+                &["allowlist", "remove", "07"][..],
+                "`allowlist remove` takes a decimal entry id, as allowlist list shows it",
+            ),
+            (
+                &["rules", "set", "X"][..],
+                "`rules set` needs --mode or --severity",
+            ),
+            (
+                &["rules", "set", "X", "--mode", "enforce"][..],
+                "unknown mode `enforce`; known: off, audit, protect",
+            ),
+            (
+                &["rules", "set", "X", "--severity", "huge"][..],
+                "unknown severity `huge`; known: info, low, medium, high, critical",
+            ),
+            (&["rules", "reset"][..], "`rules reset` needs a rule id"),
+            (&["mode"][..], "`mode` needs a mode: off, audit or protect"),
+            (
+                &["mode", "on"][..],
+                "unknown mode `on`; known: off, audit, protect",
+            ),
+            (&["mode", "off", "--config"][..], "--config needs a path"),
             (
                 &["actions", "list", "--before"][..],
                 "--before needs a number",
@@ -806,7 +1395,10 @@ mod tests {
                 &["allowlist", "list", "--before", "1", "--before", "2"][..],
                 "--before given twice",
             ),
-            (&["rules"][..], "`rules` needs a subcommand: list"),
+            (
+                &["rules"][..],
+                "`rules` needs a subcommand: list, set, reset",
+            ),
             (
                 &["rules", "list", "--offset"][..],
                 "--offset needs a number",
@@ -854,6 +1446,106 @@ mod tests {
         }
         let err = parse_str(&["events", "tail", "--kind", "usb.attach"]).unwrap_err();
         assert!(err.starts_with("unknown event kind `usb.attach`"), "{err}");
+    }
+
+    #[test]
+    fn changes_parse_with_lineages_and_expiries() {
+        let now = WallTime::from_unix_nanos(1_000_000_000);
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let lineage = parse_allowlist_add(
+            &mut args(&[
+                "--scope",
+                "lineage",
+                "--value",
+                "/usr/bin/a",
+                "--value",
+                "/usr/bin/b",
+                "--rule",
+                "LOCAL-X",
+                "--expires",
+                "2h",
+                "--reason",
+                "ticket 7",
+                "--json",
+            ])
+            .into_iter(),
+            now,
+        )
+        .unwrap();
+        let Command::AllowlistAdd { params, json } = lineage else {
+            panic!("{lineage:?}");
+        };
+        assert!(json);
+        assert_eq!(params.value.as_bytes(), b"/usr/bin/a\0/usr/bin/b");
+        assert_eq!(params.rule.unwrap().as_str(), Some("LOCAL-X"));
+        assert_eq!(
+            params.expires,
+            Some(WallTime::from_unix_nanos(1_000_000_000 + 7_200_000_000_000))
+        );
+        for (text, secs) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2000-02-29T12:34:56Z", 951_827_696),
+            ("2027-01-31T00:00:00Z", 1_801_353_600),
+        ] {
+            let at = rfc3339_utc(text).unwrap();
+            assert_eq!(at.as_unix_nanos(), secs * 1_000_000_000, "{text}");
+            assert_eq!(&at.to_string()[..19], &text[..19]);
+        }
+        for bad in [
+            "2027-02-29T00:00:00Z",
+            "2027-01-31 00:00:00Z",
+            "2027-01-31T24:00:00Z",
+            "0s",
+            "-5m",
+        ] {
+            assert!(expiry(bad, now).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_str(&["allowlist", "remove", "18446744073709551615", "--json"])
+                .unwrap()
+                .command,
+            Command::AllowlistRemove {
+                id: u64::MAX,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_str(&[
+                "rules",
+                "set",
+                "LOCAL-X",
+                "--mode",
+                "off",
+                "--severity",
+                "high"
+            ])
+            .unwrap()
+            .command,
+            Command::RulesSet {
+                params: RulesSetParams {
+                    rule: NameText::from("LOCAL-X"),
+                    mode: Some(Mode::Off),
+                    severity: Some(Severity::High),
+                },
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&["rules", "reset", "LOCAL-X"]).unwrap().command,
+            Command::RulesReset {
+                rule: NameText::from("LOCAL-X"),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_str(&["mode", "protect", "--config", "/root/a.toml"])
+                .unwrap()
+                .command,
+            Command::Mode {
+                mode: Mode::Protect,
+                config: Some(PathBuf::from("/root/a.toml"))
+            }
+        );
     }
 
     #[test]

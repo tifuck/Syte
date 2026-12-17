@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn gtk_widget_destroy(widget: Ptr);
     fn gtk_main();
     fn gtk_main_quit();
+    fn gtk_settings_get_default() -> Ptr;
 }
 
 #[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
@@ -34,6 +35,7 @@ unsafe extern "C" {
     fn g_object_ref_sink(object: Ptr) -> Ptr;
     fn g_object_ref(object: Ptr) -> Ptr;
     fn g_object_unref(object: Ptr);
+    fn g_object_set(object: Ptr, first: Text, ...);
     fn g_signal_connect_data(
         instance: Ptr,
         signal: Text,
@@ -204,6 +206,31 @@ extern "C" fn message(_: Ptr, result: Ptr, _: Ptr) {
     if !COMMITTED.get() || result.is_null() || matches!(FLIGHT.get(), Flight::Cancelling) {
         return;
     }
+    // SAFETY: the signal lends the result for this callback.
+    unsafe {
+        script_string(result, |input| {
+            BRIDGE.with_borrow(|slot| {
+                if let Some(bridge) = slot {
+                    bridge.submit(input);
+                }
+            });
+        });
+    }
+}
+
+extern "C" fn ack_message(_: Ptr, result: Ptr, _: Ptr) {
+    if !COMMITTED.get() || result.is_null() {
+        return;
+    }
+    // SAFETY: the signal lends the result for this callback.
+    unsafe { script_string(result, crate::ack::submit) };
+}
+
+/// Hands `submit` the bytes of a bounded primitive string message.
+///
+/// # Safety
+/// `result` is the WebKitJavascriptResult lent by script-message-received.
+unsafe fn script_string(result: Ptr, submit: impl FnOnce(&[u8])) {
     // SAFETY: the non-reply 4.1 signal lends a WebKitJavascriptResult, not
     // a JSCValue directly. Keep GBytes alive until submit copies its bytes;
     // length is explicit so embedded NUL never truncates a request.
@@ -231,12 +258,7 @@ extern "C" fn message(_: Ptr, result: Ptr, _: Ptr) {
         let mut len = 0;
         let data = g_bytes_get_data(bytes, &mut len);
         if !data.is_null() && (1..=MAX_REQUEST).contains(&len) {
-            let input = std::slice::from_raw_parts(data, len);
-            BRIDGE.with_borrow(|slot| {
-                if let Some(bridge) = slot {
-                    bridge.submit(input);
-                }
-            });
+            submit(std::slice::from_raw_parts(data, len));
         }
         g_bytes_unref(bytes);
     }
@@ -294,6 +316,7 @@ fn ready(now: Instant) -> bool {
 }
 
 extern "C" fn deliver(view: Ptr) -> c_int {
+    crate::ack::tick();
     if !ready(Instant::now()) {
         return 1;
     }
@@ -354,6 +377,7 @@ extern "C" fn deliver(view: Ptr) -> c_int {
 extern "C" fn destroy(_: Ptr, _: Ptr) {
     if BRIDGE.take().is_some() {
         COMMITTED.set(false);
+        crate::ack::detach();
         cancel_delivery();
         // SAFETY: only the top-level window with an active bridge owns gtk_main.
         unsafe { gtk_main_quit() };
@@ -369,7 +393,7 @@ macro_rules! connect {
     }};
 }
 
-pub fn run(bridge: Bridge) -> Result<(), &'static str> {
+pub fn run(bridge: Bridge, reader: Bridge) -> Result<(), &'static str> {
     let html = CStr::from_bytes_with_nul(include_bytes!(concat!(env!("OUT_DIR"), "/index.html")))
         .map_err(|_| "Invalid embedded document")?;
     // SAFETY: called once from main. GTK gets no command line. The new
@@ -379,6 +403,16 @@ pub fn run(bridge: Bridge) -> Result<(), &'static str> {
         g_set_prgname(c"antimalware".as_ptr());
         if gtk_init_check(null_mut(), null_mut()) == 0 {
             return Err("Cannot open the graphical session");
+        }
+        // Dark window chrome to match the console; GTK copies the value.
+        let settings = gtk_settings_get_default();
+        if !settings.is_null() {
+            g_object_set(
+                settings,
+                c"gtk-application-prefer-dark-theme".as_ptr(),
+                1 as c_int,
+                null::<c_char>(),
+            );
         }
         let context = webkit_web_context_new_ephemeral();
         if context.is_null() {
@@ -397,13 +431,13 @@ pub fn run(bridge: Bridge) -> Result<(), &'static str> {
             return Err("Cannot create WebKit view");
         }
         g_object_ref_sink(view);
-        let result = show(view, html, bridge);
+        let result = show(view, html, bridge, reader);
         g_object_unref(view);
         result
     }
 }
 
-unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge) -> Result<(), &'static str> {
+unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge, reader: Bridge) -> Result<(), &'static str> {
     // SAFETY: run holds the view through timer removal. Borrow settings and
     // retain the manager explicitly through widget disposal. Every signal
     // uses a static callback with no Rust userdata; no unwinding C ABI.
@@ -424,14 +458,17 @@ unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge) -> Result<(), &'static st
             return Err("Cannot create the desktop window");
         }
         let name = c"agent".as_ptr();
+        let ack = c"ack".as_ptr();
         if !connect!(view, c"decide-policy", policy)
             || !connect!(view, c"load-changed", loaded)
             || !connect!(view, c"context-menu", menu)
             || !connect!(view, c"permission-request", permission)
             || !connect!(view, c"run-file-chooser", chooser)
             || !connect!(manager, c"script-message-received::agent", message)
+            || !connect!(manager, c"script-message-received::ack", ack_message)
             || !connect!(window, c"destroy", destroy)
             || webkit_user_content_manager_register_script_message_handler(manager, name) == 0
+            || webkit_user_content_manager_register_script_message_handler(manager, ack) == 0
         {
             gtk_widget_destroy(window);
             return Err("Cannot secure the desktop message channel");
@@ -442,6 +479,7 @@ unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge) -> Result<(), &'static st
         gtk_window_set_default_size(window, 1280, 800);
         gtk_container_add(window, view);
         BRIDGE.set(Some(bridge));
+        crate::ack::attach(window, view, reader);
         let timer = g_timeout_add(25, deliver, view);
         webkit_web_view_load_html(view, html.as_ptr(), null());
         gtk_widget_show_all(window);
@@ -449,8 +487,10 @@ unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge) -> Result<(), &'static st
         gtk_main();
         g_source_remove(timer);
         BRIDGE.take();
+        crate::ack::detach();
         cancel_delivery();
         webkit_user_content_manager_unregister_script_message_handler(manager, name);
+        webkit_user_content_manager_unregister_script_message_handler(manager, ack);
         g_object_unref(manager);
     }
     Ok(())

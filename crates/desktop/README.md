@@ -41,9 +41,27 @@ an empty environment and the system default socket:
 - `status`, `{}`: one status document.
 - `processes`, `{}`: one observed process document, including `seeding`,
   `incomplete` and `truncated`. An older CLI can report unsupported.
+- `rules.list`, `{offset}`: `rules list --offset <u32> --json`. One page in
+  load order with at most 64 public rule records (8192 total). The requested
+  index, row count and next index must agree. Past the end returns no rows.
+- `config.show`, `{}`: `config show --json`. One public running configuration,
+  not a file read. No path, key, mode change or reload request is accepted.
 - `alerts.list`, `{since?, limit?, unacked?}`: zero or more alert envelopes.
   `since` is an opaque returned cursor (pass it unchanged); `limit` is
   an integer from 1 to 1000; `unacked` is boolean. Omit unused fields.
+- `actions.list`, `{before?}`: `actions list --json`. One page of up
+  to 32 public action records (metadata only; `actor` is a kind, never an
+  identity). `before` is a positive signed 64-bit canonical decimal sequence,
+  exclusive; `next_before` is the last returned sequence or `null`. The store
+  reads one lookahead row, so a non-null continuation is present only when an
+  older row exists.
+- `allowlist.list`, `{before?}`: `allowlist list --json`. One page of up
+  to 8 stored entries, same cursor rules with entry ids. Stored entries are
+  not the effective engine allowlist; read-only access redacts names/notes.
+- `observations`, `{}`: `observations --json`. One sample of at most 128
+  processes and 1024 socket holders with both gap groups, `eligible`,
+  `offered`, `stale` and `age_ns`. A cut list, a missing counter or more
+  offered than eligible is refused; `unavailable` is an error, never empty.
 - `alerts.show`, `{id}`: a canonical `boot-uuid/decimal-event-id` string
   (lowercase hyphenated UUID, unsigned decimal without padding); the alert
   envelope followed by up to 32 cited event envelopes.
@@ -59,7 +77,16 @@ The worker uses `antimalware-common` for cursor validation, status and control
 line decoding, lifetime keys and bounded image fields. The CLI projects process
 truncation into a separate boolean and always emits the three status lists.
 An alert detail must match the requested key. Cited events may be absent;
-new event kinds still need a valid envelope. Additive fields survive validation.
+new event kinds still need a valid envelope. Additive fields survive validation
+except in the two public rule and configuration projections. These must round
+trip through bounded types without adding, dropping or truncating fields.
+Generations and pack versions are canonical unsigned decimal strings. This
+agent reports no automatic enforcement; a `protect` policy runs as `audit`.
+An older CLI may not provide these reads; do not infer settings from counters.
+except in the two public record projections (action history and allowlist),
+which must match bounded types with no added, missing or truncated field. Store
+keys and cursors are exact decimal strings; wall times and event ids keep the
+full unsigned range.
 
 Only primitive strings enter the channel. Check their immutable length before
 UTF-8 conversion, then reject embedded NULs and requests over 1024 bytes.
@@ -73,3 +100,36 @@ Malformed messages, full queues and failed or expired deliveries can yield no
 callback. Expire pending ids in the UI and ignore late replies. Closing drops
 the channels, cancels delivery and signals the worker to kill and reap any
 outstanding child. Access denial never elevates.
+
+## Acknowledgement channel
+
+The only change the window can ask for is one alert acknowledgement, under
+[DESKTOP-ACK](../../docs/architecture/DESKTOP-ACK.md) (P10.1.7). The page posts
+to a second handler, `window.webkit.messageHandlers.ack`, one of:
+
+- `{"op":"probe"}`: is `org.antimalware.AlertAck1` owned by UID 0 on the
+  system bus? Answered as generation `"0"` with `available`, `missing` or
+  `busy`.
+- `{"op":"start","gen":n,"id":"<alert key>","cursor":"<shown line cursor>"}`.
+- `{"op":"cancel","gen":n}`: ignored once `Commit` was handed to the bus.
+
+`src/ack.rs` serves one action at a time, no queue, never a retry. A private
+second reader runs `status`, `alerts show`, `status` serially within 10 s and
+freezes the key, the alert line's own cursor (it must equal the shown one) and
+the serving agent's boot ID (equal before and after), for an open or reopened
+alert only. A native GTK dialog shows the full ID, state, match count and the
+effect, with Cancel focused and default; Escape and closing cancel; only
+**Acknowledge and authenticate** proceeds. Then a fresh private connection to
+`unix:path=/run/dbus/system_bus_socket` (never the environment) pins the
+helper's unique owner and checks its UID is 0, all with `NO_AUTO_START`, and
+calls `Prepare` then `Commit` on that unique name within 75 s. Cancelling
+before `Commit` closes the connection. The page gets `window.ackReply(gen,
+state)` with two strings: progress `checking`, `confirming`, `authorizing`,
+`committing`, then one outcome `acknowledged`, `cancelled`, `denied`,
+`unavailable`, `refused`, `stale`, `rejected` or `unknown`. A bus error before
+`Commit` is `unavailable`; after it, or an unknown byte, is `unknown`. No token
+or helper data reaches the page. The helper itself is not installed or
+activated by this crate.
+
+The window asks GTK for its dark theme variant and names its icon
+`antimalware`, matching the installed SVG.
