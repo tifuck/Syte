@@ -390,7 +390,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [x] P10.2.1 App shell: sidebar, top bar, command search, host status, mode control, Monochrome theme tokens and Watcher logo assets from `docs/design/`. Build the independently testable shell before connecting data providers. → [task](tasks/P10.2.1.md) (done 2026-12-16)
 - [x] P10.2.2 Overview screen: status strip, process map, needs-review list, activity chart, sensors. → [task](tasks/P10.2.2.md) (done 2026-12-17)
 - [x] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. → [task](tasks/P10.2.3.md) (done 2026-12-17)
-- [~] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. Needs: P10.2.1. → [task](tasks/P10.2.4.md)
+- [x] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. → [task](tasks/P10.2.4.md) (done 2026-12-17)
 - [~] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1. → [task](tasks/P10.2.5.md)
 - [~] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1. → [task](tasks/P10.2.6.md)
 - [~] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1. → [task](tasks/P10.2.7.md)
