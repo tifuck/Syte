@@ -475,6 +475,15 @@ boundary; its crate docs have the details.
   missing coverage on its own, whichever group it falls in. Without a
   sample the answer is `unavailable`, never an empty sample. See the
   [CLI contract](../../crates/ctl/README.md#process-observations).
+- `incidents.list` and `incidents.show` (read role, P5.1.6) each
+  return one line through the same store queue: `incidents`, a page of
+  at most 100 incidents changed after an optional `since` cursor (the
+  cursor of `alerts.list`: both share one change counter), oldest change
+  first, with `cursor` to continue from and `more` when the page is
+  full; `incident`, one incident by id (the key of the alert that opened
+  it) with the keys of its alerts, at most 64, or `not_found`. Rows carry
+  state, severity, times, root and session process keys and the alert
+  count; no new status counters.
 - `allowlist.list` and `actions.list` (read role) each return one line,
   `allowlist` or `actions`, via the same serialized store queue as alerts.
   Each request optionally takes `before`, a decimal string. The store

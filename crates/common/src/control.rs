@@ -272,6 +272,15 @@ requests! {
     /// after the request (acknowledged, by whom and when; no cited events,
     /// empty history), then `end`; `not_found` if no such alert is stored.
     AlertsAck(AlertsAckParams) => "alerts.ack", Change, Finite;
+    /// `incidents.list`: stored incidents changed after a cursor, oldest
+    /// change first, one `incidents` page of at most
+    /// [`INCIDENTS_PAGE_SIZE`] (P5.1.6). The cursor is the one of
+    /// `alerts.list`: incident and alert changes share one counter.
+    IncidentsList(IncidentsListParams) => "incidents.list", Read, One;
+    /// `incidents.show`: one stored incident by id with the keys of its
+    /// alerts (at most [`INCIDENT_ALERTS_MAX`]). Answer: one `incident`
+    /// line; `not_found` if no such incident is stored.
+    IncidentsShow(IncidentsShowParams) => "incidents.show", Read, One;
 }
 
 impl Request {
@@ -576,6 +585,99 @@ pub struct ActionsPage {
     pub next_before: Option<u64>,
     /// Action history in store order, not wall time.
     pub actions: List<ActionRow, ACTIONS_PAGE_SIZE>,
+}
+
+/// Most incidents in one `incidents` page: the store's page size.
+pub const INCIDENTS_PAGE_SIZE: usize = 100;
+
+/// Most alert keys in one `incident` answer: the engine's alerts per
+/// incident (INCIDENTS.md section 5).
+pub const INCIDENT_ALERTS_MAX: usize = 64;
+
+/// Parameters of `incidents.list`, both optional: without `since` the
+/// list starts at the oldest stored incident; `limit` above
+/// [`INCIDENTS_PAGE_SIZE`] is lowered to it. Unknown fields are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentsListParams {
+    /// List the incidents changed after this cursor (from `incidents` or
+    /// `alerts.list`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Cursor>,
+    /// The most incidents to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<PageSize>,
+}
+
+/// Parameters of `incidents.show`.
+///
+/// Wire form: `{"incident":{"boot_id":"<uuid>","event_id":"<decimal>"}}`,
+/// the key of the alert that opened it; unknown fields are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentsShowParams {
+    /// The incident's id.
+    pub incident: EventKey,
+}
+
+/// When and why an incident closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentClosed {
+    /// Wall clock.
+    pub at: WallTime,
+    /// `idle`, `span`, `full`, `overflow` or `restart` (INCIDENTS.md
+    /// section 3); other names may follow.
+    pub reason: Ident,
+}
+
+/// One stored incident's state, without its alert keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentRow {
+    /// The key of the alert that opened it.
+    pub id: EventKey,
+    /// Its latest change position, as `alerts.list` cursors are.
+    pub cursor: Cursor,
+    /// Never below its highest alert's.
+    pub severity: Severity,
+    /// The earliest first seen of its alerts.
+    pub first_seen: WallTime,
+    /// The latest last seen of its alerts.
+    pub last_seen: WallTime,
+    /// The process of the alert that opened it.
+    pub root: Option<ProcessKey>,
+    /// The login session leader of that process.
+    pub session: Option<ProcessKey>,
+    /// `null` while open.
+    pub closed: Option<IncidentClosed>,
+    /// Stored alerts linked to it.
+    #[serde(with = "wire::decimal_u64")]
+    pub alert_count: u64,
+}
+
+/// One `incidents` line, oldest change first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentsPage {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// Where the next page starts: the last incident's cursor, else the
+    /// `since` asked for; `null` for an empty first page.
+    pub cursor: Option<Cursor>,
+    /// The page is full: more incidents may follow after `cursor`.
+    pub more: bool,
+    /// The incidents.
+    pub incidents: List<IncidentRow, INCIDENTS_PAGE_SIZE>,
+}
+
+/// One `incident` line: an incident and its alerts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentDetail {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// The incident.
+    pub incident: IncidentRow,
+    /// Keys of its stored alerts in store order; cut (and flagged) only
+    /// for a store holding more than the engine links.
+    pub alerts: List<EventKey, INCIDENT_ALERTS_MAX>,
 }
 
 /// Parameters of `observations`: none. Unknown fields are rejected.
@@ -1096,6 +1198,10 @@ pub enum Response {
     Actions(ActionsPage),
     /// Wire type `observations`: the answer to `observations`.
     Observations(Box<ObservationSample>),
+    /// Wire type `incidents`: one page of `incidents.list`.
+    Incidents(IncidentsPage),
+    /// Wire type `incident`: the answer to `incidents.show`.
+    Incident(Box<IncidentDetail>),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -1124,6 +1230,8 @@ impl Response {
             Self::Allowlist(_) => "allowlist",
             Self::Actions(_) => "actions",
             Self::Observations(_) => "observations",
+            Self::Incidents(_) => "incidents",
+            Self::Incident(_) => "incident",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -1149,6 +1257,8 @@ impl Serialize for ResponseBody<'_> {
             Response::Allowlist(body) => body.serialize(s),
             Response::Actions(body) => body.serialize(s),
             Response::Observations(body) => body.serialize(s),
+            Response::Incidents(body) => body.serialize(s),
+            Response::Incident(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -1201,6 +1311,8 @@ impl ResponseLine {
             "allowlist" => Response::Allowlist(read_body(text).map_err(invalid)?),
             "actions" => Response::Actions(read_body(text).map_err(invalid)?),
             "observations" => Response::Observations(read_body(text).map_err(invalid)?),
+            "incidents" => Response::Incidents(read_body(text).map_err(invalid)?),
+            "incident" => Response::Incident(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -1980,6 +2092,31 @@ mod tests {
                     r#"{{"v":1,"id":"10","type":"alerts.ack","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}},"if_cursor":"c12","if_agent_boot_id":"{OTHER_BOOT}"}}}}"#
                 ),
             ),
+            (
+                line(
+                    16,
+                    Request::IncidentsList(IncidentsListParams {
+                        since: Some(cursor("c7")),
+                        limit: PageSize::new(5),
+                    }),
+                ),
+                r#"{"v":1,"id":"16","type":"incidents.list","body":{"since":"c7","limit":5}}"#
+                    .to_owned(),
+            ),
+            (
+                line(
+                    17,
+                    Request::IncidentsShow(IncidentsShowParams {
+                        incident: EventKey {
+                            boot_id: BOOT.parse().unwrap(),
+                            event_id: EventId::new(9),
+                        },
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"17","type":"incidents.show","body":{{"incident":{{"boot_id":"{BOOT}","event_id":"9"}}}}}}"#
+                ),
+            ),
         ]
     }
 
@@ -2034,7 +2171,9 @@ mod tests {
                 | RequestType::ConfigShow
                 | RequestType::AllowlistList
                 | RequestType::ActionsList
-                | RequestType::Observations => (Role::Read, Reply::One),
+                | RequestType::Observations
+                | RequestType::IncidentsList
+                | RequestType::IncidentsShow => (Role::Read, Reply::One),
                 RequestType::EventsTail | RequestType::AlertsTail => {
                     (Role::Read, Reply::Subscription)
                 }
@@ -2082,6 +2221,14 @@ mod tests {
             ("rules.list", r#"{"limit":1}"#),
             ("config.show", r#"{"file":"other"}"#),
             ("config.show", r#"{"key":"agent.state_dir"}"#),
+            ("incidents.list", r#"{"limit":0}"#),
+            ("incidents.list", r#"{"since":"c 1"}"#),
+            ("incidents.list", r#"{"acknowledged":false}"#),
+            ("incidents.show", r#"{}"#),
+            (
+                "incidents.show",
+                r#"{"incident":{"boot_id":"x","event_id":"1"}}"#,
+            ),
         ] {
             let json = format!(r#"{{"v":1,"id":"1","type":"{ty}","body":{body}}}"#);
             assert_eq!(request_error(&json).code(), ErrorCode::InvalidRequest);
@@ -2139,6 +2286,58 @@ mod tests {
             assert!(encoded.len() <= LINE_MAX_BYTES);
             assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
         }
+    }
+
+    #[test]
+    fn largest_incident_answers_fit_one_line_and_round_trip() {
+        let boot_id = BOOT.parse().unwrap();
+        let key = EventKey {
+            boot_id,
+            event_id: EventId::new(u64::MAX),
+        };
+        let process = Some(ProcessKey::new(u32::MAX, u64::MAX));
+        let at = WallTime::from_unix_nanos(u64::MAX);
+        let row = IncidentRow {
+            id: key,
+            cursor: cursor(&format!("c{}", u64::MAX)),
+            severity: Severity::Critical,
+            first_seen: at,
+            last_seen: at,
+            root: process,
+            session: process,
+            closed: Some(IncidentClosed {
+                at,
+                reason: ident(&"x".repeat(64)),
+            }),
+            alert_count: u64::MAX,
+        };
+        for response in [
+            Response::Incidents(IncidentsPage {
+                boot_id,
+                cursor: Some(row.cursor.clone()),
+                more: true,
+                incidents: List::from_items(std::iter::repeat_n(row.clone(), INCIDENTS_PAGE_SIZE)),
+            }),
+            Response::Incident(Box::new(IncidentDetail {
+                boot_id,
+                incident: row.clone(),
+                alerts: List::from_items(std::iter::repeat_n(key, INCIDENT_ALERTS_MAX + 1)),
+            })),
+        ] {
+            let line = ResponseLine {
+                id: Some(id(u64::MAX)),
+                response,
+            };
+            let encoded = line.encode().unwrap();
+            assert!(encoded.len() <= LINE_MAX_BYTES);
+            assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        }
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["alert_count"], serde_json::json!(u64::MAX.to_string()));
+        assert_eq!(
+            json["id"]["event_id"],
+            serde_json::json!(u64::MAX.to_string())
+        );
     }
 
     #[test]
