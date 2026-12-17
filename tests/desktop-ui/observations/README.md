@@ -3,8 +3,11 @@
 Use the [shared fixture](../README.md) with the following test-only extension
 included in its script hash. Assemble from the worktree root. Open the local
 file without a server. The **Fixture** label must stay visible. Only `obs-`
-cases replace `Desktop.observations()`; this exercises the presentation
-contract, not the native bridge, its validation or the live agent.
+cases answer the `observations` channel request with `ctl observations
+--json` bodies ([contract](../../../crates/ctl/README.md#process-observations)):
+sockets carry one `connection` with combined `local` and optional `remote`
+addresses. This exercises `Agent.observations` validation and both screens,
+not the native bridge or a live agent.
 
 ```sh
 out=$(mktemp -d)
@@ -14,7 +17,8 @@ out=$(mktemp -d)
 Append `?case=obs-full`, open Network or Files and wait for the results.
 Run `window.checkObservations()` once on each fresh view via browser automation.
 It throws on failure and changes filters. Repeat on both routes for `obs-key`,
-`obs-expire`, `obs-stale`, `obs-boot`, `obs-socket-gap` and `obs-file-gap`;
+`obs-expire`, `obs-stale`, `obs-boot`, `obs-socket-gap`, `obs-file-gap`,
+`obs-partial`, `obs-aggregate`, `obs-empty`, `obs-gap-empty` and `obs-long`;
 run `obs-reused` on Network. Reload for manual captures.
 
 ## Process selection contract
@@ -34,7 +38,7 @@ repeat with the actual Processes receiver and a reboot between reads.
 - `obs-expire`: advance the fixture clock one minute before activating View
   process. Expect a stale warning, detail focus and Refresh, not navigation.
 - `obs-socket-gap` and `obs-file-gap`: only the affected list is partial and
-  empty. The other retains 16 records and shows unrelated limits
+  empty. The other retains 42 records and shows unrelated limits
   separately. Process or optional-field counters are shared: they
   cannot distinguish a lost process from a missing field.
 
@@ -51,19 +55,21 @@ using the [desktop design](../../../docs/design/DESKTOP-APP.md).
   sort survive Refresh. Tab to the selected row; arrows, Home and End switch
   rows. Enter or Space focuses details. Escape and Back to list return focus.
   View process should select the exact boot, PID and start on the Processes route.
-- Network: expect 16 records, 8 TCP, 8 UDP, 4 TCP listeners and 7 peers. Two
-  holders share `192.0.2.5:8080`. Check UDP with and without peer, IPv6 peer
-  port zero on PID 508 and non-listening TCP without a peer on PID 515.
-- Files: 16 process records, eight distinct file IDs. Group writable and
-  Other writable each match two; Set-ID matches six. Compare octal and
+- Network: expect 42 records, 21 TCP, 21 UDP, 11 TCP listeners and 12 with
+  a peer. Two holders share `192.0.2.5:8080` with one inode. Check UDP with
+  and without peer (listening only without), IPv6 peer port zero on PID 508
+  and non-listening TCP without a peer on PID 503.
+- Files: 42 process records, eight distinct file IDs. Group writable matches
+  six, Other writable five, Set-ID fifteen. Compare octal and
   symbolic modes. Check PID 501's signed timestamp and largest-first order
   with adjacent decimal byte counts above JavaScript safe integer precision.
 - `obs-reused`: PID 501 start differs by one nanosecond above 2^53. No
   executable, service or resource join on Network; the process link must not
   select PID 501 with another start. `obs-boot`: no rows or cross-boot links.
-- `obs-partial`: expand both groups of gap counters. Expect 15 file records,
-  16 sockets. `obs-truncated`: both lists cut, five files and six sockets,
-  one holder without process details. `obs-stale`: old data flagged, no
+- `obs-partial`: expand both groups of gap counters. Expect 41 file records,
+  42 sockets. `obs-aggregate`: 42 offered of 512 eligible, partial on both
+  routes. `obs-truncated`: cut lists, which ctl refuses; expect Invalid
+  response, never a shorter list. `obs-stale`: old data flagged, no
   process link. `obs-long`: search PID 501 and 502; verify literal text,
   Unicode, truncation, hex, long IDs and out-of-range modification time.
 - `obs-empty` vs `obs-gap-empty`: successful empty sample vs missing coverage

@@ -266,14 +266,10 @@ window.Agent = (() => {
   const processKey = k => record(k) && Number.isSafeInteger(k.pid) && k.pid >= 0 && k.pid <= 4294967295 &&
     canonical(k.start_ns, 20);
 
+  // The agent never cuts these lists and ctl refuses a cut one: anything else is invalid.
   function observationList(value, max) {
-    let list;
-    if (Array.isArray(value)) list = { items: value, truncated: false };
-    else if (record(value) && value.truncated === true && Object.keys(value).length === 2 && Array.isArray(value.items)) {
-      list = { items: value.items, truncated: true };
-    } else check(false);
-    check(list.items.length <= max);
-    return list;
+    check(Array.isArray(value) && value.length <= max);
+    return value;
   }
 
   function observationGaps(value) {
@@ -293,7 +289,7 @@ window.Agent = (() => {
     observationGaps(s.socket_gaps);
     const processes = observationList(s.processes, 128);
     const sockets = observationList(s.sockets, 1024);
-    for (const p of processes.items) {
+    for (const p of processes) {
       check(record(p) && Object.keys(p).length === 6 && processKey(p.key) &&
         typeof p.state === 'string' && p.state.length === 1 &&
         canonical(p.cpu_ticks, 20) && canonical(p.rss_bytes, 20) &&
@@ -305,7 +301,7 @@ window.Agent = (() => {
         typeof f.mtime_secs === 'string' && /^-?(0|[1-9]\d{0,18})$/.test(f.mtime_secs) &&
         BigInt(f.mtime_secs) >= -9223372036854775808n && BigInt(f.mtime_secs) <= 9223372036854775807n));
     }
-    for (const so of sockets.items) {
+    for (const so of sockets) {
       const c = so?.connection;
       check(record(so) && Object.keys(so).length === 4 && processKey(so.owner) && canonical(so.inode, 20) &&
         typeof so.listening === 'boolean' && record(c) &&
@@ -316,9 +312,7 @@ window.Agent = (() => {
     return {
       boot_id: s.boot_id, observed_ns: s.observed_ns, age_ns: s.age_ns, stale: s.stale,
       incomplete: s.incomplete, eligible: s.eligible, offered: s.offered,
-      processes: processes.items, sockets: sockets.items,
-      process_truncated: processes.truncated, socket_truncated: sockets.truncated,
-      gaps: s.gaps, socket_gaps: s.socket_gaps
+      processes, sockets, gaps: s.gaps, socket_gaps: s.socket_gaps
     };
   }
 

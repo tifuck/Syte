@@ -1,7 +1,7 @@
 // Network and Files are two projections of the same bounded local sample.
 const observationScreen = (() => {
   'use strict';
-  const { el, button, icon, items, text, announce } = Desktop;
+  const { el, button, icon, text, announce } = Desktop;
   const causes = {
     missing: 'Missing', denied: 'Access denied', failed: 'Read failed', stale: 'Changed or ambiguous',
     limited: 'Limit reached', malformed: 'Malformed', unmatched: 'Unmatched', other_namespace: 'Other namespace'
@@ -11,13 +11,7 @@ const observationScreen = (() => {
     if (!ok) throw Object.assign(new Error('The agent returned an invalid observation sample.'), { title: 'Invalid response' });
   }
 
-  function list(value, limit) {
-    check(Array.isArray(value) || (Array.isArray(value?.items) && value.truncated === true));
-    check(items(value).length <= limit);
-    return items(value);
-  }
-
-  const decimal = value => typeof value === 'string' && /^\d{1,20}$/.test(value);
+  const decimal = value => typeof value === 'string' && /^\d{1,20}$/.test(value) && BigInt(value) <= 18446744073709551615n;
 
   function key(k) {
     check(Number.isSafeInteger(k?.pid) && k.pid >= 0 && k.pid <= 4294967295 && decimal(k.start_ns));
@@ -27,8 +21,8 @@ const observationScreen = (() => {
   function gaps(counters) {
     const labels = [];
     for (const [name, label] of Object.entries(causes)) {
-      const count = counters?.[name];
-      check(Number.isSafeInteger(count) && count >= 0);
+      const count = counters[name];
+      check(Number.isSafeInteger(count) && count >= 0 && count <= 4294967295);
       if (count) labels.push(`${label}: ${count}`);
     }
     return labels.join(' · ');
@@ -40,33 +34,28 @@ const observationScreen = (() => {
     const network = [];
     const files = [];
     if (socketGaps) network.push(`Socket gaps — ${socketGaps}`);
-    if (sample.socket_truncated) network.push('Socket list truncated');
     if (rows.some(row => !row.process)) network.push('Some holders lack process details');
     const missing = processes.filter(p => !p.executable).length;
     if (missing) files.push(`Without executable metadata: ${missing}`);
-    if (processes.some(p => p.executable && (p.executable.path?.truncated || p.executable.id?.truncated))) files.push('File text truncated');
+    if (processes.some(p => p.executable?.path?.truncated)) files.push('File text truncated');
     // Process counters cover lost processes as well as optional fields; they can affect both routes.
     const [here, other, label] = screen.route === 'network' ? [network, files, 'socket'] : [files, network, 'executable'];
     const fewer = sample.offered < sample.eligible;
-    const aggregate = fewer || sample.process_truncated || sample.socket_truncated ||
-      sample.processes.length < sample.offered;
-    const partial = processGaps || socketGaps || sample.process_truncated || sample.socket_truncated ||
-      sample.processes.length < sample.offered || here.length || (fewer && screen.route === 'network') ||
-      (sample.incomplete && !other.length);
-    const state = [stale && 'Stale sample',
-      partial && `Partial ${label} coverage`].filter(Boolean).join(' · ');
+    const unread = processes.length < sample.offered;
+    // Socket rows depend on offered process details; fewer or unread keys can omit holders on Network.
+    const partial = here.length || processGaps || unread || fewer ||
+      (screen.route === 'network' && socketGaps) || (sample.incomplete && !other.length);
+    const state = [stale && 'Stale sample', partial && `Partial ${label} coverage`].filter(Boolean).join(' · ');
     const info = el('details', 'obs-coverage');
     const heading = el('summary', state ? 'obs-warning' : '');
-    heading.append(icon('right', 14), state || (other.length || fewer ? 'Other sample limitations' : 'Sample details'),
+    heading.append(icon('right', 14), state || (other.length ? 'Other sample limitations' : 'Sample details'),
       el('span', 'muted', `${sample.offered} offered of ${sample.eligible} eligible`));
     info.append(heading, el('p', '', screen.scope),
       el('p', 'mono', `Observed (ns): ${sample.observed_ns} · age (ns): ${sample.age_ns}`),
       el('p', '', `Offered ${sample.offered} of ${sample.eligible} eligible process keys · ${processes.length} with details · ${sample.sockets.length} socket holders`));
     if (sample.incomplete) info.append(el('p', '', 'The agent marked the overall sample incomplete.'));
     if (fewer) info.append(el('p', '', 'Fewer process keys were offered than were eligible; others are not in this window.'));
-    if (sample.process_truncated) info.append(el('p', '', 'Process list truncated by the agent.'));
-    if (sample.socket_truncated) info.append(el('p', '', 'Socket list truncated by the agent.'));
-    if (sample.processes.length < sample.offered) info.append(el('p', '', `${sample.offered - sample.processes.length} offered process keys could not be read.`));
+    if (unread) info.append(el('p', '', `${sample.offered - processes.length} offered process keys could not be read.`));
     if (processGaps) info.append(el('p', '', `Process or field gaps — ${processGaps}`));
     if (socketGaps) info.append(el('p', '', `Socket gaps — ${socketGaps}`));
     if (here.length) info.append(el('p', '', here.join(' · ')));
@@ -245,8 +234,14 @@ const observationScreen = (() => {
       }
       const sample = await Desktop.observations();
       if (ctx.signal.aborted) return;
-      check(typeof sample?.boot_id === 'string' && decimal(sample.observed_ns) &&
-        typeof sample.stale === 'boolean' && typeof sample.incomplete === 'boolean');
+      check(typeof sample?.boot_id === 'string' && decimal(sample.observed_ns) && decimal(sample.age_ns) &&
+        typeof sample.stale === 'boolean' && typeof sample.incomplete === 'boolean' &&
+        Number.isSafeInteger(sample.eligible) && sample.eligible >= 0 && sample.eligible <= 4294967295 &&
+        Number.isSafeInteger(sample.offered) && sample.offered >= 0 && sample.offered <= sample.eligible);
+      gaps(sample.gaps);
+      gaps(sample.socket_gaps);
+      check(Array.isArray(sample.processes) && Array.isArray(sample.sockets) &&
+        sample.processes.length <= 128 && sample.sockets.length <= 1024);
       loading.remove();
       if (sample.boot_id !== ctx.status.boot_id) {
         Desktop.markStale?.();
@@ -256,20 +251,25 @@ const observationScreen = (() => {
       }
       const processes = sample.processes;
       const sockets = sample.sockets;
-      check(processes.length <= 128 && sockets.length <= 1024);
+      const address = /^(?:\[[0-9a-fA-F:.]+\]:\d{1,5}|\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})$/;
+      const socketAddress = value => typeof value === 'string' && address.test(value) &&
+        Number(value.slice(value.lastIndexOf(':') + 1)) <= 65535;
       for (const p of processes) {
         check(decimal(p?.cpu_ticks) && decimal(p.rss_bytes));
         const file = p.executable;
         check(file === null || (Number.isSafeInteger(file?.mode) && file.mode >= 0 && file.mode <= 4294967295 &&
-          decimal(file.size_bytes) && typeof file.mtime_secs === 'string' && /^-?\d{1,19}$/.test(file.mtime_secs)));
+          decimal(file.size_bytes) && typeof file.mtime_secs === 'string' &&
+          /^(?:0|-?[1-9]\d{0,18})$/.test(file.mtime_secs) &&
+          BigInt(file.mtime_secs) >= -9223372036854775808n && BigInt(file.mtime_secs) <= 9223372036854775807n));
       }
-      const port = value => Number.isInteger(value) && value >= 0 && value <= 65535;
-      for (const s of sockets) {
-        check(['tcp', 'udp'].includes(s?.connection?.protocol) && typeof s.listening === 'boolean' &&
-          typeof s.connection?.local === 'string' && typeof s.inode === 'string' &&
-          (s.connection?.remote === undefined || typeof s.connection.remote === 'string'));
-      }      const owners = new Map(processes.map(p => [key(p.key), p]));
+      const owners = new Map(processes.map(p => [key(p.key), p]));
       check(owners.size === processes.length);
+      const known = new Set(['tcp', 'udp']);
+      for (const s of sockets) {
+        check(known.has(s?.connection?.protocol) && typeof s.listening === 'boolean' &&
+          socketAddress(s.connection.local) && decimal(s.inode) && (s.inode === '0' || !s.inode.startsWith('0')) &&
+          (s.connection.remote === undefined || socketAddress(s.connection.remote)));
+      }
       const rows = screen.rows(processes, sockets, owner => owners.get(key(owner)));
       for (const row of rows) {
         row.service = row.process?.service ? text(row.process.service) : '';
@@ -303,7 +303,7 @@ const observationScreen = (() => {
   'use strict';
   const portOf = address => { const i = address.lastIndexOf(':'); return i < 0 ? 65536 : Number(address.slice(i + 1)); };
   const remotePort = address => address === undefined ? 65536 : portOf(address);
-  const endpoint = address => address.startsWith('[') ? Desktop.text(address) : Desktop.text(address);
+  const endpoint = address => Desktop.text(address);
   observationScreen({
     route: 'network', title: 'Socket holders', detail: 'Local endpoint',
     source: 'Local TCP and UDP sample · Agent network namespace',

@@ -28,12 +28,15 @@ document.addEventListener('DOMContentLoaded', () => {
       };
     });
     const sockets = processes.map(({ key }, i) => {
-      const peer = i % 3 === 0 || i === 3 || i === 14;
-      const v6 = i % 3 === 1;
-      const local = v6 ? `[2001:db8::5]:${8080 + i}` : `192.0.2.5:${i === 4 ? 8080 : 8080 + i}`;
+      // As the sampler: a TCP listener has no peer; UDP without a peer counts as listening.
+      const tcp = i % 2 === 0;
+      const listener = tcp && i % 4 === 0;
+      const peer = !listener && (i % 3 === 0 || i === 7 || i === 14);
+      const v6 = i % 3 === 1 && i !== 4;
+      const local = i === 4 ? '192.0.2.5:8080' : v6 ? `[2001:db8::5]:${8080 + i}` : `192.0.2.5:${8080 + i}`;
       const remote = !peer ? null : v6 ? `[2001:db8::a]:${i === 7 ? 0 : 443 + i}` : `203.0.113.${10 + i}:${443 + i}`;
-      const connection = { protocol: i % 2 ? 'udp' : 'tcp', local, ...(remote ? { remote } : {}) };
-      return { owner: key, inode: String(41 + i), connection, listening: i % 4 < 2 };
+      const connection = { protocol: tcp ? 'tcp' : 'udp', local, ...(remote ? { remote } : {}) };
+      return { owner: key, inode: String(i === 4 ? 41 : 41 + i), connection, listening: tcp ? listener : !peer };
     });
     const data = {
       boot_id: boot, observed_ns: '9007199254750000', age_ns: '1200000000',
@@ -100,8 +103,9 @@ document.addEventListener('DOMContentLoaded', () => {
     return;
   }
   // Processes screen gets the same exact key so View process can select it.
+  const processReads = new Set();
   const inject = reply => {
-    const body = reply?.ok && reply.data?.[0];
+    const body = processReads.delete(reply?.id) && reply.ok && reply.data?.[0];
     if (body?.processes && Array.isArray(body.processes) && !body.processes.some(p => p?.key?.pid === 501 && p.key.start_ns === '9007199254740993')) {
       body.processes = [{ key: { pid: 501, start_ns: '9007199254740993' }, parent: null,
         name: 'relay', exe: '/opt/example/bin/relay', uid: '1000', tty: null, has_tty: false,
@@ -115,6 +119,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const post = bridge.postMessage;
   bridge.postMessage = message => {
     const request = JSON.parse(message);
+    if (request.op === 'processes') processReads.add(request.id);
     if (request.op !== 'observations') return post.call(bridge, message);
     calls++;
     if (scenario === 'obs-slow') return setTimeout(() => window.agentReply({ id: request.id, ok: true, data: [sample()], error: null }), 1500);
@@ -136,7 +141,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     const link = () => query('.obs-detail .shell-link');
     const summary = query('.obs-coverage summary')?.textContent || '';
-    const coverageText = query('.obs-coverage').textContent;
+    const coverageText = query('.obs-coverage')?.textContent || '';
     if (scenario === 'obs-key' || scenario === 'obs-expire') {
       const original = window.Desktop;
       const now = Date.now;
@@ -171,7 +176,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const affected = network === sockets;
       assert(summary.includes(affected ? 'Partial' : 'Other sample limitations'), 'Wrong coverage label: ' + summary);
       assert(rows() === (affected ? 0 : 42), 'Wrong records');
-      assert(coverageText.includes(sockets ? 'Access denied: 1' : 'Without executable metadata: 16'), 'Missing gap');
+      assert(coverageText.includes(sockets ? 'Access denied: 1' : 'Without executable metadata: 42'), 'Missing gap');
       assert(query('.obs-page').textContent.includes('Coverage is uncertain') === affected, 'Wrong empty state');
     } else if (scenario === 'obs-stale' || scenario === 'obs-boot') {
       assert(!link(), 'Stale or cross-boot process link');
@@ -182,6 +187,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (scenario === 'obs-aggregate') {
       assert(coverageText.includes('42 offered of 512 eligible'), 'Missing offered/eligible: ' + coverageText);
       assert(summary.includes('Partial'), 'Aggregate incompleteness must be partial: ' + summary);
+    } else if (scenario === 'obs-empty') {
+      assert(rows() === 0 && summary.includes('Sample details') && coverageText.includes('0 offered of 0 eligible') &&
+        !query('.obs-page').textContent.includes('Coverage is uncertain'), 'Empty sample ' + summary);
     } else if (scenario === 'obs-gap-empty') {
       assert(coverageText.includes('Missing: 1') && coverageText.includes('Access denied: 3'), 'Missing gap counters: ' + coverageText);
       assert(rows() === 0 && query('.obs-page').textContent.includes('No records returned'), 'Empty gap page');
@@ -190,15 +198,14 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(coverageText.includes('Process or field gaps') && coverageText.includes('Access denied: 1') &&
         coverageText.includes('Limit reached: 1') && coverageText.includes('Unmatched: 5') &&
         coverageText.includes('Other namespace: 3'), coverageText);
-    } else if (scenario === 'obs-truncated') {
-      assert(network ? rows() === 6 : rows() === 5, 'Wrong truncated rows ' + rows());
     } else if (scenario === 'obs-full' || scenario === 'obs-long') {
       assert(rows() === 42, 'Expected 42 observations ' + rows());
       if (network) {
         filter('TCP'); assert(rows() === 21, 'TCP ' + rows());
         filter('UDP'); assert(rows() === 21, 'UDP ' + rows());
         filter('TCP listeners'); assert(rows() === 11, 'TCP listeners only ' + rows());
-        filter('With peer'); assert(rows() === 16, 'Expected peers ' + rows());
+        filter('With peer'); assert(rows() === 12, 'Expected peers ' + rows());
+        filter('All');
         if (scenario !== 'obs-long') {
           search('[2001:db8::a]:0');
           assert(rows() === 1 && inspect().includes('Process 508'), 'Zero peer port lost ' + rows());
@@ -207,11 +214,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       } else {
         filter('Group writable'); assert(rows() === 6, 'Group writable ' + rows());
-        filter('Other writable'); assert(rows() === 6, 'Other writable ' + rows());
-        filter('Set-ID'); assert(rows() === 18, 'Set-ID ' + rows());
+        filter('Other writable'); assert(rows() === 5, 'Other writable ' + rows());
+        filter('Set-ID'); assert(rows() === 15, 'Set-ID ' + rows());
         filter('All');
-        if (scenario !== 'obs-long') search('501@1');
+        search('501@1');
         assert(rows() === 1 && inspect().includes('1969-12-31 23:59:59 UTC'), 'Signed mtime ' + rows());
+        if (scenario === 'obs-long') {
+          search('502@2');
+          assert(rows() === 1 && inspect().includes('-9223372036854775808 s since epoch') &&
+            inspect().includes('hex: 2f6fffc3'), 'Long values ' + inspect().slice(0, 200));
+        }
       }
       search('no-such-record');
       assert(!rows() && query('.obs-detail').hidden && !query('.obs-detail button'), 'Stale inspector');
