@@ -186,6 +186,10 @@ check stay as they are.
 - **Producer.** One record per exec, assembled in a per-CPU scratch
   buffer; only the bytes written for this record are copied to the 4 MiB
   ring (`bpf_ringbuf_output`); a full ring is counted, never waited on.
+  The record's flags are set in the header in that map value, and the
+  sent size is `exec::record_size` over the header's two stored lengths
+  (each checked against its maximum); the 5.15 verifier (Ubuntu 22.04)
+  needs both forms to keep its state count and the output bounds (P1.3.7).
   The file name comes from the tracepoint's `__data_loc` field, the
   arguments from `mm->arg_start..arg_end` through `bpf_probe_read_user`
   (a page not present fails the read, and the record says so). Every
@@ -301,7 +305,16 @@ check stay as they are.
   of the installed `/usr/bin/sleep` through a file descriptor
   (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`), run once
   each at 8995562: exit 0, exe path and `exe_id` equal the file's, name
-  the descriptor number, descriptor closed, no observed losses. Still open from the list
+  the descriptor number, descriptor closed, no observed losses.
+  P1.3.7 (2026-12-17) added the stock Ubuntu 22.04.5 kernel
+  5.15.0-208: the production object
+  `fce3f6846a883694619b7c5d0350e234a61616bf58bb1ad8b88fab02e89c9fc1` loaded,
+  attached and matched `/proc` in `exec-sensor.sh` (30 checks, 0 gaps,
+  0 drops), and the guarded CLI bundle installed, raised a stored live
+  alert, restarted, reinstalled and removed in one guest. CentOS Stream 9
+  (5.14.0-775) and Ubuntu 24.04.5 (6.8.0-155) passed the same bundle. The
+  earlier 10c8230 object was refused by 5.15.0-208 (results in
+  tests/integration/README.md). Still open from the list
   below: a TCP socket on stdio, the kept verifier log, the startup
   snapshot's file id (no `ctl` view of the snapshot), the
   same-inode different-volume case, overlayfs and modular btrfs, and cost
@@ -683,6 +696,65 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
 - **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
   `fd` give `EACCES`; the record keeps what was readable and the
   `files_denied` and `stdio_denied` counters show the gap.
+
+### On-demand console observations (P10.1.5)
+
+`procfs::observe` samples supplied process keys, not the whole host. The
+agent must authorize readers, rotate larger sets and report how many keys
+were offered out of the eligible population. A clean result covers only
+that window. Preserve `gaps` for processes and executable metadata; socket
+coverage also depends on `socket_gaps`. These count causes, not distinct
+processes. Never turn missing fields, cancellation or a stale cache into
+zero activity. Executable paths, service labels and endpoints are untrusted
+and private. No file contents, arguments, environment or traffic are read.
+See the [sensor contract](../../crates/sensor-linux/README.md) for identity
+checks, deadlines and the single-flight refresh policy.
+
+The 128-key window bounds stat, cgroup and four local table reads to 3 MiB
+plus up to 388 overflow bytes. This excludes link reads (128 executable,
+8192 descriptor and 1024 descriptor rechecks), metadata, directory buffers
+and allocations. These are work limits, not measured overhead or a wall
+clock bound. A blocked syscall can outlast cancellation.
+
+**Standalone sampler cost (2026-12-16).** One idle Fedora 45 Cloud KVM
+guest (7.2.11-300.fc45.x86_64, 2 vCPUs, 2 GiB) ran a single-threaded
+harness linked to the unoptimized Rust 1.100.0 dev library. Before each
+window it selected live userspace keys from guest `stat` files in PID
+order. The timed five seconds covered zero or one `observe` call and a
+sleep for the balance. Calls were at least five seconds apart with a
+five-second deadline. Key selection, reading RSS, logging and dropping the
+result were outside the timing. Only aggregate measurements were emitted.
+
+| Cap | Offered / eligible | Call wall (ms) | Call CPU (ms) | Window CPU (ms) | RSS before / after (KiB) |
+| --- | --- | --- | --- | --- | --- |
+| No call | 0 / 29 | — | — | 0.020 | 2712 / 2716 |
+| 8 | 8 / 28 | 2.334 | 2.314 | 2.328 | 2724 / 2756 |
+| 8 | 8 / 28 | 1.531 | 1.529 | 1.547 | 2756 / 2768 |
+| 128 | 28 / 28 | 5.016 | 4.985 | 5.000 | 2768 / 2804 |
+| 128 | 28 / 28 | 3.784 | 3.763 | 3.781 | 2804 / 2812 |
+
+Relative to the no-call window, process CPU time (`CLOCK_PROCESS_CPUTIME_ID`)
+added 0.031–0.046% of one core for eight keys and 0.075–0.100% for 28.
+RSS (`smaps_rollup`) includes the harness and retained result, not peak
+memory. The same process ran all windows in order, so page faults, cache
+warming and allocator reuse can affect both CPU and RSS.
+
+All four calls finished before deadline and returned executable metadata
+for every offered key. Process gaps were zero. Each eight-key call returned
+eight socket records with one limit hit and 75 unmatched holders. Each
+28-key call returned 15 socket records with one limit hit, two namespace
+mismatches and 170 unmatched holders. All other socket counters were
+zero. Two calls per size do not establish percentiles, worst-case cost
+for 128 keys or production agent overhead.
+
+**Integrated agent comparison (pending).** In a disposable Linux guest compare the
+same release agent with no reader and with authorized refreshes every five
+seconds. Run idle and fixed-build workloads with both a small window and a
+full window reaching the descriptor, holder and table limits. Record sample
+wall time (median and p99), misses, gap counters, CPU, RSS, build duration
+and p99 alert latency. Compare the whole agent against [PLAN section 8](../PLAN.md)
+and report the incremental cost separately. Check that additional readers
+share the worker and a missed deadline never publishes a fresh result.
 
 ## File sensor
 

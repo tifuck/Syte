@@ -98,6 +98,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::alerts::{AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity};
+use crate::control::observe::Observer;
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
 use crate::control::tap::{EventTap, Hub};
@@ -544,6 +545,16 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
+    // `observations` reads `/proc` by process key: only where keys match it.
+    let (observer, observer_thread) = namespaces
+        .is_initial()
+        .then(|| Observer::start(Arc::clone(&hub), proc_root.clone()))
+        .and_then(|started| {
+            started
+                .map_err(|e| log::error!("observations unavailable: cannot start the sampler: {e}"))
+                .ok()
+        })
+        .unzip();
     if let Some(seed) = &sensor_health.seed {
         pipeline.start_seed(Arc::clone(seed), proc_root);
     }
@@ -565,6 +576,7 @@ fn run_pipeline(
         config: Arc::clone(reloader.state),
         alerts: alert_stats,
         capabilities: namespaces.capabilities(),
+        observer,
     };
     let limits = test_hooks::control_limits(Limits::default());
     // Answers of the `alerts` thread wake the control thread.
@@ -637,6 +649,7 @@ fn run_pipeline(
     // The pipeline first, so subscribers get every event before `end`.
     let report = pipeline.shutdown(others);
     let control_finished = control.is_none_or(|control| control.shutdown(others));
+    let observer_finished = observer_thread.is_none_or(|thread| thread.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
     let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
     if let Some(activity) = local {
@@ -651,7 +664,7 @@ fn run_pipeline(
         queue.refused,
         queue.length
     );
-    if report.is_clean() && control_finished && alerts_finished {
+    if report.is_clean() && control_finished && observer_finished && alerts_finished {
         EXIT_OK
     } else {
         log::error!("unclean shutdown");

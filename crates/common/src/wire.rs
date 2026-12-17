@@ -151,6 +151,30 @@ pub(crate) mod opt_arc {
     }
 }
 
+/// Parses an `i64` as `-` and a canonical decimal, or a canonical decimal.
+/// `-0` is refused, so every value has one form.
+pub(crate) fn parse_decimal_i64(s: &str) -> Result<i64, ParseError> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if !is_canonical_decimal(digits, U64_MAX_DIGITS) || s == "-0" {
+        return Err(ParseError::InvalidDecimal);
+    }
+    s.parse().map_err(|_| ParseError::InvalidDecimal)
+}
+
+/// `#[serde(with = "crate::wire::decimal_i64")]` for `i64` fields: a JSON
+/// string, as for `u64`.
+pub(crate) mod decimal_i64 {
+    use serde::{Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(v)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+        super::deserialize_str(d, "a decimal i64 string", super::parse_decimal_i64)
+    }
+}
+
 /// `#[serde(with = "crate::wire::decimal_u64")]` for `u64` fields.
 pub(crate) mod decimal_u64 {
     use serde::{Deserializer, Serializer};
@@ -221,6 +245,31 @@ mod tests {
         ] {
             assert_eq!(
                 parse_decimal_u128(bad),
+                Err(ParseError::InvalidDecimal),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_canonical_i64_decimals() {
+        assert_eq!(parse_decimal_i64("0"), Ok(0));
+        assert_eq!(parse_decimal_i64("-1"), Ok(-1));
+        assert_eq!(parse_decimal_i64("-9223372036854775808"), Ok(i64::MIN));
+        assert_eq!(parse_decimal_i64("9223372036854775807"), Ok(i64::MAX));
+        for bad in [
+            "",
+            "-",
+            "-0",
+            "+1",
+            "01",
+            "-01",
+            "9223372036854775808",
+            " 1",
+            "--1",
+        ] {
+            assert_eq!(
+                parse_decimal_i64(bad),
                 Err(ParseError::InvalidDecimal),
                 "{bad:?}"
             );

@@ -203,6 +203,94 @@ fn a_good_pack_and_local_files_load_together() {
 }
 
 #[test]
+fn rule_pages_report_only_loaded_metadata_and_follow_successful_publications() {
+    use antimalware_common::{RequestId, Response, ResponseLine, Severity};
+
+    let dirs = Dirs::new("rule-pages");
+    dirs.good_pack(3);
+    put(
+        &dirs.local(),
+        "private-override.rules.yaml",
+        b"format: 1\noverride: LNX-EXEC-0001\nmode: protect\n\
+          severity: high\ncomment: private-note\n",
+    );
+    put(&dirs.local(), "private-bad.rules.yaml", b"private-error");
+    let mut docs = Vec::new();
+    for n in 0..RULE_PAGE_SIZE {
+        docs.push(local_rule(&format!("EXAMPLE{n}")) + "status: disabled\nattack: [T1059.004]\n");
+    }
+    put(
+        &dirs.local(),
+        "private-local.rules.yaml",
+        docs.join("---\n").as_bytes(),
+    );
+    let state = ConfigState::new(
+        dirs.config.clone(),
+        Origin::File,
+        load_at_start(&dirs.config),
+    );
+    let boot = BootId::from_bytes([7; 16]);
+    let (generation, config, rules) = state.published();
+    let first = rules.page(boot, generation, 0);
+    assert_eq!(first.generation, 0);
+    assert_eq!(first.configured_mode, config.response().mode);
+    assert_eq!(first.pack.as_ref().unwrap().version, 3);
+    assert!(!first.pack_refused);
+    assert_eq!(first.local_skipped, 1);
+    assert!(first.diagnostics > 0);
+    assert_eq!(first.overrides, 1);
+    assert_eq!(first.rules.items().len(), RULE_PAGE_SIZE);
+    assert_eq!(first.total, 65);
+    assert_eq!(first.next_offset, Some(64));
+    let row = &first.rules.items()[0];
+    assert_eq!(row.id.as_str(), Some("LNX-EXEC-0001"));
+    assert_eq!(row.source, RuleSource::Packaged);
+    assert_eq!(row.status, RuleStatus::Stable);
+    assert_eq!(row.base_severity, Severity::Low);
+    assert_eq!(row.severity, Severity::High);
+    assert_eq!(row.overrides.as_ref().unwrap().mode, Some(Mode::Protect));
+    assert_eq!(row.policy_mode, Mode::Protect);
+    assert_eq!(row.effective_mode, Mode::Audit);
+    let last = rules.page(boot, generation, first.next_offset.unwrap());
+    assert_eq!(last.rules.items().len(), 1);
+    assert_eq!(last.next_offset, None);
+    let local = &last.rules.items()[0];
+    assert_eq!(local.id.as_str(), Some("LOCAL-EXAMPLE63"));
+    assert_eq!(local.source, RuleSource::Local);
+    assert_eq!(local.techniques.items()[0].to_string(), "T1059.004");
+    assert_eq!(local.effective_mode, Mode::Off);
+    let past = rules.page(boot, generation, u32::MAX);
+    assert!(past.rules.items().is_empty());
+    assert_eq!(past.next_offset, None);
+    let bytes = ResponseLine {
+        id: Some(RequestId::new(1)),
+        response: Response::Rules(first),
+    }
+    .encode()
+    .unwrap();
+    let json = String::from_utf8(bytes).unwrap();
+    assert!(!json.contains("private-"));
+    assert!(!json.contains(dirs.tmp.path().to_str().unwrap()));
+
+    dirs.good_pack(4);
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Reloaded { .. }
+    ));
+    let (generation, _, current) = state.published();
+    assert_eq!(generation, 1);
+    assert_eq!(current.page(boot, generation, 0).pack.unwrap().version, 4);
+    dirs.good_pack(2);
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Refused(_)
+    ));
+    let (retained, _, active) = state.published();
+    assert_eq!(retained, generation);
+    assert!(Arc::ptr_eq(&active, &current));
+}
+
+#[test]
 fn the_repository_pack_loads() {
     fn copy(from: &Path, to: &Path, rel: &str) {
         for entry in fs::read_dir(from.join(rel)).unwrap() {

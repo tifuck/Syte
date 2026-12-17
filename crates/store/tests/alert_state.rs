@@ -12,7 +12,8 @@ use antimalware_common::{
     List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User, UserId, WallTime,
 };
 use antimalware_store::{
-    ALERT_AUDIT_MAX, ALERT_PAGE_MAX, AlertChangeQuery, AlertHistory, ChangeSeq, Error, Store,
+    ALERT_AUDIT_MAX, ALERT_PAGE_MAX, AlertChangeQuery, AlertHistory, ChangeSeq, ConditionalAck,
+    Error, Store,
 };
 use rusqlite::{Connection, params};
 use support::TempDir;
@@ -342,6 +343,104 @@ fn acknowledge_reopen_and_reacknowledge_are_audited_transitions() {
         .alert
         .acknowledged;
     assert_eq!(by.unwrap().by, operator("other"));
+}
+
+fn stale(f: &mut Fixture, k: EventKey, expected: ChangeSeq) {
+    let before = f.store.get_alert(k).unwrap().unwrap();
+    let last = f.store.last_change().unwrap();
+    let audit = f.store.list_action_audit(None, 16).unwrap();
+    assert_eq!(
+        f.store
+            .acknowledge_alert_if(k, expected, &operator("other"), wall(900))
+            .unwrap(),
+        ConditionalAck::Stale
+    );
+    assert_eq!(f.store.get_alert(k).unwrap().unwrap(), before);
+    assert_eq!(f.store.last_change().unwrap(), last);
+    assert_eq!(page(f, Some(last), None, 10), (vec![], last));
+    assert_eq!(f.store.list_action_audit(None, 16).unwrap(), audit);
+}
+
+#[test]
+fn conditional_ack_checks_the_exact_key_before_taking_a_position() {
+    let mut f = fixture();
+    let k = key(10);
+    store(&mut f, k);
+    let reviewed = f.store.last_change().unwrap();
+    let other = key_on(OTHER_BOOT, 10);
+    store(&mut f, other);
+    // Give the last alert the final SQLite integer position. Even an
+    // attempted increment followed by rollback would fail in the STRICT table.
+    raw(&f.dir)
+        .execute(
+            "UPDATE alert_change_counter SET last_seq = ?1",
+            [i64::MAX - 1],
+        )
+        .unwrap();
+    store(&mut f, key(11));
+    stale(&mut f, other, reviewed);
+    stale(&mut f, key(11), reviewed);
+    stale(&mut f, k, ChangeSeq::new(u64::MAX));
+    stale(&mut f, key(11), ChangeSeq::new(u64::MAX));
+    let missing = key(12);
+    let err = f
+        .store
+        .acknowledge_alert_if(missing, reviewed, &operator("admin"), wall(100))
+        .unwrap_err();
+    assert!(matches!(err, Error::NotFound(k) if k == missing));
+    assert!(f.store.list_action_audit(None, 1).unwrap().is_empty());
+}
+
+#[test]
+fn conditional_ack_rejects_a_repeat_prior_ack_and_reopen() {
+    let mut f = fixture();
+    let k = key(10);
+    store(&mut f, k);
+    let initial = f.store.last_change().unwrap();
+    assert!(!repeat(&mut f, k, 2, 100));
+    stale(&mut f, k, initial);
+    let reviewed = f.store.last_change().unwrap();
+    assert!(ack(&mut f, k, "admin", 200));
+    stale(&mut f, k, reviewed);
+    let acknowledged = f.store.last_change().unwrap();
+    stale(&mut f, k, acknowledged);
+    assert!(repeat(&mut f, k, 3, 300));
+    stale(&mut f, k, reviewed);
+    assert_eq!(
+        history(&f, k, 16),
+        Some((vec![acked_by("admin", 200), reopen_at(300)], true, false))
+    );
+}
+
+#[test]
+fn conditional_ack_uses_the_alert_revision_and_records_one_change() {
+    let mut f = fixture();
+    let k = key(10);
+    store(&mut f, k);
+    let reviewed = f.store.last_change().unwrap();
+    store(&mut f, key(11));
+    let last = f.store.last_change().unwrap();
+    stale(&mut f, k, last);
+    assert_eq!(
+        f.store
+            .acknowledge_alert_if(k, reviewed, &operator("admin"), wall(100))
+            .unwrap(),
+        ConditionalAck::Acknowledged
+    );
+    stale(&mut f, k, reviewed);
+    assert!(!ack(&mut f, k, "other", 200));
+    let next = ChangeSeq::new(last.get() + 1);
+    let changes = page(&f, Some(last), None, 10);
+    assert_eq!(changes, (vec![(10, true, false)], next));
+    let alert = f.store.get_alert(k).unwrap().unwrap().alert;
+    assert_eq!(alert.changed, next);
+    let ack = alert.acknowledged.unwrap();
+    assert_eq!(ack.by, operator("admin"));
+    assert_eq!(ack.at, wall(100));
+    assert_eq!(
+        history(&f, k, 16),
+        Some((vec![acked_by("admin", 100)], false, false))
+    );
 }
 
 #[test]

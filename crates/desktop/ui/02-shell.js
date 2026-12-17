@@ -190,6 +190,12 @@ window.Desktop = (() => {
     body.append(input, count, list);
     body.addEventListener('keydown', e => {
       if (e.isComposing) return;
+      // WebKit consumes Escape in a search field before the dialog can dismiss.
+      if (e.target === input && e.key === 'Escape') {
+        e.preventDefault();
+        overlay.close();
+        return;
+      }
       if (e.target === input && e.key === 'Enter') list.firstElementChild?.click();
       if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
       e.preventDefault();
@@ -210,6 +216,11 @@ window.Desktop = (() => {
     if (action) box.append(action);
     frame.append(box);
     return frame;
+  }
+
+  function markStale() {
+    viewError = { title: 'Stale snapshot' };
+    showStatus();
   }
 
   // Shell-only builds expose real reads without simulating missing screens.
@@ -240,8 +251,7 @@ window.Desktop = (() => {
       if (ctx.signal.aborted) return;
       panel.replaceChildren(el('h2', '', 'Observed processes'));
       if (data.boot_id !== ctx.status.boot_id) {
-        viewError = { title: 'Stale snapshot' };
-        showStatus();
+        markStale();
         panel.append(el('p', '', 'Agent restarted. Refresh before comparing observations.'), button('Refresh', refresh));
         return;
       }
@@ -451,5 +461,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, ...Controls, text, items, show, processes });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes });
 })();

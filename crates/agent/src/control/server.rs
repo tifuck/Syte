@@ -20,7 +20,8 @@
 //!   `subscribed` with the agent's boot id and the subscription's first
 //!   event id ([`Subscription::next_event_id`]); lines the client sent
 //!   after it are discarded, and so is anything it sends later.
-//! - `alerts.list`, `alerts.get` and `alerts.ack` are served by the
+//! - `allowlist.list`, `actions.list`, `alerts.list`, `alerts.get` and
+//!   `alerts.ack` are served by the
 //!   `alerts` thread ([`AlertClient`]): the request goes out without
 //!   waiting, the connection reads no further request, and its answer is
 //!   taken with [`Pending::try_take`] when the `alerts` thread wakes the
@@ -37,7 +38,14 @@
 //!   (`POLLHUP`) while its alert request waits closes the connection.
 //!   `alerts.ack` names the operator by the uid of the peer credentials
 //!   (no user database lookup in the loop) and the time from the agent's
-//!   clock, never from the request, and is never asked again.
+//!   clock, never from the request, and is never asked again. With
+//!   `if_cursor` and `if_agent_boot_id` it is conditional: a cursor this
+//!   agent did not make is `invalid_request`, another running boot id is
+//!   `stale` ([`STALE_AGENT`]) without a store request, and the store
+//!   acknowledges only an alert open at exactly that change position, in
+//!   its write transaction; otherwise `stale` ([`STALE_REVISION`]) with
+//!   nothing written, audited or published. Never retried without the
+//!   condition.
 //! - `alerts.tail` (P1.6.3) asks the `alerts` thread to attach a
 //!   subscriber ([`ClientRequest::Subscribe`]), which reads the live
 //!   boundary in the same step, and sends `subscribed` with it. With
@@ -67,6 +75,12 @@
 //!   closes the connection before any role decision; every other peer
 //!   gets the role [`access::decide`] gives it.
 //!
+//! - `observations` is answered from the sampler ([`Observer`]): the
+//!   cached sample, or after the refresh it starts or one already
+//!   running, waiting at most [`observe::WAIT`] without reading further
+//!   requests; then the cached sample marked stale, or `unavailable`
+//!   ([`OBSERVATIONS_UNAVAILABLE`]) without one or without a sampler.
+//!
 //! Requests on one connection are answered in order: each answer is
 //! appended to the connection's buffer before the next line is read, and a
 //! subscription's lines start only after the answers before it are sent.
@@ -86,16 +100,22 @@ use std::time::{Duration, Instant};
 
 use antimalware_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES};
 use antimalware_common::{
-    Acknowledged, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams,
-    AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody,
-    ErrorCode, Event, HostId, Ident, LineHead, LineSplitter, List, Lost, MessageText, NameText,
-    PageSize, ParseError, Request, RequestError, RequestId, RequestLine, RequestType, Response,
-    ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed, User, UserId,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, Acknowledged, ActionAllowlist, ActionRow, ActionsPage,
+    ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams, AllowlistPage,
+    AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End,
+    EndReason, ErrorBody, ErrorCode, Event, HostId, Ident, LineHead, LineSplitter, List, Lost,
+    MessageText, NameText, PageSize, ParseError, PublicConfig, Request, RequestError, RequestId,
+    RequestLine, RequestType, Response, ResponseLine, Role, SCHEMA_VERSION, Status, Subscribed,
+    Text, User, UserId,
 };
-use antimalware_store::{AlertAuditRecord, ChangeSeq, ListedAlert, StoredAlert};
+use antimalware_store::{
+    ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
+    StoredAllowlistEntry,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::access::{self, Access, Peer};
+use super::observe::{self, Observer, Ticket};
 use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
@@ -144,6 +164,21 @@ pub const FEED_UNAVAILABLE: &str =
 pub const STORE_UNAVAILABLE: &str =
     "the alert store is not available: it did not open or has stopped; see the agent's log";
 
+/// The message of `unavailable` for `observations` without a sample.
+pub const OBSERVATIONS_UNAVAILABLE: &str = "no observation sample is available: the sampler is \
+     not running (the agent is not in the initial pid and time namespaces, or it is stopping) \
+     or has not completed a sample yet; retry after a few seconds";
+
+/// The message of `stale` for a conditional `alerts.ack` reviewed on
+/// another agent run.
+pub const STALE_AGENT: &str = "the agent restarted since this alert was reviewed: nothing was \
+     acknowledged; review the alert again with alerts.get before deciding";
+
+/// The message of `stale` for a conditional `alerts.ack` whose alert is no
+/// longer open at the reviewed change position.
+pub const STALE_REVISION: &str = "the alert changed since it was reviewed (repeated, reopened or \
+     acknowledged): nothing was acknowledged; review it again with alerts.get before deciding";
+
 /// The most bytes of alert lines one `alerts.list` chunk can encode to:
 /// with [`LIST_CHUNK_ROWS`] it bounds what one list answer holds at a
 /// time, whatever its page size.
@@ -184,7 +219,7 @@ fn bump(counter: &AtomicU64) {
 /// `control.requests.served`, `control.requests.invalid` (did not
 /// decode, or an unknown or future cursor), `control.requests.denied`,
 /// `control.requests.unavailable` (alert requests without an alert
-/// store), `control.timeouts` (connections
+/// store, `observations` without a sample), `control.timeouts` (connections
 /// closed by a timeout), `control.alerts.store_timeouts` (alert requests
 /// the `alerts` thread did not answer within `store_timeout`; their
 /// connections are closed), `control.subscribers.too_slow` (dropped with
@@ -250,9 +285,28 @@ pub struct StatusSource {
     pub alerts: Option<AlertStats>,
     /// The startup probe's results (`probe::Namespaces::capabilities`).
     pub capabilities: Vec<Capability>,
+    /// The `observations` sampler; `None` when it did not start.
+    pub observer: Option<Arc<Observer>>,
 }
 
 impl StatusSource {
+    fn public_config(&self) -> PublicConfig {
+        let (generation, config, _) = self.config.published();
+        let configured_mode = config.response().mode;
+        PublicConfig {
+            boot_id: self.boot_id,
+            generation,
+            configured_mode,
+            effective_mode: crate::rules::runtime_mode(configured_mode),
+            enforcement_supported: false,
+            log_level: config.agent().log_level,
+            queue_capacity: config.pipeline().queue_capacity.get(),
+            queue_bytes: config.pipeline().queue_bytes.get(),
+            client_buffer_bytes: config.control().client_buffer_bytes.get(),
+            capabilities: List::from_items(self.capabilities.iter().cloned()),
+        }
+    }
+
     /// The `status` body now; the capabilities are those found at
     /// startup.
     pub fn status(&self, hub: &Hub, counters: &Counters, clients: usize) -> Status {
@@ -317,12 +371,17 @@ enum Mode {
     Subscribed(Arc<Subscription>),
     /// Answering an alert request served by the `alerts` thread.
     Alerts(Box<AlertOp>),
+    /// Waiting for the sample in flight for `observations`.
+    Observe {
+        id: RequestId,
+        ticket: u64,
+        asked: Instant,
+    },
     /// Writing its last lines, then closing.
     Closing,
 }
 
-/// An alert request the `alerts` thread serves (`alerts.list`,
-/// `alerts.get`, `alerts.ack`), in steps. The connection reads no other
+/// A store request the `alerts` thread serves in steps. The connection reads no other
 /// request until its last line is buffered, so answers stay in order.
 struct AlertOp {
     id: RequestId,
@@ -345,6 +404,8 @@ struct AlertOp {
 pub const CHUNK_RETRY: Duration = Duration::from_millis(25);
 
 enum AlertWork {
+    Allowlist,
+    Actions,
     List(ListOp),
     /// `alerts.get`: the cited events still to write after the alert.
     Get(VecDeque<Event>),
@@ -495,7 +556,7 @@ impl Client {
             Mode::Alerts(op) => {
                 op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
             }
-            Mode::Closing => false,
+            Mode::Observe { .. } | Mode::Closing => false,
         }
     }
 
@@ -504,7 +565,7 @@ impl Client {
         let wants_input = match self.mode {
             Mode::Requests => !self.lines_pending,
             Mode::Subscribed(_) => true,
-            Mode::Alerts(_) | Mode::Closing => false,
+            Mode::Alerts(_) | Mode::Observe { .. } | Mode::Closing => false,
         };
         if wants_input && !self.read_closed {
             flags |= PollFlags::IN;
@@ -539,6 +600,10 @@ impl Client {
                     .flatten()
                     .min()
             }
+            Mode::Observe { asked, .. } => [writing, Some(*asked + observe::WAIT)]
+                .into_iter()
+                .flatten()
+                .min(),
             Mode::Closing => writing,
         }
     }
@@ -553,7 +618,9 @@ impl Client {
         // alert answer can no longer be delivered, and POLLHUP is reported
         // without being asked for, so waiting on would make the loop spin:
         // close, which drops the `Pending`.
-        if revents.contains(PollFlags::HUP) && matches!(self.mode, Mode::Alerts(_)) {
+        if revents.contains(PollFlags::HUP)
+            && matches!(self.mode, Mode::Alerts(_) | Mode::Observe { .. })
+        {
             self.done = true;
             return;
         }
@@ -563,6 +630,7 @@ impl Client {
         for _ in 0..2 {
             self.process(ctx, now);
             self.step_alerts(ctx, now);
+            self.step_observe(ctx, now);
             self.pull(ctx.hub, now);
             self.flush(now);
         }
@@ -577,7 +645,10 @@ impl Client {
         match (&self.stream).read(&mut buf) {
             Ok(0) => self.read_closed = true,
             Ok(n) => {
-                if matches!(self.mode, Mode::Requests | Mode::Alerts(_)) {
+                if matches!(
+                    self.mode,
+                    Mode::Requests | Mode::Alerts(_) | Mode::Observe { .. }
+                ) {
                     self.splitter.push(buf.get(..n).unwrap_or_default());
                     self.lines_pending = true;
                     self.last_activity = now;
@@ -646,17 +717,26 @@ impl Client {
             );
             return;
         }
+        let reply = |response| ResponseLine {
+            id: Some(line.id),
+            response,
+        };
         match line.request {
             Request::Status(_) => {
                 bump(&ctx.counters.served);
                 let status = ctx.status.status(ctx.hub, ctx.counters, ctx.clients);
-                self.respond(
-                    &ResponseLine {
-                        id: Some(line.id),
-                        response: Response::Status(status),
-                    },
-                    now,
-                );
+                self.respond(&reply(Response::Status(status)), now);
+            }
+            Request::RulesList(params) => {
+                bump(&ctx.counters.served);
+                let (generation, _, rules) = ctx.status.config.published();
+                let offset = params.offset.unwrap_or_default();
+                let page = rules.page(ctx.status.boot_id, generation, offset);
+                self.respond(&reply(Response::Rules(page)), now);
+            }
+            Request::ConfigShow(_) => {
+                bump(&ctx.counters.served);
+                self.respond(&reply(Response::Config(ctx.status.public_config())), now);
             }
             Request::ProcessesList(_) => {
                 bump(&ctx.counters.served);
@@ -668,6 +748,23 @@ impl Client {
                     );
                 } else {
                     self.internal(line.id, "cannot encode the process list", now);
+                }
+            }
+            Request::Observations(_) => {
+                let Some(observer) = ctx.status.observer.as_deref() else {
+                    self.observation(line.id, None, ctx, now);
+                    return;
+                };
+                bump(&ctx.counters.served);
+                match observer.request(now) {
+                    Ticket::Ready => self.observation(line.id, observer.current(false), ctx, now),
+                    Ticket::Wait(ticket) => {
+                        self.mode = Mode::Observe {
+                            id: line.id,
+                            ticket,
+                            asked: now,
+                        };
+                    }
                 }
             }
             Request::EventsTail(params) => {
@@ -690,6 +787,20 @@ impl Client {
                 self.lines_pending = false;
                 self.partial_since = None;
             }
+            Request::AllowlistList(params) => self.start_alerts(
+                line.id,
+                AlertWork::Allowlist,
+                ClientRequest::Allowlist(params.before),
+                ctx,
+                now,
+            ),
+            Request::ActionsList(params) => self.start_alerts(
+                line.id,
+                AlertWork::Actions,
+                ClientRequest::Actions(params.before),
+                ctx,
+                now,
+            ),
             Request::AlertsList(params) => self.start_list(line.id, params, ctx, now),
             Request::AlertsGet(params) => self.start_alerts(
                 line.id,
@@ -699,8 +810,23 @@ impl Client {
                 now,
             ),
             Request::AlertsAck(params) => {
+                let mut expected = None;
+                if let Some(condition) = &params.condition {
+                    let Some(seq) = self.since(line.id, Some(&condition.cursor), ctx, now) else {
+                        return;
+                    };
+                    // Another run's review: its store positions are not
+                    // this run's to compare. No store request.
+                    if condition.agent_boot_id != ctx.status.boot_id {
+                        bump(&ctx.counters.served);
+                        self.respond(&error_line(line.id, ErrorCode::Stale, STALE_AGENT), now);
+                        return;
+                    }
+                    expected = seq;
+                }
                 let request = ClientRequest::Acknowledge {
                     alert: params.alert,
+                    expected,
                     by: operator(&self.peer),
                     at: alerts::health_clock().1,
                 };
@@ -879,6 +1005,11 @@ impl Client {
                     self.store_timed_out(id, ack, ctx, now);
                 }
             }
+            Mode::Observe { .. } => {
+                if write_stalled {
+                    self.time_out(ctx, "answers not read");
+                }
+            }
             Mode::Closing => {
                 if self.out.is_empty() {
                     self.done = true;
@@ -901,8 +1032,8 @@ impl Client {
 
     /// At shutdown: a subscriber gets what is buffered and `end` with
     /// reason `shutdown`, an alert answer is cut short with the same `end`
-    /// after its lines so far (its `Pending` is dropped); then the
-    /// connection only writes.
+    /// after its lines so far (its `Pending` is dropped). Pending single-line
+    /// reads are dropped without `end`; then the connection only writes.
     fn shut_down(&mut self, hub: &Hub, now: Instant) {
         match std::mem::replace(&mut self.mode, Mode::Closing) {
             Mode::Subscribed(sub) => {
@@ -911,8 +1042,13 @@ impl Client {
                 }
                 self.respond(&end_line(sub.id(), EndReason::Shutdown), now);
             }
-            Mode::Alerts(op) => self.respond(&end_line(op.id, EndReason::Shutdown), now),
-            Mode::Requests | Mode::Closing => {}
+            Mode::Alerts(op) => match op.work {
+                AlertWork::Allowlist | AlertWork::Actions => {}
+                AlertWork::List(_) | AlertWork::Get(_) | AlertWork::Ack | AlertWork::Tail(_) => {
+                    self.respond(&end_line(op.id, EndReason::Shutdown), now);
+                }
+            },
+            Mode::Observe { .. } | Mode::Requests | Mode::Closing => {}
         }
         self.lines_pending = false;
     }
@@ -930,6 +1066,51 @@ impl Client {
     fn release(&mut self, hub: &Hub) {
         if let Mode::Subscribed(sub) = std::mem::replace(&mut self.mode, Mode::Closing) {
             hub.unsubscribe(&sub);
+        }
+    }
+}
+
+/// `observations` (module docs).
+impl Client {
+    /// Answers the waiting `observations` once its refresh finished or
+    /// [`observe::WAIT`] passed.
+    fn step_observe(&mut self, ctx: &Ctx<'_>, now: Instant) {
+        let Mode::Observe { id, ticket, asked } = self.mode else {
+            return;
+        };
+        let Some(observer) = ctx.status.observer.as_deref() else {
+            return;
+        };
+        let finished = observer.finished_since(ticket);
+        if !finished && now < asked + observe::WAIT {
+            return;
+        }
+        self.mode = Mode::Requests;
+        self.observation(id, observer.current(!finished), ctx, now);
+    }
+
+    fn observation(
+        &mut self,
+        id: RequestId,
+        sample: Option<antimalware_common::ObservationSample>,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) {
+        match sample {
+            Some(sample) => self.respond(
+                &ResponseLine {
+                    id: Some(id),
+                    response: Response::Observations(Box::new(sample)),
+                },
+                now,
+            ),
+            None => {
+                bump(&ctx.counters.unavailable);
+                self.respond(
+                    &error_line(id, ErrorCode::Unavailable, OBSERVATIONS_UNAVAILABLE),
+                    now,
+                );
+            }
         }
     }
 }
@@ -1229,7 +1410,7 @@ impl Client {
                 Some(op)
             }
             // Answered in full by `take_answer`.
-            AlertWork::Ack => None,
+            AlertWork::Ack | AlertWork::Allowlist | AlertWork::Actions => None,
         }
     }
 
@@ -1281,6 +1462,19 @@ impl Client {
         self.lines_pending = false;
         self.partial_since = None;
         self.more_stream = true;
+    }
+
+    fn records(&mut self, id: RequestId, response: Result<Response, ParseError>, now: Instant) {
+        match response {
+            Ok(response) => self.respond(
+                &ResponseLine {
+                    id: Some(id),
+                    response,
+                },
+                now,
+            ),
+            Err(_) => self.internal(id, "the stored records cannot be shown", now),
+        }
     }
 
     /// Applies the `alerts` thread's answer to `op`; `false` once the
@@ -1362,6 +1556,32 @@ impl Client {
                 tail.rows = rows.into();
                 true
             }
+            (ClientAnswer::Allowlist(Ok(mut rows)), AlertWork::Allowlist) => {
+                let next_before = trim_page(&mut rows, ALLOWLIST_PAGE_SIZE, |row| row.id.get());
+                let entries = rows.into_iter().map(|row| allowlist_row(row, self.access));
+                let response = entries.collect::<Result<_, _>>().map(|entries| {
+                    Response::Allowlist(AllowlistPage {
+                        boot_id: ctx.status.boot_id,
+                        next_before,
+                        entries,
+                    })
+                });
+                self.records(id, response, now);
+                false
+            }
+            (ClientAnswer::Actions(Ok(mut rows)), AlertWork::Actions) => {
+                let next_before = trim_page(&mut rows, ACTIONS_PAGE_SIZE, |row| row.seq);
+                let actions = rows.into_iter().map(action_row).collect::<Result<_, _>>();
+                let response = actions.map(|actions| {
+                    Response::Actions(ActionsPage {
+                        boot_id: ctx.status.boot_id,
+                        next_before,
+                        actions,
+                    })
+                });
+                self.records(id, response, now);
+                false
+            }
             (ClientAnswer::List(Ok(page)), AlertWork::List(list)) => {
                 let advanced = list.after.is_none_or(|after| page.next > after);
                 if !page.exhausted && (!advanced || page.alerts.is_empty()) {
@@ -1405,6 +1625,10 @@ impl Client {
                 }
                 false
             }
+            (ClientAnswer::Stale, AlertWork::Ack) => {
+                self.respond(&error_line(id, ErrorCode::Stale, STALE_REVISION), now);
+                false
+            }
             (ClientAnswer::Get(Ok(None)) | ClientAnswer::Acknowledge(Ok(None)), _) => {
                 self.respond(
                     &error_line(id, ErrorCode::NotFound, "no alert with this key is stored"),
@@ -1414,6 +1638,8 @@ impl Client {
             }
             (
                 ClientAnswer::List(Err(e))
+                | ClientAnswer::Allowlist(Err(e))
+                | ClientAnswer::Actions(Err(e))
                 | ClientAnswer::Get(Err(e))
                 | ClientAnswer::Acknowledge(Err(e))
                 | ClientAnswer::Subscribe(Err(e)),
@@ -1429,6 +1655,65 @@ impl Client {
             }
         }
     }
+}
+
+/// Discard the lookahead row. Resume strictly before the last visible row.
+fn trim_page<T>(rows: &mut Vec<T>, size: usize, key: impl FnOnce(&T) -> u64) -> Option<u64> {
+    if rows.len() <= size {
+        return None;
+    }
+    rows.truncate(size);
+    rows.last().map(key)
+}
+
+fn allowlist_row(
+    mut row: StoredAllowlistEntry,
+    access: Access,
+) -> Result<AllowlistRow, ParseError> {
+    let reason = if access.is_privileged() {
+        MessageText::from(row.reason.as_str())
+    } else {
+        row.added_by.name = None;
+        MessageText::from("[redacted]")
+    };
+    Ok(AllowlistRow {
+        id: row.id.get(),
+        scope: Ident::new(&row.scope)?,
+        value: Text::from_bytes(&row.value),
+        rule: row.rule.as_deref().map(NameText::from_bytes),
+        expires: row.expires,
+        added: row.added,
+        added_by: row.added_by,
+        reason,
+    })
+}
+
+fn action_row(row: ActionAuditRecord) -> Result<ActionRow, ParseError> {
+    let (name, alert, entry) = match row.action {
+        AuditedAction::Acknowledge(key) => ("alert.acknowledge", Some(key), None),
+        AuditedAction::Reopen(key) => ("alert.reopen", Some(key), None),
+        AuditedAction::AllowlistAdd(entry) => ("allowlist.add", None, Some(entry)),
+        AuditedAction::AllowlistRemove(entry) => ("allowlist.remove", None, Some(entry)),
+        AuditedAction::AllowlistExpire(entry) => ("allowlist.expire", None, Some(entry)),
+        AuditedAction::Response { kind, alert } => (kind.as_str(), alert, None),
+    };
+    let allowlist = match entry {
+        Some(entry) => Some(ActionAllowlist {
+            id: entry.id.get(),
+            scope: Ident::new(entry.scope)?,
+        }),
+        None => None,
+    };
+    Ok(ActionRow {
+        seq: row.seq,
+        at: row.at,
+        action: AuditAction::from_name(name)?,
+        actor: ActorKind::from_name(row.actor_kind)?,
+        outcome: Ident::new(row.outcome)?,
+        dry_run: row.dry_run,
+        alert,
+        allowlist,
+    })
 }
 
 /// The cursor of change position `seq`: `c` and the decimal number.
