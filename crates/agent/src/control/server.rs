@@ -76,6 +76,19 @@
 //!   closes the connection before any role decision; every other peer
 //!   gets the role [`access::decide`] gives it.
 //!
+//! - `allowlist.add` and `allowlist.remove` (change role, P5.1.9) go
+//!   to the `alerts` thread like the reads: the operator is the peer's
+//!   uid and the time the agent's clock, never the request; the entry is
+//!   checked with the engine's `Entry::parse` before the store writes it
+//!   and the set in force is rebuilt at once. A refused entry is
+//!   `invalid_request` with the engine's or the store's reason, an
+//!   unknown id `not_found`.
+//! - `rules.set`, `rules.reset` and `config.reload` (change role) go
+//!   to the main thread through the policy desk (`policy` module docs):
+//!   the connection reads no further request until the answer, waits at
+//!   most [`POLICY_WAIT`], then gets `busy` saying the outcome is
+//!   unknown. Another change in progress is `busy`; without a desk the
+//!   answer is `unavailable`.
 //! - `observations` is answered from the sampler ([`Observer`]): the
 //!   cached sample, or after the refresh it starts or one already
 //!   running, waiting at most [`observe::WAIT`] without reading further
@@ -102,13 +115,13 @@ use std::time::{Duration, Instant};
 use antimalware_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES};
 use antimalware_common::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, Acknowledged, ActionAllowlist, ActionRow, ActionsPage,
-    ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams, AllowlistPage,
-    AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter, Cursor, End,
-    EndReason, ErrorBody, ErrorCode, Event, HostId, INCIDENTS_PAGE_SIZE, Ident, IncidentClosed,
-    IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage, LineHead, LineSplitter, List,
-    Lost, MessageText, NameText, PageSize, ParseError, PublicConfig, Request, RequestError,
-    RequestId, RequestLine, RequestType, Response, ResponseLine, Role, SCHEMA_VERSION, Status,
-    Subscribed, Text, User, UserId,
+    ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams, AllowlistChanged,
+    AllowlistPage, AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter, Cursor,
+    End, EndReason, ErrorBody, ErrorCode, Event, HostId, INCIDENTS_PAGE_SIZE, Ident,
+    IncidentClosed, IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage, LineHead,
+    LineSplitter, List, Lost, MessageText, NameText, PageSize, ParseError, PublicConfig, Request,
+    RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
+    SCHEMA_VERSION, Status, Subscribed, Text, User, UserId,
 };
 use antimalware_store::{
     ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
@@ -125,6 +138,7 @@ use crate::alerts::{
     self, AlertClient, AlertFeed, AlertStats, ClientAnswer, ClientRequest, Pending, Refused,
 };
 use crate::pipeline::PipelineStats;
+use crate::policy::{Desk, POLICY_WAIT, PolicyAnswer, PolicyRequest};
 use crate::reload::ConfigState;
 use crate::service::watchdog::{Heartbeat, Watch, Watched};
 
@@ -289,6 +303,9 @@ pub struct StatusSource {
     pub capabilities: Vec<Capability>,
     /// The `observations` sampler; `None` when it did not start.
     pub observer: Option<Arc<Observer>>,
+    /// The way to the main thread for policy changes; `None` without
+    /// one (`unavailable`).
+    pub policy: Option<Arc<Desk>>,
 }
 
 impl StatusSource {
@@ -379,6 +396,12 @@ enum Mode {
         ticket: u64,
         asked: Instant,
     },
+    /// Waiting for the main thread's answer to a policy change.
+    Policy {
+        id: RequestId,
+        ticket: u64,
+        asked: Instant,
+    },
     /// Writing its last lines, then closing.
     Closing,
 }
@@ -407,6 +430,8 @@ pub const CHUNK_RETRY: Duration = Duration::from_millis(25);
 
 enum AlertWork {
     Allowlist,
+    /// `allowlist.add` or `allowlist.remove`.
+    AllowlistChange,
     Actions,
     /// `incidents.list`: the `since` asked for and the page size.
     Incidents {
@@ -564,7 +589,7 @@ impl Client {
             Mode::Alerts(op) => {
                 op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
             }
-            Mode::Observe { .. } | Mode::Closing => false,
+            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Closing => false,
         }
     }
 
@@ -573,7 +598,7 @@ impl Client {
         let wants_input = match self.mode {
             Mode::Requests => !self.lines_pending,
             Mode::Subscribed(_) => true,
-            Mode::Alerts(_) | Mode::Observe { .. } | Mode::Closing => false,
+            Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. } | Mode::Closing => false,
         };
         if wants_input && !self.read_closed {
             flags |= PollFlags::IN;
@@ -612,6 +637,10 @@ impl Client {
                 .into_iter()
                 .flatten()
                 .min(),
+            Mode::Policy { asked, .. } => [writing, Some(*asked + POLICY_WAIT)]
+                .into_iter()
+                .flatten()
+                .min(),
             Mode::Closing => writing,
         }
     }
@@ -627,7 +656,10 @@ impl Client {
         // without being asked for, so waiting on would make the loop spin:
         // close, which drops the `Pending`.
         if revents.contains(PollFlags::HUP)
-            && matches!(self.mode, Mode::Alerts(_) | Mode::Observe { .. })
+            && matches!(
+                self.mode,
+                Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. }
+            )
         {
             self.done = true;
             return;
@@ -639,6 +671,7 @@ impl Client {
             self.process(ctx, now);
             self.step_alerts(ctx, now);
             self.step_observe(ctx, now);
+            self.step_policy(ctx, now);
             self.pull(ctx.hub, now);
             self.flush(now);
         }
@@ -655,7 +688,7 @@ impl Client {
             Ok(n) => {
                 if matches!(
                     self.mode,
-                    Mode::Requests | Mode::Alerts(_) | Mode::Observe { .. }
+                    Mode::Requests | Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. }
                 ) {
                     self.splitter.push(buf.get(..n).unwrap_or_default());
                     self.lines_pending = true;
@@ -810,6 +843,82 @@ impl Client {
                 now,
             ),
             Request::AlertsList(params) => self.start_list(line.id, params, ctx, now),
+            Request::AllowlistAdd(params) => {
+                let reason = whole(&params.reason);
+                let rule = match &params.rule {
+                    Some(rule) => match whole(rule) {
+                        Some(rule) => Some(rule.as_bytes().to_vec()),
+                        None => {
+                            self.invalid(line.id, "the rule id must be UTF-8 and whole", ctx, now);
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
+                    self.invalid(
+                        line.id,
+                        "a reason is required: 1 to 512 bytes of text",
+                        ctx,
+                        now,
+                    );
+                    return;
+                };
+                if params.value.is_truncated() || params.value.is_empty() {
+                    self.invalid(line.id, "the value must be whole and not empty", ctx, now);
+                    return;
+                }
+                let request = ClientRequest::AllowlistAdd {
+                    scope: params.scope.as_str().to_owned(),
+                    value: params.value.as_bytes().to_vec(),
+                    rule,
+                    expires: params.expires,
+                    reason: reason.to_owned(),
+                    by: operator(&self.peer),
+                    at: alerts::health_clock().1,
+                };
+                self.start_alerts(line.id, AlertWork::AllowlistChange, request, ctx, now);
+            }
+            Request::AllowlistRemove(params) => {
+                let request = ClientRequest::AllowlistRemove {
+                    id: params.id,
+                    by: operator(&self.peer),
+                    at: alerts::health_clock().1,
+                };
+                self.start_alerts(line.id, AlertWork::AllowlistChange, request, ctx, now);
+            }
+            Request::RulesSet(params) => {
+                if params.mode.is_none() && params.severity.is_none() {
+                    self.invalid(line.id, "rules.set needs a mode or a severity", ctx, now);
+                    return;
+                }
+                let Some(rule) = whole(&params.rule) else {
+                    self.invalid(line.id, "the rule id must be UTF-8 and whole", ctx, now);
+                    return;
+                };
+                let request = PolicyRequest::RulesSet {
+                    rule: rule.to_owned(),
+                    mode: params.mode,
+                    severity: params.severity,
+                    by: self.peer.uid,
+                };
+                self.start_policy(line.id, request, ctx, now);
+            }
+            Request::RulesReset(params) => {
+                let Some(rule) = whole(&params.rule) else {
+                    self.invalid(line.id, "the rule id must be UTF-8 and whole", ctx, now);
+                    return;
+                };
+                let request = PolicyRequest::RulesReset {
+                    rule: rule.to_owned(),
+                    by: self.peer.uid,
+                };
+                self.start_policy(line.id, request, ctx, now);
+            }
+            Request::ConfigReload(_) => {
+                let request = PolicyRequest::Reload { by: self.peer.uid };
+                self.start_policy(line.id, request, ctx, now);
+            }
             Request::IncidentsList(params) => self.start_incidents(line.id, params, ctx, now),
             Request::IncidentsShow(params) => self.start_alerts(
                 line.id,
@@ -1021,7 +1130,7 @@ impl Client {
                     self.store_timed_out(id, ack, ctx, now);
                 }
             }
-            Mode::Observe { .. } => {
+            Mode::Observe { .. } | Mode::Policy { .. } => {
                 if write_stalled {
                     self.time_out(ctx, "answers not read");
                 }
@@ -1060,6 +1169,7 @@ impl Client {
             }
             Mode::Alerts(op) => match op.work {
                 AlertWork::Allowlist
+                | AlertWork::AllowlistChange
                 | AlertWork::Actions
                 | AlertWork::Incidents { .. }
                 | AlertWork::Incident => {}
@@ -1067,7 +1177,7 @@ impl Client {
                     self.respond(&end_line(op.id, EndReason::Shutdown), now);
                 }
             },
-            Mode::Observe { .. } | Mode::Requests | Mode::Closing => {}
+            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Requests | Mode::Closing => {}
         }
         self.lines_pending = false;
     }
@@ -1086,6 +1196,70 @@ impl Client {
         if let Mode::Subscribed(sub) = std::mem::replace(&mut self.mode, Mode::Closing) {
             hub.unsubscribe(&sub);
         }
+    }
+}
+
+/// Policy changes (module docs).
+impl Client {
+    fn invalid(&mut self, id: RequestId, message: &str, ctx: &Ctx<'_>, now: Instant) {
+        bump(&ctx.counters.invalid);
+        self.respond(&error_line(id, ErrorCode::InvalidRequest, message), now);
+    }
+
+    /// Puts `request` on the policy desk and waits in [`Mode::Policy`].
+    fn start_policy(&mut self, id: RequestId, request: PolicyRequest, ctx: &Ctx<'_>, now: Instant) {
+        let Some(desk) = ctx.status.policy.as_deref() else {
+            bump(&ctx.counters.unavailable);
+            let message = "policy changes are not available in this agent";
+            self.respond(&error_line(id, ErrorCode::Unavailable, message), now);
+            return;
+        };
+        let Some(ticket) = desk.submit(request) else {
+            let message = "another policy change is in progress; try again";
+            self.respond(&error_line(id, ErrorCode::Busy, message), now);
+            return;
+        };
+        bump(&ctx.counters.served);
+        self.mode = Mode::Policy {
+            id,
+            ticket,
+            asked: now,
+        };
+    }
+
+    /// Answers the waiting policy change once the main thread did, or
+    /// after [`POLICY_WAIT`] with `busy` (outcome unknown).
+    fn step_policy(&mut self, ctx: &Ctx<'_>, now: Instant) {
+        let Mode::Policy { id, ticket, asked } = self.mode else {
+            return;
+        };
+        let Some(desk) = ctx.status.policy.as_deref() else {
+            return;
+        };
+        let answer: Option<PolicyAnswer> = desk.answer(ticket);
+        let line = match answer {
+            Some(Ok(changed)) => ResponseLine {
+                id: Some(id),
+                response: Response::Policy(changed),
+            },
+            Some(Err((code, message))) => {
+                if code == ErrorCode::InvalidRequest {
+                    bump(&ctx.counters.invalid);
+                }
+                error_line(id, code, &message)
+            }
+            None if now >= asked + POLICY_WAIT => {
+                desk.abandon(ticket);
+                error_line(
+                    id,
+                    ErrorCode::Busy,
+                    "the policy change did not finish in time: whether it was applied is                      unknown; check rules list and config show before trying again",
+                )
+            }
+            None => return,
+        };
+        self.mode = Mode::Requests;
+        self.respond(&line, now);
     }
 }
 
@@ -1453,6 +1627,7 @@ impl Client {
             // Answered in full by `take_answer`.
             AlertWork::Ack
             | AlertWork::Allowlist
+            | AlertWork::AllowlistChange
             | AlertWork::Actions
             | AlertWork::Incidents { .. }
             | AlertWork::Incident => None,
@@ -1532,6 +1707,7 @@ impl Client {
         now: Instant,
     ) -> bool {
         let id = op.id;
+        let removed = matches!(answer, ClientAnswer::AllowlistRemove(_));
         match (answer, &mut op.work) {
             (ClientAnswer::Subscribe(Ok(Some(feed))), AlertWork::Tail(tail))
                 if tail.feed.is_none() =>
@@ -1708,6 +1884,33 @@ impl Client {
                 self.records(id, response, now);
                 false
             }
+            (ClientAnswer::AllowlistAdd(Ok(Err(why))), AlertWork::AllowlistChange) => {
+                bump(&ctx.counters.invalid);
+                self.respond(&error_line(id, ErrorCode::InvalidRequest, &why), now);
+                false
+            }
+            (
+                ClientAnswer::AllowlistAdd(Ok(Ok(entry)))
+                | ClientAnswer::AllowlistRemove(Ok(Some(entry))),
+                AlertWork::AllowlistChange,
+            ) => {
+                let response = allowlist_row(*entry, self.access).map(|entry| {
+                    Response::AllowlistChanged(Box::new(AllowlistChanged {
+                        boot_id: ctx.status.boot_id,
+                        removed,
+                        entry,
+                    }))
+                });
+                self.records(id, response, now);
+                false
+            }
+            (ClientAnswer::AllowlistRemove(Ok(None)), _) => {
+                self.respond(
+                    &error_line(id, ErrorCode::NotFound, "no allowlist entry has this id"),
+                    now,
+                );
+                false
+            }
             (ClientAnswer::Incident(Ok(None)), _) => {
                 self.respond(
                     &error_line(
@@ -1734,7 +1937,9 @@ impl Client {
                 | ClientAnswer::Acknowledge(Err(e))
                 | ClientAnswer::Subscribe(Err(e))
                 | ClientAnswer::Incidents(Err(e))
-                | ClientAnswer::Incident(Err(e)),
+                | ClientAnswer::Incident(Err(e))
+                | ClientAnswer::AllowlistAdd(Err(e))
+                | ClientAnswer::AllowlistRemove(Err(e)),
                 _,
             ) => {
                 log::error!("control socket: alert request failed: {e}");
@@ -1747,6 +1952,11 @@ impl Client {
             }
         }
     }
+}
+
+/// A text from a request as UTF-8, or `None` if it is not or was cut.
+fn whole<const N: usize>(text: &Text<N>) -> Option<&str> {
+    text.as_str().filter(|_| !text.is_truncated())
 }
 
 /// Discard the lookahead row. Resume strictly before the last visible row.

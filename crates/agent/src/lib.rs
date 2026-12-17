@@ -26,6 +26,9 @@
 //!   without following symlinks, verified and built into a rule set.
 //! - [`control`]: the control socket: socket file, peer credentials and
 //!   roles, the `events.tail` tap, the `control` thread.
+//! - [`policy`]: local policy changes from the control socket
+//!   (`rules.set`, `rules.reset`, `config.reload`), run on the main
+//!   thread.
 //! - [`service`]: systemd readiness, stopping and watchdog notifications.
 //! - [`daemon`]: command line, signals, exit codes.
 //!
@@ -44,6 +47,7 @@ pub mod daemon;
 pub mod identity;
 pub mod logger;
 pub mod pipeline;
+pub mod policy;
 pub mod probe;
 pub mod queue;
 pub mod reload;

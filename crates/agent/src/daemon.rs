@@ -106,6 +106,7 @@ use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
 use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
+use crate::policy::{self, Desk};
 use crate::probe;
 use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::rules;
@@ -184,6 +185,8 @@ enum Wake {
     Signal(&'static str),
     /// SIGHUP: reload the configuration.
     Reload,
+    /// A policy change waits on the desk (`policy` module docs).
+    Policy,
     /// The consumer panicked.
     ConsumerFailed,
 }
@@ -423,9 +426,21 @@ impl Reloader<'_> {
         if !self.requests.take() {
             return;
         }
+        log::info!("SIGHUP: reloading the configuration");
+        self.apply(hub, notifier, status, stats);
+    }
+
+    /// Reloads now (a pending SIGHUP included) and returns what it did.
+    fn apply(
+        &self,
+        hub: &Hub,
+        notifier: &Notifier,
+        status: &str,
+        stats: &PipelineStats,
+    ) -> Outcome {
+        self.requests.take();
         let refusals = self.state.pack_refusals();
         let homes = self.state.rule_health();
-        log::info!("SIGHUP: reloading the configuration");
         notifier.reloading(&format!("{status}; reloading the configuration"));
         let path = &self.options.config;
         let loaded = config_file::load(path, self.options.explicit_config);
@@ -453,6 +468,7 @@ impl Reloader<'_> {
             ),
         };
         notifier.ready(&text);
+        outcome
     }
 }
 
@@ -568,6 +584,10 @@ fn run_pipeline(
     reloader
         .state
         .raise_home_health(&RuleHealth::default(), |kind| stats.raise_health(kind));
+    let policy_tx = wake_tx.clone();
+    let desk = Arc::new(Desk::new(Arc::clone(&hub), move || {
+        let _ = policy_tx.send(Wake::Policy);
+    }));
     let status = StatusSource {
         stats: pipeline.stats(),
         host_id,
@@ -577,6 +597,7 @@ fn run_pipeline(
         alerts: alert_stats,
         capabilities: namespaces.capabilities(),
         observer,
+        policy: Some(Arc::clone(&desk)),
     };
     let limits = test_hooks::control_limits(Limits::default());
     // Answers of the `alerts` thread wake the control thread.
@@ -621,6 +642,18 @@ fn run_pipeline(
         match message {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(Wake::Reload) => reloader.run(&hub, notifier, &running, &stats),
+            Ok(Wake::Policy) => {
+                if let Some((ticket, request)) = desk.take() {
+                    let answer = policy::execute(
+                        request,
+                        reloader.state,
+                        boot_id,
+                        Path::new(access::PASSWD_FILE),
+                        || reloader.apply(&hub, notifier, &running, &stats),
+                    );
+                    desk.finish(ticket, answer);
+                }
+            }
             Ok(Wake::Signal(name)) => {
                 log::info!("{name}: shutting down");
                 break;

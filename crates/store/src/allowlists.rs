@@ -338,13 +338,14 @@ impl Store {
 
     /// Removes an entry, by `by` at `at`, and writes an `allowlist.remove`
     /// record with the whole entry to the action audit, in one transaction.
-    /// Returns `false`, writing nothing, if no entry has this id.
+    /// Returns the removed entry; `None`, writing nothing, if no entry has
+    /// this id.
     pub fn remove_allowlist_entry(
         &mut self,
         id: AllowlistId,
         by: &User,
         at: WallTime,
-    ) -> Result<bool> {
+    ) -> Result<Option<StoredAllowlistEntry>> {
         let by = serde_json::to_string(by).map_err(|_| Error::Encode)?;
         let tx = self
             .conn
@@ -354,13 +355,13 @@ impl Store {
             .query_row([id.to_sql()], EntryRow::read)
             .optional()?;
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(None);
         };
         let entry = row.decode()?;
         tx.prepare_cached(DELETE)?.execute([id.to_sql()])?;
         audit(&tx, at, "allowlist.remove", Some(&by), &entry)?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(entry))
     }
 
     /// Removes every entry whose expiry is at or before `now` and writes an
