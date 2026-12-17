@@ -3,10 +3,14 @@
 .proc-tools label svg { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
 .proc-tools input { width: clamp(188px, 19vw, 270px); padding-left: 31px; }
 .proc-tools input::placeholder { color: var(--muted); opacity: 1; }
+/* Fill the space left below a shell notice instead of pushing the panel footers out of view. */
+#main:has(> #screen > .processes-route) { display: flex; flex-direction: column; }
+#main:has(> #screen > .processes-route) > #screen { flex: 1 0 auto; display: flex; flex-direction: column; }
 .processes-route {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(256px, 25vw, 340px);
-  height: max(490px, calc(100vh - 52px));
+  flex: 1 1 0;
+  min-height: 490px;
   padding: 20px var(--gutter);
   gap: var(--gap);
   font-size: 12px;
@@ -132,7 +136,7 @@
   .processes-route .proc-detail dl, .processes-route .proc-detail section { padding: 12px; }
 }
 @media (max-width: 840px), (max-height: 410px) {
-  .processes-route { grid-template-columns: minmax(0, 1fr); height: auto; padding-block: 12px; }
+  .processes-route { grid-template-columns: minmax(0, 1fr); flex: none; min-height: 0; padding-block: 12px; }
   .processes-route .proc-chart { height: max(390px, 68vh); }
   .processes-route .proc-inspector { max-height: max(390px, 80vh); }
   .processes-route .proc-detail { flex-basis: auto; }
