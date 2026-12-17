@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register, go, refresh, announce, show, el, button, text, items, icon } = window.Desktop;
+  const { register, go, refresh, announce, show, el, button, text, items, icon, ackSupport, acknowledge } = window.Desktop;
   const open = a => a.state === 'open' || a.state === 'reopened';
   const filters = [
     ['Open', open],
@@ -12,6 +12,28 @@
   let currentId;
   let currentTab = 0;
   let currentRaw;
+  // The last finished acknowledgement, shown once after its refresh.
+  let ackResult = null;
+  const ackText = {
+    checking: 'Checking that the alert is unchanged…',
+    confirming: 'Confirm in the system dialog. Cancel is the default.',
+    authorizing: 'Waiting for administrator authentication…',
+    committing: 'Recording the acknowledgement. It can no longer be cancelled.',
+    acknowledged: 'Acknowledged. The review is recorded and the alert was refreshed.',
+    cancelled: 'Cancelled. Nothing was recorded.',
+    denied: 'Authentication failed or was refused. Nothing was recorded.',
+    unavailable: 'Acknowledgement unavailable: the helper, authentication or the agent could not serve it. Nothing was recorded.',
+    refused: 'The agent refused the acknowledgement. Nothing was recorded. Review the alert again.',
+    stale: 'The alert or the agent changed since this review. Nothing was recorded. Review the refreshed alert.',
+    rejected: 'The helper rejected the request. Nothing was recorded.',
+    unknown: 'Outcome unknown: the acknowledgement may have been recorded. Check the state and audit history before trying again.'
+  };
+  const ackSetup = {
+    absent: 'Acknowledgement needs the installed desktop client.',
+    missing: 'Administrator acknowledgement is not set up on this host. An administrator can run antimalware-ctl alerts ack with this alert ID.',
+    busy: 'Another acknowledgement is still finishing. Select the alert again later.',
+    available: 'Records that an administrator reviewed this alert. It does not stop processes or suppress future alerts.'
+  };
 
   const titleCase = s => s.charAt(0).toUpperCase() + s.slice(1);
   const tone = severity => ['high', 'critical'].includes(severity) ? 'hot' : severity === 'medium' ? 'warm' : '';
@@ -140,6 +162,59 @@
     const info = el('p', 'muted', `Last seen ${wall(evt.payload.evidence.last_seen ?? evt.ts_wall)} UTC · Rule `);
     info.append(el('code', '', row.rule));
     detail.append(bar, el('h2', '', row.title || 'Untitled alert'), info);
+    return info;
+  }
+
+  // Offered only for the current, complete detail of an open or reopened
+  // alert, and only while the native channel reports a root-owned helper.
+  async function acknowledgement(after, alert, current, signal) {
+    const shown = ackResult?.id === alert.id ? ackResult.state : null;
+    ackResult = null;
+    if (!open(alert) && !shown) return;
+    const box = el('div', 'alert-ack');
+    const status = el('p', 'alert-note', shown ? ackText[shown] : '');
+    status.setAttribute('role', 'status');
+    after.after(box);
+    if (!open(alert)) {
+      box.append(status);
+      return;
+    }
+    let pending = null;
+    const action = button('Acknowledge', () => {
+      if (action.getAttribute('aria-disabled') === 'true' || pending) return;
+      action.setAttribute('aria-disabled', 'true');
+      update('checking');
+      pending = acknowledge(alert.id, alert.body.cursor, update);
+    });
+    const stop = button('Cancel', () => pending?.cancel());
+    stop.setAttribute('aria-label', 'Cancel acknowledgement');
+    stop.hidden = true;
+    action.setAttribute('aria-disabled', 'true');
+    box.append(action, stop, status);
+    signal.addEventListener('abort', () => pending?.detach(), { once: true });
+    function update(state) {
+      if (signal.aborted) return;
+      const done = Object.hasOwn(ackText, state) && !['checking', 'confirming', 'authorizing', 'committing'].includes(state);
+      status.textContent = ackText[state];
+      status.className = done && !['acknowledged', 'cancelled'].includes(state) ? 'alert-warning' : 'alert-note';
+      stop.hidden = done || state === 'committing';
+      announce(ackText[state]);
+      if (!done) return;
+      pending = null;
+      if (state === 'acknowledged' || state === 'stale') {
+        ackResult = { id: alert.id, state };
+        refresh();
+      } else action.setAttribute('aria-disabled', 'false');
+    }
+    if (!current) {
+      status.textContent = 'Refresh before acknowledging: the alert changed since the list was read.';
+      return;
+    }
+    if (!shown) status.textContent = 'Checking whether administrator acknowledgement is available…';
+    const support = await ackSupport();
+    if (signal.aborted || pending) return;
+    if (!shown) status.textContent = ackSetup[support];
+    action.setAttribute('aria-disabled', String(support !== 'available'));
   }
 
   function processNode(proc, role) {
@@ -488,12 +563,12 @@
     if (ctx.signal.aborted) return;
     pending.remove();
     const listed = rows.find(a => a.id === id);
+    const current = listed?.body.cursor === data.alert.body.cursor && listed.state === data.alert.state;
     if (!listed) detail.append(warning('Selected alert is outside the loaded list or time range.'));
-    else if (listed.body.cursor !== data.alert.body.cursor || listed.state !== data.alert.state) {
-      detail.append(warning('Alert changed since the list was read. Refresh to update the list.'));
-    }
-    header(detail, data.alert, ctx.signal);
+    else if (!current) detail.append(warning('Alert changed since the list was read. Refresh to update the list.'));
+    const info = header(detail, data.alert, ctx.signal);
     evidence(detail, data);
     announce(`${data.alert.title} · ${data.alert.severity} · ${data.alert.state}`);
+    acknowledgement(info, data.alert, current, ctx.signal);
   });
 })();

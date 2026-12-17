@@ -89,6 +89,12 @@ usable. No background polling, command execution or mutations in screens.
   its `boot_id` with `ctx.status`; it rejects like other reads. Fewer offered
   than eligible, unread offered keys and either gap group mean partial
   coverage, never an empty result. A missing method means unavailable.
+- `Desktop.ackSupport()` resolves `available`, `missing`, `busy` or `absent`
+  (no native channel). `Desktop.acknowledge(id, cursor, onState)` starts one
+  native acknowledgement of the shown alert line and returns `{cancel, detach}`;
+  `onState` gets the progress and outcome names of the [native channel](../README.md#acknowledgement-channel).
+  Only Alerts uses it, for a current open or reopened detail. Never retry;
+  detach on abort so a late outcome cannot reach the next detail.
 - Call `Desktop.markStale()` only when a reply you actually read has a
   different `boot_id` from `ctx.status` (the agent restarted between reads).
   It records **Stale snapshot** as the last read error: the notice asks for a

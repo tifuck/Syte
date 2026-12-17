@@ -494,5 +494,6 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations });
+  const { ackSupport, acknowledge } = Agent;
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, ackSupport, acknowledge });
 })();

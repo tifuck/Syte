@@ -198,5 +198,8 @@ It implements `Prepare` and `Commit` above with one outcome byte each, and
 splits **Refused** into `refused` and `stale` and adds `rejected` for
 calls the helper refuses itself (bad input, ineligible caller, early,
 foreign, mismatched or replayed `Commit`). It is tested against fakes only
-and stays uninstalled and disabled until review and P10.3.6. Client wiring
-is step 3.
+and stays uninstalled and disabled until review and P10.3.6. The desktop
+client side (step 3) is `crates/desktop/src/ack.rs` and the Alerts screen;
+see the [acknowledgement channel](../../crates/desktop/README.md#acknowledgement-channel).
+Its state machine is unit tested; the dialog, bus and polkit paths are not yet
+exercised on a real desktop (P10.3.6).

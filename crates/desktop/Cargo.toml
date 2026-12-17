@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+antimalware-alert-ack = { path = "../alert-ack" }
 antimalware-common.workspace = true
 rustix = { workspace = true, features = ["std", "fs"] }
 serde.workspace = true

@@ -1,5 +1,6 @@
 //! One unprivileged window. Closing it never changes the agent's lifecycle.
 
+mod ack;
 mod bridge;
 mod native;
 
@@ -21,7 +22,8 @@ fn run() -> Result<(), &'static str> {
             return Err("refusing a WebKit sandbox or remote inspector override");
         }
     }
-    bridge::with_worker(native::run)
+    // The second reader serves only native acknowledgement reads.
+    bridge::with_worker(|view| bridge::with_worker(|reader| native::run(view, reader)))
 }
 
 fn main() -> ExitCode {

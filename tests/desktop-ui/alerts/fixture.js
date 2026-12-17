@@ -94,3 +94,98 @@
     };
   });
 })();
+
+// Stand-in for the native acknowledgement channel (ack-* cases only). It
+// replays fixed state sequences; it authenticates nothing and writes nothing.
+(() => {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const scenario = params.get('case');
+  const flows = {
+    ack: ['confirming', 'authorizing', 'committing', 'acknowledged'],
+    'ack-cancelled': ['confirming', 'cancelled'],
+    'ack-denied': ['confirming', 'authorizing', 'denied'],
+    'ack-unavailable': [],
+    'ack-stale': ['stale'],
+    'ack-unknown': ['confirming', 'authorizing', 'committing', 'unknown'],
+    'ack-pending': ['confirming', 'authorizing']
+  };
+  if (!Object.hasOwn(flows, scenario)) return;
+  const pause = Number(params.get('step')) || 700;
+  const log = window.ackLog = [];
+  const reply = (gen, state) => setTimeout(() => window.ackReply(String(gen), state), 30);
+  let active = null;
+  let acked = null;
+
+  function postMessage(message) {
+    const request = JSON.parse(message);
+    log.push(request);
+    if (request.op === 'probe') return reply(0, scenario === 'ack-unavailable' ? 'missing' : 'available');
+    if (request.op === 'cancel') {
+      if (active?.gen === request.gen && active.state !== 'committing') {
+        clearTimeout(active.timer);
+        active = null;
+        reply(request.gen, 'cancelled');
+      }
+      return;
+    }
+    if (request.op !== 'start' || active) return reply(request.gen, 'unavailable');
+    const states = ['checking', ...flows[scenario]];
+    const current = active = { gen: request.gen, state: null };
+    (function next() {
+      if (active !== current) return;
+      current.state = states.shift();
+      window.ackReply(String(current.gen), current.state);
+      if (current.state === 'acknowledged') acked = request.id;
+      if (states.length) current.timer = setTimeout(next, pause);
+      else if (scenario !== 'ack-pending') active = null;
+    })();
+  }
+
+  // After a mock acknowledgement, list and detail reads return the alert
+  // acknowledged at a new cursor, as the agent would.
+  const ackedCursor = 'ack:1';
+  function acknowledged(line) {
+    const at = String(BigInt(Date.now()) * 1000000n);
+    line.body.cursor = ackedCursor;
+    line.body.state = {
+      acknowledged: { at, by: { id: '0', name: 'root' } },
+      history: [{ at, action: 'alert.acknowledge', actor: 'operator', user: { id: '0', name: 'root' } }]
+    };
+    return line;
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    window.webkit.messageHandlers.ack = { postMessage };
+    const bridge = window.webkit.messageHandlers.agent;
+    const forward = bridge.postMessage;
+    const deliver = window.agentReply;
+    const lists = new Map();
+    const lines = new Map();
+    let lastCursor;
+    bridge.postMessage = message => {
+      const request = JSON.parse(message);
+      if (request.op === 'alerts.list') {
+        lists.set(request.id, request.args.since === ackedCursor);
+        if (request.args.since === ackedCursor) request.args.since = lastCursor;
+      }
+      forward(JSON.stringify(request));
+    };
+    window.agentReply = response => {
+      const list = lists.get(response.id);
+      lists.delete(response.id);
+      for (const line of response.ok ? response.data : []) {
+        if (line.type !== 'alert') continue;
+        const id = `${line.body.alert.boot_id}/${line.body.alert.event_id}`;
+        if (id === acked) acknowledged(line);
+        else lines.set(id, line);
+        if (list !== undefined && line.body.cursor !== ackedCursor) lastCursor = line.body.cursor;
+      }
+      if (list === false && acked && lines.has(acked)) {
+        response.data.push(acknowledged(JSON.parse(JSON.stringify(lines.get(acked)))));
+        lines.delete(acked);
+      }
+      deliver(response);
+    };
+  });
+})();
