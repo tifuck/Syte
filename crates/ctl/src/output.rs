@@ -37,9 +37,10 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use antimalware_common::{
-    ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey, EventPayload,
-    IncidentDetail, IncidentRow, ObservationGaps, ObservationSample, ProcessEvidence, ProcessKey,
-    ProcessList, PublicConfig, RuleList, Status, Text, User, WallTime,
+    ActionsPage, Alert, AlertItem, AlertState, AllowlistChanged, AllowlistPage, Argv, Event,
+    EventKey, EventPayload, IncidentDetail, IncidentRow, ObservationGaps, ObservationSample,
+    PolicyChanged, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status, Text,
+    User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -248,6 +249,60 @@ pub fn allowlist(page: &AllowlistPage) -> String {
     }
     if let Some(next) = page.next_before {
         let _ = writeln!(out, "Next page: allowlist list --before {next}");
+    }
+    out
+}
+
+/// The answer to `allowlist add` or `remove`: the entry, and that the
+/// agent's set already follows the change.
+pub fn allowlist_changed(changed: &AllowlistChanged) -> String {
+    let entry = &changed.entry;
+    let what = if changed.removed { "removed" } else { "added" };
+    let mut out = format!(
+        "{what} allowlist entry {}: {} {}",
+        entry.id,
+        entry.scope,
+        text(&entry.value)
+    );
+    if let Some(rule) = &entry.rule {
+        let _ = write!(out, " rule={}", text(rule));
+    }
+    let _ = writeln!(
+        out,
+        " expires={} by={} reason={}",
+        entry
+            .expires
+            .map(wall)
+            .unwrap_or_else(|| "never".to_owned()),
+        user(&entry.added_by),
+        text(&entry.reason)
+    );
+    out.push_str("the agent's allowlist in force already includes this change\n");
+    out
+}
+
+/// The answer to `rules set`, `rules reset` and `config.reload`.
+pub fn policy(changed: &PolicyChanged) -> String {
+    let mut out = String::new();
+    if let (Some(file), Some(what)) = (&changed.file, &changed.file_change) {
+        let _ = writeln!(out, "{} {what} in the local rule directory", text(file));
+    }
+    match &changed.refused {
+        None if changed.reloaded => {
+            let _ = writeln!(
+                out,
+                "reloaded: in force now (generation {})",
+                changed.generation
+            );
+        }
+        refused => {
+            let why = refused.as_ref().map_or_else(|| "?".to_owned(), text);
+            let _ = writeln!(
+                out,
+                "not in force: the reload was refused ({why}); the files stay as written and \
+                 apply at the next reload or start that accepts them"
+            );
+        }
     }
     out
 }

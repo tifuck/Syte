@@ -195,8 +195,9 @@ Design: docs/architecture/ALLOWLISTS.md (section 8).
   `before` (`None` to start). At most `ALLOWLIST_PAGE_MAX` (64) rows,
   including entries pending expiry. Bounds variable-width fields in SQL
   and checks stored fields before returning the page.
-- `remove_allowlist_entry(id, by, at)`: `false` and nothing written
-  for an unknown id.
+- `remove_allowlist_entry(id, by, at)`: the removed entry (P5.1.9:
+  `ctl allowlist remove` shows it); `None` and nothing written for an
+  unknown id.
 - `expire_allowlist_entries(now)`: removes entries with `expires <=
   now`.
 - Each change writes `allowlist.add`, `allowlist.remove` (operator) or

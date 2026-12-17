@@ -52,6 +52,7 @@ impl Fixture {
             alerts: None,
             capabilities: Vec::new(),
             observer: None,
+            policy: None,
         };
         Self {
             _pipeline: pipeline,
@@ -356,7 +357,8 @@ fn every_request_is_checked_against_the_role() {
     serve_input(&mut c, &w, &fx, request(11, "status", "{}").as_bytes());
     let line = read_line(&mut r);
     assert!(matches!(line.response, Response::Status(_)), "{line:?}");
-    // Every request type is read-only except acknowledging an alert,
+    // Every request type is read-only except acknowledging an alert and
+    // the local policy changes,
     // which the admin group is denied by the same check. No wildcard: a
     // new request type must choose its role here.
     for ty in RequestType::ALL {
@@ -374,7 +376,12 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::AlertsTail
             | RequestType::IncidentsList
             | RequestType::IncidentsShow => Role::Read,
-            RequestType::AlertsAck => Role::Change,
+            RequestType::AlertsAck
+            | RequestType::AllowlistAdd
+            | RequestType::AllowlistRemove
+            | RequestType::RulesSet
+            | RequestType::RulesReset
+            | RequestType::ConfigReload => Role::Change,
         };
         assert_eq!(ty.role(), role, "{}", ty.as_str());
     }
@@ -922,6 +929,172 @@ fn incidents_page_by_change_position_and_show_their_alerts() {
         matches!(c.mode, Mode::Requests),
         "the connection stays usable"
     );
+}
+
+#[test]
+fn allowlist_changes_need_root_are_checked_and_audited_as_the_peer() {
+    let (fx, _) = Fixture::with_store("allowlist-change", 0);
+    let add = |body: &str| request(1, "allowlist.add", body);
+    // The admin group may read but not change.
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let body = r#"{"scope":"rule","value":"LOCAL-X","reason":"ticket 1"}"#;
+    for line in [add(body), request(2, "allowlist.remove", r#"{"id":"1"}"#)] {
+        serve_input(&mut c, &w, &fx, line.as_bytes());
+        assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    }
+
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    for bad in [
+        r#"{"scope":"user","value":"0","reason":"root"}"#,
+        r#"{"scope":"path","value":"/","reason":"everything"}"#,
+        r#"{"scope":"rule","value":"agent:queue-loss","reason":"x"}"#,
+        r#"{"scope":"rule","value":"LOCAL-X","reason":""}"#,
+        r#"{"scope":"rule","value":"LOCAL-X","reason":"  "}"#,
+        r#"{"scope":"path","value":"/opt/a","reason":"r","expires":"1"}"#,
+        r#"{"scope":"nope","value":"x","reason":"r"}"#,
+    ] {
+        serve_until_answered(&mut c, &w, &fx, add(bad).as_bytes());
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+    serve_until_answered(&mut c, &w, &fx, add(body).as_bytes());
+    let Response::AllowlistChanged(added) = read_line(&mut r).response else {
+        panic!("expected allowlist_changed");
+    };
+    assert!(!added.removed);
+    assert_eq!(added.boot_id, fx.status.boot_id);
+    assert_eq!(added.entry.scope.as_str(), "rule");
+    assert_eq!(added.entry.value.as_str(), Some("LOCAL-X"));
+    assert_eq!(added.entry.reason.as_str(), Some("ticket 1"));
+    assert_eq!(added.entry.added_by, operator(&c.peer));
+    let id = added.entry.id;
+    // A duplicate is refused, naming the stored entry.
+    serve_until_answered(&mut c, &w, &fx, add(body).as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::InvalidRequest);
+
+    let remove = request(3, "allowlist.remove", &format!(r#"{{"id":"{id}"}}"#));
+    serve_until_answered(&mut c, &w, &fx, remove.as_bytes());
+    let Response::AllowlistChanged(removed) = read_line(&mut r).response else {
+        panic!("expected allowlist_changed");
+    };
+    assert!(removed.removed);
+    assert_eq!(removed.entry, added.entry);
+    serve_until_answered(&mut c, &w, &fx, remove.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+
+    let actions = request(4, "actions.list", "{}");
+    serve_until_answered(&mut c, &w, &fx, actions.as_bytes());
+    let Response::Actions(page) = read_line(&mut r).response else {
+        panic!("expected actions");
+    };
+    let names: Vec<_> = page
+        .actions
+        .items()
+        .iter()
+        .map(|a| a.action.as_str().to_owned())
+        .collect();
+    assert_eq!(names, ["allowlist.remove", "allowlist.add"]);
+}
+
+#[test]
+fn policy_changes_go_to_the_main_thread_one_at_a_time() {
+    let mut fx = Fixture::new();
+    for (ty, body) in [
+        ("rules.set", r#"{"rule":"LOCAL-X","mode":"off"}"#),
+        ("rules.reset", r#"{"rule":"LOCAL-X"}"#),
+        ("config.reload", "{}"),
+    ] {
+        let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+        serve_input(&mut c, &w, &fx, request(1, ty, body).as_bytes());
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::PermissionDenied,
+            "{ty}"
+        );
+        let (mut c, w, mut r) = pair_with_writer(Access::Full);
+        serve_input(&mut c, &w, &fx, request(1, ty, body).as_bytes());
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::Unavailable,
+            "{ty}"
+        );
+    }
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&woken);
+    let desk = Arc::new(Desk::new(Arc::clone(&fx.hub), move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    fx.status.policy = Some(Arc::clone(&desk));
+
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    serve_input(
+        &mut c,
+        &w,
+        &fx,
+        request(1, "rules.set", r#"{"rule":"LOCAL-X"}"#).as_bytes(),
+    );
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::InvalidRequest);
+    let set = request(
+        2,
+        "rules.set",
+        r#"{"rule":"LOCAL-X","mode":"off","severity":"low"}"#,
+    );
+    serve_input(&mut c, &w, &fx, set.as_bytes());
+    assert!(matches!(c.mode, Mode::Policy { .. }));
+    assert_eq!(woken.load(Ordering::Relaxed), 1);
+    // A second client waits its turn.
+    let (mut other, ow, mut or) = pair_with_writer(Access::Full);
+    serve_input(
+        &mut other,
+        &ow,
+        &fx,
+        request(1, "config.reload", "{}").as_bytes(),
+    );
+    assert_eq!(error_code(&read_line(&mut or)), ErrorCode::Busy);
+
+    let (ticket, job) = desk.take().unwrap();
+    assert_eq!(
+        job,
+        PolicyRequest::RulesSet {
+            rule: "LOCAL-X".to_owned(),
+            mode: Some(antimalware_common::Mode::Off),
+            severity: Some(Severity::Low),
+            by: c.peer.uid,
+        }
+    );
+    let changed = antimalware_common::PolicyChanged {
+        boot_id: fx.status.boot_id,
+        file: Some(NameText::from("ctl-LOCAL-X.rules.yaml")),
+        file_change: Ident::new("written").ok(),
+        reloaded: true,
+        refused: None,
+        generation: 1,
+    };
+    desk.finish(ticket, Ok(changed.clone()));
+    serve_until_answered(&mut c, &w, &fx, b"");
+    assert_eq!(read_line(&mut r).response, Response::Policy(changed));
+
+    // No answer in time: busy, outcome unknown; a late answer is dropped.
+    serve_input(
+        &mut c,
+        &w,
+        &fx,
+        request(3, "config.reload", "{}").as_bytes(),
+    );
+    let (ticket, _) = desk.take().unwrap();
+    let Mode::Policy { asked, .. } = c.mode else {
+        panic!("not waiting");
+    };
+    c.step_policy(&fx.ctx(), asked + POLICY_WAIT);
+    c.flush(Instant::now());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::Busy);
+    desk.finish(ticket, Err((ErrorCode::Internal, "late".to_owned())));
+    assert!(desk.answer(ticket).is_none());
 }
 
 fn own_key() -> antimalware_common::ProcessKey {

@@ -281,6 +281,26 @@ requests! {
     /// alerts (at most [`INCIDENT_ALERTS_MAX`]). Answer: one `incident`
     /// line; `not_found` if no such incident is stored.
     IncidentsShow(IncidentsShowParams) => "incidents.show", Read, One;
+    /// `allowlist.add`: store one allowlist entry, checked by the engine
+    /// first, as the connection's peer (never a name from the request),
+    /// and put the new set in force at once (P5.1.9). Answer: one
+    /// `allowlist_changed` line with the stored entry.
+    AllowlistAdd(AllowlistAddParams) => "allowlist.add", Change, One;
+    /// `allowlist.remove`: remove one entry by id and put the new set in
+    /// force at once. Answer: one `allowlist_changed` line with the
+    /// removed entry; `not_found` for an unknown id.
+    AllowlistRemove(AllowlistRemoveParams) => "allowlist.remove", Change, One;
+    /// `rules.set`: write the managed override file of one rule
+    /// (RULES.md 9.5) with a mode and/or a severity, checked with the rule
+    /// loader first, then reload. Answer: one `policy` line.
+    RulesSet(RulesSetParams) => "rules.set", Change, One;
+    /// `rules.reset`: remove the managed override file of one rule, then
+    /// reload. Answer: one `policy` line.
+    RulesReset(RulesResetParams) => "rules.reset", Change, One;
+    /// `config.reload`: reload the agent's configuration file and rules,
+    /// as SIGHUP does, and answer once it is done. Answer: one `policy`
+    /// line.
+    ConfigReload(ConfigReloadParams) => "config.reload", Change, One;
 }
 
 impl Request {
@@ -678,6 +698,97 @@ pub struct IncidentDetail {
     /// Keys of its stored alerts in store order; cut (and flagged) only
     /// for a store holding more than the engine links.
     pub alerts: List<EventKey, INCIDENT_ALERTS_MAX>,
+}
+
+/// Parameters of `allowlist.add` (ALLOWLISTS.md sections 2 and 3). The
+/// operator and the time come from the agent, never from the request;
+/// unknown fields are rejected. A truncated `value`, `rule` or `reason`
+/// is refused, not stored cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistAddParams {
+    /// `path`, `hash`, `lineage`, `user` or `rule`.
+    pub scope: Ident,
+    /// The value bytes: a lineage joins its paths with one NUL byte.
+    pub value: Text<16_387>,
+    /// Only alerts of this rule; not with scope `rule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<NameText>,
+    /// When the entry stops matching; after now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<WallTime>,
+    /// Why: 1 to 512 bytes, no control character.
+    pub reason: MessageText,
+}
+
+/// Parameters of `allowlist.remove`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistRemoveParams {
+    /// The entry id, as `allowlist.list` shows it.
+    #[serde(with = "wire::decimal_u64")]
+    pub id: u64,
+}
+
+/// One `allowlist_changed` line: the entry added or removed. The new set
+/// is in force when it is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistChanged {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// `false`: added; `true`: removed.
+    pub removed: bool,
+    /// The entry as stored.
+    pub entry: AllowlistRow,
+}
+
+/// Parameters of `rules.set`: at least one of `mode` and `severity`;
+/// unknown fields are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesSetParams {
+    /// The rule id.
+    pub rule: NameText,
+    /// The rule's mode (RULES.md 9.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    /// The rule's severity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+}
+
+/// Parameters of `rules.reset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesResetParams {
+    /// The rule id.
+    pub rule: NameText,
+}
+
+/// Parameters of `config.reload`: none. Unknown fields are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigReloadParams {}
+
+/// One `policy` line: what a local policy change did on disk and the
+/// reload after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyChanged {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// The managed file's name in the local rule directory (no
+    /// directory); `null` for `config.reload`.
+    pub file: Option<NameText>,
+    /// `written`, `removed` or `unchanged`; `null` for `config.reload`.
+    pub file_change: Option<Ident>,
+    /// The reload applied the files: the change is in force.
+    pub reloaded: bool,
+    /// Why the reload was refused: the files stay as written and apply at
+    /// the next reload or start that accepts them.
+    pub refused: Option<MessageText>,
+    /// The running generation after it (`rules.list`'s).
+    #[serde(with = "wire::decimal_u64")]
+    pub generation: u64,
 }
 
 /// Parameters of `observations`: none. Unknown fields are rejected.
@@ -1202,6 +1313,12 @@ pub enum Response {
     Incidents(IncidentsPage),
     /// Wire type `incident`: the answer to `incidents.show`.
     Incident(Box<IncidentDetail>),
+    /// Wire type `allowlist_changed`: the answer to `allowlist.add` and
+    /// `allowlist.remove`.
+    AllowlistChanged(Box<AllowlistChanged>),
+    /// Wire type `policy`: the answer to `rules.set`, `rules.reset` and
+    /// `config.reload`.
+    Policy(PolicyChanged),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -1232,6 +1349,8 @@ impl Response {
             Self::Observations(_) => "observations",
             Self::Incidents(_) => "incidents",
             Self::Incident(_) => "incident",
+            Self::AllowlistChanged(_) => "allowlist_changed",
+            Self::Policy(_) => "policy",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -1259,6 +1378,8 @@ impl Serialize for ResponseBody<'_> {
             Response::Observations(body) => body.serialize(s),
             Response::Incidents(body) => body.serialize(s),
             Response::Incident(body) => body.serialize(s),
+            Response::AllowlistChanged(body) => body.serialize(s),
+            Response::Policy(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -1313,6 +1434,8 @@ impl ResponseLine {
             "observations" => Response::Observations(read_body(text).map_err(invalid)?),
             "incidents" => Response::Incidents(read_body(text).map_err(invalid)?),
             "incident" => Response::Incident(read_body(text).map_err(invalid)?),
+            "allowlist_changed" => Response::AllowlistChanged(read_body(text).map_err(invalid)?),
+            "policy" => Response::Policy(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -2117,6 +2240,54 @@ mod tests {
                     r#"{{"v":1,"id":"17","type":"incidents.show","body":{{"incident":{{"boot_id":"{BOOT}","event_id":"9"}}}}}}"#
                 ),
             ),
+            (
+                line(
+                    18,
+                    Request::AllowlistAdd(AllowlistAddParams {
+                        scope: ident("lineage"),
+                        value: Text::from_bytes(b"/usr/bin/a\0/usr/bin/b"),
+                        rule: Some(NameText::from("LOCAL-X")),
+                        expires: Some(WallTime::from_unix_nanos(5)),
+                        reason: MessageText::from("ticket 42"),
+                    }),
+                ),
+                concat!(
+                    r#"{"v":1,"id":"18","type":"allowlist.add","body":{"scope":"lineage","#,
+                    r#""value":"/usr/bin/a\u0000/usr/bin/b","rule":"LOCAL-X","expires":"5","#,
+                    r#""reason":"ticket 42"}}"#
+                )
+                .to_owned(),
+            ),
+            (
+                line(19, Request::AllowlistRemove(AllowlistRemoveParams { id: u64::MAX })),
+                r#"{"v":1,"id":"19","type":"allowlist.remove","body":{"id":"18446744073709551615"}}"#
+                    .to_owned(),
+            ),
+            (
+                line(
+                    20,
+                    Request::RulesSet(RulesSetParams {
+                        rule: NameText::from("LNX-PERSIST-0004"),
+                        mode: Some(Mode::Off),
+                        severity: Some(Severity::Low),
+                    }),
+                ),
+                r#"{"v":1,"id":"20","type":"rules.set","body":{"rule":"LNX-PERSIST-0004","mode":"off","severity":"low"}}"#
+                    .to_owned(),
+            ),
+            (
+                line(
+                    21,
+                    Request::RulesReset(RulesResetParams {
+                        rule: NameText::from("LOCAL-X"),
+                    }),
+                ),
+                r#"{"v":1,"id":"21","type":"rules.reset","body":{"rule":"LOCAL-X"}}"#.to_owned(),
+            ),
+            (
+                line(22, Request::ConfigReload(ConfigReloadParams {})),
+                r#"{"v":1,"id":"22","type":"config.reload","body":{}}"#.to_owned(),
+            ),
         ]
     }
 
@@ -2161,7 +2332,7 @@ mod tests {
     }
 
     #[test]
-    fn only_acknowledging_needs_the_change_role() {
+    fn only_alert_acks_and_policy_changes_need_the_change_role() {
         for ty in RequestType::ALL {
             // No wildcard: a new request type must choose its role here.
             let (role, reply) = match ty {
@@ -2179,6 +2350,11 @@ mod tests {
                 }
                 RequestType::AlertsList | RequestType::AlertsGet => (Role::Read, Reply::Finite),
                 RequestType::AlertsAck => (Role::Change, Reply::Finite),
+                RequestType::AllowlistAdd
+                | RequestType::AllowlistRemove
+                | RequestType::RulesSet
+                | RequestType::RulesReset
+                | RequestType::ConfigReload => (Role::Change, Reply::One),
             };
             assert_eq!(ty.role(), role, "{}", ty.as_str());
             assert_eq!(ty.reply(), reply, "{}", ty.as_str());
@@ -2229,6 +2405,26 @@ mod tests {
                 "incidents.show",
                 r#"{"incident":{"boot_id":"x","event_id":"1"}}"#,
             ),
+            // No caller-supplied operator, time or id.
+            (
+                "allowlist.add",
+                r#"{"scope":"path","value":"/opt/a","reason":"r","added_by":{"id":"0"}}"#,
+            ),
+            (
+                "allowlist.add",
+                r#"{"scope":"path","value":"/opt/a","reason":"r","added":"1"}"#,
+            ),
+            ("allowlist.add", r#"{"scope":"path","value":"/opt/a"}"#),
+            (
+                "allowlist.add",
+                r#"{"scope":"Path","value":"/opt/a","reason":"r"}"#,
+            ),
+            ("allowlist.remove", r#"{"id":7}"#),
+            ("allowlist.remove", r#"{}"#),
+            ("rules.set", r#"{"rule":"X","mode":"enforce"}"#),
+            ("rules.set", r#"{"rule":"X","comment":"c"}"#),
+            ("rules.reset", r#"{}"#),
+            ("config.reload", r#"{"file":"/etc/x"}"#),
         ] {
             let json = format!(r#"{{"v":1,"id":"1","type":"{ty}","body":{body}}}"#);
             assert_eq!(request_error(&json).code(), ErrorCode::InvalidRequest);
@@ -2338,6 +2534,48 @@ mod tests {
             json["id"]["event_id"],
             serde_json::json!(u64::MAX.to_string())
         );
+    }
+
+    #[test]
+    fn mutation_answers_round_trip() {
+        let boot_id = BOOT.parse().unwrap();
+        let at = WallTime::from_unix_nanos(u64::MAX);
+        let entry = AllowlistRow {
+            id: u64::MAX,
+            scope: ident("lineage"),
+            value: Text::from_partial_bytes(&[0; 16_387]),
+            rule: Some(NameText::from_partial_bytes(&[0; 256])),
+            expires: Some(at),
+            added: at,
+            added_by: User {
+                id: Some(UserId::from_uid(0)),
+                name: None,
+            },
+            reason: MessageText::from_partial_bytes(&[0; 512]),
+        };
+        for response in [
+            Response::AllowlistChanged(Box::new(AllowlistChanged {
+                boot_id,
+                removed: true,
+                entry,
+            })),
+            Response::Policy(PolicyChanged {
+                boot_id,
+                file: Some(NameText::from("ctl-LOCAL-X.rules.yaml")),
+                file_change: Some(ident("written")),
+                reloaded: false,
+                refused: Some(MessageText::from("why")),
+                generation: u64::MAX,
+            }),
+        ] {
+            let line = ResponseLine {
+                id: Some(id(u64::MAX)),
+                response,
+            };
+            let encoded = line.encode().unwrap();
+            assert!(encoded.len() <= LINE_MAX_BYTES);
+            assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        }
     }
 
     #[test]
@@ -2696,12 +2934,17 @@ mod tests {
                     .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
                 "{name}"
             );
-            // Only acknowledging changes state.
-            let role = if ty == RequestType::AlertsAck {
-                Role::Change
-            } else {
-                Role::Read
-            };
+            // Only acknowledging and local policy changes change state.
+            let changes = matches!(
+                ty,
+                RequestType::AlertsAck
+                    | RequestType::AllowlistAdd
+                    | RequestType::AllowlistRemove
+                    | RequestType::RulesSet
+                    | RequestType::RulesReset
+                    | RequestType::ConfigReload
+            );
+            let role = if changes { Role::Change } else { Role::Read };
             assert_eq!(ty.role(), role, "{name}");
             let subscription = ty.reply() == Reply::Subscription;
             assert_eq!(subscription, name.ends_with(".tail"), "{name}");

@@ -213,9 +213,9 @@ use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, I
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
-    ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, ChangeSeq, ConditionalAck,
-    IncidentClose, IncidentRecord, ListedAlert, Store, StoredAlert, StoredAllowlistEntry,
-    StoredIncident,
+    ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, AllowlistId, ChangeSeq, ConditionalAck,
+    IncidentClose, IncidentRecord, ListedAlert, NewAllowlistEntry, Store, StoredAlert,
+    StoredAllowlistEntry, StoredIncident,
 };
 
 use crate::control::server::alert_item;
@@ -408,6 +408,33 @@ pub enum ClientRequest {
     },
     /// One incident by id with its alert keys.
     Incident(EventKey),
+    /// Adds an allowlist entry after [`Entry::parse`] accepted it, then
+    /// rebuilds the set in force (module docs, allowlists).
+    AllowlistAdd {
+        /// The scope name.
+        scope: String,
+        /// The value bytes.
+        value: Vec<u8>,
+        /// The rule it is narrowed to.
+        rule: Option<Vec<u8>>,
+        /// When it stops matching.
+        expires: Option<WallTime>,
+        /// Why.
+        reason: String,
+        /// The operator: from the peer credentials, never the request.
+        by: User,
+        /// When, on the agent's wall clock.
+        at: WallTime,
+    },
+    /// Removes an allowlist entry by id, then rebuilds the set in force.
+    AllowlistRemove {
+        /// The entry.
+        id: u64,
+        /// The operator, as for `AllowlistAdd`.
+        by: User,
+        /// When.
+        at: WallTime,
+    },
 }
 
 /// One page of [`ClientRequest::List`].
@@ -475,6 +502,11 @@ pub enum ClientAnswer {
     Incidents(antimalware_store::Result<Vec<StoredIncident>>),
     /// The incident, or `None` for an unknown id.
     Incident(antimalware_store::Result<Option<Box<StoredIncident>>>),
+    /// The stored entry, or why it was refused (the engine's or the
+    /// store's reason; never the value). Nothing was written then.
+    AllowlistAdd(antimalware_store::Result<Result<Box<StoredAllowlistEntry>, String>>),
+    /// The removed entry, or `None` for an unknown id.
+    AllowlistRemove(antimalware_store::Result<Option<Box<StoredAllowlistEntry>>>),
 }
 
 /// An `alerts.tail` subscriber attached by the `alerts` thread
@@ -1350,6 +1382,68 @@ impl Worker {
             }
             ClientRequest::Incident(id) => {
                 ClientAnswer::Incident(self.store.get_incident(id).map(|i| i.map(Box::new)))
+            }
+            ClientRequest::AllowlistAdd {
+                scope,
+                value,
+                rule,
+                expires,
+                reason,
+                by,
+                at,
+            } => {
+                let checked =
+                    Entry::parse(EntryId::new(0), &scope, &value, rule.as_deref(), expires);
+                if let Err(e) = checked {
+                    return ClientAnswer::AllowlistAdd(Ok(Err(format!("invalid entry: {e}"))));
+                }
+                let entry = NewAllowlistEntry {
+                    scope: &scope,
+                    value: &value,
+                    rule: rule.as_deref(),
+                    expires,
+                    reason: &reason,
+                };
+                let added = match self.store.add_allowlist_entry(&entry, &by, at) {
+                    Ok(id) => id,
+                    Err(
+                        e @ (antimalware_store::Error::InvalidAllowlistEntry(_)
+                        | antimalware_store::Error::DuplicateAllowlistEntry(_)
+                        | antimalware_store::Error::AllowlistFull),
+                    ) => return ClientAnswer::AllowlistAdd(Ok(Err(e.to_string()))),
+                    Err(e) => return ClientAnswer::AllowlistAdd(Err(e)),
+                };
+                log::info!(
+                    "allowlist: entry {} ({scope}) added by uid {}",
+                    added.get(),
+                    by.id.map_or_else(|| "?".to_owned(), |id| id.to_string())
+                );
+                self.refresh_allowlist(at);
+                ClientAnswer::AllowlistAdd(Ok(Ok(Box::new(StoredAllowlistEntry {
+                    id: added,
+                    scope,
+                    value,
+                    rule,
+                    expires,
+                    added: at,
+                    added_by: by,
+                    reason,
+                }))))
+            }
+            ClientRequest::AllowlistRemove { id, by, at } => {
+                let removed = self
+                    .store
+                    .remove_allowlist_entry(AllowlistId::new(id), &by, at);
+                if let Ok(Some(entry)) = &removed {
+                    log::info!(
+                        "allowlist: entry {} ({}) removed by uid {}",
+                        entry.id.get(),
+                        entry.scope,
+                        by.id.map_or_else(|| "?".to_owned(), |id| id.to_string())
+                    );
+                    self.refresh_allowlist(at);
+                }
+                ClientAnswer::AllowlistRemove(removed.map(|e| e.map(Box::new)))
             }
         }
     }
