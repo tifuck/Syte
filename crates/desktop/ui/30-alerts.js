@@ -419,7 +419,11 @@
         const subject = panel.querySelector('.alert-node.subject');
         if (subject) {
           const view = subject.closest('.alert-chain');
-          view.scrollLeft = subject.offsetLeft + subject.offsetWidth / 2 - view.clientWidth / 2;
+          const fan = view.querySelector('.alert-related');
+          const center = subject.offsetLeft + subject.offsetWidth / 2 - view.clientWidth / 2;
+          // In a narrow view, prefer the evidence fan over older ancestors while the subject stays visible.
+          const end = fan ? fan.offsetLeft + fan.offsetWidth - view.clientWidth : center;
+          view.scrollLeft = Math.min(Math.max(center, end), subject.offsetLeft - 8);
           view.scrollTop = subject.offsetTop + subject.offsetHeight / 2 - view.clientHeight / 2;
         }
       } else if (index === 1) panel.replaceChildren(tree(nodes));
