@@ -6,6 +6,7 @@ set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# shellcheck disable=SC2154 # type is set by each call's prefix assignment
 fields() {
 	for member in "$@"; do
 		printf '  0000000000000010: CO-RE <byte_off> [6] struct %s::%s (0:1)\n' "$type" "$member"
@@ -18,7 +19,7 @@ fields() {
 	type=task_struct fields group_leader start_boottime real_parent tgid real_cred mm signal files
 	type=cred fields uid euid fsgid cap_effective cap_ambient
 	type=mm_struct fields '<anon 0>.exe_file' arg_start arg_end
-	type=file fields f_inode private_data
+	type='file' fields f_inode private_data
 	type=inode fields i_ino i_sb i_mode i_rdev __i_nlink
 	type=super_block fields s_dev s_magic
 	type=btrfs_inode___am fields root vfs_inode
@@ -44,7 +45,7 @@ fields() {
 sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/full" >/dev/null
 for scope in sensor fork exit; do
 	case $scope in
-	sensor) program=exec ;;
+	sensor) program='exec' ;;
 	*) program=$scope ;;
 	esac
 	awk -v name="<sched_process_$program>:" '

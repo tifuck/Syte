@@ -109,7 +109,7 @@ fn nested_networks_match_the_most_specific() {
         hit(&set, "198.51.100.1"),
         Some(("198.51.100.0/24".into(), Some("wide".into())))
     );
-    assert_eq!(hit(&set, "198.51.101.1"), None);
+    assert_eq!(hit(&set, "198.51.101.0"), None);
     assert_eq!(
         hit(&set, "2001:db8:1::1"),
         Some(("2001:db8:1::1/128".into(), Some("v6-host".into())))
