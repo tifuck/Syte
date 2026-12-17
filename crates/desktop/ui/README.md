@@ -71,6 +71,18 @@ usable. No background polling, command execution or mutations in screens.
   A missing process API is not an empty inventory. Only `00-agent.js` talks to
   the native channel. The UI keeps four reads outstanding at most, ignores late
   replies and times out after 15 seconds per request.
+- Call `Desktop.markStale()` only when a reply you actually read has a
+  different `boot_id` from `ctx.status` (the agent restarted between reads).
+  It records **Stale snapshot** as the last read error: the notice asks for a
+  refresh, the connection label shows it and connected indicators go off. It
+  does not refresh or retry. A requested selection that is incomplete or names
+  another boot is not a snapshot mismatch: reject it in the screen without
+  substituting a row, and leave the shell state alone. The next completed
+  refresh clears the mark, as it clears any last read error. A refresh deferred
+  while a screen control is in use keeps it. A later failed read replaces it.
+  A lost connection or an alerts failure in the current snapshot takes
+  precedence in the connection label. The mark does not promise that a refresh
+  will succeed or that the boot has settled.
 - `Desktop.text(value)` formats wire Text (including hex/truncation),
   `items(list)` reads wire arrays or `{items,truncated}` (surface truncation),
   `uptime(ns)` formats decimal ns. `el(tag, className, content)` sets textContent,

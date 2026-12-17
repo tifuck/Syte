@@ -1,0 +1,50 @@
+# Overview capture cases
+
+Use the [isolated fixture document](../README.md), not the native client. The
+shared cases work without this extension. For a denser snapshot, load
+`tests/desktop-ui/overview/fixture.js` as a browser initialization script
+**before** opening `fixture.html`. For example, with an existing Playwright
+page and the repository as the working directory:
+
+```js
+await page.addInitScript({ path: 'tests/desktop-ui/overview/fixture.js' });
+await page.goto(fixtureUrl + '?case=overview');
+```
+
+The script extends the synthetic bridge only for the following cases. Keep the
+visible Fixture label, use UTC and capture the same states at 1280×800,
+900×600 and 450×300 CSS pixels at 2×. These are expected observations, not results.
+
+- `overview`: last 24 hours, 229 processes in six parent groups, two open
+  alerts, 72 last-seen records across 24 buckets. Sensor totals are 5,820
+  records seen, 5,635 accepted, 178 filtered and 11 dropped. The process
+  bar spans 55.67% (3,240 of 5,820 records), the scanner bar is empty.
+  Expand both. Four accepted process events were later evicted. These and
+  seven refused kernel events are the 11 drops, not 11 more attempts.
+  Scroll to the last loss counter using the keyboard.
+- Select PID 580 and inspect it; expect `{pid: 580, start_ns: '80'}`.
+  Click the PID 501 cell; expect `{pid: 501, start_ns: '1'}`. Open both
+  review cards and verify the full boot ID plus `/5` and `/4` respectively.
+  Activate an activity bucket, inspect a reviewed record, then repeat and
+  check that Back to activity restores keyboard focus. Last hour includes
+  the open alert but not the reopened one. Return to Last 24 hours.
+- `reuse`: same alerts, but PID 501 now starts at `50`. Only 580 should
+  carry an open-alert mark. `reboot`: process boot differs from status;
+  expect Stale snapshot, no green connection indicators, a refresh prompt,
+  no cells and still-usable review rows. Refresh: matching boot IDs restore
+  Connected and the map.
+- `selection`: select PID 580 (start `80`). Refresh once per step, waiting
+  for the process reply and staying on Overview:
+  1. Rows reverse; the picker and highlighted cell still identify 580/80.
+  2. PID 580 now starts at `998`. Expect a missing 580/80 notice, no
+     highlight and disabled Inspect. Do not choose a replacement yet.
+  3. Empty snapshot: keep the missing notice, no inspection controls.
+  4. The original key returns; restore the highlight and enable Inspect.
+  5. Status and process replies agree on a new boot. Even with the same
+     key, show a different-boot notice and disable Inspect. Choose another
+     row; the notice clears and Inspect opens that exact process.
+- `quiet`: loaded alerts empty; process map and sensor totals unchanged.
+  Check startup capabilities and Explore processes. Compare shared `empty`,
+  `alerts-denied`, `processes-timeout`, `partial`, `seeding`, `truncated`,
+  `long`, `paged`, `slow` and `drop`. Change routes during a pending process
+  read and check that its late result cannot replace the new screen.
