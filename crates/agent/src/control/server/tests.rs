@@ -1550,19 +1550,8 @@ fn a_store_answer_not_taken_in_time_ends_the_request_and_frees_its_read() {
     stalled.check(&fx.ctx(), Instant::now());
     assert!(stalled.done, "closed once its lines are written");
 
-    // Every read place is back. The `alerts` thread still has to take the
-    // two dropped requests off its channel (a dropped `Pending` does not
-    // free that place); it takes requests in order, so one answered after
-    // them means it has.
-    let (mut last, w, mut r) = pair_with_writer(Access::ReadOnly);
-    serve_until_answered(
-        &mut last,
-        &w,
-        &fx,
-        request(2, "alerts.list", "{}").as_bytes(),
-    );
-    assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
-    end_of(&read_line(&mut r));
+    // Every read place is back.
+    drain_reads(&fx);
     let mut waiting = Vec::new();
     for _ in 0..READS_MAX {
         let (mut c, w, reader) = pair_with_writer(Access::Full);
@@ -1598,6 +1587,32 @@ fn first_chunk(c: &mut Client, fx: &Fixture) -> Box<AlertOp> {
     op.pending = None;
     assert!(c.take_answer(&mut op, answer, &fx.ctx(), Instant::now()));
     op
+}
+
+/// Waits until the `alerts` thread has taken every request queued so far.
+/// A dropped `Pending` gives back its answer place at once but its channel
+/// place only then. Requests are taken in order, so one answered after
+/// them means they are taken; it is retried while the channel is full.
+fn drain_reads(fx: &Fixture) {
+    let client = fx.alerts.as_ref().unwrap();
+    let deadline = Instant::now() + WAIT;
+    let pending = loop {
+        match client.request(ClientRequest::List {
+            after: None,
+            acknowledged: None,
+            limit: 1,
+        }) {
+            Ok(pending) => break pending,
+            Err(Refused::Busy) => {}
+            Err(refused) => panic!("{refused:?}"),
+        }
+        assert!(Instant::now() < deadline, "queue not taken within {WAIT:?}");
+        thread::sleep(Duration::from_millis(1));
+    };
+    while pending.try_take().is_none() {
+        assert!(Instant::now() < deadline, "not answered within {WAIT:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// [`READS_MAX`] connections waiting for the store: no read place left.
@@ -1752,6 +1767,7 @@ fn shutdown_cuts_an_alert_answer_short_with_end_after_its_lines() {
     assert_eq!(end.id, Some(RequestId::new(3)));
     assert_eq!(end_of(&end).reason, EndReason::Shutdown);
     // Every read place is back.
+    drain_reads(&fx);
     let _waiting = occupy_reads(&fx);
 }
 
@@ -1798,6 +1814,7 @@ fn unknown_alerts_are_not_found_and_reads_are_bounded() {
     for (mut client, _, _) in waiting {
         client.release(&fx.hub);
     }
+    drain_reads(&fx);
     serve_until_answered(&mut c, &w, &fx, request(2, "alerts.list", "{}").as_bytes());
     assert_eq!(alert_of(&read_line(&mut r)).alert.key(), keys[0]);
     end_of(&read_line(&mut r));
@@ -2665,6 +2682,7 @@ fn alerts_tail_setup_on_an_empty_store_and_its_refusals() {
     serve_input(&mut c, &wc, &fx, request(3, "alerts.tail", "{}").as_bytes());
     assert_eq!(error_code(&read_line(&mut rc)), ErrorCode::Busy);
     drop(waiting);
+    drain_reads(&fx);
     assert_eq!(fx.hub.alert_subscribers(), 1);
 
     // Gone before its subscriber was taken: the subscriber is detached
@@ -2729,6 +2747,7 @@ fn a_since_past_the_boundary_is_refused_on_an_empty_store() {
     // Every read place is free again.
     let waiting = occupy_reads(&fx);
     drop(waiting);
+    drain_reads(&fx);
     // Equal to the boundary: valid, nothing to replay.
     let (boundary, _c, _r) = tail_live(&fx, &since_body(last));
     assert_eq!(boundary, end);
