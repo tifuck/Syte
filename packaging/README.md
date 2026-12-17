@@ -20,6 +20,8 @@ What exists:
   removes it. `desktop-access.conf` and `desktop-access.sh` provide a
   desktop-only socket ACL after startup. `install-test.sh` exercises staging
   with non-running fixtures.
+- `alert-ack/`: proposed desktop acknowledgement helper unit, bus policy
+  and polkit action (ADR-0022). Not bundled, installed or enabled.
 
 Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
 (P10) are separate work. See docs/progress/TRACKER.md.
@@ -208,13 +210,17 @@ The GNU target prefers static Rust libraries, not a fully static libc. The
 installer requires systemd, Linux 5.14+ with kernel BTF and glibc 2.34+
 (ADR-0011). Build against the oldest glibc baseline. For each executable
 `bundle.sh` prints direct shared libraries, the highest strong GLIBC symbol
-version and weak references separately. It rejects a hard requirement above
-2.34, dynamic Rust std and runtime search paths. It does not reject newer
-weak references. glibc older than the referenced version prints
-``weak version `GLIBC_2.39' not found`` on every start of such a binary and
-in `ldd`, which `portable-cli.sh` treats as a failure. Check startup and
-stderr on the oldest guest before accepting a build; ELF inspection does not
-verify transitive dependencies or guest support.
+version and weak references separately. It rejects any GLIBC reference above
+2.34, strong or weak, dynamic Rust std and runtime search paths. A weak
+reference matters too: glibc older than its version prints
+``weak version `GLIBC_2.39' not found`` on every start of the binary and in
+`ldd`, which `portable-cli.sh` treats as a failure. Rust std's
+`Command::spawn` links two such references (`pidfd_spawnp`,
+`pidfd_getpid`), so `antimalware-desktop` and `antimalware-session` start
+their children with `posix_spawn` (glibc 2.15) instead
+(`crates/ctl/src/bin/session/spawn.rs`, P5.3.8). Check startup and stderr on
+the oldest guest before accepting a build; ELF inspection does not verify
+transitive dependencies or guest support.
 
 `--cli` builds only the agent and `antimalware-ctl`. It needs no GUI inputs.
 For desktop, repeat the recipe with a fresh host target and replace the last
@@ -270,11 +276,17 @@ Other evidence:
 
 - The CLI binaries reference no symbol version above 2.34, strong or weak.
   On CentOS Stream 9 (glibc 2.34), `ldd` reported no missing version.
-- `antimalware-desktop` and `antimalware-session` both carry weak
-  `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`). Only
-  `antimalware-session` was run in older guests. It printed the weak-version
-  loader warning in `ldd` and at start on Ubuntu 22.04 (glibc 2.35) and
-  CentOS Stream 9 (glibc 2.34).
+- Until P5.3.8, `antimalware-desktop` and `antimalware-session` carried
+  weak `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`) from
+  std's `Command::spawn`, and `antimalware-session` printed the loader
+  warning on Ubuntu 22.04 and CentOS Stream 9. Since P5.3.8 (release build
+  of both binaries, 2026-12-17) they reference nothing above 2.34 (strong
+  max 2.34, weak max 2.30). In fresh KVM guests `ldd` of both and a start
+  of `antimalware-session` printed no version warning on CentOS Stream 9
+  (glibc 2.34) and Ubuntu 22.04.5 (glibc 2.35). On Ubuntu 22.04, with
+  `libwebkit2gtk-4.1-0` installed, `antimalware-desktop` loaded and
+  reached its own "Cannot open the graphical session" error (no display);
+  CentOS Stream 9 lacks the GTK runtime, so only `ldd` ran there.
 - Desktop installation is not verified on any distribution.
 
 Recommendations and requirements (not guest evidence):
@@ -284,8 +296,8 @@ Recommendations and requirements (not guest evidence):
   pass the exec program's verifier, so check each new distribution kernel in
   a guest.
 - glibc 2.34 is the floor for CLI mode.
-- For desktop mode, use glibc 2.39 or later to avoid the loader warning.
-  The installer does not enforce this yet; P5.3.8 tracks older libc support.
+- glibc 2.34 is also the floor for the desktop binaries; the system must
+  still provide WebKitGTK 4.1 2.40+.
 - CentOS Stream 9 desktop mode is not a target. Research found WebKitGTK
   only with the 4.0 API there (`webkit2gtk3`). It did not prove that no
   other 4.1 provider exists.
@@ -294,7 +306,8 @@ Recommendations and requirements (not guest evidence):
 
 Run `sh packaging/install-test.sh` unprivileged for the full fixture lifecycle.
 To check desktop removal, enrollment rollback and retained state alone, run
-`sh packaging/install-test.sh --desktop-removal`. Both use a fresh private
+`sh packaging/install-test.sh --desktop-removal`; for the AppArmor profile
+and cache refresh paths alone, `--desktop-userns`. All use a fresh private
 directory under `/tmp` (or set `TMPDIR` to a private directory under `/tmp`).
 
 For real verification use a disposable guest, never a workstation. As root,
@@ -333,6 +346,47 @@ named user's missing membership is added. A root-only, receipted
 `/usr/lib/antimalware/desktop-user` records the name, ids and whether
 membership was added. Updates cannot transfer it or re-enroll a revoked
 member. Remove the desktop first to make a new enrollment decision.
+
+**Ubuntu user namespace restriction.** Ubuntu 23.10 and later (24.04 by
+default) set `kernel.apparmor_restrict_unprivileged_userns=1`: an
+unprivileged process may create a user namespace only under an AppArmor
+profile that allows it. WebKitGTK starts its web process through
+`/usr/bin/bwrap`, which a stock 24.04 install leaves without a profile, so
+the window dies at start (`bwrap: setting up uid map: Permission denied`
+or `bwrap: loopback: Failed RTM_NEWADDR`). The installer never relaxes the
+sysctl. In `--desktop` mode, when the sysctl is `1`, AppArmor is enabled,
+`/usr/bin/bwrap` exists and no loaded profile named `bwrap` confines it, it
+copies Ubuntu's own `bwrap-userns-restrict` from
+`/usr/share/apparmor/extra-profiles/` (package `apparmor-profiles`) to
+`/etc/apparmor.d/bwrap-userns-restrict` and loads it with
+`apparmor_parser -r`. That profile lets bwrap create the namespace, and
+stacks everything bwrap starts under `unpriv_bwrap`, which denies all
+capabilities, so bwrap cannot be used to bypass the restriction for
+anything else ([profile source](https://gitlab.com/apparmor/apparmor/-/raw/master/profiles/apparmor/profiles/extras/bwrap-userns-restrict),
+[Ubuntu announcement](https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces)).
+No profile is written by this product. Without `apparmor-profiles` or
+`apparmor_parser` the install stops with an instruction; an unloaded
+`/etc/apparmor.d/bwrap-userns-restrict` that the installer does not own
+stops it too. The receipt mode `desktop-userns` records ownership of that
+file: updates keep it, `remove.sh --desktop` and `--all` unload it
+(`apparmor_parser -R`) and delete it, and a failed install or removal
+unloads or reloads it to match the restored files. The profile applies to
+every user's `bwrap`, not only to this app, the same as installing it by
+hand. Checked 2026-12-17 in an Ubuntu 24.04.5 guest (kernel 6.8.0-155):
+without the profile the window exited at start, with it the window stayed
+up, and `apparmor_parser -R` removed both profiles while the sysctl stayed
+`1`. The full installer was not run in that guest; staging covers its
+decisions (`sh packaging/install-test.sh --desktop-userns`).
+
+**Launcher and icon.** `antimalware.desktop` sets
+`StartupWMClass=antimalware`, the instance part of the window's `WM_CLASS`
+(`"antimalware", "Antimalware"`, from `g_set_prgname`, checked with
+`xprop` in the same guest), so GNOME ties the window to the launcher. After
+a live desktop install or removal the installer runs
+`gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor` and
+`update-desktop-database -q /usr/share/applications` when present, so GNOME
+search and the dock show the Watcher icon instead of a fallback. A failure
+there only prints a warning. Staging never runs them.
 
 Desktop preflight requires `gpasswd`, `setpriv`, `timeout`, `getfacl`,
 `setfacl`, `readelf`, the native package database, GTK 3, WebKitGTK 4.1

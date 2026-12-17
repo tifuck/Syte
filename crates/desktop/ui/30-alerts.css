@@ -78,6 +78,11 @@
 .alert-page .alert-back svg { transform: rotate(180deg); margin-right: 4px; }
 .alert-page .alert-note { color: var(--muted); font-size: 12px; }
 .alert-page .alert-warning { color: var(--mid); margin: 6px 0; }
+.alert-page .alert-ack { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 12px 0 4px; }
+.alert-page .alert-ack p { flex: 1 1 260px; margin: 0; }
+.alert-page .alert-ack button:first-child { background: var(--text); color: var(--bg); font-weight: 550; }
+.alert-page .alert-ack button:first-child:hover:not([aria-disabled="true"]) { background: white; color: var(--bg); }
+.alert-page .alert-ack button[aria-disabled="true"] { background: var(--raise); color: var(--muted); }
 .alert-page .alert-tabs {
   display: flex;
   flex-wrap: wrap;

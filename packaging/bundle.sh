@@ -106,13 +106,15 @@ inspect() {
 		$1=="LOAD" { load=1 }
 		/\(NEEDED\)/ { print "  " $NF; if ($NF ~ /^\[libstd-/) bad=1 }
 		/\((RPATH|RUNPATH)\)/ { bad=1 }
+		# Weak references count too: glibc older than their version warns on
+		# every start (std's Command::spawn once pulled in GLIBC_2.39).
 		$7=="UND" && $8 ~ /@GLIBC_/ {
-			if ($5=="WEAK") { print "  weak: " $8; next }
 			split($8,a,"@GLIBC_"); split(a[2],v,"[.]")
 			if (v[1]!=2 || v[2]+0>34) bad=1
+			if ($5=="WEAK") { print "  weak: " $8; next }
 			if (v[2]+0>max) max=v[2]+0
 		}
-		/Name: GLIBC_/ && !/Flags: +WEAK/ {
+		/Name: GLIBC_/ {
 			split($0,b,"Name: GLIBC_"); split(b[2],n,"[. ]")
 			if (n[1]!=2 || n[2]+0>34) bad=1
 		}
@@ -120,7 +122,7 @@ inspect() {
 			print "  strong GLIBC: " (max ? "2." max : "none")
 			exit (bad || !executable || !entry || !load)
 		}
-	' "$target/${1##*/}.elf" || die "invalid executable, dynamic Rust, runtime search path or glibc requirement above 2.34: $1"
+	' "$target/${1##*/}.elf" || die "invalid executable, dynamic Rust, runtime search path or glibc reference above 2.34 (strong or weak): $1"
 }
 cd "$dir"
 find install.sh usr etc -type f -print > "$target/files"

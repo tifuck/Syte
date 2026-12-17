@@ -347,10 +347,10 @@ fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
     assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
     assert_eq!(session.recent.len(), BATCH_LIMIT);
     assert_eq!(session.checkpoint, Some(cursor("change-999")));
-    let command = notification(Severity::Critical, 1);
-    assert_eq!(command.get_program(), "/usr/bin/notify-send");
+    let (program, args) = notification(Severity::Critical, 1);
+    assert_eq!(program, "/usr/bin/notify-send");
     assert_eq!(
-        command.get_args().collect::<Vec<_>>(),
+        args,
         [
             "--urgency=critical",
             "--app-name=Antimalware",
@@ -612,15 +612,16 @@ fn login_coalesces_offline_and_live_alerts_then_reconnects_until_denied() {
 fn hung_notifier_is_killed_and_reaped_before_retry() {
     use std::os::unix::process::ExitStatusExt;
 
-    use rustix::process::{Pid, Signal, WaitOptions, waitpid};
+    use rustix::process::{Signal, WaitOptions, waitpid};
 
-    let mut child = Command::new("/usr/bin/sleep")
-        .arg("5")
-        .env_clear()
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let pid = Pid::from_child(&child);
+    let mut child = spawn::spawn(
+        OsStr::new("/usr/bin/sleep"),
+        &["5".into()],
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    let pid = child.id();
     assert!(!wait_for_notification(&mut child, Instant::now()));
     assert_eq!(
         waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),

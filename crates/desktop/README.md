@@ -100,3 +100,36 @@ Malformed messages, full queues and failed or expired deliveries can yield no
 callback. Expire pending ids in the UI and ignore late replies. Closing drops
 the channels, cancels delivery and signals the worker to kill and reap any
 outstanding child. Access denial never elevates.
+
+## Acknowledgement channel
+
+The only change the window can ask for is one alert acknowledgement, under
+[DESKTOP-ACK](../../docs/architecture/DESKTOP-ACK.md) (P10.1.7). The page posts
+to a second handler, `window.webkit.messageHandlers.ack`, one of:
+
+- `{"op":"probe"}`: is `org.antimalware.AlertAck1` owned by UID 0 on the
+  system bus? Answered as generation `"0"` with `available`, `missing` or
+  `busy`.
+- `{"op":"start","gen":n,"id":"<alert key>","cursor":"<shown line cursor>"}`.
+- `{"op":"cancel","gen":n}`: ignored once `Commit` was handed to the bus.
+
+`src/ack.rs` serves one action at a time, no queue, never a retry. A private
+second reader runs `status`, `alerts show`, `status` serially within 10 s and
+freezes the key, the alert line's own cursor (it must equal the shown one) and
+the serving agent's boot ID (equal before and after), for an open or reopened
+alert only. A native GTK dialog shows the full ID, state, match count and the
+effect, with Cancel focused and default; Escape and closing cancel; only
+**Acknowledge and authenticate** proceeds. Then a fresh private connection to
+`unix:path=/run/dbus/system_bus_socket` (never the environment) pins the
+helper's unique owner and checks its UID is 0, all with `NO_AUTO_START`, and
+calls `Prepare` then `Commit` on that unique name within 75 s. Cancelling
+before `Commit` closes the connection. The page gets `window.ackReply(gen,
+state)` with two strings: progress `checking`, `confirming`, `authorizing`,
+`committing`, then one outcome `acknowledged`, `cancelled`, `denied`,
+`unavailable`, `refused`, `stale`, `rejected` or `unknown`. A bus error before
+`Commit` is `unavailable`; after it, or an unknown byte, is `unknown`. No token
+or helper data reaches the page. The helper itself is not installed or
+activated by this crate.
+
+The window asks GTK for its dark theme variant and names its icon
+`antimalware`, matching the installed SVG.
