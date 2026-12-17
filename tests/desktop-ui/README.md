@@ -93,6 +93,15 @@ Two layers, neither alone is acceptance:
   dismissal, Alt+F4, catch-up and live notifications and the top bar
   indicator. On native Wayland after a relogin: Overview and Alerts.
 
+Final installed run: P10.3.6 commit c60b561 (main with P6.7.8 merged),
+production `exec-sensor` SHA-256
+`ac6bee71f8cc5153c3fa4a82b1ea051413827479c959ed8f828493a307994b2e`,
+desktop bundle archive
+`bb106277bca713b040eb2bfc0ad051d17a8334e10d2da908f420db09d2e2393f`,
+`release.manifest`
+`c4cb613e2687810d9c228b85b8b29e8d29ad31dd472800d4a8c41720c1d86106`, no
+`GLIBC_2.39` reference, 26 captures.
+
 Checked in the installed captures: dark GTK title bar (Adwaita dark; the
 Ubuntu Yaru theme and GNOME's Xorg frames both drew it light before),
 Watcher icon in search, dock, notifications and indicator, the sidebar
@@ -100,7 +109,8 @@ with the Response mode widget unclipped in the restored window, and real
 agent data on every screen.
 
 Limits: Network and Files show their bounded observation sample, not
-history; Quarantine lists no actions on this host and states that the vault
+history (the sampler offers 128 processes per sample and rotates, so a
+sample can hold no socket holder; the final Network capture says so); Quarantine lists no actions on this host and states that the vault
 inventory is not readable by this client; the
 polkit acknowledgement helper is not installed by the bundle, so Alerts
 shows acknowledgement as not set up. Window size and placement are
