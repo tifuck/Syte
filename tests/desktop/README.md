@@ -111,3 +111,109 @@ of the wrapper. Use a disposable environment with no daemonizing launchers.
    fixes. A screenshot alone is not acceptance evidence.
 4. Keep output private and outside git. Remove the run directories and any
    temporary package cache when review is complete.
+
+# Installed Ubuntu desktop acceptance (P10.3.6)
+
+`installation.sh` is the installed-app check: a real GNOME session in a
+disposable Ubuntu 24.04 KVM guest, the guarded `--desktop` bundle installed
+by its own `install.sh` as guest root, and the window opened from the GNOME
+application search. Unlike `capture.sh` above it uses no Xvfb, no fixture in
+the product and no host display, bus or session.
+
+| File | Runs | Role |
+| --- | --- | --- |
+| `installation.sh` | host, unprivileged | verify image, boot, stage, drive input and captures, collect, destroy |
+| `guest.sh` | guest root, via `sudo -n` | `provision`, `install`, `confirm`, `trigger`, `close`, `collect` |
+| `qmp.sh` | host | fixed QMP actions: `screendump`, `key`, `type`, `click` |
+
+## Isolation
+
+Same transport as [ADR-0019](../../docs/decisions/0019-vm-test-runner-sh-qemu-cloud-init.md)
+and `scripts/vm-test.sh`:
+
+- Base image: Ubuntu `noble-server-cloudimg-amd64.img`, pinned by SHA-256
+  and checked against `SHA256SUMS` signed by key
+  `D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81` on every run. The base is
+  read-only; each run boots a fresh qcow2 overlay.
+- KVM, 2 vCPUs, 4 GiB, `virtio-vga` at 1280x800, `virtio-tablet`. User-mode
+  networking; SSH forwarded on `127.0.0.1` only. `-display none`: no host
+  window, VNC or SPICE. No host directory is shared.
+- NoCloud seed with a per-run test-only account (`tester`, password
+  locked) and a per-run ed25519 key; both are deleted with the run dir.
+- Input and screenshots go only through the private QMP socket in the run
+  directory. The run directory is removed on exit unless `--keep`.
+
+Inside the guest, `provision` installs from the signed Ubuntu archive only:
+`ubuntu-desktop-minimal`, the GTK 3 / WebKitGTK 4.1 runtimes, `acl`,
+`polkitd`/`pkexec`, `binutils` (the installer checks the WebKit symbol
+with `readelf`), `xdotool`/`x11-utils` (read-only window checks) and
+`apparmor-profiles`. GDM auto-logs `tester` into **GNOME on Xorg**
+(`WaylandEnable=false`); first-login tour, initial setup and update
+notifier are hidden; the screen never blanks.
+
+### Ubuntu 24.04 and the WebKit sandbox
+
+Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`.
+WebKitGTK starts its sandboxed processes through `/usr/bin/bwrap`, which
+has no AppArmor profile on a stock install, so the window fails with
+`bwrap: setting up uid map: Permission denied` and the app exits. The
+harness enables Ubuntu's own `bwrap-userns-restrict` profile from
+`apparmor-profiles` and keeps the system-wide restriction on. Whether the
+product installer or packages should do this on real machines is an open
+packaging question, not something this test proves.
+
+## Run
+
+Build the same-revision production sensor and the guarded desktop bundle
+first (`scripts/ebpf-build.sh`, `packaging/bundle.sh --desktop`) and take
+the archive, `release.manifest` and sensor SHA-256 values from that build,
+not from the archive. Hold the shared heavy-work lock and keep load low:
+
+```sh
+nice -n 15 ionice -c 3 timeout -k 5s 710s sh tests/desktop/installation.sh \
+  --cache "$HOME/.cache/antimalware/target/<task>/vm-cache" --pin <image-sha256> \
+  --bundle <bundle.tar.gz> --archive-sha <sha> --manifest-sha <sha> \
+  --sensor-sha <sha> --boot-timeout 180 --timeout 560 <private-evidence-dir>
+```
+
+Exit status: 0 pass, 1 test failure, 2 usage, 90 image verification, 91
+boot, 92 time budget, 93 runner error. One pass takes about 2.5 minutes
+including about 1 minute of package download.
+
+## What a pass verifies
+
+1. Signed image and pinned checksum; signed archive origins of the desktop
+   packages; logind session `Type=x11`, `State=active`.
+2. `install.sh --desktop --user tester --sha256 <manifest>` from the
+   authenticated bundle: binaries, enabled and active service, embedded
+   sensor object hash and the v3 default pack in the journal, all three
+   process hooks attached, no restart, enrollment receipt
+   `tester <uid> <gid> <antimalware-gid> added`.
+3. First access without relogin: numeric `user:<uid>:rw-` ACL on the
+   socket; `status`, `alerts list` and `processes` (`--json`) as
+   `tester` with no supplementary groups, capabilities or new privileges;
+   `nobody` refused; the desktop binary refuses root.
+4. Menu launch: Super, type `antimalware`, click the launcher tile. The
+   process must be `/usr/bin/antimalware-desktop` (comm `antimalware-des`)
+   of `tester`, with a visible window titled `antimalware`, GTK 3 and
+   WebKitGTK 4.1 mapped and a `WebKitWebProcess` child. GDK backend is
+   GTK's default X11 (`GDK_BACKEND` unset, `DISPLAY=:0`).
+5. Real data: the existing benign `LNX-EXEC-0004` scenario, run as
+   `nobody`, raises and stores one alert; `tester` reads it with
+   `alerts show`. The window is then driven only by keyboard through its
+   own command search (Ctrl K): Refresh, Alerts, Processes, Overview.
+6. Alt+F4 closes the window through GNOME; the client exits by itself and
+   the agent keeps the same PID and invocation, still readable by `tester`.
+
+Screenshots (`screens/`): `session-desktop`, `menu-search`,
+`overview-initial`, `overview-stale` (after the alert, before refresh),
+`overview-refreshed`, `alerts-view`, `processes-view`,
+`overview-return`, `after-close`. They show only the disposable guest:
+generated IDs, the test account and benign scenario processes. Guest
+state (`desktop-acceptance/`) and logs are copied to the evidence
+directory; keep it private and outside git.
+
+Not covered here: native Wayland, relogin, the login notification helper,
+tray, authorization prompts, the remaining routes and accessibility. GNOME
+sizes and may maximize the window differently per run (910x539 to
+1214x731 were observed); screens are not pixel-stable.
