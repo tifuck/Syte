@@ -1,6 +1,7 @@
 # crates/ctl
 
-Local CLI for the Linux audit agent. `status`, `processes`, `events tail`,
+Local CLI for the Linux audit agent. `status`, `processes`,
+`observations`, `rules list`, `config show`, `events tail`,
 `actions list`, `allowlist list` and `alerts list`, `show` and `tail` are
 read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
@@ -14,6 +15,9 @@ command.
 ```text
 antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] processes [--json]
+antimalware-ctl [--socket <path>] observations [--json]
+antimalware-ctl [--socket <path>] rules list [--offset <n>] [--json]
+antimalware-ctl [--socket <path>] config show [--json]
 antimalware-ctl [--socket <path>] allowlist list [--before <id>] [--json]
 antimalware-ctl [--socket <path>] actions list [--before <seq>] [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
@@ -81,6 +85,66 @@ counters. The command does not return arguments, environment or login data.
 - Name and tty are limited to 32 bytes each; exe to 192. These use common
   `Text`: a string, `{"str":"prefix","truncated":true}`, or for non-UTF-8
   `{"hex":"ff"}` with optional `"truncated":true`. Treat as untrusted text.
+
+## Process observations
+
+`observations` (request `observations`, read role like `processes`) prints
+one sample of a window of the live process list from the agent's
+on-demand sampler: state, CPU ticks, RSS, a service label, executable
+metadata (file id, link text, size, mode, modification time; the file
+is never opened) and the TCP and UDP sockets each sampled process holds.
+No arguments, environment, file contents or traffic are read.
+
+- The agent starts at most one sample per 5 s, shared by every client and
+  only when asked; requests in between get the cached sample. A sample
+  that is cancelled or misses its 2 s deadline is discarded: the cached
+  one comes back with `stale: true` (also once it is older than 10 s).
+  Without any sample the agent answers `unavailable` (exit 1), never an
+  empty sample. It samples only in the initial pid and time namespaces.
+- `offered` keys (at most 128) out of `eligible` keys in the live list
+  (at most 512); larger lists rotate across samples. Match `key` and
+  `owner` to `processes` by both fields within `boot_id`.
+- `gaps` counts process and executable-metadata reads that did not count,
+  `socket_gaps` descriptor and network table reads. Both count causes,
+  not processes, and stay separate. `incomplete` is true whenever
+  anything was not covered: fewer offered than eligible, an incomplete or
+  cut process list, or any gap. Unknown values are `null`, never zero. A
+  clean sample is not atomic and never proof of inactivity.
+- `observed_ns` is the sample start on BOOTTIME, as in `processes`;
+  `age_ns` its age when answered. `u64` and `i64` values are decimal
+  strings; `mode` (with the file type bits) and the counts are numbers.
+  `path` is `Text` of at most 512 bytes, `service` at most 255. Paths,
+  labels and addresses are untrusted and private.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","observed_ns":"9000000000",
+ "age_ns":"1200000000","stale":false,"incomplete":true,"eligible":2,"offered":2,
+ "processes":[{"key":{"pid":42,"start_ns":"10000000"},"state":"S","cpu_ticks":"381",
+   "rss_bytes":"4096000","service":"example.service","executable":{"id":"2049:1234",
+   "path":"/opt/example/worker","size_bytes":"17","mode":33261,"mtime_secs":"1768000000"}}],
+ "sockets":[{"owner":{"pid":42,"start_ns":"10000000"},"inode":"41",
+   "connection":{"protocol":"tcp","local":"192.0.2.1:8080"},"listening":true}],
+ "gaps":{"missing":1,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
+   "other_namespace":0,"unmatched":0},
+ "socket_gaps":{"missing":0,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
+   "other_namespace":0,"unmatched":3}}
+```
+
+The text form prints the counts, both gap groups in full, one line per
+process and per socket, and `?` for unknown values. `ctl` refuses a
+sample with cut lists or a missing count (exit 5).
+
+## Rules and running settings
+
+`rules list` (`rules.list`, read role) prints one page of up to 64 rules
+of the running generation in load order, with policy and effective
+modes; `--offset` starts at an index and `next_offset` (`null` on the
+last page) names the next one. Compare `boot_id` and `generation`
+before joining pages: a reload can change the rules between them.
+`config show` (`config.show`) prints public running settings only:
+configured and effective mode, enforcement support, log level, queue and
+buffer limits and capabilities; no paths, group names or secrets, and
+not the file on disk. `--json` writes each typed response body.
 
 ## Stored allowlist and action history
 
