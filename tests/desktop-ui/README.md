@@ -75,9 +75,9 @@ Append `?case=NAME` to `fixture.html`:
 Two layers, neither alone is acceptance:
 
 - **Synthetic matrix** (this directory and its per-screen supplements:
-  [overview](overview/), [alerts](alerts/README.md),
-  [processes](processes/README.md), [observations](observations/) for
-  Network and Files, [records](records/) for Quarantine, Allowlist and
+  [overview](overview/README.md), [alerts](alerts/README.md),
+  [processes](processes/README.md), [observations](observations/README.md) for
+  Network and Files, [records](records/README.md) for Quarantine, Allowlist and
   Response log, [rules-settings](rules-settings/README.md)). All ten
   screens with fixture states at 1280x800, 900x600 and 450x300 in an
   offline headless browser; the counts and pins are in the P10.2.2 to
