@@ -238,6 +238,18 @@ mod program {
         0
     }
 
+    /// Adds `bit` to the header's flags. Written through a volatile store
+    /// into the per-CPU map value: the 5.15 verifier (Ubuntu 22.04, P1.3.7)
+    /// counts a register or stack slot that carries a different value along
+    /// each optional branch, so its state budget ran out; a header in the
+    /// map value is not part of the verifier state.
+    #[inline(always)]
+    fn add_flag(h: &mut ExecHeader, bit: u32) {
+        // SAFETY: `h` points into the EXEC_SCRATCH map value, valid for the
+        // whole program run.
+        unsafe { core::ptr::write_volatile(&mut h.flags, h.flags | bit) };
+    }
+
     /// Builds and sends one record; on a drop, the drop counter's index.
     fn record(ctx: &TracePointContext) -> Result<(), u32> {
         let Some(scratch) = EXEC_SCRATCH.get_ptr_mut(0) else {
@@ -259,23 +271,20 @@ mod program {
         h.pid = pid_tgid as u32;
         // SAFETY: as above.
         let task = unsafe { bpf_get_current_task() } as usize as *const c_void;
-        let mut f = 0;
-
-        task_fields(task, h, &mut f);
+        task_fields(task, h);
         if let Ok(comm) = bpf_get_current_comm() {
             h.comm = comm;
-            f |= flags::COMM;
+            add_flag(h, flags::COMM);
         }
         // SAFETY: as above. The helper cannot fail.
         h.cgroup_id = unsafe { bpf_get_current_cgroup_id() };
-        f |= flags::CGROUP;
-        stdio(task, h, &mut f);
+        add_flag(h, flags::CGROUP);
+        stdio(task, h);
 
-        let filename_len = filename(ctx, data, &mut f);
+        let filename_len = filename(ctx, data, h);
         h.filename_len = filename_len as u16;
-        let args_len = args(task, h, data, filename_len, &mut f);
+        let args_len = args(task, h, data);
         h.args_len = args_len as u16;
-        h.flags = f;
 
         // The size sent comes from the two length fields as stored in the
         // record, read back with volatile loads so the compiler cannot drop
@@ -301,7 +310,7 @@ mod program {
     }
 
     /// Start time, parent, credentials, exe identity, session and terminal.
-    fn task_fields(task: *const c_void, h: &mut ExecHeader, f: &mut u32) {
+    fn task_fields(task: *const c_void, h: &mut ExecHeader) {
         // SAFETY (every shim call in this function): `task` is the current
         // task's address, which the shim only reads through
         // `bpf_probe_read_kernel`; each output is valid writable storage of
@@ -310,13 +319,13 @@ mod program {
         let mut start = 0;
         if unsafe { am_exec_start(task, &mut start) } == 0 {
             h.start_boottime_ns = start;
-            *f |= flags::START;
+            add_flag(h, flags::START);
         }
         let mut parent = Parent::default();
         if unsafe { am_exec_parent(task, &mut parent) } == 0 {
             h.ppid = parent.tgid;
             h.parent_start_boottime_ns = parent.start_boottime;
-            *f |= flags::PARENT;
+            add_flag(h, flags::PARENT);
         }
         let mut c = Creds::default();
         if unsafe { am_exec_creds(task, &mut c) } == 0 {
@@ -326,37 +335,37 @@ mod program {
             h.cap_permitted = c.cap_permitted;
             h.cap_effective = c.cap_effective;
             h.cap_ambient = c.cap_ambient;
-            *f |= flags::CREDS | flags::CAPS;
+            add_flag(h, flags::CREDS | flags::CAPS);
         }
         let mut exe = Exe::default();
         if unsafe { am_exec_exe(task, &mut exe) } == 0 {
             (h.exe_ino, h.exe_dev, h.exe_nlink) = (exe.ino, exe.dev, exe.nlink);
             // Magic numbers are 32-bit values in an unsigned long.
             h.exe_magic = exe.magic as u32;
-            *f |= flags::EXE;
+            add_flag(h, flags::EXE);
             let mut stat_dev = 0;
             if h.exe_magic == BTRFS_SUPER_MAGIC
                 && unsafe { am_exec_exe_btrfs_dev(task, &mut stat_dev) } == 0
                 && stat_dev != 0
             {
                 h.exe_stat_dev = stat_dev;
-                *f |= flags::EXE_STAT_DEV;
+                add_flag(h, flags::EXE_STAT_DEV);
             }
         }
         let mut sid = 0;
         if unsafe { am_exec_sid(task, &mut sid) } == 0 {
             h.sid = sid;
-            *f |= flags::SID;
+            add_flag(h, flags::SID);
         }
         let mut tty = 0;
         if unsafe { am_exec_tty(task, &mut tty) } != 0 {
             return;
         }
-        *f |= flags::TTY_KNOWN;
+        add_flag(h, flags::TTY_KNOWN);
         if tty == 0 {
             return;
         }
-        *f |= flags::HAS_TTY;
+        add_flag(h, flags::HAS_TTY);
         let mut dev = TtyDev::default();
         // SAFETY: as above; `tty` is a nonzero kernel address read from
         // `signal->tty`, only read through `bpf_probe_read_kernel`.
@@ -370,20 +379,20 @@ mod program {
             let tty_dev = ((dev.major as u32) << 20) | minor as u32;
             if tty_dev != 0 {
                 h.tty_dev = tty_dev;
-                *f |= flags::TTY_DEV;
+                add_flag(h, flags::TTY_DEV);
             }
         }
     }
 
     /// Descriptors 0, 1 and 2: open (with mode, device and, for a socket,
     /// family), closed, or not readable.
-    fn stdio(task: *const c_void, h: &mut ExecHeader, f: &mut u32) {
+    fn stdio(task: *const c_void, h: &mut ExecHeader) {
         let mut table = FdTable::default();
         // SAFETY: as in `task_fields`.
         if unsafe { am_exec_fdtable(task, &mut table) } != 0 {
             return;
         }
-        *f |= flags::STDIO_READ;
+        add_flag(h, flags::STDIO_READ);
         for fd in 0..3 {
             if fd >= table.max_fds {
                 continue; // Beyond the table: closed.
@@ -401,7 +410,7 @@ mod program {
                 )
             };
             if read != 0 {
-                *f |= flags::STDIO_FAILED << fd;
+                add_flag(h, flags::STDIO_FAILED << fd);
                 continue;
             }
             if file == 0 {
@@ -411,13 +420,13 @@ mod program {
             // SAFETY: as in `task_fields`; `file` is a nonzero kernel
             // address from the descriptor array.
             if unsafe { am_exec_file(file as usize as *const c_void, &mut open) } != 0 {
-                *f |= flags::STDIO_FAILED << fd;
+                add_flag(h, flags::STDIO_FAILED << fd);
                 continue;
             }
             let i = fd as usize;
             h.stdio_mode[i] = open.mode;
             h.stdio_rdev[i] = open.rdev;
-            *f |= flags::STDIO_OPEN << fd;
+            add_flag(h, flags::STDIO_OPEN << fd);
             if open.mode & S_IFMT == S_IFSOCK && open.private_data != 0 {
                 let mut family = 0;
                 // SAFETY: as in `task_fields`; `private_data` of a socket
@@ -434,7 +443,7 @@ mod program {
     /// Copies the file name passed to exec from the tracepoint record into
     /// `data` and sets [`flags::FILENAME`]; returns its length. 0 without
     /// the flag when it could not be read.
-    fn filename(ctx: &TracePointContext, data: *mut u8, f: &mut u32) -> usize {
+    fn filename(ctx: &TracePointContext, data: *mut u8, h: &mut ExecHeader) -> usize {
         let mut loc = 0;
         // SAFETY: the shim reads the record's `__data_loc_filename` through
         // `bpf_probe_read_kernel` at its CO-RE-relocated offset; `loc` is 4
@@ -455,7 +464,7 @@ mod program {
             return 0;
         }
         if len == 0 {
-            *f |= flags::FILENAME;
+            add_flag(h, flags::FILENAME);
             return 0;
         }
         // SAFETY: `data` has room for EXEC_FILENAME_MAX bytes at its start;
@@ -471,9 +480,9 @@ mod program {
         if read != 0 {
             return 0;
         }
-        *f |= flags::FILENAME;
+        add_flag(h, flags::FILENAME);
         if full > EXEC_FILENAME_MAX {
-            *f |= flags::FILENAME_CUT;
+            add_flag(h, flags::FILENAME_CUT);
         }
         len
     }
@@ -481,13 +490,13 @@ mod program {
     /// Copies the argument area (`mm->arg_start..arg_end`) into `data`
     /// after the file name; sets `args_size` and returns the bytes copied.
     /// On any failure nothing is kept: `args_size` and the length stay 0.
-    fn args(
-        task: *const c_void,
-        h: &mut ExecHeader,
-        data: *mut u8,
-        after: usize,
-        f: &mut u32,
-    ) -> usize {
+    fn args(task: *const c_void, h: &mut ExecHeader, data: *mut u8) -> usize {
+        // The offset is the file name length as stored in the header,
+        // checked against its maximum here: the 5.15 verifier (Ubuntu
+        // 22.04, P1.3.7) needs the bound on the pointer arithmetic to be
+        // one it can see, and the compiler cannot drop a volatile read.
+        // SAFETY: plain read of a header field written above.
+        let after = unsafe { core::ptr::read_volatile(&h.filename_len) } as usize;
         let mut a = Args::default();
         // SAFETY: as in `task_fields`.
         if unsafe { am_exec_args(task, &mut a) } != 0 || a.end < a.start {
@@ -499,7 +508,7 @@ mod program {
         } else {
             size as usize
         };
-        if after > EXEC_FILENAME_MAX || len > EXEC_ARGS_MAX {
+        if after > EXEC_FILENAME_MAX {
             return 0;
         }
         if len > 0 {
@@ -524,9 +533,9 @@ mod program {
         } else {
             size as u32
         };
-        *f |= flags::ARGS;
+        add_flag(h, flags::ARGS);
         if size > EXEC_ARGS_MAX as u64 {
-            *f |= flags::ARGS_CUT;
+            add_flag(h, flags::ARGS_CUT);
         }
         len
     }
