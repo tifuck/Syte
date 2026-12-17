@@ -1734,7 +1734,10 @@ fn actions_list_requests_an_exclusive_sequence_and_only_prints_metadata() {
     let line = format!("{reply}\n");
     let tmp = TempDir::new("actions-page");
     let (path, seen) = fake_agent_seeing(&tmp, line.clone());
-    let out = ctl(&path, &["actions", "list", "--json", "--before", "9007199254740994"]);
+    let out = ctl(
+        &path,
+        &["actions", "list", "--json", "--before", "9007199254740994"],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(
         next_line(&seen, "actions request"),

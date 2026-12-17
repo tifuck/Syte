@@ -788,7 +788,10 @@ mod tests {
                 &["allowlist", "add"][..],
                 "unknown subcommand `allowlist add`; known: list",
             ),
-            (&["actions", "list", "--before"][..], "--before needs a number"),
+            (
+                &["actions", "list", "--before"][..],
+                "--before needs a number",
+            ),
             (
                 &["actions", "list", "--before", "18446744073709551616"][..],
                 "--before takes a decimal cursor",

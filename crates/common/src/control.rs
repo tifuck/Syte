@@ -484,7 +484,11 @@ pub const RULE_PAGE_SIZE: usize = 64;
 #[serde(deny_unknown_fields)]
 pub struct RecordsParams {
     /// Exclusive entry id or audit sequence. Omit for the newest page.
-    #[serde(default, with = "wire::opt_decimal_u64", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub before: Option<u64>,
 }
 

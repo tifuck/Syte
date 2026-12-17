@@ -203,8 +203,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{
-    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey,
-    EventStamper, Ident, MonoTime, RequestId, SensorEvent, SharedBody, User, WallTime,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventStamper,
+    Ident, MonoTime, RequestId, SensorEvent, SharedBody, User, WallTime,
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
@@ -1292,11 +1292,12 @@ impl Worker {
                 }))
             }
             ClientRequest::Allowlist(before) => ClientAnswer::Allowlist(
-                self.store.list_allowlist_page(before, ALLOWLIST_PAGE_SIZE + 1),
+                self.store
+                    .list_allowlist_page(before, ALLOWLIST_PAGE_SIZE + 1),
             ),
-            ClientRequest::Actions(before) => ClientAnswer::Actions(
-                self.store.list_action_audit(before, ACTIONS_PAGE_SIZE + 1),
-            ),
+            ClientRequest::Actions(before) => {
+                ClientAnswer::Actions(self.store.list_action_audit(before, ACTIONS_PAGE_SIZE + 1))
+            }
             ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
             ClientRequest::Acknowledge { alert, by, at } => {
                 ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))

@@ -33,9 +33,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use antimalware_common::{
-    ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey,
-    EventPayload, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status,
-    Text, User, WallTime,
+    ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey, EventPayload,
+    ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -235,7 +234,10 @@ pub fn allowlist(page: &AllowlistPage) -> String {
             " added={} by={} expires={} reason={}",
             wall(entry.added),
             user(&entry.added_by),
-            entry.expires.map(wall).unwrap_or_else(|| "never".to_owned()),
+            entry
+                .expires
+                .map(wall)
+                .unwrap_or_else(|| "never".to_owned()),
             text(&entry.reason)
         );
     }
