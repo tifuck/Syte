@@ -197,6 +197,18 @@ pub struct ExecHeader {
     pub pad: u32,
 }
 
+/// Size of a record whose header carries `filename_len` and `args_len`:
+/// the header plus both parts, or `None` when either length is over its
+/// maximum. The program sends exactly this many bytes, so it never sends
+/// more than [`EXEC_RECORD_MAX_SIZE`].
+pub fn record_size(filename_len: u16, args_len: u16) -> Option<usize> {
+    let (filename_len, args_len) = (usize::from(filename_len), usize::from(args_len));
+    if filename_len > EXEC_FILENAME_MAX || args_len > EXEC_ARGS_MAX {
+        return None;
+    }
+    Some(EXEC_HEADER_SIZE + filename_len + args_len)
+}
+
 /// Why a record was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -620,6 +632,47 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(0);
         assert_eq!(ExecRecord::decode(&longer), Err(DecodeError::Size));
+    }
+
+    #[test]
+    fn record_size_bounds_each_length() {
+        let name_max = u16::try_from(EXEC_FILENAME_MAX).unwrap();
+        let args_max = u16::try_from(EXEC_ARGS_MAX).unwrap();
+        assert_eq!(record_size(0, 0), Some(EXEC_HEADER_SIZE));
+        assert_eq!(record_size(3, 5), Some(EXEC_HEADER_SIZE + 8));
+        assert_eq!(
+            record_size(name_max, 0),
+            Some(EXEC_HEADER_SIZE + EXEC_FILENAME_MAX)
+        );
+        assert_eq!(
+            record_size(0, args_max),
+            Some(EXEC_HEADER_SIZE + EXEC_ARGS_MAX)
+        );
+        assert_eq!(record_size(name_max, args_max), Some(EXEC_RECORD_MAX_SIZE));
+        for (name, args) in [
+            (name_max + 1, 0),
+            (0, args_max + 1),
+            (u16::MAX, 0),
+            (0, u16::MAX),
+            (u16::MAX, u16::MAX),
+        ] {
+            assert_eq!(record_size(name, args), None, "{name} {args}");
+        }
+        // Every size it allows is a record the decoder accepts in full.
+        let h = ExecHeader {
+            flags: full().flags | flags::ARGS_CUT | flags::FILENAME_CUT,
+            filename_len: name_max,
+            args_len: args_max,
+            args_size: u32::MAX,
+            ..full()
+        };
+        let bytes = encode(&h, &[b'f'; EXEC_FILENAME_MAX], &[0; EXEC_ARGS_MAX]);
+        assert_eq!(Some(bytes.len()), record_size(h.filename_len, h.args_len));
+        let r = ExecRecord::decode(&bytes).unwrap();
+        assert_eq!(
+            (r.filename.len(), r.args.len()),
+            (EXEC_FILENAME_MAX, EXEC_ARGS_MAX)
+        );
     }
 
     /// A version-1 record: 192-byte header, then the file name.
