@@ -814,3 +814,45 @@ fn alert_changes_wake_the_status_reader_without_blocking() {
     assert_eq!(rx.try_recv(), Ok(()));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn login_catch_up_reports_repeats_once_and_live_repeats_stay_quiet() {
+    let with_count = |mut item: AlertItem, count: u32, at: &str| {
+        if let EventPayload::AlertRaise(alert) = &mut item.alert.payload {
+            alert.count = NonZeroU32::new(count).unwrap();
+        }
+        item.cursor = cursor(at);
+        item
+    };
+    // Raised five times while logged out, and a critical one reopened.
+    let repeated = with_count(alert(1, Severity::High), 5, "change-1");
+    let mut reopened = alert(2, Severity::Critical);
+    reopened.state.as_mut().unwrap().reopened = true;
+    let mut session = Session::default();
+    exchange(
+        &mut session,
+        [
+            (LIST, change(repeated.clone())),
+            (LIST, change(reopened)),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 2));
+    // The same open alert repeating live is not news; the checkpoint moves.
+    let again = with_count(repeated, 6, "change-9");
+    let resumed = exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, change(again))],
+        Stop::Link,
+    );
+    assert_eq!(
+        resumed,
+        [Request::AlertsTail(AlertsTailParams {
+            since: Some(cursor("page-end")),
+        })]
+    );
+    assert!(session.due.is_none() && session.pending.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("change-9")));
+}

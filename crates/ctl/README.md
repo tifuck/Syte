@@ -500,8 +500,12 @@ scripted agent replies. Add `-- --include-ignored` to also run, on a private
 the item against a fake host with GLib's `/usr/bin/gdbus` as the independent
 client: no host, registration, an alert update, host loss and replacement,
 and bus loss. `ANTIMALWARE_ICON_DUMP=<dir>` with `--include-ignored
-dump_icon_states` writes each state's icon as PAM for review. Installed
-graphical login and logout checks belong to P6.7.8 and P10.3.6.
+dump_icon_states` writes each state's icon as PAM for review.
+`tests/session.rs` runs the built binary: a second launcher exits 0 at the
+lock, an open or missing runtime directory is refused, and (ignored, private
+bus, no agent socket present) the helper shows "agent not running", then
+SIGTERM, as at logout, removes its bus name and releases the lock.
+Installed graphical login and logout checks belong to P10.3.6.
 
 ## Layout
 
