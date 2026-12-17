@@ -456,14 +456,21 @@ run_guest cli tester
 [ "$(left)" -gt 300 ] || die 92 'insufficient time left for the desktop interaction'
 
 menu_launch x11
-shoot x11-00-window 'default window size: dark titlebar, Watcher dock icon, sidebar Response mode'
+shoot x11-00-window 'as launched (GNOME maximizes the 1280x800 request): dark titlebar, Watcher dock icon'
 run_guest confirm tester x11
+# Ubuntu's tiling assistant makes Super+Up toggle: restore, then maximize.
+kp super+up
+sleep 2
+shoot x11-00-restored 'restored window: unclipped sidebar Response mode at the smaller size'
 kp super+up
 sleep 2
 n=0
 for screen in overview alerts processes network files quarantine allowlist response rules settings; do
 	n=$((n + 1))
-	palette "$screen" 3
+	# The Alerts view probes administrator acknowledgement for up to 6s.
+	wait=3
+	[ "$screen" != alerts ] || wait=7
+	palette "$screen" "$wait"
 	shoot "$(printf 'x11-%02d-%s' "$n" "$screen")" "$screen screen, maximized, live agent data"
 done
 kp ctrl+k
@@ -493,11 +500,9 @@ if wait_session wayland; then
 	menu_launch wayland
 	shoot wayland-00-window 'default window size on Wayland'
 	run_guest confirm tester wayland
-	kp super+up
-	sleep 2
 	palette overview 3
 	shoot wayland-overview 'overview screen on native Wayland'
-	palette alerts 3
+	palette alerts 7
 	shoot wayland-alerts 'alerts screen on native Wayland'
 	kp alt+f4
 	sleep 2

@@ -408,11 +408,15 @@ pub fn run(bridge: Bridge, reader: Bridge) -> Result<(), &'static str> {
         if gtk_init_check(null_mut(), null_mut()) == 0 {
             return Err("Cannot open the graphical session");
         }
-        // Dark window chrome to match the console; GTK copies the value.
+        // Dark window chrome to match the console; GTK copies the values.
+        // Built-in Adwaita: Ubuntu's Yaru GTK 3 theme ignores the dark
+        // preference, and the title bar is the only GTK widget shown.
         let settings = gtk_settings_get_default();
         if !settings.is_null() {
             g_object_set(
                 settings,
+                c"gtk-theme-name".as_ptr(),
+                c"Adwaita".as_ptr(),
                 c"gtk-application-prefer-dark-theme".as_ptr(),
                 1 as c_int,
                 null::<c_char>(),
