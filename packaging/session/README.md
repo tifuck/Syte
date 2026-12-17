@@ -43,7 +43,18 @@ An agent restart or shutdown reconnects from the last delivered checkpoint
 (1 s doubling to 30 s). Denial, `unavailable` or an invalid stream show
 in the indicator and are retried every five minutes; the helper does not
 exit. Logout stops the unit or signals the XDG process: SIGTERM ends it,
-its bus name and its lock; the agent is untouched.
+its bus name and its lock; the agent is untouched. GNOME 46 runs the XDG
+entry in an app scope of the user's systemd manager, which logout itself
+does not stop: the helper ends when that manager stops, that is when the
+user has no other session (SSH, TTY) and no lingering. Otherwise it keeps
+running without its bus and the next login's helper exits at the lock.
+
+Installed check (Ubuntu 24.04.5, GNOME 46, `tests/desktop/installation.sh`):
+one helper from XDG autostart on Xorg and on native Wayland, a second
+launch exits 0, `status indicator shown`, catch-up of an alert stored while
+logged out, a live notification with the app closed, reconnect after an
+agent restart, denial for a user without socket access, and logout ending
+the helper (about 10 s) with the agent PID unchanged.
 
 Offline checks: `cargo test --locked -p antimalware-ctl --bin
 antimalware-session --test session -- --include-ignored` (the ignored
