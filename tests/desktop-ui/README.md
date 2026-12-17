@@ -100,7 +100,8 @@ with the Response mode widget unclipped in the restored window, and real
 agent data on every screen.
 
 Limits: Network and Files show their bounded observation sample, not
-history; Quarantine is empty on a host without quarantine actions; the
+history; Quarantine lists no actions on this host and states that the vault
+inventory is not readable by this client; the
 polkit acknowledgement helper is not installed by the bundle, so Alerts
 shows acknowledgement as not set up. Window size and placement are
 GNOME's. Wayland covers two screens, not all ten. No screen reader, HiDPI
