@@ -246,6 +246,7 @@
     const [data] = await Desktop.processes();
     if (ctx.signal.aborted) return;
     if (data.boot_id !== ctx.status.boot_id) {
+      Desktop.markStale?.();
       clearChoice('Boot changed');
       message.replaceChildren(el('p', 'proc-warning', 'Boot changed between reads. Refresh before comparing processes.'),
         button('Refresh', Desktop.refresh));

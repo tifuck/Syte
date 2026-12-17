@@ -51,7 +51,8 @@ document.addEventListener('DOMContentLoaded', () => {
       boot ??= snapshot.boot_id;
       snapshot.boot_id = boot;
     }
-    if (Array.isArray(snapshot?.processes)) {
+    // Overview also reads processes. Only change the Processes screen's replies.
+    if (Array.isArray(snapshot?.processes) && document.querySelector('.processes-route')) {
       reads++;
       if (scenario === 'boot-change') snapshot.boot_id = otherBoot;
       snapshot.processes = inventory();
@@ -105,9 +106,16 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(!selected() && !get('.proc-inspector footer'), 'Unexpected selection or inspector actions');
       assert(get('.proc-detail h2').textContent === reason, reason);
     };
+    const mismatch = () => {
+      assert(!get('.proc-cell, .proc-inspector') && get('.proc-warning').textContent.includes('Boot changed'), 'Wrong boot');
+      if (Desktop.markStale) {
+        assert(get('#connection').textContent === 'Stale snapshot' && !get('#host.connected, #watcher.connected') &&
+          get('#notice-text').textContent.includes('Stale snapshot'), 'Snapshot mismatch must mark the shell stale');
+      }
+    };
     assert(reads === 1, 'Use a fresh first Processes read');
     if (scenario === 'boot-change') {
-      assert(!get('.proc-cell') && get('.proc-warning').textContent.includes('Boot changed'), 'Wrong boot');
+      mismatch();
       return;
     }
     assert(selected() === control(original) && get('.proc-key-note').textContent.includes('Same-tick'), 'Initial correlation');
@@ -115,7 +123,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (scenario === 'boot-links') {
       const link = (target, expected) => refresh(() => Desktop.go('processes', target), expected);
       const warning = '.proc-message .proc-warning';
-      const rejected = () => assert(!get('.proc-cell, .proc-inspector') && get(warning).textContent.includes('another boot'), 'Stale link');
+      const rejected = () => {
+        assert(!get('.proc-cell, .proc-inspector') && get(warning).textContent.includes('another boot'), 'Stale link');
+        assert(get('#connection').textContent === 'Connected' && get('#host.connected') && get('#watcher.connected'),
+          'Obsolete link must not invalidate a healthy snapshot');
+      };
       const oldBoot = boot;
       await link(second);
       assert(selected() === control('row-502@502'), 'Overview link');
@@ -124,7 +136,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // The first process read for a fresh Overview link races a reboot.
       boot = otherBoot;
       await link({ ...second }, warning);
-      assert(get(warning).textContent.includes('Boot changed'), 'Snapshot boot mismatch');
+      mismatch();
       await refresh(Desktop.refresh, warning);
       rejected();
       await link({ ...second, boot_id: oldBoot }, warning);

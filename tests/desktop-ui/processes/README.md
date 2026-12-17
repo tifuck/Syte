@@ -12,12 +12,17 @@ out=$(mktemp -d)
 ## Fixture assertions
 
 For each case below and `hive`, `reuse`, `boot-change`, load a fresh file,
-select Processes and wait for the first inspector (boot warning for
-`boot-change`). Run `await window.checkProcesses()` once from browser
+let Overview finish any process read, then select Processes. Wait for the
+first inspector (boot warning for `boot-change`). Run
+`await window.checkProcesses()` once from browser
 automation. It throws on a mismatch. These checks interact with the screen;
 reload before manual captures. For `evidence` choose **Last hour** on
 Overview before opening Processes.
 
+- `?case=boot-links`: a racing reboot must show the same stale state as
+  `boot-change`. Refresh to a consistent boot. Both the retained request
+  and an explicit old-boot link must be rejected while the shell stays
+  Connected. A current-boot link selects PID 502.
 - `?case=filtered`: switch to List, select Alerts, search `relay` and expect
   a hidden selection, not a substitute. Clear filters restores PID 501.
   With Alerts and `worker`, select PID 502. Refresh reverses rows, then
@@ -66,7 +71,9 @@ alternative, reading order and inspector scroll reach.
   by one nanosecond beyond JS safe integer precision. No old children or
   alerts belong to this process. PID 502's original parent is not listed.
 - `?case=boot-change`: the process snapshot belongs to another boot. No
-  inventory or links should be shown. Check Refresh.
+  inventory or links should be shown. With Overview's `Desktop.markStale`
+  hook, expect a Stale snapshot notice and no connected indicators. Check
+  Refresh. The standalone shell without the hook only checks the route.
 - Retain the shared cases: `long`, `empty`, `seeding`, `partial`, `truncated`,
   `alerts-denied`, `unsupported`, `processes-drop`, `processes-timeout`,
   `slow` (switch routes during the read) and `drop` (recovery). Check
