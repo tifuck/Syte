@@ -333,7 +333,8 @@ reports a gap with both agent boot ids and an unknown count on stderr.
 - `alerts ack` (root only: the request needs the change role; the
   admin group gets `permission_denied`, exit 1) acknowledges one alert
   as the connection's user, whom the agent takes from the peer
-  credentials; the request carries only the alert id. It prints
+  credentials; the request carries only the alert id (the key-only
+  form, never the desktop's conditional one). It prints
   `<id> acknowledged by <user> at <time>`; acknowledging again succeeds
   and shows the first acknowledgement. The answer must be that alert,
   acknowledged, and nothing else (no cited events), else exit 5.
@@ -401,7 +402,9 @@ state and history first. stdout is empty, also with `--json`; stderr
 has the reason and that advice. Definite refusals keep their codes: an
 unknown alert, a denied or invalid request exit 1, a connection error
 without an id (`busy` when the agent is at its client limit) exits 10;
-the agent served no request then. Read commands keep 1 for
+the agent served no request then. `stale` (only a conditional
+acknowledgement, which `ctl` does not send) is a definite refusal too:
+exit 1. Read commands keep 1 for
 `unavailable` and 10 for `busy`.
 
 ## Desktop notifications

@@ -2470,6 +2470,13 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
             "the agent answered not_found: no such alert".to_owned(),
         ),
         (
+            // A definitive no-write, never an unknown outcome.
+            "stale",
+            error_line("stale", "the alert changed since it was reviewed"),
+            1,
+            "the agent answered stale: the alert changed since it was reviewed".to_owned(),
+        ),
+        (
             "unavailable",
             error_line("unavailable", "alert store not wired"),
             11,
@@ -2558,7 +2565,7 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         assert!(err.contains(&message), "{label}: {err}");
         // Unless the agent said it did not act, the outcome is unknown:
         // exit 11, no advice to try again, look at the alert first.
-        let refused = matches!(label, "denied" | "not-found" | "busy-at-connect");
+        let refused = matches!(label, "denied" | "not-found" | "stale" | "busy-at-connect");
         assert_eq!(code == 11, !refused, "{label}");
         let hint =
             format!("run `antimalware-ctl alerts show {id}` and review its state and history");

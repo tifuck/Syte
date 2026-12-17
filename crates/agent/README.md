@@ -22,6 +22,11 @@ runs with no sensor and says so. `alerts.list`, `alerts.get` and
 `alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
 `control::server` module docs): lists in small chunks by change
 position, acknowledgements as the peer's uid at the agent's time.
+A conditional `alerts.ack` (P5.1.8, `if_cursor` and `if_agent_boot_id`)
+must name this run's boot id (checked on the control thread, no store
+request) and goes to `Store::acknowledge_alert_if` with the cursor's
+exact change position; a mismatch answers `stale` and writes, audits and
+publishes nothing. The key-only form is unchanged and idempotent.
 `alerts.tail` (P1.6.3) sends `subscribed` with the live boundary the
 `alerts` thread read while attaching the subscriber, replays the latest
 state of alerts changed after `since` up to that boundary, then streams
