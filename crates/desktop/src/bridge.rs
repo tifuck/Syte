@@ -1,8 +1,9 @@
 //! One bounded reader. Only fixed, read-only ctl commands cross this boundary.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::{ErrorKind, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::os::fd::AsFd;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -424,7 +425,7 @@ fn check_exit(status: ExitStatus) -> Result<()> {
 
 // Drop runs only on the worker. Always reap, including on excess output,
 // cancellation, a read error or a child that closes stdout before exiting.
-struct Reader(Child);
+struct Reader(spawn::Child);
 
 impl Drop for Reader {
     fn drop(&mut self) {
@@ -442,16 +443,14 @@ fn check_time(deadline: Instant, closed: &AtomicBool) -> Result<()> {
 
 fn read_ctl(op: &Operation, deadline: Instant, closed: &AtomicBool) -> Result<Vec<Value>> {
     check_time(deadline, closed)?;
-    let child = Command::new(CTL)
-        .args(op.argv()?)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
+    let args = op.argv()?;
+    let (mut pipe, output) = std::io::pipe().map_err(|_| IO)?;
+    // An empty environment; stdin and stderr on /dev/null.
+    let child = spawn::spawn(OsStr::new(CTL), &args, Vec::new(), Some(output.as_fd()))
         .map_err(|_| "Cannot start the installed antimalware-ctl")?;
+    // Only the child may hold the write end, or EOF never arrives.
+    drop(output);
     let mut reader = Reader(child);
-    let mut pipe = reader.0.stdout.take().ok_or(IO)?;
     let flags = fcntl_getfl(&pipe).map_err(|_| IO)?;
     fcntl_setfl(&pipe, flags | OFlags::NONBLOCK).map_err(|_| IO)?;
     let mut output = Vec::new();
@@ -604,6 +603,8 @@ pub fn with_worker(run: impl FnOnce(Bridge) -> Result<()>) -> Result<()> {
 }
 
 mod records;
+#[path = "../../ctl/src/bin/session/spawn.rs"]
+mod spawn;
 
 #[cfg(test)]
 mod tests;

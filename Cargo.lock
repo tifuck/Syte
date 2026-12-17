@@ -44,6 +44,7 @@ version = "0.0.0"
 dependencies = [
  "antimalware-common",
  "antimalware-trusted-files",
+ "libc",
  "rustix",
  "serde_json",
 ]
@@ -53,6 +54,7 @@ name = "antimalware-desktop"
 version = "0.0.0"
 dependencies = [
  "antimalware-common",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

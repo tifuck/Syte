@@ -568,17 +568,18 @@ fn observation_samples_keep_both_gap_groups_and_connection_fields() {
 
 #[test]
 fn dropping_reader_reaps_a_blocked_child() {
-    use rustix::process::{Pid, WaitOptions, waitpid};
+    use rustix::process::{WaitOptions, waitpid};
 
-    // Keep stdin open so the child cannot finish by receiving EOF.
     let mut reader = Reader(
-        Command::new("/usr/bin/cat")
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap(),
+        spawn::spawn(
+            OsStr::new("/usr/bin/sleep"),
+            &["5".into()],
+            Vec::new(),
+            None,
+        )
+        .unwrap(),
     );
-    let _input = reader.0.stdin.take().unwrap();
-    let pid = Pid::from_child(&reader.0);
+    let pid = reader.0.id();
     assert!(reader.0.try_wait().unwrap().is_none());
     drop(reader);
     assert_eq!(
