@@ -249,38 +249,47 @@ Both modes include `/usr/bin/antimalware-agent`,
 
 ### Verified support matrix
 
-Results of 2026-12-17 for the x86_64 CLI bundle of commit 10c8230, built
+Evidence of 2026-12-17 for the x86_64 CLI bundle of commit 10c8230, built
 twice from fresh targets with identical archive and manifest digests, and
 `tests/integration/portable-cli.sh` in fresh KVM guests (details:
 [tests/integration/README.md](../tests/integration/README.md#portable-clish)):
 
-- Ubuntu 24.04.5 Server (kernel 6.8.0, systemd 255): supported, all checks pass.
-- Arch Linux cloud image 20261215 (kernel 7.3.8, systemd 262): supported, all
-  checks pass.
+- Ubuntu 24.04.5 Server (kernel 6.8.0, systemd 255): all checks pass.
+- Arch Linux cloud image 20261215 (kernel 7.3.8, systemd 262): all checks
+  pass.
 - CentOS Stream 9 GenericCloud 20261215.0 (kernel 5.14.0-775.el9, systemd 252,
-  glibc 2.34): supported, all checks pass.
-- Ubuntu 22.04.5 Server, GA kernel 5.15.0-208 (systemd 249, glibc 2.35):
-  **not supported.** The verifier rejects the exec program
-  (`bpf_ringbuf_output`: `R3 min value is negative`); fork and exit load.
-  The installer correctly refuses the unhealthy start and rolls back. The
-  HWE kernel was not tested.
+  glibc 2.34), tested as an additional RHEL-family target: all checks pass.
+- Ubuntu 22.04.5 Server, stock kernel 5.15.0-208 (systemd 249, glibc 2.35):
+  known failure, tracked in P1.3.7. It stays in the ADR-0011 matrix. The
+  verifier rejects the exec program (`bpf_ringbuf_output`:
+  `R3 min value is negative`); fork and exit load. The installer refused the
+  unhealthy start; its output reported the retained store as recorded, and
+  the journal shows the agent stopped. That post-failure rollback was not
+  otherwise verified. The HWE kernel was not tested.
 
-Limits for both modes:
+Other evidence:
+
+- The CLI binaries reference no symbol version above 2.34, strong or weak.
+  On CentOS Stream 9 (glibc 2.34), `ldd` reported no missing version.
+- `antimalware-desktop` and `antimalware-session` both carry weak
+  `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`). Only
+  `antimalware-session` was run in older guests. It printed the weak-version
+  loader warning in `ldd` and at start on Ubuntu 22.04 (glibc 2.35) and
+  CentOS Stream 9 (glibc 2.34).
+- Desktop installation is not verified on any distribution.
+
+Recommendations and requirements (not guest evidence):
 
 - systemd as PID 1 and kernel BTF (`/sys/kernel/btf/vmlinux`) are required.
-- The kernel floor is 5.14 (ADR-0011), but a vendor kernel at or above it is
-  not enough. The exec program must pass that kernel's verifier; check each
-  new distribution kernel in a guest.
-- glibc 2.34 is the floor. The CLI binaries reference no symbol version
-  above 2.34, strong or weak, and load cleanly on glibc 2.34.
-- Desktop mode: `antimalware-desktop` and `antimalware-session` carry weak
-  `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid` from process
-  spawning). On Ubuntu 22.04 (glibc 2.35) and CentOS Stream 9 (glibc 2.34)
-  the loader prints a warning on every start. Desktop mode therefore needs
-  glibc 2.39 or later, plus the desktop prerequisites listed below.
-  CentOS Stream 9 provides WebKitGTK only with the 4.0 API, not 4.1, so its
-  desktop mode is unsupported. Desktop installation is not yet verified on
-  any distribution.
+  The kernel floor is 5.14 (ADR-0011). A kernel at or above it must still
+  pass the exec program's verifier, so check each new distribution kernel in
+  a guest.
+- glibc 2.34 is the floor for CLI mode.
+- For desktop mode, use glibc 2.39 or later to avoid the loader warning.
+  The installer does not enforce this yet; P5.3.8 tracks older libc support.
+- CentOS Stream 9 desktop mode is not a target. Research found WebKitGTK
+  only with the 4.0 API there (`webkit2gtk3`). It did not prove that no
+  other 4.1 provider exists.
 
 ### Install and remove in a disposable guest only
 
