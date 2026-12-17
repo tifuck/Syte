@@ -435,7 +435,9 @@ finishes the batch and reconnects for replay. It also reconnects on loss,
 shutdown (including during login), disconnect (including a partial last
 line) or `busy` (1 s doubling to 30 s). It resumes from a safe checkpoint
 or lists again if none exists or the agent refused it. Denial, `unavailable`
-or a malformed complete response ends the helper. Unknown
+or a malformed complete response stops delivery; the helper keeps its
+indicator, says so once and tries again after five minutes as if freshly
+logged in (access can be granted without a new login). Unknown
 additive response types for the current request are skipped, not malformed
 alerts. The checkpoint and the last 256 delivered marks are in memory only.
 
@@ -446,11 +448,60 @@ flag, but another offline acknowledge/reopen cycle with the flag already
 set looks like a repeat and can be suppressed. Eviction or a fresh login
 can notify again. The store, not the desktop, is the alert record.
 
+### Status indicator
+
+The same process shows the Watcher in the top bar as a
+StatusNotifierItem (`org.kde.StatusNotifierWatcher`, as served by
+Ubuntu's AppIndicator extension and KDE Plasma) with a `com.canonical.dbusmenu`
+menu. `session/bus.rs` is a small blocking D-Bus client (EXTERNAL
+authentication, no new crate, ADR-0020): messages over 64 KiB, nesting
+deeper than 32, bad padding, booleans, text or lengths are rejected, and a
+call waits at most 5 s. Bus peers can read properties and the menu; the
+only action is **Open Antimalware**, which starts `/usr/bin/antimalware-desktop`
+with no arguments from the bus, at most one child and one start per 2 s
+(an `XDG_ACTIVATION_TOKEN` is passed on only if it is short printable
+ASCII). Nothing changes protection or asks for authentication.
+
+A second thread reads the state on its own short connection every 30 s,
+and at most every 2 s after an alert change on the stream: `status`,
+`config.show` and `alerts.list` with one unacknowledged alert. States:
+
+| State | Shown when | Mark |
+| --- | --- | --- |
+| Watching | mode not `off`, `sensor.process.attached` 1, `alerts.store_available` 1, no `alerts.failed` or `consumer.failed`, no open alert | design mark |
+| Alert | at least one unacknowledged alert (label adds paused or limited) | red eye, `NeedsAttention` |
+| Paused | effective mode `off` | whole mark at 40% |
+| Limited | any coverage counter missing or not as above, or no alert store | eye without pupil |
+| Stale | a read timed out, broke off or was `busy` within 2 min of a confirmed read | 40%, eye without pupil |
+| Unavailable | no socket or refused, denied, unexpected reply, no confirmed read yet or for 2 min | 40% dots, closed eye |
+
+Only confirmed counters give watching; a missing counter is not coverage.
+State is never shown by colour alone: `IconAccessibleDesc`, the tooltip
+and the first (disabled) menu item carry the label, and changes emit
+`NewStatus`, `NewIcon`, `PropertiesChanged` and `LayoutUpdated`.
+Icons are drawn at 16, 22, 24, 32 and 48 px from the 48-unit grid of
+`docs/design/logo/` as ARGB pixmaps, light mark for dark panels.
+
+Without a session bus the indicator retries (1 s doubling to 60 s) and
+logs only changes. Without a host it waits for `NameOwnerChanged` of the
+watcher name and registers when one appears; a host that goes away or
+refuses leaves notifications untouched until the next one. Losing the bus
+ends that connection and starts the retry.
+
+### Tests
+
 `cargo test --locked -p antimalware-ctl --bin antimalware-session` uses
 socket pairs, fake delivery and a temporary runtime directory. It checks
 the two launcher files without starting them and uses `/usr/bin/sleep` as
-a hung notifier to verify termination and reaping. Installed graphical
-login and logout checks belong to P6.7.8.
+a hung notifier to verify termination and reaping. Wire-format, hostile
+input, handshake and call-timeout tests use socket pairs; probe tests use
+scripted agent replies. Add `-- --include-ignored` to also run, on a private
+`/usr/bin/dbus-daemon` in a temporary directory (never the user's bus),
+the item against a fake host with GLib's `/usr/bin/gdbus` as the independent
+client: no host, registration, an alert update, host loss and replacement,
+and bus loss. `ANTIMALWARE_ICON_DUMP=<dir>` with `--include-ignored
+dump_icon_states` writes each state's icon as PAM for review. Installed
+graphical login and logout checks belong to P6.7.8 and P10.3.6.
 
 ## Layout
 

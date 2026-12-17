@@ -19,7 +19,11 @@ What exists:
   one record per exec in a per-CPU scratch buffer and copies only its used
   bytes to the `EXEC_RECORDS` ring buffer (4 MiB). Records not sent count
   in `EXEC_RECORD_DROPS`: index 0 the ring refused them, index 1 the
-  program could not assemble them. The file name's `__data_loc` word is
+  program could not assemble them. Flags are written into the header in
+  the per-CPU map value, and the sent length is the header's stored
+  lengths checked in `exec::record_size`, so the 5.15 verifier (Ubuntu
+  22.04) accepts the object without losing its bounds (P1.3.7). The file
+  name's `__data_loc` word is
   read through the tracepoint record's BTF type
   (`trace_event_raw_sched_process_exec`), so its offset is relocated, not
   assumed. Never reads the environment.
@@ -33,7 +37,8 @@ What exists:
   the shared `EXEC_RECORDS` ring. `LIFECYCLE_COUNTS` tracks known thread
   creations and non-final exits filtered before output, and records the
   ring refused per program. The same object passed verification and
-  attached all three programs on Rocky 9.9 and Fedora 45.
+  attached all three programs on Rocky 9.9, Fedora 45 and Ubuntu 22.04.5
+  (stock 5.15.0-208, P1.3.7).
   [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument

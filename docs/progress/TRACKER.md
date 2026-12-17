@@ -82,7 +82,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [x] P1.3.4 Process tree with lineage and exited-process retention. Live events win over snapshot records; a fork or exec for a key that already exited starts a new lifetime (from P1.3.3). Follow RULES.md 6.2: retain the observed fork creator across exec even if the snapshot parent differs (e.g. CLONE_PARENT); test the fallback when no creator is known. Wire the startup walk into the live agent only after confirmed process sensor attachment, with bounded peak walk memory and an idle consumer wakeup; honor initial namespace readiness before the walk and reject stale snapshot resurrection. Keep combined status counters within the wire bound (P1.3.2 full fixture: 118/128); extend the nontruncation test. → [task](tasks/P1.3.4.md) (done 2026-12-16)
 - [x] P1.3.5 Standard-stream classification in the startup snapshot: derive `Exec.stdio` from descriptors 0, 1 and 2 (socket, pipe, tty) of running processes, so reverse shells started before the agent are visible (found in P1.3.3). → [task](tasks/P1.3.5.md) (done 2026-12-12)
 - [x] P1.3.6 Bounded engine process tree on common payloads (split from P1.3.4): creator-first lineage and latest image, exited retention, key reuse and stale snapshot protection, count and byte caps with loss counters. → [task](tasks/P1.3.6.md) (done 2026-12-15)
-- [~] P1.3.7 Restore production process monitoring on the Ubuntu 22.04 stock 5.15 kernel: verify safe exec record bounds, preserve the shared object and ABI, and prove working CLI installation in a disposable guest (found during P5.3.5). Needs: P1.3.1, P1.3.2, P1.6.1. → [task](tasks/P1.3.7.md)
+- [x] P1.3.7 Restore production process monitoring on the Ubuntu 22.04 stock 5.15 kernel: verify safe exec record bounds, preserve the shared object and ABI, and prove working CLI installation in a disposable guest (found during P5.3.5). → [task](tasks/P1.3.7.md) (done 2026-12-17)
 
 ### P1.4 Agent daemon skeleton
 
@@ -393,13 +393,13 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [x] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. → [task](tasks/P10.2.3.md) (done 2026-12-17)
 - [x] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. → [task](tasks/P10.2.4.md) (done 2026-12-17)
 - [~] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1. → [task](tasks/P10.2.5.md)
-- [~] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1. → [task](tasks/P10.2.6.md)
+- [x] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. → [task](tasks/P10.2.6.md) (done 2026-12-17)
 - [~] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1. → [task](tasks/P10.2.7.md)
 - [ ] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7.
 
 ### P10.3 Desktop integration and release
 
-- [~] P10.3.1 Top bar status icon with watching, alert and paused states, built on the per-user session helper from P6.7.6. Needs: P10.2.1, P6.7.6. → [task](tasks/P10.3.1.md)
+- [x] P10.3.1 Top bar status icon with watching, alert and paused states, built on the per-user session helper from P6.7.6. → [task](tasks/P10.3.1.md) (done 2026-12-17)
 - [ ] P10.3.3 Desktop app lifecycle (ADR-0016): closing the window ends only the UI process; the agent and session helper keep running; on start the app connects, shows state and alerts since it last ran, and shows a clear state when the agent is stopped. Acceptance: with the app closed, a scenario alert still raises a desktop notification and appears in the app on next start. Needs: P10.2.1, P6.7.8.
 - [ ] P10.3.4 One desktop install (ADR-0017): the single desktop download installs the app, the agent service, `ctl` and the session helper; enables and starts the service during install; the installing user can open the app and see status with no extra setup; changes from the app ask for administrator authentication (polkit). Acceptance: on a clean desktop VM, installing only the downloaded file leaves the agent running, the app in the menu and notifications working after the next login; closing the app leaves the agent running. Needs: P10.3.2, P5.3.6, P6.7.8.
 - [ ] P10.3.5 Desktop uninstall choice (Q16): uninstalling the app asks whether to remove the agent service as well or keep protection running; a non-interactive removal (no way to ask) keeps the service and prints how to remove it. Acceptance: in a VM, both answers leave the host in the chosen state with no orphaned units, sockets or session helper autostart entries. Needs: P10.3.4.
