@@ -92,6 +92,124 @@ fn processes_validate_nullable_facts_keys_observation_and_coverage() {
 }
 
 #[test]
+fn rules_and_config_allow_only_fixed_read_arguments() {
+    let args = |op: &str, args: Value| {
+        serde_json::from_value::<Operation>(json!({"op":op, "args":args}))
+            .map_err(|_| INVALID)
+            .and_then(|request| request.argv())
+    };
+    assert_eq!(
+        args("config.show", json!({})).unwrap(),
+        ["config", "show", "--json"]
+    );
+    assert_eq!(
+        args("rules.list", json!({"offset":u32::MAX})).unwrap(),
+        ["rules", "list", "--offset", "4294967295", "--json"]
+    );
+    for bad in [
+        json!({}),
+        json!({"offset":null}),
+        json!({"offset":-1}),
+        json!({"offset":1.5}),
+        json!({"offset":4294967296_u64}),
+        json!({"offset":"64"}),
+        json!({"offset":0,"limit":1}),
+    ] {
+        assert_eq!(args("rules.list", bad), Err(INVALID));
+    }
+    assert_eq!(args("config.show", json!({"file":"x"})), Err(INVALID));
+    assert_eq!(args("config.reload", json!({})), Err(INVALID));
+}
+
+#[test]
+fn config_requires_one_public_body_and_an_honest_runtime_mode() {
+    let op = Operation::Config {};
+    let doc = json!({
+        "boot_id":BOOT,"generation":"9007199254740993","configured_mode":"protect",
+        "effective_mode":"audit","enforcement_supported":false,"log_level":"info",
+        "queue_capacity":16384,"queue_bytes":25165824,"client_buffer_bytes":2097152,
+        "capabilities":[{"name":"namespace.pid.initial","available":true}]
+    });
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+    assert_eq!(decode(&op, b""), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{doc}\n{doc}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    let probes = vec![doc["capabilities"][0].clone(); STATUS_CAPABILITIES_MAX + 1];
+    for (key, bad) in [
+        ("generation", json!(1)),
+        ("generation", json!("00")),
+        ("generation", json!("18446744073709551616")),
+        ("boot_id", json!(BOOT.to_uppercase())),
+        ("configured_mode", json!("off")),
+        ("effective_mode", json!("protect")),
+        ("enforcement_supported", json!(true)),
+        ("log_level", json!("loud")),
+        ("queue_capacity", json!(0)),
+        ("state_dir", json!("not public")),
+        ("capabilities", json!(probes)),
+        ("capabilities", json!([{"name":"btf","available":1}])),
+    ] {
+        let mut invalid = doc.clone();
+        invalid[key] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+}
+
+#[test]
+fn rule_pages_match_the_requested_range_and_preserve_decimal_strings() {
+    let op = Operation::Rules { offset: 64 };
+    let rule = json!({
+        "id":"LOCAL-EXAMPLE","title":"Example","description":{"str":"Preview","truncated":true},
+        "status":"stable","source":"local","techniques":["T1059.004"],
+        "base_severity":"low","severity":"high","policy_mode":"protect","effective_mode":"audit",
+        "overrides":{"mode":"protect","severity":"high","min_confidence":null,"response_replaced":false}
+    });
+    let mut page = json!({
+        "boot_id":BOOT,"generation":"9007199254740993","configured_mode":"audit",
+        "pack":{"id":"default","version":"18446744073709551615","manifest_sha256":"ab".repeat(32)},
+        "pack_refused":false,"local_skipped":1,"diagnostics":2,"overrides":1,
+        "offset":64,"next_offset":null,"total":65,"rules":[rule]
+    });
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(one(&Operation::Config {}, &page), Err(PROTOCOL));
+    assert_eq!(one(&Operation::Rules { offset: 0 }, &page), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{page}\n{page}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    for (path, bad) in [
+        ("/generation", json!(0)),
+        ("/pack/version", json!("01")),
+        ("/pack/manifest_sha256", json!("ab")),
+        ("/next_offset", json!(64)),
+        ("/total", json!(66)),
+        ("/rules/0/id", json!("")),
+        ("/rules/0/title", json!("x".repeat(257))),
+        ("/rules/0/source", json!("unknown")),
+        ("/rules/0/techniques", json!(vec!["T1059"; 17])),
+        ("/rules/0/overrides/min_confidence", json!(1)),
+        ("/rules/0/effective_mode", json!("protect")),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    let mut empty = page.clone();
+    empty["offset"] = json!(u32::MAX);
+    empty["rules"] = json!([]);
+    let past_end = Operation::Rules { offset: u32::MAX };
+    assert!(one(&past_end, &empty).is_ok());
+    page["total"] = json!(129);
+    page["next_offset"] = json!(128);
+    page["rules"] = json!(vec![rule.clone(); 64]);
+    assert!(one(&op, &page).is_ok());
+    page["rules"] = json!(vec![rule; 65]);
+    assert_eq!(one(&op, &page), Err(PROTOCOL));
+}
+
+#[test]
 fn list_validates_the_whole_alert_and_respects_requested_rows() {
     let op = Operation::List {
         since: None,
@@ -204,6 +322,170 @@ fn requests_reject_changes_extra_arguments_and_invalid_limits() {
                 .and_then(|op| op.argv())
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn records_take_only_an_optional_canonical_store_key() {
+    for name in ["actions", "allowlist"] {
+        let argv = |args| {
+            serde_json::from_value::<Operation>(json!({"op":format!("{name}.list"),"args":args}))
+                .map_err(|_| INVALID)
+                .and_then(|op| op.argv())
+        };
+        assert_eq!(argv(json!({})).unwrap(), [name, "list", "--json"]);
+        for key in ["1", "9007199254740993", "9223372036854775807"] {
+            assert_eq!(
+                argv(json!({"before":key})).unwrap(),
+                [name, "list", "--before", key, "--json"]
+            );
+        }
+        for bad in [
+            "",
+            "0",
+            "01",
+            "-1",
+            "+1",
+            "1 ",
+            "--json",
+            "9223372036854775808",
+        ] {
+            assert_eq!(argv(json!({"before":bad})), Err(INVALID));
+        }
+        for bad in [json!({"before":1}), json!({"limit":1}), json!({"argv":[]})] {
+            assert_eq!(argv(bad), Err(INVALID));
+        }
+    }
+}
+
+fn actions_page() -> Value {
+    json!({"boot_id":BOOT,"next_before":"2","actions":[{
+        "seq":"9007199254740993","at":"1","action":"alert.acknowledge","actor":"operator",
+        "outcome":"ok","dry_run":false,"alert":{"boot_id":HOST,"event_id":"18446744073709551615"},
+        "allowlist":null
+    },{
+        "seq":"2","at":"3","action":"allowlist.expire","actor":"agent","outcome":"ok",
+        "dry_run":false,"alert":null,"allowlist":{"id":"7","scope":"user"}
+    }]})
+}
+
+fn entries_page() -> Value {
+    json!({"boot_id":BOOT,"next_before":"9007199254740993","entries":[{
+        "id":"9007199254740993","scope":"path","value":{"hex":"2fff"},"rule":"rule\n1",
+        "expires":null,"added":"18446744073709551615","added_by":{"id":"42"},"reason":"[redacted]"
+    }]})
+}
+
+#[test]
+fn action_history_is_metadata_only_and_alerts_can_refer_to_an_earlier_boot() {
+    let op = Operation::Actions {
+        before: Some("9007199254740994".into()),
+    };
+    let page = actions_page();
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(one(&op, &entries_page()), Err(PROTOCOL));
+    for (path, bad) in [
+        ("/boot_id", json!(BOOT.to_uppercase())),
+        ("/actions/0/seq", json!("9007199254740994")),
+        ("/actions/0/at", json!(1)),
+        ("/actions/0/actor", json!("agent")),
+        ("/actions/0/alert", Value::Null),
+        ("/actions/1/allowlist/id", json!("9223372036854775808")),
+        ("/actions/1/dry_run", json!(true)),
+        ("/next_before", json!("3")),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    let mut private = page.clone();
+    private["actions"][1]["allowlist"]["reason"] = json!("private");
+    assert_eq!(one(&op, &private), Err(PROTOCOL));
+    let mut wrong = page.clone();
+    wrong["actions"][0].as_object_mut().unwrap().remove("actor");
+    wrong["actions"][0]["actor_kind"] = json!("operator");
+    assert_eq!(one(&op, &wrong), Err(PROTOCOL));
+    let duplicate = page
+        .to_string()
+        .replacen("\"actor\":", "\"actor\":\"agent\",\"actor\":", 1);
+    assert_eq!(decode(&op, duplicate.as_bytes()), Err(PROTOCOL));
+}
+
+#[test]
+fn allowlist_preserves_redaction_optional_user_fields_and_bounded_text() {
+    let op = Operation::Allowlist { before: None };
+    let mut page = entries_page();
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(one(&op, &actions_page()), Err(PROTOCOL));
+    page["entries"][0]["rule"] = Value::Null;
+    page["entries"][0]["value"] = json!("x".repeat(16_387));
+    for user in [json!({}), json!({"name":{"hex":"ff"}})] {
+        page["entries"][0]["added_by"] = user;
+        assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    }
+    for (field, bad) in [
+        ("added_by", json!({"id":42})),
+        ("expires", json!("01")),
+        ("scope", json!("other")),
+        ("reason", json!("x".repeat(513))),
+        ("rule", json!("x".repeat(257))),
+        ("value", json!("x".repeat(16_388))),
+        ("value", json!({"hex":"f"})),
+    ] {
+        let mut invalid = page.clone();
+        invalid["entries"][0][field] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    page["entries"][0].as_object_mut().unwrap().remove("reason");
+    assert_eq!(one(&op, &page), Err(PROTOCOL));
+}
+
+#[test]
+fn records_require_one_complete_bounded_descending_page() {
+    for (op, mut page, field, key, cap) in [
+        (
+            Operation::Actions { before: None },
+            actions_page(),
+            "actions",
+            "seq",
+            32,
+        ),
+        (
+            Operation::Allowlist { before: None },
+            entries_page(),
+            "entries",
+            "id",
+            8,
+        ),
+    ] {
+        assert_eq!(decode(&op, b""), Err(PROTOCOL));
+        assert_eq!(
+            decode(&op, format!("{page}\n{page}").as_bytes()),
+            Err(PROTOCOL)
+        );
+        let row = page[field][0].clone();
+        page[field] = json!([]);
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        page["next_before"] = Value::Null;
+        assert!(one(&op, &page).is_ok());
+        page[field] = json!({"items":[],"truncated":true});
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        let mut rows = vec![row.clone(); cap];
+        for (index, item) in rows.iter_mut().enumerate() {
+            item[key] = json!((cap - index + 1).to_string());
+        }
+        page[field] = json!(rows);
+        assert!(one(&op, &page).is_ok());
+        page[field][1][key] = page[field][0][key].clone();
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        let mut last = row;
+        last[key] = json!("1");
+        rows.push(last.clone());
+        page[field] = json!(rows);
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        page[field] = json!([last]);
+        page["next_before"] = json!("1");
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
     }
 }
 

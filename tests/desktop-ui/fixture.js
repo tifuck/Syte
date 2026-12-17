@@ -5,11 +5,12 @@
   const now = Date.parse('2026-01-10T14:00:00Z');
   Date.now = () => now;
   const timestamp = minutes => String(BigInt(now - minutes * 60000) * 1000000n);
+  const generation = '9007199254740993';
   const status = {
     agent_version: '0.1.0', schema_version: 1, uptime_ns: '273600000000000',
     host_id: '01234567-89ab-cdef-0123-456789abcdef', boot_id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
     sensors: [{ name: 'process', seen: '25', filtered: '2', sent: '22', dropped: '1' }],
-    pipeline: [{ name: 'queue.engine.dropped', value: '0' }],
+    pipeline: [{ name: 'queue.engine.dropped', value: '0' }, { name: 'config.reloads', value: generation }],
     capabilities: [{ name: 'btf', available: true }, { name: 'bpf_lsm', available: false }]
   };
   if (scenario === 'truncated') status.sensors = { items: status.sensors, truncated: true };
@@ -71,6 +72,24 @@
         if (scenario === 'changing' && reads === 2) rows.push(row(6, 'New observation', 0, {}));
         if (scenario === 'silent') return;
         data = [scenario === 'malformed' ? {} : status];
+        break;
+      case 'config.show':
+        if (Object.keys(args).length) error = 'Invalid desktop request';
+        if (scenario === 'config-denied') error = errors.denied;
+        data = [{
+          boot_id: status.boot_id, generation: scenario === 'config-stale' ? '9007199254740992' : generation,
+          configured_mode: 'protect', effective_mode: 'audit', enforcement_supported: false, log_level: 'info',
+          queue_capacity: 16384, queue_bytes: 25165824, client_buffer_bytes: 2097152, capabilities: status.capabilities
+        }];
+        break;
+      case 'rules.list':
+        if (Object.keys(args).length !== 1 || !Number.isInteger(args.offset) || args.offset < 0 || args.offset > 0xffffffff) {
+          error = 'Invalid desktop request';
+        }
+        data = [{
+          boot_id: status.boot_id, generation, configured_mode: 'protect', pack: null, pack_refused: false,
+          local_skipped: 0, diagnostics: 0, overrides: 0, offset: args.offset, total: 0, next_offset: null, rules: []
+        }];
         break;
       case 'alerts.list': {
         if (scenario === 'alerts-denied') error = errors.denied;

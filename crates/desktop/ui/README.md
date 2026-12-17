@@ -59,7 +59,7 @@ usable. No background polling, command execution or mutations in screens.
 - `ctx.selected`: null, or the selection passed to `Desktop.go(name, selection)`;
   use the full alert id for Alerts. Range changes clear selection. Navigation
   and command search work with the same route names. `Desktop.refresh()` rereads
-  status then alerts. The shell also refreshes after a minute when visible,
+  status, alerts and running settings. It refreshes after a minute when visible,
   deferring while a screen control or another dialog is in use. Keep screen
   filters in module state across renders. The shell preserves the route, range,
   selection and active search. `Desktop.announce(message)` updates the polite
@@ -71,6 +71,17 @@ usable. No background polling, command execution or mutations in screens.
   A missing process API is not an empty inventory. Only `00-agent.js` talks to
   the native channel. The UI keeps four reads outstanding at most, ignores late
   replies and times out after 15 seconds per request.
+- `await Desktop.rules({offset})` returns one rule page. Use zero then the
+  returned `next_offset` until null. `await Desktop.config()` returns the
+  same public configuration body used by the sidebar for this refresh. Both
+  reject with `title` and `message` on failure, boot mismatch or a different
+  `config.reloads` value. Compare generation strings without converting to
+  numbers, including across pages if the status counter is absent. The sidebar
+  shows effective and configured modes only with a matching status counter.
+  A stale rule or configuration publication clears the cached configuration
+  and both routes until refresh; stale is not replaced by unrelated read
+  failures, and a deferred refresh keeps it. Buttons explain modes; rule order
+  and page size affect this window only.
 - Call `Desktop.markStale()` only when a reply you actually read has a
   different `boot_id` from `ctx.status` (the agent restarted between reads).
   It records **Stale snapshot** as the last read error: the notice asks for a
@@ -83,6 +94,7 @@ usable. No background polling, command execution or mutations in screens.
   A lost connection or an alerts failure in the current snapshot takes
   precedence in the connection label. The mark does not promise that a refresh
   will succeed or that the boot has settled.
+
 - `Desktop.text(value)` formats wire Text (including hex/truncation),
   `items(list)` reads wire arrays or `{items,truncated}` (surface truncation),
   `uptime(ns)` formats decimal ns. `el(tag, className, content)` sets textContent,

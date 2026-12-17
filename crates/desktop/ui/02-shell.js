@@ -47,19 +47,39 @@ window.Desktop = (() => {
   function viewRead(read) {
     return async (...args) => {
       const current = snapshot;
+      const origin = controller;
       try {
         return await read(...args);
       } catch (error) {
         if (current && current === snapshot) {
-          viewError = error;
-          showStatus();
+          if (error.title === 'Stale snapshot') {
+            markStale(error, origin);
+          } else {
+            viewError = error;
+            showStatus();
+          }
         }
         throw error;
       }
     };
   }
+  const actions = viewRead(args => Agent.actions(args, snapshot?.status));
+  const allowlist = viewRead(args => Agent.allowlist(args, snapshot?.status));
   const show = viewRead(Agent.show);
   const processes = viewRead(Agent.processes);
+  const readRules = viewRead(Agent.rules);
+
+  async function rules(args) {
+    if (snapshot?.configError?.title === 'Stale snapshot') throw snapshot.configError;
+    return readRules(args, snapshot?.status, snapshot?.config);
+  }
+
+  // Settings and the mode label must describe the very same publication.
+  async function config() {
+    if (snapshot?.configError) throw snapshot.configError;
+    if (!snapshot?.config) throw Object.assign(new Error('Refresh to read the configuration.'), { title: 'Read unavailable' });
+    return snapshot.config;
+  }
 
   function register(name, render) {
     if (!Object.hasOwn(titles, name) || routes.has(name) || typeof render !== 'function') {
@@ -114,7 +134,7 @@ window.Desktop = (() => {
 
   function describe(mode) {
     modal(`${mode} mode`, el('p', '', modes[mode]),
-      el('p', '', 'This is a definition, not the current mode. The agent does not report the effective mode here. Changes are unavailable.'));
+      el('p', '', 'This is a definition, not a mode switch. Settings shows the running configuration when available.'));
   }
 
   function result(symbol, title, detail, run, key = title) {
@@ -218,8 +238,13 @@ window.Desktop = (() => {
     return frame;
   }
 
-  function markStale() {
-    viewError = { title: 'Stale snapshot' };
+  // A confirmed boot or publication change outlives unrelated read errors.
+  function markStale(error, origin) {
+    if (!snapshot) return;
+    snapshot.config = null;
+    snapshot.configError = error ?? Object.assign(new Error('The agent restarted. Refresh to read a consistent snapshot.'),
+      { title: 'Stale snapshot' });
+    if (route === 'settings' || (route === 'rules' && origin !== controller)) renderScreen(true);
     showStatus();
   }
 
@@ -316,6 +341,7 @@ window.Desktop = (() => {
     const s = snapshot?.status;
     if (stale) notes.push('Snapshot at least a minute old. Refresh for current data.');
     if (snapshot?.alertError) notes.push(`Alerts: ${snapshot.alertError.title}.`);
+    if (snapshot?.configError) notes.push(`Settings: ${snapshot.configError.title}. Refresh to retry.`);
     if (viewError) notes.push(`Last read: ${viewError.title}. Refresh to retry.`);
     if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
     if (snapshot?.truncated) notes.push(`Older alerts omitted. Showing the latest ${snapshot.allAlerts.length} loaded alerts.`);
@@ -326,11 +352,16 @@ window.Desktop = (() => {
     newer.hidden = !snapshot?.partial;
     newer.setAttribute('aria-disabled', String(loading));
     byId('notice').hidden = !notes.length;
-    const failures = [problem, snapshot?.alertError, viewError].filter(Boolean);
+    const failures = [problem, snapshot?.alertError, snapshot?.configError, viewError].filter(Boolean);
     const error = failures.find(e => e.title === 'Disconnected') || failures[0];
     const state = error?.title || (stale ? 'Stale snapshot' : loading ? 'Connecting…' : 'Connected');
     const connected = Boolean(s) && !stale && !error && !loading;
     byId('connection').textContent = state;
+    const running = snapshot?.config;
+    const current = running && !stale && !loading && error?.title !== 'Disconnected' &&
+      items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
+    document.querySelector('#modes p').textContent = current ?
+      `Effective: ${running.effective_mode} · Configured: ${running.configured_mode}` : 'Not reported. View definitions:';
     const open = snapshot?.alerts.filter(isOpen).length || 0;
     badge.hidden = !open;
     badge.textContent = open;
@@ -384,6 +415,7 @@ window.Desktop = (() => {
         BigInt(status.uptime_ns) >= BigInt(snapshot.status.uptime_ns) ? snapshot : null;
       next = { status, now: Date.now(), allAlerts: [], partial: false, truncated: false, alertError: null };
       try { Object.assign(next, await Agent.alerts(previous)); } catch (error) { next.alertError = error; }
+      try { next.config = await Agent.config(status); } catch (error) { next.configError = error; }
     } catch (error) {
       failure = error;
     }
@@ -391,7 +423,7 @@ window.Desktop = (() => {
     staleTimer = setTimeout(expire, 60000);
     // Do not replace a control the user began editing during a background read.
     if (background && !canUpdate()) {
-      viewError = failure || next?.alertError || viewError;
+      viewError = failure || next?.alertError || next?.configError || viewError;
       showStatus();
       return;
     }
@@ -461,5 +493,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config });
 })();
