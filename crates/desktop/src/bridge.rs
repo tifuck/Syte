@@ -48,6 +48,10 @@ enum Operation {
     },
     #[serde(rename = "alerts.show")]
     Show { id: String },
+    #[serde(rename = "actions.list")]
+    Actions { before: Option<String> },
+    #[serde(rename = "allowlist.list")]
+    Allowlist { before: Option<String> },
 }
 
 impl Operation {
@@ -86,6 +90,19 @@ impl Operation {
                     return Err(INVALID);
                 }
                 vec!["alerts".into(), "show".into(), id.clone()]
+            }
+            Self::Actions { before } | Self::Allowlist { before } => {
+                let name = if matches!(self, Self::Actions { .. }) {
+                    "actions"
+                } else {
+                    "allowlist"
+                };
+                let mut args = vec![name.into(), "list".into()];
+                if let Some(key) = before {
+                    records::key(key).ok_or(INVALID)?;
+                    args.extend(["--before".into(), key.clone()]);
+                }
+                args
             }
         };
         args.push("--json".into());
@@ -144,6 +161,12 @@ impl Operation {
                     let key = event_key(line, &row)?;
                     let index = cited.iter().position(|k| *k == key).ok_or(PROTOCOL)?;
                     cited.swap_remove(index);
+                }
+                Self::Actions { before } if rows.is_empty() => {
+                    records::actions(line, &row, before.as_deref())?;
+                }
+                Self::Allowlist { before } if rows.is_empty() => {
+                    records::allowlist(line, &row, before.as_deref())?;
                 }
                 _ => return Err(PROTOCOL),
             }
@@ -416,6 +439,8 @@ pub fn with_worker(run: impl FnOnce(Bridge) -> Result<()>) -> Result<()> {
         result
     })
 }
+
+mod records;
 
 #[cfg(test)]
 mod tests;

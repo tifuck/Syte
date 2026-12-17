@@ -1,4 +1,4 @@
-// ctl --json: status is a body, alert operations return protocol lines.
+// ctl --json: snapshots are bodies, alert operations return protocol lines.
 window.Agent = (() => {
   'use strict';
   const pending = new Map();
@@ -27,6 +27,7 @@ window.Agent = (() => {
       [/cannot read antimalware|antimalware ctl failed/, 'CLI read failed', 'The local CLI could not return a response.'],
       [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
       [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
+      [/stale snapshot/, 'Stale snapshot', 'The agent restarted or reloaded. Refresh to read a consistent snapshot.'],
       [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
       [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
       [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
@@ -143,5 +144,71 @@ window.Agent = (() => {
     return data;
   }
 
-  return Object.freeze({ status, alerts, show, processes, items, text });
+  const storeKey = s => typeof s === 'string' && /^[1-9]\d{0,18}$/.test(s) && BigInt(s) <= 9223372036854775807n;
+
+  const recordScopes = Object.freeze(['path', 'hash', 'lineage', 'user', 'rule']);
+  const unsigned = s => decimal(s) && (s === '0' || !s.startsWith('0'));
+
+  function checkAction(row) {
+    const { action, actor, dry_run, outcome, alert, allowlist } = row;
+    check(Object.keys(row).length === 8 && unsigned(row.at) && typeof dry_run === 'boolean' &&
+      ['agent', 'operator', 'rule'].includes(actor));
+    if (alert !== null) check(record(alert) && Object.keys(alert).length === 2 && uuid(alert.boot_id) &&
+      alert.boot_id === alert.boot_id.toLowerCase() && unsigned(alert.event_id));
+    if (allowlist !== null) check(record(allowlist) && Object.keys(allowlist).length === 2 &&
+      storeKey(allowlist.id) && recordScopes.includes(allowlist.scope));
+    if (['alert.acknowledge', 'alert.reopen', 'allowlist.add', 'allowlist.remove', 'allowlist.expire'].includes(action)) {
+      const agent = action === 'alert.reopen' || action === 'allowlist.expire';
+      check(outcome === 'ok' && !dry_run && actor === (agent ? 'agent' : 'operator'));
+      check(action.startsWith('alert.') ? alert && !allowlist : allowlist && !alert);
+    } else {
+      check(['kill', 'suspend', 'quarantine', 'block_exec', 'block_ip'].includes(action) && !allowlist &&
+        (dry_run ? ['simulated', 'refused'] : ['done', 'failed', 'refused']).includes(outcome));
+    }
+  }
+
+  function wireText(value, max) {
+    if (typeof value === 'string') return value.length <= max && new TextEncoder().encode(value).length <= max;
+    if (!record(value)) return false;
+    const truncated = value.truncated === true;
+    if (Object.keys(value).length !== (truncated ? 2 : 1)) return false;
+    if (typeof value.str === 'string') return truncated && wireText(value.str, max);
+    return typeof value.hex === 'string' && value.hex.length <= 2 * max && /^(?:[\da-f]{2})+$/.test(value.hex);
+  }
+
+  function checkEntry(row) {
+    const by = row.added_by;
+    check(Object.keys(row).length === 8 && recordScopes.includes(row.scope) && unsigned(row.added) &&
+      (row.expires === null || unsigned(row.expires)) && record(by) &&
+      Object.keys(by).every(k => k === 'id' ? unsigned(by.id) && BigInt(by.id) <= 4294967295n :
+        k === 'name' && wireText(by.name, 256)) && wireText(row.value, 16387) && wireText(row.reason, 512) &&
+      (row.rule === null || (row.scope !== 'rule' && wireText(row.rule, 256))));
+  }
+
+  async function records(op, args = {}, status) {
+    if (!record(args) || Object.keys(args).some(k => k !== 'before')) throw failure('invalid desktop request');
+    const before = Object.hasOwn(args, 'before') ? args.before : undefined;
+    if (Object.hasOwn(args, 'before') && !storeKey(before)) throw failure('invalid desktop request');
+    const data = await read(op, before === undefined ? {} : { before });
+    const page = data[0];
+    const actions = op === 'actions.list';
+    const rows = actions ? page?.actions : page?.entries;
+    check(data.length === 1 && uuid(page?.boot_id) && page.boot_id === page.boot_id.toLowerCase() &&
+      Object.keys(page).length === 3 && Array.isArray(rows) && rows.length <= (actions ? 32 : 8));
+    let last = before;
+    for (const row of rows) {
+      const id = actions ? row?.seq : row?.id;
+      check(storeKey(id) && (!last || BigInt(id) < BigInt(last)));
+      if (actions) checkAction(row);
+      else checkEntry(row);
+      last = id;
+    }
+    check(page.next_before === null || (rows.length && page.next_before === last && last !== '1'));
+    if (page.boot_id !== status?.boot_id) throw failure('stale snapshot');
+    return page;
+  }
+  const actions = (args, status) => records('actions.list', args, status);
+  const allowlist = (args, status) => records('allowlist.list', args, status);
+
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, recordScopes, items, text });
 })();

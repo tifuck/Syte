@@ -54,7 +54,6 @@
 }
 .records-page .records-tag.hot { color: #ff8585; background: rgb(255 79 79 / 14%); }
 .records-page .records-tag.warm { color: var(--mid); background: rgb(242 179 61 / 12%); }
-.records-page .records-warning { font-size: 12px; color: var(--mid); }
 .records-page .records-paging, .records-page .records-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .records-page .records-paging { margin-top: auto; }
 .records-page .records-paging button { flex: 1; }

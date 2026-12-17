@@ -2,39 +2,25 @@
 const RecordViews = (() => {
   'use strict';
   const { register, el, icon, button, announce, go, refresh, text } = window.Desktop;
-  const scopes = ['path', 'hash', 'lineage', 'user', 'rule'];
   const outcomes = ['ok', 'done', 'simulated', 'refused', 'failed'];
-  const decimal = s => typeof s === 'string' && /^(0|[1-9]\d{0,19})$/.test(s) && BigInt(s) <= 18446744073709551615n;
-  const key = s => decimal(s) && s !== '0' && BigInt(s) <= 9223372036854775807n;
   const wall = ns => new Date(Number(BigInt(ns) / 1000000n)).toISOString().slice(0, 23).replace('T', ' ') + ' UTC';
   const filters = { query: '', choice: '' };
 
   function action(row) {
-    const { seq, at, action, actor_kind, dry_run, outcome, alert, allowlist } = row;
-    if (!decimal(at) || !['agent', 'operator', 'rule'].includes(actor_kind) || typeof dry_run !== 'boolean') return null;
-    const administrative = ['alert.acknowledge', 'alert.reopen', 'allowlist.add', 'allowlist.remove', 'allowlist.expire'];
-    if (administrative.includes(action)) {
-      const agent = action === 'alert.reopen' || action === 'allowlist.expire';
-      if (outcome !== 'ok' || dry_run || actor_kind !== (agent ? 'agent' : 'operator')) return null;
-      if (action.startsWith('alert.') ? !alert || allowlist != null : !allowlist || alert != null) return null;
-    } else if (!['kill', 'suspend', 'quarantine', 'block_exec', 'block_ip'].includes(action) || allowlist != null ||
-      !(dry_run ? ['simulated', 'refused'] : ['done', 'failed', 'refused']).includes(outcome)) return null;
-    const facts = [['Sequence', seq], ['Recorded', wall(at)], ['Actor', actor_kind],
+    const { seq, at, action, actor, dry_run, outcome, alert, allowlist } = row;
+    const facts = [['Sequence', seq], ['Recorded', wall(at)], ['Actor', actor],
       ['Outcome', outcome], ['Dry run', dry_run ? 'Yes' : 'No']];
     let alertId;
     if (alert != null) {
-      if (typeof alert.boot_id !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(alert.boot_id) ||
-          !decimal(alert.event_id)) return null;
       alertId = `${alert.boot_id}/${alert.event_id}`;
       facts.push(['Alert ID', alertId]);
     }
     if (allowlist != null) {
-      if (!key(allowlist.id) || !scopes.includes(allowlist.scope)) return null;
       facts.push(['Entry ID', allowlist.id], ['Scope', allowlist.scope]);
     }
     return {
       choice: outcome, title: action, alertId, facts,
-      badge: dry_run ? 'Dry run' : '', subtitle: `#${seq} · ${actor_kind} · ${wall(at)}`
+      badge: dry_run ? 'Dry run' : '', subtitle: `#${seq} · ${actor} · ${wall(at)}`
     };
   }
 
@@ -45,25 +31,6 @@ const RecordViews = (() => {
       filter: 'outcomes', choices: quarantine ? outcomes.slice(1) : outcomes,
       note: 'The local action log shows recorded outcomes, not current state. Names, raw targets and reasons are not included.'
     });
-  }
-
-  function validate(data, before, spec) {
-    const now = Date.now();
-    const rows = data?.[spec.collection];
-    if (!Array.isArray(rows) || rows.length > 64) return null;
-    let last = before;
-    const records = [];
-    for (const row of rows) {
-      const id = spec.collection === 'actions' ? row?.seq : row?.id;
-      if (!key(id) || (last && BigInt(id) >= BigInt(last))) return null;
-      last = id;
-      const record = spec.project(row, now);
-      if (!record) return null;
-      if (spec.name !== 'quarantine' || record.title === 'quarantine') records.push({ id, ...record });
-    }
-    // Cursor belongs to the entire source page, even when no quarantine rows matched.
-    if (data.next_before !== null && (!rows.length || data.next_before !== last || last === '1')) return null;
-    return records;
   }
 
   function browse(root, ctx, state, spec) {
@@ -108,15 +75,11 @@ const RecordViews = (() => {
         return;
       }
       if (ctx.signal.aborted) return;
-      if (data?.boot_id && data.boot_id !== boot_id) {
-        failure('Stale snapshot', 'Refresh before comparing records with the current agent.');
-        return;
-      }
-      const rows = data?.boot_id === boot_id && validate(data, before, spec);
-      if (!rows) {
-        failure('Invalid response', 'The page or its cursor did not match the expected format.');
-        return;
-      }
+      // The continuation belongs to the whole page, even if no quarantine actions matched.
+      const now = Date.now();
+      const rows = data[spec.collection]
+        .filter(row => spec.name !== 'quarantine' || row.action === 'quarantine')
+        .map(row => ({ id: row.seq ?? row.id, ...spec.project(row, now) }));
       if (before !== state.before) state.selected = undefined;
       state.before = before;
       const focus = document.activeElement === pending;
@@ -150,16 +113,10 @@ const RecordViews = (() => {
       if (before) paging.append(button('Newest', () => load()));
       if (data.next_before) paging.append(button('Older', () => load(data.next_before)));
       const n = data[spec.collection].length;
-      const partial = data.truncated || data.incomplete;
-      const tail = data.next_before ? 'Older page available' : partial ? 'Partial results' : 'End of results';
+      const tail = data.next_before ? 'Older page available' : 'End of results';
       const unit = spec.collection === 'actions' ? 'action' : 'entry';
       const coverage = `${before ? 'Older' : 'Newest'} page · ${n} ${n === 1 ? unit : spec.collection} read · ${tail}`;
       rail.append(el('h3', '', source), el('small', '', coverage));
-      if (partial) {
-        const warning = el('p', 'records-warning', 'Partial read. Some records may be missing.');
-        warning.setAttribute('role', 'alert');
-        rail.append(warning);
-      }
       rail.append(search, select, count, list, paging);
       const detail = el('article', 'records-detail');
       page.replaceChildren(rail, detail);
@@ -250,5 +207,5 @@ const RecordViews = (() => {
   }
 
   register('response', (root, ctx) => audit(root, ctx, filters, false));
-  return { audit, browse, decimal, scopes, wall };
+  return { audit, browse, wall };
 })();
