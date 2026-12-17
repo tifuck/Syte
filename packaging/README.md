@@ -22,6 +22,9 @@ What exists:
   with non-running fixtures.
 - `alert-ack/`: proposed desktop acknowledgement helper unit, bus policy
   and polkit action (ADR-0022). Not bundled, installed or enabled.
+- `get-syte.sh` and `sign-release.sh`: the end-user installer of a signed
+  GitHub release and the maintainer's offline signing step (below, "GitHub
+  Releases and offline signing").
 
 Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
 (P10) are separate work. See docs/progress/TRACKER.md.
@@ -481,6 +484,68 @@ install creates `0755` for `ctl rules set` when it is absent), group and state. 
 pre-existing membership survives. Existing connections retain their roles
 until they close. A missing or modified managed file requires investigation,
 not a forced overwrite.
+
+## GitHub Releases and offline signing
+
+Releases are built by CI and signed offline by the maintainer (ADR-0012):
+no signing key exists in CI or in the repository. Offline tests:
+`sh scripts/tests/release-scripts-test.sh` (fake `gh` and `minisign`,
+`file://` fixtures).
+
+- `.github/workflows/release.yml` runs on a pushed `v*` tag or by hand
+  (`workflow_dispatch` with `tag`). The tag must be `v` plus the workspace
+  version. On `ubuntu-24.04` x86_64 it builds the exec sensor
+  (`scripts/ebpf-build.sh exec-sensor`), runs `bundle.sh --cli` and
+  `bundle.sh --desktop` in fresh private targets and creates or updates a
+  **draft** release with both archives, `release-manifest.txt`,
+  `SHA256SUMS` (archives, manifest, `get-syte.sh`), `get-syte.sh` and
+  `exec-sensor.sha256`. A rebuild deletes an earlier
+  `release-manifest.txt.minisig`; a published release is never changed.
+- `sh packaging/sign-release.sh [--publish] TAG` (maintainer, offline
+  key; options `--repo`, `--key` default `~/.minisign/minisign.key`,
+  `--pubkey-file` default the key path with `.pub`). It refuses a release
+  that is not a draft, downloads the assets with `gh`, checks both archives'
+  sizes and SHA-256 against the manifest and `SHA256SUMS`, and
+  `exec-sensor.sha256`, before signing. `minisign` asks for the passphrase
+  on the terminal; the script never takes one from arguments or the
+  environment. The new signature is verified with the public key, then
+  uploaded; `--publish` takes the release out of draft.
+- `sh get-syte.sh (--cli | --desktop --user LOGIN) [--version TAG]
+  [--pubkey KEY] [--repo OWNER/REPO] [--base-url URL] [--dry-run]`
+  (default repository `tifuck/Syte`, latest release). It verifies the
+  minisign signature of `release-manifest.txt` before reading it, then the
+  selected archive's exact size and SHA-256 before unpacking it into a
+  private `mktemp -d`, then runs the bundle's `install.sh` with the digest
+  of the authenticated `release.manifest` (as root, see above).
+  `minisign` must be on `PATH`. Until a public key is embedded in the
+  script, `--pubkey` or `SYTE_PUBKEY` is required; the check is never
+  skipped. Only `--insecure-sha256 MANIFEST_SHA256` replaces it, for
+  private tests. `--base-url` takes `https://`, `http://`, `file:///` or
+  an absolute directory (mirrors, offline hosts).
+
+`release-manifest.txt` v1: the header line, then each key exactly once as
+`key: value`, values limited to `[A-Za-z0-9._+-]`, no other lines.
+Unknown or repeated keys, and archive names with a path, a leading dot or
+dash, or the wrong mode or architecture suffix, are refused.
+
+```text
+#syte-release-manifest 1
+version: 0.1.0
+tag: v0.1.0
+channel: stable
+arch: x86_64
+min_agent: 0.0.0
+cli_archive: antimalware-0.1.0-linux-x86_64-cli.tar.gz
+cli_sha256: <64 lowercase hex>
+cli_size: <bytes>
+desktop_archive: antimalware-0.1.0-linux-x86_64-desktop.tar.gz
+desktop_sha256: <64 lowercase hex>
+desktop_size: <bytes>
+exec_sensor_sha256: <64 lowercase hex>
+```
+
+Not verified yet: the workflow has not run on GitHub, and no real
+`minisign` key has signed a release.
 
 ## Changing the configuration
 
