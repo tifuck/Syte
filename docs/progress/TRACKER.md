@@ -393,7 +393,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [x] P10.2.3 Alert detail screen: alert list, attack chain graph, timeline, score breakdown, response actions that go through the ADR-0006 guards. → [task](tasks/P10.2.3.md) (done 2026-12-17)
 - [x] P10.2.4 Processes screen: live hex process map grouped by service, filters, process inspector. → [task](tasks/P10.2.4.md) (done 2026-12-17)
 - [~] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. Needs: P10.2.1. → [task](tasks/P10.2.5.md)
-- [~] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. Needs: P10.2.1. → [task](tasks/P10.2.6.md)
+- [x] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. → [task](tasks/P10.2.6.md) (done 2026-12-17)
 - [~] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. Needs: P10.2.1. → [task](tasks/P10.2.7.md)
 - [ ] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7.
 
