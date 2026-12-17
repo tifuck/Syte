@@ -208,6 +208,170 @@ fn requests_reject_changes_extra_arguments_and_invalid_limits() {
 }
 
 #[test]
+fn records_take_only_an_optional_canonical_store_key() {
+    for name in ["actions", "allowlist"] {
+        let argv = |args| {
+            serde_json::from_value::<Operation>(json!({"op":format!("{name}.list"),"args":args}))
+                .map_err(|_| INVALID)
+                .and_then(|op| op.argv())
+        };
+        assert_eq!(argv(json!({})).unwrap(), [name, "list", "--json"]);
+        for key in ["1", "9007199254740993", "9223372036854775807"] {
+            assert_eq!(
+                argv(json!({"before":key})).unwrap(),
+                [name, "list", "--before", key, "--json"]
+            );
+        }
+        for bad in [
+            "",
+            "0",
+            "01",
+            "-1",
+            "+1",
+            "1 ",
+            "--json",
+            "9223372036854775808",
+        ] {
+            assert_eq!(argv(json!({"before":bad})), Err(INVALID));
+        }
+        for bad in [json!({"before":1}), json!({"limit":1}), json!({"argv":[]})] {
+            assert_eq!(argv(bad), Err(INVALID));
+        }
+    }
+}
+
+fn actions_page() -> Value {
+    json!({"boot_id":BOOT,"next_before":"2","actions":[{
+        "seq":"9007199254740993","at":"1","action":"alert.acknowledge","actor":"operator",
+        "outcome":"ok","dry_run":false,"alert":{"boot_id":HOST,"event_id":"18446744073709551615"},
+        "allowlist":null
+    },{
+        "seq":"2","at":"3","action":"allowlist.expire","actor":"agent","outcome":"ok",
+        "dry_run":false,"alert":null,"allowlist":{"id":"7","scope":"user"}
+    }]})
+}
+
+fn entries_page() -> Value {
+    json!({"boot_id":BOOT,"next_before":"9007199254740993","entries":[{
+        "id":"9007199254740993","scope":"path","value":{"hex":"2fff"},"rule":"rule\n1",
+        "expires":null,"added":"18446744073709551615","added_by":{"id":"42"},"reason":"[redacted]"
+    }]})
+}
+
+#[test]
+fn action_history_is_metadata_only_and_alerts_can_refer_to_an_earlier_boot() {
+    let op = Operation::Actions {
+        before: Some("9007199254740994".into()),
+    };
+    let page = actions_page();
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(one(&op, &entries_page()), Err(PROTOCOL));
+    for (path, bad) in [
+        ("/boot_id", json!(BOOT.to_uppercase())),
+        ("/actions/0/seq", json!("9007199254740994")),
+        ("/actions/0/at", json!(1)),
+        ("/actions/0/actor", json!("agent")),
+        ("/actions/0/alert", Value::Null),
+        ("/actions/1/allowlist/id", json!("9223372036854775808")),
+        ("/actions/1/dry_run", json!(true)),
+        ("/next_before", json!("3")),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    let mut private = page.clone();
+    private["actions"][1]["allowlist"]["reason"] = json!("private");
+    assert_eq!(one(&op, &private), Err(PROTOCOL));
+    let mut wrong = page.clone();
+    wrong["actions"][0].as_object_mut().unwrap().remove("actor");
+    wrong["actions"][0]["actor_kind"] = json!("operator");
+    assert_eq!(one(&op, &wrong), Err(PROTOCOL));
+    let duplicate = page
+        .to_string()
+        .replacen("\"actor\":", "\"actor\":\"agent\",\"actor\":", 1);
+    assert_eq!(decode(&op, duplicate.as_bytes()), Err(PROTOCOL));
+}
+
+#[test]
+fn allowlist_preserves_redaction_optional_user_fields_and_bounded_text() {
+    let op = Operation::Allowlist { before: None };
+    let mut page = entries_page();
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(one(&op, &actions_page()), Err(PROTOCOL));
+    page["entries"][0]["rule"] = Value::Null;
+    page["entries"][0]["value"] = json!("x".repeat(16_387));
+    for user in [json!({}), json!({"name":{"hex":"ff"}})] {
+        page["entries"][0]["added_by"] = user;
+        assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    }
+    for (field, bad) in [
+        ("added_by", json!({"id":42})),
+        ("expires", json!("01")),
+        ("scope", json!("other")),
+        ("reason", json!("x".repeat(513))),
+        ("rule", json!("x".repeat(257))),
+        ("value", json!("x".repeat(16_388))),
+        ("value", json!({"hex":"f"})),
+    ] {
+        let mut invalid = page.clone();
+        invalid["entries"][0][field] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    page["entries"][0].as_object_mut().unwrap().remove("reason");
+    assert_eq!(one(&op, &page), Err(PROTOCOL));
+}
+
+#[test]
+fn records_require_one_complete_bounded_descending_page() {
+    for (op, mut page, field, key, cap) in [
+        (
+            Operation::Actions { before: None },
+            actions_page(),
+            "actions",
+            "seq",
+            32,
+        ),
+        (
+            Operation::Allowlist { before: None },
+            entries_page(),
+            "entries",
+            "id",
+            8,
+        ),
+    ] {
+        assert_eq!(decode(&op, b""), Err(PROTOCOL));
+        assert_eq!(
+            decode(&op, format!("{page}\n{page}").as_bytes()),
+            Err(PROTOCOL)
+        );
+        let row = page[field][0].clone();
+        page[field] = json!([]);
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        page["next_before"] = Value::Null;
+        assert!(one(&op, &page).is_ok());
+        page[field] = json!({"items":[],"truncated":true});
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        let mut rows = vec![row.clone(); cap];
+        for (index, item) in rows.iter_mut().enumerate() {
+            item[key] = json!((cap - index + 1).to_string());
+        }
+        page[field] = json!(rows);
+        assert!(one(&op, &page).is_ok());
+        page[field][1][key] = page[field][0][key].clone();
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        let mut last = row;
+        last[key] = json!("1");
+        rows.push(last.clone());
+        page[field] = json!(rows);
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+        page[field] = json!([last]);
+        page["next_before"] = json!("1");
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+    }
+}
+
+#[test]
 fn dropping_reader_reaps_a_blocked_child() {
     use rustix::process::{Pid, WaitOptions, waitpid};
 

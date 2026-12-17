@@ -47,17 +47,24 @@ window.Desktop = (() => {
   function viewRead(read) {
     return async (...args) => {
       const current = snapshot;
+      const origin = controller;
       try {
         return await read(...args);
       } catch (error) {
         if (current && current === snapshot) {
-          viewError = error;
-          showStatus();
+          if (error.title === 'Stale snapshot' && window.Desktop.markStale) {
+            window.Desktop.markStale(error, origin);
+          } else {
+            viewError = error;
+            showStatus();
+          }
         }
         throw error;
       }
     };
   }
+  const actions = viewRead(args => Agent.actions(args, snapshot?.status));
+  const allowlist = viewRead(args => Agent.allowlist(args, snapshot?.status));
   const show = viewRead(Agent.show);
   const processes = viewRead(Agent.processes);
 
@@ -461,5 +468,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist });
 })();

@@ -1,0 +1,9 @@
+.records-allowlist .records-row small, .records-allowlist dd { white-space: pre-wrap; }
+.records-allowlist .records-row small {
+  font-family: var(--mono);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.records-allowlist dd { unicode-bidi: isolate; }
