@@ -208,13 +208,17 @@ The GNU target prefers static Rust libraries, not a fully static libc. The
 installer requires systemd, Linux 5.14+ with kernel BTF and glibc 2.34+
 (ADR-0011). Build against the oldest glibc baseline. For each executable
 `bundle.sh` prints direct shared libraries, the highest strong GLIBC symbol
-version and weak references separately. It rejects a hard requirement above
-2.34, dynamic Rust std and runtime search paths. It does not reject newer
-weak references. glibc older than the referenced version prints
-``weak version `GLIBC_2.39' not found`` on every start of such a binary and
-in `ldd`, which `portable-cli.sh` treats as a failure. Check startup and
-stderr on the oldest guest before accepting a build; ELF inspection does not
-verify transitive dependencies or guest support.
+version and weak references separately. It rejects any GLIBC reference above
+2.34, strong or weak, dynamic Rust std and runtime search paths. A weak
+reference matters too: glibc older than its version prints
+``weak version `GLIBC_2.39' not found`` on every start of the binary and in
+`ldd`, which `portable-cli.sh` treats as a failure. Rust std's
+`Command::spawn` links two such references (`pidfd_spawnp`,
+`pidfd_getpid`), so `antimalware-desktop` and `antimalware-session` start
+their children with `posix_spawn` (glibc 2.15) instead
+(`crates/ctl/src/bin/session/spawn.rs`, P5.3.8). Check startup and stderr on
+the oldest guest before accepting a build; ELF inspection does not verify
+transitive dependencies or guest support.
 
 `--cli` builds only the agent and `antimalware-ctl`. It needs no GUI inputs.
 For desktop, repeat the recipe with a fresh host target and replace the last
@@ -270,11 +274,17 @@ Other evidence:
 
 - The CLI binaries reference no symbol version above 2.34, strong or weak.
   On CentOS Stream 9 (glibc 2.34), `ldd` reported no missing version.
-- `antimalware-desktop` and `antimalware-session` both carry weak
-  `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`). Only
-  `antimalware-session` was run in older guests. It printed the weak-version
-  loader warning in `ldd` and at start on Ubuntu 22.04 (glibc 2.35) and
-  CentOS Stream 9 (glibc 2.34).
+- Until P5.3.8, `antimalware-desktop` and `antimalware-session` carried
+  weak `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`) from
+  std's `Command::spawn`, and `antimalware-session` printed the loader
+  warning on Ubuntu 22.04 and CentOS Stream 9. Since P5.3.8 (release build
+  of both binaries, 2026-12-17) they reference nothing above 2.34 (strong
+  max 2.34, weak max 2.30). In fresh KVM guests `ldd` of both and a start
+  of `antimalware-session` printed no version warning on CentOS Stream 9
+  (glibc 2.34) and Ubuntu 22.04.5 (glibc 2.35). On Ubuntu 22.04, with
+  `libwebkit2gtk-4.1-0` installed, `antimalware-desktop` loaded and
+  reached its own "Cannot open the graphical session" error (no display);
+  CentOS Stream 9 lacks the GTK runtime, so only `ldd` ran there.
 - Desktop installation is not verified on any distribution.
 
 Recommendations and requirements (not guest evidence):
@@ -284,8 +294,8 @@ Recommendations and requirements (not guest evidence):
   pass the exec program's verifier, so check each new distribution kernel in
   a guest.
 - glibc 2.34 is the floor for CLI mode.
-- For desktop mode, use glibc 2.39 or later to avoid the loader warning.
-  The installer does not enforce this yet; P5.3.8 tracks older libc support.
+- glibc 2.34 is also the floor for the desktop binaries; the system must
+  still provide WebKitGTK 4.1 2.40+.
 - CentOS Stream 9 desktop mode is not a target. Research found WebKitGTK
   only with the 4.0 API there (`webkit2gtk3`). It did not prove that no
   other 4.1 provider exists.
