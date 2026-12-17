@@ -40,31 +40,43 @@ const observationScreen = (() => {
     const network = [];
     const files = [];
     if (socketGaps) network.push(`Socket gaps — ${socketGaps}`);
-    if (sample.sockets.truncated) network.push('Socket list truncated');
+    if (sample.socket_truncated) network.push('Socket list truncated');
     if (rows.some(row => !row.process)) network.push('Some holders lack process details');
     const missing = processes.filter(p => !p.executable).length;
     if (missing) files.push(`Without executable metadata: ${missing}`);
-    if (processes.some(p => p.executable?.path?.truncated || p.executable?.id?.truncated)) files.push('File text truncated');
-    // Process counters include lost processes as well as optional fields. They can affect both routes.
+    if (processes.some(p => p.executable && (p.executable.path?.truncated || p.executable.id?.truncated))) files.push('File text truncated');
+    // Process counters cover lost processes as well as optional fields; they can affect both routes.
     const [here, other, label] = screen.route === 'network' ? [network, files, 'socket'] : [files, network, 'executable'];
-    const partial = processGaps || sample.processes.truncated || here.length || (sample.incomplete && !other.length);
-    const state = [stale && 'Stale sample', partial && `Partial ${label} coverage`].filter(Boolean).join(' · ');
+    const fewer = sample.offered < sample.eligible;
+    const aggregate = fewer || sample.process_truncated || sample.socket_truncated ||
+      sample.processes.length < sample.offered;
+    const partial = processGaps || socketGaps || sample.process_truncated || sample.socket_truncated ||
+      sample.processes.length < sample.offered || here.length || (fewer && screen.route === 'network') ||
+      (sample.incomplete && !other.length);
+    const state = [stale && 'Stale sample',
+      partial && `Partial ${label} coverage`].filter(Boolean).join(' · ');
     const info = el('details', 'obs-coverage');
     const heading = el('summary', state ? 'obs-warning' : '');
-    heading.append(icon('right', 14), state || (other.length ? 'Other sample limitations' : 'Sample details'),
-      el('span', 'muted', `${processes.length} processes`));
-    info.append(heading, el('p', '', screen.scope), el('p', 'mono', `Observed (ns): ${sample.observed_ns}`));
+    heading.append(icon('right', 14), state || (other.length || fewer ? 'Other sample limitations' : 'Sample details'),
+      el('span', 'muted', `${sample.offered} offered of ${sample.eligible} eligible`));
+    info.append(heading, el('p', '', screen.scope),
+      el('p', 'mono', `Observed (ns): ${sample.observed_ns} · age (ns): ${sample.age_ns}`),
+      el('p', '', `Offered ${sample.offered} of ${sample.eligible} eligible process keys · ${processes.length} with details · ${sample.sockets.length} socket holders`));
     if (sample.incomplete) info.append(el('p', '', 'The agent marked the overall sample incomplete.'));
-    if (sample.processes.truncated) info.append(el('p', '', 'Process list truncated'));
+    if (fewer) info.append(el('p', '', 'Fewer process keys were offered than were eligible; others are not in this window.'));
+    if (sample.process_truncated) info.append(el('p', '', 'Process list truncated by the agent.'));
+    if (sample.socket_truncated) info.append(el('p', '', 'Socket list truncated by the agent.'));
+    if (sample.processes.length < sample.offered) info.append(el('p', '', `${sample.offered - sample.processes.length} offered process keys could not be read.`));
     if (processGaps) info.append(el('p', '', `Process or field gaps — ${processGaps}`));
+    if (socketGaps) info.append(el('p', '', `Socket gaps — ${socketGaps}`));
     if (here.length) info.append(el('p', '', here.join(' · ')));
     if (other.length) info.append(el('p', '', `Other sample limitations: ${other.join(' · ')}`));
     if (processGaps || socketGaps) info.append(el('p', '', 'Counts are gaps, not missing rows. Unmatched sockets may include non-IP sockets.'));
     info.append(el('p', '', 'Reads are not simultaneous. A process can change or reuse a PID within one clock tick.'));
+    info.append(el('p', '', stale ? 'This sample is stale. Refresh for a current sample.' : 'Sampled on the agent boot clock.'));
     page.append(info);
     return state;
   }
-
   function inspect(panel, row, screen, origin, back) {
     const stale = origin.stale();
     const head = el('header');
@@ -242,8 +254,9 @@ const observationScreen = (() => {
         announce('Boot changed. Sample unavailable.');
         return;
       }
-      const processes = list(sample.processes, 128);
-      const sockets = list(sample.sockets, 1024);
+      const processes = sample.processes;
+      const sockets = sample.sockets;
+      check(processes.length <= 128 && sockets.length <= 1024);
       for (const p of processes) {
         check(decimal(p?.cpu_ticks) && decimal(p.rss_bytes));
         const file = p.executable;
@@ -252,11 +265,10 @@ const observationScreen = (() => {
       }
       const port = value => Number.isInteger(value) && value >= 0 && value <= 65535;
       for (const s of sockets) {
-        check(['tcp', 'udp'].includes(s?.protocol) && typeof s.listening === 'boolean' &&
-          typeof s.local_ip === 'string' && port(s.local_port) &&
-          (s.remote_ip === null ? s.remote_port === null : typeof s.remote_ip === 'string' && port(s.remote_port)));
-      }
-      const owners = new Map(processes.map(p => [key(p.key), p]));
+        check(['tcp', 'udp'].includes(s?.connection?.protocol) && typeof s.listening === 'boolean' &&
+          typeof s.connection?.local === 'string' && typeof s.inode === 'string' &&
+          (s.connection?.remote === undefined || typeof s.connection.remote === 'string'));
+      }      const owners = new Map(processes.map(p => [key(p.key), p]));
       check(owners.size === processes.length);
       const rows = screen.rows(processes, sockets, owner => owners.get(key(owner)));
       for (const row of rows) {
@@ -289,7 +301,9 @@ const observationScreen = (() => {
 
 (() => {
   'use strict';
-  const endpoint = (ip, port) => ip.includes(':') ? `[${Desktop.text(ip)}]:${port}` : `${Desktop.text(ip)}:${port}`;
+  const portOf = address => { const i = address.lastIndexOf(':'); return i < 0 ? 65536 : Number(address.slice(i + 1)); };
+  const remotePort = address => address === undefined ? 65536 : portOf(address);
+  const endpoint = address => address.startsWith('[') ? Desktop.text(address) : Desktop.text(address);
   observationScreen({
     route: 'network', title: 'Socket holders', detail: 'Local endpoint',
     source: 'Local TCP and UDP sample · Agent network namespace',
@@ -298,24 +312,26 @@ const observationScreen = (() => {
     empty: 'No socket holders in this sample. Short-lived sockets and other namespaces may not appear.',
     search: 'Address, port, PID, service or path',
     orders: {
-      'Local port': (a, b) => a.socket.local_port - b.socket.local_port,
-      'Peer port': (a, b) => (a.socket.remote_port ?? 65536) - (b.socket.remote_port ?? 65536)
+      'Local port': (a, b) => portOf(a.socket.connection.local) - portOf(b.socket.connection.local),
+      'Peer port': (a, b) => remotePort(a.socket.connection.remote) - remotePort(b.socket.connection.remote)
     },
     tests: {
-      TCP: r => r.tag === 'TCP', UDP: r => r.tag === 'UDP',
-      'TCP listeners': r => r.tag === 'TCP' && r.socket.listening,
-      'With peer': r => r.socket.remote_ip !== null
+      TCP: r => r.socket.connection.protocol === 'tcp', UDP: r => r.socket.connection.protocol === 'udp',
+      'TCP listeners': r => r.socket.connection.protocol === 'tcp' && r.socket.listening,
+      'With peer': r => r.socket.connection.remote !== undefined
     },
     rows: (_, sockets, owner) => sockets.map(socket => {
       const process = owner(socket.owner);
-      const local = endpoint(socket.local_ip, socket.local_port);
-      const peer = socket.remote_ip === null ? 'None reported' : endpoint(socket.remote_ip, socket.remote_port);
-      const tag = socket.protocol.toUpperCase();
-      const status = tag === 'TCP' && socket.listening ? 'Listening' : socket.remote_ip === null ? 'No peer' : 'Peer listed';
+      const c = socket.connection;
+      const local = endpoint(c.local);
+      const peer = c.remote === undefined ? 'None reported' : endpoint(c.remote);
+      const tag = c.protocol.toUpperCase();
+      const status = tag === 'TCP' && socket.listening ? 'Listening' : c.remote === undefined ? 'No peer' : 'Peer listed';
       return {
         socket, process, tag, key: socket.owner, title: local,
-        subtitle: socket.remote_ip === null ? status : `Peer ${peer}`,
-        fields: [['Protocol', tag], ['State', status], ['Peer', peer], ['Executable', Desktop.text(process?.executable?.path)]]
+        subtitle: c.remote === undefined ? status : `Peer ${peer}`,
+        fields: [['Protocol', tag], ['State', status], ['Local', local], ['Peer', peer],
+          ['Inode', socket.inode], ['Executable', Desktop.text(process?.executable?.path)]]
       };
     })
   });

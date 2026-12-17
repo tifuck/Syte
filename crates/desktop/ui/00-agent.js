@@ -250,5 +250,77 @@ window.Agent = (() => {
   const actions = (args, status) => records('actions.list', args, status);
   const allowlist = (args, status) => records('allowlist.list', args, status);
 
-  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, recordScopes, items, text });
+
+  const observationCauses = ['missing', 'denied', 'failed', 'malformed', 'stale', 'limited', 'other_namespace', 'unmatched'];
+  const canonical = (s, max) => typeof s === 'string' && /^(0|[1-9]\d*)$/.test(s) && s.length <= max && BigInt(s) <= 18446744073709551615n;
+  const ipv4 = s => s.split('.').length === 4 && s.split('.').every(o => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
+  const socketAddress = s => {
+    if (typeof s !== 'string' || s.length > 64) return false;
+    const m = /^(?:\[([0-9a-fA-F:.]+(?:%[0-9A-Za-z_.-]{1,32})?)\]|([0-9.]+)):(\d{1,5})$/.exec(s);
+    if (!m) return false;
+    const port = Number(m[3]);
+    if (!Number.isSafeInteger(port) || port > 65535) return false;
+    if (m[2] !== undefined) return ipv4(m[2]);
+    return m[1].includes(':') && m[1].split('%')[0].length >= 2;
+  };
+  const processKey = k => record(k) && Number.isSafeInteger(k.pid) && k.pid >= 0 && k.pid <= 4294967295 &&
+    canonical(k.start_ns, 20);
+
+  function observationList(value, max) {
+    let list;
+    if (Array.isArray(value)) list = { items: value, truncated: false };
+    else if (record(value) && value.truncated === true && Object.keys(value).length === 2 && Array.isArray(value.items)) {
+      list = { items: value.items, truncated: true };
+    } else check(false);
+    check(list.items.length <= max);
+    return list;
+  }
+
+  function observationGaps(value) {
+    check(record(value) && Object.keys(value).length === observationCauses.length &&
+      observationCauses.every(name => Number.isSafeInteger(value[name]) && value[name] >= 0 && value[name] <= 4294967295));
+  }
+
+  async function observations() {
+    const data = await read('observations');
+    const s = data[0];
+    check(data.length === 1 && record(s) && Object.keys(s).length === 11 &&
+      uuid(s.boot_id) && canonical(s.observed_ns, 20) && canonical(s.age_ns, 20) &&
+      typeof s.stale === 'boolean' && typeof s.incomplete === 'boolean' &&
+      Number.isSafeInteger(s.eligible) && s.eligible >= 0 && s.eligible <= 4294967295 &&
+      Number.isSafeInteger(s.offered) && s.offered >= 0 && s.offered <= s.eligible);
+    observationGaps(s.gaps);
+    observationGaps(s.socket_gaps);
+    const processes = observationList(s.processes, 128);
+    const sockets = observationList(s.sockets, 1024);
+    for (const p of processes.items) {
+      check(record(p) && Object.keys(p).length === 6 && processKey(p.key) &&
+        typeof p.state === 'string' && p.state.length === 1 &&
+        canonical(p.cpu_ticks, 20) && canonical(p.rss_bytes, 20) &&
+        (p.service === null || wireText(p.service, 255)));
+      const f = p.executable;
+      check(f === null || (record(f) && Object.keys(f).length === 5 && typeof f.id === 'string' &&
+        /^(0|[1-9]\d{0,19}):(0|[1-9]\d{0,38})$/.test(f.id) && wireText(f.path, 512) &&
+        canonical(f.size_bytes, 20) && Number.isSafeInteger(f.mode) && f.mode >= 0 && f.mode <= 4294967295 &&
+        typeof f.mtime_secs === 'string' && /^-?(0|[1-9]\d{0,18})$/.test(f.mtime_secs) &&
+        BigInt(f.mtime_secs) >= -9223372036854775808n && BigInt(f.mtime_secs) <= 9223372036854775807n));
+    }
+    for (const so of sockets.items) {
+      const c = so?.connection;
+      check(record(so) && Object.keys(so).length === 4 && processKey(so.owner) && canonical(so.inode, 20) &&
+        typeof so.listening === 'boolean' && record(c) &&
+        Object.keys(c).every(k => ['protocol', 'local', 'remote'].includes(k)) &&
+        typeof c.protocol === 'string' && /^[a-z][a-z0-9._-]{0,63}$/.test(c.protocol) && socketAddress(c.local) &&
+        (c.remote === undefined || socketAddress(c.remote)));
+    }
+    return {
+      boot_id: s.boot_id, observed_ns: s.observed_ns, age_ns: s.age_ns, stale: s.stale,
+      incomplete: s.incomplete, eligible: s.eligible, offered: s.offered,
+      processes: processes.items, sockets: sockets.items,
+      process_truncated: processes.truncated, socket_truncated: sockets.truncated,
+      gaps: s.gaps, socket_gaps: s.socket_gaps
+    };
+  }
+
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, recordScopes, items, text });
 })();
