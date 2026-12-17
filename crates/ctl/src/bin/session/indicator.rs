@@ -4,10 +4,10 @@
 //! host it waits for one; without a session bus it retries quietly.
 //! Notifications never depend on it.
 
+use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use crate::bus::{
     Bus, DRIVER, METHOD_CALL, Message, NO_REPLY_EXPECTED, SIGNAL, Value, session_address,
 };
+use crate::spawn::{self, Child};
 use crate::status::{Indication, Why};
 
 pub const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -497,18 +498,14 @@ impl Item {
         {
             return;
         }
-        let mut command = Command::new(&self.app);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env_remove("XDG_ACTIVATION_TOKEN")
-            .env_remove("DESKTOP_STARTUP_ID");
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(key, _)| key != "XDG_ACTIVATION_TOKEN" && key != "DESKTOP_STARTUP_ID")
+            .collect();
         if let Some(token) = token {
-            command.env("XDG_ACTIVATION_TOKEN", token);
+            env.push(("XDG_ACTIVATION_TOKEN".into(), token.into()));
         }
         self.launched = Some(now);
-        match command.spawn() {
+        match spawn::spawn(self.app.as_os_str(), &[], env, None) {
             Ok(child) => self.child = Some(child),
             Err(e) => eprintln!("antimalware-session: cannot open the desktop app: {e}"),
         }

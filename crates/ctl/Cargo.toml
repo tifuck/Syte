@@ -22,6 +22,10 @@ serde_json.workspace = true
 # trusted-files and, before P1.4.7, a dev-dependency here (signals to the
 # agent in the integration tests, which use it from here now).
 rustix = { workspace = true, features = ["std", "event"] }
+# posix_spawn(3) for antimalware-session (`session/spawn.rs`): std's Command
+# links weak glibc 2.39 symbols the loader of Ubuntu 22.04 and CentOS
+# Stream 9 warns about. Already in Cargo.lock through the agent.
+libc = { version = "0.2.191", default-features = false }
 
 [lints]
 workspace = true
