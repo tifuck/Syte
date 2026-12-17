@@ -1165,9 +1165,15 @@ fn acknowledge(
     by: User,
     at: WallTime,
 ) -> Option<Box<Acknowledged>> {
-    let ClientAnswer::Acknowledge(Ok(done)) =
-        ask(worker, ClientRequest::Acknowledge { alert: key, by, at })
-    else {
+    let ClientAnswer::Acknowledge(Ok(done)) = ask(
+        worker,
+        ClientRequest::Acknowledge {
+            alert: key,
+            expected: None,
+            by,
+            at,
+        },
+    ) else {
         panic!("acknowledge answer");
     };
     done
@@ -1262,6 +1268,79 @@ fn an_acknowledgement_reads_back_its_own_state_whatever_is_queued_around_it() {
     assert_eq!(actions, ["alert.acknowledge", "alert.reopen"]);
     assert!(after.history[0].seq < after.history[1].seq);
     assert!(!after.history_truncated);
+}
+
+fn acknowledge_if(worker: &mut Worker, key: EventKey, expected: ChangeSeq) -> ClientAnswer {
+    ask(
+        worker,
+        ClientRequest::Acknowledge {
+            alert: key,
+            expected: Some(expected),
+            by: operator(),
+            at: wall(5),
+        },
+    )
+}
+
+#[test]
+fn a_conditional_acknowledgement_writes_only_the_reviewed_revision() {
+    let tmp = TempDir::new("ack-if");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let mut ids = stamper();
+    let alert = health_event(&mut ids, 1);
+    let key = alert.key();
+    store(&mut worker, &alert);
+    let reviewed = state(&mut worker, key).unwrap().alert.changed;
+
+    // A repeat after the review: nothing written, audited or moved.
+    worker.run(Request::Update(update(key, 2)));
+    let current = state(&mut worker, key).unwrap();
+    assert!(matches!(
+        acknowledge_if(&mut worker, key, reviewed),
+        ClientAnswer::Stale
+    ));
+    assert_eq!(state(&mut worker, key).unwrap(), current);
+
+    // The current revision: acknowledged and read back as the legacy form is.
+    let ClientAnswer::Acknowledge(Ok(Some(done))) =
+        acknowledge_if(&mut worker, key, current.alert.changed)
+    else {
+        panic!("acknowledge answer");
+    };
+    assert!(done.now);
+    assert_eq!(
+        done.state.alert.acknowledged.clone().unwrap().by,
+        operator()
+    );
+    assert_eq!(done.state.history.len(), 1);
+
+    // Already acknowledged, at the old or the new position: stale, and
+    // the first acknowledgement stays.
+    for expected in [current.alert.changed, done.state.alert.changed] {
+        assert!(matches!(
+            acknowledge_if(&mut worker, key, expected),
+            ClientAnswer::Stale
+        ));
+    }
+    assert_eq!(*state(&mut worker, key).unwrap(), done.state);
+
+    // Reopened by a repeat: open again, yet every reviewed revision is stale.
+    worker.run(Request::Update(update(key, 3)));
+    let reopened = state(&mut worker, key).unwrap();
+    assert!(reopened.reopened);
+    for expected in [reviewed, current.alert.changed, done.state.alert.changed] {
+        assert!(matches!(
+            acknowledge_if(&mut worker, key, expected),
+            ClientAnswer::Stale
+        ));
+    }
+    assert_eq!(state(&mut worker, key).unwrap(), reopened);
+
+    // An unknown alert is not found, as in the legacy form.
+    assert!(matches!(
+        acknowledge_if(&mut worker, self::key(99), reviewed),
+        ClientAnswer::Acknowledge(Ok(None))
+    ));
 }
 
 #[test]
@@ -1365,6 +1444,7 @@ fn acknowledgement_goes_through_the_service() {
         let pending = client
             .request(ClientRequest::Acknowledge {
                 alert: key,
+                expected: None,
                 by: operator(),
                 at: wall(2),
             })
@@ -1880,6 +1960,7 @@ fn committed_changes_reach_alert_subscribers_once_each() {
         let pending = client
             .request(ClientRequest::Acknowledge {
                 alert: key,
+                expected: None,
                 by: operator(),
                 at: wall(4),
             })
@@ -1917,6 +1998,43 @@ fn committed_changes_reach_alert_subscribers_once_each() {
     fx.health_at(AgentAlert::QueueLoss, 7);
     fx.alerts();
     assert_eq!(counter(&fx.stats(), "alerts.published"), 3);
+    fx.shutdown();
+}
+
+#[test]
+fn only_a_matching_conditional_acknowledgement_is_published() {
+    let mut fx = Fixture::new("feed-ack-if");
+    let hub = feed_hub(1 << 20);
+    let client = fx.service.client(Some(Arc::clone(&hub)));
+    fx.health_at(AgentAlert::QueueLoss, 1);
+    let stored = fx.alerts();
+    let key = stored[0].event.key();
+    let reviewed = stored[0].changed;
+    let feed = subscribe(&client, 9);
+    let ack_if = |expected| {
+        let pending = client
+            .request(ClientRequest::Acknowledge {
+                alert: key,
+                expected: Some(expected),
+                by: operator(),
+                at: wall(4),
+            })
+            .unwrap();
+        answer(&pending)
+    };
+    assert!(matches!(
+        ack_if(ChangeSeq::new(reviewed.get() + 1)),
+        ClientAnswer::Stale
+    ));
+    assert!(fed(&hub, &feed).is_none(), "nothing published when stale");
+    assert_eq!(fx.alerts()[0].changed, reviewed);
+    assert!(matches!(
+        ack_if(reviewed),
+        ClientAnswer::Acknowledge(Ok(Some(_)))
+    ));
+    let acked = fed(&hub, &feed).expect("the acknowledgement");
+    assert!(acked.state.clone().unwrap().acknowledged.is_some());
+    assert_eq!(counter(&fx.stats(), "alerts.published"), 1);
     fx.shutdown();
 }
 

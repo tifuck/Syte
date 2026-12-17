@@ -821,13 +821,87 @@ pub struct AlertsGetParams {
 /// Parameters of `alerts.ack`.
 ///
 /// Wire form: `{"alert":{"boot_id":"<uuid>","event_id":"<decimal>"}}`, as
-/// for `alerts.get`; unknown fields are rejected, so no operator name or
-/// other identity can be passed in.
+/// for `alerts.get`, optionally with both `"if_cursor":"<cursor>"` and
+/// `"if_agent_boot_id":"<uuid>"` ([`AckCondition`]). One of the two alone,
+/// `null` or an invalid value is `invalid_request`. Unknown fields are
+/// rejected, so no operator name or other identity can be passed in; an
+/// agent older than the condition rejects it the same way instead of
+/// acknowledging unconditionally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "AckWire", into = "AckWire")]
 pub struct AlertsAckParams {
     /// The alert's event key.
     pub alert: EventKey,
+    /// Acknowledge only the reviewed revision; `None` is the key-only,
+    /// idempotent form.
+    pub condition: Option<AckCondition>,
+}
+
+/// What a conditional `alerts.ack` requires, compared before any write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AckCondition {
+    /// The reviewed `alert` line's `cursor`: the alert is still open at
+    /// exactly this change position. Never a page or `end` cursor.
+    pub cursor: Cursor,
+    /// The `boot_id` of the agent that served the review: the running
+    /// agent's own, not the alert key's.
+    pub agent_boot_id: BootId,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AckWire {
+    alert: EventKey,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    if_cursor: Option<Cursor>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    if_agent_boot_id: Option<BootId>,
+}
+
+/// A field that is there must hold a value: `null` is an error.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl TryFrom<AckWire> for AlertsAckParams {
+    type Error = &'static str;
+
+    fn try_from(wire: AckWire) -> Result<Self, Self::Error> {
+        let condition = match (wire.if_cursor, wire.if_agent_boot_id) {
+            (Some(cursor), Some(agent_boot_id)) => Some(AckCondition {
+                cursor,
+                agent_boot_id,
+            }),
+            (None, None) => None,
+            _ => return Err("if_cursor and if_agent_boot_id go together"),
+        };
+        Ok(Self {
+            alert: wire.alert,
+            condition,
+        })
+    }
+}
+
+impl From<AlertsAckParams> for AckWire {
+    fn from(params: AlertsAckParams) -> Self {
+        let (if_cursor, if_agent_boot_id) = params
+            .condition
+            .map(|c| (c.cursor, c.agent_boot_id))
+            .unzip();
+        Self {
+            alert: params.alert,
+            if_cursor,
+            if_agent_boot_id,
+        }
+    }
 }
 
 /// Parameters of `alerts.tail`.
@@ -1380,6 +1454,11 @@ open_enum! {
         /// a client checks the state before it decides, never retrying
         /// blindly.
         Busy => "busy",
+        /// A conditional change found the target changed since it was
+        /// reviewed (another revision, already acknowledged, or another
+        /// running agent): nothing was written. Review it again; never
+        /// retry the same condition or drop it.
+        Stale => "stale",
     }
 }
 
@@ -1876,13 +1955,72 @@ mod tests {
                             boot_id: BOOT.parse().unwrap(),
                             event_id: EventId::new(9),
                         },
+                        condition: None,
                     }),
                 ),
                 format!(
                     r#"{{"v":1,"id":"9","type":"alerts.ack","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}}}}}}"#
                 ),
             ),
+            (
+                line(
+                    10,
+                    Request::AlertsAck(AlertsAckParams {
+                        alert: EventKey {
+                            boot_id: BOOT.parse().unwrap(),
+                            event_id: EventId::new(9),
+                        },
+                        condition: Some(AckCondition {
+                            cursor: Cursor::new("c12").unwrap(),
+                            agent_boot_id: OTHER_BOOT.parse().unwrap(),
+                        }),
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"10","type":"alerts.ack","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}},"if_cursor":"c12","if_agent_boot_id":"{OTHER_BOOT}"}}}}"#
+                ),
+            ),
         ]
+    }
+
+    const OTHER_BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    #[test]
+    fn conditional_acks_need_both_conditions_and_older_agents_refuse_them() {
+        let alert = format!(r#""alert":{{"boot_id":"{BOOT}","event_id":"9"}}"#);
+        let cursor = r#""if_cursor":"c12""#;
+        let boot = format!(r#""if_agent_boot_id":"{OTHER_BOOT}""#);
+        for body in [
+            format!("{{{alert},{cursor}}}"),
+            format!("{{{alert},{boot}}}"),
+            format!(r#"{{{alert},"if_cursor":null,{boot}}}"#),
+            format!(r#"{{{alert},{cursor},"if_agent_boot_id":null}}"#),
+            format!(r#"{{{alert},"if_cursor":"",{boot}}}"#),
+            format!(r#"{{{alert},"if_cursor":"c 1",{boot}}}"#),
+            format!(r#"{{{alert},{cursor},"if_agent_boot_id":"not-a-uuid"}}"#),
+            format!(r#"{{{alert},{cursor},"if_agent_boot_id":7}}"#),
+            format!(r#"{{{alert},{cursor},{boot},"by":"root"}}"#),
+        ] {
+            let line = format!(r#"{{"v":1,"id":"3","type":"alerts.ack","body":{body}}}"#);
+            let error = RequestLine::decode(line.as_bytes()).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidRequest, "{body}");
+        }
+        let both = format!("{{{alert},{cursor},{boot}}}");
+        let params: AlertsAckParams = serde_json::from_str(&both).unwrap();
+        let condition = params.condition.unwrap();
+        assert_eq!(condition.cursor.as_str(), "c12");
+        assert_eq!(condition.agent_boot_id.to_string(), OTHER_BOOT);
+        // The key-only form an older agent decoded: it refuses the
+        // conditions instead of ignoring them.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderAckParams {
+            alert: EventKey,
+        }
+        assert!(serde_json::from_str::<OlderAckParams>(&both).is_err());
+        assert!(serde_json::from_str::<OlderAckParams>(&format!("{{{alert}}}")).is_ok());
+        assert_eq!(ErrorCode::from_name("stale"), Ok(ErrorCode::Stale));
     }
 
     #[test]

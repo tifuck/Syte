@@ -212,8 +212,8 @@ use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, I
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
-    ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose,
-    IncidentRecord, ListedAlert, Store, StoredAlert, StoredAllowlistEntry,
+    ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, ChangeSeq, ConditionalAck,
+    IncidentClose, IncidentRecord, ListedAlert, Store, StoredAlert, StoredAllowlistEntry,
 };
 
 use crate::control::server::alert_item;
@@ -381,6 +381,10 @@ pub enum ClientRequest {
     Acknowledge {
         /// The alert.
         alert: EventKey,
+        /// Only if the alert is open at exactly this change position
+        /// ([`Store::acknowledge_alert_if`]); `None` for the idempotent
+        /// key-only form.
+        expected: Option<ChangeSeq>,
         /// The operator: the control thread fills it from the peer
         /// credentials of the connection, never from the request line.
         by: User,
@@ -449,6 +453,9 @@ pub enum ClientAnswer {
     /// The acknowledgement and the state after it, or `None` for an
     /// unknown key.
     Acknowledge(antimalware_store::Result<Option<Box<Acknowledged>>>),
+    /// A conditional acknowledgement found another revision: nothing was
+    /// written, audited, positioned or published.
+    Stale,
     /// The new subscriber, or `None` for a client without a hub.
     Subscribe(antimalware_store::Result<Option<AlertFeed>>),
 }
@@ -1299,9 +1306,27 @@ impl Worker {
                 ClientAnswer::Actions(self.store.list_action_audit(before, ACTIONS_PAGE_SIZE + 1))
             }
             ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
-            ClientRequest::Acknowledge { alert, by, at } => {
-                ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))
+            ClientRequest::Acknowledge {
+                alert,
+                expected: None,
+                by,
+                at,
+            } => {
+                let done = self.store.acknowledge_alert(alert, &by, at);
+                ClientAnswer::Acknowledge(self.acknowledged(alert, done))
             }
+            ClientRequest::Acknowledge {
+                alert,
+                expected: Some(expected),
+                by,
+                at,
+            } => match self.store.acknowledge_alert_if(alert, expected, &by, at) {
+                Ok(ConditionalAck::Stale) => ClientAnswer::Stale,
+                Ok(ConditionalAck::Acknowledged) => {
+                    ClientAnswer::Acknowledge(self.acknowledged(alert, Ok(true)))
+                }
+                Err(e) => ClientAnswer::Acknowledge(self.acknowledged(alert, Err(e))),
+            },
             ClientRequest::Subscribe(id) => ClientAnswer::Subscribe(self.subscribe(id, hub)),
         }
     }
@@ -1392,13 +1417,14 @@ impl Worker {
         }))
     }
 
-    fn acknowledge(
+    /// Reads back the state after acknowledgement `done` and publishes it
+    /// if it changed the alert.
+    fn acknowledged(
         &mut self,
         key: EventKey,
-        by: &User,
-        at: WallTime,
+        done: antimalware_store::Result<bool>,
     ) -> antimalware_store::Result<Option<Box<Acknowledged>>> {
-        let now = match self.store.acknowledge_alert(key, by, at) {
+        let now = match done {
             Ok(now) => now,
             Err(antimalware_store::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
