@@ -40,7 +40,8 @@ scripts/                    check-hygiene.sh, vm-test.sh, ebpf-build.sh, progres
                             hooks/, tests/
 docs/                       PLAN.md; architecture/ (design), decisions/ (ADRs),
                             design/, research/, progress/ (history)
-.github/workflows/ci.yml    lint, test, deny, hygiene, secrets, ebpf, vm
+.github/workflows/ci.yml    lint, test, deny, hygiene, secrets, ebpf, vm; release.yml
+                            draft GitHub release on v* tags (signed offline)
 ```
 
 Each directory's README states its purpose and status; update it, and
@@ -99,7 +100,8 @@ cargo deny check
 sh scripts/check-hygiene.sh             # staged changes and untracked files
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
-shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh
+sh scripts/tests/release-scripts-test.sh
+shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/get-syte.sh packaging/sign-release.sh
 ```
 
 Desktop and helper builds: `-p antimalware-desktop`, `-p antimalware-alert-ack`
