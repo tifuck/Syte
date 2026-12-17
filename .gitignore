@@ -1,16 +1,24 @@
-# Build output
+# Build output and release artifacts
 /target/
 **/target/
 dist/
+*.tar.gz
+*.tgz
+*.sha256
+*.deb
+*.rpm
 
 # Editors and OS
 .idea/
 .vscode/
 *.swp
+*.swo
 *~
 .DS_Store
+Thumbs.db
+.cache/
 
-# Secrets: never commit (AGENTS.md section 8)
+# Secrets: never commit (AGENTS.md, "Never commit")
 .env
 .env.*
 !.env.example
@@ -25,20 +33,27 @@ id_ecdsa*
 id_ed25519*
 *.token
 secrets/
+.secrets/
 
 # Local runtime data
 *.db
-*.db-wal
-*.db-shm
+*.db-*
 *.sqlite
+*.sqlite3
+*.sqlite-*
 *.log
+*.sock
+*.pid
 /quarantine/
 /local/
 
-# Test VM images and cloud-init seeds (tests/README.md)
+# Test VM images, cloud-init seeds and screen captures (tests/README.md)
 *.qcow2
 *.img
 *.iso
+*.raw
+*.vmdk
+*.ppm
 
 # Samples and captures: never commit malware or traffic
 /samples/
