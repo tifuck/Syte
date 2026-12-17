@@ -39,8 +39,9 @@
 //! dropped [`Pending`] does not free it), and one answer place from
 //! [`AlertClient::request`] until its [`Pending`] is dropped, answered or
 //! not. So a stalled or vanished client holds at most [`READS_MAX`]
-//! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts or one alert
-//! with its cited events, and never more channel room. Queued writes are
+//! answers, each a page of at most [`CLIENT_PAGE_MAX`] alerts, one alert
+//! with its cited events, or one bounded page of actions or allowlist rows
+//! plus one lookahead row, and never more channel room. Queued writes are
 //! also capped at [`WRITE_BYTES_MAX`] estimated bytes ([`write_cost`]);
 //! the bytes are given back once the write is done. The feedback channel
 //! back to the consumer holds at most [`FEEDBACK_MAX`] keys.
@@ -202,8 +203,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antimalware_common::{
-    AlertHistory, Counter, Event, EventKey, EventStamper, Ident, MonoTime, RequestId, SensorEvent,
-    SharedBody, User, WallTime,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventStamper,
+    Ident, MonoTime, RequestId, SensorEvent, SharedBody, User, WallTime,
 };
 use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
 use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
@@ -211,8 +212,8 @@ use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, I
 use antimalware_engine::process_tree::ProcessTree;
 use antimalware_engine::rules::EvaluationScratch;
 use antimalware_store::{
-    AlertAuditRecord, AlertChangeQuery, ChangeSeq, IncidentClose, IncidentRecord, ListedAlert,
-    Store, StoredAlert, StoredAllowlistEntry,
+    ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, ChangeSeq, ConditionalAck,
+    IncidentClose, IncidentRecord, ListedAlert, Store, StoredAlert, StoredAllowlistEntry,
 };
 
 use crate::control::server::alert_item;
@@ -369,6 +370,10 @@ pub enum ClientRequest {
         /// Most alerts to return.
         limit: usize,
     },
+    /// One allowlist page before an optional entry id, plus one lookahead row.
+    Allowlist(Option<u64>),
+    /// One action page before an optional audit sequence, plus one lookahead row.
+    Actions(Option<u64>),
     /// One alert by its exact key, with its state ([`AlertState`]).
     Get(EventKey),
     /// Acknowledges one alert by its exact key and reads its state back in
@@ -376,6 +381,10 @@ pub enum ClientRequest {
     Acknowledge {
         /// The alert.
         alert: EventKey,
+        /// Only if the alert is open at exactly this change position
+        /// ([`Store::acknowledge_alert_if`]); `None` for the idempotent
+        /// key-only form.
+        expected: Option<ChangeSeq>,
         /// The operator: the control thread fills it from the peer
         /// credentials of the connection, never from the request line.
         by: User,
@@ -435,11 +444,18 @@ pub struct Acknowledged {
 pub enum ClientAnswer {
     /// The page.
     List(antimalware_store::Result<AlertPage>),
+    /// Stored entries in descending id order.
+    Allowlist(antimalware_store::Result<Vec<StoredAllowlistEntry>>),
+    /// Public action metadata in descending sequence order.
+    Actions(antimalware_store::Result<Vec<ActionAuditRecord>>),
     /// The alert's state, or `None` for an unknown key.
     Get(antimalware_store::Result<Option<Box<AlertState>>>),
     /// The acknowledgement and the state after it, or `None` for an
     /// unknown key.
     Acknowledge(antimalware_store::Result<Option<Box<Acknowledged>>>),
+    /// A conditional acknowledgement found another revision: nothing was
+    /// written, audited, positioned or published.
+    Stale,
     /// The new subscriber, or `None` for a client without a hub.
     Subscribe(antimalware_store::Result<Option<AlertFeed>>),
 }
@@ -1282,10 +1298,35 @@ impl Worker {
                     }
                 }))
             }
-            ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
-            ClientRequest::Acknowledge { alert, by, at } => {
-                ClientAnswer::Acknowledge(self.acknowledge(alert, &by, at))
+            ClientRequest::Allowlist(before) => ClientAnswer::Allowlist(
+                self.store
+                    .list_allowlist_page(before, ALLOWLIST_PAGE_SIZE + 1),
+            ),
+            ClientRequest::Actions(before) => {
+                ClientAnswer::Actions(self.store.list_action_audit(before, ACTIONS_PAGE_SIZE + 1))
             }
+            ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
+            ClientRequest::Acknowledge {
+                alert,
+                expected: None,
+                by,
+                at,
+            } => {
+                let done = self.store.acknowledge_alert(alert, &by, at);
+                ClientAnswer::Acknowledge(self.acknowledged(alert, done))
+            }
+            ClientRequest::Acknowledge {
+                alert,
+                expected: Some(expected),
+                by,
+                at,
+            } => match self.store.acknowledge_alert_if(alert, expected, &by, at) {
+                Ok(ConditionalAck::Stale) => ClientAnswer::Stale,
+                Ok(ConditionalAck::Acknowledged) => {
+                    ClientAnswer::Acknowledge(self.acknowledged(alert, Ok(true)))
+                }
+                Err(e) => ClientAnswer::Acknowledge(self.acknowledged(alert, Err(e))),
+            },
             ClientRequest::Subscribe(id) => ClientAnswer::Subscribe(self.subscribe(id, hub)),
         }
     }
@@ -1376,13 +1417,14 @@ impl Worker {
         }))
     }
 
-    fn acknowledge(
+    /// Reads back the state after acknowledgement `done` and publishes it
+    /// if it changed the alert.
+    fn acknowledged(
         &mut self,
         key: EventKey,
-        by: &User,
-        at: WallTime,
+        done: antimalware_store::Result<bool>,
     ) -> antimalware_store::Result<Option<Box<Acknowledged>>> {
-        let now = match self.store.acknowledge_alert(key, by, at) {
+        let now = match done {
             Ok(now) => now,
             Err(antimalware_store::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),

@@ -140,6 +140,17 @@ impl ConfigState {
         Arc::clone(&self.lock().rules)
     }
 
+    /// Capture one publication for control readers. Build and encode the
+    /// page outside the lock shared with the event consumer.
+    pub(crate) fn published(&self) -> (u64, Arc<Config>, Arc<Rules>) {
+        let running = self.lock();
+        (
+            self.reloads.load(Ordering::Relaxed),
+            Arc::clone(&running.config),
+            Arc::clone(&running.rules),
+        )
+    }
+
     /// Cumulative findings, including attempts that did not replace the rules.
     pub(crate) fn rule_health(&self) -> RuleHealth {
         self.lock().rule_health.clone()
@@ -324,8 +335,8 @@ pub fn reload(
             rules: Arc::new(rules),
             rule_health: running.rule_health.clone(),
         };
+        state.reloads.fetch_add(1, Ordering::Relaxed);
     }
-    state.reloads.fetch_add(1, Ordering::Relaxed);
     state.last_failed.store(false, Ordering::Relaxed);
     state.loaded_unix_s.store(now_unix_s(), Ordering::Relaxed);
     let restart = changes

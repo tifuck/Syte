@@ -66,7 +66,10 @@ no response actions, even in `protect` mode.
   `consumer` thread, which blocks on the queue's condition variable while
   the queue is empty; one `signals` thread, blocked reading signal-hook's
   pipe; the `control` thread (P1.4.4), blocked in `poll`; the `alerts`
-  thread (P1.6.2), blocked on its request channel; the main thread,
+  thread (P1.6.2), blocked on its request channel; the `observe` thread
+  (P10.1.2), blocked on its condition variable until a reader asks for
+  an `observations` sample (only in the initial pid and time
+  namespaces); the main thread,
   waiting for shutdown or reload, with a one-second reporting deadline
   only when the store could not start. A one-shot
   `process-seed` worker waits for exec attachment before reading `/proc`.
@@ -341,6 +344,12 @@ boundary; its crate docs have the details.
 - The agent is a systemd system service, enabled on install, started at
   boot before any login, restarted on exit (P5.3.6). It is never started on
   demand by a client.
+- The [portable test installer](../../packaging/README.md#portable-linux-test-bundle)
+  stages before stopping the old service and retains backups through the
+  replacement's health checks. It owns one boot link, not all links to
+  the unit. Recovery restores files and prior running state, not database
+  contents: unknown schema transitions and unresolved configuration paths
+  block an update before the service is stopped.
 - `ctl`, the session helper and the desktop app are clients. They hold no
   sensors, rules or state; starting or closing them changes nothing in
   protection.
@@ -438,10 +447,44 @@ boundary; its crate docs have the details.
   `alerts.ack` (acknowledge one alert; change role; the operator is the
   peer's uid from its credentials and the time the agent's clock, never
   from the request; acknowledging again keeps the first acknowledgement;
-  the answer is the alert with its new state) and `alerts.tail` (live
+  the answer is the alert with its new state; with both `if_cursor` (the
+  reviewed `alert` line's cursor) and `if_agent_boot_id` (the boot id of
+  the agent that served the review) it is conditional (P5.1.8): one
+  without the other, `null` or an invalid value is `invalid_request`,
+  another running boot id is `stale` without a store request, and the
+  store acknowledges only an alert still open at exactly that change
+  position, inside its write transaction; otherwise `stale` with no
+  write, audit record, change position or publication. An agent without
+  this support rejects the unknown fields with `invalid_request`; a
+  client never drops the conditions or retries without them) and `alerts.tail` (live
   alert changes, optionally after a cursor first, with no gap; answers
   `unavailable` until P1.6.3 connects it). Other commands come with their tasks
   (P5.1.x) as new request types.
+- `processes.list`, `rules.list`, `config.show` and `observations` (read
+  role) each answer one line from state the agent already holds: the live
+  process view, the running rule generation (64 rules per `offset` page,
+  `next_offset` or `null`), public running settings (no paths, group
+  names or secrets) and a sample of up to 128 live processes. The
+  `observe` thread takes that sample on demand, one at a time for every
+  client, starting at most once per 5 s with a 2 s deadline; the control
+  thread never reads `/proc` and waits at most 3 s for a sample in
+  flight without reading further requests. A sample carries `boot_id`,
+  `observed_ns` (BOOTTIME), `age_ns`, `stale` (a refresh failed or
+  older than 10 s), `eligible` and `offered` counts and the process and
+  socket gap counts as two separate groups. `incomplete` is set for any
+  missing coverage on its own, whichever group it falls in. Without a
+  sample the answer is `unavailable`, never an empty sample. See the
+  [CLI contract](../../crates/ctl/README.md#process-observations).
+- `allowlist.list` and `actions.list` (read role) each return one line,
+  `allowlist` or `actions`, via the same serialized store queue as alerts.
+  Each request optionally takes `before`, a decimal string. The store
+  seeks strictly older ids or sequences in descending order, reading one
+  extra row beyond the 8 entries or 32 actions to decide if `next_before`
+  is the last visible key or `null`. The serving boot id does not replace
+  any originating alert key. Read-only peers get no allowlist operator name
+  or free-form note. Action pages expose actor kind and subject identifiers,
+  never raw targets, operator identities or arbitrary details. See the
+  [CLI examples](../../crates/ctl/README.md#stored-allowlist-and-action-history).
 - Alert requests (P5.1.1) are served by the `alerts` thread, the
   store's only owner: the control thread submits them without waiting
   and reads no further request on that connection until the answer is
@@ -466,8 +509,10 @@ boundary; its crate docs have the details.
 - Answers: one result line, or item lines then `end` (lists), or a
   stream (subscriptions); any request can instead get one `error` line
   with a stable code (`unknown_request`, `invalid_request`,
-  `unsupported_version`, `permission_denied`, `not_found`,
-  `unavailable`, `busy`, `internal`, `malformed`). `unavailable`: the
+  `unsupported_version`, `permission_denied`, `not_found`, `stale`,
+  `unavailable`, `busy`, `internal`, `malformed`). `stale`: a
+  conditional change found its target changed and wrote nothing (review
+  again). `unavailable`: the
   agent knows the request but cannot serve it in this build or state (a
   client does not retry it on this agent); `busy`: a transient limit (a
   client retries later); `internal`: an unexpected failure inside the

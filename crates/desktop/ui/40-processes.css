@@ -1,0 +1,144 @@
+.proc-tools { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.proc-tools label { display: flex; align-items: center; position: relative; max-width: 100%; }
+.proc-tools label svg { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
+.proc-tools input { width: clamp(188px, 19vw, 270px); padding-left: 31px; }
+.proc-tools input::placeholder { color: var(--muted); opacity: 1; }
+/* Fill the space left below a shell notice instead of pushing the panel footers out of view. */
+#main:has(> #screen > .processes-route) { display: flex; flex-direction: column; }
+#main:has(> #screen > .processes-route) > #screen { flex: 1 0 auto; display: flex; flex-direction: column; }
+.processes-route {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(256px, 25vw, 340px);
+  flex: 1 1 0;
+  min-height: 490px;
+  padding: 20px var(--gutter);
+  gap: var(--gap);
+  font-size: 12px;
+}
+.processes-route .proc-message { grid-column: 1 / -1; text-align: center; align-self: center; }
+.processes-route .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.processes-route .proc-warning { padding: 0 16px 8px; color: var(--mid); }
+.processes-route .proc-chart > header, .processes-route footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.processes-route .proc-chart > header { gap: 8px 14px; }
+.processes-route .proc-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.processes-route .proc-filters button {
+  border-radius: 99px;
+  min-height: 27px;
+  padding: 3px 10px;
+  color: var(--muted);
+}
+.processes-route .proc-filters [aria-pressed=true] { color: var(--text); background: var(--raise); box-shadow: var(--highlight); }
+.processes-route .proc-body, .processes-route .proc-detail { flex: 1; min-height: 0; overflow: auto; }
+.processes-route .proc-body { display: flex; flex-direction: column; padding: 8px 12px; }
+.processes-route .proc-hive {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 16px 12px;
+  margin: auto 0;
+}
+.processes-route .proc-hive section { min-width: min(118px, 100%); max-width: 100%; }
+.processes-route .proc-hive h3, .processes-route .proc-list h3 {
+  color: var(--muted);
+  font-size: 11.5px;
+  display: flex;
+  gap: 5px;
+  align-items: baseline;
+}
+.processes-route .proc-hive h3 { width: 0; min-width: 100%; justify-content: center; margin-bottom: 3px; }
+.processes-route .proc-hive h3 span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
+.processes-route .proc-hive h3 span:last-child { flex: none; white-space: nowrap; }
+.processes-route .proc-hive svg { display: block; height: auto; max-width: 100%; margin: auto; }
+.processes-route .proc-legend { padding: 6px 12px 10px; font-size: 11.5px; text-align: center; }
+.processes-route .proc-undated { --tone: var(--line); }
+.processes-route .proc-tone-0 { --tone: #353538; }
+.processes-route .proc-tone-1 { --tone: #49494d; }
+.processes-route .proc-tone-2 { --tone: #656568; }
+.processes-route .proc-tone-3 { --tone: #8a8a8d; }
+.processes-route .proc-tone-4 { --tone: #b6b6ba; }
+.processes-route .proc-high { --tone: var(--hi); }
+.processes-route .proc-medium { --tone: var(--mid); }
+.processes-route .proc-neutral { --tone: #cccdd0; }
+.processes-route .proc-hive .proc-cell { cursor: pointer; fill: var(--tone); outline: none; }
+.processes-route .proc-ring { fill: none; pointer-events: none; stroke-width: .085; }
+.processes-route .proc-mark { stroke: var(--side); stroke-width: .19; stroke-linecap: round; }
+.processes-route .proc-cell[aria-pressed=true] .proc-ring { stroke: var(--text); }
+.processes-route .proc-hive .proc-cell:focus-visible .proc-ring { stroke: white; stroke-dasharray: .22 .08; }
+.processes-route .proc-hive .proc-cell:is(:hover, :focus-visible) > path:first-child {
+  stroke: white;
+  stroke-width: .16;
+  filter: brightness(1.35);
+}
+.processes-route .proc-list h3 { margin: 8px 4px; }
+.processes-route .proc-list ul { list-style: none; padding: 0; margin: 0 0 12px; }
+.processes-route .proc-list button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  width: 100%;
+  text-align: left;
+  padding: 8px;
+  border-color: transparent;
+}
+.processes-route .proc-list button[aria-pressed=true] { background: var(--raise); border-color: var(--muted); }
+.processes-route .proc-list button span:first-child { flex: 1 1 90px; }
+.processes-route .proc-list button svg { color: var(--tone); }
+.processes-route footer { border-top: 1px solid var(--line2); }
+.processes-route .proc-chart footer span { flex: 1; min-width: 0; }
+.processes-route .proc-chart footer button { display: flex; align-items: center; gap: 6px; }
+.processes-route .proc-detail:focus-visible { outline-offset: -4px; }
+.processes-route .proc-detail header { padding: 16px; }
+.processes-route .proc-key-note, .processes-route .proc-detail header button { margin-top: 8px; }
+.processes-route .proc-detail .proc-warning { padding-inline: 0; }
+.processes-route .proc-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.processes-route .proc-tags span { color: var(--muted); background: var(--raise); border-radius: 99px; padding: 2px 8px; font-size: 11.5px; }
+.processes-route .proc-tags .proc-high { color: #ff8585; background: rgb(255 79 79 / 14%); }
+.processes-route .proc-tags .proc-medium { color: var(--mid); background: rgb(242 179 61 / 12%); }
+.processes-route .proc-detail h2 { font-size: 18px; }
+.processes-route .proc-detail dl, .processes-route .proc-detail section {
+  padding: 12px 16px;
+  border-top: 1px solid var(--line2);
+}
+.processes-route .proc-detail dl { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 7px 8px; }
+.processes-route .proc-detail dt, .processes-route .proc-detail h3 { color: var(--muted); font-size: 12px; }
+.processes-route .proc-detail h3:not(:last-child) { margin-bottom: 6px; }
+.processes-route .proc-relative, .processes-route .proc-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 0;
+  border: none;
+  border-radius: 4px;
+  text-align: left;
+}
+.processes-route .proc-detail dd .proc-relative { margin: -4px 0; }
+.processes-route .proc-relative { text-decoration: underline; text-decoration-color: var(--dim); text-underline-offset: 3px; }
+.processes-route .proc-link small { display: block; }
+.processes-route summary { cursor: pointer; color: var(--muted); padding: 5px 0; }
+.processes-route details p { margin: 4px 0; }
+@media (max-width: 960px) {
+  .processes-route .proc-filters { margin-left: 0; }
+  .processes-route .proc-filters button { padding-inline: 8px; }
+  .processes-route .proc-detail dl { grid-template-columns: 58px minmax(0, 1fr); }
+  .processes-route .proc-chart > header, .processes-route footer, .processes-route .proc-detail header,
+  .processes-route .proc-detail dl, .processes-route .proc-detail section { padding: 12px; }
+}
+@media (max-width: 840px), (max-height: 410px) {
+  .processes-route { grid-template-columns: minmax(0, 1fr); flex: none; min-height: 0; padding-block: 12px; }
+  .processes-route .proc-chart { height: max(390px, 68vh); }
+  .processes-route .proc-inspector { max-height: max(390px, 80vh); }
+  .processes-route .proc-detail { flex-basis: auto; }
+  .proc-tools { gap: 6px; }
+}

@@ -31,10 +31,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use antimalware_common::{
-    Alert, AlertItem, AlertState, Argv, Event, EventKey, EventPayload, ProcessEvidence, ProcessKey,
-    ProcessList, Status, Text, User, WallTime,
+    ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey, EventPayload,
+    ObservationGaps, ObservationSample, ProcessEvidence, ProcessKey, ProcessList, PublicConfig,
+    RuleList, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -188,6 +190,238 @@ pub fn processes(list: &ProcessList) -> String {
                 stack.extend(kids.into_iter().rev().map(|kid| (kid, depth + 1)));
             }
         }
+    }
+    out
+}
+
+/// Public running settings, not the candidate file on disk.
+pub fn config(config: &PublicConfig) -> String {
+    let mut out = format!(
+        "Boot {} generation {}\nConfigured mode: {}\nEffective mode: {}\n\
+         Enforcement supported: {}\nLog level: {}\nQueue capacity: {}\nQueue bytes: {}\n\
+         Client buffer bytes: {}\n",
+        config.boot_id,
+        config.generation,
+        config.configured_mode,
+        config.effective_mode,
+        config.enforcement_supported,
+        config.log_level,
+        config.queue_capacity,
+        config.queue_bytes,
+        config.client_buffer_bytes,
+    );
+    for capability in config.capabilities.items() {
+        let _ = writeln!(out, "{}: {}", capability.name, capability.available);
+    }
+    if config.capabilities.is_truncated() {
+        out.push_str("(capabilities list cut at its limit)\n");
+    }
+    out
+}
+
+/// Stored entries, not a claim about which exemptions are in force.
+pub fn allowlist(page: &AllowlistPage) -> String {
+    let mut out = format!(
+        "Boot {}  stored allowlist entries on this page: {}\n",
+        page.boot_id,
+        page.entries.items().len()
+    );
+    for entry in page.entries.items() {
+        let _ = write!(out, "{} {} {}", entry.id, entry.scope, text(&entry.value));
+        if let Some(rule) = &entry.rule {
+            let _ = write!(out, " rule={}", text(rule));
+        }
+        let _ = writeln!(
+            out,
+            " added={} by={} expires={} reason={}",
+            wall(entry.added),
+            user(&entry.added_by),
+            entry
+                .expires
+                .map(wall)
+                .unwrap_or_else(|| "never".to_owned()),
+            text(&entry.reason)
+        );
+    }
+    if let Some(next) = page.next_before {
+        let _ = writeln!(out, "Next page: allowlist list --before {next}");
+    }
+    out
+}
+
+fn gaps(name: &str, g: &ObservationGaps) -> String {
+    format!(
+        "{name} gaps: missing={} denied={} failed={} malformed={} stale={} limited={} \
+         other_namespace={} unmatched={}\n",
+        g.missing,
+        g.denied,
+        g.failed,
+        g.malformed,
+        g.stale,
+        g.limited,
+        g.other_namespace,
+        g.unmatched
+    )
+}
+
+/// One sample of a window of the live list: unknown values print `?`,
+/// both gap groups print in full, and nothing read is shown as zero.
+pub fn observations(sample: &ObservationSample) -> String {
+    let mut out = format!(
+        "Observations (boot {}) observed_ns={} age={:.3}s\n\
+         Offered {} of {} live processes\n",
+        sample.boot_id,
+        sample.observed_ns.as_nanos(),
+        Duration::from_nanos(sample.age_ns).as_secs_f64(),
+        sample.offered,
+        sample.eligible
+    );
+    if sample.stale {
+        out.push_str("Stale: the last refresh failed or the sample is old\n");
+    }
+    if sample.incomplete {
+        out.push_str("Coverage incomplete\n");
+    }
+    out.push_str(&gaps("Process", &sample.gaps));
+    out.push_str(&gaps("Socket", &sample.socket_gaps));
+    let _ = writeln!(out, "Processes: {}", sample.processes.items().len());
+    for p in sample.processes.items() {
+        let service = p.service.as_ref().map(text).unwrap_or_else(|| "?".into());
+        let _ = write!(
+            out,
+            "  {} state={} cpu_ticks={} rss_bytes={} service={service}",
+            p.key,
+            escape(&p.state.to_string()),
+            p.cpu_ticks,
+            p.rss_bytes
+        );
+        match &p.executable {
+            Some(exe) => {
+                let _ = writeln!(
+                    out,
+                    " exe={} id={} size={} mode={:o} mtime={}",
+                    text(&exe.path),
+                    exe.id,
+                    exe.size_bytes,
+                    exe.mode,
+                    exe.mtime_secs
+                );
+            }
+            None => out.push_str(" exe=?\n"),
+        }
+    }
+    let _ = writeln!(out, "Sockets: {}", sample.sockets.items().len());
+    for s in sample.sockets.items() {
+        let addr =
+            |a: Option<std::net::SocketAddr>| a.map_or_else(|| "-".into(), |a| a.to_string());
+        let _ = writeln!(
+            out,
+            "  {} {} {} -> {}{} inode={}",
+            s.owner,
+            escape(&s.connection.protocol.to_string()),
+            addr(s.connection.local),
+            addr(s.connection.remote),
+            if s.listening { " listening" } else { "" },
+            s.inode
+        );
+    }
+    out
+}
+
+/// Keep audit sequence order even when the wall clock moved backwards.
+pub fn actions(page: &ActionsPage) -> String {
+    let mut out = format!(
+        "Boot {}  action records on this page: {}\n",
+        page.boot_id,
+        page.actions.items().len()
+    );
+    for row in page.actions.items() {
+        let _ = write!(
+            out,
+            "{} {} {} actor={} outcome={} dry_run={}",
+            row.seq,
+            wall(row.at),
+            row.action,
+            row.actor,
+            row.outcome,
+            row.dry_run
+        );
+        if let Some(alert) = row.alert {
+            let _ = write!(out, " alert={alert}");
+        }
+        if let Some(entry) = &row.allowlist {
+            let _ = write!(out, " allowlist={} scope={}", entry.id, entry.scope);
+        }
+        out.push('\n');
+    }
+    if let Some(next) = page.next_before {
+        let _ = writeln!(out, "Next page: actions list --before {next}");
+    }
+    out
+}
+
+/// One page of loaded rules; an off rule is not an active detector.
+pub fn rules(list: &RuleList) -> String {
+    let mut out = format!(
+        "Boot {} generation {} configured={}\n\
+         Loaded: {} offset: {} overrides: {} skipped: {} diagnostics: {} pack refused: {}\n",
+        list.boot_id,
+        list.generation,
+        list.configured_mode,
+        list.total,
+        list.offset,
+        list.overrides,
+        list.local_skipped,
+        list.diagnostics,
+        list.pack_refused,
+    );
+    if let Some(pack) = &list.pack {
+        let _ = writeln!(
+            out,
+            "Pack: {} version {} manifest {}",
+            text(&pack.id),
+            pack.version,
+            pack.manifest_sha256
+        );
+    }
+    for rule in list.rules.items() {
+        let _ = writeln!(
+            out,
+            "{} {} [{} {}] severity={} policy={} effective={}\n  {}",
+            text(&rule.id),
+            text(&rule.title),
+            rule.source,
+            rule.status,
+            rule.severity,
+            rule.policy_mode,
+            rule.effective_mode,
+            text(&rule.description)
+        );
+        if let Some(settings) = &rule.overrides {
+            let fields = join([
+                opt("mode", settings.mode),
+                opt("severity", settings.severity),
+                opt("min_confidence", settings.min_confidence),
+                opt("response_replaced", Some(settings.response_replaced)),
+            ]);
+            let _ = writeln!(out, "  override: {fields}");
+        }
+        if !rule.techniques.items().is_empty() {
+            out.push_str("  techniques:");
+            for technique in rule.techniques.items() {
+                let _ = write!(out, " {technique}");
+            }
+            if rule.techniques.is_truncated() {
+                out.push_str(" …");
+            }
+            out.push('\n');
+        }
+    }
+    if list.rules.is_truncated() {
+        out.push_str("(rule page cut at its limit)\n");
+    }
+    if let Some(next) = list.next_offset {
+        let _ = writeln!(out, "Next page: rules list --offset {next}");
     }
     out
 }
