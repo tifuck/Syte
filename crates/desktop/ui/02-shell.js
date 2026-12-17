@@ -104,7 +104,142 @@ window.Desktop = (() => {
 
   function modal(title, ...children) {
     menu.close();
-[... 6416 characters of output omitted ...]
+    byId('overlay-title').textContent = title;
+    content.replaceChildren(...children);
+    if (!overlay.open) overlay.showModal();
+    overlay.scrollTop = 0;
+    byId('close').focus();
+  }
+
+  function facts(pairs) {
+    const dl = el('dl', 'shell-facts');
+    for (const [label, value] of pairs) dl.append(el('dt', '', label), el('dd', 'mono', value));
+    return dl;
+  }
+
+  function host() {
+    const s = snapshot.status;
+    modal('Local host', facts([
+      ['Last read', new Date(snapshot.now).toLocaleString()],
+      ['Agent version', text(s.agent_version)], ['Schema', s.schema_version],
+      ['Host ID', s.host_id], ['Boot ID', s.boot_id], ['Agent uptime', uptime(s.uptime_ns)]
+    ]), el('p', '', 'Read-only snapshot. Connection status does not indicate sensor health or protection.'),
+    button('Refresh snapshot', refresh, 'shell-link'));
+    for (const [key, label] of [['capabilities', 'Startup capabilities'], ['pipeline', 'Pipeline counters']]) {
+      const rows = items(s[key]).map(row => [text(row.name), key === 'pipeline' ? row.value : row.available ? 'Available' : 'Unavailable']);
+      content.append(el('h3', '', label), rows.length ? facts(rows) : el('p', '', 'Not reported.'));
+      if (s[key]?.truncated) content.append(el('p', '', 'List truncated by the agent.'));
+    }
+  }
+
+  function describe(mode) {
+    modal(`${mode} mode`, el('p', '', modes[mode]),
+      el('p', '', 'This is a definition, not a mode switch. Settings shows the running configuration when available.'));
+  }
+
+  function result(symbol, title, detail, run, key = title) {
+    const row = button('', run);
+    row.dataset.result = key;
+    const label = el('span', '', title);
+    if (detail) label.append(el('small', '', detail));
+    row.append(icon(symbol), label, icon('right', 14));
+    return row;
+  }
+
+  const isOpen = a => a.state === 'open' || a.state === 'reopened';
+  const summary = a => `${a.severity} · ${a.state} · ${new Date(a.lastSeen).toLocaleString()}`;
+  const alertRow = a => result('alerts', a.title, summary(a), () => go('alerts', a.id), a.id);
+
+  function alertList(openOnly) {
+    const list = el('div', 'shell-results');
+    const { alerts, alertError, allAlerts } = snapshot;
+    if (alertError) {
+      list.append(el('p', '', `${alertError.title}. ${alertError.message}`), button('Retry', refresh));
+      return list;
+    }
+    const rows = openOnly ? alerts.filter(isOpen) : alerts;
+    if (openOnly) list.append(el('p', '', `Open and reopened alerts · ${range.selectedOptions[0].textContent}`));
+    if (openOnly && alerts.some(a => a.state === 'unknown')) list.append(el('p', '', 'Alerts with unknown state are excluded.'));
+    if (!rows.length) {
+      const empty = !allAlerts.length ? 'The agent returned no alerts.' : !alerts.length ?
+        'No loaded alerts in this time range.' : 'No known open alerts in this selection.';
+      list.append(el('p', '', empty));
+    }
+    for (const alert of rows) list.append(alertRow(alert));
+    return list;
+  }
+
+  function notifications() {
+    modal('Notifications', alertList(true));
+    if (snapshot.truncated) content.prepend(el('p', '', 'Older alerts omitted.'));
+    if (snapshot.partial) content.prepend(button('Load newer alerts', refresh));
+  }
+
+  function search() {
+    const input = el('input');
+    input.id = 'commands';
+    input.type = 'search';
+    input.placeholder = 'Search commands, alert titles, rule IDs…';
+    input.setAttribute('aria-label', 'Search commands and loaded alerts');
+    input.maxLength = 128;
+    const list = el('div', 'shell-results');
+    const count = el('small');
+    count.setAttribute('role', 'status');
+    function update() {
+      const focused = document.activeElement.dataset.result;
+      const commands = Object.entries(titles).map(([id, title]) =>
+        [id, title, !routes.has(id) && missing[id] ? 'View availability' : 'Go to section', () => go(id)]);
+      if (!loading) commands.push(['refresh', problem ? 'Reconnect' : 'Refresh', 'Read local data', refresh]);
+      if (snapshot) commands.push(['host', 'Local host', 'Agent details', host], ['bell', 'Notifications', 'Open alerts', notifications]);
+      for (const mode of Object.keys(modes)) commands.push(['info', `${mode} mode`, 'View definition', () => describe(mode)]);
+      const needle = input.value.trim().toLowerCase();
+      const matches = value => value.toLowerCase().includes(needle);
+      list.replaceChildren();
+      for (const command of commands) if (matches(command[1])) list.append(result(...command));
+      for (const a of snapshot?.alerts ?? []) {
+        if (matches(`${a.title} ${a.rule} ${a.id}`)) list.append(alertRow(a));
+      }
+      const n = list.childElementCount;
+      count.textContent = n ? `${n} result${n === 1 ? '' : 's'}` : 'No matches';
+      if (snapshot?.alertError || !snapshot) count.textContent += ' · Alerts unavailable';
+      else count.textContent += snapshot.partial || snapshot.truncated ? ' · Partial alert history' : ' · Alerts in selected range';
+      if (focused) ([...list.children].find(row => row.dataset.result === focused) || input).focus();
+    }
+    input.addEventListener('input', update);
+    const body = el('div', 'shell-results');
+    body.append(input, count, list);
+    body.addEventListener('keydown', e => {
+      if (e.isComposing) return;
+      // WebKit consumes Escape in a search field before the dialog can dismiss.
+      if (e.target === input && e.key === 'Escape') {
+        e.preventDefault();
+        overlay.close();
+        return;
+      }
+      if (e.target === input && e.key === 'Enter') list.firstElementChild?.click();
+      if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+      e.preventDefault();
+      const rows = [input, ...list.children];
+      const index = rows.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1);
+      rows[(index + rows.length) % rows.length].focus();
+    });
+    modal('Command search', body);
+    updateSearch = update;
+    update();
+    input.focus();
+  }
+
+  function message(symbol, title, description, action) {
+    const frame = el('div', 'shell-page');
+    const box = el('section', 'panel shell-message');
+    box.append(icon(symbol, 24), el('h2', '', title), el('p', '', description));
+    if (action) box.append(action);
+    frame.append(box);
+    return frame;
+  }
+
+  // A confirmed boot or publication change outlives unrelated read errors.
+  function markStale(error, origin) {
     if (!snapshot) return;
     snapshot.config = null;
     snapshot.configError = error ?? Object.assign(new Error('The agent restarted. Refresh to read a consistent snapshot.'),
