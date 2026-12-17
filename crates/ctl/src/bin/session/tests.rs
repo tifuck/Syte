@@ -7,9 +7,9 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::DirBuilderExt;
 
 use antimalware_common::{
-    Acknowledged, Alert, AlertState, BootId, Category, Confidence, End, ErrorBody, Event, EventId,
-    EventPayload, Evidence, HostId, List, Lost, MessageText, MonoTime, NameText, Subscribed,
-    TitleText, User, WallTime,
+    Acknowledged, Alert, AlertState, BootId, Category, Confidence, Counter, End, ErrorBody, Event,
+    EventId, EventPayload, Evidence, HostId, Ident, List, LogLevel, Lost, MessageText, Mode,
+    MonoTime, NameText, PublicConfig, Status, Subscribed, TitleText, User, WallTime,
 };
 
 use super::*;
@@ -584,6 +584,7 @@ fn login_coalesces_offline_and_live_alerts_then_reconnects_until_denied() {
     let mut notices = Vec::new();
     let mut delays = Vec::new();
     let exit = run(
+        Session::default(),
         || connections.next().unwrap(),
         |severity, count| {
             notices.push((severity, count));
@@ -674,4 +675,142 @@ fn retry_waits_double_but_stay_bounded() {
         assert_eq!(delay, Duration::from_secs(seconds));
         delay = next_delay(delay);
     }
+}
+
+fn status_with(counters: &[(&str, u64)]) -> Response {
+    Response::Status(Status {
+        agent_version: NameText::from("0.0.0"),
+        schema_version: 1,
+        host_id: HostId::from_bytes([2; 16]),
+        boot_id: BootId::from_bytes([3; 16]),
+        uptime_ns: 1,
+        sensors: List::new(),
+        pipeline: List::from_items(counters.iter().map(|&(name, value)| Counter {
+            name: Ident::new(name).unwrap(),
+            value,
+        })),
+        capabilities: List::new(),
+        rule_health: None,
+    })
+}
+
+fn config(mode: Mode) -> Response {
+    Response::Config(PublicConfig {
+        boot_id: BootId::from_bytes([3; 16]),
+        generation: 0,
+        configured_mode: mode,
+        effective_mode: mode,
+        enforcement_supported: false,
+        log_level: LogLevel::Warn,
+        queue_capacity: 1,
+        queue_bytes: 1,
+        client_buffer_bytes: 1,
+        capabilities: List::new(),
+    })
+}
+
+const COVERED: [(&str, u64); 4] = [
+    ("alerts.store_available", 1),
+    ("alerts.failed", 0),
+    ("consumer.failed", 0),
+    ("sensor.process.attached", 1),
+];
+
+fn probe_with(
+    replies: impl IntoIterator<Item = (RequestId, Response)>,
+) -> (Result<status::Reading, Stop>, Vec<Request>) {
+    let (client, peer) = scripted_pair(replies);
+    let result = status::probe(client);
+    (result, requests(peer))
+}
+
+#[test]
+fn probe_reads_mode_coverage_and_one_open_alert_only() {
+    let (status_id, config_id, open_id) = (RequestId::new(1), RequestId::new(2), RequestId::new(3));
+    let (reading, sent) = probe_with([
+        (status_id, status_with(&COVERED)),
+        (config_id, config(Mode::Audit)),
+        (open_id, page_end()),
+    ]);
+    assert_eq!(reading.unwrap().indication(), status::Indication::Watching);
+    assert_eq!(
+        sent[2],
+        Request::AlertsList(AlertsListParams {
+            since: None,
+            limit: PageSize::new(1),
+            acknowledged: Some(false),
+        })
+    );
+    let (reading, _) = probe_with([
+        (status_id, status_with(&COVERED)),
+        (config_id, config(Mode::Off)),
+        (open_id, change(alert(1, Severity::Low))),
+        (open_id, page_end()),
+    ]);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Alert {
+            paused: true,
+            limited: false
+        }
+    );
+    // A dev build without the process sensor, or a missing counter, is
+    // never watching.
+    let (reading, _) = probe_with([
+        (
+            status_id,
+            status_with(&[
+                ("alerts.store_available", 1),
+                ("sensor.process.built_in", 0),
+            ]),
+        ),
+        (config_id, config(Mode::Protect)),
+        (open_id, page_end()),
+    ]);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Limited(status::Limit::Coverage)
+    );
+    let (reading, _) = probe_with([
+        (status_id, status_with(&COVERED)),
+        (config_id, config(Mode::Audit)),
+        (open_id, error(ErrorCode::Unavailable)),
+    ]);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Limited(status::Limit::Store)
+    );
+    // An acknowledged alert in an unacknowledged-only page is invalid.
+    let (reading, _) = probe_with([
+        (status_id, status_with(&COVERED)),
+        (config_id, config(Mode::Audit)),
+        (open_id, change(ack(alert(1, Severity::High)))),
+    ]);
+    assert_eq!(reading, Err(Stop::Protocol));
+    let (reading, _) = probe_with([(status_id, error(ErrorCode::PermissionDenied))]);
+    assert_eq!(reading, Err(Stop::Denied));
+    let (reading, _) = probe_with([(status_id, status_with(&COVERED))]);
+    assert_eq!(reading, Err(Stop::Link));
+}
+
+#[test]
+fn alert_changes_wake_the_status_reader_without_blocking() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut session = Session {
+        changed: Some(tx),
+        ..Session::default()
+    };
+    exchange(
+        &mut session,
+        [
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(alert(1, Severity::Low))),
+            (TAIL, change(alert(2, Severity::Low))),
+            (TAIL, change(alert(3, Severity::Low))),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(rx.try_recv(), Ok(()));
+    assert!(rx.try_recv().is_err());
 }
