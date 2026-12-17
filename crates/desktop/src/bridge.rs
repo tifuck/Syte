@@ -14,9 +14,9 @@ use antimalware_common::limits::{
 };
 use antimalware_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
-    List, LogLevel, Mode, MonoTime, ProcessInfo, ProcessRef, QueueBytes, QueueCapacity, Response,
-    ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status, TechniqueId, Text,
-    TitleText, WallTime,
+    List, LogLevel, Mode, MonoTime, ObservationSample, ProcessInfo, ProcessRef, QueueBytes,
+    QueueCapacity, Response, ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status,
+    TechniqueId, Text, TitleText, WallTime,
 };
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ enum Operation {
     Rules { offset: u32 },
     #[serde(rename = "config.show")]
     Config {},
+    #[serde(rename = "observations")]
+    Observations {},
     #[serde(rename = "alerts.list")]
     List {
         since: Option<Cursor>,
@@ -74,6 +76,7 @@ impl Operation {
                 offset.to_string(),
             ],
             Self::Config {} => vec!["config".into(), "show".into()],
+            Self::Observations {} => vec!["observations".into()],
             Self::List {
                 since,
                 limit,
@@ -165,6 +168,16 @@ impl Operation {
                 Self::Config {} if rows.is_empty() => {
                     let config: RunningConfig = public_body(line, &row)?;
                     if !config.valid() {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Observations {} if rows.is_empty() => {
+                    let sample: ObservationSample = public_body(line, &row)?;
+                    if sample.processes.is_truncated()
+                        || sample.sockets.is_truncated()
+                        || sample.offered > sample.eligible
+                        || sample.processes.items().len() > sample.offered as usize
+                    {
                         return Err(PROTOCOL);
                     }
                 }

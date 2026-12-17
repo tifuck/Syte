@@ -82,6 +82,13 @@ usable. No background polling, command execution or mutations in screens.
   and both routes until refresh; stale is not replaced by unrelated read
   failures, and a deferred refresh keeps it. Buttons explain modes; rule order
   and page size affect this window only.
+- `await Desktop.observations()` returns one validated sample body: arrays of
+  `processes` and `sockets` (each socket has `connection` with `protocol`,
+  `local` and optional `remote`), `gaps`, `socket_gaps`, `eligible`,
+  `offered`, `stale`, `incomplete`, `observed_ns` and `age_ns`. Compare
+  its `boot_id` with `ctx.status`; it rejects like other reads. Fewer offered
+  than eligible, unread offered keys and either gap group mean partial
+  coverage, never an empty result. A missing method means unavailable.
 - Call `Desktop.markStale()` only when a reply you actually read has a
   different `boot_id` from `ctx.status` (the agent restarted between reads).
   It records **Stale snapshot** as the last read error: the notice asks for a
