@@ -98,7 +98,7 @@ jobs:
   #   the whole tree is scanned.
   # Not covered: lines added and removed again inside the range (the secret
   # scan below covers every commit), binary files, and anything a pattern
-  # cannot catch (hostnames, internal IPs, usernames).
+  # cannot catch (hostnames, IPv6 addresses, usernames).
   hygiene:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
