@@ -44,6 +44,15 @@ an empty environment and the system default socket:
 - `alerts.list`, `{since?, limit?, unacked?}`: zero or more alert envelopes.
   `since` is an opaque returned cursor (pass it unchanged); `limit` is
   an integer from 1 to 1000; `unacked` is boolean. Omit unused fields.
+- `actions.list`, `{before?}`: `actions list --json`. One page of up
+  to 32 public action records (metadata only; `actor` is a kind, never an
+  identity). `before` is a positive signed 64-bit canonical decimal sequence,
+  exclusive; `next_before` is the last returned sequence or `null`. The store
+  reads one lookahead row, so a non-null continuation is present only when an
+  older row exists.
+- `allowlist.list`, `{before?}`: `allowlist list --json`. One page of up
+  to 8 stored entries, same cursor rules with entry ids. Stored entries are
+  not the effective engine allowlist; read-only access redacts names/notes.
 - `alerts.show`, `{id}`: a canonical `boot-uuid/decimal-event-id` string
   (lowercase hyphenated UUID, unsigned decimal without padding); the alert
   envelope followed by up to 32 cited event envelopes.
@@ -59,7 +68,11 @@ The worker uses `antimalware-common` for cursor validation, status and control
 line decoding, lifetime keys and bounded image fields. The CLI projects process
 truncation into a separate boolean and always emits the three status lists.
 An alert detail must match the requested key. Cited events may be absent;
-new event kinds still need a valid envelope. Additive fields survive validation.
+new event kinds still need a valid envelope. Additive fields survive validation
+except in the two public record projections (action history and allowlist),
+which must match bounded types with no added, missing or truncated field. Store
+keys and cursors are exact decimal strings; wall times and event ids keep the
+full unsigned range.
 
 Only primitive strings enter the channel. Check their immutable length before
 UTF-8 conversion, then reject embedded NULs and requests over 1024 bytes.

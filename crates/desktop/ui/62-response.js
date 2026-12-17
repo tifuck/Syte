@@ -142,6 +142,7 @@ const RecordViews = (() => {
         if (record) {
           item.setAttribute('aria-current', 'true');
           item.tabIndex = 0;
+          for (const other of list.children) if (other !== item) other.tabIndex = -1;
           const back = button('Back to list', backToList, 'records-back');
           back.prepend(icon('right', 14));
           const heading = el('h2', '', record.title);

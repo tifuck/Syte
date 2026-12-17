@@ -1,72 +1,87 @@
 # Isolated Respond routes
 
-Synthetic pages only. No CLI, agent, native bridge or vault access. To add the
-read providers after the shell in a temporary copy of the [shared fixture](../README.md):
+Synthetic typed `actions.list` and `allowlist.list` replies only. No CLI,
+agent, native bridge or vault access. This supplement wraps the shared
+fixture channel after [../fixture.js](../README.md), so the real
+`Agent`, `Desktop` and shell validation run. Add both files in one script
+hash for a temporary copy:
 
 ```sh
 out=$(mktemp -d)
 mkdir -p "$out/tests/desktop-ui" "$out/crates/desktop"
 cp -R crates/desktop/ui "$out/crates/desktop/"
-cp tests/desktop-ui/assemble.sh tests/desktop-ui/fixture.js "$out/tests/desktop-ui/"
-cp tests/desktop-ui/records/fixture.js "$out/crates/desktop/ui/03-records-fixture.js"
+cp tests/desktop-ui/assemble.sh "$out/tests/desktop-ui/"
+cat tests/desktop-ui/fixture.js tests/desktop-ui/records/fixture.js > "$out/tests/desktop-ui/fixture.js"
 sh "$out/tests/desktop-ui/assemble.sh" --fixture > "$out/records.html"
 ```
 
 Keep the **Fixture** label visible. Do not include these providers in a product
-build. The proposed `Desktop.actions({before?})` and `Desktop.allowlist({before?})`
-return one page `{boot_id, next_before, actions}` or `{boot_id, next_before, entries}`.
-At most 64 records in descending key order. `before` is exclusive. `next_before`
-is the last key as a decimal string, or `null` at the end. Record keys, allowlist
-references and cursors are positive signed 64-bit values. A page ending in `1`
-cannot have a continuation. Event IDs and Unix nanosecond timestamps use the
-full unsigned 64-bit range. Compare the page boot with status, not with
-historical alert IDs. Optional `truncated` or `incomplete` flags signal partial reads.
+build. The reply contract follows [ctl](../../../crates/ctl/README.md#stored-allowlist-and-action-history):
+one body `{boot_id, next_before, actions}` or `{boot_id, next_before, entries}`,
+at most 32 actions or 8 entries, strictly descending positive signed 64-bit
+decimal keys, and `before` exclusive. `next_before` is the last returned key or
+`null`; a page ending in `1` cannot continue. Keys, cursors and wall-clock
+nanoseconds are decimal strings; event IDs use the full unsigned 64-bit range.
+Compare `boot_id` with status, never with a historical alert boot. Extra fields
+or truncated lists are rejected, as is a non-empty body missing privacy rules.
 
-- Actions: `seq`, `at`, `action` (store name), `actor_kind`, `outcome`, `dry_run`
-  (boolean), `alert?: {boot_id,event_id}` and `allowlist?: {id,scope}`. No raw
-  targets, actor names or reasons. See [action history](../../../crates/store/README.md#action-history).
-- Entries: `id`, `scope`, `added`, `expires` (null means no expiry); display
-  `value`, `rule` (null means no rule filter), `reason` and `added_by: {id?,name?}`
-  only as provided. Values use wire Text; lineage components use NUL separators.
-  Absent fields are unavailable, not evidence of an active exemption.
+- Actions: `seq`, `at`, `action`, `actor` (kind only: `agent`, `operator`,
+  `rule`), `outcome`, `dry_run`, `alert: {boot_id, event_id} | null` and
+  `allowlist: {id, scope} | null`. No actor identity, raw target, note or reason.
+- Entries: `id`, `scope`, `added`, `expires` (`null` means no expiry), wire
+  Text `value`, `rule` (`null` when no rule filter; never set on a `rule`
+  scope), `reason` and `added_by: {id?, name?}`. Read-only access gives the
+  operator uid, no name and `[redacted]` reason. Lineage values use NUL
+  separators. Stored entries are not the engine's effective allowlist.
 
-## Checks to run (not results)
+## Checks to run (with the browser automation)
 
 Open `records.html?case=NAME` locally. Use each Respond route at 1280×800,
-900×600 and 450×300, including enlarged text. Check wrapping, scroll reach,
-keyboard focus, announcements, Ctrl+K, Tab, Up/Down, Home/End, Enter, Escape, Back to
-list and refresh. No view offers mutations or treats actions as vault contents.
+900×600 and 450×300 (200% scale), including enlarged text, and check the
+console has no CSP or network errors.
 
-- Default: three action rows on each page, in sequence order despite clock
-  skew. Check refused dry run and **Open alert** for event 5, then the entry
-  reference on `allowlist.add`. Older starts at `9007199254740992`; Newest
-  returns to the first page. Quarantine shows one then two matching actions.
-  Allowlist shows three then two entries. Inspect the expired lineage and
-  missing metadata. Search by reason, scope, sequence or actor; combine with
-  the outcome/scope filter. Check no matches, filter persistence and clearing.
-- `records-gap`: no quarantine actions on page one. Older still works.
-  `records-empty`: successful empty page. `records-partial`: coverage warning.
-  `records-long`: literal angle brackets, Unicode, truncation and hex identity.
-- `records-missing`: unsupported providers. `records-denied`: read permission
-  refusal. `records-drop`: Older denies access; no stale detail. `records-retry`:
-  first read times out, Refresh snapshot recovers. `records-slow`: change routes
-  while pending; late results must not replace the new view.
-- `records-clock`: start on Allowlist and choose Older. Each older-page read
-  advances the fixture clock by 61 seconds without waiting. Entry 13 is expired;
-  open entry 12 (not yet expired). Refresh: the same older page and entry 12
-  stay selected, now expired with **Updated fixture reason**. Refresh again:
-  only entry 13 remains; no stale detail for 12. In a fresh document, repeat on
-  Response log and Quarantine with sequence 77. The same sequence stays selected.
-- `records-reboot`: choose Older and select a nonfirst row, then refresh. Status
-  and the records provider change boot together. Expect the newest page, first
-  matching record and reset filters, not a stale-snapshot error.
+- Default: three action rows on the first page in sequence order despite clock
+  skew: refused dry-run `quarantine` with **Open alert**, `alert.reopen`,
+  then `allowlist.add` with its entry reference. Quarantine shows only the refused quarantine
+  row on the newest page; Older adds two more matching rows. Older starts at `9007199254740992` (actions) or `15` (allowlist) and
+  shows two more; Newest returns. Quarantine never lists `alert.reopen` or
+  `allowlist.add`. Allowlist shows the stored set: expired lineage row, unknown
+  added-by user, rule entry with no filter, seven-segment hash, expiry times.
+  Search by reason, scope, sequence or actor; combine with outcome/scope filter.
+- `records-gap`: no quarantine actions on the newest page; Older still works.
+- `records-empty`: successful empty page with no invented rows.
+  `records-long`: literal angle brackets, Unicode, truncation, hex name and
+  bidi controls; nothing executes as markup.
+- `records-missing`: shell without the providers explains read unavailable.
+  `records-denied`: permission refusal. `records-drop`: Older denies access,
+  no stale detail. `records-retry`: first read times out, Refresh snapshot
+  recovers. `records-slow`: change routes while pending; late results do not
+  replace the new view.
+- `records-clock`: each read advances the visible clock by 61 s. Start on
+  Allowlist, choose Older (clock +122 s): entry 13 is expired, entry 12 is not
+  yet. Open entry 12. Refresh (+183 s): the same older page and entry 12 stay
+  selected, now expired with **Updated fixture reason**. Refresh again
+  (+244 s): entry 12 was removed by the agent, so the detail is cleared without
+  a stale record while the remaining entries stay. In a fresh document repeat
+  on Response log: after two refreshes sequence 77 is removed and the
+  selection is cleared, never shown for a removed row.
+- `records-reboot`: choose Older (this flips the fixture boot), select a
+  nonfirst row, then refresh. Status and the records provider change boot
+  together. Expect the newest page, first matching record and reset filters,
+  not a stale-snapshot error.
 - `records-bounds`: first page has key `9223372036854775807` and timestamp
-  `18446744073709551615`. Response log also has that maximum unsigned event ID.
-  Older uses the exact maximum key and returns key `1` without a continuation.
-  `records-zero` and `records-overflow`: reject keys and matching continuations
-  of `0` and `9223372036854775808`.
-  `records-reference`: reject the over-limit allowlist ID inside an action,
-  even on Quarantine. `records-last`: reject a continuation at key `1`.
-- `records-stale`: boot mismatch. `records-cursor`: invalid continuation.
-  `records-invalid`: dry-run action with an impossible outcome. Check rejection
-  rather than partial success, empty data or retained records.
+  `18446744073709551615`; Response log also has that maximum event ID. Older
+  uses the exact maximum key and returns key `1` without a continuation.
+  `records-zero` and `records-overflow`: reject keys of `0` and
+  `9223372036854775808`. `records-reference`: reject the over-limit allowlist
+  ID inside an action, even on Quarantine (no partial page).
+  `records-action-extra` and `records-extra`: reject an added field in an
+  action or the page. `records-empty-value`: reject an empty allowlist value.
+  `records-last`: reject a continuation at key `1`.
+- `records-stale`: boot mismatch marks Stale snapshot. `records-cursor`:
+  invalid continuation rejected. `records-invalid`: dry-run action with an
+  impossible outcome rejected, nothing retained.
+
+Each rejection shows **Invalid response** (or the bridge error) and no rows,
+partial page or retained inspector, and the shell connection label drops the
+connected dot while the status read stays usable.

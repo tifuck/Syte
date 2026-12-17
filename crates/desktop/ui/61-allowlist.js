@@ -28,6 +28,6 @@
   register('allowlist', (root, ctx) => RecordViews.browse(root, ctx, filters, {
     name: 'allowlist', read: Desktop.allowlist, collection: 'entries', source: 'Stored entries',
     filter: 'scopes', choices: Agent.recordScopes, project: entry,
-    note: 'Stored entries may be expired or excluded by the engine. This read-only client cannot add or remove entries.'
+    note: 'Stored entries may be expired or excluded by the engine and are not the effective set. This read-only client cannot add or remove entries; operator names and notes are redacted for read-only access.'
   }));
 })();

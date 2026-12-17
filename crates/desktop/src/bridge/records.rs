@@ -86,7 +86,10 @@ impl Action {
             ("allowlist.add" | "allowlist.remove", "operator") | ("allowlist.expire", "agent") => {
                 administrative
                     && self.alert.is_none()
-                    && self.allowlist.as_ref().is_some_and(|s| key(&s.id).is_some())
+                    && self
+                        .allowlist
+                        .as_ref()
+                        .is_some_and(|s| key(&s.id).is_some())
             }
             (name, "agent" | "operator" | "rule") => {
                 ActionKind::from_name(name).is_ok()

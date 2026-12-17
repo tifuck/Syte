@@ -148,6 +148,7 @@ window.Agent = (() => {
   const storeKey = s => typeof s === 'string' && /^[1-9]\d{0,18}$/.test(s) && BigInt(s) <= 9223372036854775807n;
 
   const recordScopes = Object.freeze(['path', 'hash', 'lineage', 'user', 'rule']);
+  const nonEmpty = value => (typeof value === 'string' ? value.length : (value.str ?? value.hex ?? '').length) > 0;
   const unsigned = s => decimal(s) && (s === '0' || !s.startsWith('0'));
 
   function checkAction(row) {
@@ -171,10 +172,12 @@ window.Agent = (() => {
   function wireText(value, max) {
     if (typeof value === 'string') return value.length <= max && new TextEncoder().encode(value).length <= max;
     if (!record(value)) return false;
+    const keys = Object.keys(value);
     const truncated = value.truncated === true;
-    if (Object.keys(value).length !== (truncated ? 2 : 1)) return false;
-    if (typeof value.str === 'string') return truncated && wireText(value.str, max);
-    return typeof value.hex === 'string' && value.hex.length <= 2 * max && /^(?:[\da-f]{2})+$/.test(value.hex);
+    if (truncated ? keys.length !== 2 : keys.length !== 1) return false;
+    if (typeof value.str === 'string') return !truncated ? false : wireText(value.str, max);
+    return typeof value.hex === 'string' && (truncated ? value.hex.length === 2 * max : value.hex.length <= 2 * max) &&
+      /^(?:[\da-f]{2})+$/.test(value.hex);
   }
 
   function checkEntry(row) {
@@ -184,6 +187,7 @@ window.Agent = (() => {
       Object.keys(by).every(k => k === 'id' ? unsigned(by.id) && BigInt(by.id) <= 4294967295n :
         k === 'name' && wireText(by.name, 256)) && wireText(row.value, 16387) && wireText(row.reason, 512) &&
       (row.rule === null || (row.scope !== 'rule' && wireText(row.rule, 256))));
+    check(nonEmpty(row.value) && nonEmpty(row.reason) && (row.rule === null || nonEmpty(row.rule)));
   }
 
   async function records(op, args = {}, status) {

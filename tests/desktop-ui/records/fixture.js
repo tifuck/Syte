@@ -1,7 +1,9 @@
-// Isolated only: load after 02-shell.js alongside the shared Fixture label and clock.
-(() => {
+// Browser-only typed actions.list and allowlist.list replies. Isolated only;
+// never include in the product build. Load after ../fixture.js in the same
+// script hash so the shared status and alert replies stay in use.
+document.addEventListener('DOMContentLoaded', () => {
   'use strict';
-  const scenario = new URLSearchParams(location.search).get('case');
+  const scenario = new URLSearchParams(location.search).get('case') || '';
   if (scenario === 'records-missing') {
     const { actions, allowlist, ...shell } = window.Desktop;
     window.Desktop = Object.freeze(shell);
@@ -10,96 +12,130 @@
   let boot_id = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
   const otherBoot = '12345678-1234-1234-1234-123456789abc';
   let reboot = false;
-  if (scenario === 'records-reboot') {
-    const { status } = window.Agent;
-    window.Agent = Object.freeze({ ...window.Agent, status: async () => {
-      const current = await status();
-      if (reboot) boot_id = otherBoot;
-      return { ...current, boot_id };
-    } });
-  }
-  const at = minutes => String(BigInt(Date.now() - minutes * 60000) * 1000000n);
-  const alert = { boot_id, event_id: '5' };
-  const allowlist = { id: '24', scope: 'path' };
-  const actions = [
-    { seq: '9007199254740995', at: at(5), action: 'quarantine', actor_kind: 'operator', outcome: 'refused', dry_run: true, alert },
-    { seq: '9007199254740994', at: at(3), action: 'alert.reopen', actor_kind: 'agent', outcome: 'ok', dry_run: false, alert },
-    { seq: '9007199254740993', at: at(8), action: 'allowlist.add', actor_kind: 'operator', outcome: 'ok', dry_run: false, allowlist },
-    { seq: '9007199254740992', at: at(9), action: 'quarantine', actor_kind: 'rule', outcome: 'simulated', dry_run: true },
-    { seq: '77', at: at(10), action: 'quarantine', actor_kind: 'rule', outcome: 'failed', dry_run: false },
-    { seq: '72', at: at(12), action: 'block_ip', actor_kind: 'operator', outcome: 'done', dry_run: false }
+  const status = window.Agent.status;
+  window.Agent = Object.freeze({ ...window.Agent, status: async () => {
+    const current = await status();
+    if (scenario === 'records-reboot' && reboot) current.boot_id = boot_id = otherBoot;
+    return current;
+  } });
+
+  const base = Date.now();
+  const at = minutes => String(BigInt(base - minutes * 60000) * 1000000n);
+  let clock = base;
+  if (scenario === 'records-clock') Date.now = () => clock;
+
+  const alert = () => ({ boot_id: '12345678-1234-1234-1234-123456789abc', event_id: '5' });
+  const actions = () => [
+    { seq: '9007199254740995', at: at(5), action: scenario === 'records-gap' ? 'suspend' : 'quarantine',
+      actor: 'operator', outcome: scenario === 'records-invalid' ? 'done' : 'refused',
+      dry_run: true, alert: alert(), allowlist: null },
+    { seq: '9007199254740994', at: at(3), action: 'alert.reopen', actor: 'agent', outcome: 'ok',
+      dry_run: false, alert: alert(), allowlist: null },
+    { seq: '9007199254740993', at: at(8), action: 'allowlist.add', actor: 'operator', outcome: 'ok',
+      dry_run: false, alert: null, allowlist: { id: '24', scope: 'path' } },
+    { seq: '9007199254740992', at: at(9), action: 'quarantine', actor: 'rule', outcome: 'simulated',
+      dry_run: true, alert: null, allowlist: null },
+    { seq: '77', at: at(10), action: 'quarantine', actor: 'rule', outcome: 'failed',
+      dry_run: false, alert: null, allowlist: null },
+    { seq: '72', at: at(12), action: 'block_ip', actor: 'operator', outcome: 'done',
+      dry_run: false, alert: null, allowlist: null }
   ];
-  const entries = [
-    { ...allowlist, value: '/opt/example/worker', rule: 'TEST-5', reason: 'Scheduled fixture job',
-      added_by: { id: '1000' }, added: at(8), expires: at(-60) },
+  const entries = () => [
+    { id: '24', scope: 'path', value: '/opt/example/worker', rule: 'TEST-5', expires: at(-60),
+      added: at(8), added_by: { id: '1000' }, reason: 'Scheduled fixture job' },
     { id: '21', scope: 'lineage', value: '/opt/example/parent\0/opt/example/child', rule: null,
-      reason: 'Review this chain', added_by: {}, added: at(20), expires: at(1) },
-    { id: '15', scope: 'rule', value: 'TEST-9', rule: null, added: at(60), expires: null },
-    { id: '13', scope: 'hash', value: 'af'.repeat(32), added: at(80) },
-    { id: '12', scope: 'user', value: '1100', added: at(100), expires: null }
+      expires: at(-2), added: at(20), added_by: {}, reason: 'Review this chain' },
+    { id: '15', scope: 'rule', value: 'TEST-9', rule: null, expires: null,
+      added: at(60), added_by: { id: '0', name: 'root' }, reason: 'Fixture allow rule' },
+    { id: '13', scope: 'hash', value: 'af'.repeat(32), rule: null, expires: at(-2),
+      added: at(80), added_by: { id: '1000' }, reason: 'Known fixture installer' },
+    { id: '12', scope: 'user', value: '1100', rule: null, expires: at(-3),
+      added: at(100), added_by: { id: '1000' }, reason: 'Fixture service account' }
   ];
+  let actionRows = actions();
+  let entryRows = entries();
   if (scenario === 'records-long') {
-    entries[0].value = { str: '/opt/<tag>/' + '東京'.repeat(200), truncated: true };
-    entries[0].reason = '<b>Not markup</b> \u202e Example';
-    entries[0].added_by.name = { hex: 'fffe' };
+    entryRows[0].value = { str: '/opt/<tag>/' + '東京'.repeat(200), truncated: true };
+    entryRows[0].reason = '<b>Not markup</b> \u202e Example';
+    entryRows[0].added_by = { id: '1000', name: { hex: 'fffe' } };
+    entryRows[0].rule = { str: '<rule>\u00e9', truncated: true };
   }
-  if (scenario === 'records-gap') {
-    actions[0] = { ...actions[0], action: 'suspend' };
+  if (scenario === 'records-clock') {
+    // Each read advances the visible clock by 61 s: older read at +122 s.
+    entryRows[3].expires = String(BigInt(base + 90000) * 1000000n);
+    entryRows[4].expires = String(BigInt(base + 150000) * 1000000n);
   }
-  if (scenario === 'records-invalid') actions[0].outcome = 'done';
+  if (scenario === 'records-action-extra') actionRows[0].target = '/opt/example/worker';
+  if (scenario === 'records-empty-value') entryRows[0].value = '';
+  if (scenario === 'records-empty') { actionRows = []; entryRows = []; }
 
   const maxKey = '9223372036854775807';
   const overflow = '9223372036854775808';
   const maxUnsigned = '18446744073709551615';
   if (scenario === 'records-bounds') {
-    actions[0].at = entries[0].added = alert.event_id = maxUnsigned;
-    entries[0].expires = null;
-    allowlist.id = maxKey;
+    actionRows = [{ ...actionRows[0], seq: maxKey, at: maxUnsigned,
+      alert: { ...alert(), event_id: maxUnsigned } }, { ...actionRows[2], seq: '1' }];
+    entryRows = [{ ...entryRows[0], id: maxKey, added: maxUnsigned, expires: null }, { ...entryRows[2], id: '1' }];
   }
-  if (scenario === 'records-reference') allowlist.id = overflow;
-  let clock = Date.now();
-  if (scenario === 'records-clock') {
-    Date.now = () => clock;
-    entries[3].expires = at(-1);
-    entries[4].expires = at(-2);
-  }
+  if (scenario === 'records-overflow') actionRows[0].seq = entryRows[0].id = overflow;
+  if (scenario === 'records-zero') actionRows[0].seq = entryRows[0].id = '0';
+  if (scenario === 'records-last') actionRows[2].seq = entryRows[2].id = '1';
+  if (scenario === 'records-reference') actionRows[0].allowlist = { id: overflow, scope: 'path' };
 
-  function provider(field, key, rows) {
-    let reads = 0;
-    let olderReads = 0;
-    if (scenario === 'records-bounds') rows = [{ ...rows[0], [key]: maxKey }, { ...rows[2], [key]: '1' }];
-    if (scenario === 'records-overflow') rows[0][key] = overflow;
-    if (scenario === 'records-zero') rows[2][key] = '0';
-    if (scenario === 'records-last') rows[2][key] = '1';
+  let clockReads = 0;
+  function provider(field, key, original) {
+    let calls = 0;
     return async ({ before }) => {
-      reads++;
+      calls++;
       if (scenario === 'records-slow') await new Promise(resolve => setTimeout(resolve, 1500));
       if (scenario === 'records-denied' || (scenario === 'records-drop' && before)) {
-        throw Object.assign(new Error('Ask an administrator for read access to the local agent.'), { title: 'Access denied' });
+        throw new Error('Permission denied on the agent socket');
       }
-      if (scenario === 'records-retry' && reads === 1) {
-        throw Object.assign(new Error('The local read timed out.'), { title: 'Timed out' });
+      if (scenario === 'records-retry' && calls === 1) throw new Error('Agent timed out');
+      if (scenario === 'records-clock') {
+        clockReads++;
+        clock = base + clockReads * 61000;
+        if (field === 'entries' && clockReads === 3) {
+          const target = original.find(row => row.id === '12');
+          if (target) target.reason = 'Updated fixture reason';
+        }
+        if (clockReads === 4) {
+          const index = original.findIndex(row => row[key] === (field === 'entries' ? '12' : '77'));
+          if (index >= 0) original.splice(index, 1);
+        }
       }
-      const start = before === undefined ? 0 : rows.findIndex(r => r[key] === before) + 1;
-      if (before !== undefined && !start) throw new Error('Unexpected cursor');
-      if (scenario === 'records-reboot' && before) reboot = true;
-      if (scenario === 'records-clock' && before) {
-        clock += 61000;
-        olderReads++;
-        if (field === 'entries' && olderReads === 2) entries[4].reason = 'Updated fixture reason';
-        if (field === 'entries' && olderReads === 3) entries.pop();
+      let start = 0;
+      if (before !== undefined) {
+        const index = original.findIndex(r => r[key] === before);
+        if (index < 0) throw new Error('Invalid desktop request');
+        start = index + 1;
+        if (scenario === 'records-reboot') reboot = true;
       }
-      const size = scenario === 'records-bounds' || scenario === 'records-overflow' ? 1 : 3;
-      const page = scenario === 'records-empty' ? [] : rows.slice(start, start + size);
-      const next = page.length && start + page.length < rows.length ? page.at(-1)[key] : null;
-      return {
+      const single = ['records-bounds', 'records-overflow'].includes(scenario);
+      const size = single ? 1 : 3;
+      const rows = original.slice(start, start + size);
+      let next = start + rows.length < original.length ? rows.at(-1)[key] : null;
+      if (scenario === 'records-cursor' && !before) next = '1';
+      if (scenario === 'records-last' && rows.at(-1)?.[key] === '1') next = '1';
+      const body = {
         boot_id: scenario === 'records-stale' ? otherBoot : boot_id,
-        [field]: page, next_before: scenario === 'records-cursor' ? rows[0][key] : next,
-        truncated: scenario === 'records-partial'
+        next_before: next, [field]: rows
       };
+      if (scenario === 'records-extra') body.total = rows.length;
+      return body;
     };
   }
-  window.Desktop = Object.freeze({ ...window.Desktop,
-    actions: provider('actions', 'seq', actions), allowlist: provider('entries', 'id', entries)
-  });
-})();
+  const reads = {
+    'actions.list': provider('actions', 'seq', actionRows),
+    'allowlist.list': provider('entries', 'id', entryRows)
+  };
+  const bridge = window.webkit.messageHandlers.agent;
+  const post = bridge.postMessage;
+  bridge.postMessage = message => {
+    const request = JSON.parse(message);
+    if (!Object.hasOwn(reads, request.op)) return post.call(bridge, message);
+    return reads[request.op](request.args).then(
+      body => window.agentReply({ id: request.id, ok: true, data: [JSON.parse(JSON.stringify(body))], error: null }),
+      error => window.agentReply({ id: request.id, ok: false, data: [], error: error.message }));
+  };
+});

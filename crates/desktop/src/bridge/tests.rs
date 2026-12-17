@@ -222,7 +222,16 @@ fn records_take_only_an_optional_canonical_store_key() {
                 [name, "list", "--before", key, "--json"]
             );
         }
-        for bad in ["", "0", "01", "-1", "+1", "1 ", "--json", "9223372036854775808"] {
+        for bad in [
+            "",
+            "0",
+            "01",
+            "-1",
+            "+1",
+            "1 ",
+            "--json",
+            "9223372036854775808",
+        ] {
             assert_eq!(argv(json!({"before":bad})), Err(INVALID));
         }
         for bad in [json!({"before":1}), json!({"limit":1}), json!({"argv":[]})] {
@@ -278,7 +287,9 @@ fn action_history_is_metadata_only_and_alerts_can_refer_to_an_earlier_boot() {
     wrong["actions"][0].as_object_mut().unwrap().remove("actor");
     wrong["actions"][0]["actor_kind"] = json!("operator");
     assert_eq!(one(&op, &wrong), Err(PROTOCOL));
-    let duplicate = page.to_string().replacen("\"actor\":", "\"actor\":\"agent\",\"actor\":", 1);
+    let duplicate = page
+        .to_string()
+        .replacen("\"actor\":", "\"actor\":\"agent\",\"actor\":", 1);
     assert_eq!(decode(&op, duplicate.as_bytes()), Err(PROTOCOL));
 }
 
@@ -314,11 +325,26 @@ fn allowlist_preserves_redaction_optional_user_fields_and_bounded_text() {
 #[test]
 fn records_require_one_complete_bounded_descending_page() {
     for (op, mut page, field, key, cap) in [
-        (Operation::Actions { before: None }, actions_page(), "actions", "seq", 32),
-        (Operation::Allowlist { before: None }, entries_page(), "entries", "id", 8),
+        (
+            Operation::Actions { before: None },
+            actions_page(),
+            "actions",
+            "seq",
+            32,
+        ),
+        (
+            Operation::Allowlist { before: None },
+            entries_page(),
+            "entries",
+            "id",
+            8,
+        ),
     ] {
         assert_eq!(decode(&op, b""), Err(PROTOCOL));
-        assert_eq!(decode(&op, format!("{page}\n{page}").as_bytes()), Err(PROTOCOL));
+        assert_eq!(
+            decode(&op, format!("{page}\n{page}").as_bytes()),
+            Err(PROTOCOL)
+        );
         let row = page[field][0].clone();
         page[field] = json!([]);
         assert_eq!(one(&op, &page), Err(PROTOCOL));
