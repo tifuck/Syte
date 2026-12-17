@@ -68,6 +68,7 @@ window.Desktop = (() => {
   const show = viewRead(Agent.show);
   const processes = viewRead(Agent.processes);
   const readRules = viewRead(Agent.rules);
+  const observations = viewRead(() => Agent.observations());
 
   async function rules(args) {
     if (snapshot?.configError?.title === 'Stale snapshot') throw snapshot.configError;
@@ -493,5 +494,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations });
 })();

@@ -490,6 +490,83 @@ fn records_require_one_complete_bounded_descending_page() {
 }
 
 #[test]
+fn observations_allow_only_the_fixed_sample_read() {
+    let args = |args: Value| {
+        serde_json::from_value::<Operation>(json!({"op":"observations","args":args}))
+            .map_err(|_| INVALID)
+            .and_then(|request| request.argv())
+    };
+    assert_eq!(args(json!({})).unwrap(), ["observations", "--json"]);
+    for bad in [json!({"pid":1}), json!({"limit":10}), json!({"json":true})] {
+        assert_eq!(args(bad), Err(INVALID));
+    }
+}
+
+#[test]
+fn observation_samples_keep_both_gap_groups_and_connection_fields() {
+    let op = Operation::Observations {};
+    let gaps = json!({"missing":0,"denied":1,"failed":0,"malformed":0,"stale":0,"limited":0,
+        "other_namespace":0,"unmatched":0});
+    let doc = json!({
+        "boot_id":BOOT,"observed_ns":"9007199254740993","age_ns":"18446744073709551615",
+        "stale":false,"incomplete":true,"eligible":512,"offered":1,
+        "processes":[{"key":{"pid":42,"start_ns":"9007199254740993"},"state":"S",
+            "cpu_ticks":"381","rss_bytes":"4096000","service":null,"executable":{
+            "id":"2049:18446744073709551616","path":{"hex":"2fff","truncated":true},
+            "size_bytes":"18446744073709551615","mode":33261,"mtime_secs":"-9223372036854775808"}}],
+        "sockets":[{"owner":{"pid":42,"start_ns":"9007199254740993"},"inode":"41",
+            "connection":{"protocol":"tcp","local":"192.0.2.1:8080","remote":"[2001:db8::1]:443"},
+            "listening":false}],
+        "gaps":gaps,"socket_gaps":{"missing":0,"denied":0,"failed":0,"malformed":0,
+            "stale":0,"limited":0,"other_namespace":3,"unmatched":0}
+    });
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+    assert_eq!(decode(&op, b""), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{doc}\n{doc}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    let mut truncated = doc.clone();
+    truncated["processes"] = json!({"items":doc["processes"],"truncated":true});
+    assert_eq!(one(&op, &truncated), Err(PROTOCOL));
+    let mut missing_counter = doc.clone();
+    missing_counter["socket_gaps"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unmatched");
+    assert_eq!(one(&op, &missing_counter), Err(PROTOCOL));
+    let mut over = doc.clone();
+    over["offered"] = json!(513);
+    assert_eq!(one(&op, &over), Err(PROTOCOL));
+    for (path, bad) in [
+        ("/age_ns", json!(1)),
+        ("/stale", json!("no")),
+        ("/processes/0/executable/mode", json!(-1)),
+        ("/sockets/0/connection/local", json!("192.0.2.1")),
+        ("/sockets/0/connection/protocol", json!("TCP")),
+        ("/gaps", json!(0)),
+        ("/gaps/denied", json!(-1)),
+    ] {
+        let mut invalid = doc.clone();
+        let ptr = invalid.pointer_mut(path).unwrap();
+        *ptr = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+    let mut extra = doc.clone();
+    extra["extra"] = json!(true);
+    assert_eq!(one(&op, &extra), Err(PROTOCOL));
+    let mut null_exec = doc.clone();
+    null_exec["processes"][0]["executable"] = Value::Null;
+    assert!(one(&op, &null_exec).is_ok());
+    let mut no_remote = doc.clone();
+    no_remote["sockets"][0]["connection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("remote");
+    assert!(one(&op, &no_remote).is_ok());
+}
+
+#[test]
 fn dropping_reader_reaps_a_blocked_child() {
     use rustix::process::{Pid, WaitOptions, waitpid};
 
