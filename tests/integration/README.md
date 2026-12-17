@@ -7,7 +7,122 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch and centos9, fails on ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+
+## portable-cli.sh
+
+P5.3.5: **real install and removal in a fresh disposable VM only**. This is
+not a staged-root test. Use `scripts/vm-test.sh` without `--keep`; the
+explicit opt-in, root, VM detection, systemd PID 1, runner NoCloud instance
+ID (`run.XXXXXX`) and clean product paths are all required. Never run it
+on the builder, a persistent VM or a machine with existing product data.
+
+Start with a trusted, inspected [portable CLI build](../../packaging/README.md#build-offline).
+Use `ARCHIVE` (absolute `.tar.gz` path), the builder's separately authenticated
+`ARCHIVE_SHA` and `MANIFEST_SHA`, and `SHA` from the same revision's
+production sensor record. These unsigned artifacts are for private tests.
+Build **only the assertion helper** `live-alert-json` as in [live-alert.sh](#live-alertsh)
+below through the `rustc` command, with `B` the CLI target's
+`x86_64-unknown-linux-gnu/release` directory. Set `JSON_HELPER` to its
+absolute path. Keep the helper outside the bundle. It must run on the guest's
+glibc too. Use the same trusted source revision for all files.
+
+Supply a private `VM_TEST_CACHE`, `ENTRY` (e.g. `ubuntu2404`, `ubuntu2204`,
+`arch` or `centos9`) and the corresponding verified image checksum
+`IMAGE_PIN` in the runner table's algorithm. See [image notes](../../docs/research/2026-12-16-installer-vm-images.md).
+Use only with permission for the runner, including any image downloads.
+The guest needs the installer prerequisites, journal access, `ldd`, `tar`,
+`gzip`, executable `/tmp` for the helper, and the live-alert fixture
+prerequisites below. No guest package installation or desktop session.
+From the repository root, one entry per run:
+
+```sh
+(
+set -eu
+: "${ARCHIVE:?}" "${ARCHIVE_SHA:?}" "${MANIFEST_SHA:?}" "${SHA:?}" "${JSON_HELPER:?}"
+: "${VM_TEST_CACHE:?}" "${ENTRY:?}" "${IMAGE_PIN:?}"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cp "$ARCHIVE" "$stage/bundle.tar.gz"
+cp "$JSON_HELPER" "$stage/live-alert-json"
+cp tests/integration/portable-cli.sh tests/integration/exec-sensor-lib.sh \
+    tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest "$stage/"
+(
+    cd "$stage"
+    printf '%s  bundle.tar.gz\n' "$ARCHIVE_SHA" | sha256sum --strict -c -
+    sha256sum portable-cli.sh exec-sensor-lib.sh live-alert-json LNX-EXEC-0004.sh \
+        pack.manifest bundle.tar.gz >stage.sha256
+    cat stage.sha256
+)
+stage_sha=$(sha256sum <"$stage/stage.sha256" | cut -d' ' -f1)
+driver_sha=$(sha256sum <"$stage/portable-cli.sh" | cut -d' ' -f1)
+sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE_PIN" \
+    --boot-timeout 240 --timeout 400 "$ENTRY" "$stage"/*.sh "$stage/live-alert-json" \
+    "$stage/pack.manifest" "$stage/bundle.tar.gz" -- timeout -k 15 360 sh -ec '
+        driver=$(mktemp /tmp/portable-driver.XXXXXXXX)
+        trap "rm -f $driver" EXIT
+        cp portable-cli.sh "$driver"
+        printf "%s  %s\n" "$1" "$driver" | sha256sum --strict -c -
+        shift
+        sh "$driver" --in-disposable-vm "$@"
+    ' sh "$driver_sha" "$stage_sha" "$ARCHIVE_SHA" "$MANIFEST_SHA" "$SHA"
+)
+```
+
+The guest checks the driver before execution, then the six private copies,
+archive before extraction, release manifest, payload and reference pack.
+Each start must show the installed bytes, enabled system unit, current
+invocation's embedded object and default v3 pack digests, three process
+hooks without observed loss, one rule and a healthy store. Both installed
+binaries' loader reports are checked for GUI libraries and missing
+dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
+as uid/gid 65534. No client stays connected during it. Two status snapshots
+bracket the scenario; the only additional connection must be the second
+status. `alerts list` and `show` must match the observed Bash process,
+rule and cited event. Restart and reinstall of the **identical** bundle
+must preserve this evidence. Full removal must leave the original config,
+group and nonempty database but no managed payload, unit, boot link or socket.
+
+Save hashes, guest checks, loader and journal output, PASS lines, exit code
+and runner summary. A timeout or missing prerequisite is not a pass. On
+failure do not attempt another install or forced cleanup; discard the
+overlay and confirm runner teardown. This does not test reboot, a changed
+agent, desktop login or failure rollback.
+
+### Portable CLI results (2026-12-17)
+
+One x86_64 CLI bundle from commit 10c8230, built twice in fresh targets with
+identical digests: archive
+`4338bdd267ff9d4c263ee9f10688f2ed2044df103e62d3639aff8d21992994d6`, manifest
+`0674eb0ac7fe4705c33a51017b202d42f364f2e99ee9e040b0320dea28f006af`,
+embedded object
+`d2a741891fa4fc001a424ff27579ef241e542a4a6214e90691a7250456b412fc` (same
+commit, `ebpf-build.sh exec-sensor`, 90 CO-RE check lines). Both binaries:
+highest strong GLIBC 2.34, weak references up to 2.30. The recipe above ran
+once per entry, one VM at a time, with `--accel kvm`. Images were verified
+against the vendor signature (Ubuntu, Arch) or the repository pin (CentOS),
+plus `--pin`.
+
+- `ubuntu2404` (6.8.0-155-generic, systemd 255): exit 0, all six PASS lines
+  (install, alert A, stored, restart, reinstall, removal), 25 s.
+- `arch` (7.3.8-arch1-1, systemd 262): exit 0, all six PASS lines, 66 s.
+- `centos9` (5.14.0-775.el9, systemd 252): exit 0, all six PASS lines, 41 s.
+- `ubuntu2204` (5.15.0-208-generic, systemd 249): exit 1. The installer
+  refused the start: `agent version, rule pack, process hooks or store not
+  healthy`, `retained store recorded; retry with the same agent`. The
+  journal shows `sched_process_exec verifier: ... Permission denied`.
+  A separate guest loaded the same object with aya 0.16 and a full verbose
+  verifier log. `sched_process_exec` fails at `call bpf_ringbuf_output` with
+  `R3 min value is negative, either use unsigned or 'var &= const'`: the
+  5.15 verifier loses the bounds of the record length. `sched_process_fork`
+  and `sched_process_exit` loaded. The sensor needs a fix before Ubuntu
+  22.04 with its GA kernel is supported.
+
+Every runner summary reported teardown; no run directory or QEMU process
+remained. In separate guests, the desktop bundle's `antimalware-session`
+(weak `GLIBC_2.39` references) made the loader print
+``weak version `GLIBC_2.39' not found`` in `ldd` and at every start on
+Ubuntu 22.04 (glibc 2.35) and CentOS Stream 9 (glibc 2.34).
 
 ## live-alert.sh
 

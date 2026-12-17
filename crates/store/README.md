@@ -22,6 +22,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/migrate.rs`: the migration list and runner.
 - `src/alerts.rs`: the alert API.
 - `src/allowlists.rs`: the allowlist API.
+- `src/audit.rs`: bounded read-only action history (P10.1.6).
 - `src/incidents.rs`: the incident API.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
@@ -130,6 +131,15 @@ grows with the database size (retention keeps that bounded, P5.3.3).
 - `acknowledge_alert` is idempotent: the first call sets who and when and
   writes one `alert.acknowledge` record to `action_audit`; later calls
   change nothing.
+- `acknowledge_alert_if(key, expected, by, at)` checks the exact alert key,
+  its own `ChangeSeq` (not the global counter) and its unacknowledged state
+  in the same immediate transaction as the write. Only
+  `ConditionalAck::Acknowledged` takes a position, writes the audit record
+  and warrants publication.
+  A changed or already acknowledged alert returns `ConditionalAck::Stale`;
+  a missing key returns `Error::NotFound`. Neither writes anything. The
+  caller must check the running agent's boot separately, not against the
+  alert's boot.
 - `list_alert_change_page(&AlertChangeQuery)` (P5.1.7) is
   `list_alert_changes` with an acknowledgement filter, applied in SQL
   before the page limit (`Some(false)` includes reopened alerts). Each
@@ -151,6 +161,22 @@ grows with the database size (retention keeps that bounded, P5.3.3).
   `truncated` when older ones exist. Other actions on the alert are
   left out until their tasks add them.
 
+## Action history
+
+`list_action_audit(before, limit)` returns up to `ACTION_AUDIT_PAGE_MAX`
+(64) `ActionAuditRecord`s, newest first by audit `seq`, not time. Start
+with `None`, then use the last record's `seq` as the exclusive `before`.
+Stop on an empty page. New writes do not shift older pages. Zero limit
+returns no rows. This cursor is independent of `ChangeSeq`.
+
+Each record has a time, actor kind, outcome, dry-run flag and `AuditedAction`:
+an alert key for an acknowledgement or reopen, or an entry id and scope for
+an allowlist addition, removal or expiry. The reader also recognizes common
+`ActionKind` names and an optional triggering alert; the response writer is
+pending P4.1.3. No actor names, rule ids, paths, reasons, raw targets or
+extra details are returned. Malformed projected metadata fails the page.
+The agent owns the store; desktop and CLI clients do not open the database.
+
 ## Allowlists
 
 Design: docs/architecture/ALLOWLISTS.md (section 8).
@@ -165,6 +191,10 @@ Design: docs/architecture/ALLOWLISTS.md (section 8).
   is the engine's `allowlist::Entry::parse`, which the agent runs first.
 - `list_allowlist_entries()`: every entry by id, expired ones too, at
   most 4096.
+- `list_allowlist_page(before, limit)`: newest id first, strictly below
+  `before` (`None` to start). At most `ALLOWLIST_PAGE_MAX` (64) rows,
+  including entries pending expiry. Bounds variable-width fields in SQL
+  and checks stored fields before returning the page.
 - `remove_allowlist_entry(id, by, at)`: `false` and nothing written
   for an unknown id.
 - `expire_allowlist_entries(now)`: removes entries with `expires <=

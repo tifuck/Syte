@@ -1,7 +1,9 @@
 # crates/ctl
 
-Local CLI for the Linux audit agent. `status`, `processes`, `events tail` and
-`alerts list`, `show` and `tail` are read-only requests over a
+Local CLI for the Linux audit agent. `status`, `processes`,
+`observations`, `rules list`, `config show`, `events tail`,
+`actions list`, `allowlist list` and `alerts list`, `show` and `tail` are
+read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
 The configured admin group has read access. `alerts ack` changes stored
 state and requires root on the production agent. `config check` reads a
@@ -13,6 +15,11 @@ command.
 ```text
 antimalware-ctl [--socket <path>] status [--json]
 antimalware-ctl [--socket <path>] processes [--json]
+antimalware-ctl [--socket <path>] observations [--json]
+antimalware-ctl [--socket <path>] rules list [--offset <n>] [--json]
+antimalware-ctl [--socket <path>] config show [--json]
+antimalware-ctl [--socket <path>] allowlist list [--before <id>] [--json]
+antimalware-ctl [--socket <path>] actions list [--before <seq>] [--json]
 antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
@@ -78,6 +85,102 @@ counters. The command does not return arguments, environment or login data.
 - Name and tty are limited to 32 bytes each; exe to 192. These use common
   `Text`: a string, `{"str":"prefix","truncated":true}`, or for non-UTF-8
   `{"hex":"ff"}` with optional `"truncated":true`. Treat as untrusted text.
+
+## Process observations
+
+`observations` (request `observations`, read role like `processes`) prints
+one sample of a window of the live process list from the agent's
+on-demand sampler: state, CPU ticks, RSS, a service label, executable
+metadata (file id, link text, size, mode, modification time; the file
+is never opened) and the TCP and UDP sockets each sampled process holds.
+No arguments, environment, file contents or traffic are read.
+
+- The agent starts at most one sample per 5 s, shared by every client and
+  only when asked; requests in between get the cached sample. A sample
+  that is cancelled or misses its 2 s deadline is discarded: the cached
+  one comes back with `stale: true` (also once it is older than 10 s).
+  Without any sample the agent answers `unavailable` (exit 1), never an
+  empty sample. It samples only in the initial pid and time namespaces.
+- `offered` keys (at most 128) out of `eligible` keys in the live list
+  (at most 512); larger lists rotate across samples. Match `key` and
+  `owner` to `processes` by both fields within `boot_id`.
+- `gaps` counts process and executable-metadata reads that did not count,
+  `socket_gaps` descriptor and network table reads. Both count causes,
+  not processes, and stay separate. `incomplete` is true whenever
+  anything was not covered: fewer offered than eligible, an incomplete or
+  cut process list, or any gap. Unknown values are `null`, never zero. A
+  clean sample is not atomic and never proof of inactivity.
+- `observed_ns` is the sample start on BOOTTIME, as in `processes`;
+  `age_ns` its age when answered. `u64` and `i64` values are decimal
+  strings; `mode` (with the file type bits) and the counts are numbers.
+  `path` is `Text` of at most 512 bytes, `service` at most 255. Paths,
+  labels and addresses are untrusted and private.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","observed_ns":"9000000000",
+ "age_ns":"1200000000","stale":false,"incomplete":true,"eligible":2,"offered":2,
+ "processes":[{"key":{"pid":42,"start_ns":"10000000"},"state":"S","cpu_ticks":"381",
+   "rss_bytes":"4096000","service":"example.service","executable":{"id":"2049:1234",
+   "path":"/opt/example/worker","size_bytes":"17","mode":33261,"mtime_secs":"1768000000"}}],
+ "sockets":[{"owner":{"pid":42,"start_ns":"10000000"},"inode":"41",
+   "connection":{"protocol":"tcp","local":"192.0.2.1:8080"},"listening":true}],
+ "gaps":{"missing":1,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
+   "other_namespace":0,"unmatched":0},
+ "socket_gaps":{"missing":0,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
+   "other_namespace":0,"unmatched":3}}
+```
+
+The text form prints the counts, both gap groups in full, one line per
+process and per socket, and `?` for unknown values. `ctl` refuses a
+sample with cut lists or a missing count (exit 5).
+
+## Rules and running settings
+
+`rules list` (`rules.list`, read role) prints one page of up to 64 rules
+of the running generation in load order, with policy and effective
+modes; `--offset` starts at an index and `next_offset` (`null` on the
+last page) names the next one. Compare `boot_id` and `generation`
+before joining pages: a reload can change the rules between them.
+`config show` (`config.show`) prints public running settings only:
+configured and effective mode, enforcement support, log level, queue and
+buffer limits and capabilities; no paths, group names or secrets, and
+not the file on disk. `--json` writes each typed response body.
+
+## Stored allowlist and action history
+
+`allowlist list` and `actions list` each fetch one page. Start without
+`--before`. Pass `next_before` unchanged to `--before` on the same command
+for strictly older rows; stop at `null`. Order is descending by entry id or
+by audit sequence, not by time. New writes do not shift later pages. Rows
+can disappear between reads. A store failure is not an empty page.
+
+`--json` writes one typed response body. Identifiers, cursors and wall
+clock times (Unix nanoseconds) are decimal strings, except boot UUIDs.
+`boot_id` names the serving agent; an alert can be from an earlier boot.
+
+`allowlist list` shows up to 8 stored entries, not the engine's effective
+set. Entries can be awaiting expiry removal or rejected by the engine.
+`value`, `rule` and `reason` use `Text` as above; absent rule or expiry is
+`null`. Read-only peers get the operator uid when stored, not the name,
+and a redacted note. Full access includes the stored `User` and note.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","next_before":null,
+ "entries":[{"id":"7","scope":"path","value":"/opt/example/worker","rule":null,
+             "expires":null,"added":"200","added_by":{"id":"0"},"reason":"[redacted]"}]}
+```
+
+`actions list` shows up to 32 records, including acknowledgements, reopens
+and allowlist changes. `actor` is a kind (`agent`, `operator`, `rule`), not
+an identity. No notes, operator details, paths or raw targets. `alert` is
+an event key (`boot_id`, `event_id`) or `null`; `allowlist` is the entry id
+and scope or `null`. This history does not imply response is enabled.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","next_before":null,
+ "actions":[{"seq":"19","at":"200","action":"allowlist.add","actor":"operator",
+             "outcome":"ok","dry_run":false,"alert":null,"allowlist":{"id":"7","scope":"path"}}]}
+```
 
 ## Inspect alerts
 
@@ -230,7 +333,8 @@ reports a gap with both agent boot ids and an unknown count on stderr.
 - `alerts ack` (root only: the request needs the change role; the
   admin group gets `permission_denied`, exit 1) acknowledges one alert
   as the connection's user, whom the agent takes from the peer
-  credentials; the request carries only the alert id. It prints
+  credentials; the request carries only the alert id (the key-only
+  form, never the desktop's conditional one). It prints
   `<id> acknowledged by <user> at <time>`; acknowledging again succeeds
   and shows the first acknowledgement. The answer must be that alert,
   acknowledged, and nothing else (no cited events), else exit 5.
@@ -298,7 +402,9 @@ state and history first. stdout is empty, also with `--json`; stderr
 has the reason and that advice. Definite refusals keep their codes: an
 unknown alert, a denied or invalid request exit 1, a connection error
 without an id (`busy` when the agent is at its client limit) exits 10;
-the agent served no request then. Read commands keep 1 for
+the agent served no request then. `stale` (only a conditional
+acknowledgement, which `ctl` does not send) is a definite refusal too:
+exit 1. Read commands keep 1 for
 `unavailable` and 10 for `busy`.
 
 ## Desktop notifications

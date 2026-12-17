@@ -78,7 +78,23 @@ usable. No background polling, command execution or mutations in screens.
   `config.reloads` value. Compare generation strings without converting to
   numbers, including across pages if the status counter is absent. The sidebar
   shows effective and configured modes only with a matching status counter.
-  Buttons explain modes; rule order and page size affect this window only.
+  A stale rule or configuration publication clears the cached configuration
+  and both routes until refresh; stale is not replaced by unrelated read
+  failures, and a deferred refresh keeps it. Buttons explain modes; rule order
+  and page size affect this window only.
+- Call `Desktop.markStale()` only when a reply you actually read has a
+  different `boot_id` from `ctx.status` (the agent restarted between reads).
+  It records **Stale snapshot** as the last read error: the notice asks for a
+  refresh, the connection label shows it and connected indicators go off. It
+  does not refresh or retry. A requested selection that is incomplete or names
+  another boot is not a snapshot mismatch: reject it in the screen without
+  substituting a row, and leave the shell state alone. The next completed
+  refresh clears the mark, as it clears any last read error. A refresh deferred
+  while a screen control is in use keeps it. A later failed read replaces it.
+  A lost connection or an alerts failure in the current snapshot takes
+  precedence in the connection label. The mark does not promise that a refresh
+  will succeed or that the boot has settled.
+
 - `Desktop.text(value)` formats wire Text (including hex/truncation),
   `items(list)` reads wire arrays or `{items,truncated}` (surface truncation),
   `uptime(ns)` formats decimal ns. `el(tag, className, content)` sets textContent,

@@ -18,6 +18,9 @@ use crate::{Error, Result, Store};
 /// Most entries the store holds.
 pub const ALLOWLIST_ENTRIES_MAX: usize = 4096;
 
+/// Most rows returned by [`Store::list_allowlist_page`].
+pub const ALLOWLIST_PAGE_MAX: usize = 64;
+
 /// Longest value, in bytes: a lineage of 4 paths of 4096 bytes and 3
 /// separators.
 pub const ALLOWLIST_VALUE_MAX_BYTES: usize = 16_387;
@@ -93,6 +96,16 @@ pub struct StoredAllowlistEntry {
 
 const LIST: &str = "SELECT id, scope, value, rule_id, expires_ns, added_ns, added_by, reason \
      FROM allowlists ORDER BY id LIMIT ?1";
+
+// Bound even damaged columns before copying them. An oversized rule must
+// fail the page, not turn into NULL (an unrestricted entry). A serialized
+// User fits in 2 KiB even with six-byte JSON escapes for every name byte.
+const PAGE: &str = "SELECT id, CASE WHEN octet_length(scope) <= 7 THEN scope END, \
+     CASE WHEN octet_length(value) <= 16387 THEN value END, \
+     CASE WHEN octet_length(rule_id) > 256 THEN x'' ELSE rule_id END, \
+     expires_ns, added_ns, CASE WHEN octet_length(added_by) <= 2048 THEN added_by END, \
+     CASE WHEN octet_length(reason) <= 512 THEN reason END \
+     FROM allowlists WHERE id <= ?1 ORDER BY id DESC LIMIT ?2";
 
 const GET: &str = "SELECT id, scope, value, rule_id, expires_ns, added_ns, added_by, reason \
      FROM allowlists WHERE id = ?1";
@@ -290,6 +303,37 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(LIST)?;
         let rows = stmt.query_map([limit], EntryRow::read)?;
         rows.map(|row| row?.decode()).collect()
+    }
+
+    /// Newest stored entries first, strictly before `before` (or from the
+    /// newest for `None`), up to `limit` capped at [`ALLOWLIST_PAGE_MAX`].
+    /// Like [`Self::list_allowlist_entries`], includes rows awaiting expiry.
+    pub fn list_allowlist_page(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredAllowlistEntry>> {
+        let last = before.unwrap_or(u64::MAX).saturating_sub(1);
+        let last = i64::try_from(last).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit.min(ALLOWLIST_PAGE_MAX)).map_err(|_| Error::Encode)?;
+        let mut stmt = self.conn.prepare_cached(PAGE)?;
+        let rows = stmt.query_map([last, limit], EntryRow::read)?;
+        rows.map(|row| {
+            let entry = row?.decode()?;
+            if entry.id.get() == 0 {
+                return Err(Error::Malformed("allowlists.id"));
+            }
+            let fields = NewAllowlistEntry {
+                scope: &entry.scope,
+                value: &entry.value,
+                rule: entry.rule.as_deref(),
+                expires: entry.expires,
+                reason: &entry.reason,
+            };
+            check(&fields, entry.added).map_err(|_| Error::Malformed("allowlists"))?;
+            Ok(entry)
+        })
+        .collect()
     }
 
     /// Removes an entry, by `by` at `at`, and writes an `allowlist.remove`
