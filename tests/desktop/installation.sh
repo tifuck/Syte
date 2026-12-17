@@ -471,7 +471,11 @@ for screen in overview alerts processes network files quarantine allowlist respo
 	wait=3
 	[ "$screen" != alerts ] || wait=7
 	palette "$screen" "$wait"
-	shoot "$(printf 'x11-%02d-%s' "$n" "$screen")" "$screen screen, maximized, live agent data"
+	shot=$(printf 'x11-%02d-%s' "$n" "$screen")
+	shoot "$shot" "$screen screen, maximized, live agent data"
+	# A dialog that takes focus would leave the previous screen in place.
+	if [ -n "${previous:-}" ] && same_frame "$previous" "$shot" >&2; then die 1 "$shot shows the previous screen"; fi
+	previous=$shot
 done
 kp ctrl+k
 sleep 1.2

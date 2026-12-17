@@ -476,7 +476,8 @@ not systemd, SELinux or a running agent.
 service too (noninteractive default: keep it). Keeping the service removes
 only the matching socket ACL and desktop files, then reloads systemd without
 restarting the agent. `--all` removes the whole portable install, retaining
-configuration, group and state. Both withdraw only installer-added membership;
+configuration (`agent.toml` and the `rules.d` directory, which a successful
+install creates `0755` for `ctl rules set` when it is absent), group and state. Both withdraw only installer-added membership;
 pre-existing membership survives. Existing connections retain their roles
 until they close. A missing or modified managed file requires investigation,
 not a forced overwrite.

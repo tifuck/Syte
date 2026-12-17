@@ -61,7 +61,7 @@ document.addEventListener('DOMContentLoaded', () => {
       title: focus ? (index === 64 ? 'Earlier rule' : 'Same title') :
         long && !index ? { str: '<tag> 東京\n' + 'segment'.repeat(22), truncated: true } :
         `${['Review local activity', 'Process observation', 'File change', 'Earlier policy'][index % 4]} ${index + 1}`,
-      description: long ? { str: 'Bounded preview '.repeat(20), truncated: true } : 'Synthetic rule for the isolated desktop fixture.',
+      description: long ? { str: 'Bounded preview '.repeat(20), truncated: true } : 'Synthetic rule for the isolated desktop fixture.\n',
       source: index < 64 ? 'packaged' : 'local', techniques: index % 2 ? [] : ['T1059.004'], status,
       base_severity: severity, severity: index || off ? severity : 'high',
       overrides: index || off ? null : { mode: 'protect', severity: 'high', min_confidence: null, response_replaced: false },

@@ -156,7 +156,9 @@ symbol with `readelf`), `xdotool`/`x11-utils` (read-only window checks),
 `libnotify-bin` (`notify-send`), the AppIndicator and Ubuntu Dock shell
 extensions and `dbus-bin` (`dbus-monitor`, `dbus-run-session`). GDM
 auto-logs `tester` in; first-login tour, initial setup and update notifier
-are hidden; the screen never blanks.
+are hidden through same-named user autostart overrides, the release-upgrade
+prompt is set to `never` (an upgrade dialog once took the keyboard focus
+from the window); the screen never blanks.
 
 The harness changes nothing in AppArmor. It checks the stock state
 (`kernel.apparmor_restrict_unprivileged_userns=1`, `/usr/bin/bwrap`
@@ -202,10 +204,11 @@ In this order; each guest step prints `PASS` lines into its log.
    Numeric socket ACL; `status`, `alerts list`, `processes` as `tester`
    with no supplementary groups or capabilities; `nobody` refused; the
    desktop binary refuses root.
-3. `rules set LNX-EXEC-0004 --severity high` (the login helper notifies
-   only high and critical alerts), then the benign `LNX-EXEC-0004`
-   scenario as `nobody` while `tester` is logged out: one stored high,
-   open alert. See the limits for `rules.d`.
+3. `/etc/antimalware/rules.d` exists (`root:root`, `0755`, created by the
+   installer), `rules set LNX-EXEC-0004 --severity high` (the login
+   helper notifies only high and critical alerts), then the benign
+   `LNX-EXEC-0004` scenario as `nobody` while `tester` is logged out:
+   one stored high, open alert.
 4. First login (GNOME on Xorg, logind `Type=x11`): exactly one
    `antimalware-session` (from XDG autostart, an
    `app-gnome-antimalware\x2dsession-<pid>.scope`), in the x11 session; a
@@ -225,7 +228,8 @@ In this order; each guest step prints `PASS` lines into its log.
    WebKitGTK 4.1 mapped, a `WebKitWebProcess` under the bwrap profile,
    `WM_CLASS` `antimalware`, `_GTK_THEME_VARIANT` `dark`. Captures as
    launched, restored and maximized, then all ten screens through the
-   app's own command search (Ctrl K, type the title, Return), the command
+   app's own command search (Ctrl K, type the title, Return; each capture
+   must differ from the one before), the command
    search itself and the screen after Escape (compared with the screen
    before: under 1% of pixels changed).
 7. Alt+F4: the client exits by itself; agent PID and invocation and the
@@ -248,7 +252,8 @@ In this order; each guest step prints `PASS` lines into its log.
 10. `remove.sh --desktop`: desktop files, enrollment and
     `/etc/apparmor.d/bwrap-userns-restrict` gone, both bwrap profiles
     unloaded, sysctl still `1`, receipt mode `cli`; agent active with the
-    same PID; alerts and the allowlist entry retained. The GNOME search no
+    same PID; alerts, the allowlist entry, `agent.toml` and `rules.d`
+    retained. The GNOME search no
     longer lists the launcher.
 
 Screenshots (`screens/`, one line each in `index.tsv`: file, session,
@@ -277,10 +282,6 @@ exactly that.
 
 ## Limits
 
-- `ctl rules set` fails on a fresh portable install: `/etc/antimalware/rules.d`
-  does not exist and the installer does not create it. The harness creates
-  it (`root`, `0755`) as the agent's error message tells the operator, and
-  records the refused first attempt (`cli/rules-set-before-dir.txt`).
 - GNOME on Wayland did not activate the launcher tile on a `virtio-tablet`
   click; the Wayland launch uses Return on the same search result.
 - GNOME maximizes the window at launch on this 1280x800 display; Ubuntu's

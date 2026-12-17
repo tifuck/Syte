@@ -160,17 +160,24 @@ op_provision() {
 		fail 'unexpected package origin'
 	# First login: GNOME on Xorg. relogin switches to native Wayland.
 	gdm_session x11
-	# No update notifier, initial-setup or tour on first login of the
-	# ephemeral account.
+	# No update notifier, release-upgrade prompt, initial-setup or tour on
+	# login of the ephemeral account: an OS dialog would take the keyboard
+	# focus from the window under test. A user autostart entry with the same
+	# name and Hidden=true overrides the system one.
+	if [ -f /etc/update-manager/release-upgrades ]; then
+		sed -i 's/^Prompt=.*/Prompt=never/' /etc/update-manager/release-upgrades
+		grep -qx 'Prompt=never' /etc/update-manager/release-upgrades || fail 'release-upgrade prompt still on'
+	fi
+	install -d -m 0700 -o tester -g tester "$tester_home/.config" "$tester_home/.config/autostart"
 	for f in gnome-initial-setup-first-login gnome-tour update-notifier; do
-		cat >"/etc/xdg/autostart/zz-acceptance-$f.desktop" <<EOF
+		cat >"$tester_home/.config/autostart/$f.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Acceptance disabled $f
 Hidden=true
 EOF
+		chown tester:tester "$tester_home/.config/autostart/$f.desktop"
 	done
-	install -d -m 0700 -o tester -g tester "$tester_home/.config"
 	: >"$tester_home/.config/gnome-initial-setup-done"
 	chown tester:tester "$tester_home/.config/gnome-initial-setup-done"
 	# Keep the ephemeral screen awake and the privacy/default session quiet.
@@ -373,16 +380,8 @@ op_install() {
 
 op_severity() {
 	say "rules set $rule --severity high (so the login helper notifies)"
-	# The portable installer does not create rules.local_dir; on a fresh
-	# install the agent refuses ctl rules set with "local rule directory
-	# /etc/antimalware/rules.d: does not exist; create it (root, 0755)".
-	# Do what that message tells the operator (open gap, see README.md).
-	[ ! -e /etc/antimalware/rules.d ] || fail 'unexpected pre-existing rules.d'
-	if ctl rules set "$rule" --severity high >"$root/cli/rules-set-before-dir.txt" 2>&1; then
-		fail 'rules set unexpectedly worked without rules.d'
-	fi
-	echo "without rules.d: $(cat "$root/cli/rules-set-before-dir.txt")"
-	install -d -m 0755 -o 0 -g 0 /etc/antimalware/rules.d
+	# install.sh created rules.local_dir; nothing is prepared by hand.
+	[ "$(stat -c '%U:%G:%a' /etc/antimalware/rules.d)" = root:root:755 ] || fail 'installer did not create rules.d'
 	ctl rules set "$rule" --severity high >"$root/cli/rules-set.txt" 2>&1 || { cat "$root/cli/rules-set.txt" >&2; fail 'rules set failed'; }
 	cat "$root/cli/rules-set.txt"
 	ctl status | awk '$1 ~ /^rules\.(overrides|loaded)$/'
@@ -790,6 +789,7 @@ op_remove() {
 	[ -x /usr/bin/antimalware-agent ] && [ -x /usr/bin/antimalware-ctl ] && [ -d /var/lib/antimalware ] || fail 'core install or state removed'
 	ctl alerts list | grep -q "$rule" || fail 'stored alerts lost'
 	ctl allowlist list | grep -q '/opt/example/demo' || fail 'allowlist lost'
+	[ -d /etc/antimalware/rules.d ] && [ -f /etc/antimalware/agent.toml ] || fail 'configuration not retained'
 	echo "PASS desktop files and installer-owned AppArmor profile removed; agent pid=$pid_before, alerts and allowlist retained; sysctl 1"
 }
 

@@ -83,7 +83,11 @@ function checkRuleSnapshot(status, snapshot, first) {
       'Audit only. Matches are reported, not stopped automatically.' : 'Off. This rule is not evaluated.'));
     const description = el('div');
     const techniques = items(rule.techniques).map(text).join(', ');
-    description.append(el('h3', '', 'Description'), el('p', '', text(rule.description) || 'No description provided.'),
+    // YAML block scalars end with a line break; escape only what remains.
+    const trim = s => s.replace(/(?:\r?\n)+$/, '');
+    const about = typeof rule.description === 'string' ? trim(rule.description) :
+      typeof rule.description?.str === 'string' ? { ...rule.description, str: trim(rule.description.str) } : rule.description;
+    description.append(el('h3', '', 'Description'), el('p', '', text(about) || 'No description provided.'),
       facts([['ATT&CK', (techniques || 'None listed') + (rule.techniques.truncated ? ' … (truncated)' : '')]]));
     const override = el('div');
     const local = rule.overrides;
