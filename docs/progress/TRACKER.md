@@ -325,7 +325,7 @@ Finish P0.2.2 and P0.2.6 before agents work in parallel.
 - [ ] P6.7.4 Host isolation that keeps loopback, the allowlist and the operator's SSH access; auto-expiry; agent's own nftables table, re-applied after a flush; `ctl isolate` and `ctl unisolate`. Needs: P4.3.1, P2.4.2, P5.1.5.
 - [ ] P6.7.5 Email alert output, with the same secret redaction as webhooks. Needs: P5.2.1.
 - [x] P6.7.6 Desktop notifications on GUI hosts through a per-user session helper (the root daemon has no session bus). Use committed alert subscriptions independently of journald output, per the accelerated desktop request. → [task](tasks/P6.7.6.md) (done 2026-12-16)
-- [ ] P6.7.8 Session helper lifecycle (ADR-0016): starts on every graphical login as a systemd user unit (XDG autostart fallback), independent of the desktop app; reconnects after agent restarts; on login shows unacknowledged alerts raised while the user was away. Needs: P6.7.6, P1.4.7.
+- [~] P6.7.8 Session helper lifecycle (ADR-0016): starts on every graphical login as a systemd user unit (XDG autostart fallback), independent of the desktop app; reconnects after agent restarts; on login shows unacknowledged alerts raised while the user was away. Needs: P6.7.6, P1.4.7. → [task](tasks/P6.7.8.md)
 - [ ] P6.7.7 Degraded-mode backends for kernels below the support floor (netlink proc connector, sock_diag polling, inotify) and coverage-gap report in `ctl status` (moved from P2.5.1). Needs: P1.4.3, P1.4.4.
 
 ## P7 Advanced detection
