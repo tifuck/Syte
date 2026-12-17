@@ -35,6 +35,7 @@
 .rules-view .rules-list > p { margin: 12px; }
 .rules-view .rules-list > button:not(.rules-row) { margin: 0 12px 12px; }
 .rules-view .rules-row {
+  position: relative;
   width: 100%;
   display: grid;
   grid-template-columns: 68px minmax(0, 1fr) auto;
