@@ -51,6 +51,7 @@ impl Fixture {
             )),
             alerts: None,
             capabilities: Vec::new(),
+            observer: None,
         };
         Self {
             _pipeline: pipeline,
@@ -366,6 +367,7 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::ConfigShow
             | RequestType::AllowlistList
             | RequestType::ActionsList
+            | RequestType::Observations
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
@@ -774,6 +776,96 @@ fn stored_records_page_by_id_and_sequence_without_private_audit_data() {
         assert_eq!(last.actions.items()[0].seq, 2);
         assert_eq!(last.next_before, None);
     }
+}
+
+fn own_key() -> antimalware_common::ProcessKey {
+    let bytes = std::fs::read("/proc/self/stat").unwrap();
+    let stat = antimalware_sensor_linux::procfs::parse::parse_stat(&bytes).unwrap();
+    antimalware_common::ProcessKey::new(stat.pid, stat.start_ns().unwrap())
+}
+
+fn publish_own_process(hub: &Hub, boot_id: BootId) {
+    let own = antimalware_common::ProcessInfo {
+        key: own_key(),
+        parent: None,
+        name: None,
+        exe: None,
+        uid: None,
+        tty: None,
+        has_tty: None,
+        observed_ns: MonoTime::from_nanos(1),
+    };
+    assert!(hub.publish_processes(antimalware_common::ProcessList {
+        boot_id,
+        seeding: false,
+        incomplete: false,
+        processes: List::from_items([own]),
+    }));
+}
+
+#[test]
+fn observations_need_read_access_and_a_sample() {
+    let mut fx = Fixture::new();
+    let input = request(1, "observations", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(error_code(&line), ErrorCode::Unavailable);
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 1);
+    // A sampler whose refresh never finishes: the request waits without
+    // reading on, then gets `unavailable`, never an empty sample.
+    fx.status.observer = Some(Arc::new(Observer::new(Arc::clone(&fx.hub), "/proc".into())));
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let Mode::Observe { asked, .. } = c.mode else {
+        panic!("not waiting");
+    };
+    assert_eq!(c.interest(), PollFlags::empty());
+    assert!(!c.busy(Instant::now()));
+    assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(asked + observe::WAIT));
+    c.service(PollFlags::empty(), &fx.ctx(), asked + observe::WAIT);
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(1)));
+    assert_eq!(error_code(&line), ErrorCode::Unavailable);
+    assert!(matches!(c.mode, Mode::Requests));
+    // Shutdown drops a waiting single-line read without `end`.
+    serve_input(&mut c, &w, &fx, request(2, "observations", "{}").as_bytes());
+    c.shut_down(&fx.hub, Instant::now());
+    assert!(matches!(c.mode, Mode::Closing) && c.out.is_empty());
+}
+
+#[test]
+fn observations_share_one_sample_of_the_live_list() {
+    let mut fx = Fixture::new();
+    publish_own_process(&fx.hub, fx.status.boot_id);
+    let (observer, thread) = Observer::start(Arc::clone(&fx.hub), "/proc".into()).unwrap();
+    fx.status.observer = Some(observer);
+    let input = request(1, "observations", "{}") + &request(2, "observations", "{}");
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    let samples: Vec<_> = (1..=2)
+        .map(|id| {
+            let line = read_line(&mut r);
+            assert_eq!(line.id, Some(RequestId::new(id)));
+            let Response::Observations(sample) = line.response else {
+                panic!("{line:?}");
+            };
+            sample
+        })
+        .collect();
+    let first = &samples[0];
+    assert_eq!(first.boot_id, fx.status.boot_id);
+    assert_eq!((first.eligible, first.offered), (1, 1));
+    assert_eq!(first.processes.items()[0].key, own_key());
+    assert!(!first.stale);
+    assert_eq!(
+        samples[1].observed_ns, first.observed_ns,
+        "cached within the interval"
+    );
+    assert!(thread.shutdown(Instant::now() + WAIT));
 }
 
 #[test]

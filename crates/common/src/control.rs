@@ -20,9 +20,9 @@ use crate::line::{
 };
 use crate::payload::{closed_enum, is_name, open_enum};
 use crate::{
-    BootId, Confidence, Event, EventId, EventKey, EventKind, HostId, LineError, List, LogLevel,
-    MessageText, Mode, MonoTime, NameText, ParseError, ProcessKey, RequestId, SCHEMA_VERSION,
-    Severity, Sha256, TechniqueId, Text, TitleText, User, UserId, WallTime, wire,
+    BootId, Confidence, Connection, Event, EventId, EventKey, EventKind, FileId, HostId, LineError,
+    List, LogLevel, MessageText, Mode, MonoTime, NameText, ParseError, ProcessKey, RequestId,
+    SCHEMA_VERSION, Severity, Sha256, TechniqueId, Text, TitleText, User, UserId, WallTime, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -233,6 +233,9 @@ requests! {
     AllowlistList(RecordsParams) => "allowlist.list", Read, One;
     /// `actions.list`: one `actions` page ordered by descending audit sequence.
     ActionsList(RecordsParams) => "actions.list", Read, One;
+    /// `observations`: one `observations` sample of the live process list:
+    /// cached, or refreshed on demand at most once per five seconds.
+    Observations(ObservationsParams) => "observations", Read, One;
     /// `events.tail`: live events, optionally of some kinds only. Answer:
     /// `event` lines as events leave the pipeline and `lost` lines. Live
     /// only: past events are not replayed.
@@ -575,6 +578,124 @@ pub struct ActionsPage {
     pub actions: List<ActionRow, ACTIONS_PAGE_SIZE>,
 }
 
+/// Parameters of `observations`: none. Unknown fields are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationsParams {}
+
+/// Most processes in one `observations` sample: one sampler window.
+pub const OBSERVATION_PROCESSES_MAX: usize = 128;
+/// Most socket holders in one `observations` sample.
+pub const OBSERVATION_SOCKETS_MAX: usize = 1024;
+
+/// Metadata of the file behind `/proc/<pid>/exe`; the file itself is never
+/// opened. Untrusted and private: the path is the link text, not checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedExecutable {
+    /// Device and inode, unchanged across the link read.
+    pub id: FileId,
+    /// Link text; shorter than events so a full sample fits one line.
+    pub path: Text<512>,
+    /// Size in bytes.
+    #[serde(with = "wire::decimal_u64")]
+    pub size_bytes: u64,
+    /// `st_mode`, file type bits included.
+    pub mode: u32,
+    /// Modification time in seconds since the epoch, possibly negative.
+    #[serde(with = "wire::decimal_i64")]
+    pub mtime_secs: i64,
+}
+
+/// One sampled process. Unknown facts are `null`, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedProcess {
+    /// The exact lifetime both `stat` reads matched.
+    pub key: ProcessKey,
+    /// Kernel state letter.
+    pub state: char,
+    /// User plus system time in clock ticks (100 per second), cumulative;
+    /// compare only within the same key.
+    #[serde(with = "wire::decimal_u64")]
+    pub cpu_ticks: u64,
+    /// Resident set size.
+    #[serde(with = "wire::decimal_u64")]
+    pub rss_bytes: u64,
+    /// Innermost cgroup v2 `.service` name: a display hint, not authority.
+    pub service: Option<Text<255>>,
+    /// Executable metadata, `null` when not read (see `gaps`).
+    pub executable: Option<ObservedExecutable>,
+}
+
+/// One TCP or UDP socket held by a sampled process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedSocket {
+    /// The holder. A shared socket has one entry per holder.
+    pub owner: ProcessKey,
+    /// The socket inode, the same for every holder.
+    #[serde(with = "wire::decimal_u64")]
+    pub inode: u64,
+    /// Protocol and addresses; never a direction.
+    pub connection: Connection,
+    /// A TCP listener or a UDP socket without a peer.
+    pub listening: bool,
+}
+
+/// Reads that did not count, by cause. Counts of causes, not of distinct
+/// processes; never proof of inactivity. Every field is required.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationGaps {
+    /// Gone before or during the read.
+    pub missing: u32,
+    /// Permission denied.
+    pub denied: u32,
+    /// Other read errors.
+    pub failed: u32,
+    /// Content that did not parse.
+    pub malformed: u32,
+    /// Identity changed, exiting, or an ambiguous socket match.
+    pub stale: u32,
+    /// Limits reached, not the size of the unseen part.
+    pub limited: u32,
+    /// Sockets of another network namespace, not listed.
+    pub other_namespace: u32,
+    /// Socket holders not found in the tables (also non-Internet sockets).
+    pub unmatched: u32,
+}
+
+/// Body of `observations`: one sample of a window of the live process
+/// list, not a census and not a history.
+///
+/// `gaps` covers processes and executable metadata, `socket_gaps` the
+/// additional descriptor and table reads; both stay separate. `incomplete`
+/// is true whenever anything was not covered: fewer keys offered than
+/// eligible, an incomplete or truncated process list, or any gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationSample {
+    /// Process keys are valid only within this boot.
+    pub boot_id: BootId,
+    /// When the sample started, on `CLOCK_BOOTTIME` like `processes`.
+    pub observed_ns: MonoTime,
+    /// Age when answered.
+    #[serde(with = "wire::decimal_u64")]
+    pub age_ns: u64,
+    /// The last refresh failed or the sample is older than two intervals.
+    pub stale: bool,
+    /// Coverage is partial (see the type docs).
+    pub incomplete: bool,
+    /// Keys in the live process list when the sample started.
+    pub eligible: u32,
+    /// Keys sampled: at most 128, rotating through larger lists.
+    pub offered: u32,
+    /// Processes whose reads matched their key, in sample order.
+    pub processes: List<ObservedProcess, OBSERVATION_PROCESSES_MAX>,
+    /// Sockets of the sampled processes.
+    pub sockets: List<ObservedSocket, OBSERVATION_SOCKETS_MAX>,
+    /// Process and executable gaps.
+    pub gaps: ObservationGaps,
+    /// Descriptor and network table gaps.
+    pub socket_gaps: ObservationGaps,
+}
+
 /// Parameters of `events.tail`.
 ///
 /// Wire form: `{"kinds":["process.exec",...]}`, `kinds` omitted for every
@@ -899,6 +1020,8 @@ pub enum Response {
     Allowlist(AllowlistPage),
     /// Wire type `actions`: one page of `actions.list`.
     Actions(ActionsPage),
+    /// Wire type `observations`: the answer to `observations`.
+    Observations(Box<ObservationSample>),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -926,6 +1049,7 @@ impl Response {
             Self::Config(_) => "config",
             Self::Allowlist(_) => "allowlist",
             Self::Actions(_) => "actions",
+            Self::Observations(_) => "observations",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -950,6 +1074,7 @@ impl Serialize for ResponseBody<'_> {
             Response::Config(body) => body.serialize(s),
             Response::Allowlist(body) => body.serialize(s),
             Response::Actions(body) => body.serialize(s),
+            Response::Observations(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -1001,6 +1126,7 @@ impl ResponseLine {
             "config" => Response::Config(read_body(text).map_err(invalid)?),
             "allowlist" => Response::Allowlist(read_body(text).map_err(invalid)?),
             "actions" => Response::Actions(read_body(text).map_err(invalid)?),
+            "observations" => Response::Observations(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -1682,6 +1808,10 @@ mod tests {
                 r#"{"v":1,"id":"14","type":"actions.list","body":{"before":"8"}}"#.to_owned(),
             ),
             (
+                line(15, Request::Observations(ObservationsParams {})),
+                r#"{"v":1,"id":"15","type":"observations","body":{}}"#.to_owned(),
+            ),
+            (
                 line(3, Request::EventsTail(EventsTailParams::default())),
                 r#"{"v":1,"id":"3","type":"events.tail","body":{}}"#.to_owned(),
             ),
@@ -1765,7 +1895,8 @@ mod tests {
                 | RequestType::RulesList
                 | RequestType::ConfigShow
                 | RequestType::AllowlistList
-                | RequestType::ActionsList => (Role::Read, Reply::One),
+                | RequestType::ActionsList
+                | RequestType::Observations => (Role::Read, Reply::One),
                 RequestType::EventsTail | RequestType::AlertsTail => {
                     (Role::Read, Reply::Subscription)
                 }
@@ -1807,6 +1938,7 @@ mod tests {
             ("actions.list", r#"{"before":"01"}"#),
             ("allowlist.list", r#"{"before":"18446744073709551616"}"#),
             ("allowlist.list", r#"{"limit":1000}"#),
+            ("observations", r#"{"pid":1}"#),
             ("rules.list", r#"{"offset":-1}"#),
             ("rules.list", r#"{"offset":4294967296}"#),
             ("rules.list", r#"{"limit":1}"#),
@@ -1869,6 +2001,76 @@ mod tests {
             assert!(encoded.len() <= LINE_MAX_BYTES);
             assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
         }
+    }
+
+    #[test]
+    fn largest_observation_sample_with_escaped_text_fits_one_line() {
+        let key = ProcessKey::new(u32::MAX, u64::MAX);
+        let v6 = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
+        let process = ObservedProcess {
+            key,
+            state: '\u{1}',
+            cpu_ticks: u64::MAX,
+            rss_bytes: u64::MAX,
+            service: Some(Text::from_partial_bytes(&[0; 255])),
+            executable: Some(ObservedExecutable {
+                id: FileId::new(u64::MAX, u128::MAX),
+                path: Text::from_partial_bytes(&[0; 512]),
+                size_bytes: u64::MAX,
+                mode: u32::MAX,
+                mtime_secs: i64::MIN,
+            }),
+        };
+        let socket = ObservedSocket {
+            owner: key,
+            inode: u64::MAX,
+            connection: Connection {
+                protocol: crate::Protocol::Tcp,
+                direction: None,
+                local: Some(v6.parse().unwrap()),
+                remote: Some(v6.parse().unwrap()),
+            },
+            listening: false,
+        };
+        let gaps = ObservationGaps {
+            missing: u32::MAX,
+            denied: u32::MAX,
+            failed: u32::MAX,
+            malformed: u32::MAX,
+            stale: u32::MAX,
+            limited: u32::MAX,
+            other_namespace: u32::MAX,
+            unmatched: u32::MAX,
+        };
+        let sample = ObservationSample {
+            boot_id: BOOT.parse().unwrap(),
+            observed_ns: MonoTime::from_nanos(u64::MAX),
+            age_ns: u64::MAX,
+            stale: true,
+            incomplete: true,
+            eligible: u32::MAX,
+            offered: u32::MAX,
+            processes: List::from_items(std::iter::repeat_n(process, OBSERVATION_PROCESSES_MAX)),
+            sockets: List::from_items(std::iter::repeat_n(socket, OBSERVATION_SOCKETS_MAX)),
+            gaps,
+            socket_gaps: gaps,
+        };
+        let line = ResponseLine {
+            id: Some(id(u64::MAX)),
+            response: Response::Observations(Box::new(sample)),
+        };
+        let encoded = line.encode().unwrap();
+        assert!(encoded.len() <= LINE_MAX_BYTES, "{}", encoded.len());
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+    }
+
+    #[test]
+    fn observation_gaps_are_never_defaulted_to_zero() {
+        let full = r#"{"missing":1,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,"other_namespace":0,"unmatched":0}"#;
+        let gaps: ObservationGaps = serde_json::from_str(full).unwrap();
+        assert_eq!(gaps.missing, 1);
+        let partial = r#"{"missing":1,"denied":0}"#;
+        assert!(serde_json::from_str::<ObservationGaps>(partial).is_err());
     }
 
     #[test]

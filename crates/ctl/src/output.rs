@@ -31,10 +31,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use antimalware_common::{
     ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey, EventPayload,
-    ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status, Text, User, WallTime,
+    ObservationGaps, ObservationSample, ProcessEvidence, ProcessKey, ProcessList, PublicConfig,
+    RuleList, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -243,6 +245,85 @@ pub fn allowlist(page: &AllowlistPage) -> String {
     }
     if let Some(next) = page.next_before {
         let _ = writeln!(out, "Next page: allowlist list --before {next}");
+    }
+    out
+}
+
+fn gaps(name: &str, g: &ObservationGaps) -> String {
+    format!(
+        "{name} gaps: missing={} denied={} failed={} malformed={} stale={} limited={} \
+         other_namespace={} unmatched={}\n",
+        g.missing,
+        g.denied,
+        g.failed,
+        g.malformed,
+        g.stale,
+        g.limited,
+        g.other_namespace,
+        g.unmatched
+    )
+}
+
+/// One sample of a window of the live list: unknown values print `?`,
+/// both gap groups print in full, and nothing read is shown as zero.
+pub fn observations(sample: &ObservationSample) -> String {
+    let mut out = format!(
+        "Observations (boot {}) observed_ns={} age={:.3}s\n\
+         Offered {} of {} live processes\n",
+        sample.boot_id,
+        sample.observed_ns.as_nanos(),
+        Duration::from_nanos(sample.age_ns).as_secs_f64(),
+        sample.offered,
+        sample.eligible
+    );
+    if sample.stale {
+        out.push_str("Stale: the last refresh failed or the sample is old\n");
+    }
+    if sample.incomplete {
+        out.push_str("Coverage incomplete\n");
+    }
+    out.push_str(&gaps("Process", &sample.gaps));
+    out.push_str(&gaps("Socket", &sample.socket_gaps));
+    let _ = writeln!(out, "Processes: {}", sample.processes.items().len());
+    for p in sample.processes.items() {
+        let service = p.service.as_ref().map(text).unwrap_or_else(|| "?".into());
+        let _ = write!(
+            out,
+            "  {} state={} cpu_ticks={} rss_bytes={} service={service}",
+            p.key,
+            escape(&p.state.to_string()),
+            p.cpu_ticks,
+            p.rss_bytes
+        );
+        match &p.executable {
+            Some(exe) => {
+                let _ = writeln!(
+                    out,
+                    " exe={} id={} size={} mode={:o} mtime={}",
+                    text(&exe.path),
+                    exe.id,
+                    exe.size_bytes,
+                    exe.mode,
+                    exe.mtime_secs
+                );
+            }
+            None => out.push_str(" exe=?\n"),
+        }
+    }
+    let _ = writeln!(out, "Sockets: {}", sample.sockets.items().len());
+    for s in sample.sockets.items() {
+        let addr =
+            |a: Option<std::net::SocketAddr>| a.map_or_else(|| "-".into(), |a| a.to_string());
+        let _ = writeln!(
+            out,
+            "  {} {} {} -> {}{} inode={}",
+            s.owner,
+            escape(&s.connection.protocol.to_string()),
+            addr(s.connection.local),
+            addr(s.connection.remote),
+            if s.listening { " listening" } else { "" },
+            s.inode
+        );
     }
     out
 }

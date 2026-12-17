@@ -68,6 +68,12 @@
 //!   closes the connection before any role decision; every other peer
 //!   gets the role [`access::decide`] gives it.
 //!
+//! - `observations` is answered from the sampler ([`Observer`]): the
+//!   cached sample, or after the refresh it starts or one already
+//!   running, waiting at most [`observe::WAIT`] without reading further
+//!   requests; then the cached sample marked stale, or `unavailable`
+//!   ([`OBSERVATIONS_UNAVAILABLE`]) without one or without a sampler.
+//!
 //! Requests on one connection are answered in order: each answer is
 //! appended to the connection's buffer before the next line is read, and a
 //! subscription's lines start only after the answers before it are sent.
@@ -102,6 +108,7 @@ use antimalware_store::{
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::access::{self, Access, Peer};
+use super::observe::{self, Observer, Ticket};
 use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
@@ -150,6 +157,11 @@ pub const FEED_UNAVAILABLE: &str =
 pub const STORE_UNAVAILABLE: &str =
     "the alert store is not available: it did not open or has stopped; see the agent's log";
 
+/// The message of `unavailable` for `observations` without a sample.
+pub const OBSERVATIONS_UNAVAILABLE: &str = "no observation sample is available: the sampler is \
+     not running (the agent is not in the initial pid and time namespaces, or it is stopping) \
+     or has not completed a sample yet; retry after a few seconds";
+
 /// The most bytes of alert lines one `alerts.list` chunk can encode to:
 /// with [`LIST_CHUNK_ROWS`] it bounds what one list answer holds at a
 /// time, whatever its page size.
@@ -190,7 +202,7 @@ fn bump(counter: &AtomicU64) {
 /// `control.requests.served`, `control.requests.invalid` (did not
 /// decode, or an unknown or future cursor), `control.requests.denied`,
 /// `control.requests.unavailable` (alert requests without an alert
-/// store), `control.timeouts` (connections
+/// store, `observations` without a sample), `control.timeouts` (connections
 /// closed by a timeout), `control.alerts.store_timeouts` (alert requests
 /// the `alerts` thread did not answer within `store_timeout`; their
 /// connections are closed), `control.subscribers.too_slow` (dropped with
@@ -256,6 +268,8 @@ pub struct StatusSource {
     pub alerts: Option<AlertStats>,
     /// The startup probe's results (`probe::Namespaces::capabilities`).
     pub capabilities: Vec<Capability>,
+    /// The `observations` sampler; `None` when it did not start.
+    pub observer: Option<Arc<Observer>>,
 }
 
 impl StatusSource {
@@ -340,6 +354,12 @@ enum Mode {
     Subscribed(Arc<Subscription>),
     /// Answering an alert request served by the `alerts` thread.
     Alerts(Box<AlertOp>),
+    /// Waiting for the sample in flight for `observations`.
+    Observe {
+        id: RequestId,
+        ticket: u64,
+        asked: Instant,
+    },
     /// Writing its last lines, then closing.
     Closing,
 }
@@ -519,7 +539,7 @@ impl Client {
             Mode::Alerts(op) => {
                 op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
             }
-            Mode::Closing => false,
+            Mode::Observe { .. } | Mode::Closing => false,
         }
     }
 
@@ -528,7 +548,7 @@ impl Client {
         let wants_input = match self.mode {
             Mode::Requests => !self.lines_pending,
             Mode::Subscribed(_) => true,
-            Mode::Alerts(_) | Mode::Closing => false,
+            Mode::Alerts(_) | Mode::Observe { .. } | Mode::Closing => false,
         };
         if wants_input && !self.read_closed {
             flags |= PollFlags::IN;
@@ -563,6 +583,10 @@ impl Client {
                     .flatten()
                     .min()
             }
+            Mode::Observe { asked, .. } => [writing, Some(*asked + observe::WAIT)]
+                .into_iter()
+                .flatten()
+                .min(),
             Mode::Closing => writing,
         }
     }
@@ -577,7 +601,9 @@ impl Client {
         // alert answer can no longer be delivered, and POLLHUP is reported
         // without being asked for, so waiting on would make the loop spin:
         // close, which drops the `Pending`.
-        if revents.contains(PollFlags::HUP) && matches!(self.mode, Mode::Alerts(_)) {
+        if revents.contains(PollFlags::HUP)
+            && matches!(self.mode, Mode::Alerts(_) | Mode::Observe { .. })
+        {
             self.done = true;
             return;
         }
@@ -587,6 +613,7 @@ impl Client {
         for _ in 0..2 {
             self.process(ctx, now);
             self.step_alerts(ctx, now);
+            self.step_observe(ctx, now);
             self.pull(ctx.hub, now);
             self.flush(now);
         }
@@ -601,7 +628,10 @@ impl Client {
         match (&self.stream).read(&mut buf) {
             Ok(0) => self.read_closed = true,
             Ok(n) => {
-                if matches!(self.mode, Mode::Requests | Mode::Alerts(_)) {
+                if matches!(
+                    self.mode,
+                    Mode::Requests | Mode::Alerts(_) | Mode::Observe { .. }
+                ) {
                     self.splitter.push(buf.get(..n).unwrap_or_default());
                     self.lines_pending = true;
                     self.last_activity = now;
@@ -701,6 +731,23 @@ impl Client {
                     );
                 } else {
                     self.internal(line.id, "cannot encode the process list", now);
+                }
+            }
+            Request::Observations(_) => {
+                let Some(observer) = ctx.status.observer.as_deref() else {
+                    self.observation(line.id, None, ctx, now);
+                    return;
+                };
+                bump(&ctx.counters.served);
+                match observer.request(now) {
+                    Ticket::Ready => self.observation(line.id, observer.current(false), ctx, now),
+                    Ticket::Wait(ticket) => {
+                        self.mode = Mode::Observe {
+                            id: line.id,
+                            ticket,
+                            asked: now,
+                        };
+                    }
                 }
             }
             Request::EventsTail(params) => {
@@ -926,6 +973,11 @@ impl Client {
                     self.store_timed_out(id, ack, ctx, now);
                 }
             }
+            Mode::Observe { .. } => {
+                if write_stalled {
+                    self.time_out(ctx, "answers not read");
+                }
+            }
             Mode::Closing => {
                 if self.out.is_empty() {
                     self.done = true;
@@ -964,7 +1016,7 @@ impl Client {
                     self.respond(&end_line(op.id, EndReason::Shutdown), now);
                 }
             },
-            Mode::Requests | Mode::Closing => {}
+            Mode::Observe { .. } | Mode::Requests | Mode::Closing => {}
         }
         self.lines_pending = false;
     }
@@ -982,6 +1034,51 @@ impl Client {
     fn release(&mut self, hub: &Hub) {
         if let Mode::Subscribed(sub) = std::mem::replace(&mut self.mode, Mode::Closing) {
             hub.unsubscribe(&sub);
+        }
+    }
+}
+
+/// `observations` (module docs).
+impl Client {
+    /// Answers the waiting `observations` once its refresh finished or
+    /// [`observe::WAIT`] passed.
+    fn step_observe(&mut self, ctx: &Ctx<'_>, now: Instant) {
+        let Mode::Observe { id, ticket, asked } = self.mode else {
+            return;
+        };
+        let Some(observer) = ctx.status.observer.as_deref() else {
+            return;
+        };
+        let finished = observer.finished_since(ticket);
+        if !finished && now < asked + observe::WAIT {
+            return;
+        }
+        self.mode = Mode::Requests;
+        self.observation(id, observer.current(!finished), ctx, now);
+    }
+
+    fn observation(
+        &mut self,
+        id: RequestId,
+        sample: Option<antimalware_common::ObservationSample>,
+        ctx: &Ctx<'_>,
+        now: Instant,
+    ) {
+        match sample {
+            Some(sample) => self.respond(
+                &ResponseLine {
+                    id: Some(id),
+                    response: Response::Observations(Box::new(sample)),
+                },
+                now,
+            ),
+            None => {
+                bump(&ctx.counters.unavailable);
+                self.respond(
+                    &error_line(id, ErrorCode::Unavailable, OBSERVATIONS_UNAVAILABLE),
+                    now,
+                );
+            }
         }
     }
 }

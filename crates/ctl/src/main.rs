@@ -26,8 +26,8 @@ use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
     CONFIG_PATH, ConfigShowParams, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams,
-    KindFilter, NAME, PageSize, ProcessesListParams, Request, RequestType, Response, ResponseLine,
-    SCHEMA_VERSION, SkipReason, StatusParams,
+    KindFilter, NAME, ObservationsParams, PageSize, ProcessesListParams, Request, RequestType,
+    Response, ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -100,6 +100,10 @@ commands:
                                   one page of up to 64 loaded rules and
                                   effective modes, starting at index n
   config show [--json]            public running settings and capabilities
+  observations [--json]           one sample of up to 128 live processes:
+                                  resources, executable metadata, TCP and UDP
+                                  sockets and both gap counts; refreshed at
+                                  most every 5 s, stale samples flagged
   allowlist list [--before <id>] [--json]
                                   up to 8 stored entries, newest id first
   actions list [--before <seq>] [--json]
@@ -203,6 +207,11 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::ConfigShow { json } => {
             snapshot(&options, Request::ConfigShow(ConfigShowParams {}), *json)
         }
+        Command::Observations { json } => snapshot(
+            &options,
+            Request::Observations(ObservationsParams {}),
+            *json,
+        ),
         Command::Processes { json } => processes(&options, *json),
         Command::EventsTail {
             kinds,
@@ -277,6 +286,15 @@ fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failu
                 return print(&output::actions(&page));
             }
             serde_json::to_string(&page)
+        }
+        // The agent never cuts these lists: a cut one is not its answer.
+        (RequestType::Observations, Response::Observations(sample))
+            if !sample.processes.is_truncated() && !sample.sockets.is_truncated() =>
+        {
+            if !json {
+                return print(&output::observations(&sample));
+            }
+            serde_json::to_string(&sample)
         }
         (RequestType::ConfigShow, Response::Config(config)) => {
             if !json {

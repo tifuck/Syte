@@ -726,6 +726,7 @@ fn usage_and_help() {
         "rules list",
         "allowlist list",
         "actions list",
+        "observations",
         "--before",
         "--reconnect",
         "--socket",
@@ -1843,6 +1844,118 @@ fn processes_reject_wrong_answers_and_unknown_options() {
     assert!(stdout.is_empty());
     let out = output(Command::new(CTL).args(["processes", "--reconnect"]));
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn observations_keep_both_gap_groups_and_refuse_cut_or_partial_answers() {
+    let gaps = serde_json::json!({
+        "missing":0,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
+        "other_namespace":0,"unmatched":0
+    });
+    let mut socket_gaps = gaps.clone();
+    socket_gaps["denied"] = serde_json::json!(2);
+    let owner = serde_json::json!({"pid":5,"start_ns":"9007199254740993"});
+    let body = serde_json::json!({
+        "boot_id":BOOT,"observed_ns":"9007199254740993","age_ns":"1500000000",
+        "stale":true,"incomplete":true,"eligible":130,"offered":128,
+        "processes":[
+            {"key":owner,"state":"S","cpu_ticks":"18446744073709551615","rss_bytes":"4096",
+             "service":null,"executable":{"id":"2049:12","path":"/opt/example/a\u{1b}",
+             "size_bytes":"9007199254740993","mode":33261,"mtime_secs":"-1"}},
+            {"key":{"pid":6,"start_ns":"7"},"state":"R","cpu_ticks":"0","rss_bytes":"0",
+             "service":"web.service","executable":null}
+        ],
+        "sockets":[
+            {"owner":owner,"inode":"41","connection":{"protocol":"tcp","local":"192.0.2.1:8080"},
+             "listening":true},
+            {"owner":owner,"inode":"42","connection":{"protocol":"udp",
+             "local":"[2001:db8::1]:53","remote":"[2001:db8::2]:5353"},"listening":false}
+        ],
+        "gaps":gaps,"socket_gaps":socket_gaps
+    });
+    let reply = serde_json::json!({"v":1,"id":"1","type":"observations","body":body});
+    let line = format!("{reply}\n");
+    let tmp = TempDir::new("observations-json");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["observations", "--json"]);
+    assert_eq!(
+        next_line(&seen, "observations request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"observations\",\"body\":{}}\n"
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result, body);
+    let (code, shown, err) = against_fake("observations-text", &["observations"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    for needle in [
+        "Offered 128 of 130 live processes\nStale: ",
+        "Coverage incomplete\n",
+        "Process gaps: missing=0 denied=0 failed=0",
+        "Socket gaps: missing=0 denied=2 failed=0",
+        "5@9007199254740993 state=S cpu_ticks=18446744073709551615 rss_bytes=4096 service=? \
+         exe=/opt/example/a\\x1b id=2049:12 size=9007199254740993 mode=100755 mtime=-1\n",
+        "6@7 state=R cpu_ticks=0 rss_bytes=0 service=web.service exe=?\n",
+        "5@9007199254740993 tcp 192.0.2.1:8080 -> - listening inode=41\n",
+        "udp [2001:db8::1]:53 -> [2001:db8::2]:5353 inode=42\n",
+    ] {
+        assert!(shown.contains(needle), "{needle}\n{shown}");
+    }
+    assert!(!shown.contains('\u{1b}'));
+    let mut cut = reply.clone();
+    cut["body"]["sockets"] = serde_json::json!({"items":[],"truncated":true});
+    let mut partial = reply.clone();
+    partial["body"]["socket_gaps"] = serde_json::json!({"missing":0});
+    let mut unknown_count = reply.clone();
+    unknown_count["body"]["offered"] = serde_json::Value::Null;
+    for (label, bad) in [("cut", cut), ("partial", partial), ("null", unknown_count)] {
+        let (code, stdout, _) = against_fake(
+            &format!("observations-{label}"),
+            &["observations", "--json"],
+            &format!("{bad}\n"),
+        );
+        assert_eq!(code, Some(5), "{label}");
+        assert!(stdout.is_empty(), "{label}");
+    }
+    let (code, stdout, _) = against_fake(
+        "observations-none",
+        &["observations"],
+        &error_line("unavailable", "no observation sample is available"),
+    );
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty());
+    let out = output(Command::new(CTL).args(["observations", "--before", "1"]));
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn observations_against_the_real_agent() {
+    let tmp = TempDir::new("observations-real");
+    let agent = Agent::start(&tmp, Some("tick"));
+    let status = status_of(&tmp.socket());
+    let initial = status.capabilities.items().iter().all(|c| c.available);
+    let out = ctl(&tmp.socket(), &["observations", "--json"]);
+    if !initial {
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        drop(agent);
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let sample: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sample["boot_id"], status.boot_id.to_string());
+    assert_eq!(sample["stale"], false);
+    // The mock sensor builds no tree and there is no startup walk: the
+    // empty window must say so.
+    assert_eq!(sample["incomplete"], true);
+    assert_eq!(sample["offered"], sample["eligible"]);
+    assert!(sample["gaps"]["missing"].is_u64());
+    assert!(sample["socket_gaps"]["unmatched"].is_u64());
+    let again = ctl(&tmp.socket(), &["observations", "--json"]);
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(
+        again["observed_ns"], sample["observed_ns"],
+        "one sample per interval"
+    );
+    drop(agent);
 }
 
 #[test]

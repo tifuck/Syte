@@ -24,6 +24,8 @@ pub enum Command {
     },
     /// `processes [--json]`: observed live tree or machine-readable list.
     Processes { json: bool },
+    /// `observations [--json]`: one sample of the live process list.
+    Observations { json: bool },
     /// `rules list [--offset <n>] [--json]`.
     RulesList { params: RulesListParams, json: bool },
     /// `allowlist list [--before <id>] [--json]`.
@@ -162,12 +164,12 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
         return Err("no command given".to_owned());
     };
     match text(&first)? {
-        name @ ("status" | "processes") => {
+        name @ ("status" | "processes" | "observations") => {
             let json = parse_json(args, name)?;
-            Ok(if name == "status" {
-                Command::Status { json }
-            } else {
-                Command::Processes { json }
+            Ok(match name {
+                "status" => Command::Status { json },
+                "processes" => Command::Processes { json },
+                _ => Command::Observations { json },
             })
         }
         "events" => {
