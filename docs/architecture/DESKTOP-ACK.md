@@ -189,3 +189,14 @@ cursors after restore, stale revisions, limits, denial, cancellation and
 ambiguous replies. P10.3.6 requires an installed disposable guest: verify the
 exact prompt twice, different requester and administrator, audit attribution,
 dismissal, absent authority, keyboard and screen reader on Wayland and X11.
+
+## Implementation status
+
+The helper side (P10.1.7 step 2) is [`crates/alert-ack`](../../crates/alert-ack/README.md)
+with templates in [`packaging/alert-ack`](../../packaging/alert-ack/README.md).
+It implements `Prepare` and `Commit` above with one outcome byte each, and
+splits **Refused** into `refused` and `stale` and adds `rejected` for
+calls the helper refuses itself (bad input, ineligible caller, early,
+foreign, mismatched or replayed `Commit`). It is tested against fakes only
+and stays uninstalled and disabled until review and P10.3.6. Client wiring
+is step 3.

@@ -13,6 +13,8 @@ Build, test and lint commands: AGENTS.md section 10.
 - `store`: local SQLite storage
 - `agent`: daemon binary
 - `ctl`: admin CLI
+- `alert-ack`: desktop-only root helper for one polkit-authorized alert
+  acknowledgement (P10.1.7, ADR-0022 proposed); not installed or activated
 
 Planned later: `sensor-windows` (P8), `sensor-macos` (P9).
 
