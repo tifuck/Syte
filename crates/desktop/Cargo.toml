@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+antimalware-alert-ack = { path = "../alert-ack" }
 antimalware-common.workspace = true
 rustix = { workspace = true, features = ["std", "fs"] }
 # posix_spawn(3) for the one ctl reader (session/spawn.rs in antimalware-ctl):

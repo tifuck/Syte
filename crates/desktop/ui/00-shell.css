@@ -219,6 +219,16 @@ dialog::backdrop { background: rgb(0 0 0 / 60%); }
   #sections button { min-height: 28px; }
   #sections { padding-bottom: 8px; }
 }
+/* A 910x539 GNOME window leaves about 500px: keep the mode widget in view. */
+@media (max-height: 560px) {
+  #sidebar { padding: 6px 8px; }
+  .brand { padding: 0 8px 4px; }
+  #host { padding: 4px 10px; }
+  #sections h2 { padding: 6px 10px 0; }
+  #sections button { min-height: 24px; padding-block: 2px; }
+  #sections { padding-bottom: 6px; }
+  #modes p { margin: 2px 0 6px; }
+}
 @media (max-width: 760px), (max-height: 410px) {
   :root { --rail: 236px; --gutter: 12px; }
   #console { grid-template-columns: minmax(0, 1fr); }

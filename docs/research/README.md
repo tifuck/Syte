@@ -10,6 +10,7 @@ becomes an ADR in `../decisions/`.
 
 Newest first. Add one line per note.
 
+- 2026-12-16 [desktop-ack-polkit](2026-12-16-desktop-ack-polkit.md): system bus sender binding, administrator authentication, cancellation and attribution limits.
 - 2026-12-16 [installer-vm-images](2026-12-16-installer-vm-images.md): signed Arch cloud checksum, CentOS Stream 9 digest pin and NoCloud boot evidence.
 - 2026-12-16 [linux-desktop-toolkit](2026-12-16-linux-desktop-toolkit.md): GTK and WebKitGTK runtime requirements, toolkit trade-offs, distribution evidence and validation limits.
 - 2026-12-15 [linux-process-lifecycle](2026-12-15-linux-process-lifecycle.md): fork creator versus real parent, exec identity, racing thread exits, wait status and shared ring ordering.

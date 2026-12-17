@@ -316,5 +316,59 @@ window.Agent = (() => {
     };
   }
 
-  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, recordScopes, items, text });
+  // Acknowledgement (docs/architecture/DESKTOP-ACK.md). The page only asks;
+  // native code re-reads, confirms, authenticates and commits, then reports
+  // the generation and one state name. No token or result data reaches here.
+  const ackProgress = ['checking', 'confirming', 'authorizing', 'committing'];
+  const ackOutcomes = ['acknowledged', 'cancelled', 'denied', 'unavailable', 'refused', 'stale', 'rejected', 'unknown'];
+  const ackListeners = new Map();
+  let ackGen = 0;
+  let probing = null;
+
+  function postAck(message) {
+    try {
+      window.webkit.messageHandlers.ack.postMessage(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  window.ackReply = (gen, state) => {
+    if (gen === '0') {
+      if (probing && ['available', 'missing', 'busy'].includes(state)) probing.done(state);
+      return;
+    }
+    const listener = ackListeners.get(gen);
+    if (!listener || ![...ackProgress, ...ackOutcomes].includes(state)) return;
+    if (ackOutcomes.includes(state)) ackListeners.delete(gen);
+    listener(state);
+  };
+
+  // 'available', 'missing' (no helper owned by root), 'busy' or 'absent' (no native channel).
+  function ackSupport() {
+    if (!window.webkit?.messageHandlers?.ack) return Promise.resolve('absent');
+    if (probing) return probing.promise;
+    let done;
+    const promise = new Promise(resolve => { done = resolve; });
+    const timer = setTimeout(() => probing?.done('missing'), 6000);
+    probing = { promise, done: state => { clearTimeout(timer); probing = null; done(state); } };
+    if (!postAck({ op: 'probe' })) probing.done('absent');
+    return promise;
+  }
+
+  // Never retried. cancel() asks native code to stop before Commit; it may
+  // still report a later state. detach() also ignores every later state.
+  function acknowledge(id, cursor, onState) {
+    const gen = String(++ackGen);
+    ackListeners.set(gen, onState);
+    if (!postAck({ op: 'start', gen: ackGen, id, cursor })) {
+      ackListeners.delete(gen);
+      queueMicrotask(() => onState('unavailable'));
+    }
+    const cancel = () => ackListeners.has(gen) && postAck({ op: 'cancel', gen: Number(gen) });
+    return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
+  }
+
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, recordScopes, items, text, ackSupport, acknowledge });
 })();

@@ -30,6 +30,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "antimalware-alert-ack"
+version = "0.0.0"
+dependencies = [
+ "antimalware-common",
+ "rustix",
+]
+
+[[package]]
 name = "antimalware-common"
 version = "0.0.0"
 dependencies = [
@@ -53,6 +61,7 @@ dependencies = [
 name = "antimalware-desktop"
 version = "0.0.0"
 dependencies = [
+ "antimalware-alert-ack",
  "antimalware-common",
  "libc",
  "rustix",

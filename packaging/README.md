@@ -20,6 +20,8 @@ What exists:
   removes it. `desktop-access.conf` and `desktop-access.sh` provide a
   desktop-only socket ACL after startup. `install-test.sh` exercises staging
   with non-running fixtures.
+- `alert-ack/`: proposed desktop acknowledgement helper unit, bus policy
+  and polkit action (ADR-0022). Not bundled, installed or enabled.
 
 Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
 (P10) are separate work. See docs/progress/TRACKER.md.
