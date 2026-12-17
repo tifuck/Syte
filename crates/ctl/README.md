@@ -501,7 +501,7 @@ that page's end cursor, even on an empty page. Replay covers later changes.
 Only known-open **high** and **critical** alerts qualify. After subscription,
 the first qualifying alert starts a one-second window. Later changes do not
 postpone delivery. At most once every ten seconds, `notify-send` gets fixed
-text, the number of distinct pending alerts and their highest severity.
+text and the installed `antimalware` icon, the number of distinct pending alerts and their highest severity.
 Critical batches request critical urgency. Before dispatch the helper
 processes complete lines already buffered by the last 8 KiB read without
 waiting for more. An acknowledgement removes that pending alert. It cannot

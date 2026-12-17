@@ -353,6 +353,7 @@ fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
         args,
         [
             "--urgency=critical",
+            "--icon=antimalware",
             "--app-name=Antimalware",
             "--",
             "Antimalware",
