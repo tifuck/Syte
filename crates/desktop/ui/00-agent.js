@@ -90,6 +90,41 @@ window.Agent = (() => {
     return s;
   }
 
+  async function publication(op, args, status) {
+    const data = await read(op, args);
+    const body = data[0];
+    check(data.length === 1 && uuid(body?.boot_id) && decimal(body.generation) &&
+      (body.generation === '0' || !body.generation.startsWith('0')) &&
+      ['off', 'audit', 'protect'].includes(body.configured_mode));
+    if (body.boot_id !== status?.boot_id || items(status.pipeline).some(row =>
+      row.name === 'config.reloads' && row.value !== body.generation)) throw failure('stale snapshot');
+    return body;
+  }
+
+  async function rules(args, status, config) {
+    const offset = args?.offset;
+    if (!record(args) || Object.keys(args).length !== 1 || !Object.hasOwn(args, 'offset') ||
+        !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff) throw failure('invalid desktop request');
+    const page = await publication('rules.list', { offset }, status);
+    if (config && (page.generation !== config.generation || page.configured_mode !== config.configured_mode)) {
+      throw failure('stale snapshot');
+    }
+    check(page.offset === offset && Number.isInteger(page.total) && page.total >= 0 && page.total <= 8192 &&
+      Array.isArray(page.rules) && page.rules.length === Math.min(64, Math.max(0, page.total - offset)) &&
+      page.next_offset === (offset + 64 < page.total ? offset + 64 : null));
+    return page;
+  }
+
+  async function config(status) {
+    const body = await publication('config.show', {}, status);
+    check(body.enforcement_supported === false && body.effective_mode === (body.configured_mode === 'off' ? 'off' : 'audit') &&
+      ['error', 'warn', 'info', 'debug', 'trace'].includes(body.log_level) &&
+      [body.queue_capacity, body.queue_bytes, body.client_buffer_bytes].every(n => Number.isInteger(n) && n > 0 && n <= 0xffffffff) &&
+      (Array.isArray(body.capabilities) || Array.isArray(body.capabilities?.items)) && items(body.capabilities).length <= 128 &&
+      items(body.capabilities).every(row => typeof row?.name === 'string' && typeof row.available === 'boolean'));
+    return body;
+  }
+
   function alertRecord(line) {
     const body = line?.body;
     const event = body?.alert;
@@ -215,5 +250,5 @@ window.Agent = (() => {
   const actions = (args, status) => records('actions.list', args, status);
   const allowlist = (args, status) => records('allowlist.list', args, status);
 
-  return Object.freeze({ status, alerts, show, processes, actions, allowlist, recordScopes, items, text });
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, recordScopes, items, text });
 })();

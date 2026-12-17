@@ -41,6 +41,11 @@ an empty environment and the system default socket:
 - `status`, `{}`: one status document.
 - `processes`, `{}`: one observed process document, including `seeding`,
   `incomplete` and `truncated`. An older CLI can report unsupported.
+- `rules.list`, `{offset}`: `rules list --offset <u32> --json`. One page in
+  load order with at most 64 public rule records (8192 total). The requested
+  index, row count and next index must agree. Past the end returns no rows.
+- `config.show`, `{}`: `config show --json`. One public running configuration,
+  not a file read. No path, key, mode change or reload request is accepted.
 - `alerts.list`, `{since?, limit?, unacked?}`: zero or more alert envelopes.
   `since` is an opaque returned cursor (pass it unchanged); `limit` is
   an integer from 1 to 1000; `unacked` is boolean. Omit unused fields.
@@ -69,6 +74,11 @@ line decoding, lifetime keys and bounded image fields. The CLI projects process
 truncation into a separate boolean and always emits the three status lists.
 An alert detail must match the requested key. Cited events may be absent;
 new event kinds still need a valid envelope. Additive fields survive validation
+except in the two public rule and configuration projections. These must round
+trip through bounded types without adding, dropping or truncating fields.
+Generations and pack versions are canonical unsigned decimal strings. This
+agent reports no automatic enforcement; a `protect` policy runs as `audit`.
+An older CLI may not provide these reads; do not infer settings from counters.
 except in the two public record projections (action history and allowlist),
 which must match bounded types with no added, missing or truncated field. Store
 keys and cursors are exact decimal strings; wall times and event ids keep the
