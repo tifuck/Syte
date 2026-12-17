@@ -225,6 +225,11 @@ window.Desktop = (() => {
     return frame;
   }
 
+  function markStale() {
+    viewError = { title: 'Stale snapshot' };
+    showStatus();
+  }
+
   // Shell-only builds expose real reads without simulating missing screens.
   async function basic(root, ctx) {
     if (missing[route]) {
@@ -253,8 +258,7 @@ window.Desktop = (() => {
       if (ctx.signal.aborted) return;
       panel.replaceChildren(el('h2', '', 'Observed processes'));
       if (data.boot_id !== ctx.status.boot_id) {
-        viewError = { title: 'Stale snapshot' };
-        showStatus();
+        markStale();
         panel.append(el('p', '', 'Agent restarted. Refresh before comparing observations.'), button('Refresh', refresh));
         return;
       }
@@ -464,5 +468,5 @@ window.Desktop = (() => {
     refresh();
   });
 
-  return Object.freeze({ register, go, refresh, announce, ...Controls, text, items, show, processes, actions, allowlist });
+  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist });
 })();

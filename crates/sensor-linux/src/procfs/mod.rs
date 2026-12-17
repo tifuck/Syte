@@ -5,6 +5,7 @@
 //! - [`walk`]: one pass over `/proc`, giving a [`Snapshot`] of
 //!   [`ProcessRecord`]s and [`Counters`].
 //! - [`walk_seed`]: bounded process images only, for startup lineage.
+//! - [`observe`]: bounded current measurements for supplied process keys.
 //! - [`parse`]: pure parsers, bytes in and typed values out.
 //! - [`parse_fd_link`], [`path_kind`] and [`socket_kind`]: the
 //!   standard-stream rule.
@@ -19,12 +20,16 @@ pub(crate) mod fixture;
 pub mod limits;
 mod maps;
 mod net;
+mod observations;
 pub mod parse;
 mod stdio;
 mod walk;
 
 pub use maps::{Mapping, MappingKind, Maps, parse_maps, parse_maps_line};
 pub use net::{NetEntry, SocketRecord, parse_net_line, parse_socket_link, parse_unix_line};
+pub use observations::{
+    ExecutableMetadata, ObservationGaps, Observations, ProcessObservation, observe,
+};
 pub use stdio::{FdLink, parse_fd_link, path_kind, socket_kind};
 pub(crate) use walk::read_bounded;
 pub use walk::{

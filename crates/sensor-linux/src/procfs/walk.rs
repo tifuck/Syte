@@ -462,7 +462,7 @@ enum Scope {
 }
 
 /// How a read failed.
-enum Failure {
+pub(super) enum Failure {
     /// The process or file is gone (`ENOENT`, `ESRCH`).
     Gone,
     /// Not allowed (`EACCES`, `EPERM`).
@@ -474,7 +474,7 @@ enum Failure {
 /// `ESRCH` on Linux: `/proc` files of a process that just exited.
 const ESRCH: i32 = 3;
 
-fn failure(error: &io::Error) -> Failure {
+pub(super) fn failure(error: &io::Error) -> Failure {
     match error.kind() {
         io::ErrorKind::NotFound => Failure::Gone,
         io::ErrorKind::PermissionDenied => Failure::Denied,
@@ -862,7 +862,7 @@ impl Reader<'_> {
 /// The file id of a file: `st_dev` as `stat(2)` reports it, and the inode
 /// number (LINUX-SENSORS.md, process sensor: the volume encoding of this
 /// sensor).
-fn file_id(meta: &Metadata) -> FileId {
+pub(super) fn file_id(meta: &Metadata) -> FileId {
     FileId::new(meta.dev(), u128::from(meta.ino()))
 }
 

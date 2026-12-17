@@ -17,6 +17,7 @@
 //!   sequence, owner, group and mode, removal.
 //! - [`access`]: peer credentials, the role decision, the group database.
 //! - [`tap`]: the `events.tail` fan-out and its per-subscriber buffers.
+//! - [`observe`]: the `observations` sampler and its worker thread.
 //! - [`server`]: the loop, the clients, the requests, `status`.
 //!
 //! # Limits
@@ -78,6 +79,7 @@
 //! before the shutdown deadline; then every connection is closed.
 
 pub mod access;
+pub mod observe;
 pub mod server;
 pub mod socket;
 pub mod tap;
