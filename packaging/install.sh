@@ -1,0 +1,759 @@
+#!/bin/sh
+# Offline release entry point. The installed copy is the remover, so removal
+# needs neither a bundle nor code sourced from the current directory.
+# Authenticate the archive before invoking this script. Supply the trusted
+# SHA-256 of release.manifest independently. First line (space-separated):
+# portable-v1 MAJOR.MINOR.PATCH ARCH SENSOR_OFFSET SENSOR_BYTES SENSOR_SHA256
+# Remaining lines: sha256sum output for install.sh and each payload file,
+# with bundle-relative paths matching their final destinations.
+set -efu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+unset CDPATH
+umask 022
+
+die() { echo "antimalware: $*" >&2; exit 1; }
+need() { for tool do command -v "$tool" >/dev/null || die "missing $tool"; done; }
+need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir readlink
+uid=$(id -u)
+service_gid=0
+root=
+if [ "${1-}" = --stage ]; then
+	[ "$uid" != 0 ] || die 'staging is unprivileged only'
+	service_gid=$(id -g)
+	root=${2-}
+	case $root in /tmp/?*) ;; *) die 'stage in a private directory under /tmp' ;; esac
+	case $root/ in *//*|*/../*|*/./*|*[!a-zA-Z0-9._/-]*) die 'unsafe stage path' ;; esac
+	shift 2
+else
+	[ "$uid" = 0 ] || die 'live operation requires root; tests require --stage ROOT'
+fi
+
+# Check parents first, including dangling symlinks. No other user may
+# replace a component between inspection and use. Only /tmp may be sticky.
+trusted() {
+	case $(stat -c '%u:%a' "$1") in
+		"$uid":[0-7][0145][0145]) ;;
+		*) die "unsafe owner or permissions: $1" ;;
+	esac
+}
+parents() {
+	[ -n "$1" ] || return 0
+	parents "${1%/*}"
+	[ ! -L "$1" ] || die "linked directory: $1"
+	if [ -e "$1" ]; then
+		[ -d "$1" ] || die "not a directory: $1"
+		if [ "$1" = /tmp ]; then
+			[ "$(stat -c '%u:%a' /tmp)" = 0:1777 ] || die 'unsafe /tmp'
+		else
+			trusted "$1"
+		fi
+	fi
+}
+regular() {
+	[ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c %h "$1")" = 1 ] || die "missing or unsafe file: $1"
+	trusted "$1"
+}
+absent() { [ ! -L "$1" ] && [ ! -e "$1" ]; }
+hash() { result=$(sha256sum < "$1") || exit 1; printf '%s\n' "${result%% *}"; }
+
+parents "$root"
+if [ -n "$root" ]; then
+	[ "$(stat -c %a "$root")" = 700 ] || die 'expected private stage (0700)'
+fi
+exec 9<"$root/"
+flock -n 9 || die 'another operation is in progress'
+
+agent=usr/bin/antimalware-agent
+unit=antimalware-agent.service
+unitfile=usr/lib/systemd/system/$unit
+bootpath=etc/systemd/system/multi-user.target.wants/$unit
+wanted=$root/$bootpath
+boot_target=../../../../$unitfile
+config=etc/antimalware/agent.toml
+socket=/run/antimalware/ctl.sock
+pack=usr/share/antimalware/rules
+receipt=usr/lib/antimalware/portable.sha256
+remover=usr/lib/antimalware/remove.sh
+core="$agent usr/bin/antimalware-ctl $unitfile
+$pack/pack.manifest $pack/behavior/execution/LNX-EXEC-0004.yaml
+$pack/fim/sensitive.yaml $pack/fim/system.yaml $remover"
+access=usr/lib/antimalware/desktop-access.sh
+enrollment=usr/lib/antimalware/desktop-user
+hook=$unitfile.d/50-portable-desktop.conf
+desktop_files="usr/bin/antimalware-desktop usr/bin/antimalware-session
+usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop
+usr/share/icons/hicolor/scalable/apps/antimalware.svg $access $hook"
+desktop="$desktop_files $enrollment"
+
+# Only fixed paths can be installed or removed. A receipt is a
+# checksum of that exact set, never a list of instructions or pathnames.
+inventory() (
+	cd "$root/" || exit 1
+	printf '%s %s %s\n' "$1" "$2" "$boot"
+	shift 2
+	sha256sum "$@"
+)
+parents "$root/${receipt%/*}"
+old=
+owned=
+boot=
+if ! absent "$root/$receipt"; then
+	regular "$root/$receipt"
+	read -r previous old boot < "$root/$receipt"
+	case $boot in [0-9]*:*) ;; *) die 'unknown boot link ownership; unsupported receipt' ;; esac
+	case $old in
+		cli) owned=$core ;;
+		desktop) owned="$core $desktop" ;;
+		*) die 'invalid portable receipt' ;;
+	esac
+	for f in $owned; do
+		parents "$root/${f%/*}"
+		regular "$root/$f"
+		case $f in usr/bin/*|"$remover") [ -x "$root/$f" ] || die "not executable: /$f" ;; esac
+	done
+	actual=$(inventory "$previous" "$old" $owned)
+	[ "$actual" = "$(cat "$root/$receipt")" ] || die 'modified installation; refusing to replace or delete'
+fi
+
+# The four required regular files were checked individually (or the tree
+# must be empty). Count everything except the exact permitted directories.
+check_tree() {
+	[ -d "$1" ] || return 0
+	entries=$(find "$1" -mindepth 1 ! \( -type d \( -path "$1/behavior" -o \
+		-path "$1/behavior/execution" -o -path "$1/fim" \) \) -prune -printf .)
+	[ "$entries" = "$2" ] || die "foreign packaged content: $1"
+}
+parents "$root/$pack"
+check_tree "$root/$pack" "${old:+....}"
+
+# Debian may report /lib even when the installed path is under /usr.
+# Never follow a staged absolute symlink into the host filesystem.
+parents "$root/${unitfile%/*}"
+if [ -L "$root/lib" ]; then
+	case $(readlink "$root/lib") in usr/lib|/usr/lib) ;; *) die 'unexpected /lib alias' ;; esac
+	if [ -z "$root" ]; then [ /lib -ef /usr/lib ] || die 'unresolved /lib alias'; fi
+else
+	parents "$root/lib/systemd/system"
+	absent "$root/lib/systemd/system/$unit" || die 'foreign /lib unit'
+fi
+# Only the exact link we created belongs to this transaction. Never use
+# systemctl disable: it can remove unrelated administrator-created links.
+boot_id() {
+	identity=$(TZ=UTC0 stat -c '%i:%w' "$1") || return 1
+	# An inode can be reused immediately after an administrator unlinks it.
+	case $identity in *:-|*:) return 1 ;; esac
+	printf '%s\n' "$identity"
+}
+owned_link() {
+	[ -n "$boot" ] && [ -L "$wanted" ] && [ "$(stat -c '%u:%h' "$wanted")" = "$uid:1" ] &&
+	[ "$(readlink "$wanted")" = "$boot_target" ] && [ "$(boot_id "$wanted")" = "$boot" ]
+}
+parents "${wanted%/*}"
+was_enabled=disabled
+if ! absent "$wanted"; then
+	[ -n "$old" ] && owned_link || die 'unowned or replaced enablement link'
+	was_enabled=enabled
+fi
+for dir in etc/systemd/system run/systemd/system usr/local/lib/systemd/system usr/lib/systemd/system; do
+	parents "$root/$dir"
+	if [ "$dir/$unit" != "$unitfile" ]; then
+		absent "$root/$dir/$unit" || die "foreign unit: /$dir/$unit"
+	fi
+	if [ "$dir/$unit" = "$unitfile" ] && ! absent "$root/$unitfile.d"; then
+		parents "$root/$unitfile.d"
+		extra=$(find "$root/$unitfile.d" -mindepth 1 ! -path "$root/$hook" -print -quit)
+		[ -z "$extra" ] && { [ "$old" = desktop ] || absent "$root/$hook"; } || die 'unsupported unit overrides'
+	else
+		absent "$root/$dir/$unit.d" || die "unsupported unit overrides: /$dir/$unit.d"
+	fi
+done
+system() { env -i PATH="$PATH" LC_ALL=C systemctl --system --no-pager "$@"; }
+property() { system show --property="$1" --value "$unit"; }
+running_agent() { [ "$1" -gt 0 ] && [ "/proc/$1/exe" -ef "/$agent" ]; }
+check_topology() {
+	dropins=$(property DropInPaths)
+	triggers=$(property TriggeredBy)
+	if [ "${1-}" = desktop ]; then
+		case $dropins in
+			"/$hook"|"/${hook#usr/}") [ "$dropins" -ef "/$hook" ] || die 'shadowed desktop hook' ;;
+			*) die 'unexpected desktop hook list' ;;
+		esac
+	else
+		[ -z "$dropins" ] || die 'unexpected unit override'
+	fi
+	[ -z "$triggers" ] && [ "$(property Names)" = "$unit" ] &&
+		[ "$(property NeedDaemonReload)" = no ] || die 'unsupported unit overrides, activation, aliases or pending reload'
+}
+check_unit() {
+	check_topology "$1"
+	fragment=$(property FragmentPath)
+	case $fragment in
+		"/$unitfile"|"/lib/systemd/system/$unit")
+			[ "$fragment" -ef "/$unitfile" ] && [ "$(property LoadState)" = loaded ] && return 0 ;;
+	esac
+	die "missing or shadowed unit: $fragment"
+}
+if [ -z "$root" ]; then
+	need env systemctl sleep
+	[ -d /run/systemd/system ] && [ "$(cat /proc/1/comm)" = systemd ] || die 'systemd required'
+	was_active=$(property ActiveState)
+	case $was_active in active|inactive|failed) ;; *) die 'unit changing state' ;; esac
+	if [ -n "$old" ]; then
+		check_unit "$old"
+		[ "$(property UnitFileState)" = "$was_enabled" ] || die 'unsupported unit enablement'
+		if [ "$was_active" = active ]; then running_agent "$(property MainPID)" || die 'unexpected running agent'; fi
+	else
+		[ "$(property LoadState)" = not-found ] && [ "$was_active" = inactive ] || die 'foreign unit'
+		check_topology
+	fi
+fi
+
+# systemd removes RuntimeDirectory recursively on stop. Do not let a start,
+# update or removal take ownership of an unrelated directory or its contents.
+runtime=$root/run/antimalware
+parents "$runtime"
+if ! absent "$runtime"; then
+	foreign=$(find "$runtime" -mindepth 1 ! \( -path "$root$socket" -type s -uid "$uid" -links 1 \) -print -quit)
+	[ -z "$foreign" ] && [ -n "$old" ] && [ "${was_active-}" = active ] &&
+		[ "$(stat -c '%g:%a' "$runtime")" = "$service_gid:711" ] || die 'unmanaged runtime directory or contents'
+fi
+
+# Never infer a login from an environment variable, tty or home directory.
+# The root caller names one account. Updates cannot transfer enrollment.
+resolve_reader() {
+	parents "$root/etc"
+	account=$(desktop_account "$reader") || die 'expected a unique local desktop user and local groups'
+	read -r reader_uid primary reader_gid member <<EOF
+$account
+EOF
+	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" "$member" || die 'local desktop account and NSS disagree'
+	if [ "$old" = desktop ]; then
+		read -r saved saved_uid saved_primary saved_gid ownership < "$root/$enrollment"
+		[ "$saved $saved_uid $saved_primary $saved_gid" = "$reader $reader_uid $primary $reader_gid" ] || die 'desktop identity changed'
+		case $ownership in added|existing) ;; *) die 'unknown membership ownership' ;; esac
+	else
+		ownership=existing
+	fi
+}
+create_group() {
+	[ -z "$root" ] || return 1
+	groupadd --system antimalware
+}
+change_member() {
+	[ -z "$root" ] || return 1
+	case $1 in yes) opt=-a ;; no) opt=-d ;; *) return 1 ;; esac
+	gpasswd "$opt" "$reader" antimalware
+}
+# Called during rollback too: do not rely on errexit or act on a reused ID.
+ensure_member() {
+	current=$(desktop_account "$reader") || return 1
+	desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" || return 1
+	case $current in
+		"$reader_uid $primary $reader_gid $1") ;;
+		"$reader_uid $primary $reader_gid "*) change_member "$1" || return 1 ;;
+		*) return 1 ;;
+	esac
+	[ "$(desktop_account "$reader")" = "$reader_uid $primary $reader_gid $1" ] &&
+		desktop_nss "$reader" "$reader_uid" "$primary" "$reader_gid" "$1"
+}
+withdraw_reader() {
+	if [ "$ownership:$member" = added:yes ]; then
+		undo_member=yes
+		ensure_member no || die 'could not remove owned membership'
+	fi
+}
+
+# Stage on the destination filesystem. The verified tree cannot contain
+# even temporary files. Its four fixed members have distinct basenames.
+locations() {
+	dst=$root/$1
+	case $1 in
+		"$pack"/*) side=$root/$pack.${1##*/} ;;
+		*) side=$dst ;;
+	esac
+	backup=$side.portable-old
+	staged=$side.portable-new
+}
+# Arm recovery before the synchronous stop. Restart=always must never see
+# a partially replaced installation, even if the old process crashes.
+quiesce() {
+	[ -z "$root" ] || return 0
+	reload=yes
+	if [ -n "$old" ]; then
+		system stop "$unit"
+		[ "$(property ActiveState)" = inactive ] || die 'unit did not stop'
+	fi
+}
+start_replacement() {
+	# ExecStartPost can grant before systemctl returns, even to an existing member.
+	if [ "$mode" = desktop ]; then provisional_acl=yes; fi
+	starting=yes
+	system start "$unit"
+}
+withdraw_provisional_acl() (
+	# Serialize with the hook and put its input back in staging so a pending
+	# automatic restart cannot immediately grant again. Retain it for recovery.
+	exec 8<"$root/usr/lib/antimalware" || exit 1
+	flock -w 5 8 || exit 1
+	mv -nT "$root/$enrollment" "$root/$enrollment.portable-new" && absent "$root/$enrollment" ||
+		echo 'antimalware: disable the desktop hook manually' >&2
+	absent "$root$socket" || desktop_acl bare || desktop_acl revoke
+)
+rollback() {
+	trap '' HUP INT TERM
+	set +e
+	failed=
+	# An unsuccessful start can still have a pending automatic restart.
+	# Keep backups rather than switching files under a running replacement.
+	if [ -n "$starting" ]; then
+		if ! system stop "$unit" || [ "$(property ActiveState)" != inactive ]; then
+			if [ "$undo_member" = no ]; then
+				ensure_member no || echo 'antimalware: remove provisional membership manually' >&2
+			fi
+			if [ -n "$provisional_acl" ]; then
+				withdraw_provisional_acl || echo 'antimalware: inspect provisional ACL and desktop hook manually' >&2
+			fi
+			echo 'antimalware: rollback blocked; stop replacement and recover portable backups manually' >&2
+			return 1
+		fi
+		system reset-failed "$unit" || echo 'antimalware: could not clear service start limits' >&2
+		if [ -z "$old" ]; then
+			save_retry || { failed=yes; echo 'antimalware: cannot record retained store; manual recovery required' >&2; }
+		fi
+	fi
+	access_failed=
+	if [ -n "$undo_member" ]; then ensure_member "$undo_member" || access_failed=yes; fi
+	if [ -n "$undo_acl" ]; then desktop_acl check || desktop_acl grant || access_failed=yes; fi
+	for f in $pending; do
+		locations "$f"
+		if [ "$f" = "$bootpath" ] && [ "$was_enabled" = disabled ]; then
+			if owned_link; then rm "$wanted" || failed=yes; fi
+		elif [ -f "$backup" ] || [ -L "$backup" ]; then
+			if [ "$backup" -ef "$dst" ]; then rm "$backup" || failed=yes
+			else mv -fT "$backup" "$dst" || failed=yes; fi
+		else
+			case " $added " in *" $f "*) rm -f "$dst" || failed=yes ;; esac
+		fi
+		rm -f "$staged" || failed=yes
+	done
+	if [ "$reload" = desktop ]; then
+		system daemon-reload || failed=yes
+	elif [ -n "$reload" ]; then
+		system daemon-reload || failed=yes
+		if [ "$was_active" = active ]; then
+			[ -z "$failed" ] && system start "$unit" && system is-active --quiet "$unit" &&
+				running_agent "$(property MainPID)" || failed=yes
+		else
+			case $(property ActiveState) in inactive|failed) ;; *) failed=yes ;; esac
+		fi
+		if [ -n "$old" ]; then
+			[ "$(property UnitFileState)" = "$was_enabled" ] || failed=yes
+			if [ "$was_enabled" = enabled ]; then owned_link || failed=yes; fi
+		else
+			absent "$wanted" && [ "$(property LoadState)" = not-found ] || failed=yes
+		fi
+	fi
+	if [ -n "$failed$access_failed" ]; then echo 'antimalware: rollback incomplete; inspect files, service and enrollment' >&2; fi
+}
+begin() {
+	pending="$1 $receipt ${2-}"
+	added= reload= starting= undo_member= undo_acl= provisional_acl=
+	for f in $pending; do
+		locations "$f"
+		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
+	done
+	trap rollback EXIT
+	trap 'exit 1' HUP INT TERM
+}
+replace() {
+	locations "$1"
+	if [ "$1" = "$bootpath" ]; then
+		if [ "${2-}" != remove ]; then
+			mv -nT "$staged" "$dst"
+			absent "$staged" || die 'enablement link appeared during install'
+			return 0
+		fi
+		owned_link || die 'enablement link changed during removal'
+	fi
+	# Watch all pending backups, including a signal between ln and mv.
+	if absent "$dst"; then added="$1 $added"; else ln -PT "$dst" "$backup"; fi
+	if [ "${2-}" = remove ]; then rm "$dst"
+	else mv -fT "$staged" "$dst"; fi
+}
+finish() {
+	trap '' HUP INT TERM
+	trap - EXIT
+	for f in $pending; do locations "$f"; rm -f "$backup"; done
+	if [ -n "$retrying" ]; then rm "$retry"; fi
+}
+
+retrying=
+case ${0##*/} in
+	remove.sh)
+		[ -n "$old" ] || die 'no portable installation'
+		case $#:${1-} in
+			0:|1:--desktop) [ "$old" = desktop ] || die 'use remove.sh --all to remove the service'
+				if [ -z "$root" ] && [ -t 0 ]; then
+					printf 'Also remove the agent service? [y/N] '
+					read -r answer || answer=n
+					case $answer in y|Y|yes) set -- --all ;; esac
+				fi ;;
+			1:--all) ;;
+			*) die 'usage: remove.sh [--stage ROOT] [--desktop|--all]' ;;
+		esac
+		if [ "$old" = desktop ]; then
+			. "$root/$access"
+			read -r reader _ < "$root/$enrollment"
+			if [ -z "$root" ]; then need gpasswd getent getfacl setfacl; fi
+			resolve_reader
+		fi
+		if [ "${1-}" = --all ]; then
+			unlink_boot=
+			if [ "$was_enabled" = enabled ]; then unlink_boot=$bootpath; fi
+			begin "$owned" "$unlink_boot"
+			quiesce
+			if [ "$old" = desktop ]; then withdraw_reader; fi
+			for f in $pending; do replace "$f" remove; done
+			if [ -z "$root" ]; then
+				system daemon-reload
+				[ "$(property LoadState)" = not-found ] || die 'unit still loaded'
+			fi
+			finish
+			echo 'Removed portable files. Configuration, group and state retained.'
+		else
+			begin "$desktop"
+			if [ -z "$root" ]; then
+				# Serialize with ExecStartPost without stopping the protected service.
+				exec 8</usr/lib/antimalware
+				flock -w 5 8
+				if [ "$was_active" = active ] && ! desktop_acl bare; then
+					desktop_acl check || die 'unexpected socket or ACL'
+					undo_acl=yes
+					desktop_acl revoke || die 'could not revoke desktop ACL'
+				fi
+				reload=desktop
+			fi
+			withdraw_reader
+			inventory "$previous" cli $core > "$root/$receipt.portable-new"
+			for f in $desktop; do replace "$f" remove; done
+			replace "$receipt"
+			if [ -z "$root" ]; then
+				if [ -e /sys/fs/selinux/enforce ]; then restorecon "/$receipt"; fi
+				system daemon-reload
+				check_unit cli
+				[ "$(property ActiveState)" = "$was_active" ] || die 'service state changed during desktop removal'
+			fi
+			finish
+			echo "Service retained. To remove it run /$remover --all."
+		fi
+		exit 0 ;;
+	install.sh) ;;
+	*) die 'run sh ./install.sh from the verified bundle directory' ;;
+esac
+
+mode=cli
+files=$core
+case ${1-} in
+	--desktop)
+		[ "${2-}" = --user ] && [ -n "${3-}" ] || die 'desktop requires --user LOCAL_LOGIN'
+		reader=$3
+		mode=desktop; files="$core $desktop_files"; shift 3 ;;
+	--cli) shift ;;
+esac
+[ "$#" = 2 ] && [ "$1" = --sha256 ] || die 'usage: ./install.sh [--stage ROOT] [--cli|--desktop --user LOCAL_LOGIN] --sha256 TRUSTED_MANIFEST_DIGEST'
+[ "$mode:$old" != cli:desktop ] || die 'upgrade with --desktop or remove the desktop first'
+
+# Read distribution metadata as data, never as shell code.
+parents "$root/usr/lib"
+os=$root/usr/lib/os-release
+regular "$os"
+awk -F= '
+	{ gsub(/^"|"$/, "", $2) }
+	$1 == "ID" { id=$2 }
+	$1 == "VERSION_ID" { v=$2 }
+	$1 == "NAME" { name=$2 }
+	END {
+		if (id == "arch" || id == "opensuse-tumbleweed") exit 0
+		if (v !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+		exit !((id == "ubuntu" && v+0 >= 22.04) || (id == "debian" && v+0 >= 12) ||
+			(id == "fedora" && v+0 >= 43) || (id == "opensuse-leap" && v+0 >= 16) ||
+			((id ~ /^(rhel|rocky|almalinux)$/ || (id == "centos" && name == "CentOS Stream")) && v+0 >= 9))
+	}' "$os" || die 'unsupported distribution or version'
+
+if [ -z "$root" ]; then
+	need getconf getent groupadd sync
+	[ "$(uname -s)" = Linux ] && [ -r /sys/kernel/btf/vmlinux ] && [ -s /sys/kernel/btf/vmlinux ] || die 'Linux with kernel BTF required'
+	uname -r | awk -F. 'NR==1 { ok=($1+0>5 || ($1==5 && $2+0>=14)) } END {exit !ok}' || die 'kernel 5.14+ required'
+	getconf GNU_LIBC_VERSION | awk -F'[ .]' 'END {exit !($1=="glibc" && $2==2 && $3+0>=34)}' || die 'glibc 2.34+ required'
+	if [ -e /sys/fs/selinux/enforce ]; then need restorecon; fi
+	if getent group antimalware >/dev/null; then
+		grep -q '^antimalware:' /etc/group || die 'antimalware must be a local group'
+	fi
+fi
+
+bundle=$(pwd -P)
+[ "$bundle" -ef . ] && [ "$bundle" != / ] && [ "$bundle" != /tmp ] || die 'use a dedicated bundle directory'
+parents "$bundle"
+regular release.manifest
+[ "${#2}" = 64 ] && [ "$(hash release.manifest)" = "$2" ] || die 'untrusted release manifest'
+if [ "$mode" = cli ] && grep -Fq '  usr/bin/antimalware-desktop' release.manifest; then
+	die 'desktop bundle requires --desktop --user LOCAL_LOGIN'
+fi
+read -r format version arch offset size sensor extra < release.manifest
+[ "$format" = portable-v1 ] && [ -z "$extra" ] && [ "$arch" = "$(uname -m)" ] || die 'wrong release format or architecture'
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die 'invalid release version'
+if [ -n "$old" ]; then
+	printf '%s\n' "$previous" "$version" | sort -V -c || die 'refusing downgrade'
+fi
+case $arch in x86_64) machine=62 ;; aarch64) machine=183 ;; *) die 'unsupported architecture' ;; esac
+case $offset:$size in *[!0-9:]*|0*|*:0*|:*|*:) die 'invalid embedded object range' ;; esac
+[ "$offset" -gt 0 ] && [ "$size" -ge 64 ] && [ "$size" -le 67108864 ] || die 'invalid object size'
+
+source_for() { if [ "$1" = "$remover" ]; then echo install.sh; else echo "$1"; fi; }
+for f in $files "$config"; do
+	src=$(source_for "$f")
+	if [ "$src" != install.sh ]; then parents "$bundle/${src%/*}"; fi
+	regular "$src"
+	[ -s "$src" ] || die "empty input: $src"
+	digest=$(hash "$src")
+	grep -Fxq "$digest  $src" release.manifest || die "missing or incorrect checksum: $src"
+	parents "$root/${f%/*}"
+	if [ "$f" = "$config" ]; then
+		if ! absent "$root/$config"; then regular "$root/$config"; fi
+	elif ! printf '%s\n' $owned | grep -Fxq "$f"; then
+		absent "$root/$f" || die "unowned destination: /$f"
+	fi
+done
+
+# portable-v1 has no authenticated store compatibility field. Even equal
+# versions can be different development builds. Do not open a retained
+# database with an unknown agent, or attempt to undo SQLite migrations.
+state=$root/var/lib/antimalware
+parents "$state"
+if ! absent "$state"; then
+	[ "$(stat -c '%g:%a' "$state")" = "$service_gid:700" ] || die 'systemd would change state directory permissions'
+fi
+# After a failed first start, a successful stop leaves the database at rest.
+# Bind a retry to that exact SQLite file set and agent, never to a pathname
+# alone. This is not a general import path for stores left after removal.
+retry=$root/usr/lib/antimalware/portable-retry.sha256
+store_files='store.db store.db-wal store.db-shm store.db-journal'
+agent_hash=$(hash "$agent")
+store_snapshot() (
+	parents "$state"
+	for db in $store_files; do
+		absent "$state/$db" && continue
+		regular "$state/$db"
+		digest=$(hash "$state/$db") || exit 1
+		printf '%s  %s\n' "$digest" "$db" || exit 1
+	done
+)
+save_retry() (
+	snapshot=$(store_snapshot) || exit 1
+	[ -n "$snapshot" ] || exit 0
+	install -m 0600 /dev/null "$retry.portable-new" || exit 1
+	printf '%s\n%s\n' "$agent_hash" "$snapshot" > "$retry.portable-new" &&
+		mv -fT "$retry.portable-new" "$retry" && sync "$retry" "${retry%/*}" || exit 1
+	echo 'antimalware: retained store recorded; retry with the same agent' >&2
+)
+absent "$retry.portable-new" || die 'unfinished store recovery'
+if [ -n "$old" ]; then
+	absent "$retry" || die 'conflicting installation and recovery receipts'
+	[ "$agent_hash" = "$(hash "$root/$agent")" ] || die 'agent changed; store schema compatibility unknown, migration unsupported'
+elif ! absent "$retry"; then
+	regular "$retry"
+	[ "$(stat -c %a "$retry")" = 600 ] && [ "$(stat -c %s "$retry")" -le 512 ] || die 'unsafe store recovery receipt'
+	snapshot=$(store_snapshot)
+	[ -n "$snapshot" ] && [ "$(cat "$retry")" = "$agent_hash
+$snapshot" ] || die 'agent or retained store changed since failed activation'
+	retrying=yes
+else
+	for db in $store_files; do
+		absent "$state/$db" || die 'unmanaged store; migration unsupported'
+	done
+fi
+
+# Only allow the known defaults or inert ASCII comments. ctl config check
+# does not expose the effective paths; never try to parse TOML here.
+default_config=3331ebff770740b000a5ed4a85e27f3d85bd5c3374c564cffbf1573d616b0b71
+[ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
+if ! absent "$root/$config"; then
+	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
+	if [ "$(hash "$root/$config")" != "$default_config" ]; then
+		if grep -aEv '^[[:blank:]]*(#[[:print:][:blank:]]*)?$' "$root/$config" >/dev/null; then
+			die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install'
+		else
+			[ "$?" = 1 ] || die 'cannot read configuration'
+		fi
+	fi
+fi
+
+# Pin the default v3 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647 ] || die 'expected the default v3 pack'
+while read -r want bytes path; do
+	case $want in ''|'#'*) continue ;; esac
+	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"
+done < "$pack/pack.manifest"
+check_tree "$pack" ....
+
+# Parse only fixed ELF header fields, without running the binaries or ldd.
+elf() {
+	[ "$(od -An -tx1 -j "$2" -N6 "$1" | tr -d ' \n')" = 7f454c460201 ] &&
+	[ "$(od -An -tu2 -j "$((18 + $2))" -N2 "$1" | tr -d ' \n')" = "$3" ] || die "unexpected ELF: $1 at $2"
+}
+for f in $files; do case $f in usr/bin/*) elf "$f" 0 "$machine" ;; esac; done
+elf "$agent" "$offset" 247
+[ "$size" -le "$(($(stat -c %s "$agent") - offset))" ] || die 'truncated object'
+embedded=$(dd if="$agent" iflag=skip_bytes,count_bytes skip="$offset" count="$size" status=none | sha256sum)
+[ "${embedded%% *}" = "$sensor" ] && grep -aFq "$sensor" "$agent" || die 'embedded sensor mismatch'
+
+# No new login, supplementary groups, inherited root capabilities or
+# installer locks. Exercise the same default socket used by both clients.
+as_reader() (
+	cd / || exit 1
+	exec env -i PATH="$PATH" LC_ALL=C timeout -k 1s 10s setpriv --no-new-privs \
+		--bounding-set=-all --clear-groups --reuid "$reader_uid" --regid "$primary" \
+		"$@" 9<&- </dev/null
+)
+webkit_floor() {
+	awk -F. 'NR==1 { sub(/^[0-9]+:/,"",$1); ok=($1==2 && $2 ~ /^[0-9]+$/ && $2+0>=40) }
+		END { exit !(ok && NR==1) }'
+}
+desktop_runtime() {
+	need setpriv timeout getfacl setfacl gpasswd pkaction readelf
+	[ -x /usr/bin/timeout ] && [ -x /usr/bin/notify-send ] || die 'need /usr/bin/timeout and /usr/bin/notify-send'
+	[ "$(as_reader /usr/bin/id -u)" = "$reader_uid" ] || die 'cannot drop installer privileges'
+	as_reader /usr/bin/notify-send --version >/dev/null || die 'notify-send not usable'
+	as_reader /usr/bin/pkaction >/dev/null || die 'polkit authority unavailable'
+	case $arch in x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;; aarch64) loader=/lib/ld-linux-aarch64.so.1 ;; esac
+	# Ask the system loader for the authenticated executable's actual
+	# dependency tree. This never starts a window or runs the executable.
+	libs=$(env -i LC_ALL=C "$loader" --list "$bundle/usr/bin/antimalware-desktop") || die 'need GTK3, WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 runtimes'
+	for soname in libgtk-3.so.0 libjavascriptcoregtk-4.1.so.0 libwebkit2gtk-4.1.so.0; do
+		lib=$(printf '%s\n' "$libs" | awk -v so="$soname" '$1==so && $2=="=>" && $3 ~ /^\// { print $3; n++ } END { exit n!=1 }') || die "missing $soname"
+		if [ "$soname" = libwebkit2gtk-4.1.so.0 ]; then webkit=$(readlink -e "$lib"); fi
+	done
+	case $(awk -F= '$1=="ID" { gsub(/"/,"",$2); print $2 }' "$os") in
+		ubuntu|debian)
+			need dpkg-query
+			case $arch in x86_64) deb=amd64 ;; aarch64) deb=arm64 ;; esac
+			dpkg-query -L "libwebkit2gtk-4.1-0:$deb" | grep -Fxq "$webkit" || die 'unrecognized WebKitGTK runtime'
+			wk=$(dpkg-query -W -f='${Version}' "libwebkit2gtk-4.1-0:$deb") ;;
+		arch)
+			need pacman
+			pkg=$(pacman -Qqo "$webkit")
+			wk=$(pacman -Q "$pkg"); wk=${wk#* } ;;
+		*) need rpm; wk=$(rpm -qf --qf '%{VERSION}\n' "$webkit") ;;
+	esac
+	printf '%s\n' "$wk" | webkit_floor || die 'WebKitGTK 4.1 >= 2.40 required'
+	readelf -W --dyn-syms "$webkit" | awk '$7!="UND" && $8=="webkit_web_view_call_async_javascript_function" { found=1 }
+		END { exit !found }' || die 'WebKitGTK 4.1 lacks the 2.40 async JavaScript API'
+}
+if [ "$mode" = desktop ]; then
+	. "./$access"
+	if [ "$old" != desktop ]; then absent "$root/$enrollment" || die 'unowned desktop enrollment'; fi
+	resolve_reader
+	[ "$old:$member" != desktop:no ] || die 'desktop membership revoked; refusing to re-enroll on update'
+	if [ -z "$root" ]; then desktop_runtime; fi
+	files="$files $enrollment"
+fi
+managed=$files
+if absent "$root/$config"; then files="$files $config"; fi
+add_boot=
+if [ "$was_enabled" = disabled ]; then add_boot=$bootpath; fi
+begin "$files" "$add_boot"
+if [ -n "$add_boot" ]; then
+	mkdir -p "${wanted%/*}"
+	ln -sT "$boot_target" "$wanted.portable-new"
+	boot=$(boot_id "$wanted.portable-new") || die 'enablement link birth time unavailable'
+fi
+if { [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; } || { [ "$mode" = desktop ] && [ "$reader_gid" = missing ]; }; then
+	create_group || die 'cannot create local read-only group'
+	grep -q '^antimalware:' "$root/etc/group" || die 'missing local read-only group'
+fi
+if [ "$mode" = desktop ]; then
+	if [ "$reader_gid" = missing ]; then
+		before="$reader_uid $primary"
+		resolve_reader
+		[ "$before" = "$reader_uid $primary" ] && [ "$reader_gid" != missing ] && [ "$member" = no ] || die 'unexpected account after group creation'
+	fi
+	if [ "$member" = no ]; then
+		undo_member=no
+		ensure_member yes || die 'could not enroll desktop user'
+		ownership=added
+	fi
+fi
+for f in $files; do
+	locations "$f"
+	mkdir -p "${dst%/*}"
+	if [ "$f" = "$enrollment" ]; then
+		install -m 0600 /dev/null "$staged"
+		printf '%s %s %s %s %s\n' "$reader" "$reader_uid" "$primary" "$reader_gid" "$ownership" > "$staged"
+		continue
+	fi
+	case $f in usr/bin/*|"$remover") perms=0755 ;; "$config") perms=0600 ;; *) perms=0644 ;; esac
+	install -m "$perms" "$(source_for "$f")" "$staged"
+done
+quiesce
+for f in $files $add_boot; do replace "$f"; done
+owned_link || die 'invalid enablement link'
+inventory "$version" "$mode" $managed > "$root/$receipt.portable-new"
+replace "$receipt"
+check_tree "$root/$pack" ....
+if [ -n "$root" ]; then
+	finish
+	echo "Staged $version ($mode); no service or account changes."
+	exit 0
+fi
+if [ -e /sys/fs/selinux/enforce ]; then
+	for f in $files $add_boot "$receipt"; do restorecon "/$f"; done
+fi
+system daemon-reload
+check_unit "$mode"
+[ "$(property UnitFileState)" = enabled ] && owned_link && [ "$wanted" -ef "/$unitfile" ] || die 'unit not enabled'
+start_replacement
+
+# READY=1 precedes hook attachment. Never infer coverage from systemd, a
+# successful CLI exit alone, or counters collected across multiple samples.
+healthy() {
+	awk -v version="$version" '
+		function expect(key, value) {
+			if (seen[key] != 1 || c[key] != value) bad=1
+		}
+		$1 == "agent" && $2 == "version" && NF == 3 { agent=$3; versions++ }
+		/^counters$/ { counters=1; next }
+		/^$/ { counters=0 }
+		counters && NF == 2 { seen[$1]++; c[$1]=$2 }
+		END {
+			expect("rules.pack.default.version", "3")
+			expect("rules.last_pack_refused", "0")
+			expect("sensor.process.built_in", "1")
+			expect("sensor.process.attached", "1")
+			expect("sensor.process.fork.attached", "1")
+			expect("sensor.process.exit.attached", "1")
+			expect("alerts.store_available", "1")
+			exit (bad || versions != 1 || agent != version || seen["rules.loaded"] != 1 ||
+				c["rules.loaded"] !~ /^[1-9][0-9]*$/)
+		}'
+}
+pid=$(property MainPID)
+running_agent "$pid" || die 'unexpected running agent'
+attempt=0
+while :; do
+	status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/antimalware-ctl --socket "$socket" status) || die 'installed ctl status failed'
+	if printf '%s\n' "$status" | healthy; then break; fi
+	attempt=$((attempt + 1))
+	[ "$attempt" -lt 10 ] || die 'agent version, rule pack, process hooks or store not healthy'
+	sleep 1
+done
+if [ "$mode" = desktop ]; then
+	desktop_acl check || die 'desktop socket ACL missing or changed'
+	as_reader /usr/bin/antimalware-ctl status --json >/dev/null || die 'unelevated status unavailable'
+	as_reader /usr/bin/antimalware-ctl alerts list --limit 1 --json >/dev/null || die 'unelevated alerts unavailable'
+fi
+system is-active --quiet "$unit"
+[ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'
+finish
+echo "Installed $version ($mode); $unit active."

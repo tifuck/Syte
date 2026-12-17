@@ -47,7 +47,10 @@
 
 use std::path::Path;
 
-use antimalware_common::{Config, Counter, Ident, Mode, RulesConfig};
+use antimalware_common::{
+    BootId, Config, Counter, Ident, List, Mode, RULE_PAGE_SIZE, RuleInfo, RuleList, RuleOverrides,
+    RulePack, RuleSource, RuleStatus, RulesConfig, Text, TitleText,
+};
 use antimalware_engine::pack::limits::{
     CONTENT_FILE_MAX_BYTES, FILES_MAX, MANIFEST_MAX_BYTES, PACK_MAX_BYTES,
 };
@@ -57,7 +60,7 @@ use antimalware_engine::pack::{
 };
 use antimalware_engine::rules::limits::FILE_MAX_BYTES;
 use antimalware_engine::rules::{
-    CompiledRules, Level, PackStatus, RuleFile, RuleSet, Source, load_compiled_rules,
+    CompiledRules, Level, PackStatus, Rule, RuleFile, RuleSet, Source, Status, load_compiled_rules,
 };
 
 use crate::logger;
@@ -165,6 +168,77 @@ impl Rules {
         self.pack_refusal.is_some()
     }
 
+    /// Index the immutable load-order slice directly, including at a large
+    /// offset. Never enumerate other pages, diagnostics or override files.
+    pub(crate) fn page(&self, boot_id: BootId, generation: u64, offset: u32) -> RuleList {
+        let count = |n| u32::try_from(n).unwrap_or(u32::MAX);
+        let all = self.set().rules();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let remaining = all.get(start..).unwrap_or_default();
+        let page = remaining
+            .iter()
+            .take(RULE_PAGE_SIZE)
+            .map(|rule| self.info(rule));
+        let next_offset = (remaining.len() > RULE_PAGE_SIZE)
+            .then(|| offset.saturating_add(count(RULE_PAGE_SIZE)));
+        RuleList {
+            boot_id,
+            generation,
+            configured_mode: self.mode(),
+            pack: self.pack().map(|record| RulePack {
+                id: Text::from(record.pack()),
+                version: record.version(),
+                manifest_sha256: record.digest(),
+            }),
+            pack_refused: self.pack_refused(),
+            local_skipped: count(self.local_skipped()),
+            diagnostics: count(self.set().diagnostics().len()),
+            overrides: count(self.set().overrides().len()),
+            total: count(all.len()),
+            offset,
+            next_offset,
+            rules: List::from_items(page),
+        }
+    }
+
+    fn info(&self, rule: &Rule) -> RuleInfo {
+        let overrides = self
+            .set()
+            .override_for(rule.id())
+            .map(|item| RuleOverrides {
+                mode: item.mode(),
+                severity: item.severity(),
+                min_confidence: item.min_confidence(),
+                response_replaced: item.response().is_some(),
+            });
+        let policy_mode = self.set().effective_mode(rule, self.mode());
+        RuleInfo {
+            id: Text::from(rule.id().as_str()),
+            title: TitleText::from(rule.title()),
+            description: Text::from(rule.description()),
+            status: match rule.status() {
+                Status::Stable => RuleStatus::Stable,
+                Status::Experimental => RuleStatus::Experimental,
+                Status::Disabled => RuleStatus::Disabled,
+                Status::Deprecated => RuleStatus::Deprecated,
+            },
+            source: match rule.source() {
+                Source::PackagedPack => RuleSource::Packaged,
+                Source::UpdatedPack => RuleSource::Updated,
+                Source::Local => RuleSource::Local,
+            },
+            techniques: List::from_items(rule.attack().iter().copied()),
+            base_severity: rule.severity(),
+            severity: overrides
+                .as_ref()
+                .and_then(|o| o.severity)
+                .unwrap_or(rule.severity()),
+            overrides,
+            policy_mode,
+            effective_mode: runtime_mode(policy_mode),
+        }
+    }
+
     /// The counters `status` lists for this set: `rules.loaded`,
     /// `rules.overrides`, `rules.local_skipped` and, with a pack,
     /// `rules.pack.<id>.version`.
@@ -192,6 +266,14 @@ impl Rules {
                 })
             })
             .collect()
+    }
+}
+
+/// LiveRules evaluates and reports matches but has no action executor.
+pub(crate) fn runtime_mode(mode: Mode) -> Mode {
+    match mode {
+        Mode::Off => Mode::Off,
+        Mode::Audit | Mode::Protect => Mode::Audit,
     }
 }
 

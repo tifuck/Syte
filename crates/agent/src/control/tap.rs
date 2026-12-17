@@ -242,6 +242,12 @@ impl Hub {
             .clone()
     }
 
+    /// Calls `f` with the published process list, outside the lock.
+    pub(super) fn with_processes<R>(&self, f: impl FnOnce(&ProcessList) -> R) -> Option<R> {
+        let page = lock(&self.processes).clone()?;
+        Some(f(&page.list))
+    }
+
     /// The `eventfd` the control thread polls.
     pub fn waker(&self) -> &Waker {
         &self.waker

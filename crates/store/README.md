@@ -131,6 +131,15 @@ grows with the database size (retention keeps that bounded, P5.3.3).
 - `acknowledge_alert` is idempotent: the first call sets who and when and
   writes one `alert.acknowledge` record to `action_audit`; later calls
   change nothing.
+- `acknowledge_alert_if(key, expected, by, at)` checks the exact alert key,
+  its own `ChangeSeq` (not the global counter) and its unacknowledged state
+  in the same immediate transaction as the write. Only
+  `ConditionalAck::Acknowledged` takes a position, writes the audit record
+  and warrants publication.
+  A changed or already acknowledged alert returns `ConditionalAck::Stale`;
+  a missing key returns `Error::NotFound`. Neither writes anything. The
+  caller must check the running agent's boot separately, not against the
+  alert's boot.
 - `list_alert_change_page(&AlertChangeQuery)` (P5.1.7) is
   `list_alert_changes` with an acknowledgement filter, applied in SQL
   before the page limit (`Some(false)` includes reopened alerts). Each
@@ -182,6 +191,10 @@ Design: docs/architecture/ALLOWLISTS.md (section 8).
   is the engine's `allowlist::Entry::parse`, which the agent runs first.
 - `list_allowlist_entries()`: every entry by id, expired ones too, at
   most 4096.
+- `list_allowlist_page(before, limit)`: newest id first, strictly below
+  `before` (`None` to start). At most `ALLOWLIST_PAGE_MAX` (64) rows,
+  including entries pending expiry. Bounds variable-width fields in SQL
+  and checks stored fields before returning the page.
 - `remove_allowlist_entry(id, by, at)`: `false` and nothing written
   for an unknown id.
 - `expire_allowlist_entries(now)`: removes entries with `expires <=

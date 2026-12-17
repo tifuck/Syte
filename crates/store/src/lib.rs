@@ -39,11 +39,12 @@ use rusqlite::Connection;
 pub use alerts::{
     ALERT_AUDIT_MAX, ALERT_PAGE_MAX, Acknowledgement, AlertAuditRecord, AlertChange,
     AlertChangePage, AlertChangeQuery, AlertDetail, AlertHistory, AlertQuery, AlertSeq, ChangeSeq,
-    ListedAlert, StoredAlert,
+    ConditionalAck, ListedAlert, StoredAlert,
 };
 pub use allowlists::{
-    ALLOWLIST_ENTRIES_MAX, ALLOWLIST_REASON_MAX_BYTES, ALLOWLIST_RULE_MAX_BYTES, ALLOWLIST_SCOPES,
-    ALLOWLIST_VALUE_MAX_BYTES, AllowlistId, NewAllowlistEntry, StoredAllowlistEntry,
+    ALLOWLIST_ENTRIES_MAX, ALLOWLIST_PAGE_MAX, ALLOWLIST_REASON_MAX_BYTES,
+    ALLOWLIST_RULE_MAX_BYTES, ALLOWLIST_SCOPES, ALLOWLIST_VALUE_MAX_BYTES, AllowlistId,
+    NewAllowlistEntry, StoredAllowlistEntry,
 };
 pub use audit::{ACTION_AUDIT_PAGE_MAX, ActionAuditRecord, AuditAllowlist, AuditedAction};
 pub use error::{Error, Result};

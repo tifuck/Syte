@@ -15,11 +15,15 @@ What exists:
 - `antimalware-agent.service`: the systemd unit of the agent (P5.3.1),
   named after the binary. Every directive has its reason in a comment
   above it; the sections below summarise them.
+- `bundle.sh`: builds the guarded agent and matching CLI and assembles a
+  portable tarball for offline testing. `install.sh` installs, updates and
+  removes it. `desktop-access.conf` and `desktop-access.sh` provide a
+  desktop-only socket ACL after startup. `install-test.sh` exercises staging
+  with non-running fixtures.
 
-Status: default configuration (P1.4.1), systemd unit (P5.3.1). Packages
-not started (P5.3.2); enabling the unit on install is P5.3.6. See
-docs/progress/TRACKER.md.
-Design: docs/architecture/OVERVIEW.md, ADR-0011, ADR-0016.
+Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
+(P10) are separate work. See docs/progress/TRACKER.md.
+Design: docs/architecture/OVERVIEW.md, ADR-0011, ADR-0016, ADR-0017.
 
 ## The unit
 
@@ -137,23 +141,292 @@ Deliberately not set, each with the reason in the unit:
 security agent with this feature set that is expected, and the score is
 information, not a target.
 
-## Installing by hand
+## Portable Linux test bundle
 
-Until packages exist (P5.3.2), as root:
+**Private testing only.** These artifacts are unsigned. A SHA-256 printed by
+an untrusted source authenticates nothing. Use a trusted build and deliver
+both digests independently of the archive over an authenticated channel.
+Do not publish this output. Release signing (P6.2.1) and signed rule updates
+(ADR-0012, P6.7.3) are separate; the assembler handles no keys.
+
+### Build offline
+
+Start unprivileged at a clean, trusted checkout on native x86_64 or aarch64
+Linux. Preinstall the pinned Rust toolchain and locked dependencies, GNU
+coreutils, grep, findutils, tar, gzip, binutils, Git, awk, cmp and a C
+compiler supporting `-ffile-prefix-map`. Use private build paths outside the
+repository without spaces or `=`. Use a controlled toolchain and Cargo
+configuration; Cargo offline mode is not a sandbox for build scripts.
+
+First follow the [production object recipe](../crates/sensor-linux-ebpf/README.md#building-the-bpf-object)
+for **this same commit** (`CARGO_NET_OFFLINE=true sh scripts/ebpf-build.sh exec-sensor`).
+Keep its checked CO-RE listing, tool and BTF identities and recorded digest.
+`OBJ` is the absolute path of `bpfel-unknown-none/release/exec-sensor`
+under that target. `SHA` is its recorded lowercase SHA-256, not a digest
+recomputed from the file at packaging time. A digest alone cannot establish
+provenance or the record ABI.
 
 ```sh
-install -m 0755 antimalware-agent antimalware-ctl /usr/bin/
-install -m 0644 packaging/antimalware-agent.service /usr/lib/systemd/system/
-install -d -m 0755 /etc/antimalware
-install -m 0600 packaging/agent.toml /etc/antimalware/agent.toml
-groupadd --system antimalware   # read-only ctl access for its members
-systemctl daemon-reload
-systemctl enable --now antimalware-agent
+set -eu
+# BPF_TARGET is the absolute CARGO_TARGET_DIR of the successful sensor build.
+OBJ=${BPF_TARGET:?verified production build}/bpfel-unknown-none/release/exec-sensor
+read -r SHA sensor < "$BPF_TARGET/ebpf-shim/exec-sensor.sha256"
+[ "$sensor" = exec-sensor ] || exit 1
+export OBJ SHA
+base="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(pwd -P)")"
+mkdir -p "$base"
+CARGO_TARGET_DIR=$(mktemp -d "$base/portable.XXXXXXXX")
+export CARGO_TARGET_DIR
+sh packaging/bundle.sh --cli
 ```
 
-On SELinux systems run `restorecon` on the installed files. The release
-binary needs glibc 2.34 or later (every supported distribution has it).
-Local changes go in a drop-in: `systemctl edit antimalware-agent`.
+Each run needs a fresh, empty host target (0700). The script uses the
+[release guard](../crates/agent/README.md#process-sensor) with
+`--locked --offline`, `require-exec-sensor` and no `test-hooks`; there is
+no option to supply an ordinary agent. It checks the three lifecycle
+program symbols, the digest string and the complete embedded ELF byte range.
+It remaps build paths (including Cargo registry sources), scans the staged
+files for local paths and test hooks and checks the pinned default v3
+inventory, sizes and hashes. No loose BPF object is installed.
+
+Outputs under `CARGO_TARGET_DIR`: `antimalware-VERSION-linux-ARCH-MODE.tar.gz`,
+the same-named directory without `.tar.gz` and inspection files outside it.
+The script prints archive and manifest SHA-256 values. `release.manifest`
+starts with `portable-v1 VERSION ARCH OFFSET SIZE SENSOR_SHA256` followed by
+sorted `sha256sum` lines for `install.sh` and all installed inputs. The
+archive uses sorted paths, fixed modes, numeric uid/gid 0, epoch timestamps
+and `gzip -n`. To check reproducibility repeat in a second empty target with
+the same sources, object, environment, tools and optional assets; compare
+both hashes. No cross-toolchain reproducibility is assumed. Reuse the
+recorded object: two `ebpf-build.sh exec-sensor` runs of one commit with the
+same tools gave identical code and sections but different `.BTF` type order,
+so different object digests.
+
+### Compatibility and optional desktop
+
+The GNU target prefers static Rust libraries, not a fully static libc. The
+installer requires systemd, Linux 5.14+ with kernel BTF and glibc 2.34+
+(ADR-0011). Build against the oldest glibc baseline. For each executable
+`bundle.sh` prints direct shared libraries, the highest strong GLIBC symbol
+version and weak references separately. It rejects a hard requirement above
+2.34, dynamic Rust std and runtime search paths. It does not reject newer
+weak references. glibc older than the referenced version prints
+``weak version `GLIBC_2.39' not found`` on every start of such a binary and
+in `ldd`, which `portable-cli.sh` treats as a failure. Check startup and
+stderr on the oldest guest before accepting a build; ELF inspection does not
+verify transitive dependencies or guest support.
+
+`--cli` builds only the agent and `antimalware-ctl`. It needs no GUI inputs.
+For desktop, repeat the recipe with a fresh host target and replace the last
+command with `sh packaging/bundle.sh --desktop`. The integrated checkout
+must include `crates/desktop/ui/`, `packaging/desktop/` and `packaging/session/`.
+The app embeds its UI and links the runtime SONAMEs of GTK 3, GLib, GObject,
+GIO, WebKitGTK 4.1 (2.40+) and JavaScriptCoreGTK 4.1. The session helper is
+an additional binary of `antimalware-ctl`, not a separate Cargo package.
+
+The portable bundle uses the XDG login entry. The optional
+`antimalware-session.service` is for native packages with graphical systemd
+**user** sessions, not a system service or a portable payload file. The
+following files are added only in desktop mode:
+
+```text
+usr/bin/antimalware-desktop
+usr/bin/antimalware-session
+usr/share/applications/antimalware.desktop
+etc/xdg/autostart/antimalware-session.desktop
+usr/share/icons/hicolor/scalable/apps/antimalware.svg
+usr/lib/antimalware/desktop-access.sh
+usr/lib/systemd/system/antimalware-agent.service.d/50-portable-desktop.conf
+```
+
+Embed local UI resources in the client. Additional loose files require a
+coordinated change to the installer, receipt, removal and tests. The system
+provides the runtime; verify graphical support separately on each target.
+Both modes include `/usr/bin/antimalware-agent`,
+`/usr/bin/antimalware-ctl`, `/usr/lib/systemd/system/antimalware-agent.service`,
+`/etc/antimalware/agent.toml` and `/usr/share/antimalware/rules/` (manifest,
+`behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`).
+
+### Verified support matrix
+
+Evidence of 2026-12-17 for the x86_64 CLI bundle of commit 10c8230, built
+twice from fresh targets with identical archive and manifest digests, and
+`tests/integration/portable-cli.sh` in fresh KVM guests (details:
+[tests/integration/README.md](../tests/integration/README.md#portable-clish)):
+
+- Ubuntu 24.04.5 Server (kernel 6.8.0, systemd 255): all checks pass.
+- Arch Linux cloud image 20261215 (kernel 7.3.8, systemd 262): all checks
+  pass.
+- CentOS Stream 9 GenericCloud 20261215.0 (kernel 5.14.0-775.el9, systemd 252,
+  glibc 2.34), tested as an additional RHEL-family target: all checks pass.
+- Ubuntu 22.04.5 Server, stock kernel 5.15.0-208 (systemd 249, glibc 2.35):
+  known failure, tracked in P1.3.7. It stays in the ADR-0011 matrix. The
+  verifier rejects the exec program (`bpf_ringbuf_output`:
+  `R3 min value is negative`); fork and exit load. The installer refused the
+  unhealthy start; its output reported the retained store as recorded, and
+  the journal shows the agent stopped. That post-failure rollback was not
+  otherwise verified. The HWE kernel was not tested.
+
+Other evidence:
+
+- The CLI binaries reference no symbol version above 2.34, strong or weak.
+  On CentOS Stream 9 (glibc 2.34), `ldd` reported no missing version.
+- `antimalware-desktop` and `antimalware-session` both carry weak
+  `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`). Only
+  `antimalware-session` was run in older guests. It printed the weak-version
+  loader warning in `ldd` and at start on Ubuntu 22.04 (glibc 2.35) and
+  CentOS Stream 9 (glibc 2.34).
+- Desktop installation is not verified on any distribution.
+
+Recommendations and requirements (not guest evidence):
+
+- systemd as PID 1 and kernel BTF (`/sys/kernel/btf/vmlinux`) are required.
+  The kernel floor is 5.14 (ADR-0011). A kernel at or above it must still
+  pass the exec program's verifier, so check each new distribution kernel in
+  a guest.
+- glibc 2.34 is the floor for CLI mode.
+- For desktop mode, use glibc 2.39 or later to avoid the loader warning.
+  The installer does not enforce this yet; P5.3.8 tracks older libc support.
+- CentOS Stream 9 desktop mode is not a target. Research found WebKitGTK
+  only with the 4.0 API there (`webkit2gtk3`). It did not prove that no
+  other 4.1 provider exists.
+
+### Install and remove in a disposable guest only
+
+Run `sh packaging/install-test.sh` unprivileged for the full fixture lifecycle.
+To check desktop removal, enrollment rollback and retained state alone, run
+`sh packaging/install-test.sh --desktop-removal`. Both use a fresh private
+directory under `/tmp` (or set `TMPDIR` to a private directory under `/tmp`).
+
+For real verification use a disposable guest, never a workstation. As root,
+place the archive in a private directory and set `ARCHIVE_SHA` and
+`MANIFEST_SHA` from the trusted builder, **not** from the received files.
+Authenticate before extracting or running anything. Example for the current
+x86_64 CLI bundle, from that directory:
+
+```sh
+set -eu
+name=antimalware-0.0.0-linux-x86_64-cli
+printf '%s  %s.tar.gz\n' "${ARCHIVE_SHA:?}" "$name" | sha256sum --strict -c -
+dest=$(mktemp -d /tmp/portable.XXXXXXXX)
+tar -xzf "$name.tar.gz" -C "$dest"
+cd "$dest/$name"
+sh ./install.sh --cli --sha256 "${MANIFEST_SHA:?}"
+antimalware-ctl status
+```
+
+For a desktop install or update, authenticate the **desktop** archive and
+manifest instead. A desktop manifest cannot be used for a CLI install,
+even by omission of the mode flag. As root explicitly name the installing login:
+
+```sh
+sh ./install.sh --desktop --user "${INSTALLING_LOGIN:?}" --sha256 "${MANIFEST_SHA:?}"
+```
+
+No environment or session discovery selects the recipient. Require one
+local interactive user (uid ≥ 1000, not nobody), unique uid, primary gid
+and dedicated `antimalware` gid. Require matching NSS lookups by name and
+number for both groups, and matching membership from local files, the NSS
+group record and `id -G`. The default
+`antimalware` group is reserved for this product; do not repurpose another
+group. Install creates it if absent. No other group is modified. Only the
+named user's missing membership is added. A root-only, receipted
+`/usr/lib/antimalware/desktop-user` records the name, ids and whether
+membership was added. Updates cannot transfer it or re-enroll a revoked
+member. Remove the desktop first to make a new enrollment decision.
+
+Desktop preflight requires `gpasswd`, `setpriv`, `timeout`, `getfacl`,
+`setfacl`, `readelf`, the native package database, GTK 3, WebKitGTK 4.1
+≥ 2.40 with its async JavaScript API, JavaScriptCoreGTK 4.1,
+`/usr/bin/notify-send` and a responding polkit authority (`pkaction`).
+There is no GUI fallback. The loader and package checks do not establish
+that display, sandbox, polkit prompts or session notifications work.
+
+The agent still authorizes read requests from local group records, not
+ACLs. The desktop-only, time-limited `ExecStartPost` rechecks local ids and
+membership on each start. It adds a numeric user ACL only on the root-owned
+`0660` socket, without recalculating the mask. This lets an existing session
+connect without refreshed groups. A later ACL failure does not fail the
+service. Installation requires the ACL and successful `ctl status` and
+`ctl alerts list` as that uid with no supplementary groups or elevated
+capabilities. Both modes verify the running executable, version, process
+hooks, default v3 pack and store through systemd and `ctl`.
+
+Also test from the actual **already logged-in** desktop session without
+sudo, `newgrp` or relogin: check `antimalware-ctl status --json` and
+`antimalware-ctl alerts list --limit 1 --json`, then open the menu entry.
+Repeat after an agent restart. Verify an unrelated user cannot read, a
+revoked or reassigned account gets no new ACL, and a failing hook leaves
+protection active. Check notifications on the next login with the UI closed.
+Use disposable guests for these checks, failure rollback and SELinux.
+Staging uses local fixtures and private recorders for NSS, missing group
+creation, membership, failed starts and stops. It does not run host account
+writers, the hook, binaries or the graphical runtime.
+
+**Portable preflight limits.** Reinstall with independently trusted digests
+only within these boundaries:
+
+- `portable-v1` cannot prove store compatibility. An update requires the
+  exact same agent bytes, even at the same version. This permits client and
+  installer changes, not agent upgrades. A retained `store.db` or SQLite
+  side file without a portable receipt also blocks install, except for the
+  verified first-start retry described below. Do not remove the receipt or
+  database to bypass this check. Future agent upgrades need
+  authenticated schema metadata and a tested migration/recovery plan.
+- The installer accepts only the pinned default `agent.toml`, no file, or
+  empty/ASCII comment-only configuration. It checks the default socket
+  `/run/antimalware/ctl.sock` explicitly. Other configuration blocks an
+  install or update before any changes. `ctl config check` validates but
+  does not return effective paths. Supporting custom paths needs a trusted
+  offline query using that reader for `control.socket_path`,
+  `control.admin_group` and `agent.state_dir`. Return effective defaults
+  too, in a bounded machine-readable format with unambiguous escaping.
+  Desktop clients still require the default socket and dedicated group;
+  never enroll into a different configured group. The installer neither
+  sources TOML nor guesses a path.
+- The receipt records the inode and birth time of the installer-created
+  `multi-user.target.wants` symlink. Both are required: without birth time
+  the installer refuses to create or claim the link. Only that exact
+  relative link can be removed. Older receipts without ownership data,
+  replaced links, foreign units, other drop-ins, activation triggers and
+  aliases are unsupported. Other administrator links are not removed. Do
+  not edit accounts, the unit, configuration, ACLs or links concurrently.
+- systemd deletes `/run/antimalware` on stop. An existing directory is
+  accepted only for the active managed service, root-owned at `0711`, with
+  no contents except its optional root-owned control socket. An existing
+  `/var/lib/antimalware` must already be root-owned at `0700`; the installer
+  refuses to have systemd change its ownership or permissions.
+
+After staging, the installer explicitly stops the old unit before replacing
+any files. A failed start or health check stops the replacement first, then
+restores files, receipt and boot link, reloads systemd and starts the old
+unit only if it was active. Recovery reverses membership changes, not
+database writes, dedicated group creation or newly created directories.
+If the first start fails but the replacement stops, a newly created store
+stays in place. A root-only `/usr/lib/antimalware/portable-retry.sha256`
+records the agent digest and stopped SQLite file set and hashes. Retry the
+same authenticated install after fixing the activation problem. A changed
+agent or store is refused. A successful retry removes the recovery receipt;
+normal removal does not create one.
+
+If the replacement cannot be stopped, recovery leaves `.portable-old`
+backups for manual intervention. Under the hook lock it moves provisional
+enrollment to `desktop-user.portable-new` to prevent another grant and
+revokes the matching socket ACL even for a pre-existing member. Check the
+hook, ACL and group before restoring files after a blocked rollback. A
+power loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
+the unprivileged fixtures exercise file transactions and a service recorder,
+not systemd, SELinux or a running agent.
+
+`/usr/lib/antimalware/remove.sh` is the installed copy of `install.sh`.
+`sh /usr/lib/antimalware/remove.sh --desktop` asks whether to remove the
+service too (noninteractive default: keep it). Keeping the service removes
+only the matching socket ACL and desktop files, then reloads systemd without
+restarting the agent. `--all` removes the whole portable install, retaining
+configuration, group and state. Both withdraw only installer-added membership;
+pre-existing membership survives. Existing connections retain their roles
+until they close. A missing or modified managed file requires investigation,
+not a forced overwrite.
 
 ## Changing the configuration
 

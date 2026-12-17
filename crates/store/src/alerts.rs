@@ -232,6 +232,15 @@ pub struct Acknowledgement {
     pub by: User,
 }
 
+/// What [`Store::acknowledge_alert_if`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditionalAck {
+    /// Acknowledged the reviewed revision and recorded it in the audit.
+    Acknowledged,
+    /// The alert changed or was already acknowledged. Nothing to publish.
+    Stale,
+}
+
 /// One alert with the events it cites.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertDetail {
@@ -308,6 +317,9 @@ const AUDIT_REOPEN: &str = "INSERT INTO action_audit (at_ns, action, alert_boot_
 const GET_EVENTS: &str = "SELECT e.event FROM alert_events AS l JOIN events AS e \
      ON e.boot_id = l.boot_id AND e.event_id = l.event_id \
      WHERE l.alert_seq = ?1 ORDER BY l.position";
+
+const GET_FOR_ACK: &str = "SELECT changed_seq, acked_at_ns IS NULL FROM alerts \
+     WHERE boot_id = ?1 AND event_id = ?2";
 
 const ACKNOWLEDGE: &str = "UPDATE alerts SET acked_at_ns = ?3, acked_by = ?4, changed_seq = ?5 \
      WHERE boot_id = ?1 AND event_id = ?2 AND acked_at_ns IS NULL";
@@ -770,6 +782,35 @@ impl Store {
     /// record is written. [`Error::NotFound`] if no alert has this key.
     /// Acknowledging gives the alert the next change position.
     pub fn acknowledge_alert(&mut self, key: EventKey, by: &User, at: WallTime) -> Result<bool> {
+        self.acknowledge(key, None, by, at)
+    }
+
+    /// Acknowledges only an unacknowledged alert at exactly `expected`.
+    /// A repeat, reopen or prior acknowledgement returns [`ConditionalAck::Stale`]
+    /// without taking a change position or writing an audit record.
+    /// [`Error::NotFound`] if no alert has this key. The caller checks the
+    /// running agent's boot separately from the alert's boot in `key`.
+    pub fn acknowledge_alert_if(
+        &mut self,
+        key: EventKey,
+        expected: ChangeSeq,
+        by: &User,
+        at: WallTime,
+    ) -> Result<ConditionalAck> {
+        if self.acknowledge(key, Some(expected), by, at)? {
+            Ok(ConditionalAck::Acknowledged)
+        } else {
+            Ok(ConditionalAck::Stale)
+        }
+    }
+
+    fn acknowledge(
+        &mut self,
+        key: EventKey,
+        expected: Option<ChangeSeq>,
+        by: &User,
+        at: WallTime,
+    ) -> Result<bool> {
         let by = serde_json::to_string(by).map_err(|_| Error::Encode)?;
         let boot = &key.boot_id.as_bytes()[..];
         let id = u64_to_sql(key.event_id.get());
@@ -777,6 +818,19 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            // BEGIN IMMEDIATE excludes other writers through the audit and commit.
+            // Compare exactly, without the saturation used for paging cursors.
+            let (seq, open): (i64, bool) = tx
+                .prepare_cached(GET_FOR_ACK)?
+                .query_row(params![boot, id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?
+                .ok_or(Error::NotFound(key))?;
+            let current = u64::try_from(seq).map_err(|_| Error::Malformed("alerts.changed_seq"))?;
+            if !open || current != expected.get() {
+                return Ok(false);
+            }
+        }
         let position = next_change(&tx)?;
         let changed = tx
             .prepare_cached(ACKNOWLEDGE)?
