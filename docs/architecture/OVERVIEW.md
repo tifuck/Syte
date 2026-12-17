@@ -341,6 +341,12 @@ boundary; its crate docs have the details.
 - The agent is a systemd system service, enabled on install, started at
   boot before any login, restarted on exit (P5.3.6). It is never started on
   demand by a client.
+- The [portable test installer](../../packaging/README.md#portable-linux-test-bundle)
+  stages before stopping the old service and retains backups through the
+  replacement's health checks. It owns one boot link, not all links to
+  the unit. Recovery restores files and prior running state, not database
+  contents: unknown schema transitions and unresolved configuration paths
+  block an update before the service is stopped.
 - `ctl`, the session helper and the desktop app are clients. They hold no
   sensors, rules or state; starting or closing them changes nothing in
   protection.
