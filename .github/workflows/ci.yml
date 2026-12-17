@@ -132,13 +132,15 @@ jobs:
         run: sh scripts/tests/check-hygiene-test.sh
       - name: Progress helper tests
         run: sh scripts/tests/progress-test.sh
+      - name: Release script tests
+        run: sh scripts/tests/release-scripts-test.sh
       # Blocking: the scripts are shellcheck clean with the version the image
       # ships. A finding that is intended gets a disable directive with a
       # reason on the line above it.
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh
+          shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/get-syte.sh packaging/sign-release.sh
 
   # Full-history secret scan with the gitleaks binary (MIT). The
   # gitleaks-action is not used: its EULA requires a license key for
