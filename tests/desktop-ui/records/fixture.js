@@ -13,10 +13,15 @@ document.addEventListener('DOMContentLoaded', () => {
   const otherBoot = '12345678-1234-1234-1234-123456789abc';
   let reboot = false;
   const status = window.Agent.status;
+  const baseConfig = window.Agent.config;
   window.Agent = Object.freeze({ ...window.Agent, status: async () => {
     const current = await status();
     if (scenario === 'records-reboot' && reboot) current.boot_id = boot_id = otherBoot;
     return current;
+  }, config: async current => {
+    if (!baseConfig) return undefined;
+    const body = await baseConfig({ ...current, boot_id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' });
+    return { ...body, boot_id: current.boot_id };
   } });
 
   const base = Date.now();
