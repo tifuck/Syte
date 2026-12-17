@@ -18,17 +18,21 @@ mod follow;
 mod output;
 
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
-    CONFIG_PATH, ConfigShowParams, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams,
-    INCIDENTS_PAGE_SIZE, IncidentsListParams, IncidentsShowParams, KindFilter, NAME,
-    ObservationsParams, PageSize, ProcessesListParams, Request, RequestType, Response,
-    ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
+    AllowlistRemoveParams, CONFIG_PATH, Config, ConfigReloadParams, ConfigShowParams, Cursor,
+    EndReason, ErrorCode, EventKey, EventsTailParams, INCIDENTS_PAGE_SIZE, IncidentsListParams,
+    IncidentsShowParams, KindFilter, Mode, NAME, ObservationsParams, PageSize, ProcessesListParams,
+    Request, RequestType, Response, ResponseLine, RulesResetParams, SCHEMA_VERSION, SkipReason,
+    StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -67,6 +71,15 @@ pub const EXIT_BUSY: u8 = 10;
 /// is unknown: the alert may be acknowledged, and a repeat may have
 /// reopened it since. Not a reason to retry: inspect the alert first.
 pub const EXIT_ACK_UNKNOWN: u8 = 11;
+
+/// A change was saved but is not in force: the agent refused the reload
+/// after it, or is not running (`mode`).
+pub const EXIT_NOT_APPLIED: u8 = 12;
+
+/// How long `allowlist add` and `remove`, `rules set` and `reset` and
+/// `mode` wait for the agent's answer: past its own 30 s limit for a
+/// policy change, so the agent says first when the outcome is unknown.
+pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// How long `status` waits for its answer, `events tail` and `alerts
 /// tail` for the acknowledgement of their subscription, and `alerts list` and `alerts
@@ -156,6 +169,26 @@ commands:
                                   acknowledge one alert as yourself (root
                                   only); acknowledging again keeps the first
                                   acknowledgement; prints the alert's state
+  allowlist add --scope <scope> --value <value> [--rule <id>]
+                [--expires <when>] --reason <text> [--json]
+                                  add an exemption (root only), checked by
+                                  the agent and in force at once; scope
+                                  path, hash, lineage (2 to 4 --value
+                                  paths, oldest first), user (never uid 0)
+                                  or rule; --expires takes 30m, 12h, 7d or
+                                  2027-01-31T00:00:00Z
+  allowlist remove <id> [--json]  remove an exemption (root only)
+  rules set <rule id> [--mode <off|audit|protect>] [--severity <s>] [--json]
+                                  write the rule's override file managed by
+                                  ctl in rules.d (root only), checked with
+                                  the rule loader, then reload
+  rules reset <rule id> [--json]  remove that file, then reload
+  mode <off|audit|protect> [--config <path>]
+                                  set response.mode in agent.toml (default
+                                  /etc/antimalware/agent.toml; comments and
+                                  other keys kept), then ask the agent to
+                                  reload; this build only detects: protect
+                                  enforces nothing yet
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
                                   /etc/antimalware/agent.toml); works with
@@ -184,6 +217,8 @@ exit codes:
   10 the agent is busy (too many clients): try again later
   11 alerts ack: the outcome is unknown (the alert may be acknowledged, or
      reopened since): do not retry automatically; check it with alerts show
+  12 a change was saved but is not in force: the agent refused the reload,
+     or is not running (mode: it applies at the next start)
 
 Text from the agent is printed with control characters escaped.
 ";
@@ -240,6 +275,23 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::AlertsAck { alert, json } => alerts_ack(&options, *alert, *json),
         Command::IncidentsList { params, json } => incidents_list(&options, params, *json),
         Command::IncidentsShow { incident, json } => incidents_show(&options, *incident, *json),
+        Command::AllowlistAdd { params, json } => {
+            change(&options, Request::AllowlistAdd(params.clone()), *json)
+        }
+        Command::AllowlistRemove { id, json } => change(
+            &options,
+            Request::AllowlistRemove(AllowlistRemoveParams { id: *id }),
+            *json,
+        ),
+        Command::RulesSet { params, json } => {
+            change(&options, Request::RulesSet(params.clone()), *json)
+        }
+        Command::RulesReset { rule, json } => change(
+            &options,
+            Request::RulesReset(RulesResetParams { rule: rule.clone() }),
+            *json,
+        ),
+        Command::Mode { mode, config } => set_mode(&options, *mode, config.as_deref()),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
     match result {
@@ -1187,6 +1239,271 @@ fn ack_answer(conn: &mut Conn, key: EventKey) -> Result<(Vec<u8>, Box<AlertItem>
     })
 }
 
+/// Sends a change and reads its one answer, waiting [`CHANGE_TIMEOUT`]. A
+/// timeout after sending leaves the outcome unknown, and says so.
+fn change_answer(options: &Options, request: Request) -> Result<(Vec<u8>, Response), Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout().max(CHANGE_TIMEOUT)))?;
+    let ty = request.request_type();
+    conn.send(request)?;
+    match conn.next() {
+        Ok(Some((raw, line))) => Ok((raw, line.response)),
+        Ok(None) => Err(Failure::closed()),
+        Err(failure) if failure.code == EXIT_TIMEOUT => Err(Failure {
+            message: format!(
+                "{}; whether `{}` was applied is unknown: check before trying again",
+                failure.message,
+                ty.as_str()
+            ),
+            ..failure
+        }),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// `allowlist add` and `remove`, `rules set` and `reset`: one change
+/// request, its answer printed. A rule change saved but not in force
+/// exits [`EXIT_NOT_APPLIED`].
+fn change(options: &Options, request: Request, json: bool) -> Result<u8, Failure> {
+    let asked = request.clone();
+    let (raw, response) = change_answer(options, request)?;
+    let (text, code) = match (&asked, response) {
+        (Request::AllowlistAdd(params), Response::AllowlistChanged(changed))
+            if !changed.removed
+                && changed.entry.value == params.value
+                && changed.entry.scope == params.scope =>
+        {
+            (output::allowlist_changed(&changed), EXIT_OK)
+        }
+        (Request::AllowlistRemove(params), Response::AllowlistChanged(changed))
+            if changed.removed && changed.entry.id == params.id =>
+        {
+            (output::allowlist_changed(&changed), EXIT_OK)
+        }
+        (Request::RulesSet(_) | Request::RulesReset(_), Response::Policy(changed)) => {
+            let code = if changed.reloaded {
+                EXIT_OK
+            } else {
+                EXIT_NOT_APPLIED
+            };
+            (output::policy(&changed), code)
+        }
+        (_, other) => return Err(Failure::unexpected(&other)),
+    };
+    if json {
+        let mut raw = raw;
+        raw.push(b'\n');
+        write_out(&mut io::stdout().lock(), &raw)?;
+    } else {
+        print(&text)?;
+    }
+    Ok(code)
+}
+
+/// `response.mode` in the TOML `text` set to `mode`: the one `mode` key
+/// of the `[response]` table (or a top-level `response.mode`) gets the
+/// new value, its comment kept; without one, a `mode` line goes right
+/// after `[response]`, or a new `[response]` table at the end. Nothing
+/// else changes. `None` when the key appears more than once or in a form
+/// this edit does not handle (the caller checks the result anyway).
+fn with_mode(text: &str, mode: Mode) -> Option<String> {
+    let value = format!("\"{mode}\"");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut table = String::new();
+    let mut found = None;
+    let mut header = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            table = trimmed
+                .trim_start_matches('[')
+                .split(']')
+                .next()?
+                .trim()
+                .to_owned();
+            if table == "response" {
+                header = Some(i);
+            }
+            continue;
+        }
+        let Some((key, _)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let ours = (table == "response" && key == "mode")
+            || (table.is_empty() && key.replace(' ', "") == "response.mode");
+        if ours {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        } else if table.is_empty() && key.starts_with("response") {
+            // An inline table or another form: not edited here.
+            return None;
+        }
+    }
+    match (found, header) {
+        (Some(i), _) => {
+            let line = &lines[i];
+            let (key, rest) = line.split_once('=')?;
+            let rest = rest.trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let end = rest[1..].find(quote)? + 2;
+            lines[i] = format!("{key}= {value}{}", &rest[end..]);
+        }
+        (None, Some(i)) => lines.insert(i + 1, format!("mode = {value}")),
+        (None, None) => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[response]".to_owned());
+            lines.push(format!("mode = {value}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Some(out)
+}
+
+/// Writes `text` over `path` through a temporary file in the same
+/// directory with the old file's owner and mode (`0600` for a new one),
+/// synced, then renamed into place.
+fn replace_file(path: &Path, text: &str, old: Option<&fs::Metadata>) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("no file name"))?;
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".ctl-tmp");
+    let tmp = dir.join(tmp_name);
+    let mode = old.map_or(0o600, |m| m.permissions().mode() & 0o7777);
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        if let Some(old) = old {
+            std::os::unix::fs::fchown(&file, Some(old.uid()), Some(old.gid()))?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    fs::File::open(dir)?.sync_all()
+}
+
+/// `mode`: sets `response.mode` in the configuration file the way the
+/// agent reads it (owner, mode and content checks of `config check`
+/// before and after the edit), then asks the running agent to reload
+/// (`config.reload`) and reports the mode in force. The agent not
+/// running: saved, applied at its next start.
+fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Failure> {
+    let path = file.unwrap_or(Path::new(CONFIG_PATH));
+    let shown = output::escape(&path.to_string_lossy());
+    let refuse = |code: u8, why: String| Failure::new(code, format!("mode not changed: {why}"));
+    let origin = match config_file::load(path, file.is_some()) {
+        Ok((_, origin)) => origin,
+        Err(e @ LoadError::Io(..)) => {
+            return Err(refuse(
+                EXIT_CONFIG_UNREADABLE,
+                output::escape(&e.to_string()),
+            ));
+        }
+        Err(e) => return Err(refuse(EXIT_CONFIG_INVALID, output::escape(&e.to_string()))),
+    };
+    let (old, meta) = match origin {
+        Origin::File => {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| refuse(EXIT_CONFIG_UNREADABLE, format!("{shown}: {e}")))?;
+            let text = fs::read_to_string(path)
+                .map_err(|e| refuse(EXIT_CONFIG_UNREADABLE, format!("{shown}: {e}")))?;
+            (text, Some(meta))
+        }
+        Origin::Defaults => (String::new(), None),
+    };
+    let edited = with_mode(&old, mode).ok_or_else(|| {
+        refuse(
+            EXIT_CONFIG_INVALID,
+            format!("{shown}: response.mode is set in a form ctl does not edit; edit it by hand"),
+        )
+    })?;
+    let checked = Config::from_toml_str(&edited).map_err(|e| {
+        refuse(
+            EXIT_CONFIG_INVALID,
+            format!("{shown}: the edited file would not load: {e}"),
+        )
+    })?;
+    if checked.response().mode != mode {
+        return Err(refuse(
+            EXIT_CONFIG_INVALID,
+            format!("{shown}: the edit would not set response.mode; edit it by hand"),
+        ));
+    }
+    if edited == old {
+        print(&format!("{shown}: response.mode is already {mode}\n"))?;
+    } else {
+        replace_file(path, &edited, meta.as_ref())
+            .map_err(|e| refuse(EXIT_ERROR, format!("cannot write {shown}: {e}")))?;
+        print(&format!("{shown}: response.mode set to {mode}\n"))?;
+    }
+    let reloaded = match change_answer(options, Request::ConfigReload(ConfigReloadParams {})) {
+        Ok((_, Response::Policy(changed))) => changed,
+        Ok((_, other)) => return Err(Failure::unexpected(&other)),
+        Err(failure) if failure.code == EXIT_UNREACHABLE => {
+            eprintln!(
+                "antimalware-ctl: {}\nantimalware-ctl: saved, not in force: the agent applies \
+                 it at its next start",
+                failure.message
+            );
+            return Ok(EXIT_NOT_APPLIED);
+        }
+        Err(failure) => {
+            return Err(Failure {
+                message: format!(
+                    "{}\nantimalware-ctl: the file is saved; it is in force once the agent \
+                     reloads (systemctl reload) or starts",
+                    failure.message
+                ),
+                ..failure
+            });
+        }
+    };
+    if !reloaded.reloaded {
+        eprint!("antimalware-ctl: {}", output::policy(&reloaded));
+        return Ok(EXIT_NOT_APPLIED);
+    }
+    let config = match one_answer(options, Request::ConfigShow(ConfigShowParams {}))? {
+        Response::Config(config) => config,
+        other => return Err(Failure::unexpected(&other)),
+    };
+    let mut text = format!(
+        "reloaded: configured mode {}, effective mode {}\n",
+        config.configured_mode, config.effective_mode
+    );
+    if config.configured_mode != mode {
+        text.push_str(&format!(
+            "warning: the agent reads another configuration file than {shown}: its \
+             configured mode is {}\n",
+            config.configured_mode
+        ));
+    } else if config.effective_mode != mode && !config.enforcement_supported {
+        text.push_str(
+            "this agent does not enforce: rules run in audit (detect only) whatever the mode\n",
+        );
+    }
+    print(&text)
+}
+
 /// Checks `file` (the default path when `None`) with the agent's own
 /// reader (`antimalware_trusted_files::config_file::load`): the same
 /// owner, mode and size checks, parser and messages as the agent at
@@ -1230,4 +1547,73 @@ fn permission_message(path: &str) -> String {
         "permission denied on {path}: the control socket is open to root and to members of \
          the agent's admin group (`{NAME}` unless agent.toml sets control.admin_group)"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mode_edit_keeps_everything_else() {
+        let file =
+            "# agent\n[agent]\nlog_level = \"info\" # keep\n\n[response]\n  mode = 'audit' # why\n";
+        assert_eq!(
+            with_mode(file, Mode::Protect).unwrap(),
+            "# agent\n[agent]\nlog_level = \"info\" # keep\n\n[response]\n  mode = \"protect\" # why\n"
+        );
+        assert_eq!(
+            with_mode("[response]\n# none yet\n", Mode::Off).unwrap(),
+            "[response]\nmode = \"off\"\n# none yet\n"
+        );
+        assert_eq!(
+            with_mode("[agent]\nlog_level = \"info\"", Mode::Off).unwrap(),
+            "[agent]\nlog_level = \"info\"\n\n[response]\nmode = \"off\"\n"
+        );
+        assert_eq!(
+            with_mode("", Mode::Audit).unwrap(),
+            "[response]\nmode = \"audit\"\n"
+        );
+        assert_eq!(
+            with_mode("response.mode = \"off\"\n[agent]\nmode = 1\n", Mode::Audit).unwrap(),
+            "response.mode = \"audit\"\n[agent]\nmode = 1\n"
+        );
+        // Forms not edited here.
+        assert_eq!(
+            with_mode("response = { mode = \"off\" }\n", Mode::Audit),
+            None
+        );
+        assert_eq!(
+            with_mode(
+                "[response]\nmode = \"off\"\nmode = \"audit\"\n",
+                Mode::Audit
+            ),
+            None
+        );
+        for edited in [file, "", "[response]\n"].map(|t| with_mode(t, Mode::Off).unwrap()) {
+            let config = Config::from_toml_str(&edited).unwrap();
+            assert_eq!(config.response().mode, Mode::Off);
+        }
+    }
+
+    #[test]
+    fn a_file_is_replaced_with_its_mode() {
+        let dir = std::env::temp_dir().join(format!("antimalware-ctl-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent.toml");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        replace_file(&path, "new\n", Some(&meta)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        let after = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+        assert_ne!(after.ino(), meta.ino(), "renamed into place");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

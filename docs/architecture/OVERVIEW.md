@@ -480,6 +480,28 @@ boundary; its crate docs have the details.
   it) with the keys of its alerts, at most 64, or `not_found`. Rows carry
   state, severity, times, root and session process keys and the alert
   count; no new status counters.
+- Local policy changes (change role, uid 0 only, P5.1.9):
+  `allowlist.add` and `allowlist.remove` run on the `alerts` thread:
+  the entry is checked with the engine's `Entry::parse` (no uid 0, no
+  `/`, no `agent:` rule, a reason of 1 to 512 bytes) before the store
+  writes it with its `allowlist.add` or `allowlist.remove` audit
+  record, the operator being the peer's uid from its credentials and the
+  time the agent's clock, never the request; the engine's set is rebuilt
+  and swapped in before the answer, one `allowlist_changed` line.
+  `rules.set` and `rules.reset` (the managed `ctl-<id>.rules.yaml` of
+  RULES.md 9.5) and `config.reload` (what SIGHUP does) go to the main
+  thread, one at a time (`busy` otherwise): the control thread waits at
+  most 30 s without reading further requests, then answers `busy` with
+  the outcome unknown. A rule change is checked first (directory and
+  file owner, mode and type, no symlink, no hand-written override of the
+  same rule, the rule loader run on the files as they would be), written
+  through a hidden temporary file and a rename, then reloaded; the
+  `policy` answer says whether the reload applied it or was refused (the
+  file then stays and applies at the next accepted reload). `ctl mode`
+  edits `response.mode` in `agent.toml` itself (the agent never takes a
+  path from a client), then sends `config.reload`; `protect` still
+  enforces nothing in this build (`config.show` reports
+  `effective_mode` `audit`).
 - `allowlist.list` and `actions.list` (read role) each return one line,
   `allowlist` or `actions`, via the same serialized store queue as alerts.
   Each request optionally takes `before`, a decimal string. The store

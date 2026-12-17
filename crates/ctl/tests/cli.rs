@@ -1933,6 +1933,352 @@ fn incidents_against_the_real_agent_and_its_store() {
     drop(agent);
 }
 
+/// A rule file of one `file.create` rule `id`.
+fn file_rule(id: &str) -> String {
+    format!(
+        "format: 1\nid: {id}\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
+         severity: low\nconfidence: low\nevent: file.create\nresponse: []\n"
+    )
+}
+
+/// Writes `text` to `dir/name`, mode 0644.
+fn put_local(dir: &Path, name: &str, text: &str) {
+    let path = dir.join(name);
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+}
+
+/// The `policy_mode` and `severity` of rule `id` in `rules list --json`.
+fn rule_policy(socket: &Path, id: &str) -> (String, String) {
+    let out = ctl(socket, &["rules", "list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rule = list["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap_or_else(|| panic!("no rule {id}: {list}"));
+    (
+        rule["policy_mode"].as_str().unwrap().to_owned(),
+        rule["severity"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn allowlist_rule_and_mode_changes_against_the_real_agent() {
+    let tmp = TempDir::new("changes-real");
+    let local = tmp.0.join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    put_local(&local, "file.rules.yaml", &file_rule("LOCAL-FILE"));
+    put_local(&local, "other.rules.yaml", &file_rule("LOCAL-OTHER"));
+    put_local(
+        &local,
+        "hand.rules.yaml",
+        "format: 1\noverride: LOCAL-OTHER\nseverity: high\n",
+    );
+    let rules = format!(
+        "# operator notes stay\n[rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
+        tmp.0.join("pack").display(),
+        local.display()
+    );
+    let config = tmp.config_with(&rules);
+    let trigger = tmp.0.join("burst");
+    let agent = Agent::start_with(
+        &config,
+        Some("burst"),
+        &[("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap())],
+    );
+    let socket = tmp.socket();
+    let local_alerts = || {
+        let listed = text(&ctl(&socket, &["alerts", "list"]).stdout);
+        listed
+            .lines()
+            .filter(|l| l.contains(" LOCAL-FILE T"))
+            .count()
+    };
+
+    // Allowlist: refused input, then an entry in force at once.
+    for (args, needle) in [
+        (vec!["--scope", "user", "--value", "0"], "invalid entry"),
+        (vec!["--scope", "path", "--value", "/"], "invalid entry"),
+        (
+            vec!["--scope", "rule", "--value", "agent:queue-loss"],
+            "invalid entry",
+        ),
+    ] {
+        let mut full = vec!["allowlist", "add", "--reason", "test"];
+        full.extend(args);
+        let out = ctl(&socket, &full);
+        assert_eq!(out.status.code(), Some(1), "{full:?}");
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("invalid_request") && err.contains(needle),
+            "{err}"
+        );
+    }
+    let before = status_of(&socket);
+    let out = ctl(
+        &socket,
+        &[
+            "allowlist",
+            "add",
+            "--scope",
+            "rule",
+            "--value",
+            "LOCAL-FILE",
+            "--reason",
+            "noisy test rule",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let changed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(changed["type"], "allowlist_changed");
+    assert_eq!(changed["body"]["removed"], false);
+    let id = changed["body"]["entry"]["id"].as_str().unwrap().to_owned();
+    burst(&trigger, 1);
+    let after = status_until(&socket, "suppressed", |s| {
+        counter(s, "alerts.suppressed") == counter(&before, "alerts.suppressed") + 1
+    });
+    assert_eq!(local_alerts(), 0, "nothing raised while allowlisted");
+    let listed = text(&ctl(&socket, &["allowlist", "list"]).stdout);
+    assert!(
+        listed.contains(&format!("{id} rule LOCAL-FILE")),
+        "{listed}"
+    );
+
+    let out = ctl(&socket, &["allowlist", "remove", id.as_str()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).starts_with(&format!("removed allowlist entry {id}: rule LOCAL-FILE")),
+        "{}",
+        text(&out.stdout)
+    );
+    burst(&trigger, 1);
+    let deadline = Instant::now() + WAIT;
+    while local_alerts() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "no alert after the removal within {WAIT:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let later = status_of(&socket);
+    assert_eq!(
+        counter(&later, "alerts.suppressed"),
+        counter(&after, "alerts.suppressed")
+    );
+    let out = ctl(&socket, &["allowlist", "remove", id.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("not_found"));
+    let actions = text(&ctl(&socket, &["actions", "list"]).stdout);
+    assert!(
+        actions.contains(" allowlist.remove actor=operator "),
+        "{actions}"
+    );
+    assert!(
+        actions.contains(" allowlist.add actor=operator "),
+        "{actions}"
+    );
+
+    // Rule overrides: refusals change nothing.
+    let managed = local.join("ctl-LOCAL-FILE.rules.yaml");
+    for (args, code, needle) in [
+        (
+            vec!["rules", "set", "LOCAL-NONE", "--mode", "off"],
+            1,
+            "not_found",
+        ),
+        (
+            vec!["rules", "set", "LOCAL-OTHER", "--mode", "off"],
+            1,
+            "hand.rules.yaml",
+        ),
+    ] {
+        let out = ctl(&socket, &args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert!(
+            text(&out.stderr).contains(needle),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    // Nothing to reset: unchanged, not an error.
+    let out = ctl(&socket, &["rules", "reset", "LOCAL-FILE"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).starts_with("ctl-LOCAL-FILE.rules.yaml unchanged"));
+    std::os::unix::fs::symlink("/dev/null", &managed).unwrap();
+    let out = ctl(&socket, &["rules", "set", "LOCAL-FILE", "--mode", "off"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("a symbolic link"),
+        "{}",
+        text(&out.stderr)
+    );
+    fs::remove_file(&managed).unwrap();
+    assert_eq!(rule_policy(&socket, "LOCAL-FILE").0, "audit");
+
+    let out = ctl(
+        &socket,
+        &[
+            "rules",
+            "set",
+            "LOCAL-FILE",
+            "--mode",
+            "off",
+            "--severity",
+            "high",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(
+        shown.starts_with("ctl-LOCAL-FILE.rules.yaml written"),
+        "{shown}"
+    );
+    assert!(shown.contains("reloaded: in force now"), "{shown}");
+    let written = fs::read_to_string(&managed).unwrap();
+    assert!(written.starts_with("# Managed by ctl"), "{written}");
+    assert_eq!(
+        fs::metadata(&managed).unwrap().permissions().mode() & 0o022,
+        0
+    );
+    assert_eq!(
+        rule_policy(&socket, "LOCAL-FILE"),
+        ("off".to_owned(), "high".to_owned())
+    );
+    let out = ctl(&socket, &["rules", "reset", "LOCAL-FILE", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let reset: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reset["body"]["file_change"], "removed");
+    assert_eq!(reset["body"]["reloaded"], true);
+    assert!(!managed.exists());
+    assert_eq!(
+        rule_policy(&socket, "LOCAL-FILE"),
+        ("audit".to_owned(), "low".to_owned())
+    );
+
+    // Global mode: the file keeps its other lines; protect enforces nothing.
+    let out = ctl(
+        &socket,
+        &["mode", "protect", "--config", config.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("response.mode set to protect"), "{shown}");
+    assert!(
+        shown.contains("configured mode protect, effective mode audit"),
+        "{shown}"
+    );
+    assert!(shown.contains("does not enforce"), "{shown}");
+    let file = fs::read_to_string(&config).unwrap();
+    assert!(file.contains("# operator notes stay\n[rules]\n"), "{file}");
+    assert!(
+        file.ends_with("\n[response]\nmode = \"protect\"\n"),
+        "{file}"
+    );
+    assert_eq!(
+        fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let shown = text(&ctl(&socket, &["config", "show"]).stdout);
+    assert!(shown.contains("protect"), "{shown}");
+    let out = ctl(
+        &socket,
+        &["mode", "audit", "--config", config.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .ends_with("mode = \"audit\"\n")
+    );
+    drop(agent);
+
+    // No agent: saved for its next start.
+    let out = ctl(
+        &socket,
+        &["mode", "off", "--config", config.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(12), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("saved, not in force"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .ends_with("mode = \"off\"\n")
+    );
+    let out = ctl(
+        &socket,
+        &[
+            "mode",
+            "off",
+            "--config",
+            tmp.0.join("none.toml").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(9));
+}
+
+#[test]
+fn changes_report_refusals_and_unapplied_reloads_from_the_agent() {
+    let denied = error_line(
+        "permission_denied",
+        "permission denied: `rules.set` needs root (uid 0)",
+    );
+    for args in [
+        vec!["rules", "set", "LOCAL-X", "--mode", "off"],
+        vec!["allowlist", "remove", "7"],
+        vec![
+            "allowlist",
+            "add",
+            "--scope",
+            "rule",
+            "--value",
+            "X",
+            "--reason",
+            "r",
+        ],
+    ] {
+        let (code, stdout, err) = against_fake("change-denied", &args, &denied);
+        assert_eq!(code, Some(1), "{args:?}");
+        assert!(stdout.is_empty());
+        assert!(err.contains("permission_denied"), "{err}");
+    }
+    let refused = serde_json::json!({"v":1,"id":"1","type":"policy","body":{
+        "boot_id":BOOT,"file":"ctl-LOCAL-X.rules.yaml","file_change":"written",
+        "reloaded":false,"refused":"agent.toml: invalid","generation":"3"}});
+    let tmp = TempDir::new("change-unapplied");
+    let (path, seen) = fake_agent_seeing(&tmp, format!("{refused}\n"));
+    let out = ctl(&path, &["rules", "set", "LOCAL-X", "--severity", "high"]);
+    assert_eq!(out.status.code(), Some(12), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "rules.set request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"rules.set\",\"body\":{\"rule\":\"LOCAL-X\",\"severity\":\"high\"}}\n"
+    );
+    let shown = text(&out.stdout);
+    assert!(
+        shown.contains("not in force: the reload was refused (agent.toml: invalid)"),
+        "{shown}"
+    );
+    // An answer about another entry is not this request's.
+    let other = serde_json::json!({"v":1,"id":"1","type":"allowlist_changed","body":{
+        "boot_id":BOOT,"removed":true,"entry":{"id":"8","scope":"rule","value":"X",
+        "rule":null,"expires":null,"added":"1","added_by":{"id":"0"},"reason":"r"}}});
+    let (code, stdout, _) = against_fake(
+        "change-other",
+        &["allowlist", "remove", "7"],
+        &format!("{other}\n"),
+    );
+    assert_eq!(code, Some(5));
+    assert!(stdout.is_empty());
+}
+
 #[test]
 fn actions_list_requests_an_exclusive_sequence_and_only_prints_metadata() {
     let mut reply = serde_json::json!({

@@ -5,8 +5,9 @@ Local CLI for the Linux audit agent. `status`, `processes`,
 `actions list`, `allowlist list`, `incidents list` and `show`, and
 `alerts list`, `show` and `tail` are read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
-The configured admin group has read access. `alerts ack` changes stored
-state and requires root on the production agent. `config check` reads a
+The configured admin group has read access. `alerts ack`,
+`allowlist add` and `remove`, `rules set` and `reset` and `mode` change
+state and require root on the production agent. `config check` reads a
 local file without contacting the agent. There is no scan or enforcement
 command.
 
@@ -27,6 +28,11 @@ antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json] [--reconnect]
 antimalware-ctl [--socket <path>] incidents list [--since <cursor>] [--limit <n>] [--json]
 antimalware-ctl [--socket <path>] incidents show <boot id>/<event id> [--json]
+antimalware-ctl [--socket <path>] allowlist add --scope <scope> --value <value>... [--rule <id>] [--expires <when>] --reason <text> [--json]
+antimalware-ctl [--socket <path>] allowlist remove <id> [--json]
+antimalware-ctl [--socket <path>] rules set <rule id> [--mode <off|audit|protect>] [--severity <severity>] [--json]
+antimalware-ctl [--socket <path>] rules reset <rule id> [--json]
+antimalware-ctl [--socket <path>] mode <off|audit|protect> [--config <path>]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -213,6 +219,45 @@ antimalware-ctl --socket "$sock" events tail --json --reconnect
 latest state per changed alert, then live changes. Omit `--since` to
 start live. The event tap has no replay: after a restart, reconnect
 reports a gap with both agent boot ids and an unknown count on stderr.
+
+## Change local policy
+
+All of these need root (the agent's change role; the admin group gets
+`permission_denied`, exit 1). The agent takes the operator from the
+connection's peer credentials and the time from its own clock.
+
+`allowlist add` stores one exemption
+([ALLOWLISTS.md](../../docs/architecture/ALLOWLISTS.md)): `--scope` is
+`path`, `hash`, `lineage` (give `--value` 2 to 4 times, oldest
+executable first), `user` (never uid 0) or `rule`; `--rule` narrows it to
+one rule; `--expires` takes a duration (`90s`, `30m`, `12h`, `7d`) or a
+UTC time (`2027-01-31T00:00:00Z`); `--reason` is required. The agent
+checks the entry with the engine before it writes it, and its allowlist
+in force includes the entry when `ctl` prints the answer. A refused entry
+exits 1 with `invalid_request` and the reason (never the value).
+`allowlist remove <id>` removes one entry (`not_found` for an unknown
+id). Both are in `actions list`.
+
+`rules set <id> --mode <m> --severity <s>` writes the override file the
+agent manages for that rule, `rules.d/ctl-<id>.rules.yaml` (RULES.md
+9.5), and `rules reset <id>` removes it (nothing to remove is not an
+error). The agent refuses, writing nothing: an unknown or deprecated
+rule, a rule a hand-written file already overrides (named), a symbolic
+link, a file without the managed header at that name, an unsafe
+directory, and a change the rule loader would not load. Then it writes
+through a temporary file and a rename and reloads. `ctl` prints the file
+and whether the reload put it in force; a refused reload exits 12: the
+file stays and applies at the next reload or start that accepts it.
+
+`mode <off|audit|protect>` sets `response.mode` in `agent.toml` (or
+`--config`), keeping comments and every other line: the file is checked
+as `config check` does before and after the edit, written to a temporary
+file with the old owner and mode and renamed into place. Then `ctl` asks
+the agent to reload and prints the configured and effective mode. This
+build does not enforce: `protect` is recorded, rules still only detect.
+With the agent stopped the file is saved and `ctl` exits 12 (in force
+at the next start). A key set in a form `ctl` does not edit (an inline
+table, twice) is refused: edit it by hand.
 
 ## Incidents
 
