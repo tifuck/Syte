@@ -160,10 +160,13 @@ image_run() (
 	. "$script"
 	fixture_pin=$1
 	shift
+	# shellcheck disable=SC2317 # called by the sourced script
 	images() {
 		awk -F'|' -v OFS='|' -v p="$fixture_pin" 'p != "-" { $8 = p } { print }' "$tmp/table"
 	}
+	# shellcheck disable=SC2317 # called by the sourced script
 	fetch() { cp "$vendor/${1##*/}" "$2"; }
+	# shellcheck disable=SC2317 # called by the sourced script
 	start_vm() { exit 0; }
 	main --cache "$tmp/image-cache" --accel tcg "$@" -- true
 )

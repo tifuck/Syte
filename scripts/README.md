@@ -8,13 +8,14 @@ docs/progress/TRACKER.md.
 
 ## Hygiene check
 
-`check-hygiene.sh` is the gate of AGENTS.md section 8. Run it from anywhere in
-the repository or a worktree, with your changes staged:
+`check-hygiene.sh` is the gate for what must never be committed (AGENTS.md).
+Run it from anywhere in the repository or a worktree, with your changes
+staged, and on a branch before opening a pull request:
 
 ```sh
 sh scripts/check-hygiene.sh             # before every commit
 sh scripts/check-hygiene.sh --progress  # before a progress commit
-sh scripts/check-hygiene.sh --range main...HEAD  # a branch's commits
+sh scripts/check-hygiene.sh --range origin/main...HEAD  # a branch's commits
 ```
 
 Default mode scans the added lines of the staged diff and the content of
@@ -22,11 +23,27 @@ untracked, non-ignored files. Binary files are skipped. Pattern classes:
 
 - `home-path`, `macos-user-path`, `windows-user-path`: dev-machine paths.
   Placeholders such as `/home/<user>` and `~` pass.
+- `temp-path`: agent temp dirs under `/tmp/fuse` and worktrees under
+  `/tmp/<name>-wt`.
 - `private-key`: a PEM private key header.
-- `github-token`, `github-pat`, `aws-access-key`, `slack-token`.
+- `github-token` (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`), `github-pat`,
+  `aws-access-key`, `slack-token`, `anthropic-key`, `openai-key`,
+  `google-api-key`, `gitlab-token`, `npm-token`, `pypi-token`,
+  `bearer-token`.
+- `assigned-secret`: `NAME=value` where the name contains `TOKEN`,
+  `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `APIKEY` or `ACCESS_KEY` and
+  the value is 12 or more characters not starting with `$`, `<` or `{`.
 - `discord-webhook`, `slack-webhook`: chat webhook URLs with a token.
+- `public-ipv4`, `private-ipv4`: a dotted quad with octets up to 255.
+  Allowed: `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/3`, the documentation
+  ranges `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24`, network
+  addresses (last octet 0, or a CIDR with no host bits such as
+  `10.0.0.0/8`), and `1.1.1.1`, `1.0.0.1`, `8.8.8.8`, `8.8.4.4`,
+  `9.9.9.9`, `1.2.3.4`. A quad after a letter, digit, `_` or `.`, or with a
+  fifth part, is a version, not an address; a bare four-part version is
+  flagged.
 
-It also applies the branch rule (AGENTS.md section 5.2): on any branch other
+It also applies the branch rule: on any branch other
 than `main` it fails when staged changes or the branch's commits change
 `docs/progress/`. A merge of `main` passes when the resulting `docs/progress/`
 matches `main`'s. Without a `main` branch the rule is skipped with a note.
@@ -60,7 +77,7 @@ commit.
 
 Each finding prints as `file:line: class`; the matched text is never printed.
 Exit status: 0 clean, 1 findings, 2 usage or internal error. The patterns
-cannot catch hostnames, internal IPs or usernames: read your diff for those.
+cannot catch hostnames, IPv6 addresses or usernames: read your diff for those.
 
 ## Pre-commit hook (opt-in)
 

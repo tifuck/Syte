@@ -41,6 +41,21 @@ aws_key="AK""IAZQXFAKEFAKEFAKE0"
 slack_token="xo""xb-0000-zqx-fake-token"
 mac_path="/Us""ers/zqxdoe/x"
 win_path='C:\Us''ers\zqxdoe\x'
+fuse_path="/tm""p/fuse/c-zqx/s-1/x"
+wt_path="/tm""p/antimalware-wt/zqx-branch/x"
+gho_token="gh""o_zqxFAKEfakeFAKEfake0123456789"
+ghs_token="gh""s_zqxFAKEfakeFAKEfake0123456789"
+ant_key="sk-""ant-zqxFAKEfakeFAKEfake0123456789"
+proj_key="sk-""proj-zqxFAKEfakeFAKEfake0123456789"
+openai_key="sk-""zqxFAKEfakeFAKEfake0123456789"
+google_key="AI""zazqxFAKEfakeFAKEfake0123456789abcdef"
+gitlab_token="glp""at-zqxFAKEfakeFAKEfake0123"
+npm_token="np""m_zqxFAKEfakeFAKEfake0123456789"
+pypi_token="py""pi-zqxFAKEfakeFAKEfake0123456789abcdef"
+bearer="Authorization: Bear""er zqxFAKEfakeFAKEfake0123456789"
+assigned="HCLOUD_TO""KEN=zqxFAKEfakeFAKE01"
+public_ip="93.18""4.216.34"
+private_ip="host 192.16""8.1.20:22"
 
 fails=0
 n=0
@@ -113,11 +128,17 @@ check "staged slack webhook fails" 1 "hooks.txt:3: slack-webhook"
 # Other section 8 token and path shapes.
 new_repo
 printf '%s\n' "$gh_token" "$gh_pat" "$aws_key" "$slack_token" "$mac_path" \
-	"$win_path" >"$repo/shapes.txt"
+	"$win_path" "$fuse_path" "$wt_path" "$gho_token" "$ghs_token" \
+	"$ant_key" "$proj_key" "$openai_key" "$google_key" "$gitlab_token" \
+	"$npm_token" "$pypi_token" "$bearer" "$assigned" "$public_ip" \
+	"$private_ip" >"$repo/shapes.txt"
 g add shapes.txt
 i=0
 for class in github-token github-pat aws-access-key slack-token \
-	macos-user-path windows-user-path; do
+	macos-user-path windows-user-path temp-path temp-path github-token \
+	github-token anthropic-key openai-key openai-key google-api-key \
+	gitlab-token npm-token pypi-token bearer-token assigned-secret \
+	public-ipv4 private-ipv4; do
 	i=$((i + 1))
 	check "staged $class fails" 1 "shapes.txt:$i: $class"
 done
@@ -178,6 +199,19 @@ printf '%s\n' '/home/<user>' '/home/<user>/x' '/home/<name>/...' \
 	'https://example.com/x' >"$repo/placeholders.txt"
 g add placeholders.txt
 check "placeholders pass" 0 ""
+
+# Addresses and look-alikes that are not leaks.
+new_repo
+# shellcheck disable=SC2016 # a literal $VAR is the test data
+printf '%s\n' 'listen 192.0.2.1:80' '198.51.100.7' 'to 203.0.113.9.' \
+	'127.0.0.1' '0.0.0.0/0' '255.255.255.255' '224.0.0.251' \
+	'10.0.0.0/8 172.16.0.0/12' '::ffff:11.0.0.0/104' '10.0.0.1/32' \
+	'192.0.2.256' '999.0.0.1' 'version 1.2.3' 'v2.10.4.1' \
+	'1.2.3.4.5' '1.0.0.0' 'resolver 1.1.1.1' 'Bearer <token>' \
+	'HCLOUD_TOKEN=$HCLOUD_TOKEN' 'API_KEY=<key>' '/tmp/x' 'TOKEN_LEN=32' \
+	'sk->sk_family' >"$repo/allowed.txt"
+g add allowed.txt
+check "documentation IPs, versions and placeholders pass" 0 ""
 
 # 9. Progress edit on main.
 new_repo

@@ -259,15 +259,47 @@ mod tests {
         assert_eq!(out, "A=1\nB=x y=z\n");
     }
 
+    /// Descriptors above stderr that this process holds without
+    /// close-on-exec. A test runner may pass some down; every child inherits
+    /// them, whatever `spawn` does.
+    fn inheritable() -> Vec<i32> {
+        let mut fds: Vec<i32> = std::fs::read_dir("/proc/self/fdinfo")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|&fd| fd > 2)
+            .filter(|fd| {
+                // A descriptor closed meanwhile by another test is skipped.
+                std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).is_ok_and(|info| {
+                    info.lines()
+                        .filter_map(|line| line.strip_prefix("flags:"))
+                        .filter_map(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+                        .any(|flags| flags & libc::O_CLOEXEC == 0)
+                })
+            })
+            .collect();
+        fds.sort_unstable();
+        fds
+    }
+
     #[test]
     fn only_stdio_is_inherited_with_default_signals() {
-        // Above anything ls opens for itself.
+        // Ours: a file and a copy far above it, both close-on-exec, and the
+        // stdout pipe inside `run`.
         let file = File::open("/proc/self/status").unwrap();
         let open = rustix::io::fcntl_dupfd_cloexec(&file, 100).unwrap();
+        let inherited = inheritable();
         let (_, out) = run("/usr/bin/ls", &["/proc/self/fd"], &[]);
-        let fds: Vec<&str> = out.lines().collect();
-        assert!(fds.starts_with(&["0", "1", "2"]), "{fds:?}");
-        assert!(fds.iter().all(|fd| fd.len() == 1), "{fds:?}");
+        let mut fds: Vec<i32> = out.lines().map(|fd| fd.parse().unwrap()).collect();
+        fds.sort_unstable();
+        // Exactly stdio, what the runner passed down, and the directory ls
+        // reads, which takes the lowest free number. Any descriptor of ours
+        // in the child adds one more.
+        let listing = (3..).find(|fd| !inherited.contains(fd)).unwrap();
+        let mut want = vec![0, 1, 2, listing];
+        want.extend(&inherited);
+        want.sort_unstable();
+        assert_eq!(fds, want, "inherited from the runner: {inherited:?}");
+        assert!(!fds.contains(&open.as_raw_fd()), "{fds:?}");
         drop(open);
         let (_, out) = run(
             "/usr/bin/readlink",

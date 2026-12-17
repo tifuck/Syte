@@ -1,14 +1,15 @@
 #!/bin/sh
-# Open-source hygiene gate (AGENTS.md section 8).
+# Open-source hygiene gate (AGENTS.md, "Never commit").
 #
 # Usage: sh scripts/check-hygiene.sh
 #            [--progress | --range <rev-range> [--no-branch-rule]]
 #
 # Default: scans the added lines of the staged diff and the content of
-# untracked, non-ignored files for secrets, chat webhook URLs and dev-machine
-# paths. Binary files are skipped. Then applies the branch rule: a branch other
-# than main must not change docs/progress/ (AGENTS.md section 5.2), except a
-# merge of main whose resulting docs/progress/ matches main's.
+# untracked, non-ignored files for secrets, API tokens, chat webhook URLs,
+# dev-machine and temp paths, and IPv4 addresses outside the documentation
+# ranges. Binary files are skipped. Then applies the branch rule: a branch
+# other than main must not change docs/progress/, except a merge of main whose
+# resulting docs/progress/ matches main's.
 #
 # --progress: for progress commits, which commit with `--` paths instead of
 # the index. Scans only the added lines of `git diff HEAD -- docs/progress`
@@ -138,7 +139,7 @@ else
 	done <"$tmp/untracked"
 fi
 
-# Pattern classes: AGENTS.md section 8, plus Discord and Slack webhook URLs.
+# Pattern classes. No pattern matches its own line.
 : >"$tmp/hits"
 while read -r class re; do
 	grep -anE -e "$re" "$text" >"$tmp/match" || [ $? -eq 1 ] ||
@@ -149,13 +150,64 @@ home-path /home/[a-z_][a-z0-9_-]*/
 macos-user-path /Users/[A-Za-z]
 windows-user-path [A-Za-z]:\\Users\\[A-Za-z]
 private-key BEGIN [A-Z ]*PRIVATE KEY
-github-token ghp_[A-Za-z0-9]{20,}
+temp-path /tmp/(fuse|[A-Za-z0-9._-]+-wt)/
+github-token gh[pousr]_[A-Za-z0-9]{20,}
 github-pat github_pat_[A-Za-z0-9_]{20,}
 aws-access-key AKIA[0-9A-Z]{16}
 slack-token xox[baprs]-[A-Za-z0-9-]{10,}
 discord-webhook discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]
 slack-webhook hooks\.slack\.com/services/[A-Za-z0-9]
+anthropic-key sk-ant-[A-Za-z0-9_-]{20,}
+openai-key (^|[^A-Za-z0-9_-])sk-(proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})
+google-api-key AIza[0-9A-Za-z_-]{35}
+gitlab-token glpat-[A-Za-z0-9_-]{20,}
+npm-token npm_[A-Za-z0-9]{20,}
+pypi-token pypi-[A-Za-z0-9_-]{32,}
+bearer-token [Bb]earer [A-Za-z0-9._~+/-]{20,}
+assigned-secret [A-Z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY)[A-Z0-9_]*=['"]?[^$<{'"[:space:]][^'"[:space:]]{11,}
 EOF
+
+# IPv4 addresses. Allowed: 0/8, loopback, multicast and reserved (224/3),
+# the documentation ranges, network addresses (last octet 0, or a CIDR with
+# no host bits), and well-known resolver and example literals. Version
+# numbers with a letter or dot before them, or a fifth part, are skipped;
+# a bare four-part version is not told apart from an address.
+awk '
+BEGIN {
+	split("1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 1.2.3.4", w, " ")
+	for (i in w) known[w[i]] = 1
+}
+{
+	s = $0
+	while (match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+		pre = RSTART > 1 ? substr(s, RSTART - 1, 1) : ""
+		ip = substr(s, RSTART, RLENGTH)
+		s = substr(s, RSTART + RLENGTH)
+		if (pre ~ /[A-Za-z0-9_.]/ || s ~ /^\.[0-9]/) continue
+		split(ip, o, ".")
+		bad = 0
+		for (i = 1; i <= 4; i++)
+			if (length(o[i]) > 3 || o[i] + 0 > 255) bad = 1
+		if (bad) continue
+		a = o[1] + 0; b = o[2] + 0; c = o[3] + 0; d = o[4] + 0
+		if (a == 0 || a == 127 || a >= 224 || d == 0 || ip in known) continue
+		if (a == 192 && b == 0 && c == 2) continue
+		if (a == 198 && b == 51 && c == 100) continue
+		if (a == 203 && b == 0 && c == 113) continue
+		if (s ~ /^\/[0-9]/) {
+			p = substr(s, 2) + 0
+			n = ((a * 256 + b) * 256 + c) * 256 + d
+			if (p <= 32 && n % 2 ^ (32 - p) == 0) continue
+		}
+		if (a == 10 || (a == 172 && b >= 16 && b < 32) ||
+			(a == 192 && b == 168) || (a == 169 && b == 254) ||
+			(a == 100 && b >= 64 && b < 128))
+			print NR, "private-ipv4"
+		else
+			print NR, "public-ipv4"
+	}
+}
+' "$text" >>"$tmp/hits" || die "awk failed"
 
 status=0
 if [ -s "$tmp/hits" ]; then
@@ -206,6 +258,6 @@ if [ "$mode" = range ] && [ "$rule" = on ] && ! range_rule; then
 fi
 
 if [ "$status" -ne 0 ]; then
-	echo "check-hygiene: FAILED (AGENTS.md section 8)" >&2
+	echo "check-hygiene: FAILED (AGENTS.md, \"Never commit\")" >&2
 fi
 exit "$status"
