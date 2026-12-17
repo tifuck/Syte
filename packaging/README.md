@@ -304,7 +304,8 @@ Recommendations and requirements (not guest evidence):
 
 Run `sh packaging/install-test.sh` unprivileged for the full fixture lifecycle.
 To check desktop removal, enrollment rollback and retained state alone, run
-`sh packaging/install-test.sh --desktop-removal`. Both use a fresh private
+`sh packaging/install-test.sh --desktop-removal`; for the AppArmor profile
+and cache refresh paths alone, `--desktop-userns`. All use a fresh private
 directory under `/tmp` (or set `TMPDIR` to a private directory under `/tmp`).
 
 For real verification use a disposable guest, never a workstation. As root,
@@ -343,6 +344,47 @@ named user's missing membership is added. A root-only, receipted
 `/usr/lib/antimalware/desktop-user` records the name, ids and whether
 membership was added. Updates cannot transfer it or re-enroll a revoked
 member. Remove the desktop first to make a new enrollment decision.
+
+**Ubuntu user namespace restriction.** Ubuntu 23.10 and later (24.04 by
+default) set `kernel.apparmor_restrict_unprivileged_userns=1`: an
+unprivileged process may create a user namespace only under an AppArmor
+profile that allows it. WebKitGTK starts its web process through
+`/usr/bin/bwrap`, which a stock 24.04 install leaves without a profile, so
+the window dies at start (`bwrap: setting up uid map: Permission denied`
+or `bwrap: loopback: Failed RTM_NEWADDR`). The installer never relaxes the
+sysctl. In `--desktop` mode, when the sysctl is `1`, AppArmor is enabled,
+`/usr/bin/bwrap` exists and no loaded profile named `bwrap` confines it, it
+copies Ubuntu's own `bwrap-userns-restrict` from
+`/usr/share/apparmor/extra-profiles/` (package `apparmor-profiles`) to
+`/etc/apparmor.d/bwrap-userns-restrict` and loads it with
+`apparmor_parser -r`. That profile lets bwrap create the namespace, and
+stacks everything bwrap starts under `unpriv_bwrap`, which denies all
+capabilities, so bwrap cannot be used to bypass the restriction for
+anything else ([profile source](https://gitlab.com/apparmor/apparmor/-/raw/master/profiles/apparmor/profiles/extras/bwrap-userns-restrict),
+[Ubuntu announcement](https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces)).
+No profile is written by this product. Without `apparmor-profiles` or
+`apparmor_parser` the install stops with an instruction; an unloaded
+`/etc/apparmor.d/bwrap-userns-restrict` that the installer does not own
+stops it too. The receipt mode `desktop-userns` records ownership of that
+file: updates keep it, `remove.sh --desktop` and `--all` unload it
+(`apparmor_parser -R`) and delete it, and a failed install or removal
+unloads or reloads it to match the restored files. The profile applies to
+every user's `bwrap`, not only to this app, the same as installing it by
+hand. Checked 2026-12-17 in an Ubuntu 24.04.5 guest (kernel 6.8.0-155):
+without the profile the window exited at start, with it the window stayed
+up, and `apparmor_parser -R` removed both profiles while the sysctl stayed
+`1`. The full installer was not run in that guest; staging covers its
+decisions (`sh packaging/install-test.sh --desktop-userns`).
+
+**Launcher and icon.** `antimalware.desktop` sets
+`StartupWMClass=antimalware`, the instance part of the window's `WM_CLASS`
+(`"antimalware", "Antimalware"`, from `g_set_prgname`, checked with
+`xprop` in the same guest), so GNOME ties the window to the launcher. After
+a live desktop install or removal the installer runs
+`gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor` and
+`update-desktop-database -q /usr/share/applications` when present, so GNOME
+search and the dock show the Watcher icon instead of a fallback. A failure
+there only prints a warning. Staging never runs them.
 
 Desktop preflight requires `gpasswd`, `setpriv`, `timeout`, `getfacl`,
 `setfacl`, `readelf`, the native package database, GTK 3, WebKitGTK 4.1
