@@ -38,7 +38,14 @@
 //!   (`POLLHUP`) while its alert request waits closes the connection.
 //!   `alerts.ack` names the operator by the uid of the peer credentials
 //!   (no user database lookup in the loop) and the time from the agent's
-//!   clock, never from the request, and is never asked again.
+//!   clock, never from the request, and is never asked again. With
+//!   `if_cursor` and `if_agent_boot_id` it is conditional: a cursor this
+//!   agent did not make is `invalid_request`, another running boot id is
+//!   `stale` ([`STALE_AGENT`]) without a store request, and the store
+//!   acknowledges only an alert open at exactly that change position, in
+//!   its write transaction; otherwise `stale` ([`STALE_REVISION`]) with
+//!   nothing written, audited or published. Never retried without the
+//!   condition.
 //! - `alerts.tail` (P1.6.3) asks the `alerts` thread to attach a
 //!   subscriber ([`ClientRequest::Subscribe`]), which reads the live
 //!   boundary in the same step, and sends `subscribed` with it. With
@@ -161,6 +168,16 @@ pub const STORE_UNAVAILABLE: &str =
 pub const OBSERVATIONS_UNAVAILABLE: &str = "no observation sample is available: the sampler is \
      not running (the agent is not in the initial pid and time namespaces, or it is stopping) \
      or has not completed a sample yet; retry after a few seconds";
+
+/// The message of `stale` for a conditional `alerts.ack` reviewed on
+/// another agent run.
+pub const STALE_AGENT: &str = "the agent restarted since this alert was reviewed: nothing was \
+     acknowledged; review the alert again with alerts.get before deciding";
+
+/// The message of `stale` for a conditional `alerts.ack` whose alert is no
+/// longer open at the reviewed change position.
+pub const STALE_REVISION: &str = "the alert changed since it was reviewed (repeated, reopened or \
+     acknowledged): nothing was acknowledged; review it again with alerts.get before deciding";
 
 /// The most bytes of alert lines one `alerts.list` chunk can encode to:
 /// with [`LIST_CHUNK_ROWS`] it bounds what one list answer holds at a
@@ -793,8 +810,23 @@ impl Client {
                 now,
             ),
             Request::AlertsAck(params) => {
+                let mut expected = None;
+                if let Some(condition) = &params.condition {
+                    let Some(seq) = self.since(line.id, Some(&condition.cursor), ctx, now) else {
+                        return;
+                    };
+                    // Another run's review: its store positions are not
+                    // this run's to compare. No store request.
+                    if condition.agent_boot_id != ctx.status.boot_id {
+                        bump(&ctx.counters.served);
+                        self.respond(&error_line(line.id, ErrorCode::Stale, STALE_AGENT), now);
+                        return;
+                    }
+                    expected = seq;
+                }
                 let request = ClientRequest::Acknowledge {
                     alert: params.alert,
+                    expected,
                     by: operator(&self.peer),
                     at: alerts::health_clock().1,
                 };
@@ -1591,6 +1623,10 @@ impl Client {
                 if self.emit_item(id, item, now) {
                     self.respond(&end_line(id, EndReason::Complete), now);
                 }
+                false
+            }
+            (ClientAnswer::Stale, AlertWork::Ack) => {
+                self.respond(&error_line(id, ErrorCode::Stale, STALE_REVISION), now);
                 false
             }
             (ClientAnswer::Get(Ok(None)) | ClientAnswer::Acknowledge(Ok(None)), _) => {

@@ -443,7 +443,16 @@ boundary; its crate docs have the details.
   `alerts.ack` (acknowledge one alert; change role; the operator is the
   peer's uid from its credentials and the time the agent's clock, never
   from the request; acknowledging again keeps the first acknowledgement;
-  the answer is the alert with its new state) and `alerts.tail` (live
+  the answer is the alert with its new state; with both `if_cursor` (the
+  reviewed `alert` line's cursor) and `if_agent_boot_id` (the boot id of
+  the agent that served the review) it is conditional (P5.1.8): one
+  without the other, `null` or an invalid value is `invalid_request`,
+  another running boot id is `stale` without a store request, and the
+  store acknowledges only an alert still open at exactly that change
+  position, inside its write transaction; otherwise `stale` with no
+  write, audit record, change position or publication. An agent without
+  this support rejects the unknown fields with `invalid_request`; a
+  client never drops the conditions or retries without them) and `alerts.tail` (live
   alert changes, optionally after a cursor first, with no gap; answers
   `unavailable` until P1.6.3 connects it). Other commands come with their tasks
   (P5.1.x) as new request types.
@@ -496,8 +505,10 @@ boundary; its crate docs have the details.
 - Answers: one result line, or item lines then `end` (lists), or a
   stream (subscriptions); any request can instead get one `error` line
   with a stable code (`unknown_request`, `invalid_request`,
-  `unsupported_version`, `permission_denied`, `not_found`,
-  `unavailable`, `busy`, `internal`, `malformed`). `unavailable`: the
+  `unsupported_version`, `permission_denied`, `not_found`, `stale`,
+  `unavailable`, `busy`, `internal`, `malformed`). `stale`: a
+  conditional change found its target changed and wrote nothing (review
+  again). `unavailable`: the
   agent knows the request but cannot serve it in this build or state (a
   client does not retry it on this agent); `busy`: a transient limit (a
   client retries later); `internal`: an unexpected failure inside the

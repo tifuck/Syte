@@ -1036,6 +1036,106 @@ fn alerts_are_shown_and_acknowledged_as_the_peer() {
     end_of(&read_line(&mut r));
 }
 
+fn guarded_body(key: EventKey, cursor: &str, agent: BootId) -> String {
+    format!(
+        r#"{{"alert":{{"boot_id":"{}","event_id":"{}"}},"if_cursor":"{cursor}","if_agent_boot_id":"{agent}"}}"#,
+        key.boot_id, key.event_id
+    )
+}
+
+/// The reviewed cursor and the audit records of `key`, from `alerts.get`.
+fn reviewed(fx: &Fixture, key: EventKey) -> (Cursor, usize) {
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_until_answered(
+        &mut c,
+        &w,
+        fx,
+        request(1, "alerts.get", &key_body(key)).as_bytes(),
+    );
+    let line = read_line(&mut r);
+    let item = alert_of(&line);
+    end_of(&read_line(&mut r));
+    let records = item.state.as_ref().unwrap().history.records().len();
+    (item.cursor.clone(), records)
+}
+
+#[test]
+fn conditional_acknowledgements_need_the_running_agent_and_the_reviewed_revision() {
+    let (fx, keys) = Fixture::with_store("server-ack-if", 2);
+    let boot = fx.status.boot_id;
+    let (cursor, _) = reviewed(&fx, keys[0]);
+    let cursor = cursor.as_str();
+    let other = BootId::from_bytes([9; 16]);
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let partial =
+        format!(r#"{{"alert":{{"boot_id":"{boot}","event_id":"1"}},"if_cursor":"{cursor}"}}"#);
+    let input = [
+        request(1, "alerts.ack", &guarded_body(keys[0], cursor, other)),
+        request(2, "alerts.ack", &guarded_body(keys[0], "x1", boot)),
+        request(3, "alerts.ack", &partial),
+        request(4, "alerts.ack", &guarded_body(keys[0], cursor, boot)),
+        request(5, "alerts.ack", &guarded_body(keys[0], cursor, boot)),
+        request(6, "alerts.ack", &key_body(keys[0])),
+    ]
+    .concat();
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(1)));
+    assert_eq!(error_code(&line), ErrorCode::Stale, "another running agent");
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::InvalidRequest);
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::InvalidRequest);
+    let done = read_line(&mut r);
+    assert_eq!(done.id, Some(RequestId::new(4)));
+    let ack = alert_of(&done).state.clone().unwrap().acknowledged.unwrap();
+    assert_eq!(ack.by.id, Some(UserId::from_uid(1000)));
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(5)));
+    assert_eq!(error_code(&line), ErrorCode::Stale, "already acknowledged");
+    let legacy = read_line(&mut r);
+    assert_eq!(
+        alert_of(&legacy).state.clone().unwrap().acknowledged,
+        Some(ack),
+        "the key-only form stays idempotent"
+    );
+    end_of(&read_line(&mut r));
+    assert_eq!(reviewed(&fx, keys[0]).1, 1, "one audit record in all");
+
+    // A change between review and confirmation: someone acknowledged it.
+    let (cursor, _) = reviewed(&fx, keys[1]);
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    serve_until_answered(
+        &mut c,
+        &w,
+        &fx,
+        request(1, "alerts.ack", &key_body(keys[1])).as_bytes(),
+    );
+    alert_of(&read_line(&mut r));
+    end_of(&read_line(&mut r));
+    let (moved, records) = reviewed(&fx, keys[1]);
+    let input = request(
+        2,
+        "alerts.ack",
+        &guarded_body(keys[1], cursor.as_str(), boot),
+    );
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Stale);
+    assert_eq!(reviewed(&fx, keys[1]), (moved, records), "nothing written");
+
+    // An unknown alert stays `not_found`.
+    let missing = EventKey {
+        boot_id: keys[0].boot_id,
+        event_id: antimalware_common::EventId::new(99),
+    };
+    let input = request(
+        3,
+        "alerts.ack",
+        &guarded_body(missing, cursor.as_str(), boot),
+    );
+    serve_until_answered(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+}
+
 #[test]
 fn the_admin_group_reads_alerts_but_cannot_acknowledge_them() {
     let (fx, keys) = Fixture::with_store("server-admin", 1);

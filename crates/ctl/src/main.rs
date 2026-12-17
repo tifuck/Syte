@@ -1009,6 +1009,7 @@ fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
         failure.agent,
         Some(
             ErrorCode::NotFound
+                | ErrorCode::Stale
                 | ErrorCode::PermissionDenied
                 | ErrorCode::InvalidRequest
                 | ErrorCode::UnknownRequest
@@ -1036,7 +1037,10 @@ fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
 
 /// Sends `alerts.ack` and reads its answer: the alert, acknowledged.
 fn ack_answer(conn: &mut Conn, key: EventKey) -> Result<(Vec<u8>, Box<AlertItem>), Failure> {
-    conn.send(Request::AlertsAck(AlertsAckParams { alert: key }))?;
+    conn.send(Request::AlertsAck(AlertsAckParams {
+        alert: key,
+        condition: None,
+    }))?;
     let mut answer = None;
     loop {
         let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
