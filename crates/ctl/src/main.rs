@@ -26,8 +26,9 @@ use antimalware_common::limits::ALERT_EVENTS_MAX;
 use antimalware_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
     CONFIG_PATH, ConfigShowParams, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams,
-    KindFilter, NAME, ObservationsParams, PageSize, ProcessesListParams, Request, RequestType,
-    Response, ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
+    INCIDENTS_PAGE_SIZE, IncidentsListParams, IncidentsShowParams, KindFilter, NAME,
+    ObservationsParams, PageSize, ProcessesListParams, Request, RequestType, Response,
+    ResponseLine, SCHEMA_VERSION, SkipReason, StatusParams,
 };
 use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -140,6 +141,17 @@ commands:
                                   from (from before the first loss);
                                   --reconnect resumes from it on its own
                                   after the agent went away
+  incidents list [--since <cursor>] [--limit <n>] [--json]
+                                  stored incidents (groups of alerts of one
+                                  process tree or login session), oldest
+                                  change first, one page of at most --limit
+                                  (1 to 100, the default); --since continues
+                                  after a cursor ctl printed (alerts list
+                                  cursors work too)
+  incidents show <incident id> [--json]
+                                  one incident: state, severity, times,
+                                  root process and its alert ids; the id is
+                                  the first column of incidents list
   alerts ack <alert id> [--json]
                                   acknowledge one alert as yourself (root
                                   only); acknowledging again keeps the first
@@ -226,6 +238,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             reconnect,
         } => alerts_tail(&options, params, *json, *reconnect),
         Command::AlertsAck { alert, json } => alerts_ack(&options, *alert, *json),
+        Command::IncidentsList { params, json } => incidents_list(&options, params, *json),
+        Command::IncidentsShow { incident, json } => incidents_show(&options, *incident, *json),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
     };
     match result {
@@ -692,6 +706,92 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
             other => return Err(Failure::unexpected(&other)),
         }
     }
+}
+
+/// Sends `request` and reads its one answer line.
+fn one_answer(options: &Options, request: Request) -> Result<Response, Failure> {
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout()))?;
+    conn.send(request)?;
+    let (_, line) = conn.next()?.ok_or_else(Failure::closed)?;
+    Ok(line.response)
+}
+
+/// A typed body encoded as JSON (`encoded`), printed as one line.
+fn json_line(encoded: serde_json::Result<String>, what: &str) -> Result<u8, Failure> {
+    let mut text =
+        encoded.map_err(|e| Failure::new(EXIT_ERROR, format!("cannot encode the {what}: {e}")))?;
+    text.push('\n');
+    print(&text)
+}
+
+/// `incidents list`: one `incidents.list` page; a full one names the
+/// `--since` to continue from on stderr.
+fn incidents_list(
+    options: &Options,
+    params: &IncidentsListParams,
+    json: bool,
+) -> Result<u8, Failure> {
+    let limit = params.limit.map_or(INCIDENTS_PAGE_SIZE, |l| {
+        usize::try_from(l.get()).unwrap_or(usize::MAX)
+    });
+    let page = match one_answer(options, Request::IncidentsList(params.clone()))? {
+        // The agent never cuts a page or sends more than asked for.
+        Response::Incidents(page)
+            if !page.incidents.is_truncated() && page.incidents.items().len() <= limit =>
+        {
+            page
+        }
+        other => return Err(Failure::unexpected(&other)),
+    };
+    if json {
+        json_line(serde_json::to_string(&page), "incidents.list")?;
+    } else {
+        let mut text = String::new();
+        for row in page.incidents.items() {
+            text.push_str(&output::incident_line(row));
+            text.push('\n');
+        }
+        if text.is_empty() {
+            let after = if params.since.is_some() {
+                " after this cursor"
+            } else {
+                ""
+            };
+            text = format!("no incidents{after}\n");
+        }
+        print(&text)?;
+    }
+    if let (true, Some(next)) = (page.more, &page.cursor) {
+        let mut again = format!("--since {}", shell_quoted(next.as_str()));
+        if let Some(limit) = params.limit {
+            again.push_str(&format!(" --limit {}", limit.get()));
+        }
+        eprintln!("antimalware-ctl: more incidents may follow: incidents list {again}");
+    }
+    Ok(EXIT_OK)
+}
+
+/// `incidents show`: one `incidents.show` answer for exactly this id.
+fn incidents_show(options: &Options, id: EventKey, json: bool) -> Result<u8, Failure> {
+    let request = Request::IncidentsShow(IncidentsShowParams { incident: id });
+    let detail = match one_answer(options, request)? {
+        Response::Incident(detail) if detail.incident.id == id => detail,
+        Response::Incident(detail) => {
+            return Err(Failure::new(
+                EXIT_PROTOCOL,
+                format!(
+                    "the agent answered with incident {}, not {id}",
+                    detail.incident.id
+                ),
+            ));
+        }
+        other => return Err(Failure::unexpected(&other)),
+    };
+    if json {
+        return json_line(serde_json::to_string(&detail), "incidents.show");
+    }
+    print(&output::incident_detail(&detail))
 }
 
 /// How to resume an alert stream from `cursor`. The agent then sends the

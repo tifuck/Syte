@@ -1715,6 +1715,224 @@ fn allowlist_list_preserves_bytes_and_large_decimal_cursors() {
     assert!(shown.contains("Next page: allowlist list --before 9007199254740993"));
 }
 
+fn incident_row(event_id: u64, cursor: &str, closed: bool) -> serde_json::Value {
+    let closed = closed.then(|| serde_json::json!({"at":"2000000000","reason":"idle"}));
+    serde_json::json!({
+        "id":{"boot_id":BOOT,"event_id":event_id.to_string()},"cursor":cursor,
+        "severity":"high","first_seen":"1000000000","last_seen":"2000000000",
+        "root":{"pid":42,"start_ns":"9007199254740993"},"session":null,
+        "closed":closed,"alert_count":"18446744073709551615"
+    })
+}
+
+#[test]
+fn incidents_list_and_show_request_pages_and_check_the_answer() {
+    let page = serde_json::json!({
+        "v":1,"id":"1","type":"incidents","body":{
+            "boot_id":BOOT,"cursor":"c9","more":true,
+            "incidents":[incident_row(7, "c8", true), incident_row(8, "c9", false)]
+        }
+    });
+    let line = format!("{page}\n");
+    let tmp = TempDir::new("incidents-page");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(
+        &path,
+        &[
+            "incidents",
+            "list",
+            "--since",
+            "c3",
+            "--limit",
+            "2",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "incidents request"),
+        "{\"v\":1,\"id\":\"1\",\"type\":\"incidents.list\",\"body\":{\"since\":\"c3\",\"limit\":2}}\n"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, page["body"]);
+    assert!(
+        text(&out.stderr)
+            .contains("more incidents may follow: incidents list --since 'c9' --limit 2"),
+        "{}",
+        text(&out.stderr)
+    );
+    let (code, shown, err) = against_fake("incidents-text", &["incidents", "list"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines.len(), 2, "{shown}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "{BOOT}/7 high     closed:idle      alerts=18446744073709551615 "
+        )),
+        "{shown}"
+    );
+    assert!(
+        lines[1].contains(" open ") && lines[1].ends_with(" root=42"),
+        "{shown}"
+    );
+    // More than asked for is not the agent's answer.
+    let (code, stdout, _) = against_fake(
+        "incidents-over",
+        &["incidents", "list", "--limit", "1"],
+        &line,
+    );
+    assert_eq!(code, Some(5));
+    assert!(stdout.is_empty());
+    let empty = format!(
+        "{}\n",
+        serde_json::json!({"v":1,"id":"1","type":"incidents","body":{
+            "boot_id":BOOT,"cursor":null,"more":false,"incidents":[]}})
+    );
+    let (code, shown, err) = against_fake("incidents-empty", &["incidents", "list"], &empty);
+    assert_eq!(
+        (code, shown.as_str(), err.as_str()),
+        (Some(0), "no incidents\n", "")
+    );
+
+    let detail = serde_json::json!({
+        "v":1,"id":"1","type":"incident","body":{
+            "boot_id":BOOT,"incident":incident_row(7, "c8", true),
+            "alerts":[{"boot_id":BOOT,"event_id":"7"},{"boot_id":BOOT,"event_id":"12"}]
+        }
+    });
+    let line = format!("{detail}\n");
+    let id = format!("{BOOT}/7");
+    let tmp = TempDir::new("incident-show");
+    let (path, seen) = fake_agent_seeing(&tmp, line.clone());
+    let out = ctl(&path, &["incidents", "show", id.as_str(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        next_line(&seen, "incident request"),
+        format!(
+            "{{\"v\":1,\"id\":\"1\",\"type\":\"incidents.show\",\"body\":{{\"incident\":{{\"boot_id\":\"{BOOT}\",\"event_id\":\"7\"}}}}}}\n"
+        )
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, detail["body"]);
+    let (code, shown, err) =
+        against_fake("incident-text", &["incidents", "show", id.as_str()], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        shown.contains(&format!("incident        {BOOT}/7\n")),
+        "{shown}"
+    );
+    assert!(shown.contains("state           closed at "), "{shown}");
+    assert!(
+        shown.contains("root process    pid=42 start=9007199254740993\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("session leader  -\n"), "{shown}");
+    assert!(
+        shown.ends_with(&format!("\n  {BOOT}/7\n  {BOOT}/12\n")),
+        "{shown}"
+    );
+    let other = format!("{BOOT}/8");
+    let (code, stdout, err) = against_fake(
+        "incident-other",
+        &["incidents", "show", other.as_str()],
+        &line,
+    );
+    assert_eq!(code, Some(5), "{err}");
+    assert!(stdout.is_empty());
+    assert!(
+        err.contains(&format!("answered with incident {BOOT}/7, not {other}")),
+        "{err}"
+    );
+    let missing = error_line("not_found", "no incident with this id is stored");
+    let (code, _, err) = against_fake(
+        "incident-missing",
+        &["incidents", "show", id.as_str()],
+        &missing,
+    );
+    assert_eq!(code, Some(1));
+    assert!(err.contains("not_found"), "{err}");
+}
+
+#[test]
+fn incidents_against_the_real_agent_and_its_store() {
+    let tmp = TempDir::new("incidents-real");
+    let local = tmp.0.join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let rule = local.join("file.rules.yaml");
+    fs::write(
+        &rule,
+        "format: 1\nid: LOCAL-FILE\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
+         severity: low\nconfidence: low\nevent: file.create\nresponse: []\n",
+    )
+    .unwrap();
+    fs::set_permissions(&rule, Permissions::from_mode(0o644)).unwrap();
+    let rules = format!(
+        "[rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
+        tmp.0.join("pack").display(),
+        local.display()
+    );
+    let trigger = tmp.0.join("burst");
+    let agent = Agent::start_with(
+        &tmp.config_with(&rules),
+        Some("burst"),
+        &[("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap())],
+    );
+    let socket = tmp.socket();
+    let out = ctl(&socket, &["incidents", "list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "no incidents\n");
+    burst(&trigger, 1);
+
+    let deadline = Instant::now() + WAIT;
+    let page = loop {
+        let out = ctl(&socket, &["incidents", "list", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if page["incidents"].as_array().is_some_and(|i| !i.is_empty()) {
+            break page;
+        }
+        assert!(Instant::now() < deadline, "no incident within {WAIT:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let incident = &page["incidents"][0];
+    assert_eq!(page["more"], false);
+    assert_eq!(incident["closed"], serde_json::Value::Null);
+    assert_eq!(incident["alert_count"], "1");
+    assert_eq!(page["cursor"], incident["cursor"]);
+    let id = format!(
+        "{}/{}",
+        incident["id"]["boot_id"].as_str().unwrap(),
+        incident["id"]["event_id"].as_str().unwrap()
+    );
+    let alerts = text(&ctl(&socket, &["alerts", "list"]).stdout);
+    assert!(
+        alerts
+            .lines()
+            .any(|l| l.starts_with(&format!("{id} low ")) && l.contains(" LOCAL-FILE T")),
+        "the opening alert: {alerts}"
+    );
+
+    let out = ctl(&socket, &["incidents", "show", id.as_str()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("state           open\n"), "{shown}");
+    assert!(shown.contains("alert count     1\n"), "{shown}");
+    assert!(shown.ends_with(&format!("\n  {id}\n")), "{shown}");
+    let cursor = incident["cursor"].as_str().unwrap();
+    let out = ctl(&socket, &["incidents", "list", "--since", cursor]);
+    assert_eq!(text(&out.stdout), "no incidents after this cursor\n");
+
+    let missing = format!("{BOOT}/7");
+    let out = ctl(&socket, &["incidents", "show", missing.as_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("not_found"));
+    let out = ctl(&socket, &["incidents", "list", "--since", "x1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("invalid_request"));
+    drop(agent);
+}
+
 #[test]
 fn actions_list_requests_an_exclusive_sequence_and_only_prints_metadata() {
     let mut reply = serde_json::json!({
