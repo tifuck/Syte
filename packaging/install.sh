@@ -15,7 +15,7 @@ umask 022
 
 die() { echo "antimalware: $*" >&2; exit 1; }
 need() { for tool do command -v "$tool" >/dev/null || die "missing $tool"; done; }
-need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir readlink
+need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir readlink cp cmp rmdir
 uid=$(id -u)
 service_gid=0
 root=
@@ -78,9 +78,15 @@ socket=/run/antimalware/ctl.sock
 pack=usr/share/antimalware/rules
 receipt=usr/lib/antimalware/portable.sha256
 remover=usr/lib/antimalware/remove.sh
-core="$agent usr/bin/antimalware-ctl $unitfile
+base_core="$agent usr/bin/antimalware-ctl $unitfile
 $pack/pack.manifest $pack/behavior/execution/LNX-EXEC-0004.yaml
 $pack/fim/sensitive.yaml $pack/fim/system.yaml $remover"
+# antimalware-ctl update apply --auto, daily. The agent unit wants the
+# timer and the timer is PartOf the agent: no enablement link of its own.
+# Receipts from before these units own base_core only.
+update_units="usr/lib/systemd/system/antimalware-update.service usr/lib/systemd/system/antimalware-update.timer"
+core="$base_core $update_units"
+prior_core=$core
 access=usr/lib/antimalware/desktop-access.sh
 enrollment=usr/lib/antimalware/desktop-user
 hook=$unitfile.d/50-portable-desktop.conf
@@ -109,10 +115,11 @@ if ! absent "$root/$receipt"; then
 	regular "$root/$receipt"
 	read -r previous old boot < "$root/$receipt"
 	case $boot in [0-9]*:*) ;; *) die 'unknown boot link ownership; unsupported receipt' ;; esac
+	grep -Fq "  ${update_units%% *}" "$root/$receipt" || prior_core=$base_core
 	case $old in
-		cli) owned=$core ;;
-		desktop) owned="$core $desktop" ;;
-		desktop-userns) old=desktop userns_owned=yes desktop="$desktop $userns_profile"; owned="$core $desktop" ;;
+		cli) owned=$prior_core ;;
+		desktop) owned="$prior_core $desktop" ;;
+		desktop-userns) old=desktop userns_owned=yes desktop="$desktop $userns_profile"; owned="$prior_core $desktop" ;;
 		*) die 'invalid portable receipt' ;;
 	esac
 	for f in $owned; do
@@ -143,7 +150,9 @@ if [ -L "$root/lib" ]; then
 	if [ -z "$root" ]; then [ /lib -ef /usr/lib ] || die 'unresolved /lib alias'; fi
 else
 	parents "$root/lib/systemd/system"
-	absent "$root/lib/systemd/system/$unit" || die 'foreign /lib unit'
+	for u in "$unit" $update_units; do
+		absent "$root/lib/systemd/system/${u##*/}" || die 'foreign /lib unit'
+	done
 fi
 # Only the exact link we created belongs to this transaction. Never use
 # systemctl disable: it can remove unrelated administrator-created links.
@@ -174,6 +183,11 @@ for dir in etc/systemd/system run/systemd/system usr/local/lib/systemd/system us
 		[ -z "$extra" ] && { [ "$old" = desktop ] || absent "$root/$hook"; } || die 'unsupported unit overrides'
 	else
 		absent "$root/$dir/$unit.d" || die "unsupported unit overrides: /$dir/$unit.d"
+	fi
+	if [ "$dir" != usr/lib/systemd/system ]; then
+		for u in $update_units; do
+			absent "$root/$dir/${u##*/}" && absent "$root/$dir/${u##*/}.d" || die "foreign unit: /$dir/${u##*/}"
+		done
 	fi
 done
 system() { env -i PATH="$PATH" LC_ALL=C systemctl --system --no-pager "$@"; }
@@ -347,6 +361,7 @@ rollback() {
 		rm -f "$staged" || failed=yes
 	done
 	if [ -n "$userns_restore" ]; then apparmor -r "/$userns_profile" || failed=yes; fi
+	restore_store || { failed=yes; echo "antimalware: restore the store from /${store_backup#"$root"/} manually" >&2; }
 	if [ "$reload" = desktop ]; then
 		system daemon-reload || failed=yes
 	elif [ -n "$reload" ]; then
@@ -368,7 +383,7 @@ rollback() {
 }
 begin() {
 	pending="$1 $receipt ${2-}"
-	added= reload= starting= undo_member= undo_acl= provisional_acl= userns_loaded= userns_restore=
+	added= reload= starting= undo_member= undo_acl= provisional_acl= userns_loaded= userns_restore= store_saved=
 	for f in $pending; do
 		locations "$f"
 		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
@@ -395,6 +410,10 @@ finish() {
 	trap '' HUP INT TERM
 	trap - EXIT
 	for f in $pending; do locations "$f"; rm -f "$backup"; done
+	if [ -n "$store_saved" ]; then
+		for db in $store_files; do rm -f "$store_backup/$db"; done
+		rmdir "$store_backup"
+	fi
 	if [ -n "$retrying" ]; then rm "$retry"; fi
 }
 # Configuration like agent.toml: created after a successful install only,
@@ -476,6 +495,8 @@ case ${0##*/} in
 			if [ "$was_enabled" = enabled ]; then unlink_boot=$bootpath; fi
 			begin "$owned" "$unlink_boot"
 			quiesce
+			# Stopped with the agent (PartOf); also when started by hand.
+			if [ -z "$root" ] && [ "$prior_core" = "$core" ]; then system stop antimalware-update.timer; fi
 			if [ "$old" = desktop ]; then withdraw_reader; userns_remove; fi
 			for f in $pending; do replace "$f" remove; done
 			if [ -z "$root" ]; then
@@ -500,7 +521,7 @@ case ${0##*/} in
 			fi
 			withdraw_reader
 			userns_remove
-			inventory "$previous" cli $core > "$root/$receipt.portable-new"
+			inventory "$previous" cli $prior_core > "$root/$receipt.portable-new"
 			for f in $desktop; do replace "$f" remove; done
 			replace "$receipt"
 			if [ -z "$root" ]; then
@@ -599,8 +620,9 @@ for f in $files "$config"; do
 done
 
 # portable-v1 has no authenticated store compatibility field. Even equal
-# versions can be different development builds. Do not open a retained
-# database with an unknown agent, or attempt to undo SQLite migrations.
+# versions can be different development builds. A first install never
+# adopts a retained database it did not record, and nothing here undoes a
+# SQLite migration: an upgrade keeps the old store's files (backup_store).
 state=$root/var/lib/antimalware
 parents "$state"
 parents "$root/$rulesd"
@@ -631,9 +653,18 @@ save_retry() (
 	echo 'antimalware: retained store recorded; retry with the same agent' >&2
 )
 absent "$retry.portable-new" || die 'unfinished store recovery'
+# Another agent may migrate the store and the old one cannot read it
+# back. The stopped store's files move to the backup directory (same
+# inodes, never opened by the new agent) and verified copies take their
+# place; a failed activation moves the originals back before the old
+# agent starts again, a successful one deletes them.
+store_backup=$state.portable-old
+absent "$store_backup" || die "unfinished store backup: recover /${store_backup#"$root"/} manually"
+migrate=
+store_present=
 if [ -n "$old" ]; then
 	absent "$retry" || die 'conflicting installation and recovery receipts'
-	[ "$agent_hash" = "$(hash "$root/$agent")" ] || die 'agent changed; store schema compatibility unknown, migration unsupported'
+	if [ "$agent_hash" != "$(hash "$root/$agent")" ]; then migrate=yes; fi
 elif ! absent "$retry"; then
 	regular "$retry"
 	[ "$(stat -c %a "$retry")" = 600 ] && [ "$(stat -c %s "$retry")" -le 512 ] || die 'unsafe store recovery receipt'
@@ -646,19 +677,66 @@ else
 		absent "$state/$db" || die 'unmanaged store; migration unsupported'
 	done
 fi
+backup_store() {
+	[ -n "$migrate" ] && ! absent "$state" || return 0
+	for db in $store_files; do
+		absent "$state/$db" && continue
+		regular "$state/$db"
+		store_present="$store_present $db"
+	done
+	[ -n "$store_present" ] || return 0
+	mkdir -m 0700 "$store_backup"
+	store_saved=yes
+	# Link every file first: until then no original has moved.
+	for db in $store_present; do ln -T "$state/$db" "$store_backup/$db"; done
+	for db in $store_present; do
+		cp -p "$store_backup/$db" "$state/$db.portable-new"
+		cmp -s "$store_backup/$db" "$state/$db.portable-new" || die "store copy differs: $db"
+		mv -fT "$state/$db.portable-new" "$state/$db"
+	done
+	sync "$store_backup" "$state"
+}
+# Called during rollback: do not rely on errexit. A file without a backup
+# that existed before was never moved; any other is the new agent's.
+restore_store() {
+	[ -n "$store_saved" ] || return 0
+	for db in $store_files; do
+		rm -f "$state/$db.portable-new" || return 1
+		if [ -f "$store_backup/$db" ]; then
+			if [ "$store_backup/$db" -ef "$state/$db" ]; then rm "$store_backup/$db" || return 1
+			else mv -fT "$store_backup/$db" "$state/$db" || return 1; fi
+		else
+			case " $store_present " in *" $db "*) ;; *) rm -f "$state/$db" || return 1 ;; esac
+		fi
+	done
+	rmdir "$store_backup"
+}
 
-# Only allow the known defaults or inert ASCII comments. ctl config check
-# does not expose the effective paths; never try to parse TOML here.
-default_config=3331ebff770740b000a5ed4a85e27f3d85bd5c3374c564cffbf1573d616b0b71
+# Only allow the known defaults, inert ASCII comments, the bare section
+# headers of the packaged file and keys of [updates]. ctl config check does
+# not expose the effective paths; never try to parse TOML here. Any line
+# starting with "[" must be one of those headers, unindented, so no other
+# table can begin inside [updates]; a header inside a multi-line string is
+# refused too (stricter than TOML, never looser).
+default_config=3e71ef4bf8f7334b9164e4634a861fda07556bd41f530ff34e854049576daade
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
 	if [ "$(hash "$root/$config")" != "$default_config" ]; then
-		if grep -aEv '^[[:blank:]]*(#[[:print:][:blank:]]*)?$' "$root/$config" >/dev/null; then
-			die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install'
-		else
-			[ "$?" = 1 ] || die 'cannot read configuration'
-		fi
+		rc=0
+		awk '
+			/^[[:blank:]]*(#[[:print:][:blank:]]*)?$/ { next }
+			/^\[(agent|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+				updates = ($0 ~ /^\[updates\]/); next
+			}
+			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ { next }
+			{ bad = 1; exit }
+			END { exit bad }' "$root/$config" || rc=$?
+		case $rc in
+			0) ;;
+			1) die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install' ;;
+			*) die 'cannot read configuration' ;;
+		esac
 	fi
 fi
 
@@ -770,6 +848,7 @@ for f in $files; do
 	install -m "$perms" "$(source_for "$f")" "$staged"
 done
 quiesce
+backup_store
 for f in $files $add_boot; do replace "$f"; done
 owned_link || die 'invalid enablement link'
 case " $files " in *" $userns_profile "*)
