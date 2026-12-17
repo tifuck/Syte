@@ -1,4 +1,4 @@
-# Graphical login notifications
+# Graphical login notifications and status indicator
 
 Desktop payload only (ADR-0016, ADR-0017, ADR-0021). The Linux CLI-only
 install needs none of these files or dependencies. The helper is a separate
@@ -17,11 +17,19 @@ binary in `antimalware-ctl`, not part of the daemon or the app window.
   process per user runtime directory, not per display. No PID cleanup.
 - Desktop prerequisites: `/usr/bin/notify-send`, a session notification
   service and **read** access to the default agent socket for the intended
-  user. Check access from the actual session; existing sessions may not
+  user. The top bar Watcher also needs a StatusNotifierItem host on the
+  session bus (on Ubuntu the preinstalled AppIndicator extension; GNOME
+  without it shows no indicator, notifications still work). It needs no
+  extra file: icons are drawn by the helper. **Open Antimalware** appears
+  only if `/usr/bin/antimalware-desktop` exists. Check access from the actual session; existing sessions may not
   pick up changed group membership until a new login. Do not make the
   socket public, elevate the helper or have it start the agent.
 
 For lifecycle validation in an isolated desktop guest, check single launch
 with both mechanisms, XDG alone, login with unacknowledged alerts, delivery
-with the app closed, agent restart and denial. Confirm logout ends the
+with the app closed, agent restart and denial. For the indicator, check
+each state against the agent (watching, an open alert, mode `off`, agent
+stopped, a user without read access), disabling and enabling the
+AppIndicator extension (host loss and return), the menu label with a
+screen reader and **Open Antimalware**, on X11 and Wayland. Confirm logout ends the
 helper without stopping protection. See the [client contract](../../crates/ctl/README.md#desktop-notifications).
