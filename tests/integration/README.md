@@ -124,6 +124,32 @@ remained. In separate guests, the desktop bundle's `antimalware-session`
 ``weak version `GLIBC_2.39' not found`` in `ldd` and at every start on
 Ubuntu 22.04 (glibc 2.35) and CentOS Stream 9 (glibc 2.34).
 
+### Portable CLI update with the P1.3.7 sensor (2026-12-17)
+
+After P1.3.7 (3ff66e8, branch `fix/P1.3.7-ubuntu-exec` merged with main),
+the same recipe ran once per entry, one VM at a time, with `--accel kvm`:
+
+- Sensor object `fce3f6846a883694619b7c5d0350e234a61616bf58bb1ad8b88fab02e89c9fc1`
+  (`ebpf-build.sh exec-sensor`, 90 CO-RE check lines), guarded CLI bundle
+  archive `b33e5c3ec10e5c76943a161d2208a1c2ee1d0fb1aaa39cab5ba5cd87b4b2db2f`,
+  manifest `2ac3c2a0f18161061f99c0f10159972349fdf83850b61de3eb3cf9bc3e93ff52`,
+  built once in a fresh target from the merged branch.
+- `ubuntu2204` (5.15.0-208-generic, systemd 249, glibc 2.35): exit 0, all
+  six PASS lines, 24 s. The shipped installer gate and the alert readback,
+  restart, same-bundle reinstall and removal all passed.
+- `centos9` (5.14.0-775.el9, systemd 252, glibc 2.34): exit 0, all six
+  PASS lines.
+- `ubuntu2404` (6.8.0-155-generic, systemd 255): exit 0, all six PASS
+  lines.
+
+A separate guest load of the same object (aya 0.16 verbose log) and the
+`exec-sensor.sh` production run on Ubuntu 22.04.5 (5.15.0-208) also passed:
+all 30 checks, 0 failed, 0 gaps, 0 drops and 0 malformed records; the
+9000-byte argument line was cut and flagged with its marker kept.
+
+Every runner summary reported teardown; no run directory or QEMU process
+remained.
+
 ## live-alert.sh
 
 P1.6.1: one disposable x86_64 guest, one private audit configuration and

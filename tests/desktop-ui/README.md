@@ -17,7 +17,11 @@ synthetic bridge, a fixed snapshot clock and the visible **Fixture** label.
 Use UTC and a fixed browser locale for reproducible timestamps. There is no
 fixture switch in the native client. Process fixtures follow the P5.1.3
 CLI snapshot. Use `?case=seeding` or `?case=unsupported` for startup and CLI
-compatibility checks.
+compatibility checks. Settings and the sidebar should show effective `audit`
+and configured `protect`. With `?case=config-denied` or `?case=config-stale`,
+expect Access denied or Stale snapshot, no current mode, usable preferences
+and working status and alert reads. For paginated data, use the
+[Rules and Settings supplement](rules-settings/README.md).
 
 ## Capture plan (not results)
 

@@ -1,4 +1,4 @@
-// ctl --json: status is a body, alert operations return protocol lines.
+// ctl --json: snapshots are bodies, alert operations return protocol lines.
 window.Agent = (() => {
   'use strict';
   const pending = new Map();
@@ -28,6 +28,7 @@ window.Agent = (() => {
       [/cannot read antimalware|antimalware ctl failed/, 'CLI read failed', 'The local CLI could not return a response.'],
       [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
       [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
+      [/stale snapshot/, 'Stale snapshot', 'The agent restarted or reloaded. Refresh to read a consistent snapshot.'],
       [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
       [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
       [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
@@ -89,6 +90,41 @@ window.Agent = (() => {
     return s;
   }
 
+  async function publication(op, args, status) {
+    const data = await read(op, args);
+    const body = data[0];
+    check(data.length === 1 && uuid(body?.boot_id) && decimal(body.generation) &&
+      (body.generation === '0' || !body.generation.startsWith('0')) &&
+      ['off', 'audit', 'protect'].includes(body.configured_mode));
+    if (body.boot_id !== status?.boot_id || items(status.pipeline).some(row =>
+      row.name === 'config.reloads' && row.value !== body.generation)) throw failure('stale snapshot');
+    return body;
+  }
+
+  async function rules(args, status, config) {
+    const offset = args?.offset;
+    if (!record(args) || Object.keys(args).length !== 1 || !Object.hasOwn(args, 'offset') ||
+        !Number.isInteger(offset) || offset < 0 || offset > 0xffffffff) throw failure('invalid desktop request');
+    const page = await publication('rules.list', { offset }, status);
+    if (config && (page.generation !== config.generation || page.configured_mode !== config.configured_mode)) {
+      throw failure('stale snapshot');
+    }
+    check(page.offset === offset && Number.isInteger(page.total) && page.total >= 0 && page.total <= 8192 &&
+      Array.isArray(page.rules) && page.rules.length === Math.min(64, Math.max(0, page.total - offset)) &&
+      page.next_offset === (offset + 64 < page.total ? offset + 64 : null));
+    return page;
+  }
+
+  async function config(status) {
+    const body = await publication('config.show', {}, status);
+    check(body.enforcement_supported === false && body.effective_mode === (body.configured_mode === 'off' ? 'off' : 'audit') &&
+      ['error', 'warn', 'info', 'debug', 'trace'].includes(body.log_level) &&
+      [body.queue_capacity, body.queue_bytes, body.client_buffer_bytes].every(n => Number.isInteger(n) && n > 0 && n <= 0xffffffff) &&
+      (Array.isArray(body.capabilities) || Array.isArray(body.capabilities?.items)) && items(body.capabilities).length <= 128 &&
+      items(body.capabilities).every(row => typeof row?.name === 'string' && typeof row.available === 'boolean'));
+    return body;
+  }
+
   function alertRecord(line) {
     const body = line?.body;
     const event = body?.alert;
@@ -144,5 +180,141 @@ window.Agent = (() => {
     return data;
   }
 
-  return Object.freeze({ status, alerts, show, processes, items, text });
+  const storeKey = s => typeof s === 'string' && /^[1-9]\d{0,18}$/.test(s) && BigInt(s) <= 9223372036854775807n;
+
+  const recordScopes = Object.freeze(['path', 'hash', 'lineage', 'user', 'rule']);
+  const nonEmpty = value => (typeof value === 'string' ? value.length : (value.str ?? value.hex ?? '').length) > 0;
+  const unsigned = s => decimal(s) && (s === '0' || !s.startsWith('0'));
+
+  function checkAction(row) {
+    const { action, actor, dry_run, outcome, alert, allowlist } = row;
+    check(Object.keys(row).length === 8 && unsigned(row.at) && typeof dry_run === 'boolean' &&
+      ['agent', 'operator', 'rule'].includes(actor));
+    if (alert !== null) check(record(alert) && Object.keys(alert).length === 2 && uuid(alert.boot_id) &&
+      alert.boot_id === alert.boot_id.toLowerCase() && unsigned(alert.event_id));
+    if (allowlist !== null) check(record(allowlist) && Object.keys(allowlist).length === 2 &&
+      storeKey(allowlist.id) && recordScopes.includes(allowlist.scope));
+    if (['alert.acknowledge', 'alert.reopen', 'allowlist.add', 'allowlist.remove', 'allowlist.expire'].includes(action)) {
+      const agent = action === 'alert.reopen' || action === 'allowlist.expire';
+      check(outcome === 'ok' && !dry_run && actor === (agent ? 'agent' : 'operator'));
+      check(action.startsWith('alert.') ? alert && !allowlist : allowlist && !alert);
+    } else {
+      check(['kill', 'suspend', 'quarantine', 'block_exec', 'block_ip'].includes(action) && !allowlist &&
+        (dry_run ? ['simulated', 'refused'] : ['done', 'failed', 'refused']).includes(outcome));
+    }
+  }
+
+  function wireText(value, max) {
+    if (typeof value === 'string') return value.length <= max && new TextEncoder().encode(value).length <= max;
+    if (!record(value)) return false;
+    const keys = Object.keys(value);
+    const truncated = value.truncated === true;
+    if (truncated ? keys.length !== 2 : keys.length !== 1) return false;
+    if (typeof value.str === 'string') return !truncated ? false : wireText(value.str, max);
+    return typeof value.hex === 'string' && (truncated ? value.hex.length === 2 * max : value.hex.length <= 2 * max) &&
+      /^(?:[\da-f]{2})+$/.test(value.hex);
+  }
+
+  function checkEntry(row) {
+    const by = row.added_by;
+    check(Object.keys(row).length === 8 && recordScopes.includes(row.scope) && unsigned(row.added) &&
+      (row.expires === null || unsigned(row.expires)) && record(by) &&
+      Object.keys(by).every(k => k === 'id' ? unsigned(by.id) && BigInt(by.id) <= 4294967295n :
+        k === 'name' && wireText(by.name, 256)) && wireText(row.value, 16387) && wireText(row.reason, 512) &&
+      (row.rule === null || (row.scope !== 'rule' && wireText(row.rule, 256))));
+    check(nonEmpty(row.value) && nonEmpty(row.reason) && (row.rule === null || nonEmpty(row.rule)));
+  }
+
+  async function records(op, args = {}, status) {
+    if (!record(args) || Object.keys(args).some(k => k !== 'before')) throw failure('invalid desktop request');
+    const before = Object.hasOwn(args, 'before') ? args.before : undefined;
+    if (Object.hasOwn(args, 'before') && !storeKey(before)) throw failure('invalid desktop request');
+    const data = await read(op, before === undefined ? {} : { before });
+    const page = data[0];
+    const actions = op === 'actions.list';
+    const rows = actions ? page?.actions : page?.entries;
+    check(data.length === 1 && uuid(page?.boot_id) && page.boot_id === page.boot_id.toLowerCase() &&
+      Object.keys(page).length === 3 && Array.isArray(rows) && rows.length <= (actions ? 32 : 8));
+    let last = before;
+    for (const row of rows) {
+      const id = actions ? row?.seq : row?.id;
+      check(storeKey(id) && (!last || BigInt(id) < BigInt(last)));
+      if (actions) checkAction(row);
+      else checkEntry(row);
+      last = id;
+    }
+    check(page.next_before === null || (rows.length && page.next_before === last && last !== '1'));
+    if (page.boot_id !== status?.boot_id) throw failure('stale snapshot');
+    return page;
+  }
+  const actions = (args, status) => records('actions.list', args, status);
+  const allowlist = (args, status) => records('allowlist.list', args, status);
+
+
+  const observationCauses = ['missing', 'denied', 'failed', 'malformed', 'stale', 'limited', 'other_namespace', 'unmatched'];
+  const canonical = (s, max) => typeof s === 'string' && /^(0|[1-9]\d*)$/.test(s) && s.length <= max && BigInt(s) <= 18446744073709551615n;
+  const ipv4 = s => s.split('.').length === 4 && s.split('.').every(o => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
+  const socketAddress = s => {
+    if (typeof s !== 'string' || s.length > 64) return false;
+    const m = /^(?:\[([0-9a-fA-F:.]+(?:%[0-9A-Za-z_.-]{1,32})?)\]|([0-9.]+)):(\d{1,5})$/.exec(s);
+    if (!m) return false;
+    const port = Number(m[3]);
+    if (!Number.isSafeInteger(port) || port > 65535) return false;
+    if (m[2] !== undefined) return ipv4(m[2]);
+    return m[1].includes(':') && m[1].split('%')[0].length >= 2;
+  };
+  const processKey = k => record(k) && Number.isSafeInteger(k.pid) && k.pid >= 0 && k.pid <= 4294967295 &&
+    canonical(k.start_ns, 20);
+
+  // The agent never cuts these lists and ctl refuses a cut one: anything else is invalid.
+  function observationList(value, max) {
+    check(Array.isArray(value) && value.length <= max);
+    return value;
+  }
+
+  function observationGaps(value) {
+    check(record(value) && Object.keys(value).length === observationCauses.length &&
+      observationCauses.every(name => Number.isSafeInteger(value[name]) && value[name] >= 0 && value[name] <= 4294967295));
+  }
+
+  async function observations() {
+    const data = await read('observations');
+    const s = data[0];
+    check(data.length === 1 && record(s) && Object.keys(s).length === 11 &&
+      uuid(s.boot_id) && canonical(s.observed_ns, 20) && canonical(s.age_ns, 20) &&
+      typeof s.stale === 'boolean' && typeof s.incomplete === 'boolean' &&
+      Number.isSafeInteger(s.eligible) && s.eligible >= 0 && s.eligible <= 4294967295 &&
+      Number.isSafeInteger(s.offered) && s.offered >= 0 && s.offered <= s.eligible);
+    observationGaps(s.gaps);
+    observationGaps(s.socket_gaps);
+    const processes = observationList(s.processes, 128);
+    const sockets = observationList(s.sockets, 1024);
+    for (const p of processes) {
+      check(record(p) && Object.keys(p).length === 6 && processKey(p.key) &&
+        typeof p.state === 'string' && p.state.length === 1 &&
+        canonical(p.cpu_ticks, 20) && canonical(p.rss_bytes, 20) &&
+        (p.service === null || wireText(p.service, 255)));
+      const f = p.executable;
+      check(f === null || (record(f) && Object.keys(f).length === 5 && typeof f.id === 'string' &&
+        /^(0|[1-9]\d{0,19}):(0|[1-9]\d{0,38})$/.test(f.id) && wireText(f.path, 512) &&
+        canonical(f.size_bytes, 20) && Number.isSafeInteger(f.mode) && f.mode >= 0 && f.mode <= 4294967295 &&
+        typeof f.mtime_secs === 'string' && /^-?(0|[1-9]\d{0,18})$/.test(f.mtime_secs) &&
+        BigInt(f.mtime_secs) >= -9223372036854775808n && BigInt(f.mtime_secs) <= 9223372036854775807n));
+    }
+    for (const so of sockets) {
+      const c = so?.connection;
+      check(record(so) && Object.keys(so).length === 4 && processKey(so.owner) && canonical(so.inode, 20) &&
+        typeof so.listening === 'boolean' && record(c) &&
+        Object.keys(c).every(k => ['protocol', 'local', 'remote'].includes(k)) &&
+        typeof c.protocol === 'string' && /^[a-z][a-z0-9._-]{0,63}$/.test(c.protocol) && socketAddress(c.local) &&
+        (c.remote === undefined || socketAddress(c.remote)));
+    }
+    return {
+      boot_id: s.boot_id, observed_ns: s.observed_ns, age_ns: s.age_ns, stale: s.stale,
+      incomplete: s.incomplete, eligible: s.eligible, offered: s.offered,
+      processes, sockets, gaps: s.gaps, socket_gaps: s.socket_gaps
+    };
+  }
+
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, recordScopes, items, text });
 })();

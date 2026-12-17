@@ -262,12 +262,11 @@ twice from fresh targets with identical archive and manifest digests, and
 - CentOS Stream 9 GenericCloud 20261215.0 (kernel 5.14.0-775.el9, systemd 252,
   glibc 2.34), tested as an additional RHEL-family target: all checks pass.
 - Ubuntu 22.04.5 Server, stock kernel 5.15.0-208 (systemd 249, glibc 2.35):
-  known failure, tracked in P1.3.7. It stays in the ADR-0011 matrix. The
-  verifier rejects the exec program (`bpf_ringbuf_output`:
-  `R3 min value is negative`); fork and exit load. The installer refused the
-  unhealthy start; its output reported the retained store as recorded, and
-  the journal shows the agent stopped. That post-failure rollback was not
-  otherwise verified. The HWE kernel was not tested.
+  all checks pass after P1.3.7 (object
+  `fce3f6846a883694619b7c5d0350e234a61616bf58bb1ad8b88fab02e89c9fc1`; the
+  earlier failure of the 10c8230 object is kept in
+  [tests/integration/README.md](../tests/integration/README.md#portable-clish)).
+  The HWE kernel was not tested.
 
 Other evidence:
 
