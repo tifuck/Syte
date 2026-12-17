@@ -144,7 +144,7 @@ vm_ssh() {
 		-o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
 		-o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
 		-o UserKnownHostsFile="$run/known_hosts" -o StrictHostKeyChecking=accept-new \
-		tester@127.0.0.1 "$@"
+		driver@127.0.0.1 "$@"
 }
 guest_root() {
 	# Runs tests/desktop/guest.sh as root in the guest inside a bounded time.
@@ -235,6 +235,9 @@ users:
   - name: tester
     shell: /bin/bash
     lock_passwd: true
+  - name: driver
+    shell: /bin/bash
+    lock_passwd: true
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     ssh_authorized_keys:
 EOF
@@ -305,9 +308,11 @@ cp "$here/guest.sh" "$here/qmp.sh" "$repo/tests/scenarios/LNX-EXEC-0004.sh" \
 cp "$bundle_in" "$stage/bundle.tar.gz"
 ( cd "$stage" && sha256sum guest.sh qmp.sh LNX-EXEC-0004.sh pack.manifest bundle.tar.gz >stage.sha256 )
 scp -F /dev/null -i "$run/id_ed25519" -P "$port" -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=ERROR \
-	-o UserKnownHostsFile="$run/known_hosts" -q -p "$stage"/* tester@127.0.0.1:stage/ || die 93 'scp of the stage failed'
+	-o UserKnownHostsFile="$run/known_hosts" -q -p "$stage"/* driver@127.0.0.1:stage/ || die 93 'scp of the stage failed'
 
-# --- Guest provisioning: signed Ubuntu desktop packages, GDM autologin Xorg.
+# --- Guest provisioning: signed Ubuntu desktop packages; GDM stays stopped
+# until the product is installed and an alert is stored, so the first
+# graphical login sees the login helper start from XDG autostart and catch up.
 result=test-failed
 log=$evidence
 guest_start=$(date +%s)
@@ -316,9 +321,10 @@ say() { printf 'desktop-vm: %s\n' "$*" >&2; }
 run_guest() {
 	op=$1
 	shift
-	say "guest $op ($(left)s left)"
+	say "guest $op $* ($(left)s left)"
 	rc=0
-	guest_root "$(left)" "$op $*" >"$log/$op.log" 2>&1 || rc=$?
+	printf '### %s %s\n' "$op" "$*" >>"$log/$op.log"
+	guest_root "$(left)" "$op $*" >>"$log/$op.log" 2>&1 || rc=$?
 	[ "$rc" = 0 ] || {
 		tail -n 40 "$log/$op.log" >&2
 		# timeout(1) reports 124 (and 137 after SIGKILL) both for the whole
@@ -331,52 +337,42 @@ run_guest() {
 	}
 	tail -n 12 "$log/$op.log" >&2
 }
-if [ "${SKIP_PROVISION:-0}" != 1 ]; then
-	run_guest provision
-	# GDM starts the Xorg autologin session on the virtio display.
-	ssh_timeout=20 vm_ssh 'sudo -n systemctl start gdm3' </dev/null || die 1 'could not start gdm3'
-else
-	say 'SKIP_PROVISION=1 (existing kept guest only)'
-fi
-# Wait for the Xorg autologin session GDM starts on the virtio display.
-session_up() {
-	num_ssh 15 'loginctl list-sessions --no-legend | grep -q tester && pgrep -u tester -x gnome-shell >/dev/null' </dev/null >/dev/null 2>&1
-}
-tries=0
-until session_up; do
-	tries=$((tries + 1))
-	if [ "$tries" -ge 60 ]; then
-		num_ssh 15 'journalctl -b -u gdm3 --no-pager -n 40; journalctl -b _COMM=gdm,gdm-session,gdm-x-session,gnome-shell --no-pager -n 40; ps -eo user,pid,comm | grep -E "tester|gdm"' \
-			</dev/null >"$log/session-fail.log" 2>&1 || :
-		cat "$log/session-fail.log" >&2
-		die 1 'GNOME on Xorg session did not start within 120s of GDM start'
-	fi
-	sleep 2
-done
-say 'GNOME on Xorg session is running'
-
-# --- Install the authenticated desktop bundle inside the guest.
-stage_sha=$(sha256sum <"$stage/stage.sha256" | cut -d' ' -f1)
-run_guest install "$stage_sha" "$archive_sha" "$manifest_sha" "$sensor_sha" tester
-[ "$(left)" -gt 150 ] || die 92 'insufficient time left for the desktop interaction'
-
-# --- Native desktop interaction through private QMP input and framebuffer.
+index=$screens/index.tsv
+printf 'file\tsession\tshows\n' >"$index"
 shoot() {
 	sh "$here/qmp.sh" "$run/qmp.sock" screendump "$1"
 	ffmpeg -nostdin -v error -y -i "$run/$1.ppm" -frames:v 1 -update 1 "$screens/$1.png"
 	rm -f "$run/$1.ppm"
 	[ -s "$screens/$1.png" ] || die 1 "screenshot $1 failed"
+	printf '%s.png\t%s\t%s\n' "$1" "${1%%-*}" "$2" >>"$index"
 }
 kp() { sh "$here/qmp.sh" "$run/qmp.sock" key "$@"; }
 kt() { sh "$here/qmp.sh" "$run/qmp.sock" type "$1"; }
 click() { sh "$here/qmp.sh" "$run/qmp.sock" click "$1" "$2" "${3:-left}"; }
-shoot session-desktop
-say 'open the GNOME overview, search the application menu for antimalware and launch it'
-kp super
-sleep 1.5
-kt antimalware
-# The app search provider may take a moment to list a newly installed
-# launcher. Wait until the result tile is actually drawn.
+# Changed pixels between two captures at 320x200 (gray difference > 24);
+# true when under 1%, which leaves room for the top bar clock.
+same_frame() {
+	ffmpeg -nostdin -v error -i "$screens/$1.png" -i "$screens/$2.png" -filter_complex \
+		'[0:v]format=gray,scale=320:200[a];[1:v]format=gray,scale=320:200[b];[a][b]blend=all_mode=difference,format=gray' \
+		-frames:v 1 -f rawvideo - | od -An -v -tu1 |
+		awk '{ for (i = 1; i <= NF; i++) if ($i > 24) d++ } END { printf "%d changed\n", d; exit !(d < 640) }'
+}
+session_up() {
+	guest_root 15 "up tester $1" </dev/null >/dev/null 2>&1
+}
+wait_session() {
+	tries=0
+	until session_up "$1"; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 60 ]; then
+			num_ssh 20 'sudo -n journalctl -b -u gdm3 --no-pager -n 40; sudo -n loginctl list-sessions; sudo -n journalctl -b _COMM=gdm-wayland-ses _COMM=gdm-x-session _COMM=gnome-shell --no-pager -n 40' \
+				</dev/null >>"$log/session-fail.log" 2>&1 || :
+			return 1
+		fi
+		sleep 2
+	done
+}
+# GNOME Shell application search, then a click on the launcher tile.
 menu_result() {
 	sh "$here/qmp.sh" "$run/qmp.sock" screendump menu-probe || return 1
 	ffmpeg -nostdin -v error -y -i "$run/menu-probe.ppm" -frames:v 1 -vf 'crop=140:140:602:120,format=gray' \
@@ -384,48 +380,44 @@ menu_result() {
 		{ for (i = 1; i <= NF; i++) if ($i > 90) bright++ }
 		END { exit !(bright > 300) }'
 }
-tries=0
-until menu_result; do
-	tries=$((tries + 1))
-	if [ "$tries" -ge 40 ]; then
-		shoot menu-launch-failed
-		die 1 'antimalware launcher did not appear in the GNOME application search'
-	fi
-	# GNOME Shell only re-runs its search when the query changes; nudge it
-	# if the search ran before the newly installed launcher was indexed.
-	if [ $((tries % 8)) = 0 ]; then
-		kp backspace
-		sleep 0.3
-		kt e
-	fi
+menu_launch() {
+	say "$1: open the GNOME overview, search for antimalware and launch it"
+	kp super
+	sleep 1.5
+	kt antimalware
+	tries=0
+	until menu_result; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 40 ]; then
+			shoot "$1-menu-launch-failed" 'launcher not found'
+			die 1 'antimalware launcher did not appear in the GNOME application search'
+		fi
+		# GNOME Shell only re-runs its search when the query changes.
+		if [ $((tries % 8)) = 0 ]; then
+			kp backspace
+			sleep 0.3
+			kt e
+		fi
+		sleep 0.5
+	done
+	rm -f "$run/menu-probe.ppm"
 	sleep 0.5
-done
-rm -f "$run/menu-probe.ppm"
-sleep 0.5
-shoot menu-search
-click 672 190
-tries=0
-until num_ssh 15 'pgrep -u tester -x antimalware-des >/dev/null' </dev/null >/dev/null 2>&1; do
-	tries=$((tries + 1))
-	if [ "$tries" -ge 25 ]; then
-		shoot menu-launch-failed
-		num_ssh 20 'sudo -n journalctl -b --no-pager -n 200 _UID=1000; sudo -n journalctl -b --no-pager -n 80 -u gdm3' \
-			</dev/null >"$log/menu-launch-failed.log" 2>&1 || :
-		die 1 'menu launch did not start antimalware-desktop'
-	fi
-	sleep 1
-done
-sleep 5
-shoot overview-initial
-run_guest confirm tester
-
-# --- Raise a real alert through the existing benign scenario fixture and
-# refresh the native window with its Refresh control.
-run_guest trigger "$stage_sha" tester
-shoot overview-stale
-# GNOME places (and may maximize) the window differently per run, so drive
-# the app through its own keyboard command search (Ctrl K), which needs
-# no coordinates: type a command title and press Return.
+	shoot "$1-menu-search" 'GNOME application search for antimalware: Watcher launcher icon'
+	click 672 190
+	tries=0
+	until num_ssh 15 'pgrep -u tester -x antimalware-des >/dev/null' </dev/null >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 25 ]; then
+			shoot "$1-menu-launch-failed" 'no client after the click'
+			num_ssh 20 'sudo -n journalctl -b --no-pager -n 200 _UID=$(id -u tester)' </dev/null >"$log/menu-launch-failed.log" 2>&1 || :
+			die 1 'menu launch did not start antimalware-desktop'
+		fi
+		sleep 1
+	done
+	sleep 6
+}
+# Drive the app through its own keyboard command search (Ctrl K): type a
+# command title and press Return. Needs no coordinates.
 palette() {
 	kp ctrl+k
 	sleep 1
@@ -434,24 +426,94 @@ palette() {
 	kp ret
 	sleep "$2"
 }
-# Refresh keeps the command search open; dismiss it before the capture.
-palette refresh 3
+
+if [ "${SKIP_PROVISION:-0}" != 1 ]; then
+	run_guest provision
+else
+	say 'SKIP_PROVISION=1 (existing kept guest only)'
+fi
+stage_sha=$(sha256sum <"$stage/stage.sha256" | cut -d' ' -f1)
+run_guest install "$stage_sha" "$archive_sha" "$manifest_sha" "$sensor_sha" tester
+run_guest severity tester
+run_guest trigger "$stage_sha" tester
+
+# --- First graphical login: GNOME on Xorg.
+ssh_timeout=20 vm_ssh 'sudo -n systemctl start gdm3' </dev/null || die 1 'could not start gdm3'
+wait_session x11 || die 1 'GNOME on Xorg session did not start within 120s of GDM start'
+say 'GNOME on Xorg session is running'
+sleep 8
+shoot x11-login-desktop 'first login on Xorg: top bar Watcher indicator'
+run_guest session tester x11
+# The logged-out alert must be in the message tray (catch-up at login).
+kp super+v
+sleep 1.5
+shoot x11-login-catchup 'message tray: catch-up notification for the alert stored while logged out'
 kp esc
 sleep 1
-shoot overview-refreshed
-palette alerts 2
-shoot alerts-view
-palette processes 3
-shoot processes-view
-palette overview 2
-shoot overview-return
+run_guest cli tester
+[ "$(left)" -gt 300 ] || die 92 'insufficient time left for the desktop interaction'
 
-# --- Close the window as a user does (Alt+F4 through the window manager)
-# and confirm the service stays.
+menu_launch x11
+shoot x11-00-window 'default window size: dark titlebar, Watcher dock icon, sidebar Response mode'
+run_guest confirm tester x11
+kp super+up
+sleep 2
+n=0
+for screen in overview alerts processes network files quarantine allowlist response rules settings; do
+	n=$((n + 1))
+	palette "$screen" 3
+	shoot "$(printf 'x11-%02d-%s' "$n" "$screen")" "$screen screen, maximized, live agent data"
+done
+kp ctrl+k
+sleep 1.2
+shoot x11-ctrlk-search 'Ctrl K command search over Settings'
+kp esc
+sleep 1.2
+shoot x11-ctrlk-dismissed 'after Escape: back to Settings'
+if same_frame x11-10-settings x11-ctrlk-search >&2; then die 1 'Ctrl K did not open the command search'; fi
+same_frame x11-10-settings x11-ctrlk-dismissed >&2 || die 1 'Escape did not return cleanly to the screen'
 kp alt+f4
 sleep 2
-shoot after-close
-run_guest close tester
+shoot x11-after-close 'after Alt+F4: window gone, session helper and agent running'
+run_guest close tester x11
+run_guest live tester
+shoot x11-live-notification 'live notification with the app closed'
+
+# --- Relogin on native Wayland.
+run_guest relogin tester
+wayland=0
+if wait_session wayland; then
+	wayland=1
+	say 'GNOME on native Wayland session is running'
+	sleep 8
+	shoot wayland-login-desktop 'relogin on native Wayland: top bar Watcher indicator'
+	run_guest session tester wayland
+	menu_launch wayland
+	shoot wayland-00-window 'default window size on Wayland'
+	run_guest confirm tester wayland
+	kp super+up
+	sleep 2
+	palette overview 3
+	shoot wayland-overview 'overview screen on native Wayland'
+	palette alerts 3
+	shoot wayland-alerts 'alerts screen on native Wayland'
+	kp alt+f4
+	sleep 2
+	shoot wayland-after-close 'after Alt+F4 on Wayland'
+	run_guest close tester wayland
+else
+	shoot wayland-login-failed 'no native Wayland session after relogin'
+	if session_up x11; then echo 'x11 fallback' >"$evidence/wayland-status"; else echo 'no session' >"$evidence/wayland-status"; fi
+	say "native Wayland session not reached: $(cat "$evidence/wayland-status")"
+fi
+run_guest reconnect tester
+run_guest remove tester
+kp super
+sleep 1.5
+kt antimalware
+sleep 2.5
+shoot after-remove-search 'application search after remove.sh --desktop: no launcher'
+kp esc
 
 # Keep final guest facts and sanitized logs in the private evidence directory.
 run_guest collect tester
@@ -459,6 +521,7 @@ num_ssh 30 'sudo -n tar -C /root -czf - desktop-acceptance' </dev/null >"$run/gu
 	tar -C "$evidence" -xzf "$run/guest-state.tar.gz" --no-same-owner ||
 	die 93 'could not copy guest state out'
 num_ssh 30 'sudo -n rm -rf /root/desktop-acceptance /run/desktop-acceptance-fixture "$HOME/stage"' </dev/null || die 93 'could not clean guest state'
+[ "$wayland" = 1 ] || die 1 'native Wayland relogin not reached'
 result=pass
 say "pass: installed desktop verified in ${os} kernel ${kernel}"
 exit 0
