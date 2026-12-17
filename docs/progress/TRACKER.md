@@ -396,7 +396,7 @@ is an unprivileged client of the agent's control socket, like `ctl`.
 - [x] P10.2.5 Network and Files: bounded live host observations with source, coverage and error states. → [task](tasks/P10.2.5.md) (done 2026-12-17)
 - [x] P10.2.6 Quarantine, Allowlist and Response log: real local records and authenticated operator actions. → [task](tasks/P10.2.6.md) (done 2026-12-17)
 - [x] P10.2.7 Rules and Settings: effective generation, safe preferences and authenticated changes. → [task](tasks/P10.2.7.md) (done 2026-12-17)
-- [~] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. Needs: P10.2.2, P10.2.3, P10.2.4, P10.2.5, P10.2.6, P10.2.7. → [task](tasks/P10.2.8.md)
+- [x] P10.2.8 Visual acceptance: capture every screen, tab, menu, dialog, state and string at normal and constrained layouts, fix defects and recheck. → [task](tasks/P10.2.8.md) (done 2026-12-17)
 
 ### P10.3 Desktop integration and release
 
