@@ -69,3 +69,39 @@ Append `?case=NAME` to `fixture.html`:
   and search to the end. The document itself must have no vertical or
   horizontal overflow. Check the actual GTK/WebKit client separately per the
   design acceptance matrix.
+
+## Visual acceptance summary (P10.2.8)
+
+Two layers, neither alone is acceptance:
+
+- **Synthetic matrix** (this directory and its per-screen supplements:
+  [overview](overview/), [alerts](alerts/README.md),
+  [processes](processes/README.md), [observations](observations/) for
+  Network and Files, [records](records/) for Quarantine, Allowlist and
+  Response log, [rules-settings](rules-settings/README.md)). All ten
+  screens with fixture states at 1280x800, 900x600 and 450x300 in an
+  offline headless browser; the counts and pins are in the P10.2.2 to
+  P10.2.7 task logs. It covers states a real host rarely shows (empty,
+  denied, stale, malformed, paged) but not the GTK window, GNOME or a
+  live agent.
+- **Installed Ubuntu 24.04.5 GNOME 46**
+  ([tests/desktop/README.md](../desktop/README.md#installed-ubuntu-desktop-acceptance-p1036)):
+  the guarded bundle installed by its own installer, a live agent with a
+  stored LNX-EXEC-0004 alert, an allowlist entry and recorded actions.
+  On Xorg: launcher search with the Watcher icon, the window as launched
+  and restored, all ten screens maximized, Ctrl K and its Escape
+  dismissal, Alt+F4, catch-up and live notifications and the top bar
+  indicator. On native Wayland after a relogin: Overview and Alerts.
+
+Checked in the installed captures: dark GTK title bar (Adwaita dark; the
+Ubuntu Yaru theme and GNOME's Xorg frames both drew it light before),
+Watcher icon in search, dock, notifications and indicator, the sidebar
+with the Response mode widget unclipped in the restored window, and real
+agent data on every screen.
+
+Limits: Network and Files show their bounded observation sample, not
+history; Quarantine is empty on a host without quarantine actions; the
+polkit acknowledgement helper is not installed by the bundle, so Alerts
+shows acknowledgement as not set up. Window size and placement are
+GNOME's. Wayland covers two screens, not all ten. No screen reader, HiDPI
+or other distribution.
