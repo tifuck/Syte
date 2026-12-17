@@ -187,15 +187,18 @@ pub use config::{
 pub use control::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AckCondition, Acknowledged, ActionAllowlist, ActionRow,
     ActionsPage, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsAckParams,
-    AlertsGetParams, AlertsListParams, AlertsTailParams, AllowlistPage, AllowlistRow, AuditAction,
-    Capability, ConfigShowParams, ConnectionError, Counter, Cursor, End, EndReason, ErrorBody,
-    ErrorCode, EventsTailParams, Ident, KindFilter, LineHead, Lost, OBSERVATION_PROCESSES_MAX,
+    AlertsGetParams, AlertsListParams, AlertsTailParams, AllowlistAddParams, AllowlistChanged,
+    AllowlistPage, AllowlistRemoveParams, AllowlistRow, AuditAction, Capability,
+    ConfigReloadParams, ConfigShowParams, ConnectionError, Counter, Cursor, End, EndReason,
+    ErrorBody, ErrorCode, EventsTailParams, INCIDENT_ALERTS_MAX, INCIDENTS_PAGE_SIZE, Ident,
+    IncidentClosed, IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage,
+    IncidentsShowParams, KindFilter, LineHead, Lost, OBSERVATION_PROCESSES_MAX,
     OBSERVATION_SOCKETS_MAX, ObservationGaps, ObservationSample, ObservationsParams,
-    ObservedExecutable, ObservedProcess, ObservedSocket, PageSize, ProcessInfo, ProcessList,
-    ProcessesListParams, PublicConfig, RULE_PAGE_SIZE, RecordsParams, Reply, Request, RequestError,
-    RequestLine, RequestType, Response, ResponseLine, Role, RuleHealth, RuleInfo, RuleList,
-    RuleOverrides, RulePack, RuleSource, RuleStatus, RulesListParams, SensorStatus, SharedBody,
-    Status, StatusParams, Subscribed,
+    ObservedExecutable, ObservedProcess, ObservedSocket, PageSize, PolicyChanged, ProcessInfo,
+    ProcessList, ProcessesListParams, PublicConfig, RULE_PAGE_SIZE, RecordsParams, Reply, Request,
+    RequestError, RequestLine, RequestType, Response, ResponseLine, Role, RuleHealth, RuleInfo,
+    RuleList, RuleOverrides, RulePack, RuleSource, RuleStatus, RulesListParams, RulesResetParams,
+    RulesSetParams, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};

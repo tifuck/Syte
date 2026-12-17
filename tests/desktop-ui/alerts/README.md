@@ -44,6 +44,17 @@ label. These are synthetic browser cases, not installed-window evidence.
   Summary must date all three citations and First match **2026-01-09**.
   Timeline shows both dates explicitly.
 
+Acknowledgement cases stand in for the native `ack` channel with fixed state
+sequences (no bus, polkit or agent write; select Alerts, first alert):
+`ack` (checking, confirming, authorizing, committing, acknowledged; list and
+detail then show it acknowledged at a new cursor), `ack-cancelled`,
+`ack-denied`, `ack-stale`, `ack-unknown`, `ack-unavailable` (probe reports
+no helper: disabled and explained) and `ack-pending` (stays authorizing;
+select another alert and check `window.ackLog` holds a `cancel` and the new
+detail shows no late state). Without these cases the button explains that the
+installed client is needed. Check repeated clicks send one `start`, Cancel
+disappears at committing, and the status text names every state.
+
 Also run the shared cases for filtering, paging, missing records and failed reads.
 At 1280×800, 900×600 and 450×300 check keyboard row browsing, Enter, Tab,
 Left/Right, Home/End, narrow Back to alerts, Ctrl+K selection and refresh.

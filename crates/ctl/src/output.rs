@@ -26,17 +26,21 @@
 //! most useful payload fields; `alerts list` one line per alert: its id,
 //! severity, state, count, first and last seen, rule and title; `alerts
 //! show` `name  value` lines, then the evidence, the audit history (in
-//! audit order as received, never sorted by time) and the cited events. These are for people and may change; `--json` is the
-//! stable form for scripts.
+//! audit order as received, never sorted by time) and the cited events;
+//! `incidents list` one line per incident: its id, severity, state, alert
+//! count, first and last seen and root pid; `incidents show` `name  value`
+//! lines, then the alert ids. These are for people and may change;
+//! `--json` is the stable form for scripts.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use antimalware_common::{
-    ActionsPage, Alert, AlertItem, AlertState, AllowlistPage, Argv, Event, EventKey, EventPayload,
-    ObservationGaps, ObservationSample, ProcessEvidence, ProcessKey, ProcessList, PublicConfig,
-    RuleList, Status, Text, User, WallTime,
+    ActionsPage, Alert, AlertItem, AlertState, AllowlistChanged, AllowlistPage, Argv, Event,
+    EventKey, EventPayload, IncidentDetail, IncidentRow, ObservationGaps, ObservationSample,
+    PolicyChanged, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status, Text,
+    User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -245,6 +249,60 @@ pub fn allowlist(page: &AllowlistPage) -> String {
     }
     if let Some(next) = page.next_before {
         let _ = writeln!(out, "Next page: allowlist list --before {next}");
+    }
+    out
+}
+
+/// The answer to `allowlist add` or `remove`: the entry, and that the
+/// agent's set already follows the change.
+pub fn allowlist_changed(changed: &AllowlistChanged) -> String {
+    let entry = &changed.entry;
+    let what = if changed.removed { "removed" } else { "added" };
+    let mut out = format!(
+        "{what} allowlist entry {}: {} {}",
+        entry.id,
+        entry.scope,
+        text(&entry.value)
+    );
+    if let Some(rule) = &entry.rule {
+        let _ = write!(out, " rule={}", text(rule));
+    }
+    let _ = writeln!(
+        out,
+        " expires={} by={} reason={}",
+        entry
+            .expires
+            .map(wall)
+            .unwrap_or_else(|| "never".to_owned()),
+        user(&entry.added_by),
+        text(&entry.reason)
+    );
+    out.push_str("the agent's allowlist in force already includes this change\n");
+    out
+}
+
+/// The answer to `rules set`, `rules reset` and `config.reload`.
+pub fn policy(changed: &PolicyChanged) -> String {
+    let mut out = String::new();
+    if let (Some(file), Some(what)) = (&changed.file, &changed.file_change) {
+        let _ = writeln!(out, "{} {what} in the local rule directory", text(file));
+    }
+    match &changed.refused {
+        None if changed.reloaded => {
+            let _ = writeln!(
+                out,
+                "reloaded: in force now (generation {})",
+                changed.generation
+            );
+        }
+        refused => {
+            let why = refused.as_ref().map_or_else(|| "?".to_owned(), text);
+            let _ = writeln!(
+                out,
+                "not in force: the reload was refused ({why}); the files stay as written and \
+                 apply at the next reload or start that accepts them"
+            );
+        }
     }
     out
 }
@@ -902,6 +960,70 @@ pub fn alert_detail(
         .collect();
     let truncated = evidence.events.is_truncated();
     section(&mut out, "cited events", cited, truncated);
+    out
+}
+
+/// An incident's state in one word: `open`, or `closed:` and the reason.
+fn incident_state(row: &IncidentRow) -> String {
+    match &row.closed {
+        Some(closed) => format!("closed:{}", closed.reason),
+        None => "open".to_owned(),
+    }
+}
+
+/// A process key as `pid=N start=NS`, or `-`.
+fn process_key(key: Option<ProcessKey>) -> String {
+    key.map_or_else(
+        || "-".to_owned(),
+        |k| format!("pid={} start={}", k.pid(), k.start_ns()),
+    )
+}
+
+/// One incident on one line (module docs).
+pub fn incident_line(row: &IncidentRow) -> String {
+    format!(
+        "{} {:<8} {:<16} alerts={} first={} last={} root={}",
+        row.id,
+        row.severity.as_str(),
+        incident_state(row),
+        row.alert_count,
+        wall(row.first_seen),
+        wall(row.last_seen),
+        row.root
+            .map_or_else(|| "-".to_owned(), |k| k.pid().to_string())
+    )
+}
+
+/// One incident in full (module docs).
+pub fn incident_detail(detail: &IncidentDetail) -> String {
+    let row = &detail.incident;
+    let state = match &row.closed {
+        Some(closed) => format!("closed at {} ({})", wall(closed.at), closed.reason),
+        None => "open".to_owned(),
+    };
+    let rows = [
+        ("incident", row.id.to_string()),
+        ("severity", row.severity.to_string()),
+        ("state", state),
+        ("first seen", wall(row.first_seen)),
+        ("last seen", wall(row.last_seen)),
+        ("root process", process_key(row.root)),
+        ("session leader", process_key(row.session)),
+        ("alert count", row.alert_count.to_string()),
+        ("cursor", escape(row.cursor.as_str())),
+    ];
+    let mut out = String::new();
+    for (name, value) in rows {
+        let _ = writeln!(out, "{name:<16}{value}");
+    }
+    let alerts = detail
+        .alerts
+        .items()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let truncated = detail.alerts.is_truncated();
+    section(&mut out, "alerts (alerts show <id>)", alerts, truncated);
     out
 }
 

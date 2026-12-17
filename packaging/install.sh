@@ -86,6 +86,9 @@ desktop_files="usr/bin/antimalware-desktop usr/bin/antimalware-session
 usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop
 usr/share/icons/hicolor/scalable/apps/antimalware.svg $access $hook"
 desktop="$desktop_files $enrollment"
+# Ubuntu's bwrap profile (package apparmor-profiles), see userns_sandbox.
+userns_source=usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+userns_profile=etc/apparmor.d/bwrap-userns-restrict
 
 # Only fixed paths can be installed or removed. A receipt is a
 # checksum of that exact set, never a list of instructions or pathnames.
@@ -99,6 +102,7 @@ parents "$root/${receipt%/*}"
 old=
 owned=
 boot=
+userns_owned=
 if ! absent "$root/$receipt"; then
 	regular "$root/$receipt"
 	read -r previous old boot < "$root/$receipt"
@@ -106,6 +110,7 @@ if ! absent "$root/$receipt"; then
 	case $old in
 		cli) owned=$core ;;
 		desktop) owned="$core $desktop" ;;
+		desktop-userns) old=desktop userns_owned=yes desktop="$desktop $userns_profile"; owned="$core $desktop" ;;
 		*) die 'invalid portable receipt' ;;
 	esac
 	for f in $owned; do
@@ -113,7 +118,7 @@ if ! absent "$root/$receipt"; then
 		regular "$root/$f"
 		case $f in usr/bin/*|"$remover") [ -x "$root/$f" ] || die "not executable: /$f" ;; esac
 	done
-	actual=$(inventory "$previous" "$old" $owned)
+	actual=$(inventory "$previous" "$old${userns_owned:+-userns}" $owned)
 	[ "$actual" = "$(cat "$root/$receipt")" ] || die 'modified installation; refusing to replace or delete'
 fi
 
@@ -326,6 +331,7 @@ rollback() {
 	access_failed=
 	if [ -n "$undo_member" ]; then ensure_member "$undo_member" || access_failed=yes; fi
 	if [ -n "$undo_acl" ]; then desktop_acl check || desktop_acl grant || access_failed=yes; fi
+	if [ -n "$userns_loaded" ]; then apparmor -R "/$userns_profile" || failed=yes; fi
 	for f in $pending; do
 		locations "$f"
 		if [ "$f" = "$bootpath" ] && [ "$was_enabled" = disabled ]; then
@@ -338,6 +344,7 @@ rollback() {
 		fi
 		rm -f "$staged" || failed=yes
 	done
+	if [ -n "$userns_restore" ]; then apparmor -r "/$userns_profile" || failed=yes; fi
 	if [ "$reload" = desktop ]; then
 		system daemon-reload || failed=yes
 	elif [ -n "$reload" ]; then
@@ -359,7 +366,7 @@ rollback() {
 }
 begin() {
 	pending="$1 $receipt ${2-}"
-	added= reload= starting= undo_member= undo_acl= provisional_acl=
+	added= reload= starting= undo_member= undo_acl= provisional_acl= userns_loaded= userns_restore=
 	for f in $pending; do
 		locations "$f"
 		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
@@ -389,6 +396,54 @@ finish() {
 	if [ -n "$retrying" ]; then rm "$retry"; fi
 }
 
+# Ubuntu 23.10+ (kernel.apparmor_restrict_unprivileged_userns=1) lets an
+# unprivileged process create a user namespace only under an AppArmor
+# profile that allows it. WebKitGTK sandboxes its web process with
+# /usr/bin/bwrap, which stock Ubuntu 24.04 leaves without a profile, so the
+# window cannot start. Never relax the sysctl. Install and load only
+# Ubuntu's own bwrap-userns-restrict profile: bwrap may create the
+# namespace, everything it starts runs stacked under unpriv_bwrap without
+# capabilities. Owned through the receipt, unloaded and deleted on removal.
+apparmor() { [ -z "$root" ] || return 0; apparmor_parser "$@"; }
+bwrap_confined() {
+	grep -Eq '^(bwrap|/usr/bin/bwrap) \(' "$root/sys/kernel/security/apparmor/profiles" 2>/dev/null
+}
+userns_sandbox() {
+	if [ -z "$userns_owned" ]; then
+		restricted=$(cat "$root/proc/sys/kernel/apparmor_restrict_unprivileged_userns" 2>/dev/null) || restricted=0
+		enabled=$(cat "$root/sys/module/apparmor/parameters/enabled" 2>/dev/null) || enabled=N
+		[ "$restricted:$enabled" = 1:Y ] && [ -e "$root/usr/bin/bwrap" ] || return 0
+		# Another profile already confines bwrap: not ours to replace.
+		if bwrap_confined; then return 0; fi
+		parents "$root/${userns_profile%/*}"
+		absent "$root/$userns_profile" || die "unloaded /$userns_profile exists; load it (apparmor_parser -r) or remove it, then retry"
+	fi
+	if [ -z "$root" ]; then need apparmor_parser; fi
+	parents "$root/${userns_source%/*}"
+	if absent "$root/$userns_source"; then
+		die 'AppArmor restricts unprivileged user namespaces and /usr/bin/bwrap has no profile, so the WebKit sandbox cannot start: install apparmor-profiles (bwrap-userns-restrict) and retry'
+	fi
+	regular "$root/$userns_source"
+	userns_owned=yes
+	files="$files $userns_profile"
+}
+userns_remove() {
+	[ -n "$userns_owned" ] && bwrap_confined || return 0
+	if [ -z "$root" ]; then need apparmor_parser; fi
+	userns_restore=yes
+	apparmor -R "/$userns_profile" || die 'could not unload the bwrap AppArmor profile'
+}
+# Let GNOME find the new icon and launcher; failure is not fatal.
+refresh_desktop() {
+	[ -z "$root" ] || return 0
+	if command -v gtk-update-icon-cache >/dev/null; then
+		gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || echo 'antimalware: could not refresh the icon cache' >&2
+	fi
+	if command -v update-desktop-database >/dev/null; then
+		update-desktop-database -q /usr/share/applications || echo 'antimalware: could not refresh the desktop database' >&2
+	fi
+}
+
 retrying=
 case ${0##*/} in
 	remove.sh)
@@ -414,13 +469,14 @@ case ${0##*/} in
 			if [ "$was_enabled" = enabled ]; then unlink_boot=$bootpath; fi
 			begin "$owned" "$unlink_boot"
 			quiesce
-			if [ "$old" = desktop ]; then withdraw_reader; fi
+			if [ "$old" = desktop ]; then withdraw_reader; userns_remove; fi
 			for f in $pending; do replace "$f" remove; done
 			if [ -z "$root" ]; then
 				system daemon-reload
 				[ "$(property LoadState)" = not-found ] || die 'unit still loaded'
 			fi
 			finish
+			if [ "$old" = desktop ]; then refresh_desktop; fi
 			echo 'Removed portable files. Configuration, group and state retained.'
 		else
 			begin "$desktop"
@@ -436,6 +492,7 @@ case ${0##*/} in
 				reload=desktop
 			fi
 			withdraw_reader
+			userns_remove
 			inventory "$previous" cli $core > "$root/$receipt.portable-new"
 			for f in $desktop; do replace "$f" remove; done
 			replace "$receipt"
@@ -446,6 +503,7 @@ case ${0##*/} in
 				[ "$(property ActiveState)" = "$was_active" ] || die 'service state changed during desktop removal'
 			fi
 			finish
+			refresh_desktop
 			echo "Service retained. To remove it run /$remover --all."
 		fi
 		exit 0 ;;
@@ -511,7 +569,13 @@ case $arch in x86_64) machine=62 ;; aarch64) machine=183 ;; *) die 'unsupported 
 case $offset:$size in *[!0-9:]*|0*|*:0*|:*|*:) die 'invalid embedded object range' ;; esac
 [ "$offset" -gt 0 ] && [ "$size" -ge 64 ] && [ "$size" -le 67108864 ] || die 'invalid object size'
 
-source_for() { if [ "$1" = "$remover" ]; then echo install.sh; else echo "$1"; fi; }
+source_for() {
+	case $1 in
+		"$remover") echo install.sh ;;
+		"$userns_profile") echo "$root/$userns_source" ;;
+		*) echo "$1" ;;
+	esac
+}
 for f in $files "$config"; do
 	src=$(source_for "$f")
 	if [ "$src" != install.sh ]; then parents "$bundle/${src%/*}"; fi
@@ -658,6 +722,7 @@ if [ "$mode" = desktop ]; then
 	[ "$old:$member" != desktop:no ] || die 'desktop membership revoked; refusing to re-enroll on update'
 	if [ -z "$root" ]; then desktop_runtime; fi
 	files="$files $enrollment"
+	userns_sandbox
 fi
 managed=$files
 if absent "$root/$config"; then files="$files $config"; fi
@@ -699,11 +764,17 @@ done
 quiesce
 for f in $files $add_boot; do replace "$f"; done
 owned_link || die 'invalid enablement link'
-inventory "$version" "$mode" $managed > "$root/$receipt.portable-new"
+case " $files " in *" $userns_profile "*)
+	if printf '%s\n' $owned | grep -Fxq "$userns_profile"; then userns_restore=yes; else userns_loaded=yes; fi
+	apparmor -r "/$userns_profile" || die 'could not load the bwrap AppArmor profile'
+	[ -n "$root" ] || bwrap_confined || die 'bwrap AppArmor profile not active'
+esac
+inventory "$version" "$mode${userns_owned:+-userns}" $managed > "$root/$receipt.portable-new"
 replace "$receipt"
 check_tree "$root/$pack" ....
 if [ -n "$root" ]; then
 	finish
+	if [ "$mode" = desktop ]; then refresh_desktop; fi
 	echo "Staged $version ($mode); no service or account changes."
 	exit 0
 fi
@@ -756,4 +827,5 @@ fi
 system is-active --quiet "$unit"
 [ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'
 finish
+if [ "$mode" = desktop ]; then refresh_desktop; fi
 echo "Installed $version ($mode); $unit active."

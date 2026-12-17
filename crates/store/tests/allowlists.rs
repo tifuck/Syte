@@ -386,7 +386,8 @@ fn removing_audits_the_whole_entry() {
         id: Some(UserId::from_uid(1000)),
         name: None,
     };
-    assert!(store.remove_allowlist_entry(id, &other, at(3)).unwrap());
+    let removed = store.remove_allowlist_entry(id, &other, at(3)).unwrap();
+    assert_eq!(removed.map(|e| e.id), Some(id));
     let listed = store.list_allowlist_entries().unwrap();
     assert_eq!(listed.iter().map(|e| e.id).collect::<Vec<_>>(), [keep]);
     let records = audit(&dir);
@@ -411,16 +412,21 @@ fn removing_audits_the_whole_entry() {
     );
 
     // Unknown ids change nothing and write nothing.
-    assert!(!store.remove_allowlist_entry(id, &other, at(4)).unwrap());
-    assert!(
-        !store
-            .remove_allowlist_entry(AllowlistId::new(u64::MAX), &other, at(4))
-            .unwrap()
+    assert_eq!(
+        store.remove_allowlist_entry(id, &other, at(4)).unwrap(),
+        None
     );
-    assert!(
-        !store
+    assert_eq!(
+        store
+            .remove_allowlist_entry(AllowlistId::new(u64::MAX), &other, at(4))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
             .remove_allowlist_entry(AllowlistId::new(1 << 63), &other, at(4))
-            .unwrap()
+            .unwrap(),
+        None
     );
     assert_eq!(audit(&dir).len(), 3);
     assert_eq!(store.list_allowlist_entries().unwrap().len(), 1);

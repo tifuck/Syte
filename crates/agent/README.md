@@ -31,6 +31,19 @@ publishes nothing. The key-only form is unchanged and idempotent.
 `alerts` thread read while attaching the subscriber, replays the latest
 state of alerts changed after `since` up to that boundary, then streams
 live changes through the subscriber's bounded buffer (`lost`, `too_slow`).
+`incidents.list` and `incidents.show` (P5.1.6) read
+`Store::list_incident_changes` and `Store::get_incident` on the same
+thread: one page of at most 100 incidents by change position (the
+alert cursor), or one incident with its alert keys; no status counters
+are added.
+`allowlist.add` and `allowlist.remove` (P5.1.9, root only) also run
+on the `alerts` thread: `Entry::parse`, the store write with its audit
+record, then the allowlist rebuild, so the answer comes after the new
+set is offered to the consumer. `rules.set`, `rules.reset` and
+`config.reload` go to the main thread through the policy desk
+(`policy` module docs): managed override files are checked with the
+rule loader (`rules::load_changed`), written atomically, then the
+configuration is reloaded as on SIGHUP.
 `allowlist.list` and `actions.list` use the same serialized store owner,
 queue limits and deadlines. Each returns one page, with one lookahead row
 used only to decide whether to send a continuation cursor. Read-only peers

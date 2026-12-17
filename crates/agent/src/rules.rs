@@ -382,12 +382,34 @@ fn local_want(path: &str) -> Want {
     }
 }
 
+/// One file of `rules.d` as a policy change would leave it
+/// (`policy` module docs): `bytes` replaces the file named `name`
+/// (a name of the directory, not a path), `None` removes it.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalChange<'a> {
+    /// The file name.
+    pub name: &'a str,
+    /// Its new content; `None`: removed.
+    pub bytes: Option<&'a [u8]>,
+}
+
 /// Build one candidate outside the publication lock. Only the last published
 /// generation supplies a pack baseline and a fallback home snapshot.
 pub(crate) fn load(
     config: &Config,
     running: Option<&Rules>,
     passwd: &Path,
+) -> Result<Rules, LoadError> {
+    load_changed(config, running, passwd, None)
+}
+
+/// [`load`] with the local files as `change` would leave them, read from
+/// disk otherwise: how a policy change is checked before it is written.
+pub(crate) fn load_changed(
+    config: &Config,
+    running: Option<&Rules>,
+    passwd: &Path,
+    change: Option<&LocalChange<'_>>,
 ) -> Result<Rules, LoadError> {
     let dirs = config.rules();
     let mode = config.response().mode;
@@ -414,6 +436,19 @@ pub(crate) fn load(
             shown(dirs.local_dir.as_path())
         );
         local.findings.clear();
+    }
+    if let Some(change) = change {
+        local.findings.retain(|f| f.path != change.name);
+        local.items.retain(|item| item.path != change.name);
+        if let Some(bytes) = change.bytes {
+            local.items.push(walk::Item {
+                path: change.name.to_owned(),
+                bytes: Some(bytes.to_vec()),
+            });
+            local
+                .items
+                .sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        }
     }
     for finding in &local.findings {
         report.line(

@@ -186,6 +186,10 @@ check stay as they are.
 - **Producer.** One record per exec, assembled in a per-CPU scratch
   buffer; only the bytes written for this record are copied to the 4 MiB
   ring (`bpf_ringbuf_output`); a full ring is counted, never waited on.
+  The record's flags are set in the header in that map value, and the
+  sent size is `exec::record_size` over the header's two stored lengths
+  (each checked against its maximum); the 5.15 verifier (Ubuntu 22.04)
+  needs both forms to keep its state count and the output bounds (P1.3.7).
   The file name comes from the tracepoint's `__data_loc` field, the
   arguments from `mm->arg_start..arg_end` through `bpf_probe_read_user`
   (a page not present fails the read, and the record says so). Every
@@ -301,7 +305,16 @@ check stay as they are.
   of the installed `/usr/bin/sleep` through a file descriptor
   (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`), run once
   each at 8995562: exit 0, exe path and `exe_id` equal the file's, name
-  the descriptor number, descriptor closed, no observed losses. Still open from the list
+  the descriptor number, descriptor closed, no observed losses.
+  P1.3.7 (2026-12-17) added the stock Ubuntu 22.04.5 kernel
+  5.15.0-208: the production object
+  `fce3f6846a883694619b7c5d0350e234a61616bf58bb1ad8b88fab02e89c9fc1` loaded,
+  attached and matched `/proc` in `exec-sensor.sh` (30 checks, 0 gaps,
+  0 drops), and the guarded CLI bundle installed, raised a stored live
+  alert, restarted, reinstalled and removed in one guest. CentOS Stream 9
+  (5.14.0-775) and Ubuntu 24.04.5 (6.8.0-155) passed the same bundle. The
+  earlier 10c8230 object was refused by 5.15.0-208 (results in
+  tests/integration/README.md). Still open from the list
   below: a TCP socket on stdio, the kept verifier log, the startup
   snapshot's file id (no `ctl` view of the snapshot), the
   same-inode different-volume case, overlayfs and modular btrfs, and cost

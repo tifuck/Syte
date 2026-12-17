@@ -70,11 +70,17 @@ What exists (P1.2.1 to P1.2.4):
   (`status`, `processes.list`, `rules.list` (`offset` pages of
   `RULE_PAGE_SIZE`), `config.show` (`PublicConfig` only),
   `allowlist.list` and `actions.list` (one bounded page each, exclusive
-  decimal `before`), `observations` (one `ObservationSample`: a window of
+  decimal `before`), `incidents.list` and `incidents.show` (one
+  `IncidentsPage` of at most `INCIDENTS_PAGE_SIZE` by the alert change
+  cursor, or one `IncidentDetail` with at most `INCIDENT_ALERTS_MAX`
+  alert keys; P5.1.6), the change-role `allowlist.add` and
+  `allowlist.remove` (`AllowlistChanged`), `rules.set`, `rules.reset`
+  and `config.reload` (`PolicyChanged`) with no caller-supplied
+  operator, time or path (P5.1.9), `observations` (one `ObservationSample`: a window of
   at most 128 processes and 1024 sockets with `ObservationGaps` for
   processes and sockets kept apart; every gap field required, `u64` and
   `i64` as decimal strings; the largest sample fits one line), `events.tail`, `alerts.list`, `alerts.get`,
-  `alerts.tail`, `alerts.ack`, the only one of the change role, with an
+  `alerts.tail`, `alerts.ack` (change role), with an
   optional `AckCondition` sent as both `if_cursor` and `if_agent_boot_id`
   or neither), each with its `Role` and `Reply` from one table; the
   error code `stale` for a conditional change that found another revision;

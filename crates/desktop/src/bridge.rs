@@ -1,18 +1,23 @@
 //! One bounded reader. Only fixed, read-only ctl commands cross this boundary.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::{ErrorKind, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::os::fd::AsFd;
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::limits::{ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS};
+use antimalware_common::limits::{
+    ALERT_ATTACK_MAX, ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS, STATUS_CAPABILITIES_MAX,
+};
 use antimalware_common::{
-    BootId, Cursor, Decoded, EventId, EventKey, HostId, MonoTime, ProcessInfo, ProcessRef,
-    Response, ResponseLine, SCHEMA_VERSION, SkipReason, Status, WallTime,
+    BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
+    List, LogLevel, Mode, MonoTime, ObservationSample, ProcessInfo, ProcessRef, QueueBytes,
+    QueueCapacity, Response, ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status,
+    TechniqueId, Text, TitleText, WallTime,
 };
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use serde::{Deserialize, Serialize};
@@ -39,6 +44,12 @@ enum Operation {
     Status {},
     #[serde(rename = "processes")]
     Processes {},
+    #[serde(rename = "rules.list")]
+    Rules { offset: u32 },
+    #[serde(rename = "config.show")]
+    Config {},
+    #[serde(rename = "observations")]
+    Observations {},
     #[serde(rename = "alerts.list")]
     List {
         since: Option<Cursor>,
@@ -48,6 +59,10 @@ enum Operation {
     },
     #[serde(rename = "alerts.show")]
     Show { id: String },
+    #[serde(rename = "actions.list")]
+    Actions { before: Option<String> },
+    #[serde(rename = "allowlist.list")]
+    Allowlist { before: Option<String> },
 }
 
 impl Operation {
@@ -55,6 +70,14 @@ impl Operation {
         let mut args = match self {
             Self::Status {} => vec!["status".into()],
             Self::Processes {} => vec!["processes".into()],
+            Self::Rules { offset } => vec![
+                "rules".into(),
+                "list".into(),
+                "--offset".into(),
+                offset.to_string(),
+            ],
+            Self::Config {} => vec!["config".into(), "show".into()],
+            Self::Observations {} => vec!["observations".into()],
             Self::List {
                 since,
                 limit,
@@ -86,6 +109,19 @@ impl Operation {
                     return Err(INVALID);
                 }
                 vec!["alerts".into(), "show".into(), id.clone()]
+            }
+            Self::Actions { before } | Self::Allowlist { before } => {
+                let name = if matches!(self, Self::Actions { .. }) {
+                    "actions"
+                } else {
+                    "allowlist"
+                };
+                let mut args = vec![name.into(), "list".into()];
+                if let Some(key) = before {
+                    records::key(key).ok_or(INVALID)?;
+                    args.extend(["--before".into(), key.clone()]);
+                }
+                args
             }
         };
         args.push("--json".into());
@@ -124,6 +160,28 @@ impl Operation {
                     }
                 }
                 Self::Processes {} if rows.is_empty() && processes(&row) => {}
+                Self::Rules { offset } if rows.is_empty() => {
+                    let page: RulePage = public_body(line, &row)?;
+                    if !page.valid(*offset) {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Config {} if rows.is_empty() => {
+                    let config: RunningConfig = public_body(line, &row)?;
+                    if !config.valid() {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Observations {} if rows.is_empty() => {
+                    let sample: ObservationSample = public_body(line, &row)?;
+                    if sample.processes.is_truncated()
+                        || sample.sockets.is_truncated()
+                        || sample.offered > sample.eligible
+                        || sample.processes.items().len() > sample.offered as usize
+                    {
+                        return Err(PROTOCOL);
+                    }
+                }
                 Self::List { limit, unacked, .. }
                     if rows.len() < limit.unwrap_or(PAGE_MAX_ITEMS) as usize =>
                 {
@@ -145,6 +203,12 @@ impl Operation {
                     let index = cited.iter().position(|k| *k == key).ok_or(PROTOCOL)?;
                     cited.swap_remove(index);
                 }
+                Self::Actions { before } if rows.is_empty() => {
+                    records::actions(line, &row, before.as_deref())?;
+                }
+                Self::Allowlist { before } if rows.is_empty() => {
+                    records::allowlist(line, &row, before.as_deref())?;
+                }
                 _ => return Err(PROTOCOL),
             }
             rows.push(row);
@@ -153,6 +217,129 @@ impl Operation {
             return Err(PROTOCOL);
         }
         Ok(rows)
+    }
+}
+
+// These two CLI bodies are public projections, not arbitrary configuration or
+// rule files. Require the exact typed shape, including nullable fields. Common
+// Text and List decoders can truncate on input; never forward the original if so.
+fn public_body<T: serde::de::DeserializeOwned + Serialize>(line: &str, row: &Value) -> Result<T> {
+    let body: T = serde_json::from_str(line).map_err(|_| PROTOCOL)?;
+    if serde_json::to_value(&body).map_err(|_| PROTOCOL)? != *row {
+        return Err(PROTOCOL);
+    }
+    Ok(body)
+}
+
+fn decimal(value: &str) -> bool {
+    value.len() <= 20 && value.parse::<u64>().is_ok_and(|n| n.to_string() == value)
+}
+
+// The current agent has no automatic action executor.
+fn runtime_mode(policy: Mode, effective: Mode) -> bool {
+    matches!(
+        (policy, effective),
+        (Mode::Off, Mode::Off) | (Mode::Audit | Mode::Protect, Mode::Audit)
+    )
+}
+
+#[derive(Deserialize, Serialize)]
+struct RunningConfig {
+    boot_id: BootId,
+    generation: String,
+    configured_mode: Mode,
+    effective_mode: Mode,
+    enforcement_supported: bool,
+    log_level: LogLevel,
+    queue_capacity: u32,
+    queue_bytes: u32,
+    client_buffer_bytes: u32,
+    capabilities: List<Capability, STATUS_CAPABILITIES_MAX>,
+}
+
+impl RunningConfig {
+    fn valid(&self) -> bool {
+        decimal(&self.generation)
+            && !self.enforcement_supported
+            && runtime_mode(self.configured_mode, self.effective_mode)
+            && QueueCapacity::new(self.queue_capacity).is_ok()
+            && QueueBytes::new(self.queue_bytes).is_ok()
+            && ClientBufferBytes::new(self.client_buffer_bytes).is_ok()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Pack {
+    id: Text<32>,
+    version: String,
+    manifest_sha256: Sha256,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Overrides {
+    mode: Option<Mode>,
+    severity: Option<Severity>,
+    min_confidence: Option<Confidence>,
+    response_replaced: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Rule {
+    id: String,
+    title: TitleText,
+    description: Text<512>,
+    status: String,
+    source: String,
+    techniques: List<TechniqueId, ALERT_ATTACK_MAX>,
+    base_severity: Severity,
+    severity: Severity,
+    overrides: Option<Overrides>,
+    policy_mode: Mode,
+    effective_mode: Mode,
+}
+
+impl Rule {
+    fn valid(&self) -> bool {
+        (1..=46).contains(&self.id.len())
+            && matches!(
+                self.status.as_str(),
+                "stable" | "experimental" | "disabled" | "deprecated"
+            )
+            && matches!(self.source.as_str(), "packaged" | "updated" | "local")
+            && runtime_mode(self.policy_mode, self.effective_mode)
+    }
+}
+
+const RULE_PAGE_SIZE: u32 = 64;
+
+#[derive(Deserialize, Serialize)]
+struct RulePage {
+    boot_id: BootId,
+    generation: String,
+    configured_mode: Mode,
+    pack: Option<Pack>,
+    pack_refused: bool,
+    local_skipped: u32,
+    diagnostics: u32,
+    overrides: u32,
+    total: u32,
+    offset: u32,
+    next_offset: Option<u32>,
+    rules: List<Rule, { RULE_PAGE_SIZE as usize }>,
+}
+
+impl RulePage {
+    fn valid(&self, offset: u32) -> bool {
+        let remaining = self.total.saturating_sub(offset);
+        let end = offset.saturating_add(RULE_PAGE_SIZE);
+        decimal(&self.generation)
+            && self.pack.as_ref().is_none_or(|p| decimal(&p.version))
+            && self.total <= 8192
+            && self.offset == offset
+            && self.next_offset == (end < self.total).then_some(end)
+            && !self.rules.is_truncated()
+            && self.rules.items().len() == remaining.min(RULE_PAGE_SIZE) as usize
+            && self.rules.items().iter().all(Rule::valid)
     }
 }
 
@@ -238,7 +425,7 @@ fn check_exit(status: ExitStatus) -> Result<()> {
 
 // Drop runs only on the worker. Always reap, including on excess output,
 // cancellation, a read error or a child that closes stdout before exiting.
-struct Reader(Child);
+struct Reader(spawn::Child);
 
 impl Drop for Reader {
     fn drop(&mut self) {
@@ -256,16 +443,14 @@ fn check_time(deadline: Instant, closed: &AtomicBool) -> Result<()> {
 
 fn read_ctl(op: &Operation, deadline: Instant, closed: &AtomicBool) -> Result<Vec<Value>> {
     check_time(deadline, closed)?;
-    let child = Command::new(CTL)
-        .args(op.argv()?)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
+    let args = op.argv()?;
+    let (mut pipe, output) = std::io::pipe().map_err(|_| IO)?;
+    // An empty environment; stdin and stderr on /dev/null.
+    let child = spawn::spawn(OsStr::new(CTL), &args, Vec::new(), Some(output.as_fd()))
         .map_err(|_| "Cannot start the installed antimalware-ctl")?;
+    // Only the child may hold the write end, or EOF never arrives.
+    drop(output);
     let mut reader = Reader(child);
-    let mut pipe = reader.0.stdout.take().ok_or(IO)?;
     let flags = fcntl_getfl(&pipe).map_err(|_| IO)?;
     fcntl_setfl(&pipe, flags | OFlags::NONBLOCK).map_err(|_| IO)?;
     let mut output = Vec::new();
@@ -416,6 +601,10 @@ pub fn with_worker(run: impl FnOnce(Bridge) -> Result<()>) -> Result<()> {
         result
     })
 }
+
+mod records;
+#[path = "../../ctl/src/bin/session/spawn.rs"]
+mod spawn;
 
 #[cfg(test)]
 mod tests;

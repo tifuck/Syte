@@ -2,11 +2,12 @@
 
 Local CLI for the Linux audit agent. `status`, `processes`,
 `observations`, `rules list`, `config show`, `events tail`,
-`actions list`, `allowlist list` and `alerts list`, `show` and `tail` are
-read-only requests over a
+`actions list`, `allowlist list`, `incidents list` and `show`, and
+`alerts list`, `show` and `tail` are read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
-The configured admin group has read access. `alerts ack` changes stored
-state and requires root on the production agent. `config check` reads a
+The configured admin group has read access. `alerts ack`,
+`allowlist add` and `remove`, `rules set` and `reset` and `mode` change
+state and require root on the production agent. `config check` reads a
 local file without contacting the agent. There is no scan or enforcement
 command.
 
@@ -25,6 +26,13 @@ antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [
 antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
 antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json] [--reconnect]
+antimalware-ctl [--socket <path>] incidents list [--since <cursor>] [--limit <n>] [--json]
+antimalware-ctl [--socket <path>] incidents show <boot id>/<event id> [--json]
+antimalware-ctl [--socket <path>] allowlist add --scope <scope> --value <value>... [--rule <id>] [--expires <when>] --reason <text> [--json]
+antimalware-ctl [--socket <path>] allowlist remove <id> [--json]
+antimalware-ctl [--socket <path>] rules set <rule id> [--mode <off|audit|protect>] [--severity <severity>] [--json]
+antimalware-ctl [--socket <path>] rules reset <rule id> [--json]
+antimalware-ctl [--socket <path>] mode <off|audit|protect> [--config <path>]
 antimalware-ctl config check [--file <path>]
 antimalware-ctl --help | --version
 ```
@@ -211,6 +219,79 @@ antimalware-ctl --socket "$sock" events tail --json --reconnect
 latest state per changed alert, then live changes. Omit `--since` to
 start live. The event tap has no replay: after a restart, reconnect
 reports a gap with both agent boot ids and an unknown count on stderr.
+
+## Change local policy
+
+All of these need root (the agent's change role; the admin group gets
+`permission_denied`, exit 1). The agent takes the operator from the
+connection's peer credentials and the time from its own clock.
+
+`allowlist add` stores one exemption
+([ALLOWLISTS.md](../../docs/architecture/ALLOWLISTS.md)): `--scope` is
+`path`, `hash`, `lineage` (give `--value` 2 to 4 times, oldest
+executable first), `user` (never uid 0) or `rule`; `--rule` narrows it to
+one rule; `--expires` takes a duration (`90s`, `30m`, `12h`, `7d`) or a
+UTC time (`2027-01-31T00:00:00Z`); `--reason` is required. The agent
+checks the entry with the engine before it writes it, and its allowlist
+in force includes the entry when `ctl` prints the answer. A refused entry
+exits 1 with `invalid_request` and the reason (never the value).
+`allowlist remove <id>` removes one entry (`not_found` for an unknown
+id). Both are in `actions list`.
+
+`rules set <id> --mode <m> --severity <s>` writes the override file the
+agent manages for that rule, `rules.d/ctl-<id>.rules.yaml` (RULES.md
+9.5), and `rules reset <id>` removes it (nothing to remove is not an
+error). The agent refuses, writing nothing: an unknown or deprecated
+rule, a rule a hand-written file already overrides (named), a symbolic
+link, a file without the managed header at that name, an unsafe
+directory, and a change the rule loader would not load. Then it writes
+through a temporary file and a rename and reloads. `ctl` prints the file
+and whether the reload put it in force; a refused reload exits 12: the
+file stays and applies at the next reload or start that accepts it.
+
+`mode <off|audit|protect>` sets `response.mode` in `agent.toml` (or
+`--config`), keeping comments and every other line: the file is checked
+as `config check` does before and after the edit, written to a temporary
+file with the old owner and mode and renamed into place. Then `ctl` asks
+the agent to reload and prints the configured and effective mode. This
+build does not enforce: `protect` is recorded, rules still only detect.
+With the agent stopped the file is saved and `ctl` exits 12 (in force
+at the next start). A key set in a form `ctl` does not edit (an inline
+table, twice) is refused: edit it by hand.
+
+## Incidents
+
+An incident groups the alerts of one process tree or login session
+([INCIDENTS.md](../../docs/architecture/INCIDENTS.md)). Its id is the key
+of the alert that opened it, so it looks like an alert id.
+
+`incidents list` fetches one page of at most `--limit` incidents (1 to
+100, the default), oldest change first: an incident moves to a later
+position whenever an alert joins it, its severity rises or it closes. Start
+without `--since`; when the page is full, `ctl` names the `--since` to
+continue from on stderr. Cursors come from the same counter as
+`alerts list`, so one cursor serves both lists. Each line shows the id,
+severity, `open` or `closed:<reason>` (`idle`, `span`, `full`,
+`overflow`, `restart`), the alert count, first and last seen and the
+root process's pid.
+
+`incidents show <id>` prints the incident with its root process and
+session leader keys and the ids of its alerts (at most 64) in store
+order; pass each to `alerts show`. An unknown id exits 1 with
+`not_found`.
+
+`--json` prints the typed body: `incidents` (`boot_id`, `cursor`,
+`more`, `incidents`) or `incident` (`boot_id`, `incident`,
+`alerts`). Event ids, times, `start_ns` and `alert_count` are decimal
+strings.
+
+```json
+{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","cursor":"c9","more":false,
+ "incidents":[{"id":{"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","event_id":"7"},
+   "cursor":"c9","severity":"high","first_seen":"100","last_seen":"200",
+   "root":{"pid":42,"start_ns":"9000"},"session":null,
+   "closed":{"at":"300","reason":"idle"},"alert_count":"2"}]}
+```
 
 ## Output
 
@@ -435,7 +516,9 @@ finishes the batch and reconnects for replay. It also reconnects on loss,
 shutdown (including during login), disconnect (including a partial last
 line) or `busy` (1 s doubling to 30 s). It resumes from a safe checkpoint
 or lists again if none exists or the agent refused it. Denial, `unavailable`
-or a malformed complete response ends the helper. Unknown
+or a malformed complete response stops delivery; the helper keeps its
+indicator, says so once and tries again after five minutes as if freshly
+logged in (access can be granted without a new login). Unknown
 additive response types for the current request are skipped, not malformed
 alerts. The checkpoint and the last 256 delivered marks are in memory only.
 
@@ -446,11 +529,60 @@ flag, but another offline acknowledge/reopen cycle with the flag already
 set looks like a repeat and can be suppressed. Eviction or a fresh login
 can notify again. The store, not the desktop, is the alert record.
 
+### Status indicator
+
+The same process shows the Watcher in the top bar as a
+StatusNotifierItem (`org.kde.StatusNotifierWatcher`, as served by
+Ubuntu's AppIndicator extension and KDE Plasma) with a `com.canonical.dbusmenu`
+menu. `session/bus.rs` is a small blocking D-Bus client (EXTERNAL
+authentication, no new crate, ADR-0020): messages over 64 KiB, nesting
+deeper than 32, bad padding, booleans, text or lengths are rejected, and a
+call waits at most 5 s. Bus peers can read properties and the menu; the
+only action is **Open Antimalware**, which starts `/usr/bin/antimalware-desktop`
+with no arguments from the bus, at most one child and one start per 2 s
+(an `XDG_ACTIVATION_TOKEN` is passed on only if it is short printable
+ASCII). Nothing changes protection or asks for authentication.
+
+A second thread reads the state on its own short connection every 30 s,
+and at most every 2 s after an alert change on the stream: `status`,
+`config.show` and `alerts.list` with one unacknowledged alert. States:
+
+| State | Shown when | Mark |
+| --- | --- | --- |
+| Watching | mode not `off`, `sensor.process.attached` 1, `alerts.store_available` 1, no `alerts.failed` or `consumer.failed`, no open alert | design mark |
+| Alert | at least one unacknowledged alert (label adds paused or limited) | red eye, `NeedsAttention` |
+| Paused | effective mode `off` | whole mark at 40% |
+| Limited | any coverage counter missing or not as above, or no alert store | eye without pupil |
+| Stale | a read timed out, broke off or was `busy` within 2 min of a confirmed read | 40%, eye without pupil |
+| Unavailable | no socket or refused, denied, unexpected reply, no confirmed read yet or for 2 min | 40% dots, closed eye |
+
+Only confirmed counters give watching; a missing counter is not coverage.
+State is never shown by colour alone: `IconAccessibleDesc`, the tooltip
+and the first (disabled) menu item carry the label, and changes emit
+`NewStatus`, `NewIcon`, `PropertiesChanged` and `LayoutUpdated`.
+Icons are drawn at 16, 22, 24, 32 and 48 px from the 48-unit grid of
+`docs/design/logo/` as ARGB pixmaps, light mark for dark panels.
+
+Without a session bus the indicator retries (1 s doubling to 60 s) and
+logs only changes. Without a host it waits for `NameOwnerChanged` of the
+watcher name and registers when one appears; a host that goes away or
+refuses leaves notifications untouched until the next one. Losing the bus
+ends that connection and starts the retry.
+
+### Tests
+
 `cargo test --locked -p antimalware-ctl --bin antimalware-session` uses
 socket pairs, fake delivery and a temporary runtime directory. It checks
 the two launcher files without starting them and uses `/usr/bin/sleep` as
-a hung notifier to verify termination and reaping. Installed graphical
-login and logout checks belong to P6.7.8.
+a hung notifier to verify termination and reaping. Wire-format, hostile
+input, handshake and call-timeout tests use socket pairs; probe tests use
+scripted agent replies. Add `-- --include-ignored` to also run, on a private
+`/usr/bin/dbus-daemon` in a temporary directory (never the user's bus),
+the item against a fake host with GLib's `/usr/bin/gdbus` as the independent
+client: no host, registration, an alert update, host loss and replacement,
+and bus loss. `ANTIMALWARE_ICON_DUMP=<dir>` with `--include-ignored
+dump_icon_states` writes each state's icon as PAM for review. Installed
+graphical login and logout checks belong to P6.7.8 and P10.3.6.
 
 ## Layout
 
