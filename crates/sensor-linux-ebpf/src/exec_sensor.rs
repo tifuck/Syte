@@ -42,8 +42,8 @@ fn main() {}
 #[cfg(target_arch = "bpf")]
 mod program {
     use antimalware_sensor_linux_ebpf::exec::{
-        EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_HEADER_SIZE, EXEC_RECORD_MAX_SIZE,
-        ExecHeader, flags,
+        EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_RECORD_MAX_SIZE, ExecHeader, flags,
+        record_size,
     };
     use antimalware_sensor_linux_ebpf::lifecycle::{
         self, KIND_EXIT, KIND_FORK, LIFECYCLE_ABI, LifecycleRecord, counts,
@@ -277,10 +277,23 @@ mod program {
         h.args_len = args_len as u16;
         h.flags = f;
 
-        let len = EXEC_HEADER_SIZE + filename_len + args_len;
-        if len > EXEC_RECORD_MAX_SIZE {
+        // The size sent comes from the two length fields as stored in the
+        // record, read back with volatile loads so the compiler cannot drop
+        // the bounds check in `record_size` as already known. The verifier
+        // then sees that check on every path. The 5.15 verifier (Ubuntu
+        // 22.04) also walks branches that cannot run, with contradictory
+        // bounds on the computed lengths, and refused the output size
+        // without it (P1.3.7).
+        // SAFETY: plain reads of two fields of the header written above.
+        let (filename_len, args_len) = unsafe {
+            (
+                core::ptr::read_volatile(&h.filename_len),
+                core::ptr::read_volatile(&h.args_len),
+            )
+        };
+        let Some(len) = record_size(filename_len, args_len) else {
             return Err(DROP_INTERNAL);
-        }
+        };
         // SAFETY: `scratch` points at EXEC_RECORD_MAX_SIZE bytes, of which
         // the first `len` were written by this call.
         let bytes = unsafe { core::slice::from_raw_parts(scratch as *const u8, len) };
