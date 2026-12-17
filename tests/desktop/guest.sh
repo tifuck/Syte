@@ -690,15 +690,22 @@ op_relogin() {
 	login=$1
 	read -r pid_before invocation <"$root/service.before"
 	helper=$(cat "$root/helper.x11")
-	say 'log out of GNOME on Xorg (GDM restart), autologin again on native Wayland'
+	say 'log out of GNOME on Xorg as the user does, then autologin again on native Wayland'
 	gdm_session wayland
-	systemctl restart gdm3
+	in_session "$login" "$helper" gnome-session-quit --logout --no-prompt || fail 'gnome-session-quit failed'
 	tries=0
 	while kill -0 "$helper" 2>/dev/null; do
 		tries=$((tries + 1))
-		[ "$tries" -lt 60 ] || fail 'antimalware-session survived logout'
+		if [ "$tries" -ge 80 ]; then
+			loginctl list-sessions --no-legend
+			loginctl show-user "$login" -p State -p Sessions -p Linger || :
+			ps -o pid,stat,etimes,cgroup:60,args -u "$login" || :
+			fail 'antimalware-session survived logout'
+		fi
 		sleep 0.5
 	done
+	echo "helper pid=$helper ended $((tries / 2))s after logout"
+	systemctl restart gdm3
 	[ -z "$(helper_pids "$login")" ] || [ -n "$(any_graphical_session "$login" || :)" ] ||
 		fail 'helper running without a graphical session'
 	[ "$(systemctl show --value -p ActiveState $unit)" = active ] &&
