@@ -45,7 +45,7 @@ bus address, not environment discovery. No shell, subprocess, arbitrary bus
 proxy, remote transport, file access API or service-management method.
 
 For each confirmed action Rust opens a fresh private connection. Pin the
-unique owner of `org.antimalware.AlertAck1` and verify its bus UID is 0.
+unique owner of `org.syte.AlertAck1` and verify its bus UID is 0.
 The helper pins the system authority `org.freedesktop.PolicyKit1` by unique
 owner. Use `NO_AUTO_START` throughout. A missing owner, bus restart, owner
 change or disconnected requester invalidates pending authorization.
@@ -98,7 +98,7 @@ not rollback. Never block GTK or wait for user input on the agent reactor.
 
 ## Authenticate every time
 
-Install one action `org.antimalware.alerts.ack` with `allow_any=no`,
+Install one action `org.syte.alerts.ack` with `allow_any=no`,
 `allow_inactive=no`, `allow_active=auth_admin`. No retained, implied, self,
 blanket or executable grants. The helper calls `CheckAuthorization` for
 `system-bus-name` with the original unique sender, not itself. Construct
@@ -171,7 +171,7 @@ Log no credentials, evidence, raw errors or grants.
 
 Package a fixed root-owned helper, bus policy under `/usr/share/dbus-1/system.d`
 (root-only name ownership, only the two methods for readers) and action under
-`/usr/share/polkit-1/actions/org.antimalware.alerts.policy`. Protect files and
+`/usr/share/polkit-1/actions/org.syte.alerts.policy`. Protect files and
 ancestors against substitution and non-root writes. Reject missing, mismatched
 or mutable assets. Ship no local rules, activation file or user-configurable
 launcher. Use only the independently supervised desktop helper proposed in

@@ -231,7 +231,7 @@ Design: docs/architecture/INCIDENTS.md (section 6).
   and about 30 s to a clean release build (`sqlite3.c`).
 - `rustix` (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), feature
   `process`: `geteuid()` for the owner check without `unsafe`.
-- `serde_json`, `antimalware-common`.
+- `serde_json`, `syte-common`.
 
 Not here, by design: retention and size caps (P5.3.3), encryption, export,
 background work.

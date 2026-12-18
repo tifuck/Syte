@@ -7,5 +7,5 @@ Format specification: docs/architecture/RULES.md (rule format v1, P3.1.1).
 The default pack contains one original rule, [LNX-EXEC-0004](execution/README.md)
 (T1059.004), experimental and audit only. The repository pack test verifies
 the manifest, parses the verified bytes and checks the resulting alerts:
-`cargo test --locked -p antimalware-engine --test pack_repository`.
+`cargo test --locked -p syte-engine --test pack_repository`.
 Design: docs/architecture/DETECTION.md

@@ -172,7 +172,7 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 - Images: a table at the top of the script (image URL, checksum file,
   algorithm, verification mode, key URL and pin) is the only source.
   Images are downloaded once into the cache
-  (`${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms` by default), kept
+  (`${XDG_CACHE_HOME:-$HOME/.cache}/syte-test-vms` by default), kept
   read-only under their checksum, and verified on every run against the
   checksum file fetched in that run. Rocky, Ubuntu, Fedora and Arch require
   a good signature from the pinned key (`gpgv`). Debian relies on HTTPS.
@@ -239,7 +239,7 @@ a synthetic listing. Removing `task_struct::start_boottime` from exec,
 fork or exit must fail that program even when the others and a shared
 shim still have the relocation. No BPF build or VM needed.
 
-`exec-sensor-guard-test.sh` runs `cargo check -p antimalware-agent` (offline,
+`exec-sensor-guard-test.sh` runs `cargo check -p syte-agent` (offline,
 locked, `CARGO_TARGET_DIR` as set) against the agent's release guard
 (`crates/agent/build.rs`): a development build without the exec-sensor
 object passes; `require-exec-sensor` without it, with half the variables,

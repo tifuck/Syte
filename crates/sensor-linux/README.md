@@ -123,8 +123,8 @@ What exists:
   and reaps `/bin/true`, then waits for release by the disposable guest
   harness `tests/integration/exec-sensor-lifecycle.sh`.
 
-Dependencies: `antimalware-common`, the record layouts of
-`antimalware-sensor-linux-ebpf`, `aya` (the userspace loader) and `rustix`
+Dependencies: `syte-common`, the record layouts of
+`syte-sensor-linux-ebpf`, `aya` (the userspace loader) and `rustix`
 (`poll`, `CLOCK_BOOTTIME`, fixed-buffer `readlinkat` and the page size).
 
 Tests: unit tests on hand-written fixture text and a fake proc tree in a

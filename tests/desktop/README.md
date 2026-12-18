@@ -54,12 +54,12 @@ agent, privileged operation or enforcement test belongs in a disposable VM
 (see [test policy](../README.md)). Keep the WebKit sandbox enabled.
 
 ```sh
-client=/path/to/antimalware-desktop
+client=/path/to/syte-desktop
 sh tests/desktop/capture.sh 1280x800 "$client" search Tab Escape
 sh tests/desktop/capture.sh 1024x768 "$client" search Tab Escape
 ```
 
-Use a trusted native binary named `antimalware-desktop` with command search
+Use a trusted native binary named `syte-desktop` with command search
 implemented. Arguments after the path are **actions**, not shell commands or
 client arguments. Supply up to 12: `search` (Ctrl+K), `Escape`, `Tab`, `Return`,
 `Up`, `Down`, `Left`, `Right` or `click:X:Y` (decimal coordinates inside the
@@ -82,7 +82,7 @@ can otherwise look like dismissal. Check each image manually: the overlay
 must be gone after Escape, including when the search field has focus.
 In the numbered sequence, Tab should focus the first result before Escape.
 
-With `/usr/bin/antimalware-ctl` absent, expect **CLI unavailable**. This
+With `/usr/bin/syte-ctl` absent, expect **CLI unavailable**. This
 exercises the native error callback, not an installed CLI reporting an
 unreachable agent. Do not label that capture **Disconnected**.
 
@@ -175,7 +175,7 @@ keep load low:
 
 ```sh
 nice -n 15 ionice -c 3 timeout -k 5s 715s sh tests/desktop/installation.sh \
-  --cache "$HOME/.cache/antimalware/target/<task>/vm-cache" --pin <image-sha256> \
+  --cache "$HOME/.cache/syte/target/<task>/vm-cache" --pin <image-sha256> \
   --bundle <bundle.tar.gz> --archive-sha <sha> --manifest-sha <sha> \
   --sensor-sha <sha> --boot-timeout 180 --timeout 600 <private-evidence-dir>
 ```
@@ -196,22 +196,22 @@ In this order; each guest step prints `PASS` lines into its log.
    authenticated bundle. Binaries, launcher, autostart entry and icon;
    enabled and active service; embedded sensor object hash and the v3
    default pack in the journal; all three process hooks attached; no
-   restart; enrollment receipt `tester <uid> <gid> <antimalware-gid> added`.
+   restart; enrollment receipt `tester <uid> <gid> <syte-gid> added`.
    AppArmor: the installer installed Ubuntu's `bwrap-userns-restrict`
    (byte-identical to the `apparmor-profiles` copy), `bwrap` and
    `unpriv_bwrap` are loaded, the sysctl is still `1` and the receipt mode
-   is `desktop-userns`. The hicolor icon cache contains `antimalware`.
+   is `desktop-userns`. The hicolor icon cache contains `syte`.
    Numeric socket ACL; `status`, `alerts list`, `processes` as `tester`
    with no supplementary groups or capabilities; `nobody` refused; the
    desktop binary refuses root.
-3. `/etc/antimalware/rules.d` exists (`root:root`, `0755`, created by the
+3. `/etc/syte/rules.d` exists (`root:root`, `0755`, created by the
    installer), `rules set LNX-EXEC-0004 --severity high` (the login
    helper notifies only high and critical alerts), then the benign
    `LNX-EXEC-0004` scenario as `nobody` while `tester` is logged out:
    one stored high, open alert.
 4. First login (GNOME on Xorg, logind `Type=x11`): exactly one
-   `antimalware-session` (from XDG autostart, an
-   `app-gnome-antimalware\x2dsession-<pid>.scope`), in the x11 session; a
+   `syte-session` (from XDG autostart, an
+   `app-gnome-syte\x2dsession-<pid>.scope`), in the x11 session; a
    second launch exits 0 at the runtime lock; journal line
    `status indicator shown`; no delivery failure. The GNOME message tray
    holds the catch-up notification for the alert stored while logged out.
@@ -222,11 +222,11 @@ In this order; each guest step prints `PASS` lines into its log.
    also as `tester`; `allowlist add` as `tester` is refused
    (`permission_denied`). The allowlist entry and its action record stay
    for the GUI.
-6. Menu launch: Super, type `antimalware`, click the Watcher launcher
-   tile. `/usr/bin/antimalware-desktop` of `tester`, `GDK_BACKEND` unset,
+6. Menu launch: Super, type `syte`, click the Watcher launcher
+   tile. `/usr/bin/syte-desktop` of `tester`, `GDK_BACKEND` unset,
    one X11 display connection and no Wayland one (socket peers), GTK 3 and
    WebKitGTK 4.1 mapped, a `WebKitWebProcess` under the bwrap profile,
-   `WM_CLASS` `antimalware`, `_GTK_THEME_VARIANT` `dark`. Captures as
+   `WM_CLASS` `syte`, `_GTK_THEME_VARIANT` `dark`. Captures as
    launched, restored and maximized, then all ten screens through the
    app's own command search (Ctrl K, type the title, Return; each capture
    must differ from the one before), the command

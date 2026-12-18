@@ -14,34 +14,34 @@ command.
 ## Usage
 
 ```text
-antimalware-ctl [--socket <path>] status [--json]
-antimalware-ctl [--socket <path>] processes [--json]
-antimalware-ctl [--socket <path>] observations [--json]
-antimalware-ctl [--socket <path>] rules list [--offset <n>] [--json]
-antimalware-ctl [--socket <path>] config show [--json]
-antimalware-ctl [--socket <path>] allowlist list [--before <id>] [--json]
-antimalware-ctl [--socket <path>] actions list [--before <seq>] [--json]
-antimalware-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
-antimalware-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
-antimalware-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
-antimalware-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
-antimalware-ctl [--socket <path>] alerts tail [--since <cursor>] [--json] [--reconnect]
-antimalware-ctl [--socket <path>] incidents list [--since <cursor>] [--limit <n>] [--json]
-antimalware-ctl [--socket <path>] incidents show <boot id>/<event id> [--json]
-antimalware-ctl [--socket <path>] allowlist add --scope <scope> --value <value>... [--rule <id>] [--expires <when>] --reason <text> [--json]
-antimalware-ctl [--socket <path>] allowlist remove <id> [--json]
-antimalware-ctl [--socket <path>] rules set <rule id> [--mode <off|audit|protect>] [--severity <severity>] [--json]
-antimalware-ctl [--socket <path>] rules reset <rule id> [--json]
-antimalware-ctl [--socket <path>] mode <off|audit|protect> [--config <path>]
-antimalware-ctl config check [--file <path>]
-antimalware-ctl update check [--config <path>] [--json]
-antimalware-ctl update status [--json]
-antimalware-ctl update apply [--auto] [--config <path>] [--json]
-antimalware-ctl --help | --version
+syte-ctl [--socket <path>] status [--json]
+syte-ctl [--socket <path>] processes [--json]
+syte-ctl [--socket <path>] observations [--json]
+syte-ctl [--socket <path>] rules list [--offset <n>] [--json]
+syte-ctl [--socket <path>] config show [--json]
+syte-ctl [--socket <path>] allowlist list [--before <id>] [--json]
+syte-ctl [--socket <path>] actions list [--before <seq>] [--json]
+syte-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
+syte-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
+syte-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
+syte-ctl [--socket <path>] alerts ack <boot id>/<event id> [--json]
+syte-ctl [--socket <path>] alerts tail [--since <cursor>] [--json] [--reconnect]
+syte-ctl [--socket <path>] incidents list [--since <cursor>] [--limit <n>] [--json]
+syte-ctl [--socket <path>] incidents show <boot id>/<event id> [--json]
+syte-ctl [--socket <path>] allowlist add --scope <scope> --value <value>... [--rule <id>] [--expires <when>] --reason <text> [--json]
+syte-ctl [--socket <path>] allowlist remove <id> [--json]
+syte-ctl [--socket <path>] rules set <rule id> [--mode <off|audit|protect>] [--severity <severity>] [--json]
+syte-ctl [--socket <path>] rules reset <rule id> [--json]
+syte-ctl [--socket <path>] mode <off|audit|protect> [--config <path>]
+syte-ctl config check [--file <path>]
+syte-ctl update check [--config <path>] [--json]
+syte-ctl update status [--json]
+syte-ctl update apply [--auto] [--config <path>] [--json]
+syte-ctl --help | --version
 ```
 
-`--socket` defaults to `/run/antimalware/ctl.sock`, the agent's default
-(`SOCKET_PATH` of `antimalware-common`, which the agent's configuration
+`--socket` defaults to `/run/syte/ctl.sock`, the agent's default
+(`SOCKET_PATH` of `syte-common`, which the agent's configuration
 uses too).
 `ctl` does not read `agent.toml` (root-only, `0600`); give `--socket`
 when the agent uses another path.
@@ -201,9 +201,9 @@ uses root for ctl and a private socket. It performs these checks itself;
 do not connect extra clients during that run.
 
 ```sh
-antimalware-ctl --socket "${sock:?guest socket path}" status
-antimalware-ctl --socket "$sock" alerts list
-antimalware-ctl --socket "$sock" alerts list --json
+syte-ctl --socket "${sock:?guest socket path}" status
+syte-ctl --socket "$sock" alerts list
+syte-ctl --socket "$sock" alerts list --json
 ```
 
 Check [sensor, rule, store and loss counters](../agent/README.md#check-audit-coverage).
@@ -213,9 +213,9 @@ not the cited exec id. Set `cursor` to the last processed JSON alert's
 Run each tail separately; interrupt with Ctrl-C.
 
 ```sh
-antimalware-ctl --socket "$sock" alerts show "${id:?alert id}"
-antimalware-ctl --socket "$sock" alerts tail --since "${cursor:?change cursor}" --reconnect
-antimalware-ctl --socket "$sock" events tail --json --reconnect
+syte-ctl --socket "$sock" alerts show "${id:?alert id}"
+syte-ctl --socket "$sock" alerts tail --since "${cursor:?change cursor}" --reconnect
+syte-ctl --socket "$sock" events tail --json --reconnect
 ```
 
 `show` includes the lineage and cited evidence. Alert replay gives the
@@ -471,17 +471,17 @@ mirror) and `/usr/bin/tar`, then the bundle's own `install.sh`.
 - `check` reads `[updates]` from `agent.toml` (root-only: run as root, or
   `--config` with an own file), verifies the manifest's signature before
   reading it, compares versions and writes
-  `/var/lib/antimalware-update/status.json` (`0644`, so `update status`
+  `/var/lib/syte-update/status.json` (`0644`, so `update status`
   and the desktop read it unprivileged). Exit 1 when the release is
   refused or cannot be fetched; the status records why.
 - `status` prints that record (`checked_at: null` and "never" before a
   check); no network, any user.
 - `apply` (root) checks, then downloads the bundle of the installed mode
-  (receipt `/usr/lib/antimalware/portable.sha256`: `cli` or `desktop`,
+  (receipt `/usr/lib/syte/portable.sha256`: `cli` or `desktop`,
   with the enrolled user), verifies its size and SHA-256 and its own
   `release.manifest` against the signed manifest, unpacks it in a private
   directory and runs `install.sh`, which rolls back binaries and store on a
-  failed start. `--auto` (the daily `antimalware-update.timer`) does
+  failed start. `--auto` (the daily `syte-update.timer`) does
   nothing unless `updates.enabled`, only checks unless also
   `updates.auto_apply`, and prints nothing when up to date.
 - `--root <dir>` and `--status-file <path>` exist for staged tests
@@ -526,8 +526,8 @@ exit 1. Read commands keep 1 for
 
 ## Desktop notifications
 
-`src/bin/antimalware-session.rs` builds a separate, unprivileged client.
-`cargo run -p antimalware-ctl` still selects the CLI. The session binary
+`src/bin/syte-session.rs` builds a separate, unprivileged client.
+`cargo run -p syte-ctl` still selects the CLI. The session binary
 uses the default socket directly, not a CLI subprocess or journald. See
 [desktop packaging](../../packaging/session/README.md) for launchers and
 prerequisites. Closing the app does not stop the helper.
@@ -537,7 +537,7 @@ that page's end cursor, even on an empty page. Replay covers later changes.
 Only known-open **high** and **critical** alerts qualify. After subscription,
 the first qualifying alert starts a one-second window. Later changes do not
 postpone delivery. At most once every ten seconds, `notify-send` gets fixed
-text and the installed `antimalware` icon, the number of distinct pending alerts and their highest severity.
+text and the installed `syte` icon, the number of distinct pending alerts and their highest severity.
 Critical batches request critical urgency. Before dispatch the helper
 processes complete lines already buffered by the last 8 KiB read without
 waiting for more. An acknowledgement removes that pending alert. It cannot
@@ -574,7 +574,7 @@ menu. `session/bus.rs` is a small blocking D-Bus client (EXTERNAL
 authentication, no new crate, ADR-0020): messages over 64 KiB, nesting
 deeper than 32, bad padding, booleans, text or lengths are rejected, and a
 call waits at most 5 s. Bus peers can read properties and the menu; the
-only action is **Open Antimalware**, which starts `/usr/bin/antimalware-desktop`
+only action is **Open Syte**, which starts `/usr/bin/syte-desktop`
 with no arguments from the bus, at most one child and one start per 2 s
 (an `XDG_ACTIVATION_TOKEN` is passed on only if it is short printable
 ASCII). Nothing changes protection or asks for authentication.
@@ -607,7 +607,7 @@ ends that connection and starts the retry.
 
 ### Tests
 
-`cargo test --locked -p antimalware-ctl --bin antimalware-session` uses
+`cargo test --locked -p syte-ctl --bin syte-session` uses
 socket pairs, fake delivery and a temporary runtime directory. It checks
 the two launcher files without starting them and uses `/usr/bin/sleep` as
 a hung notifier to verify termination and reaping. Wire-format, hostile
@@ -616,7 +616,7 @@ scripted agent replies. Add `-- --include-ignored` to also run, on a private
 `/usr/bin/dbus-daemon` in a temporary directory (never the user's bus),
 the item against a fake host with GLib's `/usr/bin/gdbus` as the independent
 client: no host, registration, an alert update, host loss and replacement,
-and bus loss. `ANTIMALWARE_ICON_DUMP=<dir>` with `--include-ignored
+and bus loss. `SYTE_ICON_DUMP=<dir>` with `--include-ignored
 dump_icon_states` writes each state's icon as PAM for review.
 `tests/session.rs` runs the built binary: a second launcher exits 0 at the
 lock, an open or missing runtime directory is refused, and (ignored, private
@@ -634,7 +634,7 @@ Installed graphical login and logout checks belong to P10.3.6.
   stdout that went away, the gap notice of `events tail`.
 - `output.rs`: escaping and the human-readable forms.
 - `update.rs`: `update check`, `status`, `apply`: curl and tar through
-  `spawn.rs` (shared with `antimalware-session`), status file, bundle
+  `spawn.rs` (shared with `syte-session`), status file, bundle
   checks, `install.sh`.
 
 ## Tests
@@ -650,7 +650,7 @@ real `packaging/install.sh --stage` (ELF-header fixtures, never
 executed): no key, tampered manifest, wrong key, rotation, timer modes,
 store kept across an agent change, up to date, downgrade, wrong archive
 digest. Debug builds read
-`ANTIMALWARE_CTL_TEST_TIMEOUT_MS` to shorten the `status` timeout for
+`SYTE_CTL_TEST_TIMEOUT_MS` to shorten the `status` timeout for
 the timeout test; release builds never read it.
 
 `--reconnect` and client independence (P1.4.7) run against the real
@@ -670,7 +670,7 @@ killed and reaped on unwind (`support::KillOnDrop`).
 
 ## Dependencies
 
-`antimalware-common` (protocol types), `antimalware-trusted-files` (the
+`syte-common` (protocol types), `syte-trusted-files` (the
 agent's configuration reader, for `config check`; it brings `rustix`),
 `serde_json` (`status --json`, `processes --json`) and `rustix` (`poll(2)` on stdout for
 `--reconnect` and quiet streams; a dev-dependency before P1.4.7), `libc`

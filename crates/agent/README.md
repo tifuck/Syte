@@ -133,10 +133,10 @@ A library plus a thin binary, so the pipeline is unit-tested:
 ## Running it
 
 ```text
-antimalware-agent [--config <path>] [--check-config] [--version]
+syte-agent [--config <path>] [--check-config] [--version]
 ```
 
-Without `--config` it reads `/etc/antimalware/agent.toml`, or the
+Without `--config` it reads `/etc/syte/agent.toml`, or the
 defaults if that file does not exist. As a normal user, give a config
 file you own (mode `0600`) whose `agent.state_dir` you can create, for
 example:
@@ -153,7 +153,7 @@ To run it with its control socket somewhere you can write, add:
 socket_path = "/tmp/agent-run/ctl.sock"
 ```
 
-and query it with `antimalware-ctl --socket /tmp/agent-run/ctl.sock status`.
+and query it with `syte-ctl --socket /tmp/agent-run/ctl.sock status`.
 
 Exit codes: 0 clean stop, 1 unclean shutdown, 2 usage, 3 configuration
 refused, 4 startup error (including another agent on the socket);
@@ -163,7 +163,7 @@ refused, 4 startup error (including another agent on the socket);
 ## Check audit coverage
 
 For the [disposable guest validation](../../tests/integration/README.md#live-alertsh),
-check `antimalware-ctl --socket "$sock" status` against the guest's
+check `syte-ctl --socket "$sock" status` against the guest's
 `control.socket_path`. The service can report ready without a sensor,
 pack or store. Check again after restart:
 
@@ -278,7 +278,7 @@ refused reload never replaces that list.
 
 ## Service integration
 
-In production systemd runs the agent with `packaging/antimalware-agent.service`
+In production systemd runs the agent with `packaging/syte-agent.service`
 (`packaging/README.md`). Without `NOTIFY_SOCKET` (tests, development)
 none of this happens.
 
@@ -330,20 +330,20 @@ built binary unprivileged (`tests/daemon.rs` also as systemd would run
 it, with a test socket in `NOTIFY_SOCKET`); `tests/unit_file.rs` checks
 that the systemd unit and the code agree. The unit runs for real in
 `tests/integration/systemd-unit.sh` (disposable VMs). The crate's own dev-dependency enables its
-`test-hooks` feature for them: `ANTIMALWARE_TEST_SENSOR` (`tick`,
+`test-hooks` feature for them: `SYTE_TEST_SENSOR` (`tick`,
 `flood`, or `burst`: a counted burst on each write of the trigger file
-`ANTIMALWARE_TEST_BURST`) adds a mock sensor and `ANTIMALWARE_TEST_CONTROL`
+`SYTE_TEST_BURST`) adds a mock sensor and `SYTE_TEST_CONTROL`
 (`request=,idle=,write=,too_slow=` in milliseconds) shortens the control
-timeouts. `ANTIMALWARE_TEST_PROC` points only the namespace probe at a
+timeouts. `SYTE_TEST_PROC` points only the namespace probe at a
 fixture directory instead of `/proc`. All three hooks require a debug
 build with `test-hooks`; release builds ignore them.
 
 ## Dependencies
 
-- `antimalware-trusted-files` (workspace): the `agent.toml` reader.
-- `antimalware-engine` (workspace): pack verification and the rule
+- `syte-trusted-files` (workspace): the `agent.toml` reader.
+- `syte-engine` (workspace): pack verification and the rule
   compiler, process tree, live evaluator, alert builder and dedupe.
-- `antimalware-store` (path): the local SQLite store, owned by the
+- `syte-store` (path): the local SQLite store, owned by the
   `alerts` thread.
 - `sha2` (workspace, dev-dependency only): manifest digests of the test
   packs.
@@ -393,17 +393,17 @@ build directory outside the repository. From the repository root:
 set -eu
 : "${OBJ:?verified exec-sensor object}" "${SHA:?recorded object digest}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?host build directory}"
-ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
-    cargo build --release --locked -p antimalware-agent -p antimalware-ctl \
+SYTE_EXEC_SENSOR_OBJECT="$OBJ" SYTE_EXEC_SENSOR_SHA256="$SHA" \
+    cargo build --release --locked -p syte-agent -p syte-ctl \
     --features require-exec-sensor
 B="$CARGO_TARGET_DIR/release"
-sha256sum "$B/antimalware-agent" "$B/antimalware-ctl"
+sha256sum "$B/syte-agent" "$B/syte-ctl"
 ```
 
 The feature can be named plain or package-qualified
-(`--features antimalware-agent/require-exec-sensor`). The agent's
+(`--features syte-agent/require-exec-sensor`). The agent's
 self dev-dependency that enables `test-hooks` for its integration tests
-is renamed (`antimalware_agent`, the library's crate name) so the
+is renamed (`syte_agent`, the library's crate name) so the
 qualified form names the package; under its own name it captured that
 form, and a build then enabled nothing and shipped without the sensor
 (found in P1.3.1). Any other rename breaks `cargo-deny`: cargo metadata

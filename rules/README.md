@@ -36,7 +36,7 @@ or edited) updates the manifest in the same commit:
    (`format_behavior: 1`, `format_ioc: 1`), and raise `#min_agent` when
    the content needs a newer agent (a new event kind, enum value or
    reserved field).
-4. Run `cargo test -p antimalware-engine --test pack_repository`. It
+4. Run `cargo test -p syte-engine --test pack_repository`. It
    fails while the manifest and the files differ, and its message prints
    the inventory of the files present.
 

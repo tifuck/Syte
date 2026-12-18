@@ -14,7 +14,7 @@ Status: design draft (P0). Update this file when the implementation diverges.
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors; the platform boundary: sensor and response traits and types, provenance (P1.2.4) |
 | Trusted files | `crates/trusted-files` | library, in agent and ctl | Unix files the agent trusts, read with owner, mode and type checks: the `agent.toml` reader (P1.4.9) |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
-| Session helper | `crates/ctl` (`antimalware-session`) | graphical user, user unit or XDG autostart | Desktop notifications from committed alerts; top bar Watcher status indicator (StatusNotifierItem, P10.3.1) |
+| Session helper | `crates/ctl` (`syte-session`) | graphical user, user unit or XDG autostart | Desktop notifications from committed alerts; top bar Watcher status indicator (StatusNotifierItem, P10.3.1) |
 | Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional; its one install also installs and starts the agent (ADR-0017) |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
