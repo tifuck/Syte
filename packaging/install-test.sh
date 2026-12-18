@@ -725,13 +725,24 @@ cp "$work/agent" "$agent"
 	mkdir -p "$stage/usr/lib"
 	cp "$os" "$stage/usr/lib/os-release"
 	sed 's/^core="\$base_core \$update_units"$/core=$base_core/' "$repo/packaging/install.sh" > install.sh
+	# A linked status directory is left alone.
+	mkdir -p "$stage/var/lib" "$work/linked-status"
+	ln -s "$work/linked-status" "$stage/var/lib/syte-update"
 	manifest 0.0.1
 	apply
+	[ "$(stat -c %a "$work/linked-status")" = 700 ] || exit 1
+	rm "$stage/var/lib/syte-update"
 	if grep -Fq syte-update "$stage/usr/lib/syte/portable.sha256"; then exit 1; fi
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
+	# ctl 0.1.0 under a strict root umask left the status unreadable;
+	# the upgrade opens it to the desktop again.
+	mkdir -m 0700 "$stage/var/lib/syte-update"
+	install -m 0600 /dev/null "$stage/var/lib/syte-update/status.json"
 	install -m 0755 "$repo/packaging/install.sh" install.sh
 	manifest 0.0.2
 	apply
+	[ "$(stat -c %a "$stage/var/lib/syte-update")" = 755 ] || exit 1
+	[ "$(stat -c %a "$stage/var/lib/syte-update/status.json")" = 644 ] || exit 1
 	grep -Fq "  $update_timer" "$stage/usr/lib/syte/portable.sha256"
 	cmp "$update_timer" "$stage/$update_timer"
 	cmp "$update_service" "$stage/$update_service"

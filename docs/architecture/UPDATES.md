@@ -60,7 +60,9 @@ Every release carries, next to the two bundle archives:
   4 KiB) made offline by `packaging/sign-release.sh` (`minisign -S -t
   "<repo> <tag> release-manifest.txt"`). Ed25519, pre-hashed (`ED`,
   minisign's default since 0.8) or legacy (`Ed`), as `minisign -V` in
-  `get-syte.sh` accepts; other algorithms are refused. The trusted comment
+  `get-syte.sh` accepts; other algorithms are refused. Without minisign,
+  `get-syte.sh` verifies with the `openssl` command and accepts `ED`
+  only. The trusted comment
   is signed too but not interpreted.
 
 From GitHub, `ctl` reads the manifest and signature at

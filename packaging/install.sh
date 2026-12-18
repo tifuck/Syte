@@ -437,6 +437,19 @@ leftovers() {
 local_rules() {
 	if absent "$root/$rulesd"; then install -d -m 0755 "$root/$rulesd" || die "could not create /$rulesd"; fi
 }
+# ctl 0.1.0 wrote the update status under the caller's umask, so a root
+# umask stricter than 022 left it unreadable for the desktop. Not fatal:
+# the install is complete.
+update_status() {
+	status_dir=$root/var/lib/syte-update
+	if [ ! -L "$status_dir" ] && [ -d "$status_dir" ]; then
+		chmod 0755 "$status_dir" || echo 'syte: could not set /var/lib/syte-update to 0755' >&2
+		status_file=$status_dir/status.json
+		if [ ! -L "$status_file" ] && [ -f "$status_file" ] && [ "$(stat -c %h "$status_file")" = 1 ]; then
+			chmod 0644 "$status_file" || echo 'syte: could not set /var/lib/syte-update/status.json to 0644' >&2
+		fi
+	fi
+}
 
 # Ubuntu 23.10+ (kernel.apparmor_restrict_unprivileged_userns=1) lets an
 # unprivileged process create a user namespace only under an AppArmor
@@ -879,6 +892,7 @@ check_tree "$root/$pack" ....
 if [ -n "$root" ]; then
 	finish
 	local_rules
+	update_status
 	if [ "$mode" = desktop ]; then refresh_desktop; fi
 	echo "Staged $version ($mode); no service or account changes."
 	exit 0
@@ -933,5 +947,6 @@ system is-active --quiet "$unit"
 [ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'
 finish
 local_rules
+update_status
 if [ "$mode" = desktop ]; then refresh_desktop; fi
 echo "Installed $version ($mode); $unit active."
