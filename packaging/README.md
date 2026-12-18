@@ -516,7 +516,9 @@ out like a release), verifies the signature with `updates.public_keys`
 (empty: the built-in release key) before reading the manifest, refuses
 downgrades and other architectures or channels, and records the result in
 `/var/lib/syte-update/status.json` (`0644`; the desktop's Settings
-screen reads it). `apply` (root) then downloads the archive of the
+screen reads it). `install.sh` sets an existing `/var/lib/syte-update`
+to `0755` and its `status.json` to `0644` on install and upgrade: ctl
+0.1.0 left them unreadable under a root umask stricter than `022`. `apply` (root) then downloads the archive of the
 installed mode, checks its size and SHA-256 and the bundle's own
 `release.manifest` against the signed manifest, and runs the bundle's
 `install.sh` (same transaction and store backup as above). The manifest
@@ -538,7 +540,9 @@ built-in release key are accepted (`docs/architecture/UPDATES.md`).
 Releases are built by CI and signed offline by the maintainer (ADR-0012):
 no signing key exists in CI or in the repository. Offline tests:
 `sh scripts/tests/release-scripts-test.sh` (fake `gh` and `minisign`,
-`file://` fixtures).
+`file://` fixtures, Ed25519 keys generated at runtime with `openssl`;
+`SYTE_TEST_MINISIGN=/path/to/minisign` adds a cross-check with a real
+minisign).
 
 - `.github/workflows/release.yml` runs on a pushed `v*` tag or by hand
   (`workflow_dispatch` with `tag`). The tag must be `v` plus the workspace
@@ -565,7 +569,12 @@ no signing key exists in CI or in the repository. Offline tests:
   selected archive's exact size and SHA-256 before unpacking it into a
   private `mktemp -d`, then runs the bundle's `install.sh` with the digest
   of the authenticated `release.manifest` (as root, see above).
-  `minisign` must be on `PATH`. The script embeds the release public key
+  It verifies with `minisign` when it is on `PATH`, otherwise with the
+  `openssl` command (OpenSSL 3.0 or later: `dgst -blake2b512`,
+  `pkeyutl -verify -rawin`), which repeats the checks of `minisign -V`
+  (layout, algorithm `ED` only, key id, signature, global signature over
+  the trusted comment); without either it stops. It prints the verifier
+  used. The script embeds the release public key
   (key id `5BA7CA55BA4FDB96`); `--pubkey` or `SYTE_PUBKEY` replaces it.
   The check is never skipped. Only `--insecure-sha256 MANIFEST_SHA256`
   replaces it, for private tests. `--base-url` takes `https://`,

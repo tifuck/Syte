@@ -192,10 +192,8 @@ jobs:
             {
               printf 'Syte %s for Linux x86_64: a CLI bundle for servers and a desktop bundle\n' "$TAG"
               printf 'with the app, top-bar indicator and login notifications.\n\n'
-              printf 'Install `minisign` first; get-syte.sh checks the release signature with it:\n\n'
-              printf -- '- Ubuntu, Debian: `sudo apt install minisign`\n'
-              printf -- '- Arch Linux: `sudo pacman -S minisign`\n'
-              printf -- '- Fedora, or RHEL and compatible with EPEL: `sudo dnf install minisign`\n\n'
+              printf 'get-syte.sh checks the release signature with minisign or, without it,\n'
+              printf 'the openssl command (OpenSSL 3.0 or later).\n\n'
               printf 'Headless server, CLI only:\n\n'
               printf '    curl -fsSL %s | sudo sh -s -- --cli\n\n' "$url"
               printf 'Desktop, for your login:\n\n'
@@ -206,6 +204,7 @@ jobs:
               printf 'To verify by hand, check the manifest signature, then compare the\n'
               printf 'archive SHA-256 with the manifest:\n\n'
               printf '    minisign -V -P %s -m release-manifest.txt\n' "$key"
+              printf '    sh get-syte.sh --cli --base-url "$PWD" --dry-run   # without minisign\n'
               printf '    sha256sum syte-*.tar.gz\n'
             } > "$RUNNER_TEMP/notes.md"
             gh release create "$TAG" --draft --verify-tag --title "Syte $TAG" \
