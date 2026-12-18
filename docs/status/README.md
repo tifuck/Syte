@@ -38,6 +38,10 @@ is partly implemented, only the working part is described here.
   and missing home-directory inputs have health counters.
   (P3.1.1, P3.1.2, P3.1.3, P3.1.6, P3.1.7, P3.1.8, P3.1.9, P3.1.10, P3.5.6,
   P1.6.7)
+- A regex that validates builds alone in the shared matcher within the
+  reservation it is charged. A pack refused inside the compiler keeps its
+  reason and findings when the local fallback fails too, and the running
+  generation stays. (P3.1.11, P3.1.12)
 - **Scanning components only.** The engine supports SHA-256 and IP indicators
   of compromise (IOCs), cached file verdicts and YARA-X. The agent loads pack
   and local IOC lists and compiles YARA from verified pack bytes. There are

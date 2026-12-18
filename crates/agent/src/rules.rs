@@ -63,7 +63,8 @@ use syte_engine::pack::{
 };
 use syte_engine::rules::limits::FILE_MAX_BYTES;
 use syte_engine::rules::{
-    CompiledRules, Level, PackStatus, Rule, RuleFile, RuleSet, Source, Status, load_compiled_rules,
+    CompiledRules, Diagnostic, Level, PackStatus, Rule, RuleFile, RuleSet, Source, Status,
+    load_compiled_rules,
 };
 use syte_engine::yara::{self, YaraRules};
 
@@ -406,8 +407,8 @@ impl Report {
     }
 
     /// Pack errors are errors; local skips and other findings are warnings.
-    fn diagnostics(&mut self, set: &RuleSet, dirs: &RulesConfig) {
-        for diag in set.diagnostics() {
+    fn diagnostics(&mut self, diagnostics: &[Diagnostic], dirs: &RulesConfig) {
+        for diag in diagnostics {
             // Pack paths are `<tactic>/<ID>.yaml`; local paths are names.
             let in_pack = diag.path().contains('/');
             let (level, dir) = match (in_pack, diag.level()) {
@@ -592,11 +593,13 @@ pub(crate) fn load_changed(
             files.extend_from_slice(&local_files);
             let generation = compile(&files);
             let record = verified.record();
-            // Preserve the behavior compiler's local fallback and its source diagnostics.
-            if generation
-                .as_ref()
-                .is_ok_and(|g| g.set().pack() == PackStatus::Failed)
-            {
+            // Preserve the behavior compiler's local fallback and its source
+            // diagnostics, even when the fallback itself is refused.
+            let pack_failed = match &generation {
+                Ok(generation) => generation.set().pack() == PackStatus::Failed,
+                Err(failure) => failure.failed_pack.is_some(),
+            };
+            if pack_failed {
                 let why = format!(
                     "pack {} version {}: a rule file of the pack is invalid",
                     record.pack(),
@@ -652,9 +655,12 @@ pub(crate) fn load_changed(
     };
     let generation = match generation {
         Ok(generation) => generation,
-        Err(error) => {
+        Err(failure) => {
+            if let Some(diagnostics) = &failure.failed_pack {
+                report.diagnostics(diagnostics, dirs);
+            }
             report.end();
-            let mut reason = format!("rule generation compilation failed: {error:?}");
+            let mut reason = format!("rule generation compilation failed: {:?}", failure.error);
             if let Some(why) = &refusal {
                 let dir = shown(dirs.packaged_dir.as_path());
                 reason = format!("rule pack {dir}: refused: {why}; {reason}");
@@ -667,7 +673,7 @@ pub(crate) fn load_changed(
         }
     };
     let set = generation.set();
-    report.diagnostics(set, dirs);
+    report.diagnostics(set.diagnostics(), dirs);
     if refusal.is_none() || active.is_none() {
         report.ioc_lists(&lists);
     }

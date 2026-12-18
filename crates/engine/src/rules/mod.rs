@@ -69,7 +69,10 @@ pub use model::{
     Values,
 };
 pub use resolve::{EventFields, FieldValue};
-pub use set::{PackStatus, RuleFile, RuleSet, effective_mode, load_compiled_rules, load_rule_set};
+pub use set::{
+    CompileFailure, PackStatus, RuleFile, RuleSet, effective_mode, load_compiled_rules,
+    load_rule_set,
+};
 
 /// The result of [`parse_file`]: the file's valid documents and every
 /// finding.

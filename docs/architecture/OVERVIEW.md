@@ -734,7 +734,10 @@ Start. A refused pack (including a missing directory) leaves only local
 rules, an error line naming the reason and `rules.last_pack_refused` 1 in
 `ctl status`. A generation-wide compilation failure, including exhaustion
 of the 16 matcher build attempts (RULES.md 11.3), prevents startup or
-refuses a reload. It does not by itself count as a pack refusal.
+refuses a reload. It does not by itself count as a pack refusal. If an
+invalid pack rule already refused the pack, the error line keeps that
+reason, the pack's findings are logged, and the attempt counts as a pack
+refusal.
 
 Reload (SIGHUP). The rule directories are read again from the reloaded
 configuration's `rules.*` keys, and the new set is published in the same

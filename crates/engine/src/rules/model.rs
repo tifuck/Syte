@@ -643,8 +643,8 @@ pub enum GlobToken {
     },
 }
 
-/// A regex pattern (RULES.md 5.9) that compiles with the `regex` crate's
-/// byte API within [`REGEX_COMPILED_MAX_BYTES`].
+/// A regex pattern (RULES.md 5.9) that builds alone as the shared
+/// matcher's byte `RegexSet` within [`REGEX_COMPILED_MAX_BYTES`].
 ///
 /// The source is kept, not the compiled form: the evaluator compiles all
 /// patterns of one field into a `RegexSet`, so a compiled single regex
