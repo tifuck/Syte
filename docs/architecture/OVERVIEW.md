@@ -699,7 +699,8 @@ agent's effective uid and not writable by group or others (the rule of
 | One file | manifest 1 MiB, content file 64 MiB (plus one byte) | behavior 1 MiB, IOC 64 MiB (plus one byte) |
 | All bytes read | 256 MiB (the pack size limit) | behavior 64 MiB, IOC 128 MiB |
 
-The loader drops pack bytes before the local IOC walk. Concurrent raw read
+The loader drops pack bytes before the local IOC walk, which hands each
+list to the parser before it reads the next (P3.3.10). Concurrent raw read
 caps sum to 320 MiB at most. This is not an RSS limit: compiled content,
 parsed lists and any still-referenced previous generation occupy memory too.
 

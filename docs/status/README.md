@@ -49,10 +49,14 @@ is partly implemented, only the working part is described here.
   generation stays. (P3.1.11, P3.1.12)
 - **Scanning components only.** The engine supports SHA-256 and IP indicators
   of compromise (IOCs), cached file verdicts and YARA-X. The agent loads pack
-  and local IOC lists and compiles YARA from verified pack bytes. There are
-  no default IOC lists or YARA rules, live scans or `syte-ctl scan`. File
-  integrity monitoring (FIM) has packaged watchlists, not a baseline or event
-  producer. (P3.3.1, P3.3.2, P3.3.7, P3.3.9, P2.1.3)
+  and local IOC lists, reading local lists one file at a time, and compiles
+  YARA from verified pack bytes; a failed reload keeps the active generation.
+  The pack ships licensed starter content: 311 Linux malware SHA-256 digests
+  from ESET and 66 ESET and ReversingLabs YARA rules plus an EICAR test rule,
+  with [sources and refresh steps](../../rules/README.md). There are no live
+  scans or `syte-ctl scan`. File integrity monitoring (FIM) has packaged
+  watchlists, not a baseline or event producer. (P3.3.1, P3.3.2, P3.3.7,
+  P3.3.9, P3.3.10, P3.5.9, P2.1.3)
 - SQLite stores alerts and evidence. The agent deduplicates repeats, groups
   incidents, applies expiring allowlists and records health alerts. Failed
   incident writes are retried; at start, alerts that lost their incident

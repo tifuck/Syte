@@ -6,8 +6,9 @@ networks for the rule field `net.remote.ioc`. Domains are reserved for v1
 tests; tests generate their indicators.
 
 The agent loads format 1 lists from verified packs and local `rules.d`
-files (P3.3.1, P3.3.7); no lists ship by default. The
-initial content and its sources are P3.5.9; threat-intel feeds P7.4.3.
+files (P3.3.1, P3.3.7), local lists one file at a time (P3.3.10). The
+default pack ships one starter list (P3.5.9, below); threat-intel feeds
+are P7.4.3.
 Design: docs/architecture/IOC-LISTS.md (format), docs/architecture/DETECTION.md
 (scanning, hashing, verdict cache)
 
@@ -28,5 +29,27 @@ In short:
 
 ## Sources
 
-None yet. Every third-party source is recorded here with its URL and
-licence before its list is added (ADR-0009, AGENTS.md, Never commit).
+Every third-party source is recorded here with its URL and licence before
+its list is added (ADR-0009, AGENTS.md, Never commit). Selection and
+licence check:
+[research note](../../docs/research/2026-12-18-starter-scan-content.md).
+
+- `eset-linux.ioc.txt`: 311 SHA-256 digests from the `samples.sha256`
+  files of the Linux reports in https://github.com/eset/malware-ioc
+  (commit `b32ec0c4fba9c45421d72749fe09ae8b703d318f`): Kobalos, Windigo,
+  SSHDoor, Moose, Mozi, Rakos, Bootkitty, SprySOCKS. Licence BSD-2-Clause
+  (on the ADR-0009 allowlist), copyright ESET spol. s r.o.; the file keeps
+  the upstream licence text in its comments. Severity `high`, confidence
+  `medium`.
+
+## Refresh
+
+By hand only; CI and builds never fetch content:
+
+```sh
+sh scripts/refresh-scan-content.sh [--eset COMMIT] [--rl COMMIT]
+```
+
+It rewrites the list (and the third-party YARA files) from the pinned
+upstream commits. Check the upstream licence again, review the diff, then
+update the pack manifest as [../README.md](../README.md) says.

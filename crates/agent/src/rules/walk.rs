@@ -155,9 +155,32 @@ pub(crate) fn check_access(owner: u32, mode: u32, euid: u32) -> Result<(), Probl
 /// Walks the directory `root` under `bounds`, asking `want` what to do
 /// with each entry (module docs).
 pub(crate) fn walk(root: &Path, bounds: Bounds, want: &dyn Fn(&str) -> Want) -> Tree {
+    run(root, bounds, want, None)
+}
+
+/// [`walk`], handing each file it reads to `each` before it reads the
+/// next one instead of keeping it in [`Tree::items`], so at most one
+/// file's bytes are held. Bounds, order and findings are those of
+/// [`walk`]: the byte bound still counts every byte read.
+pub(crate) fn walk_each(
+    root: &Path,
+    bounds: Bounds,
+    want: &dyn Fn(&str) -> Want,
+    each: &mut dyn FnMut(Item),
+) -> Tree {
+    run(root, bounds, want, Some(each))
+}
+
+fn run<'a>(
+    root: &Path,
+    bounds: Bounds,
+    want: &'a dyn Fn(&str) -> Want,
+    each: Option<&'a mut dyn FnMut(Item)>,
+) -> Tree {
     let mut walk = Walk {
         bounds,
         want,
+        each,
         euid: rustix::process::geteuid().as_raw(),
         tree: Tree::default(),
         entries: 0,
@@ -185,6 +208,8 @@ pub(crate) fn walk(root: &Path, bounds: Bounds, want: &dyn Fn(&str) -> Want) -> 
 struct Walk<'a> {
     bounds: Bounds,
     want: &'a dyn Fn(&str) -> Want,
+    /// Where read files go instead of the tree ([`walk_each`]).
+    each: Option<&'a mut dyn FnMut(Item)>,
     euid: u32,
     tree: Tree,
     entries: usize,
@@ -320,10 +345,14 @@ impl Walk<'_> {
             return;
         }
         self.bytes += read;
-        self.tree.items.push(Item {
+        let item = Item {
             path: path.to_owned(),
             bytes: Some(bytes),
-        });
+        };
+        match &mut self.each {
+            Some(each) => each(item),
+            None => self.tree.items.push(item),
+        }
     }
 
     /// Owner and mode of an open descriptor ([`check_access`]).
