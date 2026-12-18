@@ -647,7 +647,8 @@ agents for the error paths. `tests/update.rs` runs `update check`,
 `status` and `apply` against a `file://` mirror of releases signed with
 runtime-generated keys (`openssl` 3) and an installation staged by the
 real `packaging/install.sh --stage` (ELF-header fixtures, never
-executed): no key, tampered manifest, wrong key, rotation, timer modes,
+executed): no configured key (the built-in release key refuses the
+test release), tampered manifest, wrong key, rotation, timer modes,
 store kept across an agent change, up to date, downgrade, wrong archive
 digest. Debug builds read
 `SYTE_CTL_TEST_TIMEOUT_MS` to shorten the `status` timeout for

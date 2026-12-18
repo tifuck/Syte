@@ -331,7 +331,7 @@ x86_64 CLI bundle, from that directory:
 
 ```sh
 set -eu
-name=syte-0.0.0-linux-x86_64-cli
+name=syte-0.1.0-linux-x86_64-cli
 printf '%s  %s.tar.gz\n' "${ARCHIVE_SHA:?}" "$name" | sha256sum --strict -c -
 dest=$(mktemp -d /tmp/portable.XXXXXXXX)
 tar -xzf "$name.tar.gz" -C "$dest"
@@ -509,8 +509,8 @@ not a forced overwrite.
 `release-manifest.txt` and its `.minisig` from GitHub Releases (or
 `updates.base_url`: an `https://` mirror or a `file:///` directory laid
 out like a release), verifies the signature with `updates.public_keys`
-before reading the manifest, refuses downgrades and other architectures or
-channels, and records the result in
+(empty: the built-in release key) before reading the manifest, refuses
+downgrades and other architectures or channels, and records the result in
 `/var/lib/syte-update/status.json` (`0644`; the desktop's Settings
 screen reads it). `apply` (root) then downloads the archive of the
 installed mode, checks its size and SHA-256 and the bundle's own
@@ -526,7 +526,8 @@ own: the agent unit `Wants=` it and the timer is `PartOf=` the agent, so it
 runs and stops with the agent, including on `remove.sh --all`, which also
 removes both units. `--auto` does nothing unless `[updates] enabled =
 true` and only checks unless also `auto_apply = true`; both default to
-`false`, and no release is accepted until a public key is configured.
+`false`. Without configured `public_keys`, only releases signed by the
+built-in release key are accepted (`docs/architecture/UPDATES.md`).
 
 ## GitHub Releases and offline signing
 
@@ -560,11 +561,12 @@ no signing key exists in CI or in the repository. Offline tests:
   selected archive's exact size and SHA-256 before unpacking it into a
   private `mktemp -d`, then runs the bundle's `install.sh` with the digest
   of the authenticated `release.manifest` (as root, see above).
-  `minisign` must be on `PATH`. Until a public key is embedded in the
-  script, `--pubkey` or `SYTE_PUBKEY` is required; the check is never
-  skipped. Only `--insecure-sha256 MANIFEST_SHA256` replaces it, for
-  private tests. `--base-url` takes `https://`, `http://`, `file:///` or
-  an absolute directory (mirrors, offline hosts).
+  `minisign` must be on `PATH`. The script embeds the release public key
+  (key id `5BA7CA55BA4FDB96`); `--pubkey` or `SYTE_PUBKEY` replaces it.
+  The check is never skipped. Only `--insecure-sha256 MANIFEST_SHA256`
+  replaces it, for private tests. `--base-url` takes `https://`,
+  `http://`, `file:///` or an absolute directory (mirrors, offline
+  hosts).
 
 `release-manifest.txt` v1: the header line, then each key exactly once as
 `key: value`, values limited to `[A-Za-z0-9._+-]`, no other lines.
@@ -587,8 +589,11 @@ desktop_size: <bytes>
 exec_sensor_sha256: <64 lowercase hex>
 ```
 
-Not verified yet: the workflow has not run on GitHub, and no real
-`minisign` key has signed a release.
+Not verified yet: the workflow has not run on GitHub. In a one-off check
+(2026-12-18, not a committed test), a fixture manifest signed by the real
+`minisign` 2.0.1 (an Ed25519 key, as `sign-release.sh` signs) was
+accepted by `get-syte.sh` and by `syte-ctl update check` with that key,
+and refused by both once tampered.
 
 ## Changing the configuration
 
