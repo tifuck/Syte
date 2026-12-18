@@ -13,10 +13,8 @@ and ask whether to bump it. A bump alone is not a release.
 From a clean, current `main` at the repository root, with Git, Cargo, Linux
 coreutils and an authenticated GitHub CLI (`gh`) with push, PR, merge and
 Actions read access to `tifuck/Syte`, use one of the commands below. Both
-Git identities must use GitHub noreply addresses. Use the authenticated
-account's noreply address for the author: the script also supplies that
-address explicitly for the GitHub merge. If rejected, check the account and
-identity instead of falling back to a personal address.
+Git identities must use GitHub noreply addresses: the script makes every
+commit locally, including the merge, and never lets GitHub create one.
 
 ```sh
 sh scripts/release.sh --dry-run      # local plan only
@@ -35,8 +33,10 @@ the prompt authorizes that exact version; for example,
 
 For a new version, the script prepares `Cargo.toml` and `Cargo.lock` in a
 separate worktree, checks the diff and hygiene, pushes `chore/release-vX.Y.Z`,
-opens a PR, waits for CI and merges the checked head. It verifies the merge,
-fast-forwards `main` and removes the version branch and worktree. With
+opens a PR and waits for CI. It merges the checked head into `main` locally,
+pushes the merge, confirms GitHub reports the PR merged and removes the
+version branch and worktree. If `main` moved or the push is rejected, it
+stops and keeps the branch. With
 `--bump-only` it stops here.
 
 For a draft, the script waits for CI on the exact `main` commit, pushes an
@@ -107,8 +107,8 @@ untracked, non-ignored files. Binary files are skipped. Pattern classes:
   address (`<id>+<login>@users.noreply.github.com`, or `noreply@github.com`
   for commits GitHub creates). Default mode checks the identity Git would
   commit with, `--range` every commit in the range. Findings name the
-  identity or commit, never the address. GitHub creates merge commits after
-  the pull request checks, so only the push to `main` sees them.
+  identity or commit, never the address. A PR's merge commit is made after
+  its checks, so only the push to `main` sees it.
 
 The old `docs/progress/` tree is retired (ADR-0024). The branch rule permits
 removing that tree in full or merging the copy on `main`, but not adding or

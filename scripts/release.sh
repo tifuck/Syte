@@ -30,7 +30,7 @@ clean_main() {
 	[ -z "$changes" ] || die 'main has uncommitted changes'
 }
 
-# Local commits and tags use Git's identity. GitHub creates the merge separately.
+# Commits, the merge and tags are all made locally with Git's identity.
 noreply_email() {
 	identity=$(git var "$1") || die 'cannot read the Git identity'
 	address=${identity##*<}
@@ -106,7 +106,7 @@ if [ -z "$requested" ]; then
 	case $answer in y|Y|yes|YES) ;; *) echo 'Cancelled.'; exit 0 ;; esac
 fi
 
-merge_email=$(noreply_email GIT_AUTHOR_IDENT)
+noreply_email GIT_AUTHOR_IDENT >/dev/null
 noreply_email GIT_COMMITTER_IDENT >/dev/null
 base=$(git rev-parse HEAD)
 [ "$(gh repo view --json nameWithOwner --jq .nameWithOwner)" = tifuck/Syte ] || die 'expected the tifuck/Syte repository'
@@ -145,18 +145,25 @@ if [ "$target" != "$current" ]; then
 	echo "$pr"
 	watch_run ci.yml pull_request "$branch" "$head"
 	gh pr checks "$pr" --watch --interval 30 --fail-fast
-	gh pr merge "$pr" --merge --match-head-commit "$head" --author-email "$merge_email"
-	release=$(gh pr view "$pr" --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
-	[ -n "$release" ] || die "merge not confirmed; check $pr"
+	# GitHub would sign its own merge commit with the account's email, so
+	# merge locally and push; GitHub then marks the PR merged.
 	git fetch origin
-	git merge-base --is-ancestor "$head" "$release" || die 'merge does not contain the reviewed commit'
-	git merge-base --is-ancestor "$release" origin/main || die 'merge is not on main'
-	case $(git show -s --format='%ae %ce' "$release") in
-		"$merge_email noreply@github.com"|"$merge_email "?*@users.noreply.github.com) ;;
-		*) die 'unexpected merge email on GitHub; check the public commit before continuing' ;;
-	esac
+	[ "$(git rev-parse origin/main)" = "$base" ] || die "main changed; check $pr before merging"
+	[ "$(git rev-parse "origin/$branch")" = "$head" ] || die 'remote branch changed; keeping it'
 	clean_main
-	git merge --ff-only origin/main
+	git merge --no-ff -m "Merge pull request #${pr##*/} from tifuck/$branch" "$head"
+	release=$(git rev-parse HEAD)
+	sh scripts/check-hygiene.sh --range "$base..$release" --no-branch-rule
+	if ! git push --no-follow-tags origin "$release:refs/heads/main"; then
+		git reset -q --keep "$base"
+		die "push to main rejected; check $pr before merging"
+	fi
+	tries=0
+	until [ "$(gh pr view "$pr" --json state --jq .state)" = MERGED ]; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 6 ] || die "merge pushed but $pr is not MERGED; check it"
+		sleep 5
+	done
 	[ "$(git rev-parse "refs/heads/$branch")" = "$head" ] || die 'local branch changed; keeping it'
 	remote=$(git ls-remote --heads origin "refs/heads/$branch")
 	if [ -n "$remote" ]; then

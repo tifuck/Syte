@@ -79,9 +79,10 @@ Each directory's README states its purpose and status; update it, and
    Use PRs for handoff, not per-task files or direct commits on `main`.
 3. Before pushing, review every outgoing commit, not just the final diff.
    Check tracked files, author and committer identities, screenshots and
-   attachments. Use a GitHub-provided noreply email for commits, including
-   GitHub-created merges. Check GitHub email privacy separately from
-   local Git settings. Stop if the identity or content would disclose
+   attachments. Use a GitHub-provided noreply email for every commit,
+   merges included. Never let GitHub create commits (`gh pr merge`, the
+   merge button, web edits): it signs them with the account's email, not
+   the local identity. Stop if the identity or content would disclose
    private information. Push only the intended ref, never all local refs.
    Run the checks below for what you changed and the whole-branch scan:
    `sh scripts/check-hygiene.sh --range origin/main...HEAD`.
@@ -110,28 +111,32 @@ Each directory's README states its purpose and status; update it, and
    checks. Push and repeat until green. If a conflict needs a product
    decision, or required approval blocks merging, report the blocker and
    keep the branch. Never bypass protections.
-5. Merge into `main` as soon as checks and approvals allow. Verify GitHub
-   reports `MERGED` before cleanup; a queued merge is not a completed merge.
-
-   ```sh
-   email=$(gh api user --jq '(.id|tostring) + "+" + .login + "@users.noreply.github.com"') || exit 1
-   gh pr merge <branch> --merge --match-head-commit "$(git rev-parse <branch>)" --author-email "$email"
-   gh pr view <number> --json state,mergeCommit
-   ```
-
-   Never retry a rejected address by dropping `--author-email`. GitHub
-   creates the merge commit independently of the local Git identity. Check
-   the raw merge author and committer for private emails before reporting
-   success; do not print private values.
-
-   After confirming the merge, update the main checkout. Remove the PR
-   worktree if it still exists, and its dedicated build directory. Delete
-   the remote branch if GitHub did not already delete it, then delete the
-   local branch and verify both are gone. The worktree must go before the
-   local branch.
+5. Merge the PR branch into `main` as soon as checks and approvals allow:
+   create the merge commit locally, with the noreply identity, in the main
+   checkout and push it. GitHub then reports the PR as `MERGED`. The branch
+   must already contain `origin/main`, so the merge is exactly what CI
+   tested; otherwise merge `origin/main` into the branch, push and wait
+   for CI again (step 4).
 
    ```sh
    cd "$MAIN" && git fetch origin && git merge --ff-only origin/main
+   git merge-base --is-ancestor origin/main origin/<branch>
+   git merge --no-ff -m "Merge pull request #<number> from tifuck/<branch>" origin/<branch>
+   sh scripts/check-hygiene.sh --range origin/main..HEAD --no-branch-rule
+   git push origin main                  # never --force
+   gh pr view <number> --json state      # MERGED
+   ```
+
+   If the push is rejected because `main` moved, undo the local merge with
+   `git reset --keep HEAD~1` and start step 5 again. Verify `MERGED`
+   before cleanup.
+
+   After confirming the merge, remove the PR worktree if it still exists,
+   and its dedicated build directory. Delete the remote branch, then the
+   local branch, and verify both are gone. The worktree must go before the
+   local branch.
+
+   ```sh
    git worktree remove "$WT"           # only if re-created after the PR opened
    git push origin --delete <branch>     # only if still present and unchanged
    git branch -d <branch>
