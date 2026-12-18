@@ -109,11 +109,14 @@ only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
-Status: P1.1.1 spike done on the oldest matrix kernel: the object builds,
+The production `exec-sensor` object covers exec, fork and exit. The release
+workflow builds it; PR CI currently checks only the host build.
+
+Historical spike: P1.1.1 done on the oldest matrix kernel: the object builds,
 carries the four CO-RE records, loads and delivers correct exec records on
 Rocky 9. Object identity for P1.1.2: SHA-256
 `e0d24baee9c15b46ae5f91a4c413fa13b125ca5d79fd1aec40b037a092c51bd9`, built
 from commit 7134e90 with the tools above. P1.1.2 loads that same file on
 the newest kernel; a rebuild would not test relocation (aya book). The
-CI `ebpf` job still builds only the host stub. See docs/progress/TRACKER.md.
+CI `ebpf` job still builds only the host stub.
 Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md, docs/decisions/0010-ebpf-core-c-shims.md

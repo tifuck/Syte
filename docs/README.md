@@ -5,15 +5,12 @@ Start with [../AGENTS.md](../AGENTS.md) for workflow rules and the repository ma
 ## Plan and progress
 
 - [PLAN.md](PLAN.md): vision, scope, features, platforms, budgets, roadmap.
-- [progress/TRACKER.md](progress/TRACKER.md): index of phases, sub-phases and tasks with status.
-- [progress/tasks/](progress/tasks/): one live file per started task (state, steps, log, handoff); [template](progress/tasks/_TEMPLATE.md).
-- [progress/OPEN-QUESTIONS.md](progress/OPEN-QUESTIONS.md): decisions the owner must make.
+- [status/README.md](status/README.md): implemented features and their limits.
+- [status/REMAINING.md](status/REMAINING.md): ordered implementation backlog.
 
-Progress files change only on `main` (AGENTS.md section 5). Read them in the
-main checkout, not in a worktree.
+## Architecture (design and implementation)
 
-## Architecture (how it works)
-
+- [architecture/UPDATES.md](architecture/UPDATES.md): signed whole-release updates.
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md): components, data flow, event model, IPC, storage.
 - [architecture/LINUX-SENSORS.md](architecture/LINUX-SENSORS.md): Linux telemetry sources and fallbacks.
 - [architecture/DETECTION.md](architecture/DETECTION.md): rules, FIM, scanning, detection catalog.
@@ -21,6 +18,7 @@ main checkout, not in a worktree.
 - [architecture/FIM-WATCHLISTS.md](architecture/FIM-WATCHLISTS.md): FIM watchlist format v1 (entries, classes, path patterns, writers, watch roots, overrides, limits).
 - [architecture/IOC-LISTS.md](architecture/IOC-LISTS.md): IOC list format v1 (SHA-256 and IP lists, header, licences, limits, matching).
 - [architecture/PACKS.md](architecture/PACKS.md): detection content pack format v1 (manifest, inventory, pack versions, replace or refuse, loading sequence).
+- [architecture/YARA.md](architecture/YARA.md): YARA-X scanning (rule compilation, content format 1, target selection, limits, verdicts, memory, alerts).
 - [architecture/ALLOWLISTS.md](architecture/ALLOWLISTS.md): allowlist entries (scopes, encoding, matching, expiry, limits, audit).
 - [architecture/INCIDENTS.md](architecture/INCIDENTS.md): incidents (grouping keys, lifecycle, severity, limits, storage).
 - [architecture/RESPONSE.md](architecture/RESPONSE.md): modes, actions, safety guards.

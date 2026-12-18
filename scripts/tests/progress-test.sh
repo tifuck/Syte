@@ -1,19 +1,19 @@
 #!/bin/sh
-# Tests for scripts/progress.sh.
+# Legacy progress workflow regression tests (ADR-0024).
 #
 # Usage: sh scripts/tests/progress-test.sh
 #
 # Builds throwaway repositories under mktemp -d with a minimal TRACKER.md and
-# the repository's task template and hygiene check, then runs the real
+# the legacy task template and hygiene check, then runs the original
 # progress.sh in them, from the main checkout and from linked worktrees.
 # Fake findings are generated at runtime from parts. Prints PASS or FAIL per
 # case; exits 1 on any failure.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-script=$here/../progress.sh
+script=$here/fixtures/progress.sh
 hygiene=$here/../check-hygiene.sh
-template=$here/../../docs/progress/tasks/_TEMPLATE.md
+template=$here/fixtures/progress-template.md
 # shellcheck disable=SC2015 # fail unless all three files exist
 [ -f "$script" ] && [ -f "$hygiene" ] && [ -f "$template" ] || {
 	echo "progress-test: scripts or task template not found from $here" >&2

@@ -37,7 +37,8 @@
 #client_buffer_bytes = 2097152
 
 [response]
-# Response mode: off, audit (detect and alert) or protect (also act).
+# Response mode: off, audit (detect and alert) or protect.
+# This build records protect but caps it at audit. It does not enforce.
 #mode = "audit"
 
 [rules]

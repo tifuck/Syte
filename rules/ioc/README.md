@@ -5,9 +5,9 @@ networks for the rule field `net.remote.ioc`. Domains are reserved for v1
 (P6.7.2). Use documentation IP ranges and example.com in examples and
 tests; tests generate their indicators.
 
-Status: format v1 specified and implemented (P3.3.1); no lists yet. The
+The agent loads format 1 lists from verified packs and local `rules.d`
+files (P3.3.1, P3.3.7); no lists ship by default. The
 initial content and its sources are P3.5.9; threat-intel feeds P7.4.3.
-See docs/progress/TRACKER.md.
 Design: docs/architecture/IOC-LISTS.md (format), docs/architecture/DETECTION.md
 (scanning, hashing, verdict cache)
 
@@ -29,4 +29,4 @@ In short:
 ## Sources
 
 None yet. Every third-party source is recorded here with its URL and
-licence before its list is added (ADR-0009, AGENTS.md section 8).
+licence before its list is added (ADR-0009, AGENTS.md, Never commit).

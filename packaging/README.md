@@ -1,11 +1,11 @@
 # packaging
 
-systemd unit, deb and rpm packaging, tarball layout, install script, default `agent.toml`.
+Systemd units, portable release bundles, installer, updater and default `agent.toml`.
 
 What exists:
 
 - `agent.toml`: the default configuration the packages install as
-  `/etc/<name>/agent.toml` (root-owned, mode `0600`). Every key is
+  `/etc/syte/agent.toml` (root-owned, mode `0600`). Every key is
   commented out and shows its default. A test in `crates/common`
   (`config.rs`) checks that the file, and the file with every key
   uncommented, parse to the defaults, and that it lists exactly the keys
@@ -29,8 +29,8 @@ What exists:
   `syte-ctl update apply --auto` of an installed portable bundle
   (below, "Release updates"; docs/architecture/UPDATES.md).
 
-Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
-(P10) are separate work. See docs/progress/TRACKER.md.
+The portable bundle supports CLI and desktop installs. Native deb and rpm
+packages are [planned](../docs/status/REMAINING.md) (P5.3.2).
 Design: docs/architecture/OVERVIEW.md, ADR-0011, ADR-0016, ADR-0017.
 
 ## The unit
@@ -602,7 +602,7 @@ desktop_size: <bytes>
 exec_sensor_sha256: <64 lowercase hex>
 ```
 
-Not verified yet: the workflow has not run on GitHub. In a one-off check
+The 0.1.x previews use this release flow. In a one-off check
 (2026-12-18, not a committed test), a fixture manifest signed by the real
 `minisign` 2.0.1 (an Ed25519 key, as `sign-release.sh` signs) was
 accepted by `get-syte.sh` and by `syte-ctl update check` with that key,

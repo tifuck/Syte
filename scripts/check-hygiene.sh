@@ -8,8 +8,8 @@
 # untracked, non-ignored files for secrets, API tokens, chat webhook URLs,
 # dev-machine and temp paths, and IPv4 addresses outside the documentation
 # ranges. Binary files are skipped. Then applies the branch rule: a branch
-# other than main must not change docs/progress/, except a merge of main whose
-# resulting docs/progress/ matches main's.
+# other than main cannot create or edit the retired docs/progress/ tree.
+# Removing the whole tree or merging main's copy is allowed.
 #
 # --progress: for progress commits, which commit with `--` paths instead of
 # the index. Scans only the added lines of `git diff HEAD -- docs/progress`
@@ -21,9 +21,8 @@
 # from B into A adds. A..B scans the difference from A to B; A may also be a
 # tree, so <empty-tree>..B scans every line of B, where <empty-tree> is the
 # output of `git hash-object -t tree /dev/null`. A single revision and empty
-# ends are refused. Branch rule: the range must not change docs/progress/
-# (the diff that is scanned), unless B's docs/progress/ matches A's, as after
-# a merge of A. --no-branch-rule skips it, for ranges on main.
+# ends are refused. The branch rule also applies to the range, using B's
+# tree instead of the index. --no-branch-rule skips it for ranges on main.
 #
 # Prints file:line and the pattern class of each finding, never the match.
 # Exit status: 0 clean, 1 findings, 2 usage or internal error.
@@ -216,10 +215,11 @@ if [ -s "$tmp/hits" ]; then
 	status=1
 fi
 
-# Branch rule. The resulting docs/progress/ is the index during a merge and
-# HEAD otherwise; when it matches main's and nothing else is staged there, the
-# branch changes nothing in it.
+# Keep legacy progress files out of the working tree. Status docs are
+# ordinary PR content, covered by the same scans as any other document.
 branch_rule() {
+	git ls-files -- docs/progress >"$tmp/legacy" || die "git ls-files failed"
+	[ -s "$tmp/legacy" ] || return 0
 	branch=$(git symbolic-ref --quiet --short HEAD) || branch=
 	[ "$branch" != main ] || return 0
 	if ! git rev-parse --quiet --verify refs/heads/main >/dev/null; then
@@ -240,9 +240,9 @@ branch_rule() {
 	[ ! -s "$tmp/progress" ]
 }
 
-# Branch rule for a range: the scanned diff must not touch docs/progress/,
-# unless head's docs/progress/ matches the left end's.
 range_rule() {
+	git ls-tree "$head" -- docs/progress >"$tmp/legacy" || die "git ls-tree failed"
+	[ -s "$tmp/legacy" ] || return 0
 	git diff --quiet "$side" "$head" -- docs/progress && return 0
 	git diff --name-only "$base" "$head" -- docs/progress >"$tmp/progress" ||
 		die "git diff of docs/progress failed"
