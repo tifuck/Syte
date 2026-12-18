@@ -167,27 +167,75 @@ jobs:
       - name: Scan every commit of every fetched ref
         run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose --log-opts=--all .'
 
-  # ADR-0010: the eBPF crate needs clang for its CO-RE C shims.
-  # Host build only. release.yml builds and checks the linked eBPF object.
+  # ADR-0010: the eBPF crate needs clang for its CO-RE C shims. Besides the
+  # host build, this job links the real exec-sensor object (P0.2.11) with
+  # the tools and versions of release.yml and fails unless
+  # scripts/ebpf-build.sh accepts its CO-RE records and
+  # scripts/ebpf-object-check.sh its programs, maps, license and BTF. The
+  # object is not uploaded; the vm job does not load it.
   ebpf:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      EBPF_TOOLCHAIN: nightly-2026-11-01
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the toolchain from rust-toolchain.toml
+      - name: Install the toolchains
         run: |
+          set -eu
           rustup toolchain install --no-self-update
+          rustup toolchain install "$EBPF_TOOLCHAIN" --no-self-update --profile minimal --component rust-src
           rustup show active-toolchain
           rustc --version
-      - name: Install clang
+          rustc "+$EBPF_TOOLCHAIN" -vV
+      # Ubuntu 24.04: clang and llvm-objdump 18, libbpf 1.3 headers, as in
+      # release.yml.
+      - name: Install the build tools
         run: |
+          set -eu
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
-          clang --version
-      - name: Build the eBPF crate (host placeholder)
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev zstd
+          clang --version | head -n 1
+          llvm-objdump --version | grep -i 'llvm version'
+          readelf --version | head -n 1
+      # The same pinned release assets as release.yml.
+      - name: Install bpftool 7.7.0
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/bpftool.tar.gz" \
+            https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
+          echo "09150596f09356b0ff632dd7f9856e0ea86bf96b269e9bc94278d9a9432a268c  $RUNNER_TEMP/bpftool.tar.gz" |
+            sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/bpftool.tar.gz" -C "$RUNNER_TEMP/bin" bpftool
+          # The archive stores it without the execute bit.
+          chmod 0755 "$RUNNER_TEMP/bin/bpftool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/bpftool" version
+      - name: Install bpf-linker 0.13.0
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $RUNNER_TEMP/bpf-linker.tar.zst" |
+            sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar --zstd -xf "$RUNNER_TEMP/bpf-linker.tar.zst" -C "$RUNNER_TEMP/bin" bpf-linker
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/bpf-linker" --version
+      - name: Build the eBPF crate (host)
         run: cargo build -p syte-sensor-linux-ebpf --locked
+      - name: eBPF check tests
+        run: |
+          sh scripts/tests/ebpf-build-test.sh
+          sh scripts/tests/ebpf-object-check-test.sh
+      - name: Build and check the exec-sensor object
+        run: |
+          set -eu
+          CARGO_TARGET_DIR=$RUNNER_TEMP/ebpf LIBBPF_INCLUDE=/usr/include sh scripts/ebpf-build.sh exec-sensor
+          cat "$RUNNER_TEMP/ebpf/ebpf-shim/tools.txt"
 
   # ADR-0019: the VM test runner (scripts/vm-test.sh). Its offline tests run
   # first. Then it boots the oldest and newest matrix entries (ADR-0011:
