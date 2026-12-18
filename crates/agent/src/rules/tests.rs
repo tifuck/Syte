@@ -1333,9 +1333,43 @@ fn an_empty_set_has_no_lists() {
     let rules = Rules::empty();
     assert!(rules.ioc().lists().is_empty());
     assert_eq!(rules.ioc_local_skipped(), 0);
+    assert_eq!(rules.content_counters(), None);
     assert!(!rules.has_skipped_local());
     assert_eq!((rules.ioc().sha256_len(), rules.ioc().ip_len()), (0, 0));
     assert!(rules.yara().is_none());
+}
+
+#[test]
+fn status_distinguishes_a_skipped_list_from_no_input() {
+    let dirs = Dirs::new("ioc-status");
+    dirs.good_pack(1);
+    assert_eq!(load_at_start(&dirs.config).content_counters(), None);
+    put(&dirs.local(), "bad.ioc.txt", b"invalid");
+    let skipped = load_at_start(&dirs.config).content_counters().unwrap();
+    assert!(
+        skipped
+            .items()
+            .iter()
+            .any(|c| c.name.as_str() == "ioc.local_skipped" && c.value == 1)
+    );
+    put(
+        &dirs.local(),
+        "bad.ioc.txt",
+        local_net("local-fixed", "192.0.2.0/24").as_bytes(),
+    );
+    let loaded = load_at_start(&dirs.config).content_counters().unwrap();
+    assert!(
+        loaded
+            .items()
+            .iter()
+            .any(|c| c.name.as_str() == "ioc.local_skipped" && c.value == 0)
+    );
+    assert!(
+        loaded
+            .items()
+            .iter()
+            .any(|c| c.name.as_str() == "ioc.ip" && c.value == 1)
+    );
 }
 
 #[test]
@@ -1377,7 +1411,13 @@ fn local_list_bytes_are_released_as_each_list_is_parsed() {
     let paths: Vec<&str> = set.lists().iter().map(|l| l.path()).collect();
     assert_eq!(paths, ["/x/rules.d/a.ioc.txt"]);
     assert_eq!(lists.entries_of("/x/rules.d/a.ioc.txt"), 1);
+    assert_eq!(lists.entries_of("/x/rules.d/b.ioc.txt"), 0);
     assert_eq!(lists.load.skipped_files().len(), 1);
+    let mut report = Report::default();
+    report.ioc_diagnostics(&lists, Config::default().rules());
+    assert_eq!(report.lines, lists.load.diagnostics().len());
+    report.ioc_lists(&lists);
+    assert_eq!(report.lines, lists.load.diagnostics().len() + 1);
 }
 
 #[test]
@@ -1414,6 +1454,32 @@ fn mixed_pack(dirs: &Dirs, version: u64, behavior: &str, list: &str, yara: &str)
             ("yara/example.yar", yara.as_bytes()),
         ],
     );
+}
+
+#[test]
+fn a_failed_yara_compilation_counts_even_the_omitted_findings() {
+    let dirs = Dirs::new("yara-many");
+    let n = yara::limits::FINDINGS_MAX + 5;
+    let bad: String = (0..n)
+        .map(|i| format!("rule r{i} {{ condition: missing_{i} }}\n"))
+        .collect();
+    mixed_pack(
+        &dirs,
+        1,
+        &pack_rule("LNX-EXEC-0001"),
+        &pack_hashes(&[1]),
+        &bad,
+    );
+    let tree = walk::walk(&dirs.pack(), PACK_BOUNDS, &pack_want);
+    let mut report = Report::default();
+    let config = dirs.config.rules();
+    let verified = verify(&tree, None, config, &mut report).unwrap();
+    assert!(
+        compile_yara(&verified, config, &mut report)
+            .unwrap_err()
+            .contains("Y006")
+    );
+    assert_eq!(report.lines, n);
 }
 
 #[test]

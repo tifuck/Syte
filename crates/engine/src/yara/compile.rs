@@ -116,11 +116,7 @@ fn position(bytes: &[u8], offset: usize) -> Position {
 
 /// At most `max` bytes of `text`, cut on a character boundary.
 fn cut(text: &str, max: usize) -> &str {
-    let mut end = text.len().min(max);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.get(..end).unwrap_or_default()
+    &text[..text.floor_char_boundary(max)]
 }
 
 /// The alert rule id of a rule, `yara:<namespace>:<rule>` (YARA.md 8),
@@ -374,6 +370,26 @@ mod tests {
         ] {
             assert_eq!(namespace(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn compiler_labels_end_at_the_last_complete_character() {
+        for (max, expected) in [(0, ""), (2, "a"), (3, "aé"), (9, "aéb")] {
+            assert_eq!(cut("aéb", max), expected);
+        }
+    }
+
+    #[test]
+    fn compiled_byte_count_matches_the_measured_rules() {
+        let rules = compile(&[RuleSource {
+            name: "small.yar",
+            bytes: b"rule small { condition: true }",
+        }])
+        .unwrap();
+        assert_eq!(
+            rules.compiled_bytes(),
+            rules.rules.serialize().unwrap().len()
+        );
     }
 
     #[test]
