@@ -77,6 +77,9 @@ Each directory's README states its purpose and status; update it, and
    `docs/status/` only: update `README.md` for working features and
    `REMAINING.md` for gaps in the same PR as the code (ADR-0024).
    Use PRs for handoff, not per-task files or direct commits on `main`.
+   The only pushes to `main` are PR merge commits (step 5, or
+   `scripts/release.sh` for version PRs); the main checkout is used only
+   for syncing and merging.
 3. Before pushing, review every outgoing commit, not just the final diff.
    Check tracked files, author and committer identities, screenshots and
    attachments. Use a GitHub-provided noreply email for every commit,
@@ -146,8 +149,8 @@ Each directory's README states its purpose and status; update it, and
    version, say “No version bump was made. Would you like one?” Include the
    current version and proposed next patch. Skip the question when the user
    already decided or the PR itself bumped the version. A yes to a bump
-   means a separate version-only PR with the same CI, merge and cleanup,
-   not permission to tag, sign or publish.
+   means `sh scripts/release.sh --bump-only X.Y.Z` (see Releases), not
+   permission to tag, sign or publish.
 
 Never force-push, rewrite pushed history, skip hooks (`--no-verify`) or
 change git config.
@@ -203,12 +206,25 @@ Desktop and helper builds: `-p syte-desktop`, `-p syte-alert-ack`
 
 ## Releases
 
-Follow the [optional release workflow](scripts/README.md#optional-release).
-Use `sh scripts/release.sh --dry-run` to preview. For a confirmed bump
-only, run `sh scripts/release.sh --bump-only X.Y.Z` from clean, current
-`main`. Only an explicit release request calls for a draft via
-`sh scripts/release.sh X.Y.Z`. Never choose a different version to work around
-an existing tag, failed build or conflicting version PR.
+Releasing is separate from merging and happens only on request, in this
+order ([details](scripts/README.md#optional-release)). Run every step from
+the clean, current main checkout; `sh scripts/release.sh --dry-run`
+previews any of them.
+
+1. **Bump** (the user said yes in workflow step 6):
+   `sh scripts/release.sh --bump-only X.Y.Z`. It opens the version PR,
+   waits for CI, merges it as in workflow step 5 and cleans up. No tag or release.
+2. **Draft** (only on an explicit release request):
+   `sh scripts/release.sh X.Y.Z`. It bumps first if needed, waits for CI
+   on `main`, pushes tag `vX.Y.Z` and waits for `release.yml` to build an
+   unsigned draft GitHub release. It stops there.
+3. **Sign and publish**: the maintainer only, on the signing machine, with
+   `packaging/sign-release.sh --publish vX.Y.Z`. Agents never sign or
+   publish. Hosts install it with `syte-ctl update apply` or opt-in
+   automatic updates.
+
+Never choose a different version to work around an existing tag, failed
+build or conflicting version PR.
 
 The version is `[workspace.package] version` in `Cargo.toml`; the tag must
 be `v<version>`. `release.yml` builds a draft release; the maintainer signs
