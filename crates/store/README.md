@@ -215,8 +215,14 @@ Design: docs/architecture/INCIDENTS.md (section 6).
   A change takes the next `ChangeSeq` from `alert_change_counter`; a
   call that changes nothing returns `None` and takes none.
   `Error::NotFound` for an alert that is not stored.
+- `recover_unlinked_alerts(at, max)`: gives up to `max` stored
+  non-health alerts without an incident one, oldest first, in one
+  transaction: a link to the incident the alert opened (same id) if it
+  is stored, else an incident of its own closed at `at` with reason
+  `recovered`. Returns how many were linked, split and left; the agent
+  calls it on start.
 - `close_open_incidents(at)`: closes every open incident with reason
-  `restart`; the agent calls it on start.
+  `restart`; the agent calls it on start, after the recovery.
 - `get_incident(id)`, `list_incident_changes(after, limit)` (oldest
   change first, at most `INCIDENT_PAGE_MAX`, 100): the incident with its
   alert keys in store order. The cursor is the alert cursor: a client

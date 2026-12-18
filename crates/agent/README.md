@@ -58,9 +58,12 @@ one start per 5 s, `procfs::observe` on at most 128 keys of the
 published process list with a 2 s deadline, rotating through larger
 lists. Shutdown or a missed deadline discards the sample (also when
 checked again at publication) and leaves the previous one, marked stale.
-The control thread waits at most 3 s for a sample in flight, then
-answers with the cached one marked stale or `unavailable`; no status
-counters are added. See the
+The control thread waits for a sample in flight at most until its
+deadline, 2 s after the request that started it, then answers with the
+cached one marked stale or `unavailable`. A sample past its deadline
+(a read blocked in the kernel, or a dead worker) is not waited for:
+later requests get that answer at once and start no second sample until
+it ends (P10.1.8); no status counters are added. See the
 [CLI contract](../ctl/README.md#process-observations).
 The `alerts` thread also builds the allowlist set from the store at
 start, leaves out and counts rows the engine refuses, removes expired
@@ -74,7 +77,12 @@ closes quiet incidents on a timer while one is open and, at start, those
 a previous run left open (P1.6.5, INCIDENTS.md section 6); `ctl status`
 shows them as `alerts.incidents_*`. A failed expiry, restart close or
 incident write is counted and logged; a failed expiry runs again after
-60 seconds. An expired entry never suppresses (the engine checks the alert's wall
+60 seconds. A failed incident write waits, bounded, and is retried in
+order with the next change or check; what is dropped or still waiting at
+a stop is counted (`alerts.incidents_record_lost`). At start, alerts
+that lost their incident are linked again to the one they opened or get
+one of their own, closed as `recovered` (P1.6.6,
+`alerts.incidents_restart_linked`, `_split`, `_unlinked`). An expired entry never suppresses (the engine checks the alert's wall
 time), and a stored alert stays stored whatever its incident write did.
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
@@ -251,7 +259,7 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   raises `agent:pack-refused` (critical), skipped local rules or IOC lists
   `agent:local-rules-skipped` (P1.6.2); a failed process
   sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
-- Status reports `rule_health` outside the 128 pipeline counters. It counts
+- Status reports `rule_health` outside the pipeline counters. It counts
   `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
   lookup, even on refused reloads. Drops and read failures have separate
   one-second alert gates; unresolved entries only count.

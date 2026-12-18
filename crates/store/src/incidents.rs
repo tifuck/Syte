@@ -13,6 +13,14 @@ pub const INCIDENT_PAGE_MAX: usize = 100;
 /// The close reason [`Store::close_open_incidents`] writes.
 pub const RESTART_REASON: &str = "restart";
 
+/// The close reason of an incident [`Store::recover_unlinked_alerts`]
+/// gives an alert that lost its incident.
+pub const RECOVERED_REASON: &str = "recovered";
+
+/// The rule id prefix of health alerts, which belong to no incident
+/// (INCIDENTS.md section 7).
+const HEALTH_RULE_PREFIX: &[u8] = b"agent:";
+
 /// An incident's state as the engine reports it (INCIDENTS.md section 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncidentRecord {
@@ -81,6 +89,57 @@ const OPEN_INCIDENTS: &str = "SELECT seq FROM incidents WHERE closed_ns IS NULL 
 
 const CLOSE_INCIDENT: &str = "UPDATE incidents SET closed_ns = ?2, close_reason = ?3, \
      changed_seq = ?4 WHERE seq = ?1";
+
+const UNLINKED_ALERTS: &str = "SELECT a.seq, a.boot_id, a.event_id, a.severity, a.pid, \
+     a.proc_start_ns, a.first_seen_ns, a.last_seen_ns FROM alerts AS a \
+     WHERE substr(a.rule_id, 1, length(?1)) <> ?1 AND NOT EXISTS \
+     (SELECT 1 FROM incident_alerts AS l WHERE l.alert_seq = a.seq) ORDER BY a.seq LIMIT ?2";
+
+const UNLINKED_COUNT: &str = "SELECT count(*) FROM alerts AS a \
+     WHERE substr(a.rule_id, 1, length(?1)) <> ?1 AND NOT EXISTS \
+     (SELECT 1 FROM incident_alerts AS l WHERE l.alert_seq = a.seq)";
+
+const INCIDENT_SEQ: &str = "SELECT seq FROM incidents WHERE boot_id = ?1 AND event_id = ?2";
+
+const TOUCH_INCIDENT: &str = "UPDATE incidents SET changed_seq = ?2 WHERE seq = ?1";
+
+/// An alert without an incident, in its stored column forms, which the
+/// incident columns share.
+struct UnlinkedAlert {
+    seq: i64,
+    boot: Vec<u8>,
+    event_id: i64,
+    severity: i64,
+    process: (Option<i64>, Option<i64>),
+    first_seen: i64,
+    last_seen: i64,
+}
+
+impl UnlinkedAlert {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            seq: row.get(0)?,
+            boot: row.get(1)?,
+            event_id: row.get(2)?,
+            severity: row.get(3)?,
+            process: (row.get(4)?, row.get(5)?),
+            first_seen: row.get(6)?,
+            last_seen: row.get(7)?,
+        })
+    }
+}
+
+/// What [`Store::recover_unlinked_alerts`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnlinkedRecovery {
+    /// Alerts linked again to the incident they opened.
+    pub linked: usize,
+    /// Alerts given an incident of their own, closed with
+    /// [`RECOVERED_REASON`].
+    pub split: usize,
+    /// Alerts still without an incident: those past the call's maximum.
+    pub left: usize,
+}
 
 /// The columns of an incident row before decoding.
 struct IncidentRow {
@@ -339,6 +398,81 @@ impl Store {
         }
         tx.commit()?;
         Ok(open.len())
+    }
+
+    /// Gives stored alerts that lost their incident one again, at most
+    /// `max`, oldest first, in one transaction (INCIDENTS.md section 6).
+    /// The agent calls it on start, before
+    /// [`close_open_incidents`](Store::close_open_incidents).
+    ///
+    /// Every stored alert but a health alert (rule id `agent:...`) belongs
+    /// to one incident. An alert without a link lost it to a failed or
+    /// interrupted incident write. If the incident it opened is stored
+    /// (same id as the alert), the alert is linked to it again. Otherwise
+    /// which incident it joined is unknown: like any other gap, it splits.
+    /// The alert gets an incident of its own with its severity, first and
+    /// last seen and process, no session, closed at `at` with reason
+    /// [`RECOVERED_REASON`]. Each change takes the next change position. A
+    /// second call finds nothing to do.
+    pub fn recover_unlinked_alerts(
+        &mut self,
+        at: WallTime,
+        max: usize,
+    ) -> Result<UnlinkedRecovery> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let limit = i64::try_from(max.saturating_add(1)).unwrap_or(i64::MAX);
+        let unlinked: Vec<UnlinkedAlert> = tx
+            .prepare_cached(UNLINKED_ALERTS)?
+            .query_map(params![HEALTH_RULE_PREFIX, limit], UnlinkedAlert::read)?
+            .collect::<rusqlite::Result<_>>()?;
+        let at = u64_to_sql(at.as_unix_nanos());
+        let mut done = UnlinkedRecovery::default();
+        for alert in unlinked.iter().take(max) {
+            let opened: Option<i64> = tx
+                .prepare_cached(INCIDENT_SEQ)?
+                .query_row(params![alert.boot, alert.event_id], |row| row.get(0))
+                .optional()?;
+            let changed = next_change(&tx)?;
+            let incident = match opened {
+                Some(seq) => {
+                    tx.prepare_cached(TOUCH_INCIDENT)?
+                        .execute(params![seq, changed])?;
+                    done.linked += 1;
+                    seq
+                }
+                None => {
+                    let (pid, start) = alert.process;
+                    tx.prepare_cached(INSERT_INCIDENT)?.execute(params![
+                        alert.boot,
+                        alert.event_id,
+                        alert.severity,
+                        alert.first_seen,
+                        alert.last_seen,
+                        pid,
+                        start,
+                        None::<i64>,
+                        None::<i64>,
+                        at,
+                        RECOVERED_REASON,
+                        changed,
+                    ])?;
+                    done.split += 1;
+                    tx.last_insert_rowid()
+                }
+            };
+            tx.prepare_cached(INSERT_INCIDENT_LINK)?
+                .execute(params![alert.seq, incident])?;
+        }
+        if unlinked.len() > max {
+            let left: i64 = tx
+                .prepare_cached(UNLINKED_COUNT)?
+                .query_row(params![HEALTH_RULE_PREFIX], |row| row.get(0))?;
+            done.left = usize::try_from(left).unwrap_or(usize::MAX);
+        }
+        tx.commit()?;
+        Ok(done)
     }
 
     /// One incident with its alerts, or `None` if none has this id.

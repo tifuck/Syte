@@ -134,7 +134,7 @@ health() {
 			"alerts.failed alerts.unstamped alerts.store_refused alerts.store_failed alerts.publish_failed " \
 			"alerts.update_refused alerts.update_failed alerts.read_refused alerts.forget_lost " \
 			"alerts.merged alerts.updated alerts.suppressed alerts.incidents_record_failed " \
-			"alerts.incidents_restart_failed", zero)
+			"alerts.incidents_record_lost alerts.incidents_restart_failed", zero)
 		for (i=1; i<=n; i++) check(zero[i], 0)
 		exit bad
 	}' status || fail 'pack, pipeline or storage counters'

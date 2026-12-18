@@ -15,7 +15,7 @@ use syte_common::{
 };
 use syte_store::{
     AlertChangeQuery, ChangeSeq, Error, INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord,
-    RESTART_REASON, Store, StoredIncident,
+    RECOVERED_REASON, RESTART_REASON, Store, StoredIncident, UnlinkedRecovery,
 };
 
 const BOOT: BootId = BootId::from_bytes([8; 16]);
@@ -326,6 +326,75 @@ fn a_restart_closes_the_open_incidents() {
     assert_eq!(get(&f, 2).incident.closed, closed(3_000, "idle"));
     assert_eq!(f.store.close_open_incidents(wall(8_000)).unwrap(), 0);
     assert_eq!(counter(&f.dir), before + 2);
+}
+
+#[test]
+fn alerts_that_lost_their_incident_get_one_back_and_health_alerts_none() {
+    let mut f = fixture();
+    // 1 opened incident 1 and 2 joined it; only 1's link is stored.
+    let mut opened = incident(1);
+    opened.severity = Severity::High;
+    f.store.record_incident(&opened, Some(key(1))).unwrap();
+    // 3 opened incident 3, whose link was lost.
+    f.store.record_incident(&incident(3), None).unwrap();
+    // 4's incident write never happened; 5 is linked.
+    f.store.record_incident(&incident(5), Some(key(5))).unwrap();
+    let mut health = alert(6);
+    if let EventPayload::AlertRaise(a) = &mut health.payload {
+        a.rule_id = NameText::from("agent:queue-loss");
+    }
+    f.store.store_alert(&health, &[]).unwrap();
+    let before = counter(&f.dir);
+
+    let done = f.store.recover_unlinked_alerts(wall(9_000), 2).unwrap();
+    assert_eq!(
+        done,
+        UnlinkedRecovery {
+            linked: 1,
+            split: 1,
+            left: 1,
+        },
+        "oldest first, at most 2: alert 2 split, alert 3 relinked, 4 left"
+    );
+    let done = f.store.recover_unlinked_alerts(wall(9_000), 2).unwrap();
+    assert_eq!(
+        done,
+        UnlinkedRecovery {
+            linked: 0,
+            split: 1,
+            left: 0,
+        }
+    );
+    assert_eq!(get(&f, 3).alerts, [key(3)]);
+    assert_eq!(get(&f, 3).incident, incident(3), "only the link changed");
+    assert_eq!(get(&f, 1).alerts, [key(1)], "2 does not join by guess");
+    assert_eq!(get(&f, 1).incident, opened);
+    for id in [2, 4] {
+        let own = get(&f, id);
+        let stored = f.store.get_alert(key(id)).unwrap().unwrap().alert;
+        assert_eq!(own.alerts, [key(id)]);
+        assert_eq!(
+            own.incident,
+            IncidentRecord {
+                id: key(id),
+                severity: Severity::Medium,
+                first_seen: stored.first_seen,
+                last_seen: stored.last_seen,
+                root: Some(ProcessKey::new(4242, id)),
+                session: None,
+                closed: closed(9_000, RECOVERED_REASON),
+            }
+        );
+    }
+    assert!(f.store.get_incident(key(6)).unwrap().is_none());
+    assert_eq!(counter(&f.dir), before + 3, "one position per alert");
+    assert_eq!(
+        f.store.recover_unlinked_alerts(wall(9_500), 10).unwrap(),
+        UnlinkedRecovery::default()
+    );
+    assert_eq!(counter(&f.dir), before + 3);
+    // The relinked incident was open: the restart close follows.
+    assert_eq!(f.store.close_open_incidents(wall(9_000)).unwrap(), 3);
 }
 
 #[test]

@@ -23,8 +23,10 @@ is partly implemented, only the working part is described here.
 - Check `syte-ctl status` for hook attachment, losses and store availability.
   A running service does not prove coverage. `events tail` streams events;
   the process view shows observed lineage. Socket, executable metadata and
-  resource samples are snapshots, not network or file event streams.
-  (P1.4.4, P5.1.3, P10.1.2, P10.1.5)
+  resource samples are snapshots, not network or file event streams. A
+  stalled sample is not waited for past its deadline: readers get the
+  last one marked stale, or `unavailable`. (P1.4.4, P5.1.3, P10.1.2,
+  P10.1.5, P10.1.8)
 
 ## Detect and investigate
 
@@ -45,11 +47,14 @@ is partly implemented, only the working part is described here.
   integrity monitoring (FIM) has packaged watchlists, not a baseline or event
   producer. (P3.3.1, P3.3.2, P3.3.7, P3.3.9, P2.1.3)
 - SQLite stores alerts and evidence. The agent deduplicates repeats, groups
-  incidents, applies expiring allowlists and records health alerts. The CLI
+  incidents, applies expiring allowlists and records health alerts. Failed
+  incident writes are retried; at start, alerts that lost their incident
+  get one back, and losses are counted. The CLI
   lists, shows and tails alerts, inspects incidents and exposes action history.
   Root can acknowledge alerts, edit allowlists, set or reset rule overrides
-  and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P3.2.1,
-  P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9, P10.1.6)
+  and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P1.6.6,
+  P3.2.1, P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9,
+  P10.1.6)
 
 ## Install and use the desktop
 
