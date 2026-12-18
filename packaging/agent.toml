@@ -20,6 +20,19 @@
 # Least severe log record written: error, warn, info, debug or trace.
 #log_level = "info"
 
+[store]
+# How long an acknowledged alert is kept after its acknowledgement, in
+# milliseconds (1 to 3650 days); unacknowledged alerts never age out.
+# Restart.
+#retention_ms = 7776000000
+# Audit records of removed alerts and of other actions, in milliseconds
+# (1 to 3650 days). Restart.
+#audit_retention_ms = 31536000000
+# Size cap of the store in bytes (16777216 to 68719476736). Above it the
+# least recently changed alerts are removed, acknowledged ones first, and
+# the health alert agent:store-capped is raised. Restart.
+#max_bytes = 268435456
+
 [pipeline]
 # Most events waiting between the sensors and the engine (1024 to 262144).
 # Restart.

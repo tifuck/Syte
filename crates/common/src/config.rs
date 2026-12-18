@@ -9,7 +9,7 @@
 //! # Format
 //!
 //! - TOML, one file ([`CONFIG_PATH`]), one table per component:
-//!   `[agent]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`,
+//!   `[agent]`, `[store]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`,
 //!   `[updates]` (read by `syte-ctl update`, not by the agent).
 //! - Every key has a default, so an empty file is valid; a missing key or
 //!   section takes its default. `packaging/agent.toml` lists every key with
@@ -637,6 +637,37 @@ ranged_int! {
     ClientBufferBytes(u32): 1 << 20, default 2 << 20, max 16 << 20;
 }
 
+ranged_int! {
+    /// How long the store keeps an acknowledged alert after its
+    /// acknowledgement, in milliseconds (P5.3.3). Unacknowledged alerts
+    /// never age out; only the size cap ([`StoreMaxBytes`]) removes them.
+    ///
+    /// Default 90 days. Minimum 1 day. Maximum 3650 days.
+    AlertRetentionMs(u64): 86_400_000, default 7_776_000_000, max 315_360_000_000;
+}
+
+ranged_int! {
+    /// How long the store keeps an action audit record, in milliseconds,
+    /// once its alert is gone or if it names none (P5.3.3). The records of
+    /// a stored alert stay with it.
+    ///
+    /// Default 365 days, so the audit outlives the alerts it names.
+    /// Minimum 1 day. Maximum 3650 days.
+    AuditRetentionMs(u64): 86_400_000, default 31_536_000_000, max 315_360_000_000;
+}
+
+ranged_int! {
+    /// The store's size cap: bytes of database pages in use (P5.3.3).
+    /// Above it the store removes the least recently changed alerts,
+    /// acknowledged ones first, whatever their age, counts them and raises
+    /// a health alert.
+    ///
+    /// Default 256 MiB: tens of thousands of alerts, and the integrity check
+    /// on open reads the whole file in about a second. Minimum 16 MiB.
+    /// Maximum 64 GiB.
+    StoreMaxBytes(u64): 16 << 20, default 256 << 20, max 64 << 30;
+}
+
 /// The agent configuration: one section per component. Built only by
 /// [`Default`] and by parsing, so every value is valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -644,6 +675,8 @@ ranged_int! {
 pub struct Config {
     #[serde(deserialize_with = "table")]
     agent: AgentConfig,
+    #[serde(deserialize_with = "table")]
+    store: StoreConfig,
     #[serde(deserialize_with = "table")]
     pipeline: PipelineConfig,
     #[serde(deserialize_with = "table")]
@@ -660,6 +693,11 @@ impl Config {
     /// The `[agent]` section.
     pub fn agent(&self) -> &AgentConfig {
         &self.agent
+    }
+
+    /// The `[store]` section.
+    pub fn store(&self) -> &StoreConfig {
+        &self.store
     }
 
     /// The `[pipeline]` section.
@@ -996,6 +1034,18 @@ impl Default for AgentConfig {
     }
 }
 
+/// `[store]`: what the local store keeps (P5.3.3; crates/store).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StoreConfig {
+    /// `retention_ms`: [`AlertRetentionMs`]. Default 90 days.
+    pub retention_ms: AlertRetentionMs,
+    /// `audit_retention_ms`: [`AuditRetentionMs`]. Default 365 days.
+    pub audit_retention_ms: AuditRetentionMs,
+    /// `max_bytes`: [`StoreMaxBytes`]. Default 256 MiB.
+    pub max_bytes: StoreMaxBytes,
+}
+
 /// `[pipeline]`: the event path from sensors to the engine (P1.4.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1291,6 +1341,21 @@ pub const RELOAD: &[KeyReload] = &[
         reason: "the log filter is one atomic value",
     },
     KeyReload {
+        key: "store.retention_ms",
+        reload: Reload::Restart,
+        reason: STORE_REASON,
+    },
+    KeyReload {
+        key: "store.audit_retention_ms",
+        reload: Reload::Restart,
+        reason: STORE_REASON,
+    },
+    KeyReload {
+        key: "store.max_bytes",
+        reload: Reload::Restart,
+        reason: STORE_REASON,
+    },
+    KeyReload {
         key: "pipeline.queue_capacity",
         reload: Reload::Restart,
         reason: "the queue is built once at start",
@@ -1362,6 +1427,8 @@ pub const RELOAD: &[KeyReload] = &[
     },
 ];
 
+const STORE_REASON: &str = "the alerts thread takes the store limits when it starts";
+
 const UPDATES_REASON: &str = "read by syte-ctl update on every run, never by the agent";
 
 /// What [`Change`] shows instead of the value of a secret key.
@@ -1392,8 +1459,9 @@ impl Config {
     }
 
     /// Every key and its value as text, in file order.
-    fn values(&self) -> [(&'static str, String); 16] {
+    fn values(&self) -> [(&'static str, String); 19] {
         let (agent, pipeline, control) = (&self.agent, &self.pipeline, &self.control);
+        let store = &self.store;
         let updates = &self.updates;
         let keys: Vec<&str> = updates
             .public_keys
@@ -1404,6 +1472,12 @@ impl Config {
         [
             ("agent.state_dir", agent.state_dir.to_string()),
             ("agent.log_level", agent.log_level.to_string()),
+            ("store.retention_ms", store.retention_ms.get().to_string()),
+            (
+                "store.audit_retention_ms",
+                store.audit_retention_ms.get().to_string(),
+            ),
+            ("store.max_bytes", store.max_bytes.get().to_string()),
             (
                 "pipeline.queue_capacity",
                 pipeline.queue_capacity.get().to_string(),
@@ -1553,6 +1627,7 @@ mod tests {
     fn schema() -> Vec<(&'static str, &'static [&'static str])> {
         let sections = [
             ("agent", fields::<AgentConfig>()),
+            ("store", fields::<StoreConfig>()),
             ("pipeline", fields::<PipelineConfig>()),
             ("control", fields::<ControlConfig>()),
             ("response", fields::<ResponseConfig>()),
@@ -1591,6 +1666,11 @@ mod tests {
 [agent]
 state_dir = "/srv/state"
 log_level = "debug"
+
+[store]
+retention_ms = 86_400_000
+audit_retention_ms = 172_800_000
+max_bytes = 33_554_432
 
 [pipeline]
 queue_capacity = 4_096
@@ -1632,6 +1712,10 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         let agent = config.agent();
         assert_eq!(agent.state_dir.as_str(), "/srv/state");
         assert_eq!(agent.log_level, LogLevel::Debug);
+        let store = config.store();
+        assert_eq!(store.retention_ms.get(), 86_400_000);
+        assert_eq!(store.audit_retention_ms.get(), 172_800_000);
+        assert_eq!(store.max_bytes.get(), 32 << 20);
         assert_eq!(config.pipeline().queue_capacity.get(), 4096);
         assert_eq!(config.pipeline().queue_bytes.get(), 8 << 20);
         let control = config.control();
@@ -2042,6 +2126,10 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         let agent = config.agent();
         assert_eq!(agent.state_dir.as_str(), "/var/lib/syte");
         assert_eq!(agent.log_level, LogLevel::Info);
+        let store = config.store();
+        assert_eq!(store.retention_ms.get(), 90 * 86_400_000);
+        assert_eq!(store.audit_retention_ms.get(), 365 * 86_400_000);
+        assert_eq!(store.max_bytes.get(), 256 * 1024 * 1024);
         assert_eq!(config.pipeline().queue_capacity.get(), 16384);
         assert_eq!(config.pipeline().queue_bytes.get(), 24 * 1024 * 1024);
         let control = config.control();
@@ -2195,7 +2283,10 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     #[test]
     fn integers_are_checked_at_their_bounds() {
         for (section, key, min, max) in [
-            ("pipeline", "queue_capacity", 1024_i64, 262_144_i64),
+            ("store", "retention_ms", 86_400_000_i64, 315_360_000_000_i64),
+            ("store", "audit_retention_ms", 86_400_000, 315_360_000_000),
+            ("store", "max_bytes", 16 << 20, 64 << 30),
+            ("pipeline", "queue_capacity", 1024, 262_144),
             ("pipeline", "queue_bytes", 4 << 20, 256 << 20),
             ("control", "client_buffer_bytes", 1 << 20, 16 << 20),
         ] {
@@ -2587,6 +2678,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(next.response().mode, Mode::Protect);
         assert_eq!(next.rules(), file.rules());
         assert_eq!(next.agent().state_dir, running.agent().state_dir);
+        assert_eq!(next.store(), running.store());
         assert_eq!(next.pipeline(), running.pipeline());
         assert_eq!(next.control().socket_path, running.control().socket_path);
         assert_eq!(next.control().admin_group, running.control().admin_group);

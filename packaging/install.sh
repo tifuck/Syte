@@ -748,7 +748,7 @@ restore_store() {
 # starting with "[" must be one of those headers, unindented, so no other
 # table can begin inside [updates]; a header inside a multi-line string is
 # refused too (stricter than TOML, never looser).
-default_config=28b5140cece6bdb3bcb4fc23f3a6309a7e00c3b3e13022a6e97f3519dd997de9
+default_config=276f9f85da44fbc10f2740bb5881cb45bd6d508bea467fccdf2dfa88d66bfb27
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
@@ -756,7 +756,7 @@ if ! absent "$root/$config"; then
 		rc=0
 		awk '
 			/^[[:blank:]]*(#[[:print:][:blank:]]*)?$/ { next }
-			/^\[(agent|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+			/^\[(agent|store|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				updates = ($0 ~ /^\[updates\]/); next
 			}
 			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ { next }

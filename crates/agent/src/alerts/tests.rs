@@ -69,6 +69,11 @@ fn rule_of(alert: &StoredAlert) -> Vec<u8> {
     alert.alert().unwrap().rule_id.as_bytes().to_vec()
 }
 
+/// Store limits that keep the tests' alerts, whose times are fixed.
+fn limits() -> Retention {
+    KEEP_ALL
+}
+
 /// The first page of every alert.
 fn list_all() -> ClientRequest {
     ClientRequest::List {
@@ -102,7 +107,7 @@ impl Fixture {
 
     fn start(tmp: TempDir) -> Self {
         let state = tmp.path().join("state");
-        let (service, path) = AlertService::start(&state).unwrap();
+        let (service, path) = AlertService::start(&state, limits()).unwrap();
         Self {
             tmp,
             state,
@@ -562,7 +567,7 @@ fn live_without_store_reports_only_packaged_matches_and_keeps_the_tap() {
     let tmp = TempDir::new("live-local-matches");
     let config = live_config(&tmp, "");
     // A regular file cannot serve as the store directory, even as root.
-    let started = AlertService::start(&tmp.path().join("passwd")).ok();
+    let started = AlertService::start(&tmp.path().join("passwd"), limits()).ok();
     assert!(started.is_none());
     let (service, path) = started.unzip();
     let status = status_counters(service.as_ref().map(AlertService::stats).as_ref());
@@ -851,6 +856,10 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         incidents_at: None,
         incident_check: INCIDENT_CHECK,
         clock: health_clock,
+        retention: limits(),
+        prune_at: None,
+        prune_failing: false,
+        capping: false,
     };
     (worker, forgotten)
 }
@@ -1427,11 +1436,11 @@ fn a_saturated_shutdown_stores_every_queued_write_and_ends() {
 fn a_state_directory_has_one_owner_until_its_thread_ends() {
     let fx = Fixture::new("one-owner");
     assert!(matches!(
-        AlertService::start(&fx.state),
+        AlertService::start(&fx.state, limits()),
         Err(StartError::Owned(_))
     ));
     let (_tmp, state) = fx.shutdown();
-    let (service, _path) = AlertService::start(&state).unwrap();
+    let (service, _path) = AlertService::start(&state, limits()).unwrap();
     assert!(service.shutdown(Instant::now() + WAIT));
 }
 
@@ -1499,7 +1508,7 @@ fn shutdown_stores_queued_writes_and_refuses_later_requests() {
 fn a_flag_raised_on_an_idle_queue_reaches_the_store_through_the_stage() {
     let tmp = TempDir::new("stage");
     let state = tmp.path().join("state");
-    let (service, path) = AlertService::start(&state).unwrap();
+    let (service, path) = AlertService::start(&state, limits()).unwrap();
     let queue = Arc::new(crate::queue::Queue::new(4, 1));
     let stage = crate::stage::ConsumerStage::start(
         &queue,
@@ -1756,7 +1765,7 @@ fn stored_allowlist_entries_apply_from_the_start_and_invalid_rows_are_left_out()
         // superuser): it never matches.
         allow(&mut store, "user", b"0", None);
     }
-    let (service, mut path) = AlertService::start(&state).unwrap();
+    let (service, mut path) = AlertService::start(&state, limits()).unwrap();
     let stats = service.stats();
     assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
     assert_eq!(counter(&stats, "alerts.allowlist_invalid"), 1);
@@ -1851,7 +1860,7 @@ fn the_alerts_thread_expires_an_entry_when_it_is_due() {
         };
         store.add_allowlist_entry(&entry, &operator(), now).unwrap();
     }
-    let (service, mut path) = AlertService::start(&state).unwrap();
+    let (service, mut path) = AlertService::start(&state, limits()).unwrap();
     let stats = service.stats();
     // Loaded at start, not removed by the expiry run at start: only the
     // thread's timer can remove it below.
@@ -2190,7 +2199,7 @@ fn a_quiet_incident_closes_on_expiry_and_an_open_one_closes_on_restart() {
     assert!(incident(&worker, open.key()).incident.closed.is_none());
     drop(worker);
 
-    let (service, _path) = AlertService::start(&state).unwrap();
+    let (service, _path) = AlertService::start(&state, limits()).unwrap();
     assert_eq!(
         counter(&service.stats(), "alerts.incidents_restart_closed"),
         1
@@ -2324,7 +2333,7 @@ fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
     };
     keeper.record_incident(&open, Some(key)).unwrap();
     allow(&mut keeper, "rule", b"LOCAL-WRITE", Some(wall(10)));
-    let Some(started) = read_only(&state, || AlertService::start(&state).unwrap()) else {
+    let Some(started) = read_only(&state, || AlertService::start(&state, limits()).unwrap()) else {
         return;
     };
     let (service, mut path) = started;
@@ -2350,7 +2359,7 @@ fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
     assert_eq!(keeper.list_allowlist_entries().unwrap().len(), 1);
     drop(keeper);
 
-    let (service, _path) = AlertService::start(&state).unwrap();
+    let (service, _path) = AlertService::start(&state, limits()).unwrap();
     let stats = service.stats();
     assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 1);
     assert_eq!(counter(&stats, "alerts.incidents_restart_failed"), 0);
@@ -2511,7 +2520,7 @@ fn a_restart_gives_alerts_whose_incident_writes_were_lost_an_incident() {
     writable.store_alert(&third, &[]).unwrap();
     drop(writable);
 
-    let (service, _path) = AlertService::start(&state).unwrap();
+    let (service, _path) = AlertService::start(&state, limits()).unwrap();
     let stats = service.stats();
     assert_eq!(counter(&stats, "alerts.incidents_restart_split"), 2);
     assert_eq!(counter(&stats, "alerts.incidents_restart_unlinked"), 0);
@@ -2536,7 +2545,7 @@ fn a_restart_gives_alerts_whose_incident_writes_were_lost_an_incident() {
     drop(store);
 
     // Recovered for good: the next start finds nothing to do.
-    let (service, _path) = AlertService::start(&state).unwrap();
+    let (service, _path) = AlertService::start(&state, limits()).unwrap();
     let stats = service.stats();
     assert_eq!(counter(&stats, "alerts.incidents_restart_split"), 0);
     assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 0);
@@ -2584,4 +2593,100 @@ fn due_timers_run_between_queued_requests() {
     assert_eq!(closed.incident.closed.unwrap().reason, "idle");
     let own = store.get_incident(second.key()).unwrap().unwrap();
     assert_eq!(own.alerts, [second.key()]);
+}
+
+/// The clock ten years into the tests' times: every incident of
+/// `write_alert` is idle, every acknowledgement old.
+fn ten_years_later() -> (MonoTime, WallTime) {
+    (mono(3600), wall(3650 * 86_400))
+}
+
+#[test]
+fn pruning_counts_what_it_removes_and_raises_the_cap_alert_once_connected() {
+    let tmp = TempDir::new("prune");
+    let (mut worker, _forgotten) = worker(&tmp);
+    worker.clock = ten_years_later;
+    worker.retention = retention(&syte_common::StoreConfig::default());
+    let mut stamper = stamper();
+    let (old, open) = (write_alert(&mut stamper, 1), write_alert(&mut stamper, 2));
+    store(&mut worker, &old);
+    store(&mut worker, &open);
+    worker.expire_incidents();
+    worker
+        .store
+        .acknowledge_alert(old.key(), &operator(), wall(5))
+        .unwrap();
+    let load = |worker: &Worker, name: &str| {
+        counter(
+            &AlertStats {
+                shared: Arc::clone(&worker.shared),
+            },
+            name,
+        )
+    };
+
+    // By age: the acknowledged alert and its audit record; the incident
+    // keeps its other alert.
+    let before = Instant::now();
+    worker.prune();
+    assert!(worker.store.get_alert(old.key()).unwrap().is_none());
+    assert_eq!(incident(&worker, old.key()).alerts, [open.key()]);
+    assert_eq!(load(&worker, "alerts.pruned"), 1);
+    assert_eq!(load(&worker, "alerts.pruned_audit"), 1);
+    assert_eq!(load(&worker, "alerts.pruned_capped"), 0);
+    assert!(load(&worker, "alerts.store_bytes") > 0);
+    let next = worker.prune_at.unwrap();
+    assert!(
+        next >= before + PRUNE_INTERVAL,
+        "nothing more: the next run waits"
+    );
+
+    // By the cap: the open alert goes with its incident; the health alert
+    // waits for its hook.
+    worker.retention.max_bytes = 0;
+    worker.prune();
+    assert!(worker.store.get_alert(open.key()).unwrap().is_none());
+    assert!(worker.store.get_incident(old.key()).unwrap().is_none());
+    assert_eq!(load(&worker, "alerts.pruned_capped"), 1);
+    assert_eq!(load(&worker, "alerts.pruned_incidents"), 1);
+    assert!(worker.capping);
+    let flags = Arc::new(HealthFlags::default());
+    let hook = Arc::clone(&flags);
+    worker.shared.cap_health.connect(Box::new(move |kind| {
+        hook.raise(kind);
+    }));
+    assert!(!flags.raise(AgentAlert::StoreCapped), "raised on connect");
+
+    // Nothing left to remove: the episode ends, no new raise.
+    let flags = Arc::new(HealthFlags::default());
+    let hook = Arc::clone(&flags);
+    worker.shared.cap_health.connect(Box::new(move |kind| {
+        hook.raise(kind);
+    }));
+    worker.prune();
+    assert!(!worker.capping);
+    assert!(flags.raise(AgentAlert::StoreCapped), "not raised again");
+    assert_eq!(load(&worker, "alerts.prune_failed"), 0);
+}
+
+#[test]
+fn the_alerts_thread_prunes_at_start_without_a_request() {
+    let tmp = TempDir::new("prune-start");
+    let state = tmp.path().join("state");
+    let mut store = Store::open(&state).unwrap();
+    let alert = write_alert(&mut stamper(), 1);
+    store.store_alert(&alert, &[]).unwrap();
+    // Acknowledged long before the default retention.
+    store
+        .acknowledge_alert(alert.key(), &operator(), wall(5))
+        .unwrap();
+    drop(store);
+    let (service, _path) =
+        AlertService::start(&state, retention(&syte_common::StoreConfig::default())).unwrap();
+    let stats = service.stats();
+    test_support::wait_until("the old alert is pruned", || {
+        counter(&stats, "alerts.pruned") == 1
+    });
+    assert!(counter(&stats, "alerts.store_bytes") > 0);
+    assert!(service.shutdown(Instant::now() + WAIT));
 }

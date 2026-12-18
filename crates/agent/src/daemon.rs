@@ -93,11 +93,13 @@ use std::sync::Arc;
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use syte_common::{CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth};
+use syte_common::{CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth, StoreConfig};
 use syte_engine::alert::AgentAlert;
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
-use crate::alerts::{AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity};
+use crate::alerts::{
+    AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity, retention,
+};
 use crate::control::observe::Observer;
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
@@ -223,8 +225,8 @@ fn control_socket(config: &Config, euid: u32) -> Result<ControlSocket, SocketErr
 
 /// Opens the store and starts the `alerts` thread; `None`, logged, when
 /// either fails (module docs, alerts).
-fn start_alerts(state_dir: &Path) -> Option<(AlertService, AlertPath)> {
-    match AlertService::start(state_dir) {
+fn start_alerts(state_dir: &Path, store: &StoreConfig) -> Option<(AlertService, AlertPath)> {
+    match AlertService::start(state_dir, retention(store)) {
         Ok(started) => Some(started),
         Err(e) => {
             log::error!(
@@ -516,7 +518,7 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
-    let (alerts, path) = start_alerts(state_dir).unzip();
+    let (alerts, path) = start_alerts(state_dir, config.store()).unzip();
     let alert_stats = alerts.as_ref().map(AlertService::stats);
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
@@ -580,6 +582,10 @@ fn run_pipeline(
     pipeline.add_counters(tree_counters);
     let stats = pipeline.stats();
     sensor_health.connect(pipeline.stats());
+    if let Some(alerts) = &alerts {
+        let stats = pipeline.stats();
+        alerts.connect_health(move |kind| stats.raise_health(kind));
+    }
     raise_rule_health(&stats, &reloader.state.rules());
     reloader
         .state
@@ -728,7 +734,13 @@ mod tests {
         let tmp = TempDir::new("daemon-lineage");
         for store in [false, true] {
             let (service, path) = store
-                .then(|| AlertService::start(&tmp.path().join("state")).unwrap())
+                .then(|| {
+                    AlertService::start(
+                        &tmp.path().join("state"),
+                        retention(&StoreConfig::default()),
+                    )
+                    .unwrap()
+                })
                 .unzip();
             let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
             let lineage = Lineage::new(None);
@@ -788,7 +800,7 @@ mod tests {
         let tmp = seed_fixture();
         // A regular file in place of the state directory fails even as root.
         let state = tmp.path().join(if store { "state" } else { "1/stat" });
-        let (service, path) = start_alerts(&state).unzip();
+        let (service, path) = start_alerts(&state, &StoreConfig::default()).unzip();
         assert_eq!(path.is_some(), store);
         let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
         let sub = hub.subscribe(RequestId::new(7), None);

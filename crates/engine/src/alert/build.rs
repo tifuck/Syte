@@ -180,11 +180,14 @@ pub enum AgentAlert {
     RuleHomesReadFailed,
     /// The evaluator ran out of work budget for an event it received.
     RuleEvaluationExhausted,
+    /// The store passed its size cap and removed alerts whatever their
+    /// age or state (P5.3.3): evidence of past activity is gone.
+    StoreCapped,
 }
 
 impl AgentAlert {
     /// Every health alert, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::QueueLoss,
         Self::PackRefused,
         Self::LocalRulesSkipped,
@@ -192,6 +195,7 @@ impl AgentAlert {
         Self::RuleHomesDropped,
         Self::RuleHomesReadFailed,
         Self::RuleEvaluationExhausted,
+        Self::StoreCapped,
     ];
 
     /// The rule id on the alert.
@@ -204,6 +208,7 @@ impl AgentAlert {
             Self::RuleHomesDropped => "agent:rule-homes-dropped",
             Self::RuleHomesReadFailed => "agent:rule-homes-read-failed",
             Self::RuleEvaluationExhausted => "agent:rule-evaluation-exhausted",
+            Self::StoreCapped => "agent:store-capped",
         }
     }
 
@@ -217,11 +222,13 @@ impl AgentAlert {
             Self::RuleHomesDropped => "Home directory input exceeded the rule expansion limits",
             Self::RuleHomesReadFailed => "The home directory list for rules could not be read",
             Self::RuleEvaluationExhausted => "Rule evaluation exhausted its work budget",
+            Self::StoreCapped => "The alert store reached its size cap: alerts were removed",
         }
     }
 
-    /// The severity: `medium` for lost events or exhausted evaluations,
-    /// a gap in visibility an attacker may have caused on purpose
+    /// The severity: `medium` for lost events, exhausted evaluations or
+    /// alerts removed at the store's cap, a gap in visibility or evidence
+    /// an attacker may have caused on purpose
     /// (THREAT-MODEL.md, floods);
     /// `critical` for a refused pack, which leaves the host without its
     /// packaged detection; `low` for skipped local rules or incomplete
@@ -229,7 +236,7 @@ impl AgentAlert {
     /// unseen.
     pub const fn severity(self) -> Severity {
         match self {
-            Self::QueueLoss | Self::RuleEvaluationExhausted => Severity::Medium,
+            Self::QueueLoss | Self::RuleEvaluationExhausted | Self::StoreCapped => Severity::Medium,
             Self::PackRefused => Severity::Critical,
             Self::LocalRulesSkipped | Self::RuleHomesDropped | Self::RuleHomesReadFailed => {
                 Severity::Low
@@ -247,7 +254,8 @@ impl AgentAlert {
             | Self::SensorFailed
             | Self::RuleHomesDropped
             | Self::RuleHomesReadFailed
-            | Self::RuleEvaluationExhausted => Confidence::High,
+            | Self::RuleEvaluationExhausted
+            | Self::StoreCapped => Confidence::High,
         }
     }
 
@@ -261,7 +269,8 @@ impl AgentAlert {
             | Self::SensorFailed
             | Self::RuleHomesDropped
             | Self::RuleHomesReadFailed
-            | Self::RuleEvaluationExhausted => Category::Anomaly,
+            | Self::RuleEvaluationExhausted
+            | Self::StoreCapped => Category::Anomaly,
         }
     }
 }

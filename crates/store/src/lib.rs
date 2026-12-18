@@ -27,6 +27,7 @@ mod error;
 mod incidents;
 mod migrate;
 mod open;
+mod retention;
 mod sql;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
@@ -52,6 +53,7 @@ pub use incidents::{
     INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RECOVERED_REASON, RESTART_REASON,
     StoredIncident, UnlinkedRecovery,
 };
+pub use retention::{PRUNE_BATCH_MAX, Pruned, Retention};
 
 /// The local store: one connection to the database in the state directory.
 #[derive(Debug)]
@@ -77,8 +79,8 @@ impl Store {
     fn open_with(dir: &Path, migrations: &[&str]) -> Result<Self> {
         let db = open::prepare(dir)?;
         let mut conn = open::connect(&db)?;
-        migrate::version(&conn, migrations.len())?;
-        open::configure(&conn)?;
+        let version = migrate::version(&conn, migrations.len())?;
+        open::configure(&conn, version == 0)?;
         migrate::migrate(&mut conn, migrations)?;
         Ok(Self { conn })
     }

@@ -103,7 +103,7 @@ impl Fixture {
             more(&mut store, &keys);
             keys
         };
-        let (service, _path) = AlertService::start(&state).unwrap();
+        let (service, _path) = AlertService::start(&state, crate::alerts::KEEP_ALL).unwrap();
         let mut fx = Self::new();
         fx.alerts = Some(service.client(Some(Arc::clone(&fx.hub))));
         fx._service = Some(service);
@@ -631,7 +631,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 131);
+    assert_eq!(counters.len(), 138);
     assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters

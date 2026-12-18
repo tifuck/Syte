@@ -163,6 +163,12 @@ pub(crate) fn connect(db: &Path) -> Result<Connection> {
 /// only after the version check, so a database this build refuses is never
 /// modified.
 ///
+/// - `auto_vacuum=INCREMENTAL`, only on a `fresh` (empty) database: SQLite
+///   fixes it when the first table is made. Retention (P5.3.3) then gives
+///   free pages back to the file system a bounded number at a time. A
+///   database made before keeps `NONE`: its free pages are reused, the file
+///   does not shrink. Converting it takes a `VACUUM`, which rewrites the
+///   whole file and is not run here.
 /// - `journal_mode=WAL`: readers do not block the writer.
 /// - `synchronous=FULL`: in WAL mode each commit syncs the WAL, so a stored
 ///   alert survives a power loss or kernel crash right after the call
@@ -177,7 +183,14 @@ pub(crate) fn connect(db: &Path) -> Result<Connection> {
 ///   guarantee erasure.
 /// - `cell_size_check=ON`: more checks on page content while reading, so
 ///   damage is found as an error earlier.
-pub(crate) fn configure(conn: &Connection) -> Result<()> {
+pub(crate) fn configure(conn: &Connection, fresh: bool) -> Result<()> {
+    if fresh {
+        conn.pragma_update(None, "auto_vacuum", "incremental")?;
+        let mode: i64 = conn.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        if mode != 2 {
+            return Err(Error::Pragma("auto_vacuum"));
+        }
+    }
     let mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {

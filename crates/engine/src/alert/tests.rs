@@ -1597,6 +1597,7 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
         AgentAlert::RuleHomesDropped => 4,
         AgentAlert::RuleHomesReadFailed => 5,
         AgentAlert::RuleEvaluationExhausted => 6,
+        AgentAlert::StoreCapped => 7,
     };
     for (i, a) in AgentAlert::ALL.into_iter().enumerate() {
         assert_eq!(index(a), i, "{a:?}");
@@ -1633,6 +1634,8 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
         AgentAlert::RuleEvaluationExhausted.severity(),
         Severity::Medium
     );
+    assert_eq!(AgentAlert::StoreCapped.rule_id(), "agent:store-capped");
+    assert_eq!(AgentAlert::StoreCapped.severity(), Severity::Medium);
 }
 
 #[test]

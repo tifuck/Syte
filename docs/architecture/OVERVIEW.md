@@ -774,7 +774,7 @@ activity causes no disk writes; an alert stores the events it cites, and
 the process chain from the session leader down inside its evidence.
 
 - `alerts`, `events`, `alert_events`: alerts with their event context,
-  kept until acknowledged plus retention period. A dedupe update sets an
+  kept until acknowledged plus retention period (below). A dedupe update sets an
   alert's count and last seen in its stored event and its columns in one
   transaction. Every alert write (insert, update, acknowledgement) takes
   the next change position from one counter (`alert_change_counter`,
@@ -795,6 +795,30 @@ the process chain from the session leader down inside its evidence.
 - `allowlists`: entries with scope, expiry and who added them
   ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - `action_audit`: every response action and operator change (P4.1.3).
+
+**Retention (P5.3.3).** The `alerts` thread prunes the store to the
+`[store]` limits: right after start, then every minute, one bounded
+transaction per run (at most 256 alerts by age and 256 by the cap) and
+the next run right after the next request while work is left.
+
+- An acknowledged alert goes `store.retention_ms` after its
+  acknowledgement, unless an open incident holds it. Unacknowledged
+  alerts never age out.
+- Above `store.max_bytes` of pages in use, the least recently changed
+  alerts go, acknowledged first, whatever their age or incident; each is
+  counted (`alerts.pruned_capped`) and raises the health alert
+  `agent:store-capped` (medium).
+- An alert goes with its links, the cited events no other alert cites,
+  and its incident if that is closed and has no alert left; no incident
+  lists a removed alert. Audit records go `store.audit_retention_ms`
+  after they were written, once their alert is gone.
+- New databases use incremental auto-vacuum: each run gives back at
+  most 4 MiB of free pages. A database made before keeps reusing its free
+  pages; its file does not shrink.
+- Open reads the whole file (`quick_check`), so the cap also bounds start
+  time: about half a second for 128 MiB in a debug build; pages and prune
+  batches take milliseconds whatever the size (tested with 100k and 1M
+  alerts, `crates/store/tests/retention.rs`).
 
 Commits are durable on power loss (`synchronous=FULL`), deleted rows are
 zeroed (`secure_delete`), and the file is integrity-checked on open. The
@@ -861,7 +885,9 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   `suppressed`) and the write and read outcomes (`alerts.stored`,
   `store_failed`, `store_refused`, `updated`, `update_stale`,
   `update_failed`, `update_refused`, `unstamped`, `forget_lost`,
-  `reads`, `read_refused`, `failed`).
+  `reads`, `read_refused`, `failed`), and retention (`alerts.pruned`,
+  `pruned_capped`, `pruned_incidents`, `pruned_events`, `pruned_audit`,
+  `prune_failed`, `store_bytes`).
   The optional `rule_health` object sits beside `pipeline`, leaving its
   counters unchanged. It contains four counts since startup as decimal
   strings: `homes_dropped`, `homes_unresolved`, `home_read_failures` and
@@ -930,6 +956,9 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 |---|---|---|---|---|
 | `agent.state_dir` | `/var/lib/syte` | path | store (P1.4.2, P1.6.2) | restart: the store and host id stay open in it |
 | `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) | applied |
+| `store.retention_ms` | `7776000000` (90 days) | 1 to 3650 days | store retention (P5.3.3) | restart: the alerts thread takes the limits at start |
+| `store.audit_retention_ms` | `31536000000` (365 days) | 1 to 3650 days | store retention (P5.3.3) | restart |
+| `store.max_bytes` | `268435456` (256 MiB) | 16 MiB to 64 GiB | store size cap (P5.3.3) | restart |
 | `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) | restart: the queue is built once |
 | `pipeline.queue_bytes` | `25165824` (24 MiB) | 4 MiB to 256 MiB | pipeline (P1.4.8) | restart: the queue is built once |
 | `control.socket_path` | `/run/syte/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) | restart: bound once |

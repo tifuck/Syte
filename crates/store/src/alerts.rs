@@ -849,14 +849,14 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rusqlite::ToSql;
 
     use super::*;
     use crate::support::TempDir;
 
     /// The detail of each `EXPLAIN QUERY PLAN` row of `sql` with `values`.
-    fn plan(store: &Store, sql: &str, values: &[&dyn ToSql]) -> Vec<String> {
+    pub(crate) fn plan(store: &Store, sql: &str, values: &[&dyn ToSql]) -> Vec<String> {
         // Test-only: `sql` is one of this module's statement literals.
         let mut stmt = store
             .conn
