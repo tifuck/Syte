@@ -26,6 +26,11 @@ release (ADR-0012 applied to the program bundles). Code:
 
 ## Release assets
 
+The [maintainer script](../../scripts/README.md#optional-release) separates
+version PRs from release tags. It waits for CI and tags the checked commit
+on main, not a moving branch. Tag builds create drafts only. Preparation
+does not handle signing material or change the updater trust boundary.
+
 Every release carries, next to the two bundle archives:
 
 - `release-manifest.txt` (written by `.github/workflows/release.yml`, the
