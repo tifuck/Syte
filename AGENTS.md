@@ -108,9 +108,9 @@ Each directory's README states its purpose and status; update it, and
    ```
 
    After confirming the merge, update the main checkout. Remove the PR
-   worktree if it still exists, and its dedicated build directory. Delete the remote
-   branch if GitHub did not already delete it, then delete the local branch
-   and verify both are gone. The worktree must go before the local branch.
+   worktree if it still exists, and its dedicated build directory. Delete
+   the remote branch if GitHub did not already delete it, then delete the
+   local branch and verify both are gone. The worktree must go before the local branch.
 
    ```sh
    cd "$MAIN" && git fetch origin && git merge --ff-only origin/main
