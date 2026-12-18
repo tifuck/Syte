@@ -1,8 +1,8 @@
 //! Test-only minisign signer: runtime-generated Ed25519 keys through the
 //! `openssl` command (3.0 or later), so no key is ever committed. Writes
 //! minisign public keys and pre-hashed (`ED`) or legacy (`Ed`) signature
-//! files. Shared by the tests of `antimalware-common` and
-//! `antimalware-ctl` (`#[path]`).
+//! files. Shared by the tests of `syte-common` and
+//! `syte-ctl` (`#[path]`).
 #![cfg(test)]
 
 use std::fs;

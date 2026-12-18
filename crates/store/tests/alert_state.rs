@@ -7,16 +7,16 @@ mod support;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{
+use rusqlite::{Connection, params};
+use support::TempDir;
+use syte_common::{
     Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence, HostId,
     List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User, UserId, WallTime,
 };
-use antimalware_store::{
+use syte_store::{
     ALERT_AUDIT_MAX, ALERT_PAGE_MAX, AlertChangeQuery, AlertHistory, ChangeSeq, ConditionalAck,
     Error, Store,
 };
-use rusqlite::{Connection, params};
-use support::TempDir;
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 const OTHER_BOOT: BootId = BootId::from_bytes([8; 16]);

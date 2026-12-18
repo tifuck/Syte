@@ -17,8 +17,8 @@ mod entry;
 
 use std::fmt;
 
-use antimalware_common::limits::PATH_MAX_BYTES;
-use antimalware_common::{Alert, Severity, WallTime};
+use syte_common::limits::PATH_MAX_BYTES;
+use syte_common::{Alert, Severity, WallTime};
 
 pub use entry::{Entry, EntryError, EntryId, RULE_ID_MAX_BYTES, Scope, Value};
 

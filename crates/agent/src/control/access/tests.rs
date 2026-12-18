@@ -27,11 +27,11 @@ short:x:1005
 
 const GROUP: &str = "\
 root:x:0:
-antimalware:x:977:alice,eve
+syte:x:977:alice,eve
 wheel:x:10:carol
-# antimalware:x:977:carol
-+antimalware:x:977:dave
-antimalware2:x:977:mallory
+# syte:x:977:carol
++syte:x:977:dave
+syte2:x:977:mallory
 carol:x:1003:
 ";
 
@@ -87,7 +87,7 @@ fn roles_follow_access() {
 #[test]
 fn group_names_resolve_to_the_first_entry() {
     let group = GROUP.as_bytes();
-    assert_eq!(group_gid(group, "antimalware"), Some(ADMIN));
+    assert_eq!(group_gid(group, "syte"), Some(ADMIN));
     assert_eq!(group_gid(group, "wheel"), Some(10));
     assert_eq!(group_gid(group, "missing"), None);
     assert_eq!(group_gid(group, "antimalwar"), None);
@@ -161,7 +161,7 @@ fn hostile_database_content_is_skipped() {
     assert!(!is_member(b"", b"", 0, 0));
     let binary: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
     assert!(!is_member(&binary, &binary, 1000, ADMIN));
-    assert_eq!(group_gid(&binary, "antimalware"), None);
+    assert_eq!(group_gid(&binary, "syte"), None);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use antimalware_common::{Argv, BootId, EventId, FileEvent, Fork, HostId, NameText, Rename};
+use syte_common::{Argv, BootId, EventId, FileEvent, Fork, HostId, NameText, Rename};
 
 use super::*;
 

@@ -1,4 +1,4 @@
-//! Runs the real `antimalware-session` as the two login launchers would:
+//! Runs the real `syte-session` as the two login launchers would:
 //! the duplicate exits, an unsafe runtime directory is refused, and on a
 //! private `dbus-daemon` (never the user's bus) the helper shows its
 //! indicator honestly and is gone with its bus name after SIGTERM, which
@@ -14,10 +14,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::SOCKET_PATH;
 use rustix::process::{Pid, Signal, kill_process};
+use syte_common::SOCKET_PATH;
 
-const SESSION: &str = env!("CARGO_BIN_EXE_antimalware-session");
+const SESSION: &str = env!("CARGO_BIN_EXE_syte-session");
 const WAIT: Duration = Duration::from_secs(10);
 
 /// A private 0700 directory standing in for `XDG_RUNTIME_DIR`.
@@ -25,10 +25,8 @@ struct Runtime(PathBuf);
 
 impl Runtime {
     fn new(label: &str, mode: u32) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "antimalware-session-it-{}-{label}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("syte-session-it-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::DirBuilder::new().mode(mode).create(&path).unwrap();
         Self(path)
@@ -89,7 +87,7 @@ fn stderr_of(child: &mut Child) -> String {
 
 /// Holds the lock as the first launcher would.
 fn hold(runtime: &Runtime) -> File {
-    let dir = runtime.0.join("antimalware-session");
+    let dir = runtime.0.join("syte-session");
     fs::create_dir_all(&dir).unwrap();
     let lock = File::open(dir).unwrap();
     lock.try_lock().unwrap();

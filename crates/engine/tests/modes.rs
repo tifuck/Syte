@@ -5,8 +5,8 @@
 
 mod common;
 
-use antimalware_common::Mode;
-use antimalware_engine::rules::{
+use syte_common::Mode;
+use syte_engine::rules::{
     Code, PackStatus, RuleFile, Source, Status, effective_mode, load_rule_set,
 };
 

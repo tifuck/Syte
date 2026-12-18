@@ -1,10 +1,10 @@
 //! Only the two public record projections may reach the renderer.
 
-use antimalware_common::{
-    ActionKind, BootId, EventKey, Ident, List, MessageText, NameText, Text, User, WallTime,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use syte_common::{
+    ActionKind, BootId, EventKey, Ident, List, MessageText, NameText, Text, User, WallTime,
+};
 
 use super::{PROTOCOL, Result};
 

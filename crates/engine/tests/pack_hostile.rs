@@ -5,11 +5,11 @@
 
 mod pack_common;
 
-use antimalware_engine::pack::limits::{
+use pack_common::{Pack, agent, findings, inventory_line};
+use syte_engine::pack::limits::{
     CONTENT_FILE_MAX_BYTES, FILES_MAX, FINDINGS_MAX, MANIFEST_MAX_BYTES, PACK_MAX_BYTES,
 };
-use antimalware_engine::pack::{Code, PackEntry, verify_pack};
-use pack_common::{Pack, agent, findings, inventory_line};
+use syte_engine::pack::{Code, PackEntry, verify_pack};
 
 #[test]
 fn a_manifest_at_its_size_limit_is_read() {

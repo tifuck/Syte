@@ -3,8 +3,8 @@
 
 mod pack_common;
 
-use antimalware_engine::pack::{AgentVersion, Code, PackEntry, verify_pack};
 use pack_common::{Pack, agent, findings, insert_line, inventory_line, replace_line};
+use syte_engine::pack::{AgentVersion, Code, PackEntry, verify_pack};
 
 // The default pack's manifest: line 1 magic, 2 `pack`, 3 `version`,
 // 4 `min_agent`, 5 `created`, 6 `format_ioc`, 7 `format_fim`, 8 blank,

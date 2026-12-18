@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
-use antimalware_common::EventKind;
-use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 use regex::bytes::{RegexSet, RegexSetBuilder};
+use syte_common::EventKind;
+use syte_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 
 use super::{CompilationPlan, CompileError};
 use crate::rules::limits::{MATCHER_BYTES_MAX, MATCHER_REGEX_BYTES_MAX};
@@ -611,8 +611,8 @@ fn glob_regex(home: &[u8], glob: &Glob, nocase: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use antimalware_common::limits::PATH_MAX_BYTES;
-    use antimalware_common::{Argv, Mode};
+    use syte_common::limits::PATH_MAX_BYTES;
+    use syte_common::{Argv, Mode};
 
     use super::*;
     use crate::rules::compile::tests::{load, paths, rule};

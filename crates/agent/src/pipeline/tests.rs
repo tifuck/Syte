@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
 
-use antimalware_common::{BootId, Event, HostId, Priority};
+use syte_common::{BootId, Event, HostId, Priority};
 
 use super::*;
 use crate::stage::CountingConsumer;

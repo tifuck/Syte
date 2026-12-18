@@ -7,10 +7,10 @@ mod ioc_common;
 
 use std::time::{Duration, Instant};
 
-use antimalware_engine::ioc::limits::{FILE_MAX_BYTES, FINDINGS_PER_FILE_MAX};
-use antimalware_engine::ioc::{Code, IocSetBuilder, parse_list};
-use antimalware_engine::rules::Source;
 use ioc_common::head;
+use syte_engine::ioc::limits::{FILE_MAX_BYTES, FINDINGS_PER_FILE_MAX};
+use syte_engine::ioc::{Code, IocSetBuilder, parse_list};
+use syte_engine::rules::Source;
 
 /// Generous: a debug build on a slow CI machine.
 const BOUND: Duration = Duration::from_secs(20);

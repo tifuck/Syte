@@ -7,18 +7,18 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use antimalware_common::{
+use common::{pack_path, read_doc, yaml_blocks};
+use syte_common::{
     ActionKind, Argv, BootId, Category, Confidence, Event, EventId, EventKind, EventPayload, Exec,
     HostId, Mode, MonoTime, ProcessKey, ProcessRef, ProcessSnapshot, Severity, Stdio, StdioKind,
     WallTime,
 };
-use antimalware_engine::alert::{AlertOutcome, Alerter, Matched, build_rule_alert};
-use antimalware_engine::process_tree::ProcessTree;
-use antimalware_engine::rules::{
+use syte_engine::alert::{AlertOutcome, Alerter, Matched, build_rule_alert};
+use syte_engine::process_tree::ProcessTree;
+use syte_engine::rules::{
     CompiledRules, Document, Entry, EvaluationScratch, Field, Form, Op, RuleClass, RuleFile,
     Source, Target, load_rule_set, parse_file,
 };
-use common::{pack_path, read_doc, yaml_blocks};
 
 /// Parses an example as the source its id implies and returns its
 /// document.

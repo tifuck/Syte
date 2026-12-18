@@ -7,10 +7,7 @@ use super::*;
 fn temp_dir() -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "antimalware-common-update-{}-{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("syte-common-update-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -25,13 +22,10 @@ fn fields() -> Vec<(&'static str, String)> {
         ("channel", "stable"),
         ("arch", "x86_64"),
         ("min_agent", "0.1.0"),
-        ("cli_archive", "antimalware-0.2.0-linux-x86_64-cli.tar.gz"),
+        ("cli_archive", "syte-0.2.0-linux-x86_64-cli.tar.gz"),
         ("cli_sha256", DIGEST_A),
         ("cli_size", "1048576"),
-        (
-            "desktop_archive",
-            "antimalware-0.2.0-linux-x86_64-desktop.tar.gz",
-        ),
+        ("desktop_archive", "syte-0.2.0-linux-x86_64-desktop.tar.gz"),
         ("desktop_sha256", DIGEST_B),
         ("desktop_size", "2097152"),
         ("exec_sensor_sha256", DIGEST_B),
@@ -73,7 +67,7 @@ fn a_signed_manifest_verifies_and_parses() {
     assert_eq!(m.tag, "v0.2.0");
     assert_eq!((m.channel, m.arch), (Channel::Stable, Arch::X86_64));
     assert_eq!(m.min_agent, Version::new(0, 1, 0));
-    assert_eq!(m.cli.archive, "antimalware-0.2.0-linux-x86_64-cli.tar.gz");
+    assert_eq!(m.cli.archive, "syte-0.2.0-linux-x86_64-cli.tar.gz");
     assert_eq!(m.cli.sha256.to_string(), DIGEST_A);
     assert_eq!((m.cli.size, m.desktop.size), (1 << 20, 2 << 20));
     assert_eq!(m.exec_sensor_sha256.to_string(), DIGEST_B);
@@ -246,28 +240,22 @@ fn malformed_manifests_are_refused() {
         ("cli_size", "1073741825"),
         ("tag", "v0.2.1"),
         ("tag", "0.2.0"),
-        (
-            "cli_archive",
-            "antimalware-0.2.0-linux-x86_64-desktop.tar.gz",
-        ),
-        ("cli_archive", "antimalware-0.2.0-linux-aarch64-cli.tar.gz"),
-        ("cli_archive", "-antimalware-0.2.0-linux-x86_64-cli.tar.gz"),
+        ("cli_archive", "syte-0.2.0-linux-x86_64-desktop.tar.gz"),
+        ("cli_archive", "syte-0.2.0-linux-aarch64-cli.tar.gz"),
+        ("cli_archive", "-syte-0.2.0-linux-x86_64-cli.tar.gz"),
         ("desktop_size", "18446744073709551616"),
         // The archive name is a URL segment and a file name.
-        ("cli_archive", "../antimalware.tar.gz"),
-        ("cli_archive", "dir/antimalware.tar.gz"),
+        ("cli_archive", "../syte.tar.gz"),
+        ("cli_archive", "dir/syte.tar.gz"),
         ("cli_archive", "/etc/passwd.tar.gz"),
         ("cli_archive", ".hidden.tar.gz"),
         ("cli_archive", "a..b.tar.gz"),
-        ("cli_archive", "antimalware.zip"),
+        ("cli_archive", "syte.zip"),
         ("cli_archive", ".tar.gz"),
         ("cli_archive", "anti\u{0}malware.tar.gz"),
         ("cli_archive", "anti\u{1b}malware.tar.gz"),
-        ("cli_archive", "antimalware%2f.tar.gz"),
-        (
-            "desktop_archive",
-            "antimalware-0.2.0-linux-x86_64-cli.tar.gz",
-        ),
+        ("cli_archive", "syte%2f.tar.gz"),
+        ("desktop_archive", "syte-0.2.0-linux-x86_64-cli.tar.gz"),
     ] {
         cases.push(with(key, value));
     }
@@ -291,7 +279,7 @@ fn malformed_manifests_are_refused() {
 fn archive_names_are_plain_file_names() {
     for good in [
         "a.tar.gz",
-        "antimalware-1.0.0-linux-aarch64-desktop.tar.gz",
+        "syte-1.0.0-linux-aarch64-desktop.tar.gz",
         "x_y+z.tar.gz",
     ] {
         assert!(archive_name_ok(good), "{good}");

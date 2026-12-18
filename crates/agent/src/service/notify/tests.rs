@@ -61,7 +61,7 @@ fn each_message_is_one_datagram_with_its_assignments() {
 
 #[test]
 fn abstract_socket_names_work() {
-    let name = format!("antimalware-agent-test-notify-{}", std::process::id());
+    let name = format!("syte-agent-test-notify-{}", std::process::id());
     let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
     let socket = UnixDatagram::bind_addr(&addr).unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();

@@ -33,9 +33,9 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::limits::CONFIG_MAX_BYTES;
-use antimalware_common::{CONFIG_PATH, Config, ConfigError};
 use rustix::fs::{Mode, OFlags};
+use syte_common::limits::CONFIG_MAX_BYTES;
+use syte_common::{CONFIG_PATH, Config, ConfigError};
 
 /// Where a configuration came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

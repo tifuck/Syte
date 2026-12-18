@@ -58,7 +58,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use antimalware_common::{DedupeKey, EventKey, MonoTime, NameText, WallTime};
+use syte_common::{DedupeKey, EventKey, MonoTime, NameText, WallTime};
 
 /// How long after its first match an alert absorbs repeats.
 pub const DEDUPE_WINDOW: Duration = Duration::from_secs(600);

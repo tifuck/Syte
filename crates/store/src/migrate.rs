@@ -202,7 +202,7 @@ mod tests {
     mod real {
         use std::num::NonZeroU32;
 
-        use antimalware_common::{
+        use syte_common::{
             Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence,
             HostId, List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User,
             WallTime,

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use antimalware_alert_ack::protocol::{ACTION_ID, BUS_NAME, INTERFACE, INTROSPECTION};
+use syte_alert_ack::protocol::{ACTION_ID, BUS_NAME, INTERFACE, INTROSPECTION};
 
 fn asset(name: &str) -> String {
     let path: PathBuf = [
@@ -20,14 +20,14 @@ fn asset(name: &str) -> String {
 
 #[test]
 fn the_bus_policy_allows_root_to_own_and_readers_two_methods() {
-    let conf = asset("org.antimalware.AlertAck1.conf");
+    let conf = asset("org.syte.AlertAck1.conf");
     assert_eq!(conf.matches("<policy ").count(), 2);
     assert_eq!(conf.matches("<allow ").count(), 3);
     assert!(!conf.contains("<deny"));
     assert!(!conf.contains("context="));
     assert!(!conf.contains("user=\"*\""));
     assert!(!conf.contains("at_console"));
-    let (root, readers) = conf.split_once("<policy group=\"antimalware\">").unwrap();
+    let (root, readers) = conf.split_once("<policy group=\"syte\">").unwrap();
     assert!(root.contains(&format!(
         "<policy user=\"root\">\n    <allow own=\"{BUS_NAME}\"/>"
     )));
@@ -51,7 +51,7 @@ fn the_interface_has_exactly_the_two_allowed_methods() {
 
 #[test]
 fn the_action_needs_an_administrator_every_time() {
-    let policy = asset("org.antimalware.alerts.policy");
+    let policy = asset("org.syte.alerts.policy");
     assert_eq!(policy.matches("<action ").count(), 1);
     assert!(policy.contains(&format!("<action id=\"{ACTION_ID}\">")));
     for default in [
@@ -74,7 +74,7 @@ fn the_action_needs_an_administrator_every_time() {
 
 #[test]
 fn the_unit_is_independent_and_never_activated() {
-    let unit = asset("antimalware-alert-ack.service");
+    let unit = asset("syte-alert-ack.service");
     let directives: Vec<&str> = unit
         .lines()
         .filter(|l| !l.starts_with('#') && l.contains('='))
@@ -102,7 +102,7 @@ fn the_unit_is_independent_and_never_activated() {
     for want in [
         "Type=dbus",
         &format!("BusName={BUS_NAME}"),
-        "ExecStart=/usr/lib/antimalware/antimalware-alert-ack",
+        "ExecStart=/usr/lib/syte/syte-alert-ack",
         "CapabilityBoundingSet=",
         "NoNewPrivileges=yes",
         "RestrictAddressFamilies=AF_UNIX",
@@ -110,7 +110,7 @@ fn the_unit_is_independent_and_never_activated() {
     ] {
         assert!(directives.contains(&want), "{want}");
     }
-    assert!(!unit.contains("antimalware-agent"));
+    assert!(!unit.contains("syte-agent"));
 }
 
 #[test]
@@ -127,11 +127,11 @@ fn no_activation_file_or_local_rule_is_shipped() {
         names,
         [
             "README.md",
-            "antimalware-alert-ack.service",
-            "org.antimalware.AlertAck1.conf",
-            "org.antimalware.alerts.policy",
+            "org.syte.AlertAck1.conf",
+            "org.syte.alerts.policy",
+            "syte-alert-ack.service",
         ]
     );
-    let unit = asset("antimalware-alert-ack.service");
+    let unit = asset("syte-alert-ack.service");
     assert!(!unit.contains("[D-BUS Service]"));
 }

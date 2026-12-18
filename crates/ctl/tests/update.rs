@@ -1,4 +1,4 @@
-//! `antimalware-ctl update` end to end, offline: a `file://` mirror of
+//! `syte-ctl update` end to end, offline: a `file://` mirror of
 //! signed releases (runtime-generated minisign keys), portable bundles
 //! with ELF-header fixtures that are never executed, and an installation
 //! staged by the real `packaging/install.sh --stage` under /tmp.
@@ -20,7 +20,7 @@ use sha2::Digest;
 use support::output;
 use test_signer::Signer;
 
-const CTL: &str = env!("CARGO_BIN_EXE_antimalware-ctl");
+const CTL: &str = env!("CARGO_BIN_EXE_syte-ctl");
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn sha256(bytes: &[u8]) -> String {
@@ -128,18 +128,18 @@ impl World {
     /// A CLI bundle of `version`, as bundle.sh lays it out, and its
     /// archive in the mirror.
     fn bundle(&self, version: &str) -> Bundle {
-        let name = format!("antimalware-{version}-linux-{}-cli", self.arch);
+        let name = format!("syte-{version}-linux-{}-cli", self.arch);
         let root = self.build.join(&name);
         let repo = Path::new(REPO);
         let copy = |from: &str, to: &str, mode: u32| {
             write(&root.join(to), &fs::read(repo.join(from)).unwrap(), mode);
         };
         copy("packaging/install.sh", "install.sh", 0o755);
-        copy("packaging/agent.toml", "etc/antimalware/agent.toml", 0o600);
+        copy("packaging/agent.toml", "etc/syte/agent.toml", 0o600);
         for unit in [
-            "antimalware-agent.service",
-            "antimalware-update.service",
-            "antimalware-update.timer",
+            "syte-agent.service",
+            "syte-update.service",
+            "syte-update.timer",
         ] {
             copy(
                 &format!("packaging/{unit}"),
@@ -155,18 +155,18 @@ impl World {
         ] {
             copy(
                 &format!("rules/{rule}"),
-                &format!("usr/share/antimalware/rules/{rule}"),
+                &format!("usr/share/syte/rules/{rule}"),
                 0o644,
             );
         }
         let mut ctl = header(self.machine());
         ctl.extend(format!("ctl {version}").as_bytes());
-        write(&root.join("usr/bin/antimalware-ctl"), &ctl, 0o755);
+        write(&root.join("usr/bin/syte-ctl"), &ctl, 0o755);
         let mut agent = header(self.machine());
         agent.extend(&self.sensor);
         agent.extend(sha256(&self.sensor).as_bytes());
         agent.extend(format!("agent {version}").as_bytes());
-        write(&root.join("usr/bin/antimalware-agent"), &agent, 0o755);
+        write(&root.join("usr/bin/syte-agent"), &agent, 0o755);
         let mut manifest = format!(
             "portable-v1 {version} {} 64 64 {}\n",
             self.arch,
@@ -218,7 +218,7 @@ impl World {
     fn publish(&self, version: &str, bundle: &Bundle, signer: &Signer, edit: Option<(&str, &str)>) {
         let archive = bundle.archive.file_name().unwrap().to_str().unwrap();
         let text = format!(
-            "#syte-release-manifest 1\nversion: {version}\ntag: v{version}\nchannel: stable\narch: {}\nmin_agent: 0.1.0\ncli_archive: {archive}\ncli_sha256: {}\ncli_size: {}\ndesktop_archive: antimalware-{version}-linux-{}-desktop.tar.gz\ndesktop_sha256: {}\ndesktop_size: 1\nexec_sensor_sha256: {}\n",
+            "#syte-release-manifest 1\nversion: {version}\ntag: v{version}\nchannel: stable\narch: {}\nmin_agent: 0.1.0\ncli_archive: {archive}\ncli_sha256: {}\ncli_size: {}\ndesktop_archive: syte-{version}-linux-{}-desktop.tar.gz\ndesktop_sha256: {}\ndesktop_size: 1\nexec_sensor_sha256: {}\n",
             self.arch,
             bundle.digest,
             bundle.size,
@@ -277,8 +277,7 @@ impl World {
     }
 
     fn installed(&self) -> String {
-        let receipt =
-            fs::read_to_string(self.stage.join("usr/lib/antimalware/portable.sha256")).unwrap();
+        let receipt = fs::read_to_string(self.stage.join("usr/lib/syte/portable.sha256")).unwrap();
         receipt.split_whitespace().next().unwrap().to_owned()
     }
 
@@ -388,7 +387,7 @@ fn check_status_and_apply_against_a_signed_mirror() {
     assert_eq!(w.installed(), "0.1.0");
 
     // Apply: a changed agent, so the store is kept aside and copied back.
-    let state = w.stage.join("var/lib/antimalware");
+    let state = w.stage.join("var/lib/syte");
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, Permissions::from_mode(0o700)).unwrap();
     write(&state.join("store.db"), b"alerts\n", 0o600);
@@ -397,14 +396,14 @@ fn check_status_and_apply_against_a_signed_mirror() {
     assert_eq!(applied["update_available"], false);
     assert_eq!(w.installed(), "0.2.0");
     assert_eq!(
-        fs::read(w.stage.join("usr/bin/antimalware-ctl")).unwrap(),
-        fs::read(w.build.join(&second.name).join("usr/bin/antimalware-ctl")).unwrap()
+        fs::read(w.stage.join("usr/bin/syte-ctl")).unwrap(),
+        fs::read(w.build.join(&second.name).join("usr/bin/syte-ctl")).unwrap()
     );
     assert_eq!(fs::read(state.join("store.db")).unwrap(), b"alerts\n");
-    assert!(!w.stage.join("var/lib/antimalware.portable-old").exists());
+    assert!(!w.stage.join("var/lib/syte.portable-old").exists());
     assert!(
         w.stage
-            .join("usr/lib/systemd/system/antimalware-update.timer")
+            .join("usr/lib/systemd/system/syte-update.timer")
             .is_file()
     );
     let status = w.json(&["status", "--json"], 0);

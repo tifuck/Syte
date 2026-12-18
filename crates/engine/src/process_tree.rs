@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use antimalware_common::limits::ALERT_PROCESSES_MAX;
-use antimalware_common::{
+use syte_common::limits::ALERT_PROCESSES_MAX;
+use syte_common::{
     Event, EventPayload, Exec, Exit, MonoTime, ProcessInfo, ProcessKey, ProcessRef,
     ProcessSnapshot, SensorEvent, Text, WallTime,
 };

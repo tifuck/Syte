@@ -29,7 +29,7 @@ allow = [
 ]
 # GPL-2.0 only inside the eBPF crate (ADR-0009), not for any other crate.
 exceptions = [
-    { allow = ["GPL-2.0-only"], crate = "antimalware-sensor-linux-ebpf" },
+    { allow = ["GPL-2.0-only"], crate = "syte-sensor-linux-ebpf" },
 ]
 # The allowlist is policy, not an inventory: unused entries are fine.
 unused-allowed-license = "allow"

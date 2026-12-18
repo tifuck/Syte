@@ -55,7 +55,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{Capability, Ident};
+use syte_common::{Capability, Ident};
 
 /// The `status` capability: the agent runs in the initial pid namespace.
 pub const PID_NS_CAPABILITY: &str = "namespace.pid.initial";
@@ -65,7 +65,7 @@ pub const TIME_NS_CAPABILITY: &str = "namespace.time.initial";
 
 /// Test hooks only (debug builds with `test-hooks`, as `test_hooks`):
 /// the directory [`proc_root`] returns instead of `/proc`.
-pub const PROC_VAR: &str = "ANTIMALWARE_TEST_PROC";
+pub const PROC_VAR: &str = "SYTE_TEST_PROC";
 
 /// Inode number of the initial pid namespace (`PROC_PID_INIT_INO`,
 /// `PID_NS_INIT_INO`).

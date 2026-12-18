@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use antimalware_common::limits::{ALERT_ATTACK_MAX, TITLE_MAX_BYTES as ALERT_TITLE_MAX_BYTES};
+use syte_common::limits::{ALERT_ATTACK_MAX, TITLE_MAX_BYTES as ALERT_TITLE_MAX_BYTES};
 
 /// Largest rule file, in bytes.
 pub const FILE_MAX_BYTES: usize = 1 << 20;

@@ -2,7 +2,7 @@
 //! connections: socket file, identity, protocol errors, hostile clients,
 //! limits, slow subscribers. Unprivileged; every file lives in a fresh
 //! temp directory. Timeouts under test are shortened through the test
-//! hooks (`ANTIMALWARE_TEST_CONTROL`, debug builds with the `test-hooks`
+//! hooks (`SYTE_TEST_CONTROL`, debug builds with the `test-hooks`
 //! feature only); every wait ends on the state it waits for, not on a
 //! sleep, and fails the test after `support::WAIT`.
 #![cfg(test)]
@@ -17,16 +17,16 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_agent::control::MAX_CLIENTS;
-use antimalware_agent::control::server::STORE_UNAVAILABLE;
-use antimalware_agent::daemon::{EXIT_STARTUP, READY};
-use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
-use antimalware_common::{
-    Decoded, EndReason, ErrorCode, LineSplitter, Response, ResponseLine, Status, Subscribed,
-};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, join_within, poll, run, text};
+use syte_agent::control::MAX_CLIENTS;
+use syte_agent::control::server::STORE_UNAVAILABLE;
+use syte_agent::daemon::{EXIT_STARTUP, READY};
+use syte_agent::pipeline::SHUTDOWN_DEADLINE;
+use syte_common::limits::{LINE_MAX_BYTES, REQUEST_LINE_MAX_BYTES};
+use syte_common::{
+    Decoded, EndReason, ErrorCode, LineSplitter, Response, ResponseLine, Status, Subscribed,
+};
 
 /// A raw connection to the agent.
 struct Raw {
@@ -328,11 +328,7 @@ fn alert_requests_without_a_store_are_unavailable() {
 #[test]
 fn a_half_written_request_is_closed_after_the_timeout() {
     let tmp = TempDir::new("ctl-partial");
-    let _agent = start(
-        &tmp,
-        "",
-        &[("ANTIMALWARE_TEST_CONTROL", "request=500,idle=60000")],
-    );
+    let _agent = start(&tmp, "", &[("SYTE_TEST_CONTROL", "request=500,idle=60000")]);
     let mut raw = Raw::connect(&tmp.socket());
     let sent = Instant::now();
     raw.send(br#"{"v":1,"id":"1","type":"sta"#);
@@ -355,7 +351,7 @@ fn a_half_written_request_is_closed_after_the_timeout() {
 #[test]
 fn an_idle_connection_is_closed_after_the_timeout() {
     let tmp = TempDir::new("ctl-idle");
-    let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "idle=500")]);
+    let _agent = start(&tmp, "", &[("SYTE_TEST_CONTROL", "idle=500")]);
     // Before the connect: the agent starts the timeout when it accepts,
     // which can be before this thread runs again after its connect.
     let opened = Instant::now();
@@ -399,7 +395,7 @@ fn connections_over_the_limit_are_told_and_closed() {
 #[test]
 fn a_client_that_never_reads_its_answers_is_closed() {
     let tmp = TempDir::new("ctl-noread");
-    let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_CONTROL", "write=300")]);
+    let _agent = start(&tmp, "", &[("SYTE_TEST_CONTROL", "write=300")]);
     let mut raw = Raw::connect(&tmp.socket());
     let started = Instant::now();
     let requests = request(1, "status", "{}").repeat(20_000);
@@ -432,8 +428,8 @@ fn a_frozen_subscriber_never_stalls_the_pipeline() {
         &tmp,
         "client_buffer_bytes = 1048576\n",
         &[
-            ("ANTIMALWARE_TEST_SENSOR", "flood"),
-            ("ANTIMALWARE_TEST_CONTROL", "too_slow=600000"),
+            ("SYTE_TEST_SENSOR", "flood"),
+            ("SYTE_TEST_CONTROL", "too_slow=600000"),
         ],
     );
     let mut frozen = Raw::connect(&tmp.socket());
@@ -475,8 +471,8 @@ fn a_subscriber_full_for_too_long_is_ended_too_slow() {
         &tmp,
         "client_buffer_bytes = 1048576\n",
         &[
-            ("ANTIMALWARE_TEST_SENSOR", "flood"),
-            ("ANTIMALWARE_TEST_CONTROL", "too_slow=300"),
+            ("SYTE_TEST_SENSOR", "flood"),
+            ("SYTE_TEST_CONTROL", "too_slow=300"),
         ],
     );
     let mut slow = Raw::connect(&tmp.socket());
@@ -505,7 +501,7 @@ fn a_subscriber_full_for_too_long_is_ended_too_slow() {
 #[test]
 fn a_subscriber_gets_end_shutdown_on_sigterm() {
     let tmp = TempDir::new("ctl-shutdown");
-    let agent = start(&tmp, "", &[("ANTIMALWARE_TEST_SENSOR", "tick")]);
+    let agent = start(&tmp, "", &[("SYTE_TEST_SENSOR", "tick")]);
     let mut sub = Raw::connect(&tmp.socket());
     sub.send(request(3, "events.tail", "{}").as_bytes());
     acknowledged(&mut sub, 3);
@@ -569,7 +565,7 @@ fn every_line_of_a_request_has_its_id_and_connection_errors_none() {
 /// without a filter and without `lost` the first event is exactly it.
 fn check_acknowledgements(sensor: &str, rounds: u64) -> u64 {
     let tmp = TempDir::new(&format!("ctl-ack-{sensor}"));
-    let _agent = start(&tmp, "", &[("ANTIMALWARE_TEST_SENSOR", sensor)]);
+    let _agent = start(&tmp, "", &[("SYTE_TEST_SENSOR", sensor)]);
     let boot = status(&tmp.socket()).boot_id;
     let mut exact = 0;
     let mut last_next = 0;

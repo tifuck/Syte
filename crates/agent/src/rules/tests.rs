@@ -4,14 +4,14 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use antimalware_common::{
+use sha2::Digest;
+use syte_common::{
     Argv, BootId, EventPayload, EventStamper, Exec, HostId, Priority, RuleHealth, Sha256,
 };
-use antimalware_engine::alert::AgentAlert;
-use antimalware_engine::process_tree::ProcessTree;
-use antimalware_engine::rules::{Code, EvaluationScratch};
-use antimalware_trusted_files::config_file::Origin;
-use sha2::Digest;
+use syte_engine::alert::AgentAlert;
+use syte_engine::process_tree::ProcessTree;
+use syte_engine::rules::{Code, EvaluationScratch};
+use syte_trusted_files::config_file::Origin;
 
 use super::walk::{Bounds, Problem, open_dir, open_file, walk};
 use super::*;
@@ -204,7 +204,7 @@ fn a_good_pack_and_local_files_load_together() {
 
 #[test]
 fn rule_pages_report_only_loaded_metadata_and_follow_successful_publications() {
-    use antimalware_common::{RequestId, Response, ResponseLine, Severity};
+    use syte_common::{RequestId, Response, ResponseLine, Severity};
 
     let dirs = Dirs::new("rule-pages");
     dirs.good_pack(3);

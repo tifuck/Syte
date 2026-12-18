@@ -29,7 +29,7 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
 const PEER: &str = "org.freedesktop.DBus.Peer";
 /// The desktop app; the only program the indicator starts.
-pub const APP: &str = "/usr/bin/antimalware-desktop";
+pub const APP: &str = "/usr/bin/syte-desktop";
 const LAUNCH_GAP: Duration = Duration::from_secs(2);
 const TOKEN_MAX: usize = 256;
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -315,7 +315,7 @@ fn serve(feed: &Feed) {
             },
         };
         if reason != previous {
-            eprintln!("antimalware-session: status indicator: {reason}; retrying");
+            eprintln!("syte-session: status indicator: {reason}; retrying");
             previous = reason;
         }
         thread::sleep(delay);
@@ -368,14 +368,14 @@ impl Item {
     }
 
     fn description(&self) -> String {
-        format!("Antimalware: {}", self.state.label())
+        format!("Syte: {}", self.state.label())
     }
 
     fn tooltip(&self) -> Value {
         Value::Struct(vec![
             Value::str(""),
             Value::Array("(iiay)".into(), Vec::new()),
-            Value::str("Antimalware"),
+            Value::str("Syte"),
             Value::Str(self.state.label()),
         ])
     }
@@ -386,8 +386,8 @@ impl Item {
         match (path, interface) {
             (ITEM_PATH, SNI) => Some(vec![
                 ("Category", Value::str("SystemServices")),
-                ("Id", Value::str("antimalware")),
-                ("Title", Value::str("Antimalware")),
+                ("Id", Value::str("syte")),
+                ("Title", Value::str("Syte")),
                 ("Status", Value::str(self.status())),
                 ("WindowId", Value::I32(0)),
                 ("IconThemePath", Value::str("")),
@@ -434,7 +434,7 @@ impl Item {
                 ("enabled", Value::Bool(false)),
             ]),
             SEPARATOR => Some(vec![("type", Value::str("separator"))]),
-            OPEN if self.has_app() => Some(vec![("label", Value::str("Open Antimalware"))]),
+            OPEN if self.has_app() => Some(vec![("label", Value::str("Open Syte"))]),
             _ => None,
         }
     }
@@ -507,7 +507,7 @@ impl Item {
         self.launched = Some(now);
         match spawn::spawn(self.app.as_os_str(), &[], env, None) {
             Ok(child) => self.child = Some(child),
-            Err(e) => eprintln!("antimalware-session: cannot open the desktop app: {e}"),
+            Err(e) => eprintln!("syte-session: cannot open the desktop app: {e}"),
         }
     }
 
@@ -778,13 +778,13 @@ impl Item {
         match result {
             Ok(_) => {
                 if !self.registered {
-                    eprintln!("antimalware-session: status indicator shown");
+                    eprintln!("syte-session: status indicator shown");
                 }
                 self.registered = true;
                 Ok(())
             }
             Err(e) if matches!(e.kind(), ErrorKind::Other | ErrorKind::TimedOut) => {
-                eprintln!("antimalware-session: indicator host did not accept the item: {e}");
+                eprintln!("syte-session: indicator host did not accept the item: {e}");
                 self.registered = false;
                 Ok(())
             }
@@ -816,7 +816,7 @@ impl Item {
         match bus.call(&owner, &mut |bus, m| self.handle(bus, m)) {
             Ok(_) => self.register(bus)?,
             Err(e) if e.kind() == ErrorKind::Other => {
-                eprintln!("antimalware-session: no indicator host; waiting for one");
+                eprintln!("syte-session: no indicator host; waiting for one");
             }
             Err(e) => return Err(e),
         }
@@ -828,7 +828,7 @@ impl Item {
             if let Some(owner) = self.host.take() {
                 if owner.is_empty() {
                     if self.registered {
-                        eprintln!("antimalware-session: indicator host gone; waiting for one");
+                        eprintln!("syte-session: indicator host gone; waiting for one");
                     }
                     self.registered = false;
                 } else {

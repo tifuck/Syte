@@ -404,7 +404,7 @@ pub fn run(bridge: Bridge, reader: Bridge) -> Result<(), &'static str> {
     // context owns one reference; a new view retains it independently.
     // No process may be created before sandbox configuration succeeds.
     unsafe {
-        g_set_prgname(c"antimalware".as_ptr());
+        g_set_prgname(c"syte".as_ptr());
         if gtk_init_check(null_mut(), null_mut()) == 0 {
             return Err("Cannot open the graphical session");
         }
@@ -482,16 +482,16 @@ unsafe fn show(view: Ptr, html: &CStr, bridge: Bridge, reader: Bridge) -> Result
             return Err("Cannot secure the desktop message channel");
         }
         g_object_ref(manager);
-        gtk_window_set_title(window, c"antimalware".as_ptr());
+        gtk_window_set_title(window, c"Syte".as_ptr());
         // Draw the title bar in GTK (dark theme) on X11 too: GNOME 46 on
         // Xorg draws server-side frames light, ignoring the dark variant.
         let titlebar = gtk_header_bar_new();
         if !titlebar.is_null() {
-            gtk_header_bar_set_title(titlebar, c"antimalware".as_ptr());
+            gtk_header_bar_set_title(titlebar, c"Syte".as_ptr());
             gtk_header_bar_set_show_close_button(titlebar, 1);
             gtk_window_set_titlebar(window, titlebar);
         }
-        gtk_window_set_icon_name(window, c"antimalware".as_ptr());
+        gtk_window_set_icon_name(window, c"syte".as_ptr());
         gtk_window_set_default_size(window, 1280, 800);
         gtk_container_add(window, view);
         BRIDGE.set(Some(bridge));

@@ -5,16 +5,16 @@
 
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     BootId, Event, EventId, EventPayload, FileEvent, HostId, MonoTime, PathText, ProcessKey,
     ProcessRef, ProcessSnapshot, Severity, Sha256, WallTime,
 };
-use antimalware_engine::alert::{
+use syte_engine::alert::{
     AgentAlert, AlertOutcome, Alerter, Context, KnownBad, Matched, RuleMatch, Trigger,
 };
-use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
-use antimalware_engine::ioc::{IocSet, IocSetBuilder};
-use antimalware_engine::rules::{Document, Rule, Source, parse_file};
+use syte_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
+use syte_engine::ioc::{IocSet, IocSetBuilder};
+use syte_engine::rules::{Document, Rule, Source, parse_file};
 
 fn rule(severity: &str) -> Rule {
     let text = format!(
@@ -101,7 +101,7 @@ fn an_entry_added_while_an_alert_is_open_stops_its_repeats() {
     else {
         panic!("not raised");
     };
-    let key = antimalware_common::EventKey {
+    let key = syte_common::EventKey {
         boot_id: BootId::from_bytes([1; 16]),
         event_id: EventId::new(50),
     };

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use antimalware_common::Mode;
+use syte_common::Mode;
 
 use super::{Outcome, PackStatus, RuleFile, Totals, effective_mode, finish, prepare};
 use crate::rules::compile::{Dispatch, Homes};

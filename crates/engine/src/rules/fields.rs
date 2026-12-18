@@ -6,8 +6,8 @@
 //! accessor per variant and never matches strings at evaluation time. A
 //! test compares the table with the field tables of RULES.md section 4.
 
-use antimalware_common::EventKind;
-use antimalware_common::limits::{ARGV_MAX_BYTES, ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES};
+use syte_common::EventKind;
+use syte_common::limits::{ARGV_MAX_BYTES, ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES};
 
 use crate::rules::model::KindSet;
 

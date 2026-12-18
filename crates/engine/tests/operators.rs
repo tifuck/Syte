@@ -4,11 +4,9 @@
 
 mod common;
 
-use antimalware_common::{EventKind, Protocol, StdioKind};
-use antimalware_engine::rules::{
-    Code, Entry, EnumValue, Form, GlobToken, Op, Rule, TextMatch, Values,
-};
 use common::{HEAD, codes, exec_rule, local, rule};
+use syte_common::{EventKind, Protocol, StdioKind};
+use syte_engine::rules::{Code, Entry, EnumValue, Form, GlobToken, Op, Rule, TextMatch, Values};
 
 /// A rule on `kind` with one condition line.
 fn on(kind: &str, condition: &str) -> String {

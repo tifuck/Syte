@@ -11,7 +11,7 @@
 use std::fmt;
 use std::io::{self, BufRead};
 
-use antimalware_common::{Argv, Capabilities, Credentials, Fileless, GroupId, NameText, UserId};
+use syte_common::{Argv, Capabilities, Credentials, Fileless, GroupId, NameText, UserId};
 
 use super::limits::{MOUNTINFO_MAX_LINE, MOUNTINFO_MAX_LINES, STATUS_MAX_LINE, STATUS_MAX_LINES};
 use super::start_ns_from_ticks;
@@ -563,7 +563,7 @@ pub(crate) fn parse_hex_u64(input: &[u8]) -> Result<u64, Malformed> {
 
 #[cfg(test)]
 mod tests {
-    use antimalware_common::limits::PATH_MAX_BYTES;
+    use syte_common::limits::PATH_MAX_BYTES;
 
     use super::*;
     use crate::procfs::fixture::stat_line;

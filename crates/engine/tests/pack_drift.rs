@@ -4,10 +4,10 @@
 //! round, fails here.
 #![cfg(test)]
 
-use antimalware_engine::ioc::{self, parse_list};
-use antimalware_engine::pack::limits::Limit;
-use antimalware_engine::pack::{Code, ContentKind};
-use antimalware_engine::rules::{self, Source, parse_file};
+use syte_engine::ioc::{self, parse_list};
+use syte_engine::pack::limits::Limit;
+use syte_engine::pack::{Code, ContentKind};
+use syte_engine::rules::{self, Source, parse_file};
 
 fn spec() -> String {
     let path = format!(

@@ -15,22 +15,22 @@
 //!
 //! # Variables
 //!
-//! - [`SENSOR_VAR`] (`ANTIMALWARE_TEST_SENSOR`): `tick` runs a sensor
+//! - [`SENSOR_VAR`] (`SYTE_TEST_SENSOR`): `tick` runs a sensor
 //!   named `mock` that emits one event every 10 ms, cycling through six
 //!   kinds; `flood` emits as fast as the queue takes them, in batches of
 //!   256 with a 1 ms pause between batches; `burst` emits nothing until
 //!   asked: see [`BURST_VAR`].
-//! - [`BURST_VAR`] (`ANTIMALWARE_TEST_BURST`): the trigger file of the
+//! - [`BURST_VAR`] (`SYTE_TEST_BURST`): the trigger file of the
 //!   `burst` sensor. Every 10 ms it looks for the file; when it is there,
 //!   the sensor reads a count from it (0 to [`BURST_MAX`]), removes it and
 //!   emits exactly that many events ([`burst_event`]), numbered on from
 //!   the previous burst. A test writes the count to another file and
 //!   renames it into place, so the sensor never reads half of it.
-//! - [`CONTROL_VAR`] (`ANTIMALWARE_TEST_CONTROL`): comma-separated
+//! - [`CONTROL_VAR`] (`SYTE_TEST_CONTROL`): comma-separated
 //!   `name=milliseconds` for `request`, `idle`, `write`, `too_slow` and
 //!   `store`
 //!   ([`Limits`]).
-//! - `ANTIMALWARE_TEST_PROC` (`probe::PROC_VAR`): the directory the
+//! - `SYTE_TEST_PROC` (`probe::PROC_VAR`): the directory the
 //!   startup namespace probe reads instead of `/proc` (`probe::proc_root`;
 //!   gated there on the same build conditions, not by this module's stub).
 //!
@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{
+use syte_common::{
     Argv, AuthEvent, AuthService, Connection, Direction, EventKind, EventPayload, Exec, Exit,
     FileEvent, Ident, KernelModule, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef,
     ProcessSnapshot, Protocol, Sensor, SensorContext, SensorError, SensorEvent, User, WallTime,
@@ -51,13 +51,13 @@ use antimalware_common::{
 use crate::control::Limits;
 
 /// Chooses the mock sensor.
-pub const SENSOR_VAR: &str = "ANTIMALWARE_TEST_SENSOR";
+pub const SENSOR_VAR: &str = "SYTE_TEST_SENSOR";
 
 /// Shortens the control-socket timeouts.
-pub const CONTROL_VAR: &str = "ANTIMALWARE_TEST_CONTROL";
+pub const CONTROL_VAR: &str = "SYTE_TEST_CONTROL";
 
 /// The trigger file of the `burst` sensor.
-pub const BURST_VAR: &str = "ANTIMALWARE_TEST_BURST";
+pub const BURST_VAR: &str = "SYTE_TEST_BURST";
 
 /// The most events one trigger of the `burst` sensor emits; a larger
 /// count is ignored with a warning.

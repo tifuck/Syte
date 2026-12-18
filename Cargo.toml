@@ -14,7 +14,7 @@ members = [
     "crates/alert-ack",
 ]
 # The desktop and the desktop acknowledgement helper link the system GUI
-# runtime; opt in with -p antimalware-desktop or -p antimalware-alert-ack.
+# runtime; opt in with -p syte-desktop or -p syte-alert-ack.
 # The eBPF crate is built for the BPF target, not the host (ADR-0002, P1.1.1),
 # so a plain `cargo build` leaves it out. `--workspace` still includes it.
 default-members = [
@@ -28,7 +28,7 @@ default-members = [
     "crates/ctl",
 ]
 
-# Package names carry the working name `antimalware-` until the rename (P0.1.3).
+# Package names carry the product name `syte-` (ADR-0023).
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
@@ -39,9 +39,9 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.150", default-features = false, features = ["std"] }
-antimalware-common = { path = "crates/common" }
-antimalware-trusted-files = { path = "crates/trusted-files" }
-antimalware-engine = { path = "crates/engine" }
+syte-common = { path = "crates/common" }
+syte-trusted-files = { path = "crates/trusted-files" }
+syte-engine = { path = "crates/engine" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 saphyr-parser = { version = "0.4.1", default-features = false }
@@ -58,7 +58,7 @@ minisign-verify = { version = "0.3.2", default-features = false }
 aya-ebpf = { version = "0.3.0", default-features = false }
 # Userspace eBPF loader (crates/sensor-linux, feature `exec-spike`, P1.1.1).
 aya = { version = "0.16.0", default-features = false }
-antimalware-sensor-linux-ebpf = { path = "crates/sensor-linux-ebpf" }
+syte-sensor-linux-ebpf = { path = "crates/sensor-linux-ebpf" }
 
 [workspace.lints.rust]
 # `unsafe` only at FFI and eBPF boundaries (AGENTS.md section 9). A crate that

@@ -9,7 +9,7 @@
 //!   goes through [`u64_to_sql`]. SQLite's `INTEGER` is a signed 64-bit
 //!   value and cannot hold the upper half of `u64` otherwise. Counts and
 //!   ids the store assigns itself are plain non-negative `INTEGER`s.
-//! - Text from the monitored system ([`Text`](antimalware_common::Text):
+//! - Text from the monitored system ([`Text`](syte_common::Text):
 //!   paths, names, rule ids, titles) is a `BLOB` of its exact bytes, so a
 //!   lookup by path is exact for bytes that are not UTF-8 too. The truncation
 //!   flag is not in the column; it is in the JSON wire form kept next to it.
@@ -22,7 +22,7 @@
 //!   wire form: decoding it gives back exactly what was stored, also when
 //!   the types grow.
 
-use antimalware_common::{Confidence, Severity};
+use syte_common::{Confidence, Severity};
 
 const TOP_BIT: u64 = 1 << 63;
 

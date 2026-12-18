@@ -5,12 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{
-    BootId, Counter, Event, EventPayload, Ident, List, MonoTime, ProcessList,
-};
-use antimalware_engine::process_tree::ProcessTree;
-use antimalware_engine::rules::limits::WINDOW_MAX;
-use antimalware_sensor_linux::procfs::SeedRecord;
+use syte_common::{BootId, Counter, Event, EventPayload, Ident, List, MonoTime, ProcessList};
+use syte_engine::process_tree::ProcessTree;
+use syte_engine::rules::limits::WINDOW_MAX;
+use syte_sensor_linux::procfs::SeedRecord;
 
 use crate::control::tap::Hub;
 use crate::pipeline::CounterSource;

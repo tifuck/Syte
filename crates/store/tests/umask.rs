@@ -6,9 +6,9 @@ mod support;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
-use antimalware_store::Store;
 use rustix::fs::Mode;
 use support::TempDir;
+use syte_store::Store;
 
 #[test]
 fn modes_are_exact_under_any_umask() {

@@ -91,8 +91,8 @@
     box.append(state);
     const commands = () => [
       el('p', 'muted', 'Read only. An administrator checks for and installs signed releases with:'),
-      el('p', 'mono', 'sudo antimalware-ctl update check'),
-      el('p', 'mono', 'sudo antimalware-ctl update apply')
+      el('p', 'mono', 'sudo syte-ctl update check'),
+      el('p', 'mono', 'sudo syte-ctl update apply')
     ];
     (async () => {
       try {

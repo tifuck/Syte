@@ -28,8 +28,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use antimalware_common::limits::ALERT_EVENTS_MAX;
-use antimalware_common::{
+use syte_common::limits::ALERT_EVENTS_MAX;
+use syte_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
     AllowlistRemoveParams, CONFIG_PATH, Config, ConfigReloadParams, ConfigShowParams, Cursor,
     EndReason, ErrorCode, EventKey, EventsTailParams, INCIDENTS_PAGE_SIZE, IncidentsListParams,
@@ -37,7 +37,7 @@ use antimalware_common::{
     Request, RequestType, Response, ResponseLine, RulesResetParams, SCHEMA_VERSION, SkipReason,
     StatusParams,
 };
-use antimalware_trusted_files::config_file::{self, LoadError, Origin};
+use syte_trusted_files::config_file::{self, LoadError, Origin};
 
 use args::{Command, Options};
 use conn::{Conn, Failure, Item};
@@ -92,7 +92,7 @@ pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Debug builds only: replaces [`STATUS_TIMEOUT`] (milliseconds), so the
 /// integration tests can check the timeout without waiting for it.
 /// Release builds never read it.
-pub const TEST_TIMEOUT_VAR: &str = "ANTIMALWARE_CTL_TEST_TIMEOUT_MS";
+pub const TEST_TIMEOUT_VAR: &str = "SYTE_CTL_TEST_TIMEOUT_MS";
 
 fn status_timeout() -> Duration {
     #[cfg(debug_assertions)]
@@ -106,7 +106,7 @@ fn status_timeout() -> Duration {
 }
 
 const USAGE: &str = "\
-usage: antimalware-ctl [--socket <path>] <command> [options]
+usage: syte-ctl [--socket <path>] <command> [options]
 
 commands:
   status [--json]                 the agent's identity, uptime and counters;
@@ -188,13 +188,13 @@ commands:
   rules reset <rule id> [--json]  remove that file, then reload
   mode <off|audit|protect> [--config <path>]
                                   set response.mode in agent.toml (default
-                                  /etc/antimalware/agent.toml; comments and
+                                  /etc/syte/agent.toml; comments and
                                   other keys kept), then ask the agent to
                                   reload; this build only detects: protect
                                   enforces nothing yet
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
-                                  /etc/antimalware/agent.toml); works with
+                                  /etc/syte/agent.toml); works with
                                   the agent stopped; run as root
   update check [--config <path>] [--json]
                                   fetch the latest release manifest (GitHub
@@ -203,7 +203,7 @@ commands:
                                   minisign signature with updates.public_keys
                                   before reading it, compare versions and
                                   record the result in
-                                  /var/lib/antimalware-update/status.json;
+                                  /var/lib/syte-update/status.json;
                                   run as root (agent.toml is root-only)
   update status [--json]          the recorded result of the last check
                                   (never checked before one); any user
@@ -214,7 +214,7 @@ commands:
                                   run its install.sh, which restores the old
                                   version and store if the new agent does
                                   not come up healthy (root only); --auto
-                                  (the daily antimalware-update.timer) does
+                                  (the daily syte-update.timer) does
                                   nothing unless updates.enabled, and only
                                   checks unless updates.auto_apply
                                   update options for tests and staging:
@@ -223,7 +223,7 @@ commands:
   help                            this text
 
 options:
-  --socket <path>   the agent's control socket (default /run/antimalware/ctl.sock;
+  --socket <path>   the agent's control socket (default /run/syte/ctl.sock;
                     ctl does not read agent.toml)
   --version         print the version
 
@@ -260,14 +260,14 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
     let options = match args::parse(args) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("antimalware-ctl: {message}\n\n{USAGE}");
+            eprintln!("syte-ctl: {message}\n\n{USAGE}");
             return EXIT_USAGE;
         }
     };
     let result = match &options.command {
         Command::Help => print(USAGE),
         Command::Version => print(&format!(
-            "antimalware-ctl {} (protocol v{SCHEMA_VERSION})\n",
+            "syte-ctl {} (protocol v{SCHEMA_VERSION})\n",
             env!("CARGO_PKG_VERSION")
         )),
         Command::Status { json } => snapshot(&options, Request::Status(StatusParams {}), *json),
@@ -330,7 +330,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Ok(code) => code,
         Err(failure) => {
             if !failure.message.is_empty() {
-                eprintln!("antimalware-ctl: {}", failure.message);
+                eprintln!("syte-ctl: {}", failure.message);
             }
             failure.code
         }
@@ -475,7 +475,7 @@ fn stream_message(conn: &mut Conn) -> Result<Option<(Vec<u8>, ResponseLine)>, Fa
 /// not repeat it.
 fn reconnect_notice(last: &mut Option<String>, why: &str) {
     if last.as_deref() != Some(why) {
-        eprintln!("antimalware-ctl: {why}; reconnecting (--reconnect)");
+        eprintln!("syte-ctl: {why}; reconnecting (--reconnect)");
         *last = Some(why.to_owned());
     }
 }
@@ -503,7 +503,7 @@ struct EventStream {
 /// closed before an `end` is taken as the agent going away.
 fn tail(
     options: &Options,
-    kinds: &[antimalware_common::EventKind],
+    kinds: &[syte_common::EventKind],
     json: bool,
     reconnect: bool,
 ) -> Result<u8, Failure> {
@@ -523,7 +523,7 @@ fn tail(
         let why = match events_session(options, &params, json, &mut out, &mut stream) {
             Ok(Stop::Exit(code)) => return Ok(code),
             Ok(Stop::Shutdown) if !reconnect => {
-                eprintln!("antimalware-ctl: the agent is shutting down; stream ended");
+                eprintln!("syte-ctl: the agent is shutting down; stream ended");
                 return Ok(EXIT_OK);
             }
             Ok(Stop::Shutdown) => "the agent is shutting down".to_owned(),
@@ -557,7 +557,7 @@ fn events_session(
         Ok(first) => Some(first),
         Err(failure) if failure.code == EXIT_TIMEOUT && !stream.started => {
             eprintln!(
-                "antimalware-ctl: the agent did not acknowledge the subscription in time \
+                "syte-ctl: the agent did not acknowledge the subscription in time \
                  (an agent older than this ctl does not); waiting for events"
             );
             None
@@ -589,7 +589,7 @@ fn events_session(
             };
             if reconnected {
                 eprintln!(
-                    "antimalware-ctl: {}",
+                    "syte-ctl: {}",
                     follow::events_gap(stream.mark, ack, stream.filtered)
                 );
             }
@@ -618,7 +618,7 @@ fn events_session(
                     mark.lost_after = true;
                 }
                 eprintln!(
-                    "antimalware-ctl: the agent dropped {} events for this client (it read too slowly)",
+                    "syte-ctl: the agent dropped {} events for this client (it read too slowly)",
                     lost.count
                 );
             }
@@ -783,7 +783,7 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
                     if unacked {
                         again.push_str(" --unacked");
                     }
-                    eprintln!("antimalware-ctl: more alerts may follow: alerts list {again}");
+                    eprintln!("syte-ctl: more alerts may follow: alerts list {again}");
                 }
                 return Ok(EXIT_OK);
             }
@@ -851,7 +851,7 @@ fn incidents_list(
         if let Some(limit) = params.limit {
             again.push_str(&format!(" --limit {}", limit.get()));
         }
-        eprintln!("antimalware-ctl: more incidents may follow: incidents list {again}");
+        eprintln!("syte-ctl: more incidents may follow: incidents list {again}");
     }
     Ok(EXIT_OK)
 }
@@ -896,7 +896,7 @@ fn with_resume(failure: Failure, resume: Option<&Cursor>) -> Failure {
     match resume {
         Some(cursor) if matches!(failure.agent, Some(ErrorCode::InvalidRequest)) => Failure {
             message: format!(
-                "{}\nantimalware-ctl: the agent does not know the checkpoint {} (its store was \
+                "{}\nsyte-ctl: the agent does not know the checkpoint {} (its store was \
                  replaced or reset): list from the start with alerts list",
                 failure.message,
                 shell_quoted(cursor.as_str())
@@ -904,11 +904,7 @@ fn with_resume(failure: Failure, resume: Option<&Cursor>) -> Failure {
             ..failure
         },
         Some(cursor) if !failure.message.is_empty() => Failure {
-            message: format!(
-                "{}\nantimalware-ctl: {}",
-                failure.message,
-                resume_hint(cursor)
-            ),
+            message: format!("{}\nsyte-ctl: {}", failure.message, resume_hint(cursor)),
             ..failure
         },
         _ => failure,
@@ -939,7 +935,7 @@ fn alerts_tail(
             Ok(Stop::Shutdown) if !reconnect => {
                 if let Some(at) = &resume {
                     eprintln!(
-                        "antimalware-ctl: the agent is shutting down; stream ended; {}",
+                        "syte-ctl: the agent is shutting down; stream ended; {}",
                         resume_hint(at)
                     );
                 }
@@ -1026,7 +1022,7 @@ fn alert_stream(
             })?;
             if let (true, Some(since)) = (reconnected, &params.since) {
                 eprintln!(
-                    "antimalware-ctl: reconnected (agent boot id {}); sending the latest state \
+                    "syte-ctl: reconnected (agent boot id {}); sending the latest state \
                      of each alert changed after {}",
                     ack.boot_id,
                     shell_quoted(since.as_str())
@@ -1065,7 +1061,7 @@ fn alert_stream(
                     write_out(&mut out, &bytes)?;
                 }
                 eprintln!(
-                    "antimalware-ctl: the agent dropped {} alert changes for this client (it read \
+                    "syte-ctl: the agent dropped {} alert changes for this client (it read \
                      too slowly); only the latest state of each alert is stored: alerts list \
                      --since {} (from before the first loss)",
                     lost.count,
@@ -1210,8 +1206,8 @@ fn ack_outcome_unknown(failure: Failure, key: EventKey) -> Failure {
     };
     Failure {
         message: format!(
-            "{message}\nantimalware-ctl: whether alert {key} is acknowledged is unknown, and a \
-             repeat may have reopened it: run `antimalware-ctl alerts show {key}` and review its \
+            "{message}\nsyte-ctl: whether alert {key} is acknowledged is unknown, and a \
+             repeat may have reopened it: run `syte-ctl alerts show {key}` and review its \
              state and history before you decide; do not acknowledge it again automatically"
         ),
         code: EXIT_ACK_UNKNOWN,
@@ -1493,7 +1489,7 @@ fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Fa
         Ok((_, other)) => return Err(Failure::unexpected(&other)),
         Err(failure) if failure.code == EXIT_UNREACHABLE => {
             eprintln!(
-                "antimalware-ctl: {}\nantimalware-ctl: saved, not in force: the agent applies \
+                "syte-ctl: {}\nsyte-ctl: saved, not in force: the agent applies \
                  it at its next start",
                 failure.message
             );
@@ -1502,7 +1498,7 @@ fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Fa
         Err(failure) => {
             return Err(Failure {
                 message: format!(
-                    "{}\nantimalware-ctl: the file is saved; it is in force once the agent \
+                    "{}\nsyte-ctl: the file is saved; it is in force once the agent \
                      reloads (systemctl reload) or starts",
                     failure.message
                 ),
@@ -1511,7 +1507,7 @@ fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Fa
         }
     };
     if !reloaded.reloaded {
-        eprint!("antimalware-ctl: {}", output::policy(&reloaded));
+        eprint!("syte-ctl: {}", output::policy(&reloaded));
         return Ok(EXIT_NOT_APPLIED);
     }
     let config = match one_answer(options, Request::ConfigShow(ConfigShowParams {}))? {
@@ -1537,7 +1533,7 @@ fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Fa
 }
 
 /// Checks `file` (the default path when `None`) with the agent's own
-/// reader (`antimalware_trusted_files::config_file::load`): the same
+/// reader (`syte_trusted_files::config_file::load`): the same
 /// owner, mode and size checks, parser and messages as the agent at
 /// start, on reload and with `--check-config`. In-process, so it needs
 /// neither a running agent nor a child process. Without `--file` a
@@ -1560,7 +1556,7 @@ fn config_check(file: Option<&std::path::Path>) -> Result<u8, Failure> {
             Err(Failure::new(
                 EXIT_CONFIG_UNREADABLE,
                 format!(
-                    "configuration refused: {}\nantimalware-ctl: cannot read the file, so it was \
+                    "configuration refused: {}\nsyte-ctl: cannot read the file, so it was \
                      not checked{hint}",
                     output::escape(&error.to_string())
                 ),
@@ -1629,7 +1625,7 @@ mod tests {
 
     #[test]
     fn a_file_is_replaced_with_its_mode() {
-        let dir = std::env::temp_dir().join(format!("antimalware-ctl-unit-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("syte-ctl-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let path = dir.join("agent.toml");

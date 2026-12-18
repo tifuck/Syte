@@ -2,7 +2,7 @@ use std::sync::Barrier;
 use std::sync::mpsc;
 use std::thread;
 
-use antimalware_common::{
+use syte_common::{
     PathText, ProcessKey, ProcessRef, ProcessSnapshot, SensorContext, SensorCounters, StopSignal,
 };
 
@@ -832,8 +832,8 @@ fn a_stalled_consumer_never_blocks_senders() {
 /// An exec event: `args` arguments of `arg_len` bytes and, when `full`,
 /// every other text of the event and its snapshot at its limit.
 fn exec(n: u32, args: usize, arg_len: usize, full: bool) -> SensorEvent {
-    use antimalware_common::limits::{ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES};
-    use antimalware_common::{Argv, Container, EnvText, EventPayload, Exec, ExecEnv, NameText};
+    use syte_common::limits::{ENV_MAX_BYTES, NAME_MAX_BYTES, PATH_MAX_BYTES};
+    use syte_common::{Argv, Container, EnvText, EventPayload, Exec, ExecEnv, NameText};
     let text = |full_len: usize, short: &str| {
         if full {
             vec![b'x'; full_len]
@@ -1006,7 +1006,7 @@ fn measure_flood(label: &str, template: &SensorEvent) {
 }
 
 /// Measurement, not a check: run alone, in release, with
-/// `cargo test --release -p antimalware-agent --lib -- --ignored --exact queue::tests::maximal_exec_flood_memory --nocapture`.
+/// `cargo test --release -p syte-agent --lib -- --ignored --exact queue::tests::maximal_exec_flood_memory --nocapture`.
 #[test]
 #[ignore = "measurement; run alone in release"]
 fn maximal_exec_flood_memory() {

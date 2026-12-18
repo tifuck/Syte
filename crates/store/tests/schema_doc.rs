@@ -6,9 +6,9 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use antimalware_store::Store;
 use rusqlite::Connection;
 use support::TempDir;
+use syte_store::Store;
 
 const SCHEMA_MD: &str = include_str!("../SCHEMA.md");
 

@@ -14,12 +14,12 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use antimalware_alert_ack::protocol::{
-    BUS_NAME, INTERFACE, KEY_MAX_BYTES, OBJECT_PATH, Outcome, TOKEN_BYTES, Target, Token,
-};
-use antimalware_common::Cursor;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use syte_alert_ack::protocol::{
+    BUS_NAME, INTERFACE, KEY_MAX_BYTES, OBJECT_PATH, Outcome, TOKEN_BYTES, Target, Token,
+};
+use syte_common::Cursor;
 
 use crate::bridge::Bridge;
 
@@ -1430,7 +1430,7 @@ mod tests {
         let s = m.serial;
         m.connected(s, true, now);
         assert_eq!(
-            m.owner(s, Some("org.antimalware.AlertAck1".into()), now),
+            m.owner(s, Some("org.syte.AlertAck1".into()), now),
             vec![Effect::Close, Effect::Report(0, "missing")]
         );
         m.request(br#"{"op":"probe"}"#, now);
