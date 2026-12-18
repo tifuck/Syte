@@ -1,0 +1,181 @@
+# Release build (P6.2.1). Builds the CLI and desktop portable bundles of a
+# version tag and attaches them to a draft GitHub release.
+#
+# - No signing key here (ADR-0012). The release stays a draft until the
+#   maintainer runs `sh packaging/sign-release.sh TAG` offline, which checks
+#   the assets, attaches release-manifest.txt.minisig and publishes.
+# - The token may write releases (`contents: write`); nothing else.
+# - Third-party actions are pinned to full commit SHAs as in ci.yml. Tools
+#   fetched by `run:` steps are pinned, a downloaded binary is checked
+#   against its SHA-256.
+# - The tag must equal `v` plus the workspace version: bundle.sh names its
+#   archives after the workspace version.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build, e.g. v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail instead of silently installing a toolchain other than the pinned one.
+  RUSTUP_AUTO_INSTALL: "0"
+  EBPF_TOOLCHAIN: nightly-2026-11-01
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check the tag
+        run: |
+          printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' ||
+            { echo "not a release tag: $TAG" >&2; exit 1; }
+          [ "$(uname -m)" = x86_64 ]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Check the tag against the workspace version
+        run: |
+          set -eu
+          version=$(awk '/^\[/ { pkg=($0=="[workspace.package]") } pkg && $1=="version" { gsub(/"/,"",$3); print $3 }' Cargo.toml)
+          [ "v$version" = "$TAG" ] ||
+            { echo "tag $TAG does not match workspace version $version" >&2; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install the toolchains
+        run: |
+          set -eu
+          rustup toolchain install --no-self-update
+          rustup toolchain install "$EBPF_TOOLCHAIN" --no-self-update --profile minimal --component rust-src
+          rustc --version
+          rustc "+$EBPF_TOOLCHAIN" -vV
+      # bpftool on Ubuntu 24.04 is linux-tools for the running kernel.
+      # libwebkit2gtk-4.1-0 pulls GTK 3; the desktop links the runtime
+      # SONAMEs (crates/desktop/src/native.rs), so no -dev packages.
+      - name: Install the build tools
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev zstd \
+            linux-tools-common "linux-tools-$(uname -r)" libwebkit2gtk-4.1-0
+          clang --version | head -n 1
+          llvm-objdump --version | grep -i 'llvm version'
+          bpftool version
+      # The official release asset (crates/sensor-linux-ebpf/README.md).
+      - name: Install bpf-linker 0.13.0
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  $RUNNER_TEMP/bpf-linker.tar.zst" |
+            sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar --zstd -xf "$RUNNER_TEMP/bpf-linker.tar.zst" -C "$RUNNER_TEMP/bin" bpf-linker
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/bpf-linker" --version
+      - name: Build the exec-sensor object
+        run: |
+          set -eu
+          build=$RUNNER_TEMP/build
+          mkdir -m 0700 "$build"
+          CARGO_TARGET_DIR=$build/ebpf LIBBPF_INCLUDE=/usr/include sh scripts/ebpf-build.sh exec-sensor
+          cat "$build/ebpf/ebpf-shim/tools.txt"
+          read -r sha sensor < "$build/ebpf/ebpf-shim/exec-sensor.sha256"
+          [ "$sensor" = exec-sensor ]
+          {
+            echo "BUILD=$build"
+            echo "OBJ=$build/ebpf/bpfel-unknown-none/release/exec-sensor"
+            echo "SHA=$sha"
+          } >> "$GITHUB_ENV"
+      # bundle.sh builds offline.
+      - name: Fetch the locked dependencies
+        run: cargo fetch --locked
+      - name: Bundle the CLI
+        run: |
+          set -eu
+          CARGO_TARGET_DIR=$(mktemp -d "$BUILD/cli.XXXXXXXX")
+          export CARGO_TARGET_DIR
+          sh packaging/bundle.sh --cli
+          echo "CLI_TARGET=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+      - name: Bundle the desktop
+        run: |
+          set -eu
+          CARGO_TARGET_DIR=$(mktemp -d "$BUILD/desktop.XXXXXXXX")
+          export CARGO_TARGET_DIR
+          sh packaging/bundle.sh --desktop
+          echo "DESKTOP_TARGET=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+      # release-manifest.txt v1, the format packaging/get-syte.sh accepts
+      # (packaging/README.md, "GitHub Releases and offline signing").
+      - name: Write the release manifest and checksums
+        run: |
+          set -eu
+          dist=$RUNNER_TEMP/dist
+          mkdir -m 0700 "$dist"
+          cli=antimalware-$VERSION-linux-x86_64-cli.tar.gz
+          desktop=antimalware-$VERSION-linux-x86_64-desktop.tar.gz
+          cp "$CLI_TARGET/$cli" "$DESKTOP_TARGET/$desktop" "$dist/"
+          cp "$BUILD/ebpf/ebpf-shim/exec-sensor.sha256" packaging/get-syte.sh "$dist/"
+          cd "$dist"
+          sum() { s=$(sha256sum < "$1"); printf '%s\n' "${s%% *}"; }
+          {
+            echo '#syte-release-manifest 1'
+            echo "version: $VERSION"
+            echo "tag: $TAG"
+            echo 'channel: stable'
+            echo 'arch: x86_64'
+            echo 'min_agent: 0.0.0'
+            echo "cli_archive: $cli"
+            echo "cli_sha256: $(sum "$cli")"
+            echo "cli_size: $(stat -c %s "$cli")"
+            echo "desktop_archive: $desktop"
+            echo "desktop_sha256: $(sum "$desktop")"
+            echo "desktop_size: $(stat -c %s "$desktop")"
+            echo "exec_sensor_sha256: $SHA"
+          } > release-manifest.txt
+          sha256sum "$cli" "$desktop" release-manifest.txt get-syte.sh > SHA256SUMS
+          cat release-manifest.txt SHA256SUMS exec-sensor.sha256
+          echo "DIST=$dist" >> "$GITHUB_ENV"
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          cd "$DIST"
+          set -- antimalware-*.tar.gz release-manifest.txt SHA256SUMS get-syte.sh exec-sensor.sha256
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            [ "$draft" = true ] ||
+              { echo "$TAG is already published; refusing to replace its assets" >&2; exit 1; }
+            # New assets void an earlier signature.
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq release-manifest.txt.minisig; then
+              gh release delete-asset "$TAG" release-manifest.txt.minisig --yes
+            fi
+            gh release upload "$TAG" --clobber "$@"
+          else
+            {
+              printf 'Unsigned draft. It stays a draft until the maintainer signs it offline\n'
+              printf '(ADR-0012), which attaches release-manifest.txt.minisig and publishes:\n\n'
+              printf '    sh packaging/sign-release.sh --publish %s\n\n' "$TAG"
+              printf 'Install a published release as root:\n\n'
+              printf '    sh get-syte.sh --cli --version %s\n' "$TAG"
+              printf '    sh get-syte.sh --desktop --user LOGIN --version %s\n\n' "$TAG"
+              printf 'get-syte.sh verifies the signature before it reads the manifest.\n'
+            } > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --draft --verify-tag --title "Syte $TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md" "$@"
+          fi
