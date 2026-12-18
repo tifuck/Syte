@@ -70,7 +70,8 @@ no response actions, even in `protect` mode.
   thread (P1.6.2), blocked on its request channel; the `observe` thread
   (P10.1.2), blocked on its condition variable until a reader asks for
   an `observations` sample (only in the initial pid and time
-  namespaces); the main thread,
+  namespaces); the `scan` thread (P3.3.8), blocked on its condition
+  variable until `ctl scan` asks; the main thread,
   waiting for shutdown or reload, with a one-second reporting deadline
   only when the store could not start. A one-shot
   `process-seed` worker waits for exec attachment before reading `/proc`.
@@ -479,6 +480,14 @@ boundary; its crate docs have the details.
   missing coverage on its own, whichever group it falls in. Without a
   sample the answer is `unavailable`, never an empty sample. See the
   [CLI contract](../../crates/ctl/README.md#process-observations).
+- `scan` (change role, P3.3.8): the `scan` thread scans one file or
+  directory with the published IOC and YARA content, one scan at a time,
+  at nice 10, without following symlinks or crossing file systems, within
+  bounds on file size, time, entries, depth and bytes. The control thread
+  waits for it without reading further requests, then writes one
+  `scan_file` line per entry, a `scan` summary and `end`. Matches become
+  alerts through the consumer. See the
+  [CLI contract](../../crates/ctl/README.md#scan).
 - `incidents.list` and `incidents.show` (read role, P5.1.6) each
   return one line through the same store queue: `incidents`, a page of
   at most 100 incidents changed after an optional `since` cursor (the

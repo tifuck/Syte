@@ -23,6 +23,7 @@ mod update;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
@@ -33,9 +34,9 @@ use syte_common::{
     Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
     AllowlistRemoveParams, CONFIG_PATH, Config, ConfigReloadParams, ConfigShowParams, Cursor,
     EndReason, ErrorCode, EventKey, EventsTailParams, INCIDENTS_PAGE_SIZE, IncidentsListParams,
-    IncidentsShowParams, KindFilter, Mode, NAME, ObservationsParams, PageSize, ProcessesListParams,
-    Request, RequestType, Response, ResponseLine, RulesResetParams, SCHEMA_VERSION, SkipReason,
-    StatusParams,
+    IncidentsShowParams, KindFilter, Mode, NAME, ObservationsParams, PageSize, PathText,
+    ProcessesListParams, Request, RequestType, Response, ResponseLine, RulesResetParams,
+    SCHEMA_VERSION, ScanParams, SkipReason, StatusParams,
 };
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -83,6 +84,14 @@ pub const EXIT_NOT_APPLIED: u8 = 12;
 /// `mode` wait for the agent's answer: past its own 30 s limit for a
 /// policy change, so the agent says first when the outcome is unknown.
 pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// How long `scan` waits for each line of its answer: past the agent's
+/// 120 s scan limit and the 10 s it waits beyond, so the agent says first
+/// when a scan ran out of time.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// `scan`: at least one file matched.
+pub const EXIT_SCAN_MATCHED: u8 = 13;
 
 /// How long `status` waits for its answer, `events tail` and `alerts
 /// tail` for the acknowledgement of their subscription, and `alerts list` and `alerts
@@ -192,6 +201,14 @@ commands:
                                   other keys kept), then ask the agent to
                                   reload; this build only detects: protect
                                   enforces nothing yet
+  scan <path> [--json]            scan a file or directory with the running
+                                  IOC lists and YARA rules (root only), one
+                                  line per file (matched, clean, skipped
+                                  with the reason, timed_out) and a summary;
+                                  symlinks are not followed, other file
+                                  systems not entered; matches are also
+                                  raised as alerts; --json prints each line
+                                  as received
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
                                   /etc/syte/agent.toml); works with
@@ -247,6 +264,7 @@ exit codes:
      reopened since): do not retry automatically; check it with alerts show
   12 a change was saved but is not in force: the agent refused the reload,
      or is not running (mode: it applies at the next start)
+  13 scan: at least one file matched
   (update: 1 when a release is refused, a download or install fails; 8 and
   9 as for config check)
 
@@ -322,6 +340,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             *json,
         ),
         Command::Mode { mode, config } => set_mode(&options, *mode, config.as_deref()),
+        Command::Scan { path, json } => scan(&options, path, *json),
         Command::ConfigCheck { file } => config_check(file.as_deref()),
         Command::UpdateCheck { paths, json } => update::check(paths, *json),
         Command::UpdateStatus { paths, json } => update::status(paths, *json),
@@ -710,6 +729,64 @@ fn too_many_events() -> Failure {
         EXIT_PROTOCOL,
         format!("the agent sent more than the {ALERT_EVENTS_MAX} cited events"),
     )
+}
+
+/// `scan`: one `scan` request, each line printed as it arrives. Exits
+/// [`EXIT_SCAN_MATCHED`] when a file matched; an answer without its
+/// summary is incomplete.
+fn scan(options: &Options, path: &Path, json: bool) -> Result<u8, Failure> {
+    let path = std::path::absolute(path)
+        .map_err(|e| Failure::new(EXIT_USAGE, format!("cannot resolve the path: {e}")))?;
+    let path = PathText::from_bytes(path.as_os_str().as_bytes());
+    if path.is_truncated() {
+        return Err(Failure::new(
+            EXIT_USAGE,
+            format!("the path is longer than {} bytes", PathText::MAX_BYTES),
+        ));
+    }
+    let mut conn = Conn::connect(&options.socket)?;
+    conn.set_timeout(Some(status_timeout().max(SCAN_TIMEOUT)))?;
+    conn.send(Request::Scan(ScanParams { path }))?;
+    let mut out = io::stdout().lock();
+    let mut matched = false;
+    let mut summarized = false;
+    loop {
+        let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
+            (raw, Item::Message(line)) => (raw, line),
+            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
+        };
+        let text = match &line.response {
+            Response::ScanFile(file) if !summarized => {
+                matched |= file.outcome.as_str() == "matched";
+                output::scan_file(file)
+            }
+            Response::Scan(summary) if !summarized => {
+                summarized = true;
+                output::scan_summary(summary)
+            }
+            Response::End(end) if summarized => {
+                answer_ended(&end.reason)?;
+                break;
+            }
+            Response::End(end) => {
+                answer_ended(&end.reason)?;
+                return Err(Failure::new(
+                    EXIT_PROTOCOL,
+                    "the scan answer ended without its summary".to_owned(),
+                ));
+            }
+            other => return Err(Failure::unexpected(other)),
+        };
+        if json {
+            let mut raw = raw;
+            raw.push(b'\n');
+            write_out(&mut out, &raw)?;
+        } else {
+            write_out(&mut out, text.as_bytes())?;
+        }
+    }
+    Ok(if matched { EXIT_SCAN_MATCHED } else { EXIT_OK })
 }
 
 /// `alerts list`: one page of `alerts.list`, each alert as it arrives.

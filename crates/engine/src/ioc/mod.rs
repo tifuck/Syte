@@ -47,7 +47,7 @@ pub use check::{FileVerdict, check_file};
 pub use diag::{Code, Diagnostic};
 pub use hash::{
     FileHasher, FileIdentity, FileKind, HashLimits, Hashed, NotChecked, OpenError, OpenedFile,
-    open_regular,
+    open_regular, open_regular_at,
 };
 pub use parse::{ListInfo, ListType, Origin, ParsedList, parse_list};
 pub use set::{HashMatch, IocLoad, IocSet, IocSetBuilder, IpMatch};

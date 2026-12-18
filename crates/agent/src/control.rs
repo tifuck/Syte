@@ -18,6 +18,7 @@
 //! - [`access`]: peer credentials, the role decision, the group database.
 //! - [`tap`]: the `events.tail` fan-out and its per-subscriber buffers.
 //! - [`observe`]: the `observations` sampler and its worker thread.
+//! - [`scan`]: the on-demand `scan` worker thread.
 //! - [`server`]: the loop, the clients, the requests, `status`.
 //!
 //! # Limits
@@ -80,6 +81,7 @@
 
 pub mod access;
 pub mod observe;
+pub mod scan;
 pub mod server;
 pub mod socket;
 pub mod tap;

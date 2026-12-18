@@ -21,8 +21,9 @@ use crate::line::{
 use crate::payload::{closed_enum, is_name, open_enum};
 use crate::{
     BootId, Confidence, Connection, Event, EventId, EventKey, EventKind, FileId, HostId, LineError,
-    List, LogLevel, MessageText, Mode, MonoTime, NameText, ParseError, ProcessKey, RequestId,
-    SCHEMA_VERSION, Severity, Sha256, TechniqueId, Text, TitleText, User, UserId, WallTime, wire,
+    List, LogLevel, MessageText, Mode, MonoTime, NameText, ParseError, PathText, ProcessKey,
+    RequestId, SCHEMA_VERSION, Severity, Sha256, TechniqueId, Text, TitleText, User, UserId,
+    WallTime, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -301,6 +302,13 @@ requests! {
     /// as SIGHUP does, and answer once it is done. Answer: one `policy`
     /// line.
     ConfigReload(ConfigReloadParams) => "config.reload", Change, One;
+    /// `scan`: scan one file or directory on demand with the running IOC
+    /// and YARA content (P3.3.8). Root only: the agent reads what the path
+    /// names with its own privileges. One scan runs at a time; another is
+    /// `busy`. Answer: one `scan_file` line per entry reported
+    /// ([`ScanFile`]), one `scan` line with the summary ([`ScanSummary`]),
+    /// then `end`.
+    Scan(ScanParams) => "scan", Change, Finite;
 }
 
 impl Request {
@@ -795,6 +803,79 @@ pub struct PolicyChanged {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationsParams {}
+
+/// Parameters of `scan`: the absolute path of a file or directory. The
+/// agent refuses a truncated or relative path, or one with a NUL byte.
+/// Unknown fields are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanParams {
+    /// What to scan.
+    pub path: PathText,
+}
+
+/// Most rule ids one `scan_file` line names: one IOC list and the 16 YARA
+/// rules a verdict keeps.
+pub const SCAN_MATCHES_MAX: usize = 17;
+
+/// One `scan_file` line: the result for one entry of a `scan`. Every file
+/// looked at gets one; a directory only when it was not entered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanFile {
+    /// The requested path joined with the names below it.
+    pub path: PathText,
+    /// `matched`, `clean`, `skipped` or `timed_out`. Only `clean` says
+    /// that nothing matched.
+    pub outcome: Ident,
+    /// Why a `skipped` entry was not scanned: `too_large`, `symlink`
+    /// (never followed), `special` (FIFO, socket or device, never
+    /// opened), `not_regular`, `other_filesystem` (never crossed),
+    /// `excluded` (a virtual file system such as `/proc`), `unreadable`,
+    /// `changed` (while it was read), `too_deep` or `error` (the scanner
+    /// failed); `null` otherwise.
+    pub reason: Option<Ident>,
+    /// The content's SHA-256, when the file was read in full.
+    pub sha256: Option<Sha256>,
+    /// The rule ids that matched, as on the alerts they raise:
+    /// `ioc:<list id>` and `yara:<namespace>:<rule>`.
+    pub matches: List<NameText, SCAN_MATCHES_MAX>,
+}
+
+/// Body of `scan`: the summary after the `scan_file` lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanSummary {
+    /// Agent answering the request.
+    pub boot_id: BootId,
+    /// The running generation scanned with (`rules.list`'s).
+    #[serde(with = "wire::decimal_u64")]
+    pub generation: u64,
+    /// SHA-256 indicators loaded.
+    #[serde(with = "wire::decimal_u64")]
+    pub ioc_hashes: u64,
+    /// YARA rules loaded.
+    #[serde(with = "wire::decimal_u64")]
+    pub yara_rules: u64,
+    /// `scan_file` lines sent: the sum of the four counts below.
+    pub files: u32,
+    /// Entries that matched.
+    pub matched: u32,
+    /// Entries scanned without a match.
+    pub clean: u32,
+    /// Entries not scanned.
+    pub skipped: u32,
+    /// Entries whose scan ran out of time.
+    pub timed_out: u32,
+    /// Bytes read from scanned files.
+    #[serde(with = "wire::decimal_u64")]
+    pub bytes: u64,
+    /// How long the scan took.
+    #[serde(with = "wire::decimal_u64")]
+    pub elapsed_ns: u64,
+    /// Why the scan ended before every entry was looked at:
+    /// `time_limit`, `entry_limit`, `file_limit`, `byte_limit` or
+    /// `shutdown`; `null` when it finished.
+    pub stopped: Option<Ident>,
+}
 
 /// Most processes in one `observations` sample: one sampler window.
 pub const OBSERVATION_PROCESSES_MAX: usize = 128;
@@ -1319,6 +1400,10 @@ pub enum Response {
     /// Wire type `policy`: the answer to `rules.set`, `rules.reset` and
     /// `config.reload`.
     Policy(PolicyChanged),
+    /// Wire type `scan_file`: one entry of a `scan`.
+    ScanFile(Box<ScanFile>),
+    /// Wire type `scan`: the summary of a `scan`.
+    Scan(Box<ScanSummary>),
     /// Wire type `error`: the request failed; the last line for it.
     Error(ErrorBody),
     /// Wire type `event`: one event, from `events.tail` or one an alert
@@ -1351,6 +1436,8 @@ impl Response {
             Self::Incident(_) => "incident",
             Self::AllowlistChanged(_) => "allowlist_changed",
             Self::Policy(_) => "policy",
+            Self::ScanFile(_) => "scan_file",
+            Self::Scan(_) => "scan",
             Self::Error(_) => "error",
             Self::Event(_) => EVENT,
             Self::Alert(_) => ALERT,
@@ -1380,6 +1467,8 @@ impl Serialize for ResponseBody<'_> {
             Response::Incident(body) => body.serialize(s),
             Response::AllowlistChanged(body) => body.serialize(s),
             Response::Policy(body) => body.serialize(s),
+            Response::ScanFile(body) => body.serialize(s),
+            Response::Scan(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
             Response::Event(body) => body.serialize(s),
             Response::Alert(body) => body.serialize(s),
@@ -1436,6 +1525,8 @@ impl ResponseLine {
             "incident" => Response::Incident(read_body(text).map_err(invalid)?),
             "allowlist_changed" => Response::AllowlistChanged(read_body(text).map_err(invalid)?),
             "policy" => Response::Policy(read_body(text).map_err(invalid)?),
+            "scan_file" => Response::ScanFile(read_body(text).map_err(invalid)?),
+            "scan" => Response::Scan(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
             "lost" => Response::Lost(read_body(text).map_err(invalid)?),
             "end" => Response::End(read_body(text).map_err(invalid)?),
@@ -2138,6 +2229,15 @@ mod tests {
                 r#"{"v":1,"id":"15","type":"observations","body":{}}"#.to_owned(),
             ),
             (
+                line(
+                    16,
+                    Request::Scan(ScanParams {
+                        path: PathText::from("/tmp"),
+                    }),
+                ),
+                r#"{"v":1,"id":"16","type":"scan","body":{"path":"/tmp"}}"#.to_owned(),
+            ),
+            (
                 line(3, Request::EventsTail(EventsTailParams::default())),
                 r#"{"v":1,"id":"3","type":"events.tail","body":{}}"#.to_owned(),
             ),
@@ -2367,6 +2467,7 @@ mod tests {
                 | RequestType::RulesSet
                 | RequestType::RulesReset
                 | RequestType::ConfigReload => (Role::Change, Reply::One),
+                RequestType::Scan => (Role::Change, Reply::Finite),
             };
             assert_eq!(ty.role(), role, "{}", ty.as_str());
             assert_eq!(ty.reply(), reply, "{}", ty.as_str());
@@ -2579,6 +2680,29 @@ mod tests {
                 refused: Some(MessageText::from("why")),
                 generation: u64::MAX,
             }),
+            Response::ScanFile(Box::new(ScanFile {
+                path: PathText::from_partial_bytes(&[0xff; 4096]),
+                outcome: ident("matched"),
+                reason: Some(ident("too_large")),
+                sha256: Some(Sha256::from_bytes([0xab; 32])),
+                matches: List::from_items(
+                    (0..=SCAN_MATCHES_MAX).map(|_| NameText::from_partial_bytes(&[0; 256])),
+                ),
+            })),
+            Response::Scan(Box::new(ScanSummary {
+                boot_id,
+                generation: u64::MAX,
+                ioc_hashes: u64::MAX,
+                yara_rules: 0,
+                files: u32::MAX,
+                matched: 1,
+                clean: 2,
+                skipped: 3,
+                timed_out: 4,
+                bytes: u64::MAX,
+                elapsed_ns: u64::MAX,
+                stopped: Some(ident("time_limit")),
+            })),
         ] {
             let line = ResponseLine {
                 id: Some(id(u64::MAX)),
@@ -2950,7 +3074,8 @@ mod tests {
                     .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
                 "{name}"
             );
-            // Only acknowledging and local policy changes change state.
+            // Only acknowledging and local policy changes change state;
+            // a scan reads anything root can, so it is root's too.
             let changes = matches!(
                 ty,
                 RequestType::AlertsAck
@@ -2959,6 +3084,7 @@ mod tests {
                     | RequestType::RulesSet
                     | RequestType::RulesReset
                     | RequestType::ConfigReload
+                    | RequestType::Scan
             );
             let role = if changes { Role::Change } else { Role::Read };
             assert_eq!(ty.role(), role, "{name}");
@@ -2969,7 +3095,14 @@ mod tests {
             let ty = line.request.request_type();
             assert_eq!(line.request.role(), ty.role());
         }
-        for bad in ["", "Status", "status ", "alerts", "scan", "events.tail\0"] {
+        for bad in [
+            "",
+            "Status",
+            "status ",
+            "alerts",
+            "scan.start",
+            "events.tail\0",
+        ] {
             assert_eq!(RequestType::from_name(bad), None, "{bad:?}");
         }
     }

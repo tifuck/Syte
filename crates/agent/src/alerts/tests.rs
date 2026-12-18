@@ -252,7 +252,13 @@ fn run_live(
         queue.try_send(0, event.clone()).unwrap();
     }
     queue.close();
-    let (consumer, local) = live_consumer(Some(fx.path), hub, Lineage::new(None), state);
+    let (consumer, local) = live_consumer(
+        Some(fx.path),
+        hub,
+        Lineage::new(None),
+        state,
+        Arc::default(),
+    );
     assert!(local.is_none());
     let stage = ConsumerStage::start(
         &queue,
@@ -353,7 +359,13 @@ fn live_refusal_forgets_the_key_and_the_next_match_stores_its_own_trigger() {
     let (requests, receiver) = mpsc::sync_channel(1);
     let path = AlertPath::new(requests, forgotten, Arc::clone(&shared));
     let stats = AlertStats { shared };
-    let (mut consumer, _) = live_consumer(Some(path), &feed_hub(1), Lineage::new(None), &config);
+    let (mut consumer, _) = live_consumer(
+        Some(path),
+        &feed_hub(1),
+        Lineage::new(None),
+        &config,
+        Arc::default(),
+    );
     let mut ids = stamper();
     let flags = HealthFlags::default();
     let mut send = |pid| {
@@ -518,7 +530,13 @@ fn live_evidence_reload_applies_overrides_and_keeps_the_last_good_generation() {
     };
     let hub = feed_hub(1 << 20);
     let tap = hub.subscribe(RequestId::new(1), None);
-    let (mut consumer, _) = live_consumer(Some(fx.path), &hub, Lineage::new(None), &config);
+    let (mut consumer, _) = live_consumer(
+        Some(fx.path),
+        &hub,
+        Lineage::new(None),
+        &config,
+        Arc::default(),
+    );
     let mut ids = fx.stamper;
     // Drive one consumer synchronously so reloads fall exactly between events.
     let mut send = |pid, mode| {
@@ -583,7 +601,8 @@ fn live_without_store_reports_only_packaged_matches_and_keeps_the_tap() {
 
     let hub = feed_hub(1 << 20);
     let tap = hub.subscribe(RequestId::new(1), None);
-    let (mut consumer, local) = live_consumer(path, &hub, Lineage::new(None), &config);
+    let (mut consumer, local) =
+        live_consumer(path, &hub, Lineage::new(None), &config, Arc::default());
     let local = local.unwrap();
     let mut ids = stamper();
     let flags = HealthFlags::default();
@@ -627,7 +646,8 @@ fn live_without_store_counts_exhausted_events_and_recovers() {
     let config = live_config(&tmp, &exhaustion_rules());
     let hub = feed_hub(1 << 20);
     let tap = hub.subscribe(RequestId::new(1), None);
-    let (mut consumer, local) = live_consumer(None, &hub, Lineage::new(None), &config);
+    let (mut consumer, local) =
+        live_consumer(None, &hub, Lineage::new(None), &config, Arc::default());
     let local = local.unwrap();
     let mut ids = stamper();
     let flags = HealthFlags::default();

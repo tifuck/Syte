@@ -7,9 +7,6 @@ checks. IDs refer to the original task details in Git history.
 
 ## 1. Finish the existing Linux paths
 
-- **Make scanning usable.** With the engine, loaders and starter content in
-  place, expose `syte-ctl scan <path>` through the agent. Generated fixtures
-  must show matches, clean results, skips and timeouts distinctly. (P3.3.8)
 - **Bound resource use.** Benchmark queue loss, alert latency, scanner and
   pack memory, and idle/build costs with and without five-second console
   refresh. Repeat with file and connection loads once those sensors exist.

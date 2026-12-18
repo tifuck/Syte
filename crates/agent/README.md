@@ -65,6 +65,17 @@ cached one marked stale or `unavailable`. A sample past its deadline
 later requests get that answer at once and start no second sample until
 it ends (P10.1.8); no status counters are added. See the
 [CLI contract](../ctl/README.md#process-observations).
+`scan` (change role, `control::scan`, P3.3.8) runs on the `scan`
+thread at nice 10, one scan at a time, with one published generation
+for the whole scan. It walks by descriptor (`openat`, never following a
+symlink or entering another file system, opening only regular files with
+`O_NONBLOCK`), excludes a path on a virtual file system and bounds file
+size, time per file and scan, entries, depth and bytes. The control
+thread writes its `scan_file` lines under the soft buffer limit after
+the scan finished, waiting at most the scan limit plus 10 s. Matches go
+to the consumer through a bounded inbox and become alerts with a scan
+trigger; a full inbox drops the alert and logs it, never the result. See
+the [CLI contract](../ctl/README.md#scan).
 The `alerts` thread also builds the allowlist set from the store at
 start, leaves out and counts rows the engine refuses, removes expired
 rows when they are due and hands each new set to the consumer without
@@ -241,7 +252,7 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   through `IocSetBuilder`. The pack's bytes are released before the local
   list walk, and each local file's bytes after parsing. `Rules::yara`
   (P3.3.9) holds YARA-X rules compiled only from verified `yara/*.yar`
-  sources, or `None` without rules. Neither set triggers scans yet.
+  sources, or `None` without rules. Only `scan` (P3.3.8) scans with them.
 - Any pack walk finding, failed verification, older or conflicting pack
   (`decide`), invalid behavior rule, invalid IOC list or YARA compilation
   error refuses the entire pack. At start or without an active pack,

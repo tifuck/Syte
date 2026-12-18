@@ -328,6 +328,7 @@ fn the_control_thread_beats_when_poked() {
         capabilities: Vec::new(),
         observer: None,
         policy: None,
+        scanner: None,
     };
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
     let server = ControlServer::start(socket, hub, None, status, Limits::default(), euid).unwrap();

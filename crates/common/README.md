@@ -85,7 +85,10 @@ What exists (P1.2.1 to P1.2.4):
   operator, time or path (P5.1.9), `observations` (one `ObservationSample`: a window of
   at most 128 processes and 1024 sockets with `ObservationGaps` for
   processes and sockets kept apart; every gap field required, `u64` and
-  `i64` as decimal strings; the largest sample fits one line), `events.tail`, `alerts.list`, `alerts.get`,
+  `i64` as decimal strings; the largest sample fits one line), the
+  change-role `scan` (`ScanParams` with one path; `scan_file` lines of
+  `ScanFile`, one `scan` line of `ScanSummary`, then `end`; P3.3.8),
+  `events.tail`, `alerts.list`, `alerts.get`,
   `alerts.tail`, `alerts.ack` (change role), with an
   optional `AckCondition` sent as both `if_cursor` and `if_agent_boot_id`
   or neither), each with its `Role` and `Reply` from one table; the

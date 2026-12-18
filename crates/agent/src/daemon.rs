@@ -103,6 +103,7 @@ use crate::alerts::{
     AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity, retention,
 };
 use crate::control::observe::Observer;
+use crate::control::scan::{Inbox, ScanAlerts, ScanBounds, Scanner};
 use crate::control::server::{ControlServer, StatusSource};
 use crate::control::socket::{ControlSocket, SocketError};
 use crate::control::tap::{EventTap, Hub};
@@ -246,8 +247,9 @@ pub(crate) fn live_consumer(
     hub: &Arc<Hub>,
     lineage: Lineage,
     state: &Arc<ConfigState>,
+    scans: Arc<Inbox>,
 ) -> (Box<dyn Consumer>, Option<Arc<LocalActivity>>) {
-    let (rules, local) = LiveRules::new(Arc::clone(state), path);
+    let (rules, local) = LiveRules::new(Arc::clone(state), path, scans);
     let consumer = Observed::new(rules)
         .with_lineage(lineage)
         .with(Box::new(EventTap::new(Arc::clone(hub))));
@@ -546,7 +548,8 @@ fn run_pipeline(
     } = sensors::registered(&host);
     let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
-    let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state);
+    let scans = Arc::new(Inbox::default());
+    let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state, Arc::clone(&scans));
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -581,6 +584,21 @@ fn run_pipeline(
                 .ok()
         })
         .unzip();
+    let wake_stats = pipeline.stats();
+    let scan_alerts = ScanAlerts {
+        inbox: scans,
+        wake: Box::new(move || wake_stats.wake_consumer()),
+    };
+    let (scanner, scanner_thread) = Scanner::start(
+        Arc::clone(reloader.state),
+        Arc::clone(&hub),
+        boot_id,
+        test_hooks::scan_bounds(ScanBounds::default()),
+        Some(scan_alerts),
+    )
+    .map_err(|e| log::error!("scans unavailable: cannot start the scanner: {e}"))
+    .ok()
+    .unzip();
     if let Some(seed) = &sensor_health.seed {
         pipeline.start_seed(Arc::clone(seed), proc_root);
     }
@@ -612,6 +630,7 @@ fn run_pipeline(
         capabilities: host.capabilities(requires),
         observer,
         policy: Some(Arc::clone(&desk)),
+        scanner,
     };
     let limits = test_hooks::control_limits(Limits::default());
     // Answers of the `alerts` thread wake the control thread.
@@ -697,6 +716,7 @@ fn run_pipeline(
     let report = pipeline.shutdown(others);
     let control_finished = control.is_none_or(|control| control.shutdown(others));
     let observer_finished = observer_thread.is_none_or(|thread| thread.shutdown(others));
+    let scanner_finished = scanner_thread.is_none_or(|thread| thread.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
     let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
     if let Some(activity) = local {
@@ -711,7 +731,12 @@ fn run_pipeline(
         queue.refused,
         queue.length
     );
-    if report.is_clean() && control_finished && observer_finished && alerts_finished {
+    if report.is_clean()
+        && control_finished
+        && observer_finished
+        && scanner_finished
+        && alerts_finished
+    {
         EXIT_OK
     } else {
         log::error!("unclean shutdown");
@@ -753,7 +778,8 @@ mod tests {
             let hub = Arc::new(Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap());
             let lineage = Lineage::new(None);
             let stats = lineage.stats();
-            let (mut consumer, local) = live_consumer(path, &hub, lineage, &empty_config());
+            let (mut consumer, local) =
+                live_consumer(path, &hub, lineage, &empty_config(), Arc::default());
             assert_eq!(local.is_none(), store);
             let mut ids =
                 EventStamper::new(BootId::from_bytes([1; 16]), HostId::from_bytes([2; 16]));
@@ -845,7 +871,7 @@ mod tests {
         let stage = ConsumerStage::start(
             &queue,
             EventStamper::new(boot, host),
-            live_consumer(path, &hub, lineage, &empty_config()).0,
+            live_consumer(path, &hub, lineage, &empty_config(), Arc::default()).0,
             Box::new(|| panic!("consumer failed")),
         )
         .unwrap();

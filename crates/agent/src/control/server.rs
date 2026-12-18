@@ -96,18 +96,30 @@
 //!   from its start, so an overdue refresh is not waited for); then the
 //!   cached sample marked stale, or `unavailable`
 //!   ([`OBSERVATIONS_UNAVAILABLE`]) without one or without a sampler.
+//! - `scan` (change role, P3.3.8) goes to the `scan` worker
+//!   ([`Scanner`]): a path that is cut, not absolute or with a NUL
+//!   byte is `invalid_request`; a scan already
+//!   running is `busy`. The connection reads no further request until
+//!   the answer, waiting at most the scan's time limit plus
+//!   [`ANSWER_GRACE`](super::scan::ANSWER_GRACE), then `busy`. The
+//!   `scan_file` lines are written while the connection's buffer is below
+//!   [`OUT_SOFT_MAX_BYTES`], then the `scan` summary and `end`. Without a
+//!   scanner the answer is `unavailable`.
 //!
 //! Requests on one connection are answered in order: each answer is
 //! appended to the connection's buffer before the next line is read, and a
 //! subscription's lines start only after the answers before it are sent.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::mem;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -122,9 +134,9 @@ use syte_common::{
     AllowlistPage, AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter, Cursor,
     End, EndReason, ErrorBody, ErrorCode, Event, HostId, INCIDENTS_PAGE_SIZE, Ident,
     IncidentClosed, IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage, LineHead,
-    LineSplitter, List, Lost, MessageText, NameText, PageSize, ParseError, PublicConfig, Request,
-    RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
-    SCHEMA_VERSION, Status, Subscribed, Text, User, UserId,
+    LineSplitter, List, Lost, MessageText, NameText, PageSize, ParseError, PathText, PublicConfig,
+    Request, RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
+    SCHEMA_VERSION, ScanFile, ScanSummary, Status, Subscribed, Text, User, UserId,
 };
 use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
@@ -133,6 +145,7 @@ use syte_store::{
 
 use super::access::{self, Access, Peer};
 use super::observe::{Observer, Ticket};
+use super::scan::{ANSWER_GRACE, Scanner};
 use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
@@ -308,6 +321,8 @@ pub struct StatusSource {
     /// The way to the main thread for policy changes; `None` without
     /// one (`unavailable`).
     pub policy: Option<Arc<Desk>>,
+    /// The `scan` worker; `None` when it did not start.
+    pub scanner: Option<Arc<Scanner>>,
 }
 
 impl StatusSource {
@@ -406,6 +421,8 @@ enum Mode {
         ticket: u64,
         asked: Instant,
     },
+    /// Waiting for a `scan`, then writing its lines.
+    Scan(Box<ScanOp>),
     /// Writing its last lines, then closing.
     Closing,
 }
@@ -479,6 +496,17 @@ struct ListOp {
     rows: VecDeque<ListedAlert>,
     /// The last chunk was not full: nothing more matched when it was read.
     exhausted: bool,
+}
+
+/// One `scan` answer: the ticket until the report arrives, then the lines
+/// still to write.
+struct ScanOp {
+    id: RequestId,
+    ticket: u64,
+    /// The longest the connection waits for the report.
+    until: Instant,
+    /// The lines still to write and the summary, once the scan finished.
+    report: Option<(VecDeque<ScanFile>, ScanSummary)>,
 }
 
 /// What the loop shares with every client it serves.
@@ -593,6 +621,7 @@ impl Client {
             Mode::Alerts(op) => {
                 op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
             }
+            Mode::Scan(op) => op.report.is_some() && self.out_bytes < OUT_SOFT_MAX_BYTES,
             Mode::Observe { .. } | Mode::Policy { .. } | Mode::Closing => false,
         }
     }
@@ -602,7 +631,11 @@ impl Client {
         let wants_input = match self.mode {
             Mode::Requests => !self.lines_pending,
             Mode::Subscribed(_) => true,
-            Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. } | Mode::Closing => false,
+            Mode::Alerts(_)
+            | Mode::Observe { .. }
+            | Mode::Policy { .. }
+            | Mode::Scan(_)
+            | Mode::Closing => false,
         };
         if wants_input && !self.read_closed {
             flags |= PollFlags::IN;
@@ -642,6 +675,10 @@ impl Client {
                 .into_iter()
                 .flatten()
                 .min(),
+            Mode::Scan(op) => [writing, op.report.is_none().then_some(op.until)]
+                .into_iter()
+                .flatten()
+                .min(),
             Mode::Closing => writing,
         }
     }
@@ -659,7 +696,7 @@ impl Client {
         if revents.contains(PollFlags::HUP)
             && matches!(
                 self.mode,
-                Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. }
+                Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. } | Mode::Scan(_)
             )
         {
             self.done = true;
@@ -673,6 +710,7 @@ impl Client {
             self.step_alerts(ctx, now);
             self.step_observe(ctx, now);
             self.step_policy(ctx, now);
+            self.step_scan(ctx, now);
             self.pull(ctx.hub, now);
             self.flush(now);
         }
@@ -689,7 +727,11 @@ impl Client {
             Ok(n) => {
                 if matches!(
                     self.mode,
-                    Mode::Requests | Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. }
+                    Mode::Requests
+                        | Mode::Alerts(_)
+                        | Mode::Observe { .. }
+                        | Mode::Policy { .. }
+                        | Mode::Scan(_)
                 ) {
                     self.splitter.push(buf.get(..n).unwrap_or_default());
                     self.lines_pending = true;
@@ -921,6 +963,7 @@ impl Client {
                 let request = PolicyRequest::Reload { by: self.peer.uid };
                 self.start_policy(line.id, request, ctx, now);
             }
+            Request::Scan(params) => self.start_scan(line.id, &params.path, ctx, now),
             Request::IncidentsList(params) => self.start_incidents(line.id, params, ctx, now),
             Request::IncidentsShow(params) => self.start_alerts(
                 line.id,
@@ -1132,7 +1175,7 @@ impl Client {
                     self.store_timed_out(id, ack, ctx, now);
                 }
             }
-            Mode::Observe { .. } | Mode::Policy { .. } => {
+            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Scan(_) => {
                 if write_stalled {
                     self.time_out(ctx, "answers not read");
                 }
@@ -1179,6 +1222,7 @@ impl Client {
                     self.respond(&end_line(op.id, EndReason::Shutdown), now);
                 }
             },
+            Mode::Scan(op) => self.respond(&end_line(op.id, EndReason::Shutdown), now),
             Mode::Observe { .. } | Mode::Policy { .. } | Mode::Requests | Mode::Closing => {}
         }
         self.lines_pending = false;
@@ -1262,6 +1306,95 @@ impl Client {
         };
         self.mode = Mode::Requests;
         self.respond(&line, now);
+    }
+}
+
+/// `scan` (module docs).
+impl Client {
+    /// Checks the path and starts the scan, waiting in [`Mode::Scan`].
+    fn start_scan(&mut self, id: RequestId, path: &PathText, ctx: &Ctx<'_>, now: Instant) {
+        let Some(scanner) = ctx.status.scanner.as_deref() else {
+            bump(&ctx.counters.unavailable);
+            let message = "scans are not available in this agent";
+            self.respond(&error_line(id, ErrorCode::Unavailable, message), now);
+            return;
+        };
+        let bytes = path.as_bytes();
+        if path.is_truncated() || bytes.first() != Some(&b'/') || bytes.contains(&0) {
+            let message = "the path must be absolute, whole and without a NUL byte";
+            self.invalid(id, message, ctx, now);
+            return;
+        }
+        let Some(ticket) = scanner.request(PathBuf::from(OsStr::from_bytes(bytes))) else {
+            let message = "another scan is in progress; try again when it is done";
+            self.respond(&error_line(id, ErrorCode::Busy, message), now);
+            return;
+        };
+        bump(&ctx.counters.served);
+        let until = now + scanner.bounds().total_timeout + ANSWER_GRACE;
+        self.mode = Mode::Scan(Box::new(ScanOp {
+            id,
+            ticket,
+            until,
+            report: None,
+        }));
+    }
+
+    /// Takes the report once the scan finished, then writes its lines
+    /// while the buffer is below [`OUT_SOFT_MAX_BYTES`].
+    fn step_scan(&mut self, ctx: &Ctx<'_>, now: Instant) {
+        let Mode::Scan(op) = &mut self.mode else {
+            return;
+        };
+        let Some(scanner) = ctx.status.scanner.as_deref() else {
+            return;
+        };
+        let id = op.id;
+        if op.report.is_none() {
+            match scanner.take(op.ticket) {
+                Some(Ok(report)) => op.report = Some((report.files.into(), report.summary)),
+                Some(Err((code, message))) => {
+                    if code == ErrorCode::InvalidRequest {
+                        bump(&ctx.counters.invalid);
+                    }
+                    self.mode = Mode::Requests;
+                    self.respond(&error_line(id, code, &message), now);
+                    return;
+                }
+                None if now >= op.until => {
+                    self.mode = Mode::Requests;
+                    let message = "the scan did not finish in time; try again when it is done";
+                    self.respond(&error_line(id, ErrorCode::Busy, message), now);
+                    return;
+                }
+                None => return,
+            }
+        }
+        while self.out_bytes < OUT_SOFT_MAX_BYTES {
+            let Mode::Scan(op) = &mut self.mode else {
+                return;
+            };
+            let Some((files, summary)) = &mut op.report else {
+                return;
+            };
+            let response = match files.pop_front() {
+                Some(file) => Response::ScanFile(Box::new(file)),
+                None => Response::Scan(Box::new(summary.clone())),
+            };
+            let last = matches!(response, Response::Scan(_));
+            self.respond(
+                &ResponseLine {
+                    id: Some(id),
+                    response,
+                },
+                now,
+            );
+            if last {
+                self.mode = Mode::Requests;
+                self.respond(&end_line(id, EndReason::Complete), now);
+                return;
+            }
+        }
     }
 }
 

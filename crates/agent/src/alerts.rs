@@ -247,7 +247,9 @@ use syte_common::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventStamper,
     Ident, MonoTime, RequestId, SensorEvent, SharedBody, StoreConfig, User, WallTime,
 };
-use syte_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
+use syte_engine::alert::{
+    AgentAlert, AlertOutcome, AlertUpdate, Alerter, Context, KnownBad, Raise, Trigger, YaraMatch,
+};
 use syte_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
 use syte_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
 use syte_engine::process_tree::ProcessTree;
@@ -258,6 +260,7 @@ use syte_store::{
     StoredAlert, StoredAllowlistEntry, StoredIncident,
 };
 
+use crate::control::scan::{Finding, Inbox, Matched};
 use crate::control::server::alert_item;
 use crate::control::tap::{Hub, Subscription};
 use crate::reload::ConfigState;
@@ -1000,6 +1003,41 @@ impl AlertPath {
         self.publish_dedupe();
     }
 
+    /// Raises a match of an on-demand scan (`control::scan`): no process,
+    /// the scan's times, the file with its digest. Never blocks.
+    pub(crate) fn scan_finding(
+        &mut self,
+        finding: &Finding,
+        stamp: impl FnOnce(SensorEvent) -> Option<Event>,
+    ) {
+        let (mono, wall) = finding.at;
+        let trigger = Trigger::Scan { mono, wall };
+        let file_id = Some(finding.file_id);
+        let outcome = match &finding.matched {
+            Matched::Ioc(set) => {
+                let Some(hit) = set.lookup_sha256(&finding.digest) else {
+                    return;
+                };
+                self.alerter().known_bad(&KnownBad {
+                    hit,
+                    path: &finding.path,
+                    file_id,
+                    trigger,
+                    context: Context::default(),
+                })
+            }
+            Matched::Yara(hit) => self.alerter().yara(&YaraMatch {
+                hit,
+                digest: finding.digest,
+                path: &finding.path,
+                file_id,
+                trigger,
+                context: Context::default(),
+            }),
+        };
+        self.handle(outcome, Vec::new(), stamp);
+    }
+
     /// Raises the health alerts set in `flags` whose gate is open (module
     /// docs), at the time `now` returns; `now` is called only if a flag is
     /// set. A gated flag stays set; returns how long until the first gate
@@ -1112,12 +1150,15 @@ pub(crate) struct LiveRules {
     state: Arc<ConfigState>,
     scratch: EvaluationScratch,
     output: Result<AlertPath, Arc<LocalActivity>>,
+    /// Matches of on-demand scans, raised on every wake.
+    scans: Arc<Inbox>,
 }
 
 impl LiveRules {
     pub(crate) fn new(
         state: Arc<ConfigState>,
         path: Option<AlertPath>,
+        scans: Arc<Inbox>,
     ) -> (Self, Option<Arc<LocalActivity>>) {
         let output = path.ok_or_else(Arc::default);
         let local = output.as_ref().err().cloned();
@@ -1126,9 +1167,32 @@ impl LiveRules {
                 state,
                 scratch: EvaluationScratch::default(),
                 output,
+                scans,
             },
             local,
         )
+    }
+}
+
+impl LiveRules {
+    /// Raises the scan matches waiting; without a store they are only
+    /// counted with the rule matches.
+    fn raise_scans(&mut self, stamper: &mut EventStamper) {
+        let findings = self.scans.drain();
+        match &mut self.output {
+            Ok(path) => {
+                for finding in &findings {
+                    path.scan_finding(finding, |alert| stamper.stamp(alert));
+                }
+            }
+            Err(local) => {
+                if !findings.is_empty() {
+                    local
+                        .matches
+                        .fetch_add(findings.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
     }
 }
 
@@ -1179,10 +1243,12 @@ impl Consumer for LiveRules {
     }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
+        self.raise_scans(stamper);
         self.output.as_mut().ok()?.health(flags, stamper)
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        self.raise_scans(stamper);
         if let Ok(path) = &mut self.output {
             path.finish(flags, stamper);
         }
