@@ -107,7 +107,7 @@ pub fn write_pack(root: &Path, version: u64, files: &[(&str, &[u8])]) {
         "#pack-manifest 1\n#pack: default\n#version: {version}\n#min_agent: 0.0.0\n\
          #created: 2026-12-13\n"
     );
-    for kind in ["behavior", "fim"] {
+    for kind in ["behavior", "fim", "ioc", "yara"] {
         if listed
             .iter()
             .any(|(p, _)| p.starts_with(&format!("{kind}/")))

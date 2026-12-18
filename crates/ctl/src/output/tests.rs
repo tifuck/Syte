@@ -156,6 +156,10 @@ capabilities
         homes_unresolved: 2,
         home_read_failures: 3,
         evaluations_exhausted: u64::MAX,
+        content: Some(List::from_items([Counter {
+            name: ident("yara.rules"),
+            value: 42,
+        }])),
     }));
     let section = "
 rule health
@@ -165,6 +169,7 @@ rule health
   evaluations_exhausted  18446744073709551615
 ";
     assert!(output_status(&status).contains(section));
+    assert!(output_status(&status).contains("  yara.rules                       42\n"));
 
     let empty = Status {
         sensors: List::new(),

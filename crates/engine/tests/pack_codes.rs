@@ -222,12 +222,11 @@ fn p008_content_format_versions() {
     assert_eq!(findings(pack.verify()), [(Code::P008, 7, 14)]);
     let pack = Pack::new().set("format_ioc", "2");
     assert_eq!(findings(pack.verify()), [(Code::P008, 6, 14)]);
-    // No YARA content is read yet.
     let pack = Pack::new()
-        .set("format_yara", "1")
+        .set("format_yara", "2")
         .file("yara/x.yar", b"rule x { condition: false }\n");
     let error = pack.verify().unwrap_err();
-    assert!(error.diagnostics()[0].message().contains("none yet"));
+    assert!(error.diagnostics()[0].message().contains("reads 1"));
     assert_eq!(findings(pack.verify()), [(Code::P008, 8, 15)]);
     let pack = Pack::new()
         .set("format_behavior", "2")

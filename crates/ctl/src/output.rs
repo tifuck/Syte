@@ -550,6 +550,11 @@ pub fn status(status: &Status) -> String {
         ] {
             let _ = writeln!(out, "  {name:<21}  {value:>12}");
         }
+        if let Some(content) = &health.content {
+            for c in content.items() {
+                let _ = writeln!(out, "  {:<21}  {:>12}", c.name.as_str(), c.value);
+            }
+        }
     }
 
     let capabilities = status.capabilities.items();

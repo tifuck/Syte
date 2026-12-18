@@ -22,7 +22,7 @@
 //!    info with its old and new value, and each changed restart-only key
 //!    at warn with the value still in use. Values of secret keys are never
 //!    shown ([`Config::changes`]).
-//! 4. Load the rule set from the new configuration's `rules.*`
+//! 4. Load behavior rules, IOC lists and YARA rules from the new `rules.*`
 //!    directories, response mode and a fresh home lookup. A compilation
 //!    failure or pack refusal with an active pack keeps the configuration and
 //!    the rule set as they were.
@@ -133,9 +133,9 @@ impl ConfigState {
         Arc::clone(&self.lock().config)
     }
 
-    /// The running rule set, published with the configuration it was
-    /// loaded with (`rules` module docs). The evaluator (P3.1.3) reads
-    /// it here; a set taken stays whole.
+    /// One immutable snapshot of behavior rules, [`Rules::ioc`] and
+    /// [`Rules::yara`], published with the configuration they were loaded
+    /// with. A snapshot stays whole across reloads.
     pub fn rules(&self) -> Arc<Rules> {
         Arc::clone(&self.lock().rules)
     }
@@ -192,7 +192,20 @@ impl ConfigState {
     /// `rules.last_pack_refused` (1 if the latest load refused it: the
     /// agent does not run the configured pack).
     pub fn counters(&self) -> Vec<Counter> {
-        let rules = self.rules().counters();
+        self.pipeline_counters(&self.rules())
+    }
+
+    /// Sample pack version and content from the same publication across reloads.
+    pub(crate) fn status_counters(&self) -> (Vec<Counter>, RuleHealth) {
+        let (rules, mut health) = {
+            let running = self.lock();
+            (Arc::clone(&running.rules), running.rule_health.clone())
+        };
+        health.content = rules.content_counters();
+        (self.pipeline_counters(&rules), health)
+    }
+
+    fn pipeline_counters(&self, rules: &Rules) -> Vec<Counter> {
         [
             ("config.reloads", self.reloads.load(Ordering::Relaxed)),
             (
@@ -223,7 +236,7 @@ impl ConfigState {
                 value,
             })
         })
-        .chain(rules)
+        .chain(rules.counters())
         .collect()
     }
 }

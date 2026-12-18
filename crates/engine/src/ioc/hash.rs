@@ -398,6 +398,19 @@ impl FileHasher {
         &mut self,
         file: &File,
         limits: &HashLimits,
+        after_chunk: impl FnMut(u64),
+    ) -> Result<Hashed, NotChecked> {
+        self.hash_into(file, limits, |_| {}, after_chunk)
+    }
+
+    /// [`hash_with`](Self::hash_with) that also passes every hashed chunk
+    /// to `sink`, in order: a caller that keeps them holds exactly the
+    /// bytes of the digest (the YARA scanner, YARA.md section 6).
+    pub(crate) fn hash_into(
+        &mut self,
+        file: &File,
+        limits: &HashLimits,
+        mut sink: impl FnMut(&[u8]),
         mut after_chunk: impl FnMut(u64),
     ) -> Result<Hashed, NotChecked> {
         let (kind, start) = stat(file).map_err(|e| NotChecked::Io(e.kind()))?;
@@ -427,7 +440,9 @@ impl FileHasher {
             match file.read_at(buf, offset) {
                 Ok(0) => return Err(NotChecked::Changed),
                 Ok(n) => {
-                    hasher.update(buf.get(..n).unwrap_or_default());
+                    let chunk = buf.get(..n).unwrap_or_default();
+                    hasher.update(chunk);
+                    sink(chunk);
                     offset += n as u64;
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
