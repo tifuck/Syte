@@ -1,14 +1,15 @@
 (() => {
   'use strict';
-  const { register, go, refresh, announce, show, el, button, text, items, icon, ackSupport, acknowledge } = window.Desktop;
+  const { register, go, refresh, announce, show, el, button, text, items, icon, pager, ackSupport, acknowledge } = window.Desktop;
   const open = a => a.state === 'open' || a.state === 'reopened';
   const filters = [
+    ['All', () => true],
     ['Open', open],
-    ['Acknowledged', a => a.state === 'acknowledged'],
-    ['All', () => true]
+    ['Acknowledged', a => a.state === 'acknowledged']
   ];
   const tabs = ['Summary', 'Process tree', 'Timeline', 'Raw event'];
   let filter = 'All';
+  let queueId;
   let currentId;
   let currentTab = 0;
   let currentRaw;
@@ -46,7 +47,7 @@
   const warning = message => el('p', 'alert-warning', message);
 
   function card(title, caption) {
-    const section = el('section', 'panel');
+    const section = el('section', 'alert-section');
     const header = el('header');
     header.append(el('h3', '', title));
     if (caption) header.append(el('small', '', caption));
@@ -65,80 +66,112 @@
     return list;
   }
 
-  function arrowKeys(group, activate) {
+  function arrowKeys(group, move) {
     group.addEventListener('keydown', event => {
       const buttons = [...group.children];
       const index = buttons.indexOf(event.target);
       if (index < 0) return;
-      const keys = activate ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown'];
+      const keys = move ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight'];
       let next;
       if (event.key === 'Home') next = 0;
       else if (event.key === 'End') next = buttons.length - 1;
       else if (keys.includes(event.key)) next = (index + (event.key === keys[0] ? -1 : 1) + buttons.length) % buttons.length;
       else return;
       event.preventDefault();
-      if (activate) buttons[next].click();
-      else {
-        buttons[index].tabIndex = -1;
-        buttons[next].tabIndex = 0;
-      }
+      if (move) move(next);
+      else buttons[next].click();
       buttons[next].focus();
     });
   }
 
-  function browser(page, ctx, rows, selected) {
-    const rail = el('section', 'alert-rail');
+  function browser(page, ctx, selected) {
+    const rail = el('section', 'alert-rail panel');
     rail.setAttribute('aria-label', 'Loaded alerts');
     page.append(rail);
     if (ctx.alertError) {
-      rail.append(warning(ctx.alertError.title), note(ctx.alertError.message), button('Retry', refresh));
+      const error = el('div', 'alert-error');
+      error.append(warning(ctx.alertError.title), note(ctx.alertError.message), button('Retry', refresh));
+      rail.append(error);
       return;
     }
     const controls = el('div', 'alert-filters');
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', 'Alert state');
+    const columns = el('div', 'alert-columns');
+    columns.setAttribute('aria-hidden', 'true');
+    for (const label of ['Finding', 'Severity', 'State', 'Last seen (UTC)']) columns.append(el('span', '', label));
+    const list = el('div', 'alert-rows');
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', 'Alerts by latest change. Use up and down arrows to browse. Times in UTC.');
+    let rows;
+    // Browsing the queue never replaces an open detail or restarts its acknowledgement.
+    function move(index) {
+      list.querySelector('[tabindex="0"]').tabIndex = -1;
+      list.children[index].tabIndex = 0;
+      queueId = rows[index].id;
+      pages.reveal(index);
+    }
+    const pages = pager(list, ctx.signal, { label: 'Alerts', onTurn: move });
+    arrowKeys(list, move);
+    rail.append(controls, columns, list, pages.footer);
     for (const [name, matches] of filters) {
       const count = ctx.alerts.filter(matches).length;
       const choice = button(`${name} ${count}`, () => {
         if (filter === name) return;
         filter = name;
-        go('alerts');
-        document.querySelector('.alert-filters [aria-pressed="true"]')?.focus();
+        queueId = selected && matches(selected) ? selected.id : null;
+        if (ctx.selected && !queueId) {
+          go('alerts');
+          document.querySelector('.alert-filters [aria-pressed="true"]')?.focus();
+        } else populate();
         announce(`${count} ${name.toLowerCase()} alerts in this range`);
       });
-      choice.setAttribute('aria-pressed', String(name === filter));
       controls.append(choice);
     }
-    const list = el('div', 'alert-rows');
-    list.setAttribute('role', 'group');
-    list.setAttribute('aria-label', 'Alerts by latest change. Use up and down arrows to browse. Times in UTC.');
-    arrowKeys(list, false);
-    rail.append(controls, list);
-    if (!rows.length) {
-      rail.append(note(!ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
-        'No alerts in this range. Try All loaded.' : 'No matches. Select All to see other states.'));
+    controls.append(el('small', '', 'Latest changes first'));
+    const today = iso(ctx.now).slice(0, 10);
+    function populate() {
+      const index = filters.findIndex(([name]) => name === filter);
+      filters.forEach((_, i) => controls.children[i].setAttribute('aria-pressed', String(i === index)));
+      rows = ctx.alerts.filter(filters[index][1]);
+      const anchor = Math.max(0, rows.findIndex(row => row.id === queueId));
+      list.replaceChildren();
+      columns.hidden = !rows.length;
+      if (!rows.length) {
+        list.append(note(!ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
+          'No alerts in this range. Try All loaded.' : 'No matches. Select All to see other states.'));
+      }
+      for (const [i, row] of rows.entries()) {
+        const item = button('', () => {
+          if (row.id === ctx.selected) move(i);
+          else go('alerts', row.id);
+          const active = document.querySelector('.alert-row[aria-current]');
+          if (active?.offsetWidth) active.focus();
+          else document.querySelector('.alert-back')?.focus();
+        }, 'alert-row');
+        const when = iso(row.lastSeen);
+        const date = when.slice(0, 10);
+        const time = el('time');
+        time.dateTime = when;
+        time.title = `${when.slice(0, 19).replace('T', ' ')} UTC`;
+        time.append(el('span', date === today ? 'alert-extended' : '', `${date} `),
+          el('span', date !== today ? 'alert-extended' : '', when.slice(11, 16)));
+        item.append(el('strong', '', row.title || 'Untitled alert'), el('small', 'mono', row.rule),
+          el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Unknown'),
+          el('span', 'alert-state', titleCase(row.state)), time);
+        item.tabIndex = i === anchor ? 0 : -1;
+        if (row.id === ctx.selected) item.setAttribute('aria-current', 'true');
+        list.append(item);
+      }
+      pages.reset(rows.length, anchor);
     }
-    for (const row of rows) {
-      const active = row.id === selected;
-      const item = button('', () => {
-        go('alerts', row.id);
-        document.querySelector('.alert-row[aria-current]')?.focus();
-      }, 'alert-row');
-      const when = iso(row.lastSeen);
-      const time = when.slice(0, 10) === iso(ctx.now).slice(0, 10) ? when.slice(11, 16) : when.slice(5, 10);
-      item.append(el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Unknown'),
-        el('strong', '', row.title), el('small', '', time), el('small', 'mono', `${titleCase(row.state)} · ${row.rule}`));
-      item.tabIndex = active ? 0 : -1;
-      if (active) item.setAttribute('aria-current', 'true');
-      list.append(item);
-    }
-    const active = list.querySelector('[aria-current]');
-    if (active) list.scrollTop = Math.max(0, active.offsetTop - list.clientHeight / 2);
-    if (rows.length && !active) list.firstElementChild.tabIndex = 0;
+    populate();
   }
 
-  function header(detail, row, signal) {
+  function header(detail, bar, row, signal) {
     const evt = row.body.alert;
-    const bar = el('div', 'alert-bar');
-    const id = el('code', 'alert-tag', row.id);
+    const identity = el('div', 'alert-identity');
+    const id = el('code', '', row.id);
     const feedback = el('small');
     feedback.setAttribute('role', 'status');
     const copy = button('Copy ID', async () => {
@@ -158,11 +191,22 @@
     });
     copy.setAttribute('aria-label', 'Copy alert ID');
     bar.append(el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Severity unknown'),
-      el('span', `alert-tag ${open(row) ? tone(row.severity) : ''}`, titleCase(row.state)), id, copy, feedback);
+      el('span', 'alert-state', titleCase(row.state)));
     const info = el('p', 'muted', `Last seen ${wall(evt.payload.evidence.last_seen ?? evt.ts_wall)} UTC · Rule `);
     info.append(el('code', '', row.rule));
-    detail.append(bar, el('h2', '', row.title || 'Untitled alert'), info);
-    return info;
+    identity.append(id, copy, feedback);
+    const context = el('div', 'alert-context');
+    context.id = 'alert-context';
+    context.append(info, identity);
+    const toggle = button('', () => {
+      toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
+    }, 'alert-more');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', context.id);
+    toggle.append(icon('right'), el('span', '', `Alert #${text(evt.event_id)}`),
+      el('small', 'mono', row.rule), el('span', '', 'ID & review'));
+    detail.append(el('h2', '', row.title || 'Untitled alert'), toggle, context);
+    return context;
   }
 
   // Offered only for the current, complete detail of an open or reopened
@@ -215,6 +259,7 @@
     if (signal.aborted || pending) return;
     if (!shown) status.textContent = ackSetup[support];
     action.setAttribute('aria-disabled', String(support !== 'available'));
+    if (!shown && (support === 'absent' || support === 'missing')) after.append(box);
   }
 
   function processNode(proc, role) {
@@ -299,6 +344,7 @@
           choice.setAttribute('aria-pressed', 'true');
           inspector.replaceChildren(el('h3', '', node.role), facts(node.fields));
           reveal();
+          inspector.firstElementChild.scrollIntoView({ block: 'nearest' });
           announce(`${node.role} details below the chain`);
         }
       }, branch ? 'alert-branch' : 'alert-node');
@@ -332,7 +378,7 @@
     for (const node of [...lineage, ...related]) {
       const item = el('details');
       const summary = el('summary');
-      summary.append(el('small', '', node.role), el('strong', '', node.name), el('small', 'mono', node.label));
+      summary.append(icon('right'), el('small', '', node.role), el('strong', '', node.name), el('small', 'mono', node.label));
       item.append(summary, facts(node.fields));
       section.append(item);
     }
@@ -481,6 +527,7 @@
     panel.setAttribute('role', 'tabpanel');
     panel.tabIndex = 0;
     function select(index) {
+      const scrolled = panel.firstElementChild && panel.getBoundingClientRect().top < strip.getBoundingClientRect().bottom;
       currentTab = index;
       for (const [i, tab] of [...strip.children].entries()) {
         tab.setAttribute('aria-selected', String(i === index));
@@ -504,6 +551,7 @@
       } else if (index === 1) panel.replaceChildren(tree(nodes));
       else if (index === 2) panel.replaceChildren(timeline(data.alert, cited, false));
       else panel.replaceChildren(raw(evt, cited));
+      if (scrolled) panel.scrollIntoView({ block: 'start' });
     }
     tabs.forEach((label, i) => {
       const tab = button(label, () => select(i));
@@ -512,43 +560,47 @@
       tab.setAttribute('aria-controls', panel.id);
       strip.append(tab);
     });
-    arrowKeys(strip, true);
+    arrowKeys(strip);
     detail.append(strip, panel);
     select(currentTab);
   }
 
   register('alerts', async (root, ctx) => {
-    const linked = ctx.alerts.find(a => a.id === ctx.selected);
-    let rows = ctx.alerts.filter(filters.find(([name]) => name === filter)[1]);
-    if (linked && !rows.includes(linked)) {
-      filter = 'All';
-      rows = ctx.alerts;
-    }
-    const id = ctx.selected ?? rows.find(a => a.id === currentId)?.id ?? rows[0]?.id;
+    const id = ctx.selected;
+    const listed = ctx.alerts.find(a => a.id === id);
+    if (listed && !filters.find(([name]) => name === filter)[1](listed)) filter = 'All';
     if (id !== currentId) {
+      if (id) queueId = id;
       currentTab = 0;
       currentRaw = undefined;
     }
     currentId = id;
-    const page = el('div', ctx.selected ? 'alert-page selected' : 'alert-page');
+    const page = el('div', 'alert-page paged-route');
+    page.classList.toggle('selected', Boolean(id));
     root.append(page);
-    browser(page, ctx, rows, id);
-    const detail = el('article', 'alert-detail');
-    page.append(detail);
-    if (ctx.selected) {
-      const back = button('Back to alerts', () => {
-        go('alerts');
-        root.querySelector('.alert-row[aria-current]')?.focus();
-      }, 'alert-back');
-      back.prepend(icon('right', 14));
-      detail.append(back);
-    }
-    if (!id) {
-      const empty = card(ctx.alertError ? 'Alerts unavailable' : 'No alerts to display');
-      empty.append(note(ctx.alertError ? ctx.alertError.message : 'Check the time range and alert state above.'));
-      detail.append(empty);
-      return;
-    }
+    browser(page, ctx, listed);
+    if (!id) return;
+
+    const article = el('article', 'alert-detail panel');
+    article.setAttribute('aria-label', 'Selected alert');
+    const bar = el('header', 'alert-bar');
+    const detail = el('div', 'alert-body');
+    detail.tabIndex = 0;
+    const back = button('Back to alerts', () => {
+      queueId = id;
+      go('alerts');
+      const row = root.querySelector('.alert-row[tabindex="0"]');
+      (row || root.querySelector('.alert-rail button'))?.focus();
+    }, 'alert-back');
+    back.prepend(icon('right'));
+    bar.append(back);
+    article.append(bar, detail);
+    page.append(article);
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
+      event.preventDefault();
+      back.click();
+    }, { signal: ctx.signal });
     const pending = note('Reading alert…');
     detail.append(pending);
     let data;
@@ -562,11 +614,10 @@
     }
     if (ctx.signal.aborted) return;
     pending.remove();
-    const listed = rows.find(a => a.id === id);
-    const current = listed?.body.cursor === data.alert.body.cursor && listed.state === data.alert.state;
+    const current = listed && listed.body.cursor === data.alert.body.cursor && listed.state === data.alert.state;
     if (!listed) detail.append(warning('Selected alert is outside the loaded list or time range.'));
     else if (!current) detail.append(warning('Alert changed since the list was read. Refresh to update the list.'));
-    const info = header(detail, data.alert, ctx.signal);
+    const info = header(detail, bar, data.alert, ctx.signal);
     evidence(detail, data);
     announce(`${data.alert.title} · ${data.alert.severity} · ${data.alert.state}`);
     acknowledgement(info, data.alert, current, ctx.signal);

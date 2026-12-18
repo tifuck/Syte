@@ -1,10 +1,5 @@
-.records-vault-notice {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-  padding: 16px var(--gutter);
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
+.records-page .records-vault-notice { color: var(--mid); }
+.records-page .records-vault-notice span { color: var(--muted); }
+@media (max-width: 1080px), (max-height: 499px) {
+  .records-page .records-vault-notice span { display: none; }
 }
-.records-vault-notice .icon { color: var(--mid); margin-top: 4px; }
-.records-vault-notice p { margin-top: 4px; font-size: 12px; }

@@ -14,9 +14,9 @@
   }
 
   function panel(name, className, ...tools) {
-    const box = el('section', `panel ${className}`);
+    const box = el('section', className);
     const head = el('header');
-    head.append(el('h3', '', name), ...tools);
+    head.append(el('h2', '', name), ...tools);
     box.append(head);
     return box;
   }
@@ -24,13 +24,33 @@
   const sensorFields = [['seen', 'Records seen'], ['sent', 'Accepted'], ['filtered', 'Filtered'], ['dropped', 'Dropped']];
   const totalOf = (sensors, key) => sensors.reduce((sum, s) => sum + BigInt(s[key]), 0n);
 
-  function strip(ctx, open, sensors) {
-    const bar = el('section', 'ov-strip');
+  function intro(ctx, title) {
+    const head = el('header', 'ov-intro');
     const read = el('div', 'ov-read');
-    const summary = el('p', 'muted');
-    const prefix = ctx.alertError ? 'Alerts unavailable' : `${open.length} open alert${open.length === 1 ? '' : 's'} loaded`;
-    summary.append(el('strong', open.length ? 'ov-threat' : '', prefix), ` · Up ${uptime(ctx.status.uptime_ns)}`);
-    read.append(el('h2', '', `Agent snapshot · ${clock.format(ctx.now)}`), summary);
+    read.append(title, el('small', '', `Local host · ${clock.format(ctx.now)} · Up ${uptime(ctx.status.uptime_ns)}`));
+    const browse = button('', () => go('processes'), 'ov-browse');
+    browse.append(el('span', '', 'Process list'), icon('processes', 18));
+    browse.title = 'Process list';
+    browse.setAttribute('aria-label', browse.title);
+    head.append(read, browse);
+    return head;
+  }
+
+  let showSensors = false;
+
+  function strip(status) {
+    const sensors = items(status.sensors);
+    const details = sensorPanel(status, sensors);
+    const toggle = button('Sensor details', () => {
+      showSensors = !showSensors;
+      details.hidden = !showSensors;
+      toggle.setAttribute('aria-expanded', String(showSensors));
+    }, 'ov-more');
+    toggle.append(icon('down'));
+    toggle.setAttribute('aria-controls', details.id);
+    toggle.setAttribute('aria-expanded', String(showSensors));
+    details.hidden = !showSensors;
+    const bar = panel('Since startup', 'ov-strip', toggle);
     const stats = el('dl');
     stats.setAttribute('aria-label', 'Reported sensor totals since agent start');
     for (const [key, label] of sensorFields) {
@@ -43,7 +63,9 @@
       stat.append(el('dt', '', label), value);
       stats.append(stat);
     }
-    bar.append(read, stats);
+    bar.append(stats);
+    if (status.sensors?.truncated) bar.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
+    bar.append(details);
     return bar;
   }
 
@@ -55,19 +77,18 @@
     return m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
   }
 
-  function finding(a, now, primary) {
+  function finding(a, now) {
     const row = button('', () => focusAlert(a), 'ov-finding');
     const tone = ['high', 'critical'].includes(a.severity) ? 'ov-threat' : a.severity === 'medium' ? 'ov-warn' : '';
-    const ring = el('span', `ov-ring ${tone}`);
-    ring.append(icon('alerts', 18));
     const when = el('small', '', age(now, a.lastSeen));
     when.title = new Date(a.lastSeen).toLocaleString();
-    const meta = el('span', 'ov-meta');
-    meta.append(el('strong', tone, a.severity), el('small', '', a.state), el('code', '', a.rule));
-    const proc = a.body.alert.proc;
-    if (Number.isSafeInteger(proc?.key?.pid)) meta.append(el('code', '', `PID ${proc.key.pid}`));
-    row.append(ring, el('strong', '', a.title), when, meta);
-    if (primary) row.append(el('span', 'ov-cta', 'Review'));
+    const meta = el('small', 'ov-meta');
+    const pid = a.body.alert.proc?.key?.pid;
+    meta.append(el('span', tone, a.severity), ` · ${a.state}`);
+    if (Number.isSafeInteger(pid)) meta.append(` · PID ${pid}`);
+    meta.append(` · ${a.rule}`);
+    row.title = `${a.title}\n${meta.textContent}`;
+    row.append(el('span', `ov-dot ${tone}`), el('strong', '', a.title), when, meta);
     return row;
   }
 
@@ -77,27 +98,41 @@
     return row;
   }
 
+  let showOther;
+
   function review(ctx, open) {
-    const box = panel('Needs review', 'ov-review', el('small', '', ctx.alertError ? 'Unavailable' : `${open.length} open`));
-    const list = el('div', 'ov-scroll');
-    box.append(list);
+    const box = panel('Review', 'ov-review', el('small', '', ctx.alertError ? 'Unavailable' : `${open.length} open`));
     if (ctx.alertError) {
-      list.append(el('p', 'ov-note', `${ctx.alertError.title}. ${ctx.alertError.message}`), button('Retry', refresh, 'ov-retry'));
-      return box;
-    }
-    if (!open.length) {
+      box.append(el('p', 'ov-note', `${ctx.alertError.title}. ${ctx.alertError.message}`), button('Retry', refresh, 'ov-retry'));
+    } else if (!open.length) {
       const message = !ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
         'No loaded alerts in this range. Change the time range to see other records.' : 'No known open alerts in this range.';
-      list.append(el('p', 'ov-note', message));
-      if (!ctx.alerts.length) list.append(button('Explore processes', () => go('processes'), 'ov-retry'));
+      box.append(el('p', 'ov-note', message));
+      if (!ctx.alerts.length) box.append(button('Explore processes', () => go('processes'), 'ov-retry'));
     }
-    open.slice(0, 2).forEach((a, i) => list.append(finding(a, ctx.now, i === 0)));
-    if (open.length > 2) list.append(button(`Browse alerts · ${open.length - 2} more open`, () => go('alerts'), 'ov-link'));
+    if (ctx.alertError || !ctx.alerts.length) {
+      const caps = items(ctx.status.capabilities);
+      if (caps.length) {
+        const facts = el('dl', 'shell-facts ov-scroll');
+        facts.tabIndex = 0;
+        for (const cap of caps) facts.append(el('dt', 'mono', text(cap.name)), el('dd', '', cap.available ? 'Available' : 'Unavailable'));
+        box.append(el('h3', 'ov-sub', 'Startup capabilities'), facts);
+      }
+      if (ctx.status.capabilities?.truncated) box.append(el('small', 'ov-note ov-warn', 'Capability list truncated.'));
+      return box;
+    }
+    for (const a of open.slice(0, 3)) box.append(finding(a, ctx.now));
     const others = ctx.alerts.filter(a => !isOpen(a));
     if (others.length) {
-      list.append(el('small', 'ov-sub', 'Other loaded alerts'));
-      for (const a of others.slice(0, 3)) list.append(alertLink(a));
+      const other = el('details');
+      other.open = showOther ?? !open.length;
+      other.addEventListener('toggle', () => { showOther = other.open; });
+      other.append(el('summary', '', 'Other loaded alerts'), ...others.slice(0, 3).map(alertLink));
+      box.append(other);
     }
+    const all = button('All alerts', () => go('alerts'), 'ov-more');
+    all.append(icon('right'));
+    box.append(all);
     return box;
   }
 
@@ -160,15 +195,16 @@
     }
     for (const group of groups) {
       const region = el('div', 'ov-family');
-      const label = el('small', '', `${group.name} · ${group.rows.length}`);
-      label.title = label.textContent;
+      const label = el('small', 'ov-caption');
+      label.append(el('strong', '', group.name), el('span', '', ` (${group.rows.length})`));
+      label.title = `${group.name} · ${group.rows.length} observed`;
       const options = el('optgroup');
-      options.label = label.textContent;
+      options.label = label.title;
       picker.append(options);
       const points = cluster(group.rows.length, groups.length === 1);
-      const w = Math.max(...points.map(p => Math.abs(p.x))) + 11;
-      const h = Math.max(...points.map(p => Math.abs(p.y))) + 12;
-      const image = svg('svg', { viewBox: `${-w} ${-h} ${2 * w} ${2 * h}`, width: w * 2, height: h * 2 });
+      const w = Math.max(45, ...points.map(p => Math.abs(p.x) + 11));
+      const h = Math.max(45, ...points.map(p => Math.abs(p.y) + 12));
+      const image = svg('svg', { viewBox: `${-w} ${-h} ${2 * w} ${2 * h}` });
       group.rows.forEach((p, i) => {
         const { x, y } = points[i];
         const linked = links.has(keyOf(p.key));
@@ -185,7 +221,7 @@
         options.append(option);
         cells.push({ cell, p, linked });
       });
-      region.append(label, image);
+      region.append(image, label);
       map.append(region);
     }
     let selected = null;
@@ -212,16 +248,17 @@
     picker.addEventListener('change', updateSelection);
     updateSelection();
     const footer = el('div', 'ov-inspect');
-    footer.append(picker, action);
+    footer.append(el('small', '', 'One hex per process'), picker, action);
     return [map, footer];
   }
 
-  async function processMap(box, ctx, open) {
+  async function processMap(box, title, ctx, open) {
     let snapshot;
     try {
       [snapshot] = await Desktop.processes();
     } catch (error) {
       if (ctx.signal.aborted) return;
+      title.textContent = 'Processes unavailable';
       box.lastElementChild.replaceWith(el('p', 'ov-note', `${error.title}. ${error.message}`), button('Retry', refresh, 'ov-retry'));
       return;
     }
@@ -229,10 +266,12 @@
     box.lastElementChild.remove();
     if (snapshot.boot_id !== ctx.status.boot_id) {
       Desktop.markStale();
+      title.textContent = 'Processes unavailable';
       box.append(el('p', 'ov-note ov-warn', 'Boot ID changed. Refresh before comparing processes.'), button('Refresh', refresh, 'ov-retry'));
       return;
     }
     const rows = snapshot.processes;
+    title.textContent = `${rows.length} observed process${rows.length === 1 ? '' : 'es'}`;
     const flags = [];
     if (snapshot.seeding) flags.push('Startup pending');
     if (snapshot.incomplete) flags.push('Incomplete coverage');
@@ -253,31 +292,17 @@
     }
     const links = new Set(open.map(a => a.body.alert).filter(a =>
       a.boot_id === snapshot.boot_id && a.host_id === ctx.status.host_id).map(a => keyOf(a.proc?.key)));
-    const countLabel = `${rows.length} observed by parent`;
+    const matches = rows.filter(p => links.has(keyOf(p.key))).length;
     const head = box.firstElementChild;
-    head.append(el('small', '', countLabel), el('small', 'ov-legend ov-parent-key', 'Parent'));
-    if (!ctx.alertError) head.append(el('small', 'ov-legend', 'Open alert'));
+    head.append(el('small', 'ov-legend ov-parent-key', 'Parent'));
+    if (ctx.alertError) head.append(el('small', '', 'Matches unavailable'));
+    else head.append(el('small', matches ? 'ov-legend' : 'ov-legend ov-none', `${matches} open match${matches === 1 ? '' : 'es'}`));
     box.append(...hive(rows, links, ctx.status, previous, missing));
   }
 
   function activity(ctx) {
-    const title = el('small', '', 'Loaded alerts by last seen');
-    const box = panel('Activity', 'ov-activity', title);
-    if (ctx.alertError || !ctx.alerts.length) {
-      const empty = el('div', 'ov-scroll');
-      empty.append(el('p', 'ov-note', ctx.alertError ? 'Alert activity unavailable.' : 'No loaded alerts in this range.'));
-      const caps = items(ctx.status.capabilities);
-      if (caps.length) {
-        empty.append(el('h3', 'ov-sub', 'Startup capabilities'));
-        const facts = el('dl', 'shell-facts');
-        for (const cap of caps) facts.append(el('dt', 'mono', text(cap.name)), el('dd', '', cap.available ? 'Available' : 'Unavailable'));
-        empty.append(facts);
-      }
-      if (ctx.status.capabilities?.truncated) empty.append(el('small', 'ov-note ov-warn', 'Capability list truncated.'));
-      empty.tabIndex = 0;
-      box.append(empty);
-      return box;
-    }
+    const title = el('small', '', `${ctx.alerts.length} loaded by last seen`);
+    const box = panel('Alert activity', 'ov-activity', title);
     const times = ctx.alerts.map(a => a.lastSeen);
     const end = ctx.hours ? ctx.now : Math.max(...times);
     const start = ctx.from ?? Math.min(...times);
@@ -330,8 +355,19 @@
     return box;
   }
 
+  let expanded = new Map();
+
   function sensorPanel(status, sensors) {
-    const box = panel('Sensors', 'ov-sensors', el('small', '', 'Since agent start'));
+    const box = el('div', 'ov-sensors');
+    box.id = 'ov-sensors';
+    const states = new Map();
+    function disclosure(key, initial = false) {
+      const details = el('details');
+      details.open = expanded.get(key) ?? initial;
+      states.set(key, details.open);
+      details.addEventListener('toggle', () => states.set(key, details.open));
+      return details;
+    }
     const list = el('div', 'ov-scroll');
     list.tabIndex = 0;
     list.setAttribute('role', 'region');
@@ -341,11 +377,9 @@
     }, true);
     box.append(list);
     if (!sensors.length) list.append(el('p', 'ov-note', 'No sensor counters reported.'));
-    if (status.sensors?.truncated) list.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
     const totalSeen = totalOf(sensors, 'seen');
     for (const s of sensors) {
-      const details = el('details');
-      details.open = sensors.length <= 2;
+      const details = disclosure(s.name, sensors.length <= 2);
       const line = el('summary', 'ov-gauge');
       const seen = BigInt(s.seen);
       const dropped = BigInt(s.dropped);
@@ -362,25 +396,29 @@
       'Bars show the share of all records seen by reported sensors. Drops include refusals and evictions. Evicted events also count as accepted.'));
     const losses = items(status.pipeline).filter(row => /(?:^|[._])(?:lost|dropped|refused|evicted|failed)(?:[._]|$)/.test(row.name));
     const warnings = losses.filter(row => BigInt(row.value) > 0n).length;
-    const coverage = el('details');
+    const coverage = disclosure(null);
     coverage.append(el('summary', warnings ? 'ov-warn' : '', `Loss and failure counters${warnings ? ` · ${warnings} nonzero` : ''}`));
     const counters = el('dl');
     for (const row of losses) counters.append(el('dt', 'mono', text(row.name)), el('dd', 'mono', row.value));
     coverage.append(losses.length ? counters : el('small', 'ov-note', 'Not reported.'));
     if (status.pipeline?.truncated) coverage.append(el('small', 'ov-note ov-warn', 'Pipeline counters truncated.'));
     list.append(coverage);
+    expanded = states;
     return box;
   }
 
   Desktop.register('overview', async (root, ctx) => {
     const open = ctx.alerts.filter(isOpen);
-    const sensors = items(ctx.status.sensors);
     const page = el('div', 'overview');
-    const map = panel('Process map', 'ov-map');
-    map.firstElementChild.setAttribute('aria-live', 'polite');
+    const title = el('h2', '', 'Observed processes');
+    title.setAttribute('aria-live', 'polite');
+    const atlas = el('div', 'ov-atlas');
+    const map = panel('By parent', 'ov-map');
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
-    page.append(strip(ctx, open, sensors), map, review(ctx, open), activity(ctx), sensorPanel(ctx.status, sensors));
+    atlas.append(map, review(ctx, open));
+    page.append(intro(ctx, title), atlas, strip(ctx.status));
+    if (!ctx.alertError && ctx.alerts.length) page.append(activity(ctx));
     root.append(page);
-    await processMap(map, ctx, open);
+    await processMap(map, title, ctx, open);
   });
 })();

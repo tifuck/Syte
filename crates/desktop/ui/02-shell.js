@@ -110,7 +110,7 @@ window.Desktop = (() => {
     byId('overlay-title').textContent = title;
     content.replaceChildren(...children);
     if (!overlay.open) overlay.showModal();
-    overlay.scrollTop = 0;
+    content.scrollTop = 0;
     byId('close').focus();
   }
 
@@ -120,24 +120,37 @@ window.Desktop = (() => {
     return dl;
   }
 
+  function disclosure(title, ...children) {
+    const box = el('details', 'shell-details');
+    box.append(el('summary', '', title), ...children);
+    return box;
+  }
+
   function host() {
     const s = snapshot.status;
     modal('Local host', facts([
       ['Last read', new Date(snapshot.now).toLocaleString()],
-      ['Agent version', text(s.agent_version)], ['Schema', s.schema_version],
-      ['Host ID', s.host_id], ['Boot ID', s.boot_id], ['Agent uptime', uptime(s.uptime_ns)]
-    ]), el('p', '', 'Read-only snapshot. Connection status does not indicate sensor health or protection.'),
-    button('Refresh snapshot', refresh, 'shell-link'));
+      ['Agent version', text(s.agent_version)], ['Uptime', uptime(s.uptime_ns)]
+    ]), el('p', '', 'Connection status does not indicate sensor health or protection.'),
+    button('Refresh snapshot', refresh, 'shell-link'), disclosure('Host identity', facts([
+      ['Schema', s.schema_version], ['Host ID', s.host_id], ['Boot ID', s.boot_id]
+    ])));
     for (const [key, label] of [['capabilities', 'Startup capabilities'], ['pipeline', 'Pipeline counters']]) {
       const rows = items(s[key]).map(row => [text(row.name), key === 'pipeline' ? row.value : row.available ? 'Available' : 'Unavailable']);
-      content.append(el('h3', '', label), rows.length ? facts(rows) : el('p', '', 'Not reported.'));
-      if (s[key]?.truncated) content.append(el('p', '', 'List truncated by the agent.'));
+      const heading = s[key]?.truncated ? `${label} · Truncated` : label;
+      content.append(disclosure(heading, rows.length ? facts(rows) : el('p', '', 'Not reported.')));
     }
   }
 
   function describe(mode) {
-    modal(`${mode} mode`, el('p', '', modes[mode]),
-      el('p', '', 'This is a definition, not a mode switch. Settings shows the running configuration when available.'));
+    const definitions = Object.entries(modes).map(([name, value]) => {
+      const item = disclosure(name, el('p', '', value));
+      item.open = name === mode;
+      return item;
+    });
+    modal('Response mode', el('strong', '', byId('effective').textContent),
+      el('p', '', 'Definitions only. Changing policy requires administrator access outside this window.'),
+      ...definitions, button('View settings', () => go('settings')));
   }
 
   function result(symbol, title, detail, run, key = title) {
@@ -311,6 +324,7 @@ window.Desktop = (() => {
     const root = byId('screen');
     const tools = byId('screen-tools');
     const scroll = keepScroll ? main.scrollTop : 0;
+    root.classList.toggle('enter', !keepScroll && byId('screen-title').textContent !== titles[route]);
     root.replaceChildren();
     tools.replaceChildren();
     main.scrollTop = 0;
@@ -363,8 +377,10 @@ window.Desktop = (() => {
     const running = snapshot?.config;
     const current = running && !stale && !loading && error?.title !== 'Disconnected' &&
       items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
-    document.querySelector('#modes p').textContent = current ?
-      `Effective: ${running.effective_mode} · Configured: ${running.configured_mode}` : 'Not reported. View definitions:';
+    const effective = current ? (running.effective_mode === 'audit' ? 'Audit only' : 'Off') : 'Not reported';
+    byId('effective').textContent = effective;
+    byId('configured').textContent = current ? `Configured: ${running.configured_mode}` : 'Response mode';
+    byId('modes').setAttribute('aria-label', `Response mode: ${effective}. ${byId('configured').textContent}. View definitions`);
     const open = snapshot?.alerts.filter(isOpen).length || 0;
     badge.hidden = !open;
     badge.textContent = open;
@@ -449,7 +465,7 @@ window.Desktop = (() => {
       section.append(el('h2', '', group));
       for (const [id, label] of Object.entries(entries)) {
         const node = button(label, () => go(id));
-        node.prepend(icon(id));
+        node.prepend(icon(id, 18));
         if (id === 'alerts') node.append(badge);
         if (!routes.has(id) && missing[id]) {
           const status = icon('info', 13);
@@ -462,12 +478,8 @@ window.Desktop = (() => {
         nav.set(id, node);
       }
     }
-    for (const mode of Object.keys(modes)) {
-      const node = button(mode, () => describe(mode));
-      node.setAttribute('aria-label', `Explain ${mode} mode`);
-      node.setAttribute('aria-haspopup', 'dialog');
-      document.querySelector('#modes > div').append(node);
-    }
+    byId('modes').prepend(icon('shield', 18));
+    byId('modes').addEventListener('click', () => describe());
     for (const [id, name, run] of [
       ['host', 'down', host], ['refresh', 'refresh', refresh], ['bell', 'bell', notifications],
       ['close', 'close', () => overlay.close()], ['close-nav', 'close', () => menu.close()],
@@ -479,7 +491,13 @@ window.Desktop = (() => {
     menu.addEventListener('close', () => byId('console').prepend(byId('sidebar')));
     window.addEventListener('resize', () => { if (menu.open && !byId('menu').offsetWidth) menu.close(); });
     byId('newer').addEventListener('click', refresh);
-    byId('range-control').append(icon('down', 14));
+    const compact = window.matchMedia('(max-width: 440px)');
+    function rangeLabels() {
+      const labels = ['1h', '24h', '7d', 'All'];
+      for (const option of range.options) option.label = compact.matches ? labels[option.index] : option.textContent;
+    }
+    compact.addEventListener('change', rangeLabels);
+    rangeLabels();
     range.addEventListener('change', () => {
       selected = null;
       applyRange();
@@ -497,5 +515,5 @@ window.Desktop = (() => {
   });
 
   const { ackSupport, acknowledge } = Agent;
-  return Object.freeze({ register, go, refresh, announce, markStale, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, updateStatus, ackSupport, acknowledge });
+  return Object.freeze({ register, go, refresh, announce, markStale, modal, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, updateStatus, ackSupport, acknowledge });
 })();

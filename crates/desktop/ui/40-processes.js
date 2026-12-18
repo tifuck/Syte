@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const { register, el, button, icon, text, items, announce } = Desktop;
-  const state = { query: '', filter: 'All', view: 'Map', group: '', choice: null };
+  const state = { query: '', filter: 'All', view: 'List', group: '', choice: null, inspecting: false };
   let session, request, saved;
 
   // Boot-local correlation only: Linux rounds starts to ticks. Keep wire strings beyond 2^53.
@@ -21,6 +21,7 @@
 
   function clearChoice(reason) {
     saved = null;
+    state.inspecting = false;
     if (state.choice) state.choice = { previous: state.choice.id ?? state.choice.previous, reason };
   }
 
@@ -116,19 +117,20 @@
     return map;
   }
 
-  function list(rows, bind) {
-    const ul = el('ul');
-    for (const row of rows) {
-      const li = el('li');
-      const b = el('button');
-      b.append(el('span', 'mono', row.name), el('span', 'mono muted', `PID ${row.p.key.pid}`),
-        el('span', 'muted', `UID ${row.uid}`));
-      if (row.links.length) b.append(icon('alerts'));
-      bind(b, row);
-      li.append(b);
-      ul.append(li);
-    }
-    return ul;
+  function listRow(row, label, count, unavailable) {
+    const cell = el('button', 'proc-row');
+    const name = el('span', 'proc-name');
+    const group = el('small');
+    const value = el('bdi', '', label);
+    value.dir = 'ltr';
+    group.append(value);
+    group.title = `${label} · ${count} observed`;
+    name.append(el('strong', '', row.name), group);
+    const matches = el('span', 'proc-matches muted', unavailable ? 'Unknown' : '—');
+    if (row.links.length) matches.replaceChildren(icon('alerts', 15), String(row.links.length));
+    cell.append(name, el('span', 'proc-pid', row.p.key.pid), el('span', 'proc-uid', row.uid),
+      matches, icon('right', 15));
+    return cell;
   }
 
   function badge(row) {
@@ -171,11 +173,17 @@
     return section;
   }
 
-  function inspector(panel, row, rows, ctx, follow, locate) {
+  function inspector(panel, row, rows, ctx, follow, locate, close) {
     panel.parentNode.querySelector('footer')?.remove();
     panel.replaceChildren();
     panel.scrollTop = 0;
     const header = el('header');
+    const back = button('', close, 'icon-button proc-close');
+    back.append(icon('close'));
+    back.title = 'Close process details';
+    back.setAttribute('aria-label', back.title);
+    back.dataset.focus = 'close';
+    header.append(back);
     panel.append(header);
     if (!row) {
       const choice = state.choice;
@@ -190,16 +198,14 @@
       return;
     }
     const { p, links } = row;
-    const tags = el('div', 'proc-tags');
-    if (links.length) tags.append(el('span', badge(row), `${links.length} possible alert match${links.length === 1 ? '' : 'es'}`));
-    tags.append(el('span', '', 'Selected'));
-    header.append(tags, el('h2', 'mono', row.name), el('p', 'muted', `Process ${p.key.pid}`),
+    header.append(el('h2', '', row.name), el('p', 'muted', `PID ${p.key.pid}`),
       el('p', 'proc-key-note muted', 'Links use boot, PID and start tick. Same-tick PID reuse can match another process. Verify identity before acting.'));
     const facts = el('dl');
-    function fact(label, value) {
+    const identifiers = el('dl');
+    function fact(label, value, list = facts) {
       const dd = el('dd', 'mono');
       dd.append(value);
-      facts.append(el('dt', '', label), dd);
+      list.append(el('dt', '', label), dd);
     }
     const parent = rows.get(key(p.parent));
     const target = other => {
@@ -212,9 +218,12 @@
     fact('Service', row.unit);
     fact('Binary', row.binary);
     fact('Terminal', p.tty != null ? text(p.tty) : p.has_tty === true ? 'Present' : p.has_tty === false ? 'None' : 'Unavailable');
-    fact('Key', row.id);
-    fact('Boot ID', ctx.status.boot_id);
-    fact('Observed', typeof p.observed_ns === 'string' && /^\d{1,20}$/.test(p.observed_ns) ? `${p.observed_ns} ns` : 'Unavailable');
+    fact('Key', row.id, identifiers);
+    fact('Boot ID', ctx.status.boot_id, identifiers);
+    fact('Observed', typeof p.observed_ns === 'string' && /^\d{1,20}$/.test(p.observed_ns) ? `${p.observed_ns} ns` : 'Unavailable', identifiers);
+    const identity = el('details');
+    identity.dataset.disclosure = 'identity';
+    identity.append(el('summary', '', 'Process identity'), identifiers);
     const children = el('section');
     children.append(el('h3', '', `Children · ${row.children.length} observed`));
     const extra = el('details');
@@ -227,7 +236,7 @@
     if (links.length) footer.append(button(links.length === 1 ? 'Open alert' : 'Open latest alert',
       () => Desktop.go('alerts', links[0].alert.id), 'shell-link'));
     footer.append(button(`Find in ${state.view.toLowerCase()}`, locate));
-    panel.append(facts, children, alertSection(row, ctx), unavailable);
+    panel.append(facts, alertSection(row, ctx), children, identity, unavailable);
     for (const item of panel.querySelectorAll('details')) item.firstElementChild.dataset.focus = `toggle-${item.dataset.disclosure}`;
     footer.lastElementChild.dataset.focus = 'locate';
     if (links.length) footer.firstElementChild.dataset.focus = `open-${links[0].alert.id}`;
@@ -260,17 +269,22 @@
     }
     const { rows, chainTruncated } = inventory(data, ctx);
     const all = [...rows.values()];
+    const initial = !session;
     const changed = session && session !== next;
     if (changed) clearChoice('Host or boot changed');
     session = next;
     if (ctx.selected && !request.applied) {
       request.applied = true;
       state.choice = { id: key(ctx.selected) };
+      state.inspecting = true;
       state.query = '';
       state.filter = 'All';
       saved = null;
     }
-    if (!state.choice && !changed && all.length) remember(all.find(row => row.links.length) || all[0]);
+    if (initial && !state.choice) {
+      const match = all.find(row => row.links.length);
+      if (match) remember(match);
+    }
     if (state.choice?.id) {
       const row = rows.get(state.choice.id);
       if (!row) clearChoice('Process not in snapshot');
@@ -301,8 +315,41 @@
     if (!available.includes(state.group)) state.group = available[0];
     for (const name of available) group.add(new Option(`Group by ${name === 'User ID' ? 'UID' : name.toLowerCase()}`, name));
     group.value = state.group;
-    tools.append(field, group);
-    ctx.tools.append(tools);
+    const filters = el('div', 'proc-filters');
+    filters.setAttribute('role', 'group');
+    filters.setAttribute('aria-label', 'Filter processes');
+    const options = el('div', 'proc-options');
+    options.id = 'proc-options';
+    options.append(group, filters);
+    const toggle = button('', () => expand(toggle.getAttribute('aria-expanded') !== 'true'), 'proc-toggle');
+    toggle.setAttribute('aria-controls', options.id);
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.dataset.focus = 'filters';
+    const modes = el('div', 'proc-modes');
+    modes.setAttribute('role', 'group');
+    modes.setAttribute('aria-label', 'Process view');
+    for (const name of ['List', 'Map']) {
+      const mode = button('', () => {
+        if (state.view === name) return;
+        state.view = name;
+        draw();
+      });
+      mode.dataset.focus = name === 'List' ? 'view' : 'map';
+      mode.setAttribute('aria-label', name);
+      mode.title = name;
+      mode.append(icon(name === 'List' ? 'rules' : 'processes'), el('span', '', name));
+      modes.append(mode);
+    }
+    tools.append(field, toggle, options, modes);
+    function expand(open) {
+      toggle.setAttribute('aria-expanded', String(open));
+      if (open) group.focus();
+    }
+    function dismiss(e) {
+      if (!options.contains(e.target) && !toggle.contains(e.target)) expand(false);
+    }
+    page.addEventListener('click', dismiss);
+    page.addEventListener('focusin', dismiss);
 
     const chart = el('section', 'panel proc-chart');
     const aside = el('aside', 'panel proc-inspector');
@@ -312,30 +359,38 @@
     detail.setAttribute('role', 'region');
     detail.setAttribute('aria-label', 'Selected process details');
     aside.append(detail);
-    page.replaceChildren(chart, aside);
-    const header = el('header');
-    const title = el('h3');
-    const count = el('span', 'muted');
-    const filters = el('div', 'proc-filters');
-    const legend = el('p', 'proc-legend muted');
+    page.classList.add('paged-route');
+    page.replaceChildren(tools, chart, aside);
+    const header = el('header', 'proc-columns proc-row muted');
+    const count = el('span');
+    header.append(count, el('span', 'proc-pid', 'PID'), el('span', 'proc-uid', 'UID'),
+      el('span', 'proc-matches', 'Possible alerts'));
+    const status = el('div', 'proc-status');
     const body = el('div', 'proc-body');
-    const footer = el('footer');
-    const caption = el('span', 'mono');
-    const view = button('', () => {
-      state.view = state.view === 'Map' ? 'List' : 'Map';
-      draw();
+    const mapInfo = el('div', 'proc-map-info');
+    const caption = el('strong');
+    const legend = el('small');
+    mapInfo.append(caption, legend);
+    const cells = new Map();
+    let selected, cursor, ids;
+    chart.append(status, header, body);
+    const pages = Desktop.pager(body, ctx.signal, {
+      label: 'Processes', onTurn(start) { tabStop(ids[start]); }
     });
-    header.append(title, count, filters);
-    footer.append(caption, view);
-    chart.append(header);
-    if (warnings.length) chart.append(el('p', 'proc-warning', warnings.join(' ')));
-    chart.append(body, legend, footer);
+    chart.append(pages.footer, mapInfo);
     const tests = {
       All: () => true, 'With TTY': row => row.tty, 'Has children': row => row.children.length,
       Alerts: row => row.links.length
     };
     for (const name of Object.keys(tests)) {
-      const b = button(name, () => { state.filter = name; draw(); });
+      const b = button(name, () => {
+        state.filter = name;
+        draw();
+        if (toggle.offsetWidth) {
+          expand(false);
+          toggle.focus();
+        }
+      });
       if (name === 'Alerts') {
         b.disabled = Boolean(ctx.alertError);
         b.textContent += b.disabled ? ' unavailable' : ` ${all.filter(tests.Alerts).length}`;
@@ -347,8 +402,6 @@
     search.addEventListener('input', () => { state.query = search.value; draw(); });
     group.addEventListener('change', () => { state.group = group.value; draw(); });
 
-    let selected, cursor;
-    const cells = new Map();
     const describe = row => `${row.name} · PID ${row.p.key.pid}`;
     function preview(row) {
       caption.textContent = row ? describe(row) : 'Select an observation';
@@ -358,20 +411,55 @@
       cursor = id;
       cells.get(cursor)?.setAttribute('tabindex', '0');
     }
+    function locate() {
+      if (!chart.offsetWidth) {
+        state.inspecting = false;
+        page.classList.remove('proc-inspecting');
+        aside.hidden = true;
+      }
+      const id = selected?.id || cursor;
+      pages.reveal(ids.indexOf(id));
+      (cells.get(id) || search).focus();
+    }
+    function close() {
+      state.inspecting = false;
+      page.classList.remove('proc-inspecting');
+      aside.hidden = true;
+      locate();
+    }
+    page.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      if (toggle.getAttribute('aria-expanded') === 'true') {
+        expand(false);
+        toggle.focus();
+      } else if (aside.offsetWidth && !e.target.matches('input, select')) close();
+      else return;
+      e.preventDefault();
+    });
     function select(row) {
       cells.get(selected?.id)?.setAttribute('aria-pressed', 'false');
       selected = row;
       cells.get(row?.id)?.setAttribute('aria-pressed', 'true');
-      tabStop(row?.id || cells.keys().next().value);
+      if (row) tabStop(row.id);
       preview(row);
       if (row && state.view === 'Map') {
         const g = cells.get(row.id);
         g.parentNode.append(g);
       }
-      inspector(detail, row, rows, ctx, follow, () => {
-        tabStop(row.id);
-        cells.get(row.id).focus();
-      });
+      aside.hidden = !state.inspecting || !state.choice;
+      page.classList.toggle('proc-inspecting', !aside.hidden);
+      inspector(detail, row, rows, ctx, follow, locate, close);
+      status.replaceChildren();
+      if (warnings.length) status.append(el('span', 'proc-warning', warnings.join(' ')));
+      if (!row && state.choice) status.append(el('span', 'proc-reason', detail.querySelector('h2').textContent));
+      if (!row && (state.query.trim() || state.filter !== 'All') && (!cells.size || state.choice?.id)) {
+        const clear = button('Clear filters', () => {
+          resetFilters();
+          search.focus();
+        });
+        clear.dataset.focus = 'clear';
+        status.append(clear);
+      }
     }
     function resetFilters() {
       state.filter = 'All';
@@ -382,26 +470,33 @@
       remember(row);
       if (!cells.has(row.id)) resetFilters();
       else select(row);
-      cells.get(row.id)?.scrollIntoView({ block: 'nearest' });
+      pages.reveal(ids.indexOf(row.id));
+      cells.get(row.id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       detail.focus();
       announce(`Selected ${describe(row)}`);
     }
-    function bind(cell, row) {
+    function bind(cell, row, groupLabel) {
       cell.classList.add('proc-cell', badge(row));
       cell.dataset.focus = `row-${row.id}`;
-      cell.setAttribute('aria-label', `${row.name}, ${row.id}, UID ${row.uid}` +
+      cell.setAttribute('aria-label', `${row.name}, ${row.id}, UID ${row.uid}, ${groupLabel}` +
         (ctx.alertError ? ', alerts unavailable' : `, ${row.links.length} possible alert matches`));
       cell.setAttribute('aria-pressed', 'false');
       cell.setAttribute('tabindex', '-1');
+      const index = cells.size;
       cells.set(row.id, cell);
-      cell.addEventListener('focus', () => { tabStop(row.id); preview(row); });
+      cell.addEventListener('focus', () => { pages.reveal(index); tabStop(row.id); preview(row); });
       cell.addEventListener('mouseenter', () => preview(row));
       cell.addEventListener('mouseleave', () => preview(selected));
       cell.addEventListener('blur', () => preview(selected));
       function choose() {
         remember(row);
+        state.inspecting = true;
         select(row);
-        cell.focus({ preventScroll: true });
+        pages.reveal(index);
+        if (chart.offsetWidth) {
+          if (state.view === 'Map') cell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          cell.focus({ preventScroll: true });
+        } else detail.focus();
         announce(`Selected ${describe(row)}`);
       }
       cell.addEventListener('click', choose);
@@ -412,31 +507,45 @@
           choose();
           return;
         }
-        const index = [...cells.keys()].indexOf(row.id);
         const to = { Home: 0, End: cells.size - 1, ArrowLeft: index - 1, ArrowUp: index - 1,
           ArrowRight: index + 1, ArrowDown: index + 1 }[e.key];
         if (typeof to !== 'number') return;
         e.preventDefault();
-        [...cells.values()][to]?.focus();
+        pages.reveal(to);
+        cells.get(ids[to])?.focus();
       });
     }
-    function draw() {
+    function draw(anchor) {
       const needle = state.query.trim().toLowerCase();
       const result = all.filter(row => tests[state.filter](row) && row.search.includes(needle));
       const map = state.view === 'Map';
-      title.textContent = map ? 'Live process map' : 'Process list';
-      legend.textContent = (map ? 'Brighter: later observation · ' : '') +
-        (ctx.alertError ? 'Alerts unavailable' : 'Marked: possible match in all loaded alerts') + ' · Arrow keys to browse';
       const unavailable = ctx.alertError && state.filter === 'Alerts';
       count.textContent = `${unavailable || result.length === all.length ? '' : `${result.length} of `}${all.length} observed`;
-      view.textContent = map ? 'List' : 'Map';
-      view.prepend(icon(map ? 'rules' : 'processes', 15));
-      [...filters.children].forEach((b, i) => b.setAttribute('aria-pressed', String(Object.keys(tests)[i] === state.filter)));
+      header.hidden = map || !result.length;
+      mapInfo.hidden = !map || !result.length;
+      legend.textContent = `${count.textContent}. Brighter means observed later. ` +
+        (ctx.alertError ? 'Alerts unavailable.' : 'Marks show possible matches in loaded alerts.');
+      toggle.replaceChildren(state.filter === 'All' ? 'Filters' : state.filter, icon('down', 14));
+      toggle.setAttribute('aria-label', `Filters: ${state.filter}. Group by ${state.group}`);
+      for (const mode of modes.children) mode.setAttribute('aria-pressed', String(mode.title === state.view));
+      for (const b of filters.children) b.setAttribute('aria-pressed', String(b.dataset.focus === state.filter));
+      body.classList.toggle('proc-list', !map);
+      body.setAttribute('aria-label', `Process ${state.view.toLowerCase()}. Arrow keys to browse.`);
+      body.setAttribute('role', 'group');
       body.replaceChildren();
       cells.clear();
-      const cluster = el('div', map ? 'proc-hive' : 'proc-list');
-      const radius = Math.min(25, Math.max(10, 176 / Math.sqrt(result.length)));
+      const cluster = map ? el('div', 'proc-hive') : document.createDocumentFragment();
+      const radius = Math.min(25, Math.max(13, 176 / Math.sqrt(result.length)));
       for (const [label, groupRows] of groupsFor(result)) {
+        const bindRow = (cell, row) => bind(cell, row, `${label} group, ${groupRows.length} observed`);
+        if (!map) {
+          for (const row of groupRows) {
+            const cell = listRow(row, label, groupRows.length, ctx.alertError);
+            bindRow(cell, row);
+            cluster.append(cell);
+          }
+          continue;
+        }
         const section = el('section');
         const h = el('h3');
         const name = el('span');
@@ -445,51 +554,48 @@
         name.append(value);
         name.title = label;
         h.append(name, el('span', '', groupRows.length));
-        section.append(h, map ? hive(groupRows, radius, bind) : list(groupRows, bind));
+        section.append(h, hive(groupRows, radius, bindRow));
         cluster.append(section);
       }
-      if (!result.length) {
-        cluster.append(el('p', 'muted', unavailable ? 'Alert filter unavailable.' :
-          all.length ? 'No matching processes.' : 'No processes returned.'));
-      }
-      body.append(cluster);
+      if (result.length) body.append(cluster);
+      else body.append(el('p', 'proc-empty muted', unavailable ? 'Alert filter unavailable.' :
+        all.length ? 'No matching processes.' : 'No processes returned.'));
+      ids = [...cells.keys()];
       const shown = cells.has(state.choice?.id) ? rows.get(state.choice.id) : null;
       select(shown);
-      if (!shown && (needle || state.filter !== 'All') && (!result.length || state.choice?.id)) {
-        const clear = button('Clear filters', () => {
-          resetFilters();
-          search.focus();
-        });
-        clear.dataset.focus = 'clear';
-        (result.length ? detail.firstElementChild : cluster).append(clear);
-      }
-      body.scrollTop = 0;
-      if (shown) {
-        const rect = cells.get(shown.id).getBoundingClientRect();
-        const bounds = body.getBoundingClientRect();
-        if (rect.bottom > bounds.bottom) body.scrollTop = rect.top - bounds.top - bounds.height / 2;
-      }
-      const notice = shown ? '' : detail.querySelector('h2').textContent;
-      announce(`${title.textContent}, ${count.textContent}. ${notice} ${warnings.join(' ')}`);
+      tabStop(cells.has(anchor) ? anchor : shown?.id || ids[0]);
+      pages.reset(map ? 0 : ids.length, ids.indexOf(cursor));
+      body.scrollTop = body.scrollLeft = 0;
+      if (map) cells.get(cursor)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const notice = shown || !state.choice ? '' : detail.querySelector('h2').textContent;
+      announce(`Process ${state.view.toLowerCase()}, ${count.textContent}. ${notice} ${warnings.join(' ')}`);
     }
-    draw();
+    draw(saved?.cursor);
     search.dataset.focus = 'query';
     group.dataset.focus = 'group';
-    view.dataset.focus = 'view';
     detail.dataset.focus = 'inspector';
+    [...pages.footer.querySelectorAll('button, input')].forEach((control, i) => { control.dataset.focus = `page-${i}`; });
     if (saved) {
       // Keep a visible selection in place even when the list has been reordered.
-      if (selected && selected.id === saved.selected && saved.offset != null) {
-        body.scrollTop += cells.get(selected.id).getBoundingClientRect().top - body.getBoundingClientRect().top - saved.offset;
-      } else if (saved.selected === selected?.id) body.scrollTop = saved.map;
-      if (cells.has(saved.cursor)) tabStop(saved.cursor);
+      if (state.view === 'Map' && saved.selected === selected?.id) {
+        if (saved.offset && selected) {
+          const rect = cells.get(selected.id).getBoundingClientRect();
+          const bounds = body.getBoundingClientRect();
+          body.scrollTop += rect.top - bounds.top - saved.offset.y;
+          body.scrollLeft += rect.left - bounds.left - saved.offset.x;
+        } else {
+          body.scrollTop = saved.map;
+          body.scrollLeft = saved.left;
+        }
+      }
       if (saved.selected === selected?.id) {
         for (const item of detail.querySelectorAll('details')) item.open = saved.open.includes(item.dataset.disclosure);
         detail.scrollTop = saved.detail;
       }
       if (saved.focus && document.activeElement.id === 'refresh') {
-        const targets = [...tools.querySelectorAll('[data-focus]'), ...page.querySelectorAll('[data-focus]')];
+        const targets = [...page.querySelectorAll('[data-focus]')];
         const target = targets.find(node => node.dataset.focus === saved.focus);
+        if (toggle.offsetWidth && options.contains(target)) expand(true);
         target?.focus({ preventScroll: !target.classList.contains('proc-cell') });
         if (target === search) search.setSelectionRange(...saved.range);
       }
@@ -503,13 +609,13 @@
       queueMicrotask(() => { focus = null; });
     }
     page.addEventListener('focusout', leaving);
-    tools.addEventListener('focusout', leaving);
     ctx.signal.addEventListener('abort', () => {
       const open = [...detail.querySelectorAll('details[open]')].map(item => item.dataset.disclosure);
-      const rect = cells.get(selected?.id)?.getBoundingClientRect();
+      const rect = state.view === 'Map' && cells.get(selected?.id)?.getBoundingClientRect();
       const bounds = body.getBoundingClientRect();
-      const offset = rect && rect.top >= bounds.top && rect.bottom <= bounds.bottom ? rect.top - bounds.top : null;
-      saved = { map: body.scrollTop, offset, detail: detail.scrollTop, selected: selected?.id, cursor, open,
+      const offset = rect && rect.top >= bounds.top && rect.bottom <= bounds.bottom &&
+        rect.left >= bounds.left && rect.right <= bounds.right ? { x: rect.left - bounds.left, y: rect.top - bounds.top } : null;
+      saved = { map: body.scrollTop, left: body.scrollLeft, offset, detail: detail.scrollTop, selected: selected?.id, cursor, open,
         focus, range: [search.selectionStart, search.selectionEnd, search.selectionDirection] };
     }, { once: true });
   });

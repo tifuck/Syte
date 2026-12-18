@@ -353,7 +353,9 @@ boundary; its crate docs have the details.
   block an update before the service is stopped.
 - `ctl`, the session helper and the desktop app are clients. They hold no
   sensors, rules or state; starting or closing them changes nothing in
-  protection.
+  protection. The [desktop list pager](../../crates/desktop/ui/README.md#list-pages)
+  partitions the already loaded records in the window. Resize and page turns
+  never request another agent batch or widen the read bounds.
 - [Desktop acknowledgement](DESKTOP-ACK.md) proposes a separately supervised
   [desktop-only helper](../decisions/0022-desktop-ack-helper.md) for one
   polkit-authorized change. Neither service activates or depends on the
