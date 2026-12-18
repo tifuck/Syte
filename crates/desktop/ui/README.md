@@ -118,13 +118,32 @@ usable. No background polling, command execution or mutations in screens.
   `uptime(ns)` formats decimal ns. `el(tag, className, content)` sets textContent,
   `button(label, onClick, className)` creates a native button, `icon(name, size=16)`
   returns decorative SVG. Icons: all route names plus `search`, `bell`, `refresh`,
-  `host`, `down`, `right`, `menu`, `close`, `info`. Supply accessible names on controls.
+  `host`, `shield`, `down`, `right`, `menu`, `close`, `info`. Supply accessible names on controls.
 - `#screen` fills the scrolling main region without padding. Use `--gutter`
   horizontally, `--gap` between cards, `.panel`, `.muted`, `.mono`, `.sr-only`,
   and the Monochrome variables in `00-shell.css`. Text tones are adjusted for
   contrast; `--dim` is decorative only. Never put wire values into CSS, markup,
   attributes controlling resources, icon names or executable code. Use local SVG
   geometry with validated numeric inputs and keyboard alternatives.
+
+## List pages
+
+Give the route root class `paged-route`. Inside a height-constrained column,
+create `Desktop.pager(list, ctx.signal, { label, limit, render, onTurn })`
+once. Append `pages.footer` after the list. Use `--page-row` in CSS pixels on
+the list; keep every direct row button that tall, with no margins or gaps.
+Truncate only summaries, not the full text in details. The list owns the
+remaining space after controls, banners and footer.
+
+Call `pages.reset(count, index)` after filtering or replacing the result set.
+With the default renderer append all bounded row buttons before reset. For
+large sets such as Rules, `render(start, end)` builds only the visible slice
+(end exclusive). Zero rows hides the footer; supply an empty state instead.
+Use `pages.reveal(index)` before keyboard focus and on selection. The
+observer keeps that anchor visible through resize and disconnects on abort.
+`onTurn(start, end)` handles explicit page navigation only. Read cursors and
+selection identity belong to the route, never the local page number. The
+optional Rules limit is a maximum, not a guarantee of that many rows.
 
 [Isolated visual QA](../../../tests/desktop-ui/README.md) is separate from
 installed-window acceptance.

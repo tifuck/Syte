@@ -18,11 +18,11 @@
 
   function preferences() {
     const box = panel('Rule list preferences', 'settings');
-    const feedback = el('p', 'muted', 'Applies immediately in this window. Closing it resets these choices.');
+    const feedback = el('p', 'muted', 'Auto fits the window. Other sizes cap the number of rows. Closing the window resets these choices.');
     feedback.setAttribute('role', 'status');
     for (const [name, key, choices] of [
-      ['Order loaded rules by', 'order', ['Load order', 'Title', 'Severity']],
-      ['Matches per page', 'pageSize', [8, 16, 32]]
+      ['Order by', 'order', ['Load order', 'Title', 'Severity']],
+      ['Rows per page', 'pageSize', ['Auto', 8, 16, 32]]
     ]) {
       const label = el('label', '', name);
       const select = el('select');
@@ -30,7 +30,8 @@
       select.value = rulePreferences[key];
       select.addEventListener('change', () => {
         rulePreferences[key] = choices[select.selectedIndex];
-        feedback.textContent = `Applied to this window: ${rulePreferences.order}, ${rulePreferences.pageSize} per page. Closing it resets these choices.`;
+        const rows = rulePreferences.pageSize === 'Auto' ? 'fit to window' : `up to ${rulePreferences.pageSize} rows`;
+        feedback.textContent = `This window: ${rulePreferences.order}, ${rows}. Closing the window resets these choices.`;
       });
       label.append(select);
       box.append(label);
@@ -60,11 +61,15 @@
   function running(config) {
     const box = panel('Running configuration', 'host');
     const bytes = n => `${n.toLocaleString()} bytes`;
+    const limits = el('details', 'shell-details');
+    limits.append(el('summary', '', 'Identity and buffers'), facts([
+      ['Boot ID', config.boot_id], ['Queue memory budget', bytes(config.queue_bytes)],
+      ['Control client buffer', bytes(config.client_buffer_bytes)]
+    ]));
     box.append(facts([
-      ['Generation', config.generation], ['Boot ID', config.boot_id], ['Log level', config.log_level],
-      ['Event queue limit', `${config.queue_capacity.toLocaleString()} events`],
-      ['Queue memory budget', bytes(config.queue_bytes)], ['Control client buffer', bytes(config.client_buffer_bytes)]
-    ]), el('p', 'muted', 'Generation counts successful reloads since this agent started.'));
+      ['Log level', config.log_level], ['Event queue limit', `${config.queue_capacity.toLocaleString()} events`],
+      ['Generation', config.generation]
+    ]), el('p', 'muted', 'Generation counts successful reloads since this agent started.'), limits);
     return box;
   }
 
@@ -89,11 +94,10 @@
     const state = el('p', 'muted', 'Reading update status…');
     state.setAttribute('role', 'status');
     box.append(state);
-    const commands = () => [
-      el('p', 'muted', 'Read only. An administrator checks for and installs signed releases with:'),
-      el('p', 'mono', 'sudo syte-ctl update check'),
-      el('p', 'mono', 'sudo syte-ctl update apply')
-    ];
+    const commands = el('details', 'shell-details');
+    commands.append(el('summary', '', 'Administrator commands'),
+      el('p', 'muted', 'An administrator can check for and install signed releases outside this window.'),
+      el('p', 'mono', 'sudo syte-ctl update check'), el('p', 'mono', 'sudo syte-ctl update apply'));
     (async () => {
       try {
         if (typeof Desktop.updateStatus !== 'function') {
@@ -110,11 +114,11 @@
           ['Last check', checked ? new Date(s.checked_at).toLocaleString() : 'Never']
         ]));
         if (s.error) box.append(el('p', 'settings-audit', `Last check or install failed: ${text(s.error)}`));
-        box.append(...commands());
+        box.append(commands);
       } catch (error) {
         if (signal.aborted) return;
         state.textContent = `${error.title || 'Update status unavailable'}. ${error.message}`;
-        box.append(...commands());
+        box.append(commands);
       }
     })();
     return box;
@@ -123,8 +127,8 @@
   register('settings', async (root, ctx) => {
     const view = el('div', 'settings-view');
     const heading = el('header');
-    heading.append(el('h2', '', 'Agent settings'),
-      el('p', 'muted', 'Read only. Changing agent policy requires administrator authorization outside this window.'));
+    heading.append(el('h2', '', 'Local agent'),
+      el('p', 'muted', 'Agent policy is read only. List preferences apply to this window.'));
     const agent = el('div', 'settings-stack');
     const client = el('div', 'settings-stack');
     const state = el('p', 'muted', 'Reading running configuration…');

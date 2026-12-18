@@ -49,8 +49,8 @@ zoom on 900×600). Keep the Fixture label visible. Check for CSP errors,
 page overflow, clipped focus, truncated identifiers without a readable
 alternative, reading order and inspector scroll reach.
 
-- `?case=hive`: select Processes. Expect 317 observed records, six binary
-  groups. No service, CPU, memory or active network state is provided.
+- `?case=hive`: select Processes. Expect 317 observed records in the paged
+  List. Switch to Map to see six binary groups. No service, CPU, memory or active network state is provided.
   Capture Binary, UID and Parent; search `relay`, `pts/1`, `502@502`,
   an unmatched string and Clear filters. Check each chip, including six
   terminals, six parents and three process keys matching loaded alerts.

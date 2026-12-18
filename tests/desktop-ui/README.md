@@ -23,6 +23,21 @@ expect Access denied or Stale snapshot, no current mode, usable preferences
 and working status and alert reads. For paginated data, use the
 [Rules and Settings supplement](rules-settings/README.md).
 
+## Adaptive list checks
+
+Use the populated fixture with its screen supplement. Choose Alerts with
+`?case=paged`, Processes List with `hive`, Network and Files with `obs-full`,
+Respond lists with the default records supplement and Rules with the default
+rules supplement. After the first rows appear, run `await window.checkPagination()`
+on each list. It checks the row bounds, footer, valid and invalid jumps,
+Page Up/Down and focus return. Repeat at 1280×800, 900×600 and 450×300.
+
+With a row focused on page two, shrink and grow the window. Verify the same
+record stays visible, no duplicate or missing results on neighboring pages,
+no new bridge read for local page turns, and reachable navigation even with a
+notice. Open details, use Escape to return, filter to no matches and reset.
+Check Older/Newest batches separately from the local page indicator.
+
 ## Capture plan (not results)
 
 At 1280×800 and 900×600, then at enlarged text/zoom (including 200%), compare
@@ -65,7 +80,8 @@ Append `?case=NAME` to `fixture.html`:
   by title or rule ID, no matches, focus return, drawer at narrow widths,
   disabled controls, announced updates and motion suppression. At 760×600 and
   450×300 with scale 2, open navigation with Enter and tab from Close through
-  Protect. Check Escape returns to the menu. Scroll the main panel, drawer
+  Response mode. Open the definitions and check Off, Audit and Protect.
+  Check Escape from the drawer returns to the menu. Scroll the main panel, drawer
   and search to the end. The document itself must have no vertical or
   horizontal overflow. Check the actual GTK/WebKit client separately per the
   design acceptance matrix.

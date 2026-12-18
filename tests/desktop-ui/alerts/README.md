@@ -13,7 +13,9 @@ cat tests/desktop-ui/fixture.js tests/desktop-ui/alerts/fixture.js > "$out/tests
 sh "$out/tests/desktop-ui/assemble.sh" --fixture > "$out/alerts.html"
 ```
 
-Open `alerts.html?case=chain` locally and choose Alerts. Check the **Fixture**
+Open `alerts.html?case=chain` locally, choose Alerts and open the first row.
+On short windows expand **ID & review** for the full identifier, time, copy
+action and unavailable-helper explanation. Check the **Fixture**
 label. These are synthetic browser cases, not installed-window evidence.
 
 - `chain`: the first alert is high and reopened. Check the five lineage nodes,
