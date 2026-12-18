@@ -53,8 +53,11 @@ Each directory's README states its purpose and status; update it, and
 
 ## GitHub workflow and handoff
 
-1. Start every session on an up-to-date `main` in the main checkout:
-   `git fetch origin && git merge --ff-only origin/main`.
+1. Your first action in every session is syncing the main checkout with
+   GitHub: `git fetch origin && git merge --ff-only origin/main`. Then run
+   `git worktree list`: other worktrees may hold another agent's work in
+   progress. Never edit, check out, reset, remove or reuse them or their
+   branches; pick a new slug for your own.
 2. Work on a branch in a worktree under temp, never in the main checkout:
 
    ```sh
@@ -76,10 +79,17 @@ Each directory's README states its purpose and status; update it, and
    handoff unless the user explicitly asks for a draft, review only or to
    leave it open. Do not stop at the PR URL or ask separately about merging.
 
+   Once the PR is open, the work is no longer local-only: remove the clean
+   worktree right away, without being asked. This applies to every agent,
+   main or subagent, for each worktree it created. To fix CI or conflicts,
+   re-create it with `git worktree add "$WT" <branch>` and remove it again
+   after pushing.
+
    ```sh
    git push -u origin <branch>
    gh pr create --base main --fill
-   gh pr checks --watch --fail-fast
+   cd "$MAIN" && git worktree remove "$WT"
+   gh pr checks <branch> --watch --fail-fast
    ```
 
    Wait for every CI job, including hygiene and secrets, on the latest
@@ -93,18 +103,18 @@ Each directory's README states its purpose and status; update it, and
    reports `MERGED` before cleanup; a queued merge is not a completed merge.
 
    ```sh
-   gh pr merge <branch> --merge --match-head-commit "$(git rev-parse HEAD)"
+   gh pr merge <branch> --merge --match-head-commit "$(git rev-parse <branch>)"
    gh pr view <number> --json state,mergeCommit
    ```
 
-   After confirming the merge, update the main checkout. Remove only the
-   clean PR worktree and its dedicated build directory. Delete the remote
+   After confirming the merge, update the main checkout. Remove the PR
+   worktree if it still exists, and its dedicated build directory. Delete the remote
    branch if GitHub did not already delete it, then delete the local branch
    and verify both are gone. The worktree must go before the local branch.
 
    ```sh
    cd "$MAIN" && git fetch origin && git merge --ff-only origin/main
-   git worktree remove "$WT"
+   git worktree remove "$WT"           # only if re-created after the PR opened
    git push origin --delete <branch>     # only if still present and unchanged
    git branch -d <branch>
    ```
