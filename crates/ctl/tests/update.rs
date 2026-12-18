@@ -497,3 +497,51 @@ fn apply_needs_root_without_a_staged_root() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("run as root"));
 }
+
+#[test]
+fn status_is_readable_by_others_under_a_narrow_umask() {
+    let w = World::new("umask");
+    fs::create_dir(w.dir.join("tmp")).unwrap();
+    fs::set_permissions(w.dir.join("tmp"), Permissions::from_mode(0o700)).unwrap();
+    w.configure(&[&w.signer], false, false);
+    let dir = w.dir.join("syte-update");
+    let status = dir.join("status.json");
+    let check = || {
+        output(
+            Command::new("/bin/sh")
+                .args(["-c", "umask 077 && exec \"$@\"", "sh", CTL])
+                .args(["update", "check", "--config"])
+                .arg(&w.config)
+                .arg("--status-file")
+                .arg(&status)
+                .env_clear()
+                .env("TMPDIR", w.dir.join("tmp")),
+        )
+    };
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+
+    // An empty mirror: the check fails, and the failure is recorded.
+    assert_eq!(check().status.code(), Some(1));
+    assert_eq!((mode(&dir), mode(&status)), (0o755, 0o644));
+
+    // A directory an earlier run left narrower is repaired.
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(check().status.code(), Some(1));
+    assert_eq!((mode(&dir), mode(&status)), (0o755, 0o644));
+
+    // A symlink in its place is refused; its target keeps its mode.
+    let target = w.dir.join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("status not saved"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(mode(&target), 0o700);
+    assert!(!target.join("status.json").exists());
+}
