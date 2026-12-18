@@ -32,9 +32,10 @@ checks. IDs refer to the original task details in Git history.
 
 ## 2. Start live coverage and broader detection
 
-- **Probe capabilities first.** Select backends from actual kernel and systemd
-  support. Show missing BTF, ring buffer, LSM, cgroup and fanotify features
-  in `status`; never report a missing sensor as healthy. (P1.4.3)
+- **Finish the capability probe.** Before the file sensors use them, probe
+  fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE` and
+  `FAN_REPORT_TARGET_FID`, and report the kernel against the support floor.
+  Choose between backends once a fallback exists (P6.7.7). (P1.4.3)
 - **File events.** Use fanotify notifications for changes, attribute them to
   process keys and include rule-derived paths. Add filtered sensitive reads.
   Test rename, replacement and unreadable handles; count unresolved events.

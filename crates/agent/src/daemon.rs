@@ -67,15 +67,17 @@
 //! all within the one deadline, of which the `alerts` thread keeps
 //! `alerts::SHUTDOWN_RESERVE` for itself.
 //!
-//! # Namespaces
+//! # Namespaces and capabilities
 //!
 //! Before it registers sensors, the agent probes whether it runs in the
 //! initial pid and time namespaces (`probe` module docs, P1.4.10) and
-//! logs the result. Outside them it still starts, degraded: the process
-//! sensor stays out (`sensors` module docs), `status` reports
-//! `namespace.pid.initial` and `namespace.time.initial` independently,
-//! and the control socket refuses peers without a pid in the agent's
-//! pid namespace (`control::server`).
+//! which kernel and system features the host has (`probe::features`,
+//! P1.4.3), and logs the result. Outside the initial namespaces, or
+//! without a feature the process sensor needs, it still starts, degraded:
+//! the process sensor stays out (`sensors` module docs), and `status`
+//! lists every capability, marking those the built-in sensors need as
+//! required. Outside the initial pid namespace the control socket refuses
+//! peers without a pid in the agent's pid namespace (`control::server`).
 //!
 //! The agent runs in the foreground: no fork, no pid file (systemd runs
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
@@ -522,18 +524,24 @@ fn run_pipeline(
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
     // Before any sensor: process keys need the initial pid and time
-    // namespaces for both the process sensor and the startup walk.
+    // namespaces for both the process sensor and the startup walk, and
+    // the kernel features decide which sensors are attempted.
     let proc_root = probe::proc_root();
-    let namespaces = probe::startup(&proc_root);
+    let host = probe::startup(
+        &proc_root,
+        &probe::sys_root(),
+        &probe::run_root(),
+        euid == 0,
+    );
+    let namespaces = &host.namespaces;
     // The sensors of this build (`sensors` module): the process sensor
-    // when its program is embedded. The capability probe (P1.4.3, not
-    // built yet) will choose backends and leave out sensors the host
-    // cannot run.
+    // when its program is embedded and the host can run it.
     let sensors::Registered {
         sensors,
         counters: sensor_counters,
         health: sensor_health,
-    } = sensors::registered(&namespaces);
+        requires,
+    } = sensors::registered(&host);
     let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
     let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state);
@@ -595,7 +603,7 @@ fn run_pipeline(
         started,
         config: Arc::clone(reloader.state),
         alerts: alert_stats,
-        capabilities: namespaces.capabilities(),
+        capabilities: host.capabilities(requires),
         observer,
         policy: Some(Arc::clone(&desk)),
     };

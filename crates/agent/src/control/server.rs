@@ -299,7 +299,7 @@ pub struct StatusSource {
     pub config: Arc<ConfigState>,
     /// The alert service's counters; `None` when the store did not open.
     pub alerts: Option<AlertStats>,
-    /// The startup probe's results (`probe::Namespaces::capabilities`).
+    /// The startup probe's results (`probe::Host::capabilities`).
     pub capabilities: Vec<Capability>,
     /// The `observations` sampler; `None` when it did not start.
     pub observer: Option<Arc<Observer>>,
@@ -2159,7 +2159,7 @@ struct Ucred {
 
 /// The peer of `stream`, from `SO_PEERCRED` (module docs): checked by
 /// [`checked_peer`].
-// The one FFI call of the agent: rustix's `socket_peercred` turns a pid of
+// An FFI call (the other is `probe::features`): rustix's `socket_peercred` turns a pid of
 // 0 into an invalid `NonZeroI32` (module docs), std's `peer_cred` is not
 // stable.
 #[allow(unsafe_code)]

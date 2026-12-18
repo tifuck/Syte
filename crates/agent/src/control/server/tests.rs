@@ -283,6 +283,8 @@ fn operator_reads_share_the_published_generation_and_exclude_private_config() {
     fx.status.capabilities.push(Capability {
         name: Ident::new("namespace.pid.initial").unwrap(),
         available: false,
+        required: true,
+        detail: Some(syte_common::MessageText::from("unknown: unreadable")),
     });
     let input = request(1, "config.show", "{}") + &request(2, "rules.list", "{}");
     let (mut c, w, mut r) = pair_with_writer(Access::None);
@@ -573,7 +575,8 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     use syte_common::{Config, Sha256};
     use syte_trusted_files::config_file::Origin;
 
-    use crate::probe::{Namespaces, NsState};
+    use crate::probe::features::Features;
+    use crate::probe::{Host, Namespaces, NsState};
 
     // A verified pack adds a version counter that Rules::empty() lacks.
     let tmp = TempDir::new("status-pack");
@@ -605,13 +608,16 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     let (mut fx, _) = Fixture::with_store("status-full", 0);
     fx.status.alerts = fx._service.as_ref().map(AlertService::stats);
     fx.status.config = Arc::new(ConfigState::new(config, Origin::File, rules));
-    let namespaces = Namespaces {
-        pid: NsState::Initial,
-        time: NsState::Initial,
+    let host = Host {
+        namespaces: Namespaces {
+            pid: NsState::Initial,
+            time: NsState::Initial,
+        },
+        features: Features::all_available(),
     };
-    fx.status.capabilities = namespaces.capabilities();
     // Use the daemon's real counter sources, never run the kernel programs.
-    let registered = crate::sensors::with_embedded_object(&namespaces);
+    let registered = crate::sensors::with_embedded_object(&host);
+    fx.status.capabilities = host.capabilities(registered.requires);
     let lineage = crate::stage::lineage::Lineage::new(registered.health.seed.clone());
     for source in registered.counters {
         fx._pipeline.add_counters(source);
@@ -655,6 +661,15 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     ] {
         assert!(counters.iter().any(|c| c.name.as_str() == name), "{name}");
     }
+    let required: Vec<&str> = status
+        .capabilities
+        .items()
+        .iter()
+        .filter(|c| c.required)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(required, crate::sensors::PROCESS_REQUIRES);
+    assert_eq!(status.capabilities.items().len(), 8);
 
     // The missing fixture home list was counted once, outside the full pipeline.
     let health = status.rule_health.as_mut().unwrap();

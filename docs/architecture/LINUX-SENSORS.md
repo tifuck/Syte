@@ -20,10 +20,14 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 | inotify | file changes without attribution | last-resort fallback (v1, P6.7.7) |
 | nftables (netlink) | packet filtering | response, not a sensor |
 
-The planned **capability probe** (P1.4.3) will check kernel version, BTF, ring
-buffer, BPF LSM presence, fanotify permission support, `FAN_MARK_IGNORE`,
-`FAN_MARK_EVICTABLE`, `FAN_REPORT_TARGET_FID`, cgroup v2 and systemd, and
-pick backends. `ctl status` will show the chosen backends and any coverage gaps.
+The **capability probe** (P1.4.3) checks BTF, BPF ring buffers, the BPF LSM,
+cgroup v2, fanotify and systemd at startup. The process sensor is not
+attempted when BTF or ring buffers are known missing. `ctl status` lists
+each capability, marks those a built-in sensor needs and reports the agent
+as degraded while one is unavailable or a hook is not attached. Not probed
+yet: the kernel version, fanotify permission support, `FAN_MARK_IGNORE`,
+`FAN_MARK_EVICTABLE` and `FAN_REPORT_TARGET_FID`; there is no fallback
+backend to choose yet.
 Kernels below the support floor (ADR-0011) run with the sensors they support until
 the degraded backends land in v1 (P6.7.7).
 

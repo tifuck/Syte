@@ -139,9 +139,63 @@ fn capabilities_are_available_only_for_initial_namespaces() {
 #[test]
 fn the_startup_probe_of_an_unusable_proc_is_not_initial() {
     let empty = TempDir::new("probe-startup");
-    let found = startup(empty.path());
-    assert!(!found.is_initial(), "{found:?}");
-    assert!(found.capabilities().iter().all(|c| !c.available));
+    let found = startup(empty.path(), empty.path(), empty.path(), false);
+    assert!(!found.namespaces.is_initial(), "{found:?}");
+    let caps = found.capabilities(&[]);
+    assert_eq!(caps.len(), 8);
+    for c in &caps {
+        assert!(!c.available && !c.required, "{c:?}");
+        assert!(c.detail.is_some(), "{c:?}");
+    }
+}
+
+#[test]
+fn host_capabilities_mark_requirements_and_say_why() {
+    use features::{BTF_CAPABILITY, Probed, RING_BUFFER_CAPABILITY};
+    let mut host = Host {
+        namespaces: Namespaces {
+            pid: NsState::NonInitial { ino: 4_026_532_900 },
+            time: NsState::NotBuilt,
+        },
+        features: Features::all_available(),
+    };
+    host.features.btf = Probed::Missing("no vmlinux".to_owned());
+    host.features.ring_buffer = Probed::Unknown("needs root".to_owned());
+    let caps = host.capabilities(&[PID_NS_CAPABILITY, BTF_CAPABILITY]);
+    let listed: Vec<_> = caps
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.available,
+                c.required,
+                c.detail.as_ref().map(ToString::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                PID_NS_CAPABILITY,
+                false,
+                true,
+                Some("not the initial namespace (inode 4026532900)".to_owned())
+            ),
+            (TIME_NS_CAPABILITY, true, false, None),
+            (BTF_CAPABILITY, false, true, Some("no vmlinux".to_owned())),
+            (
+                RING_BUFFER_CAPABILITY,
+                false,
+                false,
+                Some("not determined: needs root".to_owned())
+            ),
+            ("bpf.lsm", true, false, None),
+            ("cgroup.v2", true, false, None),
+            ("fanotify", true, false, None),
+            ("systemd", true, false, None),
+        ]
+    );
 }
 
 #[test]
