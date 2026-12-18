@@ -14,9 +14,10 @@ a match becomes an alert through the alert builder (section 8).
 
 Not here: when files are scanned (write-close P3.3.3, startup P3.3.5,
 schedules P3.3.6; on demand, the agent's `scan` worker of P3.3.8 in
-`crates/agent/src/control/scan.rs`), archives (P6.5.1),
-verdict caching for YARA, the rule content (P3.5.9) and the scanner
-sandbox (P6.3.2). YARA-X never runs on the exec path (ADR-0013).
+`crates/agent/src/control/scan.rs`), archives (P6.5.1), verdict caching
+for YARA and the scanner sandbox (P6.3.2). The starter rules of the
+default pack (P3.5.9) are listed in
+[rules/yara/](../../rules/yara/README.md). YARA-X never runs on the exec path (ADR-0013).
 
 The engine is the `yara-x` crate (ADR-0004), version 1.25.0, without its
 default features. Footprint, licenses and measurements:

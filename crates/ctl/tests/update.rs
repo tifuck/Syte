@@ -152,6 +152,10 @@ impl World {
             "behavior/execution/LNX-EXEC-0004.yaml",
             "fim/sensitive.yaml",
             "fim/system.yaml",
+            "ioc/eset-linux.ioc.txt",
+            "yara/eset-linux.yar",
+            "yara/reversinglabs-linux.yar",
+            "yara/syte-test.yar",
         ] {
             copy(
                 &format!("rules/{rule}"),

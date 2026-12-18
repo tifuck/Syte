@@ -53,13 +53,16 @@ trap 'exit 1' HUP INT TERM
 
 # scp preserves basenames and modes, not root ownership. Only the fixture
 # is readable by its group; the runner's artifacts directory need not be.
-mkdir "$W" "$W/state" "$W/rules.d" "$W/pack" "$W/pack/behavior" "$W/pack/behavior/execution" "$W/pack/fim"
+mkdir "$W" "$W/state" "$W/rules.d" "$W/pack" "$W/pack/behavior" "$W/pack/behavior/execution" "$W/pack/fim" \
+	"$W/pack/ioc" "$W/pack/yara"
 install -m 0440 -g 65534 LNX-EXEC-0004.sh "$root/fixture.sh"
 chgrp 65534 "$root"
 chmod 0710 "$root"
 install -m 0600 pack.manifest "$W/pack/"
 install -m 0600 LNX-EXEC-0004.yaml "$W/pack/behavior/execution/"
 install -m 0600 sensitive.yaml system.yaml "$W/pack/fim/"
+install -m 0600 eset-linux.ioc.txt "$W/pack/ioc/"
+install -m 0600 eset-linux.yar reversinglabs-linux.yar syte-test.yar "$W/pack/yara/"
 cd "$W"
 manifest=$(sha256sum pack/pack.manifest | cut -d' ' -f1)
 grep -qx 'response: \[\]' pack/behavior/execution/LNX-EXEC-0004.yaml || fail 'expected no response actions'
@@ -125,7 +128,7 @@ health() {
 	}
 	{c[$1]=$2}
 	END {
-		check("rules.pack.default.version", 3); check("rules.loaded", 1)
+		check("rules.pack.default.version", 4); check("rules.loaded", 1)
 		check("sensor.process.built_in", 1); check("alerts.store_available", 1)
 		check("alerts.raised", stored); check("alerts.stored", stored); check("alerts.published", published)
 		n=split("rules.pack_refusals rules.local_skipped rules.overrides evaluations_exhausted " \
@@ -152,7 +155,7 @@ start() {
 	track "$agent"
 	wait_for grep -qF 'agent ready' "$log"
 	grep -F "process sensor: exec-sensor object sha256 $object" "$log" || fail 'object mismatch'
-	grep -F "rules loaded: pack default version 3 (manifest SHA-256 $manifest, 1 rules), 0 local rules, 0 overrides, 0 local files skipped" "$log" || fail 'wrong pack'
+	grep -F "rules loaded: pack default version 4 (manifest SHA-256 $manifest, 1 rules), 0 local rules, 0 overrides, 0 local files skipped" "$log" || fail 'wrong pack'
 	wait_for attached
 	health 0 0
 	host=$(awk '/^host id / {print $3}' status)

@@ -7,11 +7,6 @@ checks. IDs refer to the original task details in Git history.
 
 ## 1. Finish the existing Linux paths
 
-- **Make scanning usable.** With the engine and loaders in place, add licensed
-  starter IOC and YARA content with source and refresh instructions. Stream
-  local IOC files one at a time without changing limits, order or atomic
-  reload. Verify failed reloads preserve the active generation.
-  (P3.5.9, P3.3.10)
 - **Bound resource use.** Cap store growth and check startup and paging on a
   populated database. Benchmark queue loss, alert latency, scanner and pack
   memory, and idle/build costs with and without five-second console refresh.

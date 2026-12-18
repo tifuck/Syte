@@ -330,7 +330,8 @@ expected-alert test.
     rehashes, never plant a wrong digest.
 - **Initial content (P3.5.9):** YARA and IOC sets chosen under the ADR-0009
   content policy; source URL and license recorded in the `rules/yara/` and
-  `rules/ioc/` READMEs. MVP packs ship with the package.
+  `rules/ioc/` READMEs, refreshed by hand with
+  `scripts/refresh-scan-content.sh`. MVP packs ship with the package.
 - **Automatic updates (v1, P6.7.3):** scheduled fetch of signed rule and
   signature packs, signature verification before load, monotonic pack version
   (downgrade protection), atomic swap, automatic rollback on validation or

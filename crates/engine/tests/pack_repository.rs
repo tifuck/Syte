@@ -3,22 +3,29 @@
 //! (PACKS.md, rules/README.md).
 #![cfg(test)]
 
+mod ioc_common;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use ioc_common::TempDir;
 use sha2::Digest;
 use syte_common::{
     Argv, BootId, Category, Confidence, Event, EventId, EventPayload, Exec, HostId, Mode, MonoTime,
     PathText, ProcessKey, ProcessRef, ProcessSnapshot, Severity, Sha256, TechniqueId, WallTime,
 };
 use syte_engine::alert::build_rule_alert;
-use syte_engine::pack::{AgentVersion, ContentKind, MANIFEST_NAME, PackEntry, verify_pack};
+use syte_engine::ioc::{IocSetBuilder, Origin, open_regular, parse_list};
+use syte_engine::pack::{
+    AgentVersion, ContentKind, MANIFEST_NAME, PackEntry, VerifiedPack, verify_pack,
+};
 use syte_engine::process_tree::ProcessTree;
 use syte_engine::rules::{
     CompiledRules, EvaluationScratch, EventMatches, PackStatus, RuleSet, Source, Status,
     load_rule_set,
 };
+use syte_engine::yara::{RuleSource, ScanLimits, YaraScanner, YaraVerdict, compile};
 
 /// Every entry below `dir` as (path relative to `root`, bytes or `None`
 /// for anything but a regular file), in byte order of the paths.
@@ -56,7 +63,8 @@ fn expected_inventory(entries: &[(String, Option<Vec<u8>>)]) -> String {
         .collect()
 }
 
-fn repository_rules() -> RuleSet {
+/// Verifies the repository's pack and hands it to `check`.
+fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     let manifest = fs::read(root.join(MANIFEST_NAME)).unwrap();
     let mut entries = Vec::new();
@@ -85,25 +93,108 @@ fn repository_rules() -> RuleSet {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 3);
+    assert_eq!(verified.manifest().version(), 4);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
+    assert_eq!(verified.manifest().format(ContentKind::Ioc), Some(1));
+    assert_eq!(verified.manifest().format(ContentKind::Yara), Some(1));
     let fim: Vec<&str> = verified
         .files_of(ContentKind::Fim)
         .map(|f| f.path())
         .collect();
     assert_eq!(fim, ["fim/sensitive.yaml", "fim/system.yaml"]);
-    assert_eq!(verified.files().len(), 3);
-    let files = verified.rule_files(Source::PackagedPack);
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "execution/LNX-EXEC-0004.yaml");
-    let set = load_rule_set(&files);
-    assert_eq!(set.pack(), PackStatus::Loaded, "{:?}", set.diagnostics());
-    assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
+    assert_eq!(verified.files().len(), 7);
     // The manifest's inventory is exactly what the documented procedure
     // gives, byte for byte.
-    let text = String::from_utf8(manifest).unwrap();
+    let text = String::from_utf8(manifest.clone()).unwrap();
     assert!(text.ends_with(&expected_inventory(&entries)), "{text}");
-    set
+    check(&verified)
+}
+
+fn repository_rules() -> RuleSet {
+    repository_pack(|verified| {
+        let files = verified.rule_files(Source::PackagedPack);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "execution/LNX-EXEC-0004.yaml");
+        let set = load_rule_set(&files);
+        assert_eq!(set.pack(), PackStatus::Loaded, "{:?}", set.diagnostics());
+        assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
+        set
+    })
+}
+
+/// The EICAR test string, assembled here so the source never holds it in
+/// one piece.
+fn eicar() -> String {
+    [
+        r"X5O!P%@AP[4\PZX54(P^)7CC)7}$",
+        "EICAR-STANDARD-",
+        "ANTIVIRUS-TEST-FILE!$H+H*",
+    ]
+    .concat()
+}
+
+#[test]
+fn the_starter_ioc_list_loads_without_findings_and_names_its_source() {
+    repository_pack(|verified| {
+        let mut builder = IocSetBuilder::new();
+        for file in verified.files_of(ContentKind::Ioc) {
+            let list = parse_list(Source::PackagedPack, file.relative_path(), file.bytes());
+            assert!(list.diagnostics().is_empty(), "{:?}", list.diagnostics());
+            let info = list.info().unwrap();
+            assert_eq!(info.license(), "BSD-2-Clause");
+            assert!(
+                matches!(info.origin(), Origin::Url(url) if url.starts_with("https://github.com/eset/malware-ioc/tree/"))
+            );
+            builder.add(list);
+        }
+        let load = builder.finish();
+        assert_eq!(load.pack(), PackStatus::Loaded);
+        let set = load.set();
+        let ids: Vec<&str> = set.lists().iter().map(|l| l.id()).collect();
+        assert_eq!(ids, ["eset-linux"]);
+        assert!(set.sha256_len() > 100, "{}", set.sha256_len());
+        assert_eq!(set.ip_len(), 0);
+        let benign = Sha256::from_bytes(sha2::Sha256::digest(b"benign\n").into());
+        assert!(set.lookup_sha256(&benign).is_none());
+    });
+}
+
+#[test]
+fn the_starter_yara_rules_compile_and_match_only_the_generated_test_file() {
+    let rules = repository_pack(|verified| {
+        let sources: Vec<RuleSource<'_>> = verified
+            .files_of(ContentKind::Yara)
+            .map(|file| RuleSource {
+                name: file.relative_path(),
+                bytes: file.bytes(),
+            })
+            .collect();
+        compile(&sources).unwrap()
+    });
+    assert_eq!(rules.rule_count(), 67);
+    let dir = TempDir::new("starter-yara");
+    let mut scanner = YaraScanner::new(&rules, ScanLimits::default()).unwrap();
+    let mut scan = |name: &str, content: &[u8]| {
+        let path = dir.file(name, content);
+        scanner.scan(&path, open_regular(&path).unwrap().file())
+    };
+    let verdict = scan("eicar.sh", eicar().as_bytes());
+    let YaraVerdict::Matched { hits, more, .. } = verdict else {
+        panic!("{verdict:?}");
+    };
+    let hits: Vec<(&str, &str)> = hits.iter().map(|h| (h.namespace(), h.rule())).collect();
+    assert_eq!((hits, more), (vec![("syte-test", "eicar_test_file")], 0));
+    for (name, content) in [
+        ("tail.sh", format!("#!/bin/sh\n{}", eicar())),
+        ("long.sh", format!("{}{}", eicar(), " ".repeat(61))),
+        ("plain.sh", "#!/bin/sh\necho starter content\n".to_owned()),
+    ] {
+        let verdict = scan(name, content.as_bytes());
+        assert!(
+            matches!(verdict, YaraVerdict::Clean { .. }),
+            "{name}: {verdict:?}"
+        );
+    }
 }
 
 #[test]
