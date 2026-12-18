@@ -537,12 +537,16 @@ built-in release key are accepted (`docs/architecture/UPDATES.md`).
 
 ## GitHub Releases and offline signing
 
+To prepare an optional draft, run `sh scripts/release.sh` from the repository
+root. See the [release workflow](../scripts/README.md#optional-release) for
+version-only PRs, dry runs, recovery and the separate publication step.
+
 Releases are built by CI and signed offline by the maintainer (ADR-0012):
 no signing key exists in CI or in the repository. Offline tests:
 `sh scripts/tests/release-scripts-test.sh` (fake `gh` and `minisign`,
 `file://` fixtures, Ed25519 keys generated at runtime with `openssl`;
-`SYTE_TEST_MINISIGN=/path/to/minisign` adds a cross-check with a real
-minisign).
+`SYTE_TEST_MINISIGN=/path/to/minisign` adds a cross-check with Minisign
+2.0.1 using `-G -E -W` for a temporary Ed25519 test key).
 
 - `.github/workflows/release.yml` runs on a pushed `v*` tag or by hand
   (`workflow_dispatch` with `tag`). The tag must be `v` plus the workspace

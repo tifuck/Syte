@@ -1,7 +1,68 @@
 # scripts
 
-POSIX shell tools for repository hygiene, disposable VM tests and building
-the eBPF object. See `crates/sensor-linux-ebpf/README.md` for prerequisites.
+POSIX shell tools for repository hygiene, release preparation, disposable VM
+tests and building the eBPF object. See `crates/sensor-linux-ebpf/README.md`
+for eBPF prerequisites.
+
+## Optional release
+
+Merging a normal PR does **not** release Syte. Finish CI, resolve conflicts,
+merge and clean up the branch first. If the version was unchanged, report it
+and ask whether to bump it. A bump alone is not a release.
+
+From a clean, current `main` at the repository root, with Git, Cargo, Linux
+coreutils and an authenticated GitHub CLI (`gh`) with push, PR, merge and
+Actions read access to `tifuck/Syte`:
+
+```sh
+sh scripts/release.sh --dry-run      # local plan only
+sh scripts/release.sh --bump-only    # confirm a version-only PR
+sh scripts/release.sh                # confirm preparation of a draft
+```
+
+These are alternatives, not three required steps. Without a version, the
+script asks for confirmation and defaults to **no**. It suggests the next
+patch if the workspace version already has a local tag, otherwise the current
+untagged version. Bump-only always suggests a new patch. Fetch tags first
+if the local clone is missing them. An explicit `X.Y.Z` argument instead of
+the prompt authorizes that exact version; for example,
+`sh scripts/release.sh --bump-only 0.1.3` merges only a version PR. Use
+`--dry-run` with any choice to preview it without contacting GitHub.
+
+For a new version, the script prepares `Cargo.toml` and `Cargo.lock` in a
+separate worktree, checks the diff and hygiene, pushes `chore/release-vX.Y.Z`,
+opens a PR, waits for CI and merges the checked head. It verifies the merge,
+fast-forwards `main` and removes the version branch and worktree. With
+`--bump-only` it stops here.
+
+For a draft, the script waits for CI on the exact `main` commit, pushes an
+annotated `vX.Y.Z` tag, waits for `release.yml` and prints the draft URL.
+If `main` already has the requested untagged version, it skips the bump PR.
+This releases the contents of that `main` commit, not just the last PR.
+Review the draft. On the signing machine, use the command printed by the
+script, substituting the actual tag:
+
+```sh
+sh packaging/sign-release.sh --publish vX.Y.Z
+```
+
+Only the [maintainer signing step](../packaging/README.md#github-releases-and-offline-signing)
+checks the assets against the manifest, signs, verifies and publishes.
+Do not put a signing key or passphrase in CI.
+
+### If preparation stops
+
+- Before merge, fix failing checks or conflicts on the existing branch and
+  finish the [PR handoff](../AGENTS.md#github-workflow-and-handoff). Keep
+  required reviews and queued merges intact. Resolve competing version bumps
+  deliberately. Do not open another PR for the same version.
+- After merge but before tagging, verify the updated `main` commit and rerun
+  with its explicit version. If a tag push failed, inspect the local tag and
+  remote refs before pushing that exact tag; never move or replace a tag.
+- After tagging, inspect the matching Release run. Retry the failed run or
+  dispatch `gh workflow run release.yml -f tag=vX.Y.Z` for the existing tag
+  only if the release is not published. A rebuild invalidates any previous
+  draft signature. Sign again after a successful build.
 
 ## Hygiene check
 
@@ -154,6 +215,8 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 ```sh
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
+sh scripts/tests/release-scripts-test.sh
+sh scripts/tests/release-handoff-test.sh
 sh scripts/tests/vm-test-test.sh
 sh scripts/tests/ebpf-build-test.sh
 sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]
@@ -170,6 +233,11 @@ only in throwaway repositories. It covers every command and
 refusal, a merge conflict, hygiene findings, runs from a linked worktree, the
 lock wait and timeout, and 16 parallel `step` and `log` runs plus a merge
 followed by `git fsck`. Same output and exit status.
+
+`release-handoff-test.sh` uses real Git and Cargo with disposable local
+remotes and a fake `gh`. It checks opt-in behavior, merge and cleanup,
+version-only and draft flows, and failures before and after tagging.
+`release-scripts-test.sh` covers the separate signing and installer tools.
 
 `vm-test-test.sh` needs no network and no VM: usage errors, the image
 table, checksum, signature and pin checks (including cached disks) with
@@ -202,9 +270,9 @@ secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
 - `test`: `cargo build` and `cargo test` of the whole workspace, `--locked`.
 - `deny`: `cargo deny check` with `deny.toml` (ADR-0009 license allowlist,
   advisories, bans, crates.io only), cargo-deny 0.22.3.
-- `hygiene`: `check-hygiene.sh` on the added lines of the change, both test
-  scripts above, and shellcheck on `scripts/` with the image's version
-  (blocking).
+- `hygiene`: `check-hygiene.sh` on the added lines of the change, hygiene,
+  legacy progress and offline release tests, and shellcheck on `scripts/`
+  with the image's version (blocking).
 - `secrets`: gitleaks over every commit of every fetched ref.
 - `ebpf`: clang (ADR-0010) and a build of the eBPF crate, a host placeholder
   until P1.1.1.

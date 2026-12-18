@@ -133,6 +133,8 @@ jobs:
         run: sh scripts/tests/progress-test.sh
       - name: Release script tests
         run: sh scripts/tests/release-scripts-test.sh
+      - name: Version PR and draft release tests (offline)
+        run: sh scripts/tests/release-handoff-test.sh
       # Blocking: the scripts are shellcheck clean with the version the image
       # ships. A finding that is intended gets a disable directive with a
       # reason on the line above it.

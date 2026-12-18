@@ -61,7 +61,9 @@ is partly implemented, only the working part is described here.
   (P0.1.14, P0.1.15, P0.2.12, P5.3.5, P5.3.8, P10.3.4, P10.3.5)
 - `syte-ctl update check|status|apply` handles signed **whole-bundle**
   releases, not independent packs. Scheduled checks and automatic updates
-  are opt-in. (P6.2.1)
+  are opt-in. The [release helper](../../scripts/README.md#optional-release)
+  can merge a version-only PR or prepare a tagged draft. Signing and
+  publication remain separate maintainer steps. (P6.2.1)
 - The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
   overview, alerts, processes, network, files, quarantine, allowlist, response
   log, rules and settings. Groups navigation and the Atlas overview lead to
