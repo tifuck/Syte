@@ -3,7 +3,6 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -259,11 +258,11 @@ impl<'r> YaraScanner<'r> {
             Err(OpenError::Io(err)) => return YaraVerdict::NotChecked(NotChecked::Io(err.kind())),
         };
         let mut head = [0u8; HEAD_BYTES];
-        let read = match read_full(file, &mut head) {
+        let read = match read_head(file, identity.size(), &mut head) {
             Ok(read) => read,
             Err(err) => return YaraVerdict::NotChecked(NotChecked::Io(err.kind())),
         };
-        let kind = content_type(path, head.get(..read).unwrap_or_default());
+        let kind = content_type(path, &head[..read]);
         if !kind.is_target() {
             return YaraVerdict::Skipped(Skip::NotTarget(kind));
         }
@@ -345,18 +344,10 @@ impl<'r> YaraScanner<'r> {
     }
 }
 
-/// Fills `buf` from offset 0 as far as the file goes; the bytes read.
-fn read_full(file: &File, buf: &mut [u8]) -> io::Result<usize> {
-    let mut done = 0;
-    while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {
-        match file.read_at(rest, done as u64) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(done)
+fn read_head(file: &File, size: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    let n = usize::try_from(size).unwrap_or(usize::MAX).min(buf.len());
+    file.read_exact_at(&mut buf[..n], 0)?;
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -409,6 +400,23 @@ mod tests {
         let mut scanner = YaraScanner::new(rules, limits).unwrap();
         scanner.hasher = FileHasher::with_chunk(4096);
         scanner
+    }
+
+    #[test]
+    fn short_header_reads_distinguish_scripts_from_io_errors() {
+        let rules = rules();
+        let mut scanner = chunked(&rules, ScanLimits::default());
+        let temp = Temp::new("short", b"#!\necho\n");
+        let file = File::open(&temp.0).unwrap();
+        assert!(matches!(
+            scanner.scan(&temp.0, &file),
+            YaraVerdict::Matched { .. }
+        ));
+        let write_only = OpenOptions::new().write(true).open(&temp.0).unwrap();
+        assert!(matches!(
+            scanner.scan(&temp.0, &write_only),
+            YaraVerdict::NotChecked(NotChecked::Io(_))
+        ));
     }
 
     #[test]
@@ -480,10 +488,21 @@ mod tests {
         let temp = Temp::new("head", b"#!");
         let file = File::open(&temp.0).unwrap();
         let mut head = [0u8; HEAD_BYTES];
-        assert_eq!(read_full(&file, &mut head).unwrap(), 2);
+        assert_eq!(
+            read_head(&file, file.metadata().unwrap().len(), &mut head).unwrap(),
+            2
+        );
+        assert_eq!(&head[..2], b"#!");
+        assert_eq!(
+            read_head(&file, 3, &mut head).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
         let long = Temp::new("head-long", &[7u8; 40]);
         let file = File::open(&long.0).unwrap();
-        assert_eq!(read_full(&file, &mut head).unwrap(), HEAD_BYTES);
+        assert_eq!(
+            read_head(&file, file.metadata().unwrap().len(), &mut head).unwrap(),
+            HEAD_BYTES
+        );
         assert_eq!(head, [7u8; HEAD_BYTES]);
     }
 }
