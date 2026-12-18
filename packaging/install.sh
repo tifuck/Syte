@@ -719,7 +719,7 @@ restore_store() {
 # starting with "[" must be one of those headers, unindented, so no other
 # table can begin inside [updates]; a header inside a multi-line string is
 # refused too (stricter than TOML, never looser).
-default_config=32caf0463ef9c4114e0de42fd7d9ef49c9db955e30e4231de2a36c3572d84a46
+default_config=ed21ef49d73e28614b3e9c62fa4624a068876815132c8403807131c1d87ee414
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'

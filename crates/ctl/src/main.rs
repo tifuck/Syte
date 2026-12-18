@@ -201,6 +201,7 @@ commands:
                                   Releases of updates.repo, or
                                   updates.base_url) with curl, verify its
                                   minisign signature with updates.public_keys
+                                  (empty: the built-in release key)
                                   before reading it, compare versions and
                                   record the result in
                                   /var/lib/syte-update/status.json;

@@ -65,5 +65,7 @@
 # release-manifest.txt, its .minisig and the archives; empty for GitHub.
 #base_url = ""
 # Trusted minisign public keys (the "RW..." line of minisign.pub), at most
-# two during a key rotation. Empty: every release is refused.
+# two during a key rotation. Empty: the built-in Syte release key
+# RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY (key id
+# 5BA7CA55BA4FDB96). Keys set here replace it.
 #public_keys = []

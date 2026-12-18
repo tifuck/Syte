@@ -12,7 +12,7 @@ release (ADR-0012 applied to the program bundles). Code:
   reads `[updates]`. Fetching and installing is `syte-ctl update`,
   a short-lived root process started by an administrator or the daily
   timer.
-- **Fail closed.** No configured key, a bad signature, an unknown format,
+- **Fail closed.** A signature by no trusted key, an unknown format,
   an older version, another architecture or channel, a wrong size or
   digest: nothing is installed, and the recorded status says why.
 - **Verify before reading.** The minisign signature is checked over the
@@ -75,9 +75,15 @@ offline hosts and tests).
 
 `[updates]` in `/etc/syte/agent.toml` (root-only, `0600`);
 OVERVIEW.md lists the keys. Defaults: disabled, no automatic install,
-channel `stable`, repository `tifuck/Syte`, GitHub, and no key, which
-refuses every release. A malformed key (not a 56-character `RW...` line)
-or more than two keys refuse the file, as for every other key.
+channel `stable`, repository `tifuck/Syte`, GitHub, and no configured
+key, which means the built-in release key: minisign Ed25519, key id
+`5BA7CA55BA4FDB96`,
+`RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY`
+(`RELEASE_PUBLIC_KEY` in `crates/common/src/update.rs`, also embedded in
+`packaging/get-syte.sh`). Configured keys replace it, for a rotation or
+a mirror signed with another key; it is never tried next to them. A
+malformed key (not a 56-character `RW...` line) or more than two keys
+refuse the file, as for every other key.
 
 ## Flow
 
@@ -88,7 +94,8 @@ or more than two keys refuse the file, as for every other key.
    with curl `--proto =https --proto-redir =https --tlsv1.2`, connect
    timeout 20 s, total time and `--max-filesize` bounds; `ctl` also kills
    curl when the file grows past the bound.
-3. Verify the signature with each configured key (at most two).
+3. Verify the signature with each configured key (at most two), or with
+   the built-in release key when none is configured.
 4. Parse the manifest; compare with the installed version (the first
    field of `/usr/lib/syte/portable.sha256`):
    - other `arch` or `channel`: refused;
@@ -166,6 +173,8 @@ release that ships an `agent.toml` note and documentation of the new key,
 signed by the old key; administrators add the new key next to the old
 one; later releases are signed with the new key; then the old key is
 removed. `ctl` tries each configured key; a third key is never used.
+Hosts that configured no key trust only the built-in key, so a rotation
+also ships the new key as `RELEASE_PUBLIC_KEY` and in `get-syte.sh`.
 
 ## Threat model
 

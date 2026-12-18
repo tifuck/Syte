@@ -20,6 +20,7 @@ version=1.2.3
 tag=v$version
 KEY=$(printf 'release-scripts-test key' | sha256sum | cut -c1-56)
 OTHER_KEY=$(printf 'release-scripts-test other key' | sha256sum | cut -c1-56)
+BUILTIN_KEY=$(sed -n 's/^PUBKEY=//p' "$get_syte")
 log=$work/install.log
 calls=$work/minisign.calls
 
@@ -170,12 +171,19 @@ check pass 'cli install' "--cli --sha256 $cli_manifest_sha" -- \
 	gs "$good" --cli --pubkey "$KEY" --version "$tag"
 check pass 'desktop install' "--desktop --user alice --sha256 $desktop_manifest_sha" -- \
 	gs "$good" --desktop --user alice --pubkey "$KEY"
-check fail 'no public key' '' -- gs "$good" --cli --dry-run
+check pass 'get-syte.sh embeds a public key' '' -- test "${#BUILTIN_KEY}" -eq 56
+check fail 'built-in key, release signed by another key' '' -- gs "$good" --cli --dry-run
 check fail 'malformed public key' '' -- gs "$good" --cli --pubkey not-a-key
 check fail 'signature by another key' '' -- gs "$good" --cli --pubkey "$OTHER_KEY"
 check fail 'desktop without --user' '' -- gs "$good" --desktop --pubkey "$KEY"
 check fail 'other tag requested' '' -- gs "$good" --cli --pubkey "$KEY" --version v9.9.9
 check fail 'relative base URL' '' -- sh "$get_syte" --base-url "${good#/}" --cli --pubkey "$KEY"
+
+dir=$(variant builtin-key)
+printf '%s\n' "$BUILTIN_KEY" > "$work/key/builtin.key"
+minisign -S -s "$work/key/builtin.key" -m "$dir/release-manifest.txt" -x "$dir/release-manifest.txt.minisig"
+check pass 'built-in key without --pubkey' '' -- gs "$dir" --cli --dry-run
+check fail 'a configured key replaces the built-in key' '' -- gs "$dir" --cli --pubkey "$KEY" --dry-run
 
 dir=$(variant nosig)
 rm "$dir/release-manifest.txt.minisig"

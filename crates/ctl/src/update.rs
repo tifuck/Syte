@@ -8,7 +8,8 @@
 //!
 //! Order, every step fail-closed: fetch the manifest and its `.minisig`
 //! into a private directory (`0700`), verify the signature with a
-//! configured key before reading any field
+//! configured key, or the built-in release key when none is configured,
+//! before reading any field
 //! ([`syte_common::update::verify_manifest`]), compare versions,
 //! architecture and channel. `apply` then fetches one bundle, checks its
 //! exact size and SHA-256 before unpacking it, checks the bundle's own
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use syte_common::update::{
     ARCHIVE_MAX_BYTES, Arch, Assessment, Asset, Channel, MANIFEST_MAX_BYTES, Manifest,
-    SIGNATURE_MAX_BYTES, UpdateError, Version, verify_manifest,
+    SIGNATURE_MAX_BYTES, UpdateError, Version, trusted_keys, verify_manifest,
 };
 use syte_common::{CONFIG_PATH, Config, WallTime};
 use syte_trusted_files::config_file;
@@ -395,16 +396,7 @@ fn check_release(config: &Config, paths: &Paths, dir: &Path) -> Result<Checked, 
     let installed = installed_version(paths)?;
     let channel = updates.channel;
     let arch = Arch::current().ok_or_else(|| fail("unsupported architecture".to_owned()))?;
-    let keys = updates.public_keys.keys();
-    if keys.is_empty() {
-        let e = UpdateError::NoKeys;
-        return Ok(Checked {
-            installed,
-            channel,
-            manifest: Err(e.clone()),
-            assessment: Err(e),
-        });
-    }
+    let keys = trusted_keys(updates.public_keys.keys());
     let source = Source::of(config);
     let manifest = fetch(
         &source.latest(MANIFEST_ASSET),
@@ -418,7 +410,7 @@ fn check_release(config: &Config, paths: &Paths, dir: &Path) -> Result<Checked, 
         SIGNATURE_MAX_BYTES as u64,
         SMALL_TIMEOUT,
     )?;
-    let manifest = verify_manifest(&manifest, &signature, keys);
+    let manifest = verify_manifest(&manifest, &signature, &keys);
     let assessment = manifest
         .as_ref()
         .map_err(Clone::clone)
