@@ -1,10 +1,7 @@
 # scripts
 
-Developer tooling: hygiene check (P0.2.2), progress helper (P0.2.6), VM test runner (P0.2.7), eBPF object build (`ebpf-build.sh`, P1.1.1, P1.3.1, P1.3.2; requirements in `crates/sensor-linux-ebpf/README.md`). POSIX sh, shellcheck clean (enforced in CI). No secrets, no machine-specific paths.
-
-Status: hygiene check and its pre-commit hook done (P0.2.2); progress helper
-done (P0.2.6); VM test runner done (P0.2.7, x86_64 hosts). See
-docs/progress/TRACKER.md.
+POSIX shell tools for repository hygiene, disposable VM tests and building
+the eBPF object. See `crates/sensor-linux-ebpf/README.md` for prerequisites.
 
 ## Hygiene check
 
@@ -14,7 +11,6 @@ staged, and on a branch before opening a pull request:
 
 ```sh
 sh scripts/check-hygiene.sh             # before every commit
-sh scripts/check-hygiene.sh --progress  # before a progress commit
 sh scripts/check-hygiene.sh --range origin/main...HEAD  # a branch's commits
 ```
 
@@ -43,14 +39,10 @@ untracked, non-ignored files. Binary files are skipped. Pattern classes:
   fifth part, is a version, not an address; a bare four-part version is
   flagged.
 
-It also applies the branch rule: on any branch other
-than `main` it fails when staged changes or the branch's commits change
-`docs/progress/`. A merge of `main` passes when the resulting `docs/progress/`
-matches `main`'s. Without a `main` branch the rule is skipped with a note.
-
-`--progress` is for progress commits, which commit with `--` paths instead of
-the index. It scans the added lines of `git diff HEAD -- docs/progress`
-(staged and unstaged) and skips the untracked scan and the branch rule.
+The old `docs/progress/` tree is retired (ADR-0024). The branch rule permits
+removing that tree in full or merging the copy on `main`, but not adding or
+editing legacy logs. The `--progress` mode is only used in regression tests.
+`docs/status/` is reviewed and scanned like any other documentation.
 
 `--range <rev-range>` scans the added lines of a commit range instead of the
 staged diff and untracked files. Both ends are required:
@@ -65,11 +57,9 @@ staged diff and untracked files. Both ends are required:
 
 A single revision, an empty end, an end starting with `-` or one that does
 not resolve is a usage error (exit 2, nothing scanned). With a range, the
-branch rule fails when the scanned diff changes `docs/progress/`, unless
-`B`'s `docs/progress/` matches `A`'s (a branch that merged `A`). With
-`A...B` a branch that is only behind `A`'s progress commits passes; with
-`A..B` it fails. `--no-branch-rule` (only with `--range`) skips the rule,
-for ranges on `main`, where progress commits belong.
+branch rule protects the retired tree as in default mode. `A...B` ignores
+changes made only on `A`; `A..B` compares both tips. The `--no-branch-rule`
+flag is only for ranges on `main`.
 
 A range scans its net diff: a line added by one commit and removed by a
 later one in the same range is not seen. The secret scan in CI covers every
@@ -81,9 +71,8 @@ cannot catch hostnames, IPv6 addresses or usernames: read your diff for those.
 
 ## Pre-commit hook (opt-in)
 
-`hooks/pre-commit` runs the hygiene check on every commit, including progress
-commits with `--` paths. It is not enabled by default. A human opts in once
-per clone, from the repository root:
+`hooks/pre-commit` runs the hygiene check on every commit. It is not
+enabled by default. A human opts in once per clone, from the repository root:
 
 ```sh
 git config core.hooksPath scripts/hooks
@@ -96,53 +85,7 @@ ln -s ../../scripts/hooks/pre-commit "$(git rev-parse --git-common-dir)/hooks/pr
 ```
 
 The link works when the common git directory is `.git` in the main checkout.
-Agents never change git config (AGENTS.md section 6); they run the script.
-
-## Progress helper
-
-`progress.sh` performs every write in the main checkout: progress commits
-and merges (AGENTS.md sections 5 to 7, ADR-0018). Run it from the main
-checkout or any worktree; prefer the main checkout's copy:
-
-```sh
-MAIN="$(git worktree list --porcelain | head -n 1 | cut -d' ' -f2-)"
-export PROGRESS_AGENT="subagent:<label>"
-sh "$MAIN/scripts/progress.sh" help
-```
-
-Commands:
-
-- `claim <ID> --title <t> --branch <b> --step <s>... [--owner <o>] <goal`:
-  claims an open task; 2 to 7 steps, "Merged to main" is added. On a paused
-  task, `claim <ID> [--owner <o>]` picks it up.
-- `step <ID> <n> <commit>`: ticks step n; the commit must be on the task
-  branch and not on `main`.
-- `pause <ID> <handoff`: state `paused`, owner `none`, Handoff from stdin.
-- `merge <ID>`: `git merge --no-ff` of the task branch, then `done`.
-- `done <ID> [<merge-commit>]`: marks a merged task done (recovery).
-- `log <ID> <text>`: a log line in the task file.
-- `commit <message> <path>...`: commits edits already made under
-  `docs/progress/`; the message starts with `progress: `.
-
-How it works:
-
-- It finds the main checkout as the first entry of `git worktree list` and
-  works only there, on `main`, with no merge in progress.
-- One exclusive `flock(1)` lock (util-linux) on `progress.lock` in the
-  main checkout's git directory serializes every run, including a whole
-  merge. `PROGRESS_LOCK_TIMEOUT` sets the wait in seconds (default 120);
-  on timeout the run fails and changes nothing.
-- Inside the lock it re-reads the files and makes exact-line edits. A file
-  it edits must have no uncommitted changes. It runs
-  `sh scripts/check-hygiene.sh --progress` from the main checkout, commits
-  with `git commit -m <subject> -- <paths>` and verifies HEAD's subject,
-  its file list and the intended lines.
-- On a refusal or a failed check it restores the files it changed from
-  copies and commits nothing. It never runs stash, reset, checkout or clean.
-- The agent label for log lines comes from `--agent` or `PROGRESS_AGENT`;
-  there is no default. Exit status: 0 done, 1 refused or failed, 2 usage.
-- `Needs` checks cover task IDs in the tracker line; prose such as "every
-  other P6 task" is not checked.
+Agents never change git config; they run the script.
 
 ## VM test runner
 
@@ -222,8 +165,8 @@ the branch rule (including merges of `main`), `--progress`, `--range`
 and the hook.
 Prints PASS or FAIL per case and exits 1 on any failure.
 
-`progress-test.sh` runs the real `progress.sh` in throwaway repositories
-with a minimal tracker and the repository's task template: every command and
+`progress-test.sh` uses the retired helper and template under `tests/fixtures/`
+only in throwaway repositories. It covers every command and
 refusal, a merge conflict, hygiene findings, runs from a linked worktree, the
 lock wait and timeout, and 16 parallel `step` and `log` runs plus a merge
 followed by `git fsck`. Same output and exit status.

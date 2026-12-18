@@ -6,7 +6,7 @@ can weaken the host it is meant to protect, so reports are welcome.
 
 ## Reporting a vulnerability
 
-Report privately through GitHub private vulnerability reporting: open the
+When GitHub private vulnerability reporting is available, open the
 Security tab of this repository ("Security and quality" in newer GitHub
 layouts) and click "Report a vulnerability". Only the maintainers can see
 the report.
@@ -69,14 +69,8 @@ Out of scope:
 
 ## Supported versions
 
-There is no release yet.
-
-| Version | Supported |
-| --- | --- |
-| `main` branch | yes |
-
-After the first release, security fixes go to the latest release line and
-to `main`; older release lines are not supported.
+Security fixes target `main` and the latest release line. The 0.1.x
+Linux releases are previews. Older release lines are not supported.
 
 ## Response targets
 

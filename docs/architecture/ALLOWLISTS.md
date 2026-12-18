@@ -165,10 +165,8 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 
 - The store is the only source of allowlist entries in v1. `rules.d` holds
   no allowlist documents: an entry needs a known author, a time and an
-  audit record, which a hand-edited file has not. `ctl allowlist` (P5.1.5)
+  audit record, which a hand-edited file has not. `ctl allowlist` (P5.1.9)
   asks the agent, which validates with the engine and writes the store.
-  RULES.md 2.3 and OVERVIEW.md mentioned allowlist files in `rules.d`;
-  that is superseded here (owner question, 11).
 - Packs never carry allowlist entries: an exemption is operator data, as
   a mode is (RULES.md 9.3). A pack cannot silence its own or another
   pack's detections.
@@ -178,7 +176,7 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 ### 9.1 In the agent (P1.6.5)
 
 - The `alerts` thread, the store's only owner, builds the set: at start
-  before the consumer runs, after expiry, and (P5.1.5) after every add
+  before the consumer runs, after expiry, and (P5.1.9) after every add
   or remove. Each row goes through `Entry::parse`; a refused row is left
   out, counted (`alerts.allowlist_invalid`) and logged by id and reason,
   never by value, at most 8 lines per build. The row stays in the store.
@@ -204,8 +202,7 @@ existing id. Removing an unknown id changes nothing and writes nothing.
   while suspended. After a resume it finishes the wait it had left, at
   most one hour (or 60 seconds after a failure).
 - `alerts.suppressed` counts suppressed matches in all; per-entry counts
-  for `ctl allowlist list` and the rebuild after `ctl allowlist` add or
-  remove are left to P5.1.5.
+  for `ctl allowlist list` are still planned (P5.1.5).
 
 ## 10. Points left by earlier tasks
 
@@ -213,14 +210,8 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 - Store table and `rules.d` (P1.4.5): section 9.
 - Check before or after dedupe (P3.2.1): before, section 5.
 
-## 11. Open questions for the owner
+## 11. Operator defaults
 
-- Default expiry for `ctl allowlist add` (P5.1.5). The API allows none;
-  a default such as 30 days would make forgotten entries lapse.
-- May an entry suppress a `critical` alert? v1: no. A critical false
-  positive then needs a rule override (`mode: off`, which is broader) or
-  resurfaces at most once per dedupe window.
-- May an entry name the superuser? v1: no, a `user` entry for uid 0 would
-  exempt nearly everything an attacker with root does.
-- Allowlist files in `rules.d` for configuration management: v1 has none
-  (section 9).
+- Without `--expires`, `syte-ctl allowlist add` sets no expiry.
+- A critical alert is never suppressed. A user entry cannot name uid 0.
+- Store entries only; `rules.d` contains no allowlist files (section 9).

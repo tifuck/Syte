@@ -1,6 +1,7 @@
 # crates/sensor-linux
 
-Userspace side of the Linux sensors: loads and attaches eBPF programs, manages clean-file fanotify ignore marks and the permission responder, reads ring buffers, runs fanotify, netlink, udev, procfs and journald readers, enriches raw records into events. Includes the kernel capability probe and degraded-mode backends.
+Userspace Linux telemetry: eBPF process events and bounded procfs reads.
+See the [remaining sensors](../../docs/status/REMAINING.md) for planned coverage.
 
 What exists:
 

@@ -90,10 +90,9 @@ jobs:
   # change under test with --range; the staged diff and untracked files it
   # scans by default are empty in a CI checkout.
   # - Pull request: base...head, the pull request's changes since its merge
-  #   base with the base commit, and the branch rule: they must not change
-  #   docs/progress/ unless head's docs/progress/ matches the base's.
-  # - Push to main: before..head with --no-branch-rule, since progress
-  #   commits belong on main. With no previous commit in the fetched history
+  #   base with the base commit, and the branch rule: they must not
+  #   recreate or edit the retired docs/progress/ tree (ADR-0024).
+  # - Push to main: before..head with --no-branch-rule. With no previous commit
   #   (first push, or a force push), the range starts at the empty tree and
   #   the whole tree is scanned.
   # Not covered: lines added and removed again inside the range (the secret
@@ -130,7 +129,7 @@ jobs:
           sh scripts/check-hygiene.sh "$@"
       - name: Hygiene check tests
         run: sh scripts/tests/check-hygiene-test.sh
-      - name: Progress helper tests
+      - name: Legacy progress workflow regression tests
         run: sh scripts/tests/progress-test.sh
       - name: Release script tests
         run: sh scripts/tests/release-scripts-test.sh
@@ -165,9 +164,7 @@ jobs:
         run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose --log-opts=--all .'
 
   # ADR-0010: the eBPF crate needs clang for its CO-RE C shims.
-  # Placeholder: the crate is an empty host library today, so this builds no
-  # BPF object and does not use clang yet. P1.1.1 replaces the build step with
-  # the real BPF-target build (nightly toolchain, bpf-linker).
+  # Host build only. release.yml builds and checks the linked eBPF object.
   ebpf:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

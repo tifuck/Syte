@@ -10,7 +10,7 @@ Cross-crate tests. Unit tests live in each crate.
 No malware samples, ever. Generate test artifacts at runtime.
 
 Status: test VM guide below (P0.2.4); automated VM runner
-`scripts/vm-test.sh` (P0.2.7, ADR-0019). See docs/progress/TRACKER.md.
+`scripts/vm-test.sh` (P0.2.7, ADR-0019).
 
 ## Test VM guide
 
