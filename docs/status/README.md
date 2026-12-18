@@ -17,10 +17,13 @@ is partly implemented, only the working part is described here.
   (P0.1.13, P1.4.1, P1.4.2, P1.4.6, P1.4.7, P1.4.8, P1.4.9, P5.3.1)
 - The Linux eBPF sensor uses a shared CO-RE object. A bounded `/proc` snapshot
   seeds process ancestry; live observations take precedence. The tree retains
-  exited processes for context. Startup checks the PID and time namespaces.
+  exited processes for context. Startup checks the PID and time namespaces
+  and probes BTF, BPF ring buffers, the BPF LSM, cgroup v2, fanotify and
+  systemd. Without BTF or ring buffers the process sensor is not attempted.
   (P1.1.1, P1.1.2, P1.3.1, P1.3.2, P1.3.3, P1.3.4, P1.3.5, P1.3.6, P1.3.7,
-  P1.4.10)
-- Check `syte-ctl status` for hook attachment, losses and store availability.
+  P1.4.3, P1.4.10)
+- Check `syte-ctl status` for overall health, hook attachment, losses, store
+  availability and each capability, with those the sensors require marked.
   A running service does not prove coverage. `events tail` streams events;
   the process view shows observed lineage. Socket, executable metadata and
   resource samples are snapshots, not network or file event streams. A

@@ -125,7 +125,8 @@ A library plus a thin binary, so the pipeline is unit-tested:
   health flags), `AlertClient` and `Pending` (control side, answers by
   value with an `eventfd` wake-up); bounded writes and reads.
 - `identity`: boot id, host id file in `agent.state_dir`.
-- `probe`: startup checks for the initial pid and time namespaces (P1.4.10).
+- `probe`: startup checks for the initial pid and time namespaces (P1.4.10)
+  and, in `probe::features`, the kernel and system capabilities (P1.4.3).
 - `reload`: SIGHUP reload: refuse or apply all at once, the shared
   running configuration (`ConfigState::current`) and rule set
   (`ConfigState::rules`) and their counters.
@@ -363,8 +364,9 @@ that the systemd unit and the code agree. The unit runs for real in
 `SYTE_TEST_BURST`) adds a mock sensor and `SYTE_TEST_CONTROL`
 (`request=,idle=,write=,too_slow=` in milliseconds) shortens the control
 timeouts. `SYTE_TEST_PROC` points only the namespace probe at a
-fixture directory instead of `/proc`. All three hooks require a debug
-build with `test-hooks`; release builds ignore them.
+fixture directory instead of `/proc`; `SYTE_TEST_SYS` and `SYTE_TEST_RUN`
+do the same for the capability probe's `/sys` and `/run`. All these hooks
+require a debug build with `test-hooks`; release builds ignore them.
 
 ## Dependencies
 
@@ -387,7 +389,8 @@ build with `test-hooks`; release builds ignore them.
 - `libc`: `getsockopt(2)` reads `SO_PEERCRED` into a type that can hold
   pid 0 (a peer invisible in the agent's pid namespace). Before assigning a
   role, the control socket refuses a failed read, a wrong reply length
-  or a nonpositive pid.
+  or a nonpositive pid. The capability probe calls `fanotify_init(2)`,
+  which neither rustix nor std binds.
 
 ## Process sensor
 
@@ -399,6 +402,16 @@ sensor. An embedded sensor then shows `sensor.process.built_in` 1 and
 `sensor.process.attached` 0 and raises `agent:sensor-failed`. The daemon skips
 the startup `/proc` walk if either check fails or the sensor is absent
 or mocked.
+
+The capability probe follows: `kernel.btf`, `bpf.ring_buffer`, `bpf.lsm`,
+`cgroup.v2`, `fanotify` and `systemd` (`probe::features` docs). The ring
+buffer and fanotify probes are system calls that run only as root;
+unprivileged they are unknown. A capability that is unknown is reported
+unavailable with the reason. When `kernel.btf` or `bpf.ring_buffer` is known
+missing, an embedded sensor is left out as for the namespaces; when either
+is unknown, it is attempted. `status` marks the four capabilities an
+embedded sensor needs as `required`, so `ctl status` reports the agent as
+degraded while one of them is unavailable.
 
 `build.rs` embeds the exec-sensor eBPF object when the build names it;
 the agent never loads an eBPF object from a path at runtime. A wrong

@@ -93,7 +93,9 @@ What exists:
     exec enrichment and the shutdown drain (attempt every detach first;
     at most 65536 records, stopping at an exec layout mismatch). A fork
     flood can cost exec records on this shared 4 MiB ring. Registration
-    requires an embedded object and passing both namespace checks.
+    requires an embedded object, passing both namespace checks and no
+    known missing BTF or ring buffer support; `ring_buffer_supported`
+    is the agent's ring buffer probe (aya's map feature probe, root only).
   - Exec is required. The reader tries fork and exit independently; a
     missing lifecycle map or program, verifier rejection or attach failure
     does not stop exec. Object-wide load or relocation failure and a known

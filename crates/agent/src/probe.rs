@@ -1,8 +1,9 @@
-//! Startup probes of kernel state the agent depends on. Today: whether the
-//! agent runs in the initial pid and time namespaces (P1.4.10).
+//! Startup probes of kernel state the agent depends on: whether the agent
+//! runs in the initial pid and time namespaces (P1.4.10), and the kernel
+//! and system features in [`features`] (P1.4.3).
 //!
 //! The daemon runs [`startup`] once, before it registers the process
-//! sensor. The sensor starts only when both namespaces are initial
+//! sensor; [`Host::capabilities`] is what `status` reports. The sensor starts only when both namespaces are initial
 //! (`sensors` module docs). The startup `/proc` seed walk also requires
 //! confirmed exec attachment (P1.3.4). `status` reports each result through
 //! [`PID_NS_CAPABILITY`] and [`TIME_NS_CAPABILITY`].
@@ -55,7 +56,11 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use syte_common::{Capability, Ident};
+use syte_common::{Capability, Ident, MessageText};
+
+pub mod features;
+
+use features::Features;
 
 /// The `status` capability: the agent runs in the initial pid namespace.
 pub const PID_NS_CAPABILITY: &str = "namespace.pid.initial";
@@ -66,6 +71,14 @@ pub const TIME_NS_CAPABILITY: &str = "namespace.time.initial";
 /// Test hooks only (debug builds with `test-hooks`, as `test_hooks`):
 /// the directory [`proc_root`] returns instead of `/proc`.
 pub const PROC_VAR: &str = "SYTE_TEST_PROC";
+
+/// Test hooks only, as [`PROC_VAR`]: the directory [`sys_root`]
+/// returns instead of `/sys`.
+pub const SYS_VAR: &str = "SYTE_TEST_SYS";
+
+/// Test hooks only, as [`PROC_VAR`]: the directory [`run_root`]
+/// returns instead of `/run`.
+pub const RUN_VAR: &str = "SYTE_TEST_RUN";
 
 /// Inode number of the initial pid namespace (`PROC_PID_INIT_INO`,
 /// `PID_NS_INIT_INO`).
@@ -154,7 +167,7 @@ impl Namespaces {
 
     /// The `status` capabilities: [`PID_NS_CAPABILITY`] and
     /// [`TIME_NS_CAPABILITY`], available only for an initial (or not
-    /// built) namespace.
+    /// built) namespace, with the state as detail otherwise.
     pub fn capabilities(&self) -> Vec<Capability> {
         [
             (PID_NS_CAPABILITY, &self.pid),
@@ -162,13 +175,51 @@ impl Namespaces {
         ]
         .into_iter()
         .filter_map(|(name, state)| {
-            Some(Capability {
-                name: Ident::new(name).ok()?,
-                available: state.is_initial(),
-            })
+            let available = state.is_initial();
+            capability(name, available, (!available).then(|| state.to_string()))
         })
         .collect()
     }
+}
+
+/// Everything [`startup`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    /// The agent's pid and time namespaces.
+    pub namespaces: Namespaces,
+    /// The kernel and system features.
+    pub features: Features,
+}
+
+impl Host {
+    /// The `status` capabilities: the namespaces', then the features';
+    /// those named in `required` (what the registered sensors need) are
+    /// marked required.
+    pub fn capabilities(&self, required: &[&str]) -> Vec<Capability> {
+        let features = self
+            .features
+            .entries()
+            .into_iter()
+            .filter_map(|(name, probed)| capability(name, probed.is_available(), probed.detail()));
+        self.namespaces
+            .capabilities()
+            .into_iter()
+            .chain(features)
+            .map(|mut c| {
+                c.required = required.contains(&c.name.as_str());
+                c
+            })
+            .collect()
+    }
+}
+
+fn capability(name: &str, available: bool, detail: Option<String>) -> Option<Capability> {
+    Some(Capability {
+        name: Ident::new(name).ok()?,
+        available,
+        required: false,
+        detail: detail.map(|d| MessageText::from(d.as_str())),
+    })
 }
 
 /// Classifies one namespace file. `anchor` is the `mnt` file of the same
@@ -234,10 +285,12 @@ pub fn namespaces(proc_root: &Path) -> Namespaces {
     }
 }
 
-/// Probes the namespaces under `proc_root` and logs the result: info
-/// when both are initial, warn otherwise, saying what the agent leaves
-/// out.
-pub fn startup(proc_root: &Path) -> Namespaces {
+/// Probes the namespaces under `proc_root` and the features under
+/// `sys_root` and `run_root` (the system calls only when `privileged`),
+/// and logs the result. Namespaces: info when both are initial, warn
+/// otherwise, saying what the agent leaves out. Features: one info line;
+/// the sensors that need one log their own error.
+pub fn startup(proc_root: &Path, sys_root: &Path, run_root: &Path, privileged: bool) -> Host {
     let found = namespaces(proc_root);
     if found.is_initial() {
         log::info!("namespaces: pid {}, time {}", found.pid, found.time);
@@ -251,22 +304,53 @@ pub fn startup(proc_root: &Path) -> Namespaces {
             found.time
         );
     }
-    found
+    let features = Features::probe(sys_root, run_root, privileged);
+    let summary: Vec<String> = features
+        .entries()
+        .into_iter()
+        .map(|(name, probed)| match probed.detail() {
+            None => format!("{name} available"),
+            Some(why) => format!("{name} unavailable ({why})"),
+        })
+        .collect();
+    log::info!("capabilities: {}", summary.join(", "));
+    Host {
+        namespaces: found,
+        features,
+    }
 }
 
 /// The `/proc` to probe. In debug builds with `test-hooks`, the
 /// directory in [`PROC_VAR`] if set (logged at warn level); `/proc`
 /// in every other build.
 pub fn proc_root() -> PathBuf {
+    root(PROC_VAR, "/proc")
+}
+
+/// The `/sys` to probe, as [`proc_root`] with [`SYS_VAR`].
+pub fn sys_root() -> PathBuf {
+    root(SYS_VAR, "/sys")
+}
+
+/// The `/run` to probe, as [`proc_root`] with [`RUN_VAR`].
+pub fn run_root() -> PathBuf {
+    root(RUN_VAR, "/run")
+}
+
+#[cfg_attr(
+    not(all(feature = "test-hooks", debug_assertions)),
+    allow(unused_variables)
+)]
+fn root(var: &str, default: &str) -> PathBuf {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     {
-        if let Some(dir) = std::env::var_os(PROC_VAR) {
+        if let Some(dir) = std::env::var_os(var) {
             let dir = PathBuf::from(dir);
-            log::warn!("test hooks: namespace probe under {}", dir.display());
+            log::warn!("test hooks: probe {default} under {}", dir.display());
             return dir;
         }
     }
-    PathBuf::from("/proc")
+    PathBuf::from(default)
 }
 
 #[cfg(test)]
