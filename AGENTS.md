@@ -101,6 +101,7 @@ sh scripts/check-hygiene.sh             # staged changes and untracked files
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
 sh scripts/tests/release-scripts-test.sh
+sh packaging/install-test.sh            # also --desktop-removal, --desktop-userns
 shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/get-syte.sh packaging/sign-release.sh
 ```
 

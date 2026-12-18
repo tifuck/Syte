@@ -48,3 +48,22 @@
 # reload. Files and directories must be owned by root and not writable by
 # group or others; symlinks are skipped.
 #local_dir = "/etc/antimalware/rules.d"
+
+[updates]
+# Release checks and installs by "antimalware-ctl update" and the daily
+# antimalware-update.timer; the agent itself never connects anywhere. See
+# docs/architecture/UPDATES.md. Read on every run of ctl.
+# Let the timer ("update apply --auto") check for releases.
+#enabled = false
+# With enabled: also install a verified newer release automatically.
+#auto_apply = false
+# Release channel: stable or beta.
+#channel = "stable"
+# GitHub repository (owner/name) whose releases are checked.
+#repo = "tifuck/Syte"
+# Mirror instead of GitHub: an https:// URL or a file:/// directory holding
+# release-manifest.txt, its .minisig and the archives; empty for GitHub.
+#base_url = ""
+# Trusted minisign public keys (the "RW..." line of minisign.pub), at most
+# two during a key rotation. Empty: every release is refused.
+#public_keys = []

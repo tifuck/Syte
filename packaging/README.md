@@ -25,6 +25,9 @@ What exists:
 - `get-syte.sh` and `sign-release.sh`: the end-user installer of a signed
   GitHub release and the maintainer's offline signing step (below, "GitHub
   Releases and offline signing").
+- `antimalware-update.service` and `antimalware-update.timer`: the daily
+  `antimalware-ctl update apply --auto` of an installed portable bundle
+  (below, "Release updates"; docs/architecture/UPDATES.md).
 
 Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
 (P10) are separate work. See docs/progress/TRACKER.md.
@@ -253,8 +256,11 @@ coordinated change to the installer, receipt, removal and tests. The system
 provides the runtime; verify graphical support separately on each target.
 Both modes include `/usr/bin/antimalware-agent`,
 `/usr/bin/antimalware-ctl`, `/usr/lib/systemd/system/antimalware-agent.service`,
+`antimalware-update.service` and `antimalware-update.timer` next to it,
 `/etc/antimalware/agent.toml` and `/usr/share/antimalware/rules/` (manifest,
 `behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`).
+A receipt from before the update units owns the other files only; the next
+update adds the units to it.
 
 ### Verified support matrix
 
@@ -422,15 +428,23 @@ writers, the hook, binaries or the graphical runtime.
 **Portable preflight limits.** Reinstall with independently trusted digests
 only within these boundaries:
 
-- `portable-v1` cannot prove store compatibility. An update requires the
-  exact same agent bytes, even at the same version. This permits client and
-  installer changes, not agent upgrades. A retained `store.db` or SQLite
-  side file without a portable receipt also blocks install, except for the
-  verified first-start retry described below. Do not remove the receipt or
-  database to bypass this check. Future agent upgrades need
-  authenticated schema metadata and a tested migration/recovery plan.
-- The installer accepts only the pinned default `agent.toml`, no file, or
-  empty/ASCII comment-only configuration. It checks the default socket
+- `portable-v1` cannot prove store compatibility, so an update to
+  different agent bytes (even at the same version) keeps the stopped store
+  aside instead of trusting a migration: each existing `store.db`,
+  `-wal`, `-shm` and `-journal` is hard-linked into
+  `/var/lib/antimalware.portable-old/` (`0700`) and a verified copy
+  (`cp -p`, then `cmp`) replaces it, so the new agent never opens the
+  original inodes. A successful health check deletes the backup; a failed
+  start moves the originals back and deletes store files the new agent
+  created, before the old agent starts again. A leftover backup directory
+  blocks the next install until it is recovered by hand. A retained
+  `store.db` or SQLite side file without a portable receipt still blocks
+  install, except for the verified first-start retry described below. Do
+  not remove the receipt or database to bypass this check.
+- The installer accepts only the pinned default `agent.toml`, no file,
+  empty/ASCII comment-only configuration, or such a file with the packaged
+  section headers and keys under `[updates]` (a line starting with `[` must
+  be one of those headers, unindented). It checks the default socket
   `/run/antimalware/ctl.sock` explicitly. Other configuration blocks an
   install or update before any changes. `ctl config check` validates but
   does not return effective paths. Supporting custom paths needs a trusted
@@ -484,6 +498,31 @@ install creates `0755` for `ctl rules set` when it is absent), group and state. 
 pre-existing membership survives. Existing connections retain their roles
 until they close. A missing or modified managed file requires investigation,
 not a forced overwrite.
+
+## Release updates
+
+`antimalware-ctl update check | status | apply` fetches
+`release-manifest.txt` and its `.minisig` from GitHub Releases (or
+`updates.base_url`: an `https://` mirror or a `file:///` directory laid
+out like a release), verifies the signature with `updates.public_keys`
+before reading the manifest, refuses downgrades and other architectures or
+channels, and records the result in
+`/var/lib/antimalware-update/status.json` (`0644`; the desktop's Settings
+screen reads it). `apply` (root) then downloads the archive of the
+installed mode, checks its size and SHA-256 and the bundle's own
+`release.manifest` against the signed manifest, and runs the bundle's
+`install.sh` (same transaction and store backup as above). The manifest
+format and checks match `get-syte.sh`; ctl needs no `minisign` binary
+(Rust verifier) but runs `/usr/bin/curl` and `/usr/bin/tar`.
+
+`antimalware-update.timer` (daily, `RandomizedDelaySec=1h`,
+`Persistent=true`) starts `antimalware-update.service`, a oneshot of
+`antimalware-ctl update apply --auto`. It has no enablement link of its
+own: the agent unit `Wants=` it and the timer is `PartOf=` the agent, so it
+runs and stops with the agent, including on `remove.sh --all`, which also
+removes both units. `--auto` does nothing unless `[updates] enabled =
+true` and only checks unless also `auto_apply = true`; both default to
+`false`, and no release is accepted until a public key is configured.
 
 ## GitHub Releases and offline signing
 
