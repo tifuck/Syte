@@ -15,7 +15,8 @@
 #                    LLVM major version must match bpf-linker's, see
 #                    crates/sensor-linux-ebpf/README.md)
 #   CLANG (clang), LLVM_OBJDUMP (llvm-objdump, LLVM 18 or later),
-#   BPFTOOL (bpftool), VMLINUX_BTF (/sys/kernel/btf/vmlinux),
+#   BPFTOOL (bpftool), READELF (readelf, GNU binutils),
+#   VMLINUX_BTF (/sys/kernel/btf/vmlinux),
 #   CARGO_TARGET_DIR (the per-worktree directory of AGENTS.md section 10;
 #   absolute, and outside the repository after resolving ., .. and
 #   symlinks), CARGO_HOME (~/.cargo).
@@ -31,7 +32,9 @@
 # and the sensor object has a CO-RE record for each field in SENSOR_FIELDS
 # inside sched_process_exec, for each field in FORK_FIELDS inside
 # sched_process_fork, and for each field in EXIT_FIELDS inside
-# sched_process_exit. This requires inlined shim reads. The LLVM versions
+# sched_process_exit, and scripts/ebpf-object-check.sh accepts the sensor
+# object's programs, maps, license, BTF and CO-RE records. The CO-RE
+# checks require inlined shim reads. The LLVM versions
 # of the nightly and bpf-linker must match; the script does not check it,
 # as bpf-linker does not report its LLVM version.
 set -eu
@@ -201,6 +204,7 @@ for name in $objects; do
 		build exec-sensor exec_record
 		check_lifecycle_sensor "$out/exec-sensor.objdump" \
 			>"$out/exec-sensor.core.txt" || status=1
+		sh scripts/ebpf-object-check.sh "$release/exec-sensor" || status=1
 		;;
 	esac
 	obj=$release/$name

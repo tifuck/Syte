@@ -21,11 +21,10 @@ checks. IDs refer to the original task details in Git history.
   memory, and idle/build costs with and without five-second console refresh.
   Repeat with file and connection loads once those sensors exist.
   (P5.3.3, P1.5.1, P1.5.8)
-- **Verify the build and publication settings.** Check the linked eBPF object,
-  toolchain and CO-RE records in CI, not just the host build. Confirm private
-  vulnerability reporting, PR protections and required checks on pushes and
-  fork PRs. Update preview support and security response guidance. Keep
-  CI pins current. (P0.2.11, P0.1.10, P0.2.10)
+- **Verify the publication settings.** Confirm private vulnerability
+  reporting, PR protections and required checks on pushes and fork PRs.
+  Update preview support and security response guidance. Keep CI pins
+  current. (P0.1.10, P0.2.10)
 
 ## 2. Start live coverage and broader detection
 

@@ -93,8 +93,10 @@ is partly implemented, only the working part is described here.
   P0.1.11, P0.1.12, P0.2.6)
 - The Rust workspace shares versioned events, JSON lines, process identities
   and local control messages. CI, hygiene checks, ShellCheck and disposable
-  VM tooling cover builds and tests. (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5,
-  P0.2.7, P0.2.8, P0.2.9, P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
+  VM tooling cover builds and tests. CI also links the eBPF object with the
+  pinned toolchain and checks its programs, maps and CO-RE records.
+  (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5, P0.2.7, P0.2.8, P0.2.9, P0.2.11,
+  P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
 - Mutation reviews strengthened core, sensor, store, engine, agent and CLI
   tests. Measuring the isolated rule-limit test did not justify optimization;
   its boundary checks remain intact. (P1.5.2, P1.5.3, P1.5.4, P1.5.5, P1.5.6,
