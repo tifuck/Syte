@@ -67,7 +67,7 @@ fn write_pack(root: &Path, version: u64, files: &[(&str, &[u8])]) {
         "#pack-manifest 1\n#pack: default\n#version: {version}\n#min_agent: 0.0.0\n\
          #created: 2026-12-13\n"
     );
-    for kind in ["behavior", "fim"] {
+    for kind in ["behavior", "fim", "ioc", "yara"] {
         if listed
             .iter()
             .any(|(p, _)| p.starts_with(&format!("{kind}/")))
@@ -874,6 +874,7 @@ fn home_health_counts_each_lookup_even_when_the_pack_is_refused() {
                 homes_unresolved: unresolved,
                 home_read_failures: failures,
                 evaluations_exhausted: 0,
+                content: None,
             }
         );
     };
@@ -1116,4 +1117,472 @@ fn local_names_choose_what_is_read() {
         Want::Read(len(MANIFEST_MAX_BYTES))
     );
     assert_eq!(pack_want("fim/a.yaml"), Want::Read(CONTENT_FILE_MAX_BYTES));
+}
+
+/// A made-up digest: 32 bytes of `n`.
+const fn digest(n: u8) -> Sha256 {
+    Sha256::from_bytes([n; 32])
+}
+
+/// An IOC list of `id` and `kind` with `entries`, licensed for a pack.
+fn ioc_list(id: &str, kind: &str, entries: &[String]) -> String {
+    format!(
+        "#ioc-list 1\n#type: {kind}\n#id: {id}\n#source: in-house\n\
+         #license: MIT OR Apache-2.0\n{}",
+        entries
+            .iter()
+            .map(|e| format!("{e} Demo\n"))
+            .collect::<String>()
+    )
+}
+
+/// A pack hash list `demo-hashes` with the digests `ns`.
+fn pack_hashes(ns: &[u8]) -> String {
+    let entries: Vec<String> = ns.iter().map(|n| digest(*n).to_string()).collect();
+    ioc_list("demo-hashes", "sha256", &entries)
+}
+
+/// A local IP list `id` with the network `net`.
+fn local_net(id: &str, net: &str) -> String {
+    ioc_list(id, "ip", &[net.to_owned()])
+}
+
+impl Dirs {
+    /// A pack at `version` with one behavior rule and the IOC list `list`
+    /// at `ioc/demo-hashes.ioc.txt`.
+    fn ioc_pack(&self, version: u64, list: &str) {
+        let rule = pack_rule("LNX-EXEC-0001");
+        write_pack(
+            &self.pack(),
+            version,
+            &[
+                ("behavior/execution/LNX-EXEC-0001.yaml", rule.as_bytes()),
+                ("ioc/demo-hashes.ioc.txt", list.as_bytes()),
+            ],
+        );
+    }
+}
+
+fn list_ids(rules: &Rules) -> Vec<&str> {
+    rules.ioc().lists().iter().map(|l| l.id()).collect()
+}
+
+/// The id of the list that holds the address `ip`.
+fn listed(rules: &Rules, ip: &str) -> Option<String> {
+    rules
+        .ioc()
+        .lookup_ip(ip.parse().unwrap())
+        .map(|m| m.list().id().to_owned())
+}
+
+#[test]
+fn pack_and_local_lists_load_and_bad_local_entries_are_skipped() {
+    let dirs = Dirs::new("ioc-good");
+    dirs.ioc_pack(1, &pack_hashes(&[1, 2]));
+    let local = dirs.local();
+    put(
+        &local,
+        "a.ioc.txt",
+        local_net("local-a", "198.51.100.0/24").as_bytes(),
+    );
+    put(&local, "b.ioc.txt", b"#ioc-list 1\n#type: ip\n");
+    put(
+        &local,
+        "c.ioc.txt",
+        local_net("local-a", "203.0.113.0/24").as_bytes(),
+    );
+    put(
+        &local,
+        ".h.ioc.txt",
+        local_net("local-h", "192.0.2.0/24").as_bytes(),
+    );
+    put(
+        &local,
+        "d.txt",
+        local_net("local-d", "192.0.2.0/24").as_bytes(),
+    );
+    let outside = put(
+        dirs.tmp.path(),
+        "o.ioc.txt",
+        local_net("local-o", "192.0.2.0/24").as_bytes(),
+    );
+    symlink(&outside, local.join("link.ioc.txt")).unwrap();
+    put(&local, "r.rules.yaml", local_rule("A").as_bytes());
+
+    let rules = load_at_start(&dirs.config);
+    assert!(!rules.pack_refused());
+    assert_eq!(ids(&rules), ["LNX-EXEC-0001", "LOCAL-A"]);
+    assert_eq!(list_ids(&rules), ["local-a", "demo-hashes"]);
+    let set = rules.ioc();
+    assert_eq!((set.sha256_len(), set.ip_len()), (2, 1));
+    let hit = set.lookup_sha256(&digest(2)).unwrap();
+    assert_eq!(hit.list().path(), "demo-hashes.ioc.txt");
+    let a = local.join("a.ioc.txt");
+    assert_eq!(set.lists()[0].path(), a.to_str().unwrap());
+    assert_eq!(listed(&rules, "198.51.100.9").as_deref(), Some("local-a"));
+    for unread in ["203.0.113.1", "192.0.2.1"] {
+        assert_eq!(listed(&rules, unread), None, "{unread}");
+    }
+    // b: invalid; c: a duplicate id; the symlink: a walk finding.
+    assert_eq!(rules.ioc_local_skipped(), 3);
+    let counts = rules.content_counters().unwrap();
+    assert!(!counts.is_truncated());
+    assert_eq!(
+        counts
+            .items()
+            .iter()
+            .map(|c| (c.name.as_str(), c.value))
+            .collect::<Vec<_>>(),
+        [
+            ("ioc.lists", 2),
+            ("ioc.sha256", 2),
+            ("ioc.ip", 1),
+            ("ioc.local_skipped", 3),
+            ("yara.rules", 0),
+        ]
+    );
+    assert!(rules.has_skipped_local());
+    assert_eq!(
+        rules.local_skipped(),
+        0,
+        "IOC names are not the rule walk's"
+    );
+    assert_eq!(rules.counters().len(), 4, "no extra pipeline counters");
+}
+
+#[test]
+fn an_invalid_pack_list_refuses_the_whole_pack() {
+    let dirs = Dirs::new("ioc-bad-pack");
+    let bad = pack_hashes(&[1]).replace("Demo", "# not a label");
+    dirs.ioc_pack(1, &bad);
+    put(
+        &dirs.local(),
+        "a.ioc.txt",
+        local_net("local-a", "198.51.100.0/24").as_bytes(),
+    );
+    put(&dirs.local(), "a.rules.yaml", local_rule("A").as_bytes());
+    let rules = refused_at_start(&dirs);
+    assert_eq!(ids(&rules), ["LOCAL-A"]);
+    assert_eq!(list_ids(&rules), ["local-a"], "local lists still load");
+    assert_eq!(rules.ioc().sha256_len(), 0);
+    assert_eq!(
+        refusal(&dirs),
+        "pack default version 1: an IOC list of the pack is invalid"
+    );
+
+    // A pack list with a `local-` id fails too.
+    dirs.ioc_pack(1, &pack_hashes(&[1]).replace("demo-hashes", "local-x"));
+    assert!(refusal(&dirs).contains("IOC list"), "{}", refusal(&dirs));
+}
+
+#[test]
+fn an_oversized_local_list_is_skipped_and_the_rest_loads() {
+    use syte_engine::ioc::limits::FILE_MAX_BYTES as LIST_MAX_BYTES;
+    let dirs = Dirs::new("ioc-big");
+    dirs.ioc_pack(1, &pack_hashes(&[1]));
+    // Sparse: the test holds no copy of the file.
+    let big = put(
+        &dirs.local(),
+        "big.ioc.txt",
+        local_net("local-big", "192.0.2.0/24").as_bytes(),
+    );
+    let size = u64::try_from(LIST_MAX_BYTES).unwrap() + 1;
+    fs::File::options()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    put(
+        &dirs.local(),
+        "ok.ioc.txt",
+        local_net("local-ok", "198.51.100.0/24").as_bytes(),
+    );
+    let rules = load_at_start(&dirs.config);
+    assert_eq!(list_ids(&rules), ["local-ok", "demo-hashes"]);
+    assert_eq!(rules.ioc_local_skipped(), 1);
+    assert_eq!(listed(&rules, "192.0.2.1"), None);
+    fs::remove_file(dirs.local().join("big.ioc.txt")).unwrap();
+}
+
+#[test]
+fn reload_keeps_the_running_lists_or_swaps_them_with_a_new_generation() {
+    let dirs = Dirs::new("ioc-reload");
+    dirs.ioc_pack(1, &pack_hashes(&[1]));
+    let running = load_at_start(&dirs.config);
+    let first = running.ioc().generation();
+    assert_eq!(running.ioc().sha256_len(), 1);
+
+    // A newer pack with a bad list: refused, the caller keeps `running`.
+    dirs.ioc_pack(2, &pack_hashes(&[1]).replace("#type: sha256", "#type: md5"));
+    let why = reload(&dirs.config, &running).unwrap_err();
+    assert!(why.contains("an IOC list of the pack is invalid"), "{why}");
+    assert_eq!(running.ioc().generation(), first);
+
+    // Fixed, with one more digest: swapped.
+    dirs.ioc_pack(3, &pack_hashes(&[1, 3]));
+    let next = reload(&dirs.config, &running).unwrap();
+    assert_eq!(next.pack().unwrap().version(), 3);
+    assert_eq!(next.ioc().sha256_len(), 2);
+    assert!(next.ioc().lookup_sha256(&digest(3)).is_some());
+    assert!(next.ioc().generation() > first);
+}
+
+#[test]
+fn an_empty_set_has_no_lists() {
+    let rules = Rules::empty();
+    assert!(rules.ioc().lists().is_empty());
+    assert_eq!(rules.ioc_local_skipped(), 0);
+    assert!(!rules.has_skipped_local());
+    assert_eq!((rules.ioc().sha256_len(), rules.ioc().ip_len()), (0, 0));
+    assert!(rules.yara().is_none());
+}
+
+#[test]
+fn the_ioc_walk_reads_only_lists() {
+    use syte_engine::ioc::limits::FILE_MAX_BYTES as LIST_MAX_BYTES;
+    let bounds = |b: Bounds| (b.depth, b.entries, b.total_bytes, b.list_irregular);
+    assert_eq!(bounds(ioc::LOCAL_BOUNDS), (1, 8192, 128 << 20, false));
+    assert_eq!(ioc::LOCAL_BOUNDS.total_bytes, 2 * len(LIST_MAX_BYTES));
+    assert_eq!(ioc::want("a.ioc.txt"), Want::Read(len(LIST_MAX_BYTES)));
+    for other in [".a.ioc.txt", "a.rules.yaml", "a.txt", "dir"] {
+        assert_eq!(ioc::want(other), Want::Hidden, "{other}");
+    }
+    assert_eq!(local_want("a.ioc.txt"), Want::Hidden);
+    assert!(ioc::in_pack("demo.ioc.txt"));
+    assert!(!ioc::in_pack("/etc/x/rules.d/demo.ioc.txt"));
+}
+
+/// A local item as the walk lists it.
+fn item(path: &str, bytes: &str) -> walk::Item {
+    walk::Item {
+        path: path.to_owned(),
+        bytes: Some(bytes.as_bytes().to_vec()),
+    }
+}
+
+#[test]
+fn local_list_bytes_are_released_as_each_list_is_parsed() {
+    let mut items = vec![
+        item("a.ioc.txt", &local_net("local-a", "198.51.100.0/24")),
+        item("b.ioc.txt", "#ioc-list 1\n#type: ip\n"),
+        walk::Item {
+            path: "c.ioc.txt".to_owned(),
+            bytes: None,
+        },
+    ];
+    let lists = ioc::Pending::default().finish("/x/rules.d/", &mut items);
+    assert!(items.iter().all(|i| i.bytes.is_none()), "{items:?}");
+    let set = lists.load.set();
+    let paths: Vec<&str> = set.lists().iter().map(|l| l.path()).collect();
+    assert_eq!(paths, ["/x/rules.d/a.ioc.txt"]);
+    assert_eq!(lists.entries_of("/x/rules.d/a.ioc.txt"), 1);
+    assert_eq!(lists.load.skipped_files().len(), 1);
+}
+
+#[test]
+fn failed_pack_lists_leave_the_local_lists_of_the_same_build() {
+    let bad = pack_hashes(&[1]).replace("Demo", "# not a label");
+    let pending = ioc::Pending::pack([("demo-hashes.ioc.txt", bad.as_bytes())]);
+    let mut items = vec![item("a.ioc.txt", &local_net("local-a", "198.51.100.0/24"))];
+    let lists = pending.finish("/x/rules.d", &mut items);
+    assert_eq!(lists.load.pack(), PackStatus::Failed);
+    let ids: Vec<&str> = lists.load.set().lists().iter().map(|l| l.id()).collect();
+    assert_eq!(ids, ["local-a"]);
+    assert_eq!(lists.load.set().sha256_len(), 0);
+    let pack_errors = lists
+        .load
+        .diagnostics()
+        .iter()
+        .filter(|d| ioc::in_pack(d.path()) && d.level() == Level::Error)
+        .count();
+    assert_eq!(pack_errors, 1);
+}
+
+const FIRST: &str = r#"rule demo { strings: $a = "first marker" condition: $a }"#;
+const SECOND: &str = r#"rule demo { strings: $a = "second marker" condition: $a }"#;
+const BROKEN: &str = "rule demo { condition: unknown_identifier }";
+
+fn mixed_pack(dirs: &Dirs, version: u64, behavior: &str, list: &str, yara: &str) {
+    write_pack(
+        &dirs.pack(),
+        version,
+        &[
+            ("behavior/execution/LNX-EXEC-0001.yaml", behavior.as_bytes()),
+            ("ioc/demo-hashes.ioc.txt", list.as_bytes()),
+            ("yara/another.yar", b"rule demo { condition: false }"),
+            ("yara/example.yar", yara.as_bytes()),
+        ],
+    );
+}
+
+#[test]
+fn failure_in_any_pack_kind_leaves_only_the_local_generation() {
+    let dirs = Dirs::new("mixed-start");
+    let rule = pack_rule("LNX-EXEC-0001");
+    let hashes = pack_hashes(&[1]);
+    put(&dirs.local(), "a.rules.yaml", local_rule("A").as_bytes());
+    put(
+        &dirs.local(),
+        "override.rules.yaml",
+        b"format: 1\noverride: LNX-EXEC-0001\nmode: off\n",
+    );
+    put(
+        &dirs.local(),
+        "a.ioc.txt",
+        local_net("local-a", "192.0.2.0/24").as_bytes(),
+    );
+    put(&dirs.local(), "ignored.yar", FIRST.as_bytes());
+    for (behavior, list, yara, reason) in [
+        (rule.as_str(), hashes.as_str(), BROKEN, "Y006"),
+        (&rule, "invalid", FIRST, "IOC list"),
+        ("invalid", &hashes, FIRST, "rule file"),
+    ] {
+        mixed_pack(&dirs, 1, behavior, list, yara);
+        let rules = refused_at_start(&dirs);
+        let why = rules.pack_refusal.as_deref().unwrap();
+        assert!(why.contains(reason), "{why}");
+        assert_eq!(ids(&rules), ["LOCAL-A"]);
+        assert_eq!(matches(&rules, "/"), [("LOCAL-A", Mode::Audit)]);
+        assert_eq!(rules.set().overrides().len(), 1);
+        assert!(
+            rules
+                .set()
+                .diagnostics()
+                .iter()
+                .any(|d| d.path() == "override.rules.yaml" && d.code() == Code::W003)
+        );
+        assert_eq!(list_ids(&rules), ["local-a"]);
+        assert!(rules.ioc().lookup_sha256(&digest(1)).is_none());
+        assert!(rules.yara().is_none());
+    }
+
+    // A file changed after the manifest was written fails verification,
+    // not compilation. Even the other, valid YARA file is withheld.
+    mixed_pack(&dirs, 2, &rule, &hashes, FIRST);
+    put(&dirs.pack(), "yara/example.yar", BROKEN.as_bytes());
+    let rules = refused_at_start(&dirs);
+    assert!(rules.pack_refusal.as_deref().unwrap().contains("P016"));
+    assert!(rules.yara().is_none());
+}
+
+fn check_scan(rules: &Rules, matched: &Path, clean: &Path) {
+    use syte_engine::yara::{ScanLimits, YaraScanner, YaraVerdict};
+
+    let yara = rules.yara().unwrap();
+    assert_eq!(yara.rule_count(), 2);
+    let mut scanner = YaraScanner::new(yara, ScanLimits::default()).unwrap();
+    let verdict = scanner.scan(matched, &fs::File::open(matched).unwrap());
+    let YaraVerdict::Matched {
+        generation, hits, ..
+    } = verdict
+    else {
+        panic!("{verdict:?}");
+    };
+    assert_eq!(generation, yara.generation());
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].namespace(), hits[0].rule()), ("example", "demo"));
+    assert!(matches!(
+        scanner.scan(clean, &fs::File::open(clean).unwrap()),
+        YaraVerdict::Clean { generation, .. } if generation == yara.generation()
+    ));
+}
+
+#[test]
+fn verified_yara_rules_and_iocs_swap_only_with_their_behavior_generation() {
+    let dirs = Dirs::new("mixed-reload");
+    let first = put(dirs.tmp.path(), "first.sh", b"#!/bin/sh\n# first marker\n");
+    let second = put(
+        dirs.tmp.path(),
+        "second.sh",
+        b"#!/bin/sh\n# second marker\n",
+    );
+    let rule = pack_rule("LNX-EXEC-0001");
+    mixed_pack(&dirs, 1, &rule, &pack_hashes(&[1]), FIRST);
+    let state = ConfigState::new(
+        dirs.config.clone(),
+        Origin::File,
+        load_at_start(&dirs.config),
+    );
+    let (number, config, held) = state.published();
+    check_scan(&held, &first, &second);
+    let next = fixture_config(dirs.tmp.path(), "protect");
+    let hashes = pack_hashes(&[2]);
+    for (list, yara, reason) in [
+        (hashes.as_str(), BROKEN, "Y006"),
+        ("bad", SECOND, "IOC list"),
+    ] {
+        mixed_pack(&dirs, 2, &rule, list, yara);
+        let Outcome::Refused(why) = publish(&state, next.clone()) else {
+            panic!("invalid pack published");
+        };
+        assert!(why.contains(reason), "{why}");
+        let (after, current, rules) = state.published();
+        assert_eq!(after, number);
+        assert!(Arc::ptr_eq(&current, &config));
+        assert!(Arc::ptr_eq(&rules, &held));
+    }
+    assert_eq!(state.pack_refusals(), 2);
+    assert_eq!(state.status_counters().1.content, held.content_counters());
+    assert!(
+        held.content_counters()
+            .unwrap()
+            .items()
+            .iter()
+            .any(|c| c.name.as_str() == "yara.rules" && c.value == 2)
+    );
+    mixed_pack(&dirs, 3, &rule, &hashes, SECOND);
+    assert!(matches!(publish(&state, next), Outcome::Reloaded { .. }));
+    let (after, _, current) = state.published();
+    assert_eq!(after, number + 1);
+    assert_eq!(current.pack().unwrap().version(), 3);
+    assert_eq!(held.pack().unwrap().version(), 1);
+    assert_eq!(matches(&held, "/"), [("LNX-EXEC-0001", Mode::Audit)]);
+    assert_eq!(matches(&current, "/"), [("LNX-EXEC-0001", Mode::Protect)]);
+    assert!(current.ioc().generation() > held.ioc().generation());
+    assert!(current.yara().unwrap().generation() > held.yara().unwrap().generation());
+    for (rules, yes, no) in [(&held, 1, 2), (&current, 2, 1)] {
+        assert!(rules.ioc().lookup_sha256(&digest(yes)).is_some());
+        assert!(rules.ioc().lookup_sha256(&digest(no)).is_none());
+    }
+    check_scan(&current, &second, &first);
+    check_scan(&held, &first, &second);
+
+    fs::remove_dir_all(dirs.pack().join("yara")).unwrap();
+    dirs.ioc_pack(4, &hashes);
+    assert!(matches!(
+        publish(&state, dirs.config.clone()),
+        Outcome::Reloaded { .. }
+    ));
+    assert!(state.rules().yara().is_none());
+    check_scan(&current, &second, &first);
+}
+
+#[test]
+fn policy_preview_checks_the_whole_pack_without_changing_the_running_sets() {
+    let dirs = Dirs::new("mixed-preview");
+    let rule = pack_rule("LNX-EXEC-0001");
+    let hashes = pack_hashes(&[1]);
+    mixed_pack(&dirs, 1, &rule, &hashes, FIRST);
+    let running = load_at_start(&dirs.config);
+    let change = LocalChange {
+        name: "ctl-LNX-EXEC-0001.rules.yaml",
+        bytes: Some(b"format: 1\noverride: LNX-EXEC-0001\nmode: off\n"),
+    };
+    let preview = || {
+        load_changed(
+            &dirs.config,
+            Some(&running),
+            &passwd(&dirs.config),
+            Some(&change),
+        )
+    };
+    let candidate = preview().unwrap();
+    assert!(matches(&candidate, "/").is_empty());
+    assert!(candidate.ioc().lookup_sha256(&digest(1)).is_some());
+    assert!(candidate.yara().is_some());
+    mixed_pack(&dirs, 2, &rule, &hashes, BROKEN);
+    assert!(preview().unwrap_err().pack_refused);
+    assert_eq!(matches(&running, "/"), [("LNX-EXEC-0001", Mode::Audit)]);
+    assert!(!dirs.local().join(change.name).exists());
 }

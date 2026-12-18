@@ -342,3 +342,130 @@ fn a_refused_pack_at_start_runs_the_local_rules_and_reports_skipped_files() {
     );
     stop(agent);
 }
+
+/// An IOC list of `id` and `kind` with `entries` labelled `Demo`.
+fn ioc_list(id: &str, kind: &str, entries: &[&str]) -> String {
+    format!(
+        "#ioc-list 1\n#type: {kind}\n#id: {id}\n#source: in-house\n\
+         #license: MIT OR Apache-2.0\n{}",
+        entries
+            .iter()
+            .map(|e| format!("{e} Demo\n"))
+            .collect::<String>()
+    )
+}
+
+/// The pack at `version` with one behavior rule and the hash list
+/// `demo-hashes` holding `list`.
+fn ioc_pack(tmp: &TempDir, version: u64, list: &str) {
+    let rule = pack_rule("LNX-EXEC-0001");
+    write_pack(
+        &tmp.pack(),
+        version,
+        &[
+            ("behavior/execution/LNX-EXEC-0001.yaml", rule.as_bytes()),
+            ("fim/demo.yaml", b"verified, not parsed\n"),
+            ("ioc/demo-hashes.ioc.txt", list.as_bytes()),
+        ],
+    );
+}
+
+const H1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+#[test]
+fn ioc_lists_load_at_start_and_are_swapped_or_kept_on_reload() {
+    let tmp = TempDir::new("rules-ioc");
+    let config = tmp.config("", 0o600);
+    ioc_pack(&tmp, 1, &ioc_list("demo-hashes", "sha256", &[H1]));
+    let local = tmp.local();
+    put(
+        &local,
+        "a.ioc.txt",
+        ioc_list("local-a", "ip", &["198.51.100.0/24", "2001:db8::/32"]).as_bytes(),
+    );
+    put(&local, "bad.ioc.txt", b"#ioc-list 1\n#type: ip\n");
+    symlink(local.join("a.ioc.txt"), local.join("x\n<3>forged.ioc.txt")).unwrap();
+    let mut agent = start(&config);
+    let seen = agent.seen.clone();
+    let local_dir = local.display().to_string();
+    for line in [
+        "<6>info syte_agent::rules: IOC list demo-hashes (sha256, 1 entries): \
+         demo-hashes.ioc.txt"
+            .to_owned(),
+        format!(
+            "<6>info syte_agent::rules: IOC list local-a (ip, 2 entries): \
+             {local_dir}/a.ioc.txt"
+        ),
+        format!(
+            "<4>warn syte_agent::rules: local IOC lists: {local_dir}/bad.ioc.txt:1:1: error I006"
+        ),
+        format!(
+            "<4>warn syte_agent::rules: local IOC lists {local_dir}: \
+             x\\n<3>forged.ioc.txt: a symbolic link; not followed; skipped"
+        ),
+    ] {
+        assert_eq!(count(&seen, 0, &line), 1, "{line}: {seen:#?}");
+    }
+    assert!(
+        seen.iter().any(|l| l.contains(
+            "IOC lists loaded: 1 pack lists, 1 local lists, 1 SHA-256 digests, 2 IP \
+                      networks, 2 local files skipped"
+        )),
+        "{seen:#?}"
+    );
+    assert_eq!(
+        count(&seen, 0, "a symbolic link"),
+        1,
+        "the rule walk leaves IOC names alone"
+    );
+    let socket = tmp.socket();
+    assert_eq!(
+        rules(&status(&socket)),
+        [Some(1), Some(0), Some(1), Some(0), Some(0)]
+    );
+
+    // A newer pack whose list is invalid: the reload is refused, the
+    // running lists stay.
+    fs::remove_file(local.join("bad.ioc.txt")).unwrap();
+    ioc_pack(&tmp, 2, &ioc_list("demo-hashes", "sha256", &[H1, "abc"]));
+    let from = agent.seen.len();
+    agent.signal(Signal::HUP);
+    agent.wait_for(REFUSED);
+    let line = agent.seen.last().unwrap().clone();
+    assert!(
+        line.contains("refused: pack default version 2: an IOC list of the pack is invalid"),
+        "{line}"
+    );
+    let pack_dir = tmp.pack().display().to_string();
+    let error = format!(
+        "<3>error syte_agent::rules: rule pack {pack_dir}/ioc: demo-hashes.ioc.txt:7:1: \
+         error I011"
+    );
+    assert_eq!(count(&agent.seen, from, &error), 1, "{:#?}", agent.seen);
+    assert_eq!(count(&agent.seen, from, "local IOC lists: "), 0);
+    assert_eq!(
+        rules(&status(&socket)),
+        [Some(1), Some(0), Some(1), Some(1), Some(1)]
+    );
+
+    assert_eq!(count(&agent.seen, from, "IOC lists loaded:"), 0);
+
+    // Fixed with one more digest: swapped.
+    ioc_pack(&tmp, 3, &ioc_list("demo-hashes", "sha256", &[H1, H2]));
+    agent.signal(Signal::HUP);
+    agent.wait_for(RELOADED);
+    assert_eq!(
+        count(
+            &agent.seen,
+            from,
+            "IOC lists loaded: 1 pack lists, 1 local lists, 2 SHA-256 digests, 2 IP networks, 1 local files skipped"
+        ),
+        1
+    );
+    assert_eq!(
+        rules(&status(&socket)),
+        [Some(1), Some(0), Some(3), Some(1), Some(0)]
+    );
+    stop(agent);
+}

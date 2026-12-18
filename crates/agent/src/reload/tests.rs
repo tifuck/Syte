@@ -264,3 +264,34 @@ fn requests_coalesce_to_at_most_one_more_reload() {
     assert!(requests.take());
     assert!(!requests.take(), "then nothing");
 }
+
+#[test]
+fn a_refused_rule_load_keeps_the_running_configuration_and_rules() {
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
+    let (config, rules) = (state.current(), state.rules());
+    let applied = Cell::new(false);
+    let outcome = reload(
+        &state,
+        &path(),
+        file("[agent]\nlog_level = \"debug\"\n"),
+        |_, _| {
+            Err(rules::LoadError {
+                reason: "rule pack: YARA rules refused".to_owned(),
+                pack_refused: true,
+                home_diagnostics: rules::homes::Diagnostics::default(),
+            })
+        },
+        |_| applied.set(true),
+    );
+    assert_eq!(
+        outcome,
+        Outcome::Refused("rule pack: YARA rules refused".to_owned())
+    );
+    assert!(!applied.get());
+    assert_eq!(state.current().agent().log_level, LogLevel::Info);
+    assert!(Arc::ptr_eq(&state.current(), &config));
+    assert!(Arc::ptr_eq(&state.rules(), &rules));
+    assert_counts(&state, 0, 1, 1);
+    assert_eq!(counter(&state, "rules.pack_refusals"), 1);
+    assert_eq!(counter(&state, "rules.last_pack_refused"), 1);
+}

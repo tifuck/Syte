@@ -15,6 +15,7 @@ regex-syntax.workspace = true
 rustix = { workspace = true, features = ["fs", "std"] }
 saphyr-parser.workspace = true
 sha2.workspace = true
+yara-x.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

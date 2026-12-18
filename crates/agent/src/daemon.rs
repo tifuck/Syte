@@ -255,7 +255,7 @@ fn raise_rule_health(stats: &PipelineStats, rules: &rules::Rules) {
     if rules.pack_refused() {
         stats.raise_health(AgentAlert::PackRefused);
     }
-    if rules.local_skipped() > 0 {
+    if rules.has_skipped_local() {
         stats.raise_health(AgentAlert::LocalRulesSkipped);
     }
 }
@@ -457,7 +457,7 @@ impl Reloader<'_> {
         if self.state.pack_refusals() > refusals {
             stats.raise_health(AgentAlert::PackRefused);
         }
-        if matches!(outcome, Outcome::Reloaded { .. }) && self.state.rules().local_skipped() > 0 {
+        if matches!(outcome, Outcome::Reloaded { .. }) && self.state.rules().has_skipped_local() {
             stats.raise_health(AgentAlert::LocalRulesSkipped);
         }
         let text = match outcome {

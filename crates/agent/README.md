@@ -207,38 +207,49 @@ the `reload` module docs give the full rule.
 
 At start and on every reload the agent reads `rules.packaged_dir` (the
 pack root, with `pack.manifest`) and `rules.local_dir` (`rules.d`,
-`*.rules.yaml`), verifies the pack against its manifest and compiles the
-captured bytes. Even a mode-only change rebuilds the matchers. The agent
-publishes the configuration and generation together. `ConfigState::rules()`
-returns a snapshot: readers keep their matchers, mode, homes and pack
-record across a reload (docs/architecture/OVERVIEW.md, "Loading detection
-content"; formats: PACKS.md, RULES.md).
+`*.rules.yaml` and `*.ioc.txt`), verifies the pack against its manifest
+and compiles the captured bytes. Even a mode-only change rebuilds the
+matchers. The agent publishes the configuration and generation together.
+`ConfigState::rules()` returns a snapshot: readers keep their matchers,
+mode, homes, pack record, IOC set and optional YARA set across a reload
+(docs/architecture/OVERVIEW.md, "Loading detection content"; formats:
+PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
 
 - No symlink is followed below the configured path; symlinks, nested
   directories, special files, names that are not UTF-8, entries owned by
   another user than root or the agent's, or writable by group or others,
   and read errors are findings. Bounds: pack 3 levels, 16384 entries,
   256 MiB, 64 MiB per file (manifest 1 MiB); `rules.d` 1 level, 8192
-  entries, 64 MiB, 1 MiB per file.
-- Any pack walk finding, a failed verification, an older or conflicting pack
-  (`decide`) or an invalid pack rule refuses the pack. At start the
-  agent then runs with the local rules only. On reload a refused pack
-  refuses the whole reload while a pack is active (configuration and
-  rules stay); with no active pack the reload goes on with the local
-  rules.
+  entries, 64 MiB, 1 MiB per behavior file. The separate local IOC walk
+  has the same depth and entry bounds, 128 MiB total, 64 MiB per file.
+- `Rules::ioc` (P3.3.7) combines verified `ioc/` lists with local lists
+  through `IocSetBuilder`. The pack's bytes are released before the local
+  list walk, and each local file's bytes after parsing. `Rules::yara`
+  (P3.3.9) holds YARA-X rules compiled only from verified `yara/*.yar`
+  sources, or `None` without rules. Neither set triggers scans yet.
+- Any pack walk finding, failed verification, older or conflicting pack
+  (`decide`), invalid behavior rule, invalid IOC list or YARA compilation
+  error refuses the entire pack. At start or without an active pack,
+  only local rules and lists load. With an active pack, refusal keeps
+  the running configuration and all three sets.
 - A bad local entry or file is skipped, including a file that enables a
   rule beyond the matcher budget. A generation-wide compilation failure
   stops startup or refuses the entire reload; it is not a pack refusal.
 - Logged: one `rules loaded:` line with the pack id, version, manifest
-  digest and the rule counts; an error line for a refused pack; one line
-  per finding or rule diagnostic (escaped, at most 100 per load, then a
-  count of omitted lines). This log limit is separate from the parser's
-  100 findings per file.
+  digest and behavior rule counts; `IOC lists loaded:` with pack and local
+  list counts, distinct SHA-256 and IP counts, skipped local files and
+  generation; `YARA rules loaded:` with count and generation when present.
+  A refused pack gets an error line. Findings, diagnostics and IOC list
+  details (id, type, entries, file) share a cap of 100 escaped lines per
+  load, followed by a count of omitted lines.
 - `ctl status` counters: `rules.loaded`, `rules.overrides`,
   `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
-  `rules.pack_refusals` and `rules.last_pack_refused`. A refused pack
-  also raises the `agent:pack-refused` health alert (critical), skipped
-  local entries `agent:local-rules-skipped` (P1.6.2); a failed process
+  `rules.pack_refusals` and `rules.last_pack_refused`. The optional
+  `rule_health.content` list holds `ioc.lists`, `ioc.sha256`, `ioc.ip`,
+  `ioc.local_skipped` and `yara.rules` for the same pack generation.
+  `rules.local_skipped` counts behavior input only. A refused pack
+  raises `agent:pack-refused` (critical), skipped local rules or IOC lists
+  `agent:local-rules-skipped` (P1.6.2); a failed process
   sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
 - Status reports `rule_health` outside the 128 pipeline counters. It counts
   `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
@@ -315,9 +326,10 @@ none of this happens.
 
 Unit tests per module (`src/rules/tests.rs`: real pack and `rules.d`
 trees in a temp directory, each refusal class, symlinks, bounds,
-reload); `tests/daemon.rs`, `tests/control.rs`, `tests/reload.rs`
-(SIGHUP with `ctl events tail` attached) and `tests/rules.rs` (rules
-at start, swapped and kept on reload, status counters), `tests/alerts.rs`
+IOC lookups, benign YARA matches and snapshot isolation across reloads);
+`tests/daemon.rs`, `tests/control.rs`, `tests/reload.rs` (SIGHUP with
+`ctl events tail` attached) and `tests/rules.rs` (rules and IOC lists at
+start, swapped and kept on reload, status counters), `tests/alerts.rs`
 (a mock file event with cited evidence over the socket and aggregate
 logging without a store; health alerts from rule loading read back after a
 clean stop and a restart, and listed, shown and acknowledged over the
@@ -341,8 +353,9 @@ build with `test-hooks`; release builds ignore them.
 ## Dependencies
 
 - `syte-trusted-files` (workspace): the `agent.toml` reader.
-- `syte-engine` (workspace): pack verification and the rule
-  compiler, process tree, live evaluator, alert builder and dedupe.
+- `syte-engine` (workspace): pack verification, behavior and YARA
+  compilers, IOC set builder, process tree, live evaluator, alert builder
+  and dedupe.
 - `syte-store` (path): the local SQLite store, owned by the
   `alerts` thread.
 - `sha2` (workspace, dev-dependency only): manifest digests of the test
