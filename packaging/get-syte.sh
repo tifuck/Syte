@@ -19,10 +19,11 @@ LC_ALL=C
 export LC_ALL
 umask 077
 
-# The release public key (minisign, base64), set with the first signed
-# release. Until then --pubkey or SYTE_PUBKEY is required: the signature
+# The release public key (minisign Ed25519, key id 5BA7CA55BA4FDB96), the
+# same as RELEASE_PUBLIC_KEY in crates/common/src/update.rs. --pubkey or
+# SYTE_PUBKEY replaces it (mirrors, tests, a key rotation). The signature
 # check is never skipped, only replaced by --insecure-sha256 for private tests.
-PUBKEY=
+PUBKEY=RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY
 
 die() { printf 'get-syte: %s\n' "$*" >&2; exit 1; }
 usage() {

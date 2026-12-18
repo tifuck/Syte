@@ -160,6 +160,29 @@ fn signatures_fail_closed() {
 }
 
 #[test]
+fn the_release_key_is_trusted_unless_keys_are_configured() {
+    let dir = temp_dir();
+    let signer = Signer::new(&dir, "a", *b"TESTKEY1");
+    let other = Signer::new(&dir, "b", *b"TESTKEY2");
+    let release = UpdateKey::new(RELEASE_PUBLIC_KEY).unwrap();
+    assert_eq!(trusted_keys(&[]), std::slice::from_ref(&release));
+    let configured = keys(&[&signer]);
+    assert_eq!(trusted_keys(&configured), configured);
+    let manifest = text(&fields());
+    let sig = signer.sign(manifest.as_bytes());
+    let check = |k: &[UpdateKey]| verify_manifest(manifest.as_bytes(), sig.as_bytes(), k);
+    // Nothing configured: the release key, which did not sign this.
+    assert_eq!(check(&trusted_keys(&[])), Err(UpdateError::BadSignature));
+    // Configured keys replace it.
+    check(&trusted_keys(&configured)).unwrap();
+    // A wrong configured key fails closed, with no fallback to the release key.
+    let wrong = trusted_keys(&keys(&[&other]));
+    assert!(!wrong.contains(&release));
+    assert_eq!(check(&wrong), Err(UpdateError::BadSignature));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn either_of_two_keys_verifies_during_a_rotation() {
     let dir = temp_dir();
     let old = Signer::new(&dir, "old", *b"OLDKEY01");

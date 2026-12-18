@@ -87,15 +87,13 @@ Syte is early software. This is what exists today, and what does not.
   Linux and CentOS Stream 9.
 - `syte-ctl update check|status|apply` and a daily
   `syte-update.timer`. Both `updates.enabled` and
-  `updates.auto_apply` default to off, and with no trusted public key
-  configured every check fails closed.
+  `updates.auto_apply` default to off. Releases are verified with the
+  built-in release key unless `updates.public_keys` names others.
 
 **Roadmap**
 
 - File, network and login kernel sensors.
 - Active enforcement (kill, suspend, block, isolate) and a quarantine vault.
-- The first signed release and its embedded public key, which turn on the
-  one-line install and working updates.
 - Windows, then macOS.
 
 The [plan](docs/PLAN.md) describes the intended product, not current
@@ -103,13 +101,11 @@ coverage.
 
 ## Quick install (Linux)
 
-> [!NOTE]
-> No signed release is published yet, and no release signing key exists.
-> Until the first release, build the bundle from source with
-> `packaging/bundle.sh` and install it with its `install.sh`, as described
-> in [packaging/README.md](packaging/README.md#portable-linux-test-bundle).
+Install `minisign` first: `sudo apt install minisign` (Ubuntu, Debian),
+`sudo pacman -S minisign` (Arch Linux) or `sudo dnf install minisign`
+(Fedora; RHEL and compatible with EPEL).
 
-Once the first signed release is out, headless server, CLI only:
+Headless server, CLI only:
 
 ```sh
 curl -fsSL https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh | sudo sh -s -- --cli
@@ -121,13 +117,16 @@ Desktop, with the app, indicator and notifications for your login:
 curl -fsSL https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh | sudo sh -s -- --desktop --user "$USER"
 ```
 
-`get-syte.sh` needs `minisign` on the machine. It verifies the minisign
-(Ed25519) signature of `release-manifest.txt` (`release-manifest.txt.minisig`)
-before reading it, then the exact size and SHA-256 of the archive before
-unpacking it. Options: `--version vX.Y.Z`, `--pubkey KEY` (or
-`SYTE_PUBKEY`), `--repo`, `--base-url` for mirrors and offline hosts, and
+`get-syte.sh` verifies the minisign (Ed25519) signature of
+`release-manifest.txt` (`release-manifest.txt.minisig`) with the embedded
+release key (see [Security](#security)) before reading it, then the exact
+size and SHA-256 of the archive before unpacking it. Options:
+`--version vX.Y.Z`, `--pubkey KEY` (or `SYTE_PUBKEY`, replaces the
+embedded key), `--repo`, `--base-url` for mirrors and offline hosts, and
 `--dry-run`. For air-gapped installs, configuration and removal, see
-[packaging/README.md](packaging/README.md).
+[packaging/README.md](packaging/README.md). To build the bundle from source
+instead, see
+[packaging/README.md](packaging/README.md#portable-linux-test-bundle).
 
 ## CLI and updates
 
@@ -154,8 +153,8 @@ Read commands take `--json`. Details:
 
 Updates are opt-in. The agent itself never connects out; `syte-ctl`
 fetches with the system `curl`. Set `[updates]` in
-`/etc/syte/agent.toml`: `public_keys` (no key means every release is
-refused), `enabled = true` to let the daily timer check, and
+`/etc/syte/agent.toml`: `public_keys` (empty means the built-in release
+key; keys set here replace it), `enabled = true` to let the daily timer check, and
 `auto_apply = true` to let it install. How it works:
 [docs/architecture/UPDATES.md](docs/architecture/UPDATES.md).
 
@@ -181,6 +180,13 @@ See [AGENTS.md](AGENTS.md) for the toolchain, build and test commands, and
 ## Security
 
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+Releases are signed offline with minisign (Ed25519), key id
+`5BA7CA55BA4FDB96`:
+
+```text
+RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY
+```
 
 ## License
 
