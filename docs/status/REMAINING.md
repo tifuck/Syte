@@ -122,7 +122,8 @@ checks. IDs refer to the original task details in Git history.
   service privileges, guard files with LSM or FIM fallback, and test protected
   disable and remote tamper alerts. (P6.3.2, P6.5.1, P6.3.1, P6.1.3, P6.1.1,
   P6.1.2)
-- **Updates.** Extend release signing to native packages. For independent
+- **Updates.** Verify the release helper against GitHub on the next approved
+  release. Extend release signing to native packages. For independent
   pack updates, verify signatures before parsing, reject downgrades, swap
   atomically, invalidate caches and test rollback and key rotation.
   (P6.2.1, P6.7.3, P6.2.2)

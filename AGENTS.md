@@ -38,7 +38,8 @@ tests/
   scenarios/                benign ATT&CK emulations, one per rule (VM only)
   desktop/                  native desktop capture in a VM
   desktop-ui/               isolated UI document checks
-scripts/                    check-hygiene.sh, vm-test.sh, ebpf-build.sh, hooks/, tests/
+scripts/                    check-hygiene.sh, vm-test.sh, ebpf-build.sh, release.sh,
+                            hooks/, tests/
 docs/                       PLAN.md; architecture/ (design), decisions/ (ADRs),
                             design/, research/, status/ (implemented and remaining)
 .github/workflows/ci.yml    lint, test, deny, hygiene, secrets, ebpf, vm; release.yml
@@ -107,6 +108,13 @@ Each directory's README states its purpose and status; update it, and
    git push origin --delete <branch>     # only if still present and unchanged
    git branch -d <branch>
    ```
+6. **Report the version after cleanup.** An ordinary PR does not authorize
+   a version bump, tag or release. If the PR did not bump the workspace
+   version, say “No version bump was made. Would you like one?” Include the
+   current version and proposed next patch. Skip the question when the user
+   already decided or the PR itself bumped the version. A yes to a bump
+   means a separate version-only PR with the same CI, merge and cleanup,
+   not permission to tag, sign or publish.
 
 Never force-push, rewrite pushed history, skip hooks (`--no-verify`) or
 change git config.
@@ -134,6 +142,7 @@ sh scripts/check-hygiene.sh             # staged changes and untracked files
 sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
 sh scripts/tests/release-scripts-test.sh
+sh scripts/tests/release-handoff-test.sh
 sh packaging/install-test.sh            # also --desktop-removal, --desktop-userns
 shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/get-syte.sh packaging/sign-release.sh
 ```
@@ -160,6 +169,13 @@ Desktop and helper builds: `-p syte-desktop`, `-p syte-alert-ack`
   `packaging/install.sh`.
 
 ## Releases
+
+Follow the [optional release workflow](scripts/README.md#optional-release).
+Use `sh scripts/release.sh --dry-run` to preview. For a confirmed bump
+only, run `sh scripts/release.sh --bump-only X.Y.Z` from clean, current
+`main`. Only an explicit release request calls for a draft via
+`sh scripts/release.sh X.Y.Z`. Never choose a different version to work around
+an existing tag, failed build or conflicting version PR.
 
 The version is `[workspace.package] version` in `Cargo.toml`; the tag must
 be `v<version>`. `release.yml` builds a draft release; the maintainer signs
