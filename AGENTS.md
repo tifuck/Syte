@@ -114,14 +114,21 @@ Each directory's README states its purpose and status; update it, and
    reports `MERGED` before cleanup; a queued merge is not a completed merge.
 
    ```sh
-   gh pr merge <branch> --merge --match-head-commit "$(git rev-parse <branch>)"
+   email=$(gh api user --jq '(.id|tostring) + "+" + .login + "@users.noreply.github.com"') || exit 1
+   gh pr merge <branch> --merge --match-head-commit "$(git rev-parse <branch>)" --author-email "$email"
    gh pr view <number> --json state,mergeCommit
    ```
+
+   Never retry a rejected address by dropping `--author-email`. GitHub
+   creates the merge commit independently of the local Git identity. Check
+   the raw merge author and committer for private emails before reporting
+   success; do not print private values.
 
    After confirming the merge, update the main checkout. Remove the PR
    worktree if it still exists, and its dedicated build directory. Delete
    the remote branch if GitHub did not already delete it, then delete the
-   local branch and verify both are gone. The worktree must go before the local branch.
+   local branch and verify both are gone. The worktree must go before the
+   local branch.
 
    ```sh
    cd "$MAIN" && git fetch origin && git merge --ff-only origin/main

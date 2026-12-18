@@ -12,7 +12,11 @@ and ask whether to bump it. A bump alone is not a release.
 
 From a clean, current `main` at the repository root, with Git, Cargo, Linux
 coreutils and an authenticated GitHub CLI (`gh`) with push, PR, merge and
-Actions read access to `tifuck/Syte`:
+Actions read access to `tifuck/Syte`, use one of the commands below. Both
+Git identities must use GitHub noreply addresses. Use the authenticated
+account's noreply address for the author: the script also supplies that
+address explicitly for the GitHub merge. If rejected, check the account and
+identity instead of falling back to a personal address.
 
 ```sh
 sh scripts/release.sh --dry-run      # local plan only

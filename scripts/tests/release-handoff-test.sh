@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/release-handoff.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 export GIT_AUTHOR_NAME=Test GIT_COMMITTER_NAME=Test
-export GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_EMAIL=test@example.com
+export GIT_AUTHOR_EMAIL=1+test@users.noreply.github.com GIT_COMMITTER_EMAIL=1+test@users.noreply.github.com
 export GIT_ALLOW_PROTOCOL=file CARGO_NET_OFFLINE=true
 export TMPDIR="$work" PATH="$work/bin:$PATH"
 mkdir "$work/bin"
@@ -40,13 +40,15 @@ case "$1 $2" in
 	'pr checks') [ "$scenario" != checks-failed ] ;;
 	'pr merge')
 		[ "$4 $5" = '--merge --match-head-commit' ]
+		[ "$7 $8" = '--author-email 1+test@users.noreply.github.com' ]
 		branch=$(cat "$fixture/branch")
 		git clone -q "$fixture/origin" "$fixture/merger"
 		cd "$fixture/merger"
 		[ "$(git rev-parse "origin/$branch")" = "$6" ]
 		[ "$scenario" != conflict ] || exit 1
 		[ "$scenario" != queued ] || exit 0
-		git merge -q --no-ff --no-edit "$6"
+		if [ "$scenario" = wrong-author ]; then export GIT_AUTHOR_EMAIL=private@example.com; fi
+		GIT_COMMITTER_EMAIL=noreply@github.com git merge -q --no-ff --no-edit "$6"
 		git push -q origin main
 		if [ "$scenario" = auto-delete ]; then git push -q origin --delete "$branch"; fi ;;
 	'pr view')
@@ -103,6 +105,12 @@ refuse 1.1.9
 refuse 1.2.04
 refuse '1.2.4;false'
 refuse --publish
+GIT_AUTHOR_EMAIL=private@example.com refuse 1.2.4
+grep -q 'noreply email for GIT_AUTHOR_IDENT' "$fixture/result"
+GIT_COMMITTER_EMAIL=private@example.com refuse 1.2.4
+grep -q 'noreply email for GIT_COMMITTER_IDENT' "$fixture/result"
+if grep -q 'private@example.com' "$fixture/result"; then exit 1; fi
+echo 'PASS refuse non-noreply identities before any GitHub operation'
 touch untracked
 refuse 1.2.4
 [ ! -s "$fixture/calls" ]
@@ -129,7 +137,7 @@ run 1.2.4 || { cat "$fixture/result"; exit 1; }
 grep -q '^release view v1.2.4' "$fixture/calls"
 echo 'PASS bump only, then draft the same version without a second PR'
 
-for stage in fail-1 checks-failed conflict queued fail-2 advanced fail-3 published; do
+for stage in fail-1 checks-failed conflict queued wrong-author fail-2 advanced fail-3 published; do
 	setup "$stage"
 	refuse 1.2.4
 	case $stage in
@@ -137,6 +145,7 @@ for stage in fail-1 checks-failed conflict queued fail-2 advanced fail-3 publish
 			no_tag
 			[ -n "$(git ls-remote --heads origin 'refs/heads/chore/release-*')" ]
 			[ "$(git rev-parse HEAD)" = "$(git rev-parse v1.2.3)" ] ;;
+		wrong-author) no_tag; grep -q 'unexpected merge email' "$fixture/result" ;;
 		fail-2) clean; no_tag ;;
 		advanced) no_tag; grep -q 'main changed' "$fixture/result" ;;
 		fail-3|published) clean; git --git-dir="$fixture/origin" show-ref --verify --quiet refs/tags/v1.2.4 ;;

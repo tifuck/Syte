@@ -30,6 +30,17 @@ clean_main() {
 	[ -z "$changes" ] || die 'main has uncommitted changes'
 }
 
+# Local commits and tags use Git's identity. GitHub creates the merge separately.
+noreply_email() {
+	identity=$(git var "$1") || die 'cannot read the Git identity'
+	address=${identity##*<}
+	address=${address%%>*}
+	case $address in
+		?*@users.noreply.github.com) printf '%s\n' "$address" ;;
+		*) die "use the GitHub account's noreply email for $1 before releasing" ;;
+	esac
+}
+
 # GitHub can take a moment to register a run. Never watch a previous commit.
 watch_run() {
 	echo "Waiting for $1 on $3 ($4)"
@@ -95,6 +106,8 @@ if [ -z "$requested" ]; then
 	case $answer in y|Y|yes|YES) ;; *) echo 'Cancelled.'; exit 0 ;; esac
 fi
 
+merge_email=$(noreply_email GIT_AUTHOR_IDENT)
+noreply_email GIT_COMMITTER_IDENT >/dev/null
 base=$(git rev-parse HEAD)
 [ "$(gh repo view --json nameWithOwner --jq .nameWithOwner)" = tifuck/Syte ] || die 'expected the tifuck/Syte repository'
 git fetch origin --tags
@@ -132,12 +145,16 @@ if [ "$target" != "$current" ]; then
 	echo "$pr"
 	watch_run ci.yml pull_request "$branch" "$head"
 	gh pr checks "$pr" --watch --interval 30 --fail-fast
-	gh pr merge "$pr" --merge --match-head-commit "$head"
+	gh pr merge "$pr" --merge --match-head-commit "$head" --author-email "$merge_email"
 	release=$(gh pr view "$pr" --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid // empty')
 	[ -n "$release" ] || die "merge not confirmed; check $pr"
 	git fetch origin
 	git merge-base --is-ancestor "$head" "$release" || die 'merge does not contain the reviewed commit'
 	git merge-base --is-ancestor "$release" origin/main || die 'merge is not on main'
+	case $(git show -s --format='%ae %ce' "$release") in
+		"$merge_email noreply@github.com"|"$merge_email "?*@users.noreply.github.com) ;;
+		*) die 'unexpected merge email on GitHub; check the public commit before continuing' ;;
+	esac
 	clean_main
 	git merge --ff-only origin/main
 	[ "$(git rev-parse "refs/heads/$branch")" = "$head" ] || die 'local branch changed; keeping it'
