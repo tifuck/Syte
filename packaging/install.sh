@@ -13,7 +13,7 @@ export PATH LC_ALL
 unset CDPATH
 umask 022
 
-die() { echo "antimalware: $*" >&2; exit 1; }
+die() { echo "syte: $*" >&2; exit 1; }
 need() { for tool do command -v "$tool" >/dev/null || die "missing $tool"; done; }
 need id stat awk grep sha256sum find flock install mv rm ln sort od dd tr uname cat mkdir readlink cp cmp rmdir
 uid=$(id -u)
@@ -65,34 +65,34 @@ fi
 exec 9<"$root/"
 flock -n 9 || die 'another operation is in progress'
 
-agent=usr/bin/antimalware-agent
-unit=antimalware-agent.service
+agent=usr/bin/syte-agent
+unit=syte-agent.service
 unitfile=usr/lib/systemd/system/$unit
 bootpath=etc/systemd/system/multi-user.target.wants/$unit
 wanted=$root/$bootpath
 boot_target=../../../../$unitfile
-config=etc/antimalware/agent.toml
+config=etc/syte/agent.toml
 # rules.local_dir of the default agent.toml, where ctl rules set writes.
-rulesd=etc/antimalware/rules.d
-socket=/run/antimalware/ctl.sock
-pack=usr/share/antimalware/rules
-receipt=usr/lib/antimalware/portable.sha256
-remover=usr/lib/antimalware/remove.sh
-base_core="$agent usr/bin/antimalware-ctl $unitfile
+rulesd=etc/syte/rules.d
+socket=/run/syte/ctl.sock
+pack=usr/share/syte/rules
+receipt=usr/lib/syte/portable.sha256
+remover=usr/lib/syte/remove.sh
+base_core="$agent usr/bin/syte-ctl $unitfile
 $pack/pack.manifest $pack/behavior/execution/LNX-EXEC-0004.yaml
 $pack/fim/sensitive.yaml $pack/fim/system.yaml $remover"
-# antimalware-ctl update apply --auto, daily. The agent unit wants the
+# syte-ctl update apply --auto, daily. The agent unit wants the
 # timer and the timer is PartOf the agent: no enablement link of its own.
 # Receipts from before these units own base_core only.
-update_units="usr/lib/systemd/system/antimalware-update.service usr/lib/systemd/system/antimalware-update.timer"
+update_units="usr/lib/systemd/system/syte-update.service usr/lib/systemd/system/syte-update.timer"
 core="$base_core $update_units"
 prior_core=$core
-access=usr/lib/antimalware/desktop-access.sh
-enrollment=usr/lib/antimalware/desktop-user
+access=usr/lib/syte/desktop-access.sh
+enrollment=usr/lib/syte/desktop-user
 hook=$unitfile.d/50-portable-desktop.conf
-desktop_files="usr/bin/antimalware-desktop usr/bin/antimalware-session
-usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop
-usr/share/icons/hicolor/scalable/apps/antimalware.svg $access $hook"
+desktop_files="usr/bin/syte-desktop usr/bin/syte-session
+usr/share/applications/syte.desktop etc/xdg/autostart/syte-session.desktop
+usr/share/icons/hicolor/scalable/apps/syte.svg $access $hook"
 desktop="$desktop_files $enrollment"
 # Ubuntu's bwrap profile (package apparmor-profiles), see userns_sandbox.
 userns_source=usr/share/apparmor/extra-profiles/bwrap-userns-restrict
@@ -233,7 +233,7 @@ fi
 
 # systemd removes RuntimeDirectory recursively on stop. Do not let a start,
 # update or removal take ownership of an unrelated directory or its contents.
-runtime=$root/run/antimalware
+runtime=$root/run/syte
 parents "$runtime"
 if ! absent "$runtime"; then
 	foreign=$(find "$runtime" -mindepth 1 ! \( -path "$root$socket" -type s -uid "$uid" -links 1 \) -print -quit)
@@ -260,12 +260,12 @@ EOF
 }
 create_group() {
 	[ -z "$root" ] || return 1
-	groupadd --system antimalware
+	groupadd --system syte
 }
 change_member() {
 	[ -z "$root" ] || return 1
 	case $1 in yes) opt=-a ;; no) opt=-d ;; *) return 1 ;; esac
-	gpasswd "$opt" "$reader" antimalware
+	gpasswd "$opt" "$reader" syte
 }
 # Called during rollback too: do not rely on errexit or act on a reused ID.
 ensure_member() {
@@ -316,10 +316,10 @@ start_replacement() {
 withdraw_provisional_acl() (
 	# Serialize with the hook and put its input back in staging so a pending
 	# automatic restart cannot immediately grant again. Retain it for recovery.
-	exec 8<"$root/usr/lib/antimalware" || exit 1
+	exec 8<"$root/usr/lib/syte" || exit 1
 	flock -w 5 8 || exit 1
 	mv -nT "$root/$enrollment" "$root/$enrollment.portable-new" && absent "$root/$enrollment" ||
-		echo 'antimalware: disable the desktop hook manually' >&2
+		echo 'syte: disable the desktop hook manually' >&2
 	absent "$root$socket" || desktop_acl bare || desktop_acl revoke
 )
 rollback() {
@@ -331,17 +331,17 @@ rollback() {
 	if [ -n "$starting" ]; then
 		if ! system stop "$unit" || [ "$(property ActiveState)" != inactive ]; then
 			if [ "$undo_member" = no ]; then
-				ensure_member no || echo 'antimalware: remove provisional membership manually' >&2
+				ensure_member no || echo 'syte: remove provisional membership manually' >&2
 			fi
 			if [ -n "$provisional_acl" ]; then
-				withdraw_provisional_acl || echo 'antimalware: inspect provisional ACL and desktop hook manually' >&2
+				withdraw_provisional_acl || echo 'syte: inspect provisional ACL and desktop hook manually' >&2
 			fi
-			echo 'antimalware: rollback blocked; stop replacement and recover portable backups manually' >&2
+			echo 'syte: rollback blocked; stop replacement and recover portable backups manually' >&2
 			return 1
 		fi
-		system reset-failed "$unit" || echo 'antimalware: could not clear service start limits' >&2
+		system reset-failed "$unit" || echo 'syte: could not clear service start limits' >&2
 		if [ -z "$old" ]; then
-			save_retry || { failed=yes; echo 'antimalware: cannot record retained store; manual recovery required' >&2; }
+			save_retry || { failed=yes; echo 'syte: cannot record retained store; manual recovery required' >&2; }
 		fi
 	fi
 	access_failed=
@@ -361,7 +361,7 @@ rollback() {
 		rm -f "$staged" || failed=yes
 	done
 	if [ -n "$userns_restore" ]; then apparmor -r "/$userns_profile" || failed=yes; fi
-	restore_store || { failed=yes; echo "antimalware: restore the store from /${store_backup#"$root"/} manually" >&2; }
+	restore_store || { failed=yes; echo "syte: restore the store from /${store_backup#"$root"/} manually" >&2; }
 	if [ "$reload" = desktop ]; then
 		system daemon-reload || failed=yes
 	elif [ -n "$reload" ]; then
@@ -379,7 +379,7 @@ rollback() {
 			absent "$wanted" && [ "$(property LoadState)" = not-found ] || failed=yes
 		fi
 	fi
-	if [ -n "$failed$access_failed" ]; then echo 'antimalware: rollback incomplete; inspect files, service and enrollment' >&2; fi
+	if [ -n "$failed$access_failed" ]; then echo 'syte: rollback incomplete; inspect files, service and enrollment' >&2; fi
 }
 begin() {
 	pending="$1 $receipt ${2-}"
@@ -464,10 +464,10 @@ userns_remove() {
 refresh_desktop() {
 	[ -z "$root" ] || return 0
 	if command -v gtk-update-icon-cache >/dev/null; then
-		gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || echo 'antimalware: could not refresh the icon cache' >&2
+		gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || echo 'syte: could not refresh the icon cache' >&2
 	fi
 	if command -v update-desktop-database >/dev/null; then
-		update-desktop-database -q /usr/share/applications || echo 'antimalware: could not refresh the desktop database' >&2
+		update-desktop-database -q /usr/share/applications || echo 'syte: could not refresh the desktop database' >&2
 	fi
 }
 
@@ -497,7 +497,7 @@ case ${0##*/} in
 			begin "$owned" "$unlink_boot"
 			quiesce
 			# Stopped with the agent (PartOf); also when started by hand.
-			if [ -z "$root" ] && [ "$prior_core" = "$core" ]; then system stop antimalware-update.timer; fi
+			if [ -z "$root" ] && [ "$prior_core" = "$core" ]; then system stop syte-update.timer; fi
 			if [ "$old" = desktop ]; then withdraw_reader; userns_remove; fi
 			for f in $pending; do replace "$f" remove; done
 			if [ -z "$root" ]; then
@@ -511,7 +511,7 @@ case ${0##*/} in
 			begin "$desktop"
 			if [ -z "$root" ]; then
 				# Serialize with ExecStartPost without stopping the protected service.
-				exec 8</usr/lib/antimalware
+				exec 8</usr/lib/syte
 				flock -w 5 8
 				if [ "$was_active" = active ] && ! desktop_acl bare; then
 					desktop_acl check || die 'unexpected socket or ACL'
@@ -575,8 +575,8 @@ if [ -z "$root" ]; then
 	uname -r | awk -F. 'NR==1 { ok=($1+0>5 || ($1==5 && $2+0>=14)) } END {exit !ok}' || die 'kernel 5.14+ required'
 	getconf GNU_LIBC_VERSION | awk -F'[ .]' 'END {exit !($1=="glibc" && $2==2 && $3+0>=34)}' || die 'glibc 2.34+ required'
 	if [ -e /sys/fs/selinux/enforce ]; then need restorecon; fi
-	if getent group antimalware >/dev/null; then
-		grep -q '^antimalware:' /etc/group || die 'antimalware must be a local group'
+	if getent group syte >/dev/null; then
+		grep -q '^syte:' /etc/group || die 'syte must be a local group'
 	fi
 fi
 
@@ -585,7 +585,7 @@ bundle=$(pwd -P)
 parents "$bundle"
 regular release.manifest
 [ "${#2}" = 64 ] && [ "$(hash release.manifest)" = "$2" ] || die 'untrusted release manifest'
-if [ "$mode" = cli ] && grep -Fq '  usr/bin/antimalware-desktop' release.manifest; then
+if [ "$mode" = cli ] && grep -Fq '  usr/bin/syte-desktop' release.manifest; then
 	die 'desktop bundle requires --desktop --user LOCAL_LOGIN'
 fi
 read -r format version arch offset size sensor extra < release.manifest
@@ -624,7 +624,7 @@ done
 # versions can be different development builds. A first install never
 # adopts a retained database it did not record, and nothing here undoes a
 # SQLite migration: an upgrade keeps the old store's files (backup_store).
-state=$root/var/lib/antimalware
+state=$root/var/lib/syte
 parents "$state"
 parents "$root/$rulesd"
 if ! absent "$state"; then
@@ -633,7 +633,7 @@ fi
 # After a failed first start, a successful stop leaves the database at rest.
 # Bind a retry to that exact SQLite file set and agent, never to a pathname
 # alone. This is not a general import path for stores left after removal.
-retry=$root/usr/lib/antimalware/portable-retry.sha256
+retry=$root/usr/lib/syte/portable-retry.sha256
 store_files='store.db store.db-wal store.db-shm store.db-journal'
 agent_hash=$(hash "$agent")
 store_snapshot() (
@@ -651,7 +651,7 @@ save_retry() (
 	install -m 0600 /dev/null "$retry.portable-new" || exit 1
 	printf '%s\n%s\n' "$agent_hash" "$snapshot" > "$retry.portable-new" &&
 		mv -fT "$retry.portable-new" "$retry" && sync "$retry" "${retry%/*}" || exit 1
-	echo 'antimalware: retained store recorded; retry with the same agent' >&2
+	echo 'syte: retained store recorded; retry with the same agent' >&2
 )
 absent "$retry.portable-new" || die 'unfinished store recovery'
 # Another agent may migrate the store and the old one cannot read it
@@ -719,7 +719,7 @@ restore_store() {
 # starting with "[" must be one of those headers, unindented, so no other
 # table can begin inside [updates]; a header inside a multi-line string is
 # refused too (stricter than TOML, never looser).
-default_config=981e04e93204a8d1ebfa41af5ca186bd34c5359678fab39ddb9c33f6e777cb32
+default_config=32caf0463ef9c4114e0de42fd7d9ef49c9db955e30e4231de2a36c3572d84a46
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
@@ -781,7 +781,7 @@ desktop_runtime() {
 	case $arch in x86_64) loader=/lib64/ld-linux-x86-64.so.2 ;; aarch64) loader=/lib/ld-linux-aarch64.so.1 ;; esac
 	# Ask the system loader for the authenticated executable's actual
 	# dependency tree. This never starts a window or runs the executable.
-	libs=$(env -i LC_ALL=C "$loader" --list "$bundle/usr/bin/antimalware-desktop") || die 'need GTK3, WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 runtimes'
+	libs=$(env -i LC_ALL=C "$loader" --list "$bundle/usr/bin/syte-desktop") || die 'need GTK3, WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 runtimes'
 	for soname in libgtk-3.so.0 libjavascriptcoregtk-4.1.so.0 libwebkit2gtk-4.1.so.0; do
 		lib=$(printf '%s\n' "$libs" | awk -v so="$soname" '$1==so && $2=="=>" && $3 ~ /^\// { print $3; n++ } END { exit n!=1 }') || die "missing $soname"
 		if [ "$soname" = libwebkit2gtk-4.1.so.0 ]; then webkit=$(readlink -e "$lib"); fi
@@ -821,9 +821,9 @@ if [ -n "$add_boot" ]; then
 	ln -sT "$boot_target" "$wanted.portable-new"
 	boot=$(boot_id "$wanted.portable-new") || die 'enablement link birth time unavailable'
 fi
-if { [ -z "$root" ] && ! grep -q '^antimalware:' /etc/group; } || { [ "$mode" = desktop ] && [ "$reader_gid" = missing ]; }; then
+if { [ -z "$root" ] && ! grep -q '^syte:' /etc/group; } || { [ "$mode" = desktop ] && [ "$reader_gid" = missing ]; }; then
 	create_group || die 'cannot create local read-only group'
-	grep -q '^antimalware:' "$root/etc/group" || die 'missing local read-only group'
+	grep -q '^syte:' "$root/etc/group" || die 'missing local read-only group'
 fi
 if [ "$mode" = desktop ]; then
 	if [ "$reader_gid" = missing ]; then
@@ -902,7 +902,7 @@ pid=$(property MainPID)
 running_agent "$pid" || die 'unexpected running agent'
 attempt=0
 while :; do
-	status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/antimalware-ctl --socket "$socket" status) || die 'installed ctl status failed'
+	status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/syte-ctl --socket "$socket" status) || die 'installed ctl status failed'
 	if printf '%s\n' "$status" | healthy; then break; fi
 	attempt=$((attempt + 1))
 	[ "$attempt" -lt 10 ] || die 'agent version, rule pack, process hooks or store not healthy'
@@ -910,8 +910,8 @@ while :; do
 done
 if [ "$mode" = desktop ]; then
 	desktop_acl check || die 'desktop socket ACL missing or changed'
-	as_reader /usr/bin/antimalware-ctl status --json >/dev/null || die 'unelevated status unavailable'
-	as_reader /usr/bin/antimalware-ctl alerts list --limit 1 --json >/dev/null || die 'unelevated alerts unavailable'
+	as_reader /usr/bin/syte-ctl status --json >/dev/null || die 'unelevated status unavailable'
+	as_reader /usr/bin/syte-ctl alerts list --limit 1 --json >/dev/null || die 'unelevated alerts unavailable'
 fi
 system is-active --quiet "$unit"
 [ "$(property MainPID)" = "$pid" ] || die 'agent restarted during verification'

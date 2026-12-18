@@ -11,8 +11,8 @@
 #       tests/integration/exec-sensor-idle.sh tests/integration/exec-sensor-lib.sh \
 #       -- sh exec-sensor-idle.sh --in-disposable-vm <object sha256> [<window s>]
 #
-# Runs as root in the artifacts directory, which holds antimalware-agent
-# (built with the require-exec-sensor feature), antimalware-ctl, this
+# Runs as root in the artifacts directory, which holds syte-agent
+# (built with the require-exec-sensor feature), syte-ctl, this
 # script and exec-sensor-lib.sh. The window is 10 to 120 s (default 60).
 #
 # Inside the window this script runs only `sleep`: no ctl request, no
@@ -85,7 +85,7 @@ wait_for() {
 W=$(mktemp -d /tmp/exec-sensor-idle.XXXXXX) || exit 1
 SOCK=$W/ctl.sock
 AGENT=
-ctl() { timeout --foreground -k 1 3 ./antimalware-ctl --socket "$SOCK" "$@"; }
+ctl() { timeout --foreground -k 1 3 ./syte-ctl --socket "$SOCK" "$@"; }
 # value FILE NAME [COLUMN]: column (default 2) of the row NAME in a saved
 # status output.
 value() { awk -v n="$2" -v c="${3-2}" '$1 == n { print $c }' "$1"; }
@@ -149,7 +149,7 @@ echo "kernel: $(uname -r)"
 # in the auxiliary vector; getconf must agree.
 HZ=$(od -An -v -tu8 /proc/self/auxv | awk '{ for (i = 1; i < NF; i += 2) if ($i == 17) print $(i + 1) }')
 echo "cpus: $(getconf _NPROCESSORS_ONLN); clock ticks: AT_CLKTCK $HZ, getconf CLK_TCK $(getconf CLK_TCK)"
-sha256sum antimalware-agent antimalware-ctl
+sha256sum syte-agent syte-ctl
 if ! num "$HZ" || [ "$HZ" -eq 0 ] || [ "$HZ" != "$(getconf CLK_TCK)" ]; then
 	echo "FAIL clock ticks per second unknown or inconsistent"
 	exit 1
@@ -173,7 +173,7 @@ EOF
 # Create the log before the background start: its redirect opens the file
 # only when the job runs, and the ready poll must not read a missing file.
 : >"$W/agent.log"
-./antimalware-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
+./syte-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 AGENT=$!
 ready() { grep -q 'agent ready' "$W/agent.log"; }
 if ! wait_for 20 ready; then

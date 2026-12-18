@@ -41,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 uname -r
-sha256sum antimalware-agent antimalware-ctl exec_lifecycle || exit 1
+sha256sum syte-agent syte-ctl exec_lifecycle || exit 1
 mkdir "$W/state" "$W/rules.d" || exit 1
 cat >"$W/agent.toml" <<EOF || exit 1
 [agent]
@@ -67,7 +67,7 @@ wait_for() {
 		sleep 0.25
 	done
 }
-status() { timeout -k 1 3 ./antimalware-ctl --socket "$W/ctl.sock" status >"$1" || fail 'ctl status'; }
+status() { timeout -k 1 3 ./syte-ctl --socket "$W/ctl.sock" status >"$1" || fail 'ctl status'; }
 ready() { grep -qF 'agent ready' "$W/agent.log"; }
 attached() { status "$W/status"; process_status "$W/status"; }
 subscribed() {
@@ -93,7 +93,7 @@ wait_code() {
 }
 
 : >"$W/agent.log"
-./antimalware-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
+./syte-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 agent=$!
 track "$agent"
 wait_for ready
@@ -101,7 +101,7 @@ grep -qF "process sensor: exec-sensor object sha256 $SHA" "$W/agent.log" || fail
 wait_for attached
 echo "PASS object $SHA, exec, fork and exit attached"
 
-./antimalware-ctl --socket "$W/ctl.sock" events tail --json >"$EVENTS" 2>"$W/tail.err" &
+./syte-ctl --socket "$W/ctl.sock" events tail --json >"$EVENTS" 2>"$W/tail.err" &
 stream=$!
 track "$stream"
 wait_for subscribed

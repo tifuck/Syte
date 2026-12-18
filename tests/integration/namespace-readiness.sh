@@ -19,7 +19,7 @@ systemd-detect-virt --quiet --vm || fail 'disposable VM required'
 # Fork the whole worker, not just the agent: ctl must be visible to the
 # server, and the PID worker needs its own /proc for child bookkeeping.
 if [ $# -eq 2 ]; then
-	sha256sum antimalware-agent antimalware-ctl || exit 1
+	sha256sum syte-agent syte-ctl || exit 1
 	sh "$0" "$@" initial || exit 1
 	unshare --fork --kill-child --pid --mount-proc sh "$0" "$@" pid || fail 'PID namespace case'
 	unshare --fork --kill-child --time sh "$0" "$@" time || fail 'time namespace case'
@@ -62,7 +62,7 @@ packaged_dir = "$W/no-pack"
 local_dir = "$W/rules.d"
 EOF
 
-ctl() { timeout -k 1 3 ./antimalware-ctl --socket "$W/ctl.sock" "$@"; }
+ctl() { timeout -k 1 3 ./syte-ctl --socket "$W/ctl.sock" "$@"; }
 value() { awk -v name="$1" '$1 == name { print $2 }' "$W/status"; }
 wait_for() {
 	n=40
@@ -86,7 +86,7 @@ stored() {
 }
 
 : >"$W/agent.log"
-./antimalware-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
+./syte-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 agent=$!
 track "$agent"
 wait_for ready

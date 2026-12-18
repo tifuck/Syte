@@ -7,7 +7,7 @@
 # towards the system; every file in one private temp directory. Disposable
 # VMs only (tests/README.md):
 #
-#   sh scripts/vm-test.sh <entry> <antimalware-agent-mismatch> <ctl> \
+#   sh scripts/vm-test.sh <entry> <syte-agent-mismatch> <ctl> \
 #       tests/integration/exec-sensor-mismatch.sh tests/integration/exec-sensor-lib.sh \
 #       -- sh exec-sensor-mismatch.sh --in-disposable-vm <sha256 of the embedded object>
 #
@@ -61,7 +61,7 @@ wait_for() {
 W=$(mktemp -d /tmp/exec-sensor-mismatch.XXXXXX) || exit 1
 SOCK=$W/ctl.sock
 AGENT=
-ctl() { ./antimalware-ctl --socket "$SOCK" "$@"; }
+ctl() { ./syte-ctl --socket "$SOCK" "$@"; }
 counter() { ctl status 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }'; }
 
 cleanup() {
@@ -81,7 +81,7 @@ trap 'exit 1' INT TERM
 echo "--- system"
 grep '^PRETTY_NAME=' /etc/os-release
 echo "kernel: $(uname -r)"
-sha256sum antimalware-agent-mismatch antimalware-ctl
+sha256sum syte-agent-mismatch syte-ctl
 
 mkdir -m 0700 "$W/state" "$W/rules.d"
 umask 077
@@ -100,7 +100,7 @@ EOF
 # Create the log before the background start: its redirect opens the file
 # only when the job runs, and the ready poll must not read a missing file.
 : >"$W/agent.log"
-./antimalware-agent-mismatch --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
+./syte-agent-mismatch --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 AGENT=$!
 ready() { grep -q 'agent ready' "$W/agent.log"; }
 if wait_for 20 ready; then

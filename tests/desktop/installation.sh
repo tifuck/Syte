@@ -15,7 +15,7 @@
 #   --manifest-sha SHA trusted SHA-256 of release.manifest in TAR
 #   --sensor-sha SHA   trusted SHA-256 of the production exec-sensor object
 #   --cache DIR        private cache; default
-#                      ${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$PWD")/vm-cache
+#                      ${XDG_CACHE_HOME:-$HOME/.cache}/syte/target/$(basename "$PWD")/vm-cache
 #   --pin SHA          required Ubuntu 24.04 image SHA-256; also checked
 #                      against the signed vendor SHA256SUMS fetched in this run
 #   --boot-timeout SEC wait for SSH (default 300)
@@ -89,7 +89,7 @@ done
 [ -f "$bundle_in" ] || usage
 bundle_in=$(cd "$(dirname "$bundle_in")" && pwd)/$(basename "$bundle_in")
 case $boot_timeout$timeout_s in *[!0-9]*) usage ;; esac
-[ -n "$cache" ] || cache="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$PWD")/vm-cache"
+[ -n "$cache" ] || cache="${XDG_CACHE_HOME:-$HOME/.cache}/syte/target/$(basename "$PWD")/vm-cache"
 [ -n "$screens" ] || screens=$evidence/screens
 mkdir -p "$screens"
 screens=$(cd "$screens" && pwd)
@@ -381,16 +381,16 @@ menu_result() {
 		END { exit !(bright > 300) }'
 }
 menu_launch() {
-	say "$1: open the GNOME overview, search for antimalware and launch it"
+	say "$1: open the GNOME overview, search for syte and launch it"
 	kp super
 	sleep 1.5
-	kt antimalware
+	kt syte
 	tries=0
 	until menu_result; do
 		tries=$((tries + 1))
 		if [ "$tries" -ge 40 ]; then
 			shoot "$1-menu-launch-failed" 'launcher not found'
-			die 1 'antimalware launcher did not appear in the GNOME application search'
+			die 1 'syte launcher did not appear in the GNOME application search'
 		fi
 		# GNOME Shell only re-runs its search when the query changes.
 		if [ $((tries % 8)) = 0 ]; then
@@ -402,17 +402,17 @@ menu_launch() {
 	done
 	rm -f "$run/menu-probe.ppm"
 	sleep 0.5
-	shoot "$1-menu-search" 'GNOME application search for antimalware: Watcher launcher icon'
+	shoot "$1-menu-search" 'GNOME application search for syte: Watcher launcher icon'
 	# Pointer click on Xorg; Return (first result) on Wayland, where the
 	# virtio tablet click on the tile did not activate it.
 	if [ "$1" = x11 ]; then click 672 190; else kp ret; fi
 	tries=0
-	until num_ssh 15 'pgrep -u tester -x antimalware-des >/dev/null' </dev/null >/dev/null 2>&1; do
+	until num_ssh 15 'pgrep -u tester -x syte-desktop >/dev/null' </dev/null >/dev/null 2>&1; do
 		tries=$((tries + 1))
 		if [ "$tries" -ge 25 ]; then
 			shoot "$1-menu-launch-failed" 'no client after the click'
 			num_ssh 20 'sudo -n journalctl -b --no-pager -n 200 _UID=$(id -u tester)' </dev/null >"$log/menu-launch-failed.log" 2>&1 || :
-			die 1 'menu launch did not start antimalware-desktop'
+			die 1 'menu launch did not start syte-desktop'
 		fi
 		sleep 1
 	done
@@ -521,7 +521,7 @@ run_guest reconnect tester
 run_guest remove tester
 kp super
 sleep 1.5
-kt antimalware
+kt syte
 sleep 2.5
 shoot after-remove-search 'application search after remove.sh --desktop: no launcher'
 kp esc

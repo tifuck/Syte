@@ -1,4 +1,4 @@
-# Configuration of the antimalware agent: /etc/antimalware/agent.toml
+# Configuration of the Syte agent: /etc/syte/agent.toml
 #
 # Every key is commented out and shows its default. To change one, remove
 # the "#" in front of the key and edit the value; an empty file is valid.
@@ -9,14 +9,14 @@
 # with the unit in the key name. The file must be owned by root and not
 # writable by group or others; it is installed with mode 0600.
 #
-# After a change: "antimalware-ctl config check", then
-# "systemctl reload antimalware-agent". Keys marked "restart" apply only
-# after "systemctl restart antimalware-agent"; a reload keeps their old
+# After a change: "syte-ctl config check", then
+# "systemctl reload syte-agent". Keys marked "restart" apply only
+# after "systemctl restart syte-agent"; a reload keeps their old
 # value and logs a warning.
 
 [agent]
 # Directory of the local store and other state; root-only (0700). Restart.
-#state_dir = "/var/lib/antimalware"
+#state_dir = "/var/lib/syte"
 # Least severe log record written: error, warn, info, debug or trace.
 #log_level = "info"
 
@@ -30,9 +30,9 @@
 
 [control]
 # Control socket for ctl and other clients (at most 107 bytes). Restart.
-#socket_path = "/run/antimalware/ctl.sock"
+#socket_path = "/run/syte/ctl.sock"
 # Group allowed read-only ctl commands; changes need root. Restart.
-#admin_group = "antimalware"
+#admin_group = "syte"
 # Bytes buffered per client before its items are dropped (1048576 to 16777216).
 #client_buffer_bytes = 2097152
 
@@ -43,15 +43,15 @@
 [rules]
 # The rule pack shipped with the package (pack.manifest and its files);
 # lowest precedence. Re-read on reload.
-#packaged_dir = "/usr/share/antimalware/rules"
+#packaged_dir = "/usr/share/syte/rules"
 # Local rules and overrides, *.rules.yaml; highest precedence. Re-read on
 # reload. Files and directories must be owned by root and not writable by
 # group or others; symlinks are skipped.
-#local_dir = "/etc/antimalware/rules.d"
+#local_dir = "/etc/syte/rules.d"
 
 [updates]
-# Release checks and installs by "antimalware-ctl update" and the daily
-# antimalware-update.timer; the agent itself never connects anywhere. See
+# Release checks and installs by "syte-ctl update" and the daily
+# syte-update.timer; the agent itself never connects anywhere. See
 # docs/architecture/UPDATES.md. Read on every run of ctl.
 # Let the timer ("update apply --auto") check for releases.
 #enabled = false

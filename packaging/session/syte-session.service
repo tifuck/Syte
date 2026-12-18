@@ -1,10 +1,10 @@
 [Unit]
-Description=Antimalware desktop notifications and status indicator
+Description=Syte desktop notifications and status indicator
 PartOf=graphical-session.target
 After=graphical-session-pre.target
 
 [Service]
-ExecStart=/usr/bin/antimalware-session
+ExecStart=/usr/bin/syte-session
 # The client retries outages and denial itself (denial every five minutes);
 # it only exits when the session ends it or on a crash.
 Restart=on-abnormal

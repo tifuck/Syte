@@ -186,7 +186,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang
           clang --version
       - name: Build the eBPF crate (host placeholder)
-        run: cargo build -p antimalware-sensor-linux-ebpf --locked
+        run: cargo build -p syte-sensor-linux-ebpf --locked
 
   # ADR-0019: the VM test runner (scripts/vm-test.sh). Its offline tests run
   # first. Then it boots the oldest and newest matrix entries (ADR-0011:

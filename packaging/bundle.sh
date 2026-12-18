@@ -45,14 +45,14 @@ for program in sched_process_exec sched_process_fork sched_process_exit; do
 	awk -v name="$program" '$4=="FUNC" && $7!="UND" && $8==name { found=1 } END { exit !found }' "$target/object.symbols" || die "missing $program"
 done
 
-name=antimalware-$version-linux-$arch-$mode
+name=syte-$version-linux-$arch-$mode
 dir=$target/$name
-pack=usr/share/antimalware/rules
+pack=usr/share/syte/rules
 copy 0755 packaging/install.sh install.sh
-copy 0600 packaging/agent.toml etc/antimalware/agent.toml
-copy 0644 packaging/antimalware-agent.service usr/lib/systemd/system/antimalware-agent.service
-copy 0644 packaging/antimalware-update.service usr/lib/systemd/system/antimalware-update.service
-copy 0644 packaging/antimalware-update.timer usr/lib/systemd/system/antimalware-update.timer
+copy 0600 packaging/agent.toml etc/syte/agent.toml
+copy 0644 packaging/syte-agent.service usr/lib/systemd/system/syte-agent.service
+copy 0644 packaging/syte-update.service usr/lib/systemd/system/syte-update.service
+copy 0644 packaging/syte-update.timer usr/lib/systemd/system/syte-update.timer
 copy 0644 rules/pack.manifest "$pack/pack.manifest"
 # The installer pins these exact bytes too. Only then use the inventory paths.
 [ "$(hash "$dir/$pack/pack.manifest")" = c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647 ] || die 'expected default v3 inventory'
@@ -61,16 +61,16 @@ while read -r want bytes path; do
 	copy 0644 "rules/$path" "$pack/$path"
 	[ "$(stat -c %s "$dir/$pack/$path")" = "$bytes" ] && [ "$(hash "$dir/$pack/$path")" = "$want" ] || die "invalid pack member: $path"
 done < "$dir/$pack/pack.manifest"
-bins='antimalware-agent antimalware-ctl'
-set -- -p antimalware-agent -p antimalware-ctl
+bins='syte-agent syte-ctl'
+set -- -p syte-agent -p syte-ctl
 if [ "$mode" = desktop ]; then
-	copy 0644 packaging/desktop/antimalware.desktop usr/share/applications/antimalware.desktop
-	copy 0644 packaging/desktop/antimalware.svg usr/share/icons/hicolor/scalable/apps/antimalware.svg
-	copy 0644 packaging/session/antimalware-session.desktop etc/xdg/autostart/antimalware-session.desktop
-	copy 0644 packaging/desktop-access.sh usr/lib/antimalware/desktop-access.sh
-	copy 0644 packaging/desktop-access.conf usr/lib/systemd/system/antimalware-agent.service.d/50-portable-desktop.conf
-	bins="$bins antimalware-desktop antimalware-session"
-	set -- "$@" -p antimalware-desktop
+	copy 0644 packaging/desktop/syte.desktop usr/share/applications/syte.desktop
+	copy 0644 packaging/desktop/syte.svg usr/share/icons/hicolor/scalable/apps/syte.svg
+	copy 0644 packaging/session/syte-session.desktop etc/xdg/autostart/syte-session.desktop
+	copy 0644 packaging/desktop-access.sh usr/lib/syte/desktop-access.sh
+	copy 0644 packaging/desktop-access.conf usr/lib/systemd/system/syte-agent.service.d/50-portable-desktop.conf
+	bins="$bins syte-desktop syte-session"
+	set -- "$@" -p syte-desktop
 fi
 for bin in $bins; do set -- "$@" --bin "$bin"; done
 
@@ -89,7 +89,7 @@ done
 export CARGO_TARGET_DIR="$target" CARGO_HOME="$cargo_home" CARGO_ENCODED_RUSTFLAGS CFLAGS
 export SOURCE_DATE_EPOCH=0
 triple=$arch-unknown-linux-gnu
-ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
+SYTE_EXEC_SENSOR_OBJECT="$OBJ" SYTE_EXEC_SENSOR_SHA256="$SHA" \
 	cargo build --release --locked --offline --target "$triple" \
 	"$@" --features require-exec-sensor
 for bin in $bins; do
@@ -141,9 +141,9 @@ reject() {
 	[ "$rc" = 1 ] || die 'test hooks, local path or failed scan'
 }
 reject -F -e "$root" -e "$HOME" -e "$target" -e "$cargo_home" -e "$sysroot" -e "$OBJ" -- "$@"
-reject -E 'ANTIMALWARE_TEST_|/(home|Users)/[^/[:space:]]+/|/\.(cargo|rustup)/|/(tmp|var/tmp|root)/[^[:cntrl:] ]+/[^[:cntrl:] ]+\.(rs|c|h)\b' -- "$@"
+reject -E 'SYTE_TEST_|/(home|Users)/[^/[:space:]]+/|/\.(cargo|rustup)/|/(tmp|var/tmp|root)/[^[:cntrl:] ]+/[^[:cntrl:] ]+\.(rs|c|h)\b' -- "$@"
 
-agent=usr/bin/antimalware-agent
+agent=usr/bin/syte-agent
 grep -aFq "$SHA" "$agent" || die 'missing sensor digest in agent'
 # Locate by ELF magic, then compare the full object, not just its header or digest string.
 grep -aboF "$(printf '\177ELF\002\001')" "$agent" > "$target/offsets"
