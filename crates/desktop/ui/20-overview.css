@@ -124,7 +124,7 @@
 .overview .ov-meta { grid-column: 2 / -1; }
 .overview .ov-link small { max-width: 10em; }
 .overview .ov-sub { margin-top: 16px; padding-top: 12px; }
-.overview .shell-facts { margin-top: 10px; gap: 8px; grid-template-columns: minmax(0, 1fr) auto; }
+.overview .shell-probes { margin-top: 6px; }
 
 .overview .ov-strip { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .overview .ov-strip .ov-more { padding-right: 0; }

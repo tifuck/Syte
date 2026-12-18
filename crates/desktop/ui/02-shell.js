@@ -126,20 +126,53 @@ window.Desktop = (() => {
     return box;
   }
 
+  function healthState(problems) {
+    return !problems ? 'unavailable' : problems.length ? 'degraded' : 'ok';
+  }
+
+  function health(status) {
+    const problems = status.health_problems;
+    const state = healthState(problems);
+    const box = el('div', 'shell-health');
+    box.append(el('strong', state === 'ok' ? '' : 'shell-warning', `Agent health: ${state}`));
+    if (problems?.length) {
+      const list = el('ul');
+      for (const reason of problems) list.append(el('li', '', text(reason)));
+      box.append(list);
+    }
+    return box;
+  }
+
+  function capabilityRows(list) {
+    const box = el('div', 'shell-probes');
+    const rows = items(list);
+    if (list?.truncated) box.append(el('div', 'shell-warning', 'Capability list truncated.'));
+    if (!rows.length) box.append(el('p', '', 'No capabilities reported.'));
+    for (const row of rows) {
+      const line = el('div', 'shell-probe');
+      const state = row.available ? 'Available' : 'Unavailable';
+      line.append(el('span', 'mono', text(row.name)),
+        el('span', row.required && !row.available ? 'shell-warning' : 'muted', row.required ? `${state} · required` : state));
+      if (row.detail != null) line.append(el('small', '', text(row.detail)));
+      box.append(line);
+    }
+    return box;
+  }
+
   function host() {
     const s = snapshot.status;
     modal('Local host', facts([
       ['Last read', new Date(snapshot.now).toLocaleString()],
       ['Agent version', text(s.agent_version)], ['Uptime', uptime(s.uptime_ns)]
-    ]), el('p', '', 'Connection status does not indicate sensor health or protection.'),
+    ]), health(s), el('p', '', 'Connection status does not indicate sensor health or protection.'),
     button('Refresh snapshot', refresh, 'shell-link'), disclosure('Host identity', facts([
       ['Schema', s.schema_version], ['Host ID', s.host_id], ['Boot ID', s.boot_id]
     ])));
-    for (const [key, label] of [['capabilities', 'Startup capabilities'], ['pipeline', 'Pipeline counters']]) {
-      const rows = items(s[key]).map(row => [text(row.name), key === 'pipeline' ? row.value : row.available ? 'Available' : 'Unavailable']);
-      const heading = s[key]?.truncated ? `${label} · Truncated` : label;
-      content.append(disclosure(heading, rows.length ? facts(rows) : el('p', '', 'Not reported.')));
-    }
+    const counters = items(s.pipeline).map(row => [text(row.name), row.value]);
+    const probes = s.capabilities?.truncated ? 'Startup capabilities · Truncated' : 'Startup capabilities';
+    content.append(disclosure(probes, capabilityRows(s.capabilities)),
+      disclosure(s.pipeline?.truncated ? 'Pipeline counters · Truncated' : 'Pipeline counters',
+        counters.length ? facts(counters) : el('p', '', 'Not reported.')));
   }
 
   function describe(mode) {
@@ -391,6 +424,7 @@ window.Desktop = (() => {
     byId('refresh').setAttribute('aria-disabled', String(loading));
     byId('host').disabled = byId('bell').disabled = !s;
     range.disabled = !s || Boolean(snapshot.alertError);
+    if (s && !stale && !loading && !error) notes.unshift(`Agent health: ${healthState(s.health_problems)}.`);
     announce([state, ...notes].join('. '));
   }
 
@@ -515,5 +549,5 @@ window.Desktop = (() => {
   });
 
   const { ackSupport, acknowledge } = Agent;
-  return Object.freeze({ register, go, refresh, announce, markStale, modal, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, updateStatus, ackSupport, acknowledge });
+  return Object.freeze({ register, go, refresh, announce, markStale, modal, health, capabilityRows, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, updateStatus, ackSupport, acknowledge });
 })();

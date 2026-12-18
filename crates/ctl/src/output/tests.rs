@@ -238,7 +238,7 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
         ]
     };
     let ok = with(&[], optional());
-    assert!(problems(&ok).is_empty());
+    assert!(ok.health_problems().is_empty());
     let text = output_status(&ok);
     assert!(
         text.contains("uptime          00:00:00\nhealth          ok\n\nsensors\n"),
@@ -289,7 +289,7 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
     ];
     for (changes, problem) in cases {
         let status = with(changes, optional());
-        assert_eq!(problems(&status), [problem], "{changes:?}");
+        assert_eq!(status.health_problems(), [problem], "{changes:?}");
         let text = output_status(&status);
         assert!(
             text.contains(&format!("health          degraded\n  {problem}\n")),
@@ -316,7 +316,7 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
         ],
     );
     assert_eq!(
-        problems(&missing),
+        missing.health_problems(),
         [
             "required capability kernel.btf unavailable",
             "required capability bpf.ring_buffer unavailable",

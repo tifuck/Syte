@@ -22,7 +22,7 @@ Use `ARCHIVE` (absolute `.tar.gz` path), the builder's separately authenticated
 `ARCHIVE_SHA` and `MANIFEST_SHA`, and `SHA` from the same revision's
 production sensor record. These unsigned artifacts are for private tests.
 Build **only the assertion helper** `live-alert-json` as in [live-alert.sh](#live-alertsh)
-below through the `rustc` command, with `B` the CLI target's
+using the `rustc` step of `scripts/vm-live-alert.sh`, with `B` the CLI target's
 `x86_64-unknown-linux-gnu/release` directory. Set `JSON_HELPER` to its
 absolute path. Keep the helper outside the bundle. It must run on the guest's
 glibc too. Use the same trusted source revision for all files.
@@ -169,42 +169,17 @@ assertion helper, not a workspace binary. Build it with the same pinned
 Rust and release `serde_json` as ctl, from a clean target directory with
 one matching rlib. No guest compiler, JSON package or network install.
 
-From the repository root, with a task-only `VM_TEST_CACHE` and a pinned
-signed Fedora image (one VM for the entire sequence):
+CI runs this scenario on Fedora with the object from the same run's
+`ebpf` job. To reproduce it from the repository root, with a private
+VM cache and the release build above:
 
 ```sh
-set -eu
-: "${B:?release directory}" "${SHA:?object digest}" "${VM_TEST_CACHE:?private VM cache}"
-set -- "$B"/build/serde_json/*/out/libserde_json-*.rlib
-[ "$#" = 1 ] && [ -f "$1" ] || exit 1
-serde_json=$1
-set --
-for dir in "$B"/build/*/*/out; do
-    set -- "$@" -L "dependency=$dir"
-done
-art=$(mktemp -d "$B/../guest-XXXXXXXX")
-trap 'rm -rf "$art"' EXIT
-rustc --edition=2024 --crate-name live_alert_json -O -D warnings \
-    "$@" --extern "serde_json=$serde_json" \
-    tests/integration/live-alert-json.rs -o "$art/live-alert-json"
-cp "$B/syte-agent" "$B/syte-ctl" \
-    tests/integration/live-alert.sh tests/integration/exec-sensor-lib.sh \
-    tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest \
-    rules/behavior/execution/LNX-EXEC-0004.yaml \
-    rules/fim/sensitive.yaml rules/fim/system.yaml \
-    rules/ioc/eset-linux.ioc.txt rules/yara/eset-linux.yar \
-    rules/yara/reversinglabs-linux.yar rules/yara/syte-test.yar "$art/"
-(cd "$art" && sha256sum * >live.sha256 && cat live.sha256)
-manifest=$(sha256sum <"$art/live.sha256" | cut -d' ' -f1)
-pin=50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
-sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$pin" \
-    --boot-timeout 60 --timeout 120 fedora "$art"/* \
-    -- timeout --foreground -k 32 80 sh live-alert.sh --in-disposable-vm "$SHA" "$manifest"
+B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 ```
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v3 (including both FIM files) and an empty `rules.d`. At **each**
+pack v4 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
