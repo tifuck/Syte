@@ -186,7 +186,7 @@ for dir in etc/systemd/system run/systemd/system usr/local/lib/systemd/system us
 	fi
 	if [ "$dir" != usr/lib/systemd/system ]; then
 		for u in $update_units; do
-			absent "$root/$dir/${u##*/}" && absent "$root/$dir/${u##*/}.d" || die "foreign unit: /$dir/${u##*/}"
+			if ! absent "$root/$dir/${u##*/}" || ! absent "$root/$dir/${u##*/}.d"; then die "foreign unit: /$dir/${u##*/}"; fi
 		done
 	fi
 done
@@ -383,7 +383,8 @@ rollback() {
 }
 begin() {
 	pending="$1 $receipt ${2-}"
-	added= reload= starting= undo_member= undo_acl= provisional_acl= userns_loaded= userns_restore= store_saved=
+	added= reload= starting= undo_member= undo_acl= provisional_acl= userns_loaded= userns_restore=
+	store_saved=''
 	for f in $pending; do
 		locations "$f"
 		absent "$staged" && absent "$backup" || die "unfinished transaction: /$f"
@@ -718,7 +719,7 @@ restore_store() {
 # starting with "[" must be one of those headers, unindented, so no other
 # table can begin inside [updates]; a header inside a multi-line string is
 # refused too (stricter than TOML, never looser).
-default_config=3e71ef4bf8f7334b9164e4634a861fda07556bd41f530ff34e854049576daade
+default_config=981e04e93204a8d1ebfa41af5ca186bd34c5359678fab39ddb9c33f6e777cb32
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'

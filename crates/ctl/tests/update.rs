@@ -231,8 +231,8 @@ impl World {
             Some((from, to)) => text.replace(from, to),
             None => text,
         };
-        fs::write(self.mirror.join("syte-release.manifest"), text).unwrap();
-        fs::write(self.mirror.join("syte-release.manifest.minisig"), signature).unwrap();
+        fs::write(self.mirror.join("release-manifest.txt"), text).unwrap();
+        fs::write(self.mirror.join("release-manifest.txt.minisig"), signature).unwrap();
     }
 
     fn configure(&self, keys: &[&Signer], enabled: bool, auto_apply: bool) {
