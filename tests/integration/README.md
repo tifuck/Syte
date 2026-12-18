@@ -7,7 +7,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch, centos9 and ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7).
+Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `capability-probe.sh` (P1.4.3; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch, centos9 and ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7).
 
 ## portable-cli.sh
 
@@ -625,6 +625,47 @@ Both degraded starts logged the matching namespace inode and stored
 `agent:sensor-failed`. All three reported `built_in` 1, answered
 same-namespace `ctl status` as root and exited 0 on SIGTERM with the
 socket removed. No test of a peer outside the PID namespace.
+
+## capability-probe.sh
+
+P1.4.3: use the same release binaries and embedded object digest as
+`exec-sensor.sh` above (`B` and `SHA`). Run only in a disposable guest
+as root. Requires `systemd-detect-virt --vm` to recognize the VM, kernel
+BTF, permission to attach the sensor, GNU `timeout`, and `unshare
+--mount`.
+
+```sh
+sh scripts/vm-test.sh --check --timeout 120 fedora "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/capability-probe.sh tests/integration/exec-sensor-lib.sh \
+    -- sh capability-probe.sh --in-disposable-vm "$SHA"
+```
+
+The first start must log the capability probe and the expected object
+digest, attach the process sensor and show `health ok`, with
+`namespace.pid.initial`, `namespace.time.initial`, `kernel.btf` and
+`bpf.ring_buffer` available and required. The second start runs in a
+private mount namespace with a tmpfs over `/sys/kernel/btf`, so only BTF
+is missing. It must not start the sensor, log `kernel.btf` as the reason,
+store `agent:sensor-failed`, and show `kernel.btf unavailable required`,
+`health degraded` and `required capability kernel.btf unavailable`. Both
+report `bpf.lsm`, `cgroup.v2`, `fanotify` and `systemd` in either state,
+never required, need `sensor.process.built_in` 1 and stop cleanly on
+SIGTERM. A missing ring buffer is not reproduced.
+
+### capability-probe.sh results (2026-12-18)
+
+Release agent (`require-exec-sensor`) and ctl built from the P1.4.3
+branch with embedded object `649efc27…7a87`. One Fedora 45 KVM guest,
+kernel `7.2.11-300.fc45.x86_64`, `--check --boot-timeout 120 --timeout
+120`, pinned image `50bdc5e7…2ad0`: runner exit 0 in 18 s.
+
+- With BTF: all six host capabilities available, `health ok`,
+  `attached` 1, clean stop.
+- BTF hidden: `kernel.btf unavailable required` (`no
+  /sys/kernel/btf/vmlinux`), the sensor not started, `agent:sensor-failed`
+  stored, `health degraded` with `process.exec not covered
+  (sensor.process.attached 0)` and `required capability kernel.btf
+  unavailable`, clean stop.
 
 ## exec-sensor-idle.sh
 

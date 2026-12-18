@@ -32,8 +32,8 @@ time=available
 attached=0
 case $mode in
 initial) attached=1 ;;
-pid) pid=missing ;;
-time) time=missing ;;
+pid) pid=unavailable ;;
+time) time=unavailable ;;
 *) usage ;;
 esac
 echo "--- $mode"

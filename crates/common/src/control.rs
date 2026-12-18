@@ -1646,13 +1646,21 @@ pub struct Counter {
 }
 
 /// One capability probe result. Wire form:
-/// `{"name":"<name>","available":<bool>}`.
+/// `{"name":"<name>","available":<bool>,"required":true,"detail":<Text>}`.
+/// `required` is written only when true and `detail` only when known;
+/// a missing `required` decodes as false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capability {
     /// The capability.
     pub name: Ident,
-    /// Whether this host has it.
+    /// Whether this host has it. False also when the probe could not tell.
     pub available: bool,
+    /// Whether a sensor this agent was built to run needs it (P1.4.3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required: bool,
+    /// Why it is unavailable, or how that was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<MessageText>,
 }
 
 open_enum! {
@@ -2765,10 +2773,14 @@ mod tests {
                 Capability {
                     name: ident("btf"),
                     available: true,
+                    required: false,
+                    detail: None,
                 },
                 Capability {
                     name: ident("bpf_lsm"),
                     available: false,
+                    required: false,
+                    detail: None,
                 },
             ]),
             rule_health: None,
@@ -4045,6 +4057,58 @@ mod tests {
                 ResponseLine::decode(malformed.as_bytes()),
                 Err(LineError::InvalidBody)
             );
+        }
+    }
+
+    #[test]
+    fn capability_requirement_and_detail_are_optional() {
+        let mut body = status();
+        let capabilities = vec![
+            Capability {
+                name: ident("kernel.btf"),
+                available: false,
+                required: true,
+                detail: Some(MessageText::from("no /sys/kernel/btf/vmlinux")),
+            },
+            Capability {
+                name: ident("systemd"),
+                available: true,
+                required: false,
+                detail: None,
+            },
+        ];
+        body.capabilities = List::from_items(capabilities.clone());
+        let line = ResponseLine {
+            id: Some(id(1)),
+            response: Response::Status(body),
+        };
+        let encoded = line.encode().unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains(concat!(
+            r#""capabilities":[{"name":"kernel.btf","available":false,"required":true,"#,
+            r#""detail":"no /sys/kernel/btf/vmlinux"},{"name":"systemd","available":true}]"#
+        )));
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        // The original form: not required, no detail.
+        let old = serde_json::from_str::<Status>(STATUS_JSON).unwrap();
+        assert!(
+            old.capabilities
+                .items()
+                .iter()
+                .all(|c| !c.required && c.detail.is_none())
+        );
+        // A long detail is cut, not refused.
+        let long = "d".repeat(crate::limits::MESSAGE_MAX_BYTES * 2);
+        let cap: Capability = serde_json::from_str(&format!(
+            r#"{{"name":"c","available":false,"detail":"{long}"}}"#
+        ))
+        .unwrap();
+        let detail = cap.detail.unwrap();
+        assert_eq!(detail.len(), crate::limits::MESSAGE_MAX_BYTES);
+        assert!(detail.is_truncated());
+        for bad in [r#""required":1"#, r#""required":"true""#, r#""detail":1"#] {
+            let json = format!(r#"{{"name":"c","available":false,{bad}}}"#);
+            assert!(serde_json::from_str::<Capability>(&json).is_err(), "{bad}");
         }
     }
 

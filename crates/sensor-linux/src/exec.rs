@@ -17,7 +17,7 @@
 
 pub use sensor::{
     ExecCounters, ExecCountersSnapshot, ExecSensor, HookSnapshot, LifecycleSnapshot,
-    ProcessAttachment,
+    ProcessAttachment, ring_buffer_supported,
 };
 
 pub mod enrich;
