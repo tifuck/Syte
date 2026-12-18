@@ -11,9 +11,42 @@
     host_id: '01234567-89ab-cdef-0123-456789abcdef', boot_id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
     sensors: [{ name: 'process', seen: '25', filtered: '2', sent: '22', dropped: '1' }],
     pipeline: [{ name: 'queue.engine.dropped', value: '0' }, { name: 'config.reloads', value: generation }],
-    capabilities: [{ name: 'btf', available: true }, { name: 'bpf_lsm', available: false }]
+    capabilities: [{ name: 'kernel.btf', available: true }, { name: 'bpf.lsm', available: false }],
+    // The native bridge adds these reasons after decoding the CLI status.
+    health_problems: []
   };
-  if (scenario === 'truncated') status.sensors = { items: status.sensors, truncated: true };
+  if (scenario === 'legacy') {
+    status.health_problems = [
+      'alert store unavailable (alerts.store_available not reported)',
+      'process.exec not covered (sensor.process.attached not reported)'
+    ];
+  } else {
+    const degraded = scenario === 'degraded';
+    status.pipeline.push({ name: 'alerts.store_available', value: '1' },
+      { name: 'sensor.process.attached', value: degraded ? '0' : '1' },
+      { name: 'sensor.process.fork.attached', value: degraded ? '0' : '1' },
+      { name: 'sensor.process.exit.attached', value: degraded ? '0' : '1' });
+    status.capabilities[0].required = true;
+    status.capabilities[1].detail = 'bpf is not in the list';
+    if (degraded) {
+      status.capabilities[0].available = false;
+      status.capabilities[0].detail = 'no /sys/kernel/btf/vmlinux';
+      status.health_problems = [
+        'process.exec not covered (sensor.process.attached 0)',
+        'required capability kernel.btf unavailable'
+      ];
+    }
+  }
+  if (scenario === 'no-health') delete status.health_problems;
+  if (scenario === 'truncated') {
+    status.sensors = { items: status.sensors, truncated: true };
+    status.capabilities = { items: status.capabilities, truncated: true };
+    while (status.pipeline.length < 256) status.pipeline.push({ name: `test.${status.pipeline.length}`, value: '0' });
+  }
+  if (scenario === 'long') {
+    status.capabilities[1].detail = { str: '<tag> 東京\n\u202e' + 'longsegment'.repeat(30), truncated: true };
+    status.capabilities.push({ name: 'fanotify', available: false, detail: { hex: 'fffe', truncated: true } });
+  }
   if (scenario === 'empty') status.sensors = [];
 
   function row(id, title, age, state) {

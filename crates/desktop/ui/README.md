@@ -40,7 +40,11 @@ remove timers/listeners on abort. Uncaught render errors become a retry view.
 Handle failures of individual optional reads locally so working regions remain
 usable. No background polling, command execution or mutations in screens.
 
-- `ctx.status`: validated status body. `ctx.now`: snapshot epoch ms.
+- `ctx.status`: validated status body. `Desktop.health(ctx.status)` shows
+  the verdict and reasons from the bridge; absent `health_problems` means
+  unavailable, not healthy. `Desktop.capabilityRows(list)` shows the reported
+  requirements and probe details. Only `required: true` gets a marker.
+  `ctx.now`: snapshot epoch ms.
   `ctx.hours`: 1, 24, 168 or 0 (all loaded); `ctx.from`: epoch ms or null.
   Range applies to alert last-seen **only**, not cumulative counters or uptime.
 - `ctx.allAlerts`: latest 200 loaded alerts in reverse change order;

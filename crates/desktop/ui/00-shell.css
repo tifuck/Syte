@@ -185,6 +185,13 @@ dialog::backdrop { background: rgb(6 8 11 / 72%); }
 .shell-facts { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .shell-facts dt { color: var(--muted); }
 .shell-facts dd { font-size: 13px; user-select: all; }
+.shell-warning { color: var(--mid); }
+.shell-health { margin-top: 6px; font-size: 13px; }
+.shell-health ul { margin: 4px 0 0; padding-left: 18px; color: var(--muted); }
+.shell-probes { font-size: 13px; }
+.shell-probe { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding-block: 10px; }
+.shell-probe + .shell-probe { border-top: 1px solid var(--line2); }
+.shell-probe small { flex-basis: 100%; unicode-bidi: isolate; }
 .shell-details { border-top: 1px solid var(--line); }
 .shell-details summary { font-weight: 550; padding: 12px 0; }
 .shell-results { display: grid; gap: 4px; }

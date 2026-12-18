@@ -532,57 +532,10 @@ pub fn rules(list: &RuleList) -> String {
     out
 }
 
-/// Why coverage is not complete, from `status`; empty when it is. A
-/// counter that is not reported (also in a cut list) is not coverage.
-pub fn problems(status: &Status) -> Vec<String> {
-    let value = |name: &str| {
-        status
-            .pipeline
-            .items()
-            .iter()
-            .find(|c| c.name.as_str() == name)
-            .map(|c| c.value)
-    };
-    let not_one = |name: &str| match value(name) {
-        Some(1) => None,
-        Some(v) => Some(format!("{name} {v}")),
-        None => Some(format!("{name} not reported")),
-    };
-    let mut out = Vec::new();
-    for (name, what) in [
-        ("consumer.failed", "the event consumer failed"),
-        ("alerts.failed", "the alert service failed"),
-    ] {
-        if value(name) == Some(1) {
-            out.push(format!("{what} ({name} 1)"));
-        }
-    }
-    if let Some(why) = not_one("alerts.store_available") {
-        out.push(format!("alert store unavailable ({why})"));
-    }
-    if value("sensor.process.built_in") == Some(0) {
-        out.push("no process sensor in this build: process events are not covered".to_owned());
-    } else if let Some(why) = not_one("sensor.process.attached") {
-        out.push(format!("process.exec not covered ({why})"));
-    } else {
-        for hook in ["fork", "exit"] {
-            if let Some(why) = not_one(&format!("sensor.process.{hook}.attached")) {
-                out.push(format!("process.{hook} not covered ({why})"));
-            }
-        }
-    }
-    for c in status.capabilities.items() {
-        if c.required && !c.available {
-            out.push(format!("required capability {} unavailable", c.name));
-        }
-    }
-    out
-}
-
 /// The human-readable `status`.
 pub fn status(status: &Status) -> String {
     let mut out = String::new();
-    let problems = problems(status);
+    let problems = status.health_problems();
     let rows = [
         ("agent version", text(&status.agent_version)),
         ("schema version", status.schema_version.to_string()),

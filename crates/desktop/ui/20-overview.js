@@ -27,7 +27,8 @@
   function intro(ctx, title) {
     const head = el('header', 'ov-intro');
     const read = el('div', 'ov-read');
-    read.append(title, el('small', '', `Local host · ${clock.format(ctx.now)} · Up ${uptime(ctx.status.uptime_ns)}`));
+    read.append(title, el('small', '', `Local host · ${clock.format(ctx.now)} · Up ${uptime(ctx.status.uptime_ns)}`),
+      Desktop.health(ctx.status));
     const browse = button('', () => go('processes'), 'ov-browse');
     browse.append(el('span', '', 'Process list'), icon('processes', 18));
     browse.title = 'Process list';
@@ -111,14 +112,10 @@
       if (!ctx.alerts.length) box.append(button('Explore processes', () => go('processes'), 'ov-retry'));
     }
     if (ctx.alertError || !ctx.alerts.length) {
-      const caps = items(ctx.status.capabilities);
-      if (caps.length) {
-        const facts = el('dl', 'shell-facts ov-scroll');
-        facts.tabIndex = 0;
-        for (const cap of caps) facts.append(el('dt', 'mono', text(cap.name)), el('dd', '', cap.available ? 'Available' : 'Unavailable'));
-        box.append(el('h3', 'ov-sub', 'Startup capabilities'), facts);
-      }
-      if (ctx.status.capabilities?.truncated) box.append(el('small', 'ov-note ov-warn', 'Capability list truncated.'));
+      const probes = Desktop.capabilityRows(ctx.status.capabilities);
+      probes.classList.add('ov-scroll');
+      probes.tabIndex = 0;
+      box.append(el('h3', 'ov-sub', 'Startup capabilities'), probes);
       return box;
     }
     for (const a of open.slice(0, 3)) box.append(finding(a, ctx.now));

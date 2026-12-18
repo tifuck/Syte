@@ -146,7 +146,7 @@ impl Operation {
             }
             // Keep additive fields for newer screens, but validate the original
             // line, not a re-encoding that loses duplicate fields or precision.
-            let row: Value = serde_json::from_str(line).map_err(|_| PROTOCOL)?;
+            let mut row: Value = serde_json::from_str(line).map_err(|_| PROTOCOL)?;
             if !row.is_object() {
                 return Err(PROTOCOL);
             }
@@ -162,6 +162,8 @@ impl Operation {
                     {
                         return Err(PROTOCOL);
                     }
+                    // Derive this locally even if the CLI supplied a field of the same name.
+                    row["health_problems"] = Value::from(status.health_problems());
                 }
                 Self::Processes {} if rows.is_empty() && processes(&row) => {}
                 Self::Rules { offset } if rows.is_empty() => {
