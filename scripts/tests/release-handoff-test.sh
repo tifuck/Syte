@@ -34,25 +34,31 @@ case "$1 $2" in
 		[ "$6" = --exit-status ]
 		[ "$scenario" != "fail-$3" ]
 		if [ "$scenario:$3" = advanced:2 ]; then
+			[ -d "$fixture/merger" ] || git clone -q "$fixture/origin" "$fixture/merger"
 			git -C "$fixture/merger" commit -qm 'another change' --allow-empty
 			git -C "$fixture/merger" push -q origin main
 		fi ;;
-	'pr checks') [ "$scenario" != checks-failed ] ;;
-	'pr merge')
-		[ "$4 $5" = '--merge --match-head-commit' ]
-		[ "$7 $8" = '--author-email 1+test@users.noreply.github.com' ]
-		branch=$(cat "$fixture/branch")
-		git clone -q "$fixture/origin" "$fixture/merger"
-		cd "$fixture/merger"
-		[ "$(git rev-parse "origin/$branch")" = "$6" ]
-		[ "$scenario" != conflict ] || exit 1
-		[ "$scenario" != queued ] || exit 0
-		if [ "$scenario" = wrong-author ]; then export GIT_AUTHOR_EMAIL=private@example.com; fi
-		GIT_COMMITTER_EMAIL=noreply@github.com git merge -q --no-ff --no-edit "$6"
-		git push -q origin main
-		if [ "$scenario" = auto-delete ]; then git push -q origin --delete "$branch"; fi ;;
+	'pr checks')
+		[ "$scenario" != checks-failed ]
+		case $scenario in
+			moved)
+				git clone -q "$fixture/origin" "$fixture/merger"
+				git -C "$fixture/merger" commit -qm 'another change' --allow-empty
+				git -C "$fixture/merger" push -q origin main ;;
+			rejected)
+				printf '%s\n' '#!/bin/sh' 'while read -r old new ref; do [ "$ref" != refs/heads/main ] || exit 1; done' \
+					> "$fixture/origin/hooks/pre-receive"
+				chmod +x "$fixture/origin/hooks/pre-receive" ;;
+		esac ;;
 	'pr view')
-		if [ "$scenario" != queued ]; then git --git-dir="$fixture/origin" rev-parse main; fi ;;
+		[ "$4 $5 $6 $7" = '--json state --jq .state' ]
+		branch=$(cat "$fixture/branch")
+		main=$(git --git-dir="$fixture/origin" rev-parse main)
+		head=$(git --git-dir="$fixture/origin" rev-parse "refs/heads/$branch")
+		git --git-dir="$fixture/origin" merge-base --is-ancestor "$head" "$main"
+		[ "$(git --git-dir="$fixture/origin" log -1 --format=%ae "$main")" = 1+test@users.noreply.github.com ]
+		if [ "$scenario" = auto-delete ]; then git --git-dir="$fixture/origin" update-ref -d "refs/heads/$branch"; fi
+		echo MERGED ;;
 	'release view')
 		[ "$3" = v1.2.4 ]
 		if [ "$scenario" != published ]; then echo https://example.com/draft; fi ;;
@@ -137,15 +143,18 @@ run 1.2.4 || { cat "$fixture/result"; exit 1; }
 grep -q '^release view v1.2.4' "$fixture/calls"
 echo 'PASS bump only, then draft the same version without a second PR'
 
-for stage in fail-1 checks-failed conflict queued wrong-author fail-2 advanced fail-3 published; do
+for stage in fail-1 checks-failed moved rejected fail-2 advanced fail-3 published; do
 	setup "$stage"
 	refuse 1.2.4
 	case $stage in
-		fail-1|checks-failed|conflict|queued)
+		fail-1|checks-failed|moved|rejected)
 			no_tag
 			[ -n "$(git ls-remote --heads origin 'refs/heads/chore/release-*')" ]
-			[ "$(git rev-parse HEAD)" = "$(git rev-parse v1.2.3)" ] ;;
-		wrong-author) no_tag; grep -q 'unexpected merge email' "$fixture/result" ;;
+			[ "$(git rev-parse HEAD)" = "$(git rev-parse v1.2.3)" ]
+			case $stage in
+				moved) grep -q 'main changed; check' "$fixture/result" ;;
+				rejected) grep -q 'push to main rejected' "$fixture/result"; [ -z "$(git status --porcelain)" ] ;;
+			esac ;;
 		fail-2) clean; no_tag ;;
 		advanced) no_tag; grep -q 'main changed' "$fixture/result" ;;
 		fail-3|published) clean; git --git-dir="$fixture/origin" show-ref --verify --quiet refs/tags/v1.2.4 ;;
