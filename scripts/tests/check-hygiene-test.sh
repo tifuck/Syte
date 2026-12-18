@@ -439,8 +439,13 @@ g -c user.email=zqx@example.com commit -q -m "private author"
 bad=$(g rev-parse --short HEAD)
 check "--range flags a private author email" 1 "commit $bad: author-email" \
 	--range main...feat/T1-x
-check "--range flags only commits in the range" 0 "" \
-	--range feat/T1-x~2..feat/T1-x~1
+echo "c" >"$repo/c.txt"
+g add c.txt
+g commit -q -m "after the private author"
+check "--range A..B skips commits before A" 0 "" \
+	--range feat/T1-x~1..feat/T1-x
+check "--range A...B skips commits before the merge base" 0 "" \
+	--range feat/T1-x~1...feat/T1-x
 g checkout -q main
 g -c user.email=zqx@example.com merge -q --no-ff --no-edit feat/T1-x
 check "--range flags a private merge committer" 1 \

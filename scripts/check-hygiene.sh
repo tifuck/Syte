@@ -249,8 +249,10 @@ if [ "$mode" = default ]; then
 	done
 elif [ "$mode" = range ]; then
 	revs=$head
-	if git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
+	if [ "$sep" = ... ]; then
 		revs=$base..$head
+	elif git rev-parse --verify --quiet "$a^{commit}" >/dev/null 2>&1; then
+		revs=$a..$head
 	fi
 	for field in author committer; do
 		fmt=%ae
