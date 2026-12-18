@@ -96,7 +96,7 @@ no response actions, even in `protect` mode.
 - A sensor that returns an error or panics (caught at its thread) is
   recorded with the kinds it no longer covers; the others keep running.
   There is no in-process restart: systemd restarts the whole agent, which
-  repeats the initial namespace checks. A wider capability probe is P1.4.3.
+  repeats the initial namespace checks and the capability probe (P1.4.3).
 - A planned worker pool handles hashing, YARA-X scans, archive
   unpacking, optional `clamd` requests.
 - Background and scheduled scans run at idle CPU and I/O priority

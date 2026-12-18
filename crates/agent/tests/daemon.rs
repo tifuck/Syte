@@ -1,7 +1,7 @@
 //! Runs the built binary: start, readiness, SIGHUP, SIGTERM, exit codes,
 //! the service notifications with `NOTIFY_SOCKET` pointing at a socket
-//! the test listens on, as systemd's would, and the startup namespace
-//! probe as `status` reports it. Unprivileged; every file lives in a
+//! the test listens on, as systemd's would, and the startup namespace and
+//! capability probes as `status` reports them. Unprivileged; every file lives in a
 //! fresh temp directory; no namespace is created or changed.
 #![cfg(test)]
 
@@ -18,7 +18,11 @@ use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, run, text};
 use syte_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE, READY};
 use syte_agent::pipeline::SHUTDOWN_DEADLINE;
-use syte_agent::probe::{self, PID_NS_CAPABILITY, PROC_VAR, TIME_NS_CAPABILITY};
+use syte_agent::probe::features::{
+    BPF_LSM_CAPABILITY, BTF_CAPABILITY, CGROUP_V2_CAPABILITY, FANOTIFY_CAPABILITY,
+    RING_BUFFER_CAPABILITY, SYSTEMD_CAPABILITY,
+};
+use syte_agent::probe::{self, PID_NS_CAPABILITY, PROC_VAR, RUN_VAR, SYS_VAR, TIME_NS_CAPABILITY};
 use syte_common::{Decoded, Response, ResponseLine, Status};
 
 #[test]
@@ -317,13 +321,15 @@ fn status_reports_the_startup_namespace_probe() {
         .iter()
         .map(|c| (c.name.as_str().to_owned(), c.available))
         .collect();
-    assert_eq!(listed, want, "{expected:?}");
-    assert_eq!(listed.len(), 2);
-    assert!(
-        agent.seen.iter().any(|l| l.contains("namespaces: pid ")),
-        "{:#?}",
-        agent.seen
-    );
+    assert_eq!(listed[..2], want, "{expected:?}");
+    assert_eq!(listed.len(), 8);
+    for line in ["namespaces: pid ", "capabilities: kernel.btf "] {
+        assert!(
+            agent.seen.iter().any(|l| l.contains(line)),
+            "{line}: {:#?}",
+            agent.seen
+        );
+    }
     agent.signal(Signal::TERM);
     let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
     assert_eq!(code, Some(0), "{lines:#?}");
@@ -352,7 +358,7 @@ fn an_unusable_proc_degrades_the_start_and_keeps_the_mock_sensor() {
     assert!(agent.seen.last().unwrap().contains("1 sensors"));
     let status = status(&tmp.socket());
     assert_eq!(
-        capabilities(&status),
+        capabilities(&status)[..2],
         [
             (PID_NS_CAPABILITY.to_owned(), false),
             (TIME_NS_CAPABILITY.to_owned(), false),
@@ -366,6 +372,78 @@ fn an_unusable_proc_degrades_the_start_and_keeps_the_mock_sensor() {
             .any(|s| s.name.as_str() == "mock"),
         "{:?}",
         status.sensors.items()
+    );
+    agent.signal(Signal::TERM);
+    let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);
+    assert_eq!(code, Some(0), "{lines:#?}");
+}
+
+#[test]
+fn status_reports_the_capability_probe_of_the_given_host() {
+    let tmp = TempDir::new("capabilities");
+    let config = tmp.config("", 0o600);
+    // A v1 cgroup host without BTF or systemd, with the BPF LSM active.
+    let sys = tmp.0.join("fake-sys");
+    fs::create_dir_all(sys.join("kernel/security")).unwrap();
+    fs::write(sys.join("kernel/security/lsm"), "capability,yama,bpf\n").unwrap();
+    fs::create_dir_all(sys.join("fs/cgroup/memory")).unwrap();
+    // Not `run`: the control socket's directory.
+    let run = tmp.0.join("fake-run");
+    fs::create_dir(&run).unwrap();
+    let mut agent = Agent::start_with(
+        &config,
+        &[
+            (SYS_VAR, sys.to_str().unwrap()),
+            (RUN_VAR, run.to_str().unwrap()),
+        ],
+    );
+    agent.wait_for(READY);
+    let status = status(&tmp.socket());
+    let features: Vec<_> = status.capabilities.items()[2..]
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str().to_owned(),
+                c.available,
+                c.required,
+                c.detail.as_ref().map(ToString::to_string),
+            )
+        })
+        .collect();
+    let unavailable = |name: &str, detail: String| (name.to_owned(), false, false, Some(detail));
+    let needs_root = "not determined: needs root".to_owned();
+    assert_eq!(
+        features,
+        [
+            unavailable(
+                BTF_CAPABILITY,
+                format!("no {}", sys.join("kernel/btf/vmlinux").display())
+            ),
+            unavailable(RING_BUFFER_CAPABILITY, needs_root.clone()),
+            (BPF_LSM_CAPABILITY.to_owned(), true, false, None),
+            unavailable(
+                CGROUP_V2_CAPABILITY,
+                format!(
+                    "{} is not the cgroup v2 unified hierarchy",
+                    sys.join("fs/cgroup").display()
+                )
+            ),
+            unavailable(FANOTIFY_CAPABILITY, needs_root),
+            unavailable(
+                SYSTEMD_CAPABILITY,
+                format!("no {}", run.join("systemd/system").display())
+            ),
+        ]
+    );
+    // This build has no process sensor, so nothing is required.
+    assert!(status.capabilities.items().iter().all(|c| !c.required));
+    assert!(
+        agent
+            .seen
+            .iter()
+            .any(|l| l.contains("capabilities: ") && l.contains("bpf.lsm available")),
+        "{:#?}",
+        agent.seen
     );
     agent.signal(Signal::TERM);
     let (code, lines, _) = agent.wait_exit(SHUTDOWN_DEADLINE + WAIT);

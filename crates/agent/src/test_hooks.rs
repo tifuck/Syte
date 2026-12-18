@@ -36,6 +36,9 @@
 //! - `SYTE_TEST_PROC` (`probe::PROC_VAR`): the directory the
 //!   startup namespace probe reads instead of `/proc` (`probe::proc_root`;
 //!   gated there on the same build conditions, not by this module's stub).
+//!   `SYTE_TEST_SYS` and `SYTE_TEST_RUN` (`probe::SYS_VAR`,
+//!   `probe::RUN_VAR`) do the same for the capability probe's `/sys` and
+//!   `/run`.
 //!
 //! The agent logs at warn level which hooks are active.
 

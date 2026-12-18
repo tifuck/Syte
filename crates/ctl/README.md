@@ -334,8 +334,15 @@ strings.
 
 ## Output
 
-- `status`: aligned `name  value` lines (identity, uptime, sensors,
-  counters, capabilities). `--json` prints the response body as one JSON
+- `status`: aligned `name  value` lines (identity, uptime, health,
+  sensors, counters, capabilities). `health` is `ok` only when the alert
+  store is available, neither the consumer nor the alert service failed,
+  exec, fork and exit are attached and every required capability is
+  available; otherwise `degraded`, followed by one line per problem. A
+  counter that is not reported counts as a problem. Each capability shows
+  `available` or `unavailable` (also when not determined), `required`
+  when a built-in sensor needs it, and the agent's reason. The exit code
+  does not depend on health. `--json` prints the response body as one JSON
   document: the protocol's `Status` form, stable for scripts. If the agent
   supplies `rule_health`, `status` shows a separate `rule health` section.
   The four cumulative counts are decimal strings. `rule_health.content`
