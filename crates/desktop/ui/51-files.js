@@ -14,8 +14,17 @@
     return Number.isNaN(date.getTime()) ? `${seconds} s since epoch` : date.toISOString().replace('T', ' ').replace('.000Z', ' UTC');
   }
 
+  function sizeLabel(bytes) {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+    let size = Number(bytes);
+    let unit = 0;
+    while (size >= 1024) { size /= 1024; unit++; }
+    return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+  }
+
   observationScreen({
     route: 'files', title: 'Executable files', detail: 'Executable details',
+    columns: ['Executable', 'Mode', 'Size'],
     source: 'Local agent sample · One executable per observed process with metadata',
     scope: 'The same file can appear under several processes. This is not a disk inventory or a history of file changes.',
     note: 'Mode bits describe owner, group and others, not effective access. File owner and group IDs are not reported.',
@@ -38,7 +47,7 @@
       const mode = (file.mode & 0o7777).toString(8).padStart(4, '0');
       const access = permissions(file.mode);
       return {
-        process, file, name, key: process.key, tag: mode, title: name, subtitle: path,
+        process, file, name, key: process.key, tag: mode, title: name, subtitle: path, size: sizeLabel(file.size_bytes),
         fields: [
           ['Path', path], ['File ID', text(file.id)], ['Size (bytes)', file.size_bytes],
           ['Modified', modified(file.mtime_secs)], ['Mode', `${mode} · ${access}`]

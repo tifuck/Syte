@@ -5,6 +5,13 @@ The default GDK backend selects Wayland or X11. The WebKit view gets initial
 keyboard focus; the document owns semantic controls, labels and tab order.
 The window neither starts nor stops the agent. See [ADR-0021](../../docs/decisions/0021-linux-desktop-runtime.md).
 
+The Groups sidebar opens the Atlas overview. In record lists, use Previous,
+Next, Page Up/Down or type a page number and press Enter. Rows fit the
+remaining window height; resize keeps the current row in view. Open a row
+for details. Escape or Back returns to the list. Paging is local: **Load
+newer alerts**, **Load more** rules and **Older** history fetch separate
+batches. Rule page preferences cap the number of visible rows.
+
 ## Build and install boundary
 
 `cargo build --locked -p syte-desktop` links the GTK 3, GLib, GObject,

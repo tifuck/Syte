@@ -25,7 +25,8 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
   only the second read returns this local rule. Check title, source and technique
   searches, combined filters, no matches and Clear filters. From search use Down,
   Up, Home, End, Enter to inspect and Escape to return. Check Ctrl K separately.
-- Settings: change sort and page size, open View rules, check order and count.
+- Settings: check Auto, then change sort and the row limit. Open View rules.
+  Check order, limit and fit; fewer records fit in short windows.
   Preferences survive refresh and navigation, not reopening the document.
 - `rules-empty`, `rules-long`, `rules-off`: pack refused and skipped entries;
   literal markup, Unicode and truncated text/probes; global off and off rules.
@@ -79,7 +80,7 @@ Compare `rules-invalid` alone: its invalid offset must not invalidate Settings.
 
 ## Late page focus checks (planned)
 
-Use `rules-focus`, Settings → Title, 8 per page → View rules. The first 64
+At 1280×800, use `rules-focus`, Settings → Title, 8 per page → View rules. The first 64
 rules share a title. Load more waits for **F8**; `TEST-65` then sorts first.
 Release within 15 seconds to avoid the reader timeout. Reopen Rules for each
 row. Start Load more by keyboard. While **Loading…**,

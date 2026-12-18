@@ -15,6 +15,7 @@ window.Controls = (() => {
     bell: 'M4 18h16l-2-3V9a6 6 0 0 0-12 0v6Z M10 21h4',
     refresh: 'M20 5v6h-6 M20 11a8 8 0 1 0-2 7',
     host: 'M3 4h18v13H3Z M8 21h8m-4 0v-4',
+    shield: 'M12 2l8 3v6q0 7-8 11Q4 18 4 11V5zM12 8v5m0 3v.1',
     down: 'm7 10 5 5 5-5',
     right: 'm10 7 5 5-5 5',
     menu: 'M4 6h16M4 12h16M4 18h16',

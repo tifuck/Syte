@@ -130,3 +130,62 @@
   label.textContent = 'Fixture';
   document.getElementById('screen-title').after(label);
 })();
+
+// Run on a populated, unfiltered list before selecting a detail.
+window.checkPagination = async () => {
+  'use strict';
+  const assert = (ok, why) => { if (!ok) throw new Error(why); };
+  const footer = document.querySelector('.page-footer');
+  const list = document.querySelector('.page-list');
+  assert(footer && list, 'Open a paginated list first');
+  const [prev, next] = footer.querySelectorAll('button');
+  const jump = footer.querySelector('input');
+  const visible = () => [...list.children].filter(row => !row.hidden);
+  const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  function check(page) {
+    const rows = visible();
+    const bounds = footer.getBoundingClientRect();
+    const area = list.getBoundingClientRect();
+    const available = Math.floor(list.clientHeight / parseFloat(getComputedStyle(list).getPropertyValue('--page-row')));
+    const range = footer.querySelector('.page-range').textContent.match(/^(\d+)–(\d+) of (\d+)/);
+    assert(range && rows.length && available >= 1, 'No complete row');
+    const [, first, last, count] = range.map(Number);
+    assert(last - first + 1 === rows.length && rows.length <= available, 'Range disagrees with visible rows');
+    assert(prev.disabled === (first === 1) && next.disabled === (last === count), 'Incorrect page boundaries');
+    assert(Number(jump.value) === page, 'Page indicator disagrees');
+    assert(bounds.height > 0 && bounds.bottom <= innerHeight + 1 && bounds.top >= area.bottom - 1, 'Unreachable pager');
+    assert(rows[0].getBoundingClientRect().top >= area.top - 1 &&
+      rows.at(-1).getBoundingClientRect().bottom <= area.bottom + 1, 'Clipped row');
+    assert(!list.scrollTop && list.scrollHeight <= list.clientHeight + 1, 'List requires vertical scrolling');
+    const main = document.getElementById('main');
+    assert(!main.scrollTop && main.scrollHeight <= main.clientHeight + 1 && main.scrollWidth <= main.clientWidth + 1,
+      'Page requires scrolling');
+    return { first, last, count };
+  }
+  function go(value) {
+    jump.value = String(value);
+    jump.dispatchEvent(new Event('change'));
+  }
+  await settle();
+  go(1);
+  const first = check(1);
+  if (next.disabled) return;
+  const pages = Math.ceil(first.count / first.last);
+  next.click();
+  await settle();
+  assert(check(2).first === first.last + 1, 'Skipped or repeated rows');
+  go(pages);
+  assert(check(pages).last === first.count, 'Last row unreachable');
+  go(pages + 1);
+  check(pages);
+  go(1);
+  const row = visible().find(node => node.tabIndex === 0);
+  assert(row, 'Missing keyboard entry point');
+  row.focus();
+  row.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true }));
+  check(2);
+  assert(visible().includes(document.activeElement), 'Page Down lost row focus');
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true, cancelable: true }));
+  check(1);
+  assert(visible().includes(document.activeElement), 'Page Up lost row focus');
+};

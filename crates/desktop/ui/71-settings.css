@@ -1,8 +1,10 @@
 .settings-view {
   display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--gap);
   padding: 20px var(--gutter);
+  max-width: 1320px;
+  margin: auto;
 }
 .settings-view header { grid-column: 1 / -1; }
 .settings-view header h2 { margin-bottom: 4px; }
@@ -18,7 +20,8 @@
   border-bottom: 1px solid var(--line2);
 }
 .settings-view h3 .icon, .settings-view dt { color: var(--muted); }
-.settings-view p, .settings-view .mono, .settings-view dt { font-size: 12px; line-height: 1.55; }
+.settings-view details p { margin: 6px 0; }
+.settings-view p, .settings-view .mono, .settings-view dt { font-size: 13px; line-height: 1.55; }
 .settings-view dl { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: 12px; }
 .settings-view .settings-mode, .settings-view label, .settings-view .settings-probe {
   display: flex;
@@ -34,13 +37,12 @@
 .settings-view .settings-audit { color: var(--mid); }
 .settings-view .settings-mode .settings-audit { background: rgb(242 179 61 / 12%); }
 .settings-view label, .settings-view .settings-probe { justify-content: space-between; }
-.settings-view select { width: 132px; }
+.settings-view select { width: 150px; }
 .settings-view button .icon { margin-left: 6px; }
-.settings-view .settings-probe { font-size: 12px; border-top: 1px solid var(--line2); padding-top: 10px; }
+.settings-view .settings-probe { font-size: 13px; border-top: 1px solid var(--line2); padding-top: 10px; }
 @media (max-width: 960px) {
-  .settings-view { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .settings-view select { width: 114px; }
+  .settings-view select { width: 136px; }
 }
-@media (max-width: 850px) {
+@media (max-width: 939px) {
   .settings-view { grid-template-columns: minmax(0, 1fr); }
 }
