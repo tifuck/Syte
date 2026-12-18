@@ -667,6 +667,48 @@ kernel `7.2.11-300.fc45.x86_64`, `--check --boot-timeout 120 --timeout
   (sensor.process.attached 0)` and `required capability kernel.btf
   unavailable`, clean stop.
 
+## core-performance.sh
+
+P1.5.1, P1.5.8: [method, results and limits](../../docs/research/2026-12-18-core-performance.md).
+Manual measurement, not a CI timing gate. Start on the host in a clean
+worktree. Follow [the VM guide](../README.md#automated-runner) and the
+[eBPF build prerequisites](../../crates/sensor-linux-ebpf/README.md).
+Use a dedicated absolute `CARGO_TARGET_DIR` on disk as in `AGENTS.md`.
+Allow several minutes per entry. Run one at a time on an otherwise quiet
+host, with network access for verified images and guest packages.
+
+```sh
+set -eu
+: "${CARGO_TARGET_DIR:?}" "${LIBBPF_INCLUDE:?}"
+sh scripts/ebpf-build.sh exec-sensor
+obj="$CARGO_TARGET_DIR/bpfel-unknown-none/release/exec-sensor"
+sha=$(sha256sum <"$obj" | cut -d' ' -f1)
+SYTE_EXEC_SENSOR_OBJECT="$obj" SYTE_EXEC_SENSOR_SHA256="$sha" \
+    cargo build --release --locked -p syte-agent --features require-exec-sensor
+cargo build --release --locked -p syte-ctl --bin syte-ctl
+(
+    VM_TEST_CACHE=$(mktemp -d)
+    export VM_TEST_CACHE
+    trap 'rm -rf "$VM_TEST_CACHE"' EXIT
+    sh tests/integration/core-performance.sh rocky9
+    sh tests/integration/core-performance.sh fedora
+)
+```
+
+The wrapper pins both images by digest and forces KVM. If an image changes,
+verify it independently before updating the pin. Only **inside the disposable
+guest**, it installs the distribution's Rust compiler and Make, then runs
+`core-performance.py` with the guest's Python 3.9+ standard library. The
+harness checks root, VM, BTF, object digest, pack, store and three hook
+attachments. It expects pack v4. Do not run the Python file directly.
+
+Keep the runner summary, versions, hashes, `window` markers and JSON lines
+outside the repository. Use only complete runs (`result=exit:0`); check the
+reported `loss`, refresh errors, stale and repeated samples, and gaps even
+on success. `off` is the no-daemon build baseline; `alone` and `refresh`
+differ by the extra five-second status and observations requests. The final
+`padded` probe uses a temporary enlarged pack, not the shipping rules alone.
+
 ## exec-sensor-idle.sh
 
 P1.3.1: idle CPU and memory of the same release agent with the process
