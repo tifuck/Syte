@@ -21,7 +21,10 @@ captures are design references only, not shipped content or live evidence.
   Geist fonts from Google Fonts. All data in it is fictional; addresses use
   documentation ranges.
 - `screenshots/`: PNG captures of the mockup at 1280x800: `overview.png`,
-  `alert-detail.png`, `processes.png`.
+  `alert-detail.png`, `processes.png`. Also real captures of the installed
+  desktop app on Ubuntu 24.04 GNOME (X11, maximized, live audit-mode agent
+  data, used by the top-level README): `syte-overview.png`,
+  `syte-alerts.png`, `syte-processes.png`, `syte-rules.png`.
 
 ## Updating reference screenshots only
 
