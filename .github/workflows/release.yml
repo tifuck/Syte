@@ -126,8 +126,8 @@ jobs:
           set -eu
           dist=$RUNNER_TEMP/dist
           mkdir -m 0700 "$dist"
-          cli=antimalware-$VERSION-linux-x86_64-cli.tar.gz
-          desktop=antimalware-$VERSION-linux-x86_64-desktop.tar.gz
+          cli=syte-$VERSION-linux-x86_64-cli.tar.gz
+          desktop=syte-$VERSION-linux-x86_64-desktop.tar.gz
           cp "$CLI_TARGET/$cli" "$DESKTOP_TARGET/$desktop" "$dist/"
           cp "$BUILD/ebpf/ebpf-shim/exec-sensor.sha256" packaging/get-syte.sh "$dist/"
           cd "$dist"
@@ -157,7 +157,7 @@ jobs:
         run: |
           set -eu
           cd "$DIST"
-          set -- antimalware-*.tar.gz release-manifest.txt SHA256SUMS get-syte.sh exec-sensor.sha256
+          set -- syte-*.tar.gz release-manifest.txt SHA256SUMS get-syte.sh exec-sensor.sha256
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             [ "$draft" = true ] ||
               { echo "$TAG is already published; refusing to replace its assets" >&2; exit 1; }

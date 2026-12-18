@@ -6,18 +6,18 @@
 #   sh scripts/vm-test.sh <entry> <agent> <ctl> <unit> <agent.toml> \
 #       tests/integration/systemd-unit.sh -- sh systemd-unit.sh
 #
-# Runs in the artifacts directory, which holds antimalware-agent,
-# antimalware-ctl, antimalware-agent.service, agent.toml and this script.
+# Runs in the artifacts directory, which holds syte-agent,
+# syte-ctl, syte-agent.service, agent.toml and this script.
 # Each check prints PASS or FAIL with its evidence; the exit status is 1 if
 # any check failed. The last 50 journal lines of the unit are always
 # printed at the end. Takes about two and a half minutes.
 set -u
 
-UNIT=antimalware-agent.service
-STATE=/var/lib/antimalware
-RUN=/run/antimalware
+UNIT=syte-agent.service
+STATE=/var/lib/syte
+RUN=/run/syte
 SOCK=$RUN/ctl.sock
-CONF=/etc/antimalware/agent.toml
+CONF=/etc/syte/agent.toml
 fails=0
 
 pass() {
@@ -79,18 +79,18 @@ ldd --version | head -n 1
 echo "--- install"
 unitdir=/usr/lib/systemd/system
 [ -d "$unitdir" ] || unitdir=/lib/systemd/system
-install -m 0755 -o root -g root antimalware-agent /usr/bin/antimalware-agent
-install -m 0755 -o root -g root antimalware-ctl /usr/bin/antimalware-ctl
-install -m 0644 -o root -g root antimalware-agent.service "$unitdir/$UNIT"
-install -d -m 0755 -o root -g root /etc/antimalware
+install -m 0755 -o root -g root syte-agent /usr/bin/syte-agent
+install -m 0755 -o root -g root syte-ctl /usr/bin/syte-ctl
+install -m 0644 -o root -g root syte-agent.service "$unitdir/$UNIT"
+install -d -m 0755 -o root -g root /etc/syte
 install -m 0600 -o root -g root agent.toml "$CONF"
 # The admin group the packages will create (P5.3.2).
-getent group antimalware >/dev/null || groupadd --system antimalware
+getent group syte >/dev/null || groupadd --system syte
 if command -v restorecon >/dev/null; then
-	restorecon /usr/bin/antimalware-agent /usr/bin/antimalware-ctl "$unitdir/$UNIT" \
-		/etc/antimalware "$CONF"
+	restorecon /usr/bin/syte-agent /usr/bin/syte-ctl "$unitdir/$UNIT" \
+		/etc/syte "$CONF"
 fi
-ls -l /usr/bin/antimalware-agent /usr/bin/antimalware-ctl "$unitdir/$UNIT" "$CONF"
+ls -l /usr/bin/syte-agent /usr/bin/syte-ctl "$unitdir/$UNIT" "$CONF"
 systemctl daemon-reload
 
 if out=$(systemd-analyze verify "$unitdir/$UNIT" 2>&1); then
@@ -131,7 +131,7 @@ expect_stat() {
 if expect_stat "$STATE" "root:root 700 directory" &&
 	expect_stat "$STATE/host-id" "root:root 600 regular file" &&
 	expect_stat "$RUN" "root:root 711 directory" &&
-	expect_stat "$SOCK" "root:antimalware 660 socket"; then
+	expect_stat "$SOCK" "root:syte 660 socket"; then
 	pass "(c) state directory, host id, runtime directory and socket"
 else
 	fail "(c) owners and modes"
@@ -140,10 +140,10 @@ for p in "$STATE" "$STATE/host-id" "$RUN" "$SOCK"; do stat_line "$p"; done | sho
 
 # (d) ctl status as root shows the identity
 host_id=$(cat "$STATE/host-id")
-if out=$(antimalware-ctl status 2>&1) && printf '%s\n' "$out" | grep -q "$host_id"; then
-	pass "(d) antimalware-ctl status prints the host id"
+if out=$(syte-ctl status 2>&1) && printf '%s\n' "$out" | grep -q "$host_id"; then
+	pass "(d) syte-ctl status prints the host id"
 else
-	fail "(d) antimalware-ctl status"
+	fail "(d) syte-ctl status"
 fi
 printf '%s\n' "$out" | head -n 8 | show
 
@@ -173,7 +173,7 @@ echo "oom_score_adj=$(cat "/proc/$pid/oom_score_adj")" | show
 # reload succeeds in both cases; the journal, the status text and the
 # config.* counters of ctl status tell them apart.
 counter() {
-	antimalware-ctl status | awk -v n="$1" '$1 == n { print $2 }'
+	syte-ctl status | awk -v n="$1" '$1 == n { print $2 }'
 }
 journal_has() {
 	journal_since "$t" | grep -q -e "$1"
@@ -186,7 +186,7 @@ restarts=$(prop NRestarts)
 cp "$CONF" "$CONF.orig"
 printf '[agent]\nlog_level = "debug"\n' >"$CONF"
 t=$(date +%s)
-if antimalware-ctl config check >/dev/null && systemctl reload "$UNIT" &&
+if syte-ctl config check >/dev/null && systemctl reload "$UNIT" &&
 	wait_for 10 journal_has 'reload: agent.log_level changed from info to debug' &&
 	wait_for 10 journal_has 'configuration reloaded from' &&
 	same_process "$pid" "$restarts" &&
@@ -201,7 +201,7 @@ journal_since "$t" | grep -e reload -e RELOAD | show
 
 echo 'bogus = 1' >>"$CONF"
 line=$(wc -l <"$CONF")
-check=$(antimalware-ctl config check 2>&1)
+check=$(syte-ctl config check 2>&1)
 check_status=$?
 t=$(date +%s)
 systemctl reload "$UNIT"
@@ -220,7 +220,7 @@ echo "ctl config check exit $check_status: $check" | show
 echo "systemctl reload exit $reload_status" | show
 systemctl show -p MainPID -p NRestarts -p ActiveState -p StatusText "$UNIT" | show
 journal_since "$t" | grep -e reload -e RELOAD | show
-antimalware-ctl status | grep 'config\.' | show
+syte-ctl status | grep 'config\.' | show
 
 mv "$CONF.orig" "$CONF"
 t=$(date +%s)
@@ -238,7 +238,7 @@ inode1=$(stat -c %i "$SOCK")
 t=$(date +%s)
 kill -9 "$pid1"
 if wait_for 30 new_pid "$pid1" && [ "$(prop NRestarts)" = 1 ] &&
-	wait_for 10 antimalware-ctl status >/dev/null 2>&1 &&
+	wait_for 10 syte-ctl status >/dev/null 2>&1 &&
 	[ "$(stat -c %i "$SOCK")" != "$inode1" ]; then
 	pass "(f) kill -9: new main pid, NRestarts=1, new socket answers"
 else

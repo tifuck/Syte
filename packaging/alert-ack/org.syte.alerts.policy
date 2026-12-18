@@ -7,8 +7,8 @@
      Administrator authentication every time; no retained, implied or
      executable grant. The helper sends the exact alert in polkit.message. -->
 <policyconfig>
-  <vendor>antimalware</vendor>
-  <action id="org.antimalware.alerts.ack">
+  <vendor>Syte</vendor>
+  <action id="org.syte.alerts.ack">
     <description>Acknowledge a local security alert</description>
     <message>Authenticate as an administrator to acknowledge a local alert.</message>
     <defaults>

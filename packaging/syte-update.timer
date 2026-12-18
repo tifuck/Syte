@@ -1,13 +1,13 @@
-# Daily trigger of antimalware-update.service
+# Daily trigger of syte-update.service
 # (docs/architecture/UPDATES.md). Installed as
-# /usr/lib/systemd/system/antimalware-update.timer. Not enabled with a
-# link of its own: antimalware-agent.service wants it, and PartOf= stops
+# /usr/lib/systemd/system/syte-update.timer. Not enabled with a
+# link of its own: syte-agent.service wants it, and PartOf= stops
 # it with the agent (also on removal).
 
 [Unit]
-Description=Daily antimalware release check
-PartOf=antimalware-agent.service
-After=antimalware-agent.service
+Description=Daily Syte release check
+PartOf=syte-agent.service
+After=syte-agent.service
 
 [Timer]
 OnCalendar=daily

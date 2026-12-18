@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Antimalware notifications and status
+Name=Syte notifications and status
 Comment=Show security alerts and protection status while signed in
-TryExec=/usr/bin/antimalware-session
-Exec=/usr/bin/antimalware-session
+TryExec=/usr/bin/syte-session
+Exec=/usr/bin/syte-session
 Terminal=false
 NoDisplay=true
 StartupNotify=false

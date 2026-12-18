@@ -1,15 +1,15 @@
-# systemd unit of the antimalware agent (P5.3.1). Installed as
-# /usr/lib/systemd/system/antimalware-agent.service; local changes go in a
-# drop-in (`systemctl edit antimalware-agent`), not in this file.
+# systemd unit of the Syte agent (P5.3.1). Installed as
+# /usr/lib/systemd/system/syte-agent.service; local changes go in a
+# drop-in (`systemctl edit syte-agent`), not in this file.
 #
 # Every directive below exists in systemd 249 (Ubuntu 22.04, the oldest
 # systemd in the test matrix) and 252 (Rocky 9, ADR-0011) with the meaning
 # it has in current systemd. Summary: packaging/README.md.
 
 [Unit]
-Description=antimalware endpoint protection agent
-# Installed by the packages (P5.3.2); the path changes with the rename (P0.1.3).
-Documentation=file:///usr/share/doc/antimalware/README.md
+Description=Syte endpoint protection agent
+# Installed by the packages (P5.3.2).
+Documentation=file:///usr/share/doc/syte/README.md
 # DefaultDependencies stay on: after sysinit.target and basic.target (local
 # file systems, /run and /var mounted, journald up), before shutdown.target.
 # That is early: before network-online.target and the multi-user services.
@@ -24,14 +24,14 @@ Before=systemd-user-sessions.service
 # failed state ("start request repeated too quickly"). With RestartSec=2s a
 # single crash restarts at once and is never limited; only a tight loop,
 # which protects nothing anyway, stops. Recover with
-# `systemctl reset-failed antimalware-agent; systemctl start antimalware-agent`.
+# `systemctl reset-failed syte-agent; systemctl start syte-agent`.
 # systemd 252 has no restart backoff (RestartSteps= arrived in 254).
 StartLimitIntervalSec=300
 StartLimitBurst=10
-# The daily release check (antimalware-update.timer, PartOf this unit)
+# The daily release check (syte-update.timer, PartOf this unit)
 # runs while the agent does; it does nothing unless agent.toml enables it
 # (docs/architecture/UPDATES.md). The agent itself never connects out.
-Wants=antimalware-update.timer
+Wants=syte-update.timer
 
 [Service]
 # The agent sends READY=1 once the pipeline and the control socket run;
@@ -42,18 +42,18 @@ Type=notify
 NotifyAccess=main
 # /usr/bin: one path on every supported distribution (Fedora merged
 # /usr/sbin into /usr/bin), and admins run `--check-config` and `--version`
-# by hand. No --config: the agent reads /etc/antimalware/agent.toml and
+# by hand. No --config: the agent reads /etc/syte/agent.toml and
 # runs on the defaults if it is missing; an explicit --config makes a
 # missing file a configuration error.
-ExecStart=/usr/bin/antimalware-agent
+ExecStart=/usr/bin/syte-agent
 # `systemctl reload` sends SIGHUP: the agent re-reads agent.toml with the
 # start-up checks and applies the keys that can change at runtime, framed
 # by RELOADING=1 and READY=1; a refused file changes nothing. /bin/kill is
 # an absolute path on every matrix system (a link into /usr/bin on merged
 # /usr; procps installs it there on Debian). Asynchronous: the reload
 # returns once the signal is sent, so it succeeds even when the agent
-# refuses the file. Check first with `antimalware-ctl config check`; the
-# journal and the config.* counters of `antimalware-ctl status` show the
+# refuses the file. Check first with `syte-ctl config check`; the
+# journal and the config.* counters of `syte-ctl status` show the
 # result. Type=notify-reload, which waits for READY=1, needs systemd 253.
 ExecReload=/bin/kill -HUP $MAINPID
 # Always restart (ADR-0016), even after exit 0: only `systemctl stop` stops
@@ -95,9 +95,9 @@ OOMScoreAdjust=-900
 # Directories, created and fixed by systemd before start, owned by root.
 # The agent refuses anything group- or world-writable; these modes are the
 # ones its code creates (identity: 0700; control socket parent: 0711).
-StateDirectory=antimalware
+StateDirectory=syte
 StateDirectoryMode=0700
-RuntimeDirectory=antimalware
+RuntimeDirectory=syte
 RuntimeDirectoryMode=0711
 # Removed on every stop and restart (the default), so no stale socket is
 # left behind; the agent replaces a stale one itself when it runs elsewhere.

@@ -4,7 +4,7 @@
 # unix socket, and an exec through a file descriptor of the installed
 # /usr/bin/sleep. Runs the release agent with its built-in exec sensor
 # (the embedded exec-sensor object) on a private configuration, follows
-# `antimalware-ctl events tail --json` and compares the events of three
+# `syte-ctl events tail --json` and compares the events of three
 # benign `sleep` processes with /proc. All three are started through the
 # test helper `exec_context` (crates/sensor-linux/examples/exec_context.rs),
 # which execs in place, so each process has two events under one key:
@@ -18,8 +18,8 @@
 #       tests/integration/exec-sensor-context.sh tests/integration/exec-sensor-lib.sh \
 #       -- sh exec-sensor-context.sh --in-disposable-vm <object sha256>
 #
-# Runs as root in the artifacts directory, which holds antimalware-agent
-# (built with the require-exec-sensor feature), antimalware-ctl,
+# Runs as root in the artifacts directory, which holds syte-agent
+# (built with the require-exec-sensor feature), syte-ctl,
 # exec_context, this script and exec-sensor-lib.sh. Prints PASS or FAIL
 # per check with its evidence; exit status 0 all passed, 1 any failed or
 # a precondition failed, 2 usage.
@@ -85,7 +85,7 @@ EVENTS=$W/events.jsonl
 AGENT=
 TAIL=
 
-ctl() { ./antimalware-ctl --socket "$SOCK" "$@"; }
+ctl() { ./syte-ctl --socket "$SOCK" "$@"; }
 
 counter() {
 	ctl status 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }'
@@ -109,7 +109,7 @@ trap 'exit 1' INT TERM
 echo "--- system"
 grep '^PRETTY_NAME=' /etc/os-release
 echo "kernel: $(uname -r)"
-sha256sum antimalware-agent antimalware-ctl "$HELPER"
+sha256sum syte-agent syte-ctl "$HELPER"
 
 echo "--- agent"
 mkdir -m 0700 "$W/state" "$W/rules.d"
@@ -129,7 +129,7 @@ EOF
 # Create the log before the background start: its redirect opens the file
 # only when the job runs, and the ready poll must not read a missing file.
 : >"$W/agent.log"
-./antimalware-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
+./syte-agent --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 AGENT=$!
 ready() { grep -q 'agent ready' "$W/agent.log"; }
 if ! wait_for 20 ready; then

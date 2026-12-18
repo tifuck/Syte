@@ -35,7 +35,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const attempts = new Set();
   async function read(name) {
     await new Promise(resolve => setTimeout(resolve, scenario === 'rules-slow' ? 1500 : 30));
-    if (scenario === 'rules-missing') throw new Error('Installed antimalware-ctl does not support this request');
+    if (scenario === 'rules-missing') throw new Error('Installed syte-ctl does not support this request');
     if (scenario === 'rules-denied' || (scenario === 'rules-retry' && !attempts.has(name))) {
       attempts.add(name);
       throw new Error('Permission denied on the agent socket');

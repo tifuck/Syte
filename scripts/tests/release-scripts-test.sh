@@ -93,7 +93,7 @@ sum() { s=$(sha256sum < "$1"); printf '%s\n' "${s%% *}"; }
 
 # bundle DIR MODE: a fake portable archive whose install.sh records its call.
 bundle() {
-	name=antimalware-$version-linux-$arch-$2
+	name=syte-$version-linux-$arch-$2
 	mkdir -p "$work/src/$name"
 	printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s"\n' "$log" > "$work/src/$name/install.sh"
 	printf 'portable-v1 %s %s %s\n' "$version" "$arch" "$2" > "$work/src/$name/release.manifest"
@@ -102,8 +102,8 @@ bundle() {
 }
 # manifest DIR [CLI_ARCHIVE]: write release-manifest.txt, SHA256SUMS and the signature.
 manifest() {
-	cli=${2:-antimalware-$version-linux-$arch-cli.tar.gz}
-	desktop=antimalware-$version-linux-$arch-desktop.tar.gz
+	cli=${2:-syte-$version-linux-$arch-cli.tar.gz}
+	desktop=syte-$version-linux-$arch-desktop.tar.gz
 	{
 		echo '#syte-release-manifest 1'
 		echo "version: $version"
@@ -112,14 +112,14 @@ manifest() {
 		echo "arch: $arch"
 		echo 'min_agent: 0.0.0'
 		echo "cli_archive: $cli"
-		echo "cli_sha256: ${CLI_SHA:-$(sum "$1/antimalware-$version-linux-$arch-cli.tar.gz")}"
-		echo "cli_size: $(stat -c %s "$1/antimalware-$version-linux-$arch-cli.tar.gz")"
+		echo "cli_sha256: ${CLI_SHA:-$(sum "$1/syte-$version-linux-$arch-cli.tar.gz")}"
+		echo "cli_size: $(stat -c %s "$1/syte-$version-linux-$arch-cli.tar.gz")"
 		echo "desktop_archive: $desktop"
 		echo "desktop_sha256: $(sum "$1/$desktop")"
 		echo "desktop_size: $(stat -c %s "$1/$desktop")"
 		echo "exec_sensor_sha256: $sensor_sha"
 	} > "$1/release-manifest.txt"
-	(cd "$1" && sha256sum "antimalware-$version-linux-$arch-cli.tar.gz" "$desktop" release-manifest.txt get-syte.sh > SHA256SUMS)
+	(cd "$1" && sha256sum "syte-$version-linux-$arch-cli.tar.gz" "$desktop" release-manifest.txt get-syte.sh > SHA256SUMS)
 	minisign -S -s "$work/key/minisign.key" -m "$1/release-manifest.txt" -x "$1/release-manifest.txt.minisig"
 }
 
@@ -186,7 +186,7 @@ sed -i 's/^min_agent: .*/min_agent: 0.0.1/' "$dir/release-manifest.txt"
 check fail 'manifest changed after signing' '' -- gs "$dir" --cli --pubkey "$KEY"
 
 dir=$(variant tampered-archive)
-f=$dir/antimalware-$version-linux-$arch-cli.tar.gz
+f=$dir/syte-$version-linux-$arch-cli.tar.gz
 printf 'x' | dd of="$f" bs=1 seek=$(($(stat -c %s "$f") - 1)) conv=notrunc status=none
 check fail 'archive changed after signing' '' -- gs "$dir" --cli --pubkey "$KEY"
 check pass 'other archive still installs' "--desktop --user alice --sha256 $desktop_manifest_sha" -- \
@@ -199,7 +199,7 @@ unset CLI_SHA
 check fail 'signed manifest with wrong SHA-256' '' -- gs "$dir" --cli --pubkey "$KEY"
 
 dir=$(variant traversal)
-cp "$dir/antimalware-$version-linux-$arch-cli.tar.gz" "$work/x-linux-$arch-cli.tar.gz"
+cp "$dir/syte-$version-linux-$arch-cli.tar.gz" "$work/x-linux-$arch-cli.tar.gz"
 manifest "$dir" "../x-linux-$arch-cli.tar.gz"
 check fail 'signed path traversal file name' '' -- gs "$dir" --cli --pubkey "$KEY"
 manifest "$dir" "-x-linux-$arch-cli.tar.gz"
@@ -211,7 +211,7 @@ minisign -S -s "$work/key/minisign.key" -m "$dir/release-manifest.txt" -x "$dir/
 check fail 'signed manifest with a duplicate key' '' -- gs "$dir" --cli --pubkey "$KEY"
 
 dir=$(variant escape)
-name=antimalware-$version-linux-$arch-cli
+name=syte-$version-linux-$arch-cli
 mkdir -p "$work/src/$name"
 printf 'x\n' > "$work/src/$name/install.sh"
 printf 'x\n' > "$work/src/$name/release.manifest"
@@ -256,7 +256,7 @@ check pass 'sign and publish' '' -- sr --publish "$tag"
 check pass 'signature uploaded, published' '' -- signed false
 
 draft tampered "$good"
-printf 'x' >> "$FAKE_GH/assets/antimalware-$version-linux-$arch-desktop.tar.gz"
+printf 'x' >> "$FAKE_GH/assets/syte-$version-linux-$arch-desktop.tar.gz"
 : > "$calls"
 check fail 'tampered archive' '' -- sr --publish "$tag"
 check fail 'nothing signed or uploaded' '' -- nothing_signed

@@ -1,24 +1,24 @@
-# Release update of the antimalware portable installation
-# (docs/architecture/UPDATES.md). Started daily by antimalware-update.timer.
-# Installed as /usr/lib/systemd/system/antimalware-update.service.
+# Release update of the Syte portable installation
+# (docs/architecture/UPDATES.md). Started daily by syte-update.timer.
+# Installed as /usr/lib/systemd/system/syte-update.service.
 #
-# "update apply --auto" reads [updates] in /etc/antimalware/agent.toml:
+# "update apply --auto" reads [updates] in /etc/syte/agent.toml:
 # nothing unless enabled = true; only a check (recorded in
-# /var/lib/antimalware-update/status.json) unless also auto_apply = true.
+# /var/lib/syte-update/status.json) unless also auto_apply = true.
 # A release is installed only after its minisign signature, version,
 # architecture, size and SHA-256 are verified; the bundle's install.sh
 # then replaces the installation as one transaction and restores the old
 # binaries and store if the new agent does not come up healthy.
 
 [Unit]
-Description=antimalware release update (verified check and install)
-Documentation=file:///usr/share/doc/antimalware/README.md
+Description=Syte release update (verified check and install)
+Documentation=file:///usr/share/doc/syte/README.md
 Wants=network-online.target
-After=network-online.target antimalware-agent.service
+After=network-online.target syte-agent.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/antimalware-ctl update apply --auto
+ExecStart=/usr/bin/syte-ctl update apply --auto
 # install.sh stops the agent, starts the new one and waits for its health
 # checks; a download may take minutes on a slow link.
 TimeoutStartSec=30min

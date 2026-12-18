@@ -77,7 +77,7 @@ packaged_dir = "$W/pack"
 local_dir = "$W/rules.d"
 EOF
 
-ctl() { timeout -k 1 3 "$art/antimalware-ctl" --socket "$sock" "$@"; }
+ctl() { timeout -k 1 3 "$art/syte-ctl" --socket "$sock" "$@"; }
 json() { timeout -k 1 3 "$art/live-alert-json" "$@"; }
 # Centiseconds of guest uptime, not a retry count times the poll interval.
 clock() {
@@ -105,7 +105,7 @@ wait_code() {
 }
 stopped() { grep -q '^State:[[:space:]]*T' "/proc/$1/status"; }
 freeze() {
-	[ "$(readlink "/proc/$1/exe")" = "$art/antimalware-ctl" ] || fail 'not the ctl process'
+	[ "$(readlink "/proc/$1/exe")" = "$art/syte-ctl" ] || fail 'not the ctl process'
 	kill -STOP "$1"
 	wait_for stopped "$1"
 }
@@ -147,7 +147,7 @@ attached() {
 start() {
 	log=$1.log
 	: >"$log"
-	"$art/antimalware-agent" --config "$W/agent.toml" >"$log" 2>&1 &
+	"$art/syte-agent" --config "$W/agent.toml" >"$log" 2>&1 &
 	agent=$!
 	track "$agent"
 	wait_for grep -qF 'agent ready' "$log"
@@ -219,11 +219,11 @@ start first
 host_a=$host
 boot_a=$boot
 self_start=$(($(sed 's/.*) //' /proc/$$/stat | awk '{print $20}') * 10000000))
-"$art/antimalware-ctl" --socket "$sock" events tail --json --reconnect >events 2>events.err &
+"$art/syte-ctl" --socket "$sock" events tail --json --reconnect >events 2>events.err &
 events=$!
 track "$events"
 wait_for slots 1
-"$art/antimalware-ctl" --socket "$sock" alerts tail --json --reconnect >alerts 2>alerts.err &
+"$art/syte-ctl" --socket "$sock" alerts tail --json --reconnect >alerts 2>alerts.err &
 alerts=$!
 track "$alerts"
 wait_for slots 2

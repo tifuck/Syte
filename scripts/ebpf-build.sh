@@ -132,7 +132,7 @@ btf=${VMLINUX_BTF:-/sys/kernel/btf/vmlinux}
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-target_dir=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$root")}
+target_dir=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/syte/target/$(basename "$root")}
 case $target_dir in
 /*) ;;
 *)
@@ -184,7 +184,7 @@ build() {
 $s--remap-path-prefix=$root=/src$s--remap-path-prefix=$cargo_home=/cargo\
 $s--remap-path-prefix=$sysroot=/rustc$s--remap-path-prefix=$target_dir=/target" \
 		cargo "+$toolchain" build --locked --release \
-		-p antimalware-sensor-linux-ebpf --bin "$1" \
+		-p syte-sensor-linux-ebpf --bin "$1" \
 		--target bpfel-unknown-none -Z build-std=core
 	"$objdump" -dr "$release/$1" >"$out/$1.objdump"
 }

@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=antimalware
+Name=Syte
 Comment=View local protection status, alerts and observed processes
-Exec=/usr/bin/antimalware-desktop
-Icon=antimalware
-StartupWMClass=antimalware
+Exec=/usr/bin/syte-desktop
+Icon=syte
+StartupWMClass=syte
 Terminal=false
 Categories=System;Security;

@@ -12,7 +12,7 @@
 #
 # Options (environment variable in parentheses):
 #   --cache DIR          image cache and run directories (VM_TEST_CACHE;
-#                        default ${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms)
+#                        default ${XDG_CACHE_HOME:-$HOME/.cache}/syte-test-vms)
 #   --cpus N             vCPUs (VM_TEST_CPUS; default 2)
 #   --memory SIZE        RAM, QEMU syntax such as 4G (VM_TEST_MEMORY; default 4G)
 #   --boot-timeout SEC   wait for SSH (VM_TEST_BOOT_TIMEOUT; default 300 with
@@ -405,7 +405,7 @@ check_uint() {
 }
 
 main() {
-	cache=${VM_TEST_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms}
+	cache=${VM_TEST_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/syte-test-vms}
 	cpus=${VM_TEST_CPUS:-2}
 	memory=${VM_TEST_MEMORY:-4G}
 	boot_timeout=${VM_TEST_BOOT_TIMEOUT:-}
