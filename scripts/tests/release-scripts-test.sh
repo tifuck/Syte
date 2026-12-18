@@ -2,7 +2,10 @@
 # Offline tests of packaging/get-syte.sh and packaging/sign-release.sh.
 # Fake gh and minisign, file:// release fixtures and a recording install.sh,
 # all in a private temporary directory. Never contacts GitHub, never runs a
-# real installer.
+# real installer. The openssl verifier of get-syte.sh is tested with real
+# Ed25519 keys generated here by openssl (3.0 or later), on a PATH without
+# minisign. SYTE_TEST_MINISIGN, the path of a real minisign binary, adds a
+# cross-check with it; otherwise that case prints SKIP.
 #
 #   sh scripts/tests/release-scripts-test.sh
 #
@@ -234,6 +237,125 @@ check pass 'unsigned with matching --insecure-sha256' '' -- \
 	gs "$good" --cli --insecure-sha256 "$good_sha" --dry-run
 check fail 'unsigned with other --insecure-sha256' '' -- \
 	gs "$good" --cli --insecure-sha256 "$(printf z | sha256sum | cut -d' ' -f1)" --dry-run
+
+# says PATTERN COMMAND...: the output of COMMAND, whatever its exit, matches PATTERN.
+says() { want=$1; shift; "$@" 2>&1 | grep -q -- "$want"; }
+check pass 'minisign on PATH is used first' '' -- \
+	says '^Release signature verified with minisign$' gs "$good" --cli --pubkey "$KEY" --dry-run
+
+echo '# get-syte.sh, openssl verifier'
+# Explicit PATHs of the system tools get-syte.sh uses: sys has openssl and no
+# minisign, nossl has neither, oldssl has an OpenSSL 1.1 openssl.
+mkdir "$work/sys" "$work/nossl" "$work/oldssl"
+for t in sh awk base64 cat cp dd grep gzip head mkdir mktemp od rm sed sha256sum stat tail tar tr uname; do
+	p=$(command -v "$t") || { echo "missing $t" >&2; exit 1; }
+	ln -s "$p" "$work/sys/$t"
+	ln -s "$p" "$work/nossl/$t"
+	ln -s "$p" "$work/oldssl/$t"
+done
+ln -s "$(command -v openssl)" "$work/sys/openssl"
+printf '#!/bin/sh\necho "OpenSSL 1.1.1w  11 Sep 2023"\n' > "$work/oldssl/openssl"
+chmod 0755 "$work/oldssl/openssl"
+osgs() { base=$1; shift; env PATH="$work/sys" sh "$get_syte" --base-url "file://$base" "$@"; }
+
+# keypair NAME: a runtime Ed25519 key, its raw public key and a random key id.
+keypair() {
+	openssl genpkey -algorithm ed25519 -out "$work/key/$1-TEST-ONLY.pem" 2>/dev/null &&
+		openssl pkey -in "$work/key/$1-TEST-ONLY.pem" -pubout -outform DER | tail -c 32 > "$work/key/$1.raw" &&
+		openssl rand 8 > "$work/key/$1.id" || exit 1
+}
+# pubkey NAME [ID_OF]: the minisign public key line of NAME, with the key id of ID_OF.
+pubkey() { { printf Ed; cat "$work/key/${2:-$1}.id" "$work/key/$1.raw"; } | base64 -w0; }
+# ossign NAME FILE [ALG]: FILE.minisig in minisign format, signed with openssl
+# as sign-release.sh signs with minisign: ED over BLAKE2b-512, or legacy Ed.
+ossign() {
+	pem=$work/key/$1-TEST-ONLY.pem
+	comment="tifuck/Syte $tag release-manifest.txt"
+	if [ "${3:-ED}" = ED ]; then
+		openssl dgst -blake2b512 -binary "$2" > "$work/signed"
+	else
+		cp "$2" "$work/signed"
+	fi
+	openssl pkeyutl -sign -rawin -inkey "$pem" -in "$work/signed" > "$work/sig.raw"
+	{ cat "$work/sig.raw"; printf '%s' "$comment"; } > "$work/global.msg"
+	{
+		echo 'untrusted comment: signature from a TEST-ONLY key'
+		{ printf '%s' "${3:-ED}"; cat "$work/key/$1.id" "$work/sig.raw"; } | base64 -w0
+		printf '\ntrusted comment: %s\n' "$comment"
+		openssl pkeyutl -sign -rawin -inkey "$pem" -in "$work/global.msg" | base64 -w0
+		echo
+	} > "$2.minisig"
+}
+keypair main
+keypair other
+OS_KEY=$(pubkey main)
+osgood=$(variant os-good)
+ossign main "$osgood/release-manifest.txt"
+# osvariant NAME: a copy of the openssl-signed release to tamper with.
+osvariant() { cp -R "$osgood" "$work/$1"; printf '%s\n' "$work/$1"; }
+
+check fail 'no minisign on the openssl PATH' '' -- env PATH="$work/sys" sh -c 'command -v minisign'
+check pass 'openssl: cli dry run' '' -- osgs "$osgood" --cli --pubkey "$OS_KEY" --dry-run
+check pass 'openssl: verifier named' '' -- \
+	says '^Release signature verified with openssl [3-9]' osgs "$osgood" --cli --pubkey "$OS_KEY" --dry-run
+check pass 'openssl: desktop install' "--desktop --user alice --sha256 $desktop_manifest_sha" -- \
+	osgs "$osgood" --desktop --user alice --pubkey "$OS_KEY"
+check fail 'openssl: built-in key, release signed by another key' '' -- osgs "$osgood" --cli --dry-run
+check fail 'openssl: key from another pair, same key id' '' -- \
+	osgs "$osgood" --cli --pubkey "$(pubkey other main)"
+check fail 'openssl: wrong key id' '' -- osgs "$osgood" --cli --pubkey "$(pubkey main other)"
+check fail 'openssl: public key without the Ed prefix' '' -- osgs "$osgood" --cli --pubkey "$KEY"
+
+dir=$(osvariant os-tampered-manifest)
+sed -i 's/^min_agent: .*/min_agent: 0.0.1/' "$dir/release-manifest.txt"
+check fail 'openssl: manifest changed after signing' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+dir=$(osvariant os-tampered-comment)
+sed -i '3s/$/ x/' "$dir/release-manifest.txt.minisig"
+check fail 'openssl: trusted comment changed after signing' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+dir=$(osvariant os-legacy)
+ossign main "$dir/release-manifest.txt" Ed
+check fail 'openssl: legacy Ed signature' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+dir=$(osvariant os-truncated)
+head -c 120 "$osgood/release-manifest.txt.minisig" > "$dir/release-manifest.txt.minisig"
+check fail 'openssl: truncated signature file' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+dir=$(osvariant os-garbled)
+sed -i '2s/^\(.\{20\}\)./\1!/' "$dir/release-manifest.txt.minisig"
+check fail 'openssl: garbled signature line' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+dir=$(osvariant os-flipped)
+sed -i '2s/^\(.\{40\}\)A/\1B/; t; 2s/^\(.\{40\}\)./\1A/' "$dir/release-manifest.txt.minisig"
+check fail 'openssl: one signature character changed' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+dir=$(osvariant os-extra-line)
+echo 'trusted comment: extra' >> "$dir/release-manifest.txt.minisig"
+check fail 'openssl: fifth signature line' '' -- osgs "$dir" --cli --pubkey "$OS_KEY"
+
+no_verifier() { env PATH="$work/$1" sh "$get_syte" --base-url "file://$osgood" --cli --pubkey "$OS_KEY" --dry-run; }
+check fail 'neither minisign nor openssl' '' -- no_verifier nossl
+check pass 'the refusal names both verifiers' '' -- says 'install minisign or the openssl command' no_verifier nossl
+check fail 'OpenSSL 1.1 is refused' '' -- no_verifier oldssl
+
+if [ -n "${SYTE_TEST_MINISIGN:-}" ] && [ -x "$SYTE_TEST_MINISIGN" ]; then
+	# As sign-release.sh, with a throwaway Ed25519 key without a password.
+	dir=$(variant real-minisign)
+	"$SYTE_TEST_MINISIGN" -G -E -W -p "$work/key/real.pub" -s "$work/key/real-TEST-ONLY.key" > /dev/null < /dev/null
+	"$SYTE_TEST_MINISIGN" -S -s "$work/key/real-TEST-ONLY.key" -m "$dir/release-manifest.txt" \
+		-x "$dir/release-manifest.txt.minisig" -t "tifuck/Syte $tag release-manifest.txt" > /dev/null < /dev/null
+	real_key=$(sed -n 2p "$work/key/real.pub")
+	check pass 'real minisign: its signature passes the openssl verifier' '' -- \
+		osgs "$dir" --cli --pubkey "$real_key" --dry-run
+	sed -i 's/^min_agent: .*/min_agent: 0.0.1/' "$dir/release-manifest.txt"
+	check fail 'real minisign: openssl verifier refuses a changed manifest' '' -- \
+		osgs "$dir" --cli --pubkey "$real_key" --dry-run
+	check pass 'real minisign: accepts the openssl-made test signature' '' -- \
+		"$SYTE_TEST_MINISIGN" -V -q -P "$OS_KEY" -m "$osgood/release-manifest.txt" -x "$osgood/release-manifest.txt.minisig"
+else
+	echo 'SKIP real minisign cross-check (set SYTE_TEST_MINISIGN to a minisign binary)'
+fi
 
 echo '# sign-release.sh'
 # draft DIR: serve the assets of release DIR, without its signature, as a draft.
