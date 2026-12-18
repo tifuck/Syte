@@ -266,7 +266,8 @@ These guests still need boot and installer validation.
 check; record that output and the summary line with the test results. The
 cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/syte-test-vms`
 (`--cache` or `VM_TEST_CACHE` to change it). CI job `vm` runs it on
-Rocky 9 and Fedora. Use the manual steps when the runner cannot run (no
+Rocky 9 and Fedora, with [live alerts](integration/README.md#live-alertsh)
+on Fedora. Use the manual steps when the runner cannot run (no
 KVM and no time for TCG, aarch64 hosts, interactive debugging beyond
 `--keep`).
 

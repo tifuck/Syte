@@ -292,8 +292,8 @@ object passes; `require-exec-sensor` without it, with half the variables,
 with a wrong digest, absent again after a valid build, or with
 `test-hooks` fails; with the verified object and its SHA-256 it passes.
 The package-qualified feature form is checked as well.
-The object cases run only when the object and digest are given. Not in CI
-(the object needs the nightly eBPF build). Same output and exit status.
+The object cases require the object and digest. CI passes both from the
+same run's nightly build. Same output and exit status.
 
 ## CI
 
@@ -313,10 +313,13 @@ secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
   and the linked `exec-sensor` object built by `ebpf-build.sh` with the
   pinned nightly, bpf-linker and bpftool of `release.yml` (ADR-0010,
   P0.2.11). Fails on a missing CO-RE record or an object
-  `ebpf-object-check.sh` rejects. The object is not uploaded or loaded.
+  `ebpf-object-check.sh` rejects. Only the verified object goes to the
+  `vm` job; the digest travels separately as a job output.
 - `vm`: the VM runner's offline tests, then QEMU from apt, `/dev/kvm`
   opened with GitHub's documented udev rule, and `vm-test.sh --check` on
-  `rocky9` and `fedora` (ADR-0019). Not run yet.
+  `rocky9` and `fedora` (ADR-0019). It checks the release build guard and
+  runs [live-alert.sh](../tests/integration/README.md#live-alertsh) on
+  Fedora with the embedded sensor, exercising storage and restart replay.
 
 The hygiene job runs the check with `--range`: for a pull request,
 `base...head` with the branch rule; for a push to `main`, `before..head`
