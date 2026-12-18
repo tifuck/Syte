@@ -33,6 +33,11 @@ receipt=$stage/usr/lib/antimalware/portable.sha256
 install -m 0755 "$repo/packaging/install.sh" install.sh
 install -Dm 0600 "$repo/packaging/agent.toml" "$config"
 install -Dm 0644 "$repo/packaging/antimalware-agent.service" "$unit"
+update_service=usr/lib/systemd/system/antimalware-update.service
+update_timer=usr/lib/systemd/system/antimalware-update.timer
+install -m 0644 "$repo/packaging/antimalware-update.service" "$update_service"
+install -m 0644 "$repo/packaging/antimalware-update.timer" "$update_timer"
+state=$stage/var/lib/antimalware
 for f in pack.manifest behavior/execution/LNX-EXEC-0004.yaml fim/sensitive.yaml fim/system.yaml; do
 	install -Dm 0644 "$repo/rules/$f" "$pack/$f"
 done
@@ -142,6 +147,55 @@ RECORDER
 	if grep -Fq 'rollback incomplete' "$work/out"; then exit 1; fi
 	printf '%s\n' 'stop old' 'start new' 'stop new' 'reset-failed new' 'daemon-reload old' > "$work/expected"
 	if [ "$prior" = active ]; then printf '%s\n' 'start old' 'is-active old' >> "$work/expected"; fi
+	cmp "$work/expected" "$record"
+}
+
+# A changed agent fails to start after migrating the store. Rollback must
+# stop it, put the old binaries and the original store files (same inodes)
+# back and drop the files it created, before the old agent starts again.
+failed_upgrade() {
+	cat > "$work/upgrade-recorder" <<'RECORDER'
+was_active=active
+property() {
+	case $1 in
+		ActiveState) echo inactive ;;
+		UnitFileState) echo enabled ;;
+		MainPID) echo 1 ;;
+		*) return 1 ;;
+	esac
+}
+running_agent() { [ -x "$root/$agent" ]; }
+system() {
+	generation=old
+	if [ -e "$root/$agent.portable-old" ]; then generation=new; fi
+	echo "$1 $generation" >> "$record"
+	case $1:$generation in
+		start:new)
+			[ -d "$store_backup" ] && [ "$(cat "$state/store.db")" = store ] || exit 1
+			echo migrated > "$state/store.db"
+			echo shm > "$state/store.db-shm"
+			echo interrupting-transaction
+			return 1 ;;
+		start:old)
+			[ "$(cat "$state/store.db")" = store ] && absent "$state/store.db-shm" && absent "$store_backup" ;;
+	esac
+}
+RECORDER
+	sed '
+		/^system() /d
+		/^property() /d
+		/^running_agent() /r ../upgrade-recorder
+		/^quiesce() {$/,/^}$/s/\[ -z "\$root" \] || return 0/[ -n "$root" ] || exit 1/
+		/^finish() {$/a\
+		start_replacement
+	' "$repo/packaging/install.sh" > install.sh
+	manifest 0.0.2
+	record=$work/calls
+	export record
+	: > "$record"
+	interrupted apply
+	if grep -Fq 'rollback incomplete' "$work/out"; then exit 1; fi
+	printf '%s\n' 'stop old' 'start new' 'stop new' 'reset-failed new' 'daemon-reload old' 'start old' 'is-active old' > "$work/expected"
 	cmp "$work/expected" "$record"
 }
 
@@ -289,7 +343,7 @@ RECORDER
 	cmp "$unit" "$stage/$unit"
 	refuse sh "$remove" --stage "$stage"
 	sh "$remove" --stage "$stage" --all
-	for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest"; do
+	for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest" "$stage/$update_timer" "$stage/$update_service"; do
 		[ ! -e "$f" ] || exit 1
 	done
 	[ ! -L "$wanted" ]
@@ -599,13 +653,38 @@ unchanged 'cannot safely resolve control.socket_path' apply
 [ ! -e unexpected ]
 printf '%s\n' 'agent.state_dir = "/var/lib/example"' > "$stage/$config"
 unchanged 'cannot safely resolve control.socket_path' apply
+# [updates] keys may be set; no other table may begin among them.
+sed 's/^#enabled = false$/enabled = true # daily/
+	s/^#public_keys = \[\]$/public_keys = [\n  "RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB",\n]/' \
+	"$repo/packaging/agent.toml" > "$stage/$config"
+grep -Fxq 'enabled = true # daily' "$stage/$config"
+apply
+for injected in '  [agent]' '[agent.x]' '[[rules]]' '[ agent ]' 'x = """' 'agent.state_dir = "/x"'; do
+	printf '%s\n' '[updates]' 'enabled = true' "$injected" '[agent]' 'state_dir = "/var/lib/example"' '"""' > "$stage/$config"
+	unchanged 'cannot safely resolve control.socket_path' apply
+done
+printf '%s\n' 'updates.enabled = true' > "$stage/$config"
+unchanged 'cannot safely resolve control.socket_path' apply
 echo '# local' > "$stage/$config"
-# Same version, same sensor, different agent: no store compatibility proof.
+# Same version, same sensor, another agent build: it may migrate the store.
+# The stopped store's files move aside; verified copies take their place.
+printf 'store\n' > "$state/store.db"
+printf 'wal\n' > "$state/store.db-wal"
+store_inode=$(stat -c %i "$state/store.db")
 printf 'new build' >> "$agent"
 manifest 0.0.1
-unchanged 'migration unsupported' apply
+apply
+cmp "$agent" "$stage/$agent"
+[ "$(cat "$state/store.db")" = store ] && [ "$(cat "$state/store.db-wal")" = wal ] || exit 1
+[ "$(stat -c '%a %h' "$state/store.db")" = '600 1' ] && [ "$(stat -c %i "$state/store.db")" != "$store_inode" ] || exit 1
+[ ! -e "$state.portable-old" ]
+mkdir "$state.portable-old"
+unchanged 'unfinished store backup' apply
+rmdir "$state.portable-old"
 cp "$work/agent" "$agent"
 manifest 0.0.1
+apply
+cmp "$agent" "$stage/$agent"
 chmod 0644 "$stage/$agent"
 unchanged 'not executable' apply
 chmod 0755 "$stage/$agent"
@@ -629,6 +708,32 @@ printf 'ID=arch\n' > "$os"
 printf 'upgrade' >> "$ctl"
 failed_start active
 failed_start inactive
+printf 'upgrade' >> "$agent"
+failed_upgrade
+[ "$(cat "$state/store.db")" = store ] && [ ! -e "$state/store.db-shm" ] && [ ! -e "$state.portable-old" ] || exit 1
+cp "$work/agent" "$agent"
+
+# A receipt from before the update units: an upgrade adds and owns them,
+# a removal takes them away again.
+(
+	stage=$work/legacy
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	sed 's/^core="\$base_core \$update_units"$/core=$base_core/' "$repo/packaging/install.sh" > install.sh
+	manifest 0.0.1
+	apply
+	if grep -Fq antimalware-update "$stage/usr/lib/antimalware/portable.sha256"; then exit 1; fi
+	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
+	install -m 0755 "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	apply
+	grep -Fq "  $update_timer" "$stage/usr/lib/antimalware/portable.sha256"
+	cmp "$update_timer" "$stage/$update_timer"
+	cmp "$update_service" "$stage/$update_service"
+	[ "$(stat -c %a "$stage/$update_timer")" = 644 ]
+	sh "$stage/usr/lib/antimalware/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
+)
 # Fail after linking the old unit, when both binaries have been replaced
 # but the old unit and its backup still refer to the same inode.
 awk '

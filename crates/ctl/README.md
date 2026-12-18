@@ -34,6 +34,9 @@ antimalware-ctl [--socket <path>] rules set <rule id> [--mode <off|audit|protect
 antimalware-ctl [--socket <path>] rules reset <rule id> [--json]
 antimalware-ctl [--socket <path>] mode <off|audit|protect> [--config <path>]
 antimalware-ctl config check [--file <path>]
+antimalware-ctl update check [--config <path>] [--json]
+antimalware-ctl update status [--json]
+antimalware-ctl update apply [--auto] [--config <path>] [--json]
 antimalware-ctl --help | --version
 ```
 
@@ -455,6 +458,39 @@ strings.
 - No colours, no pager. Closing stdout (`ctl events tail | head`) ends
   `ctl` quietly with 0; SIGINT ends it silently.
 
+## Updates
+
+`update check`, `update status` and `update apply` fetch, verify and install
+minisign-signed releases of the portable bundles; the whole flow, threat
+model and key rotation are in
+[docs/architecture/UPDATES.md](../../docs/architecture/UPDATES.md). The
+agent never connects out; `ctl` runs `/usr/bin/curl` (posix_spawn, no
+HTTP or TLS code linked, HTTPS only, or `file://` for a configured local
+mirror) and `/usr/bin/tar`, then the bundle's own `install.sh`.
+
+- `check` reads `[updates]` from `agent.toml` (root-only: run as root, or
+  `--config` with an own file), verifies the manifest's signature before
+  reading it, compares versions and writes
+  `/var/lib/antimalware-update/status.json` (`0644`, so `update status`
+  and the desktop read it unprivileged). Exit 1 when the release is
+  refused or cannot be fetched; the status records why.
+- `status` prints that record (`checked_at: null` and "never" before a
+  check); no network, any user.
+- `apply` (root) checks, then downloads the bundle of the installed mode
+  (receipt `/usr/lib/antimalware/portable.sha256`: `cli` or `desktop`,
+  with the enrolled user), verifies its size and SHA-256 and its own
+  `release.manifest` against the signed manifest, unpacks it in a private
+  directory and runs `install.sh`, which rolls back binaries and store on a
+  failed start. `--auto` (the daily `antimalware-update.timer`) does
+  nothing unless `updates.enabled`, only checks unless also
+  `updates.auto_apply`, and prints nothing when up to date.
+- `--root <dir>` and `--status-file <path>` exist for staged tests
+  (`install.sh --stage`).
+
+Output (`--json`): `current_version`, `latest_version` (verified only),
+`update_available`, `verified`, `channel`, `checked_at` (RFC 3339 UTC,
+seconds), `error`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -597,6 +633,9 @@ Installed graphical login and logout checks belong to P10.3.6.
 - `follow.rs`: `--reconnect`: backoff, the check for a reader of
   stdout that went away, the gap notice of `events tail`.
 - `output.rs`: escaping and the human-readable forms.
+- `update.rs`: `update check`, `status`, `apply`: curl and tar through
+  `spawn.rs` (shared with `antimalware-session`), status file, bundle
+  checks, `install.sh`.
 
 ## Tests
 
@@ -604,7 +643,13 @@ Unit tests per module. `tests/cli.rs` runs the real `ctl` against the
 real agent built next to it (`config check` compares its output with
 the agent's `--check-config` on the same files) (with its `test-hooks` feature, enabled by
 the agent's own tests: run `cargo test --workspace`) and against fake
-agents for the error paths. Debug builds read
+agents for the error paths. `tests/update.rs` runs `update check`,
+`status` and `apply` against a `file://` mirror of releases signed with
+runtime-generated keys (`openssl` 3) and an installation staged by the
+real `packaging/install.sh --stage` (ELF-header fixtures, never
+executed): no key, tampered manifest, wrong key, rotation, timer modes,
+store kept across an agent change, up to date, downgrade, wrong archive
+digest. Debug builds read
 `ANTIMALWARE_CTL_TEST_TIMEOUT_MS` to shorten the `status` timeout for
 the timeout test; release builds never read it.
 
@@ -628,6 +673,7 @@ killed and reaped on unwind (`support::KillOnDrop`).
 `antimalware-common` (protocol types), `antimalware-trusted-files` (the
 agent's configuration reader, for `config check`; it brings `rustix`),
 `serde_json` (`status --json`, `processes --json`) and `rustix` (`poll(2)` on stdout for
-`--reconnect` and quiet streams; a dev-dependency before P1.4.7), all
-already in the workspace. Tests: `rustix` (signals) and the agent
+`--reconnect` and quiet streams; a dev-dependency before P1.4.7), `libc`
+(posix_spawn), `serde` (the update status) and `sha2` (bundle digests),
+all already in the workspace. Tests: `rustix` (signals) and the agent
 binary that `cargo test --workspace` builds.

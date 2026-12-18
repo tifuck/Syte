@@ -82,6 +82,44 @@
     return box;
   }
 
+  // The record of the last administrator or timer check. Never a live check,
+  // never an install: both need root outside this window.
+  function updates(signal) {
+    const box = panel('Updates', 'refresh');
+    const state = el('p', 'muted', 'Reading update status…');
+    state.setAttribute('role', 'status');
+    box.append(state);
+    const commands = () => [
+      el('p', 'muted', 'Read only. An administrator checks for and installs signed releases with:'),
+      el('p', 'mono', 'sudo antimalware-ctl update check'),
+      el('p', 'mono', 'sudo antimalware-ctl update apply')
+    ];
+    (async () => {
+      try {
+        if (typeof Desktop.updateStatus !== 'function') {
+          throw new Error('This client cannot read update status. Check the desktop and CLI versions.');
+        }
+        const s = await Desktop.updateStatus();
+        if (signal.aborted) return;
+        const checked = s.checked_at !== null;
+        const latest = s.latest_version === null ? 'Unknown' : `${s.latest_version} (signature verified)`;
+        const available = !checked ? 'Not checked yet' : s.update_available ? 'Yes' : s.error ? 'Unknown' : 'No, up to date';
+        state.replaceWith(facts([
+          ['Installed version', s.current_version], ['Latest verified release', latest],
+          ['Update available', available], ['Channel', s.channel],
+          ['Last check', checked ? new Date(s.checked_at).toLocaleString() : 'Never']
+        ]));
+        if (s.error) box.append(el('p', 'settings-audit', `Last check or install failed: ${text(s.error)}`));
+        box.append(...commands());
+      } catch (error) {
+        if (signal.aborted) return;
+        state.textContent = `${error.title || 'Update status unavailable'}. ${error.message}`;
+        box.append(...commands());
+      }
+    })();
+    return box;
+  }
+
   register('settings', async (root, ctx) => {
     const view = el('div', 'settings-view');
     const heading = el('header');
@@ -92,7 +130,7 @@
     const state = el('p', 'muted', 'Reading running configuration…');
     state.setAttribute('role', 'status');
     agent.append(state);
-    client.append(preferences());
+    client.append(preferences(), updates(ctx.signal));
     view.append(heading, agent, client);
     root.append(view);
     try {

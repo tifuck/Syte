@@ -922,6 +922,12 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 | `response.mode` | `audit` (ADR-0006) | `off`, `audit`, `protect` | response policy (P4.1.1, P4.1.2) | applied |
 | `rules.packaged_dir` | `/usr/share/<name>/rules` | path | rule loader (P3.1.6) | applied: re-read on reload |
 | `rules.local_dir` | `/etc/<name>/rules.d` | path | rule loader (P3.1.6) | applied: re-read on reload |
+| `updates.enabled` | `false` | boolean | `ctl update apply --auto` (UPDATES.md) | applied: read by ctl on every run, never by the agent |
+| `updates.auto_apply` | `false` | boolean | `ctl update apply --auto` | applied: read by ctl |
+| `updates.channel` | `stable` | `stable`, `beta` | `ctl update` | applied: read by ctl |
+| `updates.repo` | `tifuck/Syte` | `owner/name` | `ctl update` (GitHub Releases) | applied: read by ctl |
+| `updates.base_url` | empty (GitHub) | `https://` or `file:///` URL | `ctl update` (mirror) | applied: read by ctl |
+| `updates.public_keys` | `[]` (every release refused) | 0 to 2 minisign Ed25519 keys | `ctl update` | applied: read by ctl |
 
 The queue default holds about 16 MiB at about 1 KiB per queued event, a
 tenth of the memory budget (PLAN.md section 8); the byte bound binds only

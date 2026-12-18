@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use antimalware_common::limits::{
     ALERT_ATTACK_MAX, ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS, STATUS_CAPABILITIES_MAX,
 };
+use antimalware_common::update::{Channel, Version};
 use antimalware_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
     List, LogLevel, Mode, MonoTime, ObservationSample, ProcessInfo, ProcessRef, QueueBytes,
@@ -63,6 +64,8 @@ enum Operation {
     Actions { before: Option<String> },
     #[serde(rename = "allowlist.list")]
     Allowlist { before: Option<String> },
+    #[serde(rename = "update.status")]
+    UpdateStatus {},
 }
 
 impl Operation {
@@ -77,6 +80,7 @@ impl Operation {
                 offset.to_string(),
             ],
             Self::Config {} => vec!["config".into(), "show".into()],
+            Self::UpdateStatus {} => vec!["update".into(), "status".into()],
             Self::Observations {} => vec!["observations".into()],
             Self::List {
                 since,
@@ -209,6 +213,12 @@ impl Operation {
                 Self::Allowlist { before } if rows.is_empty() => {
                     records::allowlist(line, &row, before.as_deref())?;
                 }
+                Self::UpdateStatus {} if rows.is_empty() => {
+                    let status: UpdateStatus = public_body(line, &row)?;
+                    if !status.valid() {
+                        return Err(PROTOCOL);
+                    }
+                }
                 _ => return Err(PROTOCOL),
             }
             rows.push(row);
@@ -265,6 +275,40 @@ impl RunningConfig {
             && QueueCapacity::new(self.queue_capacity).is_ok()
             && QueueBytes::new(self.queue_bytes).is_ok()
             && ClientBufferBytes::new(self.client_buffer_bytes).is_ok()
+    }
+}
+
+// The recorded result of `ctl update check`, read from a world-readable
+// file. Never claim an update that no verified manifest announced.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateStatus {
+    current_version: String,
+    latest_version: Option<String>,
+    update_available: bool,
+    verified: bool,
+    channel: Channel,
+    checked_at: Option<String>,
+    error: Option<String>,
+}
+
+impl UpdateStatus {
+    fn valid(&self) -> bool {
+        let version = |v: &str| v.parse::<Version>().is_ok();
+        version(&self.current_version)
+            && self.latest_version.as_deref().is_none_or(version)
+            && (self.verified || self.latest_version.is_none())
+            && (!self.update_available || self.verified && self.checked_at.is_some())
+            && self.checked_at.as_deref().is_none_or(|t| {
+                t.len() == 20
+                    && t.ends_with('Z')
+                    && t.bytes()
+                        .all(|b| b.is_ascii_digit() || b"-:TZ".contains(&b))
+            })
+            && self
+                .error
+                .as_deref()
+                .is_none_or(|e| (1..=512).contains(&e.len()) && !e.chars().any(char::is_control))
     }
 }
 
