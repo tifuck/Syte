@@ -91,8 +91,10 @@
 //!   answer is `unavailable`.
 //! - `observations` is answered from the sampler ([`Observer`]): the
 //!   cached sample, or after the refresh it starts or one already
-//!   running, waiting at most [`observe::WAIT`] without reading further
-//!   requests; then the cached sample marked stale, or `unavailable`
+//!   running, waiting without reading further requests at most until
+//!   that refresh's deadline ([`DEADLINE`](super::observe::DEADLINE)
+//!   from its start, so an overdue refresh is not waited for); then the
+//!   cached sample marked stale, or `unavailable`
 //!   ([`OBSERVATIONS_UNAVAILABLE`]) without one or without a sampler.
 //!
 //! Requests on one connection are answered in order: each answer is
@@ -130,7 +132,7 @@ use syte_store::{
 };
 
 use super::access::{self, Access, Peer};
-use super::observe::{self, Observer, Ticket};
+use super::observe::{Observer, Ticket};
 use super::socket::ControlSocket;
 use super::tap::{Hub, Item, Subscription};
 use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PRIVILEGED_RESERVE};
@@ -391,11 +393,12 @@ enum Mode {
     Subscribed(Arc<Subscription>),
     /// Answering an alert request served by the `alerts` thread.
     Alerts(Box<AlertOp>),
-    /// Waiting for the sample in flight for `observations`.
+    /// Waiting for the sample in flight for `observations`, at most
+    /// until its deadline.
     Observe {
         id: RequestId,
         ticket: u64,
-        asked: Instant,
+        until: Instant,
     },
     /// Waiting for the main thread's answer to a policy change.
     Policy {
@@ -634,10 +637,7 @@ impl Client {
                     .flatten()
                     .min()
             }
-            Mode::Observe { asked, .. } => [writing, Some(*asked + observe::WAIT)]
-                .into_iter()
-                .flatten()
-                .min(),
+            Mode::Observe { until, .. } => [writing, Some(*until)].into_iter().flatten().min(),
             Mode::Policy { asked, .. } => [writing, Some(*asked + POLICY_WAIT)]
                 .into_iter()
                 .flatten()
@@ -800,11 +800,12 @@ impl Client {
                 bump(&ctx.counters.served);
                 match observer.request(now) {
                     Ticket::Ready => self.observation(line.id, observer.current(false), ctx, now),
-                    Ticket::Wait(ticket) => {
+                    Ticket::Late => self.observation(line.id, observer.current(true), ctx, now),
+                    Ticket::Wait { finished, until } => {
                         self.mode = Mode::Observe {
                             id: line.id,
-                            ticket,
-                            asked: now,
+                            ticket: finished,
+                            until,
                         };
                     }
                 }
@@ -1267,16 +1268,16 @@ impl Client {
 /// `observations` (module docs).
 impl Client {
     /// Answers the waiting `observations` once its refresh finished or
-    /// [`observe::WAIT`] passed.
+    /// its deadline passed.
     fn step_observe(&mut self, ctx: &Ctx<'_>, now: Instant) {
-        let Mode::Observe { id, ticket, asked } = self.mode else {
+        let Mode::Observe { id, ticket, until } = self.mode else {
             return;
         };
         let Some(observer) = ctx.status.observer.as_deref() else {
             return;
         };
         let finished = observer.finished_since(ticket);
-        if !finished && now < asked + observe::WAIT {
+        if !finished && now < until {
             return;
         }
         self.mode = Mode::Requests;

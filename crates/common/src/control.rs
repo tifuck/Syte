@@ -645,8 +645,8 @@ pub struct IncidentsShowParams {
 pub struct IncidentClosed {
     /// Wall clock.
     pub at: WallTime,
-    /// `idle`, `span`, `full`, `overflow` or `restart` (INCIDENTS.md
-    /// section 3); other names may follow.
+    /// `idle`, `span`, `full`, `overflow`, `restart` or `recovered`
+    /// (INCIDENTS.md sections 3 and 6); other names may follow.
     pub reason: Ident,
 }
 

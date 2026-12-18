@@ -275,7 +275,7 @@ without `--since`; when the page is full, `ctl` names the `--since` to
 continue from on stderr. Cursors come from the same counter as
 `alerts list`, so one cursor serves both lists. Each line shows the id,
 severity, `open` or `closed:<reason>` (`idle`, `span`, `full`,
-`overflow`, `restart`), the alert count, first and last seen and the
+`overflow`, `restart`, `recovered`), the alert count, first and last seen and the
 root process's pid.
 
 `incidents show <id>` prints the incident with its root process and

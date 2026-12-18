@@ -4,7 +4,8 @@
 //! no client), once, and stay across a stop and a restart. The store is
 //! opened only while no agent runs, so it never has a second owner.
 //! Stored allowlist entries load at start and expire while the agent runs,
-//! and incidents left open by a run are closed at the next start (P1.6.5).
+//! and incidents left open by a run are closed at the next start (P1.6.5),
+//! after alerts that lost their incident get one (P1.6.6).
 //! A single mock event also exercises live evaluation, cited evidence over
 //! the control socket and aggregate logging when the store cannot open.
 //! Unprivileged; every wait ends after `support::WAIT`.
@@ -24,10 +25,11 @@ use syte_agent::daemon::READY;
 use syte_agent::pipeline::SHUTDOWN_DEADLINE;
 use syte_common::{
     AlertItem, AuditAction, Category, Cursor, Decoded, EndReason, ErrorCode, EventId, EventKey,
-    NameText, Response, ResponseLine, Severity, Status, User, UserId, WallTime,
+    EventPayload, NameText, Response, ResponseLine, Severity, Status, User, UserId, WallTime,
 };
 use syte_store::{
-    AlertQuery, IncidentRecord, NewAllowlistEntry, RESTART_REASON, Store, StoredAlert,
+    AlertQuery, IncidentRecord, NewAllowlistEntry, RECOVERED_REASON, RESTART_REASON, Store,
+    StoredAlert,
 };
 
 const REFUSED: &str = "reload: configuration refused:";
@@ -622,10 +624,18 @@ fn incidents_left_open_are_closed_once_when_the_agent_starts_again() {
     stop(agent);
     fs::remove_file(tmp.local().join("bad.rules.yaml")).unwrap();
 
-    // An incident a crashed run left open, around the stored alert.
-    let key = stored(&tmp)[0].event.key();
+    // An incident a crashed run left open, around the stored alert, and
+    // an alert whose incident write the crash cut off.
+    let health = stored(&tmp)[0].event.clone();
+    let key = health.key();
+    let mut lost = health.clone();
+    lost.event_id = EventId::new(health.event_id.get() + 1_000);
+    if let EventPayload::AlertRaise(alert) = &mut lost.payload {
+        alert.rule_id = NameText::from("LNX-TEST-0001");
+    }
     {
         let mut store = Store::open(&tmp.0.join("state")).unwrap();
+        store.store_alert(&lost, &[]).unwrap();
         let incident = IncidentRecord {
             id: key,
             severity: Severity::Medium,
@@ -647,16 +657,18 @@ fn incidents_left_open_are_closed_once_when_the_agent_starts_again() {
         counter(&started, "alerts.incidents_restart_failed"),
         Some(0)
     );
+    assert_eq!(counter(&started, "alerts.incidents_restart_split"), Some(1));
     assert_eq!(counter(&started, "alerts.incidents_open"), Some(0));
     stop(agent);
-    let stored_incident = Store::open(&tmp.0.join("state"))
-        .unwrap()
-        .get_incident(key)
-        .unwrap()
-        .unwrap();
+    let store = Store::open(&tmp.0.join("state")).unwrap();
+    let stored_incident = store.get_incident(key).unwrap().unwrap();
     let closed = stored_incident.incident.closed.unwrap();
     assert_eq!(closed.reason, RESTART_REASON);
     assert_eq!(stored_incident.alerts, [key], "the link stays");
+    let own = store.get_incident(lost.key()).unwrap().unwrap();
+    assert_eq!(own.alerts, [lost.key()]);
+    assert_eq!(own.incident.closed.unwrap().reason, RECOVERED_REASON);
+    drop(store);
 
     // Closed for good: the next start finds nothing open.
     let agent = start(&config);
@@ -665,6 +677,7 @@ fn incidents_left_open_are_closed_once_when_the_agent_starts_again() {
         counter(&started, "alerts.incidents_restart_closed"),
         Some(0)
     );
+    assert_eq!(counter(&started, "alerts.incidents_restart_split"), Some(0));
     stop(agent);
 }
 

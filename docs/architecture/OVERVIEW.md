@@ -470,8 +470,9 @@ boundary; its crate docs have the details.
   names or secrets) and a sample of up to 128 live processes. The
   `observe` thread takes that sample on demand, one at a time for every
   client, starting at most once per 5 s with a 2 s deadline; the control
-  thread never reads `/proc` and waits at most 3 s for a sample in
-  flight without reading further requests. A sample carries `boot_id`,
+  thread never reads `/proc` and waits for a sample in flight, without
+  reading further requests, at most until that deadline; a sample past
+  it is not waited for. A sample carries `boot_id`,
   `observed_ns` (BOOTTIME), `age_ns`, `stale` (a refresh failed or
   older than 10 s), `eligible` and `offered` counts and the process and
   socket gap counts as two separate groups. `incomplete` is set for any
@@ -734,7 +735,10 @@ Start. A refused pack (including a missing directory) leaves only local
 rules, an error line naming the reason and `rules.last_pack_refused` 1 in
 `ctl status`. A generation-wide compilation failure, including exhaustion
 of the 16 matcher build attempts (RULES.md 11.3), prevents startup or
-refuses a reload. It does not by itself count as a pack refusal.
+refuses a reload. It does not by itself count as a pack refusal. If an
+invalid pack rule already refused the pack, the error line keeps that
+reason, the pack's findings are logged, and the attempt counts as a pack
+refusal.
 
 Reload (SIGHUP). The rule directories are read again from the reloaded
 configuration's `rules.*` keys, and the new set is published in the same
@@ -859,7 +863,7 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   `update_failed`, `update_refused`, `unstamped`, `forget_lost`,
   `reads`, `read_refused`, `failed`).
   The optional `rule_health` object sits beside `pipeline`, leaving its
-  128 counters unchanged. It contains four counts since startup as decimal
+  counters unchanged. It contains four counts since startup as decimal
   strings: `homes_dropped`, `homes_unresolved`, `home_read_failures` and
   `evaluations_exhausted`. Older clients ignore the object. Its absence
   means unreported, not zero. The daemon counts every home lookup once,

@@ -47,7 +47,6 @@ rustix = { version = "1.1.6", default-features = false, features = ["process"] }
 saphyr-parser = { version = "0.4.1", default-features = false }
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
 regex-syntax = { version = "0.8.12", default-features = false, features = ["std", "unicode"] }
-regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 log = { version = "0.4.35", default-features = false }
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }

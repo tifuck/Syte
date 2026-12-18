@@ -1,8 +1,9 @@
-//! Regex validation (RULES.md 5.9): every pattern is compiled with the
-//! `regex` crate's byte API under the per-regex size limit, so a
-//! pattern the parser accepts cannot fail when the evaluator compiles it.
+//! Regex validation (RULES.md 5.9): every pattern is built with the
+//! shared matcher's byte `RegexSet` builder under the per-regex size
+//! limit. A pattern the parser accepts builds alone within its compiled
+//! size, which is what the shared matcher reserves for it.
 
-use regex_automata::nfa::thompson;
+use regex::bytes::{RegexSet, RegexSetBuilder};
 use regex_syntax::hir::Look;
 
 use crate::rules::diag::excerpt;
@@ -24,11 +25,26 @@ fn error(message: String) -> RegexError {
     }
 }
 
+/// The byte `RegexSet` of the shared matcher. `limit` bounds the forward
+/// NFA and, separately, the reverse NFA built for the lazy DFA, which
+/// stays configured with an empty cache. Each is checked while states are
+/// added, so it can exceed the final NFA's memory several times over.
+pub(crate) fn regex_set<I, S>(sources: I, limit: usize) -> Result<RegexSet, regex::Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    RegexSetBuilder::new(sources)
+        .size_limit(limit)
+        .dfa_size_limit(0)
+        .build()
+}
+
 /// Validates a regex: length, syntax (look-around and backreferences are
 /// syntax errors in this dialect) and compiled size.
 ///
-/// The compiled size counted against the totals is the memory of the
-/// pattern's Thompson NFA, the quantity `RegexBuilder::size_limit` bounds.
+/// The compiled size counted against the totals is the smallest
+/// [`regex_set`] limit under which the pattern alone builds.
 pub(crate) fn compile_regex(source: &str) -> Result<RegexPattern, RegexError> {
     if source.len() > REGEX_PATTERN_MAX_BYTES {
         return Err(error(format!(
@@ -59,25 +75,26 @@ pub(crate) fn compile_regex(source: &str) -> Result<RegexPattern, RegexError> {
         ),
         too_big: true,
     };
-    regex::bytes::RegexBuilder::new(source)
-        .size_limit(REGEX_COMPILED_MAX_BYTES)
-        .build()
-        .map_err(|err| match err {
-            regex::Error::CompiledTooBig(_) => too_big(),
-            _ => error(format!("bad regex {}", excerpt(source))),
-        })?;
-    let nfa = thompson::Compiler::new()
-        .configure(
-            thompson::Config::new()
-                .utf8(false)
-                .nfa_size_limit(Some(REGEX_COMPILED_MAX_BYTES)),
-        )
-        .build_from_hir(&hir)
-        .map_err(|_| too_big())?;
+    regex_set([source], REGEX_COMPILED_MAX_BYTES).map_err(|err| match err {
+        regex::Error::CompiledTooBig(_) => too_big(),
+        _ => error(format!("bad regex {}", excerpt(source))),
+    })?;
+    // Builder memory only grows, so success is monotonic in the limit.
+    // Settle within 1/64 above the smallest one; a failed build stops as
+    // soon as it passes its limit.
+    let (mut low, mut high) = (0, REGEX_COMPILED_MAX_BYTES);
+    while high - low > high >> 6 {
+        let mid = low + (high - low) / 2;
+        if regex_set([source], mid).is_ok() {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
     Ok(RegexPattern {
         source: source.into(),
         end_anchored: hir.properties().look_set().contains(Look::End),
-        compiled_bytes: nfa.memory_usage(),
+        compiled_bytes: high,
     })
 }
 
@@ -175,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn agrees_with_the_regex_crate() {
+    fn agrees_with_the_shared_builder() {
         for source in [
             r"\w{30}",
             r"\w{40}",
@@ -185,11 +202,28 @@ mod tests {
             r"(?-u:\w){2000}",
         ] {
             let ours = compile_regex(source).is_ok();
-            let theirs = regex::bytes::RegexBuilder::new(source)
-                .size_limit(REGEX_COMPILED_MAX_BYTES)
-                .build()
-                .is_ok();
+            let theirs = regex_set([source], REGEX_COMPILED_MAX_BYTES).is_ok();
             assert_eq!(ours, theirs, "{source}");
+        }
+    }
+
+    #[test]
+    fn compiled_size_is_the_shared_builder_limit_within_a_64th() {
+        // The final forward NFA is smaller than either builder peak here:
+        // reverse Unicode classes, dropped empty states, an alternation.
+        for source in [
+            "a",
+            r"\w",
+            r"\p{Greek}",
+            r"(?i)\w+@\w+",
+            "[a-z]{1000}",
+            r"(?-u:\w){2000}",
+            r"^(?:bash|/bin/bash|/usr/bin/bash) /dev/shm/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*\.sh$",
+        ] {
+            let bytes = compile_regex(source).unwrap().compiled_bytes();
+            assert!(regex_set([source], bytes).is_ok(), "{source}");
+            let below = bytes - (bytes >> 6) - 1;
+            assert!(regex_set([source], below).is_err(), "{source}");
         }
     }
 }

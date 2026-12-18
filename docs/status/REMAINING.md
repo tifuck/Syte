@@ -13,22 +13,15 @@ checks. IDs refer to the original task details in Git history.
   reload. Expose `syte-ctl scan <path>` through the agent. Generated fixtures
   must show matches, clean results, skips and timeouts distinctly. Verify
   failed reloads preserve the active generation. (P3.5.9, P3.3.10, P3.3.8)
-- **Keep failures visible.** Reconcile regex validation with shared matcher
-  memory limits. Preserve both pack and fallback errors. After a partial
-  incident write or restart, retain the alert, recover membership and close
-  data where possible, and report gaps. A stalled sampler must return stale
-  or unavailable data promptly without publishing late results.
-  (P3.1.11, P3.1.12, P1.6.6, P10.1.8)
 - **Bound resource use.** Cap store growth and check startup and paging on a
   populated database. Benchmark queue loss, alert latency, scanner and pack
   memory, and idle/build costs with and without five-second console refresh.
   Repeat with file and connection loads once those sensors exist.
   (P5.3.3, P1.5.1, P1.5.8)
-- **Verify the build and publication settings.** Check the linked eBPF object,
-  toolchain and CO-RE records in CI, not just the host build. Confirm private
-  vulnerability reporting, PR protections and required checks on pushes and
-  fork PRs. Update preview support and security response guidance. Keep
-  CI pins current. (P0.2.11, P0.1.10, P0.2.10)
+- **Verify the publication settings.** Confirm private vulnerability
+  reporting, PR protections and required checks on pushes and fork PRs.
+  Update preview support and security response guidance. Keep CI pins
+  current. (P0.1.10, P0.2.10)
 
 ## 2. Start live coverage and broader detection
 

@@ -149,34 +149,46 @@
 //! writes its changes (INCIDENTS.md sections 3 and 6), so grouping never
 //! touches the consumer or the control thread:
 //!
-//! - [`AlertService::start`] closes every incident the store still has
-//!   open with reason `restart` ([`Store::close_open_incidents`]) before
-//!   the thread takes its first request: the tracker starts empty, so
-//!   nothing could join them. A failure is counted
-//!   (`alerts.incidents_restart_failed`) and logged; alerts are stored
-//!   all the same.
+//! - [`AlertService::start`] first gives stored alerts that lost their
+//!   incident one, at most [`INCIDENT_RECOVER_MAX`] per start
+//!   ([`Store::recover_unlinked_alerts`]): an alert is linked again to
+//!   the incident it opened, else it gets one of its own, closed as `recovered`
+//!   (`alerts.incidents_restart_split`); which incident it joined is
+//!   unknown, and a gap splits, never merges. Alerts left for the next
+//!   start are `alerts.incidents_restart_unlinked`. Then it closes every
+//!   incident the store still has open with reason `restart`
+//!   ([`Store::close_open_incidents`]), before the thread takes its first
+//!   request: the tracker starts empty, so nothing could join them. A
+//!   failure of either is counted (`alerts.incidents_restart_failed`) and
+//!   logged; alerts are stored all the same.
 //! - Only a committed write reaches the tracker: [`Incidents::raised`]
 //!   after `store_alert` succeeded, [`Incidents::repeated`] after an
 //!   update changed the stored alert, also the update `bind` returned,
 //!   which runs right after its alert. Each change it returns is written
-//!   at once with [`Store::record_incident`], after the alert change was
-//!   published. A failed or refused write, a stale update, a suppressed or
-//!   merged match and a health alert reach no incident.
-//! - While an incident is open the thread wakes every [`INCIDENT_CHECK`]
-//!   and calls [`Incidents::expire`] on the health clock, so a quiet
-//!   incident closes (`idle`, `span`) without a later alert, whether the
-//!   thread is idle or busy: a due check runs before the next queued
-//!   request is taken. With none open it waits only for requests. The
+//!   with [`Store::record_incident`], after the alert change was
+//!   published, in order behind any change still waiting. A failed or
+//!   refused write, a stale update, a suppressed or merged match and a
+//!   health alert reach no incident.
+//! - While an incident is open or a change waits, the thread wakes every
+//!   [`INCIDENT_CHECK`] and calls [`Incidents::expire`] on the health
+//!   clock, so a quiet incident closes (`idle`, `span`) without a later
+//!   alert, whether the thread is idle or busy: a due check runs before
+//!   the next queued request is taken. With none open and nothing waiting
+//!   it waits only for requests. The
 //!   check is an [`Instant`] deadline, which stops during a suspend; the
 //!   health clock does not, so after a resume an incident past its limit
 //!   closes at the next check, at most [`INCIDENT_CHECK`] later, with
 //!   that check's wall time.
 //! - A failed incident write is counted (`alerts.incidents_record_failed`)
-//!   and logged once until one succeeds. The alert stays stored, but any
-//!   link in the failed write is lost. Only a later successful change to
-//!   the same incident can repair its state, not the link. If the final
-//!   close fails, a stored incident can remain open until a restart closes
-//!   it. A restart cannot recover an incident that was never written.
+//!   and logged once until one succeeds. The alert stays stored and the
+//!   change waits, with its link and close, at most
+//!   [`INCIDENT_RETRY_MAX`]. The next change
+//!   or check writes the waiting ones first, in order, stopping at the
+//!   first failure. Changes dropped at the limit (the oldest), with an
+//!   alert that is gone, or still waiting when the thread stops after one
+//!   last try are counted (`alerts.incidents_record_lost`) and logged. A
+//!   lost link is recovered at the next start as above; a lost close
+//!   becomes `restart`, closed at that start.
 //! - The tracker's [`IncidentCounters`] and the open incidents are reported
 //!   as `alerts.incidents_*`. The tracker bounds its own state
 //!   (INCIDENTS.md section 5).
@@ -193,6 +205,7 @@
 //! ends with the process. A client request still queued when the channel
 //! goes away answers [`Refused::Stopped`].
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -274,6 +287,14 @@ const ALLOWLIST_RETRY: Duration = Duration::from_secs(60);
 /// How often the `alerts` thread closes expired incidents while one is
 /// open (module docs, incidents).
 pub const INCIDENT_CHECK: Duration = Duration::from_secs(60);
+
+/// Incident writes that failed and wait to be retried, oldest first; at
+/// the limit the oldest is dropped (module docs, incidents).
+pub const INCIDENT_RETRY_MAX: usize = 256;
+
+/// Alerts without an incident that one start gives one
+/// ([`Store::recover_unlinked_alerts`]); the rest wait for the next start.
+pub const INCIDENT_RECOVER_MAX: usize = 4096;
 
 /// The request channel: writes, client requests and the stop request.
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
@@ -642,8 +663,13 @@ struct Shared {
     incidents_open: AtomicU64,
     incidents_recorded: AtomicU64,
     incidents_record_failed: AtomicU64,
+    /// Incident writes given up.
+    incidents_record_lost: AtomicU64,
     incidents_restart_closed: AtomicU64,
     incidents_restart_failed: AtomicU64,
+    /// Alerts without an incident the last start split off, and left.
+    incidents_restart_split: AtomicU64,
+    incidents_restart_unlinked: AtomicU64,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -1192,12 +1218,24 @@ impl AlertStats {
                 load(&s.incidents_record_failed),
             ),
             (
+                "alerts.incidents_record_lost",
+                load(&s.incidents_record_lost),
+            ),
+            (
                 "alerts.incidents_restart_closed",
                 load(&s.incidents_restart_closed),
             ),
             (
                 "alerts.incidents_restart_failed",
                 load(&s.incidents_restart_failed),
+            ),
+            (
+                "alerts.incidents_restart_split",
+                load(&s.incidents_restart_split),
+            ),
+            (
+                "alerts.incidents_restart_unlinked",
+                load(&s.incidents_restart_unlinked),
             ),
             ("alerts.failed", u64::from(self.failed())),
         ]
@@ -1249,8 +1287,11 @@ struct Worker {
     incidents: Incidents,
     /// Whether the last incident write failed (logging only).
     incidents_failing: bool,
+    /// Incident changes not written yet, oldest first, at most
+    /// [`INCIDENT_RETRY_MAX`].
+    incidents_retry: VecDeque<(IncidentRecord, Option<EventKey>)>,
     /// When to run [`Worker::expire_incidents`] next; `None` while no
-    /// incident is open.
+    /// incident is open and no write waits.
     incidents_at: Option<Instant>,
     /// [`INCIDENT_CHECK`]; shorter in tests.
     incident_check: Duration,
@@ -1641,9 +1682,50 @@ impl Worker {
         }
     }
 
-    /// Closes the incidents the store still has open: the tracker starts
-    /// empty, so nothing can join them (module docs, incidents).
+    /// Gives alerts that lost their incident one, then closes the
+    /// incidents the store still has open: the tracker starts empty, so
+    /// nothing can join them (module docs, incidents).
     fn recover_incidents(&mut self, now: WallTime) {
+        match self
+            .store
+            .recover_unlinked_alerts(now, INCIDENT_RECOVER_MAX)
+        {
+            Ok(done) => {
+                let s = &self.shared;
+                let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+                s.incidents_restart_split
+                    .store(count(done.split), Ordering::Relaxed);
+                s.incidents_restart_unlinked
+                    .store(count(done.left), Ordering::Relaxed);
+                if done.linked > 0 {
+                    log::info!(
+                        "incidents: {} alerts linked again to the incident they opened",
+                        done.linked
+                    );
+                }
+                if done.split > 0 {
+                    log::warn!(
+                        "incidents: {} alerts had lost their incident; each now has one \
+                         of its own, closed as {}",
+                        done.split,
+                        syte_store::RECOVERED_REASON
+                    );
+                }
+                if done.left > 0 {
+                    log::warn!(
+                        "incidents: {} more alerts without an incident wait for the next start",
+                        done.left
+                    );
+                }
+            }
+            Err(e) => {
+                bump(&self.shared.incidents_restart_failed);
+                log::error!(
+                    "incidents: recovering alerts without an incident failed: {e}; they stay \
+                     without one"
+                );
+            }
+        }
         match self.store.close_open_incidents(now) {
             Ok(closed) => {
                 let n = u64::try_from(closed).unwrap_or(u64::MAX);
@@ -1670,32 +1752,18 @@ impl Worker {
         self.group(changes);
     }
 
-    /// Writes the tracker's changes in order, reports its counters and
-    /// plans the next expiry run.
+    /// Queues the tracker's changes behind those waiting, writes them in
+    /// order, reports the counters and plans the next expiry run.
     fn group(&mut self, changes: Vec<IncidentChange>) {
         for change in &changes {
-            let record = incident_record(&change.incident);
-            match self.store.record_incident(&record, change.alert) {
-                Ok(_) => {
-                    bump(&self.shared.incidents_recorded);
-                    if self.incidents_failing {
-                        log::info!("incidents: writes succeed again");
-                        self.incidents_failing = false;
-                    }
-                }
-                Err(e) => {
-                    bump(&self.shared.incidents_record_failed);
-                    if !self.incidents_failing {
-                        log::error!(
-                            "incidents: recording incident {} failed: {e}; \
-                             further failures are counted until a write succeeds",
-                            record.id
-                        );
-                        self.incidents_failing = true;
-                    }
-                }
+            if self.incidents_retry.len() == INCIDENT_RETRY_MAX {
+                self.incidents_retry.pop_front();
+                bump(&self.shared.incidents_record_lost);
             }
+            self.incidents_retry
+                .push_back((incident_record(&change.incident), change.alert));
         }
+        self.write_incidents();
         let IncidentCounters {
             opened,
             joined,
@@ -1709,10 +1777,68 @@ impl Worker {
         s.incidents_overflow.store(overflow, Ordering::Relaxed);
         let open = u64::try_from(self.incidents.len()).unwrap_or(u64::MAX);
         s.incidents_open.store(open, Ordering::Relaxed);
-        if self.incidents.is_empty() {
+        if self.incidents.is_empty() && self.incidents_retry.is_empty() {
             self.incidents_at = None;
         } else if self.incidents_at.is_none() {
             self.incidents_at = Some(Instant::now() + self.incident_check);
+        }
+    }
+
+    /// Writes the waiting incident changes in order until one fails; the
+    /// rest wait for the next change or check. A change whose alert is gone
+    /// can never be written and is dropped.
+    fn write_incidents(&mut self) {
+        while let Some((record, alert)) = self.incidents_retry.front() {
+            match self.store.record_incident(record, *alert) {
+                Ok(_) => {
+                    bump(&self.shared.incidents_recorded);
+                    if self.incidents_failing {
+                        log::info!("incidents: writes succeed again");
+                        self.incidents_failing = false;
+                    }
+                }
+                Err(syte_store::Error::NotFound(key)) => {
+                    bump(&self.shared.incidents_record_lost);
+                    log::warn!(
+                        "incidents: alert {key} of incident {} is gone; its link is dropped",
+                        record.id
+                    );
+                }
+                Err(e) => {
+                    bump(&self.shared.incidents_record_failed);
+                    if !self.incidents_failing {
+                        log::error!(
+                            "incidents: recording incident {} failed: {e}; it is retried \
+                             and further failures are counted until a write succeeds",
+                            record.id
+                        );
+                        self.incidents_failing = true;
+                    }
+                    break;
+                }
+            }
+            self.incidents_retry.pop_front();
+        }
+    }
+
+    /// The last try for incident changes still waiting when the thread
+    /// stops; what is left is lost and counted, and the next start gives
+    /// its alerts an incident ([`Worker::recover_incidents`]).
+    fn finish_incidents(&mut self) {
+        if self.incidents_retry.is_empty() {
+            return;
+        }
+        self.write_incidents();
+        let lost = self.incidents_retry.len();
+        if lost > 0 {
+            self.incidents_retry.clear();
+            self.shared
+                .incidents_record_lost
+                .fetch_add(u64::try_from(lost).unwrap_or(u64::MAX), Ordering::Relaxed);
+            log::error!(
+                "incidents: {lost} incident changes were not written before the stop; \
+                 the next start recovers their alerts"
+            );
         }
     }
 
@@ -1802,6 +1928,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
             Err(_) => break,
         }
     }
+    worker.finish_incidents();
 }
 
 /// The running `alerts` thread.
@@ -1840,6 +1967,7 @@ impl AlertService {
             refresh_at: None,
             incidents: Incidents::new(),
             incidents_failing: false,
+            incidents_retry: VecDeque::new(),
             incidents_at: None,
             incident_check: INCIDENT_CHECK,
             clock: health_clock,

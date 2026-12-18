@@ -64,7 +64,9 @@ I/O; the agent reads the directories.
   pack yields a local-only generation (`PackStatus::Failed`); a local
   activation failure skips its owning file, including an enabling override.
   All builds, isolation probes and retries share 16 attempts. `Err` rejects
-  the whole candidate; never publish a partial result.
+  the whole candidate; never publish a partial result. Its
+  `CompileFailure::failed_pack` keeps the findings of a pack that failed
+  before the local fallback was refused.
 - `RuleSet::effective_mode(rule, global)` and `effective_mode(override
   mode, status, global)`: the 9.3 mode of a rule (deprecated stays off,
   then the override's mode, then the status); `RuleSet::override_for`.
@@ -133,9 +135,9 @@ with RULES.md.
   adversarial 1 MiB file in well under a second in release builds.
 - `aho-corasick` 1.1 (MIT OR Unlicense, already used by `regex`):
   overlapping prefix, suffix and substring matches.
-- `regex` 1.13 (byte API, Unicode on), `regex-syntax` 0.8 (end-anchor
-  analysis, 5.9) and `regex-automata` 0.4 (compiled NFA size for the
-  totals), all MIT OR Apache-2.0 and one family.
+- `regex` 1.13 (byte API, Unicode on; its `RegexSet` builder also measures
+  each pattern's compiled size) and `regex-syntax` 0.8 (end-anchor
+  analysis, 5.9), both MIT OR Apache-2.0 and one family.
 
 ## Rule fields (`src/rules/resolve.rs`)
 

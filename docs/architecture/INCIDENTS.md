@@ -17,8 +17,9 @@ stay whole and are never changed by grouping.
   incident (`IncidentId`). It is unique across agent restarts, as alert
   keys are, and needs no counter of its own.
 - The tracker assigns each stored non-health alert to exactly one
-  incident for good. Health alerts belong to none (section 7). If the
-  incident write fails, the store loses that alert's link (section 6).
+  incident for good. Health alerts belong to none (section 7). A failed
+  incident write is retried; a link lost anyway is recovered at the next
+  start, as the incident the alert opened or one of its own (section 6).
 - Grouping never drops, hides or delays an alert: the alert is stored and
   sent before it is grouped, and every limit makes an alert open a new
   incident, never lose its own.
@@ -109,6 +110,8 @@ only starts a new session, and a key includes the start time.
   - `restart`: the agent restarted. The tracker is in memory; on start the
     agent closes every incident the store still has open
     (`Store::close_open_incidents`), since nothing can join them any more.
+  - `recovered`: an incident the agent made on start for an alert that
+    had lost its incident (section 6); closed at once.
 
 Times: idle and span are measured on the monotonic clock of the alert
 events (`ts_mono_ns`, and a repeat's newest match), like the dedupe
@@ -167,6 +170,13 @@ created by migration 4. API in `crates/store/src/incidents.rs`:
   change position only if something changed, so a retried call is
   harmless. Each change carries the whole incident state but only its
   own alert link, if any.
+- `recover_unlinked_alerts(at, max)`: one transaction that gives up to
+  `max` stored non-health alerts without a link, oldest first, an
+  incident: the one the alert opened (same id) if it is stored, else
+  one of its own (its severity, first and last seen and process, no
+  session) closed at `at` with reason `recovered`. Which incident an
+  alert joined is not stored anywhere but in the lost link, so like
+  every other gap (section 2.1) it splits, never merges.
 - `close_open_incidents(at)`: closes every open incident with reason
   `restart`.
 - `get_incident(id)` and `list_incident_changes(after, limit)`: the
@@ -182,9 +192,14 @@ alert joins it).
 The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
 `crates/agent/src/alerts.rs` module docs):
 
-- On start, before it takes a request: `close_open_incidents` with the
-  wall time; a failure is counted (`alerts.incidents_restart_failed`)
-  and logged, and alerts are stored all the same.
+- On start, before it takes a request: `recover_unlinked_alerts` with
+  the wall time, at most 4096 alerts per start
+  (`alerts.incidents_restart_linked`, `_split`, and `_unlinked` for
+  those left to the next start), then `close_open_incidents`
+  (`alerts.incidents_restart_closed`). A failure of either is counted
+  (`alerts.incidents_restart_failed`) and logged, and alerts are stored
+  all the same. An alert committed right before a crash, without its
+  incident write, is recovered this way.
 - After `store_alert` of a raised alert succeeds:
   `Incidents::raised(&stamped_event)`, then `record_incident` for each
   change it returns, with the linked alert where it names one.
@@ -203,16 +218,21 @@ The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
   that check's wall time.
 - A failed `record_incident` is counted
   (`alerts.incidents_record_failed`) and logged once until one
-  succeeds. The alert stays stored, but the agent does not retry the
-  write. Any link in that call is lost. Only a later successful write
-  for the same incident can repair its state, not the missing link.
-  If the final close fails, a stored incident can remain open until a
-  restart successfully closes it with reason `restart`. A restart
-  cannot recover an incident that was never written.
+  succeeds. The alert stays stored and the change waits, with its link
+  and close, at most 256 (`alerts.incidents_pending`). The next change
+  or check (`INCIDENT_CHECK`, also with no incident open) writes the
+  waiting ones first, in order, stopping at the first failure; a
+  retried write is harmless. A change dropped at the limit (the oldest),
+  one whose alert is gone, or one still waiting when the thread stops
+  after a last try is lost, counted (`alerts.incidents_record_lost`)
+  and logged. The next start recovers a lost link as above; a lost
+  close leaves the incident open until that start closes it with
+  reason `restart`, so the original reason and time are gone.
 - `ctl status` shows the tracker's counters
   (`alerts.incidents_opened`, `_joined`, `_closed`, `_overflow`), the
   open incidents (`alerts.incidents_open`), writes
-  (`alerts.incidents_recorded`) and `alerts.incidents_restart_closed`.
+  (`alerts.incidents_recorded`) and the start's recovery counters
+  above.
 
 ## 7. Health alerts
 

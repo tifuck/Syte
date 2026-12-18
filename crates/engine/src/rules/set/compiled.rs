@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use syte_common::Mode;
 
-use super::{Outcome, PackStatus, RuleFile, Totals, effective_mode, finish, prepare};
+use super::{Assembly, Outcome, PackStatus, RuleFile, Totals, effective_mode, finish, prepare};
 use crate::rules::compile::{Dispatch, Homes};
-use crate::rules::diag::{Code, Diagnostics, excerpt};
+use crate::rules::diag::{Code, Diagnostic, Diagnostics, excerpt};
 use crate::rules::{
     CompilationPlan, CompileError, CompiledRules, Document, Override, Rule, TextMatchers,
 };
@@ -16,6 +16,25 @@ use crate::rules::{
 // One failed build, an effective pack baseline, at most 13 bisections
 // (8192 rules), and a fresh build. All retries share this same allowance.
 const BUILD_ATTEMPTS: usize = 16;
+
+/// Refusal of the whole candidate. A pack that failed before the error
+/// keeps its findings: the local fallback's error does not replace them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileFailure {
+    /// The generation-wide error.
+    pub error: CompileError,
+    /// The findings of a pack that had already failed
+    /// ([`PackStatus::Failed`]), as [`super::RuleSet::diagnostics`] would
+    /// list them; `None` if the pack had not failed.
+    pub failed_pack: Option<Vec<Diagnostic>>,
+}
+
+fn failure(assembly: &Assembly<'_>, error: CompileError) -> CompileFailure {
+    CompileFailure {
+        error,
+        failed_pack: (assembly.pack == PackStatus::Failed).then(|| assembly.diagnostics.clone()),
+    }
+}
 
 /// Compile captured bytes under the same source policy as [`super::load_rule_set`].
 /// The caller verifies the pack and supplies one canonical home snapshot.
@@ -26,9 +45,13 @@ pub fn load_compiled_rules(
     files: &[RuleFile<'_>],
     global: Mode,
     homes: &[&[u8]],
-) -> Result<CompiledRules, CompileError> {
+) -> Result<CompiledRules, CompileFailure> {
     let mut remaining = BUILD_ATTEMPTS;
-    compile(files, global, Homes::new(homes)?, &mut remaining)
+    let homes = Homes::new(homes).map_err(|error| CompileFailure {
+        error,
+        failed_pack: None,
+    })?;
+    compile(files, global, homes, &mut remaining)
 }
 
 fn compile(
@@ -36,17 +59,17 @@ fn compile(
     global: Mode,
     homes: Homes<'_>,
     remaining: &mut usize,
-) -> Result<CompiledRules, CompileError> {
+) -> Result<CompiledRules, CompileFailure> {
     let assembly = prepare(files, Some(&homes));
     compile_prepared(assembly, global, homes, remaining)
 }
 
 fn compile_prepared(
-    mut assembly: super::Assembly<'_>,
+    mut assembly: Assembly<'_>,
     global: Mode,
     homes: Homes<'_>,
     remaining: &mut usize,
-) -> Result<CompiledRules, CompileError> {
+) -> Result<CompiledRules, CompileFailure> {
     loop {
         let outcomes = assembly.resolve(Some(&homes));
         // Borrow exactly the documents finish() will move, in the same order.
@@ -70,8 +93,9 @@ fn compile_prepared(
             |id| overrides.get(id.as_str()).copied(),
             global,
             homes.clone(),
-        )?;
-        charge(remaining)?;
+        )
+        .map_err(|error| failure(&assembly, error))?;
+        charge(remaining).map_err(|error| failure(&assembly, error))?;
         let error = match TextMatchers::new(&plan) {
             Ok(text) => {
                 let dispatch = Dispatch::new(plan, text);
@@ -79,7 +103,8 @@ fn compile_prepared(
             }
             Err(error) => error,
         };
-        let (owner, error) = isolate(plan, global, &overrides, error, remaining)?;
+        let (owner, error) = isolate(plan, global, &overrides, error, remaining)
+            .map_err(|error| failure(&assembly, error))?;
         let mut diags = Diagnostics::new(owner.path());
         diagnose(&mut diags, owner.rule, owner.enabling, &error);
         if owner.is_pack() {
@@ -97,7 +122,7 @@ fn compile_prepared(
                 .position(|(file, outcome)| {
                     matches!(outcome, Outcome::Loaded) && file.path == owner.path()
                 })
-                .ok_or(error)?;
+                .ok_or_else(|| failure(&assembly, error))?;
             assembly.rejected[index] = Some(diags);
         }
     }
@@ -343,8 +368,68 @@ match:
                 Homes::new(&[home.as_bytes()]).unwrap(),
                 &mut remaining,
             );
-            assert_eq!(result.unwrap_err(), CompileError::IsolationExhausted);
+            let failure = result.unwrap_err();
+            assert_eq!(failure.error, CompileError::IsolationExhausted);
+            assert_eq!(failure.failed_pack, None);
             assert_eq!(remaining, 0);
         }
+    }
+
+    #[test]
+    fn exhausted_local_fallback_keeps_the_failed_pack_findings() {
+        let pack = PACK.replace("process.name", "process.nope");
+        let patterns = vec!["'~/**'"; 24].join(", ");
+        let local = PACK.replace("LNX-EXEC-0001", "LOCAL-A").replace(
+            "process.name: example",
+            &format!("process.exe: {{glob: [{patterns}]}}"),
+        );
+        let files = [
+            RuleFile {
+                path: "execution/LNX-EXEC-0001.yaml",
+                source: Source::PackagedPack,
+                bytes: pack.as_bytes(),
+            },
+            RuleFile {
+                path: "a.rules.yaml",
+                source: Source::Local,
+                bytes: local.as_bytes(),
+            },
+        ];
+        let home = format!("/{}", "h".repeat(3900));
+        // The pack fails to parse; the local-only build fails and its
+        // isolation probe has no attempt left.
+        let mut remaining = 1;
+        let failure = compile(
+            &files,
+            Mode::Audit,
+            Homes::new(&[home.as_bytes()]).unwrap(),
+            &mut remaining,
+        )
+        .unwrap_err();
+        assert_eq!(failure.error, CompileError::IsolationExhausted);
+        let diags = failure.failed_pack.unwrap();
+        assert!(!diags.is_empty());
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.path() == files[0].path && d.rule_id() == Some("LNX-EXEC-0001"))
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.level() == crate::rules::Level::Error)
+        );
+
+        // Without the local file, the fallback publishes the same findings.
+        let mut remaining = 1;
+        let set = compile(
+            &files[..1],
+            Mode::Audit,
+            Homes::new(&[]).unwrap(),
+            &mut remaining,
+        )
+        .unwrap();
+        assert_eq!(set.set().pack(), PackStatus::Failed);
+        assert_eq!(set.set().diagnostics(), diags);
     }
 }

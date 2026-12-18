@@ -26,8 +26,10 @@ is partly implemented, only the working part is described here.
   availability and each capability, with those the sensors require marked.
   A running service does not prove coverage. `events tail` streams events;
   the process view shows observed lineage. Socket, executable metadata and
-  resource samples are snapshots, not network or file event streams.
-  (P1.4.4, P5.1.3, P10.1.2, P10.1.5)
+  resource samples are snapshots, not network or file event streams. A
+  stalled sample is not waited for past its deadline: readers get the
+  last one marked stale, or `unavailable`. (P1.4.4, P5.1.3, P10.1.2,
+  P10.1.5, P10.1.8)
 
 ## Detect and investigate
 
@@ -41,6 +43,10 @@ is partly implemented, only the working part is described here.
   and missing home-directory inputs have health counters.
   (P3.1.1, P3.1.2, P3.1.3, P3.1.6, P3.1.7, P3.1.8, P3.1.9, P3.1.10, P3.5.6,
   P1.6.7)
+- A regex that validates builds alone in the shared matcher within the
+  reservation it is charged. A pack refused inside the compiler keeps its
+  reason and findings when the local fallback fails too, and the running
+  generation stays. (P3.1.11, P3.1.12)
 - **Scanning components only.** The engine supports SHA-256 and IP indicators
   of compromise (IOCs), cached file verdicts and YARA-X. The agent loads pack
   and local IOC lists and compiles YARA from verified pack bytes. There are
@@ -48,11 +54,14 @@ is partly implemented, only the working part is described here.
   integrity monitoring (FIM) has packaged watchlists, not a baseline or event
   producer. (P3.3.1, P3.3.2, P3.3.7, P3.3.9, P2.1.3)
 - SQLite stores alerts and evidence. The agent deduplicates repeats, groups
-  incidents, applies expiring allowlists and records health alerts. The CLI
+  incidents, applies expiring allowlists and records health alerts. Failed
+  incident writes are retried; at start, alerts that lost their incident
+  get one back, and losses are counted. The CLI
   lists, shows and tails alerts, inspects incidents and exposes action history.
   Root can acknowledge alerts, edit allowlists, set or reset rule overrides
-  and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P3.2.1,
-  P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9, P10.1.6)
+  and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P1.6.6,
+  P3.2.1, P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9,
+  P10.1.6)
 
 ## Install and use the desktop
 
@@ -91,8 +100,10 @@ is partly implemented, only the working part is described here.
   P0.1.11, P0.1.12, P0.2.6)
 - The Rust workspace shares versioned events, JSON lines, process identities
   and local control messages. CI, hygiene checks, ShellCheck and disposable
-  VM tooling cover builds and tests. (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5,
-  P0.2.7, P0.2.8, P0.2.9, P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
+  VM tooling cover builds and tests. CI also links the eBPF object with the
+  pinned toolchain and checks its programs, maps and CO-RE records.
+  (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5, P0.2.7, P0.2.8, P0.2.9, P0.2.11,
+  P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
 - Mutation reviews strengthened core, sensor, store, engine, agent and CLI
   tests. Measuring the isolated rule-limit test did not justify optimization;
   its boundary checks remain intact. (P1.5.2, P1.5.3, P1.5.4, P1.5.5, P1.5.6,
