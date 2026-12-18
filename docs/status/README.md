@@ -118,7 +118,9 @@ is partly implemented, only the working part is described here.
 - The Rust workspace shares versioned events, JSON lines, process identities
   and local control messages. CI, hygiene checks, ShellCheck and disposable
   VM tooling cover builds and tests. CI also links the eBPF object with the
-  pinned toolchain and checks its programs, maps and CO-RE records.
+  pinned toolchain and checks its programs, maps and CO-RE records. The
+  Fedora guest runs the release build with that object and checks hook
+  attachment, live alerts, storage and replay across restarts.
   (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5, P0.2.7, P0.2.8, P0.2.9, P0.2.11,
   P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
 - Mutation reviews strengthened core, sensor, store, engine, agent and CLI

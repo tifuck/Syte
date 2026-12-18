@@ -1,9 +1,9 @@
 # Syte: remaining work
 
-[What works today](README.md) is an audit-only preview. The next useful
-milestone is a bounded, on-demand scan with a result an operator can verify.
-Build live coverage before enforcement. Use disposable guests for privileged
-checks. IDs refer to the original task details in Git history.
+[What works today](README.md) is an audit-only preview with bounded
+on-demand scanning. Build live coverage before enforcement. Use disposable
+guests for privileged checks. IDs refer to the original task details in Git
+history.
 
 ## 1. Finish the existing Linux paths
 

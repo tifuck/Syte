@@ -172,8 +172,11 @@ jobs:
   # the tools and versions of release.yml and fails unless
   # scripts/ebpf-build.sh accepts its CO-RE records and
   # scripts/ebpf-object-check.sh its programs, maps, license and BTF. The
-  # object is not uploaded; the vm job does not load it.
+  # vm job embeds this same object, checking its digest independently.
   ebpf:
+    outputs:
+      sensor_id: ${{ steps.upload.outputs.artifact-id }}
+      sensor_sha: ${{ steps.sensor.outputs.sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -232,10 +235,22 @@ jobs:
           sh scripts/tests/ebpf-build-test.sh
           sh scripts/tests/ebpf-object-check-test.sh
       - name: Build and check the exec-sensor object
+        id: sensor
         run: |
           set -eu
           CARGO_TARGET_DIR=$RUNNER_TEMP/ebpf LIBBPF_INCLUDE=/usr/include sh scripts/ebpf-build.sh exec-sensor
           cat "$RUNNER_TEMP/ebpf/ebpf-shim/tools.txt"
+          read -r sha file < "$RUNNER_TEMP/ebpf/ebpf-shim/exec-sensor.sha256"
+          [ "$file" = exec-sensor ]
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+      - name: Pass the checked object to the guest test
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: exec-sensor-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ebpf/bpfel-unknown-none/release/exec-sensor
+          if-no-files-found: error
+          retention-days: 1
 
   # ADR-0019: the VM test runner (scripts/vm-test.sh). Its offline tests run
   # first. Then it boots the oldest and newest matrix entries (ADR-0011:
@@ -244,6 +259,7 @@ jobs:
   # GitHub's changelog (docs/research/2026-12-12-vm-test-runners.md). Images
   # come from the vendor hosts and are verified on every run; no cache yet.
   vm:
+    needs: ebpf
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -252,6 +268,23 @@ jobs:
           persist-credentials: false
       - name: VM runner tests (offline)
         run: sh scripts/tests/vm-test-test.sh
+      - name: Download this run's verified exec-sensor
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ebpf.outputs.sensor_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/sensor
+      - name: Embed the sensor in a locked release build and test the build guard
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/host
+          OBJ: ${{ runner.temp }}/sensor/exec-sensor
+          SHA: ${{ needs.ebpf.outputs.sensor_sha }}
+        run: |
+          set -eu
+          rustup toolchain install --no-self-update
+          SYTE_EXEC_SENSOR_OBJECT="$OBJ" SYTE_EXEC_SENSOR_SHA256="$SHA" \
+            cargo build --release --locked -p syte-agent -p syte-ctl --features require-exec-sensor
+          sh scripts/tests/exec-sensor-guard-test.sh "$OBJ" "$SHA"
       # Recommends kept on purpose: QEMU's firmware and ROM packages may be
       # among them (not checked).
       - name: Install QEMU and xorriso
@@ -268,5 +301,8 @@ jobs:
           ls -l /dev/kvm
       - name: Rocky Linux 9 (oldest kernel)
         run: sh scripts/vm-test.sh --accel kvm --check rocky9 -- uname -r
-      - name: Fedora (newest kernel)
-        run: sh scripts/vm-test.sh --accel kvm --check fedora -- uname -r
+      - name: Fedora (newest kernel) — sensor, stored alerts and replay
+        env:
+          B: ${{ runner.temp }}/host/release
+          SHA: ${{ needs.ebpf.outputs.sensor_sha }}
+        run: sh scripts/vm-live-alert.sh

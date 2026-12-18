@@ -44,8 +44,9 @@ tests/
   scenarios/                benign ATT&CK emulations, one per rule (VM only)
   desktop/                  native desktop capture in a VM
   desktop-ui/               isolated UI document checks
-scripts/                    check-hygiene.sh, vm-test.sh, ebpf-build.sh,
-                            ebpf-object-check.sh, release.sh, hooks/, tests/
+scripts/                    check-hygiene.sh, vm-test.sh, vm-live-alert.sh,
+                            ebpf-build.sh, ebpf-object-check.sh, release.sh,
+                            hooks/, tests/
 docs/                       PLAN.md; architecture/ (design), decisions/ (ADRs),
                             design/, research/, status/ (implemented and remaining)
 .github/workflows/ci.yml    lint, test, deny, hygiene, secrets, ebpf, vm; release.yml
