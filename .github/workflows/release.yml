@@ -64,18 +64,35 @@ jobs:
           rustup toolchain install "$EBPF_TOOLCHAIN" --no-self-update --profile minimal --component rust-src
           rustc --version
           rustc "+$EBPF_TOOLCHAIN" -vV
-      # bpftool on Ubuntu 24.04 is linux-tools for the running kernel.
-      # libwebkit2gtk-4.1-0 pulls GTK 3; the desktop links the runtime
-      # SONAMEs (crates/desktop/src/native.rs), so no -dev packages.
+      # Ubuntu 24.04: clang and llvm-objdump 18, libbpf 1.3 headers, as
+      # crates/sensor-linux-ebpf/README.md allows. libwebkit2gtk-4.1-0 pulls
+      # GTK 3; the desktop links the runtime SONAMEs
+      # (crates/desktop/src/native.rs), so no -dev packages.
       - name: Install the build tools
         run: |
           set -eu
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev zstd \
-            linux-tools-common "linux-tools-$(uname -r)" libwebkit2gtk-4.1-0
+            libwebkit2gtk-4.1-0
           clang --version | head -n 1
           llvm-objdump --version | grep -i 'llvm version'
-          bpftool version
+      # The official static release asset, the bpftool version of
+      # crates/sensor-linux-ebpf/README.md. Ubuntu ships bpftool only in
+      # linux-tools-$(uname -r), a package per kernel build that the archive
+      # must carry for the runner image's exact azure kernel.
+      - name: Install bpftool 7.7.0
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/bpftool.tar.gz" \
+            https://github.com/libbpf/bpftool/releases/download/v7.7.0/bpftool-v7.7.0-amd64.tar.gz
+          echo "09150596f09356b0ff632dd7f9856e0ea86bf96b269e9bc94278d9a9432a268c  $RUNNER_TEMP/bpftool.tar.gz" |
+            sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/bpftool.tar.gz" -C "$RUNNER_TEMP/bin" bpftool
+          # The archive stores it without the execute bit.
+          chmod 0755 "$RUNNER_TEMP/bin/bpftool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/bpftool" version
       # The official release asset (crates/sensor-linux-ebpf/README.md).
       - name: Install bpf-linker 0.13.0
         run: |
@@ -167,15 +184,31 @@ jobs:
             fi
             gh release upload "$TAG" --clobber "$@"
           else
+            # The notes stay on the published release: written for users.
+            # The key is the one get-syte.sh trusts; update the id with it.
+            key=$(sed -n 's/^PUBKEY=//p' "$GITHUB_WORKSPACE/packaging/get-syte.sh")
+            [ -n "$key" ] || { echo 'get-syte.sh embeds no public key' >&2; exit 1; }
+            url=https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh
             {
-              printf 'Unsigned draft. It stays a draft until the maintainer signs it offline\n'
-              printf '(ADR-0012), which attaches release-manifest.txt.minisig and publishes:\n\n'
-              printf '    sh packaging/sign-release.sh --publish %s\n\n' "$TAG"
-              printf 'Install a published release as root:\n\n'
-              printf '    sh get-syte.sh --cli --version %s\n' "$TAG"
-              printf '    sh get-syte.sh --desktop --user LOGIN --version %s\n\n' "$TAG"
-              printf 'get-syte.sh verifies the signature before it reads the manifest.\n'
+              printf 'Syte %s for Linux x86_64: a CLI bundle for servers and a desktop bundle\n' "$TAG"
+              printf 'with the app, top-bar indicator and login notifications.\n\n'
+              printf 'Install `minisign` first; get-syte.sh checks the release signature with it:\n\n'
+              printf -- '- Ubuntu, Debian: `sudo apt install minisign`\n'
+              printf -- '- Arch Linux: `sudo pacman -S minisign`\n'
+              printf -- '- Fedora, or RHEL and compatible with EPEL: `sudo dnf install minisign`\n\n'
+              printf 'Headless server, CLI only:\n\n'
+              printf '    curl -fsSL %s | sudo sh -s -- --cli\n\n' "$url"
+              printf 'Desktop, for your login:\n\n'
+              printf '    curl -fsSL %s | sudo sh -s -- --desktop --user "$USER"\n\n' "$url"
+              printf 'Add `--version %s` to install this release instead of the latest.\n\n' "$TAG"
+              printf 'Release signing key (minisign Ed25519, key id 5BA7CA55BA4FDB96):\n\n'
+              printf '    %s\n\n' "$key"
+              printf 'To verify by hand, check the manifest signature, then compare the\n'
+              printf 'archive SHA-256 with the manifest:\n\n'
+              printf '    minisign -V -P %s -m release-manifest.txt\n' "$key"
+              printf '    sha256sum syte-*.tar.gz\n'
             } > "$RUNNER_TEMP/notes.md"
             gh release create "$TAG" --draft --verify-tag --title "Syte $TAG" \
               --notes-file "$RUNNER_TEMP/notes.md" "$@"
+            echo "Draft $TAG created. Sign it offline: sh packaging/sign-release.sh --publish $TAG"
           fi

@@ -324,7 +324,8 @@ fn check_status_and_apply_against_a_signed_mirror() {
     let text = w.ctl(&["status"]);
     assert!(String::from_utf8_lossy(&text.stdout).contains("checked at        never"));
 
-    // No trusted key: fail closed, even for a validly signed release.
+    // No configured key: the built-in release key is used, which did not
+    // sign this release, so it fails closed.
     let second = w.bundle("0.2.0");
     w.publish("0.2.0", &second, &w.signer, None);
     w.configure(&[], true, true);
@@ -335,7 +336,8 @@ fn check_status_and_apply_against_a_signed_mirror() {
         refused["error"]
             .as_str()
             .unwrap()
-            .contains("no trusted public key")
+            .contains("signature verification failed"),
+        "{refused}"
     );
 
     // Verified and newer.
@@ -354,7 +356,8 @@ fn check_status_and_apply_against_a_signed_mirror() {
     assert_eq!(saved, checked);
     assert_eq!(w.json(&["status", "--json"], 0), checked);
 
-    // Tampered after signing, signed by another key: refused.
+    // Tampered after signing, or a configured key that did not sign it:
+    // refused.
     w.publish(
         "0.2.0",
         &second,

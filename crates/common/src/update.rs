@@ -9,8 +9,10 @@
 //! 2. The detached minisign Ed25519 signature (pre-hashed, the default of
 //!    minisign 0.8 and later, or legacy, as `minisign -V` in
 //!    `packaging/get-syte.sh` accepts) over the exact manifest bytes, with
-//!    one of at most [`PUBLIC_KEYS_MAX`] trusted keys.
-//!    No key: refused. Nothing of the manifest is read before this.
+//!    one of at most [`PUBLIC_KEYS_MAX`] trusted keys: the configured ones,
+//!    or the built-in [`RELEASE_PUBLIC_KEY`] when none is configured
+//!    ([`trusted_keys`]). No key: refused. Nothing of the manifest is read
+//!    before this.
 //! 3. The manifest text ([`MANIFEST_HEADER`], then `key: value` lines,
 //!    every key exactly once, unknown keys refused).
 //! 4. [`Manifest::assess`]: architecture, channel, minimum agent version
@@ -37,6 +39,10 @@ pub const PUBLIC_KEYS_MAX: usize = 2;
 pub const ARCHIVE_NAME_MAX_BYTES: usize = 128;
 /// Most bytes of a release tag.
 pub const TAG_MAX_BYTES: usize = 64;
+/// The public key of the Syte release signing key (minisign Ed25519, key id
+/// 5BA7CA55BA4FDB96), trusted when `updates.public_keys` is empty
+/// (ADR-0012). `packaging/get-syte.sh` embeds the same key.
+pub const RELEASE_PUBLIC_KEY: &str = "RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY";
 
 closed_enum! {
     /// A release channel.
@@ -303,6 +309,17 @@ fn tag_ok(tag: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && !tag.starts_with(['.', '-'])
         && !tag.contains("..")
+}
+
+/// The keys releases are verified with: `configured` when it holds any,
+/// which then replace the built-in key (rotation, mirrors), else
+/// [`RELEASE_PUBLIC_KEY`].
+pub fn trusted_keys(configured: &[UpdateKey]) -> Vec<UpdateKey> {
+    if configured.is_empty() {
+        UpdateKey::new(RELEASE_PUBLIC_KEY).into_iter().collect()
+    } else {
+        configured.to_vec()
+    }
 }
 
 /// Verifies `signature` over the exact bytes of `manifest` with one of

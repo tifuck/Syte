@@ -1238,8 +1238,8 @@ pub struct UpdatesConfig {
     pub repo: RepoName,
     /// `base_url`: [`BaseUrl`]. Default empty (GitHub).
     pub base_url: BaseUrl,
-    /// `public_keys`: [`PublicKeys`]. Default empty: every release is
-    /// refused until a key is configured.
+    /// `public_keys`: [`PublicKeys`]. Default empty: the built-in release
+    /// key (`update::RELEASE_PUBLIC_KEY`); configured keys replace it.
     pub public_keys: PublicKeys,
 }
 

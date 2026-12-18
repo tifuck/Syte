@@ -927,7 +927,7 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 | `updates.channel` | `stable` | `stable`, `beta` | `ctl update` | applied: read by ctl |
 | `updates.repo` | `tifuck/Syte` | `owner/name` | `ctl update` (GitHub Releases) | applied: read by ctl |
 | `updates.base_url` | empty (GitHub) | `https://` or `file:///` URL | `ctl update` (mirror) | applied: read by ctl |
-| `updates.public_keys` | `[]` (every release refused) | 0 to 2 minisign Ed25519 keys | `ctl update` | applied: read by ctl |
+| `updates.public_keys` | `[]` (the built-in release key) | 0 to 2 minisign Ed25519 keys | `ctl update` | applied: read by ctl |
 
 The queue default holds about 16 MiB at about 1 KiB per queued event, a
 tenth of the memory budget (PLAN.md section 8); the byte bound binds only

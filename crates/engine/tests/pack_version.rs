@@ -48,7 +48,7 @@ fn this_build_has_a_version() {
         Some(current),
         AgentVersion::parse(env!("CARGO_PKG_VERSION"))
     );
-    // The workspace is at 0.0.0 today: it reads packs for 0.0.0 only.
+    // Every release reads the default pack, whose min_agent is 0.0.0.
     assert!(current.satisfies([0, 0, 0]));
 }
 
