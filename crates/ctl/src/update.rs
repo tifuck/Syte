@@ -500,7 +500,9 @@ impl Status {
 
 /// Writes the status file: a temporary file in its directory, `0644`,
 /// renamed into place. The directory is created `0755` if missing, and
-/// must be ours and not writable by others.
+/// must be ours and not writable by others. Its mode is set to `0755`
+/// whatever the umask, or an earlier run's umask, left, so that unprivileged
+/// readers (`update status`, the desktop) can reach the file.
 fn save_status(path: &Path, status: &Status) -> io::Result<()> {
     let dir = path
         .parent()
@@ -517,6 +519,21 @@ fn save_status(path: &Path, status: &Status) -> io::Result<()> {
         return Err(io::Error::other(
             "status directory is not a directory owned by this user and closed to writers",
         ));
+    }
+    // Opened without following a link: the mode change below reaches the
+    // directory just checked, never a symlink put in its place.
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    let opened = handle.metadata()?;
+    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err(io::Error::other(
+            "status directory changed while it was checked",
+        ));
+    }
+    if opened.mode() & 0o7777 != 0o755 {
+        handle.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
     let mut text = serde_json::to_string(status).map_err(io::Error::other)?;
     text.push('\n');
@@ -537,7 +554,7 @@ fn save_status(path: &Path, status: &Status) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     written?;
-    File::open(dir)?.sync_all()
+    handle.sync_all()
 }
 
 fn record(paths: &Paths, status: &Status) {

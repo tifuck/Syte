@@ -417,6 +417,21 @@ finish() {
 	fi
 	if [ -n "$retrying" ]; then rm "$retry"; fi
 }
+# After --all: the update status ctl wrote, systemd's stamp of the
+# persistent timer and the package's directories once empty. Configuration,
+# group and store stay. Not fatal: the managed files are already gone.
+leftovers() {
+	for f in var/lib/syte-update/status.json var/lib/systemd/timers/stamp-syte-update.timer; do
+		if [ ! -L "$root/${f%/*}" ] && [ ! -L "$root/$f" ] && [ -f "$root/$f" ]; then
+			rm "$root/$f" || echo "syte: could not remove /$f" >&2
+		fi
+	done
+	for d in var/lib/syte-update $pack/behavior/execution $pack/behavior $pack/fim $pack usr/share/syte usr/lib/syte; do
+		if [ ! -L "$root/$d" ] && [ -d "$root/$d" ]; then
+			rmdir --ignore-fail-on-non-empty "$root/$d" || echo "syte: could not remove /$d" >&2
+		fi
+	done
+}
 # Configuration like agent.toml: created after a successful install only,
 # never replaced, and kept by both removals.
 local_rules() {
@@ -505,6 +520,7 @@ case ${0##*/} in
 				[ "$(property LoadState)" = not-found ] || die 'unit still loaded'
 			fi
 			finish
+			leftovers
 			if [ "$old" = desktop ]; then refresh_desktop; fi
 			echo 'Removed portable files. Configuration, group and state retained.'
 		else
