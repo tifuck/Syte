@@ -12,8 +12,8 @@
 //! verified pack may replace the active one.
 //!
 //! ```
-//! use antimalware_common::Sha256;
-//! use antimalware_engine::pack::{AgentVersion, ContentKind, PackEntry, verify_pack};
+//! use syte_common::Sha256;
+//! use syte_engine::pack::{AgentVersion, ContentKind, PackEntry, verify_pack};
 //! use sha2::Digest;
 //!
 //! let list: &[u8] = b"format: 1\n";

@@ -1,4 +1,4 @@
-# antimalware-desktop
+# syte-desktop
 
 Linux, one ordinary user, one resizable GTK 3 window (initially 1280 × 800).
 The default GDK backend selects Wayland or X11. The WebKit view gets initial
@@ -7,16 +7,16 @@ The window neither starts nor stops the agent. See [ADR-0021](../../docs/decisio
 
 ## Build and install boundary
 
-`cargo build --locked -p antimalware-desktop` links the GTK 3, GLib, GObject,
+`cargo build --locked -p syte-desktop` links the GTK 3, GLib, GObject,
 GIO, WebKitGTK 4.1 and JavaScriptCoreGTK 4.1 **runtime SONAMEs**, not development
 symlinks. WebKit must provide the 2.40+ async JavaScript function API, its
 matching subprocess helpers and sandbox. Keep the system engine patched.
 A plain workspace-root `cargo build` omits the GUI; `--workspace` includes it.
-Install the binary in `/usr/bin` alongside `antimalware-ctl`. Install
-`packaging/desktop/antimalware.desktop` under `/usr/share/applications` and
-`packaging/desktop/antimalware.svg` under `/usr/share/icons/hicolor/scalable/apps`.
+Install the binary in `/usr/bin` alongside `syte-ctl`. Install
+`packaging/desktop/syte.desktop` under `/usr/share/applications` and
+`packaging/desktop/syte.svg` under `/usr/share/icons/hicolor/scalable/apps`.
 The SVG is the [Watcher app icon](../../docs/design/logo/watcher-app-icon.svg)
-with the working name. No web server or installed UI directory is needed.
+with the product name. No web server or installed UI directory is needed.
 
 `build.rs` requires `ui/index.html` with a literal `<head>` and standalone
 `<!--STYLE-->` then `<!--SCRIPTS-->` slots. It inserts complete style and
@@ -35,7 +35,7 @@ window.webkit.messageHandlers.agent.postMessage(JSON.stringify({id, op, args}));
 ```
 
 Use a unique positive JavaScript safe integer for `id` and an object for
-`args`. Only these requests run `/usr/bin/antimalware-ctl` with `--json`,
+`args`. Only these requests run `/usr/bin/syte-ctl` with `--json`,
 an empty environment and the system default socket:
 
 - `status`, `{}`: one status document.
@@ -77,7 +77,7 @@ The native script body is constant; WebKit receives UTF-8 chunks and first/last
 flags as separate arguments. Only the final chunk triggers parsing and dispatch.
 Treat all returned fields as untrusted text, never markup.
 
-The worker uses `antimalware-common` for cursor validation, status and control
+The worker uses `syte-common` for cursor validation, status and control
 line decoding, lifetime keys and bounded image fields. The CLI projects process
 truncation into a separate boolean and always emits the three status lists.
 An alert detail must match the requested key. Cited events may be absent;
@@ -111,7 +111,7 @@ The only change the window can ask for is one alert acknowledgement, under
 [DESKTOP-ACK](../../docs/architecture/DESKTOP-ACK.md) (P10.1.7). The page posts
 to a second handler, `window.webkit.messageHandlers.ack`, one of:
 
-- `{"op":"probe"}`: is `org.antimalware.AlertAck1` owned by UID 0 on the
+- `{"op":"probe"}`: is `org.syte.AlertAck1` owned by UID 0 on the
   system bus? Answered as generation `"0"` with `available`, `missing` or
   `busy`.
 - `{"op":"start","gen":n,"id":"<alert key>","cursor":"<shown line cursor>"}`.
@@ -136,4 +136,4 @@ or helper data reaches the page. The helper itself is not installed or
 activated by this crate.
 
 The window asks GTK for its dark theme variant and names its icon
-`antimalware`, matching the installed SVG.
+`syte`, matching the installed SVG.

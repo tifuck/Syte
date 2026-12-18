@@ -6,9 +6,9 @@ mod support;
 
 use std::path::Path;
 
-use antimalware_store::Store;
 use rusqlite::{Connection, params};
 use support::TempDir;
+use syte_store::Store;
 
 /// The column form of a u64 (src/sql.rs): top bit flipped, as i64.
 fn u64_sql(value: u64) -> i64 {

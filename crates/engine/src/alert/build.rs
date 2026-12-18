@@ -8,10 +8,10 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::limits::{
+use syte_common::limits::{
     ALERT_ATTACK_MAX, ALERT_CONNECTIONS_MAX, ALERT_EVENTS_MAX, ALERT_FILES_MAX, ALERT_PROCESSES_MAX,
 };
-use antimalware_common::{
+use syte_common::{
     Alert, Category, Confidence, Connection, DedupeKey, Event, EventKey, EventPayload, Evidence,
     FileEvidence, FileId, KeyPart, List, MonoTime, NameText, PathText, ProcessEvidence, ProcessKey,
     ProcessRef, SensorEvent, Severity, Sha256, TechniqueId, TitleText, User, WallTime,

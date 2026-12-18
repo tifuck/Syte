@@ -1,6 +1,6 @@
 # Helpers of the process sensor harnesses (P1.3.1, P1.3.2) and
 # exec-sensor-lib-test.sh: text functions over the agent's event lines
-# (`antimalware-ctl events tail --json`), without side effects, and the
+# (`syte-ctl events tail --json`), without side effects, and the
 # child bookkeeping of the harness (track, reap). POSIX sh.
 #
 # Wire form (crates/common, event.rs): an event line holds, in this order,

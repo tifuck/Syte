@@ -4,13 +4,13 @@
 # activation. No start, stop, ordering or failure dependency on the agent in
 # either direction. A restart discards pending work; nothing is replayed.
 [Unit]
-Description=Antimalware desktop alert acknowledgement helper
+Description=Syte desktop alert acknowledgement helper
 
 [Service]
 # Ready once it owns its name; the bus never starts it (no activation file).
 Type=dbus
-BusName=org.antimalware.AlertAck1
-ExecStart=/usr/lib/antimalware/antimalware-alert-ack
+BusName=org.syte.AlertAck1
+ExecStart=/usr/lib/syte/syte-alert-ack
 Restart=on-failure
 RestartSec=2s
 # Root without capabilities: it only reads /etc/passwd and /etc/group and

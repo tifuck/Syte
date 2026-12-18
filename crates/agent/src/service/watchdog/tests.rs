@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use antimalware_common::{
+use syte_common::{
     BootId, EventKind, EventStamper, HostId, Ident, Sensor, SensorContext, SensorError,
 };
 
@@ -320,8 +320,8 @@ fn the_control_thread_beats_when_poked() {
         boot_id: BootId::from_bytes([1; 16]),
         started: Instant::now(),
         config: std::sync::Arc::new(crate::reload::ConfigState::new(
-            antimalware_common::Config::default(),
-            antimalware_trusted_files::config_file::Origin::File,
+            syte_common::Config::default(),
+            syte_trusted_files::config_file::Origin::File,
             crate::rules::Rules::empty(),
         )),
         alerts: None,

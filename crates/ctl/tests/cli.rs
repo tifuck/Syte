@@ -1,11 +1,11 @@
-//! Runs the real `antimalware-ctl` against the real agent (and against
+//! Runs the real `syte-ctl` against the real agent (and against
 //! fake agents for the error paths). Unprivileged; files live in fresh
 //! temp directories; every agent started is stopped or killed.
 //!
 //! The agent binary is the one `cargo test --workspace` builds next to
-//! `antimalware-ctl`; its integration tests enable its `test-hooks`
+//! `syte-ctl`; its integration tests enable its `test-hooks`
 //! feature, which provides the mock sensor these tests use
-//! (`ANTIMALWARE_TEST_SENSOR`). Every wait fails the test after
+//! (`SYTE_TEST_SENSOR`). Every wait fails the test after
 //! `support::WAIT`.
 #![cfg(test)]
 
@@ -22,19 +22,19 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::{
+use rustix::process::{Pid, Signal};
+use support::{KillOnDrop, WAIT, exited_within, finish, join_within, lines_of, next_line, output};
+use syte_common::{
     Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AlertItem, AlertState, AuditAction,
     Category, Confidence, Cursor, Decoded, EndReason, Event, EventId, EventKey, EventKind,
     EventPayload, Evidence, List, MonoTime, NameText, RequestId, Response, ResponseLine,
     SCHEMA_VERSION, Severity, Status, TitleText, User, WallTime,
 };
-use rustix::process::{Pid, Signal};
-use support::{KillOnDrop, WAIT, exited_within, finish, join_within, lines_of, next_line, output};
 
-const CTL: &str = env!("CARGO_BIN_EXE_antimalware-ctl");
+const CTL: &str = env!("CARGO_BIN_EXE_syte-ctl");
 
 fn agent_bin() -> PathBuf {
-    let path = Path::new(CTL).with_file_name("antimalware-agent");
+    let path = Path::new(CTL).with_file_name("syte-agent");
     assert!(
         path.exists(),
         "{} missing: run the workspace tests (cargo test --workspace)",
@@ -47,8 +47,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("antimalware-ctl-it-{}-{label}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("syte-ctl-it-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         Self(path)
@@ -99,7 +98,7 @@ impl Agent {
     }
 
     /// As [`start_config`](Self::start_config), with `env` set for the
-    /// agent (its test hooks, `ANTIMALWARE_TEST_CONTROL`).
+    /// agent (its test hooks, `SYTE_TEST_CONTROL`).
     fn start_with(config: &Path, sensor: Option<&str>, env: &[(&str, &str)]) -> Self {
         let mut command = Command::new(agent_bin());
         command
@@ -110,7 +109,7 @@ impl Agent {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(sensor) = sensor {
-            command.env("ANTIMALWARE_TEST_SENSOR", sensor);
+            command.env("SYTE_TEST_SENSOR", sensor);
         }
         let mut child = command.spawn().unwrap();
         let lines = lines_of(child.stderr.take().unwrap());
@@ -201,7 +200,7 @@ fn spawn_ctl(socket: &Path, args: &[&str]) -> (KillOnDrop, ChildStdout) {
     (child, stdout)
 }
 
-fn event_line(line: &str) -> antimalware_common::Event {
+fn event_line(line: &str) -> syte_common::Event {
     match ResponseLine::decode(line.trim_end().as_bytes()) {
         Ok(Decoded::Message(ResponseLine {
             response: Response::Event(event),
@@ -565,7 +564,7 @@ fn a_silent_agent_times_out() {
     let path = fake_agent(&tmp, "", WAIT);
     let out = output(
         Command::new(CTL)
-            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "300")
+            .env("SYTE_CTL_TEST_TIMEOUT_MS", "300")
             .arg("--socket")
             .arg(&path)
             .arg("status"),
@@ -587,10 +586,7 @@ fn output_that_cannot_be_written_is_an_error() {
     let out = finish(child, "ctl --help into /dev/full");
     assert_eq!(out.status.code(), Some(1));
     let err = text(&out.stderr);
-    assert!(
-        err.starts_with("antimalware-ctl: cannot write output: "),
-        "{err}"
-    );
+    assert!(err.starts_with("syte-ctl: cannot write output: "), "{err}");
 }
 
 /// The state letter of process `pid` (`R`, `S`, `T`, ...) from
@@ -785,7 +781,7 @@ fn config_check_gives_the_agents_verdict_with_the_agent_stopped() {
         message.contains("line 5, key `pipeline.queue_capacity`: out of range"),
         "{message}"
     );
-    assert_eq!(text(&ctl.stderr), format!("antimalware-ctl: {message}"));
+    assert_eq!(text(&ctl.stderr), format!("syte-ctl: {message}"));
     assert_eq!(text(&ctl.stdout), "");
 
     // Unsafe: the agent refuses it, so the check does.
@@ -795,7 +791,7 @@ fn config_check_gives_the_agents_verdict_with_the_agent_stopped() {
     assert!(text(&ctl.stderr).contains("writable by group or others"));
     assert_eq!(
         text(&ctl.stderr),
-        format!("antimalware-ctl: {}", text(&agent.stderr))
+        format!("syte-ctl: {}", text(&agent.stderr))
     );
 
     let missing = tmp.0.join("missing.toml");
@@ -804,7 +800,7 @@ fn config_check_gives_the_agents_verdict_with_the_agent_stopped() {
     assert_eq!(agent.status.code(), Some(5));
     let err = text(&ctl.stderr);
     assert!(
-        err.starts_with(&format!("antimalware-ctl: {}", text(&agent.stderr))),
+        err.starts_with(&format!("syte-ctl: {}", text(&agent.stderr))),
         "{err}"
     );
     assert!(err.contains("No such file"), "{err}");
@@ -1022,7 +1018,7 @@ fn tail_waits_past_a_missing_or_late_acknowledgement() {
         let tmp = TempDir::new(label);
         let (path, go) = fake_agent_on_cue(&tmp, reply);
         let mut child = Command::new(CTL)
-            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "200")
+            .env("SYTE_CTL_TEST_TIMEOUT_MS", "200")
             .arg("--socket")
             .arg(&path)
             .args(["events", "tail", "--json"])
@@ -1876,7 +1872,7 @@ fn incidents_against_the_real_agent_and_its_store() {
     let agent = Agent::start_with(
         &tmp.config_with(&rules),
         Some("burst"),
-        &[("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap())],
+        &[("SYTE_TEST_BURST", trigger.to_str().unwrap())],
     );
     let socket = tmp.socket();
     let out = ctl(&socket, &["incidents", "list"]);
@@ -1988,7 +1984,7 @@ fn allowlist_rule_and_mode_changes_against_the_real_agent() {
     let agent = Agent::start_with(
         &config,
         Some("burst"),
-        &[("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap())],
+        &[("SYTE_TEST_BURST", trigger.to_str().unwrap())],
     );
     let socket = tmp.socket();
     let local_alerts = || {
@@ -2574,7 +2570,7 @@ fn alerts_list_from_a_silent_agent_times_out() {
     let path = fake_agent(&tmp, "", WAIT);
     let out = output(
         Command::new(CTL)
-            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "300")
+            .env("SYTE_CTL_TEST_TIMEOUT_MS", "300")
             .arg("--socket")
             .arg(&path)
             .args(["alerts", "list"]),
@@ -2918,7 +2914,7 @@ fn alerts_tail_prints_changes_and_names_where_to_resume() {
     let path = fake_agent(&tmp, "", Duration::from_secs(2));
     let out = output(
         Command::new(CTL)
-            .env("ANTIMALWARE_CTL_TEST_TIMEOUT_MS", "200")
+            .env("SYTE_CTL_TEST_TIMEOUT_MS", "200")
             .arg("--socket")
             .arg(&path)
             .args(["alerts", "tail"]),
@@ -3131,8 +3127,7 @@ fn alerts_ack_prints_the_acknowledged_alert_and_checks_the_answer() {
         // exit 11, no advice to try again, look at the alert first.
         let refused = matches!(label, "denied" | "not-found" | "stale" | "busy-at-connect");
         assert_eq!(code == 11, !refused, "{label}");
-        let hint =
-            format!("run `antimalware-ctl alerts show {id}` and review its state and history");
+        let hint = format!("run `syte-ctl alerts show {id}` and review its state and history");
         assert_eq!(err.contains(&hint), !refused, "{label}: {err}");
         if !refused {
             assert!(!err.contains("try again"), "{label}: {err}");
@@ -3959,8 +3954,8 @@ fn a_frozen_tail_never_stalls_the_agent_and_gives_its_slot_back() {
         &config,
         Some("burst"),
         &[
-            ("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap()),
-            ("ANTIMALWARE_TEST_CONTROL", "too_slow=2000,write=300"),
+            ("SYTE_TEST_BURST", trigger.to_str().unwrap()),
+            ("SYTE_TEST_CONTROL", "too_slow=2000,write=300"),
         ],
     );
     let socket = tmp.socket();
@@ -4053,7 +4048,7 @@ fn a_frozen_tail_never_stalls_the_agent_and_gives_its_slot_back() {
     assert!(!err.contains("reconnecting"), "{err}");
     let dropped: u64 = err
         .lines()
-        .filter_map(|l| l.strip_prefix("antimalware-ctl: the agent dropped "))
+        .filter_map(|l| l.strip_prefix("syte-ctl: the agent dropped "))
         .map(|l| l.split(' ').next().unwrap().parse::<u64>().unwrap())
         .sum();
     let mut printed = 0;

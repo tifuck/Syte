@@ -11,7 +11,7 @@ impl TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "antimalware-trusted-files-test-{}-{label}-{n}",
+            "syte-trusted-files-test-{}-{label}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);

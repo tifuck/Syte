@@ -1,21 +1,21 @@
 # crates/alert-ack
 
-`antimalware-alert-ack`: the desktop-only root helper for one
+`syte-alert-ack`: the desktop-only root helper for one
 administrator-authorized alert acknowledgement (P10.1.7). Design:
 [DESKTOP-ACK.md](../../docs/architecture/DESKTOP-ACK.md); decision:
 [ADR-0022](../../docs/decisions/0022-desktop-ack-helper.md), **proposed**.
 
 Status: implemented and tested against fakes only. **Not packaged,
 installed, enabled or activated.** Not a default workspace member: it links
-GIO, like the desktop; build it with `-p antimalware-alert-ack`. The CLI
+GIO, like the desktop; build it with `-p syte-alert-ack`. The CLI
 install and `bundle.sh` do not include it. Assets:
 [`packaging/alert-ack/`](../../packaging/alert-ack/README.md).
 
 ## Interface
 
 System bus only (fixed `unix:path=/run/dbus/system_bus_socket`, never the
-environment). Name `org.antimalware.AlertAck1`, object
-`/org/antimalware/AlertAck1`, interface `org.antimalware.AlertAck1`:
+environment). Name `org.syte.AlertAck1`, object
+`/org/syte/AlertAck1`, interface `org.syte.AlertAck1`:
 
 - `Prepare(s key, s if_cursor, s if_agent_boot_id) -> (y outcome, ay token)`:
   the canonical `<lowercase boot uuid>/<unpadded event id>` (at most 57
@@ -52,12 +52,12 @@ history review. Nothing retries.
    unique name from the bus. One action at a time globally; another
    `Prepare` gets `unavailable` (busy), nothing queues.
 2. `GetConnectionUnixUser(sender)`: the requester must not be root and must
-   be in the `antimalware` group by `/etc/passwd` and `/etc/group`, the
+   be in the `syte` group by `/etc/passwd` and `/etc/group`, the
    rule of the agent's socket (`control::access`).
 3. `GetNameOwner(org.freedesktop.PolicyKit1)` pins the authority's unique
    name; later calls go to it. Its owner changing ends the action.
 4. `CheckAuthorization` for subject `system-bus-name` = the requester's
-   unique name (never the helper), action `org.antimalware.alerts.ack`,
+   unique name (never the helper), action `org.syte.alerts.ack`,
    `polkit.message` "Authenticate as an administrator to acknowledge local
    alert `<key>`.": first without interaction, which must answer with a
    challenge, then once with `AllowUserInteraction`, which must authorize
@@ -68,7 +68,7 @@ history review. Nothing retries.
 6. `Commit` from that sender with that token: membership is checked again,
    the grant is consumed and the state left **before** agent I/O. Then one
    `alerts.ack` with `alert`, `if_cursor` and `if_agent_boot_id` on
-   `/run/antimalware/ctl.sock`: every ancestor directory and the socket
+   `/run/syte/ctl.sock`: every ancestor directory and the socket
    root-owned and not group or world writable, non-blocking connect (full
    backlog: `unavailable`), `SO_PEERCRED` uid 0, at most two 1 MiB lines,
    10 s in total.
@@ -107,8 +107,8 @@ Neither uid identifies the administrator who authenticated.
   bus. `tests/assets.rs` checks `packaging/alert-ack/`.
 
 ```sh
-cargo test -p antimalware-alert-ack
-cargo clippy -p antimalware-alert-ack --all-targets -- -D warnings
+cargo test -p syte-alert-ack
+cargo clippy -p syte-alert-ack --all-targets -- -D warnings
 ```
 
 Not verified here: the GIO glue against a real system bus, polkit and
@@ -120,7 +120,7 @@ in an installed disposable guest.
 The window's native Rust, not the renderer: freeze key, the alert line's
 cursor and the serving `boot_id` from the status-bracketed read; open a
 fresh private connection to the fixed system bus address; pin the unique
-owner of `org.antimalware.AlertAck1` and check its uid is 0
+owner of `org.syte.AlertAck1` and check its uid is 0
 (`GetConnectionUnixUser`); call `Prepare` and `Commit` on that owner with
 `NO_AUTO_START`; cancel before `Commit` by closing the connection; map the
 outcome byte with `Outcome::from_byte` (unknown bytes are `unknown`); never

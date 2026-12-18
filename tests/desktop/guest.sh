@@ -40,7 +40,7 @@ mkdir -m 0700 -p "$root" "$root/cli"
 # runner executes lives in its own root-owned, nobody-traversable directory
 # on the disposable /run tmpfs.
 fixdir=/run/desktop-acceptance-fixture
-unit=antimalware-agent.service
+unit=syte-agent.service
 rule=LNX-EXEC-0004
 userns_sysctl=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 userns_profile=/etc/apparmor.d/bwrap-userns-restrict
@@ -67,7 +67,7 @@ as_user() (
 	exec timeout -k 1 15 setpriv --no-new-privs --bounding-set=-all --clear-groups \
 		--reuid "$uid" --regid "$gid" env -i PATH=/usr/bin:/bin LC_ALL=C HOME="/home/$login" "$@"
 )
-ctl() { timeout -k 1 15 env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/antimalware-ctl "$@"; }
+ctl() { timeout -k 1 15 env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/syte-ctl "$@"; }
 
 # The graphical session of the desktop account: the active one of TYPE
 # (x11 or wayland).
@@ -232,7 +232,7 @@ install_bundle() {
 	install -d -m 0710 -o 0 -g 65534 "$fixdir"
 	install -m 0440 -o 0 -g 65534 LNX-EXEC-0004.sh "$fixdir/fixture.sh"
 	tar -xzf bundle.tar.gz
-	set -- antimalware-*-linux-*-desktop
+	set -- syte-*-linux-*-desktop
 	[ "$#" = 1 ] && [ -d "$1" ] || fail 'expected one desktop bundle'
 	bundle=$root/private/$1
 	(
@@ -246,22 +246,22 @@ install_bundle() {
 	pack_sha=$(sha256sum <pack.manifest)
 	pack_sha=${pack_sha%% *}
 	grep -qx '#version: 3' pack.manifest || fail 'expected v3 pack'
-	printf '%s  %s/usr/share/antimalware/rules/pack.manifest\n' "$pack_sha" "$bundle" | sha256sum --strict -c -
-	grep -qx 'response: \[\]' "$bundle/usr/share/antimalware/rules/behavior/execution/LNX-EXEC-0004.yaml" || fail 'expected no actions in rule'
+	printf '%s  %s/usr/share/syte/rules/pack.manifest\n' "$pack_sha" "$bundle" | sha256sum --strict -c -
+	grep -qx 'response: \[\]' "$bundle/usr/share/syte/rules/behavior/execution/LNX-EXEC-0004.yaml" || fail 'expected no actions in rule'
 	printf '%s %s\n' "$version" "$pack_sha" >"$root/bundle.facts"
 }
 
 ground_state() {
-	for item in /etc/antimalware /var/lib/antimalware /run/antimalware /usr/lib/antimalware \
-		/usr/bin/antimalware-agent /usr/bin/antimalware-ctl /usr/bin/antimalware-desktop \
-		/usr/bin/antimalware-session /usr/share/applications/antimalware.desktop \
-		/etc/xdg/autostart/antimalware-session.desktop /usr/lib/systemd/system/$unit \
-		/etc/systemd/system/multi-user.target.wants/$unit /usr/lib/antimalware/portable.sha256; do
+	for item in /etc/syte /var/lib/syte /run/syte /usr/lib/syte \
+		/usr/bin/syte-agent /usr/bin/syte-ctl /usr/bin/syte-desktop \
+		/usr/bin/syte-session /usr/share/applications/syte.desktop \
+		/etc/xdg/autostart/syte-session.desktop /usr/lib/systemd/system/$unit \
+		/etc/systemd/system/multi-user.target.wants/$unit /usr/lib/syte/portable.sha256; do
 		[ ! -e "$item" ] && [ ! -L "$item" ] || fail "unexpected pre-existing $item"
 	done
 	rc=0
-	timeout -k 1 5 getent group antimalware >/dev/null || rc=$?
-	[ "$rc" = 2 ] || fail 'pre-existing antimalware group or lookup error'
+	timeout -k 1 5 getent group syte >/dev/null || rc=$?
+	[ "$rc" = 2 ] || fail 'pre-existing syte group or lookup error'
 	systemd-detect-virt --quiet --vm || fail 'not a VM'
 }
 
@@ -281,29 +281,29 @@ op_install() {
 		>"$root/install.log" 2>&1 || { tail -n 40 "$root/install.log" >&2; fail 'install.sh failed'; }
 	sed 's/^/    /' "$root/install.log"
 	say "install completed in $(( $(date +%s) - t0 ))s"
-	for f in /usr/bin/antimalware-agent /usr/bin/antimalware-ctl /usr/bin/antimalware-desktop \
-		/usr/bin/antimalware-session /usr/lib/antimalware/remove.sh /usr/share/antimalware/rules/pack.manifest \
-		/usr/share/applications/antimalware.desktop /etc/xdg/autostart/antimalware-session.desktop \
-		/usr/share/icons/hicolor/scalable/apps/antimalware.svg; do
+	for f in /usr/bin/syte-agent /usr/bin/syte-ctl /usr/bin/syte-desktop \
+		/usr/bin/syte-session /usr/lib/syte/remove.sh /usr/share/syte/rules/pack.manifest \
+		/usr/share/applications/syte.desktop /etc/xdg/autostart/syte-session.desktop \
+		/usr/share/icons/hicolor/scalable/apps/syte.svg; do
 		[ -r "$f" ] || fail "missing $f"
 	done
-	[ -x /usr/bin/antimalware-agent ] && [ -x /usr/bin/antimalware-ctl ] &&
-		[ -x /usr/bin/antimalware-desktop ] && [ -x /usr/bin/antimalware-session ] || fail 'installed binary not executable'
+	[ -x /usr/bin/syte-agent ] && [ -x /usr/bin/syte-ctl ] &&
+		[ -x /usr/bin/syte-desktop ] && [ -x /usr/bin/syte-session ] || fail 'installed binary not executable'
 	[ "$(systemctl show --value -p ActiveState $unit)" = active ] || fail 'service not active'
 	[ "$(systemctl show --value -p UnitFileState $unit)" = enabled ] || fail 'service not enabled'
-	[ -L "$bootlink" ] && [ -S /run/antimalware/ctl.sock ] || fail 'unit link or socket missing'
+	[ -L "$bootlink" ] && [ -S /run/syte/ctl.sock ] || fail 'unit link or socket missing'
 	pid=$(systemctl show --value -p MainPID $unit)
-	[ "$(readlink /proc/$pid/exe)" = /usr/bin/antimalware-agent ] || fail 'wrong agent exe'
-	[ -s /usr/lib/antimalware/desktop-user ] && [ -s /usr/lib/antimalware/portable.sha256 ] || fail 'receipt missing'
+	[ "$(readlink /proc/$pid/exe)" = /usr/bin/syte-agent ] || fail 'wrong agent exe'
+	[ -s /usr/lib/syte/desktop-user ] && [ -s /usr/lib/syte/portable.sha256 ] || fail 'receipt missing'
 	uid=$(id -u "$login")
 	gid=$(id -g "$login")
-	group=$(getent group antimalware) || fail 'antimalware group missing'
+	group=$(getent group syte) || fail 'syte group missing'
 	agid=$(printf '%s\n' "$group" | cut -d: -f3)
-	[ "$(cat /usr/lib/antimalware/desktop-user)" = "$login $uid $gid $agid added" ] || fail 'unexpected enrollment receipt'
-	echo "desktop-user: $(cat /usr/lib/antimalware/desktop-user)"
-	echo "antimalware group: $group"
-	sha256sum /usr/bin/antimalware-agent /usr/bin/antimalware-ctl /usr/bin/antimalware-desktop \
-		/usr/bin/antimalware-session /usr/lib/antimalware/desktop-access.sh
+	[ "$(cat /usr/lib/syte/desktop-user)" = "$login $uid $gid $agid added" ] || fail 'unexpected enrollment receipt'
+	echo "desktop-user: $(cat /usr/lib/syte/desktop-user)"
+	echo "syte group: $group"
+	sha256sum /usr/bin/syte-agent /usr/bin/syte-ctl /usr/bin/syte-desktop \
+		/usr/bin/syte-session /usr/lib/syte/desktop-access.sh
 	# AppArmor: the installer detected the restriction, installed and loaded
 	# Ubuntu's profile itself, recorded ownership and left the sysctl on.
 	grep -i 'apparmor\|bwrap' "$root/install.log" || :
@@ -311,16 +311,16 @@ op_install() {
 	[ -f "$userns_profile" ] && cmp "$userns_profile" "$userns_source" || fail 'installer did not install the Ubuntu bwrap profile'
 	bwrap_confined || fail 'bwrap AppArmor profile not loaded by the installer'
 	grep -E '^(bwrap|unpriv_bwrap) ' /sys/kernel/security/apparmor/profiles
-	read -r _ receipt_mode _ </usr/lib/antimalware/portable.sha256
+	read -r _ receipt_mode _ </usr/lib/syte/portable.sha256
 	[ "$receipt_mode" = desktop-userns ] || fail "receipt mode $receipt_mode, expected desktop-userns"
 	echo "PASS install.sh --desktop loaded $userns_profile itself; sysctl stays 1; receipt mode $receipt_mode"
 	# Desktop caches refreshed by the installer.
 	! grep -q 'could not refresh' "$root/install.log" || fail 'installer could not refresh desktop caches'
-	grep -aq antimalware /usr/share/icons/hicolor/icon-theme.cache || fail 'icon cache lacks the antimalware icon'
-	[ /usr/share/icons/hicolor/icon-theme.cache -nt /usr/share/icons/hicolor/scalable/apps/antimalware.svg ] ||
+	grep -aq syte /usr/share/icons/hicolor/icon-theme.cache || fail 'icon cache lacks the syte icon'
+	[ /usr/share/icons/hicolor/icon-theme.cache -nt /usr/share/icons/hicolor/scalable/apps/syte.svg ] ||
 		[ "$(stat -c %Y /usr/share/icons/hicolor/icon-theme.cache)" -ge "$t0" ] || fail 'icon cache not refreshed'
-	grep -x 'Icon=antimalware' /usr/share/applications/antimalware.desktop
-	grep -x 'StartupWMClass=antimalware' /usr/share/applications/antimalware.desktop
+	grep -x 'Icon=syte' /usr/share/applications/syte.desktop
+	grep -x 'StartupWMClass=syte' /usr/share/applications/syte.desktop
 	echo 'PASS hicolor icon cache refreshed with the Watcher icon'
 	# Guarded facts from the running service.
 	invocation=$(systemctl show --value -p InvocationID $unit)
@@ -358,21 +358,21 @@ op_install() {
 
 	# First access with no new login, no supplementary groups, no
 	# capabilities: the numeric ACL is what makes this work.
-	getfacl -p -n /run/antimalware/ctl.sock >"$root/acl"
+	getfacl -p -n /run/syte/ctl.sock >"$root/acl"
 	cat "$root/acl"
 	grep -q "user:$uid:rw-" "$root/acl" || fail 'missing numeric user ACL'
-	as_user "$login" /usr/bin/antimalware-ctl status --json >"$root/status-first.json" || fail 'non-root status --json failed'
-	as_user "$login" /usr/bin/antimalware-ctl alerts list --limit 1 --json >"$root/alerts-first.json" || fail 'non-root alerts list failed'
-	as_user "$login" /usr/bin/antimalware-ctl processes --json >"$root/processes-first.json" || fail 'non-root processes failed'
+	as_user "$login" /usr/bin/syte-ctl status --json >"$root/status-first.json" || fail 'non-root status --json failed'
+	as_user "$login" /usr/bin/syte-ctl alerts list --limit 1 --json >"$root/alerts-first.json" || fail 'non-root alerts list failed'
+	as_user "$login" /usr/bin/syte-ctl processes --json >"$root/processes-first.json" || fail 'non-root processes failed'
 	grep -q '"agent_version"' "$root/status-first.json" || fail 'status json lacks agent_version'
 	rc=0
 	timeout -k 1 10 setpriv --no-new-privs --bounding-set=-all --clear-groups --reuid 65534 --regid 65534 \
-		env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/antimalware-ctl status --json >"$root/status-nobody.out" 2>&1 || rc=$?
+		env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/syte-ctl status --json >"$root/status-nobody.out" 2>&1 || rc=$?
 	[ "$rc" != 0 ] || fail 'nobody read the control socket'
 	echo "PASS first non-root CLI access; nobody refused (exit $rc)"
 	# The installed binary must refuse to start elevated.
 	rc=0
-	timeout -k 1 10 /usr/bin/antimalware-desktop >"$root/root-desktop.out" 2>&1 || rc=$?
+	timeout -k 1 10 /usr/bin/syte-desktop >"$root/root-desktop.out" 2>&1 || rc=$?
 	[ "$rc" != 0 ] && grep -q 'ordinary user' "$root/root-desktop.out" || fail 'desktop binary started as root'
 	[ "$(systemctl show --value -p ActiveState $unit)" = active ] || fail 'service disturbed'
 	echo 'PASS root desktop launch refused; service active'
@@ -381,7 +381,7 @@ op_install() {
 op_severity() {
 	say "rules set $rule --severity high (so the login helper notifies)"
 	# install.sh created rules.local_dir; nothing is prepared by hand.
-	[ "$(stat -c '%U:%G:%a' /etc/antimalware/rules.d)" = root:root:755 ] || fail 'installer did not create rules.d'
+	[ "$(stat -c '%U:%G:%a' /etc/syte/rules.d)" = root:root:755 ] || fail 'installer did not create rules.d'
 	ctl rules set "$rule" --severity high >"$root/cli/rules-set.txt" 2>&1 || { cat "$root/cli/rules-set.txt" >&2; fail 'rules set failed'; }
 	cat "$root/cli/rules-set.txt"
 	ctl status | awk '$1 ~ /^rules\.(overrides|loaded)$/'
@@ -409,7 +409,7 @@ op_trigger() {
 	stage_sha=$1 login=$2
 	require_digests "$stage_sha"
 	stage_dir
-	[ -r /usr/lib/antimalware/portable.sha256 ] || fail 'not installed'
+	[ -r /usr/lib/syte/portable.sha256 ] || fail 'not installed'
 	if any_graphical_session "$login" >/dev/null; then fail 'expected the desktop user to be logged out'; fi
 	say 'raise a real scenario alert while the desktop user is logged out'
 	run_fixture
@@ -427,7 +427,7 @@ op_trigger() {
 	[ -n "$alert_id" ] || fail 'scenario alert not stored'
 	grep "$rule" "$root/alerts.json" | grep -q '"severity":"high"' || fail 'alert not stored at the overridden severity'
 	echo "stored alert: $alert_id (high, open, user logged out)"
-	as_user "$login" /usr/bin/antimalware-ctl alerts show "$alert_id" --json >"$root/alert-show.json" || fail 'non-root alerts show failed'
+	as_user "$login" /usr/bin/syte-ctl alerts show "$alert_id" --json >"$root/alert-show.json" || fail 'non-root alerts show failed'
 	grep -q "$rule" "$root/alert-show.json" || fail 'alert show lacks rule'
 	ctl status | awk '$1 ~ /^(alerts\.(stored|raised)|sensor\.process\.sent)$/'
 	echo 'PASS real scenario alert stored and readable by the non-root user'
@@ -435,8 +435,8 @@ op_trigger() {
 
 # Login helper processes of the desktop user (comm is cut to 15 bytes).
 helper_pids() {
-	for pid in $(pgrep -u "$(id -u "$1")" -x antimalware-ses 2>/dev/null); do
-		[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/bin/antimalware-session ] && printf '%s\n' "$pid"
+	for pid in $(pgrep -u "$(id -u "$1")" -x syte-session 2>/dev/null); do
+		[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/bin/syte-session ] && printf '%s\n' "$pid"
 	done
 	return 0
 }
@@ -466,12 +466,12 @@ op_session() {
 	tries=0
 	while [ -z "$(helper_pids "$login")" ]; do
 		tries=$((tries + 1))
-		[ "$tries" -lt 60 ] || fail 'antimalware-session did not start at login'
+		[ "$tries" -lt 60 ] || fail 'syte-session did not start at login'
 		sleep 0.5
 	done
 	sleep 3
 	pids=$(helper_pids "$login")
-	[ "$(printf '%s\n' "$pids" | wc -l)" = 1 ] || fail "expected one antimalware-session, got: $pids"
+	[ "$(printf '%s\n' "$pids" | wc -l)" = 1 ] || fail "expected one syte-session, got: $pids"
 	pid=$pids
 	session_env "$pid" >"$root/helper-env.$type"
 	grep -E '^(XDG_SESSION_TYPE|WAYLAND_DISPLAY|DISPLAY)=' "$root/helper-env.$type" || :
@@ -481,17 +481,17 @@ op_session() {
 	# A second launcher (as XDG autostart plus a user unit would) exits 0 at
 	# the runtime-directory lock and leaves the first one alone.
 	rc=0
-	in_session "$login" "$pid" timeout 5 /usr/bin/antimalware-session >"$root/helper-second.$type" 2>&1 || rc=$?
-	[ "$rc" = 0 ] || fail "second antimalware-session exited $rc"
+	in_session "$login" "$pid" timeout 5 /usr/bin/syte-session >"$root/helper-second.$type" 2>&1 || rc=$?
+	[ "$rc" = 0 ] || fail "second syte-session exited $rc"
 	[ "$(helper_pids "$login")" = "$pid" ] || fail 'second launcher changed the running helper'
-	echo "PASS single antimalware-session pid=$pid; second launch exited 0"
+	echo "PASS single syte-session pid=$pid; second launch exited 0"
 	printf '%s\n' "$pid" >"$root/helper.$type"
 	in_session "$login" "$pid" gnome-extensions list --enabled >"$root/extensions.$type" 2>&1 || :
 	echo "enabled extensions: $(tr '\n' ' ' <"$root/extensions.$type")"
 	sleep 2
 	timeout -k 1 5 journalctl --sync
 	timeout -k 1 5 journalctl -b --no-pager -o short-monotonic "_UID=$uid" _PID="$pid" >"$root/helper-journal.$type" || :
-	timeout -k 1 5 journalctl -b --no-pager -o short-monotonic "_UID=$uid" | grep -F 'antimalware-session' >>"$root/helper-journal.$type" || :
+	timeout -k 1 5 journalctl -b --no-pager -o short-monotonic "_UID=$uid" | grep -F 'syte-session' >>"$root/helper-journal.$type" || :
 	sed 's/^/    /' "$root/helper-journal.$type" | sort -u | tail -n 20
 	! grep -qE 'notification failed|access to the agent denied|invalid alert stream|cannot lock' "$root/helper-journal.$type" ||
 		fail 'helper reported a failure'
@@ -510,9 +510,9 @@ op_cli() {
 		shift
 		rc=0
 		ctl "$@" >"$root/cli/$name.txt" 2>&1 || rc=$?
-		printf -- '--- antimalware-ctl %s (exit %s, %s lines)\n' "$*" "$rc" "$(wc -l <"$root/cli/$name.txt")"
+		printf -- '--- syte-ctl %s (exit %s, %s lines)\n' "$*" "$rc" "$(wc -l <"$root/cli/$name.txt")"
 		head -n 12 "$root/cli/$name.txt" | sed 's/^/    /'
-		[ "$rc" = 0 ] || fail "antimalware-ctl $* exited $rc"
+		[ "$rc" = 0 ] || fail "syte-ctl $* exited $rc"
 	}
 	run status status
 	run processes processes
@@ -540,11 +540,11 @@ op_cli() {
 		'actions list' 'alerts list'; do
 		rc=0
 		# shellcheck disable=SC2086 # cmd words
-		as_user "$login" /usr/bin/antimalware-ctl $cmd >/dev/null 2>&1 || rc=$?
-		echo "as $login: antimalware-ctl $cmd exit $rc"
+		as_user "$login" /usr/bin/syte-ctl $cmd >/dev/null 2>&1 || rc=$?
+		echo "as $login: syte-ctl $cmd exit $rc"
 	done
 	rc=0
-	as_user "$login" /usr/bin/antimalware-ctl allowlist add --scope path --value /opt/example/other \
+	as_user "$login" /usr/bin/syte-ctl allowlist add --scope path --value /opt/example/other \
 		--reason refused >"$root/cli/user-allowlist-add.txt" 2>&1 || rc=$?
 	[ "$rc" != 0 ] || fail 'desktop user changed the allowlist'
 	echo "PASS desktop user refused allowlist add (exit $rc: $(head -n 1 "$root/cli/user-allowlist-add.txt"))"
@@ -555,8 +555,8 @@ op_cli() {
 desktop_pid() {
 	login=$1
 	uid=$(id -u "$login")
-	for pid in $(pgrep -u "$uid" -x antimalware-des 2>/dev/null); do
-		if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/bin/antimalware-desktop ]; then
+	for pid in $(pgrep -u "$uid" -x syte-desktop 2>/dev/null); do
+		if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /usr/bin/syte-desktop ]; then
 			printf '%s\n' "$pid"
 			return 0
 		fi
@@ -580,7 +580,7 @@ op_confirm() {
 	login=$1 type=$2
 	require_type "$type"
 	uid=$(id -u "$login")
-	pid=$(desktop_pid "$login") || fail 'antimalware-desktop not running for the desktop user'
+	pid=$(desktop_pid "$login") || fail 'syte-desktop not running for the desktop user'
 	session_env "$pid" >"$root/desktop-env.$type"
 	cat "$root/desktop-env.$type"
 	grep -qx "XDG_SESSION_TYPE=$type" "$root/desktop-env.$type" || fail "desktop not started in the $type session"
@@ -617,8 +617,8 @@ op_confirm() {
 			fail "unexpected window size ${width}x${height}"
 		in_session "$login" "$pid" /usr/bin/xprop -id "$win" WM_NAME WM_CLASS _GTK_THEME_VARIANT _GTK_FRAME_EXTENTS >"$root/props" 2>/dev/null || :
 		cat "$root/props"
-		grep -qi 'WM_NAME.*antimalware' "$root/props" || fail 'window title is not antimalware'
-		grep -q 'WM_CLASS.*"antimalware"' "$root/props" || fail 'WM_CLASS does not match StartupWMClass'
+		grep -qi 'WM_NAME.*syte' "$root/props" || fail 'window title is not Syte'
+		grep -q 'WM_CLASS.*"syte"' "$root/props" || fail 'WM_CLASS does not match StartupWMClass'
 		grep -q '_GTK_THEME_VARIANT.*"dark"' "$root/props" || fail 'window does not request the dark titlebar'
 		backend=x11
 	fi
@@ -644,9 +644,9 @@ op_close() {
 	[ "$(systemctl show --value -p ActiveState $unit)" = active ] || fail 'service stopped with the window'
 	[ "$(systemctl show --value -p InvocationID $unit)" = "$invocation" ] || fail 'service restarted with the window'
 	[ "$(systemctl show --value -p MainPID $unit)" = "$pid_before" ] || fail 'agent pid changed with the window'
-	[ "$(helper_pids "$login")" = "$helper" ] || fail 'antimalware-session did not survive the window'
-	as_user "$login" /usr/bin/antimalware-ctl status --json >/dev/null || fail 'non-root access lost after window closed'
-	echo "PASS closing the app left the agent pid=$pid_before and antimalware-session pid=$helper running"
+	[ "$(helper_pids "$login")" = "$helper" ] || fail 'syte-session did not survive the window'
+	as_user "$login" /usr/bin/syte-ctl status --json >/dev/null || fail 'non-root access lost after window closed'
+	echo "PASS closing the app left the agent pid=$pid_before and syte-session pid=$helper running"
 }
 
 op_live() {
@@ -673,7 +673,7 @@ op_live() {
 	sleep 2
 	run_fixture
 	tries=0
-	until grep -q 'Open Antimalware to review' "$root/notify-monitor.txt"; do
+	until grep -q 'Open Syte to review' "$root/notify-monitor.txt"; do
 		tries=$((tries + 1))
 		[ "$tries" -lt 50 ] || { kill "$monitor" 2>/dev/null || :; cat "$root/notify-monitor.txt" >&2; fail 'no live notification'; }
 		sleep 0.5
@@ -681,9 +681,9 @@ op_live() {
 	sleep 0.5
 	kill "$monitor" 2>/dev/null || :
 	wait "$monitor" 2>/dev/null || :
-	grep -E 'member=Notify|string "(Antimalware|[0-9]+ alert)' "$root/notify-monitor.txt" | head -n 6
+	grep -E 'member=Notify|string "(Syte|[0-9]+ alert)' "$root/notify-monitor.txt" | head -n 6
 	[ "$(helper_pids "$login")" = "$helper" ] || fail 'helper changed'
-	echo "PASS live notification submitted by antimalware-session pid=$helper with the app closed"
+	echo "PASS live notification submitted by syte-session pid=$helper with the app closed"
 }
 
 op_relogin() {
@@ -700,7 +700,7 @@ op_relogin() {
 			loginctl list-sessions --no-legend
 			loginctl show-user "$login" -p State -p Sessions -p Linger || :
 			ps -o pid,stat,etimes,cgroup:60,args -u "$login" || :
-			fail 'antimalware-session survived logout'
+			fail 'syte-session survived logout'
 		fi
 		sleep 0.5
 	done
@@ -711,7 +711,7 @@ op_relogin() {
 	[ "$(systemctl show --value -p ActiveState $unit)" = active ] &&
 		[ "$(systemctl show --value -p MainPID $unit)" = "$pid_before" ] &&
 		[ "$(systemctl show --value -p InvocationID $unit)" = "$invocation" ] || fail 'agent disturbed by logout'
-	echo "PASS logout ended antimalware-session pid=$helper; agent pid=$pid_before unchanged"
+	echo "PASS logout ended syte-session pid=$helper; agent pid=$pid_before unchanged"
 }
 
 op_reconnect() {
@@ -725,7 +725,7 @@ op_reconnect() {
 	since=$(date +%s)
 	systemctl restart $unit
 	tries=0
-	until [ "$(systemctl show --value -p ActiveState $unit)" = active ] && [ -S /run/antimalware/ctl.sock ]; do
+	until [ "$(systemctl show --value -p ActiveState $unit)" = active ] && [ -S /run/syte/ctl.sock ]; do
 		tries=$((tries + 1))
 		[ "$tries" -lt 40 ] || fail 'agent did not come back'
 		sleep 0.5
@@ -733,17 +733,17 @@ op_reconnect() {
 	pid=$(systemctl show --value -p MainPID $unit)
 	printf '%s %s\n' "$pid" "$(systemctl show --value -p InvocationID $unit)" >"$root/service.before"
 	tries=0
-	until timeout -k 1 5 journalctl -b --no-pager -o cat "_UID=$uid" --since "@$since" | grep -q 'antimalware-session: .*reconnecting'; do
+	until timeout -k 1 5 journalctl -b --no-pager -o cat "_UID=$uid" --since "@$since" | grep -q 'syte-session: .*reconnecting'; do
 		tries=$((tries + 1))
 		[ "$tries" -lt 30 ] || fail 'helper did not report reconnecting'
 		sleep 0.5
 	done
 	sleep 4
-	timeout -k 1 5 journalctl -b --no-pager -o short-monotonic "_UID=$uid" --since "@$since" | grep -F 'antimalware-session' |
+	timeout -k 1 5 journalctl -b --no-pager -o short-monotonic "_UID=$uid" --since "@$since" | grep -F 'syte-session' |
 		tee "$root/helper-reconnect.log"
 	! grep -qE 'denied|invalid alert stream' "$root/helper-reconnect.log" || fail 'helper failed after reconnect'
 	[ "$(helper_pids "$login")" = "$helper" ] || fail 'helper exited on agent restart'
-	echo "PASS antimalware-session pid=$helper survived the agent restart (new agent pid=$pid) and reconnected"
+	echo "PASS syte-session pid=$helper survived the agent restart (new agent pid=$pid) and reconnected"
 	say 'denial: a user without socket access runs the helper on a private bus'
 	d=/run/acceptance-denial
 	install -d -m 0700 -o 65534 -g 65534 "$d"
@@ -752,7 +752,7 @@ op_reconnect() {
 		cd /
 		exec setpriv --no-new-privs --bounding-set=-all --clear-groups --reuid 65534 --regid 65534 \
 			env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent XDG_RUNTIME_DIR="$d" \
-			timeout -k 1 8 dbus-run-session -- /usr/bin/antimalware-session
+			timeout -k 1 8 dbus-run-session -- /usr/bin/syte-session
 	) >"$root/denial.txt" 2>&1 || rc=$?
 	rm -rf "$d"
 	cat "$root/denial.txt"
@@ -771,25 +771,25 @@ op_remove() {
 	login=$1
 	read -r pid_before invocation <"$root/service.before"
 	say 'remove.sh --desktop keeps the service and state'
-	sh /usr/lib/antimalware/remove.sh --desktop </dev/null >"$root/remove.log" 2>&1 || { cat "$root/remove.log" >&2; fail 'remove.sh --desktop failed'; }
+	sh /usr/lib/syte/remove.sh --desktop </dev/null >"$root/remove.log" 2>&1 || { cat "$root/remove.log" >&2; fail 'remove.sh --desktop failed'; }
 	sed 's/^/    /' "$root/remove.log"
-	for f in /usr/bin/antimalware-desktop /usr/bin/antimalware-session /usr/share/applications/antimalware.desktop \
-		/etc/xdg/autostart/antimalware-session.desktop /usr/share/icons/hicolor/scalable/apps/antimalware.svg \
-		/usr/lib/antimalware/desktop-access.sh /usr/lib/antimalware/desktop-user "$userns_profile"; do
+	for f in /usr/bin/syte-desktop /usr/bin/syte-session /usr/share/applications/syte.desktop \
+		/etc/xdg/autostart/syte-session.desktop /usr/share/icons/hicolor/scalable/apps/syte.svg \
+		/usr/lib/syte/desktop-access.sh /usr/lib/syte/desktop-user "$userns_profile"; do
 		[ ! -e "$f" ] || fail "remove.sh --desktop left $f"
 	done
 	! bwrap_confined || fail 'bwrap AppArmor profile still loaded'
 	[ "$(cat "$userns_sysctl")" = 1 ] || fail 'sysctl changed by removal'
 	[ -r "$userns_source" ] || fail 'removal touched the apparmor-profiles source'
-	read -r _ receipt_mode _ </usr/lib/antimalware/portable.sha256
+	read -r _ receipt_mode _ </usr/lib/syte/portable.sha256
 	[ "$receipt_mode" = cli ] || fail "receipt mode $receipt_mode after desktop removal"
 	[ "$(systemctl show --value -p ActiveState $unit)" = active ] &&
 		[ "$(systemctl show --value -p MainPID $unit)" = "$pid_before" ] &&
 		[ "$(systemctl show --value -p InvocationID $unit)" = "$invocation" ] || fail 'agent disturbed by desktop removal'
-	[ -x /usr/bin/antimalware-agent ] && [ -x /usr/bin/antimalware-ctl ] && [ -d /var/lib/antimalware ] || fail 'core install or state removed'
+	[ -x /usr/bin/syte-agent ] && [ -x /usr/bin/syte-ctl ] && [ -d /var/lib/syte ] || fail 'core install or state removed'
 	ctl alerts list | grep -q "$rule" || fail 'stored alerts lost'
 	ctl allowlist list | grep -q '/opt/example/demo' || fail 'allowlist lost'
-	[ -d /etc/antimalware/rules.d ] && [ -f /etc/antimalware/agent.toml ] || fail 'configuration not retained'
+	[ -d /etc/syte/rules.d ] && [ -f /etc/syte/agent.toml ] || fail 'configuration not retained'
 	echo "PASS desktop files and installer-owned AppArmor profile removed; agent pid=$pid_before, alerts and allowlist retained; sysctl 1"
 }
 
@@ -802,9 +802,9 @@ op_up() {
 op_collect() {
 	login=$1
 	echo '--- installed binaries'
-	sha256sum /usr/bin/antimalware-agent /usr/bin/antimalware-ctl
-	/usr/bin/antimalware-ctl --version || :
-	/usr/bin/antimalware-ctl status | head -n 8
+	sha256sum /usr/bin/syte-agent /usr/bin/syte-ctl
+	/usr/bin/syte-ctl --version || :
+	/usr/bin/syte-ctl status | head -n 8
 	echo '--- installed package versions'
 	dpkg-query -W -f='${Package} ${Version}\n' ubuntu-desktop-minimal gnome-shell gnome-session-bin gdm3 mutter xserver-xorg xwayland libgtk-3-0t64 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 apparmor apparmor-profiles
 	echo '--- os and kernel'

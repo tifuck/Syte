@@ -10,9 +10,9 @@ What exists:
   (`config.rs`) checks that the file, and the file with every key
   uncommented, parse to the defaults, and that it lists exactly the keys
   of the configuration type, in order. A task that adds a key adds it
-  here. The paths use the working name `antimalware`; the rename
-  (P0.1.3) changes them with the name in `crates/common`.
-- `antimalware-agent.service`: the systemd unit of the agent (P5.3.1),
+  here. The paths derive from the product name `syte` in
+  `crates/common` (ADR-0023).
+- `syte-agent.service`: the systemd unit of the agent (P5.3.1),
   named after the binary. Every directive has its reason in a comment
   above it; the sections below summarise them.
 - `bundle.sh`: builds the guarded agent and matching CLI and assembles a
@@ -25,8 +25,8 @@ What exists:
 - `get-syte.sh` and `sign-release.sh`: the end-user installer of a signed
   GitHub release and the maintainer's offline signing step (below, "GitHub
   Releases and offline signing").
-- `antimalware-update.service` and `antimalware-update.timer`: the daily
-  `antimalware-ctl update apply --auto` of an installed portable bundle
+- `syte-update.service` and `syte-update.timer`: the daily
+  `syte-ctl update apply --auto` of an installed portable bundle
   (below, "Release updates"; docs/architecture/UPDATES.md).
 
 Native packages (P5.3.2), signed releases (P6.2.1) and the desktop client
@@ -56,8 +56,8 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   `require-exec-sensor` feature, which fails the build without the
   verified object or with `test-hooks` (`crates/agent` README, "Process
   sensor").
-- Binary: `/usr/bin/antimalware-agent`, no arguments, so it reads
-  `/etc/antimalware/agent.toml` or runs on the defaults when the file is
+- Binary: `/usr/bin/syte-agent`, no arguments, so it reads
+  `/etc/syte/agent.toml` or runs on the defaults when the file is
   missing. `/usr/bin` rather than `/usr/sbin` or `/usr/libexec`: one path
   on every supported distribution (Fedora merged sbin into bin), and
   admins run `--check-config` and `--version` by hand. `ctl` goes to
@@ -78,7 +78,7 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   tight crash loop, which protects nothing anyway; a single crash comes
   back in about 2 s. When the limit is hit the unit is failed ("start
   request repeated too quickly") until an admin runs
-  `systemctl reset-failed antimalware-agent` and starts it. systemd 252
+  `systemctl reset-failed syte-agent` and starts it. systemd 252
   has no restart backoff (`RestartSteps=` arrived in 254).
 - Watchdog: `WatchdogSec=10s`, `WatchdogSignal=SIGKILL`. The agent sends
   a keep-alive every 2.5 s, only while its consumer, control and sensor
@@ -101,13 +101,13 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   `OOMScoreAdjust=-900` (a memory-exhaustion attack should not take
   protection down first; not -1000, so `MemoryMax` can still kill it).
   No CPU or IO weights: background scans lower their own priority.
-- Directories: `StateDirectory=antimalware` (`/var/lib/antimalware`,
-  `0700`) and `RuntimeDirectory=antimalware` (`/run/antimalware`,
+- Directories: `StateDirectory=syte` (`/var/lib/syte`,
+  `0700`) and `RuntimeDirectory=syte` (`/run/syte`,
   `0711`), owned by root: the modes the agent itself creates and accepts
   (it refuses a group- or world-writable directory). The runtime
   directory is removed on every stop and restart
   (`RuntimeDirectoryPreserve=no`), so no stale socket survives. No
-  `ConfigurationDirectory=` (the packages own `/etc/antimalware`) and no
+  `ConfigurationDirectory=` (the packages own `/etc/syte`) and no
   `LogsDirectory=` yet (the alert file, P5.2.1, decides its mode).
 - Sandboxing: only what holds for the whole planned feature set:
   `NoNewPrivileges=yes`, `LockPersonality=yes`,
@@ -181,7 +181,7 @@ OBJ=${BPF_TARGET:?verified production build}/bpfel-unknown-none/release/exec-sen
 read -r SHA sensor < "$BPF_TARGET/ebpf-shim/exec-sensor.sha256"
 [ "$sensor" = exec-sensor ] || exit 1
 export OBJ SHA
-base="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(pwd -P)")"
+base="${XDG_CACHE_HOME:-$HOME/.cache}/syte/target/$(basename "$(pwd -P)")"
 mkdir -p "$base"
 CARGO_TARGET_DIR=$(mktemp -d "$base/portable.XXXXXXXX")
 export CARGO_TARGET_DIR
@@ -197,7 +197,7 @@ It remaps build paths (including Cargo registry sources), scans the staged
 files for local paths and test hooks and checks the pinned default v3
 inventory, sizes and hashes. No loose BPF object is installed.
 
-Outputs under `CARGO_TARGET_DIR`: `antimalware-VERSION-linux-ARCH-MODE.tar.gz`,
+Outputs under `CARGO_TARGET_DIR`: `syte-VERSION-linux-ARCH-MODE.tar.gz`,
 the same-named directory without `.tar.gz` and inspection files outside it.
 The script prints archive and manifest SHA-256 values. `release.manifest`
 starts with `portable-v1 VERSION ARCH OFFSET SIZE SENSOR_SHA256` followed by
@@ -222,42 +222,42 @@ reference matters too: glibc older than its version prints
 ``weak version `GLIBC_2.39' not found`` on every start of the binary and in
 `ldd`, which `portable-cli.sh` treats as a failure. Rust std's
 `Command::spawn` links two such references (`pidfd_spawnp`,
-`pidfd_getpid`), so `antimalware-desktop` and `antimalware-session` start
+`pidfd_getpid`), so `syte-desktop` and `syte-session` start
 their children with `posix_spawn` (glibc 2.15) instead
 (`crates/ctl/src/bin/session/spawn.rs`, P5.3.8). Check startup and stderr on
 the oldest guest before accepting a build; ELF inspection does not verify
 transitive dependencies or guest support.
 
-`--cli` builds only the agent and `antimalware-ctl`. It needs no GUI inputs.
+`--cli` builds only the agent and `syte-ctl`. It needs no GUI inputs.
 For desktop, repeat the recipe with a fresh host target and replace the last
 command with `sh packaging/bundle.sh --desktop`. The integrated checkout
 must include `crates/desktop/ui/`, `packaging/desktop/` and `packaging/session/`.
 The app embeds its UI and links the runtime SONAMEs of GTK 3, GLib, GObject,
 GIO, WebKitGTK 4.1 (2.40+) and JavaScriptCoreGTK 4.1. The session helper is
-an additional binary of `antimalware-ctl`, not a separate Cargo package.
+an additional binary of `syte-ctl`, not a separate Cargo package.
 
 The portable bundle uses the XDG login entry. The optional
-`antimalware-session.service` is for native packages with graphical systemd
+`syte-session.service` is for native packages with graphical systemd
 **user** sessions, not a system service or a portable payload file. The
 following files are added only in desktop mode:
 
 ```text
-usr/bin/antimalware-desktop
-usr/bin/antimalware-session
-usr/share/applications/antimalware.desktop
-etc/xdg/autostart/antimalware-session.desktop
-usr/share/icons/hicolor/scalable/apps/antimalware.svg
-usr/lib/antimalware/desktop-access.sh
-usr/lib/systemd/system/antimalware-agent.service.d/50-portable-desktop.conf
+usr/bin/syte-desktop
+usr/bin/syte-session
+usr/share/applications/syte.desktop
+etc/xdg/autostart/syte-session.desktop
+usr/share/icons/hicolor/scalable/apps/syte.svg
+usr/lib/syte/desktop-access.sh
+usr/lib/systemd/system/syte-agent.service.d/50-portable-desktop.conf
 ```
 
 Embed local UI resources in the client. Additional loose files require a
 coordinated change to the installer, receipt, removal and tests. The system
 provides the runtime; verify graphical support separately on each target.
-Both modes include `/usr/bin/antimalware-agent`,
-`/usr/bin/antimalware-ctl`, `/usr/lib/systemd/system/antimalware-agent.service`,
-`antimalware-update.service` and `antimalware-update.timer` next to it,
-`/etc/antimalware/agent.toml` and `/usr/share/antimalware/rules/` (manifest,
+Both modes include `/usr/bin/syte-agent`,
+`/usr/bin/syte-ctl`, `/usr/lib/systemd/system/syte-agent.service`,
+`syte-update.service` and `syte-update.timer` next to it,
+`/etc/syte/agent.toml` and `/usr/share/syte/rules/` (manifest,
 `behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`).
 A receipt from before the update units owns the other files only; the next
 update adds the units to it.
@@ -285,18 +285,22 @@ Other evidence:
 
 - The CLI binaries reference no symbol version above 2.34, strong or weak.
   On CentOS Stream 9 (glibc 2.34), `ldd` reported no missing version.
-- Until P5.3.8, `antimalware-desktop` and `antimalware-session` carried
+- Until P5.3.8, `syte-desktop` and `syte-session` carried
   weak `GLIBC_2.39` references (`pidfd_spawnp`, `pidfd_getpid`) from
-  std's `Command::spawn`, and `antimalware-session` printed the loader
+  std's `Command::spawn`, and `syte-session` printed the loader
   warning on Ubuntu 22.04 and CentOS Stream 9. Since P5.3.8 (release build
   of both binaries, 2026-12-17) they reference nothing above 2.34 (strong
   max 2.34, weak max 2.30). In fresh KVM guests `ldd` of both and a start
-  of `antimalware-session` printed no version warning on CentOS Stream 9
+  of `syte-session` printed no version warning on CentOS Stream 9
   (glibc 2.34) and Ubuntu 22.04.5 (glibc 2.35). On Ubuntu 22.04, with
-  `libwebkit2gtk-4.1-0` installed, `antimalware-desktop` loaded and
+  `libwebkit2gtk-4.1-0` installed, `syte-desktop` loaded and
   reached its own "Cannot open the graphical session" error (no display);
   CentOS Stream 9 lacks the GTK runtime, so only `ldd` ran there.
-- Desktop installation is not verified on any distribution.
+- Desktop installation is verified on Ubuntu 24.04.5 GNOME only, in X11
+  and native Wayland sessions, with the installed-desktop harness
+  `tests/desktop/installation.sh` (details:
+  [tests/desktop/README.md](../tests/desktop/README.md)). Other
+  distributions are not verified for desktop mode.
 
 Recommendations and requirements (not guest evidence):
 
@@ -327,13 +331,13 @@ x86_64 CLI bundle, from that directory:
 
 ```sh
 set -eu
-name=antimalware-0.0.0-linux-x86_64-cli
+name=syte-0.0.0-linux-x86_64-cli
 printf '%s  %s.tar.gz\n' "${ARCHIVE_SHA:?}" "$name" | sha256sum --strict -c -
 dest=$(mktemp -d /tmp/portable.XXXXXXXX)
 tar -xzf "$name.tar.gz" -C "$dest"
 cd "$dest/$name"
 sh ./install.sh --cli --sha256 "${MANIFEST_SHA:?}"
-antimalware-ctl status
+syte-ctl status
 ```
 
 For a desktop install or update, authenticate the **desktop** archive and
@@ -346,13 +350,13 @@ sh ./install.sh --desktop --user "${INSTALLING_LOGIN:?}" --sha256 "${MANIFEST_SH
 
 No environment or session discovery selects the recipient. Require one
 local interactive user (uid ≥ 1000, not nobody), unique uid, primary gid
-and dedicated `antimalware` gid. Require matching NSS lookups by name and
+and dedicated `syte` gid. Require matching NSS lookups by name and
 number for both groups, and matching membership from local files, the NSS
 group record and `id -G`. The default
-`antimalware` group is reserved for this product; do not repurpose another
+`syte` group is reserved for this product; do not repurpose another
 group. Install creates it if absent. No other group is modified. Only the
 named user's missing membership is added. A root-only, receipted
-`/usr/lib/antimalware/desktop-user` records the name, ids and whether
+`/usr/lib/syte/desktop-user` records the name, ids and whether
 membership was added. Updates cannot transfer it or re-enroll a revoked
 member. Remove the desktop first to make a new enrollment decision.
 
@@ -387,9 +391,9 @@ up, and `apparmor_parser -R` removed both profiles while the sysctl stayed
 `1`. The full installer was not run in that guest; staging covers its
 decisions (`sh packaging/install-test.sh --desktop-userns`).
 
-**Launcher and icon.** `antimalware.desktop` sets
-`StartupWMClass=antimalware`, the instance part of the window's `WM_CLASS`
-(`"antimalware", "Antimalware"`, from `g_set_prgname`, checked with
+**Launcher and icon.** `syte.desktop` sets
+`StartupWMClass=syte`, the instance part of the window's `WM_CLASS`
+(`"syte", "Syte"`, from `g_set_prgname`, checked with
 `xprop` in the same guest), so GNOME ties the window to the launcher. After
 a live desktop install or removal the installer runs
 `gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor` and
@@ -415,8 +419,8 @@ capabilities. Both modes verify the running executable, version, process
 hooks, default v3 pack and store through systemd and `ctl`.
 
 Also test from the actual **already logged-in** desktop session without
-sudo, `newgrp` or relogin: check `antimalware-ctl status --json` and
-`antimalware-ctl alerts list --limit 1 --json`, then open the menu entry.
+sudo, `newgrp` or relogin: check `syte-ctl status --json` and
+`syte-ctl alerts list --limit 1 --json`, then open the menu entry.
 Repeat after an agent restart. Verify an unrelated user cannot read, a
 revoked or reassigned account gets no new ACL, and a failing hook leaves
 protection active. Check notifications on the next login with the UI closed.
@@ -432,7 +436,7 @@ only within these boundaries:
   different agent bytes (even at the same version) keeps the stopped store
   aside instead of trusting a migration: each existing `store.db`,
   `-wal`, `-shm` and `-journal` is hard-linked into
-  `/var/lib/antimalware.portable-old/` (`0700`) and a verified copy
+  `/var/lib/syte.portable-old/` (`0700`) and a verified copy
   (`cp -p`, then `cmp`) replaces it, so the new agent never opens the
   original inodes. A successful health check deletes the backup; a failed
   start moves the originals back and deletes store files the new agent
@@ -445,7 +449,7 @@ only within these boundaries:
   empty/ASCII comment-only configuration, or such a file with the packaged
   section headers and keys under `[updates]` (a line starting with `[` must
   be one of those headers, unindented). It checks the default socket
-  `/run/antimalware/ctl.sock` explicitly. Other configuration blocks an
+  `/run/syte/ctl.sock` explicitly. Other configuration blocks an
   install or update before any changes. `ctl config check` validates but
   does not return effective paths. Supporting custom paths needs a trusted
   offline query using that reader for `control.socket_path`,
@@ -461,10 +465,10 @@ only within these boundaries:
   replaced links, foreign units, other drop-ins, activation triggers and
   aliases are unsupported. Other administrator links are not removed. Do
   not edit accounts, the unit, configuration, ACLs or links concurrently.
-- systemd deletes `/run/antimalware` on stop. An existing directory is
+- systemd deletes `/run/syte` on stop. An existing directory is
   accepted only for the active managed service, root-owned at `0711`, with
   no contents except its optional root-owned control socket. An existing
-  `/var/lib/antimalware` must already be root-owned at `0700`; the installer
+  `/var/lib/syte` must already be root-owned at `0700`; the installer
   refuses to have systemd change its ownership or permissions.
 
 After staging, the installer explicitly stops the old unit before replacing
@@ -473,7 +477,7 @@ restores files, receipt and boot link, reloads systemd and starts the old
 unit only if it was active. Recovery reverses membership changes, not
 database writes, dedicated group creation or newly created directories.
 If the first start fails but the replacement stops, a newly created store
-stays in place. A root-only `/usr/lib/antimalware/portable-retry.sha256`
+stays in place. A root-only `/usr/lib/syte/portable-retry.sha256`
 records the agent digest and stopped SQLite file set and hashes. Retry the
 same authenticated install after fixing the activation problem. A changed
 agent or store is refused. A successful retry removes the recovery receipt;
@@ -488,8 +492,8 @@ power loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
 the unprivileged fixtures exercise file transactions and a service recorder,
 not systemd, SELinux or a running agent.
 
-`/usr/lib/antimalware/remove.sh` is the installed copy of `install.sh`.
-`sh /usr/lib/antimalware/remove.sh --desktop` asks whether to remove the
+`/usr/lib/syte/remove.sh` is the installed copy of `install.sh`.
+`sh /usr/lib/syte/remove.sh --desktop` asks whether to remove the
 service too (noninteractive default: keep it). Keeping the service removes
 only the matching socket ACL and desktop files, then reloads systemd without
 restarting the agent. `--all` removes the whole portable install, retaining
@@ -501,13 +505,13 @@ not a forced overwrite.
 
 ## Release updates
 
-`antimalware-ctl update check | status | apply` fetches
+`syte-ctl update check | status | apply` fetches
 `release-manifest.txt` and its `.minisig` from GitHub Releases (or
 `updates.base_url`: an `https://` mirror or a `file:///` directory laid
 out like a release), verifies the signature with `updates.public_keys`
 before reading the manifest, refuses downgrades and other architectures or
 channels, and records the result in
-`/var/lib/antimalware-update/status.json` (`0644`; the desktop's Settings
+`/var/lib/syte-update/status.json` (`0644`; the desktop's Settings
 screen reads it). `apply` (root) then downloads the archive of the
 installed mode, checks its size and SHA-256 and the bundle's own
 `release.manifest` against the signed manifest, and runs the bundle's
@@ -515,9 +519,9 @@ installed mode, checks its size and SHA-256 and the bundle's own
 format and checks match `get-syte.sh`; ctl needs no `minisign` binary
 (Rust verifier) but runs `/usr/bin/curl` and `/usr/bin/tar`.
 
-`antimalware-update.timer` (daily, `RandomizedDelaySec=1h`,
-`Persistent=true`) starts `antimalware-update.service`, a oneshot of
-`antimalware-ctl update apply --auto`. It has no enablement link of its
+`syte-update.timer` (daily, `RandomizedDelaySec=1h`,
+`Persistent=true`) starts `syte-update.service`, a oneshot of
+`syte-ctl update apply --auto`. It has no enablement link of its
 own: the agent unit `Wants=` it and the timer is `PartOf=` the agent, so it
 runs and stops with the agent, including on `remove.sh --all`, which also
 removes both units. `--auto` does nothing unless `[updates] enabled =
@@ -574,10 +578,10 @@ tag: v0.1.0
 channel: stable
 arch: x86_64
 min_agent: 0.0.0
-cli_archive: antimalware-0.1.0-linux-x86_64-cli.tar.gz
+cli_archive: syte-0.1.0-linux-x86_64-cli.tar.gz
 cli_sha256: <64 lowercase hex>
 cli_size: <bytes>
-desktop_archive: antimalware-0.1.0-linux-x86_64-desktop.tar.gz
+desktop_archive: syte-0.1.0-linux-x86_64-desktop.tar.gz
 desktop_sha256: <64 lowercase hex>
 desktop_size: <bytes>
 exec_sensor_sha256: <64 lowercase hex>
@@ -588,14 +592,14 @@ Not verified yet: the workflow has not run on GitHub, and no real
 
 ## Changing the configuration
 
-`/etc/antimalware/agent.toml` must stay owned by root and not writable by
+`/etc/syte/agent.toml` must stay owned by root and not writable by
 group or others (the packages install it `0600`); the agent refuses it
 otherwise. After an edit, as root:
 
 ```sh
-antimalware-ctl config check          # exit 0: valid; 8: refused; 9: unreadable
-systemctl reload antimalware-agent
-journalctl -u antimalware-agent -n 20 # what changed, what needs a restart
+syte-ctl config check          # exit 0: valid; 8: refused; 9: unreadable
+systemctl reload syte-agent
+journalctl -u syte-agent -n 20 # what changed, what needs a restart
 ```
 
 `ctl config check` reads the file with the agent's own reader, so its
@@ -603,7 +607,7 @@ verdict and message are the agent's. `systemctl reload` only sends SIGHUP: it
 succeeds even when the agent refuses the file. A refused file changes
 nothing; the journal has one error line with the key and line, the status
 text (`systemctl status`) says the reload failed, and
-`antimalware-ctl status` counts it (`config.reload_failures`,
+`syte-ctl status` counts it (`config.reload_failures`,
 `config.last_reload_failed` 1 until a reload succeeds).
 
 A reload applies `agent.log_level`, `response.mode`, the `rules.*`
@@ -613,7 +617,7 @@ directories must be owned by root and not writable by group or others,
 and symlinks are not followed. A rule pack that fails while one is
 active refuses the whole reload (the journal names the reason); see
 `crates/agent/README.md`, "Rules". `agent.state_dir`, `pipeline.*`, `control.socket_path` and
-`control.admin_group` need `systemctl restart antimalware-agent`; a
+`control.admin_group` need `systemctl restart syte-agent`; a
 reload logs a warning for each one that differs and keeps the old value.
 The table in docs/architecture/OVERVIEW.md, section "Configuration",
 lists every key. Deleting the file does not reset to the defaults: the
@@ -622,14 +626,14 @@ defaults). Sensors and connected clients keep running during a reload.
 
 ## Reading its status
 
-- `systemctl status antimalware-agent`: state, main pid, the status text
+- `systemctl status syte-agent`: state, main pid, the status text
   the agent sends (`running, N sensors`), memory and tasks.
-- `journalctl -u antimalware-agent`: the agent's log at the right
+- `journalctl -u syte-agent`: the agent's log at the right
   priorities (`-p warning` for problems only); restarts and watchdog
   kills appear as systemd lines (`Watchdog timeout (limit 10s)!`,
   `Scheduled restart job, restart counter is at N`).
-- `systemctl show -p NRestarts -p ExecMainStatus -p Result antimalware-agent`:
+- `systemctl show -p NRestarts -p ExecMainStatus -p Result syte-agent`:
   automatic restarts since the last manual start, the last exit status
   and why it ended.
-- `antimalware-ctl status`: the agent's own view (identity, sensors,
+- `syte-ctl status`: the agent's own view (identity, sensors,
   counters, `config.*` reload counters).

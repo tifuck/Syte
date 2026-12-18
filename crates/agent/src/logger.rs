@@ -4,7 +4,7 @@
 //! # Form
 //!
 //! `<N>level target: message`, for example
-//! `<6>info antimalware_agent::daemon: agent ready`. `<N>` is the syslog
+//! `<6>info syte_agent::daemon: agent ready`. `<N>` is the syslog
 //! priority of sd-daemon(3)
 //! (<https://www.freedesktop.org/software/systemd/man/latest/sd-daemon.html>):
 //! when stderr goes to the journal (the systemd default for services),
@@ -20,7 +20,7 @@
 //! backslash becomes `\\`, so text from the monitored system (paths,
 //! names) cannot break the line, forge another record or move a terminal
 //! cursor. Never log secrets or raw event payloads at info level or above.
-//! The rule is [`antimalware_trusted_files::escape`], which the
+//! The rule is [`syte_trusted_files::escape`], which the
 //! configuration reader's messages use too.
 //!
 //! # Why the `log` facade
@@ -38,10 +38,10 @@
 use std::fmt::{self, Write as _};
 use std::io::Write as _;
 
-use antimalware_common::LogLevel;
-pub use antimalware_trusted_files::escape::escape;
-use antimalware_trusted_files::escape::escape_into;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use syte_common::LogLevel;
+pub use syte_trusted_files::escape::escape;
+use syte_trusted_files::escape::escape_into;
 
 /// The logger the agent installs.
 struct StderrLogger;

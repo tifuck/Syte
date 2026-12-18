@@ -14,12 +14,12 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE, READY};
-use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_agent::probe::{self, PID_NS_CAPABILITY, PROC_VAR, TIME_NS_CAPABILITY};
-use antimalware_common::{Decoded, Response, ResponseLine, Status};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, run, text};
+use syte_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE, READY};
+use syte_agent::pipeline::SHUTDOWN_DEADLINE;
+use syte_agent::probe::{self, PID_NS_CAPABILITY, PROC_VAR, TIME_NS_CAPABILITY};
+use syte_common::{Decoded, Response, ResponseLine, Status};
 
 #[test]
 fn the_agent_starts_idles_and_stops_on_sigterm() {
@@ -129,7 +129,7 @@ fn version_and_usage() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         text(&out.stdout),
-        format!("antimalware-agent {}\n", env!("CARGO_PKG_VERSION"))
+        format!("syte-agent {}\n", env!("CARGO_PKG_VERSION"))
     );
     let out = run(&["--frobnicate"]);
     assert_eq!(out.status.code(), Some(i32::from(EXIT_USAGE)));
@@ -169,7 +169,7 @@ fn ready_then_keep_alives_then_stopping() {
             ("WATCHDOG_USEC", "200000"),
             // A running sensor thread, the consumer and the control thread
             // must all show progress for the keep-alives to continue.
-            ("ANTIMALWARE_TEST_SENSOR", "tick"),
+            ("SYTE_TEST_SENSOR", "tick"),
         ],
     );
     let ready = expect_next(&socket, "READY=1");
@@ -340,7 +340,7 @@ fn an_unusable_proc_degrades_the_start_and_keeps_the_mock_sensor() {
         &config,
         &[
             (PROC_VAR, empty.to_str().unwrap()),
-            ("ANTIMALWARE_TEST_SENSOR", "tick"),
+            ("SYTE_TEST_SENSOR", "tick"),
         ],
     );
     agent.wait_for(READY);

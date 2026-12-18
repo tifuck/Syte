@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use antimalware_common::{
+use syte_common::{
     AuthService, Direction, EventKind, Fileless, Outcome, Protocol, SocketFamily, StdioKind,
 };
 

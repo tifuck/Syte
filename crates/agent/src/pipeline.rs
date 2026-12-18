@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use antimalware_common::{Counter, EventStamper, Ident, Sensor, SensorStatus};
-use antimalware_engine::alert::AgentAlert;
+use syte_common::{Counter, EventStamper, Ident, Sensor, SensorStatus};
+use syte_engine::alert::AgentAlert;
 
 use crate::queue::{Queue, QueueSnapshot};
 use crate::runner::{SensorRunner, SensorSnapshot, SensorStats};
@@ -126,7 +126,7 @@ impl Pipeline {
     }
 
     /// [`start_with_budget`](Self::start_with_budget) with the default
-    /// byte budget ([`QueueBytes::DEFAULT`](antimalware_common::QueueBytes::DEFAULT)).
+    /// byte budget ([`QueueBytes::DEFAULT`](syte_common::QueueBytes::DEFAULT)).
     pub fn start(
         capacity: usize,
         sensors: Vec<Box<dyn Sensor>>,

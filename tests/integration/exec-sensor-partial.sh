@@ -27,7 +27,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 uname -r
-sha256sum antimalware-agent-partial antimalware-ctl || exit 1
+sha256sum syte-agent-partial syte-ctl || exit 1
 mkdir "$W/state" "$W/rules.d" || exit 1
 cat >"$W/agent.toml" <<EOF || exit 1
 [agent]
@@ -60,7 +60,7 @@ wait_ok() {
 	untrack "$1"
 	[ "$rc" = 0 ] || fail "pid $1 exited $rc"
 }
-ctl() { timeout -k 1 3 ./antimalware-ctl --socket "$W/ctl.sock" "$@"; }
+ctl() { timeout -k 1 3 ./syte-ctl --socket "$W/ctl.sock" "$@"; }
 status() { ctl status >"$W/status" || fail 'ctl status'; }
 value() { awk -v name="$1" '$1 == name { print $2 }' "$W/status"; }
 expect() {
@@ -83,7 +83,7 @@ stored() {
 subscribed() { status; [ "$(value control.subscribers)" = 1 ]; }
 
 : >"$W/agent.log"
-./antimalware-agent-partial --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
+./syte-agent-partial --config "$W/agent.toml" >"$W/agent.log" 2>&1 &
 agent=$!
 track "$agent"
 wait_for grep -qF 'agent ready' "$W/agent.log"
@@ -96,7 +96,7 @@ done
 coverage
 echo 'PASS exec attached; fork and exit each failed once; stored agent:sensor-failed'
 
-./antimalware-ctl --socket "$W/ctl.sock" events tail --kind process.exec --json >"$W/events" 2>"$W/tail.err" &
+./syte-ctl --socket "$W/ctl.sock" events tail --kind process.exec --json >"$W/events" 2>"$W/tail.err" &
 stream=$!
 track "$stream"
 wait_for subscribed

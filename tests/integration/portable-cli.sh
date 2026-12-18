@@ -22,28 +22,28 @@ systemd-detect-virt --quiet --vm || fail 'disposable VM required'
 for tool in setpriv timeout tar gzip ldd journalctl systemctl; do
 	command -v "$tool" >/dev/null || fail "missing $tool"
 done
-unit=antimalware-agent.service
+unit=syte-agent.service
 bootlink=/etc/systemd/system/multi-user.target.wants/$unit
-config=/etc/antimalware/agent.toml
-db=/var/lib/antimalware/store.db
-receipt=/usr/lib/antimalware/portable.sha256
-pack=/usr/share/antimalware/rules
+config=/etc/syte/agent.toml
+db=/var/lib/syte/store.db
+receipt=/usr/lib/syte/portable.sha256
+pack=/usr/share/syte/rules
 absent() {
 	for item do [ ! -e "$item" ] && [ ! -L "$item" ] || fail "unexpected $item"; done
 }
 no_desktop() {
-	absent /usr/bin/antimalware-desktop /usr/bin/antimalware-session \
-		/usr/share/applications/antimalware.desktop /etc/xdg/autostart/antimalware-session.desktop \
-		/usr/share/icons/hicolor/scalable/apps/antimalware.svg /usr/lib/antimalware/desktop-access.sh \
-		/usr/lib/antimalware/desktop-user /usr/lib/systemd/system/$unit.d/50-portable-desktop.conf
+	absent /usr/bin/syte-desktop /usr/bin/syte-session \
+		/usr/share/applications/syte.desktop /etc/xdg/autostart/syte-session.desktop \
+		/usr/share/icons/hicolor/scalable/apps/syte.svg /usr/lib/syte/desktop-access.sh \
+		/usr/lib/syte/desktop-user /usr/lib/systemd/system/$unit.d/50-portable-desktop.conf
 }
 prop() { timeout -k 1 5 systemctl show --value -p "$1" "$unit"; }
-absent /etc/antimalware /var/lib/antimalware /run/antimalware /usr/lib/antimalware "$pack" "$bootlink" \
-	/usr/bin/antimalware-agent /usr/bin/antimalware-ctl /usr/lib/systemd/system/$unit
+absent /etc/syte /var/lib/syte /run/syte /usr/lib/syte "$pack" "$bootlink" \
+	/usr/bin/syte-agent /usr/bin/syte-ctl /usr/lib/systemd/system/$unit
 no_desktop
 [ "$(prop LoadState)" = not-found ] || fail 'existing service'
 group_rc=0
-timeout -k 1 5 getent group antimalware >/dev/null || group_rc=$?
+timeout -k 1 5 getent group syte >/dev/null || group_rc=$?
 [ "$group_rc" = 2 ] || fail 'existing group or failed lookup'
 
 root=$(mktemp -d /tmp/portable-cli.XXXXXXXX)
@@ -77,7 +77,7 @@ install -m 0440 -g 65534 LNX-EXEC-0004.sh "$root/fixture.sh"
 chgrp 65534 "$root"
 chmod 0710 "$root"
 tar -xzf bundle.tar.gz
-set -- antimalware-*-linux-*-cli
+set -- syte-*-linux-*-cli
 [ "$#" = 1 ] && [ -d "$1" ] || fail 'expected one CLI bundle'
 bundle=$work/$1
 (
@@ -88,7 +88,7 @@ bundle=$work/$1
 )
 read -r format version arch offset bytes object <"$bundle/release.manifest"
 [ "$format" = portable-v1 ] && [ "$object" = "$sensor" ] || fail 'wrong sensor or format'
-sed 's|  install[.]sh$|  usr/lib/antimalware/remove.sh|' payload >installed
+sed 's|  install[.]sh$|  usr/lib/syte/remove.sh|' payload >installed
 pack_sha=$(sha256sum <pack.manifest)
 pack_sha=${pack_sha%% *}
 grep -qx '#version: 3' pack.manifest || fail 'expected v3 pack'
@@ -96,7 +96,7 @@ printf '%s  %s%s/pack.manifest\n' "$pack_sha" "$bundle" "$pack" | sha256sum --st
 grep -qx 'response: \[\]' "$bundle$pack/behavior/execution/LNX-EXEC-0004.yaml" || fail 'expected no actions'
 
 install_cli() (cd "$bundle" && timeout -k 5 90 sh ./install.sh --cli --sha256 "$manifest")
-ctl() { timeout -k 1 3 /usr/bin/antimalware-ctl "$@"; }
+ctl() { timeout -k 1 3 /usr/bin/syte-ctl "$@"; }
 json() { timeout -k 1 3 ./live-alert-json "$@"; }
 value() { awk -v key="$1" '$1 == key {print $2}' status; }
 health() {
@@ -120,9 +120,9 @@ ready() {
 	(cd / && sha256sum --strict -c "$work/installed")
 	printf '%s  %s/pack.manifest\n' "$pack_sha" "$pack" | sha256sum --strict -c -
 	[ "$(prop ActiveState)" = active ] && [ "$(prop UnitFileState)" = enabled ] &&
-		[ -L "$bootlink" ] && [ -S /run/antimalware/ctl.sock ] || fail 'service not enabled and running'
+		[ -L "$bootlink" ] && [ -S /run/syte/ctl.sock ] || fail 'service not enabled and running'
 	pid=$(prop MainPID)
-	[ "$(readlink "/proc/$pid/exe")" = /usr/bin/antimalware-agent ] || fail 'wrong agent'
+	[ "$(readlink "/proc/$pid/exe")" = /usr/bin/syte-agent ] || fail 'wrong agent'
 	invocation=$(prop InvocationID)
 	[ -n "$invocation" ] || fail 'missing systemd invocation'
 	# READY=1 can precede sensor attachment after a systemctl restart.
@@ -149,7 +149,7 @@ ready() {
 
 install_cli
 ready install
-for bin in /usr/bin/antimalware-agent /usr/bin/antimalware-ctl; do
+for bin in /usr/bin/syte-agent /usr/bin/syte-ctl; do
 	timeout -k 1 5 ldd "$bin" >libs 2>&1 || fail "ldd $bin"
 	cat libs
 	if grep -Ei 'not found|lib(gtk|gdk|webkit|javascriptcoregtk|adwaita|qt[0-9]|x11|wayland)' libs; then
@@ -187,7 +187,7 @@ ctl alerts show "$id" --json >A.show
 json check A
 echo "PASS stored $id at $cursor without an open client"
 
-retained() { stat -c '%d:%i:%u:%a' "$config" "$db"; grep '^antimalware:' /etc/group; }
+retained() { stat -c '%d:%i:%u:%a' "$config" "$db"; grep '^syte:' /etc/group; }
 retained >before
 recheck() {
 	ready "$1"
@@ -203,9 +203,9 @@ install_cli
 recheck reinstall
 [ "$boot" != "$second_boot" ] || fail 'reinstall did not start a new agent'
 [ -s "$receipt" ] || fail 'receipt missing'
-timeout -k 5 45 sh /usr/lib/antimalware/remove.sh --all
+timeout -k 5 45 sh /usr/lib/syte/remove.sh --all
 [ "$(prop LoadState)" = not-found ] && [ "$(prop ActiveState)" = inactive ] || fail 'unit still present'
-absent "$bootlink" "$receipt" /run/antimalware /usr/lib/antimalware/portable-retry.sha256 \
+absent "$bootlink" "$receipt" /run/syte /usr/lib/syte/portable-retry.sha256 \
 	"$bootlink.portable-old" "$bootlink.portable-new" "$receipt.portable-old" "$receipt.portable-new"
 no_desktop
 while read -r digest path; do

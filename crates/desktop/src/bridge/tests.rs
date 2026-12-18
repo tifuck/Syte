@@ -1,7 +1,7 @@
 use std::os::unix::process::ExitStatusExt;
 
-use antimalware_common::limits::CURSOR_MAX_BYTES;
 use serde_json::json;
+use syte_common::limits::CURSOR_MAX_BYTES;
 
 use super::*;
 

@@ -7,10 +7,10 @@ mod ioc_common;
 use std::fs::File;
 use std::time::{Duration, Instant};
 
-use antimalware_engine::ioc::{
+use ioc_common::TempDir;
+use syte_engine::ioc::{
     FileHasher, FileIdentity, FileKind, HashLimits, NotChecked, OpenError, open_regular,
 };
-use ioc_common::TempDir;
 
 const UNBOUNDED: HashLimits = HashLimits {
     max_bytes: u64::MAX,

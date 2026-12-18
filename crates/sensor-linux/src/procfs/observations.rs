@@ -6,9 +6,9 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use antimalware_common::limits::PATH_MAX_BYTES;
-use antimalware_common::{FileId, PathText, ProcessKey, Protocol};
 use rustix::fs::{CWD, readlinkat_raw};
+use syte_common::limits::PATH_MAX_BYTES;
+use syte_common::{FileId, PathText, ProcessKey, Protocol};
 
 use super::limits::{
     NET_MAX_LINE, OBSERVE_CGROUP_BYTES, OBSERVE_MAX_FDS, OBSERVE_MAX_KEYS, OBSERVE_MAX_SOCKETS,

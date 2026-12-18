@@ -2,13 +2,13 @@ use std::fs::{self, Permissions};
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
 
-use antimalware_common::{
+use syte_common::{
     Argv, BootId, Config, Decoded, EventId, EventPayload, EventStamper, Exec, HostId, NameText,
     Priority, ProcessKey, ProcessRef, ProcessSnapshot, Response, ResponseLine, Severity, UserId,
 };
-use antimalware_engine::alert::build_agent_alert;
-use antimalware_store::AlertQuery;
-use antimalware_trusted_files::config_file::Origin;
+use syte_engine::alert::build_agent_alert;
+use syte_store::AlertQuery;
+use syte_trusted_files::config_file::Origin;
 
 use super::*;
 use crate::control::tap::Item;
@@ -365,7 +365,7 @@ fn live_refusal_forgets_the_key_and_the_next_match_stores_its_own_trigger() {
 
 #[test]
 fn live_evidence_suppression_precedes_both_a_raise_and_a_repeat() {
-    use antimalware_common::{Credentials, GroupId};
+    use syte_common::{Credentials, GroupId};
 
     let tmp = TempDir::new("live-suppression");
     let state = tmp.path().join("state");
@@ -483,7 +483,7 @@ fn live_evidence_repeats_keep_the_first_trigger_and_separate_process_lifetimes()
 #[test]
 fn live_evidence_reload_applies_overrides_and_keeps_the_last_good_generation() {
     use crate::reload::{Outcome, reload};
-    use antimalware_common::Mode;
+    use syte_common::Mode;
 
     let fx = Fixture::new("live-reload");
     let root = fx.tmp.path();
@@ -1564,7 +1564,7 @@ fn health_alerts_read_the_boot_clock_of_event_timestamps() {
     assert!((before..=after).contains(&mono.as_nanos()));
     // The exec sensor stamps its events on the same clock id.
     assert_eq!(
-        antimalware_sensor_linux::exec::sensor::EVENT_CLOCK,
+        syte_sensor_linux::exec::sensor::EVENT_CLOCK,
         rustix::time::ClockId::Boottime
     );
     assert_eq!(
@@ -1612,9 +1612,9 @@ fn a_suspend_on_the_health_clock_opens_the_gate_and_the_dedupe_window() {
 /// The process key's start tick is a separate value that neither moves.
 #[test]
 fn exec_events_and_health_alerts_share_the_boot_clock_across_a_suspend() {
-    use antimalware_common::{EventPayload, ProcessKey};
-    use antimalware_sensor_linux::exec::{convert, wall_ns};
-    use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
+    use syte_common::{EventPayload, ProcessKey};
+    use syte_sensor_linux::exec::{convert, wall_ns};
+    use syte_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
 
     const MS: u64 = 1_000_000;
     // One process, started 9.876543210 s after boot, exec'd at `boot_ns`
@@ -1685,7 +1685,7 @@ fn exec_events_and_health_alerts_share_the_boot_clock_across_a_suspend() {
 
 /// Adds an allowlist entry at `wall(0)`.
 fn allow(store: &mut Store, scope: &str, value: &[u8], expires: Option<WallTime>) {
-    let entry = antimalware_store::NewAllowlistEntry {
+    let entry = syte_store::NewAllowlistEntry {
         scope,
         value,
         rule: None,
@@ -1698,8 +1698,8 @@ fn allow(store: &mut Store, scope: &str, value: &[u8], expires: Option<WallTime>
 }
 
 /// A local rule `LOCAL-WRITE` of severity medium.
-fn write_rule() -> antimalware_engine::rules::Rule {
-    use antimalware_engine::rules::{Document, Source, parse_file};
+fn write_rule() -> syte_engine::rules::Rule {
+    use syte_engine::rules::{Document, Source, parse_file};
     let text = "format: 1\nid: LOCAL-WRITE\ntitle: Write\ndescription: D\n\
                 false_positives: [none known]\nseverity: medium\nconfidence: high\n\
                 event: file.write_close\n";
@@ -1718,10 +1718,8 @@ fn write_match(alerter: &mut Alerter, id: u64) -> AlertOutcome {
 
 /// [`write_match`] of an event at wall time `ts_wall`.
 fn write_match_at(alerter: &mut Alerter, id: u64, ts_wall: WallTime) -> AlertOutcome {
-    use antimalware_common::{
-        EventPayload, FileEvent, PathText, ProcessKey, ProcessRef, ProcessSnapshot,
-    };
-    use antimalware_engine::alert::{Context, Matched, RuleMatch};
+    use syte_common::{EventPayload, FileEvent, PathText, ProcessKey, ProcessRef, ProcessSnapshot};
+    use syte_engine::alert::{Context, Matched, RuleMatch};
     let event = Event {
         event_id: EventId::new(id),
         boot_id: BOOT,
@@ -1843,7 +1841,7 @@ fn the_alerts_thread_expires_an_entry_when_it_is_due() {
     {
         let mut store = Store::open(&state).unwrap();
         let soon = WallTime::from_unix_nanos(now.as_unix_nanos() + 2_000_000_000);
-        let entry = antimalware_store::NewAllowlistEntry {
+        let entry = syte_store::NewAllowlistEntry {
             scope: "rule",
             value: b"LOCAL-WRITE",
             rule: None,
@@ -1908,7 +1906,7 @@ fn end_of(fx: &Fixture) -> ChangeSeq {
 
 /// The next change in the feed, decoded from its line; `None` when the
 /// buffer is empty.
-fn fed(hub: &Hub, feed: &AlertFeed) -> Option<antimalware_common::AlertItem> {
+fn fed(hub: &Hub, feed: &AlertFeed) -> Option<syte_common::AlertItem> {
     match hub.pop(&feed.sub)? {
         Item::Event(body) => {
             let line = body.line(feed.sub.head()).unwrap();
@@ -1924,7 +1922,7 @@ fn fed(hub: &Hub, feed: &AlertFeed) -> Option<antimalware_common::AlertItem> {
     }
 }
 
-fn position(item: &antimalware_common::AlertItem) -> u64 {
+fn position(item: &syte_common::AlertItem) -> u64 {
     item.cursor.as_str()[1..].parse().unwrap()
 }
 
@@ -2106,7 +2104,7 @@ fn an_hour_later() -> (MonoTime, WallTime) {
     (mono(3600), wall(3600))
 }
 
-fn incident(worker: &Worker, id: EventKey) -> antimalware_store::StoredIncident {
+fn incident(worker: &Worker, id: EventKey) -> syte_store::StoredIncident {
     worker
         .store
         .get_incident(id)
@@ -2206,7 +2204,7 @@ fn a_quiet_incident_closes_on_expiry_and_an_open_one_closes_on_restart() {
         let stored = store.get_incident(key).unwrap().unwrap();
         stored.incident.closed.unwrap().reason
     };
-    assert_eq!(reason(open.key()), antimalware_store::RESTART_REASON);
+    assert_eq!(reason(open.key()), syte_store::RESTART_REASON);
     assert_eq!(reason(quiet.key()), "idle", "a close is final");
 }
 
@@ -2316,7 +2314,7 @@ fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
     keeper.store_alert(&alert, &[]).unwrap();
     let open = IncidentRecord {
         id: key,
-        severity: antimalware_common::Severity::Medium,
+        severity: syte_common::Severity::Medium,
         first_seen: alert.ts_wall,
         last_seen: alert.ts_wall,
         root: None,
@@ -2365,7 +2363,7 @@ fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
         .unwrap();
     assert_eq!(
         closed.incident.closed.unwrap().reason,
-        antimalware_store::RESTART_REASON
+        syte_store::RESTART_REASON
     );
     assert_eq!(closed.alerts, [key], "the link stays");
 }

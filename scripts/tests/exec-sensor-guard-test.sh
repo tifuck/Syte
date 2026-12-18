@@ -19,7 +19,7 @@ fails=0
 check() {
 	expect=$1 label=$2
 	shift 2
-	set -- env -u ANTIMALWARE_EXEC_SENSOR_OBJECT -u ANTIMALWARE_EXEC_SENSOR_SHA256 "$@"
+	set -- env -u SYTE_EXEC_SENSOR_OBJECT -u SYTE_EXEC_SENSOR_SHA256 "$@"
 	out=$("$@" 2>&1)
 	rc=$?
 	if { [ "$expect" = pass ] && [ "$rc" -eq 0 ]; } || { [ "$expect" = fail ] && [ "$rc" -ne 0 ]; }; then
@@ -31,9 +31,9 @@ check() {
 	fi
 }
 
-CHECK="cargo check --locked --offline -p antimalware-agent"
-OBJ_VAR=ANTIMALWARE_EXEC_SENSOR_OBJECT
-SHA_VAR=ANTIMALWARE_EXEC_SENSOR_SHA256
+CHECK="cargo check --locked --offline -p syte-agent"
+OBJ_VAR=SYTE_EXEC_SENSOR_OBJECT
+SHA_VAR=SYTE_EXEC_SENSOR_SHA256
 ZERO=0000000000000000000000000000000000000000000000000000000000000000
 
 # shellcheck disable=SC2086 # CHECK is a command line split on purpose.
@@ -43,7 +43,7 @@ ZERO=0000000000000000000000000000000000000000000000000000000000000000
 	check fail "required, digest only" "$SHA_VAR=$ZERO" $CHECK --features require-exec-sensor
 	# The package-qualified form once named the self dev-dependency and
 	# enabled nothing (P1.3.1); it must reach the guard too.
-	check fail "required (qualified), no object" $CHECK --features antimalware-agent/require-exec-sensor
+	check fail "required (qualified), no object" $CHECK --features syte-agent/require-exec-sensor
 	if [ -n "$OBJ" ] && [ -n "$SHA" ]; then
 		check fail "required, object only" "$OBJ_VAR=$OBJ" $CHECK --features require-exec-sensor
 		check fail "required, wrong digest" "$OBJ_VAR=$OBJ" "$SHA_VAR=$ZERO" \
@@ -51,7 +51,7 @@ ZERO=0000000000000000000000000000000000000000000000000000000000000000
 		check pass "required, verified object" "$OBJ_VAR=$OBJ" "$SHA_VAR=$SHA" \
 			$CHECK --features require-exec-sensor
 		check pass "required (qualified), verified object" "$OBJ_VAR=$OBJ" "$SHA_VAR=$SHA" \
-			$CHECK --features antimalware-agent/require-exec-sensor
+			$CHECK --features syte-agent/require-exec-sensor
 		check fail "required, absent again after a valid build" $CHECK --features require-exec-sensor
 		check fail "required with test-hooks" "$OBJ_VAR=$OBJ" "$SHA_VAR=$SHA" \
 			$CHECK --features require-exec-sensor,test-hooks

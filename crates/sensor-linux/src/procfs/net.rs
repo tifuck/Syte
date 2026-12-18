@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use antimalware_common::{Connection, ProcessKey, Protocol};
+use syte_common::{Connection, ProcessKey, Protocol};
 
 use super::limits::{NET_MAX_LINE, NET_MAX_LINES, UNIX_MAX_LINE};
 use super::parse::{Line, Lines, Malformed, parse_hex_u64, parse_u64};

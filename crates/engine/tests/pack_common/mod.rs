@@ -2,11 +2,9 @@
 #![cfg(test)]
 #![allow(dead_code, reason = "each test binary uses a subset of the helpers")]
 
-use antimalware_common::Sha256;
-use antimalware_engine::pack::{
-    AgentVersion, Code, PackEntry, PackError, VerifiedPack, verify_pack,
-};
 use sha2::Digest;
+use syte_common::Sha256;
+use syte_engine::pack::{AgentVersion, Code, PackEntry, PackError, VerifiedPack, verify_pack};
 
 /// The agent version the tests verify with.
 pub fn agent() -> AgentVersion {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use antimalware_sensor_linux::procfs::{self, SeedRecord, SeedSnapshot};
+use syte_sensor_linux::procfs::{self, SeedRecord, SeedSnapshot};
 
 use crate::queue::Queue;
 

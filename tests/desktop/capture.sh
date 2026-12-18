@@ -38,7 +38,7 @@ done
 size=$1
 client=$(realpath -- "$2")
 shift 2
-[ "${client##*/}" = antimalware-desktop ] || fail 'expected antimalware-desktop'
+[ "${client##*/}" = syte-desktop ] || fail 'expected syte-desktop'
 [ "$#" -le 12 ] || fail 'too many actions'
 for action do
 	case $action in

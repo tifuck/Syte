@@ -41,13 +41,6 @@ fn main() {}
 
 #[cfg(target_arch = "bpf")]
 mod program {
-    use antimalware_sensor_linux_ebpf::exec::{
-        EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_RECORD_MAX_SIZE, ExecHeader, flags,
-        record_size,
-    };
-    use antimalware_sensor_linux_ebpf::lifecycle::{
-        self, KIND_EXIT, KIND_FORK, LIFECYCLE_ABI, LifecycleRecord, counts,
-    };
     use aya_ebpf::{
         EbpfContext,
         helpers::{
@@ -63,6 +56,13 @@ mod program {
     };
     use core::ffi::c_void;
     use core::mem::size_of;
+    use syte_sensor_linux_ebpf::exec::{
+        EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_RECORD_MAX_SIZE, ExecHeader, flags,
+        record_size,
+    };
+    use syte_sensor_linux_ebpf::lifecycle::{
+        self, KIND_EXIT, KIND_FORK, LIFECYCLE_ABI, LifecycleRecord, counts,
+    };
 
     /// Mirrors `struct am_parent` in `shim/exec_record.c`.
     #[repr(C)]

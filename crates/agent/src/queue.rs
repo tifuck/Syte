@@ -60,7 +60,7 @@
 //!
 //! # Counters and attribution
 //!
-//! A sensor's own counters ([`SensorCounters`](antimalware_common::SensorCounters))
+//! A sensor's own counters ([`SensorCounters`](syte_common::SensorCounters))
 //! count an accepted event as `sent` and a refused one as `dropped`.
 //! Evictions happen after the sensor counted the event as sent: each queued
 //! event carries the index of the sensor that emitted it, and the queue
@@ -121,8 +121,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{Counter, EventSink, Ident, Priority, QueueBytes, SendError, SensorEvent};
-use antimalware_engine::alert::AgentAlert;
+use syte_common::{Counter, EventSink, Ident, Priority, QueueBytes, SendError, SensorEvent};
+use syte_engine::alert::AgentAlert;
 
 use crate::alerts::HealthFlags;
 use crate::service::watchdog::Heartbeat;
@@ -653,7 +653,7 @@ impl Health {
 }
 
 /// One sensor's handle on the queue: the [`EventSink`] its
-/// [`SensorContext`](antimalware_common::SensorContext) sends to.
+/// [`SensorContext`](syte_common::SensorContext) sends to.
 #[derive(Clone)]
 pub struct QueueSink {
     queue: Arc<Queue>,

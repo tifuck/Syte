@@ -1,8 +1,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_BYTES};
-use antimalware_common::{
+use syte_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_BYTES};
+use syte_common::{
     Alert, AuthEvent, AuthService, BootId, BpfLoad, Capabilities, Category, Confidence, Connection,
     CredChange, Credentials, Direction, EventId, EventKind, Evidence, Exec, Exit, FileRename, Fork,
     GroupId, HostId, List, MonoTime, Mount, NameText, Outcome, ProcessAccess, ProcessRef,

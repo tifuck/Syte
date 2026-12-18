@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![allow(dead_code, reason = "each test binary uses a subset of the helpers")]
 
-use antimalware_engine::rules::{Code, Diagnostic, Document, ParsedFile, Source, parse_file};
+use syte_engine::rules::{Code, Diagnostic, Document, ParsedFile, Source, parse_file};
 
 /// A valid local rule header: lines 1 to 7. Callers add the form from
 /// line 8 on.
@@ -65,7 +65,7 @@ pub fn codes(parsed: &ParsedFile) -> Vec<(Code, u32, u32)> {
 }
 
 /// Parses a local file that must be valid and returns its single rule.
-pub fn rule(text: &str) -> antimalware_engine::rules::Rule {
+pub fn rule(text: &str) -> syte_engine::rules::Rule {
     let parsed = local(text);
     assert!(!parsed.has_errors(), "{:#?}", parsed.diagnostics());
     match parsed.documents() {

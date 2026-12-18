@@ -7,18 +7,18 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use antimalware_common::{
+use sha2::Digest;
+use syte_common::{
     Argv, BootId, Category, Confidence, Event, EventId, EventPayload, Exec, HostId, Mode, MonoTime,
     PathText, ProcessKey, ProcessRef, ProcessSnapshot, Severity, Sha256, TechniqueId, WallTime,
 };
-use antimalware_engine::alert::build_rule_alert;
-use antimalware_engine::pack::{AgentVersion, ContentKind, MANIFEST_NAME, PackEntry, verify_pack};
-use antimalware_engine::process_tree::ProcessTree;
-use antimalware_engine::rules::{
+use syte_engine::alert::build_rule_alert;
+use syte_engine::pack::{AgentVersion, ContentKind, MANIFEST_NAME, PackEntry, verify_pack};
+use syte_engine::process_tree::ProcessTree;
+use syte_engine::rules::{
     CompiledRules, EvaluationScratch, EventMatches, PackStatus, RuleSet, Source, Status,
     load_rule_set,
 };
-use sha2::Digest;
 
 /// Every entry below `dir` as (path relative to `root`, bytes or `None`
 /// for anything but a regular file), in byte order of the paths.

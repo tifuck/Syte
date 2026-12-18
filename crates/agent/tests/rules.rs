@@ -12,11 +12,11 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use antimalware_agent::daemon::READY;
-use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_common::{Decoded, Response, ResponseLine, Status};
 use rustix::process::Signal;
 use support::{Agent, TempDir, WAIT, put, write_pack};
+use syte_agent::daemon::READY;
+use syte_agent::pipeline::SHUTDOWN_DEADLINE;
+use syte_common::{Decoded, Response, ResponseLine, Status};
 
 const RELOADED: &str = "configuration reloaded from";
 const REFUSED: &str = "reload: configuration refused:";
@@ -228,7 +228,7 @@ fn findings_are_logged_with_their_directory_and_capped() {
             .any(|l| l.starts_with("<3>error") && l.contains(&rule_error))
     );
     let local_error =
-        format!("<4>warn antimalware_agent::rules: local rules {local_dir}: bad.rules.yaml:");
+        format!("<4>warn syte_agent::rules: local rules {local_dir}: bad.rules.yaml:");
     assert_eq!(count(&seen, 0, &local_error), 1, "{seen:#?}");
     assert!(
         seen.iter()
@@ -281,7 +281,7 @@ fn findings_are_logged_with_their_directory_and_capped() {
         count(
             &agent.seen,
             from,
-            "<4>warn antimalware_agent::rules: rules: 20 more findings not logged"
+            "<4>warn syte_agent::rules: rules: 20 more findings not logged"
         ),
         1
     );

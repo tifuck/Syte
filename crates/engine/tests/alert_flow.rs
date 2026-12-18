@@ -7,14 +7,14 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     BootId, Event, EventId, EventKey, EventPayload, EventStamper, FileEvent, HostId, MonoTime,
     PathText, ProcessKey, ProcessRef, ProcessSnapshot, WallTime,
 };
-use antimalware_engine::alert::{
+use syte_engine::alert::{
     AlertOutcome, AlertUpdate, Alerter, Context, DEDUPE_ENTRIES_MAX, Matched, Raise, RuleMatch,
 };
-use antimalware_engine::rules::{Document, Rule, Source, parse_file};
+use syte_engine::rules::{Document, Rule, Source, parse_file};
 
 fn rule() -> Rule {
     let text = "format: 1\nid: LOCAL-WRITE\ntitle: Write\ndescription: D\n\

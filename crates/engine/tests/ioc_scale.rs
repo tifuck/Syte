@@ -1,7 +1,7 @@
 //! Scale: a million hash lines, the entry limits at their boundaries and,
 //! in the ignored `measurements` test, the numbers the design relies on.
 //! Run the measurements in a release build:
-//! `cargo test --release -p antimalware-engine --test ioc_scale -- --ignored --nocapture`
+//! `cargo test --release -p syte-engine --test ioc_scale -- --ignored --nocapture`
 #![cfg(test)]
 
 mod ioc_common;
@@ -11,11 +11,11 @@ use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use antimalware_common::Sha256;
-use antimalware_engine::ioc::limits::{ENTRIES_PER_LIST_MAX, FILE_MAX_BYTES, SHA256_ENTRIES_MAX};
-use antimalware_engine::ioc::{Code, FileHasher, HashLimits, IocSet, IocSetBuilder, parse_list};
-use antimalware_engine::rules::Source;
 use ioc_common::{TempDir, codes, digests, hash_lines, head, load};
+use syte_common::Sha256;
+use syte_engine::ioc::limits::{ENTRIES_PER_LIST_MAX, FILE_MAX_BYTES, SHA256_ENTRIES_MAX};
+use syte_engine::ioc::{Code, FileHasher, HashLimits, IocSet, IocSetBuilder, parse_list};
+use syte_engine::rules::Source;
 
 /// Generous: a debug build on a slow CI machine. Release parses a million
 /// lines in well under a second (see `measurements`).

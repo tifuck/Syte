@@ -22,22 +22,22 @@ stage=$work/root
 os=$stage/usr/lib/os-release
 mkdir -p "$stage/usr/lib" "$work/bundle"
 cd "$work/bundle"
-agent=usr/bin/antimalware-agent
-ctl=usr/bin/antimalware-ctl
-config=etc/antimalware/agent.toml
-unit=usr/lib/systemd/system/antimalware-agent.service
+agent=usr/bin/syte-agent
+ctl=usr/bin/syte-ctl
+config=etc/syte/agent.toml
+unit=usr/lib/systemd/system/syte-agent.service
 wanted=$stage/etc/systemd/system/multi-user.target.wants/${unit##*/}
-pack=usr/share/antimalware/rules
-remove=$stage/usr/lib/antimalware/remove.sh
-receipt=$stage/usr/lib/antimalware/portable.sha256
+pack=usr/share/syte/rules
+remove=$stage/usr/lib/syte/remove.sh
+receipt=$stage/usr/lib/syte/portable.sha256
 install -m 0755 "$repo/packaging/install.sh" install.sh
 install -Dm 0600 "$repo/packaging/agent.toml" "$config"
-install -Dm 0644 "$repo/packaging/antimalware-agent.service" "$unit"
-update_service=usr/lib/systemd/system/antimalware-update.service
-update_timer=usr/lib/systemd/system/antimalware-update.timer
-install -m 0644 "$repo/packaging/antimalware-update.service" "$update_service"
-install -m 0644 "$repo/packaging/antimalware-update.timer" "$update_timer"
-state=$stage/var/lib/antimalware
+install -Dm 0644 "$repo/packaging/syte-agent.service" "$unit"
+update_service=usr/lib/systemd/system/syte-update.service
+update_timer=usr/lib/systemd/system/syte-update.timer
+install -m 0644 "$repo/packaging/syte-update.service" "$update_service"
+install -m 0644 "$repo/packaging/syte-update.timer" "$update_timer"
+state=$stage/var/lib/syte
 for f in pack.manifest behavior/execution/LNX-EXEC-0004.yaml fim/sensitive.yaml fim/system.yaml; do
 	install -Dm 0644 "$repo/rules/$f" "$pack/$f"
 done
@@ -208,22 +208,22 @@ admin_link() {
 
 desktop_fixture() {
 	printf 'ID=centos\nNAME="CentOS Stream"\nVERSION_ID="9"\n' > "$os"
-	cp "$ctl" usr/bin/antimalware-desktop
-	cp "$ctl" usr/bin/antimalware-session
-	for f in usr/share/applications/antimalware.desktop etc/xdg/autostart/antimalware-session.desktop usr/share/icons/hicolor/scalable/apps/antimalware.svg; do
+	cp "$ctl" usr/bin/syte-desktop
+	cp "$ctl" usr/bin/syte-session
+	for f in usr/share/applications/syte.desktop etc/xdg/autostart/syte-session.desktop usr/share/icons/hicolor/scalable/apps/syte.svg; do
 		mkdir -p "${f%/*}"
 		echo fixture > "$f"
 	done
 	hook=$unit.d/50-portable-desktop.conf
-	helper=usr/lib/antimalware/desktop-access.sh
-	enrollment=$stage/usr/lib/antimalware/desktop-user
+	helper=usr/lib/syte/desktop-access.sh
+	enrollment=$stage/usr/lib/syte/desktop-user
 	install -Dm 0644 "$repo/packaging/desktop-access.sh" "$helper"
 	install -Dm 0644 "$repo/packaging/desktop-access.conf" "$hook"
 	manifest 0.0.2
 	passwd=$stage/etc/passwd
 	group=$stage/etc/group
 	printf '%s\n' 'root:x:0:0::/:/bin/sh' 'reader:x:1001:1001::/:/bin/sh' 'other:x:1002:1001::/:/bin/sh' > "$passwd"
-	printf '%s\n' 'root:x:0:' 'users:x:1001:' 'antimalware:x:901:reader' > "$group"
+	printf '%s\n' 'root:x:0:' 'users:x:1001:' 'syte:x:901:reader' > "$group"
 	cp "$passwd" "$work/passwd"
 	cp "$group" "$work/group"
 }
@@ -234,8 +234,8 @@ check_removal() {
 	service_inodes=$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")
 	sh "$remove" --stage "$stage" </dev/null
 	[ "$(stat -c %i "$stage/$unit" "$stage/$agent" "$stage/$ctl")" = "$service_inodes" ]
-	[ ! -e "$stage/usr/bin/antimalware-desktop" ]
-	[ ! -e "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
+	[ ! -e "$stage/usr/bin/syte-desktop" ]
+	[ ! -e "$stage/etc/xdg/autostart/syte-session.desktop" ]
 	[ ! -e "$enrollment" ] && [ ! -e "$stage/$hook" ] && [ ! -e "$stage/$helper" ] || exit 1
 	cmp "$work/group" "$group"
 
@@ -244,14 +244,14 @@ check_removal() {
 	cat > "$work/account-recorder" <<'RECORDER'
 create_group() {
 	[ -n "$root" ] && [ "$reader_gid" = missing ] || exit 1
-	echo 'antimalware:x:901:' >> "$root/etc/group"
+	echo 'syte:x:901:' >> "$root/etc/group"
 }
 change_member() {
 	[ -n "$root" ] && [ "$reader" = reader ] || exit 1
-	names=$(awk -F: '$1=="antimalware" { print $4 }' "$root/etc/group")
+	names=$(awk -F: '$1=="syte" { print $4 }' "$root/etc/group")
 	case $1:$names in yes:) names=reader ;; yes:other) names=other,reader ;;
 		no:reader) names= ;; no:other,reader) names=other ;; *) return 1 ;; esac
-	printf '%s\n' 'root:x:0:' 'users:x:1001:' "antimalware:x:901:$names" > "$root/etc/group"
+	printf '%s\n' 'root:x:0:' 'users:x:1001:' "syte:x:901:$names" > "$root/etc/group"
 }
 RECORDER
 	sed '/^create_group() {$/r ../account-recorder
@@ -272,7 +272,7 @@ desktop_acl() {
 system() {
 	[ -n "$root" ] || exit 1
 	if [ "$1" = start ]; then
-		mkdir -p "$root/run/antimalware"
+		mkdir -p "$root/run/syte"
 		echo "$reader_uid" > "$root$socket"
 	fi
 	return 1
@@ -292,9 +292,9 @@ RECORDER
 		refuse desktop
 		grep -Fq 'rollback blocked' "$work/out"
 		cmp "$work/before-group" "$stage/etc/group"
-		[ "$(cat "$stage/run/antimalware/ctl.sock")" = bare ]
-		[ ! -e "$stage/usr/lib/antimalware/desktop-user" ]
-		grep -Fxq "reader 1001 1001 901 $membership" "$stage/usr/lib/antimalware/desktop-user.portable-new"
+		[ "$(cat "$stage/run/syte/ctl.sock")" = bare ]
+		[ ! -e "$stage/usr/lib/syte/desktop-user" ]
+		grep -Fxq "reader 1001 1001 901 $membership" "$stage/usr/lib/syte/desktop-user.portable-new"
 	); done
 	sed 's/:reader$/:other/' "$work/group" > "$group"
 	cp "$group" "$work/original-group"
@@ -307,7 +307,7 @@ RECORDER
 	desktop
 	desktop
 	[ "$(cat "$enrollment")" = 'reader 1001 1001 901 added' ]
-	grep -Fxq 'antimalware:x:901:other,reader' "$group"
+	grep -Fxq 'syte:x:901:other,reader' "$group"
 	cp "$work/original-group" "$group"
 	unchanged 'desktop membership revoked' desktop
 	sh "$remove" --stage "$stage" --desktop </dev/null
@@ -318,26 +318,26 @@ RECORDER
 	sed '/^finish() {$/a\
 		echo interrupting-transaction; kill -TERM $$' "$remove" > "$work/remove.sh"
 	interrupted sh "$work/remove.sh" --stage "$stage" --desktop
-	grep -Fxq 'antimalware:x:901:other,reader' "$group"
+	grep -Fxq 'syte:x:901:other,reader' "$group"
 	sh "$remove" --stage "$stage" --desktop </dev/null
 	cmp "$group" "$work/original-group"
 
 	# A failed enrollment rolls back only membership, not group creation.
-	sed '/^antimalware:/d' "$work/group" > "$group"
+	sed '/^syte:/d' "$work/group" > "$group"
 	interrupt_copy "$work/with-accounts" install.sh
 	manifest 0.0.2
 	refuse desktop
 	grep -Fxq interrupting-transaction "$work/out"
-	grep -Fxq 'antimalware:x:901:' "$group"
+	grep -Fxq 'syte:x:901:' "$group"
 	[ ! -e "$enrollment" ]
-	sed '/^antimalware:/d' "$work/group" > "$group"
+	sed '/^syte:/d' "$work/group" > "$group"
 	cp "$work/with-accounts" install.sh
 	manifest 0.0.2
 	desktop
-	grep -Fxq 'antimalware:x:901:reader' "$group"
+	grep -Fxq 'syte:x:901:reader' "$group"
 	grep -Fxq 'reader 1001 1001 901 added' "$enrollment"
 	sh "$remove" --stage "$stage" --desktop </dev/null
-	grep -Fxq 'antimalware:x:901:' "$group"
+	grep -Fxq 'syte:x:901:' "$group"
 	[ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
 	cmp "$agent" "$stage/$agent"
 	cmp "$unit" "$stage/$unit"
@@ -348,18 +348,18 @@ RECORDER
 	done
 	[ ! -L "$wanted" ]
 	[ -L "$admin" ] && [ "$(stat -c %i "$admin")" = "$admin_inode" ] || exit 1
-	echo retained > "$stage/var/lib/antimalware/store.db"
+	echo retained > "$stage/var/lib/syte/store.db"
 	unchanged 'unmanaged store' desktop
 	[ "$(cat "$stage/$config")" = '# local' ]
-	[ -d "$stage/etc/antimalware/rules.d" ] && [ "$(stat -c %a "$stage/etc/antimalware/rules.d")" = 755 ] || exit 1
-	[ "$(cat "$stage/var/lib/antimalware/state")" = retained ]
+	[ -d "$stage/etc/syte/rules.d" ] && [ "$(stat -c %a "$stage/etc/syte/rules.d")" = 755 ] || exit 1
+	[ "$(cat "$stage/var/lib/syte/state")" = retained ]
 }
 
 # AppArmor userns restriction (Ubuntu 24.04) and desktop cache refresh.
 # Fixture sysctl, LSM state and kernel profile list under the stage; a
 # recorder stands in for apparmor_parser and the cache tools.
 userns_suite() (
-	grep -Fxq StartupWMClass=antimalware "$repo/packaging/desktop/antimalware.desktop"
+	grep -Fxq StartupWMClass=syte "$repo/packaging/desktop/syte.desktop"
 	record=$work/apparmor-calls
 	export record
 	cat > "$work/apparmor-recorder" <<'RECORDER'
@@ -379,8 +379,8 @@ RECORDER
 		/^refresh_desktop() {$/,/^}$/d' "$repo/packaging/install.sh" > install.sh
 	manifest 0.0.2
 	stage=$work/userns
-	remove=$stage/usr/lib/antimalware/remove.sh
-	receipt=$stage/usr/lib/antimalware/portable.sha256
+	remove=$stage/usr/lib/syte/remove.sh
+	receipt=$stage/usr/lib/syte/portable.sha256
 	profile=$stage/etc/apparmor.d/bwrap-userns-restrict
 	source=$stage/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
 	loaded=$stage/sys/kernel/security/apparmor/profiles
@@ -483,8 +483,8 @@ if [ "$suite" = removal ]; then
 	manifest 0.0.2
 	apply --cli
 	admin_link
-	mkdir -p "$stage/var/lib/antimalware"
-	echo retained > "$stage/var/lib/antimalware/state"
+	mkdir -p "$stage/var/lib/syte"
+	echo retained > "$stage/var/lib/syte/state"
 	echo '# local' > "$stage/$config"
 	desktop_fixture
 	desktop
@@ -546,7 +546,7 @@ rm "$ctl"
 mv "$work/ctl" "$ctl"
 printf 'corrupt' >> "$unit"
 refuse apply
-cp "$repo/packaging/antimalware-agent.service" "$unit"
+cp "$repo/packaging/syte-agent.service" "$unit"
 cp "$agent" "$work/agent"
 cp "$ctl" "$agent"
 manifest 0.0.1
@@ -595,7 +595,7 @@ install -m 0755 "$repo/packaging/install.sh" install.sh
 manifest 0.0.1
 apply
 [ "$stage/${unit#usr/}" -ef "$stage/$unit" ]
-rulesd=$stage/etc/antimalware/rules.d
+rulesd=$stage/etc/syte/rules.d
 [ -d "$rulesd" ] && [ ! -L "$rulesd" ] && [ "$(stat -c %a "$rulesd")" = 755 ] || exit 1
 chmod 0777 "$rulesd"
 refuse apply
@@ -604,7 +604,7 @@ chmod 0755 "$rulesd"
 [ -L "$wanted" ] && [ "$wanted" -ef "$stage/$unit" ] || exit 1
 sed 's/%i:%w/%i:-/' "$remove" > "$work/remove.sh"
 unchanged 'unowned or replaced enablement link' sh "$work/remove.sh" --stage "$stage" --all
-runtime=$stage/run/antimalware
+runtime=$stage/run/syte
 mkdir -p -m 0711 "$runtime"
 for entry in ctl.sock foreign; do
 	echo retained > "$runtime/$entry"
@@ -641,13 +641,13 @@ cmp "$agent" "$stage/$agent"
 cmp "$unit" "$stage/$unit"
 [ "$(stat -c %a "$stage/$config")" = 600 ]
 [ "$(stat -c %a "$stage/$ctl")" = 755 ]
-[ ! -e "$stage/usr/bin/antimalware-desktop" ]
-mkdir -p "$stage/var/lib/antimalware"
-echo retained > "$stage/var/lib/antimalware/state"
-chmod 0750 "$stage/var/lib/antimalware"
+[ ! -e "$stage/usr/bin/syte-desktop" ]
+mkdir -p "$stage/var/lib/syte"
+echo retained > "$stage/var/lib/syte/state"
+chmod 0750 "$stage/var/lib/syte"
 unchanged 'would change state directory permissions' apply
-[ "$(stat -c %a "$stage/var/lib/antimalware")" = 750 ]
-chmod 0700 "$stage/var/lib/antimalware"
+[ "$(stat -c %a "$stage/var/lib/syte")" = 750 ]
+chmod 0700 "$stage/var/lib/syte"
 printf '%s\n' '[control]' 'socket_path="/run/example/$(touch unexpected)ctl.sock"' > "$stage/$config"
 unchanged 'cannot safely resolve control.socket_path' apply
 [ ! -e unexpected ]
@@ -722,16 +722,16 @@ cp "$work/agent" "$agent"
 	sed 's/^core="\$base_core \$update_units"$/core=$base_core/' "$repo/packaging/install.sh" > install.sh
 	manifest 0.0.1
 	apply
-	if grep -Fq antimalware-update "$stage/usr/lib/antimalware/portable.sha256"; then exit 1; fi
+	if grep -Fq syte-update "$stage/usr/lib/syte/portable.sha256"; then exit 1; fi
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
 	install -m 0755 "$repo/packaging/install.sh" install.sh
 	manifest 0.0.2
 	apply
-	grep -Fq "  $update_timer" "$stage/usr/lib/antimalware/portable.sha256"
+	grep -Fq "  $update_timer" "$stage/usr/lib/syte/portable.sha256"
 	cmp "$update_timer" "$stage/$update_timer"
 	cmp "$update_service" "$stage/$update_service"
 	[ "$(stat -c %a "$stage/$update_timer")" = 644 ]
-	sh "$stage/usr/lib/antimalware/remove.sh" --stage "$stage" --all
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
 )
 # Fail after linking the old unit, when both binaries have been replaced
@@ -766,9 +766,9 @@ rm "$stage/$pack/foreign"
 # the stopped snapshot, and authorize only an identical agent to retry.
 (
 	stage=$work/first
-	state=$stage/var/lib/antimalware
-	retry=$stage/usr/lib/antimalware/portable-retry.sha256
-	mkdir -p "$stage/usr/lib" "$stage/etc/antimalware"
+	state=$stage/var/lib/syte
+	retry=$stage/usr/lib/syte/portable-retry.sha256
+	mkdir -p "$stage/usr/lib" "$stage/etc/syte"
 	cp "$os" "$stage/usr/lib/os-release"
 	echo '# local' > "$stage/$config"
 	cat > "$work/first-recorder" <<'RECORDER'
@@ -791,7 +791,7 @@ RECORDER
 	manifest 0.0.2
 	refuse apply
 	grep -Fq 'retained store recorded' "$work/out"
-	[ ! -e "$stage/usr/lib/antimalware/portable.sha256" ] && [ ! -e "$stage/$agent" ] || exit 1
+	[ ! -e "$stage/usr/lib/syte/portable.sha256" ] && [ ! -e "$stage/$agent" ] || exit 1
 	[ "$(stat -c %a "$retry")" = 600 ]
 	install -m 0755 "$repo/packaging/install.sh" install.sh
 	printf 'new build' >> "$agent"
@@ -807,10 +807,10 @@ RECORDER
 	rm "$work/retry-copy"
 	saved=$(stat -c '%i:%a' "$state/store.db" "$state/store.db-wal" "$stage/$config")
 	apply
-	[ ! -e "$retry" ] && [ -f "$stage/usr/lib/antimalware/portable.sha256" ] || exit 1
+	[ ! -e "$retry" ] && [ -f "$stage/usr/lib/syte/portable.sha256" ] || exit 1
 	[ "$(stat -c '%i:%a' "$state/store.db" "$state/store.db-wal" "$stage/$config")" = "$saved" ]
 	[ "$(cat "$state/store.db")" = retained ] && [ "$(cat "$state/store.db-wal")" = journal ] || exit 1
-	sh "$stage/usr/lib/antimalware/remove.sh" --stage "$stage" --all
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	unchanged 'unmanaged store' apply
 )
 
@@ -861,7 +861,7 @@ desktop_fixture
 			passwd:reader|passwd:1001) echo 'reader:x:1001:1001::/:/bin/sh' ;;
 			group:users) echo "users:x:$named_gid:" ;;
 			group:1001) echo "$numeric_name:x:1001:" ;;
-			group:antimalware|group:901) echo "antimalware:x:901:$listed" ;;
+			group:syte|group:901) echo "syte:x:901:$listed" ;;
 			*) return 2 ;;
 		esac
 	}
@@ -888,7 +888,7 @@ for duplicate in 'othername:x:01001:1001::/:/bin/sh' 'reader:x:1003:1001::/:/bin
 	unchanged 'unique local desktop user' desktop
 	cp "$work/passwd" "$passwd"
 done
-for duplicate in 'wheel:x:0901:' 'admin:x:1001:' 'antimalware:x:902:'; do
+for duplicate in 'wheel:x:0901:' 'admin:x:1001:' 'syte:x:902:'; do
 	echo "$duplicate" >> "$group"
 	unchanged 'unique local desktop user' desktop
 	cp "$work/group" "$group"
@@ -914,8 +914,8 @@ echo foreign > "$stage/$unit.d/60-local.conf"
 unchanged 'unsupported unit overrides' desktop
 rm "$stage/$unit.d/60-local.conf"
 refuse apply --cli
-[ -x "$stage/usr/bin/antimalware-desktop" ]
-[ -f "$stage/etc/xdg/autostart/antimalware-session.desktop" ]
+[ -x "$stage/usr/bin/syte-desktop" ]
+[ -f "$stage/etc/xdg/autostart/syte-session.desktop" ]
 interrupt_copy "$remove" "$work/remove.sh"
 interrupted sh "$work/remove.sh" --stage "$stage" --all
 check_removal

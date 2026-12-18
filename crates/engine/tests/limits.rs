@@ -4,9 +4,9 @@
 
 mod common;
 
-use antimalware_engine::rules::limits::{self, Limit};
-use antimalware_engine::rules::{Code, PackStatus, RuleFile, Source, load_rule_set, parse_file};
 use common::{HEAD, codes, exec_rule, local, pack_path};
+use syte_engine::rules::limits::{self, Limit};
+use syte_engine::rules::{Code, PackStatus, RuleFile, Source, load_rule_set, parse_file};
 
 /// Asserts that `ok` parses cleanly and `over` fails with exactly one
 /// finding of `code` naming `limit`.

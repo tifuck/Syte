@@ -1,5 +1,5 @@
 [package]
-name = "antimalware-store"
+name = "syte-store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-antimalware-common.workspace = true
+syte-common.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde_json.workspace = true

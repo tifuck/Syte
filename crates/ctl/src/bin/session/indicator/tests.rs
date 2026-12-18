@@ -89,11 +89,11 @@ fn prop(item: &mut Item, name: &str) -> Value {
 
 #[test]
 fn properties_and_menu_are_read_only_and_follow_the_state() {
-    let mut item = Item::new(PathBuf::from("/nonexistent/antimalware-desktop"));
+    let mut item = Item::new(PathBuf::from("/nonexistent/syte-desktop"));
     assert_eq!(prop(&mut item, "Status"), Value::str("Active"));
     assert_eq!(
         prop(&mut item, "IconAccessibleDesc"),
-        Value::str("Antimalware: Not confirmed: checking the agent")
+        Value::str("Syte: Not confirmed: checking the agent")
     );
     assert_eq!(prop(&mut item, "Menu"), Value::Path(MENU_PATH.into()));
     item.state = Indication::Alert {
@@ -364,7 +364,7 @@ fn private_bus_shows_updates_and_survives_losing_the_host() {
     let item_bus = address.clone();
     let served = thread::spawn(move || {
         let mut bus = Bus::connect(&item_bus).unwrap();
-        let mut item = Item::new(PathBuf::from("/nonexistent/antimalware-desktop"));
+        let mut item = Item::new(PathBuf::from("/nonexistent/syte-desktop"));
         item.run(&mut bus, &feed)
     });
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
@@ -460,9 +460,9 @@ fn private_bus_shows_updates_and_survives_losing_the_host() {
 
 /// Writes each state's 48 px icon as a PAM file for visual review.
 #[test]
-#[ignore = "writes files to ANTIMALWARE_ICON_DUMP"]
+#[ignore = "writes files to SYTE_ICON_DUMP"]
 fn dump_icon_states() {
-    let Some(dir) = std::env::var_os("ANTIMALWARE_ICON_DUMP") else {
+    let Some(dir) = std::env::var_os("SYTE_ICON_DUMP") else {
         return;
     };
     let names = [

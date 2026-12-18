@@ -112,8 +112,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use antimalware_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES};
-use antimalware_common::{
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use syte_common::limits::{LINE_MAX_BYTES, PAGE_MAX_ITEMS, REQUEST_LINE_MAX_BYTES};
+use syte_common::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, Acknowledged, ActionAllowlist, ActionRow, ActionsPage,
     ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsListParams, AllowlistChanged,
     AllowlistPage, AllowlistRow, AuditAction, BootId, Capability, ConnectionError, Counter, Cursor,
@@ -123,11 +124,10 @@ use antimalware_common::{
     RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
     SCHEMA_VERSION, Status, Subscribed, Text, User, UserId,
 };
-use antimalware_store::{
+use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
     StoredAllowlistEntry, StoredIncident,
 };
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use super::access::{self, Access, Peer};
 use super::observe::{self, Observer, Ticket};
@@ -1285,7 +1285,7 @@ impl Client {
     fn observation(
         &mut self,
         id: RequestId,
-        sample: Option<antimalware_common::ObservationSample>,
+        sample: Option<syte_common::ObservationSample>,
         ctx: &Ctx<'_>,
         now: Instant,
     ) {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use antimalware_common::Sha256;
+use syte_common::Sha256;
 
 use crate::ioc::diag::{Code, Diagnostic};
 use crate::ioc::limits::{IP_ENTRIES_MAX, LABELS_MAX, LISTS_MAX, Limit, SHA256_ENTRIES_MAX};

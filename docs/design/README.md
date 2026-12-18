@@ -3,7 +3,7 @@
 The Monochrome and Watcher references come from
 [ADR-0015](../decisions/0015-brand-and-desktop-app-design.md). P10 starts
 before v1 under [ADR-0021](../decisions/0021-linux-desktop-runtime.md).
-Use the working name `antimalware` pending Q18. Mockup data and browser
+The product name is Syte (ADR-0023). Mockup data and browser
 captures are design references only, not shipped content or live evidence.
 
 ## Contents

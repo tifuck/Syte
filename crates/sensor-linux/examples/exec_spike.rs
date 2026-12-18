@@ -20,12 +20,12 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
-use antimalware_sensor_linux::exec_spike::{CHILD_ID, Expected, expected_uid, mismatches};
-use antimalware_sensor_linux::procfs::parse::{parse_stat, parse_status};
-use antimalware_sensor_linux_ebpf::ExecEvent;
 use aya::Ebpf;
 use aya::maps::{PerCpuArray, RingBuf};
 use aya::programs::TracePoint;
+use syte_sensor_linux::exec_spike::{CHILD_ID, Expected, expected_uid, mismatches};
+use syte_sensor_linux::procfs::parse::{parse_stat, parse_status};
+use syte_sensor_linux_ebpf::ExecEvent;
 
 const BTF: &str = "/sys/kernel/btf/vmlinux";
 const WAIT: Duration = Duration::from_secs(5);

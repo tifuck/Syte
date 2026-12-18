@@ -4,8 +4,8 @@
 
 mod common;
 
-use antimalware_engine::rules::{Code, Form, Status};
 use common::{HEAD, codes, exec_rule, local, rule};
+use syte_engine::rules::{Code, Form, Status};
 
 fn only(text: &str) -> Vec<Code> {
     codes(&local(text)).into_iter().map(|(c, ..)| c).collect()

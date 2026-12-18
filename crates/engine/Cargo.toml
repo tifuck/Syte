@@ -1,5 +1,5 @@
 [package]
-name = "antimalware-engine"
+name = "syte-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 aho-corasick = { version = "1.1.5", default-features = false, features = ["std"] }
-antimalware-common.workspace = true
+syte-common.workspace = true
 regex.workspace = true
 regex-automata.workspace = true
 regex-syntax.workspace = true

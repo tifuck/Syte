@@ -9,7 +9,7 @@
 //! 2. This module: the kernel records the peer's uid, gid and pid at
 //!    `connect(2)` (`SO_PEERCRED`); the server reads them once per
 //!    connection, computes the peer's [`Access`] and checks it against
-//!    [`RequestType::role`](antimalware_common::RequestType::role) on every
+//!    [`RequestType::role`](syte_common::RequestType::role) on every
 //!    request. The credentials cannot change for the life of the
 //!    connection, so a decision per connection, enforced per request, is
 //!    the per-request check THREAT-MODEL.md asks for. A peer that passes
@@ -61,7 +61,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use antimalware_common::Role;
+use syte_common::Role;
 
 /// The group database.
 pub const GROUP_FILE: &str = "/etc/group";

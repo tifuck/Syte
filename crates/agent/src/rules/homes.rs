@@ -13,11 +13,11 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use antimalware_common::RuleHealth;
-use antimalware_common::limits::PATH_MAX_BYTES;
-use antimalware_engine::ioc::open_regular;
-use antimalware_engine::rules::limits::HOME_DIRS_MAX;
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use syte_common::RuleHealth;
+use syte_common::limits::PATH_MAX_BYTES;
+use syte_engine::ioc::open_regular;
+use syte_engine::rules::limits::HOME_DIRS_MAX;
 
 use crate::control::access::{DB_LINE_MAX_BYTES, DB_MAX_BYTES, DbError};
 

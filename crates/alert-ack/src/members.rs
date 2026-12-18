@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use antimalware_common::NAME;
+use syte_common::NAME;
 
 /// The user database.
 pub const PASSWD_FILE: &str = "/etc/passwd";
@@ -105,7 +105,7 @@ mod tests {
         reader:x:1000:1000::/home/reader:/bin/sh\n\
         primary:x:1001:990::/home/primary:/bin/sh\n\
         other:x:1002:1002::/home/other:/bin/sh\n";
-    const GROUP: &[u8] = b"root:x:0:\nreader:x:1000:\nantimalware:x:990:reader,root\n";
+    const GROUP: &[u8] = b"root:x:0:\nreader:x:1000:\nsyte:x:990:reader,root\n";
 
     #[test]
     fn members_by_list_or_primary_group_are_eligible() {
@@ -123,9 +123,9 @@ mod tests {
     #[test]
     fn a_missing_group_or_odd_lines_refuse() {
         assert!(!eligible(PASSWD, b"reader:x:1000:\n", 1000));
-        assert!(!eligible(PASSWD, b"+antimalware:x:990:reader\n", 1000));
+        assert!(!eligible(PASSWD, b"+syte:x:990:reader\n", 1000));
         assert!(!eligible(b"reader:x:1000:1000\n", GROUP, 1000));
-        let crlf = b"antimalware:x:990:reader\r\n";
+        let crlf = b"syte:x:990:reader\r\n";
         assert!(eligible(PASSWD, crlf, 1000));
     }
 }

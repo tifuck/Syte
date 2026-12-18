@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{
+use syte_common::{
     EventKind, Ident, MessageText, Sensor, SensorContext, SensorCounters, SensorError,
     SensorStatus, StopSignal,
 };

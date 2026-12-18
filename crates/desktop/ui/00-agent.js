@@ -24,8 +24,8 @@ window.Agent = (() => {
       [/permission|denied|forbidden|unauthorized/, 'Access denied', 'Ask an administrator for read access to the local agent.'],
       [/bridge/, 'Bridge unavailable', 'Open the installed desktop client to contact the local agent.'],
       [/ended the response early/, 'Incomplete read', 'The agent ended the response early. Records may be missing.'],
-      [/cannot start/, 'CLI unavailable', 'Check the local antimalware-ctl installation.'],
-      [/cannot read antimalware|antimalware ctl failed/, 'CLI read failed', 'The local CLI could not return a response.'],
+      [/cannot start/, 'CLI unavailable', 'Check the local syte-ctl installation.'],
+      [/cannot read syte|syte ctl failed/, 'CLI read failed', 'The local CLI could not return a response.'],
       [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
       [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
       [/stale snapshot/, 'Stale snapshot', 'The agent restarted or reloaded. Refresh to read a consistent snapshot.'],
@@ -316,7 +316,7 @@ window.Agent = (() => {
     };
   }
 
-  // The recorded result of the last `antimalware-ctl update check`, not a
+  // The recorded result of the last `syte-ctl update check`, not a
   // live check: the page never fetches releases or installs anything.
   const semver = x => typeof x === 'string' && /^(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})$/.test(x);
   async function updateStatus() {

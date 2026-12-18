@@ -2,12 +2,12 @@ use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
 use std::time::Instant;
 
-use antimalware_common::limits::STATUS_COUNTERS_MAX;
-use antimalware_common::{
+use syte_common::limits::STATUS_COUNTERS_MAX;
+use syte_common::{
     Decoded, EventKey, EventStamper, MonoTime, Priority, RuleHealth, Severity, WallTime,
 };
-use antimalware_engine::alert::{AgentAlert, build_agent_alert};
-use antimalware_store::{IncidentRecord, Store};
+use syte_engine::alert::{AgentAlert, build_agent_alert};
+use syte_store::{IncidentRecord, Store};
 
 use super::*;
 use crate::alerts::{AlertService, READS_MAX};
@@ -45,8 +45,8 @@ impl Fixture {
             boot_id: boot,
             started: Instant::now(),
             config: std::sync::Arc::new(crate::reload::ConfigState::new(
-                antimalware_common::Config::default(),
-                antimalware_trusted_files::config_file::Origin::File,
+                syte_common::Config::default(),
+                syte_trusted_files::config_file::Origin::File,
                 crate::rules::Rules::empty(),
             )),
             alerts: None,
@@ -230,7 +230,7 @@ fn processes_read_only_clients_get_real_observed_lifetimes() {
     use crate::alerts::HealthFlags;
     use crate::stage::lineage::Lineage;
     use crate::stage::{Consumer, Observed};
-    use antimalware_common::ProcessKey;
+    use syte_common::ProcessKey;
 
     let fx = Fixture::new();
     let boot = fx.status.boot_id;
@@ -264,8 +264,8 @@ fn processes_read_only_clients_get_real_observed_lifetimes() {
 
 #[test]
 fn operator_reads_share_the_published_generation_and_exclude_private_config() {
-    use antimalware_common::{Config, LogLevel, Mode as ResponseMode};
-    use antimalware_trusted_files::config_file::Origin;
+    use syte_common::{Config, LogLevel, Mode as ResponseMode};
+    use syte_trusted_files::config_file::Origin;
 
     let mut fx = Fixture::new();
     let config = Config::from_toml_str(
@@ -569,9 +569,9 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
 
-    use antimalware_common::{Config, Sha256};
-    use antimalware_trusted_files::config_file::Origin;
     use sha2::Digest;
+    use syte_common::{Config, Sha256};
+    use syte_trusted_files::config_file::Origin;
 
     use crate::probe::{Namespaces, NsState};
 
@@ -712,7 +712,7 @@ fn stored_records_page_by_id_and_sequence_without_private_audit_data() {
     let (fx, keys) = Fixture::with_store_and("records", 1, |store, keys| {
         for n in 1..=33 {
             let value = format!("/opt/example/{n}");
-            let entry = antimalware_store::NewAllowlistEntry {
+            let entry = syte_store::NewAllowlistEntry {
                 scope: "path",
                 value: value.as_bytes(),
                 rule: None,
@@ -796,7 +796,7 @@ fn stored_records_page_by_id_and_sequence_without_private_audit_data() {
 
 #[test]
 fn incidents_page_by_change_position_and_show_their_alerts() {
-    let root = antimalware_common::ProcessKey::new(7, 70);
+    let root = syte_common::ProcessKey::new(7, 70);
     let (fx, keys) = Fixture::with_store_and("incidents", 4, |store, keys| {
         for (n, key) in keys.iter().take(3).enumerate() {
             let n = n as u64;
@@ -819,7 +819,7 @@ fn incidents_page_by_change_position_and_show_their_alerts() {
             last_seen: WallTime::from_unix_nanos(30),
             root: Some(root),
             session: None,
-            closed: Some(antimalware_store::IncidentClose {
+            closed: Some(syte_store::IncidentClose {
                 at: WallTime::from_unix_nanos(40),
                 reason: "idle".to_owned(),
             }),
@@ -1061,12 +1061,12 @@ fn policy_changes_go_to_the_main_thread_one_at_a_time() {
         job,
         PolicyRequest::RulesSet {
             rule: "LOCAL-X".to_owned(),
-            mode: Some(antimalware_common::Mode::Off),
+            mode: Some(syte_common::Mode::Off),
             severity: Some(Severity::Low),
             by: c.peer.uid,
         }
     );
-    let changed = antimalware_common::PolicyChanged {
+    let changed = syte_common::PolicyChanged {
         boot_id: fx.status.boot_id,
         file: Some(NameText::from("ctl-LOCAL-X.rules.yaml")),
         file_change: Ident::new("written").ok(),
@@ -1097,14 +1097,14 @@ fn policy_changes_go_to_the_main_thread_one_at_a_time() {
     assert!(desk.answer(ticket).is_none());
 }
 
-fn own_key() -> antimalware_common::ProcessKey {
+fn own_key() -> syte_common::ProcessKey {
     let bytes = std::fs::read("/proc/self/stat").unwrap();
-    let stat = antimalware_sensor_linux::procfs::parse::parse_stat(&bytes).unwrap();
-    antimalware_common::ProcessKey::new(stat.pid, stat.start_ns().unwrap())
+    let stat = syte_sensor_linux::procfs::parse::parse_stat(&bytes).unwrap();
+    syte_common::ProcessKey::new(stat.pid, stat.start_ns().unwrap())
 }
 
 fn publish_own_process(hub: &Hub, boot_id: BootId) {
-    let own = antimalware_common::ProcessInfo {
+    let own = syte_common::ProcessInfo {
         key: own_key(),
         parent: None,
         name: None,
@@ -1114,7 +1114,7 @@ fn publish_own_process(hub: &Hub, boot_id: BootId) {
         has_tty: None,
         observed_ns: MonoTime::from_nanos(1),
     };
-    assert!(hub.publish_processes(antimalware_common::ProcessList {
+    assert!(hub.publish_processes(syte_common::ProcessList {
         boot_id,
         seeding: false,
         incomplete: false,
@@ -1444,7 +1444,7 @@ fn conditional_acknowledgements_need_the_running_agent_and_the_reviewed_revision
     // An unknown alert stays `not_found`.
     let missing = EventKey {
         boot_id: keys[0].boot_id,
-        event_id: antimalware_common::EventId::new(99),
+        event_id: syte_common::EventId::new(99),
     };
     let input = request(
         3,
@@ -1775,7 +1775,7 @@ fn shutdown_cuts_an_alert_answer_short_with_end_after_its_lines() {
 fn unknown_alerts_are_not_found_and_reads_are_bounded() {
     let (fx, keys) = Fixture::with_store("server-missing", 1);
     let missing = EventKey {
-        event_id: antimalware_common::EventId::new(999),
+        event_id: syte_common::EventId::new(999),
         ..keys[0]
     };
     let (mut c, w, mut r) = pair_with_writer(Access::Full);
@@ -1895,7 +1895,7 @@ fn a_subscription_takes_the_connection_over() {
         ack.response,
         Response::Subscribed(Subscribed {
             boot_id: fx.status.boot_id,
-            next_event_id: Some(antimalware_common::EventId::new(0)),
+            next_event_id: Some(syte_common::EventId::new(0)),
             cursor: None,
         })
     );

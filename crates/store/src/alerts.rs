@@ -2,8 +2,8 @@
 
 use std::num::NonZeroU32;
 
-use antimalware_common::{Alert, Event, EventKey, EventPayload, Severity, User, WallTime};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use syte_common::{Alert, Event, EventKey, EventPayload, Severity, User, WallTime};
 
 use crate::sql::{confidence_rank, severity_rank, u64_from_sql, u64_to_sql};
 use crate::{Error, Result, Store};

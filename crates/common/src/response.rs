@@ -18,10 +18,10 @@
 //! constructor here would be callable from everywhere.
 //!
 //! ```
-//! use antimalware_common::{ActionExecutor, ActionKind, ActionOutcome, ActionRequest, Approval};
+//! use syte_common::{ActionExecutor, ActionKind, ActionOutcome, ActionRequest, Approval};
 //!
 //! mod policy {
-//!     use antimalware_common::{ActionRequest, Approval};
+//!     use syte_common::{ActionRequest, Approval};
 //!
 //!     /// Built only by `decide`, after every check passed.
 //!     pub struct Approved(ActionRequest);
@@ -60,10 +60,10 @@
 //!
 //! ```compile_fail,E0603
 //! mod policy {
-//!     pub struct Approved(antimalware_common::ActionRequest);
+//!     pub struct Approved(syte_common::ActionRequest);
 //! }
 //!
-//! fn forge(request: antimalware_common::ActionRequest) -> policy::Approved {
+//! fn forge(request: syte_common::ActionRequest) -> policy::Approved {
 //!     policy::Approved(request)
 //! }
 //! ```

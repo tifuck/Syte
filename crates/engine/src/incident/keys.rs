@@ -1,7 +1,7 @@
 //! The grouping keys of an alert (INCIDENTS.md section 2): its process
 //! chain and its login session leader, from the alert alone.
 
-use antimalware_common::{Alert, Event, ProcessKey, ProcessSnapshot};
+use syte_common::{Alert, Event, ProcessKey, ProcessSnapshot};
 
 /// What an alert can be grouped by.
 #[derive(Debug, Clone, PartialEq, Eq)]

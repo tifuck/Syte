@@ -12,122 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "antimalware-agent"
-version = "0.0.0"
-dependencies = [
- "antimalware-agent",
- "antimalware-common",
- "antimalware-engine",
- "antimalware-sensor-linux",
- "antimalware-sensor-linux-ebpf",
- "antimalware-store",
- "antimalware-trusted-files",
- "libc",
- "log",
- "rustix",
- "sha2",
- "signal-hook",
-]
-
-[[package]]
-name = "antimalware-alert-ack"
-version = "0.0.0"
-dependencies = [
- "antimalware-common",
- "rustix",
-]
-
-[[package]]
-name = "antimalware-common"
-version = "0.0.0"
-dependencies = [
- "minisign-verify",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "antimalware-ctl"
-version = "0.0.0"
-dependencies = [
- "antimalware-common",
- "antimalware-trusted-files",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "antimalware-desktop"
-version = "0.0.0"
-dependencies = [
- "antimalware-alert-ack",
- "antimalware-common",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "antimalware-engine"
-version = "0.0.0"
-dependencies = [
- "aho-corasick",
- "antimalware-common",
- "regex",
- "regex-automata",
- "regex-syntax",
- "rustix",
- "saphyr-parser",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "antimalware-response"
-version = "0.0.0"
-
-[[package]]
-name = "antimalware-sensor-linux"
-version = "0.0.0"
-dependencies = [
- "antimalware-common",
- "antimalware-sensor-linux-ebpf",
- "aya",
- "rustix",
-]
-
-[[package]]
-name = "antimalware-sensor-linux-ebpf"
-version = "0.0.0"
-dependencies = [
- "aya-ebpf",
-]
-
-[[package]]
-name = "antimalware-store"
-version = "0.0.0"
-dependencies = [
- "antimalware-common",
- "rusqlite",
- "rustix",
- "serde_json",
-]
-
-[[package]]
-name = "antimalware-trusted-files"
-version = "0.0.0"
-dependencies = [
- "antimalware-common",
- "rustix",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -705,6 +589,122 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "syte-agent"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "log",
+ "rustix",
+ "sha2",
+ "signal-hook",
+ "syte-agent",
+ "syte-common",
+ "syte-engine",
+ "syte-sensor-linux",
+ "syte-sensor-linux-ebpf",
+ "syte-store",
+ "syte-trusted-files",
+]
+
+[[package]]
+name = "syte-alert-ack"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "syte-common",
+]
+
+[[package]]
+name = "syte-common"
+version = "0.0.0"
+dependencies = [
+ "minisign-verify",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "syte-ctl"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syte-common",
+ "syte-trusted-files",
+]
+
+[[package]]
+name = "syte-desktop"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syte-alert-ack",
+ "syte-common",
+]
+
+[[package]]
+name = "syte-engine"
+version = "0.0.0"
+dependencies = [
+ "aho-corasick",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "rustix",
+ "saphyr-parser",
+ "serde_json",
+ "sha2",
+ "syte-common",
+]
+
+[[package]]
+name = "syte-response"
+version = "0.0.0"
+
+[[package]]
+name = "syte-sensor-linux"
+version = "0.0.0"
+dependencies = [
+ "aya",
+ "rustix",
+ "syte-common",
+ "syte-sensor-linux-ebpf",
+]
+
+[[package]]
+name = "syte-sensor-linux-ebpf"
+version = "0.0.0"
+dependencies = [
+ "aya-ebpf",
+]
+
+[[package]]
+name = "syte-store"
+version = "0.0.0"
+dependencies = [
+ "rusqlite",
+ "rustix",
+ "serde_json",
+ "syte-common",
+]
+
+[[package]]
+name = "syte-trusted-files"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "syte-common",
 ]
 
 [[package]]

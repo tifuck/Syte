@@ -8,7 +8,7 @@
 //! emptied and SIGPIPE back to its default. Rust opens every descriptor
 //! close-on-exec, so the child inherits only those three.
 //!
-//! Shared by antimalware-session and antimalware-desktop (`#[path]`).
+//! Shared by syte-session and syte-desktop (`#[path]`).
 
 #![allow(unsafe_code)]
 
