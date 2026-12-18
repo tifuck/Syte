@@ -105,7 +105,7 @@ refuse the file, as for every other key.
    - otherwise: update available.
 5. Record `/var/lib/syte-update/status.json` (`0644`, written to a
    temporary file and renamed; the directory must be root's and closed to
-   other writers) and print it.
+   other writers, and is set to `0755` whatever the umask) and print it.
 
 `update apply` (root) runs the check, then:
 
@@ -162,7 +162,8 @@ must not guess `agent.state_dir` or `control.socket_path`.
 `syte-ctl update apply --auto`, `PrivateTmp=yes`, 30 min start
 timeout). It has no enablement link: `syte-agent.service` wants it
 and it is `PartOf=` the agent unit, so it runs while the agent runs and
-stops with it, also on `remove.sh --all`, which also removes both units.
+stops with it, also on `remove.sh --all`, which also removes both units,
+the timer's stamp and the update status.
 `--auto` does nothing unless `updates.enabled`, only records a check
 unless also `updates.auto_apply`, and prints nothing when up to date.
 
