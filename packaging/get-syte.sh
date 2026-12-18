@@ -1,10 +1,12 @@
 #!/bin/sh
 # Download, authenticate and install a signed release (packaging/README.md,
 # "GitHub Releases and offline signing"). Order of trust: the minisign
-# signature of release-manifest.txt is checked before the manifest is read,
-# the archive's size and SHA-256 from that manifest before it is unpacked,
-# and the bundle's install.sh receives the digest of its release.manifest
-# from the authenticated archive. install.sh itself requires root.
+# signature of release-manifest.txt is checked (with minisign when it is on
+# PATH, otherwise with the openssl command, OpenSSL 3.0 or later) before the
+# manifest is read, the archive's size and SHA-256 from that manifest before
+# it is unpacked, and the bundle's install.sh receives the digest of its
+# release.manifest from the authenticated archive. install.sh itself
+# requires root.
 #
 #   sh get-syte.sh (--cli | --desktop --user LOGIN) [--version TAG]
 #       [--pubkey KEY] [--repo OWNER/REPO] [--base-url URL] [--dry-run]
@@ -37,7 +39,7 @@ matches() {
 }
 hash() { result=$(sha256sum < "$1") || exit 1; printf '%s\n' "${result%% *}"; }
 
-mode='' user='' tag='' base='' dry='' insecure=''
+mode='' user='' tag='' base='' dry='' insecure='' verifier=''
 repo=tifuck/Syte
 pubkey=${SYTE_PUBKEY:-$PUBKEY}
 while [ $# -gt 0 ]; do
@@ -90,12 +92,67 @@ if [ -n "$insecure" ]; then
 else
 	[ -n "$pubkey" ] || die 'no release public key: pass --pubkey KEY or set SYTE_PUBKEY'
 	matches '[A-Za-z0-9+/]{56}' "$pubkey" || die 'invalid minisign public key'
-	command -v minisign >/dev/null || die 'minisign not found on PATH; install it to verify the release signature'
+	if command -v minisign >/dev/null; then
+		verifier=minisign
+	elif command -v openssl >/dev/null && openssl version 2>/dev/null | awk '
+		NR == 1 { split($2, v, "."); ok = ($1 == "OpenSSL" && v[1] ~ /^[0-9]+$/ && v[1] + 0 >= 3) }
+		END { exit !ok }'; then
+		verifier=$(openssl version | awk 'NR == 1 { print "openssl " $2 }')
+		for tool in base64 od tr head tail sed cat; do
+			command -v "$tool" >/dev/null || die "missing $tool"
+		done
+	else
+		die 'no signature verifier: install minisign or the openssl command (OpenSSL 3.0 or later)'
+	fi
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/get-syte.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
+
+# The openssl verifier repeats every check of minisign -V for a pre-hashed
+# Ed25519 signature: the four-line layout, algorithm ED (never legacy Ed),
+# the key id, Ed25519 over BLAKE2b-512(file) and the global signature over
+# signature || trusted comment. Binary fields are sliced with coreutils only.
+hex() { od -An -tx1 -v | tr -d ' \n'; }
+size() { stat -c %s "$1"; }
+ed25519() {
+	out=$(openssl pkeyutl -verify -pubin -inkey "$work/pubkey.der" -keyform DER -rawin \
+		-in "$1" -sigfile "$2" 2>/dev/null) && [ "$out" = 'Signature Verified Successfully' ]
+}
+if [ -z "$insecure" ] && [ "$verifier" != minisign ]; then
+	# Base64 of "Ed", the 8-byte key id and the 32-byte Ed25519 key.
+	{ printf '%s' "$pubkey" | base64 -d > "$work/pubkey" && [ "$(size "$work/pubkey")" = 42 ] &&
+		[ "$(head -c 2 "$work/pubkey" | hex)" = 4564 ]; } 2>/dev/null || die 'invalid minisign public key'
+	# An Ed25519 SubjectPublicKeyInfo: a fixed 12-byte DER prefix, then the key.
+	{ printf '\060\052\060\005\006\003\053\145\160\003\041\000'; tail -c 32 "$work/pubkey"; } > "$work/pubkey.der"
+	{ openssl dgst -blake2b512 -binary /dev/null > "$work/probe" && [ "$(size "$work/probe")" = 64 ] &&
+		openssl pkey -pubin -inform DER -in "$work/pubkey.der" -noout; } 2>/dev/null ||
+		die "$verifier cannot verify Ed25519 with BLAKE2b-512; install minisign"
+fi
+verify_openssl() {
+	sig=$work/$1.minisig
+	# Printable ASCII, tabs and exactly four lines (no NUL or CR anywhere).
+	{ [ -z "$(tr -d '\n[:print:][:blank:]' < "$sig" | hex)" ] &&
+		[ "$(awk 'END { print NR }' "$sig")" = 4 ]; } || die 'malformed release signature'
+	untrusted=$(sed -n 1p "$sig") signature=$(sed -n 2p "$sig")
+	trusted=$(sed -n 3p "$sig") global=$(sed -n 4p "$sig")
+	{ matches 'untrusted comment: .*' "$untrusted" && matches '[A-Za-z0-9+/]{99}=' "$signature" &&
+		matches 'trusted comment: .*' "$trusted" && matches '[A-Za-z0-9+/]{86}==' "$global"; } ||
+		die 'malformed release signature'
+	{ printf '%s' "$signature" | base64 -d > "$work/sig" && printf '%s' "$global" | base64 -d > "$work/global" &&
+		[ "$(size "$work/sig")" = 74 ] && [ "$(size "$work/global")" = 64 ]; } 2>/dev/null ||
+		die 'malformed release signature'
+	[ "$(head -c 2 "$work/sig" | hex)" = 4544 ] || die 'unsupported signature algorithm, expected pre-hashed ED'
+	[ "$(head -c 10 "$work/sig" | tail -c 8 | hex)" = "$(head -c 10 "$work/pubkey" | tail -c 8 | hex)" ] ||
+		die 'signature key id does not match the public key'
+	tail -c 64 "$work/sig" > "$work/sig.ed25519"
+	{ openssl dgst -blake2b512 -binary "$work/$1" > "$work/digest" && [ "$(size "$work/digest")" = 64 ]; } ||
+		die 'cannot hash the release manifest'
+	ed25519 "$work/digest" "$work/sig.ed25519" || die 'invalid release signature'
+	{ cat "$work/sig.ed25519" && printf '%s' "${trusted#trusted comment: }"; } > "$work/global.msg"
+	ed25519 "$work/global.msg" "$work/global" || die 'invalid global signature (trusted comment)'
+}
 
 # fetch NAME MAX_BYTES: copy or download one release asset into $work.
 fetch() {
@@ -118,8 +175,13 @@ if [ -n "$insecure" ]; then
 	echo 'get-syte: WARNING: signature not checked (--insecure-sha256), private testing only' >&2
 else
 	fetch "$manifest.minisig" 4096
-	minisign -V -q -P "$pubkey" -m "$work/$manifest" -x "$work/$manifest.minisig" >/dev/null ||
-		die 'invalid release signature'
+	if [ "$verifier" = minisign ]; then
+		minisign -V -q -P "$pubkey" -m "$work/$manifest" -x "$work/$manifest.minisig" >/dev/null ||
+			die 'invalid release signature'
+	else
+		verify_openssl "$manifest"
+	fi
+	printf 'Release signature verified with %s\n' "$verifier"
 fi
 
 # Strict format: the header, then each known key exactly once as
