@@ -101,10 +101,6 @@ coverage.
 
 ## Quick install (Linux)
 
-Install `minisign` first: `sudo apt install minisign` (Ubuntu, Debian),
-`sudo pacman -S minisign` (Arch Linux) or `sudo dnf install minisign`
-(Fedora; RHEL and compatible with EPEL).
-
 Headless server, CLI only:
 
 ```sh
@@ -120,7 +116,9 @@ curl -fsSL https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh |
 `get-syte.sh` verifies the minisign (Ed25519) signature of
 `release-manifest.txt` (`release-manifest.txt.minisig`) with the embedded
 release key (see [Security](#security)) before reading it, then the exact
-size and SHA-256 of the archive before unpacking it. Options:
+size and SHA-256 of the archive before unpacking it. It uses `minisign` if
+installed, otherwise the `openssl` command (OpenSSL 3.0 or later), and
+stops if neither is present. Options:
 `--version vX.Y.Z`, `--pubkey KEY` (or `SYTE_PUBKEY`, replaces the
 embedded key), `--repo`, `--base-url` for mirrors and offline hosts, and
 `--dry-run`. For air-gapped installs, configuration and removal, see
@@ -187,6 +185,11 @@ Releases are signed offline with minisign (Ed25519), key id
 ```text
 RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY
 ```
+
+To verify a release by hand, download its assets and run
+`minisign -V -P <key> -m release-manifest.txt`, or, without minisign,
+`sh get-syte.sh --cli --base-url "$PWD" --dry-run` (openssl, no root),
+then compare `sha256sum syte-*.tar.gz` with the manifest.
 
 ## License
 
