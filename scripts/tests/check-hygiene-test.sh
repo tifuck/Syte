@@ -66,7 +66,7 @@ new_repo() {
 	repo=$tmp/r$n
 	git init -q -b main "$repo"
 	git -C "$repo" config user.name test
-	git -C "$repo" config user.email test@example.com
+	git -C "$repo" config user.email 1+test@users.noreply.github.com
 	git -C "$repo" config commit.gpgsign false
 	mkdir -p "$repo/docs/progress"
 	echo "# test" >"$repo/README.md"
@@ -413,6 +413,42 @@ usage_error "--range with a tree in a three-dot range" --range "$empty...main"
 usage_error "--range with --progress" --range main..main --progress
 usage_error "--progress with --range" --progress --range main..main
 usage_error "--no-branch-rule without --range" --no-branch-rule
+
+# Commit emails must be GitHub noreply addresses; findings never show them.
+new_repo
+check "noreply identity passes" 0 ""
+g config user.email zqx@example.com
+check "private author email fails" 1 "identity: author-email"
+g config user.email 1+test@users.noreply.github.com
+GIT_COMMITTER_EMAIL=zqx@example.com
+export GIT_COMMITTER_EMAIL
+check "private committer email fails" 1 "identity: committer-email"
+unset GIT_COMMITTER_EMAIL
+check "--progress skips the identity" 0 "" --progress
+
+new_repo
+g checkout -q -b feat/T1-x
+echo "a" >"$repo/a.txt"
+g add a.txt
+GIT_COMMITTER_EMAIL=noreply@github.com g commit -q -m "GitHub-made"
+check "--range passes noreply@github.com as committer" 0 "" \
+	--range main...feat/T1-x
+echo "b" >"$repo/b.txt"
+g add b.txt
+g -c user.email=zqx@example.com commit -q -m "private author"
+bad=$(g rev-parse --short HEAD)
+check "--range flags a private author email" 1 "commit $bad: author-email" \
+	--range main...feat/T1-x
+check "--range flags only commits in the range" 0 "" \
+	--range feat/T1-x~2..feat/T1-x~1
+g checkout -q main
+g -c user.email=zqx@example.com merge -q --no-ff --no-edit feat/T1-x
+check "--range flags a private merge committer" 1 \
+	"commit $(g rev-parse --short HEAD): committer-email" \
+	--range main~1..main --no-branch-rule
+empty=$(g hash-object -t tree /dev/null)
+check "--range from the empty tree checks all history" 1 \
+	"commit $bad: author-email" --range "$empty..main" --no-branch-rule
 
 # The scripts pass their own check, and the hook blocks a bad commit.
 new_repo

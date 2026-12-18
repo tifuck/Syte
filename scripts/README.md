@@ -103,6 +103,12 @@ untracked, non-ignored files. Binary files are skipped. Pattern classes:
   `9.9.9.9`, `1.2.3.4`. A quad after a letter, digit, `_` or `.`, or with a
   fifth part, is a version, not an address; a bare four-part version is
   flagged.
+- `author-email`, `committer-email`: an email that is not a GitHub noreply
+  address (`<id>+<login>@users.noreply.github.com`, or `noreply@github.com`
+  for commits GitHub creates). Default mode checks the identity Git would
+  commit with, `--range` every commit in the range. Findings name the
+  identity or commit, never the address. GitHub creates merge commits after
+  the pull request checks, so only the push to `main` sees them.
 
 The old `docs/progress/` tree is retired (ADR-0024). The branch rule permits
 removing that tree in full or merging the copy on `main`, but not adding or

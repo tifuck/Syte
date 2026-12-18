@@ -24,7 +24,14 @@
 # ends are refused. The branch rule also applies to the range, using B's
 # tree instead of the index. --no-branch-rule skips it for ranges on main.
 #
+# Commit emails: author and committer must be GitHub noreply addresses
+# (<id>+<login>@users.noreply.github.com, or noreply@github.com for commits
+# GitHub creates). Default mode checks the identity Git would commit with;
+# --range checks every commit in the range (all of B's history when A is a
+# tree). --progress skips this check.
+#
 # Prints file:line and the pattern class of each finding, never the match.
+# Email findings name the identity or commit, never the address.
 # Exit status: 0 clean, 1 findings, 2 usage or internal error.
 #
 # No file is allowlisted: no pattern below matches its own text, and the
@@ -212,6 +219,48 @@ status=0
 if [ -s "$tmp/hits" ]; then
 	awk 'NR == FNR { m[NR] = $0; next } { print m[$1] ": " $2 }' \
 		"$meta" "$tmp/hits"
+	status=1
+fi
+
+noreply() {
+	case $1 in
+	?*@users.noreply.github.com | noreply@github.com) return 0 ;;
+	esac
+	return 1
+}
+
+# Prints "<prefix><name>: <field>-email" for each line "<name> <address>"
+# of file $1 whose address is not a GitHub noreply address.
+check_emails() {
+	while read -r name email; do
+		noreply "$email" || echo "$3$name: $2-email"
+	done <"$1"
+}
+
+: >"$tmp/email-hits"
+if [ "$mode" = default ]; then
+	for field in author committer; do
+		var=GIT_AUTHOR_IDENT
+		[ "$field" = author ] || var=GIT_COMMITTER_IDENT
+		ident=$(git var "$var") || die "cannot read $var"
+		email=${ident##*<}
+		printf 'identity %s\n' "${email%%>*}" >"$tmp/emails"
+		check_emails "$tmp/emails" "$field" "" >>"$tmp/email-hits"
+	done
+elif [ "$mode" = range ]; then
+	revs=$head
+	if git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
+		revs=$base..$head
+	fi
+	for field in author committer; do
+		fmt=%ae
+		[ "$field" = author ] || fmt=%ce
+		git log --format="%h $fmt" "$revs" >"$tmp/emails" || die "git log failed"
+		check_emails "$tmp/emails" "$field" "commit " >>"$tmp/email-hits"
+	done
+fi
+if [ -s "$tmp/email-hits" ]; then
+	cat "$tmp/email-hits"
 	status=1
 fi
 

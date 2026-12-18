@@ -95,6 +95,8 @@ jobs:
   # - Push to main: before..head with --no-branch-rule. With no previous commit
   #   (first push, or a force push), the range starts at the empty tree and
   #   the whole tree is scanned.
+  # Author and committer emails of every commit in the range must be GitHub
+  # noreply addresses; a GitHub-created merge is only seen on the push to main.
   # Not covered: lines added and removed again inside the range (the secret
   # scan below covers every commit), binary files, and anything a pattern
   # cannot catch (hostnames, IPv6 addresses, usernames).
