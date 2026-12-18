@@ -1,6 +1,8 @@
 # AGENTS.md
 
 Map and rules for every agent and human working in this repository.
+Update it in the change that makes it untrue. Durable instructions only:
+no changelog, status, trackers or style rules.
 
 ## Project
 
@@ -16,7 +18,8 @@ macOS. Plan: [docs/PLAN.md](docs/PLAN.md).
 Cargo.toml, Cargo.lock      workspace; default members omit desktop, alert-ack, eBPF
 rust-toolchain.toml         pinned toolchain; clippy.toml, rustfmt.toml, deny.toml
 crates/
-  common/                   event schema, IPC messages, config types, ids, errors
+  common/                   event schema, IPC messages, config types, ids, errors,
+                            release manifest and signature check
   trusted-files/            agent.toml reader shared by agent and ctl
   sensor-linux/             userspace sensors: eBPF loader, fanotify, netlink, procfs
   sensor-linux-ebpf/        kernel-side eBPF programs (MIT OR GPL-2.0-only)
@@ -24,13 +27,14 @@ crates/
   response/                 actions: kill, suspend, quarantine, block, isolate
   store/                    SQLite store: alerts, baselines, quarantine, allowlists, audit
   agent/                    daemon: sensors -> engine -> response -> store -> outputs
-  ctl/                      admin CLI over a unix socket, plus syte-session
-                            (login notifications and tray indicator)
+  ctl/                      admin CLI over a unix socket (incl. update), plus
+                            syte-session (login notifications and tray indicator)
   desktop/                  unprivileged GTK 3 / WebKitGTK 4.1 app, 10 screens, read-only
   alert-ack/                proposed polkit helper for desktop alert acks (not installed)
 rules/                      detection content: behavior/, yara/, ioc/, fim/, pack.manifest
-packaging/                  systemd unit, default agent.toml, portable bundle.sh and
-                            install.sh, desktop/, session/, alert-ack/ assets
+packaging/                  systemd units, default agent.toml, portable bundle.sh and
+                            install.sh, get-syte.sh, sign-release.sh, desktop/,
+                            session/, alert-ack/ assets
 tests/
   integration/              privileged sensor, daemon and CLI tests (VM only)
   scenarios/                benign ATT&CK emulations, one per rule (VM only)
@@ -81,8 +85,17 @@ Each directory's README states its purpose and status; update it, and
    git fetch origin && git merge --ff-only origin/main
    ```
 
+   `gh pr checks` reports no checks for some seconds after a push; wait,
+   then watch.
+
 Never force-push, rewrite pushed history, skip hooks (`--no-verify`) or
 change git config.
+
+The `secrets` job (gitleaks) scans every commit of every branch on the
+remote, and it flags key-shaped literals even when they are fake. A flagged
+commit fails every PR until its branch is gone, and a follow-up commit does
+not help: squash the work onto a new branch, open a new PR and delete the
+old branch. Derive test keys at runtime.
 
 ## Build and test
 
@@ -108,6 +121,33 @@ shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/ge
 Desktop and helper builds: `-p syte-desktop`, `-p syte-alert-ack`
 (they link the system GTK/WebKit/GIO runtime). Running the agent and CLI:
 `crates/agent/README.md`, `crates/ctl/README.md`.
+
+- `cargo test -p syte-ctl` alone fails its CLI tests: they run the agent
+  binary with its `test-hooks` feature, which only the agent's own tests
+  enable. Use `cargo test -p syte-agent -p syte-ctl` or `--workspace`.
+- `crates/ctl/tests/update.rs` needs the `openssl` 3 command and `TMPDIR`
+  unset or under `/tmp`.
+- Clippy fails on `unwrap`, `expect`, `panic!`, `todo!`, `dbg!` and
+  truncating casts outside test code.
+- `cargo build --workspace` builds the eBPF crate for the host only. The
+  real objects come from `sh scripts/ebpf-build.sh` (nightly, bpf-linker,
+  clang; `crates/sensor-linux-ebpf/README.md`). `packaging/bundle.sh` needs
+  the object of the same commit and its SHA-256 (`packaging/README.md`).
+- Shipped binaries must need no glibc symbol newer than 2.34 (`bundle.sh`
+  checks). Start child processes through
+  `crates/ctl/src/bin/session/spawn.rs`, not `std::process::Command`.
+- A change to `packaging/agent.toml` needs the new `default_config` hash in
+  `packaging/install.sh`.
+
+## Releases
+
+The version is `[workspace.package] version` in `Cargo.toml`; the tag must
+be `v<version>`. `release.yml` builds a draft release; the maintainer signs
+it offline with `packaging/sign-release.sh` and publishes. The signing key
+never enters CI or the repository (ADR-0012). `release.yml`, `get-syte.sh`,
+`sign-release.sh` and `crates/common/src/update.rs` share the release asset
+names and the manifest format: change them together
+(`docs/architecture/UPDATES.md`).
 
 ## Safety and security boundaries
 
