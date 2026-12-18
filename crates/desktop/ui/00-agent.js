@@ -316,6 +316,21 @@ window.Agent = (() => {
     };
   }
 
+  // The recorded result of the last `antimalware-ctl update check`, not a
+  // live check: the page never fetches releases or installs anything.
+  const semver = x => typeof x === 'string' && /^(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})$/.test(x);
+  async function updateStatus() {
+    const data = await read('update.status');
+    const s = data[0];
+    check(data.length === 1 && record(s) && Object.keys(s).length === 7 && semver(s.current_version) &&
+      (s.latest_version === null || semver(s.latest_version)) && typeof s.verified === 'boolean' &&
+      typeof s.update_available === 'boolean' && ['stable', 'beta'].includes(s.channel) &&
+      (s.checked_at === null || (typeof s.checked_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(s.checked_at))) &&
+      (s.error === null || (typeof s.error === 'string' && s.error.length > 0 && s.error.length <= 512)) &&
+      (s.verified || s.latest_version === null) && (!s.update_available || (s.verified && s.checked_at !== null)));
+    return s;
+  }
+
   // Acknowledgement (docs/architecture/DESKTOP-ACK.md). The page only asks;
   // native code re-reads, confirms, authenticates and commits, then reports
   // the generation and one state name. No token or result data reaches here.
@@ -370,5 +385,5 @@ window.Agent = (() => {
     return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
   }
 
-  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, recordScopes, items, text, ackSupport, acknowledge });
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, updateStatus, recordScopes, items, text, ackSupport, acknowledge });
 })();
