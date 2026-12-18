@@ -42,7 +42,7 @@ impl ProcTree {
     pub(crate) fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
-            "antimalware-procfs-test-{}-{}",
+            "syte-procfs-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

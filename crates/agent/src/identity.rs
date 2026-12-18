@@ -38,8 +38,8 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{BootId, HostId};
 use rustix::fs::{Mode, OFlags};
+use syte_common::{BootId, HostId};
 
 /// The host id file's name in the state directory.
 pub const HOST_ID_FILE: &str = "host-id";

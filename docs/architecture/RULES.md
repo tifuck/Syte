@@ -1570,7 +1570,7 @@ to microseconds; the scan charge is identical for a hit and a miss.
 | 128 homes, `~/**`, 80-byte path | 520 / 519 | 66355200 | 88 / 23 |
 | 128 homes, `~/**`, 81-byte path | 520 / 519 | 67174400 | 97 / 23 |
 
-Reproduce with `cargo test --offline --locked -p antimalware-engine --lib
+Reproduce with `cargo test --offline --locked -p syte-engine --lib
 --release representative_scans -- --nocapture --test-threads=1`. Timing
 includes evidence preparation on a hit but excludes parsing, compilation,
 tree observation, alert construction and delivery. These samples do not

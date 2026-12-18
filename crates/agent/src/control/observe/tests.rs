@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use antimalware_common::{ProcessInfo, ProcessList};
-use antimalware_sensor_linux::procfs::parse::parse_stat;
+use syte_common::{ProcessInfo, ProcessList};
+use syte_sensor_linux::procfs::parse::parse_stat;
 
 use super::*;
 use crate::test_support::{TempDir, WAIT, wait_until};

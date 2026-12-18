@@ -24,13 +24,13 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::limits::LINE_MAX_BYTES;
-use antimalware_common::{
+use rustix::process::{getegid, geteuid, getgid, getuid};
+use syte_common::limits::LINE_MAX_BYTES;
+use syte_common::{
     AlertItem, AlertsListParams, AlertsTailParams, Cursor, Decoded, EndReason, ErrorCode, EventKey,
     LineSplitter, PageSize, Request, RequestId, RequestLine, Response, ResponseLine, SOCKET_PATH,
     Severity, SkipReason,
 };
-use rustix::process::{getegid, geteuid, getgid, getuid};
 
 const LIST: RequestId = RequestId::new(1);
 const TAIL: RequestId = RequestId::new(2);
@@ -48,7 +48,7 @@ const RECHECK: Duration = Duration::from_secs(300);
 
 fn main() -> ExitCode {
     if geteuid().is_root() || geteuid() != getuid() || getegid() != getgid() {
-        eprintln!("antimalware-session: run as an unprivileged desktop user");
+        eprintln!("syte-session: run as an unprivileged desktop user");
         return ExitCode::FAILURE;
     }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         Some(Ok(Some(lock))) => lock,
         Some(Ok(None)) => return ExitCode::SUCCESS,
         _ => {
-            eprintln!("antimalware-session: cannot lock the private runtime directory");
+            eprintln!("syte-session: cannot lock the private runtime directory");
             return ExitCode::FAILURE;
         }
     };
@@ -73,7 +73,7 @@ fn main() -> ExitCode {
             notify,
             thread::sleep,
         );
-        eprintln!("antimalware-session: trying again in five minutes");
+        eprintln!("syte-session: trying again in five minutes");
         thread::sleep(RECHECK);
     }
 }
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
 /// wake-up for alert changes. Notifications go on without either.
 fn start_indicator() -> Option<SyncSender<()>> {
     let publisher = indicator::start()
-        .inspect_err(|e| eprintln!("antimalware-session: no status indicator: {e}"))
+        .inspect_err(|e| eprintln!("syte-session: no status indicator: {e}"))
         .ok()?;
     let (changed, wakes) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -94,7 +94,7 @@ fn start_indicator() -> Option<SyncSender<()>> {
                 |state| publisher.set(state),
             );
         })
-        .inspect_err(|e| eprintln!("antimalware-session: no status indicator: {e}"))
+        .inspect_err(|e| eprintln!("syte-session: no status indicator: {e}"))
         .ok()?;
     Some(changed)
 }
@@ -114,15 +114,15 @@ fn run(
             .and_then(|stream| session.follow(stream, &mut deliver));
         let reason = match result {
             Err(Stop::Denied) => {
-                eprintln!("antimalware-session: read access to the agent denied");
+                eprintln!("syte-session: read access to the agent denied");
                 return ExitCode::FAILURE;
             }
             Err(Stop::Unavailable) => {
-                eprintln!("antimalware-session: this agent cannot serve alerts");
+                eprintln!("syte-session: this agent cannot serve alerts");
                 return ExitCode::FAILURE;
             }
             Err(Stop::Protocol) => {
-                eprintln!("antimalware-session: invalid alert stream");
+                eprintln!("syte-session: invalid alert stream");
                 return ExitCode::FAILURE;
             }
             Err(Stop::Reset) => {
@@ -139,7 +139,7 @@ fn run(
             previous = None;
         }
         if previous != Some(reason) {
-            eprintln!("antimalware-session: {reason}; reconnecting");
+            eprintln!("syte-session: {reason}; reconnecting");
             previous = Some(reason);
         }
         // Finish only a confirmed stream's batch. If delivery fails, the
@@ -164,7 +164,7 @@ fn instance(runtime: &Path) -> io::Result<Option<File>> {
     {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    let path = runtime.join("antimalware-session");
+    let path = runtime.join("syte-session");
     fs::create_dir_all(&path)?;
     if !path.symlink_metadata()?.is_dir() {
         return Err(ErrorKind::InvalidInput.into());
@@ -445,7 +445,7 @@ impl Session {
         };
         self.next_allowed = Some(now + NOTICE_INTERVAL);
         if !deliver(highest, self.pending.len()) {
-            eprintln!("antimalware-session: desktop notification failed; retrying");
+            eprintln!("syte-session: desktop notification failed; retrying");
             self.due = self.next_allowed;
             return;
         }
@@ -467,17 +467,9 @@ fn notification(severity: Severity, count: usize) -> (&'static str, Vec<String>)
         args.push("--urgency=critical".into());
     }
     let alerts = if count == 1 { "alert" } else { "alerts" };
-    args.extend(
-        [
-            "--icon=antimalware",
-            "--app-name=Antimalware",
-            "--",
-            "Antimalware",
-        ]
-        .map(String::from),
-    );
+    args.extend(["--icon=syte", "--app-name=Syte", "--", "Syte"].map(String::from));
     args.push(format!(
-        "{count} {alerts}. Highest severity: {}. Open Antimalware to review.",
+        "{count} {alerts}. Highest severity: {}. Open Syte to review.",
         severity.as_str()
     ));
     ("/usr/bin/notify-send", args)

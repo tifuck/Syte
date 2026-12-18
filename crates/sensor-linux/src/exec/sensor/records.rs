@@ -3,8 +3,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use antimalware_common::SensorContext;
-use antimalware_sensor_linux_ebpf::lifecycle::{KIND_EXIT, KIND_FORK, counts, first_word};
+use syte_common::SensorContext;
+use syte_sensor_linux_ebpf::lifecycle::{KIND_EXIT, KIND_FORK, counts, first_word};
 
 use super::ExecCounters;
 use crate::lifecycle::{self, LifecycleFacts, RecentExits, Rejected, StatusSource};

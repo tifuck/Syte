@@ -264,7 +264,7 @@ These guests still need boot and installer validation.
 
 `--check` runs the "Checks before testing" list and prints one line per
 check; record that output and the summary line with the test results. The
-cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/antimalware-test-vms`
+cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/syte-test-vms`
 (`--cache` or `VM_TEST_CACHE` to change it). CI job `vm` runs it on
 Rocky 9 and Fedora. Use the manual steps when the runner cannot run (no
 KVM and no time for TCG, aarch64 hosts, interactive debugging beyond
@@ -287,12 +287,12 @@ TOOLS="$SCRATCH/cargo-mutants"
 OUT="$SCRATCH/mutants-out"
 cargo install --locked cargo-mutants --version 27.1.0 --root "$TOOLS"
 export PATH="$TOOLS/bin:$PATH"
-cargo mutants --list -p antimalware-store            # what would be tried
+cargo mutants --list -p syte-store            # what would be tried
 (
   export TMPDIR="$SCRATCH"
   unset CARGO_TARGET_DIR
   ulimit -v 4194304
-  for p in antimalware-common antimalware-store antimalware-sensor-linux; do
+  for p in syte-common syte-store syte-sensor-linux; do
     cargo mutants -p "$p" -j 4 --no-shuffle --timeout 20 -o "$OUT/$p"
   done
 )
@@ -302,22 +302,22 @@ cargo mutants --list -p antimalware-store            # what would be tried
   copy of the tree under `$TMPDIR` (point `TMPDIR` at a directory on
   disk with a few GB free, not at a RAM-backed `/tmp`; unset
   `CARGO_TARGET_DIR` so the jobs do not share one).
-- `antimalware-agent` and `antimalware-ctl`: each crate's integration
+- `syte-agent` and `syte-ctl`: each crate's integration
   tests run the other's binary, so add the other package to every cargo
   command, and keep `TMPDIR` short (the tests make unix sockets under
   it, and a socket path has at most 107 bytes; about 40 characters for
   `TMPDIR` leave room):
 
   ```sh
-  cargo mutants -p antimalware-agent --cargo-arg=--package=antimalware-ctl \
-    -j 4 --no-shuffle --timeout 30 -o "$OUT/antimalware-agent"
-  cargo mutants -p antimalware-ctl --cargo-arg=--package=antimalware-agent \
-    -j 4 --no-shuffle --timeout 30 -o "$OUT/antimalware-ctl"
+  cargo mutants -p syte-agent --cargo-arg=--package=syte-ctl \
+    -j 4 --no-shuffle --timeout 30 -o "$OUT/syte-agent"
+  cargo mutants -p syte-ctl --cargo-arg=--package=syte-agent \
+    -j 4 --no-shuffle --timeout 30 -o "$OUT/syte-ctl"
   ```
 
-  Afterwards stop any `antimalware-agent` or `antimalware-ctl` process
+  Afterwards stop any `syte-agent` or `syte-ctl` process
   whose command line names `$TMPDIR` and remove the leftover
-  `antimalware-agent-*` and `antimalware-ctl-*` directories there:
+  `syte-agent-*` and `syte-ctl-*` directories there:
   mutants that break the agent's signal handling or make a test time out
   skip the tests' cleanup.
 - Every wait in the agent and ctl tests gives up after 10 s (`WAIT` in
@@ -329,7 +329,7 @@ cargo mutants --list -p antimalware-store            # what would be tried
 - `ulimit -v` caps each process at 4 GiB: some mutants make a test
   allocate in an endless loop, and without the cap they can exhaust the
   host's memory before their timeout.
-- `antimalware-engine` needs `--timeout 150`: its unmutated tests take
+- `syte-engine` needs `--timeout 150`: its unmutated tests take
   about 35 s in a debug build (the hostile-input and scale tests), so with
   20 s every mutant the tests do not catch early is a timeout, not a miss. A full run is about 100 minutes with
   `-j 4`. Keep 5 GB free for the job copies, and search the mutant logs

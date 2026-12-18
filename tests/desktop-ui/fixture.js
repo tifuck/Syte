@@ -53,10 +53,10 @@
   })).reverse();
   const errors = {
     disconnected: 'Agent is not running', denied: 'Permission denied on the agent socket',
-    busy: 'Agent is busy', incompatible: 'Installed antimalware-ctl does not support this request',
+    busy: 'Agent is busy', incompatible: 'Installed syte-ctl does not support this request',
     timeout: 'Agent timed out', incomplete: 'Agent ended the response early; records may be missing',
     oversized: 'Response too large; request fewer records', refused: 'Agent refused the request or the data is unavailable',
-    invalid: 'Invalid response from antimalware-ctl', cli: 'Cannot start the installed antimalware-ctl'
+    invalid: 'Invalid response from syte-ctl', cli: 'Cannot start the installed syte-ctl'
   };
   let reads = 0;
   function postMessage(message) {

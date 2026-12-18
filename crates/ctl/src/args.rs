@@ -8,8 +8,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use antimalware_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
-use antimalware_common::{
+use syte_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
+use syte_common::{
     AlertsListParams, AlertsTailParams, AllowlistAddParams, BootId, Cursor, EventId, EventKey,
     EventKind, INCIDENTS_PAGE_SIZE, Ident, IncidentsListParams, MessageText, Mode, NameText,
     PageSize, RecordsParams, RulesListParams, RulesSetParams, SOCKET_PATH, Severity, Text,
@@ -1009,7 +1009,7 @@ mod tests {
     fn commands_and_options_parse() {
         let status = parse_str(&["status"]).unwrap();
         assert_eq!(status.command, Command::Status { json: false });
-        assert_eq!(status.socket, PathBuf::from("/run/antimalware/ctl.sock"));
+        assert_eq!(status.socket, PathBuf::from("/run/syte/ctl.sock"));
         let json = parse_str(&["--socket", "/tmp/x.sock", "status", "--json"]).unwrap();
         assert_eq!(json.command, Command::Status { json: true });
         assert_eq!(json.socket, PathBuf::from("/tmp/x.sock"));
@@ -1192,8 +1192,8 @@ mod tests {
 
     #[test]
     fn the_default_socket_is_the_agents_default() {
-        use antimalware_common::limits::SOCKET_PATH_MAX_BYTES;
-        use antimalware_common::{ControlConfig, SocketPath};
+        use syte_common::limits::SOCKET_PATH_MAX_BYTES;
+        use syte_common::{ControlConfig, SocketPath};
 
         let agent = ControlConfig::default().socket_path;
         assert_eq!(agent.path().as_str(), SOCKET_PATH);

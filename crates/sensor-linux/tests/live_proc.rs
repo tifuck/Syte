@@ -12,8 +12,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
-use antimalware_common::{Protocol, StdioKind};
-use antimalware_sensor_linux::procfs::{self, MappingKind, NS_PER_TICK, USER_HZ};
+use syte_common::{Protocol, StdioKind};
+use syte_sensor_linux::procfs::{self, MappingKind, NS_PER_TICK, USER_HZ};
 
 /// `AT_CLKTCK` from include/uapi/linux/auxvec.h.
 const AT_CLKTCK: usize = 17;
@@ -149,7 +149,7 @@ impl Drop for Reaped {
 
 /// The standard streams of a `sleep` child with stdin from a pipe, stdout
 /// to `stdout` and stderr to /dev/null, from a live walk.
-fn child_stdio(stdout: OwnedFd) -> antimalware_common::Stdio {
+fn child_stdio(stdout: OwnedFd) -> syte_common::Stdio {
     let child = Reaped(
         Command::new("sleep")
             .arg("600")

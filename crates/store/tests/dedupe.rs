@@ -7,13 +7,13 @@ mod support;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{
+use rusqlite::Connection;
+use support::TempDir;
+use syte_common::{
     Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence, HostId,
     List, MonoTime, NameText, ProcessKey, ProcessRef, Severity, TitleText, User, UserId, WallTime,
 };
-use antimalware_store::{AlertChange, AlertQuery, ChangeSeq, Error, Store, StoredAlert};
-use rusqlite::Connection;
-use support::TempDir;
+use syte_store::{AlertChange, AlertQuery, ChangeSeq, Error, Store, StoredAlert};
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 
@@ -324,7 +324,7 @@ fn a_tampered_alert_row_is_malformed() {
         .unwrap_err();
     assert!(matches!(err, Error::Malformed("alerts.event")), "{err}");
     let other = serde_json::to_string(&Event {
-        payload: EventPayload::ProcessFork(antimalware_common::Fork {
+        payload: EventPayload::ProcessFork(syte_common::Fork {
             child: ProcessKey::new(1, 1),
         }),
         ..built(10)

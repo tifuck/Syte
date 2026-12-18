@@ -18,17 +18,17 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use antimalware_agent::daemon::READY;
-use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_common::{
+use rustix::process::Signal;
+use support::{Agent, TempDir, WAIT, poll, put, write_pack};
+use syte_agent::daemon::READY;
+use syte_agent::pipeline::SHUTDOWN_DEADLINE;
+use syte_common::{
     AlertItem, AuditAction, Category, Cursor, Decoded, EndReason, ErrorCode, EventId, EventKey,
     NameText, Response, ResponseLine, Severity, Status, User, UserId, WallTime,
 };
-use antimalware_store::{
+use syte_store::{
     AlertQuery, IncidentRecord, NewAllowlistEntry, RESTART_REASON, Store, StoredAlert,
 };
-use rustix::process::Signal;
-use support::{Agent, TempDir, WAIT, poll, put, write_pack};
 
 const REFUSED: &str = "reload: configuration refused:";
 const RELOADED: &str = "configuration reloaded from";
@@ -328,8 +328,8 @@ fn one_file_event(tmp: &TempDir) -> Agent {
     let mut agent = Agent::start_with(
         &config,
         &[
-            ("ANTIMALWARE_TEST_SENSOR", "burst"),
-            ("ANTIMALWARE_TEST_BURST", trigger.to_str().unwrap()),
+            ("SYTE_TEST_SENSOR", "burst"),
+            ("SYTE_TEST_BURST", trigger.to_str().unwrap()),
         ],
     );
     agent.wait_for(READY);

@@ -2,14 +2,14 @@
 
 Desktop payload only (ADR-0016, ADR-0017, ADR-0021). The Linux CLI-only
 install needs none of these files or dependencies. The helper is a separate
-binary in `antimalware-ctl`, not part of the daemon or the app window.
+binary in `syte-ctl`, not part of the daemon or the app window.
 
-- Stage `antimalware-session` at `/usr/bin/antimalware-session` (0755) and
-  `antimalware-session.desktop` in `/etc/xdg/autostart/` (0644). These are
+- Stage `syte-session` at `/usr/bin/syte-session` (0755) and
+  `syte-session.desktop` in `/etc/xdg/autostart/` (0644). These are
   the two session files in the portable desktop bundle. The XDG entry works
   independently of the app menu entry.
 - For desktop packages supporting graphical systemd user sessions, the
-  optional `antimalware-session.service` belongs in `/usr/lib/systemd/user/`
+  optional `syte-session.service` belongs in `/usr/lib/systemd/user/`
   (0644), enabled for `graphical-session.target`, never as a system service.
   This unit is not an extra input to the portable bundle's fixed file list.
   Keep XDG autostart as a fallback. Both launchers take the same lock under
@@ -20,8 +20,8 @@ binary in `antimalware-ctl`, not part of the daemon or the app window.
   user. The top bar Watcher also needs a StatusNotifierItem host on the
   session bus (on Ubuntu the preinstalled AppIndicator extension; GNOME
   without it shows no indicator, notifications still work). It needs no
-  extra file: icons are drawn by the helper. **Open Antimalware** appears
-  only if `/usr/bin/antimalware-desktop` exists. Check access from the actual session; existing sessions may not
+  extra file: icons are drawn by the helper. **Open Syte** appears
+  only if `/usr/bin/syte-desktop` exists. Check access from the actual session; existing sessions may not
   pick up changed group membership until a new login. Do not make the
   socket public, elevate the helper or have it start the agent.
 
@@ -31,7 +31,7 @@ with the app closed, agent restart and denial. For the indicator, check
 each state against the agent (watching, an open alert, mode `off`, agent
 stopped, a user without read access), disabling and enabling the
 AppIndicator extension (host loss and return), the menu label with a
-screen reader and **Open Antimalware**, on X11 and Wayland. Confirm logout ends the
+screen reader and **Open Syte**, on X11 and Wayland. Confirm logout ends the
 helper without stopping protection.
 
 Lifecycle in short: the user unit (`PartOf=graphical-session.target`) and
@@ -56,7 +56,7 @@ logged out, a live notification with the app closed, reconnect after an
 agent restart, denial for a user without socket access, and logout ending
 the helper (about 10 s) with the agent PID unchanged.
 
-Offline checks: `cargo test --locked -p antimalware-ctl --bin
-antimalware-session --test session -- --include-ignored` (the ignored
+Offline checks: `cargo test --locked -p syte-ctl --bin
+syte-session --test session -- --include-ignored` (the ignored
 cases start a private `/usr/bin/dbus-daemon`; they refuse to run if the
 default agent socket exists) and `desktop-file-validate` on the entry. See the [client contract](../../crates/ctl/README.md#desktop-notifications).

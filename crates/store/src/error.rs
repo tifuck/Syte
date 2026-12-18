@@ -4,8 +4,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use antimalware_common::EventKey;
 use rusqlite::ErrorCode;
+use syte_common::EventKey;
 
 use crate::{ALLOWLIST_ENTRIES_MAX, AllowlistId};
 

@@ -276,8 +276,8 @@ check stay as they are.
   layout version 2 gave 35:3573, equal to `stat`, with the exe path.
   Rocky 9 (xfs): equal to `stat` with both versions.
 - **Registration (`crates/agent/src/sensors.rs`).** The agent embeds the
-  `exec-sensor` object at build time (`ANTIMALWARE_EXEC_SENSOR_OBJECT` and
-  `ANTIMALWARE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
+  `exec-sensor` object at build time (`SYTE_EXEC_SENSOR_OBJECT` and
+  `SYTE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
   a non-eBPF file) and never reads one from a path at runtime. A build
   without it registers no process sensor, logs that `process.exec` is not
   covered and reports `sensor.process.built_in` 0. If either namespace

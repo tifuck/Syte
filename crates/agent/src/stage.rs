@@ -62,8 +62,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{Counter, Event, EventStamper, Ident};
-use antimalware_engine::process_tree::ProcessTree;
+use syte_common::{Counter, Event, EventStamper, Ident};
+use syte_engine::process_tree::ProcessTree;
 
 use crate::alerts::{HealthFlags, health_clock};
 use crate::queue::{Queue, Taken};
@@ -398,7 +398,7 @@ impl StageStats {
 mod tests {
     use std::sync::Mutex;
 
-    use antimalware_common::{BootId, HostId, Priority};
+    use syte_common::{BootId, HostId, Priority};
 
     use super::*;
     use crate::test_support;
@@ -473,7 +473,7 @@ mod tests {
     fn a_queue_wake_runs_idle_work_then_health_without_an_event() {
         let queue = Arc::new(Queue::new(4, 1));
         let (tx, rx) = mpsc::channel();
-        queue.raise_health(antimalware_engine::alert::AgentAlert::QueueLoss);
+        queue.raise_health(syte_engine::alert::AgentAlert::QueueLoss);
         queue.close();
         let stage = ConsumerStage::start(
             &queue,

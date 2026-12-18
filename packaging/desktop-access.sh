@@ -34,7 +34,7 @@ desktop_account() (
 		{
 			if (NF != 4 || $3 !~ /^[0-9]+$/) bad=1
 			gids[$3+0]++; groups[$1]++; names[$3+0]=$1; ids[$3+0]=$3
-			if ($1 == "antimalware") {
+			if ($1 == "syte") {
 				g=$3; n=split($4,m,",")
 				for (i=1; i<=n; i++) if (m[i]==user) members++
 			}
@@ -43,8 +43,8 @@ desktop_account() (
 			if (bad || users != 1 || !valid(u) || u+0 < 1000 || uids[u+0] != 1 ||
 				!valid(p) || gids[p+0] != 1 || !valid(ids[p+0]) || groups[names[p+0]] != 1 ||
 				names[p+0] !~ /^[a-zA-Z_][a-zA-Z0-9_.-]*$/ || members > 1) exit 1
-			if (!groups["antimalware"]) { print u, p, "missing no"; exit }
-			if (!valid(g) || gids[g+0] != 1 || groups["antimalware"] != 1) exit 1
+			if (!groups["syte"]) { print u, p, "missing no"; exit }
+			if (!valid(g) || gids[g+0] != 1 || groups["syte"] != 1) exit 1
 			print u, p, g, ((p == g || members == 1) ? "yes" : "no")
 		}' "$root/etc/passwd" "$root/etc/group"
 )
@@ -62,17 +62,17 @@ desktop_nss() (
 	# refresh. Always check identity; require membership agreement for grants.
 	for gid in "$3" "$4"; do
 		if [ "$gid" = missing ]; then
-			if getent group antimalware >/dev/null; then exit 1; else [ "$?" = 2 ] || exit 1; fi
+			if getent group syte >/dev/null; then exit 1; else [ "$?" = 2 ] || exit 1; fi
 			continue
 		fi
 		name=$(awk -F: -v gid="$gid" '$3==gid { print $1 }' "$root/etc/group") || exit 1
 		[ -n "$name" ] || exit 1
-		[ "$gid" != "$4" ] || [ "$name" = antimalware ] || exit 1
+		[ "$gid" != "$4" ] || [ "$name" = syte ] || exit 1
 		for key in "$name" "$gid"; do
 			row=$(getent group "$key") || exit 1
 			printf '%s\n' "$row" | awk -F: -v n="$name" -v g="$gid" -v u="$1" -v primary="$3" -v member="${5-}" '
 				NR!=1 || NF!=4 || $1!=n || $3!=g { exit 1 }
-				n=="antimalware" && member!="" {
+				n=="syte" && member!="" {
 					present=(primary==g || index("," $4 ",", "," u ",")!=0)
 					if (present != (member=="yes")) exit 1
 				}' || exit 1
@@ -86,7 +86,7 @@ desktop_nss() (
 
 desktop_socket() (
 	[ -z "$root" ] || exit 1
-	for parent in / /etc /run /run/antimalware; do
+	for parent in / /etc /run /run/syte; do
 		[ ! -L "$parent" ] && [ -d "$parent" ] || exit 1
 		case $(stat -c '%u:%a' "$parent") in 0:[0-7][0145][0145]) ;; *) exit 1 ;; esac
 	done
@@ -124,20 +124,20 @@ other::---"
 	[ "$(getfacl -cpn "$socket")" = "$grant" ]
 )
 
-if [ "$0" = /usr/lib/antimalware/desktop-access.sh ]; then
+if [ "$0" = /usr/lib/syte/desktop-access.sh ]; then
 	set -efu
 	export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 	[ "$#" = 0 ] && [ "$(id -u)" = 0 ] || exit 1
-	root= uid=0 socket=/run/antimalware/ctl.sock
-	for parent in /usr /usr/lib /usr/lib/antimalware; do
+	root= uid=0 socket=/run/syte/ctl.sock
+	for parent in /usr /usr/lib /usr/lib/syte; do
 		[ ! -L "$parent" ] && [ -d "$parent" ] || exit 1
 		case $(stat -c '%u:%a' "$parent") in 0:[0-7][0145][0145]) ;; *) exit 1 ;; esac
 	done
-	exec 8</usr/lib/antimalware
+	exec 8</usr/lib/syte
 	flock -x 8
-	file=/usr/lib/antimalware/desktop-user
+	file=/usr/lib/syte/desktop-user
 	desktop_file "$file" && [ "$(stat -c %a "$file")" = 600 ] || exit 1
 	read -r reader reader_uid primary reader_gid ownership < "$file"
 	case $ownership in added|existing) ;; *) exit 1 ;; esac
-	desktop_acl grant || { echo 'antimalware: desktop socket access unavailable' >&2; exit 1; }
+	desktop_acl grant || { echo 'syte: desktop socket access unavailable' >&2; exit 1; }
 fi

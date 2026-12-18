@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{
+use syte_common::{
     Alert, BpfLoad, Category, Confidence, EventKind, EventPayload, Evidence, Exit, Fork, Ident,
     MonoTime, NameText, Priority, ProcessKey, ProcessRef, Sensor, SensorContext, SensorError,
     SensorEvent, Severity, TitleText, WallTime,
@@ -59,7 +59,7 @@ pub fn tag(event: &SensorEvent) -> (Priority, u32) {
 }
 
 /// The number of a stamped event made from [`event`].
-pub fn tag_of(event: &antimalware_common::Event) -> u32 {
+pub fn tag_of(event: &syte_common::Event) -> u32 {
     u32::try_from(event.ts_mono_ns.as_nanos()).unwrap()
 }
 
@@ -213,7 +213,7 @@ impl TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "antimalware-agent-test-{}-{label}-{n}",
+            "syte-agent-test-{}-{label}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);

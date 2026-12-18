@@ -9,7 +9,7 @@
 //! Order, every step fail-closed: fetch the manifest and its `.minisig`
 //! into a private directory (`0700`), verify the signature with a
 //! configured key before reading any field
-//! ([`antimalware_common::update::verify_manifest`]), compare versions,
+//! ([`syte_common::update::verify_manifest`]), compare versions,
 //! architecture and channel. `apply` then fetches one bundle, checks its
 //! exact size and SHA-256 before unpacking it, checks the bundle's own
 //! `release.manifest` against the signed one and runs the bundle's
@@ -23,14 +23,14 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use antimalware_common::update::{
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use syte_common::update::{
     ARCHIVE_MAX_BYTES, Arch, Assessment, Asset, Channel, MANIFEST_MAX_BYTES, Manifest,
     SIGNATURE_MAX_BYTES, UpdateError, Version, verify_manifest,
 };
-use antimalware_common::{CONFIG_PATH, Config, WallTime};
-use antimalware_trusted_files::config_file;
-use serde::{Deserialize, Serialize};
-use sha2::Digest;
+use syte_common::{CONFIG_PATH, Config, WallTime};
+use syte_trusted_files::config_file;
 
 use crate::conn::Failure;
 use crate::output::escape;
@@ -43,11 +43,11 @@ pub const SIGNATURE_ASSET: &str = "release-manifest.txt.minisig";
 /// Where `update check` and `update apply` record the outcome; readable
 /// by everyone (the desktop reads it unprivileged). Not in the agent's
 /// state directory, which is root-only.
-pub const STATUS_PATH: &str = "/var/lib/antimalware-update/status.json";
+pub const STATUS_PATH: &str = "/var/lib/syte-update/status.json";
 /// The portable installation's receipt: `<version> <mode> <boot>` first.
-const RECEIPT: &str = "usr/lib/antimalware/portable.sha256";
+const RECEIPT: &str = "usr/lib/syte/portable.sha256";
 /// The enrolled desktop user of a desktop installation.
-const ENROLLMENT: &str = "usr/lib/antimalware/desktop-user";
+const ENROLLMENT: &str = "usr/lib/syte/desktop-user";
 const CURL: &str = "/usr/bin/curl";
 const TAR: &str = "/usr/bin/tar";
 const SH: &str = "/bin/sh";
@@ -264,7 +264,7 @@ impl TempDir {
             .map_or(0, |d| d.subsec_nanos());
         for attempt in 0..16u32 {
             let path = base.join(format!(
-                "antimalware-update-{}-{nanos:x}-{attempt}",
+                "syte-update-{}-{nanos:x}-{attempt}",
                 std::process::id()
             ));
             match DirBuilder::new().mode(0o700).create(&path) {
@@ -552,7 +552,7 @@ fn record(paths: &Paths, status: &Status) {
     let path = paths.status();
     if let Err(e) = save_status(&path, status) {
         eprintln!(
-            "antimalware-ctl: status not saved to {}: {}",
+            "syte-ctl: status not saved to {}: {}",
             show(&path),
             escape(&e.to_string())
         );
@@ -639,10 +639,7 @@ fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
         hasher.update(&buf[..n]);
     }
     let digest: [u8; 32] = hasher.finalize().into();
-    Ok((
-        antimalware_common::Sha256::from_bytes(digest).to_string(),
-        size,
-    ))
+    Ok((syte_common::Sha256::from_bytes(digest).to_string(), size))
 }
 
 /// Downloads and checks one bundle, unpacks it and returns its directory

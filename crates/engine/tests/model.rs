@@ -8,19 +8,19 @@ mod common;
 
 use std::time::Duration;
 
-use antimalware_common::{ActionKind, EventKind, Severity};
-use antimalware_engine::rules::{
+use common::{HEAD, codes, exec_rule, local, pack, pack_path, rule};
+use syte_common::{ActionKind, EventKind, Severity};
+use syte_engine::rules::{
     Code, Compare, Document, Entry, Field, Form, Op, RuleClass, Source, Status, Target, TextMatch,
     Values, parse_file,
 };
-use common::{HEAD, codes, exec_rule, local, pack, pack_path, rule};
 
 fn only(text: &str) -> Vec<Code> {
     codes(&local(text)).into_iter().map(|(c, ..)| c).collect()
 }
 
 /// The field tests of a single-event rule's condition, in order.
-fn tests(rule: &antimalware_engine::rules::Rule) -> Vec<(Field, Vec<Op>)> {
+fn tests(rule: &syte_engine::rules::Rule) -> Vec<(Field, Vec<Op>)> {
     let Form::Single(single) = rule.form() else {
         panic!("not single")
     };
@@ -241,7 +241,7 @@ fn sequences_keep_by_fields_kinds_and_step_references() {
 }
 
 /// The actions of a rule on `kind` with this response list.
-fn actions(kind: &str, response: &str) -> Vec<antimalware_engine::rules::Action> {
+fn actions(kind: &str, response: &str) -> Vec<syte_engine::rules::Action> {
     rule(&format!("{HEAD}event: {kind}\nresponse: {response}\n"))
         .response()
         .to_vec()

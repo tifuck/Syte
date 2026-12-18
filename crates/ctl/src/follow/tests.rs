@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use antimalware_common::{BootId, EventId, Subscribed};
+use syte_common::{BootId, EventId, Subscribed};
 
 use super::{BACKOFF_FIRST, BACKOFF_MAX, Backoff, Mark, events_gap};
 

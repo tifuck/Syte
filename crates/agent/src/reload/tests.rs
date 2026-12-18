@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 
-use antimalware_common::{LogLevel, Mode, SECRET_VALUE};
+use syte_common::{LogLevel, Mode, SECRET_VALUE};
 
 use super::*;
 
@@ -189,7 +189,7 @@ fn an_invalid_or_unsafe_file_changes_nothing() {
 #[test]
 fn a_reloaded_path_overlapping_a_running_path_changes_nothing() {
     let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
-    let text = "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/antimalware/r\"\n\
+    let text = "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/syte/r\"\n\
                 [response]\nmode = \"off\"\n";
     let (outcome, applied) = run(&state, file(text));
     let Outcome::Refused(why) = outcome else {

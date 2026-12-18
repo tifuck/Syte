@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use antimalware_common::{Confidence, Severity};
+use syte_common::{Confidence, Severity};
 
 use crate::ioc::diag::{Code, Diagnostic, Diagnostics};
 use crate::ioc::limits::{

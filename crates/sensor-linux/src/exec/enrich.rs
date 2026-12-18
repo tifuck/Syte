@@ -34,7 +34,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use antimalware_common::{FileId, PathText, ProcessKey};
+use syte_common::{FileId, PathText, ProcessKey};
 
 use crate::procfs::limits::STAT_MAX_BYTES;
 use crate::procfs::parse::parse_stat;

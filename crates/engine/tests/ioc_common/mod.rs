@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use antimalware_engine::ioc::{Code, Diagnostic, IocLoad, IocSetBuilder, ParsedList, parse_list};
-use antimalware_engine::rules::Source;
+use syte_engine::ioc::{Code, Diagnostic, IocLoad, IocSetBuilder, ParsedList, parse_list};
+use syte_engine::rules::Source;
 
 /// A valid local list header of `list_type`: lines 1 to 5. Entries
 /// follow from line 6.
@@ -95,7 +95,7 @@ impl TempDir {
     pub fn new(name: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
-            "antimalware-ioc-test-{}-{}-{name}",
+            "syte-ioc-test-{}-{}-{name}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

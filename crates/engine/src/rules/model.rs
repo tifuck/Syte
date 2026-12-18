@@ -11,7 +11,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use antimalware_common::{
+use syte_common::{
     ActionKind, AuthService, Category, Confidence, Direction, EventKind, Fileless, Mode, Outcome,
     Protocol, Severity, SocketFamily, StdioKind, TechniqueId,
 };

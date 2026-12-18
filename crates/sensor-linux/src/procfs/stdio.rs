@@ -23,7 +23,7 @@
 //! A socket's link text does not say its family either: the walk looks its
 //! inode up in the `/proc/net` tables and [`socket_kind`] decides.
 
-use antimalware_common::StdioKind;
+use syte_common::StdioKind;
 
 use super::limits::FD_NAME_MAX_BYTES;
 use super::parse::{DELETED_SUFFIX, parse_u64, split_once};

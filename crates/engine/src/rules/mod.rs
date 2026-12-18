@@ -23,7 +23,7 @@
 //! with shared evidence and the effective mode for each match.
 //!
 //! ```
-//! use antimalware_engine::rules::{Document, Form, Source, parse_file};
+//! use syte_engine::rules::{Document, Form, Source, parse_file};
 //!
 //! let text = "format: 1
 //! id: LOCAL-DEMO

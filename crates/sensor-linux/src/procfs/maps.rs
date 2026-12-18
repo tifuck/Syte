@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::io::BufRead;
 
-use antimalware_common::{FileId, PathText};
+use syte_common::{FileId, PathText};
 
 use super::limits::{MAPPINGS_MAX, MAPS_MAX_LINE, MAPS_MAX_LINES};
 use super::parse::{
@@ -201,7 +201,7 @@ fn unescape_newlines(input: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use antimalware_common::limits::PATH_MAX_BYTES;
+    use syte_common::limits::PATH_MAX_BYTES;
 
     use super::*;
 

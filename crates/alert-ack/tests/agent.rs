@@ -8,9 +8,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_alert_ack::agent::{connect_trusted, exchange};
-use antimalware_alert_ack::protocol::{Outcome, Reason, Target};
-use antimalware_common::{
+use syte_alert_ack::agent::{connect_trusted, exchange};
+use syte_alert_ack::protocol::{Outcome, Reason, Target};
+use syte_common::{
     AckCondition, Acknowledged, Alert, AlertItem, AlertState, AlertsAckParams, Category,
     Confidence, Cursor, Event, EventPayload, Evidence, List, MonoTime, NameText, Request,
     RequestId, RequestLine, Response, ResponseLine, Severity, TitleText, User, WallTime,
@@ -39,7 +39,7 @@ fn item(event_id: u64, by: Option<u32>) -> AlertItem {
     AlertItem {
         cursor: Cursor::new("c10").unwrap(),
         alert: Event {
-            event_id: antimalware_common::EventId::new(event_id),
+            event_id: syte_common::EventId::new(event_id),
             boot_id: BOOT.parse().unwrap(),
             host_id: HOST.parse().unwrap(),
             ts_mono_ns: MonoTime::from_nanos(100),
@@ -299,7 +299,7 @@ fn a_past_deadline_sends_nothing() {
 
 #[test]
 fn untrusted_or_missing_sockets_are_not_contacted() {
-    let dir = std::env::temp_dir().join(format!("antimalware-alert-ack-it-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("syte-alert-ack-it-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("ctl.sock");

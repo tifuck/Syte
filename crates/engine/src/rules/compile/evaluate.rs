@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry as Slot;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use antimalware_common::{Event, EventKind, Mode, ProcessEvidence, Severity};
+use syte_common::{Event, EventKind, Mode, ProcessEvidence, Severity};
 
 use super::matcher::EVENT_SCAN_LIMIT;
 use super::{
@@ -367,7 +367,7 @@ fn needs_tree(field: Field, kind: EventKind) -> bool {
         | ProcessCapsEffective
         | ProcessCapsPermitted
         | ProcessCapsInheritable
-        | ProcessCapsAmbient => kind != antimalware_common::EventKind::ProcessExec,
+        | ProcessCapsAmbient => kind != syte_common::EventKind::ProcessExec,
         ProcessParentKey | ParentPid | ParentName | ParentExe | ParentExeId | ParentUid
         | ParentEuid | ParentTty | ParentArgs | ParentCmdline | AncestorsPid | AncestorsName
         | AncestorsExe | AncestorsExeId | AncestorsUid | AncestorsEuid | AncestorsTty

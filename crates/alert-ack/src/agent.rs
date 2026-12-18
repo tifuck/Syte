@@ -10,14 +10,14 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use antimalware_common::limits::LINE_MAX_BYTES;
-use antimalware_common::{
-    AckCondition, AlertsAckParams, Decoded, EndReason, ErrorCode, LineSplitter, Request, RequestId,
-    RequestLine, Response, ResponseLine, SOCKET_PATH, UserId,
-};
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use syte_common::limits::LINE_MAX_BYTES;
+use syte_common::{
+    AckCondition, AlertsAckParams, Decoded, EndReason, ErrorCode, LineSplitter, Request, RequestId,
+    RequestLine, Response, ResponseLine, SOCKET_PATH, UserId,
+};
 
 use crate::protocol::{Outcome, Reason, Target};
 

@@ -8,7 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{
+use syte_common::{
     Exec, FileId, PathText, ProcessKey, ProcessSnapshot, Protocol, Stdio, StdioKind,
 };
 
@@ -888,8 +888,8 @@ fn cgroup2_root(proc_root: &Path) -> Option<PathBuf> {
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use antimalware_common::Fileless;
-    use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES, PATH_MAX_BYTES};
+    use syte_common::Fileless;
+    use syte_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES, PATH_MAX_BYTES};
 
     use super::*;
     use crate::procfs::NS_PER_TICK;

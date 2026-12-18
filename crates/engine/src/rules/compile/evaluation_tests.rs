@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use antimalware_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_ARGS, ARGV_MAX_BYTES};
-use antimalware_common::{
+use syte_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_ARGS, ARGV_MAX_BYTES};
+use syte_common::{
     Argv, BootId, Connection, Event, EventId, EventPayload as P, Evidence, Exec, Exit, FileEvent,
     Fork, HostId, MonoTime, PathText, ProcessAccess, ProcessKey, ProcessRef, ProcessSnapshot,
     Promisc, Protocol, SensitiveRead, WallTime,

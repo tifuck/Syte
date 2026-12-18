@@ -14,8 +14,8 @@
 //! For rules: [`IocSet::lookup_ip`] is the `net.remote.ioc` signal.
 //!
 //! ```
-//! use antimalware_engine::ioc::{IocSetBuilder, parse_list};
-//! use antimalware_engine::rules::Source;
+//! use syte_engine::ioc::{IocSetBuilder, parse_list};
+//! use syte_engine::rules::Source;
 //!
 //! let text = "#ioc-list 1
 //! #type: ip

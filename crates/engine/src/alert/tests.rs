@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::limits::{ALERT_EVENTS_MAX, ALERT_PROCESSES_MAX};
-use antimalware_common::{
+use syte_common::limits::{ALERT_EVENTS_MAX, ALERT_PROCESSES_MAX};
+use syte_common::{
     Alert, Argv, AuthEvent, AuthService, BinaryProvenance, BootId, BpfLoad, Connection, CredChange,
     Credentials, DedupeKey, Event, EventId, EventKey, EventPayload, Exec, Exit, FileEvent, FileId,
     FileRename, Fork, GroupId, HostId, KernelModule, KexecLoad, KeyPart, MemfdCreate, MonoTime,
@@ -223,10 +223,10 @@ fn the_rule_severity_applies_without_an_override() {
     let alert = build_rule_alert(&single(&rule, &event));
     let alert = alert_of(&alert);
     assert_eq!(alert.severity, Severity::Low);
-    assert_eq!(alert.category, antimalware_common::Category::Behavior);
+    assert_eq!(alert.category, syte_common::Category::Behavior);
     assert_eq!(alert.rule_id.as_str(), Some("LOCAL-T"));
     assert_eq!(alert.title.as_str(), Some("T"));
-    assert_eq!(alert.confidence, antimalware_common::Confidence::Low);
+    assert_eq!(alert.confidence, syte_common::Confidence::Low);
     assert_eq!(alert.attack.items().len(), 2);
 }
 
@@ -779,7 +779,7 @@ fn a_known_bad_file_is_a_malware_alert_with_its_digest() {
     assert_eq!(alert.title.as_str(), Some(KNOWN_BAD_TITLE));
     assert_eq!(
         (alert.severity, alert.confidence),
-        (Severity::High, antimalware_common::Confidence::Medium)
+        (Severity::High, syte_common::Confidence::Medium)
     );
     assert!(alert.evidence.events.items().is_empty());
     assert!(alert.evidence.processes.items().is_empty());
@@ -1191,7 +1191,7 @@ fn key_parts_need_a_valid_field_name() {
 fn dk(object: &str) -> DedupeKey {
     DedupeKey {
         process: Some(ProcessKey::new(1, 1)),
-        object: antimalware_common::List::from_items(key_part("file.path", object.as_bytes())),
+        object: syte_common::List::from_items(key_part("file.path", object.as_bytes())),
     }
 }
 
@@ -1580,8 +1580,8 @@ fn agent_alert_metadata() {
     assert_eq!(a.rule_id(), "agent:queue-loss");
     assert!(a.rule_id().starts_with("agent:"));
     assert_eq!(a.severity(), Severity::Medium);
-    assert_eq!(a.confidence(), antimalware_common::Confidence::High);
-    assert_eq!(a.category(), antimalware_common::Category::Anomaly);
+    assert_eq!(a.confidence(), syte_common::Confidence::High);
+    assert_eq!(a.category(), syte_common::Category::Anomaly);
     assert_eq!(IOC_RULE_PREFIX, "ioc:");
 }
 
@@ -1601,8 +1601,8 @@ fn every_agent_alert_is_listed_once_with_its_metadata() {
     for (i, a) in AgentAlert::ALL.into_iter().enumerate() {
         assert_eq!(index(a), i, "{a:?}");
         assert!(a.rule_id().starts_with(AGENT_RULE_PREFIX), "{a:?}");
-        assert_eq!(a.category(), antimalware_common::Category::Anomaly);
-        assert_eq!(a.confidence(), antimalware_common::Confidence::High);
+        assert_eq!(a.category(), syte_common::Category::Anomaly);
+        assert_eq!(a.confidence(), syte_common::Confidence::High);
     }
     let ids: std::collections::HashSet<_> = AgentAlert::ALL.iter().map(|a| a.rule_id()).collect();
     assert_eq!(ids.len(), AgentAlert::ALL.len(), "rule ids are distinct");

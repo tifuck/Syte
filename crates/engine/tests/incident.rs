@@ -6,13 +6,13 @@ use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence, HostId,
     List, MonoTime, NameText, ProcessEvidence, ProcessKey, ProcessRef, ProcessSnapshot, Severity,
     TitleText, WallTime,
 };
-use antimalware_engine::alert::AlertUpdate;
-use antimalware_engine::incident::{
+use syte_engine::alert::AlertUpdate;
+use syte_engine::incident::{
     CloseReason, Closed, INCIDENT_ALERTS_MAX, INCIDENT_IDLE, INCIDENT_SPAN_MAX, INCIDENTS_OPEN_MAX,
     Incident, IncidentChange, IncidentCounters, IncidentId, Incidents,
 };
@@ -606,7 +606,7 @@ fn an_event_that_is_not_an_alert_or_is_grouped_already_changes_nothing() {
     assert!(t.raised(&first).is_empty());
     assert_eq!(t.get(id(1)).unwrap().alerts, 1);
     let mut fork = first.clone();
-    fork.payload = EventPayload::ProcessFork(antimalware_common::Fork {
+    fork.payload = EventPayload::ProcessFork(syte_common::Fork {
         child: ProcessKey::new(11, 11),
     });
     fork.event_id = EventId::new(2);

@@ -21,8 +21,7 @@
 
 Syte watches what runs on a Linux host, links every process to its
 lineage and raises an alert the moment a rule matches. Everything stays on
-the machine: no cloud, no account, no central server. Binaries and paths
-still use the working name `antimalware-*`.
+the machine: no cloud, no account, no central server.
 
 ## Screenshots
 
@@ -60,7 +59,7 @@ reading a live agent in audit mode. Not mockups.
   10 screens, a Watcher status indicator in the top bar and login
   notifications, including a catch-up for alerts raised while you were
   logged out.
-- **Full CLI.** `antimalware-ctl` covers status, processes, alerts,
+- **Full CLI.** `syte-ctl` covers status, processes, alerts,
   incidents, rules, allowlists, mode and updates over a local Unix socket.
 - **Audit by default.** Syte reports matches; it does not kill, block or
   quarantine unless you opt in, and no rule auto-kills by default.
@@ -82,12 +81,12 @@ Syte is early software. This is what exists today, and what does not.
   with a script under `/dev/shm`). It is a low-confidence signal, not broad
   malware coverage.
 - The 10-screen desktop app, top-bar indicator and login notifications.
-- The full `antimalware-ctl` CLI.
+- The full `syte-ctl` CLI.
 - A portable CLI bundle and installer (`packaging/bundle.sh`,
   `install.sh`), verified in fresh VMs on Ubuntu 24.04 and 22.04, Arch
   Linux and CentOS Stream 9.
-- `antimalware-ctl update check|status|apply` and a daily
-  `antimalware-update.timer`. Both `updates.enabled` and
+- `syte-ctl update check|status|apply` and a daily
+  `syte-update.timer`. Both `updates.enabled` and
   `updates.auto_apply` default to off, and with no trusted public key
   configured every check fails closed.
 
@@ -133,29 +132,29 @@ unpacking it. Options: `--version vX.Y.Z`, `--pubkey KEY` (or
 ## CLI and updates
 
 ```sh
-antimalware-ctl status                  # agent health and sensor coverage
-antimalware-ctl processes               # live process tree
-antimalware-ctl observations            # one sample of the live process list
-antimalware-ctl alerts list --unacked
-antimalware-ctl alerts show <alert-id>
-antimalware-ctl alerts ack <alert-id>
-antimalware-ctl incidents list
-antimalware-ctl rules list
-antimalware-ctl rules set ...           # local override of a rule
-antimalware-ctl allowlist add ...
-antimalware-ctl allowlist list
-antimalware-ctl mode audit              # off | audit | protect
-antimalware-ctl update check           # verify the latest signed release (root)
-antimalware-ctl update status          # last recorded check, any user
-antimalware-ctl update apply           # install a verified newer release (root)
+syte-ctl status                  # agent health and sensor coverage
+syte-ctl processes               # live process tree
+syte-ctl observations            # one sample of the live process list
+syte-ctl alerts list --unacked
+syte-ctl alerts show <alert-id>
+syte-ctl alerts ack <alert-id>
+syte-ctl incidents list
+syte-ctl rules list
+syte-ctl rules set ...           # local override of a rule
+syte-ctl allowlist add ...
+syte-ctl allowlist list
+syte-ctl mode audit              # off | audit | protect
+syte-ctl update check           # verify the latest signed release (root)
+syte-ctl update status          # last recorded check, any user
+syte-ctl update apply           # install a verified newer release (root)
 ```
 
 Read commands take `--json`. Details:
 [crates/ctl/README.md](crates/ctl/README.md).
 
-Updates are opt-in. The agent itself never connects out; `antimalware-ctl`
+Updates are opt-in. The agent itself never connects out; `syte-ctl`
 fetches with the system `curl`. Set `[updates]` in
-`/etc/antimalware/agent.toml`: `public_keys` (no key means every release is
+`/etc/syte/agent.toml`: `public_keys` (no key means every release is
 refused), `enabled = true` to let the daily timer check, and
 `auto_apply = true` to let it install. How it works:
 [docs/architecture/UPDATES.md](docs/architecture/UPDATES.md).

@@ -7,9 +7,9 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use antimalware_engine::rules::limits::Limit;
-use antimalware_engine::rules::{Code, Field, Level, RESERVED_FIELDS};
 use common::read_doc;
+use syte_engine::rules::limits::Limit;
+use syte_engine::rules::{Code, Field, Level, RESERVED_FIELDS};
 
 /// The text of section `heading` up to the next heading of the same level.
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {

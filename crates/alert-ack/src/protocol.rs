@@ -3,19 +3,19 @@
 
 use std::fmt;
 
-use antimalware_common::{BootId, Cursor, EventId, EventKey};
+use syte_common::{BootId, Cursor, EventId, EventKey};
 
 /// The well-known name the helper owns on the system bus.
-pub const BUS_NAME: &str = "org.antimalware.AlertAck1";
+pub const BUS_NAME: &str = "org.syte.AlertAck1";
 
 /// The helper's only object.
-pub const OBJECT_PATH: &str = "/org/antimalware/AlertAck1";
+pub const OBJECT_PATH: &str = "/org/syte/AlertAck1";
 
 /// The helper's only interface: `Prepare` and `Commit`.
-pub const INTERFACE: &str = "org.antimalware.AlertAck1";
+pub const INTERFACE: &str = "org.syte.AlertAck1";
 
 /// The polkit action the helper checks, never one a caller names.
-pub const ACTION_ID: &str = "org.antimalware.alerts.ack";
+pub const ACTION_ID: &str = "org.syte.alerts.ack";
 
 /// The largest call body the helper looks at; larger ones are rejected
 /// before any argument is copied.
@@ -41,7 +41,7 @@ pub const COMMIT_SIGNATURE: &str = "(ay)";
 /// methods or signatures before the helper sees them; the helper checks
 /// again.
 pub const INTROSPECTION: &str = r#"<node>
-  <interface name="org.antimalware.AlertAck1">
+  <interface name="org.syte.AlertAck1">
     <method name="Prepare">
       <arg name="key" type="s" direction="in"/>
       <arg name="if_cursor" type="s" direction="in"/>

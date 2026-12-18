@@ -5,17 +5,17 @@
 
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     BootId, Event, EventId, EventPayload, EventStamper, FileEvent, HostId, MonoTime, PathText,
     ProcessEvidence, ProcessKey, ProcessRef, ProcessSnapshot, Severity, Sha256, WallTime,
 };
-use antimalware_engine::alert::{
+use syte_engine::alert::{
     AgentAlert, AlertOutcome, Alerter, Context, KnownBad, Matched, RuleMatch, Trigger,
 };
-use antimalware_engine::allowlist::{Allowlist, Entry, EntryId};
-use antimalware_engine::incident::{CloseReason, IncidentChange, IncidentId, Incidents};
-use antimalware_engine::ioc::IocSetBuilder;
-use antimalware_engine::rules::{Document, Rule, Source, parse_file};
+use syte_engine::allowlist::{Allowlist, Entry, EntryId};
+use syte_engine::incident::{CloseReason, IncidentChange, IncidentId, Incidents};
+use syte_engine::ioc::IocSetBuilder;
+use syte_engine::rules::{Document, Rule, Source, parse_file};
 
 const IDLE: u64 = 1_800_000_000_000;
 
@@ -86,7 +86,7 @@ impl Agent {
     }
 
     /// Drives one outcome; returns the key of a raised alert.
-    fn drive(&mut self, outcome: AlertOutcome) -> Option<antimalware_common::EventKey> {
+    fn drive(&mut self, outcome: AlertOutcome) -> Option<syte_common::EventKey> {
         match outcome {
             AlertOutcome::Raise(raise) => {
                 let stamped = self.stamper.stamp(raise.event).unwrap();
@@ -116,7 +116,7 @@ impl Agent {
         rule: &Rule,
         event: &Event,
         lineage: &[ProcessEvidence],
-    ) -> Option<antimalware_common::EventKey> {
+    ) -> Option<syte_common::EventKey> {
         let outcome = self.alerter.rule_match(&RuleMatch {
             rule,
             severity_override: None,

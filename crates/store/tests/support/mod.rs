@@ -17,7 +17,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let name = format!(
-            "antimalware-store-test-{}-{nanos}-{}",
+            "syte-store-test-{}-{nanos}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );

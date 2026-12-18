@@ -10,21 +10,21 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::limits::{
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use syte_common::limits::{
     ALERT_ATTACK_MAX, ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS, STATUS_CAPABILITIES_MAX,
 };
-use antimalware_common::update::{Channel, Version};
-use antimalware_common::{
+use syte_common::update::{Channel, Version};
+use syte_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
     List, LogLevel, Mode, MonoTime, ObservationSample, ProcessInfo, ProcessRef, QueueBytes,
     QueueCapacity, Response, ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status,
     TechniqueId, Text, TitleText, WallTime,
 };
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-const CTL: &str = "/usr/bin/antimalware-ctl";
+const CTL: &str = "/usr/bin/syte-ctl";
 pub const MAX_REQUEST: usize = 1024;
 const MAX_OUTPUT: usize = 4 << 20;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -32,9 +32,9 @@ const DELIVERY: Duration = Duration::from_secs(3);
 const CHUNK_BYTES: usize = 256 << 10;
 const TIMEOUT: &str = "Request timed out; data may be stale";
 const INVALID: &str = "Invalid desktop request";
-const PROTOCOL: &str = "Invalid response from antimalware-ctl";
+const PROTOCOL: &str = "Invalid response from syte-ctl";
 const TOO_LARGE: &str = "Response too large; request fewer records";
-const IO: &str = "Cannot read antimalware-ctl output";
+const IO: &str = "Cannot read syte-ctl output";
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -410,7 +410,7 @@ fn canonical(body: &Value, key: EventKey, host: HostId) -> bool {
         && body["event_id"] == key.event_id.to_string()
 }
 
-fn alert(line: &str, row: &Value) -> Result<Box<antimalware_common::AlertItem>> {
+fn alert(line: &str, row: &Value) -> Result<Box<syte_common::AlertItem>> {
     let body = &row["body"]["alert"];
     match ResponseLine::decode(line.as_bytes()).map_err(|_| PROTOCOL)? {
         Decoded::Message(ResponseLine {
@@ -456,14 +456,14 @@ fn check_exit(status: ExitStatus) -> Result<()> {
     Err(match status.code() {
         Some(0) => return Ok(()),
         Some(1) => "Agent refused the request or the data is unavailable",
-        Some(2) => "Installed antimalware-ctl does not support this request",
+        Some(2) => "Installed syte-ctl does not support this request",
         Some(3) => "Agent is not running",
         Some(4) => "Permission denied on the agent socket",
         Some(5) => PROTOCOL,
         Some(6) => "Agent timed out",
         Some(7) => "Agent ended the response early; records may be missing",
         Some(10) => "Agent is busy",
-        _ => "antimalware-ctl failed",
+        _ => "syte-ctl failed",
     })
 }
 
@@ -491,7 +491,7 @@ fn read_ctl(op: &Operation, deadline: Instant, closed: &AtomicBool) -> Result<Ve
     let (mut pipe, output) = std::io::pipe().map_err(|_| IO)?;
     // An empty environment; stdin and stderr on /dev/null.
     let child = spawn::spawn(OsStr::new(CTL), &args, Vec::new(), Some(output.as_fd()))
-        .map_err(|_| "Cannot start the installed antimalware-ctl")?;
+        .map_err(|_| "Cannot start the installed syte-ctl")?;
     // Only the child may hold the write end, or EOF never arrives.
     drop(output);
     let mut reader = Reader(child);

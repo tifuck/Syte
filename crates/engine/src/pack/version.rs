@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use antimalware_common::Sha256;
+use syte_common::Sha256;
 
 /// A version core `MAJOR.MINOR.PATCH`: three decimal numbers without
 /// leading zeros, each fitting in 64 bits.

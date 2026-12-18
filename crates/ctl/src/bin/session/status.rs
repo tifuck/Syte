@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_common::{
+use syte_common::{
     AlertsListParams, ConfigShowParams, Mode, PageSize, Request, RequestId, Response, Status,
     StatusParams,
 };

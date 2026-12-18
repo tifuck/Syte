@@ -33,7 +33,7 @@
 //!   it may retry, instead of seeing a bare reset, and the slot is free
 //!   again at once.
 //! - Request lines go through a `LineSplitter` of
-//!   [`REQUEST_LINE_MAX_BYTES`](antimalware_common::limits::REQUEST_LINE_MAX_BYTES);
+//!   [`REQUEST_LINE_MAX_BYTES`](syte_common::limits::REQUEST_LINE_MAX_BYTES);
 //!   an over-long line is `malformed` (no id) and closes the connection, as
 //!   the protocol says. Reading stops while unanswered lines are buffered,
 //!   so the splitter never holds more than one line plus one read.

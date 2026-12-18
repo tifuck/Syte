@@ -11,8 +11,8 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use antimalware_common::{BootId, EventId, Subscribed};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use syte_common::{BootId, EventId, Subscribed};
 
 use crate::EXIT_OK;
 use crate::conn::Failure;

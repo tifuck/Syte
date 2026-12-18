@@ -30,7 +30,7 @@
   };
   const ackSetup = {
     absent: 'Acknowledgement needs the installed desktop client.',
-    missing: 'Administrator acknowledgement is not set up on this host. An administrator can run antimalware-ctl alerts ack with this alert ID.',
+    missing: 'Administrator acknowledgement is not set up on this host. An administrator can run syte-ctl alerts ack with this alert ID.',
     busy: 'Another acknowledgement is still finishing. Select the alert again later.',
     available: 'Records that an administrator reviewed this alert. It does not stop processes or suppress future alerts.'
   };

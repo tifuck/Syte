@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use antimalware_common::limits::PATH_MAX_BYTES;
-use antimalware_common::{EventKind, Mode, Severity};
+use syte_common::limits::PATH_MAX_BYTES;
+use syte_common::{EventKind, Mode, Severity};
 
 use super::limits::{
     HOME_DIRS_MAX, HOME_INPUTS_MAX, LITERAL_BYTES_TOTAL_MAX, Limit, MATCHER_INPUTS_MAX,

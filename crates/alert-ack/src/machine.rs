@@ -510,7 +510,7 @@ fn check(p: &Pending, authority: String, interactive: bool) -> Check {
 /// The cancellation id of an action's checks: unique per action of this
 /// helper connection, which polkit requires per caller.
 pub fn cancel_id(action: Gen) -> String {
-    format!("antimalware-alert-ack-{action}")
+    format!("syte-alert-ack-{action}")
 }
 
 /// A bus unique name (`:1.42`), as the bus sets in the sender field.

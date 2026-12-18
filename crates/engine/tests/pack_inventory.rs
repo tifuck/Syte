@@ -4,12 +4,10 @@
 
 mod pack_common;
 
-use antimalware_engine::ioc::IocSetBuilder;
-use antimalware_engine::pack::{
-    Code, ContentKind, MANIFEST_NAME, PackError, SIGNATURE_NAME, verify_pack,
-};
-use antimalware_engine::rules::{PackStatus, RuleSet, Source, load_rule_set};
 use pack_common::{Pack, agent, findings, hex};
+use syte_engine::ioc::IocSetBuilder;
+use syte_engine::pack::{Code, ContentKind, MANIFEST_NAME, PackError, SIGNATURE_NAME, verify_pack};
+use syte_engine::rules::{PackStatus, RuleSet, Source, load_rule_set};
 
 const RULE: &str = "format: 1
 id: LNX-EXEC-0001

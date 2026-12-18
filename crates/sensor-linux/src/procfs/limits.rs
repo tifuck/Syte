@@ -5,7 +5,7 @@
 //! process does (`maps`, `fd`, `status`). Every read stops at one of
 //! these limits; what is cut is flagged or counted, never silently dropped.
 
-use antimalware_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES, PATH_MAX_BYTES};
+use syte_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES, PATH_MAX_BYTES};
 
 /// Most bytes read of `/proc/<pid>/stat`. The kernel writes about 52
 /// numbers and a name of at most 64 bytes, well under 1 KiB.
@@ -23,7 +23,7 @@ pub const STATUS_MAX_BYTES: usize = 1 << 20;
 pub const STATUS_MAX_LINES: usize = 256;
 
 /// Most bytes kept of `/proc/<pid>/cmdline`: the argument budget of
-/// [`Argv`](antimalware_common::Argv) plus one NUL per argument. The reader
+/// [`Argv`](syte_common::Argv) plus one NUL per argument. The reader
 /// asks for one byte more to know whether it cut.
 pub const CMDLINE_MAX_BYTES: usize = ARGV_MAX_BYTES + ARGV_MAX_ARGS;
 

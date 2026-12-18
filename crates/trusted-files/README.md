@@ -25,7 +25,7 @@ agent trusts. The similar owner and mode checks of the host id file
 (`crates/agent`, `identity.rs`) and the store (`crates/store`, `open.rs`)
 may move here later.
 
-Dependencies: `antimalware-common` (the configuration types and limits),
+Dependencies: `syte-common` (the configuration types and limits),
 `rustix` (already in the workspace) with `std` and `fs`: `O_NOFOLLOW`
 opens and the effective uid.
 

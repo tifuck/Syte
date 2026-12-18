@@ -3,7 +3,7 @@
 # member but not a default member, as in the aya template. `aya-ebpf` is a
 # BPF-target-only dependency, so host builds never compile it.
 [package]
-name = "antimalware-sensor-linux-ebpf"
+name = "syte-sensor-linux-ebpf"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

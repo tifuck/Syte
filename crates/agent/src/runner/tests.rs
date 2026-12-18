@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use antimalware_common::Priority;
+use syte_common::Priority;
 
 use super::*;
 use crate::test_support::{MockSensor, Then, WAIT, event, ident, tag, wait_until, within};

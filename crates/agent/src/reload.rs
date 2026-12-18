@@ -6,7 +6,7 @@
 //! only forwards the request, `daemon` module docs):
 //!
 //! 1. Read the file with the startup reader
-//!    ([`config_file::load`](antimalware_trusted_files::config_file::load):
+//!    ([`config_file::load`](syte_trusted_files::config_file::load):
 //!    the same path, the same owner, mode and size checks, the same
 //!    parser). The read is bounded by the size limit; the main thread is
 //!    not watched by the watchdog, and no other thread waits for it.
@@ -56,9 +56,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload, RuleHealth};
-use antimalware_engine::alert::AgentAlert;
-use antimalware_trusted_files::config_file::{LoadError, Origin};
+use syte_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload, RuleHealth};
+use syte_engine::alert::AgentAlert;
+use syte_trusted_files::config_file::{LoadError, Origin};
 
 use crate::logger;
 use crate::rules::{self, Rules};

@@ -3,8 +3,8 @@
 //! # The process sensor (P1.3.1)
 //!
 //! The exec program is embedded at build time: `build.rs` takes the object
-//! named by `ANTIMALWARE_EXEC_SENSOR_OBJECT`, checks it against the SHA-256
-//! in `ANTIMALWARE_EXEC_SENSOR_SHA256` (the digest recorded when the object
+//! named by `SYTE_EXEC_SENSOR_OBJECT`, checks it against the SHA-256
+//! in `SYTE_EXEC_SENSOR_SHA256` (the digest recorded when the object
 //! was built and verified) and that it is an eBPF ELF object, and refuses
 //! the build otherwise. The agent never reads an eBPF object from a path
 //! at runtime, so no file on the host can replace the program.
@@ -53,11 +53,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use antimalware_common::{Counter, EventKind, Ident, Sensor, SensorContext, SensorError};
-use antimalware_engine::alert::AgentAlert;
-use antimalware_sensor_linux::exec::{
-    ExecCounters, ExecCountersSnapshot, ExecSensor, ProcessAttachment,
-};
+use syte_common::{Counter, EventKind, Ident, Sensor, SensorContext, SensorError};
+use syte_engine::alert::AgentAlert;
+use syte_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor, ProcessAttachment};
 
 use crate::pipeline::{CounterSource, PipelineStats};
 use crate::probe::Namespaces;
@@ -71,7 +69,7 @@ compile_error!("feature require-exec-sensor needs the verified exec-sensor objec
 #[cfg(exec_sensor_object)]
 const EXEC_OBJECT: Option<(&[u8], &str)> = Some((
     include_bytes!(concat!(env!("OUT_DIR"), "/exec-sensor.o")),
-    env!("ANTIMALWARE_EXEC_SENSOR_SHA256"),
+    env!("SYTE_EXEC_SENSOR_SHA256"),
 ));
 
 /// The embedded exec program and its SHA-256, when the build had one.
@@ -409,7 +407,7 @@ mod tests {
     /// Runs `end` wrapped as a promised sensor; whether the relay has a
     /// failure pending (nothing connected).
     fn promised_fails(end: fn() -> Result<(), SensorError>) -> bool {
-        use antimalware_common::{EventSink, SendError, SensorCounters, SensorEvent, StopSignal};
+        use syte_common::{EventSink, SendError, SensorCounters, SensorEvent, StopSignal};
         struct Null;
         impl EventSink for Null {
             fn try_send(&self, _event: SensorEvent) -> Result<(), SendError> {
@@ -459,7 +457,7 @@ mod tests {
     fn only_the_exec_callback_releases_the_walk_and_wakes_an_idle_consumer() {
         use std::time::Instant;
 
-        use antimalware_common::{BootId, EventStamper, HostId};
+        use syte_common::{BootId, EventStamper, HostId};
 
         use crate::pipeline::Pipeline;
         use crate::stage::lineage::Lineage;

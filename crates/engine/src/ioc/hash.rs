@@ -9,9 +9,9 @@ use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::Instant;
 
-use antimalware_common::{FileId, Sha256};
 use rustix::fs::{Mode, OFlags};
 use sha2::Digest;
+use syte_common::{FileId, Sha256};
 
 use crate::ioc::limits::{EXEC_HASH_BUDGET, EXEC_HASH_MAX_BYTES, HASH_CHUNK_BYTES};
 
@@ -469,10 +469,8 @@ mod tests {
 
     impl Temp {
         fn new(name: &str, content: &[u8]) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "antimalware-hash-unit-{}-{name}",
-                std::process::id()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("syte-hash-unit-{}-{name}", std::process::id()));
             std::fs::write(&path, content).unwrap();
             Self(path)
         }

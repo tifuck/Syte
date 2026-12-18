@@ -20,7 +20,7 @@ mod keys;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use antimalware_common::{Event, EventKey, MonoTime, NameText, ProcessKey, Severity, WallTime};
+use syte_common::{Event, EventKey, MonoTime, NameText, ProcessKey, Severity, WallTime};
 
 use crate::alert::{AGENT_RULE_PREFIX, AlertUpdate};
 

@@ -12,17 +12,17 @@ use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_alert_ack::agent;
-use antimalware_alert_ack::authority::{self, AuthReply};
-use antimalware_alert_ack::machine::{
+use rustix::rand::{GetRandomFlags, getrandom};
+use syte_alert_ack::agent;
+use syte_alert_ack::authority::{self, AuthReply};
+use syte_alert_ack::machine::{
     AUTHORIZATION_DEADLINE, COMMIT_DEADLINE, Cancel, Check, Effect, Finish, Gen, Machine, Step,
 };
-use antimalware_alert_ack::members;
-use antimalware_alert_ack::protocol::{
+use syte_alert_ack::members;
+use syte_alert_ack::protocol::{
     ACTION_ID, BODY_MAX_BYTES, BUS_NAME, COMMIT_SIGNATURE, INTERFACE, INTROSPECTION, OBJECT_PATH,
     Outcome, PREPARE_SIGNATURE, Reason, Record, TOKEN_BYTES, Target, Token,
 };
-use rustix::rand::{GetRandomFlags, getrandom};
 
 type Ptr = *mut c_void;
 type Text = *const c_char;
@@ -195,7 +195,7 @@ fn with_app(f: impl FnOnce(&mut App)) {
 }
 
 fn journal(record: &Record) {
-    eprintln!("antimalware-alert-ack: {record}");
+    eprintln!("syte-alert-ack: {record}");
 }
 
 fn millis(d: Duration) -> c_int {
@@ -231,7 +231,7 @@ pub fn run(helper_uid: u32) -> u8 {
     };
     if conn.is_null() {
         free_error(error);
-        eprintln!("antimalware-alert-ack: cannot connect to the system bus");
+        eprintln!("syte-alert-ack: cannot connect to the system bus");
         return 1;
     }
     // SAFETY: constant XML; error is a valid out pointer. The node info is
@@ -245,7 +245,7 @@ pub fn run(helper_uid: u32) -> u8 {
     };
     if info.is_null() {
         free_error(error);
-        eprintln!("antimalware-alert-ack: invalid interface data");
+        eprintln!("syte-alert-ack: invalid interface data");
         return 1;
     }
     let vtable = VTable {
@@ -268,7 +268,7 @@ pub fn run(helper_uid: u32) -> u8 {
     };
     if registered == 0 {
         free_error(error);
-        eprintln!("antimalware-alert-ack: cannot register the object");
+        eprintln!("syte-alert-ack: cannot register the object");
         return 1;
     }
     // SAFETY: conn is valid; constant match strings; the callback takes no
@@ -341,16 +341,16 @@ fn stop(app: &mut App) {
 }
 
 extern "C" fn on_name_acquired(_conn: Ptr, _name: Text, _data: Ptr) {
-    eprintln!("antimalware-alert-ack: ready on the system bus as {BUS_NAME}");
+    eprintln!("syte-alert-ack: ready on the system bus as {BUS_NAME}");
 }
 
 extern "C" fn on_name_lost(_conn: Ptr, _name: Text, _data: Ptr) {
-    eprintln!("antimalware-alert-ack: {BUS_NAME} not owned; exiting");
+    eprintln!("syte-alert-ack: {BUS_NAME} not owned; exiting");
     with_app(stop);
 }
 
 extern "C" fn on_closed(_conn: Ptr, _vanished: c_int, _error: Ptr, _data: Ptr) {
-    eprintln!("antimalware-alert-ack: the system bus connection closed; exiting");
+    eprintln!("syte-alert-ack: the system bus connection closed; exiting");
     with_app(stop);
 }
 
@@ -1031,10 +1031,10 @@ mod tests {
     fn the_check_names_the_requester_and_the_fixed_action() {
         let v = sink(check_params(
             c":1.42",
-            c"org.antimalware.alerts.ack",
+            c"org.syte.alerts.ack",
             c"Authenticate as an administrator to acknowledge local alert x.",
             1,
-            c"antimalware-alert-ack-3",
+            c"syte-alert-ack-3",
         ));
         assert_eq!(type_of(v), "((sa{sv})sa{ss}us)");
         // SAFETY: a valid `((sa{sv})sa{ss}us)`.
@@ -1048,17 +1048,11 @@ mod tests {
             g_variant_unref(name);
             g_variant_unref(dict);
             g_variant_unref(subject);
-            assert_eq!(
-                child_string(v, 1).as_deref(),
-                Some("org.antimalware.alerts.ack")
-            );
+            assert_eq!(child_string(v, 1).as_deref(), Some("org.syte.alerts.ack"));
             let flags = g_variant_get_child_value(v, 3);
             assert_eq!(g_variant_get_uint32(flags), 1);
             g_variant_unref(flags);
-            assert_eq!(
-                child_string(v, 4).as_deref(),
-                Some("antimalware-alert-ack-3")
-            );
+            assert_eq!(child_string(v, 4).as_deref(), Some("syte-alert-ack-3"));
             g_variant_unref(v);
         }
     }

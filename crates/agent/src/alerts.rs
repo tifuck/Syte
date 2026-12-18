@@ -10,9 +10,9 @@
 //!   channel while idle, so an idle agent uses no CPU. It runs no code it
 //!   was handed: answers go out as values on bounded channels.
 //! - [`AlertPath`] lives on the consumer thread, next to the
-//!   [`EventStamper`](antimalware_common::EventStamper). It owns the
+//!   [`EventStamper`](syte_common::EventStamper). It owns the
 //!   engine's [`Alerter`] and follows the engine's alert flow
-//!   (`antimalware_engine::alert` module docs): stamp, then at once bind
+//!   (`syte_engine::alert` module docs): stamp, then at once bind
 //!   or abandon the ticket, then submit the alert with the update `bind`
 //!   returned. It never waits: a full channel refuses the request, which is
 //!   counted.
@@ -203,16 +203,16 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{
+use syte_common::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventStamper,
     Ident, MonoTime, RequestId, SensorEvent, SharedBody, User, WallTime,
 };
-use antimalware_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
-use antimalware_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
-use antimalware_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
-use antimalware_engine::process_tree::ProcessTree;
-use antimalware_engine::rules::EvaluationScratch;
-use antimalware_store::{
+use syte_engine::alert::{AgentAlert, AlertOutcome, AlertUpdate, Alerter, Raise};
+use syte_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
+use syte_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
+use syte_engine::process_tree::ProcessTree;
+use syte_engine::rules::EvaluationScratch;
+use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, AllowlistId, ChangeSeq, ConditionalAck,
     IncidentClose, IncidentRecord, ListedAlert, NewAllowlistEntry, Store, StoredAlert,
     StoredAllowlistEntry, StoredIncident,
@@ -483,30 +483,30 @@ pub struct Acknowledged {
 #[derive(Debug)]
 pub enum ClientAnswer {
     /// The page.
-    List(antimalware_store::Result<AlertPage>),
+    List(syte_store::Result<AlertPage>),
     /// Stored entries in descending id order.
-    Allowlist(antimalware_store::Result<Vec<StoredAllowlistEntry>>),
+    Allowlist(syte_store::Result<Vec<StoredAllowlistEntry>>),
     /// Public action metadata in descending sequence order.
-    Actions(antimalware_store::Result<Vec<ActionAuditRecord>>),
+    Actions(syte_store::Result<Vec<ActionAuditRecord>>),
     /// The alert's state, or `None` for an unknown key.
-    Get(antimalware_store::Result<Option<Box<AlertState>>>),
+    Get(syte_store::Result<Option<Box<AlertState>>>),
     /// The acknowledgement and the state after it, or `None` for an
     /// unknown key.
-    Acknowledge(antimalware_store::Result<Option<Box<Acknowledged>>>),
+    Acknowledge(syte_store::Result<Option<Box<Acknowledged>>>),
     /// A conditional acknowledgement found another revision: nothing was
     /// written, audited, positioned or published.
     Stale,
     /// The new subscriber, or `None` for a client without a hub.
-    Subscribe(antimalware_store::Result<Option<AlertFeed>>),
+    Subscribe(syte_store::Result<Option<AlertFeed>>),
     /// Incidents, oldest change first.
-    Incidents(antimalware_store::Result<Vec<StoredIncident>>),
+    Incidents(syte_store::Result<Vec<StoredIncident>>),
     /// The incident, or `None` for an unknown id.
-    Incident(antimalware_store::Result<Option<Box<StoredIncident>>>),
+    Incident(syte_store::Result<Option<Box<StoredIncident>>>),
     /// The stored entry, or why it was refused (the engine's or the
     /// store's reason; never the value). Nothing was written then.
-    AllowlistAdd(antimalware_store::Result<Result<Box<StoredAllowlistEntry>, String>>),
+    AllowlistAdd(syte_store::Result<Result<Box<StoredAllowlistEntry>, String>>),
     /// The removed entry, or `None` for an unknown id.
-    AllowlistRemove(antimalware_store::Result<Option<Box<StoredAllowlistEntry>>>),
+    AllowlistRemove(syte_store::Result<Option<Box<StoredAllowlistEntry>>>),
 }
 
 /// An `alerts.tail` subscriber attached by the `alerts` thread
@@ -545,7 +545,7 @@ pub enum StartError {
     /// An `alerts` thread of this process still owns the directory.
     Owned(PathBuf),
     /// The store did not open.
-    Store(antimalware_store::Error),
+    Store(syte_store::Error),
     /// The thread did not start.
     Thread(io::Error),
 }
@@ -1407,9 +1407,9 @@ impl Worker {
                 let added = match self.store.add_allowlist_entry(&entry, &by, at) {
                     Ok(id) => id,
                     Err(
-                        e @ (antimalware_store::Error::InvalidAllowlistEntry(_)
-                        | antimalware_store::Error::DuplicateAllowlistEntry(_)
-                        | antimalware_store::Error::AllowlistFull),
+                        e @ (syte_store::Error::InvalidAllowlistEntry(_)
+                        | syte_store::Error::DuplicateAllowlistEntry(_)
+                        | syte_store::Error::AllowlistFull),
                     ) => return ClientAnswer::AllowlistAdd(Ok(Err(e.to_string()))),
                     Err(e) => return ClientAnswer::AllowlistAdd(Err(e)),
                 };
@@ -1455,7 +1455,7 @@ impl Worker {
         &mut self,
         id: RequestId,
         hub: Option<&Arc<Hub>>,
-    ) -> antimalware_store::Result<Option<AlertFeed>> {
+    ) -> syte_store::Result<Option<AlertFeed>> {
         let Some(hub) = hub else {
             return Ok(None);
         };
@@ -1486,7 +1486,7 @@ impl Worker {
     }
 
     /// The alert and its reopened state, as a list shows them.
-    fn listed(&self, key: EventKey) -> antimalware_store::Result<Option<(StoredAlert, bool)>> {
+    fn listed(&self, key: EventKey) -> syte_store::Result<Option<(StoredAlert, bool)>> {
         let Some(detail) = self.store.get_alert(key)? else {
             return Ok(None);
         };
@@ -1518,7 +1518,7 @@ impl Worker {
 
     /// One alert's state: two reads with nothing in between, since this
     /// thread is the store's only user.
-    fn state(&self, key: EventKey) -> antimalware_store::Result<Option<AlertState>> {
+    fn state(&self, key: EventKey) -> syte_store::Result<Option<AlertState>> {
         let Some(detail) = self.store.get_alert(key)? else {
             return Ok(None);
         };
@@ -1539,11 +1539,11 @@ impl Worker {
     fn acknowledged(
         &mut self,
         key: EventKey,
-        done: antimalware_store::Result<bool>,
-    ) -> antimalware_store::Result<Option<Box<Acknowledged>>> {
+        done: syte_store::Result<bool>,
+    ) -> syte_store::Result<Option<Box<Acknowledged>>> {
         let now = match done {
             Ok(now) => now,
-            Err(antimalware_store::Error::NotFound(_)) => return Ok(None),
+            Err(syte_store::Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
         let state = self.state(key);
@@ -1716,7 +1716,7 @@ impl Worker {
         }
     }
 
-    fn failed(&mut self, what: &str, key: EventKey, error: &antimalware_store::Error) {
+    fn failed(&mut self, what: &str, key: EventKey, error: &syte_store::Error) {
         if !self.failing {
             log::error!(
                 "alert store: {what} alert {key} failed: {error}; \

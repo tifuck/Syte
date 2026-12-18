@@ -6,11 +6,11 @@ mod ioc_common;
 
 use std::net::IpAddr;
 
-use antimalware_common::Sha256;
-use antimalware_engine::ioc::limits::{IP_ENTRIES_MAX, LABELS_MAX, LISTS_MAX};
-use antimalware_engine::ioc::{Code, IocSet, IocSetBuilder, parse_list};
-use antimalware_engine::rules::{PackStatus, Source};
 use ioc_common::{digests, findings, hash_lines, head, hex, load, pack_head};
+use syte_common::Sha256;
+use syte_engine::ioc::limits::{IP_ENTRIES_MAX, LABELS_MAX, LISTS_MAX};
+use syte_engine::ioc::{Code, IocSet, IocSetBuilder, parse_list};
+use syte_engine::rules::{PackStatus, Source};
 
 fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
@@ -82,8 +82,8 @@ fn sha256_match_carries_list_and_label() {
     let m = set.lookup_sha256(&Sha256::from_bytes(d[0])).unwrap();
     assert_eq!(m.label(), Some("Example.Family"));
     assert_eq!(m.list().license(), "CC0-1.0");
-    assert_eq!(m.list().severity(), antimalware_common::Severity::Medium);
-    assert_eq!(m.list().confidence(), antimalware_common::Confidence::High);
+    assert_eq!(m.list().severity(), syte_common::Severity::Medium);
+    assert_eq!(m.list().confidence(), syte_common::Confidence::High);
     assert_eq!(
         set.lookup_sha256(&Sha256::from_bytes(d[1]))
             .unwrap()
@@ -370,7 +370,7 @@ fn totals_at_the_boundary_and_one_past() {
 }
 
 /// The single finding names `limit` and its value.
-fn assert_limit(diags: &[antimalware_engine::ioc::Diagnostic], limit: &str) {
+fn assert_limit(diags: &[syte_engine::ioc::Diagnostic], limit: &str) {
     let [finding] = diags else {
         panic!("{diags:?}");
     };

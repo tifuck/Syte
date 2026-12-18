@@ -4,7 +4,7 @@ Map and rules for every agent and human working in this repository.
 
 ## Project
 
-Real-time endpoint protection for Linux (working name `antimalware`): a
+Real-time endpoint protection for Linux, named **Syte** (ADR-0023): a
 daemon and CLI that watch processes, files, network, logins and kernel
 changes, detect malicious behavior as it happens and stop it when confident.
 All on the host, no central server (ADR-0007). Linux, then Windows, then
@@ -24,7 +24,7 @@ crates/
   response/                 actions: kill, suspend, quarantine, block, isolate
   store/                    SQLite store: alerts, baselines, quarantine, allowlists, audit
   agent/                    daemon: sensors -> engine -> response -> store -> outputs
-  ctl/                      admin CLI over a unix socket, plus antimalware-session
+  ctl/                      admin CLI over a unix socket, plus syte-session
                             (login notifications and tray indicator)
   desktop/                  unprivileged GTK 3 / WebKitGTK 4.1 app, 10 screens, read-only
   alert-ack/                proposed polkit helper for desktop alert acks (not installed)
@@ -57,7 +57,7 @@ Each directory's README states its purpose and status; update it, and
 
    ```sh
    MAIN="$(git worktree list --porcelain | head -n 1 | cut -d' ' -f2-)"
-   WT="${TMPDIR:-/tmp}/antimalware-wt/<slug>"
+   WT="${TMPDIR:-/tmp}/syte-wt/<slug>"
    git worktree add -b <type>/<slug> "$WT" origin/main && cd "$WT"
    ```
 
@@ -91,7 +91,7 @@ outside tmpfs, one directory per worktree:
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/antimalware/target/$(basename "$(git rev-parse --show-toplevel)")"
+export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/syte/target/$(basename "$(git rev-parse --show-toplevel)")"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --locked        # --workspace includes desktop, alert-ack, eBPF
@@ -105,7 +105,7 @@ sh packaging/install-test.sh            # also --desktop-removal, --desktop-user
 shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/get-syte.sh packaging/sign-release.sh
 ```
 
-Desktop and helper builds: `-p antimalware-desktop`, `-p antimalware-alert-ack`
+Desktop and helper builds: `-p syte-desktop`, `-p syte-alert-ack`
 (they link the system GTK/WebKit/GIO runtime). Running the agent and CLI:
 `crates/agent/README.md`, `crates/ctl/README.md`.
 

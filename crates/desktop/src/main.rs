@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            eprintln!("antimalware-desktop: {reason}");
+            eprintln!("syte-desktop: {reason}");
             ExitCode::FAILURE
         }
     }

@@ -8,14 +8,14 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::slice;
 
-use antimalware_common::{
+use rusqlite::Connection;
+use support::TempDir;
+use syte_common::{
     Alert, Argv, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence,
     Exec, FileEvent, FileEvidence, HostId, List, MonoTime, NameText, PathText, ProcessKey,
     ProcessRef, Severity, TitleText, User, UserId, WallTime,
 };
-use antimalware_store::{ALERT_PAGE_MAX, AlertQuery, AlertSeq, Error, Store};
-use rusqlite::Connection;
-use support::TempDir;
+use syte_store::{ALERT_PAGE_MAX, AlertQuery, AlertSeq, Error, Store};
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 
@@ -106,7 +106,7 @@ fn count(dir: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
-fn seqs(alerts: &[antimalware_store::StoredAlert]) -> Vec<u64> {
+fn seqs(alerts: &[syte_store::StoredAlert]) -> Vec<u64> {
     alerts.iter().map(|a| a.seq.get()).collect()
 }
 
