@@ -61,7 +61,7 @@ pub fn check_file<'s>(
         Err(OpenError::Io(err)) => return FileVerdict::NotChecked(NotChecked::Io(err.kind())),
     };
     let cacheable = has_local_timestamps(file);
-    if let Some(digest) = cache.get(&identity).filter(|_| cacheable) {
+    if cacheable && let Some(digest) = cache.get(&identity) {
         return verdict(set, digest, true);
     }
     match hasher.hash(file, limits) {
