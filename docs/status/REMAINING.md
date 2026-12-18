@@ -7,9 +7,10 @@ checks. IDs refer to the original task details in Git history.
 
 ## 1. Finish the existing Linux paths
 
-- **Bound resource use.** Benchmark queue loss, alert latency, scanner and
-  pack memory, and idle/build costs with and without five-second console
-  refresh. Repeat with file and connection loads once those sensors exist.
+- **Bound resource use.** Extend the [process baseline](../research/2026-12-18-core-performance.md)
+  to a small uncapped process list, concurrent queue send latency at
+  saturation, rule and allowlist fan-out, and file and connection loads
+  once those sensors exist.
   Databases made before store retention keep `auto_vacuum` off: their file
   never shrinks. (P1.5.1, P1.5.8, P5.3.3)
 - **Verify the publication settings.** Confirm private vulnerability
