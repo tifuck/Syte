@@ -51,6 +51,8 @@ pack=usr/share/antimalware/rules
 copy 0755 packaging/install.sh install.sh
 copy 0600 packaging/agent.toml etc/antimalware/agent.toml
 copy 0644 packaging/antimalware-agent.service usr/lib/systemd/system/antimalware-agent.service
+copy 0644 packaging/antimalware-update.service usr/lib/systemd/system/antimalware-update.service
+copy 0644 packaging/antimalware-update.timer usr/lib/systemd/system/antimalware-update.timer
 copy 0644 rules/pack.manifest "$pack/pack.manifest"
 # The installer pins these exact bytes too. Only then use the inventory paths.
 [ "$(hash "$dir/$pack/pack.manifest")" = c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647 ] || die 'expected default v3 inventory'

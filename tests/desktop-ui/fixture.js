@@ -82,6 +82,13 @@
           queue_capacity: 16384, queue_bytes: 25165824, client_buffer_bytes: 2097152, capabilities: status.capabilities
         }];
         break;
+      case 'update.status':
+        if (Object.keys(args).length) error = 'Invalid desktop request';
+        data = [{
+          current_version: '0.1.0', latest_version: '0.2.0', update_available: true, verified: true,
+          channel: 'stable', checked_at: '2026-12-17T08:30:00Z', error: null
+        }];
+        break;
       case 'rules.list':
         if (Object.keys(args).length !== 1 || !Number.isInteger(args.offset) || args.offset < 0 || args.offset > 0xffffffff) {
           error = 'Invalid desktop request';

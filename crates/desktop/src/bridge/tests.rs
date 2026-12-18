@@ -122,6 +122,62 @@ fn rules_and_config_allow_only_fixed_read_arguments() {
 }
 
 #[test]
+fn update_status_is_a_fixed_read_of_an_honest_record() {
+    let request = serde_json::from_value::<Operation>(json!({"op":"update.status","args":{}}));
+    assert_eq!(
+        request
+            .map_err(|_| INVALID)
+            .and_then(|op| op.argv())
+            .unwrap(),
+        ["update", "status", "--json"]
+    );
+    for bad in [json!({"apply":true}), json!({"config":"/tmp/x"})] {
+        let request = serde_json::from_value::<Operation>(json!({"op":"update.status","args":bad}));
+        assert!(request.is_err());
+    }
+    let op = Operation::UpdateStatus {};
+    let never = json!({
+        "current_version":"0.1.0","latest_version":null,"update_available":false,
+        "verified":false,"channel":"stable","checked_at":null,"error":null
+    });
+    assert_eq!(one(&op, &never).unwrap(), std::slice::from_ref(&never));
+    let available = json!({
+        "current_version":"0.1.0","latest_version":"0.2.0","update_available":true,
+        "verified":true,"channel":"beta","checked_at":"2026-12-17T08:30:00Z","error":null
+    });
+    assert_eq!(
+        one(&op, &available).unwrap(),
+        std::slice::from_ref(&available)
+    );
+    assert_eq!(decode(&op, b""), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{never}\n{never}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    for (key, bad) in [
+        ("current_version", json!("1.0")),
+        ("latest_version", json!("v0.2.0")),
+        ("verified", json!(false)),
+        ("update_available", json!("yes")),
+        ("channel", json!("nightly")),
+        ("checked_at", json!("yesterday")),
+        ("checked_at", json!(null)),
+        ("error", json!("line\nbreak")),
+        ("error", json!("")),
+        ("extra", json!(1)),
+    ] {
+        let mut invalid = available.clone();
+        invalid[key] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{key}");
+    }
+    // An unverified record never announces an update.
+    let mut unverified = never.clone();
+    unverified["update_available"] = json!(true);
+    unverified["checked_at"] = json!("2026-12-17T08:30:00Z");
+    assert_eq!(one(&op, &unverified), Err(PROTOCOL));
+}
+
+#[test]
 fn config_requires_one_public_body_and_an_honest_runtime_mode() {
     let op = Operation::Config {};
     let doc = json!({

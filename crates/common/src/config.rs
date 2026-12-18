@@ -9,7 +9,8 @@
 //! # Format
 //!
 //! - TOML, one file ([`CONFIG_PATH`]), one table per component:
-//!   `[agent]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`.
+//!   `[agent]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`,
+//!   `[updates]` (read by `antimalware-ctl update`, not by the agent).
 //! - Every key has a default, so an empty file is valid; a missing key or
 //!   section takes its default. `packaging/agent.toml` lists every key with
 //!   its default, and a test keeps it equal to [`Config::default`].
@@ -108,6 +109,7 @@ use crate::limits::{
     SOCKET_PATH_MAX_BYTES,
 };
 use crate::payload::closed_enum;
+use crate::update::{Channel, PUBLIC_KEYS_MAX, UpdateKey};
 use crate::{Mode, ParseError};
 
 /// The project's working name, the one place it is written: paths and the
@@ -187,6 +189,17 @@ pub enum ValueError {
         /// The other key, as a dotted path such as `agent.state_dir`.
         other: &'static str,
     },
+    /// Not a minisign Ed25519 public key.
+    InvalidPublicKey,
+    /// Not a repository name of the form `owner/name`.
+    InvalidRepo,
+    /// Not an `https://` or `file:///` URL of the documented form.
+    InvalidUrl,
+    /// A list longer than the key allows.
+    TooMany {
+        /// The most items allowed.
+        max: usize,
+    },
 }
 
 impl fmt::Display for ValueError {
@@ -211,6 +224,19 @@ impl fmt::Display for ValueError {
                 "must not be equal to, inside of or contain `{other}`: the two need different \
                  owners or permissions"
             ),
+            Self::InvalidPublicKey => f.write_str(
+                "not a minisign Ed25519 public key (the 56-character base64 line of a \
+                 minisign.pub file, starting with RW)",
+            ),
+            Self::InvalidRepo => f.write_str(
+                "not a repository name: owner/name, each 1 to 100 ASCII letters, digits, `.`, \
+                 `_` or `-`",
+            ),
+            Self::InvalidUrl => f.write_str(
+                "not a URL: empty, or https://host/path or file:///path, at most 512 bytes of \
+                 ASCII letters, digits and -._~:/%@+",
+            ),
+            Self::TooMany { max } => write!(f, "more than {max} items"),
         }
     }
 }
@@ -471,6 +497,10 @@ fn log_level<'de, D: Deserializer<'de>>(d: D) -> Result<LogLevel, D::Error> {
     closed_name(d, LogLevel::ALL, LogLevel::from_name)
 }
 
+fn channel<'de, D: Deserializer<'de>>(d: D) -> Result<Channel, D::Error> {
+    closed_name(d, Channel::ALL, Channel::from_name)
+}
+
 /// Reads a section: a TOML table and nothing else. The derived
 /// `Deserialize` of a struct also takes an array, field by field in
 /// order, which is not a form this file has.
@@ -623,6 +653,8 @@ pub struct Config {
     response: ResponseConfig,
     #[serde(deserialize_with = "table")]
     rules: RulesConfig,
+    #[serde(deserialize_with = "table")]
+    updates: UpdatesConfig,
 }
 
 impl Config {
@@ -649,6 +681,11 @@ impl Config {
     /// The `[rules]` section.
     pub fn rules(&self) -> &RulesConfig {
         &self.rules
+    }
+
+    /// The `[updates]` section.
+    pub fn updates(&self) -> &UpdatesConfig {
+        &self.updates
     }
 
     /// Parses and validates the text of `agent.toml`. A pure function of
@@ -1030,6 +1067,196 @@ impl Default for RulesConfig {
     }
 }
 
+/// A GitHub repository, `owner/name`: each part 1 to 100 ASCII letters,
+/// digits, `.`, `_` or `-`, not starting with `.`. Used as two URL path
+/// segments.
+///
+/// Configuration form: a TOML string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoName(Cow<'static, str>);
+
+impl RepoName {
+    /// Checks and copies a repository name.
+    pub fn new(name: &str) -> Result<Self, ValueError> {
+        let part = |p: &str| {
+            (1..=100).contains(&p.len())
+                && !p.starts_with('.')
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        match name.split_once('/') {
+            Some((owner, repo)) if part(owner) && part(repo) => {
+                Ok(Self(Cow::Owned(name.to_owned())))
+            }
+            _ => Err(ValueError::InvalidRepo),
+        }
+    }
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for RepoName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(CheckedStr {
+            expecting: "a repository name",
+            check: Self::new,
+        })
+    }
+}
+
+/// Where release files are fetched from instead of GitHub: empty (the
+/// default: GitHub Releases of `updates.repo`), or an `https://` URL or a
+/// `file:///` directory URL (a mirror, an offline host), at most 512 bytes
+/// of ASCII letters, digits and `-._~:/%@+`, so no query, fragment,
+/// whitespace or quote. A trailing `/` is dropped.
+///
+/// Configuration form: a TOML string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct BaseUrl(String);
+
+impl BaseUrl {
+    /// The most bytes.
+    pub const MAX_BYTES: usize = 512;
+
+    /// Checks and copies a URL; the empty string is no URL.
+    pub fn new(url: &str) -> Result<Self, ValueError> {
+        if url.is_empty() {
+            return Ok(Self::default());
+        }
+        let rest = url
+            .strip_prefix("https://")
+            .filter(|r| !r.starts_with(['/', '.', '-', ':', '@']))
+            .or_else(|| url.strip_prefix("file:///"))
+            .ok_or(ValueError::InvalidUrl)?;
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/%@+".contains(&b);
+        if url.len() > Self::MAX_BYTES
+            || rest.is_empty()
+            || !rest.bytes().all(allowed)
+            || rest.split('/').any(|part| part == "..")
+        {
+            return Err(ValueError::InvalidUrl);
+        }
+        Ok(Self(url.trim_end_matches('/').to_owned()))
+    }
+
+    /// The URL without a trailing `/`; `None` when not set.
+    pub fn get(&self) -> Option<&str> {
+        (!self.0.is_empty()).then_some(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BaseUrl {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(CheckedStr {
+            expecting: "a URL",
+            check: Self::new,
+        })
+    }
+}
+
+/// The trusted minisign public keys: 0 to [`PUBLIC_KEYS_MAX`] (2, for a
+/// key rotation, ADR-0012) [`UpdateKey`]s. None: no release is accepted.
+///
+/// Configuration form: a TOML array of strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublicKeys(Vec<UpdateKey>);
+
+impl PublicKeys {
+    /// The keys.
+    pub fn keys(&self) -> &[UpdateKey] {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for PublicKeys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Key(UpdateKey);
+
+        impl<'de> Deserialize<'de> for Key {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                d.deserialize_str(CheckedStr {
+                    expecting: "a minisign public key",
+                    check: |s| {
+                        UpdateKey::new(s)
+                            .map(Key)
+                            .ok_or(ValueError::InvalidPublicKey)
+                    },
+                })
+            }
+        }
+
+        struct Keys;
+
+        impl<'de> Visitor<'de> for Keys {
+            type Value = PublicKeys;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a list of at most {PUBLIC_KEYS_MAX} minisign public keys"
+                )
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<PublicKeys, A::Error> {
+                let mut keys = Vec::new();
+                while let Some(Key(key)) = seq.next_element()? {
+                    if keys.len() == PUBLIC_KEYS_MAX {
+                        return Err(de::Error::custom(ValueError::TooMany {
+                            max: PUBLIC_KEYS_MAX,
+                        }));
+                    }
+                    keys.push(key);
+                }
+                Ok(PublicKeys(keys))
+            }
+        }
+
+        d.deserialize_seq(Keys)
+    }
+}
+
+/// `[updates]`: release checks and installs by `antimalware-ctl update`
+/// and its daily timer (docs/architecture/UPDATES.md). The agent never
+/// reads it: it makes no outbound connections.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// `enabled`: the timer (`update apply --auto`) checks for releases.
+    /// Default `false`. Manual `update check` and `update apply` work
+    /// without it.
+    pub enabled: bool,
+    /// `auto_apply`: with `enabled`, the timer also installs a verified
+    /// newer release. Default `false`.
+    pub auto_apply: bool,
+    /// `channel`: `stable` or `beta`. Default `stable`.
+    #[serde(deserialize_with = "channel")]
+    pub channel: Channel,
+    /// `repo`: the GitHub repository of the releases. Default
+    /// `tifuck/Syte`.
+    pub repo: RepoName,
+    /// `base_url`: [`BaseUrl`]. Default empty (GitHub).
+    pub base_url: BaseUrl,
+    /// `public_keys`: [`PublicKeys`]. Default empty: every release is
+    /// refused until a key is configured.
+    pub public_keys: PublicKeys,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_apply: false,
+            channel: Channel::Stable,
+            repo: RepoName(Cow::Borrowed("tifuck/Syte")),
+            base_url: BaseUrl::default(),
+            public_keys: PublicKeys::default(),
+        }
+    }
+}
+
 /// When a change of a key takes effect (P1.4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reload {
@@ -1104,7 +1331,39 @@ pub const RELOAD: &[KeyReload] = &[
         reload: Reload::Applied,
         reason: "the rule loader (P3.1.6) reads the rule directories again on reload",
     },
+    KeyReload {
+        key: "updates.enabled",
+        reload: Reload::Applied,
+        reason: UPDATES_REASON,
+    },
+    KeyReload {
+        key: "updates.auto_apply",
+        reload: Reload::Applied,
+        reason: UPDATES_REASON,
+    },
+    KeyReload {
+        key: "updates.channel",
+        reload: Reload::Applied,
+        reason: UPDATES_REASON,
+    },
+    KeyReload {
+        key: "updates.repo",
+        reload: Reload::Applied,
+        reason: UPDATES_REASON,
+    },
+    KeyReload {
+        key: "updates.base_url",
+        reload: Reload::Applied,
+        reason: UPDATES_REASON,
+    },
+    KeyReload {
+        key: "updates.public_keys",
+        reload: Reload::Applied,
+        reason: UPDATES_REASON,
+    },
 ];
+
+const UPDATES_REASON: &str = "read by antimalware-ctl update on every run, never by the agent";
 
 /// What [`Change`] shows instead of the value of a secret key.
 pub const SECRET_VALUE: &str = "(secret, not shown)";
@@ -1134,8 +1393,15 @@ impl Config {
     }
 
     /// Every key and its value as text, in file order.
-    fn values(&self) -> [(&'static str, String); 10] {
+    fn values(&self) -> [(&'static str, String); 16] {
         let (agent, pipeline, control) = (&self.agent, &self.pipeline, &self.control);
+        let updates = &self.updates;
+        let keys: Vec<&str> = updates
+            .public_keys
+            .keys()
+            .iter()
+            .map(UpdateKey::as_str)
+            .collect();
         [
             ("agent.state_dir", agent.state_dir.to_string()),
             ("agent.log_level", agent.log_level.to_string()),
@@ -1159,6 +1425,15 @@ impl Config {
             ("response.mode", self.response.mode.to_string()),
             ("rules.packaged_dir", self.rules.packaged_dir.to_string()),
             ("rules.local_dir", self.rules.local_dir.to_string()),
+            ("updates.enabled", updates.enabled.to_string()),
+            ("updates.auto_apply", updates.auto_apply.to_string()),
+            ("updates.channel", updates.channel.to_string()),
+            ("updates.repo", updates.repo.as_str().to_owned()),
+            (
+                "updates.base_url",
+                updates.base_url.get().unwrap_or_default().to_owned(),
+            ),
+            ("updates.public_keys", format!("[{}]", keys.join(", "))),
         ]
     }
 
@@ -1203,6 +1478,7 @@ impl Config {
         next.control.client_buffer_bytes = file.control.client_buffer_bytes;
         next.response.mode = file.response.mode;
         next.rules = file.rules.clone();
+        next.updates = file.updates.clone();
         if let Some((first, second)) = next.overlap() {
             let message = format!(
                 "{}; `{first}` keeps its running value until the agent restarts",
@@ -1282,6 +1558,7 @@ mod tests {
             ("control", fields::<ControlConfig>()),
             ("response", fields::<ResponseConfig>()),
             ("rules", fields::<RulesConfig>()),
+            ("updates", fields::<UpdatesConfig>()),
         ];
         let names: Vec<_> = sections.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, fields::<Config>(), "a section is missing here");
@@ -1331,6 +1608,14 @@ mode = "protect"
 [rules]
 packaged_dir = "/opt/am/rules"
 local_dir = "/etc/am/rules.d"
+
+[updates]
+enabled = true
+auto_apply = true
+channel = "beta"
+repo = "example/fork"
+base_url = "https://example.com/releases/"
+public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRURVNUT05MMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC"]
 "#;
 
     #[test]
@@ -1357,6 +1642,12 @@ local_dir = "/etc/am/rules.d"
         assert_eq!(config.response().mode, Mode::Protect);
         assert_eq!(config.rules().packaged_dir.as_str(), "/opt/am/rules");
         assert_eq!(config.rules().local_dir.as_str(), "/etc/am/rules.d");
+        let updates = config.updates();
+        assert!(updates.enabled && updates.auto_apply);
+        assert_eq!(updates.channel, Channel::Beta);
+        assert_eq!(updates.repo.as_str(), "example/fork");
+        assert_eq!(updates.base_url.get(), Some("https://example.com/releases"));
+        assert_eq!(updates.public_keys.keys().len(), 2);
 
         let lines: Vec<&str> = ALL_SET.lines().filter(|l| l.contains(" = ")).collect();
         let keys: usize = schema().iter().map(|(_, keys)| keys.len()).sum();
@@ -1503,6 +1794,43 @@ local_dir = "/etc/am/rules.d"
                 "[pipeline]\nqueue_capacity = 99999999999999999999",
                 "pipeline.queue_capacity",
                 "an integer",
+            ),
+            (
+                "[updates]\nenabled = \"yes\"",
+                "updates.enabled",
+                "a boolean",
+            ),
+            (
+                "[updates]\nchannel = \"nightly\"",
+                "updates.channel",
+                "expected one of `stable`, `beta`",
+            ),
+            ("[updates]\nrepo = \"x\"", "updates.repo", "owner/name"),
+            ("[updates]\nrepo = \"a/b/c\"", "updates.repo", "owner/name"),
+            (
+                "[updates]\nbase_url = \"http://example.com\"",
+                "updates.base_url",
+                "not a URL",
+            ),
+            (
+                "[updates]\nbase_url = \"https://example.com/a b\"",
+                "updates.base_url",
+                "not a URL",
+            ),
+            (
+                "[updates]\nbase_url = \"file://relative\"",
+                "updates.base_url",
+                "not a URL",
+            ),
+            (
+                "[updates]\npublic_keys = \"RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\"",
+                "updates.public_keys",
+                "minisign public keys",
+            ),
+            (
+                "[updates]\npublic_keys = [\"RWQ\"]",
+                "updates.public_keys[0]",
+                "not a minisign Ed25519 public key",
             ),
         ] {
             check_err(
@@ -1729,6 +2057,16 @@ local_dir = "/etc/am/rules.d"
         assert_eq!(rules.packaged_dir.as_str(), "/usr/share/antimalware/rules");
         assert_eq!(rules.local_dir.as_str(), "/etc/antimalware/rules.d");
         assert_eq!(CONFIG_PATH, "/etc/antimalware/agent.toml");
+        let updates = config.updates();
+        assert!(!updates.enabled && !updates.auto_apply);
+        assert_eq!(updates.channel, Channel::Stable);
+        assert_eq!(updates.repo.as_str(), "tifuck/Syte");
+        assert_eq!(updates.base_url.get(), None);
+        assert!(updates.public_keys.keys().is_empty());
+        assert_eq!(
+            RepoName::new(updates.repo.as_str()).as_ref(),
+            Ok(&updates.repo)
+        );
 
         for path in [
             &agent.state_dir,
@@ -2175,8 +2513,48 @@ local_dir = "/etc/am/rules.d"
                 "response.mode",
                 "rules.packaged_dir",
                 "rules.local_dir",
+                "updates.enabled",
+                "updates.auto_apply",
+                "updates.channel",
+                "updates.repo",
+                "updates.base_url",
+                "updates.public_keys",
             ]
         );
+    }
+
+    #[test]
+    fn update_keys_are_bounded() {
+        let key = "RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+        let three = format!("[updates]\npublic_keys = [\"{key}\", \"{key}\", \"{key}\"]\n");
+        check_err(&three, Some("updates.public_keys"), 2, "more than 2 items");
+        let none = parse_ok("[updates]\npublic_keys = []\n");
+        assert!(none.updates().public_keys.keys().is_empty());
+        for good in [
+            "https://example.com",
+            "https://mirror.example.com:8443/a/b-1.2/",
+            "file:///srv/mirror",
+        ] {
+            assert!(BaseUrl::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://",
+            "https:///x",
+            "file://host/x",
+            "file:///",
+            "https://example.com/?q=1",
+            "https://example.com/#x",
+            "https://example.com/../x",
+            "https://example.com/\"x",
+            "ftp://example.com",
+        ] {
+            assert_eq!(BaseUrl::new(bad), Err(ValueError::InvalidUrl), "{bad}");
+        }
+        assert!(BaseUrl::new(&format!("https://{}", "a".repeat(504))).is_ok());
+        assert!(BaseUrl::new(&format!("https://{}", "a".repeat(505))).is_err());
+        for bad in ["", "/", "a/", "/b", ".a/b", "a/.b", "a b/c", "a/b/c"] {
+            assert_eq!(RepoName::new(bad), Err(ValueError::InvalidRepo), "{bad}");
+        }
     }
 
     #[test]

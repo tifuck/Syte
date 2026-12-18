@@ -26,6 +26,9 @@ rustix = { workspace = true, features = ["std", "event"] }
 # links weak glibc 2.39 symbols the loader of Ubuntu 22.04 and CentOS
 # Stream 9 warns about. Already in Cargo.lock through the agent.
 libc = { version = "0.2.191", default-features = false }
+# `update`: the status file (serde) and the SHA-256 of downloaded bundles.
+serde.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

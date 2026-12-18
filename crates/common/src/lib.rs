@@ -158,6 +158,12 @@
 //! says which keys a reload applies and which need a restart. The
 //! module docs of `config.rs` give the conventions every key follows and
 //! what a reader of the file must check.
+//!
+//! # Updates
+//!
+//! [`update`] verifies minisign-signed release manifests and decides
+//! whether a release may replace the installed version; `antimalware-ctl
+//! update` fetches and installs (docs/architecture/UPDATES.md).
 #![warn(missing_docs)]
 
 mod bounded;
@@ -176,13 +182,15 @@ mod provenance;
 mod response;
 mod sensor;
 mod time;
+pub mod update;
 mod wire;
 
 pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText, Text, TitleText};
 pub use config::{
-    AbsPath, AgentConfig, CONFIG_PATH, Change, ClientBufferBytes, Config, ConfigError,
-    ControlConfig, GroupName, KeyReload, LogLevel, NAME, PipelineConfig, QueueBytes, QueueCapacity,
-    RELOAD, Reload, ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, ValueError,
+    AbsPath, AgentConfig, BaseUrl, CONFIG_PATH, Change, ClientBufferBytes, Config, ConfigError,
+    ControlConfig, GroupName, KeyReload, LogLevel, NAME, PipelineConfig, PublicKeys, QueueBytes,
+    QueueCapacity, RELOAD, Reload, RepoName, ResponseConfig, RulesConfig, SECRET_VALUE,
+    SOCKET_PATH, SocketPath, UpdatesConfig, ValueError,
 };
 pub use control::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AckCondition, Acknowledged, ActionAllowlist, ActionRow,
