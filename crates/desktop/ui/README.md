@@ -90,7 +90,7 @@ usable. No background polling, command execution or mutations in screens.
   than eligible, unread offered keys and either gap group mean partial
   coverage, never an empty result. A missing method means unavailable.
 - `await Desktop.updateStatus()` returns the recorded result of the last
-  `antimalware-ctl update check` (seven fields; `checked_at` null when never
+  `syte-ctl update check` (seven fields; `checked_at` null when never
   checked). Not an agent read: a failure does not mark the view. Settings
   shows it with the root commands that check and install; the page never
   checks for or installs a release.

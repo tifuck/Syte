@@ -15,8 +15,7 @@ Reference: [mockup](mockups/desktop-app.html) and screenshots
 
 ## Identity
 
-- Use `antimalware` and `antimalware-desktop` pending Q18. The name in
-  ADR-0015 and the mockup is a design reference, not a release name.
+- Name: Syte (ADR-0015); binary `syte-desktop` (ADR-0023).
 - Logo: Watcher. Six outer dots (the sensors) on a hexagon around an open
   eye (the core): a ring with a pupil. 48 unit grid: outer dots r 4 at
   distance 14 from the center; eye ring r 6.6, stroke 2.4; pupil r 2.6. Files

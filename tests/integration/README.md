@@ -119,7 +119,7 @@ plus `--pin`.
   22.04 with its GA kernel is supported.
 
 Every runner summary reported teardown; no run directory or QEMU process
-remained. In separate guests, the desktop bundle's `antimalware-session`
+remained. In separate guests, the desktop bundle's `syte-session`
 (weak `GLIBC_2.39` references) made the loader print
 ``weak version `GLIBC_2.39' not found`` in `ldd` and at every start on
 Ubuntu 22.04 (glibc 2.35) and CentOS Stream 9 (glibc 2.34).
@@ -187,7 +187,7 @@ trap 'rm -rf "$art"' EXIT
 rustc --edition=2024 --crate-name live_alert_json -O -D warnings \
     "$@" --extern "serde_json=$serde_json" \
     tests/integration/live-alert-json.rs -o "$art/live-alert-json"
-cp "$B/antimalware-agent" "$B/antimalware-ctl" \
+cp "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/live-alert.sh tests/integration/exec-sensor-lib.sh \
     tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest \
     rules/behavior/execution/LNX-EXEC-0004.yaml \
@@ -253,8 +253,8 @@ test hooks) and harness `f67d1da`. The embedded object matched the
 verified sensor byte for byte. Both guests checked `live.sha256` and
 all ten staged files. SHA-256 values for this run:
 
-- `antimalware-agent`: `cd692fd7dc5ca50b95f4575b88f06804dc01fbfb9c6ff15049fc30057484a070`
-- `antimalware-ctl`: `efb4fe847906a9ad171ebf3dff60bb588558a912c6e1b828106ce373e515a93d`
+- `syte-agent`: `cd692fd7dc5ca50b95f4575b88f06804dc01fbfb9c6ff15049fc30057484a070`
+- `syte-ctl`: `efb4fe847906a9ad171ebf3dff60bb588558a912c6e1b828106ce373e515a93d`
 - `exec-sensor`: `c5a94fde1e8314da5cc2f5988d0f3af5b8ffb31f464c017bd7f3b534f090a23b`
 - `pack.manifest`: `c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647`
 - `live-alert-json`: `2ae45244558bf0d22555797f36b46e8cd5ef32c6aaaeda999e49f2ccabeb1ff1`
@@ -303,7 +303,7 @@ desktop deployment or enforcement. A match is not a malware verdict.
 
 ## systemd-unit.sh
 
-Installs the release `antimalware-agent` and `antimalware-ctl`, the unit
+Installs the release `syte-agent` and `syte-ctl`, the unit
 and the default `agent.toml` by hand (no package yet), then checks as
 root:
 
@@ -312,7 +312,7 @@ root:
 - (b) the ready line is in the journal at priority info;
 - (c) state directory, host id, runtime directory and control socket
   with their owners and modes;
-- (d) `antimalware-ctl status` as root prints the host id;
+- (d) `syte-ctl status` as root prints the host id;
 - (e) memory, tasks, watchdog, restart, descriptor and OOM settings are
   applied;
 - (r) `systemctl reload` (P1.4.6): with a valid file it applies the new
@@ -345,10 +345,10 @@ logged in is P5.3.6's acceptance.
 From the repository root, after a release build:
 
 ```sh
-cargo build --release --locked -p antimalware-agent -p antimalware-ctl
+cargo build --release --locked -p syte-agent -p syte-ctl
 B="${CARGO_TARGET_DIR:-target}/release"
-sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
-    packaging/antimalware-agent.service packaging/agent.toml \
+sh scripts/vm-test.sh rocky9 "$B/syte-agent" "$B/syte-ctl" \
+    packaging/syte-agent.service packaging/agent.toml \
     tests/integration/systemd-unit.sh -- sh systemd-unit.sh
 ```
 
@@ -381,7 +381,7 @@ repository root:
 ```sh
 EBPF_DIR=<CARGO_TARGET_DIR used by scripts/ebpf-build.sh>
 HOST_DIR="${CARGO_TARGET_DIR:?see AGENTS.md section 10}"
-cargo build --release --locked -p antimalware-sensor-linux --features exec-spike --example exec_spike
+cargo build --release --locked -p syte-sensor-linux --features exec-spike --example exec_spike
 OBJ="$EBPF_DIR/bpfel-unknown-none/release/exec-spike"
 SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
 sh scripts/vm-test.sh rocky9 "$OBJ" "$HOST_DIR/release/examples/exec_spike" \
@@ -430,7 +430,7 @@ and kernel BTF. Runs the release agent (built with the
 on a private configuration in a temp directory (state directory, control
 socket, empty rule directories), checks that its startup line names the
 expected object digest and that `sensor.process.attached` becomes 1,
-starts `antimalware-ctl events tail --kind process.exec --json` and
+starts `syte-ctl events tail --kind process.exec --json` and
 proves the stream live before measuring: `control.subscribers` reaches
 1 and a canary exec with a per-run marker shows up (both bounded). Then
 it starts benign commands; every event is matched by its subject's
@@ -482,12 +482,12 @@ fails for any other reason is a FAIL. The agent is a test-only build,
 never shipped, in its own target directory:
 
 ```sh
-ANTIMALWARE_EXEC_SENSOR_OBJECT=<version-1 object> \
-ANTIMALWARE_EXEC_SENSOR_SHA256=<its SHA-256> \
+SYTE_EXEC_SENSOR_OBJECT=<version-1 object> \
+SYTE_EXEC_SENSOR_SHA256=<its SHA-256> \
 CARGO_TARGET_DIR=<separate target> \
-    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
-cp <separate target>/release/antimalware-agent <dir>/antimalware-agent-mismatch
-sh scripts/vm-test.sh rocky9 <dir>/antimalware-agent-mismatch "$B/antimalware-ctl" \
+    cargo build --release --locked -p syte-agent --features require-exec-sensor
+cp <separate target>/release/syte-agent <dir>/syte-agent-mismatch
+sh scripts/vm-test.sh rocky9 <dir>/syte-agent-mismatch "$B/syte-ctl" \
     tests/integration/exec-sensor-mismatch.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-mismatch.sh --in-disposable-vm <version-1 object SHA-256>
 ```
@@ -503,11 +503,11 @@ From the repository root, with the object built and its SHA-256 recorded
 ```sh
 OBJ=<exec-sensor object from scripts/ebpf-build.sh exec-sensor>
 SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
-ANTIMALWARE_EXEC_SENSOR_OBJECT="$OBJ" ANTIMALWARE_EXEC_SENSOR_SHA256="$SHA" \
-    cargo build --release --locked -p antimalware-agent --features require-exec-sensor
-cargo build --release --locked -p antimalware-ctl
+SYTE_EXEC_SENSOR_OBJECT="$OBJ" SYTE_EXEC_SENSOR_SHA256="$SHA" \
+    cargo build --release --locked -p syte-agent --features require-exec-sensor
+cargo build --release --locked -p syte-ctl
 B="${CARGO_TARGET_DIR:?see AGENTS.md section 10}/release"
-sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+sh scripts/vm-test.sh rocky9 "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/exec-sensor.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor.sh --in-disposable-vm "$SHA"
 ```
@@ -585,7 +585,7 @@ BTF and permission to attach the sensor, GNU `timeout`, and kernel and
 and `--mount-proc`. Missing support fails the run; no case is skipped.
 
 ```sh
-sh scripts/vm-test.sh --check --timeout 120 fedora "$B/antimalware-agent" "$B/antimalware-ctl" \
+sh scripts/vm-test.sh --check --timeout 120 fedora "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/namespace-readiness.sh tests/integration/exec-sensor-lib.sh \
     -- sh namespace-readiness.sh --in-disposable-vm "$SHA"
 ```
@@ -661,7 +661,7 @@ The agent is stopped and reaped and the temp directory removed on every
 path.
 
 ```sh
-sh scripts/vm-test.sh --timeout 150 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+sh scripts/vm-test.sh --timeout 150 rocky9 "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/exec-sensor-idle.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-idle.sh --in-disposable-vm "$SHA"
 ```
@@ -679,8 +679,8 @@ and `fedora` with the same binaries. Both the lifecycle and idle scripts
 require `--in-disposable-vm` and `systemd-detect-virt --vm`.
 
 ```sh
-cargo build --release --locked -p antimalware-sensor-linux --example exec_lifecycle &&
-sh scripts/vm-test.sh --check --timeout 120 rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+cargo build --release --locked -p syte-sensor-linux --example exec_lifecycle &&
+sh scripts/vm-test.sh --check --timeout 120 rocky9 "$B/syte-agent" "$B/syte-ctl" \
     "$B/examples/exec_lifecycle" \
     tests/integration/exec-sensor-lifecycle.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-lifecycle.sh --in-disposable-vm "$SHA"
@@ -723,13 +723,13 @@ separate target directory and the pinned object digest:
 
 ```sh
 PARTIAL_SHA=d1ab906d6cf7c0f247461dda5080ab30f998bc510c9dfad9080549d107766540
-ANTIMALWARE_EXEC_SENSOR_OBJECT="${V2_OBJ:?path to archived exec-only object}" \
-ANTIMALWARE_EXEC_SENSOR_SHA256="$PARTIAL_SHA" \
+SYTE_EXEC_SENSOR_OBJECT="${V2_OBJ:?path to archived exec-only object}" \
+SYTE_EXEC_SENSOR_SHA256="$PARTIAL_SHA" \
 CARGO_TARGET_DIR="${PARTIAL_DIR:?separate target directory}" \
-    cargo build --release --locked -p antimalware-agent --features require-exec-sensor &&
-cp "$PARTIAL_DIR/release/antimalware-agent" "$PARTIAL_DIR/antimalware-agent-partial" &&
-sh scripts/vm-test.sh --check --timeout 120 rocky9 "$PARTIAL_DIR/antimalware-agent-partial" \
-    "$B/antimalware-ctl" tests/integration/exec-sensor-partial.sh tests/integration/exec-sensor-lib.sh \
+    cargo build --release --locked -p syte-agent --features require-exec-sensor &&
+cp "$PARTIAL_DIR/release/syte-agent" "$PARTIAL_DIR/syte-agent-partial" &&
+sh scripts/vm-test.sh --check --timeout 120 rocky9 "$PARTIAL_DIR/syte-agent-partial" \
+    "$B/syte-ctl" tests/integration/exec-sensor-partial.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-partial.sh --in-disposable-vm "$PARTIAL_SHA"
 ```
 
@@ -841,8 +841,8 @@ capabilities, user namespaces, `execveat(AT_EMPTY_PATH)` and fileless
 (`ctl` has no view of the startup snapshot).
 
 ```sh
-cargo build --release --locked -p antimalware-sensor-linux --example exec_context
-sh scripts/vm-test.sh rocky9 "$B/antimalware-agent" "$B/antimalware-ctl" \
+cargo build --release --locked -p syte-sensor-linux --example exec_context
+sh scripts/vm-test.sh rocky9 "$B/syte-agent" "$B/syte-ctl" \
     "$B/examples/exec_context" \
     tests/integration/exec-sensor-context.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor-context.sh --in-disposable-vm "$SHA"
@@ -909,7 +909,7 @@ desktop guest, no systemd cgroup accounting (P1.5.1 and later). At
 utime+stime figure is at its resolution limit; schedstat covers live
 threads only (the thread set did not change). `VmRSS` is read once,
 after the window. The non-root case is the exec'd subject; `ctl` ran as
-root (control socket 0600 without the `antimalware` group). The unix
+root (control socket 0600 without the `syte` group). The unix
 socket is one end of a local socketpair; a TCP socket on stdio, set-uid
 files, capabilities and user namespaces were not covered. On rocky9 the
 idle run's stderr had one `grep: …/agent.log: No such file or

@@ -3,13 +3,13 @@
 How a portable installation learns about, verifies and installs a newer
 release (ADR-0012 applied to the program bundles). Code:
 `crates/common/src/update.rs` (verification), `crates/ctl/src/update.rs`
-(`antimalware-ctl update`), `packaging/install.sh` (transaction),
-`packaging/antimalware-update.{service,timer}`.
+(`syte-ctl update`), `packaging/install.sh` (transaction),
+`packaging/syte-update.{service,timer}`.
 
 ## Principles
 
 - **The agent stays offline.** It makes no outbound connection and never
-  reads `[updates]`. Fetching and installing is `antimalware-ctl update`,
+  reads `[updates]`. Fetching and installing is `syte-ctl update`,
   a short-lived root process started by an administrator or the daily
   timer.
 - **Fail closed.** No configured key, a bad signature, an unknown format,
@@ -53,7 +53,7 @@ Every release carries, next to the two bundle archives:
   the version. Archive names are 1 to 128 bytes of `[A-Za-z0-9._+-]`,
   start with a letter or digit, never contain `..` and end in
   `-linux-<arch>-cli.tar.gz` or `-linux-<arch>-desktop.tar.gz` (as
-  `bundle.sh` names them: `antimalware-<version>-linux-<arch>-<mode>`), so
+  `bundle.sh` names them: `syte-<version>-linux-<arch>-<mode>`), so
   they are plain file names and URL segments. Sizes are 1 byte to 1 GiB,
   as in `get-syte.sh`; the download is bounded by the signed size.
 - `release-manifest.txt.minisig`: a detached minisign signature (at most
@@ -73,7 +73,7 @@ offline hosts and tests).
 
 ## Configuration
 
-`[updates]` in `/etc/antimalware/agent.toml` (root-only, `0600`);
+`[updates]` in `/etc/syte/agent.toml` (root-only, `0600`);
 OVERVIEW.md lists the keys. Defaults: disabled, no automatic install,
 channel `stable`, repository `tifuck/Syte`, GitHub, and no key, which
 refuses every release. A malformed key (not a 56-character `RW...` line)
@@ -90,20 +90,20 @@ or more than two keys refuse the file, as for every other key.
    curl when the file grows past the bound.
 3. Verify the signature with each configured key (at most two).
 4. Parse the manifest; compare with the installed version (the first
-   field of `/usr/lib/antimalware/portable.sha256`):
+   field of `/usr/lib/syte/portable.sha256`):
    - other `arch` or `channel`: refused;
    - `version` equal: up to date;
    - `version` older: downgrade refused;
    - installed older than `min_agent`: refused (upgrade by hand);
    - otherwise: update available.
-5. Record `/var/lib/antimalware-update/status.json` (`0644`, written to a
+5. Record `/var/lib/syte-update/status.json` (`0644`, written to a
    temporary file and renamed; the directory must be root's and closed to
    other writers) and print it.
 
 `update apply` (root) runs the check, then:
 
 1. Pick the bundle of the installed mode (receipt: `cli`, or `desktop`
-   with the user from `/usr/lib/antimalware/desktop-user`).
+   with the user from `/usr/lib/syte/desktop-user`).
 2. Download it; refuse it unless size and SHA-256 equal the signed values.
 3. Unpack with `/usr/bin/tar` into the private directory; require exactly
    the bundle's directory, then require its `release.manifest` to name the
@@ -125,7 +125,7 @@ store:
 
 1. Stop the agent (the timer stops with it).
 2. Hard-link every existing store file (`store.db`, `-wal`, `-shm`,
-   `-journal`) into `/var/lib/antimalware.portable-old/` (`0700`), then put
+   `-journal`) into `/var/lib/syte.portable-old/` (`0700`), then put
    a verified copy (`cp -p`, compared with `cmp`) in its place. The
    originals keep their inodes and are never opened by the new agent.
 3. Replace the files, start the new agent and require the health gate:
@@ -150,10 +150,10 @@ must not guess `agent.state_dir` or `control.socket_path`.
 
 ## Timer
 
-`antimalware-update.timer` (`OnCalendar=daily`, `RandomizedDelaySec=1h`,
-`Persistent=true`) starts `antimalware-update.service` (oneshot,
-`antimalware-ctl update apply --auto`, `PrivateTmp=yes`, 30 min start
-timeout). It has no enablement link: `antimalware-agent.service` wants it
+`syte-update.timer` (`OnCalendar=daily`, `RandomizedDelaySec=1h`,
+`Persistent=true`) starts `syte-update.service` (oneshot,
+`syte-ctl update apply --auto`, `PrivateTmp=yes`, 30 min start
+timeout). It has no enablement link: `syte-agent.service` wants it
 and it is `PartOf=` the agent unit, so it runs while the agent runs and
 stops with it, also on `remove.sh --all`, which also removes both units.
 `--auto` does nothing unless `updates.enabled`, only records a check

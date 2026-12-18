@@ -18,8 +18,7 @@ and stops it when it is sure. It runs on desktops and headless servers with a
 full CLI, keeps all data on the host, and stays light enough to run
 continuously without hammering CPU or disk.
 
-Name: Syte (ADR-0015). The working name `antimalware` stays in paths and files
-until P0.1.3 renames them.
+Name: Syte (ADR-0015). Binaries, packages and paths use `syte` (ADR-0023).
 
 ## 2. Principles
 

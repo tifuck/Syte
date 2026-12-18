@@ -68,7 +68,7 @@ What exists (P1.2.1 to P1.2.4):
   `LogLevel`, and for `[updates]` `RepoName`, `BaseUrl`, `PublicKeys`. `RELOAD` says per key whether a change applies on reload
   or needs a restart; `Config::reloaded` and `Config::changes` compute a
   reload's result and its differences (secret values hidden). `NAME`
-  is the working name in one place; `CONFIG_PATH` the file and
+  is the product name in one place; `CONFIG_PATH` the file and
   `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file
   must check.
@@ -106,7 +106,7 @@ What exists (P1.2.1 to P1.2.4):
   `u64` counts are decimal strings. Older readers ignore it; a missing
   object means the agent does not report these counts, not four zeros.
 
-The crate docs (`cargo doc -p antimalware-common --no-deps`) give the exact
+The crate docs (`cargo doc -p syte-common --no-deps`) give the exact
 wire form of each type.
 
 Dependencies: `serde` (derive), `serde_json` (line encoding and

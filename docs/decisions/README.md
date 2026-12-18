@@ -29,6 +29,7 @@ pointers may be added under a dated `Notes` heading.
 - [0020](0020-agent-io-model-poll-reactor.md) Agent I/O model: one poll-based thread for the control socket, no async runtime. Accepted.
 - [0021](0021-linux-desktop-runtime.md) Linux GUI before v1: GTK 3, WebKitGTK 4.1 and the unprivileged local CLI bridge. Accepted.
 - [0022](0022-desktop-ack-helper.md) Separately supervised desktop-only helper for one authorized alert acknowledgement. Proposed.
+- [0023](0023-rename-to-syte.md) Rename from the working name `antimalware` to Syte: crates, binaries, paths, units, bus names. Accepted.
 
 ## Template
 
