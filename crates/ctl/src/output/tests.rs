@@ -6,8 +6,8 @@ use syte_common::{
     Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AuditAction, AuthEvent, AuthService,
     BootId, Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId,
     Evidence, Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule,
-    List, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef, ProcessSnapshot, Protocol,
-    RuleHealth, SensorStatus, Severity, TitleText, User,
+    List, MessageText, MonoTime, NameText, Outcome, PathText, ProcessKey, ProcessRef,
+    ProcessSnapshot, Protocol, RuleHealth, SensorStatus, Severity, TitleText, User,
 };
 
 use super::*;
@@ -128,6 +128,8 @@ fn status_is_aligned_and_escaped() {
         capabilities: List::from_items([Capability {
             name: ident("btf"),
             available: true,
+            required: false,
+            detail: None,
         }]),
         rule_health: None,
     };
@@ -137,6 +139,9 @@ schema version  1
 host id         01234567-89ab-cdef-0123-456789abcdef
 boot id         0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0
 uptime          01:02:03
+health          degraded
+  alert store unavailable (alerts.store_available not reported)
+  process.exec not covered (sensor.process.attached not reported)
 
 sensors
   name             seen      filtered          sent       dropped
@@ -183,6 +188,148 @@ rule health
 
 fn output_status(status: &Status) -> String {
     super::status(status)
+}
+
+#[test]
+fn health_is_ok_only_with_full_coverage_and_every_requirement() {
+    let counter = |name: &str, value| Counter {
+        name: ident(name),
+        value,
+    };
+    let capability = |name: &str, available, required, detail: Option<&str>| Capability {
+        name: ident(name),
+        available,
+        required,
+        detail: detail.map(MessageText::from),
+    };
+    let healthy = [
+        ("alerts.store_available", 1),
+        ("alerts.failed", 0),
+        ("consumer.failed", 0),
+        ("sensor.process.built_in", 1),
+        ("sensor.process.attached", 1),
+        ("sensor.process.fork.attached", 1),
+        ("sensor.process.exit.attached", 1),
+    ];
+    let with = |changes: &[(&str, u64)], capabilities: Vec<Capability>| {
+        let pipeline = healthy.iter().filter_map(|&(name, value)| {
+            match changes.iter().find(|(n, _)| *n == name) {
+                Some((_, u64::MAX)) => None,
+                Some(&(_, v)) => Some(counter(name, v)),
+                None => Some(counter(name, value)),
+            }
+        });
+        Status {
+            agent_version: NameText::from("0.1.0"),
+            schema_version: 1,
+            host_id: HOST.parse().unwrap(),
+            boot_id: BOOT.parse().unwrap(),
+            uptime_ns: 0,
+            sensors: List::new(),
+            pipeline: List::from_items(pipeline),
+            capabilities: List::from_items(capabilities),
+            rule_health: None,
+        }
+    };
+    let optional = || {
+        vec![
+            capability("kernel.btf", true, true, None),
+            capability("bpf.lsm", false, false, Some("bpf is not in the list")),
+        ]
+    };
+    let ok = with(&[], optional());
+    assert!(problems(&ok).is_empty());
+    let text = output_status(&ok);
+    assert!(
+        text.contains("uptime          00:00:00\nhealth          ok\n\nsensors\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  kernel.btf  available    required\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  bpf.lsm     unavailable            bpf is not in the list\n"),
+        "{text}"
+    );
+
+    let cases: [(&[(&str, u64)], &str); 8] = [
+        (
+            &[("sensor.process.attached", 0)],
+            "process.exec not covered (sensor.process.attached 0)",
+        ),
+        (
+            &[("sensor.process.attached", u64::MAX)],
+            "process.exec not covered (sensor.process.attached not reported)",
+        ),
+        (
+            &[("sensor.process.built_in", 0)],
+            "no process sensor in this build: process events are not covered",
+        ),
+        (
+            &[("sensor.process.fork.attached", 0)],
+            "process.fork not covered (sensor.process.fork.attached 0)",
+        ),
+        (
+            &[("sensor.process.exit.attached", u64::MAX)],
+            "process.exit not covered (sensor.process.exit.attached not reported)",
+        ),
+        (
+            &[("alerts.store_available", 0)],
+            "alert store unavailable (alerts.store_available 0)",
+        ),
+        (
+            &[("alerts.failed", 1)],
+            "the alert service failed (alerts.failed 1)",
+        ),
+        (
+            &[("consumer.failed", 1)],
+            "the event consumer failed (consumer.failed 1)",
+        ),
+    ];
+    for (changes, problem) in cases {
+        let status = with(changes, optional());
+        assert_eq!(problems(&status), [problem], "{changes:?}");
+        let text = output_status(&status);
+        assert!(
+            text.contains(&format!("health          degraded\n  {problem}\n")),
+            "{text}"
+        );
+    }
+
+    let missing = with(
+        &[],
+        vec![
+            capability(
+                "kernel.btf",
+                false,
+                true,
+                Some("no /sys/kernel/btf/vmlinux\u{1b}"),
+            ),
+            capability(
+                "bpf.ring_buffer",
+                false,
+                true,
+                Some("not determined: needs root"),
+            ),
+            capability("fanotify", false, false, None),
+        ],
+    );
+    assert_eq!(
+        problems(&missing),
+        [
+            "required capability kernel.btf unavailable",
+            "required capability bpf.ring_buffer unavailable",
+        ]
+    );
+    let text = output_status(&missing);
+    assert!(
+        text.contains(
+            "  kernel.btf       unavailable  required  no /sys/kernel/btf/vmlinux\\x1b\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("  fanotify         unavailable\n"), "{text}");
 }
 
 #[test]

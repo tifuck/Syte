@@ -301,8 +301,28 @@ fn status_shows_identity_and_counters() {
         "control.requests.served",
         "namespace.pid.initial",
         "namespace.time.initial",
+        "\n  kernel.btf ",
+        "\n  bpf.lsm ",
+        "\n  cgroup.v2 ",
+        "\n  systemd ",
+        // The mock sensor is not the process sensor; nothing is required.
+        "\nhealth          degraded\n",
+        "\n  process.exec not covered (sensor.process.attached not reported)\n",
     ] {
         assert!(stdout.contains(needle), "{needle}: {stdout}");
+    }
+    assert!(!stdout.contains("required"), "{stdout}");
+    // The system call probes never run unprivileged.
+    for name in ["bpf.ring_buffer", "fanotify"] {
+        let line = stdout
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("{name}: {stdout}"));
+        assert_eq!(
+            line.split_whitespace().collect::<Vec<_>>(),
+            [name, "unavailable", "not", "determined:", "needs", "root"],
+            "{stdout}"
+        );
     }
 
     let out = ctl(&tmp.socket(), &["status", "--json"]);
@@ -2492,7 +2512,12 @@ fn observations_against_the_real_agent() {
     let tmp = TempDir::new("observations-real");
     let agent = Agent::start(&tmp, Some("tick"));
     let status = status_of(&tmp.socket());
-    let initial = status.capabilities.items().iter().all(|c| c.available);
+    let initial = status
+        .capabilities
+        .items()
+        .iter()
+        .filter(|c| c.name.as_str().starts_with("namespace."))
+        .all(|c| c.available);
     let out = ctl(&tmp.socket(), &["observations", "--json"]);
     if !initial {
         assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));

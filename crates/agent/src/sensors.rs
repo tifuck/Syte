@@ -28,10 +28,9 @@
 //!
 //! Packaging builds use the `require-exec-sensor` feature: without a
 //! verified object, or together with `test-hooks`, the build fails
-//! (`build.rs`), so a package cannot ship without the process sensor. The
-//! namespace gate below (P1.4.10) is the only startup check today; the
-//! capability probe (P1.4.3, not built yet) will choose backends and
-//! leave out sensors the host cannot run.
+//! (`build.rs`), so a package cannot ship without the process sensor.
+//! The namespace gate and the capability gate below decide whether it is
+//! attempted.
 //!
 //! # Namespaces (P1.4.10)
 //!
@@ -47,6 +46,18 @@
 //! `agent:sensor-failed` is raised. Builds without the object and the
 //! test hooks' mock sensors do not depend on the namespaces and start as
 //! before.
+//!
+//! # Capabilities (P1.4.3)
+//!
+//! The eBPF process sensor is the only backend for process events: it
+//! needs the kernel's BTF and BPF ring buffers (`probe::features`). When
+//! the startup probe knows either is missing, the sensor is left out as
+//! for the namespaces: an error log, `attached` 0 and
+//! `agent:sensor-failed`. When the probe could not tell (unprivileged,
+//! an unexpected error), the sensor is attempted and its start decides.
+//! [`Registered::requires`] names what the registered sensors need, which
+//! `status` marks as required. Builds without the object and mock
+//! sensors require nothing.
 
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
@@ -58,7 +69,8 @@ use syte_engine::alert::AgentAlert;
 use syte_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor, ProcessAttachment};
 
 use crate::pipeline::{CounterSource, PipelineStats};
-use crate::probe::Namespaces;
+use crate::probe::features::{BTF_CAPABILITY, RING_BUFFER_CAPABILITY};
+use crate::probe::{Host, PID_NS_CAPABILITY, TIME_NS_CAPABILITY};
 use crate::stage::lineage::startup::Startup;
 use crate::test_hooks;
 
@@ -76,6 +88,14 @@ const EXEC_OBJECT: Option<(&[u8], &str)> = Some((
 #[cfg(not(exec_sensor_object))]
 const EXEC_OBJECT: Option<(&[u8], &str)> = None;
 
+/// What the process sensor needs (module docs).
+pub const PROCESS_REQUIRES: [&str; 4] = [
+    PID_NS_CAPABILITY,
+    TIME_NS_CAPABILITY,
+    BTF_CAPABILITY,
+    RING_BUFFER_CAPABILITY,
+];
+
 /// The sensors to start, in start order, and their extra counters.
 pub struct Registered {
     /// Handed to the pipeline.
@@ -85,6 +105,9 @@ pub struct Registered {
     /// Carries promised sensors' failures to the health flags; connect it
     /// once the pipeline runs ([`HealthRelay::connect`]).
     pub health: Arc<HealthRelay>,
+    /// The capabilities the sensors this build promises need, also when
+    /// one was left out for lack of them.
+    pub requires: &'static [&'static str],
 }
 
 /// Raises `agent:sensor-failed` when a promised sensor fails. A failure
@@ -192,22 +215,23 @@ impl Sensor for Promised {
 }
 
 /// The sensors of this build: the test hooks' in test-hook builds, else
-/// the process sensor when its program is embedded and `namespaces`
-/// allows it (module docs).
-pub fn registered(namespaces: &Namespaces) -> Registered {
+/// the process sensor when its program is embedded and `host` allows it
+/// (module docs).
+pub fn registered(host: &Host) -> Registered {
     let mock = test_hooks::sensors();
     if !mock.is_empty() {
         return Registered {
             sensors: mock,
             counters: Vec::new(),
             health: Arc::default(),
+            requires: &[],
         };
     }
-    register(EXEC_OBJECT, namespaces)
+    register(EXEC_OBJECT, host)
 }
 
 /// The process sensor for `object` (bytes and digest), or none.
-fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registered {
+fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
     let Some((bytes, digest)) = object else {
         log::warn!(
             "process sensor not built in (no exec-sensor object embedded at build time): \
@@ -217,22 +241,36 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
             sensors: Vec::new(),
             counters: vec![Arc::new(ProcessCounters(None))],
             health: Arc::default(),
+            requires: &[],
         };
     };
-    if !namespaces.is_initial() {
+    let namespaces = &host.namespaces;
+    let missing = host
+        .features
+        .missing(&[BTF_CAPABILITY, RING_BUFFER_CAPABILITY]);
+    if !namespaces.is_initial() || !missing.is_empty() {
         let health = Arc::<HealthRelay>::default();
         // The build promised the sensor: its absence is a failure.
-        log::error!(
-            "process sensor not started: pid namespace {}, time namespace {}; process keys \
-             from /proc would not match the kernel's, so process.exec is not covered",
-            namespaces.pid,
-            namespaces.time
-        );
+        if !namespaces.is_initial() {
+            log::error!(
+                "process sensor not started: pid namespace {}, time namespace {}; process \
+                 keys from /proc would not match the kernel's, so process.exec is not covered",
+                namespaces.pid,
+                namespaces.time
+            );
+        } else {
+            log::error!(
+                "process sensor not started: the kernel lacks what it needs ({}), so \
+                 process.exec is not covered",
+                missing.join("; ")
+            );
+        }
         health.sensor_failed();
         return Registered {
             sensors: Vec::new(),
             counters: vec![Arc::new(ProcessCounters(Some(Arc::default())))],
             health,
+            requires: &PROCESS_REQUIRES,
         };
     }
     match ExecSensor::new(bytes.to_vec()) {
@@ -252,6 +290,7 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
                 })],
                 counters: vec![Arc::new(ProcessCounters(Some(counters)))],
                 health,
+                requires: &PROCESS_REQUIRES,
             }
         }
         Err(e) => {
@@ -263,6 +302,7 @@ fn register(object: Option<(&[u8], &str)>, namespaces: &Namespaces) -> Registere
                 sensors: Vec::new(),
                 counters: vec![Arc::new(ProcessCounters(Some(Arc::default())))],
                 health,
+                requires: &PROCESS_REQUIRES,
             }
         }
     }
@@ -363,19 +403,23 @@ fn push(out: &mut Vec<Counter>, name: &str, value: u64) {
 
 /// Register only; the placeholder object must never be loaded.
 #[cfg(test)]
-pub(crate) fn with_embedded_object(namespaces: &Namespaces) -> Registered {
-    register(Some((b"\x7fELF", "00")), namespaces)
+pub(crate) fn with_embedded_object(host: &Host) -> Registered {
+    register(Some((b"\x7fELF", "00")), host)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::NsState;
+    use crate::probe::features::{Features, Probed};
+    use crate::probe::{Namespaces, NsState};
 
-    fn initial() -> Namespaces {
-        Namespaces {
-            pid: NsState::Initial,
-            time: NsState::NotBuilt,
+    fn initial() -> Host {
+        Host {
+            namespaces: Namespaces {
+                pid: NsState::Initial,
+                time: NsState::NotBuilt,
+            },
+            features: Features::all_available(),
         }
     }
 
@@ -597,7 +641,11 @@ mod tests {
             (NsState::Initial, unknown()),
         ] {
             let namespaces = Namespaces { pid, time };
-            let registered = with_embedded_object(&namespaces);
+            let host = Host {
+                namespaces: namespaces.clone(),
+                features: Features::all_available(),
+            };
+            let registered = with_embedded_object(&host);
             assert!(registered.sensors.is_empty(), "{namespaces:?}");
             assert!(registered.health.seed.is_none());
             assert!(registered.health.process_startup().is_none());
@@ -612,12 +660,54 @@ mod tests {
                 "{namespaces:?}"
             );
             // Nothing was promised without the object: no health signal.
-            let without = register(None, &namespaces);
+            let without = register(None, &host);
             assert!(without.sensors.is_empty());
             assert_eq!(
                 names(without.counters[0].as_ref()),
                 [("sensor.process.built_in".to_owned(), 0)]
             );
+            assert!(!without.health.pending.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn a_known_missing_requirement_keeps_the_promised_sensor_out() {
+        let missing = || Probed::Missing("absent".to_owned());
+        let unknown = || Probed::Unknown("needs root".to_owned());
+        let with = |btf, ring_buffer, bpf_lsm| {
+            let mut host = initial();
+            host.features = Features {
+                btf,
+                ring_buffer,
+                bpf_lsm,
+                ..Features::all_available()
+            };
+            host
+        };
+        // (host, whether the sensor is attempted)
+        for (host, attempted) in [
+            (with(missing(), Probed::Available, Probed::Available), false),
+            (with(Probed::Available, missing(), Probed::Available), false),
+            (with(missing(), missing(), Probed::Available), false),
+            // Unknown requirements: the sensor's own start decides.
+            (with(unknown(), unknown(), Probed::Available), true),
+            // Not a requirement of the process sensor.
+            (with(Probed::Available, Probed::Available, missing()), true),
+        ] {
+            let registered = with_embedded_object(&host);
+            assert_eq!(registered.sensors.len(), usize::from(attempted), "{host:?}");
+            assert_eq!(registered.requires, PROCESS_REQUIRES);
+            assert_eq!(
+                registered.health.pending.load(Ordering::Acquire),
+                !attempted,
+                "{host:?}"
+            );
+            let counters = names(registered.counters[0].as_ref());
+            assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
+            assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
+            // Without the object nothing is required or raised.
+            let without = register(None, &host);
+            assert!(without.requires.is_empty());
             assert!(!without.health.pending.load(Ordering::Acquire));
         }
     }

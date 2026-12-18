@@ -484,6 +484,13 @@ impl Sensor for ExecSensor {
     }
 }
 
+/// Whether the kernel creates BPF ring buffer maps, which this sensor
+/// cannot run without: aya's feature probe creates a one-page map and
+/// closes it. Needs root like loading; an error leaves the answer open.
+pub fn ring_buffer_supported() -> std::io::Result<bool> {
+    aya::sys::is_map_supported(aya::maps::MapType::RingBuf).map_err(|e| e.io_error)
+}
+
 /// A read record whose enrichment waits for one more drain.
 struct Pending {
     facts: ExecFacts,
