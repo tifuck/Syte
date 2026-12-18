@@ -1,72 +1,171 @@
-.proc-tools { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
-.proc-tools label { display: flex; align-items: center; position: relative; max-width: 100%; }
-.proc-tools label svg { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
-.proc-tools input { width: clamp(188px, 19vw, 270px); padding-left: 31px; }
-.proc-tools input::placeholder { color: var(--muted); opacity: 1; }
-/* Fill the space left below a shell notice instead of pushing the panel footers out of view. */
-#main:has(> #screen > .processes-route) { display: flex; flex-direction: column; }
-#main:has(> #screen > .processes-route) > #screen { flex: 1 0 auto; display: flex; flex-direction: column; }
 .processes-route {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(256px, 25vw, 340px);
-  flex: 1 1 0;
-  min-height: 490px;
-  padding: 20px var(--gutter);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   gap: var(--gap);
-  font-size: 12px;
 }
-.processes-route .proc-message { grid-column: 1 / -1; text-align: center; align-self: center; }
+.processes-route .proc-message { margin: min(12vh, 96px) auto; text-align: center; padding-inline: var(--gutter); }
+.processes-route .proc-message button { margin-top: 12px; }
+.processes-route .proc-warning { color: var(--mid); }
 .processes-route .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-.processes-route .proc-warning { padding: 0 16px 8px; color: var(--mid); }
-.processes-route .proc-chart > header, .processes-route footer {
+.processes-route .proc-chart { container-type: inline-size; }
+@media (min-width: 860px) and (min-height: 500px) {
+  .processes-route:has(.proc-inspector:not([hidden])) { grid-template-columns: minmax(0, 1fr) clamp(302px, 35%, 412px); }
+  .processes-route.proc-inspecting .proc-reason { display: none; }
+  .processes-route.proc-inspecting .proc-status:has(> .proc-reason:only-child) { display: none; }
+}
+@media (max-width: 859px), (max-height: 499px) {
+  .processes-route:not(.proc-inspecting) .proc-inspector,
+  .processes-route.proc-inspecting :is(.proc-tools, .proc-chart) { display: none; }
+  .processes-route .proc-inspector { grid-row: 1 / -1; }
+}
+
+.processes-route .proc-tools, .processes-route .proc-options, .processes-route .proc-filters,
+.processes-route .proc-modes, .processes-route .proc-modes button {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  gap: 10px;
+}
+.processes-route .proc-tools { grid-column: 1 / -1; position: relative; min-width: 0; }
+.processes-route .proc-tools label { position: relative; flex: 1; min-width: 0; }
+.processes-route .proc-tools label svg { position: absolute; left: 11px; top: calc(50% - 7px); color: var(--muted); pointer-events: none; }
+.processes-route .proc-tools input { width: 100%; padding-left: 32px; }
+.processes-route .proc-toggle { display: none; }
+.processes-route .proc-filters, .processes-route .proc-modes { gap: 3px; white-space: nowrap; }
+.processes-route .proc-filters button, .processes-route .proc-modes button {
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  padding-inline: 10px;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.processes-route .proc-modes { padding-inline-start: 10px; border-left: 1px solid var(--line); }
+.processes-route .proc-tools button[aria-pressed=true] { background: var(--picked); color: var(--text); }
+@media (max-width: 1119px) {
+  .processes-route .proc-tools { gap: 7px; }
+  .processes-route .proc-toggle { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .processes-route .proc-toggle[aria-expanded=false] + .proc-options { display: none; }
+  .processes-route .proc-options {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 2;
+    display: grid;
+    width: min(308px, 100%);
+    max-height: 50vh;
+    overflow: auto;
+    padding: 12px;
+    background: var(--panel);
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+  }
+  .processes-route .proc-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); white-space: normal; }
+  .processes-route .proc-filters button { padding-inline: 4px; }
+}
+@media (max-width: 519px) {
+  .processes-route .proc-modes { padding: 0; border: 0; }
+  .processes-route .proc-modes button { width: var(--control); padding: 0; justify-content: center; }
+  .processes-route .proc-modes span { display: none; }
+  .processes-route .proc-toggle { font-size: 13px; padding-inline: 8px; }
+}
+
+.processes-route .proc-status:not(:empty) {
+  display: flex;
+  align-items: safe center;
   gap: 8px;
-  padding: 12px 16px;
-}
-.processes-route .proc-chart > header { gap: 8px 14px; }
-.processes-route .proc-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
-.processes-route .proc-filters button {
-  border-radius: 99px;
-  min-height: 27px;
-  padding: 3px 10px;
-  color: var(--muted);
-}
-.processes-route .proc-filters [aria-pressed=true] { color: var(--text); background: var(--raise); box-shadow: var(--highlight); }
-.processes-route .proc-body, .processes-route .proc-detail { flex: 1; min-height: 0; overflow: auto; }
-.processes-route .proc-body { display: flex; flex-direction: column; padding: 8px 12px; }
-.processes-route .proc-hive {
   flex: none;
+  padding: 8px 16px;
+  max-height: 16vh;
+  overflow: auto;
+  border-bottom: 1px solid var(--line2);
+  font-size: 13px;
+}
+.processes-route .proc-status button { margin-left: auto; flex: none; }
+.processes-route .proc-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max(85px, 15%) max(85px, 15%) max(98px, 18%) 15px;
+  align-items: center;
+  column-gap: 12px;
+  padding-inline: 18px;
+  border: none;
+  border-bottom: 1px solid var(--line2);
+}
+.processes-route .proc-columns { flex: none; padding-block: 9px; font-size: 13px; }
+.processes-route .proc-body { display: flex; flex-direction: column; }
+.processes-route .proc-list { --page-row: 60px; }
+.processes-route .proc-empty { margin: auto; padding: 12px; }
+.processes-route button.proc-row { text-align: left; border-radius: 0; background: transparent; padding-block: 0; }
+.processes-route button.proc-row:hover { background-color: var(--raise); }
+.processes-route.proc-inspecting .proc-list .proc-row[aria-pressed=true] { background-color: var(--picked); }
+.processes-route .proc-name strong, .processes-route .proc-name small,
+.processes-route .proc-hive h3 span:first-child, .processes-route .proc-map-info strong,
+.processes-route .proc-pid, .processes-route .proc-uid {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.processes-route .proc-name small { margin-top: 3px; direction: rtl; text-align: left; }
+.processes-route .proc-uid, .processes-route .proc-row > svg { color: var(--muted); }
+.processes-route .proc-matches { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.processes-route .proc-matches:has(svg) { color: var(--tone); font-weight: 550; }
+@container (max-width: 550px) {
+  .processes-route .proc-columns { display: none; }
+  .processes-route button.proc-row {
+    grid-template-columns: minmax(0, 1fr) 25% 59px 15px;
+    grid-template-areas: 'name pid alerts next' 'name uid alerts next';
+    align-content: center;
+    column-gap: 8px;
+    row-gap: 2px;
+    padding-inline: 12px;
+    font-size: 13px;
+  }
+  .processes-route .proc-name { grid-area: name; font-size: 14px; }
+  .processes-route .proc-pid { grid-area: pid; }
+  .processes-route .proc-pid::before { content: 'PID '; }
+  .processes-route .proc-uid { grid-area: uid; }
+  .processes-route .proc-uid::before { content: 'UID '; }
+  .processes-route .proc-matches { grid-area: alerts; }
+  .processes-route .proc-row > svg { grid-area: next; }
+}
+
+.processes-route .proc-hive {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-evenly;
-  gap: 16px 12px;
+  gap: 20px 12px;
   margin: auto 0;
+  padding: 16px;
 }
-.processes-route .proc-hive section { min-width: min(118px, 100%); max-width: 100%; }
-.processes-route .proc-hive h3, .processes-route .proc-list h3 {
-  color: var(--muted);
-  font-size: 11.5px;
+/* Keep the SVG at its natural size, even when a dense group needs panning. */
+.processes-route .proc-hive section { flex: none; min-width: 136px; margin-inline: auto; }
+.processes-route .proc-hive h3 {
   display: flex;
-  gap: 5px;
+  gap: 8px;
+  width: 0;
+  min-width: 100%;
   align-items: baseline;
+  justify-content: center;
+  margin-bottom: 5px;
+  font-size: 13px;
+  font-weight: 550;
 }
-.processes-route .proc-hive h3 { width: 0; min-width: 100%; justify-content: center; margin-bottom: 3px; }
-.processes-route .proc-hive h3 span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
-.processes-route .proc-hive h3 span:last-child { flex: none; white-space: nowrap; }
-.processes-route .proc-hive svg { display: block; height: auto; max-width: 100%; margin: auto; }
-.processes-route .proc-legend { padding: 6px 12px 10px; font-size: 11.5px; text-align: center; }
+.processes-route .proc-hive h3 span:first-child { direction: rtl; }
+.processes-route .proc-hive h3 span:last-child { color: var(--muted); flex: none; }
+.processes-route .proc-hive svg { display: block; height: auto; margin: auto; }
+.processes-route .proc-map-info { flex: none; padding: 10px 16px; border-top: 1px solid var(--line); }
 .processes-route .proc-undated { --tone: var(--line); }
-.processes-route .proc-tone-0 { --tone: #353538; }
-.processes-route .proc-tone-1 { --tone: #49494d; }
-.processes-route .proc-tone-2 { --tone: #656568; }
-.processes-route .proc-tone-3 { --tone: #8a8a8d; }
-.processes-route .proc-tone-4 { --tone: #b6b6ba; }
+.processes-route .proc-tone-0 { --tone: #414751; }
+.processes-route .proc-tone-1 { --tone: #535b66; }
+.processes-route .proc-tone-2 { --tone: #6d7785; }
+.processes-route .proc-tone-3 { --tone: #929dab; }
+.processes-route .proc-tone-4 { --tone: #b9c3cd; }
 .processes-route .proc-high { --tone: var(--hi); }
 .processes-route .proc-medium { --tone: var(--mid); }
-.processes-route .proc-neutral { --tone: #cccdd0; }
+.processes-route .proc-neutral { --tone: var(--text); }
 .processes-route .proc-hive .proc-cell { cursor: pointer; fill: var(--tone); outline: none; }
 .processes-route .proc-ring { fill: none; pointer-events: none; stroke-width: .085; }
 .processes-route .proc-mark { stroke: var(--side); stroke-width: .19; stroke-linecap: round; }
@@ -77,68 +176,52 @@
   stroke-width: .16;
   filter: brightness(1.35);
 }
-.processes-route .proc-list h3 { margin: 8px 4px; }
-.processes-route .proc-list ul { list-style: none; padding: 0; margin: 0 0 12px; }
-.processes-route .proc-list button {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  width: 100%;
-  text-align: left;
-  padding: 8px;
-  border-color: transparent;
-}
-.processes-route .proc-list button[aria-pressed=true] { background: var(--raise); border-color: var(--muted); }
-.processes-route .proc-list button span:first-child { flex: 1 1 90px; }
-.processes-route .proc-list button svg { color: var(--tone); }
-.processes-route footer { border-top: 1px solid var(--line2); }
-.processes-route .proc-chart footer span { flex: 1; min-width: 0; }
-.processes-route .proc-chart footer button { display: flex; align-items: center; gap: 6px; }
+
+.processes-route .proc-detail { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .processes-route .proc-detail:focus-visible { outline-offset: -4px; }
-.processes-route .proc-detail header { padding: 16px; }
-.processes-route .proc-key-note, .processes-route .proc-detail header button { margin-top: 8px; }
-.processes-route .proc-detail .proc-warning { padding-inline: 0; }
-.processes-route .proc-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.processes-route .proc-tags span { color: var(--muted); background: var(--raise); border-radius: 99px; padding: 2px 8px; font-size: 11.5px; }
-.processes-route .proc-tags .proc-high { color: #ff8585; background: rgb(255 79 79 / 14%); }
-.processes-route .proc-tags .proc-medium { color: var(--mid); background: rgb(242 179 61 / 12%); }
-.processes-route .proc-detail h2 { font-size: 18px; }
-.processes-route .proc-detail dl, .processes-route .proc-detail section {
-  padding: 12px 16px;
-  border-top: 1px solid var(--line2);
-}
-.processes-route .proc-detail dl { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 7px 8px; }
-.processes-route .proc-detail dt, .processes-route .proc-detail h3 { color: var(--muted); font-size: 12px; }
-.processes-route .proc-detail h3:not(:last-child) { margin-bottom: 6px; }
+.processes-route .proc-detail header, .processes-route .proc-detail > dl,
+.processes-route .proc-detail section, .processes-route .proc-detail > details { padding: var(--gap); }
+.processes-route .proc-detail > :not(header) { border-top: 1px solid var(--line2); }
+.processes-route .proc-close { float: right; margin-left: 10px; background: transparent; border-color: transparent; color: var(--muted); }
+.processes-route .proc-key-note { margin-top: 10px; font-size: 13px; }
+.processes-route .proc-detail dl { display: grid; grid-template-columns: 68px minmax(0, 1fr); gap: 9px 12px; font-size: 13px; }
+.processes-route .proc-detail dt { color: var(--muted); }
+.processes-route .proc-detail dd { user-select: text; }
+.processes-route .proc-detail h3:not(:last-child) { margin-bottom: 8px; }
 .processes-route .proc-relative, .processes-route .proc-link {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  min-height: 26px;
-  padding: 3px 0;
+  padding: 6px 0;
   border: none;
   border-radius: 4px;
+  background: transparent;
   text-align: left;
 }
-.processes-route .proc-detail dd .proc-relative { margin: -4px 0; }
 .processes-route .proc-relative { text-decoration: underline; text-decoration-color: var(--dim); text-underline-offset: 3px; }
-.processes-route .proc-link small { display: block; }
-.processes-route summary { cursor: pointer; color: var(--muted); padding: 5px 0; }
-.processes-route details p { margin: 4px 0; }
-@media (max-width: 960px) {
-  .processes-route .proc-filters { margin-left: 0; }
-  .processes-route .proc-filters button { padding-inline: 8px; }
-  .processes-route .proc-detail dl { grid-template-columns: 58px minmax(0, 1fr); }
-  .processes-route .proc-chart > header, .processes-route footer, .processes-route .proc-detail header,
-  .processes-route .proc-detail dl, .processes-route .proc-detail section { padding: 12px; }
+.processes-route .proc-detail dd .proc-relative { margin-block: -6px; }
+.processes-route .proc-link small { display: block; margin-top: 3px; }
+.processes-route .proc-detail summary { color: var(--muted); padding-block: 6px; }
+.processes-route .proc-detail details p, .processes-route .proc-detail details dl { margin-top: 8px; }
+.processes-route .proc-detail details .mono { font-size: 13px; }
+.processes-route .proc-inspector footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px var(--gap);
+  border-top: 1px solid var(--line);
 }
-@media (max-width: 840px), (max-height: 410px) {
-  .processes-route { grid-template-columns: minmax(0, 1fr); flex: none; min-height: 0; padding-block: 12px; }
-  .processes-route .proc-chart { height: max(390px, 68vh); }
-  .processes-route .proc-inspector { max-height: max(390px, 80vh); }
-  .processes-route .proc-detail { flex-basis: auto; }
-  .proc-tools { gap: 6px; }
+.processes-route .proc-inspector footer button { padding-inline: 9px; font-size: 13px; }
+.processes-route .proc-inspector footer button:last-child { margin-left: auto; }
+@media (max-height: 499px) {
+  .processes-route { gap: 6px; }
+  .processes-route .proc-list { --page-row: 48px; }
+  .processes-route .proc-columns { display: none; }
+  .processes-route .proc-status:not(:empty) { padding: 2px 10px; }
+  .processes-route .proc-status button { min-height: 32px; }
+  .processes-route .proc-map-info, .processes-route .proc-inspector footer { padding: 4px 12px; }
 }

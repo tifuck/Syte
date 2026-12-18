@@ -30,18 +30,20 @@ Greys and white carry the interface. Color only marks state.
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg` | `#0D0D0E` | window background |
-| `side` | `#0A0A0B` | sidebar |
-| `panel` | `#141415` | cards |
-| `raise` | `#1C1C1E` | selected rows, chips, bar tracks |
-| `line` | `#28282B` | card borders, control borders |
-| `line2` | `#1E1E20` | dividers inside cards |
-| `text` | `#EDEDEE` | primary text, primary buttons, busy map cells |
-| `muted` | `#8E8E93` | secondary text |
-| `dim` | `#5F5F64` | tertiary text, idle states |
-| `hi` | `#FF4F4F` | threats, high severity, destructive actions |
-| `mid` | `#F2B33D` | medium severity, audit mode |
-| `ok` | `#4ADE80` | healthy sensors and host status |
+| `bg` | `#111214` | window background |
+| `side` | `#0C0D0F` | sidebar |
+| `panel` | `#181A1D` | surfaces |
+| `raise` | `#292C30` | hover, current route, chips |
+| `picked` | `#363B43` | selected records |
+| `line` | `#30353C` | surface borders |
+| `line2` | `#272B31` | dividers |
+| `edge` | `#424952` | fields and dialogs |
+| `text` | `#F3F5F8` | primary text and actions |
+| `muted` | `#AEB7C3` | secondary text |
+| `dim` | `#727B87` | decoration only |
+| `hi` | `#FF8888` | high severity, attention |
+| `mid` | `#F1C078` | medium severity, warnings |
+| `ok` | `#7CDBB8` | connected, not a protection guarantee |
 
 Soft fills for chips and tags mix the state color at 10 to 16% into the
 background. A light theme can be added later from the same token names.
@@ -51,24 +53,36 @@ background. A light theme can be added later from the same token names.
 - Geist for text; Geist Mono for paths, hashes, addresses, process IDs and
   command lines. Both SIL Open Font License 1.1. Use local fonts only,
   with system sans-serif and monospace fallbacks. No Google Fonts requests.
-- Sizes: 13 px body, 12 to 11.5 px secondary, 14 px top bar title, 20 to
-  22 px screen headings. Tabular figures for numbers.
-- Radius: 14 px cards, 8 to 10 px controls, full round for chips.
-- Spacing: 4 px base; 16 px card padding; 20 to 24 px page padding.
-- Motion only for live state: the host pulse and the pulse around alerting
-  map cells. Both stop under `prefers-reduced-motion`.
+- Sizes: 14 px body, 13 px secondary, 16 px section headings, 20 px route
+  title, 22 to 30 px Overview heading. Use tabular figures for numbers.
+- Match field, select and button heights (36 px, 44 px for coarse pointers).
+  Keep native select behavior but draw the same box and chevron across engines.
+- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 12 px panel
+  radius, 8 px control radius. Select with neutral fill, not an edge stripe.
+- Use short transitions for navigation, disclosures and dialogs; no transition
+  delays input. Respect `prefers-reduced-motion` including while refreshing.
 
 ## Layout
 
-A three-pane console: a fixed 236 px sidebar, a top bar with the screen title,
-command search (Ctrl K) and notifications, and the main view. The sidebar
-shows the local host only, navigation (Monitor: Overview, Alerts, Processes,
-Network, Files; Respond: Quarantine, Allowlist, Response log; Configure:
-Rules, Settings) and the response mode control (`off`, `audit`, `protect`;
-ADR-0006). Reference size 1280x800.
+**Groups + Atlas.** Keep the local host, Monitor (Overview, Alerts, Processes,
+Network, Files), Respond (Quarantine, Allowlist, Response log), Configure
+(Rules, Settings) and response mode together. Mode explanations are not
+switches (ADR-0006). The 212 px sidebar becomes 188 px below 1060 px, and a
+drawer at 760 px or less or below 500 px tall. The toolbar holds the title,
+command search (Ctrl K), applicable alert range, refresh and notifications.
 
-Two elements come from the Hive concept: the hex process map and the attack
-chain drawn as linked hex nodes.
+Overview leads with the observed process count and a hex map grouped by
+parent. Place the review queue beside the map, then sensor totals and
+last-seen alert activity. Stack map and queue at compact widths. Process
+identity, coverage and missing-data warnings take precedence over decoration.
+
+Alerts, Processes (List), Network, Files, Quarantine, Allowlist, Response log
+and Rules reserve space for page controls outside the list. Fit complete rows
+to the remaining height after toolbar, notices, filters and pager. Reflow
+around the current row when resized. Previous, Next, direct page entry and
+Page Up/Down move locally; agent cursors, load limits and batch navigation
+are separate. Narrow inspectors replace the list; long evidence, identifiers
+and diagnostic text remain available in a scrollable detail view.
 
 ## Screens and the data they need
 

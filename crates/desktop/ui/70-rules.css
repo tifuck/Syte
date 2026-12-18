@@ -1,71 +1,84 @@
-.rules-view { padding: 20px var(--gutter); display: grid; gap: var(--gap); }
-.rules-view .rules-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
-.rules-view .muted, .rules-view dl, .rules-view .rules-warning { font-size: 12px; }
-.rules-view .rules-warning { color: var(--mid); }
-.rules-view .rules-notice { display: grid; justify-items: start; gap: 12px; padding: 20px; }
-.rules-view summary { list-style: none; padding: 14px 16px; cursor: pointer; border-radius: 14px; }
-.rules-view summary::-webkit-details-marker { display: none; }
-.rules-view summary:hover { background: var(--raise); }
-.rules-view .rules-expand { margin-left: auto; }
-.rules-view details[open] .icon { transform: rotate(180deg); }
-.rules-view .rules-generation {
+.rules-view { display: flex; flex-direction: column; gap: 10px; }
+.rules-view:not(.paged-route) { padding: 20px var(--gutter); }
+.rules-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.rules-view .muted, .rules-view dl, .rules-pack, .rules-generation { font-size: 13px; }
+.rules-warning { color: var(--mid); }
+.rules-notice { display: grid; justify-items: start; gap: 12px; padding: 20px; }
+.rules-pack { margin-left: auto; }
+.rules-pack button, .rules-back button { border-color: transparent; background: transparent; padding-inline: 4px; }
+.rules-pack .icon { margin-left: 4px; }
+.rules-generation { display: grid; gap: 18px; }
+.rules-view dl, .rules-generation dl { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: 10px; }
+.rules-view dt, .rules-generation dt { color: var(--muted); font-family: Geist, system-ui, sans-serif; }
+.rules-generation h3 + dl, .rules-generation dl + p, .rules-view dl + p, .rules-view p + dl { margin-top: 10px; }
+.rules-columns { display: flex; gap: var(--gap); flex: 1; min-height: 0; }
+.rules-browser { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
+.rules-filters, .rules-options { display: flex; align-items: center; gap: 8px; }
+.rules-filters label { display: flex; position: relative; align-items: center; min-width: 0; flex: 1; }
+.rules-filters label .icon { position: absolute; left: 11px; color: var(--muted); pointer-events: none; }
+.rules-filters input { width: 100%; padding-left: 36px; }
+.rules-refine { display: none; }
+#overlay .rules-options { display: grid; }
+.rules-list { --page-row: 60px; container-type: inline-size; }
+.rules-list > p { margin: 12px; }
+.rules-list > button:not(.rules-row) { height: auto; width: auto; min-height: var(--control); margin: 0 12px 12px; }
+.rules-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
-  gap: 20px;
-  padding: 16px;
-  border-top: 1px solid var(--line2);
-}
-.rules-view dl { display: grid; grid-template-columns: minmax(0, 42%) minmax(0, 1fr); gap: 8px; align-content: start; }
-.rules-view dt { color: var(--muted); }
-.rules-view h3 + dl, .rules-view dl + p, .rules-view p + dl { margin-top: 10px; }
-.rules-view .rules-columns { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr) minmax(320px, 35%); align-items: start; }
-.rules-view .rules-browser > header { padding: 12px 16px; min-height: 54px; }
-.rules-view .rules-browser h3, .rules-view footer p { margin-right: auto; }
-.rules-view .rules-filters { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 12px; }
-.rules-view label { display: flex; position: relative; align-items: center; min-width: 0; flex: 1 1 190px; }
-.rules-view label .icon { position: absolute; left: 10px; color: var(--muted); }
-.rules-view input { width: 100%; background: var(--bg); padding-left: 32px; }
-.rules-view input::placeholder { color: var(--muted); opacity: 1; }
-.rules-view .rules-list {
-  border-top: 1px solid var(--line2);
-  padding: 6px;
-  max-height: max(200px, calc(100vh - 340px));
-  overflow-y: auto;
-}
-.rules-view .rules-list > p { margin: 12px; }
-.rules-view .rules-list > button:not(.rules-row) { margin: 0 12px 12px; }
-.rules-view .rules-row {
-  position: relative;
-  width: 100%;
-  display: grid;
-  grid-template-columns: 68px minmax(0, 1fr) auto;
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) 80px 116px 60px 16px;
+  gap: 14px;
   align-items: center;
   text-align: left;
-  padding: 8px 10px;
-  border-color: transparent;
-  border-radius: 10px;
-  overflow-wrap: anywhere;
+  padding: 6px 16px;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
 }
-.rules-view .rules-row small { display: block; margin-top: 2px; }
-.rules-view .rules-row[aria-current] { background: var(--raise); box-shadow: inset 2px 0 var(--text); }
-.rules-view .rules-tag { padding: 2px 8px; font-size: 11.5px; border-radius: 99px; background: var(--raise); text-align: center; white-space: nowrap; }
-.rules-view .rules-row[aria-current] .rules-tag { box-shadow: inset 0 0 0 1px var(--line); }
-.rules-view .rules-high { color: #ff8585; background: rgb(255 79 79 / 14%); }
-.rules-view .rules-medium { color: var(--mid); background: rgb(242 179 61 / 12%); }
-.rules-view .rules-inspector > * { padding: 16px; }
-.rules-view .rules-inspector > * + *, .rules-view footer { border-top: 1px solid var(--line2); }
-.rules-view .rules-inspector h2 { font-size: 18px; margin: 8px 0 4px; }
-.rules-view .rules-inspector h3 + p { margin-top: 6px; }
-.rules-view .rules-inspector p { font-size: 12px; line-height: 1.55; }
-.rules-view footer { padding: 12px 16px; }
-@media (max-width: 1000px) {
-  .rules-view .rules-columns { grid-template-columns: minmax(0, 1fr) minmax(270px, 42%); }
-  .rules-view label { flex-basis: 100%; }
-  .rules-view select { flex: 1; }
-  .rules-view .rules-row { gap: 8px; }
+.rules-row > span:first-child { min-width: 0; }
+.rules-row strong, .rules-row small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rules-row small { font-size: 12px; margin-top: 3px; }
+.rules-row .icon { color: var(--muted); }
+.rules-columns:has(.rules-inspector:not([hidden])) .rules-row[aria-current] { background: var(--picked); }
+.rules-tag { padding: 3px 7px; font-size: 13px; border-radius: 6px; background: var(--raise); text-align: center; white-space: nowrap; }
+.rules-high { color: var(--hi); background: #392529; }
+.rules-medium { color: var(--mid); background: #352e23; }
+.rules-inspector { flex: 0 0 clamp(300px, 36%, 440px); min-height: 0; overflow: auto; display: flex; flex-direction: column; }
+.rules-inspector > * { padding: 16px; flex: none; }
+.rules-inspector > * + * { border-top: 1px solid var(--line); }
+.rules-inspector h2 { font-size: 18px; margin: 10px 0 4px; }
+.rules-inspector h3 + p { margin-top: 6px; }
+.rules-inspector p { line-height: 1.55; }
+.rules-inspector .rules-back {
+  position: sticky;
+  top: 0;
+  order: -1;
+  padding: 6px 12px;
+  border-top: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  justify-content: space-between;
 }
-@media (max-width: 850px) {
-  .rules-view .rules-columns { grid-template-columns: minmax(0, 1fr); }
-  .rules-view .rules-list { max-height: max(180px, 40vh); }
+.rules-back .icon { transform: rotate(180deg); margin-right: 4px; }
+@container (max-width: 620px) {
+  .rules-row { grid-template-columns: minmax(0, 1fr) 70px 44px 16px; gap: 8px; padding-inline: 12px; }
+  .rules-row .rules-status { display: none; }
+}
+@media (max-width: 859px), (max-height: 499px) {
+  .rules-inspector { flex: 1; }
+  .rules-columns:has(.rules-inspector:not([hidden])) .rules-browser,
+  .rules-view:has(.rules-inspector:not([hidden])) > :is(header, .rules-filters) { display: none; }
+}
+@media (max-width: 620px), (max-height: 499px) {
+  .rules-filters .rules-options { display: none; }
+  .rules-refine { display: block; }
+  .rules-view { gap: 5px; }
+  .rules-view > header, .rules-pack { gap: 4px; }
+  .rules-view > header button { padding-inline: 5px; font-size: 13px; }
+  .rules-pack .icon { display: none; }
+  .rules-list { --page-row: 50px; }
+  .rules-row { padding-block: 3px; }
+  .rules-row small { margin-top: 0; }
+}
+@media (max-width: 400px) {
+  .rules-view > header .muted { font-size: 12px; }
+  .rules-view > header button { font-size: 12px; }
 }

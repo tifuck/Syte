@@ -1,5 +1,5 @@
 // Shared with 71-settings.js for this window only. Never part of an agent request.
-const rulePreferences = { order: 'Load order', pageSize: 8 };
+const rulePreferences = { order: 'Load order', pageSize: 'Auto' };
 
 function checkRuleSnapshot(status, snapshot, first) {
   const generation = snapshot?.generation;
@@ -31,22 +31,17 @@ function checkRuleSnapshot(status, snapshot, first) {
   }
 
   function generation(page, status) {
-    const box = el('details', 'panel');
-    const summary = el('summary');
-    const line = el('span', 'rules-line');
-    line.append(el('strong', '', `Generation ${page.generation}`),
-      el('span', 'muted', `${page.total} rules · ${page.overrides} overrides`),
-      el('span', 'muted', `Configured: ${page.configured_mode}`));
+    const line = el('div', 'rules-line rules-pack');
+    const expand = button('Pack & counters', () => Desktop.modal('Pack & counters', body));
+    expand.append(icon('right', 14));
+    line.append(expand);
     if (page.pack_refused) line.append(el('span', 'rules-warning', 'Pack refused'));
     if (page.local_skipped) line.append(el('span', 'rules-warning', `${page.local_skipped} local entries skipped`));
     if (page.diagnostics) line.append(el('span', 'rules-warning', `Diagnostics: ${page.diagnostics}`));
-    const expand = el('span', 'rules-expand', 'Pack & counters ');
-    expand.append(icon('down', 14));
-    line.append(expand);
-    summary.append(line);
     const body = el('div', 'rules-generation');
     const { pack } = page;
     const load = facts([
+      ['Generation', page.generation], ['Configured mode', page.configured_mode],
       ['Boot ID', page.boot_id], ['Active pack', pack ? `${text(pack.id)} · v${text(pack.version)}` : 'None · local only'],
       ...(pack ? [['Manifest SHA-256', text(pack.manifest_sha256)]] : []),
       ['Pack refused', page.pack_refused ? 'Yes' : 'No'], ['Local entries skipped', page.local_skipped],
@@ -63,8 +58,7 @@ function checkRuleSnapshot(status, snapshot, first) {
     })));
     health.append(el('p', 'muted', 'Override counts include entries without a matching rule. Diagnostic messages are not published here.'));
     body.append(load, health);
-    box.append(summary, body);
-    return box;
+    return line;
   }
 
   function inspect(panel, rule, back) {
@@ -95,9 +89,12 @@ function checkRuleSnapshot(status, snapshot, first) {
       ['Mode', text(local.mode ?? 'Not set')], ['Severity', text(local.severity ?? 'Not set')],
       ['Min. confidence', text(local.min_confidence ?? 'Not set')], ['Response replaced', local.response_replaced ? 'Yes' : 'No']
     ]) : el('p', 'muted', 'No matching override.'));
-    const footer = el('footer', 'rules-line');
-    footer.append(button('Back to list', back), el('span', 'muted', 'Read only'));
-    panel.replaceChildren(heading, policy, description, override, footer);
+    const backButton = button('Back to list', back);
+    backButton.prepend(icon('right', 14));
+    const nav = el('div', 'rules-line rules-back');
+    nav.append(backButton, el('span', 'muted', 'Read only'));
+    panel.replaceChildren(heading, nav, policy, description, override);
+    panel.scrollTop = 0;
   }
 
   function filter(key, label, values, update) {
@@ -122,7 +119,7 @@ function checkRuleSnapshot(status, snapshot, first) {
     if (rule.severity === 'medium') severity.classList.add('rules-medium');
     const mode = el('span', rule.effective_mode === 'audit' ? 'rules-warning' : 'muted', rule.effective_mode);
     mode.prepend(el('span', 'sr-only', 'Effective mode: '));
-    item.append(severity, name, mode);
+    item.append(name, severity, el('span', 'rules-status muted', rule.status), mode, icon('right', 15));
     return item;
   }
 
@@ -167,6 +164,7 @@ function checkRuleSnapshot(status, snapshot, first) {
       const retry = button('Refresh and retry', refresh);
       const hadFocus = view.contains(document.activeElement);
       notice.append(el('h2', '', error.title || 'Rules unavailable'), el('p', 'muted', error.message), retry);
+      view.classList.remove('paged-route');
       view.replaceChildren(notice);
       if (hadFocus) retry.focus();
     }
@@ -179,7 +177,8 @@ function checkRuleSnapshot(status, snapshot, first) {
       return;
     }
     if (ctx.signal.aborted) return;
-    view.replaceChildren(generation(first, ctx.status));
+    const pack = generation(first, ctx.status);
+    view.replaceChildren(pack);
     if (!first.total) {
       const empty = el('section', 'panel rules-notice');
       empty.append(el('h2', '', 'No rules loaded'), el('p', 'muted', 'Check the pack and counters for this generation.'));
@@ -190,7 +189,7 @@ function checkRuleSnapshot(status, snapshot, first) {
 
     const loaded = [];
     let next;
-    let start = 0;
+    let matches = [];
     let active;
     let selected;
     const { pageSize, order } = rulePreferences;
@@ -201,7 +200,7 @@ function checkRuleSnapshot(status, snapshot, first) {
     const header = el('header', 'rules-line');
     const more = button('Load more', loadMore);
     const coverage = el('span', 'muted');
-    header.append(el('h3', '', 'Published rules'), coverage, more);
+    header.append(coverage, more, pack);
     const controls = el('div', 'rules-filters');
     const label = el('label');
     const search = el('input');
@@ -215,18 +214,26 @@ function checkRuleSnapshot(status, snapshot, first) {
       update();
     });
     label.append(icon('search'), search);
-    controls.append(label, filter('status', 'All statuses', ['stable', 'experimental', 'disabled', 'deprecated'], update),
-      filter('mode', 'Effective mode', ['audit', 'off'], update));
+    function filterOptions() {
+      const box = el('div', 'rules-options');
+      box.append(filter('status', 'All statuses', ['stable', 'experimental', 'disabled', 'deprecated'], update),
+        filter('mode', 'Effective mode', ['audit', 'off'], update));
+      return box;
+    }
+    const options = filterOptions();
+    const refine = button('Filters', () => Desktop.modal('Filter rules', filterOptions()), 'rules-refine');
+    controls.append(label, options, refine);
     const list = el('div', 'rules-list');
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', 'Matching rules. Use arrow keys to select and Enter to inspect.');
-    const footer = el('footer', 'rules-line');
-    const prev = button('Previous', () => changePage(start - pageSize));
-    const forward = button('Next', () => changePage(start + pageSize));
-    footer.append(progress, prev, forward);
-    browser.append(header, controls, list, footer);
+    const pages = Desktop.pager(list, ctx.signal, {
+      label: 'Rules', limit: pageSize === 'Auto' ? Infinity : pageSize, render
+    });
+    browser.append(list, pages.footer);
+    detail.hidden = true;
     columns.append(browser, detail);
-    view.append(columns);
+    view.classList.add('paged-route');
+    view.replaceChildren(controls, header, columns);
 
     function appendPage(page) {
       loaded.push(...page.rules);
@@ -236,9 +243,9 @@ function checkRuleSnapshot(status, snapshot, first) {
       update();
     }
 
-    function changePage(offset) {
-      update(offset);
-      active.focus();
+    function back() {
+      detail.hidden = true;
+      active?.focus();
     }
 
     async function loadMore() {
@@ -268,55 +275,57 @@ function checkRuleSnapshot(status, snapshot, first) {
       active = item;
       active.tabIndex = 0;
       active.setAttribute('aria-current', 'true');
+      pages.reveal(matches.indexOf(rule));
       // Appending a sorted page can move the row without changing its inspector.
-      if (selected !== rule) {
-        selected = rule;
-        inspect(detail, rule, () => active.focus());
-      }
+      if (!detail.hidden && selected !== rule) inspect(detail, rule, back);
+      selected = rule;
     }
 
-    function update(offset) {
-      const focused = document.activeElement;
-      const inList = list.contains(focused);
+    function update() {
+      const inList = list.contains(document.activeElement);
       const needle = filters.search.trim().toLowerCase();
-      const matches = loaded.filter(r => (!filters.status || filters.status === r.status) &&
+      matches = loaded.filter(r => (!filters.status || filters.status === r.status) &&
         (!filters.mode || filters.mode === r.effective_mode) && (!needle ||
           [r.title, r.id, r.source, ...items(r.techniques)].some(s => text(s).toLowerCase().includes(needle))));
-      const index = offset ?? Math.max(0, matches.findIndex(rule => rule.id === selected?.id));
-      start = index - index % pageSize;
+      const index = matches.indexOf(selected);
+      if (index < 0) detail.hidden = true;
+      options.children[0].value = filters.status;
+      options.children[1].value = filters.mode;
+      refine.textContent = filters.status || filters.mode ? 'Filtered' : 'Filters';
       coverage.textContent = `${loaded.length} of ${first.total} loaded`;
       more.hidden = next === null;
-      const end = Math.min(matches.length, start + pageSize);
-      prev.disabled = !start;
-      forward.disabled = end >= matches.length;
-      progress.textContent = matches.length ? `${start + 1}–${end} of ${matches.length} matches` : 'No matches';
-      detail.hidden = !matches.length;
-      list.replaceChildren();
-      list.scrollTop = 0;
+      pages.reset(matches.length, Math.max(0, index));
       if (!matches.length) {
         active = selected = undefined;
         const reset = button('Clear filters', () => {
           filters.search = search.value = '';
           filters.status = filters.mode = '';
-          for (const select of controls.querySelectorAll('select')) select.value = '';
           update();
           search.focus();
         });
-        list.append(el('p', 'muted', next === null ? 'No rules match these filters.' : 'No matches yet. Load more rules or clear filters.'), reset);
+        list.replaceChildren(el('p', 'muted', next === null ? 'No rules match these filters.' : 'No matches yet. Load more rules or clear filters.'), reset);
         if (inList) reset.focus();
-        return;
       }
+    }
+
+    function render(start, end) {
+      const inList = list.contains(document.activeElement);
+      const index = matches.indexOf(selected);
+      list.replaceChildren();
       for (const rule of matches.slice(start, end)) {
         const item = row(rule, () => {
           choose(item, rule);
-          detail.querySelector('h2').focus();
+          detail.hidden = false;
+          inspect(detail, rule, back);
+          detail.querySelector('h2').focus({ preventScroll: true });
         });
         item.tabIndex = -1;
         item.addEventListener('focus', () => choose(item, rule));
         list.append(item);
       }
-      choose(list.children[index - start], matches[index]);
-      if (inList || (focused === forward && forward.disabled) || (focused === prev && prev.disabled)) active.focus();
+      const current = index >= start && index < end ? index : start;
+      choose(list.children[current - start], matches[current]);
+      if (inList) active.focus({ preventScroll: true });
     }
 
     search.addEventListener('keydown', event => {
@@ -327,15 +336,18 @@ function checkRuleSnapshot(status, snapshot, first) {
     });
     list.addEventListener('keydown', event => {
       const item = event.target;
-      const target = { ArrowDown: item.nextElementSibling, ArrowUp: item.previousElementSibling,
-        Home: list.firstElementChild, End: list.lastElementChild, Escape: search }[event.key];
+      if (!item.classList.contains('rules-row')) return;
+      const index = matches.indexOf(selected);
+      const to = { ArrowDown: index + 1, ArrowUp: index - 1, Home: pages.start, End: pages.end - 1 }[event.key];
+      if (typeof to === 'number') pages.reveal(to);
+      const target = event.key === 'Escape' ? search : list.children[to - pages.start];
       if (target?.focus) {
         event.preventDefault();
         target.focus();
       }
     });
     detail.addEventListener('keydown', event => {
-      if (event.key === 'Escape') active.focus();
+      if (event.key === 'Escape') back();
     });
     appendPage(first);
   });

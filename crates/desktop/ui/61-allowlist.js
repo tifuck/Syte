@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register } = window.Desktop;
+  const { register, el } = window.Desktop;
   const text = value => Desktop.text(value).replace(/[\u061c\u200e\u200f\u2028\u2029]/g, '�');
   const filters = { query: '', choice: '' };
 
@@ -14,8 +14,7 @@
     const value = row.scope === 'lineage' && typeof raw === 'string' ?
       raw.split('\0').map(s => text(s)).join(' → ') + (row.value.truncated ? ' … (truncated)' : '') : text(row.value);
     return {
-      choice: row.scope, title: `Entry #${row.id}`,
-      subtitle: value,
+      choice: row.scope, title: `Entry #${row.id}`, value, expiry,
       badge: expired ? 'Expired at snapshot' : '',
       facts: [
         ['Scope', row.scope], ['Value', value], ['Rule filter', row.rule === null ? 'None' : text(row.rule)],
@@ -28,6 +27,8 @@
   register('allowlist', (root, ctx) => RecordViews.browse(root, ctx, filters, {
     name: 'allowlist', read: Desktop.allowlist, collection: 'entries', source: 'Stored entries',
     filter: 'scopes', choices: Agent.recordScopes, project: entry,
-    note: 'Stored entries may be expired or excluded by the engine and are not the effective set. This read-only client cannot add or remove entries; operator names and notes are redacted for read-only access.'
+    columns: ['Stored value', 'Scope', 'Expiry (UTC)', 'Entry'],
+    context: el('small', '', 'Stored entries, not effective policy.'),
+    note: 'Entries can expire or be excluded by the engine. This client cannot add or remove entries. Read-only access hides operator names and notes.'
   }));
 })();

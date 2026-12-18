@@ -64,8 +64,11 @@ is partly implemented, only the working part is described here.
   are opt-in. (P6.2.1)
 - The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
   overview, alerts, processes, network, files, quarantine, allowlist, response
-  log, rules and settings. No desktop acknowledgement helper ships. Installed
-  desktop checks cover Ubuntu 24.04 GNOME on X11 and Wayland, not the full CLI
+  log, rules and settings. Groups navigation and the Atlas overview lead to
+  [eight adaptive lists](../../crates/desktop/ui/README.md#list-pages). Page
+  controls stay visible as the list resizes, independently of agent batches.
+  No desktop acknowledgement helper ships. Installed desktop checks cover
+  Ubuntu 24.04 GNOME on X11 and Wayland, not the full CLI
   matrix. (P10.1.1, P10.1.3, P10.1.4, P10.2.1, P10.2.2, P10.2.3, P10.2.4,
   P10.2.5, P10.2.6, P10.2.7, P10.2.8, P10.3.6)
 - XDG autostart launches the indicator and login helper. It reconnects and
