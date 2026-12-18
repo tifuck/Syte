@@ -104,7 +104,8 @@ impl Signer {
 
     fn signature(&self, algorithm: &[u8; 2], signed: &[u8]) -> String {
         let sig = self.raw_sign(signed);
-        let comment = "timestamp:0\tfile:syte-release.manifest";
+        // As sign-release.sh: minisign -t "$repo $tag $manifest".
+        let comment = "example/repo v0.2.0 release-manifest.txt";
         let global = self.raw_sign(&[&sig[..], comment.as_bytes()].concat());
         format!(
             "untrusted comment: signature from a TEST-ONLY key\n{}\ntrusted comment: {comment}\n{}\n",

@@ -28,7 +28,9 @@ release (ADR-0012 applied to the program bundles). Code:
 
 Every release carries, next to the two bundle archives:
 
-- `syte-release.manifest`: UTF-8, LF line ends, at most 64 KiB:
+- `release-manifest.txt` (written by `.github/workflows/release.yml`, the
+  format `packaging/get-syte.sh` checks): UTF-8, LF line ends, at most
+  64 KiB (`get-syte.sh` allows 4 KiB; a real one is under 1 KiB):
 
   ```text
   #syte-release-manifest 1
@@ -47,14 +49,19 @@ Every release carries, next to the two bundle archives:
   ```
 
   Every key exactly once, any order, nothing else; `key: value` with one
-  space, no whitespace or control character in a value. Archive names are
-  1 to 128 bytes of `[A-Za-z0-9._+-]`, end in `.tar.gz`, never start with
-  `.` and never contain `..`, so they are plain file names and URL
-  segments. Sizes are 1 byte to 128 MiB.
-- `syte-release.manifest.minisig`: a detached minisign signature (at most
-  4 KiB) made with the maintainer's offline key. Only pre-hashed Ed25519
-  (`ED`, minisign's default since 0.8) is accepted; legacy (`Ed`) and
-  other algorithms are refused. The trusted comment is signed too.
+  space, no whitespace or control character in a value. `tag` is `v` and
+  the version. Archive names are 1 to 128 bytes of `[A-Za-z0-9._+-]`,
+  start with a letter or digit, never contain `..` and end in
+  `-linux-<arch>-cli.tar.gz` or `-linux-<arch>-desktop.tar.gz` (as
+  `bundle.sh` names them: `antimalware-<version>-linux-<arch>-<mode>`), so
+  they are plain file names and URL segments. Sizes are 1 byte to 1 GiB,
+  as in `get-syte.sh`; the download is bounded by the signed size.
+- `release-manifest.txt.minisig`: a detached minisign signature (at most
+  4 KiB) made offline by `packaging/sign-release.sh` (`minisign -S -t
+  "<repo> <tag> release-manifest.txt"`). Ed25519, pre-hashed (`ED`,
+  minisign's default since 0.8) or legacy (`Ed`), as `minisign -V` in
+  `get-syte.sh` accepts; other algorithms are refused. The trusted comment
+  is signed too but not interpreted.
 
 From GitHub, `ctl` reads the manifest and signature at
 `https://github.com/<repo>/releases/latest/download/<asset>` and the
@@ -169,7 +176,7 @@ removed. `ctl` tries each configured key; a third key is never used.
 | Release for another platform or channel | `arch` and `channel` must match |
 | Swapped or truncated archive | exact size and SHA-256 from the signed manifest before unpacking |
 | Path tricks in asset names | archive names are plain file names; tags `[A-Za-z0-9._-]` |
-| Oversized responses | manifest 64 KiB, signature 4 KiB, archive 128 MiB, enforced by curl and `ctl` |
+| Oversized responses | manifest 64 KiB, signature 4 KiB, archive its signed size (at most 1 GiB), enforced by curl and `ctl` |
 | Bundle inconsistent with the manifest | its `release.manifest` must name the signed version, arch and sensor digest |
 | Failed or crashing new agent | `install.sh` health gate and rollback of binaries and store |
 | Compromised CI | the signing key is offline, never in CI (ADR-0012) |

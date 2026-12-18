@@ -6,9 +6,10 @@
 //!
 //! 1. Sizes: the manifest at most [`MANIFEST_MAX_BYTES`], the signature at
 //!    most [`SIGNATURE_MAX_BYTES`].
-//! 2. The detached minisign signature (pre-hashed Ed25519, the default of
-//!    minisign 0.8 and later; legacy signatures are refused) over the exact
-//!    manifest bytes, with one of at most [`PUBLIC_KEYS_MAX`] trusted keys.
+//! 2. The detached minisign Ed25519 signature (pre-hashed, the default of
+//!    minisign 0.8 and later, or legacy, as `minisign -V` in
+//!    `packaging/get-syte.sh` accepts) over the exact manifest bytes, with
+//!    one of at most [`PUBLIC_KEYS_MAX`] trusted keys.
 //!    No key: refused. Nothing of the manifest is read before this.
 //! 3. The manifest text ([`MANIFEST_HEADER`], then `key: value` lines,
 //!    every key exactly once, unknown keys refused).
@@ -27,8 +28,8 @@ pub const MANIFEST_HEADER: &str = "#syte-release-manifest 1";
 pub const MANIFEST_MAX_BYTES: usize = 64 << 10;
 /// Most bytes of a minisign signature file.
 pub const SIGNATURE_MAX_BYTES: usize = 4 << 10;
-/// Most bytes of a bundle archive.
-pub const ARCHIVE_MAX_BYTES: u64 = 128 << 20;
+/// Most bytes of a bundle archive, as `packaging/get-syte.sh` allows.
+pub const ARCHIVE_MAX_BYTES: u64 = 1 << 30;
 /// Most trusted keys at once: the current one and, during a rotation, the
 /// next (ADR-0012).
 pub const PUBLIC_KEYS_MAX: usize = 2;
@@ -242,7 +243,7 @@ impl std::error::Error for UpdateError {}
 pub struct Manifest {
     /// The release version.
     pub version: Version,
-    /// The release tag (`[A-Za-z0-9._-]`, at most [`TAG_MAX_BYTES`]).
+    /// The release tag: `v` and the version.
     pub tag: String,
     /// The channel.
     pub channel: Channel,
@@ -279,15 +280,15 @@ pub enum Assessment {
 }
 
 /// A bundle archive name: 1 to [`ARCHIVE_NAME_MAX_BYTES`] bytes of ASCII
-/// letters, digits, `.`, `_`, `+` and `-`, not starting with `.` and
-/// without `..`, ending in `.tar.gz`. So no `/`, NUL, control character or
+/// letters, digits, `.`, `_`, `+` and `-`, starting with a letter or
+/// digit, without `..`, ending in `.tar.gz`. So no `/`, NUL, control character or
 /// whitespace: the name is used as a URL segment and a file name.
 pub fn archive_name_ok(name: &str) -> bool {
     (1..=ARCHIVE_NAME_MAX_BYTES).contains(&name.len())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
-        && !name.starts_with('.')
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && !name.contains("..")
         && name.len() > ".tar.gz".len()
         && name.ends_with(".tar.gz")
@@ -327,7 +328,7 @@ pub fn verify_manifest(
     let trusted = keys
         .iter()
         .take(PUBLIC_KEYS_MAX)
-        .any(|key| key.key.verify(manifest, &signature, false).is_ok());
+        .any(|key| key.key.verify(manifest, &signature, true).is_ok());
     if !trusted {
         return Err(UpdateError::BadSignature);
     }
@@ -395,6 +396,7 @@ fn parse(bytes: &[u8]) -> Result<Manifest, UpdateError> {
     else {
         return Err(Malformed("missing key"));
     };
+    let version_text = version;
     let version = version.parse().map_err(|_| Malformed("invalid version"))?;
     let min_agent = min_agent
         .parse()
@@ -404,10 +406,21 @@ fn parse(bytes: &[u8]) -> Result<Manifest, UpdateError> {
     }
     let channel = Channel::from_name(channel).map_err(|_| Malformed("unknown channel"))?;
     let arch = Arch::from_name(arch).map_err(|_| Malformed("unknown arch"))?;
+    if tag.strip_prefix('v') != Some(version_text) {
+        return Err(Malformed("tag is not v and the version"));
+    }
+    // As bundle.sh names them and get-syte.sh requires.
     let cli = asset(cli_archive, cli_sha256, cli_size)?;
     let desktop = asset(desktop_archive, desktop_sha256, desktop_size)?;
-    if cli.archive == desktop.archive {
-        return Err(Malformed("the two archives have one name"));
+    for (asset, mode) in [(&cli, "cli"), (&desktop, "desktop")] {
+        if !asset
+            .archive
+            .ends_with(&format!("-linux-{arch}-{mode}.tar.gz"))
+        {
+            return Err(Malformed(
+                "archive name is not <name>-linux-<arch>-<mode>.tar.gz",
+            ));
+        }
     }
     Ok(Manifest {
         version,

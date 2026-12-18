@@ -127,15 +127,17 @@ fn signatures_fail_closed() {
         UpdateError::BadSignature
     );
     // The trusted comment is signed too.
-    let comment = sig.replace("timestamp:0", "timestamp:1");
+    let comment = sig.replace("v0.2.0 release-manifest", "v0.3.0 release-manifest");
     assert_eq!(
         check(manifest.as_bytes(), comment.as_bytes(), &keys(&[&signer])),
         UpdateError::BadSignature
     );
-    // Legacy (not pre-hashed) signatures are refused.
+    // Legacy (not pre-hashed) signatures verify, as with `minisign -V`,
+    // but only over the same bytes.
     let legacy = signer.sign_legacy(manifest.as_bytes());
+    verify_manifest(manifest.as_bytes(), legacy.as_bytes(), &keys(&[&signer])).unwrap();
     assert_eq!(
-        check(manifest.as_bytes(), legacy.as_bytes(), &keys(&[&signer])),
+        check(tampered.as_bytes(), legacy.as_bytes(), &keys(&[&signer])),
         UpdateError::BadSignature
     );
     for garbage in [
@@ -241,7 +243,15 @@ fn malformed_manifests_are_refused() {
         ("cli_size", "0"),
         ("cli_size", "01"),
         ("cli_size", "+1"),
-        ("cli_size", "134217729"),
+        ("cli_size", "1073741825"),
+        ("tag", "v0.2.1"),
+        ("tag", "0.2.0"),
+        (
+            "cli_archive",
+            "antimalware-0.2.0-linux-x86_64-desktop.tar.gz",
+        ),
+        ("cli_archive", "antimalware-0.2.0-linux-aarch64-cli.tar.gz"),
+        ("cli_archive", "-antimalware-0.2.0-linux-x86_64-cli.tar.gz"),
         ("desktop_size", "18446744073709551616"),
         // The archive name is a URL segment and a file name.
         ("cli_archive", "../antimalware.tar.gz"),
@@ -261,14 +271,20 @@ fn malformed_manifests_are_refused() {
     ] {
         cases.push(with(key, value));
     }
-    cases.push(with("cli_archive", &format!("{}.tar.gz", "a".repeat(122))));
+    let suffix = "-linux-x86_64-cli.tar.gz";
+    cases.push(with(
+        "cli_archive",
+        &format!("{}{suffix}", "a".repeat(129 - suffix.len())),
+    ));
     for case in &cases {
         let e = parse(case.as_bytes()).unwrap_err();
         assert!(matches!(e, UpdateError::Malformed(_)), "{case:?}: {e:?}");
         assert!(!e.to_string().contains("v0.2.0"), "{e}");
     }
     assert!(parse(&[0xff, b'\n']).is_err());
-    assert!(parse(with("cli_archive", &format!("{}.tar.gz", "a".repeat(121))).as_bytes()).is_ok());
+    let longest = format!("{}{suffix}", "a".repeat(128 - suffix.len()));
+    assert!(parse(with("cli_archive", &longest).as_bytes()).is_ok());
+    assert!(parse(with("cli_size", "1073741824").as_bytes()).is_ok());
 }
 
 #[test]
@@ -283,6 +299,8 @@ fn archive_names_are_plain_file_names() {
     for bad in [
         "",
         "..",
+        "-x.tar.gz",
+        "_x.tar.gz",
         "a/b.tar.gz",
         "../x.tar.gz",
         "a b.tar.gz",

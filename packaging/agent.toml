@@ -62,7 +62,7 @@
 # GitHub repository (owner/name) whose releases are checked.
 #repo = "tifuck/Syte"
 # Mirror instead of GitHub: an https:// URL or a file:/// directory holding
-# syte-release.manifest, its .minisig and the archives; empty for GitHub.
+# release-manifest.txt, its .minisig and the archives; empty for GitHub.
 #base_url = ""
 # Trusted minisign public keys (the "RW..." line of minisign.pub), at most
 # two during a key rotation. Empty: every release is refused.

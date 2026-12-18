@@ -37,9 +37,9 @@ use crate::output::escape;
 use crate::{EXIT_CONFIG_INVALID, EXIT_CONFIG_UNREADABLE, EXIT_ERROR, EXIT_OK, spawn};
 
 /// The signed release manifest, an asset of every release.
-pub const MANIFEST_ASSET: &str = "syte-release.manifest";
+pub const MANIFEST_ASSET: &str = "release-manifest.txt";
 /// Its detached minisign signature.
-pub const SIGNATURE_ASSET: &str = "syte-release.manifest.minisig";
+pub const SIGNATURE_ASSET: &str = "release-manifest.txt.minisig";
 /// Where `update check` and `update apply` record the outcome; readable
 /// by everyone (the desktop reads it unprivileged). Not in the agent's
 /// state directory, which is root-only.
