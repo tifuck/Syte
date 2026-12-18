@@ -212,6 +212,9 @@ fn target(entry: &StoredAllowlistEntry) -> Result<String> {
     if let Value::Object(fields) = &mut value {
         fields.retain(|_, field| !field.is_null());
     }
+    // Keys sorted at every level, as stored records have them, also when
+    // serde_json's `preserve_order` feature is on in the build.
+    value.sort_all_objects();
     serde_json::to_string(&value).map_err(|_| Error::Encode)
 }
 

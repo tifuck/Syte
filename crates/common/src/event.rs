@@ -435,11 +435,18 @@ mod tests {
 
     #[test]
     fn decoding_rejects_missing_fields() {
+        assert!(decode(SAMPLE_JSON).is_ok());
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(SAMPLE_JSON).unwrap();
         for field in FIELDS {
-            let mut map: serde_json::Map<String, serde_json::Value> =
-                serde_json::from_str(SAMPLE_JSON).unwrap();
-            map.remove(field);
-            let json = serde_json::to_string(&map).unwrap();
+            // The other fields in wire order, whatever order `Map` keeps
+            // (serde_json's `preserve_order` feature changes it).
+            let rest: Vec<String> = FIELDS
+                .iter()
+                .filter(|f| **f != field)
+                .map(|f| format!("\"{f}\":{}", map[*f]))
+                .collect();
+            let json = format!("{{{}}}", rest.join(","));
             let err = decode(&json).unwrap_err();
             assert!(err.to_string().contains(field), "{field}: {err}");
         }

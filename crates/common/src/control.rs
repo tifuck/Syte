@@ -1606,6 +1606,10 @@ pub struct RuleHealth {
     /// Evaluations that ran out of work budget, not queue drops.
     #[serde(with = "wire::decimal_u64")]
     pub evaluations_exhausted: u64,
+    /// Active content counts, separate from the full pipeline counters.
+    /// Omitted by older agents and when no content was loaded or skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<List<Counter, 5>>,
 }
 
 /// One sensor's counters since the agent started (LINUX-SENSORS.md,
@@ -4016,6 +4020,7 @@ mod tests {
             homes_unresolved: 2,
             home_read_failures: 3,
             evaluations_exhausted: u64::MAX,
+            content: None,
         }));
         let line = ResponseLine {
             id: Some(id(1)),

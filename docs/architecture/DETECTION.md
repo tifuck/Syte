@@ -1,7 +1,8 @@
 # Detection
 
-Status: design draft (P0). Decisions: ADR-0004 (content formats), ADR-0006
-(enforcement gating).
+Design and target catalog, not a list of shipped rules. See
+[current coverage](../status/README.md). Decisions: ADR-0004 (content
+formats), ADR-0006 (enforcement gating).
 
 ## Layers
 
@@ -260,11 +261,12 @@ expected-alert test.
 - **Engines:** SHA-256 IOC lists (P3.3.1; format, limits and matching in
   [IOC-LISTS.md](IOC-LISTS.md), which also holds the IP lists behind
   `net.remote.ioc`), YARA-X compiled rule sets shared
-  across workers (P3.3.2; yara-x 1.19.0 or later, and compiled rules are
-  deserialized only after signature verification), optional ClamAV via `clamd` socket (P6.5.2).
-- **Triggers:** write-close of executables/scripts/libraries, exec, boot and
+  across workers (P3.3.2: compilation, content format 1, target
+  selection, limits and verdicts in [YARA.md](YARA.md); rules are compiled
+  from verified source, never deserialized). ClamAV is planned for P6.5.2.
+- **Planned triggers:** write-close of executables/scripts/libraries, exec, boot and
   install scan of all running binaries and loaded libraries (P3.3.5), USB
-  mount (P6.5.3), on demand (`ctl scan`, P3.3.2), scheduled
+  mount (P6.5.3), on demand (`ctl scan`, P3.3.8), scheduled
   (P3.3.6).
 - **Scan profiles (P3.3.4):**
   - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
@@ -301,8 +303,8 @@ expected-alert test.
     verdict: the verdict is the digest looked up in the current IOC set,
     so a list update never leaves a stale verdict (a removed false
     positive stops matching at once) and costs no rehash. A clean verdict
-    names the set's generation. YARA-X verdicts (P3.3.2) will need their
-    own rule-set generation in the entry.
+    names the set's generation. A cached YARA-X verdict needs the YARA
+    rule set's generation in the entry (YARA.md section 3).
   - Bounded entry count, CLOCK eviction (a hit marks an entry; new entries
     start unmarked, so a flood of new files evicts other unused entries
     first). One mutex around the map only; hashing runs outside it.

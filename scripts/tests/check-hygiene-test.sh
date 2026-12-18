@@ -168,6 +168,27 @@ g commit -q -m "T1: edit progress"
 check "committed progress edit on a branch fails" 1 \
 	"docs/progress/TRACKER.md: progress file changed on branch chore/T1-x"
 
+# A complete retirement is allowed; reviving the old tracker is not.
+new_repo
+g checkout -q -b docs/status
+g rm -qr docs/progress
+mkdir -p "$repo/docs/status"
+echo "# Implemented" >"$repo/docs/status/README.md"
+g add docs/status
+check "replace the progress tree with status docs" 0 ""
+g commit -q -m "consolidate status"
+check "retire the whole tree in a range" 0 "" --range main...HEAD
+printf '%s\n' "$home_path" >"$repo/docs/status/REMAINING.md"
+g add docs/status
+check "status docs are scanned" 1 "docs/status/REMAINING.md:1: home-path"
+g rm -qf docs/status/REMAINING.md
+mkdir -p "$repo/docs/progress"
+echo "legacy" >"$repo/docs/progress/T1.md"
+g add docs/progress
+check "do not revive progress" 1 "docs/progress/T1.md: progress file changed"
+g commit -q -m "restore a legacy log"
+check "do not revive progress in a range" 1 "docs/progress/T1.md: progress file changed" --range HEAD~1..HEAD
+
 # 7. Merge of main into a branch after main received progress commits.
 new_repo
 g checkout -q -b feat/T1-x

@@ -1,8 +1,9 @@
 # IOC list format v1
 
 Status: specification v1 (P3.3.1), implemented in `crates/engine`
-(module `ioc`). The agent's list loader reads the files (P3.1.6 for rules;
-the IOC loader follows the same pattern); initial content is P3.5.9.
+(module `ioc`). The agent's list loader reads the files (P3.3.7, with the
+rule loader of P3.1.6: [OVERVIEW.md](OVERVIEW.md), "Loading detection
+content"); initial content is P3.5.9.
 Default lists: [../../rules/ioc/](../../rules/ioc/README.md).
 
 Decisions: ADR-0004 (IOCs are plain text with a header naming the source
@@ -98,8 +99,13 @@ As RULES.md 11.3: the lists of a pack load all or nothing (one invalid
 list file fails every list of the pack, and the caller keeps the previous
 set or rolls the update back, with a critical health alert); a local file
 with an error is skipped with all its entries and raises a health alert.
-A set is built completely before it replaces the running one; the swap
-itself is the agent's (P6.7.3: atomic swap, rollback on failure).
+The agent publishes one immutable snapshot of behavior rules, IOC lists
+and compiled YARA rules with the configuration. An invalid list, behavior
+rule or YARA source in a pack refuses the whole pack. At startup or with
+no active pack, only local rules and lists remain. With an active pack,
+a refusal keeps the running snapshot unchanged. An invalid local list
+counts toward the IOC skip total in the load summary and raises the
+existing local-rules health signal, not a separate pipeline counter.
 
 A list file without entries and without errors loads, with warning I103:
 an empty in-house list is a valid placeholder.
@@ -263,8 +269,17 @@ pairs), an IP entry 8 (IPv4) or 20 (IPv6) bytes. At the totals' limits the
 hash set is 36 MiB and the IP set at most 5 MiB. The packaged content
 P3.5.9 selects is expected to stay near 100 000 hashes (about 3.5 MiB);
 the limits leave room for local feeds (P7.4.3). Loading is transient on
-top: the parser keeps 40 bytes per hash entry until the set is built, and
-the loader holds one file's bytes at a time.
+top: the parser keeps 40 bytes per hash entry, and `IocSetBuilder` keeps
+the parsed lists until `finish` has built the set from them, so parsed
+lists and the new set exist together; on reload the running set stays
+alive beside the new one until it is replaced and its last reader lets
+it go. The agent's loader parses the pack's lists while it holds the
+pack (PACKS.md bounds), drops the pack's bytes, then reads the local
+lists: the walk reads all of them (at most 128 MiB) before the first is
+parsed, and each one's bytes are released once it is parsed (one file
+at a time is P3.3.10). The 320 MiB of raw file bytes the loader can hold
+at once (OVERVIEW.md, "Loading detection content") is a sum of read
+caps, not RSS or total allocations.
 
 ## 7. Validation
 

@@ -1,6 +1,7 @@
 # Linux sensors
 
-Status: design draft (P0). Research basis:
+This design includes planned sensors. Only process exec, fork and exit
+currently produce live events; see [coverage](../status/README.md). Research basis:
 [../research/2026-12-12-os-telemetry-apis.md](../research/2026-12-12-os-telemetry-apis.md).
 Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md).
 

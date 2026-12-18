@@ -52,7 +52,8 @@ use syte_common::{DedupeKey, EventKey, EventPayload, MonoTime, NameText, SensorE
 
 pub use build::{
     AGENT_RULE_PREFIX, AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad,
-    Matched, RuleMatch, Trigger, build_agent_alert, build_known_bad_alert, build_rule_alert,
+    Matched, RuleMatch, Trigger, YARA_RULE_PREFIX, YARA_TITLE, YaraMatch, build_agent_alert,
+    build_known_bad_alert, build_rule_alert, build_yara_alert,
 };
 pub use dedupe::{
     Admission, AlertUpdate, DEDUPE_ENTRIES_MAX, DEDUPE_WINDOW, DedupeCounters, Deduper, Ticket,
@@ -128,12 +129,16 @@ impl Alerter {
 
     /// A file matched a SHA-256 IOC list.
     pub fn known_bad(&mut self, m: &KnownBad<'_>) -> AlertOutcome {
-        let (mono, wall) = match m.trigger {
-            Trigger::Event(event) => (event.ts_mono_ns, event.ts_wall),
-            Trigger::Scan { mono, wall } => (mono, wall),
-        };
+        let (mono, wall) = m.trigger.times();
         let (rule_id, key) = build::known_bad_key(m);
         self.admit(rule_id, key, mono, wall, build_known_bad_alert(m))
+    }
+
+    /// A YARA rule matched a file.
+    pub fn yara(&mut self, m: &YaraMatch<'_>) -> AlertOutcome {
+        let (mono, wall) = m.trigger.times();
+        let (rule_id, key) = build::yara_key(m);
+        self.admit(rule_id, key, mono, wall, build_yara_alert(m))
     }
 
     /// The agent raises `alert` about itself at `mono` and `wall`.
