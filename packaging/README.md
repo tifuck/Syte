@@ -640,7 +640,7 @@ later). It reads the rule pack and `rules.d` again: their files and
 directories must be owned by root and not writable by group or others,
 and symlinks are not followed. A rule pack that fails while one is
 active refuses the whole reload (the journal names the reason); see
-`crates/agent/README.md`, "Rules". `agent.state_dir`, `pipeline.*`, `control.socket_path` and
+`crates/agent/README.md`, "Rules". `agent.state_dir`, `store.*`, `pipeline.*`, `control.socket_path` and
 `control.admin_group` need `systemctl restart syte-agent`; a
 reload logs a warning for each one that differs and keeps the old value.
 The table in docs/architecture/OVERVIEW.md, section "Configuration",

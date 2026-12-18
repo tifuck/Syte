@@ -60,12 +60,16 @@ is partly implemented, only the working part is described here.
 - SQLite stores alerts and evidence. The agent deduplicates repeats, groups
   incidents, applies expiring allowlists and records health alerts. Failed
   incident writes are retried; at start, alerts that lost their incident
-  get one back, and losses are counted. The CLI
+  get one back, and losses are counted. The store prunes acknowledged
+  alerts and old audit records by age and enforces a size cap, removing
+  the least recently changed alerts first and raising a health alert;
+  open, pages and prune batches stay bounded on a 100k-alert store
+  (P5.3.3). The CLI
   lists, shows and tails alerts, inspects incidents and exposes action history.
   Root can acknowledge alerts, edit allowlists, set or reset rule overrides
   and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P1.6.6,
   P3.2.1, P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9,
-  P10.1.6)
+  P5.3.3, P10.1.6)
 
 ## Install and use the desktop
 

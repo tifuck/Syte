@@ -10,11 +10,11 @@ checks. IDs refer to the original task details in Git history.
 - **Make scanning usable.** With the engine, loaders and starter content in
   place, expose `syte-ctl scan <path>` through the agent. Generated fixtures
   must show matches, clean results, skips and timeouts distinctly. (P3.3.8)
-- **Bound resource use.** Cap store growth and check startup and paging on a
-  populated database. Benchmark queue loss, alert latency, scanner and pack
-  memory, and idle/build costs with and without five-second console refresh.
-  Repeat with file and connection loads once those sensors exist.
-  (P5.3.3, P1.5.1, P1.5.8)
+- **Bound resource use.** Benchmark queue loss, alert latency, scanner and
+  pack memory, and idle/build costs with and without five-second console
+  refresh. Repeat with file and connection loads once those sensors exist.
+  Databases made before store retention keep `auto_vacuum` off: their file
+  never shrinks. (P1.5.1, P1.5.8, P5.3.3)
 - **Verify the publication settings.** Confirm private vulnerability
   reporting, PR protections and required checks on pushes and fork PRs.
   Update preview support and security response guidance. Keep CI pins
