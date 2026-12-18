@@ -1,5 +1,11 @@
 # AGENTS.md
 
+**This entire repository is public, including this file.** Treat every
+pushed branch, tag, commit and its metadata, PR (even a draft or closed PR),
+comment, CI log, screenshot and published release asset as public. Deleting
+an item or reverting a commit does not make previously exposed data private.
+Keep private operational notes outside the repository, not on a local branch.
+
 Map and rules for every agent and human working in this repository.
 Update it in the change that makes it untrue. Durable instructions only:
 no changelog, status, trackers or style rules.
@@ -71,8 +77,13 @@ Each directory's README states its purpose and status; update it, and
    `docs/status/` only: update `README.md` for working features and
    `REMAINING.md` for gaps in the same PR as the code (ADR-0024).
    Use PRs for handoff, not per-task files or direct commits on `main`.
-3. Before opening a PR, run the checks below for what you changed, and the
-   hygiene scan of the whole branch:
+3. Before pushing, review every outgoing commit, not just the final diff.
+   Check tracked files, author and committer identities, screenshots and
+   attachments. Use a GitHub-provided noreply email for commits, including
+   GitHub-created merges. Check GitHub email privacy separately from
+   local Git settings. Stop if the identity or content would disclose
+   private information. Push only the intended ref, never all local refs.
+   Run the checks below for what you changed and the whole-branch scan:
    `sh scripts/check-hygiene.sh --range origin/main...HEAD`.
 4. **Opening a PR includes merging it and cleaning up.** Treat “push and
    open a PR”, “create a pull request” and equivalent requests as the full
@@ -212,16 +223,23 @@ names and the manifest format: change them together
 
 ## Never commit
 
-The repository is public. `scripts/check-hygiene.sh` and gitleaks enforce
-this in CI; also read your diff for what patterns cannot catch.
+`scripts/check-hygiene.sh` and gitleaks catch some mistakes, not all of
+these. `.gitignore` does not untrack files or erase history. If you find a
+possible leak, report its location without repeating the value; do not
+rewrite public history or change credentials without explicit approval.
 
 - Secrets: tokens, passwords, API keys, private keys, `.env` files,
-  webhook URLs with tokens, signing keys. A test key that must be committed
-  is named `*-TEST-ONLY*`.
-- Machine data: home, user and temp paths (`/home/<user>`, worktree and
-  agent temp dirs), real usernames, hostnames, public or internal IPs, MAC
-  addresses, serial numbers. Use `~`, `/home/<user>`, `example.com`,
-  `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`.
+  webhook URLs with tokens, private signing material. A test key that must
+  be committed is named `*-TEST-ONLY*`.
+- Private operational details: actual key locations, key protection status,
+  backup locations, recovery procedures and machine-specific signing notes.
+  Document generic commands with placeholders. Public verification keys and
+  key IDs are intended to be public; private signing keys never are.
+- Personal or machine data: personal email addresses, home and temp paths
+  (`/home/<user>`, worktree and agent temp dirs), real usernames, hostnames,
+  public or internal IPs, MAC addresses and serial numbers. Use `~`,
+  `/home/<user>`, `example.com`, `192.0.2.0/24`, `198.51.100.0/24`,
+  `203.0.113.0/24`, `2001:db8::/32`.
 - Malware or live samples, anywhere. Generate test artifacts at runtime.
 - Third-party rules or IOC lists without a license check recorded in that
   directory's README (ADR-0009).
