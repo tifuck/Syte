@@ -191,7 +191,9 @@ cp "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/live-alert.sh tests/integration/exec-sensor-lib.sh \
     tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest \
     rules/behavior/execution/LNX-EXEC-0004.yaml \
-    rules/fim/sensitive.yaml rules/fim/system.yaml "$art/"
+    rules/fim/sensitive.yaml rules/fim/system.yaml \
+    rules/ioc/eset-linux.ioc.txt rules/yara/eset-linux.yar \
+    rules/yara/reversinglabs-linux.yar rules/yara/syte-test.yar "$art/"
 (cd "$art" && sha256sum * >live.sha256 && cat live.sha256)
 manifest=$(sha256sum <"$art/live.sha256" | cut -d' ' -f1)
 pin=50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0

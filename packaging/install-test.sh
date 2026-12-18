@@ -38,7 +38,7 @@ update_timer=usr/lib/systemd/system/syte-update.timer
 install -m 0644 "$repo/packaging/syte-update.service" "$update_service"
 install -m 0644 "$repo/packaging/syte-update.timer" "$update_timer"
 state=$stage/var/lib/syte
-for f in pack.manifest behavior/execution/LNX-EXEC-0004.yaml fim/sensitive.yaml fim/system.yaml; do
+for f in pack.manifest $(awk '!/^#/ && NF == 3 { print $3 }' "$repo/rules/pack.manifest"); do
 	install -Dm 0644 "$repo/rules/$f" "$pack/$f"
 done
 
@@ -718,13 +718,36 @@ failed_upgrade
 [ "$(cat "$state/store.db")" = store ] && [ ! -e "$state/store.db-shm" ] && [ ! -e "$state.portable-old" ] || exit 1
 cp "$work/agent" "$agent"
 
+# The pack's starter scan content, absent from receipts up to 0.1.3.
+scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
+# Turns the installation in $stage into one an older installer left: the
+# files named in $@ and the pack directories they leave empty are gone,
+# and the receipt owns the rest, in the installer's order.
+legacy() (
+	cd "$stage"
+	receipt=usr/lib/syte/portable.sha256
+	head -n 1 "$receipt" > "$work/receipt"
+	for f in $(awk 'NR > 1 { print $2 }' "$receipt"); do
+		if printf '%s\n' "$@" | grep -Fxq "$f"; then rm "$f"; else sha256sum "$f"; fi
+	done >> "$work/receipt"
+	for d in "$pack/ioc" "$pack/yara"; do
+		if [ -z "$(ls -A "$d")" ]; then rmdir "$d"; fi
+	done
+	cat "$work/receipt" > "$receipt"
+)
+owns_scan() {
+	for f in $scan; do
+		grep -Fq "  $f" "$stage/usr/lib/syte/portable.sha256" && cmp "$f" "$stage/$f" || exit 1
+	done
+}
+
 # A receipt from before the update units: an upgrade adds and owns them,
 # a removal takes them away again.
 (
 	stage=$work/legacy
 	mkdir -p "$stage/usr/lib"
 	cp "$os" "$stage/usr/lib/os-release"
-	sed 's/^core="\$base_core \$update_units"$/core=$base_core/' "$repo/packaging/install.sh" > install.sh
+	install -m 0755 "$repo/packaging/install.sh" install.sh
 	# A linked status directory is left alone.
 	mkdir -p "$stage/var/lib" "$work/linked-status"
 	ln -s "$work/linked-status" "$stage/var/lib/syte-update"
@@ -732,13 +755,13 @@ cp "$work/agent" "$agent"
 	apply
 	[ "$(stat -c %a "$work/linked-status")" = 700 ] || exit 1
 	rm "$stage/var/lib/syte-update"
+	legacy "$update_service" "$update_timer" $scan
 	if grep -Fq syte-update "$stage/usr/lib/syte/portable.sha256"; then exit 1; fi
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
 	# ctl 0.1.0 under a strict root umask left the status unreadable;
 	# the upgrade opens it to the desktop again.
 	mkdir -m 0700 "$stage/var/lib/syte-update"
 	install -m 0600 /dev/null "$stage/var/lib/syte-update/status.json"
-	install -m 0755 "$repo/packaging/install.sh" install.sh
 	manifest 0.0.2
 	apply
 	[ "$(stat -c %a "$stage/var/lib/syte-update")" = 755 ] || exit 1
@@ -747,6 +770,7 @@ cp "$work/agent" "$agent"
 	cmp "$update_timer" "$stage/$update_timer"
 	cmp "$update_service" "$stage/$update_service"
 	[ "$(stat -c %a "$stage/$update_timer")" = 644 ]
+	owns_scan
 	# A file ctl did not finish keeps the status directory; nothing foreign is removed.
 	mkdir -p "$stage/var/lib/syte-update"
 	echo '{}' > "$stage/var/lib/syte-update/status.json"
@@ -754,6 +778,23 @@ cp "$work/agent" "$agent"
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
 	[ ! -e "$stage/var/lib/syte-update/status.json" ] && [ -f "$stage/var/lib/syte-update/.status-1.tmp" ] || exit 1
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+)
+# A receipt with the update units but without the starter scan content:
+# an upgrade adds and owns it, a removal takes it away again.
+(
+	stage=$work/legacy-scan
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	install -m 0755 "$repo/packaging/install.sh" install.sh
+	manifest 0.0.1
+	apply
+	legacy $scan
+	[ ! -e "$stage/$pack/ioc" ] && [ ! -e "$stage/$pack/yara" ] || exit 1
+	manifest 0.0.2
+	apply
+	owns_scan
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )
 # Fail after linking the old unit, when both binaries have been replaced

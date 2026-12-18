@@ -229,7 +229,8 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   and read errors are findings. Bounds: pack 3 levels, 16384 entries,
   256 MiB, 64 MiB per file (manifest 1 MiB); `rules.d` 1 level, 8192
   entries, 64 MiB, 1 MiB per behavior file. The separate local IOC walk
-  has the same depth and entry bounds, 128 MiB total, 64 MiB per file.
+  has the same depth and entry bounds, 128 MiB total, 64 MiB per file,
+  and hands each list to the parser before it reads the next (P3.3.10).
 - `Rules::ioc` (P3.3.7) combines verified `ioc/` lists with local lists
   through `IocSetBuilder`. The pack's bytes are released before the local
   list walk, and each local file's bytes after parsing. `Rules::yara`

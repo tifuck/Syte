@@ -310,9 +310,37 @@ fn the_repository_pack_loads() {
     let rules = load_at_start(&dirs.config);
     assert!(!rules.pack_refused());
     assert_eq!(rules.pack().map(PackRecord::pack), Some("default"));
-    assert_eq!(rules.pack().map(PackRecord::version), Some(3));
+    assert_eq!(rules.pack().map(PackRecord::version), Some(4));
     assert_eq!(ids(&rules), ["LNX-EXEC-0004"]);
     assert_eq!(counter(&rules, "rules.loaded"), Some(1));
+    // The starter scan content loads with the pack: every entry of the
+    // list and every YARA file.
+    let list = fs::read_to_string(root.join("ioc/eset-linux.ioc.txt")).unwrap();
+    let entries = list
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .count();
+    assert!(entries > 100, "{entries}");
+    assert_eq!(list_ids(&rules), ["eset-linux"]);
+    assert_eq!(rules.ioc().sha256_len(), entries);
+    assert_eq!(rules.yara().map(|y| y.rule_count()), Some(67));
+
+    // A local list streamed beside the pack's list: a digest of a file
+    // generated here matches it, the pack's lists do not.
+    let fixture = put(
+        dirs.tmp.path(),
+        "fixture.txt",
+        b"benign starter content fixture
+",
+    );
+    let digest = sha256(&fs::read(&fixture).unwrap());
+    let local = ioc_list("local-fixture", "sha256", &[digest.to_string()]);
+    put(&dirs.local(), "fixture.ioc.txt", local.as_bytes());
+    let rules = load_at_start(&dirs.config);
+    assert_eq!(list_ids(&rules), ["local-fixture", "eset-linux"]);
+    let hit = rules.ioc().lookup_sha256(&digest).unwrap();
+    assert_eq!(hit.list().id(), "local-fixture");
+    assert!(rules.ioc().lookup_sha256(&sha256(b"other")).is_none());
 }
 
 #[test]
@@ -1019,6 +1047,45 @@ fn the_walk_stops_at_its_entry_and_byte_bounds() {
 }
 
 #[test]
+fn the_streaming_walk_hands_over_each_file_before_reading_the_next() {
+    let tmp = TempDir::new("stream");
+    fs::set_permissions(tmp.path(), Permissions::from_mode(0o755)).unwrap();
+    for name in ["c", "a", "b"] {
+        put(tmp.path(), name, b"12345");
+    }
+    let bounds = Bounds {
+        depth: 1,
+        entries: 3,
+        total_bytes: 14,
+        list_irregular: false,
+    };
+    let mut seen = Vec::new();
+    let tree = walk::walk_each(tmp.path(), bounds, &|_| Want::Read(10), &mut |item| {
+        if item.path == "a" {
+            // Not read yet: the walk reads `b` after `a` is handed over.
+            put(tmp.path(), "b", b"123");
+        }
+        seen.push((item.path, item.bytes.unwrap()));
+    });
+    let seen: Vec<(&str, &[u8])> = seen.iter().map(|(p, b)| (p.as_str(), &b[..])).collect();
+    assert_eq!(seen, [("a", &b"12345"[..]), ("b", b"123"), ("c", b"12345")]);
+    assert!(tree.items.is_empty(), "nothing is kept");
+    // The byte bound counts the bytes handed over: `c` would make 13.
+    let bounds = Bounds {
+        total_bytes: 12,
+        ..bounds
+    };
+    let tree = walk::walk_each(tmp.path(), bounds, &|_| Want::Read(10), &mut |_| {});
+    assert!(matches!(
+        tree.findings[..],
+        [walk::Finding {
+            problem: Problem::Bytes(12),
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn the_walk_reads_three_pack_levels_and_lists_documentation_unread() {
     let tmp = TempDir::new("levels");
     fs::set_permissions(tmp.path(), Permissions::from_mode(0o755)).unwrap();
@@ -1361,19 +1428,28 @@ fn reload_keeps_the_running_lists_or_swaps_them_with_a_new_generation() {
     let first = running.ioc().generation();
     assert_eq!(running.ioc().sha256_len(), 1);
 
-    // A newer pack with a bad list: refused, the caller keeps `running`.
+    // A newer pack with a bad list: refused, the caller keeps `running`,
+    // without the local list streamed in for the refused candidate.
     dirs.ioc_pack(2, &pack_hashes(&[1]).replace("#type: sha256", "#type: md5"));
+    put(
+        &dirs.local(),
+        "a.ioc.txt",
+        local_net("local-a", "198.51.100.0/24").as_bytes(),
+    );
     let why = reload(&dirs.config, &running).unwrap_err();
     assert!(why.contains("an IOC list of the pack is invalid"), "{why}");
     assert_eq!(running.ioc().generation(), first);
+    assert_eq!(list_ids(&running), ["demo-hashes"]);
+    assert_eq!(listed(&running, "198.51.100.9"), None);
 
-    // Fixed, with one more digest: swapped.
+    // Fixed, with one more digest: swapped with the local list.
     dirs.ioc_pack(3, &pack_hashes(&[1, 3]));
     let next = reload(&dirs.config, &running).unwrap();
     assert_eq!(next.pack().unwrap().version(), 3);
     assert_eq!(next.ioc().sha256_len(), 2);
     assert!(next.ioc().lookup_sha256(&digest(3)).is_some());
     assert!(next.ioc().generation() > first);
+    assert_eq!(list_ids(&next), ["local-a", "demo-hashes"]);
 }
 
 #[test]
@@ -1444,8 +1520,8 @@ fn item(path: &str, bytes: &str) -> walk::Item {
 }
 
 #[test]
-fn local_list_bytes_are_released_as_each_list_is_parsed() {
-    let mut items = vec![
+fn local_lists_are_parsed_one_at_a_time_in_walk_order() {
+    let items = [
         item("a.ioc.txt", &local_net("local-a", "198.51.100.0/24")),
         item("b.ioc.txt", "#ioc-list 1\n#type: ip\n"),
         walk::Item {
@@ -1453,8 +1529,11 @@ fn local_list_bytes_are_released_as_each_list_is_parsed() {
             bytes: None,
         },
     ];
-    let lists = ioc::Pending::default().finish("/x/rules.d/", &mut items);
-    assert!(items.iter().all(|i| i.bytes.is_none()), "{items:?}");
+    let mut pending = ioc::Pending::default();
+    for item in items {
+        pending.local("/x/rules.d/", item);
+    }
+    let lists = pending.finish();
     let set = lists.load.set();
     let paths: Vec<&str> = set.lists().iter().map(|l| l.path()).collect();
     assert_eq!(paths, ["/x/rules.d/a.ioc.txt"]);
@@ -1471,9 +1550,12 @@ fn local_list_bytes_are_released_as_each_list_is_parsed() {
 #[test]
 fn failed_pack_lists_leave_the_local_lists_of_the_same_build() {
     let bad = pack_hashes(&[1]).replace("Demo", "# not a label");
-    let pending = ioc::Pending::pack([("demo-hashes.ioc.txt", bad.as_bytes())]);
-    let mut items = vec![item("a.ioc.txt", &local_net("local-a", "198.51.100.0/24"))];
-    let lists = pending.finish("/x/rules.d", &mut items);
+    let mut pending = ioc::Pending::pack([("demo-hashes.ioc.txt", bad.as_bytes())]);
+    pending.local(
+        "/x/rules.d",
+        item("a.ioc.txt", &local_net("local-a", "198.51.100.0/24")),
+    );
+    let lists = pending.finish();
     assert_eq!(lists.load.pack(), PackStatus::Failed);
     let ids: Vec<&str> = lists.load.set().lists().iter().map(|l| l.id()).collect();
     assert_eq!(ids, ["local-a"]);

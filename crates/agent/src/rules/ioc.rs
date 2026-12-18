@@ -88,17 +88,20 @@ impl Pending {
         self.builder.add(list);
     }
 
-    /// Parses the local items the walk of `local_dir` read, releasing each
-    /// file's bytes once it is parsed, and builds the set (IOC-LISTS.md
-    /// 2.3). When the pack's lists fail, the set holds the local lists
-    /// only, as a build without the pack would.
-    pub fn finish(mut self, local_dir: &str, local: &mut [Item]) -> Lists {
-        let dir = local_dir.trim_end_matches('/');
-        for item in local {
-            if let Some(bytes) = item.bytes.take() {
-                self.add(Source::Local, &format!("{dir}/{}", item.path), &bytes);
-            }
+    /// Parses one local list the walk of `local_dir` handed over and
+    /// releases its bytes before the walk reads the next one (IOC-LISTS.md
+    /// 6). Lists are parsed in the walk's order.
+    pub fn local(&mut self, local_dir: &str, item: Item) {
+        if let Some(bytes) = item.bytes {
+            let dir = local_dir.trim_end_matches('/');
+            self.add(Source::Local, &format!("{dir}/{}", item.path), &bytes);
         }
+    }
+
+    /// Builds the set from the lists parsed (IOC-LISTS.md 2.3). When the
+    /// pack's lists fail, the set holds the local lists only, as a build
+    /// without the pack would.
+    pub fn finish(self) -> Lists {
         Lists {
             load: self.builder.finish(),
             entries: self.entries,

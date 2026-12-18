@@ -1,7 +1,7 @@
 # scripts
 
 POSIX shell tools for repository hygiene, release preparation, disposable VM
-tests and building the eBPF object. See `crates/sensor-linux-ebpf/README.md`
+tests, building the eBPF object and refreshing third-party scan content. See `crates/sensor-linux-ebpf/README.md`
 for eBPF prerequisites.
 
 ## Optional release
@@ -219,6 +219,24 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
   `gpgv`, `flock`, coreutils, and one seed tool. KVM if `/dev/kvm` is
   readable and writable, else TCG (slow). x86_64 hosts only; aarch64 is
   manual for now (`tests/README.md`).
+
+## Scan content refresh
+
+`refresh-scan-content.sh` regenerates the third-party starter IOC list and
+YARA files of the default pack (`rules/ioc/eset-linux.ioc.txt`,
+`rules/yara/eset-linux.yar`, `rules/yara/reversinglabs-linux.yar`) from
+pinned upstream commits. Run it by hand only, with curl and network access;
+CI, builds and tests never fetch content:
+
+```sh
+sh scripts/refresh-scan-content.sh [--eset COMMIT] [--rl COMMIT]
+```
+
+`COMMIT` is a full commit id of the ESET or ReversingLabs repository; the
+defaults are the commits the shipped files came from. Then check the
+licences again, review the diff and update the pack manifest as
+[rules/README.md](../rules/README.md) says. Sources and licence check:
+[rules/ioc/](../rules/ioc/README.md), [rules/yara/](../rules/yara/README.md).
 
 ## Tests
 

@@ -42,7 +42,9 @@ or edited) updates the manifest in the same commit:
    fails while the manifest and the files differ, and its message prints
    the inventory of the files present.
 
-Status: the default pack contains the [experimental execution audit rule](behavior/execution/README.md)
-and both default [FIM watchlists](fim/README.md). The loaders support IOC and
-YARA sources, but none ship by default.
+Status: the default pack contains the [experimental execution audit rule](behavior/execution/README.md),
+both default [FIM watchlists](fim/README.md), a starter
+[SHA-256 list](ioc/README.md) and starter [YARA rules](yara/README.md)
+(P3.5.9). `scripts/refresh-scan-content.sh` regenerates the third-party
+files by hand; update the manifest afterwards as above.
 Design: docs/architecture/DETECTION.md, docs/architecture/PACKS.md
