@@ -3,7 +3,7 @@
 Status: specification v1 (P3.3.1), implemented in `crates/engine`
 (module `ioc`). The agent's list loader reads the files (P3.3.7, with the
 rule loader of P3.1.6: [OVERVIEW.md](OVERVIEW.md), "Loading detection
-content"); initial content is P3.5.9.
+content"); the starter content of P3.5.9 ships in the default pack.
 Default lists: [../../rules/ioc/](../../rules/ioc/README.md).
 
 Decisions: ADR-0004 (IOCs are plain text with a header naming the source
@@ -267,17 +267,19 @@ included): a loaded SHA-256 entry costs 36 bytes (32 for the digest in a
 sorted array, 4 for an index into a table of distinct list and label
 pairs), an IP entry 8 (IPv4) or 20 (IPv6) bytes. At the totals' limits the
 hash set is 36 MiB and the IP set at most 5 MiB. The packaged content
-P3.5.9 selects is expected to stay near 100 000 hashes (about 3.5 MiB);
-the limits leave room for local feeds (P7.4.3). Loading is transient on
+is expected to stay under 100 000 hashes (about 3.5 MiB; the P3.5.9
+starter list has 311); the limits leave room for local feeds (P7.4.3). Loading is transient on
 top: the parser keeps 40 bytes per hash entry, and `IocSetBuilder` keeps
 the parsed lists until `finish` has built the set from them, so parsed
 lists and the new set exist together; on reload the running set stays
 alive beside the new one until it is replaced and its last reader lets
 it go. The agent's loader parses the pack's lists while it holds the
 pack (PACKS.md bounds), drops the pack's bytes, then reads the local
-lists: the walk reads all of them (at most 128 MiB) before the first is
-parsed, and each one's bytes are released once it is parsed (one file
-at a time is P3.3.10). The 320 MiB of raw file bytes the loader can hold
+lists one file at a time (P3.3.10): the walk hands each list to the
+parser before it reads the next and its bytes are released once it is
+parsed, so at most one list's bytes (64 MiB plus one byte) are held. The
+walk's 128 MiB cap still counts every byte read, and lists are parsed in
+the walk's byte order. The 320 MiB of raw file bytes the loader can hold
 at once (OVERVIEW.md, "Loading detection content") is a sum of read
 caps, not RSS or total allocations.
 

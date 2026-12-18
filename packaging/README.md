@@ -194,7 +194,7 @@ Each run needs a fresh, empty host target (0700). The script uses the
 no option to supply an ordinary agent. It checks the three lifecycle
 program symbols, the digest string and the complete embedded ELF byte range.
 It remaps build paths (including Cargo registry sources), scans the staged
-files for local paths and test hooks and checks the pinned default v3
+files for local paths and test hooks and checks the pinned default v4
 inventory, sizes and hashes. No loose BPF object is installed.
 
 Outputs under `CARGO_TARGET_DIR`: `syte-VERSION-linux-ARCH-MODE.tar.gz`,
@@ -258,9 +258,11 @@ Both modes include `/usr/bin/syte-agent`,
 `/usr/bin/syte-ctl`, `/usr/lib/systemd/system/syte-agent.service`,
 `syte-update.service` and `syte-update.timer` next to it,
 `/etc/syte/agent.toml` and `/usr/share/syte/rules/` (manifest,
-`behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`).
-A receipt from before the update units owns the other files only; the next
-update adds the units to it.
+`behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`,
+`ioc/eset-linux.ioc.txt`, `yara/eset-linux.yar`, `yara/reversinglabs-linux.yar`,
+`yara/syte-test.yar`). A receipt from before the update units owns the
+other files only, and one from 0.1.3 or earlier, before the starter scan content,
+does not own the `ioc/` and `yara/` files; the next update adds them to it.
 
 ### Verified support matrix
 
@@ -416,7 +418,7 @@ connect without refreshed groups. A later ACL failure does not fail the
 service. Installation requires the ACL and successful `ctl status` and
 `ctl alerts list` as that uid with no supplementary groups or elevated
 capabilities. Both modes verify the running executable, version, process
-hooks, default v3 pack and store through systemd and `ctl`.
+hooks, default v4 pack and store through systemd and `ctl`.
 
 Also test from the actual **already logged-in** desktop session without
 sudo, `newgrp` or relogin: check `syte-ctl status --json` and

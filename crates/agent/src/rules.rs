@@ -620,7 +620,15 @@ pub(crate) fn load_changed(
     // All pack consumers now own their results. Do not overlap the raw
     // pack bytes with the second walk's local list buffers.
     drop(pack);
-    let mut local_ioc = walk::walk(dirs.local_dir.as_path(), ioc::LOCAL_BOUNDS, &ioc::want);
+    // One list at a time: each is parsed and its bytes released before the
+    // walk reads the next (IOC-LISTS.md 6).
+    let local_dir = dirs.local_dir.as_str();
+    let mut local_ioc = walk::walk_each(
+        dirs.local_dir.as_path(),
+        ioc::LOCAL_BOUNDS,
+        &ioc::want,
+        &mut |item| pending.local(local_dir, item),
+    );
     if missing(&local_ioc) {
         local_ioc.findings.clear();
     }
@@ -633,7 +641,7 @@ pub(crate) fn load_changed(
             ),
         );
     }
-    let lists = pending.finish(dirs.local_dir.as_str(), &mut local_ioc.items);
+    let lists = pending.finish();
     report.ioc_diagnostics(&lists, dirs);
     if lists.load.pack() == PackStatus::Failed
         && let Ok((record, _)) = &content

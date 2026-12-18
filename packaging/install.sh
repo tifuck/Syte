@@ -85,7 +85,11 @@ $pack/fim/sensitive.yaml $pack/fim/system.yaml $remover"
 # timer and the timer is PartOf the agent: no enablement link of its own.
 # Receipts from before these units own base_core only.
 update_units="usr/lib/systemd/system/syte-update.service usr/lib/systemd/system/syte-update.timer"
-core="$base_core $update_units"
+# The pack's starter IOC and YARA files. Receipts from before them own
+# base_core and update_units only.
+scan_content="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar
+$pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
+core="$base_core $update_units $scan_content"
 prior_core=$core
 access=usr/lib/syte/desktop-access.sh
 enrollment=usr/lib/syte/desktop-user
@@ -115,7 +119,11 @@ if ! absent "$root/$receipt"; then
 	regular "$root/$receipt"
 	read -r previous old boot < "$root/$receipt"
 	case $boot in [0-9]*:*) ;; *) die 'unknown boot link ownership; unsupported receipt' ;; esac
-	grep -Fq "  ${update_units%% *}" "$root/$receipt" || prior_core=$base_core
+	if ! grep -Fq "  ${update_units%% *}" "$root/$receipt"; then
+		prior_core=$base_core
+	elif ! grep -Fq "  ${scan_content%% *}" "$root/$receipt"; then
+		prior_core="$base_core $update_units"
+	fi
 	case $old in
 		cli) owned=$prior_core ;;
 		desktop) owned="$prior_core $desktop" ;;
@@ -131,16 +139,21 @@ if ! absent "$root/$receipt"; then
 	[ "$actual" = "$(cat "$root/$receipt")" ] || die 'modified installation; refusing to replace or delete'
 fi
 
-# The four required regular files were checked individually (or the tree
+# The required regular files were checked individually (or the tree
 # must be empty). Count everything except the exact permitted directories.
 check_tree() {
 	[ -d "$1" ] || return 0
 	entries=$(find "$1" -mindepth 1 ! \( -type d \( -path "$1/behavior" -o \
-		-path "$1/behavior/execution" -o -path "$1/fim" \) \) -prune -printf .)
+		-path "$1/behavior/execution" -o -path "$1/fim" -o -path "$1/ioc" -o \
+		-path "$1/yara" \) \) -prune -printf .)
 	[ "$entries" = "$2" ] || die "foreign packaged content: $1"
 }
+# One dot per pack member in the file list $1.
+pack_members() {
+	for f in $1; do case $f in "$pack"/*) printf . ;; esac; done
+}
 parents "$root/$pack"
-check_tree "$root/$pack" "${old:+....}"
+check_tree "$root/$pack" "${old:+$(pack_members "$prior_core")}"
 
 # Debian may report /lib even when the installed path is under /usr.
 # Never follow a staged absolute symlink into the host filesystem.
@@ -287,7 +300,7 @@ withdraw_reader() {
 }
 
 # Stage on the destination filesystem. The verified tree cannot contain
-# even temporary files. Its four fixed members have distinct basenames.
+# even temporary files. Its fixed members have distinct basenames.
 locations() {
 	dst=$root/$1
 	case $1 in
@@ -426,7 +439,7 @@ leftovers() {
 			rm "$root/$f" || echo "syte: could not remove /$f" >&2
 		fi
 	done
-	for d in var/lib/syte-update $pack/behavior/execution $pack/behavior $pack/fim $pack usr/share/syte usr/lib/syte; do
+	for d in var/lib/syte-update $pack/behavior/execution $pack/behavior $pack/fim $pack/ioc $pack/yara $pack usr/share/syte usr/lib/syte; do
 		if [ ! -L "$root/$d" ] && [ -d "$root/$d" ]; then
 			rmdir --ignore-fail-on-non-empty "$root/$d" || echo "syte: could not remove /$d" >&2
 		fi
@@ -525,7 +538,7 @@ case ${0##*/} in
 			begin "$owned" "$unlink_boot"
 			quiesce
 			# Stopped with the agent (PartOf); also when started by hand.
-			if [ -z "$root" ] && [ "$prior_core" = "$core" ]; then system stop syte-update.timer; fi
+			if [ -z "$root" ] && [ "$prior_core" != "$base_core" ]; then system stop syte-update.timer; fi
 			if [ "$old" = desktop ]; then withdraw_reader; userns_remove; fi
 			for f in $pending; do replace "$f" remove; done
 			if [ -z "$root" ]; then
@@ -770,13 +783,13 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v3 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = c545050fb6b30aada245b31024834acea8953f917a5b9ab7b4984bb9e61a8647 ] || die 'expected the default v3 pack'
+# Pin the default v4 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = 0f201583e8ba9ec3c9e60e86d26ba5ec3c93eb8a90090616be68c8eb6951d60b ] || die 'expected the default v4 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"
 done < "$pack/pack.manifest"
-check_tree "$pack" ....
+check_tree "$pack" "$(pack_members "$core")"
 
 # Parse only fixed ELF header fields, without running the binaries or ldd.
 elf() {
@@ -888,7 +901,7 @@ case " $files " in *" $userns_profile "*)
 esac
 inventory "$version" "$mode${userns_owned:+-userns}" $managed > "$root/$receipt.portable-new"
 replace "$receipt"
-check_tree "$root/$pack" ....
+check_tree "$root/$pack" "$(pack_members "$core")"
 if [ -n "$root" ]; then
 	finish
 	local_rules

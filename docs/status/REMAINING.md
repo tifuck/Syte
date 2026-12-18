@@ -7,12 +7,9 @@ checks. IDs refer to the original task details in Git history.
 
 ## 1. Finish the existing Linux paths
 
-- **Make scanning usable.** With the engine and loaders in place, add licensed
-  starter IOC and YARA content with source and refresh instructions. Stream
-  local IOC files one at a time without changing limits, order or atomic
-  reload. Expose `syte-ctl scan <path>` through the agent. Generated fixtures
-  must show matches, clean results, skips and timeouts distinctly. Verify
-  failed reloads preserve the active generation. (P3.5.9, P3.3.10, P3.3.8)
+- **Make scanning usable.** With the engine, loaders and starter content in
+  place, expose `syte-ctl scan <path>` through the agent. Generated fixtures
+  must show matches, clean results, skips and timeouts distinctly. (P3.3.8)
 - **Bound resource use.** Benchmark queue loss, alert latency, scanner and
   pack memory, and idle/build costs with and without five-second console
   refresh. Repeat with file and connection loads once those sensors exist.

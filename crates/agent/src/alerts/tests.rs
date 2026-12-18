@@ -176,6 +176,8 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         pack.join("behavior"),
         pack.join("behavior/execution"),
         pack.join("fim"),
+        pack.join("ioc"),
+        pack.join("yara"),
         overrides.clone(),
     ] {
         fs::create_dir(&dir).unwrap();
@@ -191,6 +193,10 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         "behavior/execution/LNX-EXEC-0004.yaml",
         "fim/sensitive.yaml",
         "fim/system.yaml",
+        "ioc/eset-linux.ioc.txt",
+        "yara/eset-linux.yar",
+        "yara/reversinglabs-linux.yar",
+        "yara/syte-test.yar",
     ] {
         put(&pack.join(name), &fs::read(repository.join(name)).unwrap());
     }
@@ -204,7 +210,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 3);
+    assert_eq!(rules.pack().unwrap().version(), 4);
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }
