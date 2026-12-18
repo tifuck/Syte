@@ -32,7 +32,8 @@ Column forms (`src/sql.rs`):
 ## `alerts`
 
 One row per alert, identified by the key of its `alert.raise` event. Rows
-stay until acknowledged and then until retention (P5.3.3) removes them.
+stay until acknowledged and then until retention (P5.3.3, `src/retention.rs`)
+removes them; the size cap can remove any row.
 
 - `seq` INTEGER, primary key, `AUTOINCREMENT`: store order, never reused,
   also after deletes, so clients can page and catch up by it.
@@ -77,6 +78,9 @@ state is an `EXISTS` on `action_audit_by_alert` per listed row. A test
 (`src/alerts.rs`) checks these plans with `EXPLAIN QUERY PLAN`; get, update and acknowledge by key use the unique index on
 `(boot_id, event_id)`.
 
+New databases use `auto_vacuum=INCREMENTAL` (P5.3.3), set before the first
+table; older ones keep `NONE`. Retention needs no schema change.
+
 ## `alert_change_counter`
 
 One row: the last change position handed out. A row of its own, not
@@ -100,8 +104,8 @@ change; the store merges it so values only move one way.
 - `boot_id` BLOB: incident id, the boot id of the alert that opened it
   (16 bytes).
 - `event_id` INTEGER: incident id, that alert's event id (u64). Unique
-  with `boot_id`. No foreign key: the incident outlives the alert's
-  retention.
+  with `boot_id`. No foreign key: the incident can outlive its opening
+  alert. Retention removes a closed incident with its last alert.
 - `severity` INTEGER: rank, `info` 0 to `critical` 4; only rises.
 - `first_seen_ns` INTEGER: earliest first seen of its alerts (u64, wall
   clock); only falls.

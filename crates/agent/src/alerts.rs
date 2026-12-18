@@ -193,6 +193,33 @@
 //!   as `alerts.incidents_*`. The tracker bounds its own state
 //!   (INCIDENTS.md section 5).
 //!
+//! # Retention (P5.3.3)
+//!
+//! The `alerts` thread also prunes the store to the `[store]` limits of
+//! `agent.toml` ([`retention`]), between requests like the allowlist
+//! refresh:
+//!
+//! - Each run is one [`Store::prune`] call: at most [`PRUNE_BATCH`]
+//!   alerts by age and as many by the size cap, one transaction, then at
+//!   most 4 MiB of free pages given back. While a call reports more to do,
+//!   the next runs as soon as the next queued request is served, so a
+//!   large backlog never holds up writes or clients for more than one
+//!   batch. Otherwise the next runs after [`PRUNE_INTERVAL`]; the first
+//!   right after start.
+//! - The cap is checked by each run, so the store can pass it by what one
+//!   [`PRUNE_INTERVAL`] of alerts writes.
+//! - Counters: `alerts.pruned` (by age), `alerts.pruned_capped`,
+//!   `alerts.pruned_incidents`, `alerts.pruned_events`,
+//!   `alerts.pruned_audit`, `alerts.prune_failed`, and
+//!   `alerts.store_bytes`, the pages in use after the last run. A run that
+//!   removed alerts by the cap raises `agent:store-capped` through the hook
+//!   [`AlertService::connect_health`] sets (one raised before waits for
+//!   it), logged once per episode. A failed run is counted and logged
+//!   once until one succeeds, and retried after [`PRUNE_INTERVAL`].
+//! - An alert the cap removed while its dedupe entry or incident is still
+//!   open makes the next update or incident write fail as "not found",
+//!   which the failure paths above already handle.
+//!
 //! # Shutdown
 //!
 //! [`AlertService::shutdown`] runs after the pipeline and the control
@@ -218,7 +245,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syte_common::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventStamper,
-    Ident, MonoTime, RequestId, SensorEvent, SharedBody, User, WallTime,
+    Ident, MonoTime, RequestId, SensorEvent, SharedBody, StoreConfig, User, WallTime,
 };
 use syte_engine::alert::{
     AgentAlert, AlertOutcome, AlertUpdate, Alerter, Context, KnownBad, Raise, Trigger, YaraMatch,
@@ -229,8 +256,8 @@ use syte_engine::process_tree::ProcessTree;
 use syte_engine::rules::EvaluationScratch;
 use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, AllowlistId, ChangeSeq, ConditionalAck,
-    IncidentClose, IncidentRecord, ListedAlert, NewAllowlistEntry, Store, StoredAlert,
-    StoredAllowlistEntry, StoredIncident,
+    IncidentClose, IncidentRecord, ListedAlert, NewAllowlistEntry, Pruned, Retention, Store,
+    StoredAlert, StoredAllowlistEntry, StoredIncident,
 };
 
 use crate::control::scan::{Finding, Inbox, Matched};
@@ -298,6 +325,14 @@ pub const INCIDENT_RETRY_MAX: usize = 256;
 /// Alerts without an incident that one start gives one
 /// ([`Store::recover_unlinked_alerts`]); the rest wait for the next start.
 pub const INCIDENT_RECOVER_MAX: usize = 4096;
+
+/// How often the `alerts` thread prunes the store when the last run left
+/// nothing to do (module docs, retention).
+pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Alerts one prune run removes by age, and again by the size cap: a few
+/// milliseconds of work (module docs, retention).
+pub const PRUNE_BATCH: usize = 256;
 
 /// The request channel: writes, client requests and the stop request.
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
@@ -630,6 +665,62 @@ impl HealthFlags {
     }
 }
 
+/// The store limits of the `[store]` section.
+pub fn retention(config: &StoreConfig) -> Retention {
+    Retention {
+        max_age: Duration::from_millis(config.retention_ms.get()),
+        audit_max_age: Duration::from_millis(config.audit_retention_ms.get()),
+        max_bytes: config.max_bytes.get(),
+    }
+}
+
+/// Limits that keep everything, for tests whose alerts carry fixed old
+/// times.
+#[cfg(test)]
+pub(crate) const KEEP_ALL: Retention = Retention {
+    max_age: Duration::MAX,
+    audit_max_age: Duration::MAX,
+    max_bytes: u64::MAX,
+};
+
+/// Raises one health alert kind; must not block.
+type RaiseHealth = Box<dyn Fn(AgentAlert) + Send>;
+
+/// How the `alerts` thread raises `agent:store-capped`: the hook
+/// [`AlertService::connect_health`] sets, or, before it, a raise that
+/// waits for it.
+#[derive(Default)]
+struct CapHealth {
+    raise: Mutex<Option<RaiseHealth>>,
+    pending: AtomicBool,
+}
+
+impl fmt::Debug for CapHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapHealth")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl CapHealth {
+    fn connect(&self, raise: RaiseHealth) {
+        let mut slot = self.raise.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pending.swap(false, Ordering::AcqRel) {
+            raise(AgentAlert::StoreCapped);
+        }
+        *slot = Some(raise);
+    }
+
+    fn raise(&self) {
+        let slot = self.raise.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*slot {
+            Some(raise) => raise(AgentAlert::StoreCapped),
+            None => self.pending.store(true, Ordering::Release),
+        }
+    }
+}
+
 /// Counters and limits shared by the path, the clients and the `alerts`
 /// thread.
 #[derive(Debug, Default)]
@@ -673,6 +764,16 @@ struct Shared {
     /// Alerts without an incident the last start split off, and left.
     incidents_restart_split: AtomicU64,
     incidents_restart_unlinked: AtomicU64,
+    /// What pruning removed, and the store's pages in use after the last
+    /// run.
+    pruned: AtomicU64,
+    pruned_capped: AtomicU64,
+    pruned_incidents: AtomicU64,
+    pruned_events: AtomicU64,
+    pruned_audit: AtomicU64,
+    prune_failed: AtomicU64,
+    store_bytes: AtomicU64,
+    cap_health: CapHealth,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -1303,6 +1404,13 @@ impl AlertStats {
                 "alerts.incidents_restart_unlinked",
                 load(&s.incidents_restart_unlinked),
             ),
+            ("alerts.pruned", load(&s.pruned)),
+            ("alerts.pruned_capped", load(&s.pruned_capped)),
+            ("alerts.pruned_incidents", load(&s.pruned_incidents)),
+            ("alerts.pruned_events", load(&s.pruned_events)),
+            ("alerts.pruned_audit", load(&s.pruned_audit)),
+            ("alerts.prune_failed", load(&s.prune_failed)),
+            ("alerts.store_bytes", load(&s.store_bytes)),
             ("alerts.failed", u64::from(self.failed())),
         ]
         .into_iter()
@@ -1361,9 +1469,17 @@ struct Worker {
     incidents_at: Option<Instant>,
     /// [`INCIDENT_CHECK`]; shorter in tests.
     incident_check: Duration,
-    /// The clock of [`Incidents::expire`]: [`health_clock`]; another in
-    /// tests.
+    /// The clock of [`Incidents::expire`] and of pruning:
+    /// [`health_clock`]; another in tests.
     clock: fn() -> (MonoTime, WallTime),
+    /// The store limits.
+    retention: Retention,
+    /// When to run [`Worker::prune`] next; `None` only in tests.
+    prune_at: Option<Instant>,
+    /// Whether the last prune run failed, and whether it removed alerts by
+    /// the cap (logging only).
+    prune_failing: bool,
+    capping: bool,
 }
 
 impl Worker {
@@ -1908,6 +2024,59 @@ impl Worker {
         }
     }
 
+    /// One prune run; the next follows at once while there is more to do,
+    /// else after [`PRUNE_INTERVAL`] (module docs, retention).
+    fn prune(&mut self) {
+        let now = (self.clock)().1;
+        let more = match self.store.prune(&self.retention, now, PRUNE_BATCH) {
+            Ok(done) => {
+                self.pruned(&done);
+                done.more
+            }
+            Err(e) => {
+                bump(&self.shared.prune_failed);
+                if !self.prune_failing {
+                    log::error!(
+                        "alert store: pruning failed: {e}; it is retried and further failures \
+                         are counted until a run succeeds"
+                    );
+                    self.prune_failing = true;
+                }
+                false
+            }
+        };
+        let wait = if more { Duration::ZERO } else { PRUNE_INTERVAL };
+        self.prune_at = Some(Instant::now() + wait);
+    }
+
+    fn pruned(&mut self, done: &Pruned) {
+        let s = &self.shared;
+        let add = |counter: &AtomicU64, n: usize| {
+            counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        };
+        add(&s.pruned, done.expired);
+        add(&s.pruned_capped, done.capped);
+        add(&s.pruned_incidents, done.incidents);
+        add(&s.pruned_events, done.events);
+        add(&s.pruned_audit, done.audit);
+        s.store_bytes.store(done.bytes, Ordering::Relaxed);
+        if self.prune_failing {
+            log::info!("alert store: pruning succeeds again");
+            self.prune_failing = false;
+        }
+        if done.capped > 0 {
+            if !self.capping {
+                log::warn!(
+                    "alert store: above its size cap of {} bytes; the least recently changed \
+                     alerts are removed, acknowledged ones first",
+                    self.retention.max_bytes
+                );
+            }
+            s.cap_health.raise();
+        }
+        self.capping = done.capped > 0;
+    }
+
     fn failed(&mut self, what: &str, key: EventKey, error: &syte_store::Error) {
         if !self.failing {
             log::error!(
@@ -1967,7 +2136,10 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         if worker.incidents_at.is_some_and(|at| at <= Instant::now()) {
             worker.expire_incidents();
         }
-        let wake = [worker.refresh_at, worker.incidents_at]
+        if worker.prune_at.is_some_and(|at| at <= Instant::now()) {
+            worker.prune();
+        }
+        let wake = [worker.refresh_at, worker.incidents_at, worker.prune_at]
             .into_iter()
             .flatten()
             .min();
@@ -2013,10 +2185,11 @@ impl fmt::Debug for AlertService {
 
 impl AlertService {
     /// Opens the store in the state directory `dir`, builds the allowlist
-    /// set from it, closes the incidents left open and starts the `alerts` thread as its only owner.
+    /// set from it, closes the incidents left open and starts the `alerts` thread as its only owner,
+    /// which keeps the store within `retention` (module docs, retention).
     /// Returns the service and the consumer's [`AlertPath`]. Refuses a
     /// directory this process already owns (module docs).
-    pub fn start(dir: &Path) -> Result<(Self, AlertPath), StartError> {
+    pub fn start(dir: &Path, retention: Retention) -> Result<(Self, AlertPath), StartError> {
         let claim = Claim::take(dir).ok_or_else(|| StartError::Owned(dir.to_path_buf()))?;
         let store = Store::open(dir).map_err(StartError::Store)?;
         let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -2037,6 +2210,10 @@ impl AlertService {
             incidents_at: None,
             incident_check: INCIDENT_CHECK,
             clock: health_clock,
+            retention,
+            prune_at: Some(Instant::now()),
+            prune_failing: false,
+            capping: false,
         };
         worker.refresh_allowlist(health_clock().1);
         worker.recover_incidents(health_clock().1);
@@ -2079,6 +2256,12 @@ impl AlertService {
             shared: Arc::clone(&self.shared),
             wake,
         }
+    }
+
+    /// Where `agent:store-capped` goes: `raise` is called on the `alerts`
+    /// thread, at once for a raise that waited. It must not block.
+    pub fn connect_health(&self, raise: impl Fn(AgentAlert) + Send + 'static) {
+        self.shared.cap_health.connect(Box::new(raise));
     }
 
     /// A handle for the counters.

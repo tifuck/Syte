@@ -10,8 +10,8 @@ dedupe updates and catch-up by change (P3.2.1), filtered change pages
 and alert history (P5.1.7); the allowlist API with
 its audit trail (P3.2.3); incidents and their alert links (P3.2.2). The typed APIs for the other tables come with
 their tasks: FIM baseline P3.4.1, first-seen P3.6.1, scan history P3.3.2
-and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3. Retention and
-size caps: P5.3.3.
+and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3;
+retention and the size cap (P5.3.3, below).
 Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 [SCHEMA.md](SCHEMA.md).
 
@@ -24,6 +24,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/allowlists.rs`: the allowlist API.
 - `src/audit.rs`: bounded read-only action history (P10.1.6).
 - `src/incidents.rs`: the incident API.
+- `src/retention.rs`: retention and the size cap (P5.3.3).
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
 - `migrations/`: the SQL of each migration, embedded at build time.
@@ -76,7 +77,8 @@ thread that is. A writer holds the database lock for one transaction: the
 largest today is `store_alert`, one alert plus at most 32 cited events and
 their links, then one `fsync`, a few milliseconds on local storage.
 `Store::open` runs `quick_check`, which reads the whole file: its time
-grows with the database size (retention keeps that bounded, P5.3.3).
+grows with the database size, which the size cap bounds (P5.3.3; about
+half a second for 128 MiB in a debug build).
 
 ## Rules
 
@@ -227,7 +229,44 @@ Design: docs/architecture/INCIDENTS.md (section 6).
   change first, at most `INCIDENT_PAGE_MAX`, 100): the incident with its
   alert keys in store order. The cursor is the alert cursor: a client
   lists alert changes and incident changes after the same `ChangeSeq`.
-- Deleting an alert deletes its link; the incident stays.
+- Deleting an alert deletes its link; the incident stays, unless
+  retention removes it with its last alert (below).
+
+## Retention
+
+`prune(&Retention, now, batch)` (P5.3.3) removes, in one immediate
+transaction, at most `batch` (1 to `PRUNE_BATCH_MAX`, 1024) alerts by age
+and as many again by the size cap, then gives back at most 4 MiB of free
+pages. `Pruned` counts what went, the bytes of pages in use and `more`:
+call again while set. The agent calls it from its `alerts` thread.
+
+- By age: acknowledged alerts whose acknowledgement is older than
+  `max_age`, read in acknowledgement order from `alerts_by_ack_change`
+  (an acknowledgement takes a change position, only a reopen another).
+  An alert an open incident holds stays; the walk stops at the first one
+  too young. Unacknowledged alerts never age out.
+- Audit records older than `audit_max_age` whose alert is not stored,
+  or that name none. The records of a stored alert stay, so its reopened
+  state and history do not change.
+- By the cap: while the pages in use (`page_count - freelist_count`)
+  exceed `max_bytes`, the least recently changed alerts, acknowledged
+  first, whatever their age or incident. Checked after each removal, so
+  it stops once under the cap.
+- An alert goes with its event and incident links, the cited events no
+  other alert cites, and its incident when that is closed and has no
+  alert left. An open incident stays, also without alerts. Removals take
+  no change position: clients catching up do not see them.
+- A database made by this store uses `auto_vacuum=INCREMENTAL` (set
+  before its first table); each call runs `incremental_vacuum` for at
+  most 1024 pages. A database made before keeps `NONE`: free pages are
+  reused, the file does not shrink (converting needs a whole-file
+  `VACUUM`, not run). No schema migration is involved.
+- Bounds: `tests/retention.rs` builds stores of 100k alerts (and 1M,
+  `#[ignore]`) at runtime and times open, the agent's start-up calls,
+  every page and one prune batch; pages and batches take milliseconds at
+  both sizes. `src/retention.rs` checks the plans of the prune
+  statements. The start-up recovery (`recover_unlinked_alerts`) reads
+  every alert, like `quick_check`.
 
 ## Dependencies
 
@@ -239,5 +278,5 @@ Design: docs/architecture/INCIDENTS.md (section 6).
   `process`: `geteuid()` for the owner check without `unsafe`.
 - `serde_json`, `syte-common`.
 
-Not here, by design: retention and size caps (P5.3.3), encryption, export,
-background work.
+Not here, by design: encryption, export, background work (the agent
+decides when to prune).

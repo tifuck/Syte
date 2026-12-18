@@ -95,6 +95,11 @@ that lost their incident are linked again to the one they opened or get
 one of their own, closed as `recovered` (P1.6.6,
 `alerts.incidents_restart_linked`, `_split`, `_unlinked`). An expired entry never suppresses (the engine checks the alert's wall
 time), and a stored alert stays stored whatever its incident write did.
+The `alerts` thread also prunes the store to the `[store]` limits
+(P5.3.3; `alerts` module docs, "Retention"): after start, every minute,
+and while work is left one bounded batch after each request
+(`alerts.pruned`, `_capped`, `_incidents`, `_events`, `_audit`,
+`alerts.prune_failed`, `alerts.store_bytes`).
 The store is owned and written by the `alerts` thread (P1.6.2); a store
 that does not open leaves the agent running with
 `alerts.store_available` 0 in `ctl status` and the alert requests
@@ -273,7 +278,8 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   `rules.local_skipped` counts behavior input only. A refused pack
   raises `agent:pack-refused` (critical), skipped local rules or IOC lists
   `agent:local-rules-skipped` (P1.6.2); a failed process
-  sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor").
+  sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor"); alerts
+  removed at the store's size cap `agent:store-capped` (medium, P5.3.3).
 - Status reports `rule_health` outside the pipeline counters. It counts
   `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
   lookup, even on refused reloads. Drops and read failures have separate

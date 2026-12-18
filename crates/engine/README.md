@@ -214,7 +214,8 @@ I/O, no lookups; no dependency on the store.
   (`agent:queue-loss`, `agent:pack-refused`,
   `agent:local-rules-skipped`, `agent:sensor-failed`,
   `agent:rule-homes-dropped`, `agent:rule-homes-read-failed`,
-  `agent:rule-evaluation-exhausted`; `AgentAlert::ALL`). Each returns
+  `agent:rule-evaluation-exhausted`, `agent:store-capped`;
+  `AgentAlert::ALL`). Each returns
   a `SensorEvent` the pipeline stamps.
 - `Alerter`: the builders behind a bounded dedupe table (`Deduper`):
   key = rule id, process key, object (RULES.md 8.3); window 10 minutes
