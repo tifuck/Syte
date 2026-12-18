@@ -88,8 +88,9 @@ history.
   outcomes, relogin, notification catch-up and no duplicate helper. Only XDG
   autostart has installed evidence; check the systemd user launcher, lingering
   sessions, accessibility, HiDPI and other supported desktops. Verify the
-  Groups sidebar, Atlas and adaptive page controls in the installed guest
-  at enlarged text sizes, beyond the isolated browser checks.
+  Groups sidebar, Atlas, health and capability details, and adaptive page
+  controls in the installed guest at enlarged text sizes, beyond the isolated
+  browser checks.
   (P10.3.2, P10.3.4, P10.3.5, P6.7.8, P10.3.3, P10.3.6, P10.2.8)
 - **Desktop actions are separate from read access.** Before shipping the
   proposed acknowledgement helper, resolve the bus name, review polkit

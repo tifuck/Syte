@@ -45,7 +45,10 @@ Use a unique positive JavaScript safe integer for `id` and an object for
 `args`. Only these requests run `/usr/bin/syte-ctl` with `--json`,
 an empty environment and the system default socket:
 
-- `status`, `{}`: one status document.
+- `status`, `{}`: one status document. The bridge adds `health_problems`
+  from the validated status, replacing any field by that name. This is the
+  same ordered list used by `syte-ctl status`: empty means `ok`, otherwise
+  `degraded`. It does not change the CLI JSON or the connection indicator.
 - `processes`, `{}`: one observed process document, including `seeding`,
   `incomplete` and `truncated`. An older CLI can report unsupported.
 - `rules.list`, `{offset}`: `rules list --offset <u32> --json`. One page in

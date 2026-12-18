@@ -71,12 +71,25 @@ window.Agent = (() => {
     });
   }
 
+  function capability(row) {
+    // A probe may already have been cut below this reader's byte limit.
+    const detail = row?.detail;
+    const value = detail?.hex === undefined ? detail?.str ?? detail : { hex: detail.hex };
+    return typeof row?.name === 'string' && typeof row.available === 'boolean' &&
+      (row.required === undefined || typeof row.required === 'boolean') &&
+      (value == null || wireText(value, 512));
+  }
+
   async function status() {
     const data = await read('status');
     const s = data[0];
     check(data.length === 1 && uuid(s?.host_id) && uuid(s.boot_id) && decimal(s.uptime_ns) &&
       Number.isSafeInteger(s.schema_version) && s.schema_version > 0 && text(s.agent_version) !== 'Unavailable');
-    for (const [name, max] of [['sensors', 64], ['pipeline', 128], ['capabilities', 128]]) {
+    // One reason per required probe plus up to five pipeline failures.
+    const problems = s.health_problems;
+    check(problems === undefined || (Array.isArray(problems) && problems.length <= 128 + 5 &&
+      problems.every(reason => typeof reason === 'string' && reason.length > 0)));
+    for (const [name, max] of [['sensors', 64], ['pipeline', 256], ['capabilities', 128]]) {
       const list = s[name];
       if (list === undefined) continue;
       check((Array.isArray(list) || Array.isArray(list?.items)) && items(list).length <= max);
@@ -84,7 +97,7 @@ window.Agent = (() => {
         check(typeof row?.name === 'string');
         if (name === 'sensors') check(['seen', 'sent', 'filtered', 'dropped'].every(k => decimal(row[k])));
         if (name === 'pipeline') check(decimal(row.value));
-        if (name === 'capabilities') check(typeof row.available === 'boolean');
+        if (name === 'capabilities') check(capability(row));
       }
     }
     return s;
@@ -121,7 +134,7 @@ window.Agent = (() => {
       ['error', 'warn', 'info', 'debug', 'trace'].includes(body.log_level) &&
       [body.queue_capacity, body.queue_bytes, body.client_buffer_bytes].every(n => Number.isInteger(n) && n > 0 && n <= 0xffffffff) &&
       (Array.isArray(body.capabilities) || Array.isArray(body.capabilities?.items)) && items(body.capabilities).length <= 128 &&
-      items(body.capabilities).every(row => typeof row?.name === 'string' && typeof row.available === 'boolean'));
+      items(body.capabilities).every(capability));
     return body;
   }
 

@@ -48,7 +48,12 @@ fn status_requires_one_cli_document_with_real_counter_types() {
         "pipeline": [{"name":"queue.engine.dropped","value":"0"}],
         "capabilities": [{"name":"btf","available":true}]
     });
-    assert_eq!(one(&op, &status).unwrap(), [status.clone()]);
+    let mut expected = status.clone();
+    expected["health_problems"] = json!([
+        "alert store unavailable (alerts.store_available not reported)",
+        "process.exec not covered (sensor.process.attached not reported)"
+    ]);
+    assert_eq!(one(&op, &status).unwrap(), [expected]);
     assert_eq!(decode(&op, b""), Err(PROTOCOL));
     assert_eq!(
         decode(&op, format!("{status}\n{status}").as_bytes()),
@@ -61,6 +66,38 @@ fn status_requires_one_cli_document_with_real_counter_types() {
     }
     status["pipeline"][0]["value"] = json!(0);
     assert_eq!(one(&op, &status), Err(PROTOCOL));
+}
+
+#[test]
+fn status_derives_health_and_keeps_capability_details() {
+    let op = Operation::Status {};
+    let mut status = json!({
+        "agent_version":"0.1.0", "schema_version":1, "host_id":HOST,
+        "boot_id":BOOT, "uptime_ns":"1", "sensors":[], "health_problems":[],
+        "pipeline":[
+            {"name":"alerts.store_available","value":"1"},
+            {"name":"sensor.process.attached","value":"1"},
+            {"name":"sensor.process.fork.attached","value":"1"},
+            {"name":"sensor.process.exit.attached","value":"1"}
+        ],
+        "capabilities":[
+            {"name":"kernel.btf","available":false,"required":true,"detail":"<missing>\n"},
+            {"name":"bpf.lsm","available":false,"detail":{"hex":"ff","truncated":true}}
+        ]
+    });
+    let rows = one(&op, &status).unwrap();
+    assert_eq!(rows[0]["capabilities"], status["capabilities"]);
+    assert_eq!(
+        rows[0]["health_problems"],
+        json!(["required capability kernel.btf unavailable"])
+    );
+    status["capabilities"][0]["available"] = json!(true);
+    assert_eq!(one(&op, &status).unwrap()[0]["health_problems"], json!([]));
+    for (key, bad) in [("required", json!(1)), ("detail", json!(false))] {
+        let mut invalid = status.clone();
+        invalid["capabilities"][0][key] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
 }
 
 #[test]

@@ -23,6 +23,29 @@ expect Access denied or Stale snapshot, no current mode, usable preferences
 and working status and alert reads. For paginated data, use the
 [Rules and Settings supplement](rules-settings/README.md).
 
+## Agent health and startup probes
+
+Use the shared fixture without a supplement. Check Overview, the Local host
+menu and Settings at 1280×800, 900×600 and 450×300. Refresh each case. The
+fixture supplies the native bridge's `health_problems`; Rust tests cover its
+derivation, not the browser.
+
+- Default: `Agent health: ok` despite `bpf.lsm` being unavailable. Expand
+  Startup capabilities in Local host, then compare Settings. Only `kernel.btf`
+  is required. The unavailable probe has a reason. Check the same rows in
+  Overview with `empty` or `alerts-denied`.
+- `degraded`: Connected, but `Agent health: degraded`. Check both reasons in
+  order: `process.exec not covered (sensor.process.attached 0)` and
+  `required capability kernel.btf unavailable`. The required probe shows
+  `no /sys/kernel/btf/vmlinux`.
+- `legacy`: no probe flags or details. Missing store and exec counters show
+  `not reported` reasons. `no-health`: no bridge verdict, not `ok`.
+- `long`: markup stays literal, controls are escaped, truncated text wraps
+  and `hex: fffe … (truncated)` stays visible. `truncated`: all 256 pipeline counters fit
+  the read limit and truncated probe lists are marked.
+- `config-stale`: no health or startup probes on the stale Settings view.
+  `config-denied`: status remains readable without config or probe rows there.
+
 ## Adaptive list checks
 
 Use the populated fixture with its screen supplement. Choose Alerts with

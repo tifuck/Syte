@@ -26,10 +26,10 @@ window.addEventListener('DOMContentLoaded', () => {
       ].map(([name, seen, sent, filtered, dropped]) => ({
         name, seen: String(seen), sent: String(sent), filtered: String(filtered), dropped: String(dropped)
       }));
-      row.pipeline = [
+      row.pipeline.push(
         { name: 'queue.refused', value: '7' }, { name: 'queue.evicted', value: '4' },
         { name: 'sensor.process.lost.ring', value: '1' }
-      ];
+      );
     } else if (row?.processes) {
       const template = { ...row.processes[0], observed_ns: '1000' };
       const jobs = ['indexer', 'scheduler', 'worker', 'logger', 'sync'];

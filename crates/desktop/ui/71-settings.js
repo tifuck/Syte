@@ -75,15 +75,8 @@
 
   function capabilities(list) {
     const box = panel('Startup capabilities', 'info');
-    const rows = items(list);
-    box.append(el('p', 'muted', 'These probes describe host support, not current sensor health.'));
-    if (list.truncated) box.append(el('p', 'settings-audit', 'The agent truncated this list.'));
-    if (!rows.length) box.append(el('p', '', 'No capabilities reported.'));
-    for (const row of rows) {
-      const line = el('div', 'settings-probe');
-      line.append(el('span', 'mono', text(row.name)), el('span', 'muted', row.available ? 'Available' : 'Unavailable'));
-      box.append(line);
-    }
+    box.append(el('p', 'muted', 'These probes describe host support, not current sensor health.'),
+      Desktop.capabilityRows(list));
     return box;
   }
 
@@ -129,6 +122,7 @@
     const heading = el('header');
     heading.append(el('h2', '', 'Local agent'),
       el('p', 'muted', 'Agent policy is read only. List preferences apply to this window.'));
+    if (ctx.configError?.title !== 'Stale snapshot') heading.append(Desktop.health(ctx.status));
     const agent = el('div', 'settings-stack');
     const client = el('div', 'settings-stack');
     const state = el('p', 'muted', 'Reading running configuration…');
@@ -152,8 +146,7 @@
           items(probes).some(row => typeof row?.name !== 'string' || typeof row.available !== 'boolean')) {
         throw new Error('The agent returned an incomplete or incompatible configuration. Check the client and agent versions.');
       }
-      agent.replaceChildren(response(config), running(config));
-      client.append(capabilities(probes));
+      agent.replaceChildren(response(config), running(config), capabilities(probes));
     } catch (error) {
       if (ctx.signal.aborted) return;
       const notice = panel(error.title || 'Configuration unavailable', 'info');

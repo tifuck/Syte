@@ -92,7 +92,10 @@ is partly implemented, only the working part is described here.
   publication remain separate maintainer steps. (P6.2.1)
 - The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
   overview, alerts, processes, network, files, quarantine, allowlist, response
-  log, rules and settings. Groups navigation and the Atlas overview lead to
+  log, rules and settings. Overview and Settings show the same health and
+  degradation reasons as `syte-ctl status`. Startup probes mark required
+  capabilities and show reported details. Groups navigation and the Atlas
+  overview lead to
   [eight adaptive lists](../../crates/desktop/ui/README.md#list-pages). Page
   controls stay visible as the list resizes, independently of agent batches.
   No desktop acknowledgement helper ships. Installed desktop checks cover

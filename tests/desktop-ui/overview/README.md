@@ -44,7 +44,8 @@ visible Fixture label, use UTC and capture the same states at 1280×800,
      key, show a different-boot notice and disable Inspect. Choose another
      row; the notice clears and Inspect opens that exact process.
 - `quiet`: loaded alerts empty; process map and sensor totals unchanged.
-  Check startup capabilities and Explore processes. Compare shared `empty`,
+  Check `kernel.btf` is marked required and `bpf.lsm` shows its reason
+  without degrading health. Check Explore processes. Compare shared `empty`,
   `alerts-denied`, `processes-timeout`, `partial`, `seeding`, `truncated`,
   `long`, `paged`, `slow` and `drop`. Change routes during a pending process
   read and check that its late result cannot replace the new screen.

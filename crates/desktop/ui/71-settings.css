@@ -23,7 +23,7 @@
 .settings-view details p { margin: 6px 0; }
 .settings-view p, .settings-view .mono, .settings-view dt { font-size: 13px; line-height: 1.55; }
 .settings-view dl { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: 12px; }
-.settings-view .settings-mode, .settings-view label, .settings-view .settings-probe {
+.settings-view .settings-mode, .settings-view label {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -36,10 +36,9 @@
 }
 .settings-view .settings-audit { color: var(--mid); }
 .settings-view .settings-mode .settings-audit { background: rgb(242 179 61 / 12%); }
-.settings-view label, .settings-view .settings-probe { justify-content: space-between; }
+.settings-view label { justify-content: space-between; }
 .settings-view select { width: 150px; }
 .settings-view button .icon { margin-left: 6px; }
-.settings-view .settings-probe { font-size: 13px; border-top: 1px solid var(--line2); padding-top: 10px; }
 @media (max-width: 960px) {
   .settings-view select { width: 136px; }
 }
