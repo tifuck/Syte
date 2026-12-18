@@ -806,16 +806,10 @@ fn unsupported_rules_are_isolated_and_pack_fallback_keeps_source_diagnostics() {
     assert_eq!(matches(&held, "/root"), [("LOCAL-A", Mode::Audit)]);
 }
 
-#[test]
-fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
-    let dirs = Dirs::new("exhausted");
-    dirs.good_pack(2);
-    let start = load_at_start(&dirs.config);
-    let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
-    let config = state.current();
-    let rules = state.rules();
-    // Each file exceeds the shared matcher reservation during preflight,
-    // without allocating large automata. All retries share one budget.
+/// Local files that exhaust the 16 shared build attempts: each exceeds the
+/// shared matcher reservation during preflight, without allocating large
+/// automata.
+fn exhaust_isolation(dirs: &Dirs) {
     let mut db = String::new();
     for i in 0..16 {
         let home = dirs.tmp.path().join(format!("{}-{i}", "h".repeat(200)));
@@ -829,6 +823,17 @@ fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
             + &format!("match:\n  process.exe: {{glob: [{patterns}]}}\n");
         put(&dirs.local(), &format!("{i}.rules.yaml"), rule.as_bytes());
     }
+}
+
+#[test]
+fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
+    let dirs = Dirs::new("exhausted");
+    dirs.good_pack(2);
+    let start = load_at_start(&dirs.config);
+    let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
+    let config = state.current();
+    let rules = state.rules();
+    exhaust_isolation(&dirs);
     let next = fixture_config(dirs.tmp.path(), "protect");
     let Outcome::Refused(why) = publish(&state, next.clone()) else {
         panic!("partial candidate published")
@@ -849,6 +854,49 @@ fn isolation_exhaustion_refuses_the_reload_without_blaming_the_pack() {
     assert_eq!(state.pack_refusals(), 1);
     assert!(Arc::ptr_eq(&config, &state.current()));
     assert!(Arc::ptr_eq(&rules, &state.rules()));
+}
+
+#[test]
+fn an_invalid_pack_rule_keeps_its_reason_when_the_local_fallback_fails() {
+    let dirs = Dirs::new("invalid-exhausted");
+    dirs.good_pack(2);
+    let start = load_at_start(&dirs.config);
+    let state = ConfigState::new(dirs.config.clone(), Origin::File, start);
+    let config = state.current();
+    let rules = state.rules();
+    exhaust_isolation(&dirs);
+    // Verified and newer, but a rule is invalid: the pack fails inside the
+    // compiler, then its local-only fallback runs out of attempts.
+    let bad = pack_rule("LNX-EXEC-0001").replace("event: process.exec", THRESHOLD);
+    write_pack(
+        &dirs.pack(),
+        3,
+        &[
+            ("behavior/execution/LNX-EXEC-0001.yaml", bad.as_bytes()),
+            ("fim/demo.yaml", b"ok"),
+        ],
+    );
+    let check = |why: &str| {
+        assert!(
+            why.contains("version 3: a rule file of the pack is invalid"),
+            "{why}"
+        );
+        assert!(why.contains("IsolationExhausted"), "{why}");
+        assert!(!why.contains("older than the active pack"), "{why}");
+    };
+    let next = fixture_config(dirs.tmp.path(), "protect");
+    let Outcome::Refused(why) = publish(&state, next) else {
+        panic!("invalid pack published")
+    };
+    check(&why);
+    assert_eq!(state.pack_refusals(), 1);
+    assert!(Arc::ptr_eq(&config, &state.current()));
+    assert!(Arc::ptr_eq(&rules, &state.rules()));
+
+    // At start there is no active pack: startup is refused for both reasons.
+    let error = load(&dirs.config, None, &passwd(&dirs.config)).unwrap_err();
+    assert!(error.pack_refused);
+    check(&error.reason);
 }
 
 #[test]

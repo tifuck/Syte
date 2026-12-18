@@ -727,8 +727,11 @@ A glob matches the whole value, from the first byte to the last, on bytes.
   linear in the input.
 - A regex searches anywhere in the value (unanchored); write `^` and `$`
   to anchor.
-- Limits (section 10): pattern length, compiled size per regex
-  (`RegexBuilder::size_limit`), and total compiled size. Exceeding one is
+- Limits (section 10): pattern length, compiled size per regex, and total
+  compiled size. A regex's compiled size is the smallest byte `RegexSet`
+  `size_limit` (within 1/64) under which it builds alone as the shared
+  matcher builds it: the limit applies to the forward NFA and to the
+  reverse NFA kept for the lazy DFA, while each grows. Exceeding a limit is
   an error at load, never a failure at match time.
 - Non-UTF-8 values: matching runs on the exact bytes. Unicode classes and
   `.` match only valid UTF-8 sequences; `(?-u:.)` matches any byte and
@@ -1354,7 +1357,9 @@ matchers actually built (no `off` rules). Before copying expanded inputs
 the compiler charges every enabled kind and field against one 64 MiB
 budget for operators, literal keys, links and automata. Within it, the
 sum of byte `RegexSet` builder size limits is at most 32 MiB, including
-generated globs and both forms of a final `/**`. This is separate from
+generated globs and both forms of a final `/**`. A group's limit is 512
+per pattern plus each regex's compiled size (5.9), so every regex that
+validates also builds in a group of its own. This is separate from
 the compiled regex total checked by the loader for all rules. Before
 building each Aho-Corasick automaton the compiler also reserves for its
 deduplicated needles and inherited suffix matches from the same 64 MiB.
@@ -1456,7 +1461,8 @@ Warnings (the document still loads):
   enables an otherwise off rule owns its activation. Skip the responsible
   local file or reject the pack and reconsider locals without it. All
   builds, including probes and retries, share 16 attempts. Exhaustion
-  rejects the entire candidate, not the pack by default.
+  rejects the entire candidate, not the pack by default. If the pack had
+  already failed, the rejection keeps the pack's findings.
 - Reload (SIGHUP): publish the complete generation and configuration
   together. A refused pack blocks the reload if a pack is active. With
   no active pack, startup or reload can publish a local-only generation.
@@ -1527,7 +1533,7 @@ ancestor. They limit work, not elapsed time or memory. Compilation success
   charge `(input bytes + 1) × group reservation`, including on misses.
   Each argument has an end position even when empty. The reservation is
   the kind and field's `RegexSet` size limit before deduplication. Each
-  regex contributes 512 plus its compiled byte count. Each generated glob
+  regex contributes 512 plus its compiled size (5.9). Each generated glob
   contributes `512 + 192 × (home bytes + source bytes)` per form, counting
   the original `~` in the source and both forms of a final `/**`.
 

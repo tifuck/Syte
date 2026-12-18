@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use syte_common::Mode;
 
 mod compiled;
-pub use compiled::load_compiled_rules;
+pub use compiled::{CompileFailure, load_compiled_rules};
 
 use crate::rules::compile::{Budget, Homes};
 use crate::rules::diag::{Code, Diagnostic, Diagnostics, Level, excerpt};

@@ -242,7 +242,9 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   the running configuration and all three sets.
 - A bad local entry or file is skipped, including a file that enables a
   rule beyond the matcher budget. A generation-wide compilation failure
-  stops startup or refuses the entire reload; it is not a pack refusal.
+  stops startup or refuses the entire reload; it is not a pack refusal,
+  unless an invalid pack rule already refused the pack. Then the reason
+  names both failures and the pack's findings are logged.
 - Logged: one `rules loaded:` line with the pack id, version, manifest
   digest and behavior rule counts; `IOC lists loaded:` with pack and local
   list counts, distinct SHA-256 and IP counts, skipped local files and

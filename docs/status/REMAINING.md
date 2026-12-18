@@ -13,9 +13,6 @@ checks. IDs refer to the original task details in Git history.
   reload. Expose `syte-ctl scan <path>` through the agent. Generated fixtures
   must show matches, clean results, skips and timeouts distinctly. Verify
   failed reloads preserve the active generation. (P3.5.9, P3.3.10, P3.3.8)
-- **Keep failures visible.** Reconcile regex validation with shared matcher
-  memory limits. Preserve both pack and fallback errors.
-  (P3.1.11, P3.1.12)
 - **Bound resource use.** Cap store growth and check startup and paging on a
   populated database. Benchmark queue loss, alert latency, scanner and pack
   memory, and idle/build costs with and without five-second console refresh.

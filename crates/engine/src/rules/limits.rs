@@ -81,7 +81,8 @@ pub const REGEXES_MAX: usize = 32;
 /// Longest regex pattern, in bytes.
 pub const REGEX_PATTERN_MAX_BYTES: usize = 1024;
 
-/// Largest compiled regex, in bytes: `RegexBuilder::size_limit`.
+/// Largest compiled regex, in bytes: the `RegexSetBuilder::size_limit` it
+/// needs alone.
 pub const REGEX_COMPILED_MAX_BYTES: usize = 256 << 10;
 
 /// Largest compiled size of all regexes of all loaded rules, in bytes.

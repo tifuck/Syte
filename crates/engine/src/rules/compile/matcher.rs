@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
-use regex::bytes::{RegexSet, RegexSetBuilder};
+use regex::bytes::RegexSet;
 use syte_common::EventKind;
 use syte_common::limits::{ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 
 use super::{CompilationPlan, CompileError};
 use crate::rules::limits::{MATCHER_BYTES_MAX, MATCHER_REGEX_BYTES_MAX};
+use crate::rules::pattern::regex_set;
 use crate::rules::{
     Condition, Entry, Field, FieldTest, FieldValue, Glob, GlobToken, Op, TextMatch,
 };
@@ -386,11 +387,7 @@ impl<'a> Inputs<'a> {
             }
             out.regex_work = self.limit;
             out.regex = Some(
-                RegexSetBuilder::new(sources)
-                    .size_limit(self.limit)
-                    .dfa_size_limit(0)
-                    .build()
-                    .map_err(|_| CompileError::MatcherBuild(field))?,
+                regex_set(sources, self.limit).map_err(|_| CompileError::MatcherBuild(field))?,
             );
         }
         Ok(out)
@@ -674,6 +671,30 @@ mod tests {
         let hits = m.matches(kind, field, &args, &mut budget).unwrap();
         assert!(hits.contains(0, 0, 0) && hits.contains(0, 0, 1));
         assert_eq!(budget.balances(), Ok((0, 0)));
+    }
+
+    #[test]
+    fn accepted_regexes_build_alone_and_together_within_their_reservations() {
+        // The first Bash pattern of the default pack v2 validated but
+        // failed its build when reservations used the final forward NFA.
+        let sources = [
+            r"^(?:bash|/bin/bash|/usr/bin/bash) /dev/shm/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*\.sh$",
+            r"\w",
+            r"\p{Greek}",
+            r"(?i)\w+@\w+",
+            "[a-z]{1000}",
+            "a$",
+            "^a",
+        ];
+        let quoted: Vec<_> = sources.iter().map(|s| format!("'{s}'")).collect();
+        for regex in quoted.iter().cloned().chain([quoted.join(", ")]) {
+            let set = load(&rule(
+                "A",
+                &format!("event: process.exec\nmatch:\n  process.cmdline: {{regex: [{regex}]}}"),
+            ));
+            let plan = CompilationPlan::new(&set, Mode::Audit, &[]).unwrap();
+            assert!(TextMatchers::new(&plan).is_ok(), "{regex}");
+        }
     }
 
     #[test]
