@@ -60,7 +60,12 @@ exec-sensor`); for each it generates `vmlinux.h` from kernel BTF, compiles
 its shim to LLVM bitcode, links it into the Rust program with
 `bpf-linker --btf`, writes `llvm-objdump -dr` output and fails when the
 object lacks a required CO-RE record or contains a local build path
-(debug info paths are remapped). `CARGO_TARGET_DIR` must be outside
+(debug info paths are remapped). For `exec-sensor` it also runs
+`sh scripts/ebpf-object-check.sh <object>`, which fails unless the object is
+a BPF ELF with the programs, sections, maps and map types the loader
+(`crates/sensor-linux/src/exec/sensor.rs`) takes, the `Dual MIT/GPL`
+license, `.BTF` and CO-RE relocation records in `.BTF.ext`; it reads the
+file with GNU `readelf` and `od` and loads nothing. `CARGO_TARGET_DIR` must be outside
 the repository; the default is the per-worktree directory of AGENTS.md
 section 10; it is resolved (`.`, `..`, symlinks) before anything is created.
 
@@ -109,14 +114,14 @@ only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
-The production `exec-sensor` object covers exec, fork and exit. The release
-workflow builds it; PR CI currently checks only the host build.
+The production `exec-sensor` object covers exec, fork and exit. The CI
+`ebpf` job and the release workflow build it with the same pinned tools
+and both checks above (P0.2.11).
 
 Historical spike: P1.1.1 done on the oldest matrix kernel: the object builds,
 carries the four CO-RE records, loads and delivers correct exec records on
 Rocky 9. Object identity for P1.1.2: SHA-256
 `e0d24baee9c15b46ae5f91a4c413fa13b125ca5d79fd1aec40b037a092c51bd9`, built
 from commit 7134e90 with the tools above. P1.1.2 loads that same file on
-the newest kernel; a rebuild would not test relocation (aya book). The
-CI `ebpf` job still builds only the host stub.
+the newest kernel; a rebuild would not test relocation (aya book).
 Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md, docs/decisions/0010-ebpf-core-c-shims.md

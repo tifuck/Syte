@@ -229,6 +229,7 @@ sh scripts/tests/release-scripts-test.sh
 sh scripts/tests/release-handoff-test.sh
 sh scripts/tests/vm-test-test.sh
 sh scripts/tests/ebpf-build-test.sh
+sh scripts/tests/ebpf-object-check-test.sh
 sh scripts/tests/exec-sensor-guard-test.sh [<object> <sha256>]
 ```
 
@@ -260,6 +261,12 @@ a synthetic listing. Removing `task_struct::start_boottime` from exec,
 fork or exit must fail that program even when the others and a shared
 shim still have the relocation. No BPF build or VM needed.
 
+`ebpf-object-check-test.sh` compiles small exec-sensor-shaped objects with
+clang's BPF target and runs `ebpf-object-check.sh` on them: a complete one
+passes; a ring buffer of the wrong type, a missing map, the fork program in
+the wrong section, another license, no CO-RE records, no BTF and a file
+that is not ELF fail. Needs clang and GNU readelf; loads nothing.
+
 `exec-sensor-guard-test.sh` runs `cargo check -p syte-agent` (offline,
 locked, `CARGO_TARGET_DIR` as set) against the agent's release guard
 (`crates/agent/build.rs`): a development build without the exec-sensor
@@ -284,8 +291,11 @@ secrets; the toolchain comes from `rust-toolchain.toml`. Jobs:
   legacy progress and offline release tests, and shellcheck on `scripts/`
   with the image's version (blocking).
 - `secrets`: gitleaks over every commit of every fetched ref.
-- `ebpf`: clang (ADR-0010) and a build of the eBPF crate, a host placeholder
-  until P1.1.1.
+- `ebpf`: the host build of the eBPF crate, the offline eBPF check tests,
+  and the linked `exec-sensor` object built by `ebpf-build.sh` with the
+  pinned nightly, bpf-linker and bpftool of `release.yml` (ADR-0010,
+  P0.2.11). Fails on a missing CO-RE record or an object
+  `ebpf-object-check.sh` rejects. The object is not uploaded or loaded.
 - `vm`: the VM runner's offline tests, then QEMU from apt, `/dev/kvm`
   opened with GitHub's documented udev rule, and `vm-test.sh --check` on
   `rocky9` and `fedora` (ADR-0019). Not run yet.
