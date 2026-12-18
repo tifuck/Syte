@@ -123,6 +123,10 @@ is partly implemented, only the working part is described here.
   attachment, live alerts, storage and replay across restarts.
   (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5, P0.2.7, P0.2.8, P0.2.9, P0.2.11,
   P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
+- The [KVM benchmark](../research/2026-12-18-core-performance.md) measures
+  process queue loss, alert delivery, pack and scan memory, idle CPU and
+  build time with and without five-second status and observations requests.
+  These are process-only baselines, not release guarantees. (P1.5.1, P1.5.8)
 - Mutation reviews strengthened core, sensor, store, engine, agent and CLI
   tests. Measuring the isolated rule-limit test did not justify optimization;
   its boundary checks remain intact. (P1.5.2, P1.5.3, P1.5.4, P1.5.5, P1.5.6,

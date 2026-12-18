@@ -10,6 +10,7 @@ becomes an ADR in `../decisions/`.
 
 Newest first. Add one line per note.
 
+- 2026-12-18 [core-performance](2026-12-18-core-performance.md): KVM process queue, alert latency, pack and scan memory, idle and build costs with and without five-second console refresh.
 - 2026-12-18 [starter-scan-content](2026-12-18-starter-scan-content.md): licences of public SHA-256 and YARA sources (ESET BSD-2-Clause and ReversingLabs MIT used; abuse.ch, DRL, GPL and Elastic sets not), selection, format and false-positive checks, refresh.
 - 2026-12-16 [desktop-ack-polkit](2026-12-16-desktop-ack-polkit.md): system bus sender binding, administrator authentication, cancellation and attribution limits.
 - 2026-12-16 [installer-vm-images](2026-12-16-installer-vm-images.md): signed Arch cloud checksum, CentOS Stream 9 digest pin and NoCloud boot evidence.
