@@ -7,12 +7,18 @@
 //!   request starts one only if none started in the last [`INTERVAL`];
 //!   otherwise it waits for the running one or gets the cached sample.
 //!   With no reader the worker sleeps and reads nothing.
+//! - Readers of one sample share its [`DEADLINE`], counted from the
+//!   request that started it: a reader that joins late waits only for
+//!   what is left. Once the deadline passed, a sample still running (a
+//!   read blocked in the kernel, or a worker that died) can no longer be
+//!   published, so every later request is answered at once from the cache,
+//!   marked stale, and starts no second sample until that one ends.
 //! - Window: at most [`OBSERVE_MAX_KEYS`] keys of the live list, starting
 //!   where the previous window ended, so larger lists rotate.
-//! - Each sample has a [`DEADLINE`]. Shutdown or a missed deadline
-//!   discards it (also when rechecked at publication): the previous
-//!   sample stays with its own time, marked stale. Without one the answer
-//!   is `unavailable`, never an empty sample.
+//! - Shutdown or a missed deadline discards a sample (also when rechecked
+//!   under the lock at publication): the previous sample stays with its
+//!   own time, marked stale. Without one the answer is `unavailable`,
+//!   never an empty sample.
 //! - Started only when the agent runs in the initial pid and time
 //!   namespaces, so keys from the live list match `/proc`.
 
@@ -35,12 +41,9 @@ use super::tap::Hub;
 /// The shortest time between two sample starts.
 pub const INTERVAL: Duration = Duration::from_secs(5);
 
-/// How long one sample may take before it is discarded.
+/// How long one sample may take, from the request that started it,
+/// before it is discarded; also the longest a client waits for it.
 pub const DEADLINE: Duration = Duration::from_secs(2);
-
-/// How long a client waits for a sample in flight before it gets the
-/// cached one marked stale: the deadline plus room for one blocked read.
-pub const WAIT: Duration = Duration::from_secs(3);
 
 /// A cached sample older than this is stale even without a missed refresh.
 const STALE_AFTER: Duration = Duration::from_secs(10);
@@ -55,8 +58,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum Ticket {
     /// Answer from [`Observer::current`] now.
     Ready,
-    /// Wait until [`Observer::finished_since`] this count, at most [`WAIT`].
-    Wait(u64),
+    /// Wait until [`Observer::finished_since`] `finished`, at most
+    /// `until`.
+    Wait {
+        /// The count of finished samples when it was asked.
+        finished: u64,
+        /// The running sample's deadline.
+        until: Instant,
+    },
+    /// The running sample missed its deadline: answer from
+    /// [`Observer::current`], marked stale, now.
+    Late,
 }
 
 #[derive(Debug, Default)]
@@ -125,7 +137,14 @@ impl Observer {
     pub fn request(&self, now: Instant) -> Ticket {
         let mut state = lock(&self.state);
         if state.running {
-            return Ticket::Wait(state.finished);
+            let until = state.started.unwrap_or(now) + DEADLINE;
+            if now >= until {
+                return Ticket::Late;
+            }
+            return Ticket::Wait {
+                finished: state.finished,
+                until,
+            };
         }
         if state.started.is_some_and(|at| now < at + INTERVAL) {
             return Ticket::Ready;
@@ -134,7 +153,10 @@ impl Observer {
         state.running = true;
         state.started = Some(now);
         self.wake.notify_one();
-        Ticket::Wait(state.finished)
+        Ticket::Wait {
+            finished: state.finished,
+            until: now + DEADLINE,
+        }
     }
 
     /// Whether a refresh finished after `ticket` was taken.
@@ -162,7 +184,7 @@ impl Observer {
 
     fn run(&self) {
         loop {
-            let start = {
+            let (start, deadline) = {
                 let mut state = lock(&self.state);
                 while !state.wanted && !self.stopped() {
                     state = self
@@ -174,10 +196,12 @@ impl Observer {
                     return;
                 }
                 state.wanted = false;
-                state.next
+                let started = state.started.unwrap_or_else(Instant::now);
+                (state.next, started + DEADLINE)
             };
-            let sampled = self.sample(start);
+            let sampled = self.sample(start, deadline);
             let mut state = lock(&self.state);
+            let sampled = sampled.filter(|_| !self.stopped() && Instant::now() < deadline);
             state.running = false;
             state.finished += 1;
             state.missed = sampled.is_none();
@@ -191,8 +215,8 @@ impl Observer {
     }
 
     /// One window from `start`, and where the next one starts; `None` if
-    /// cancelled, late or without a live list.
-    fn sample(&self, start: usize) -> Option<(ObservationSample, usize)> {
+    /// cancelled, past `deadline` or without a live list.
+    fn sample(&self, start: usize, deadline: Instant) -> Option<(ObservationSample, usize)> {
         let (boot_id, partial, keys) = self.hub.with_processes(|list| {
             let keys: Vec<ProcessKey> = list.processes.items().iter().map(|p| p.key).collect();
             let partial = list.seeding || list.incomplete || list.processes.is_truncated();
@@ -211,7 +235,6 @@ impl Observer {
             .collect();
         let next = (start + window.len()) % keys.len().max(1);
         let observed_ns = crate::alerts::health_clock().0;
-        let deadline = Instant::now() + DEADLINE;
         let late = || self.stopped() || Instant::now() >= deadline;
         let found = procfs::observe(&self.proc_root, &window, late)?;
         if late() {

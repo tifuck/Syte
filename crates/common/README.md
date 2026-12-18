@@ -102,7 +102,7 @@ What exists (P1.2.1 to P1.2.4):
   ones left out; more records than its limit do not decode) and the `acknowledged`
   filter of `alerts.list`, both optional and additive (P5.1.1).
   `Status.rule_health` (P1.6.7) is an optional `RuleHealth` object
-  alongside `pipeline`, leaving all 128 counter slots intact. Its four
+  alongside `pipeline`, leaving all counter slots intact. Its four
   `u64` counts are decimal strings. Older readers ignore it; a missing
   object means the agent does not report these counts, not four zeros.
   An optional `content` list carries up to five `Counter` values for

@@ -117,8 +117,8 @@ change; the store merges it so values only move one way.
   `session_pid`.
 - `closed_ns` INTEGER: when closed (u64); NULL while open. Final once
   set.
-- `close_reason` TEXT: `idle`, `span`, `full`, `overflow` or
-  `restart`; NULL with `closed_ns`.
+- `close_reason` TEXT: `idle`, `span`, `full`, `overflow`, `restart`
+  or `recovered`; NULL with `closed_ns`.
 - `changed_seq` INTEGER: position of the latest change (insert, state
   change, a new alert link, close), from `alert_change_counter`.
 - Index `incidents_by_change` on `(changed_seq)`, unique: catching up

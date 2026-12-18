@@ -11,6 +11,7 @@ use syte_store::{IncidentRecord, Store};
 
 use super::*;
 use crate::alerts::{AlertService, READS_MAX};
+use crate::control::observe;
 use crate::pipeline::Pipeline;
 use crate::stage::CountingConsumer;
 use crate::test_support::{self, TempDir, WAIT, join_within};
@@ -630,8 +631,8 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 128);
-    assert_eq!(counters.len(), STATUS_COUNTERS_MAX);
+    assert_eq!(counters.len(), 131);
+    assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters
             .iter()
@@ -1142,16 +1143,28 @@ fn observations_need_read_access_and_a_sample() {
     // reading on, then gets `unavailable`, never an empty sample.
     fx.status.observer = Some(Arc::new(Observer::new(Arc::clone(&fx.hub), "/proc".into())));
     let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let asked = Instant::now();
     serve_input(&mut c, &w, &fx, input.as_bytes());
-    let Mode::Observe { asked, .. } = c.mode else {
+    let Mode::Observe { until, .. } = c.mode else {
         panic!("not waiting");
     };
+    assert!(until >= asked + observe::DEADLINE);
+    assert!(until <= Instant::now() + observe::DEADLINE);
     assert_eq!(c.interest(), PollFlags::empty());
     assert!(!c.busy(Instant::now()));
-    assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(asked + observe::WAIT));
-    c.service(PollFlags::empty(), &fx.ctx(), asked + observe::WAIT);
+    assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(until));
+    c.service(PollFlags::empty(), &fx.ctx(), until);
     let line = read_line(&mut r);
     assert_eq!(line.id, Some(RequestId::new(1)));
+    assert_eq!(error_code(&line), ErrorCode::Unavailable);
+    assert!(matches!(c.mode, Mode::Requests));
+    // That refresh is overdue and still not finished: a later request is
+    // answered at once, with no wait and no second refresh.
+    (&w).write_all(request(3, "observations", "{}").as_bytes())
+        .unwrap();
+    c.service(PollFlags::IN, &fx.ctx(), until);
+    let line = read_line(&mut r);
+    assert_eq!(line.id, Some(RequestId::new(3)));
     assert_eq!(error_code(&line), ErrorCode::Unavailable);
     assert!(matches!(c.mode, Mode::Requests));
     // Shutdown drops a waiting single-line read without `end`.

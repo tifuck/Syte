@@ -49,7 +49,8 @@ pub use allowlists::{
 pub use audit::{ACTION_AUDIT_PAGE_MAX, ActionAuditRecord, AuditAllowlist, AuditedAction};
 pub use error::{Error, Result};
 pub use incidents::{
-    INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RESTART_REASON, StoredIncident,
+    INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RECOVERED_REASON, RESTART_REASON,
+    StoredIncident, UnlinkedRecovery,
 };
 
 /// The local store: one connection to the database in the state directory.
