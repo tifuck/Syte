@@ -91,11 +91,11 @@ use std::time::Instant;
 use std::path::Path;
 use std::sync::Arc;
 
-use antimalware_common::{CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth};
-use antimalware_engine::alert::AgentAlert;
-use antimalware_trusted_files::config_file::{self, LoadError, Origin};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use syte_common::{CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth};
+use syte_engine::alert::AgentAlert;
+use syte_trusted_files::config_file::{self, LoadError, Origin};
 
 use crate::alerts::{AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity};
 use crate::control::observe::Observer;
@@ -133,7 +133,7 @@ pub const EXIT_UNREADABLE: u8 = 5;
 /// The message logged once the agent runs.
 pub const READY: &str = "agent ready";
 
-const USAGE: &str = "usage: antimalware-agent [--config <path>] [--check-config] [--version]";
+const USAGE: &str = "usage: syte-agent [--config <path>] [--check-config] [--version]";
 
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +306,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         }
     };
     if options.version {
-        println!("antimalware-agent {}", env!("CARGO_PKG_VERSION"));
+        println!("syte-agent {}", env!("CARGO_PKG_VERSION"));
         return EXIT_OK;
     }
     if options.check_config {
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn with_or_without_a_store_lineage_tracks_even_when_the_tap_has_no_client() {
-        use antimalware_common::{BootId, HostId, Priority, RequestId, SharedBody};
+        use syte_common::{BootId, HostId, Priority, RequestId, SharedBody};
 
         use crate::alerts::HealthFlags;
         use crate::control::tap::Item;
@@ -774,10 +774,10 @@ mod tests {
     }
 
     fn queued_exits(store: bool, pids: [u32; 4], rejected: u64) {
-        use antimalware_common::{
+        use syte_common::{
             BootId, HostId, MonoTime, Priority, ProcessKey, ProcessRef, RequestId, SharedBody,
         };
-        use antimalware_sensor_linux::procfs::NS_PER_TICK;
+        use syte_sensor_linux::procfs::NS_PER_TICK;
 
         use crate::control::tap::Item;
         use crate::queue::Queue;

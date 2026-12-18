@@ -2,8 +2,8 @@
 //! replace-or-refuse decision (PACKS.md 6.2), every row.
 #![cfg(test)]
 
-use antimalware_common::Sha256;
-use antimalware_engine::pack::{AgentVersion, Decision, PackRecord, Refusal, Request, decide};
+use syte_common::Sha256;
+use syte_engine::pack::{AgentVersion, Decision, PackRecord, Refusal, Request, decide};
 
 fn version(text: &str) -> AgentVersion {
     AgentVersion::parse(text).unwrap_or_else(|| panic!("{text}"))

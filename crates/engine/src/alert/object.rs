@@ -2,10 +2,8 @@
 
 use std::fmt::Display;
 
-use antimalware_common::limits::ALERT_KEY_PARTS_MAX;
-use antimalware_common::{
-    Event, EventPayload, FileId, Ident, KeyPart, List, PathText, ProcessRef, Text,
-};
+use syte_common::limits::ALERT_KEY_PARTS_MAX;
+use syte_common::{Event, EventPayload, FileId, Ident, KeyPart, List, PathText, ProcessRef, Text};
 
 /// A dedupe object part: `field` (a RULES.md section 4 name) with `value`
 /// in the canonical text form [`KeyPart`] describes. `None` if `field` is

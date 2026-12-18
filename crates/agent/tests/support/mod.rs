@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal};
 
-pub const BIN: &str = env!("CARGO_BIN_EXE_antimalware-agent");
+pub const BIN: &str = env!("CARGO_BIN_EXE_syte-agent");
 
 /// How long a test waits for anything a healthy agent does at once: a
 /// log line, an answer, a state, the exit of a short command. It takes
@@ -31,10 +31,8 @@ pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "antimalware-agent-it-{}-{label}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("syte-agent-it-{}-{label}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         Self(path)
@@ -293,7 +291,7 @@ impl Agent {
     }
 
     /// Starts the agent with extra environment variables (the test hooks:
-    /// `ANTIMALWARE_TEST_SENSOR`, `ANTIMALWARE_TEST_CONTROL`).
+    /// `SYTE_TEST_SENSOR`, `SYTE_TEST_CONTROL`).
     pub fn start_with(config: &Path, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(BIN)
             .arg("--config")

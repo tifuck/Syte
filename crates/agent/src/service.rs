@@ -1,4 +1,4 @@
-//! Running as a systemd service (`packaging/antimalware-agent.service`):
+//! Running as a systemd service (`packaging/syte-agent.service`):
 //! readiness, stopping and watchdog notifications.
 //!
 //! # Modules

@@ -3,7 +3,7 @@
 //! loader and ring buffer reader is `examples/exec_spike.rs`, which runs
 //! only in a disposable VM (tests/README.md).
 
-use antimalware_sensor_linux_ebpf::ExecEvent;
+use syte_sensor_linux_ebpf::ExecEvent;
 
 use crate::procfs::parse::Status;
 use crate::procfs::{start_ns_from_boottime, start_ns_from_ticks};

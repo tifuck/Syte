@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use antimalware_common::{EventPayload, MonoTime, ProcessRef, SensorEvent, WallTime};
+use syte_common::{EventPayload, MonoTime, ProcessRef, SensorEvent, WallTime};
 
 use super::*;
 use crate::procfs::limits::{
@@ -206,8 +206,8 @@ fn seed_cgroup_root(proc_root: &Path, counters: &mut Counters) -> Option<PathBuf
 mod tests {
     use std::cell::Cell;
 
-    use antimalware_common::ArgText;
-    use antimalware_common::limits::ARGV_MAX_ARGS;
+    use syte_common::ArgText;
+    use syte_common::limits::ARGV_MAX_ARGS;
 
     use super::*;
     use crate::procfs::NS_PER_TICK;

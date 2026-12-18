@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use antimalware_common::Mode;
+use syte_common::Mode;
 
 mod compiled;
 pub use compiled::load_compiled_rules;

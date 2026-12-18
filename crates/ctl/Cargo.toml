@@ -1,6 +1,6 @@
 [package]
-name = "antimalware-ctl"
-default-run = "antimalware-ctl"
+name = "syte-ctl"
+default-run = "syte-ctl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,21 +8,21 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-antimalware-common.workspace = true
+syte-common.workspace = true
 # `config check` reads agent.toml with the agent's own reader
 # (`config_file`), so the checks and messages cannot drift, without
-# linking the daemon. A child process running `antimalware-agent
+# linking the daemon. A child process running `syte-agent
 # --check-config` would link std's process spawning, whose weak references
 # to glibc 2.39 symbols make the loader warn on every run on older
 # distributions (Ubuntu 22.04, Rocky 9).
-antimalware-trusted-files.workspace = true
+syte-trusted-files.workspace = true
 serde_json.workspace = true
 # `--reconnect` and quiet streams notice a reader of stdout that went
 # away with poll(2) (`follow.rs`); already in the tree through
 # trusted-files and, before P1.4.7, a dev-dependency here (signals to the
 # agent in the integration tests, which use it from here now).
 rustix = { workspace = true, features = ["std", "event"] }
-# posix_spawn(3) for antimalware-session (`session/spawn.rs`): std's Command
+# posix_spawn(3) for syte-session (`session/spawn.rs`): std's Command
 # links weak glibc 2.39 symbols the loader of Ubuntu 22.04 and CentOS
 # Stream 9 warns about. Already in Cargo.lock through the agent.
 libc = { version = "0.2.191", default-features = false }

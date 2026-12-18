@@ -8,9 +8,9 @@
 //! builds the engine's set from [`Store::list_allowlist_entries`], so a row
 //! the engine refuses never matches.
 
-use antimalware_common::{NameText, Text, User, WallTime};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use syte_common::{NameText, Text, User, WallTime};
 
 use crate::sql::{u64_from_sql, u64_to_sql};
 use crate::{Error, Result, Store};

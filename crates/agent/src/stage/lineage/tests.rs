@@ -1,4 +1,4 @@
-use antimalware_common::{
+use syte_common::{
     Argv, BootId, EventStamper, Exec, HostId, Priority, ProcessKey, ProcessRef, ProcessSnapshot,
 };
 
@@ -173,7 +173,7 @@ fn seed(key: ProcessKey) -> SeedRecord {
 
 fn publish(startup: &Startup, processes: Vec<SeedRecord>) {
     startup.attached();
-    startup.publish(antimalware_sensor_linux::procfs::SeedSnapshot {
+    startup.publish(syte_sensor_linux::procfs::SeedSnapshot {
         processes,
         ..Default::default()
     });
@@ -220,7 +220,7 @@ fn live_traffic_interleaves_batches_without_spending_ids_or_overwriting_unknown_
 
 #[test]
 fn a_published_seed_is_not_visible_to_earlier_queued_events() {
-    use antimalware_engine::rules::{EventFields, Field, FieldValue};
+    use syte_engine::rules::{EventFields, Field, FieldValue};
 
     let startup = Arc::<Startup>::default();
     let mut lineage = Lineage::new(Some(Arc::clone(&startup)));

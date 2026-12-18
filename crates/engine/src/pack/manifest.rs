@@ -712,7 +712,7 @@ fn parse_digest(text: &str) -> Option<[u8; 32]> {
     if !lower {
         return None;
     }
-    text.parse::<antimalware_common::Sha256>()
+    text.parse::<syte_common::Sha256>()
         .ok()
         .map(|d| *d.as_bytes())
 }

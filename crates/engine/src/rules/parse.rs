@@ -9,9 +9,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use antimalware_common::{
-    ActionKind, Category, Confidence, EventKind, Mode, Severity, TechniqueId,
-};
+use syte_common::{ActionKind, Category, Confidence, EventKind, Mode, Severity, TechniqueId};
 
 use crate::rules::diag::{Code, Diagnostics, Position, escape, excerpt};
 use crate::rules::fields::{AUTH_KINDS, FILE_KINDS, Field, RULE_KINDS, ValueClass, reserved};

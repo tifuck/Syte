@@ -3,9 +3,9 @@
 //! fails here.
 #![cfg(test)]
 
-use antimalware_engine::ioc::limits::Limit;
-use antimalware_engine::ioc::{Code, parse_list};
-use antimalware_engine::rules::{Level, Source};
+use syte_engine::ioc::limits::Limit;
+use syte_engine::ioc::{Code, parse_list};
+use syte_engine::rules::{Level, Source};
 
 fn spec() -> String {
     let path = format!(

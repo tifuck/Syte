@@ -46,12 +46,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use antimalware_common::{
-    EventKind, Ident, MessageText, ParseError, ProcessKey, Sensor, SensorContext, SensorError,
-    WallTime,
-};
-use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
-use antimalware_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, counts, first_word};
 use aya::Ebpf;
 use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::raw_trace_point::RawTracePointLinkId;
@@ -59,6 +53,12 @@ use aya::programs::trace_point::TracePointLinkId;
 use aya::programs::{RawTracePoint, TracePoint};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::{ClockId, Timespec, clock_gettime};
+use syte_common::{
+    EventKind, Ident, MessageText, ParseError, ProcessKey, Sensor, SensorContext, SensorError,
+    WallTime,
+};
+use syte_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
+use syte_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, counts, first_word};
 
 use super::enrich::{Enrichment, Skipped, enrich};
 use super::{ExecFacts, Rejected, convert, wall_ns};
@@ -861,14 +861,12 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
-    use antimalware_common::{
+    use syte_common::{
         Argv, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError, SensorCounters,
         SensorEvent, StopSignal,
     };
-    use antimalware_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
-    use antimalware_sensor_linux_ebpf::lifecycle::{
-        KIND_EXIT, KIND_FORK, LifecycleRecord, flags as life,
-    };
+    use syte_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
+    use syte_sensor_linux_ebpf::lifecycle::{KIND_EXIT, KIND_FORK, LifecycleRecord, flags as life};
 
     use super::*;
     use crate::exec::StdioState;

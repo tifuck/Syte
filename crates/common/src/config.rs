@@ -10,7 +10,7 @@
 //!
 //! - TOML, one file ([`CONFIG_PATH`]), one table per component:
 //!   `[agent]`, `[pipeline]`, `[control]`, `[response]`, `[rules]`,
-//!   `[updates]` (read by `antimalware-ctl update`, not by the agent).
+//!   `[updates]` (read by `syte-ctl update`, not by the agent).
 //! - Every key has a default, so an empty file is valid; a missing key or
 //!   section takes its default. `packaging/agent.toml` lists every key with
 //!   its default, and a test keeps it equal to [`Config::default`].
@@ -112,16 +112,15 @@ use crate::payload::closed_enum;
 use crate::update::{Channel, PUBLIC_KEYS_MAX, UpdateKey};
 use crate::{Mode, ParseError};
 
-/// The project's working name, the one place it is written: paths and the
-/// admin group below derive from it. The rename (P0.1.3) changes this line.
+/// The product name, the one place it is written: paths and the admin
+/// group below derive from it (ADR-0023).
 macro_rules! name {
     () => {
-        "antimalware"
+        "syte"
     };
 }
 
-/// The project's working name, as used in paths and the default admin
-/// group. The rename (P0.1.3) changes it in one place.
+/// The product name, as used in paths and the default admin group.
 pub const NAME: &str = name!();
 
 /// Where the configuration file is: `/etc/<name>/agent.toml`
@@ -1218,7 +1217,7 @@ impl<'de> Deserialize<'de> for PublicKeys {
     }
 }
 
-/// `[updates]`: release checks and installs by `antimalware-ctl update`
+/// `[updates]`: release checks and installs by `syte-ctl update`
 /// and its daily timer (docs/architecture/UPDATES.md). The agent never
 /// reads it: it makes no outbound connections.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1363,7 +1362,7 @@ pub const RELOAD: &[KeyReload] = &[
     },
 ];
 
-const UPDATES_REASON: &str = "read by antimalware-ctl update on every run, never by the agent";
+const UPDATES_REASON: &str = "read by syte-ctl update on every run, never by the agent";
 
 /// What [`Change`] shows instead of the value of a secret key.
 pub const SECRET_VALUE: &str = "(secret, not shown)";
@@ -2041,22 +2040,19 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     fn defaults_are_the_documented_values_and_valid() {
         let config = Config::default();
         let agent = config.agent();
-        assert_eq!(agent.state_dir.as_str(), "/var/lib/antimalware");
+        assert_eq!(agent.state_dir.as_str(), "/var/lib/syte");
         assert_eq!(agent.log_level, LogLevel::Info);
         assert_eq!(config.pipeline().queue_capacity.get(), 16384);
         assert_eq!(config.pipeline().queue_bytes.get(), 24 * 1024 * 1024);
         let control = config.control();
-        assert_eq!(
-            control.socket_path.path().as_str(),
-            "/run/antimalware/ctl.sock"
-        );
-        assert_eq!(control.admin_group.as_str(), "antimalware");
+        assert_eq!(control.socket_path.path().as_str(), "/run/syte/ctl.sock");
+        assert_eq!(control.admin_group.as_str(), "syte");
         assert_eq!(control.client_buffer_bytes.get(), 2 * 1024 * 1024);
         assert_eq!(config.response().mode, Mode::Audit);
         let rules = config.rules();
-        assert_eq!(rules.packaged_dir.as_str(), "/usr/share/antimalware/rules");
-        assert_eq!(rules.local_dir.as_str(), "/etc/antimalware/rules.d");
-        assert_eq!(CONFIG_PATH, "/etc/antimalware/agent.toml");
+        assert_eq!(rules.packaged_dir.as_str(), "/usr/share/syte/rules");
+        assert_eq!(rules.local_dir.as_str(), "/etc/syte/rules.d");
+        assert_eq!(CONFIG_PATH, "/etc/syte/agent.toml");
         let updates = config.updates();
         assert!(!updates.enabled && !updates.auto_apply);
         assert_eq!(updates.channel, Channel::Stable);
@@ -2289,7 +2285,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     fn paths_with_different_owners_must_not_overlap() {
         for (text, key, line, other) in [
             (
-                "[agent]\nstate_dir = \"/etc/antimalware\"",
+                "[agent]\nstate_dir = \"/etc/syte\"",
                 "agent.state_dir",
                 2,
                 "rules.local_dir",
@@ -2301,19 +2297,19 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 "control.socket_path",
             ),
             (
-                "[rules]\nlocal_dir = \"/var/lib/antimalware/rules\"",
+                "[rules]\nlocal_dir = \"/var/lib/syte/rules\"",
                 "rules.local_dir",
                 2,
                 "agent.state_dir",
             ),
             (
-                "[control]\nsocket_path = \"/var/lib/antimalware/ctl.sock\"",
+                "[control]\nsocket_path = \"/var/lib/syte/ctl.sock\"",
                 "control.socket_path",
                 2,
                 "agent.state_dir",
             ),
             (
-                "[rules]\nlocal_dir = \"/usr/share/antimalware/rules/\"",
+                "[rules]\nlocal_dir = \"/usr/share/syte/rules/\"",
                 "rules.local_dir",
                 2,
                 "rules.packaged_dir",
@@ -2334,8 +2330,8 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
             check_err(text, Some(key), line, &format!("`{other}`"));
         }
         // Components, not text: a common text prefix is no overlap.
-        parse_ok("[agent]\nstate_dir = \"/var/lib/antimalware2\"");
-        parse_ok("[control]\nsocket_path = \"/var/lib/antimalware.sock\"");
+        parse_ok("[agent]\nstate_dir = \"/var/lib/syte2\"");
+        parse_ok("[control]\nsocket_path = \"/var/lib/syte.sock\"");
         assert_eq!(Config::default().overlap(), None);
         assert_eq!(parse_ok(ALL_SET).overlap(), None);
     }
@@ -2626,7 +2622,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         let socket = find("control.socket_path");
         assert_eq!(
             (socket.old.as_str(), socket.new.as_str()),
-            ("/run/antimalware/ctl.sock", "/run/am/ctl.sock")
+            ("/run/syte/ctl.sock", "/run/am/ctl.sock")
         );
     }
 
@@ -2656,7 +2652,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         // Valid alone: the file moves the state directory away, but the
         // state directory changes only on restart.
         let file = parse_ok(
-            "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/antimalware/rules\"\n",
+            "[agent]\nstate_dir = \"/srv/state\"\n[rules]\nlocal_dir = \"/var/lib/syte/rules\"\n",
         );
         let e = running.reloaded(&file).unwrap_err();
         assert_eq!((e.key(), e.line()), (Some("rules.local_dir"), None));
@@ -2670,7 +2666,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
             "{text}"
         );
         let file = parse_ok(
-            "[control]\nsocket_path = \"/run/am/ctl.sock\"\n[rules]\npackaged_dir = \"/run/antimalware\"\n",
+            "[control]\nsocket_path = \"/run/am/ctl.sock\"\n[rules]\npackaged_dir = \"/run/syte\"\n",
         );
         let e = running.reloaded(&file).unwrap_err();
         assert_eq!(e.key(), Some("rules.packaged_dir"));

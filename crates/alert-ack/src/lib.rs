@@ -1,6 +1,6 @@
 //! The desktop acknowledgement helper (P10.1.7, proposed ADR-0022): one
 //! administrator-authorized, conditional `alerts.ack` per action, on the
-//! local system bus as `org.antimalware.AlertAck1`. Design:
+//! local system bus as `org.syte.AlertAck1`. Design:
 //! `docs/architecture/DESKTOP-ACK.md`; status and interface: this crate's
 //! README.
 //!

@@ -1,8 +1,8 @@
 //! Embeds the exec-sensor eBPF object (P1.3.1) when the build names one.
 //!
-//! - `ANTIMALWARE_EXEC_SENSOR_OBJECT`: path of the object built by
+//! - `SYTE_EXEC_SENSOR_OBJECT`: path of the object built by
 //!   `scripts/ebpf-build.sh exec-sensor`.
-//! - `ANTIMALWARE_EXEC_SENSOR_SHA256`: its expected SHA-256, recorded when
+//! - `SYTE_EXEC_SENSOR_SHA256`: its expected SHA-256, recorded when
 //!   the object was built and verified.
 //!
 //! Both set: the object must have that digest and be an eBPF ELF object,
@@ -20,8 +20,8 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
-const OBJECT: &str = "ANTIMALWARE_EXEC_SENSOR_OBJECT";
-const DIGEST: &str = "ANTIMALWARE_EXEC_SENSOR_SHA256";
+const OBJECT: &str = "SYTE_EXEC_SENSOR_OBJECT";
+const DIGEST: &str = "SYTE_EXEC_SENSOR_SHA256";
 
 /// `EM_BPF` (include/uapi/linux/elf-em.h), little-endian in `e_machine`.
 const EM_BPF: [u8; 2] = [247, 0];
@@ -63,6 +63,6 @@ fn main() -> Result<(), String> {
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?).join("exec-sensor.o");
     fs::write(&out, &bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("cargo:rustc-cfg=exec_sensor_object");
-    println!("cargo:rustc-env=ANTIMALWARE_EXEC_SENSOR_SHA256={got}");
+    println!("cargo:rustc-env=SYTE_EXEC_SENSOR_SHA256={got}");
     Ok(())
 }

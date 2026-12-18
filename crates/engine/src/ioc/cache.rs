@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use antimalware_common::Sha256;
+use syte_common::Sha256;
 
 use crate::ioc::hash::FileIdentity;
 use crate::ioc::limits::RACY_WINDOW;

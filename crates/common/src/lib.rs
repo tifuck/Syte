@@ -162,7 +162,7 @@
 //! # Updates
 //!
 //! [`update`] verifies minisign-signed release manifests and decides
-//! whether a release may replace the installed version; `antimalware-ctl
+//! whether a release may replace the installed version; `syte-ctl
 //! update` fetches and installs (docs/architecture/UPDATES.md).
 #![warn(missing_docs)]
 

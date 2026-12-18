@@ -6,8 +6,8 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use antimalware_engine::rules::{Code, RuleFile, Source, load_rule_set};
 use common::{HEAD, codes, exec_rule, findings, local, pack};
+use syte_engine::rules::{Code, RuleFile, Source, load_rule_set};
 
 const SEQ_HEAD: &str = "sequence:\n  window: 1s\n  by: []\n  steps:\n";
 

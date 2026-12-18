@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use antimalware_common::Sha256;
 use sha2::Digest;
+use syte_common::Sha256;
 
 use crate::pack::diag::{Code, Diagnostics, PackError, excerpt};
 use crate::pack::manifest::{ContentKind, MANIFEST_NAME, Manifest, SIGNATURE_NAME, parse};

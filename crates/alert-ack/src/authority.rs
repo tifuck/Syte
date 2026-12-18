@@ -3,7 +3,7 @@
 //! challenge, then once with `AllowUserInteraction`, which must authorize
 //! without a challenge, dismissal, temporary grant or retention.
 
-use antimalware_common::EventKey;
+use syte_common::EventKey;
 
 use crate::protocol::{Outcome, Reason};
 
@@ -161,7 +161,7 @@ mod tests {
     fn the_message_is_fixed_text_and_the_key() {
         let key = EventKey {
             boot_id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".parse().unwrap(),
-            event_id: antimalware_common::EventId::new(9),
+            event_id: syte_common::EventId::new(9),
         };
         assert_eq!(
             message(&key),

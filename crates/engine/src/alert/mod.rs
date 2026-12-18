@@ -2,7 +2,7 @@
 //! match becomes an `alert.raise` event, and how repeats merge into it.
 //!
 //! The engine builds and deduplicates alerts and knows nothing about
-//! storage; the store (`antimalware-store`) persists them and knows
+//! storage; the store (`syte-store`) persists them and knows
 //! nothing about rules. The agent (P1.6.1) connects the two from the
 //! [`AlertOutcome`] of each match:
 //!
@@ -48,9 +48,7 @@ mod object;
 
 use std::sync::Arc;
 
-use antimalware_common::{
-    DedupeKey, EventKey, EventPayload, MonoTime, NameText, SensorEvent, WallTime,
-};
+use syte_common::{DedupeKey, EventKey, EventPayload, MonoTime, NameText, SensorEvent, WallTime};
 
 pub use build::{
     AGENT_RULE_PREFIX, AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad,

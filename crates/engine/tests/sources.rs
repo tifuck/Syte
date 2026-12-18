@@ -6,13 +6,13 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use antimalware_common::{ActionKind, Mode};
-use antimalware_engine::rules::limits::FINDINGS_PER_FILE_MAX;
-use antimalware_engine::rules::{
+use common::{HEAD, codes, exec_rule, local, pack_path};
+use syte_common::{ActionKind, Mode};
+use syte_engine::rules::limits::FINDINGS_PER_FILE_MAX;
+use syte_engine::rules::{
     Code, PackStatus, RuleFile, RuleSet, Source, Target, load_compiled_rules, load_rule_set,
     parse_file,
 };
-use common::{HEAD, codes, exec_rule, local, pack_path};
 
 fn pack_text(id: &str, rest: &str) -> String {
     HEAD.replace("LOCAL-T", id) + "event: process.exec\n" + rest
@@ -606,7 +606,7 @@ fn compiled_preflight_rejects_whole_files_even_when_off() {
 fn expanded_budget_is_transactional_and_counts_disabled_rules() {
     // 256 patterns * 256 homes: 256-byte paths fill 16 MiB, 16 kinds fill
     // the link budget. Both cases stay off; no cross product is built.
-    let kinds = antimalware_engine::rules::Field::ProcessExe
+    let kinds = syte_engine::rules::Field::ProcessExe
         .kinds()
         .iter()
         .take(16)

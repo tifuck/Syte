@@ -5,14 +5,14 @@
 
 mod ioc_common;
 
-use antimalware_common::{Confidence, Severity};
-use antimalware_engine::ioc::limits::{
+use ioc_common::{codes, head, local, pack_head};
+use syte_common::{Confidence, Severity};
+use syte_engine::ioc::limits::{
     DESCRIPTION_MAX_BYTES, FILE_MAX_BYTES, ID_MAX_BYTES, LABEL_MAX_BYTES, LABELS_PER_LIST_MAX,
     LINE_MAX_BYTES, SOURCE_MAX_BYTES,
 };
-use antimalware_engine::ioc::{Code, ListType, Origin, parse_list};
-use antimalware_engine::rules::{Level, Source};
-use ioc_common::{codes, head, local, pack_head};
+use syte_engine::ioc::{Code, ListType, Origin, parse_list};
+use syte_engine::rules::{Level, Source};
 
 const D: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
@@ -431,7 +431,7 @@ fn list_accessors_report_what_was_parsed() {
 
 #[test]
 fn messages_name_the_unsupported_form() {
-    let message = |list: &antimalware_engine::ioc::ParsedList| {
+    let message = |list: &syte_engine::ioc::ParsedList| {
         let [finding] = list.diagnostics() else {
             panic!("{:?}", list.diagnostics());
         };

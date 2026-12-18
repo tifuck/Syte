@@ -25,12 +25,12 @@ pub mod sensor;
 
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     Argv, Capabilities, Credentials, EventPayload, Exec, FileId, GroupId, MonoTime, NameText,
     PathText, ProcessKey, ProcessRef, ProcessSnapshot, SensorEvent, Stdio, StdioKind, UserId,
     WallTime,
 };
-use antimalware_sensor_linux_ebpf::exec::{
+use syte_sensor_linux_ebpf::exec::{
     DecodeError, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, ExecHeader, ExecRecord, flags,
 };
 
@@ -40,7 +40,7 @@ use crate::procfs::{path_kind, socket_kind, start_ns_from_boottime};
 
 // The kernel side keeps exactly what the userspace types can hold.
 const _: () = assert!(EXEC_ARGS_MAX == CMDLINE_MAX_BYTES);
-const _: () = assert!(EXEC_FILENAME_MAX == antimalware_common::limits::PATH_MAX_BYTES);
+const _: () = assert!(EXEC_FILENAME_MAX == syte_common::limits::PATH_MAX_BYTES);
 
 // Address families (include/linux/socket.h).
 const AF_UNIX: u16 = 1;
@@ -299,7 +299,7 @@ fn open_kind(mode: u16, family: u16, rdev: u32, ctty: u32) -> StdioKind {
 
 #[cfg(test)]
 mod tests {
-    use antimalware_sensor_linux_ebpf::exec::EXEC_ABI;
+    use syte_sensor_linux_ebpf::exec::EXEC_ABI;
 
     use super::*;
 

@@ -48,10 +48,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use antimalware_common::{
+use syte_common::{
     BootId, Config, ErrorCode, Ident, MessageText, Mode, NameText, PolicyChanged, Severity,
 };
-use antimalware_engine::rules::{Level, Status};
+use syte_engine::rules::{Level, Status};
 
 use crate::control::tap::Hub;
 use crate::logger;

@@ -47,19 +47,19 @@
 
 use std::path::Path;
 
-use antimalware_common::{
+use syte_common::{
     BootId, Config, Counter, Ident, List, Mode, RULE_PAGE_SIZE, RuleInfo, RuleList, RuleOverrides,
     RulePack, RuleSource, RuleStatus, RulesConfig, Text, TitleText,
 };
-use antimalware_engine::pack::limits::{
+use syte_engine::pack::limits::{
     CONTENT_FILE_MAX_BYTES, FILES_MAX, MANIFEST_MAX_BYTES, PACK_MAX_BYTES,
 };
-use antimalware_engine::pack::{
+use syte_engine::pack::{
     AgentVersion, Decision, MANIFEST_NAME, PackEntry, PackRecord, Request, VerifiedPack, decide,
     verify_pack,
 };
-use antimalware_engine::rules::limits::FILE_MAX_BYTES;
-use antimalware_engine::rules::{
+use syte_engine::rules::limits::FILE_MAX_BYTES;
+use syte_engine::rules::{
     CompiledRules, Level, PackStatus, Rule, RuleFile, RuleSet, Source, Status, load_compiled_rules,
 };
 

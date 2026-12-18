@@ -6,11 +6,11 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     Alert, Category, Confidence, Evidence, FileEvidence, List, NameText, PathText, ProcessEvidence,
     ProcessKey, ProcessSnapshot, Severity, TitleText, User, UserId, WallTime,
 };
-use antimalware_engine::allowlist::{
+use syte_engine::allowlist::{
     Allowlist, ENTRIES_MAX, Entry, EntryError, EntryId, Scope, TooManyEntries, VALUE_MAX_BYTES,
     Value,
 };

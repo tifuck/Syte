@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::time::SystemTime;
 
-use antimalware_common::Sha256;
+use syte_common::Sha256;
 
 use crate::ioc::cache::VerdictCache;
 use crate::ioc::hash::{

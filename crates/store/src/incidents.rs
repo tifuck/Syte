@@ -1,7 +1,7 @@
 //! Incidents and the alerts they group (docs/architecture/INCIDENTS.md).
 
-use antimalware_common::{BootId, EventId, EventKey, ProcessKey, Severity, WallTime};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use syte_common::{BootId, EventId, EventKey, ProcessKey, Severity, WallTime};
 
 use crate::alerts::{alert_seq, next_change};
 use crate::sql::{severity_from_rank, severity_rank, u64_from_sql, u64_to_sql};

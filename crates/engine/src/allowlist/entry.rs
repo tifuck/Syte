@@ -3,10 +3,8 @@
 
 use std::fmt;
 
-use antimalware_common::limits::{NAME_MAX_BYTES, PATH_MAX_BYTES};
-use antimalware_common::{
-    Alert, FileEvidence, PathText, ProcessEvidence, Sha256, UserId, WallTime,
-};
+use syte_common::limits::{NAME_MAX_BYTES, PATH_MAX_BYTES};
+use syte_common::{Alert, FileEvidence, PathText, ProcessEvidence, Sha256, UserId, WallTime};
 
 use crate::alert::AGENT_RULE_PREFIX;
 use crate::allowlist::{DIRECTORY_COMPONENTS_MIN, LINEAGE_MAX, LINEAGE_MIN, VALUE_MAX_BYTES};
@@ -281,7 +279,7 @@ impl Entry {
 }
 
 /// Whether a text from the alert is exactly `bytes`, and complete.
-fn text_is<const MAX: usize>(text: &antimalware_common::Text<MAX>, bytes: &[u8]) -> bool {
+fn text_is<const MAX: usize>(text: &syte_common::Text<MAX>, bytes: &[u8]) -> bool {
     !text.is_truncated() && text.as_bytes() == bytes
 }
 

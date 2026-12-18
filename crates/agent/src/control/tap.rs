@@ -10,7 +10,7 @@
 //! kind filter selects it, encodes it once and shares the bytes: every
 //! subscriber's buffer holds the same [`SharedBody`], and the server
 //! writes it after the subscriber's [`LineHead`] (`{"v":1,"id":"<id>",`),
-//! which makes exactly the protocol's line (`antimalware-common` tests it).
+//! which makes exactly the protocol's line (`syte-common` tests it).
 //!
 //! # Where a subscription starts
 //!
@@ -54,10 +54,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-use antimalware_common::{
+use rustix::event::{EventfdFlags, eventfd};
+use syte_common::{
     Event, EventId, EventKind, KindFilter, LineHead, ProcessList, RequestId, SharedBody,
 };
-use rustix::event::{EventfdFlags, eventfd};
 
 use crate::stage::Observer;
 

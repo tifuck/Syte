@@ -7,9 +7,9 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use antimalware_engine::rules::limits::FILE_MAX_BYTES;
-use antimalware_engine::rules::{Code, RuleFile, Source, load_rule_set, parse_file};
 use common::{HEAD, exec_rule};
+use syte_engine::rules::limits::FILE_MAX_BYTES;
+use syte_engine::rules::{Code, RuleFile, Source, load_rule_set, parse_file};
 
 /// Generous: a debug build on a slow CI machine. Release parses each of
 /// these in well under a second.

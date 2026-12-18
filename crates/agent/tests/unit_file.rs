@@ -1,4 +1,4 @@
-//! The systemd unit (`packaging/antimalware-agent.service`) and the code
+//! The systemd unit (`packaging/syte-agent.service`) and the code
 //! agree: exit codes excluded from restarts, timeouts against the shutdown
 //! deadline, directories and modes against the defaults and the checks of
 //! the agent, the watchdog against its keep-alive tick.
@@ -7,12 +7,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use antimalware_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNCLEAN, EXIT_USAGE};
-use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_agent::service::watchdog::tick;
-use antimalware_common::Config;
+use syte_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNCLEAN, EXIT_USAGE};
+use syte_agent::pipeline::SHUTDOWN_DEADLINE;
+use syte_agent::service::watchdog::tick;
+use syte_common::Config;
 
-const UNIT: &str = include_str!("../../../packaging/antimalware-agent.service");
+const UNIT: &str = include_str!("../../../packaging/syte-agent.service");
 
 /// The value of `key` in `[section]`; panics unless set exactly once.
 fn value(section: &str, key: &str) -> &'static str {
@@ -104,7 +104,7 @@ fn reload_sends_sighup_and_works_from_systemd_249() {
 
 #[test]
 fn the_binary_runs_with_its_default_configuration_path() {
-    assert_eq!(value("Service", "ExecStart"), "/usr/bin/antimalware-agent");
+    assert_eq!(value("Service", "ExecStart"), "/usr/bin/syte-agent");
     assert_eq!(value("Install", "WantedBy"), "multi-user.target");
 }
 

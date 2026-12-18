@@ -24,11 +24,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use antimalware_common::{
+use syte_common::{
     BootId, List, MonoTime, ObservationGaps, ObservationSample, ObservedExecutable,
     ObservedProcess, ObservedSocket, ProcessKey, Text,
 };
-use antimalware_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
+use syte_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
 
 use super::tap::Hub;
 

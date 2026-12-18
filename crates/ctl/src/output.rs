@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use antimalware_common::{
+use syte_common::{
     ActionsPage, Alert, AlertItem, AlertState, AllowlistChanged, AllowlistPage, Argv, Event,
     EventKey, EventPayload, IncidentDetail, IncidentRow, ObservationGaps, ObservationSample,
     PolicyChanged, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status, Text,
@@ -672,7 +672,7 @@ fn payload(payload: &EventPayload) -> String {
         EventPayload::AuthLogin(auth)
         | EventPayload::AuthSudo(auth)
         | EventPayload::AuthSu(auth) => {
-            let user = |u: &antimalware_common::User| {
+            let user = |u: &syte_common::User| {
                 u.name
                     .as_ref()
                     .map(text)

@@ -1,8 +1,8 @@
 //! Read-only history across all actions, including those without an alert.
 
-use antimalware_common::{ActionKind, BootId, EventId, EventKey, WallTime};
 use rusqlite::Row;
 use serde_json::Value;
+use syte_common::{ActionKind, BootId, EventId, EventKey, WallTime};
 
 use crate::sql::u64_from_sql;
 use crate::{ALLOWLIST_SCOPES, AllowlistId, Error, Result, Store};
@@ -188,11 +188,11 @@ impl Store {
 mod tests {
     use std::num::NonZeroU32;
 
-    use antimalware_common::{
+    use rusqlite::Connection;
+    use syte_common::{
         Alert, Category, Confidence, Event, EventPayload, Evidence, HostId, List, MonoTime,
         NameText, Severity, TitleText, User,
     };
-    use rusqlite::Connection;
 
     use super::*;
     use crate::{NewAllowlistEntry, migrate};

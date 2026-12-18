@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     Argv, Event, EventPayload as P, Exec, FileId, FileMeta, MonoTime, PathText, ProcessEvidence,
     ProcessKey, Text,
 };

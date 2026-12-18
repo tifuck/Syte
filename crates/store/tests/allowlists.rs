@@ -6,13 +6,13 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use antimalware_common::{NameText, User, UserId, WallTime};
-use antimalware_store::{
+use rusqlite::{Connection, params};
+use support::TempDir;
+use syte_common::{NameText, User, UserId, WallTime};
+use syte_store::{
     ALLOWLIST_ENTRIES_MAX, ALLOWLIST_REASON_MAX_BYTES, ALLOWLIST_RULE_MAX_BYTES, ALLOWLIST_SCOPES,
     ALLOWLIST_VALUE_MAX_BYTES, AllowlistId, Error, NewAllowlistEntry, Store, StoredAllowlistEntry,
 };
-use rusqlite::{Connection, params};
-use support::TempDir;
 
 fn u64_sql(value: u64) -> i64 {
     (value ^ (1 << 63)).cast_signed()
@@ -497,7 +497,7 @@ fn expiry_removes_entries_at_or_before_now() {
 
 #[test]
 fn allowlist_pages_seek_backwards_and_reject_oversized_values() {
-    use antimalware_store::ALLOWLIST_PAGE_MAX;
+    use syte_store::ALLOWLIST_PAGE_MAX;
 
     let tmp = TempDir::new();
     let (mut store, dir) = open(&tmp);

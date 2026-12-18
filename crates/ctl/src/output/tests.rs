@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use antimalware_common::{
+use syte_common::{
     Acknowledged, ActorKind, Alert, AlertAudit, AlertHistory, AuditAction, AuthEvent, AuthService,
     BootId, Capability, Category, Confidence, Connection, Counter, Cursor, Direction, EventId,
     Evidence, Exec, Exit, FileEvent, FileEvidence, FileRename, Fork, HostId, Ident, KernelModule,

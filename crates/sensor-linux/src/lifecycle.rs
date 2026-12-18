@@ -19,10 +19,10 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use antimalware_common::{
+use syte_common::{
     EventPayload, Exit, Fork, MonoTime, ProcessKey, ProcessRef, SensorEvent, WallTime,
 };
-use antimalware_sensor_linux_ebpf::lifecycle::{
+use syte_sensor_linux_ebpf::lifecycle::{
     DecodeError, KIND_EXIT, KIND_FORK, LifecycleRecord, flags,
 };
 
@@ -297,7 +297,7 @@ impl RecentExits {
 
 #[cfg(test)]
 mod tests {
-    use antimalware_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, LIFECYCLE_RECORD_SIZE};
+    use syte_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, LIFECYCLE_RECORD_SIZE};
 
     use super::*;
 

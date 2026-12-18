@@ -6,8 +6,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use antimalware_common::limits::LINE_MAX_BYTES;
-use antimalware_common::{
+use syte_common::limits::LINE_MAX_BYTES;
+use syte_common::{
     Decoded, ErrorBody, ErrorCode, LineError, LineSplitter, Request, RequestId, RequestLine,
     Response, ResponseLine, SCHEMA_VERSION, SkipReason,
 };

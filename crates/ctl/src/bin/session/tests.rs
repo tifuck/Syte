@@ -6,7 +6,7 @@ use std::net::Shutdown;
 use std::num::NonZeroU32;
 use std::os::unix::fs::DirBuilderExt;
 
-use antimalware_common::{
+use syte_common::{
     Acknowledged, Alert, AlertState, BootId, Category, Confidence, Counter, End, ErrorBody, Event,
     EventId, EventPayload, Evidence, HostId, Ident, List, LogLevel, Lost, MessageText, Mode,
     MonoTime, NameText, PublicConfig, Status, Subscribed, TitleText, User, WallTime,
@@ -353,11 +353,11 @@ fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
         args,
         [
             "--urgency=critical",
-            "--icon=antimalware",
-            "--app-name=Antimalware",
+            "--icon=syte",
+            "--app-name=Syte",
             "--",
-            "Antimalware",
-            "1 alert. Highest severity: critical. Open Antimalware to review.",
+            "Syte",
+            "1 alert. Highest severity: critical. Open Syte to review.",
         ]
     );
 }
@@ -636,12 +636,12 @@ fn hung_notifier_is_killed_and_reaped_before_retry() {
 
 #[test]
 fn graphical_launchers_start_the_same_standalone_helper() {
-    let xdg = include_str!("../../../../../packaging/session/antimalware-session.desktop");
-    let unit = include_str!("../../../../../packaging/session/antimalware-session.service");
+    let xdg = include_str!("../../../../../packaging/session/syte-session.desktop");
+    let unit = include_str!("../../../../../packaging/session/syte-session.service");
     for entry in [
         "Type=Application",
-        "TryExec=/usr/bin/antimalware-session",
-        "Exec=/usr/bin/antimalware-session",
+        "TryExec=/usr/bin/syte-session",
+        "Exec=/usr/bin/syte-session",
         "Terminal=false",
     ] {
         assert!(xdg.lines().any(|line| line == entry));
@@ -650,7 +650,7 @@ fn graphical_launchers_start_the_same_standalone_helper() {
     for entry in [
         "PartOf=graphical-session.target",
         "WantedBy=graphical-session.target",
-        "ExecStart=/usr/bin/antimalware-session",
+        "ExecStart=/usr/bin/syte-session",
         "Restart=on-abnormal",
         "NoNewPrivileges=yes",
     ] {
@@ -666,7 +666,7 @@ fn runtime_lock_excludes_a_second_launcher_until_exit() {
     assert!(instance(&dir).unwrap().is_none());
     drop(first);
     assert!(instance(&dir).unwrap().is_some());
-    fs::remove_dir(dir.join("antimalware-session")).unwrap();
+    fs::remove_dir(dir.join("syte-session")).unwrap();
     fs::remove_dir(dir).unwrap();
 }
 

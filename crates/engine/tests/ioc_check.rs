@@ -9,14 +9,14 @@ use std::fs::{File, FileTimes, OpenOptions};
 use std::io::Write;
 use std::time::{Duration, SystemTime};
 
-use antimalware_common::Sha256;
-use antimalware_engine::ioc::limits::RACY_WINDOW;
-use antimalware_engine::ioc::{
+use ioc_common::{TempDir, head, hex, load};
+use syte_common::Sha256;
+use syte_engine::ioc::limits::RACY_WINDOW;
+use syte_engine::ioc::{
     FileHasher, FileKind, FileVerdict, HashLimits, IocSet, NotChecked, VerdictCache, check_file,
     open_regular,
 };
-use antimalware_engine::rules::Source;
-use ioc_common::{TempDir, head, hex, load};
+use syte_engine::rules::Source;
 
 /// The EICAR anti-virus test file, assembled at run time so the source
 /// never holds it in one piece.
@@ -99,10 +99,7 @@ fn end_to_end() {
                 assert_eq!(hit.digest(), digest);
                 assert_eq!(hit.list().id(), "local-t");
                 assert_eq!(hit.label(), Some("EICAR-Test-File"));
-                assert_eq!(
-                    hit.list().severity(),
-                    antimalware_common::Severity::Critical
-                );
+                assert_eq!(hit.list().severity(), syte_common::Severity::Critical);
                 assert_eq!(generation, set.generation());
                 assert_eq!(cached, expect_cached);
             }
@@ -233,7 +230,7 @@ fn files_on_non_local_file_systems_bypass_the_cache() {
     let identity = opened.identity();
     assert_eq!(
         cache.insert(identity, forged, SystemTime::now()),
-        antimalware_engine::ioc::Insert::Stored
+        syte_engine::ioc::Insert::Stored
     );
     let again = check_file(opened.file(), &set, &cache, &mut hasher, &LIMITS);
     assert_eq!(digest_of(&again), (digest, false));

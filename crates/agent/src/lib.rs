@@ -74,7 +74,7 @@ pub mod test_hooks;
 /// production limits (`test_hooks` module docs).
 #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
 mod test_hooks {
-    use antimalware_common::Sensor;
+    use syte_common::Sensor;
 
     use crate::control::Limits;
 

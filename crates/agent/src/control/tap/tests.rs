@@ -1,6 +1,4 @@
-use antimalware_common::{
-    BootId, Decoded, EventStamper, HostId, Lost, Priority, Response, ResponseLine,
-};
+use syte_common::{BootId, Decoded, EventStamper, HostId, Lost, Priority, Response, ResponseLine};
 
 use super::*;
 use crate::test_support;

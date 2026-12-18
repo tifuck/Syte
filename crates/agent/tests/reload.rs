@@ -1,5 +1,5 @@
 //! Runs the built agent and reloads its configuration with SIGHUP while
-//! `antimalware-ctl events tail --json` is attached to the mock sensor's
+//! `syte-ctl events tail --json` is attached to the mock sensor's
 //! stream: the stream goes on without a gap, reloadable keys apply,
 //! restart-only keys are reported and kept, bad files change nothing.
 //! Unprivileged; every file lives in a fresh temp directory. Every wait
@@ -22,14 +22,14 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use antimalware_agent::daemon::READY;
-use antimalware_agent::pipeline::SHUTDOWN_DEADLINE;
-use antimalware_common::{Decoded, Response, ResponseLine, Status};
 use rustix::process::Signal;
 use support::{Agent, BIN, TempDir, WAIT, lines_of, run, text};
+use syte_agent::daemon::READY;
+use syte_agent::pipeline::SHUTDOWN_DEADLINE;
+use syte_common::{Decoded, Response, ResponseLine, Status};
 
 fn ctl_bin() -> PathBuf {
-    let path = Path::new(BIN).with_file_name("antimalware-ctl");
+    let path = Path::new(BIN).with_file_name("syte-ctl");
     assert!(
         path.exists(),
         "{} missing: run the workspace tests (cargo test --workspace)",
@@ -53,7 +53,7 @@ fn write(tmp: &TempDir, agent: &str, control: &str, rest: &str) -> PathBuf {
 }
 
 fn start(config: &Path) -> Agent {
-    let mut agent = Agent::start_with(config, &[("ANTIMALWARE_TEST_SENSOR", "tick")]);
+    let mut agent = Agent::start_with(config, &[("SYTE_TEST_SENSOR", "tick")]);
     agent.wait_for(READY);
     agent
 }
@@ -192,7 +192,7 @@ fn a_reload_keeps_the_stream_and_applies_the_log_level() {
     agent.wait_for("reload: agent.log_level changed from info to debug");
     agent.wait_for(RELOADED);
     status(&tmp.socket());
-    agent.wait_for("<7>debug antimalware_agent::control::server: control socket: connection of");
+    agent.wait_for("<7>debug syte_agent::control::server: control socket: connection of");
     tail.expect_consecutive(10);
     assert_eq!(counter(&status(&tmp.socket()), "config.reloads"), 2);
 
@@ -238,7 +238,7 @@ fn restart_only_keys_are_reported_and_keep_their_values() {
     let all = agent.seen.join("\n");
     assert!(
         all.contains(&format!(
-            "<4>warn antimalware_agent::reload: reload: change of control.socket_path needs a \
+            "<4>warn syte_agent::reload: reload: change of control.socket_path needs a \
              restart (the socket is bound once at start); still using {}",
             tmp.socket().display()
         )),
@@ -290,7 +290,7 @@ fn a_bad_file_changes_nothing_and_is_counted() {
     assert_eq!(
         line,
         format!(
-            "<3>error antimalware_agent::reload: {REFUSED} {message}; keeping the running \
+            "<3>error syte_agent::reload: {REFUSED} {message}; keeping the running \
              configuration"
         )
     );
@@ -400,5 +400,5 @@ fn a_restart_only_change_is_reported_on_every_reload_until_a_restart() {
     let after = status(&tmp.socket());
     assert_eq!(counter(&after, "queue.bytes_budget"), 24 << 20);
     assert_eq!(counter(&after, "config.reloads"), 2);
-    assert!(text(&run(&["--version"]).stdout).starts_with("antimalware-agent "));
+    assert!(text(&run(&["--version"]).stdout).starts_with("syte-agent "));
 }

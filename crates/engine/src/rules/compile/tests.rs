@@ -1,4 +1,4 @@
-use antimalware_common::Argv;
+use syte_common::Argv;
 
 use super::*;
 use crate::rules::{Code, FieldValue, RuleFile, Source, load_rule_set, parse_file};
@@ -451,7 +451,7 @@ match:
         let args = FieldValue::Args(args);
         scan(&m, EventKind::ProcessExec, Field::ProcessArgs, &args)
     };
-    let long = [b'x'; antimalware_common::limits::ARGV_MAX_BYTES];
+    let long = [b'x'; syte_common::limits::ARGV_MAX_BYTES];
     let partial = hits(&Argv::from_args([b"a".as_slice(), &long]));
     assert!(partial.contains(0, 0, 0) && partial.contains(0, 0, 1));
     assert!(!partial.contains(0, 0, 2) && !partial.contains(0, 0, 3));

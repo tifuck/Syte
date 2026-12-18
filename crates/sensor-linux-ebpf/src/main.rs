@@ -18,7 +18,6 @@ fn main() {}
 
 #[cfg(target_arch = "bpf")]
 mod program {
-    use antimalware_sensor_linux_ebpf::ExecEvent;
     use aya_ebpf::{
         helpers::{
             bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
@@ -29,6 +28,7 @@ mod program {
         programs::TracePointContext,
     };
     use core::ffi::c_void;
+    use syte_sensor_linux_ebpf::ExecEvent;
 
     /// Mirrors `struct am_exec_task` in `shim/exec_task.c`.
     #[repr(C)]
