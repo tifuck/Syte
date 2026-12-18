@@ -7,9 +7,9 @@ Local CLI for the Linux audit agent. `status`, `processes`,
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
 The configured admin group has read access. `alerts ack`,
 `allowlist add` and `remove`, `rules set` and `reset` and `mode` change
-state and require root on the production agent. `config check` reads a
-local file without contacting the agent. There is no scan or enforcement
-command.
+state and require root on the production agent; so does `scan`, which
+reads files with the agent's privileges. `config check` reads a local
+file without contacting the agent. There is no enforcement command.
 
 ## Usage
 
@@ -33,6 +33,7 @@ syte-ctl [--socket <path>] allowlist remove <id> [--json]
 syte-ctl [--socket <path>] rules set <rule id> [--mode <off|audit|protect>] [--severity <severity>] [--json]
 syte-ctl [--socket <path>] rules reset <rule id> [--json]
 syte-ctl [--socket <path>] mode <off|audit|protect> [--config <path>]
+syte-ctl [--socket <path>] scan <path> [--json]
 syte-ctl config check [--file <path>]
 syte-ctl update check [--config <path>] [--json]
 syte-ctl update status [--json]
@@ -261,6 +262,41 @@ build does not enforce: `protect` is recorded, rules still only detect.
 With the agent stopped the file is saved and `ctl` exits 12 (in force
 at the next start). A key set in a form `ctl` does not edit (an inline
 table, twice) is refused: edit it by hand.
+
+## Scan
+
+`scan <path>` (request `scan`, root only, P3.3.8) asks the agent to scan
+a file or directory with its running IOC lists and YARA rules; a relative
+path is made absolute first. One scan runs at a time (`busy`, exit 10,
+otherwise). `ctl` prints one line per entry, in the order the agent
+walked them (names sorted per directory), then a summary:
+
+```text
+matched    /srv/drop/tool.bin  ioc:local-feed
+clean      /srv/drop/run.sh
+skipped    /srv/drop/link  (symlink)
+timed_out  /srv/drop/huge.sh
+4 entries: 1 matched, 1 clean, 1 skipped, 1 timed out; 4096 bytes read in 5.1 s
+content: 1 IOC hashes, 0 YARA rules (generation 0)
+```
+
+- Outcomes: `matched` with the rule ids (`ioc:<list id>`,
+  `yara:<namespace>:<rule>`), `clean`, `skipped` with a reason, and
+  `timed_out`. Only `clean` means nothing matched. Reasons:
+  `too_large` (over 32 MiB, not read), `symlink` (never followed),
+  `special` (FIFO, socket or device, never opened), `not_regular`,
+  `other_filesystem` (never entered), `excluded` (the path is on a
+  virtual file system such as `/proc` or `/sys`), `unreadable`,
+  `changed` (while read), `too_deep` and `error`.
+- Bounds: 5 s per file, 120 s per scan, 100 000 directory entries read,
+  10 000 entries reported, 64 levels and 2 GiB read. A scan that reaches
+  one says `stopped early (<bound>)`: entries after the last one listed
+  were not scanned.
+- A match is also stored as an alert (`alerts list`), deduplicated and
+  allowlisted like any other.
+- `--json` prints each `scan_file` and the `scan` line as received.
+  Exit 13 when at least one file matched, 0 otherwise; a missing path is
+  `not_found` (exit 1). `ctl` waits 150 s for each line.
 
 ## Incidents
 
@@ -510,6 +546,7 @@ seconds), `error`.
 | 10 | the agent is busy (error code `busy`, for example too many clients): try again later |
 | 11 | `alerts ack` only: the request may have reached the agent and its outcome is unknown |
 | 12 | a change was saved but is not in force; check the agent and reload result |
+| 13 | `scan`: at least one file matched |
 
 `alerts ack` and exit 11: once the request may have reached the agent,
 any failure but a definite refusal exits 11, whatever the reason (`busy`

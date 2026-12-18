@@ -266,8 +266,9 @@ expected-alert test.
   from verified source, never deserialized). ClamAV is planned for P6.5.2.
 - **Planned triggers:** write-close of executables/scripts/libraries, exec, boot and
   install scan of all running binaries and loaded libraries (P3.3.5), USB
-  mount (P6.5.3), on demand (`ctl scan`, P3.3.8), scheduled
-  (P3.3.6).
+  mount (P6.5.3), scheduled (P3.3.6). On demand (`ctl scan`, P3.3.8)
+  works: one path, bounded, no symlinks followed, matches stored as
+  alerts ([ctl README](../../crates/ctl/README.md#scan)).
 - **Scan profiles (P3.3.4):**
   - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
     `/var/tmp`, `/dev/shm`, user Downloads.

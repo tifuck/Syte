@@ -29,7 +29,9 @@
 //! audit order as received, never sorted by time) and the cited events;
 //! `incidents list` one line per incident: its id, severity, state, alert
 //! count, first and last seen and root pid; `incidents show` `name  value`
-//! lines, then the alert ids. These are for people and may change;
+//! lines, then the alert ids; `scan` one line per entry: outcome, path,
+//! and the skip reason or the matched rule ids, then a summary. These
+//! are for people and may change;
 //! `--json` is the stable form for scripts.
 
 use std::collections::{HashMap, HashSet};
@@ -39,8 +41,8 @@ use std::time::Duration;
 use syte_common::{
     ActionsPage, Alert, AlertItem, AlertState, AllowlistChanged, AllowlistPage, Argv, Event,
     EventKey, EventPayload, IncidentDetail, IncidentRow, ObservationGaps, ObservationSample,
-    PolicyChanged, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, Status, Text,
-    User, WallTime,
+    PolicyChanged, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, ScanFile,
+    ScanSummary, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -278,6 +280,52 @@ pub fn allowlist_changed(changed: &AllowlistChanged) -> String {
         text(&entry.reason)
     );
     out.push_str("the agent's allowlist in force already includes this change\n");
+    out
+}
+
+/// One `scan_file` line: the outcome, the path, then the reason of a
+/// skip or the rule ids that matched.
+pub fn scan_file(file: &ScanFile) -> String {
+    let detail = match &file.reason {
+        Some(reason) => format!("  ({reason})"),
+        None if file.matches.items().is_empty() => String::new(),
+        None => {
+            let ids: Vec<String> = file.matches.items().iter().map(text).collect();
+            format!("  {}", ids.join(", "))
+        }
+    };
+    format!(
+        "{:<10} {}{detail}\n",
+        file.outcome.as_str(),
+        text(&file.path)
+    )
+}
+
+/// The `scan` summary.
+pub fn scan_summary(summary: &ScanSummary) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} entries: {} matched, {} clean, {} skipped, {} timed out; {} bytes read in {:.1} s",
+        summary.files,
+        summary.matched,
+        summary.clean,
+        summary.skipped,
+        summary.timed_out,
+        summary.bytes,
+        Duration::from_nanos(summary.elapsed_ns).as_secs_f64()
+    );
+    let _ = writeln!(
+        out,
+        "content: {} IOC hashes, {} YARA rules (generation {})",
+        summary.ioc_hashes, summary.yara_rules, summary.generation
+    );
+    if let Some(why) = &summary.stopped {
+        let _ = writeln!(
+            out,
+            "stopped early ({why}): entries after the last one listed were not scanned"
+        );
+    }
     out
 }
 

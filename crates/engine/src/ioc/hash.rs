@@ -1,10 +1,11 @@
 //! File identity, safe opening and bounded SHA-256 hashing by descriptor
 //! (DETECTION.md, content scanning; THREAT-MODEL.md, path races).
 
+use std::ffi::CStr;
 use std::fmt;
 use std::fs::{File, FileType};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::Instant;
@@ -248,9 +249,21 @@ impl OpenedFile {
 /// A caller that already holds a descriptor (fanotify) skips this and
 /// uses [`FileIdentity::of`], which checks for a regular file.
 pub fn open_regular(path: &Path) -> Result<OpenedFile, OpenError> {
+    open_probed(rustix::fs::CWD, path)
+}
+
+/// [`open_regular`] for the entry `name` of the open directory `dir`
+/// (`openat`): a directory walk that never resolves a path again, so no
+/// component below `dir` is followed.
+pub fn open_regular_at(dir: BorrowedFd<'_>, name: &CStr) -> Result<OpenedFile, OpenError> {
+    open_probed(dir, name)
+}
+
+fn open_probed(dir: impl AsFd, path: impl rustix::path::Arg) -> Result<OpenedFile, OpenError> {
     let io_err = |err: rustix::io::Errno| OpenError::Io(err.into());
     let probe = File::from(
-        rustix::fs::open(
+        rustix::fs::openat(
+            dir,
             path,
             OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),

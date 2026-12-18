@@ -201,6 +201,12 @@ impl PipelineStats {
         self.queue.raise_health(alert);
     }
 
+    /// Wakes the consumer for work outside the queue (scan matches,
+    /// `control::scan`). Any thread; never waits beyond the queue lock.
+    pub(crate) fn wake_consumer(&self) {
+        self.queue.wake();
+    }
+
     /// The counters now.
     pub fn snapshot(&self) -> PipelineSnapshot {
         let mut sources = Vec::new();

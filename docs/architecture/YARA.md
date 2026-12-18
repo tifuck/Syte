@@ -13,7 +13,8 @@ file with it, within size, time and memory limits. It returns a verdict;
 a match becomes an alert through the alert builder (section 8).
 
 Not here: when files are scanned (write-close P3.3.3, startup P3.3.5,
-schedules P3.3.6), the `ctl scan` request (P3.3.8), archives (P6.5.1),
+schedules P3.3.6; on demand, the agent's `scan` worker of P3.3.8 in
+`crates/agent/src/control/scan.rs`), archives (P6.5.1),
 verdict caching for YARA, the rule content (P3.5.9) and the scanner
 sandbox (P6.3.2). YARA-X never runs on the exec path (ADR-0013).
 

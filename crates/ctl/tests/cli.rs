@@ -726,11 +726,13 @@ fn usage_and_help() {
         "--before",
         "--reconnect",
         "--socket",
+        "scan <path>",
         "  7  ",
         "  8  ",
         "  9  ",
         "  10 ",
         "  11 ",
+        "  13 ",
     ] {
         assert!(help.contains(needle), "{needle}");
     }
@@ -4127,4 +4129,79 @@ fn abandoned_streams_give_their_slots_back() {
     event_line(&next_line(&lines_of(stdout), "an event for a new tail"));
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn scan_prints_each_file_and_a_summary_and_exits_13_on_a_match() {
+    use sha2::Digest;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("scan");
+    let known_bad = b"generated known-bad fixture\n";
+    let digest: String = sha2::Sha256::digest(known_bad)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let local = tmp.0.join("rules.d");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let list = local.join("scan.ioc.txt");
+    fs::write(
+        &list,
+        format!(
+            "#ioc-list 1\n#type: sha256\n#id: local-scan\n#source: in-house\n\
+             #license: MIT OR Apache-2.0\n{digest} Fixture\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&list, Permissions::from_mode(0o644)).unwrap();
+    let config = tmp.config_with(&format!(
+        "[rules]\npackaged_dir = \"{}\"\nlocal_dir = \"{}\"\n",
+        tmp.0.join("pack").display(),
+        local.display()
+    ));
+    let _agent = Agent::start_config(&config, None);
+    let dir = tmp.0.join("fixtures");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("bad.bin"), known_bad).unwrap();
+    fs::write(dir.join("clean.txt"), b"nothing to see\n").unwrap();
+    symlink(dir.join("bad.bin"), dir.join("link")).unwrap();
+    let shown = dir.display().to_string();
+
+    let out = ctl(&tmp.socket(), &["scan", &shown]);
+    assert_eq!(out.status.code(), Some(13), "{}", text(&out.stderr));
+    let printed = text(&out.stdout);
+    for line in [
+        format!("matched    {shown}/bad.bin  ioc:local-scan\n"),
+        format!("clean      {shown}/clean.txt\n"),
+        format!("skipped    {shown}/link  (symlink)\n"),
+        "3 entries: 1 matched, 1 clean, 1 skipped, 0 timed out; ".to_owned(),
+        "content: 1 IOC hashes, 0 YARA rules".to_owned(),
+    ] {
+        assert!(printed.contains(&line), "{line:?} in {printed}");
+    }
+
+    let clean = dir.join("clean.txt");
+    let out = ctl(&tmp.socket(), &["scan", clean.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let lines: Vec<Response> = text(&out.stdout)
+        .lines()
+        .map(|line| match ResponseLine::decode(line.as_bytes()) {
+            Ok(Decoded::Message(message)) => message.response,
+            other => panic!("{other:?}: {line}"),
+        })
+        .collect();
+    assert!(
+        matches!(&lines[..], [Response::ScanFile(f), Response::Scan(s)]
+            if f.outcome.as_str() == "clean" && s.files == 1),
+        "{lines:?}"
+    );
+
+    let out = ctl(&tmp.socket(), &["scan", dir.join("gone").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("not_found"),
+        "{}",
+        text(&out.stderr)
+    );
 }

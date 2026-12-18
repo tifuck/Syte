@@ -77,6 +77,7 @@ mod test_hooks {
     use syte_common::Sensor;
 
     use crate::control::Limits;
+    use crate::control::scan::ScanBounds;
 
     pub fn sensors() -> Vec<Box<dyn Sensor>> {
         Vec::new()
@@ -84,5 +85,9 @@ mod test_hooks {
 
     pub fn control_limits(limits: Limits) -> Limits {
         limits
+    }
+
+    pub fn scan_bounds(bounds: ScanBounds) -> ScanBounds {
+        bounds
     }
 }

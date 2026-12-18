@@ -206,7 +206,8 @@ pub use control::{
     ProcessList, ProcessesListParams, PublicConfig, RULE_PAGE_SIZE, RecordsParams, Reply, Request,
     RequestError, RequestLine, RequestType, Response, ResponseLine, Role, RuleHealth, RuleInfo,
     RuleList, RuleOverrides, RulePack, RuleSource, RuleStatus, RulesListParams, RulesResetParams,
-    RulesSetParams, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
+    RulesSetParams, SCAN_MATCHES_MAX, ScanFile, ScanParams, ScanSummary, SensorStatus, SharedBody,
+    Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};

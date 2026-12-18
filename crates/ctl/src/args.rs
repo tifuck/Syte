@@ -153,6 +153,13 @@ pub enum Command {
         /// Print the status as JSON.
         json: bool,
     },
+    /// `scan <path> [--json]`.
+    Scan {
+        /// The file or directory, as given (`main.rs` makes it absolute).
+        path: PathBuf,
+        /// Print each answer line as received.
+        json: bool,
+    },
     /// `help`, `--help`, `-h`.
     Help,
     /// `--version`.
@@ -247,6 +254,7 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 _ => Command::Observations { json },
             })
         }
+        "scan" => parse_scan(args),
         "events" => {
             let sub = args.next().ok_or("`events` needs a subcommand: tail")?;
             match text(&sub)? {
@@ -370,6 +378,30 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
             crate::output::escape(other)
         )),
     }
+}
+
+/// `scan <path> [--json]`: the path may be any bytes; an argument
+/// starting with `--` is an option.
+fn parse_scan(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut path = None;
+    let mut json = false;
+    for arg in args {
+        if arg.as_encoded_bytes().starts_with(b"--") {
+            match text(&arg)? {
+                "--json" => json = true,
+                other => return Err(unknown("scan", other)),
+            }
+        } else if path.is_none() && !arg.is_empty() {
+            path = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!(
+                "unexpected argument {}",
+                crate::output::escape(&arg.to_string_lossy())
+            ));
+        }
+    }
+    let path = path.ok_or("`scan` needs a file or directory")?;
+    Ok(Command::Scan { path, json })
 }
 
 fn parse_json(args: &mut impl Iterator<Item = OsString>, name: &str) -> Result<bool, String> {
@@ -1003,6 +1035,28 @@ mod tests {
 
     fn parse_str(args: &[&str]) -> Result<Options, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn scan_takes_one_path_and_json() {
+        assert_eq!(
+            parse_str(&["scan", "tmp/x", "--json"]).unwrap().command,
+            Command::Scan {
+                path: PathBuf::from("tmp/x"),
+                json: true,
+            }
+        );
+        for (args, message) in [
+            (&["scan"][..], "`scan` needs a file or directory"),
+            (&["scan", "--json"][..], "`scan` needs a file or directory"),
+            (&["scan", "a", "b"][..], "unexpected argument b"),
+            (
+                &["scan", "a", "--deep"][..],
+                "unknown option --deep for `scan`",
+            ),
+        ] {
+            assert_eq!(parse_str(args).unwrap_err(), message, "{args:?}");
+        }
     }
 
     #[test]

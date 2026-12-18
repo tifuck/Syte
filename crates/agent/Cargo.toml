@@ -21,7 +21,7 @@ log.workspace = true
 # `net`: control socket setup; `event`: poll(2) and
 # eventfd for the control thread (ADR-0020); `time`: CLOCK_MONOTONIC for
 # the reload notification (`MONOTONIC_USEC=`).
-rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event", "time"] }
+rustix = { workspace = true, features = ["std", "fs", "rand", "net", "event", "time", "thread"] }
 signal-hook.workspace = true
 # SO_PEERCRED through getsockopt(2) (control/server.rs, P1.4.10): rustix's
 # `socket_peercred` cannot hold the peer pid 0 the kernel reports for a

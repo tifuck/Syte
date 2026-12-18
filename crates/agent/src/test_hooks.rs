@@ -30,6 +30,9 @@
 //!   `name=milliseconds` for `request`, `idle`, `write`, `too_slow` and
 //!   `store`
 //!   ([`Limits`]).
+//! - [`SCAN_VAR`] (`SYTE_TEST_SCAN`): comma-separated
+//!   `name=milliseconds` for `file` and `total`, the time limits of
+//!   one file and of one scan ([`ScanBounds`]).
 //! - `SYTE_TEST_PROC` (`probe::PROC_VAR`): the directory the
 //!   startup namespace probe reads instead of `/proc` (`probe::proc_root`;
 //!   gated there on the same build conditions, not by this module's stub).
@@ -49,12 +52,16 @@ use syte_common::{
 };
 
 use crate::control::Limits;
+use crate::control::scan::ScanBounds;
 
 /// Chooses the mock sensor.
 pub const SENSOR_VAR: &str = "SYTE_TEST_SENSOR";
 
 /// Shortens the control-socket timeouts.
 pub const CONTROL_VAR: &str = "SYTE_TEST_CONTROL";
+
+/// Shortens the scan time limits.
+pub const SCAN_VAR: &str = "SYTE_TEST_SCAN";
 
 /// The trigger file of the `burst` sensor.
 pub const BURST_VAR: &str = "SYTE_TEST_BURST";
@@ -119,6 +126,29 @@ pub fn control_limits(mut limits: Limits) -> Limits {
     }
     log::warn!("test hooks: control limits {limits:?}");
     limits
+}
+
+/// `bounds` with the overrides of [`SCAN_VAR`].
+pub fn scan_bounds(mut bounds: ScanBounds) -> ScanBounds {
+    let Ok(spec) = std::env::var(SCAN_VAR) else {
+        return bounds;
+    };
+    for part in spec.split(',') {
+        let Some((name, ms)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(ms) = ms.trim().parse::<u64>() else {
+            continue;
+        };
+        let value = Duration::from_millis(ms);
+        match name.trim() {
+            "file" => bounds.file_timeout = value,
+            "total" => bounds.total_timeout = value,
+            _ => {}
+        }
+    }
+    log::warn!("test hooks: scan bounds {bounds:?}");
+    bounds
 }
 
 struct MockSensor {

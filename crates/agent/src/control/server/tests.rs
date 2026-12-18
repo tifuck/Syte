@@ -54,6 +54,7 @@ impl Fixture {
             capabilities: Vec::new(),
             observer: None,
             policy: None,
+            scanner: None,
         };
         Self {
             _pipeline: pipeline,
@@ -358,8 +359,8 @@ fn every_request_is_checked_against_the_role() {
     serve_input(&mut c, &w, &fx, request(11, "status", "{}").as_bytes());
     let line = read_line(&mut r);
     assert!(matches!(line.response, Response::Status(_)), "{line:?}");
-    // Every request type is read-only except acknowledging an alert and
-    // the local policy changes,
+    // Every request type is read-only except acknowledging an alert,
+    // the local policy changes and scans,
     // which the admin group is denied by the same check. No wildcard: a
     // new request type must choose its role here.
     for ty in RequestType::ALL {
@@ -382,7 +383,8 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::AllowlistRemove
             | RequestType::RulesSet
             | RequestType::RulesReset
-            | RequestType::ConfigReload => Role::Change,
+            | RequestType::ConfigReload
+            | RequestType::Scan => Role::Change,
         };
         assert_eq!(ty.role(), role, "{}", ty.as_str());
     }
@@ -2907,4 +2909,79 @@ fn an_alert_service_without_a_hub_makes_tails_unavailable() {
     assert_eq!(body.code, ErrorCode::Unavailable);
     assert_eq!(body.message.as_str(), Some(FEED_UNAVAILABLE));
     assert_eq!(fx.hub.alert_subscribers(), 0);
+}
+
+#[test]
+fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
+    use crate::control::scan::{ScanBounds, Scanner};
+
+    let mut fx = Fixture::new();
+    let input = |path: &str| {
+        let request = Request::Scan(syte_common::ScanParams {
+            path: PathText::from(path),
+        });
+        RequestLine {
+            id: RequestId::new(1),
+            request,
+        }
+        .encode()
+        .unwrap()
+    };
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, &input("/"));
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    serve_input(&mut c, &w, &fx, &input("/"));
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+
+    let (scanner, thread) = Scanner::start(
+        Arc::clone(&fx.status.config),
+        Arc::clone(&fx.hub),
+        fx.status.boot_id,
+        ScanBounds::default(),
+        None,
+    )
+    .unwrap();
+    fx.status.scanner = Some(scanner);
+    for bad in ["relative", "/a\0b"] {
+        serve_input(&mut c, &w, &fx, &input(bad));
+        assert_eq!(
+            error_code(&read_line(&mut r)),
+            ErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+    let body = format!(
+        r#"{{"path":{{"str":"/{}","truncated":true}}}}"#,
+        "x".repeat(10)
+    );
+    serve_input(&mut c, &w, &fx, request(2, "scan", &body).as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::InvalidRequest);
+    let missing = TempDir::new("scan-server");
+    let gone = missing.path().join("gone");
+    serve_until_answered(&mut c, &w, &fx, &input(gone.to_str().unwrap()));
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+
+    for name in ["b", "a"] {
+        std::fs::write(missing.path().join(name), name).unwrap();
+    }
+    let root = missing.path().to_str().unwrap().to_owned();
+    serve_until_answered(&mut c, &w, &fx, &input(&root));
+    for name in ["a", "b"] {
+        let line = read_line(&mut r);
+        let Response::ScanFile(file) = line.response else {
+            panic!("{line:?}");
+        };
+        assert_eq!(file.path.to_string(), format!("{root}/{name}"));
+        assert_eq!(file.outcome.as_str(), "clean");
+        assert!(file.sha256.is_some());
+    }
+    let line = read_line(&mut r);
+    let Response::Scan(summary) = line.response else {
+        panic!("{line:?}");
+    };
+    assert_eq!((summary.files, summary.clean, summary.bytes), (2, 2, 2));
+    assert_eq!(summary.stopped, None);
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+    assert!(thread.shutdown(Instant::now() + WAIT));
 }

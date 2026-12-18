@@ -47,9 +47,15 @@ is partly implemented, only the working part is described here.
 - **Scanning components only.** The engine supports SHA-256 and IP indicators
   of compromise (IOCs), cached file verdicts and YARA-X. The agent loads pack
   and local IOC lists and compiles YARA from verified pack bytes. There are
-  no default IOC lists or YARA rules, live scans or `syte-ctl scan`. File
+  no default IOC lists or YARA rules or live scans. File
   integrity monitoring (FIM) has packaged watchlists, not a baseline or event
   producer. (P3.3.1, P3.3.2, P3.3.7, P3.3.9, P2.1.3)
+- Root can run `syte-ctl scan <path>` on a file or directory. The agent
+  scans it with the running content on a low-priority thread, one scan at
+  a time, never following symlinks or crossing file systems, within
+  limits on size, time, entries and depth. Each file is reported matched,
+  clean, skipped with the reason, or timed out; matches are stored as
+  alerts. (P3.3.8)
 - SQLite stores alerts and evidence. The agent deduplicates repeats, groups
   incidents, applies expiring allowlists and records health alerts. Failed
   incident writes are retried; at start, alerts that lost their incident
