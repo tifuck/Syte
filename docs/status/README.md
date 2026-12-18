@@ -1,0 +1,91 @@
+# Syte: what works today
+
+**Signed Linux preview, not the MVP.** Syte records process activity and
+raises local alerts. Only **exec, fork and exit** are live sensors. The
+pack ships **one experimental behavior rule**. Even with `protect` selected,
+Syte only reports matches. It cannot block, kill, suspend or quarantine.
+
+See [remaining work](REMAINING.md) for gaps and release criteria. Task IDs
+connect these summaries to the detailed logs in Git history. Where a feature
+is partly implemented, only the working part is described here.
+
+## Monitor a host
+
+- The systemd agent runs independently of clients. It validates TOML, reloads
+  configuration on SIGHUP, reports readiness and feeds a watchdog. Queues have
+  count and byte limits. Slow readers can lose events without stopping detection.
+  (P0.1.13, P1.4.1, P1.4.2, P1.4.6, P1.4.7, P1.4.8, P1.4.9, P5.3.1)
+- The Linux eBPF sensor uses a shared CO-RE object. A bounded `/proc` snapshot
+  seeds process ancestry; live observations take precedence. The tree retains
+  exited processes for context. Startup checks the PID and time namespaces.
+  (P1.1.1, P1.1.2, P1.3.1, P1.3.2, P1.3.3, P1.3.4, P1.3.5, P1.3.6, P1.3.7,
+  P1.4.10)
+- Check `syte-ctl status` for hook attachment, losses and store availability.
+  A running service does not prove coverage. `events tail` streams events;
+  the process view shows observed lineage. Socket, executable metadata and
+  resource samples are snapshots, not network or file event streams.
+  (P1.4.4, P5.1.3, P10.1.2, P10.1.5)
+
+## Detect and investigate
+
+- [LNX-EXEC-0004](../../rules/behavior/execution/LNX-EXEC-0004.yaml) flags a
+  specific Bash invocation with a `.sh` path under `/dev/shm`. It does not
+  prove that the file ran or was malicious. A benign VM scenario exercises
+  the path from exec through stored alert to CLI. (P3.5.13, P1.6.1, P1.6.4)
+- The engine validates behavior rules, resolves typed fields and matches
+  single events and lineage. The agent verifies pack inventory, applies local
+  overrides and publishes compiled rules together on reload. Evaluation limits
+  and missing home-directory inputs have health counters.
+  (P3.1.1, P3.1.2, P3.1.3, P3.1.6, P3.1.7, P3.1.8, P3.1.9, P3.1.10, P3.5.6,
+  P1.6.7)
+- **Scanning components only.** The engine supports SHA-256 and IP indicators
+  of compromise (IOCs), cached file verdicts and YARA-X. The agent loads pack
+  and local IOC lists and compiles YARA from verified pack bytes. There are
+  no default IOC lists or YARA rules, live scans or `syte-ctl scan`. File
+  integrity monitoring (FIM) has packaged watchlists, not a baseline or event
+  producer. (P3.3.1, P3.3.2, P3.3.7, P3.3.9, P2.1.3)
+- SQLite stores alerts and evidence. The agent deduplicates repeats, groups
+  incidents, applies expiring allowlists and records health alerts. The CLI
+  lists, shows and tails alerts, inspects incidents and exposes action history.
+  Root can acknowledge alerts, edit allowlists, set or reset rule overrides
+  and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P3.2.1,
+  P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9, P10.1.6)
+
+## Install and use the desktop
+
+- [Portable bundles](../../packaging/README.md) install the service and CLI,
+  optionally with the desktop and login helper. Desktop removal can keep or
+  remove the service; unattended desktop removal keeps it unless explicitly
+  told otherwise. CLI installation has guest evidence on Ubuntu 22.04 and
+  24.04, Arch Linux and CentOS Stream 9. No deb or rpm packages ship.
+  (P0.1.14, P0.1.15, P0.2.12, P5.3.5, P5.3.8, P10.3.4, P10.3.5)
+- `syte-ctl update check|status|apply` handles signed **whole-bundle**
+  releases, not independent packs. Scheduled checks and automatic updates
+  are opt-in. (P6.2.1)
+- The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
+  overview, alerts, processes, network, files, quarantine, allowlist, response
+  log, rules and settings. No desktop acknowledgement helper ships. Installed
+  desktop checks cover Ubuntu 24.04 GNOME on X11 and Wayland, not the full CLI
+  matrix. (P10.1.1, P10.1.3, P10.1.4, P10.2.1, P10.2.2, P10.2.3, P10.2.4,
+  P10.2.5, P10.2.6, P10.2.7, P10.2.8, P10.3.6)
+- XDG autostart launches the indicator and login helper. It reconnects and
+  notifies on open high or critical alerts, including login catch-up. Closing
+  the window leaves the helper and agent running. (P6.7.6, P6.7.8, P10.3.1,
+  P10.3.3)
+
+## Project foundations
+
+- Syte is the final name ([ADR-0023](../decisions/0023-rename-to-syte.md)).
+  Local-only scope, design, licensing and security reporting are documented.
+  The code of conduct was removed. Earlier tracking tools and task logs
+  are historical, not a second backlog.
+  (P0.1.1, P0.1.2, P0.1.3, P0.1.4, P0.1.5, P0.1.6, P0.1.7, P0.1.8, P0.1.9,
+  P0.1.11, P0.1.12, P0.2.6)
+- The Rust workspace shares versioned events, JSON lines, process identities
+  and local control messages. CI, hygiene checks, ShellCheck and disposable
+  VM tooling cover builds and tests. (P0.2.1, P0.2.2, P0.2.3, P0.2.4, P0.2.5,
+  P0.2.7, P0.2.8, P0.2.9, P1.2.1, P1.2.2, P1.2.3, P1.2.4, P1.2.5, P1.2.6)
+- Mutation reviews strengthened core, sensor, store, engine, agent and CLI
+  tests. Measuring the isolated rule-limit test did not justify optimization;
+  its boundary checks remain intact. (P1.5.2, P1.5.3, P1.5.4, P1.5.5, P1.5.6,
+  P1.5.7)

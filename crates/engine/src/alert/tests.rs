@@ -1663,3 +1663,84 @@ fn an_event_from_another_boot_is_cited_by_its_own_key() {
     let built = build_rule_alert(&single(&rule, &event));
     assert_eq!(alert_of(&built).evidence.events.items(), [event.key()]);
 }
+
+#[test]
+fn a_yara_match_is_a_malware_alert_per_rule() {
+    let hit = crate::yara::RuleHit::new("demo", "eicar_test");
+    let digest = Sha256::from_bytes([0x6b; 32]);
+    let path = PathText::from("/tmp/dropper.sh");
+    let write = file_event(8, 80, "/tmp/dropper.sh", Some(FileId::new(1, 9)));
+    let m = YaraMatch {
+        hit: &hit,
+        digest,
+        path: &path,
+        file_id: Some(FileId::new(1, 9)),
+        trigger: Trigger::Event(&write),
+        context: Context::default(),
+    };
+    let built = build_yara_alert(&m);
+    assert_eq!(built.proc, write.proc);
+    assert_eq!(built.ts_wall, write.ts_wall);
+    let json = serde_json::to_string(alert_of(&built)).unwrap();
+    let snap = serde_json::to_string(&*snapshot()).unwrap();
+    let expected = [
+        r#"{"rule_id":"yara:demo:eicar_test","title":"YARA rule matched: eicar_test","#,
+        r#""category":"malware","severity":"high","confidence":"medium","attack":[],"#,
+        r#""count":1,"evidence":{"#,
+        &format!(r#""events":[{{"boot_id":"{BOOT_TEXT}","event_id":"8"}}],"#),
+        &format!(r#""processes":[{{"key":{{"pid":100,"start_ns":"5"}},"snapshot":{snap}}}],"#),
+        r#""user":{"id":"1000"},"login_ip":"198.51.100.7","#,
+        r#""files":[{"path":"/tmp/dropper.sh","id":"1:9","sha256":""#,
+        &"6b".repeat(32),
+        r#""}],"connections":[],"first_seen":"1080","last_seen":"1080","#,
+        r#""dedupe":{"process":{"pid":100,"start_ns":"5"},"#,
+        r#""object":[{"field":"file.id","value":"1:9"}]}}}"#,
+    ]
+    .concat();
+    assert_eq!(json, expected);
+
+    // A scan no event caused: no process, the scan's times, the path as
+    // the object.
+    let scan = YaraMatch {
+        file_id: None,
+        trigger: Trigger::Scan {
+            mono: MonoTime::from_nanos(7),
+            wall: WallTime::from_unix_nanos(8),
+        },
+        ..m
+    };
+    let built = build_yara_alert(&scan);
+    assert_eq!(
+        (built.proc.clone(), built.ts_mono_ns, built.ts_wall),
+        (None, MonoTime::from_nanos(7), WallTime::from_unix_nanos(8))
+    );
+    let alert = alert_of(&built);
+    assert!(alert.evidence.events.items().is_empty());
+    assert_eq!(alert.evidence.files.items()[0].sha256, Some(digest));
+    let dedupe = alert.evidence.dedupe.as_deref().unwrap();
+    assert_eq!(dedupe.process, None);
+    assert_eq!(
+        parts(dedupe.object.items()),
+        pairs(&[("file.path", "/tmp/dropper.sh")])
+    );
+
+    // One alert per rule: repeats merge, another rule raises its own.
+    let mut alerter = Alerter::with_capacity(4);
+    let AlertOutcome::Raise(raise) = alerter.yara(&m) else {
+        panic!()
+    };
+    assert_eq!(raise.event, build_yara_alert(&m));
+    assert_eq!(alerter.yara(&m), AlertOutcome::Merged);
+    let other = crate::yara::RuleHit::new("demo", "other_rule");
+    let AlertOutcome::Raise(second) = alerter.yara(&YaraMatch { hit: &other, ..m }) else {
+        panic!("another rule: another key")
+    };
+    assert_eq!(
+        alert_of(&second.event).rule_id.as_str(),
+        Some("yara:demo:other_rule")
+    );
+    let AlertOutcome::Raise(scanned) = alerter.yara(&scan) else {
+        panic!("no process: another key")
+    };
+    assert_eq!(scanned.event.ts_wall, WallTime::from_unix_nanos(8));
+}

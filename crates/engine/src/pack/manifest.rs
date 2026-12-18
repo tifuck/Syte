@@ -32,7 +32,7 @@ pub enum ContentKind {
     Ioc,
     /// FIM watchlists (FIM-WATCHLISTS.md).
     Fim,
-    /// YARA rules (P3.3.2).
+    /// YARA rules (YARA.md).
     Yara,
 }
 
@@ -68,13 +68,12 @@ impl ContentKind {
     }
 
     /// The content format version this agent reads for the kind, if any
-    /// (PACKS.md 4.2): the rule parser and the IOC list parser read 1, the
-    /// watchlist format is 1 (its parser is P3.4.1), and YARA content is
-    /// not read yet (P3.3.2 sets it).
+    /// (PACKS.md 4.2): the rule parser, the IOC list parser and the YARA
+    /// compiler (YARA.md 2.1) read 1, and the watchlist format is 1 (its
+    /// parser is P3.4.1).
     pub const fn supported_format(self) -> Option<u32> {
         match self {
-            Self::Behavior | Self::Ioc | Self::Fim => Some(1),
-            Self::Yara => None,
+            Self::Behavior | Self::Ioc | Self::Fim | Self::Yara => Some(1),
         }
     }
 

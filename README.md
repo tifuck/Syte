@@ -59,10 +59,10 @@ reading a live agent in audit mode. Not mockups.
   10 screens, a Watcher status indicator in the top bar and login
   notifications, including a catch-up for alerts raised while you were
   logged out.
-- **Full CLI.** `syte-ctl` covers status, processes, alerts,
+- **Local CLI.** `syte-ctl` covers status, processes, alerts,
   incidents, rules, allowlists, mode and updates over a local Unix socket.
-- **Audit by default.** Syte reports matches; it does not kill, block or
-  quarantine unless you opt in, and no rule auto-kills by default.
+- **Audit only.** Setting `protect` does not enable blocking, process
+  termination or quarantine in this build.
 - **Signed releases, opt-in updates.** Releases are built by CI and signed
   offline with minisign (Ed25519); the installer and updater verify the
   signed manifest before trusting any archive. Automatic updates are off
@@ -70,34 +70,12 @@ reading a live agent in audit mode. Not mockups.
 
 ## Status
 
-Syte is early software. This is what exists today, and what does not.
+Syte is an **audit-only Linux preview**. Its one packaged behavior rule
+flags a narrow Bash invocation under `/dev/shm`. Neither the presence of
+the scanner library nor a running service implies broad malware coverage.
 
-**Works today**
-
-- Real-time Linux process monitoring: exec, fork and exit with lineage,
-  and audit-mode alerts with the events that triggered them.
-- One experimental behavior rule,
-  [LNX-EXEC-0004](rules/behavior/execution/LNX-EXEC-0004.yaml) (Bash run
-  with a script under `/dev/shm`). It is a low-confidence signal, not broad
-  malware coverage.
-- The 10-screen desktop app, top-bar indicator and login notifications.
-- The full `syte-ctl` CLI.
-- A portable CLI bundle and installer (`packaging/bundle.sh`,
-  `install.sh`), verified in fresh VMs on Ubuntu 24.04 and 22.04, Arch
-  Linux and CentOS Stream 9.
-- `syte-ctl update check|status|apply` and a daily
-  `syte-update.timer`. Both `updates.enabled` and
-  `updates.auto_apply` default to off. Releases are verified with the
-  built-in release key unless `updates.public_keys` names others.
-
-**Roadmap**
-
-- File, network and login kernel sensors.
-- Active enforcement (kill, suspend, block, isolate) and a quarantine vault.
-- Windows, then macOS.
-
-The [plan](docs/PLAN.md) describes the intended product, not current
-coverage.
+See [what works on main](docs/status/README.md),
+[remaining work](docs/status/REMAINING.md) and the [design](docs/PLAN.md).
 
 ## Quick install (Linux)
 

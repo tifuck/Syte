@@ -1,9 +1,10 @@
 # crates/engine
 
-Detection engine: process tree state, event-indexed behavior rule evaluation (lineage, sequences), first-seen tracking, binary provenance, command-line obfuscation analysis, SHA-256 IOC matching, YARA-X and archive scanning, optional ClamAV client, FIM baseline diffing, process-tree risk scoring, alert dedupe and incident grouping.
-
-Status: process tree (P1.3.6, module `process_tree`); behavior rule parser, typed field resolution and single-event evaluation (P3.1.2, P3.1.8, P3.1.3, module `rules`); IOC lists, file hashing and the verdict cache (P3.3.1, module `ioc`); alert construction and dedupe (P3.2.1, module `alert`); allowlists (P3.2.3, module `allowlist`); incidents (P3.2.2, module `incident`); content pack verification and versions, effective rule modes (P3.5.6, module `pack`); the rest is not started. See docs/progress/TRACKER.md (P3, P6.5, P6.6).
-Design: docs/architecture/DETECTION.md, docs/architecture/RULES.md, docs/architecture/IOC-LISTS.md, docs/architecture/PACKS.md, docs/architecture/ALLOWLISTS.md, docs/architecture/INCIDENTS.md
+The engine maintains process lineage, evaluates single-event behavior
+rules, verifies content packs and supports SHA-256/IP lists and YARA-X.
+It builds and deduplicates alerts, applies allowlists and groups incidents.
+See [detection design](../../docs/architecture/DETECTION.md) and
+[implementation status](../../docs/status/README.md).
 
 ## Process tree (`src/process_tree.rs`)
 
@@ -204,6 +205,8 @@ I/O, no lookups; no dependency on the store.
   (`Matched::Single`, `Sequence` or `Threshold` with the cited events,
   the rule, the override's severity and a `Context` of facts the caller
   resolved: lineage chain, target process, account name, digests);
+  `build_yara_alert(&YaraMatch)` for one matched YARA rule (rule id
+  `yara:<namespace>:<rule>`, never cut: Y011);
   `build_known_bad_alert(&KnownBad)` for an IOC hash match (rule id
   `ioc:<list id>`); `build_agent_alert(AgentAlert, ..)` for health alerts
   (`agent:queue-loss`, `agent:pack-refused`,
@@ -225,7 +228,7 @@ I/O, no lookups; no dependency on the store.
   the effective override severity, the step or group events it still
   holds (`Cited::Event`) or their keys (`Cited::Key`), a threshold's
   `by` values as `key_part`s and the lineage from its process tree; the
-  scanner (P3.3.3) a `KnownBad`; the agent (P1.6.1) wires `Raise`,
+  scanner (P3.3.3) a `KnownBad` or a `YaraMatch` per matched rule; the agent (P1.6.1) wires `Raise`,
   `Update` and `Merged` to the store and raises `AgentAlert::QueueLoss`
   from `Queue::note_loss`.
 
@@ -346,3 +349,44 @@ Measured on the development host (Ryzen 7 7800X3D, release build):
   (`cpufeatures`); the `unsafe` stays inside that crate.
 - `rustix` (already in the workspace) with `fs` and `std`: `O_PATH`
   opens and `fstatfs`.
+
+## YARA-X scanning (`src/yara/`)
+
+Compiles YARA rule files into one rule set and scans one open file with
+it, within size, time and memory limits (docs/architecture/YARA.md). Rule
+files and scanned files are hostile; a panic inside YARA-X never reaches
+the caller. The agent compiles verified pack sources when loading a
+generation. File events and on-demand scan requests are separate work
+(P3.3.3 and P3.3.8).
+
+- `compile(&[RuleSource])`: files named `<namespace>.yar`, each in its
+  own namespace, all or nothing. Counts, sizes and names are checked
+  before parsing; rule count, pattern count, compiled size and alert id
+  length after. Content format 1 (YARA.md 2.1): no `include`, slow
+  patterns and loops are errors, modules `elf`, `hash`, `math`,
+  `string`, `time`. Findings Y001 to Y011 with file, line and column
+  (`YaraError`); only the first 100 YARA-X errors are copied, the rest
+  counted. `YaraRules` has a process-unique generation.
+- `YaraScanner::new(&YaraRules, ScanLimits)`, one per worker;
+  `scan(path, &File)`: target by content type (ELF; scripts by `#!` or
+  name suffix; media and anything else skipped) and size, then
+  `FileHasher` under the deadline, keeping each hashed chunk as the scan
+  buffer (one read; the scanned bytes are the digest's), then the YARA-X
+  match with the time left. `YaraVerdict`: `Matched` (up to 16 rules
+  with escaped metadata), `Clean`, `TimedOut` (also a clean match that
+  ended past the deadline), `Skipped`, `NotChecked`, `Failed`.
+- `content_type(path, head)`: the target selection alone.
+
+Files: `limits.rs`, `diag.rs` (codes), `compile.rs`, `target.rs`,
+`scan.rs`. Tests: `tests/yara_compile.rs` (each code, format 1
+restrictions, hostile rule files, alert id bounds, a verified pack's
+files, the code table against YARA.md), `tests/yara_scan.rs` (match, no
+match, skips, timeout, caps, threads); `tests/yara_scale.rs` holds an
+ignored `measurements` test (docs/research/2026-12-13-yara-x.md).
+
+### Dependencies
+
+- `yara-x` 1.25.0 (BSD-3-Clause), without default features:
+  `constant-folding`, `exact-atoms`, `fast-regexp` and the `elf`,
+  `hash`, `math`, `string`, `time` modules. It brings Wasmtime and
+  Cranelift: footprint in docs/research/2026-12-13-yara-x.md.

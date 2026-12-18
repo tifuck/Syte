@@ -105,6 +105,8 @@ What exists (P1.2.1 to P1.2.4):
   alongside `pipeline`, leaving all 128 counter slots intact. Its four
   `u64` counts are decimal strings. Older readers ignore it; a missing
   object means the agent does not report these counts, not four zeros.
+  An optional `content` list carries up to five `Counter` values for
+  the active IOC lists and entries, skipped local lists and YARA rules.
 
 The crate docs (`cargo doc -p syte-common --no-deps`) give the exact
 wire form of each type.

@@ -670,6 +670,10 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     health.homes_unresolved = 2;
     health.home_read_failures = 3;
     health.evaluations_exhausted = u64::MAX;
+    health.content = Some(List::from_items([syte_common::Counter {
+        name: syte_common::Ident::new("yara.rules").unwrap(),
+        value: 42,
+    }]));
     let line = ResponseLine {
         id: Some(RequestId::new(1)),
         response: Response::Status(status),

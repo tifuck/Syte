@@ -1035,8 +1035,8 @@ impl Default for ControlConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ResponseConfig {
     /// `mode`: the global response mode, `off`, `audit` or `protect`
-    /// (RESPONSE.md, modes). Default `audit` (ADR-0006). Read by the
-    /// response policy (P4.1.2) and reported by the agent.
+    /// (RESPONSE.md, modes). Default `audit` (ADR-0006). The agent reports
+    /// the configured mode but caps `protect` at `audit`.
     #[serde(deserialize_with = "mode")]
     pub mode: Mode,
 }
@@ -1318,7 +1318,7 @@ pub const RELOAD: &[KeyReload] = &[
     KeyReload {
         key: "response.mode",
         reload: Reload::Applied,
-        reason: "the response policy (P4.1.1) reads the current configuration",
+        reason: "rule loading applies the current mode",
     },
     KeyReload {
         key: "rules.packaged_dir",

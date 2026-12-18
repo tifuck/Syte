@@ -1,6 +1,7 @@
 # Architecture overview
 
-Status: design draft (P0). Update this file when the implementation diverges.
+This document combines implemented paths with target designs. For the
+current Linux preview, see [what works](../status/README.md).
 
 ## Components
 
@@ -94,8 +95,8 @@ no response actions, even in `protect` mode.
 - A sensor that returns an error or panics (caught at its thread) is
   recorded with the kinds it no longer covers; the others keep running.
   There is no in-process restart: systemd restarts the whole agent, which
-  also re-runs the capability probe (P1.4.3, P5.3.1).
-- A bounded worker pool does CPU-heavy work: hashing, YARA-X scans, archive
+  repeats the initial namespace checks. A wider capability probe is P1.4.3.
+- A planned worker pool handles hashing, YARA-X scans, archive
   unpacking, optional `clamd` requests.
 - Background and scheduled scans run at idle CPU and I/O priority
   (`nice`/`ionice`) and throttle or pause on battery or high host load
@@ -357,8 +358,8 @@ boundary; its crate docs have the details.
   [desktop-only helper](../decisions/0022-desktop-ack-helper.md) for one
   polkit-authorized change. Neither service activates or depends on the
   other. Socket roles are unchanged; the window remains read-only.
-- Alerts go to the store and configured outputs with or without a client
-  connected. Clients read unacknowledged alerts on connect, so nothing raised
+- Alerts go to the store even with no client connected. Clients can
+  read unacknowledged alerts on connect, so nothing raised
   while they were closed is lost.
 - Each client connection has a bounded buffer; a slow client is dropped and
   counted, never allowed to stall the pipeline. P1.4.4 implements it for
@@ -402,7 +403,7 @@ boundary; its crate docs have the details.
 
 ## Local IPC (ctl to agent)
 
-- Unix socket `/run/<name>/ctl.sock` (`control.socket_path`), owned by
+- Unix socket `/run/syte/ctl.sock` (`control.socket_path`), owned by
   root and the admin group (`control.admin_group`), mode `0660`; `0600`
   with a warning while the group does not exist (the package creates it,
   P5.3.2). Its directory is created `0711` if missing and must be owned
@@ -434,7 +435,7 @@ boundary; its crate docs have the details.
   Request lines are at most 64 KiB, agent lines at most 1 MiB.
 - Requests (MVP): `status` (agent version, schema version, host and boot
   id, uptime, per-sensor seen, filtered, sent and dropped counters,
-  pipeline counters, capability probe results), `events.tail` (live
+  pipeline counters, namespace checks), `events.tail` (live
   events, optional kind filter, no replay), `alerts.list` (stored alerts
   changed after an opaque cursor, in increasing change position, not event
   time, pages of at most 1000, optionally only acknowledged or only
@@ -644,7 +645,7 @@ boundary; its crate docs have the details.
   budget (before the byte bound a maximal-event flood took 602 MiB); at
   the maximum of both keys about 560 MiB, the operator's choice. Details
   in the queue module docs.
-- **Filter in the kernel first:** eBPF maps hold watched paths, ignored
+- **Planned kernel filtering:** eBPF maps would hold watched paths, ignored
   processes and sampled kinds; clean files carry fanotify ignore marks that
   the kernel clears on modification (P2.1.6).
 - **Verdict cache:** cache content-scan results by file identity (device,
@@ -663,18 +664,17 @@ boundary; its crate docs have the details.
   (P3.3.5), run a quick scan (P3.3.4), build the initial FIM baseline
   (P3.4.1), and start in `audit` mode with a learning window to seed
   first-seen tables (P3.6.1).
-- **Updates:** in the MVP, rule packs ship with the package. Automatic
-  updates (v1, P6.7.3, ADR-0012): scheduled fetch of signed rule and signature packs,
-  signature and monotonic version check before load (PACKS.md), atomic directory
-  swap, automatic rollback if validation or reload fails.
+- **Updates:** [signed whole-bundle updates](UPDATES.md) include the pack.
+  Scheduled independent pack downloads with rollback are planned for v1
+  (P6.7.3, ADR-0012).
 
 ## Loading detection content (P3.1.6)
 
 The agent's rule loader (`crates/agent`, module `rules`) reads the
 packaged pack (`rules.packaged_dir`) and the local directory
 (`rules.local_dir`), verifies the pack with the engine (`verify_pack`,
-`decide`), compiles one generation with `load_compiled_rules` (P3.1.9)
-and publishes it with the configuration. The engine does no file I/O;
+`decide`) and publishes the configuration, compiled behavior rules, IOC
+lists and optional YARA rules as one generation. The loader reads the bytes;
 the formats and the failure policy are [PACKS.md](PACKS.md) (section 8,
 the loading sequence) and [RULES.md](RULES.md) (2.3, 11.3).
 
@@ -693,8 +693,12 @@ agent's effective uid and not writable by group or others (the rule of
 |---|---|---|
 | Levels read below the root | 3 (`behavior/<tactic>/<ID>.yaml`) | 1 (no subdirectories) |
 | Directory entries, all levels | 16384 (twice the inventory limit) | 8192 |
-| One file | manifest 1 MiB, content file 64 MiB (plus one byte) | 1 MiB (plus one byte) |
-| All bytes read | 256 MiB (the pack size limit) | 64 MiB |
+| One file | manifest 1 MiB, content file 64 MiB (plus one byte) | behavior 1 MiB, IOC 64 MiB (plus one byte) |
+| All bytes read | 256 MiB (the pack size limit) | behavior 64 MiB, IOC 128 MiB |
+
+The loader drops pack bytes before the local IOC walk. Concurrent raw read
+caps sum to 320 MiB at most. This is not an RSS limit: compiled content,
+parsed lists and any still-referenced previous generation occupy memory too.
 
 A bound that is hit stops the walk with a finding. The manifest is read
 once and the same bytes go to the verifier. Documentation files (`*.md`)
@@ -707,7 +711,7 @@ pack, any finding refuses the pack (PACKS.md 2.3); symlinks and other
 irregular entries also reach the verifier as entries that are not
 regular files (P015). In `rules.d` an entry with a finding is skipped and
 the rest loads (RULES.md 2.3, 11.3); hidden names and regular files
-without the `.rules.yaml` suffix are skipped silently. Finding and rule
+without a `.rules.yaml` or `.ioc.txt` suffix are skipped. Finding and rule
 diagnostic lines include escaped paths. The agent logs up to 100 per load
 and counts omitted lines, separate from the 100 findings per rule file.
 
@@ -717,9 +721,12 @@ the running pack with `Request::Install`. Compile the verified behavior
 files (`VerifiedPack::rule_files`) and local files from the captured bytes
 with the candidate `response.mode` and homes. The pack is refused when the
 walk has a finding, verification fails, `decide` refuses it, or a rule of
-the pack is invalid (`PackStatus::Failed`). The IOC (P3.3.7) and FIM
-(P3.4.1) loaders plug into the same step: they take their files from the
-same `VerifiedPack`, and the pack activates only if every kind loads.
+the pack is invalid (`PackStatus::Failed`). The loader builds the IOC set
+from verified `ioc/` bytes and local lists. It compiles `yara/` sources
+only from the verified pack; it never deserializes compiled code. Any invalid
+pack list or YARA compilation error rejects all pack content. A bad local
+list is reported and skipped. FIM inventory is verified, but watchlist
+parsing is planned (P3.4.1).
 
 Start. A refused pack (including a missing directory) leaves only local
 rules, an error line naming the reason and `rules.last_pack_refused` 1 in
@@ -736,9 +743,9 @@ configuration and rule set stay, the reload counts as a failure
 If no pack is active (it was already refused before), the reload goes on
 with the local rules only, as at start. Skipped local files never refuse
 a reload. Even a mode-only reload recompiles. `ConfigState::rules()`
-returns an `Arc` holding the matchers, effective settings, home snapshot
-and pack record. Existing readers keep the old generation across a swap.
-A failed home read uses the last good published list or, without one,
+returns an `Arc` holding the matchers, effective settings, home snapshot,
+IOC set, optional YARA set and pack record. Existing readers keep their
+generation across a swap. A failed home read uses the last good list or, without one,
 `/root` alone. A passwd change does not itself request a reload.
 
 Health signal: an error line for a refused pack, a warning per skipped
@@ -752,7 +759,7 @@ neither.
 
 ## Local storage
 
-SQLite (bundled in the binary) in WAL mode: `/var/lib/<name>/store.db`,
+SQLite (bundled in the binary) in WAL mode: `/var/lib/syte/store.db`,
 root-only (`0600` files in a `0700` directory). The store creates them with
 those modes and refuses to open a directory or file that is group- or
 world-accessible, owned by another user or a symlink, rather than repair it
@@ -857,14 +864,17 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   even on refused reloads. Unresolved homes are counted without raising
   an alert. `evaluations_exhausted` counts each event rejected by the
   evaluator's work limits once, independent of health gates and storage.
+  An optional `rule_health.content` list reports the same publication as
+  the pack version: `ioc.lists`, `ioc.sha256`, `ioc.ip`, `ioc.local_skipped`
+  and `yara.rules`. Values are decimal strings. It is absent on older agents
+  and when no IOC or YARA input was loaded or skipped.
 
 ## Outputs
 
-journald, a JSON lines alert file, webhooks (Discord, Slack, ntfy, generic
-JSON); in v1 also email and desktop notifications on GUI hosts. The root
-daemon has no access to user session buses, so desktop notifications go
-through a small per-user session helper (P6.7.6). Each output has a severity
-threshold. Webhook URLs and mail credentials are secrets: root-only config,
+Today alerts reach SQLite, socket clients and the desktop session helper.
+The service logs diagnostics, not a journal record per alert. Planned
+outputs include journald, a JSON lines file, webhooks and email. Each
+planned output has a severity threshold. Webhook URLs and mail credentials are secrets: root-only config,
 never logged. The JSON lines alert file is `0640` (root and the admin group).
 Remote outputs (webhooks, email) redact likely secrets in command lines by
 default (for example password and token arguments, credentials in URLs);
@@ -881,24 +891,24 @@ login or replay retries from that cursor, or lists again if none is safe.
 
 ## Filesystem layout on a host
 
-`<name>` is the final project name (OPEN-QUESTIONS Q1).
+Syte uses the following paths (ADR-0023).
 
-- `/etc/<name>/agent.toml`: configuration.
-- `/usr/share/<name>/rules/`: rule packs shipped with the package, each
+- `/etc/syte/agent.toml`: configuration.
+- `/usr/share/syte/rules/`: rule packs shipped with the package, each
   verified against its manifest `pack.manifest` before loading
   ([PACKS.md](PACKS.md)).
-- `/var/lib/<name>/`: state database, updated rule packs (v1: active +
-  previous for rollback), quarantine vault.
-- `/etc/<name>/rules.d/`: local rules and rule overrides. Allowlist
+- `/var/lib/syte/`: local state database. Separate pack updates and the
+  quarantine vault are planned.
+- `/etc/syte/rules.d/`: local rules, overrides and IOC lists. Allowlist
   entries live only in the store ([ALLOWLISTS.md](ALLOWLISTS.md)).
 - Rule precedence, lowest first: packaged packs, updated packs, local
   overrides.
-- `/run/<name>/ctl.sock`: control socket.
-- Logs: journald; alerts also as JSON lines under `/var/log/<name>/`.
+- `/run/syte/ctl.sock`: control socket.
+- Logs: service diagnostics in journald. Per-alert exports are planned.
 
 ## Configuration
 
-TOML. One file, `/etc/<name>/agent.toml`, sections per component. Every key
+TOML. One file, `/etc/syte/agent.toml`, sections per component. Every key
 has a default, so an empty file is valid. Unknown keys are an error. `ctl
 config check` validates before reload. Reload on SIGHUP without dropping
 sensors (P1.4.6).
@@ -912,16 +922,16 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 
 | Key | Default | Allowed | Read by | Reload |
 |---|---|---|---|---|
-| `agent.state_dir` | `/var/lib/<name>` | path | store (P1.4.2, P1.6.2) | restart: the store and host id stay open in it |
+| `agent.state_dir` | `/var/lib/syte` | path | store (P1.4.2, P1.6.2) | restart: the store and host id stay open in it |
 | `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) | applied |
 | `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) | restart: the queue is built once |
 | `pipeline.queue_bytes` | `25165824` (24 MiB) | 4 MiB to 256 MiB | pipeline (P1.4.8) | restart: the queue is built once |
-| `control.socket_path` | `/run/<name>/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) | restart: bound once |
-| `control.admin_group` | `<name>` | group name, 1 to 32 bytes | control socket (P1.4.4) | restart: set on the socket when it is bound |
+| `control.socket_path` | `/run/syte/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) | restart: bound once |
+| `control.admin_group` | `syte` | group name, 1 to 32 bytes | control socket (P1.4.4) | restart: set on the socket when it is bound |
 | `control.client_buffer_bytes` | `2097152` (2 MiB) | 1 MiB to 16 MiB | clients (P1.4.4, P1.4.7) | applied to subscribers that attach later |
-| `response.mode` | `audit` (ADR-0006) | `off`, `audit`, `protect` | response policy (P4.1.1, P4.1.2) | applied |
-| `rules.packaged_dir` | `/usr/share/<name>/rules` | path | rule loader (P3.1.6) | applied: re-read on reload |
-| `rules.local_dir` | `/etc/<name>/rules.d` | path | rule loader (P3.1.6) | applied: re-read on reload |
+| `response.mode` | `audit` (ADR-0006) | `off`, `audit`, `protect` | rule generation | applied; `protect` capped at `audit` |
+| `rules.packaged_dir` | `/usr/share/syte/rules` | path | rule loader (P3.1.6) | applied: re-read on reload |
+| `rules.local_dir` | `/etc/syte/rules.d` | path | rule loader (P3.1.6) | applied: re-read on reload |
 | `updates.enabled` | `false` | boolean | `ctl update apply --auto` (UPDATES.md) | applied: read by ctl on every run, never by the agent |
 | `updates.auto_apply` | `false` | boolean | `ctl update apply --auto` | applied: read by ctl |
 | `updates.channel` | `stable` | `stable`, `beta` | `ctl update` | applied: read by ctl |

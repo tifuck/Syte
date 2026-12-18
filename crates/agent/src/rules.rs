@@ -1,6 +1,7 @@
 //! The rule loader (P3.1.6): reads the packaged pack and the local rule
-//! directory, verifies the pack, builds the rule set and hands it to the
-//! reloader, which publishes it with the running configuration
+//! directory, verifies the pack and builds one generation of behavior
+//! rules, IOC lists (P3.3.7) and YARA rules (P3.3.9). The reloader
+//! publishes it with the running configuration
 //! ([`ConfigState::rules`](crate::reload::ConfigState::rules)).
 //!
 //! Design: docs/architecture/OVERVIEW.md, "Loading detection content";
@@ -15,26 +16,26 @@
 //! bytes per file and bytes in all (the bounds below). The pack root's
 //! entries are read three levels deep (`behavior/<tactic>/<ID>.yaml`);
 //! `rules.d` one level, and only regular files named `*.rules.yaml`
-//! without a leading dot.
+//! or `*.ioc.txt` without a leading dot. The IOC walk runs after the
+//! pack bytes are dropped, under separate bounds (`ioc::LOCAL_BOUNDS`).
 //!
 //! # Sequence
 //!
 //! Walk both directories, verify the pack ([`verify_pack`]), [`decide`]
-//! against the running pack, then [`load_compiled_rules`] with the pack's
-//! behavior files and the local files, from the bytes already read. The
-//! pack is refused when its walk has a finding, verification fails,
-//! `decide` refuses it or a pack rule is invalid. The IOC (P3.3.7) and FIM
-//! (P3.4.1) loaders take their files from the same [`VerifiedPack`] in
-//! `load`; the pack activates only if every kind loads
-//! (PACKS.md 8, step 6).
+//! against the running pack, then compile YARA and behavior rules and
+//! parse pack lists from the same [`VerifiedPack`]. Local behavior files
+//! and overrides participate in [`load_compiled_rules`]; local IOC lists
+//! in the engine's IOC set builder. A walk finding, failed verification,
+//! refusal by `decide` or invalid pack content refuses the entire pack
+//! (PACKS.md 8, step 6). FIM parsing follows in P3.4.1.
 //!
 //! # Start and reload
 //!
-//! At start a refused pack leaves the agent running with the local rules
-//! only. On reload a refused pack refuses
-//! the whole reload while a pack is active, so the running configuration
-//! and rule set stay; with no active pack the reload goes on with the
-//! local rules, as at start. Skipped local files never refuse anything.
+//! At start a refused pack leaves only local behavior rules and IOC lists.
+//! On reload a refused pack refuses the whole reload while a pack is
+//! active, so the running configuration and generation stay; with no
+//! active pack the reload goes on as at start. Skipped local files never
+//! refuse anything.
 //! A generation-wide compiler error refuses the entire candidate.
 //!
 //! # Health signal
@@ -46,26 +47,30 @@
 //! [`LOG_LINES_MAX`] findings.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use syte_common::{
     BootId, Config, Counter, Ident, List, Mode, RULE_PAGE_SIZE, RuleInfo, RuleList, RuleOverrides,
     RulePack, RuleSource, RuleStatus, RulesConfig, Text, TitleText,
 };
+use syte_engine::ioc::IocSet;
 use syte_engine::pack::limits::{
     CONTENT_FILE_MAX_BYTES, FILES_MAX, MANIFEST_MAX_BYTES, PACK_MAX_BYTES,
 };
 use syte_engine::pack::{
-    AgentVersion, Decision, MANIFEST_NAME, PackEntry, PackRecord, Request, VerifiedPack, decide,
-    verify_pack,
+    AgentVersion, ContentKind, Decision, MANIFEST_NAME, PackEntry, PackRecord, Request,
+    VerifiedPack, decide, verify_pack,
 };
 use syte_engine::rules::limits::FILE_MAX_BYTES;
 use syte_engine::rules::{
     CompiledRules, Level, PackStatus, Rule, RuleFile, RuleSet, Source, Status, load_compiled_rules,
 };
+use syte_engine::yara::{self, YaraRules};
 
 use crate::logger;
 
 pub mod homes;
+pub(crate) mod ioc;
 pub(crate) mod walk;
 
 use walk::{Bounds, Tree, Want};
@@ -98,6 +103,9 @@ const LOCAL_SUFFIX: &str = ".rules.yaml";
 #[derive(Debug)]
 pub struct Rules {
     generation: CompiledRules,
+    ioc: Arc<IocSet>,
+    ioc_local_skipped: usize,
+    yara: Option<Arc<YaraRules>>,
     mode: Mode,
     homes: homes::Homes,
     home_diagnostics: homes::Diagnostics,
@@ -129,12 +137,38 @@ impl Rules {
             pack: None,
             local_skipped: 0,
             pack_refusal: None,
+            ioc: Arc::new(IocSet::empty()),
+            ioc_local_skipped: 0,
+            yara: None,
         }
     }
 
     /// Matchers and effective per-rule settings for this generation.
     pub fn generation(&self) -> &CompiledRules {
         &self.generation
+    }
+
+    /// The IOC set loaded with the rule set: the pack's lists (if the pack
+    /// is active) and the local lists. Its generation is new for every
+    /// load; the verdict cache quotes it.
+    pub const fn ioc(&self) -> &Arc<IocSet> {
+        &self.ioc
+    }
+
+    /// Local IOC list entries and files skipped: walk findings plus lists
+    /// the set builder skipped.
+    pub const fn ioc_local_skipped(&self) -> usize {
+        self.ioc_local_skipped
+    }
+
+    /// Either local loader skipped input: raise one local-rules health signal.
+    pub(crate) fn has_skipped_local(&self) -> bool {
+        self.local_skipped != 0 || self.ioc_local_skipped != 0
+    }
+
+    /// Compiled pack rules for this snapshot, absent when there are no YARA rules.
+    pub fn yara(&self) -> Option<&Arc<YaraRules>> {
+        self.yara.as_ref()
     }
 
     /// The global response mode used to compile this generation.
@@ -239,6 +273,31 @@ impl Rules {
         }
     }
 
+    /// Content counts for this generation, outside the bounded pipeline list.
+    pub(crate) fn content_counters(&self) -> Option<List<Counter, 5>> {
+        if self.ioc.lists().is_empty() && self.ioc_local_skipped == 0 && self.yara.is_none() {
+            return None;
+        }
+        let counts = [
+            ("ioc.lists", self.ioc.lists().len()),
+            ("ioc.sha256", self.ioc.sha256_len()),
+            ("ioc.ip", self.ioc.ip_len()),
+            ("ioc.local_skipped", self.ioc_local_skipped),
+            (
+                "yara.rules",
+                self.yara.as_ref().map_or(0, |rules| rules.rule_count()),
+            ),
+        ];
+        Some(List::from_items(counts.into_iter().filter_map(
+            |(name, n)| {
+                Some(Counter {
+                    name: Ident::new(name).ok()?,
+                    value: len(n),
+                })
+            },
+        )))
+    }
+
     /// The counters `status` lists for this set: `rules.loaded`,
     /// `rules.overrides`, `rules.local_skipped` and, with a pack,
     /// `rules.pack.<id>.version`.
@@ -312,6 +371,24 @@ fn log_summary(rules: &Rules) {
         rules.set().overrides().len(),
         rules.local_skipped
     );
+    let lists = rules.ioc.lists();
+    let local = lists.iter().filter(|l| l.source() == Source::Local).count();
+    log::info!(
+        "IOC lists loaded: {} pack lists, {local} local lists, {} SHA-256 digests, {} IP \
+         networks, {} local files skipped (generation {})",
+        lists.len() - local,
+        rules.ioc.sha256_len(),
+        rules.ioc.ip_len(),
+        rules.ioc_local_skipped,
+        rules.ioc.generation()
+    );
+    if let Some(yara) = rules.yara() {
+        log::info!(
+            "YARA rules loaded: {} rules (generation {})",
+            yara.rule_count(),
+            yara.generation()
+        );
+    }
 }
 
 /// Log lines of one load, capped at [`LOG_LINES_MAX`].
@@ -351,6 +428,41 @@ impl Report {
         }
     }
 
+    /// The diagnostics of an IOC load. Errors in pack lists are errors,
+    /// everything else a warning.
+    fn ioc_diagnostics(&mut self, lists: &ioc::Lists, dirs: &RulesConfig) {
+        for diag in lists.load.diagnostics() {
+            let in_pack = ioc::in_pack(diag.path());
+            let level = if in_pack && diag.level() == Level::Error {
+                log::Level::Error
+            } else {
+                log::Level::Warn
+            };
+            if in_pack {
+                let dir = shown(dirs.packaged_dir.as_path());
+                self.line(level, format_args!("rule pack {dir}/ioc: {diag}"));
+            } else {
+                self.line(level, format_args!("local IOC lists: {diag}"));
+            }
+        }
+    }
+
+    /// One line per list in the built set: id, type, entries, file.
+    fn ioc_lists(&mut self, lists: &ioc::Lists) {
+        for list in lists.load.set().lists() {
+            self.line(
+                log::Level::Info,
+                format_args!(
+                    "IOC list {} ({}, {} entries): {}",
+                    list.id(),
+                    list.list_type().as_str(),
+                    lists.entries_of(list.path()),
+                    list.path()
+                ),
+            );
+        }
+    }
+
     fn end(self) {
         if self.lines > LOG_LINES_MAX {
             let more = self.lines - LOG_LINES_MAX;
@@ -373,7 +485,7 @@ fn pack_want(path: &str) -> Want {
 
 /// What `want` says for an entry of `rules.d` (RULES.md 2.3).
 fn local_want(path: &str) -> Want {
-    if path.starts_with('.') {
+    if path.starts_with('.') || path.ends_with(ioc::SUFFIX) {
         Want::Hidden
     } else if path.ends_with(LOCAL_SUFFIX) {
         Want::Read(len(FILE_MAX_BYTES))
@@ -427,10 +539,7 @@ pub(crate) fn load_changed(
     let mut report = Report::default();
     let pack = walk::walk(dirs.packaged_dir.as_path(), PACK_BOUNDS, &pack_want);
     let mut local = walk::walk(dirs.local_dir.as_path(), LOCAL_BOUNDS, &local_want);
-    if matches!(
-        local.findings.as_slice(),
-        [walk::Finding { path, problem: walk::Problem::Missing }] if path.is_empty()
-    ) {
+    if missing(&local) {
         log::info!(
             "local rules {}: no such directory; no local rules",
             shown(dirs.local_dir.as_path())
@@ -459,22 +568,89 @@ pub(crate) fn load_changed(
             ),
         );
     }
-    let (mut files, mut record, mut refusal) = match verify(&pack, active, dirs, &mut report) {
-        Ok(verified) => (
-            verified.rule_files(Source::PackagedPack),
-            Some(verified.record()),
-            None,
-        ),
-        Err(why) => (Vec::new(), None, Some(why)),
-    };
-    files.extend(local.items.iter().filter_map(|item| {
-        Some(RuleFile {
-            source: Source::Local,
-            path: &item.path,
-            bytes: item.bytes.as_deref()?,
+    let local_files: Vec<_> = local
+        .items
+        .iter()
+        .filter_map(|item| {
+            Some(RuleFile {
+                source: Source::Local,
+                path: &item.path,
+                bytes: item.bytes.as_deref()?,
+            })
         })
-    }));
-    let generation = match load_compiled_rules(&files, mode, &homes.paths()) {
+        .collect();
+    let paths = homes.paths();
+    let compile = |files: &[RuleFile<'_>]| load_compiled_rules(files, mode, &paths);
+    let verified = verify(&pack, active, dirs, &mut report).and_then(|verified| {
+        let yara = compile_yara(&verified, dirs, &mut report)?;
+        Ok((verified, yara))
+    });
+    let mut pending = ioc::Pending::default();
+    let (mut generation, mut content) = match verified {
+        Ok((verified, yara)) => {
+            let mut files = verified.rule_files(Source::PackagedPack);
+            files.extend_from_slice(&local_files);
+            let generation = compile(&files);
+            let record = verified.record();
+            // Preserve the behavior compiler's local fallback and its source diagnostics.
+            if generation
+                .as_ref()
+                .is_ok_and(|g| g.set().pack() == PackStatus::Failed)
+            {
+                let why = format!(
+                    "pack {} version {}: a rule file of the pack is invalid",
+                    record.pack(),
+                    record.version()
+                );
+                (generation, Err(why))
+            } else {
+                pending = ioc::Pending::pack(
+                    verified
+                        .files_of(ContentKind::Ioc)
+                        .map(|file| (file.relative_path(), file.bytes())),
+                );
+                (generation, Ok((record, yara)))
+            }
+        }
+        Err(why) => (compile(&local_files), Err(why)),
+    };
+    // All pack consumers now own their results. Do not overlap the raw
+    // pack bytes with the second walk's local list buffers.
+    drop(pack);
+    let mut local_ioc = walk::walk(dirs.local_dir.as_path(), ioc::LOCAL_BOUNDS, &ioc::want);
+    if missing(&local_ioc) {
+        local_ioc.findings.clear();
+    }
+    for finding in &local_ioc.findings {
+        report.line(
+            log::Level::Warn,
+            format_args!(
+                "local IOC lists {}: {finding}; skipped",
+                shown(dirs.local_dir.as_path())
+            ),
+        );
+    }
+    let lists = pending.finish(dirs.local_dir.as_str(), &mut local_ioc.items);
+    report.ioc_diagnostics(&lists, dirs);
+    if lists.load.pack() == PackStatus::Failed
+        && let Ok((record, _)) = &content
+    {
+        content = Err(format!(
+            "pack {} version {}: an IOC list of the pack is invalid",
+            record.pack(),
+            record.version()
+        ));
+        // The IOC builder already kept just the locals. Re-resolve local
+        // overrides without pack rules, but never mask a compiler failure.
+        if generation.is_ok() && active.is_none() {
+            generation = compile(&local_files);
+        }
+    }
+    let (record, yara, refusal) = match content {
+        Ok((record, yara)) => (Some(record), yara, None),
+        Err(why) => (None, None, Some(why)),
+    };
+    let generation = match generation {
         Ok(generation) => generation,
         Err(error) => {
             report.end();
@@ -492,17 +668,10 @@ pub(crate) fn load_changed(
     };
     let set = generation.set();
     report.diagnostics(set, dirs);
-    report.end();
-    // A failed pack already yielded a complete local-only generation.
-    if set.pack() == PackStatus::Failed
-        && let Some(pack) = record.take()
-    {
-        refusal = Some(format!(
-            "pack {} version {}: a rule file of the pack is invalid",
-            pack.pack(),
-            pack.version()
-        ));
+    if refusal.is_none() || active.is_none() {
+        report.ioc_lists(&lists);
     }
+    report.end();
     if let Some(why) = &refusal {
         let dir = shown(dirs.packaged_dir.as_path());
         if active.is_some() {
@@ -519,6 +688,9 @@ pub(crate) fn load_changed(
     }
     let rules = Rules {
         local_skipped: local.findings.len() + set.skipped_files().len(),
+        ioc_local_skipped: local_ioc.findings.len() + lists.load.skipped_files().len(),
+        ioc: Arc::new(lists.load.into_set()),
+        yara,
         generation,
         mode,
         homes,
@@ -528,6 +700,50 @@ pub(crate) fn load_changed(
     };
     log_summary(&rules);
     Ok(rules)
+}
+
+/// Whether the walk found no root: a missing local directory is no
+/// finding.
+fn missing(tree: &Tree) -> bool {
+    matches!(
+        tree.findings.as_slice(),
+        [walk::Finding { path, problem: walk::Problem::Missing }] if path.is_empty()
+    )
+}
+
+/// Only verified sources, with names relative to `yara/` (YARA.md 2).
+fn compile_yara(
+    verified: &VerifiedPack<'_>,
+    dirs: &RulesConfig,
+    report: &mut Report,
+) -> Result<Option<Arc<YaraRules>>, String> {
+    let sources: Vec<_> = verified
+        .files_of(ContentKind::Yara)
+        .map(|file| yara::RuleSource {
+            name: file.relative_path(),
+            bytes: file.bytes(),
+        })
+        .collect();
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let rules = yara::compile(&sources).map_err(|error| {
+        let dir = shown(dirs.packaged_dir.as_path());
+        for diag in error.diagnostics() {
+            report.line(
+                log::Level::Error,
+                format_args!("rule pack {dir}/yara: {diag}"),
+            );
+        }
+        report.lines += error.dropped_findings();
+        let record = verified.record();
+        format!(
+            "pack {} version {}: {error}",
+            record.pack(),
+            record.version()
+        )
+    })?;
+    Ok((rules.rule_count() != 0).then(|| Arc::new(rules)))
 }
 
 /// Verify the walked bytes and check the pack against `active` (PACKS.md 8).

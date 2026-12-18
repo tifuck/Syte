@@ -302,8 +302,10 @@ strings.
   counters, capabilities). `--json` prints the response body as one JSON
   document: the protocol's `Status` form, stable for scripts. If the agent
   supplies `rule_health`, `status` shows a separate `rule health` section.
-  JSON keeps the four counts as decimal strings in `rule_health`, outside
-  `pipeline`.
+  The four cumulative counts are decimal strings. `rule_health.content`
+  adds active `ioc.lists`, `ioc.sha256`, `ioc.ip`, `ioc.local_skipped`
+  and `yara.rules` counts when content is loaded or skipped, without
+  taking any `pipeline` slots. Loaded rules are not a count of detections.
 - `events tail`: one line per event: wall time (UTC, milliseconds), kind,
   pid, process name and the main payload fields. For people; it may
   change. `--json` prints each event line exactly as the agent sent it,
@@ -507,6 +509,7 @@ seconds), `error`.
 | 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
 | 10 | the agent is busy (error code `busy`, for example too many clients): try again later |
 | 11 | `alerts ack` only: the request may have reached the agent and its outcome is unknown |
+| 12 | a change was saved but is not in force; check the agent and reload result |
 
 `alerts ack` and exit 11: once the request may have reached the agent,
 any failure but a definite refusal exits 11, whatever the reason (`busy`

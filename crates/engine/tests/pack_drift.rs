@@ -157,5 +157,5 @@ fn the_watchlist_format_is_the_one_the_repository_uses() {
             "{name}"
         );
     }
-    assert_eq!(ContentKind::Yara.supported_format(), None);
+    assert_eq!(ContentKind::Yara.supported_format(), Some(1));
 }

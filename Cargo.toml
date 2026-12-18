@@ -52,6 +52,7 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "serde"
 log = { version = "0.4.35", default-features = false }
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 sha2 = { version = "0.11.3", default-features = false }
+yara-x = { version = "1.25.0", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp", "elf-module", "hash-module", "math-module", "string-module", "time-module"] }
 # Minisign (Ed25519) signatures of release manifests (ADR-0012, UPDATES.md).
 minisign-verify = { version = "0.3.2", default-features = false }
 # BPF target only (crates/sensor-linux-ebpf, P1.1.1).

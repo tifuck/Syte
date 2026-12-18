@@ -1,9 +1,9 @@
 # Detection content pack format v1
 
 Status: specification v1 (P3.5.6), implemented in `crates/engine`
-(module `pack`). The agent's loaders read the directories (P3.1.6 for
-rules, P3.3.7 for IOC lists, P3.4.1 for watchlists); signed automatic
-updates are P6.7.3. The pack of this repository: [../../rules/](../../rules/README.md).
+(module `pack`). The agent loads behavior rules, IOC lists and YARA
+sources together. FIM files are verified but not yet parsed. Separate
+signed pack updates are P6.7.3. See the [default pack](../../rules/README.md).
 
 Decisions: ADR-0004 (content ships as a versioned pack, signed),
 ADR-0012 (release assets, a manifest with channel, pack version, digests
@@ -18,7 +18,7 @@ failure policy, format versions), [IOC-LISTS.md](IOC-LISTS.md),
 ## 1. Overview
 
 A **pack** is everything the agent detects with: behavior rules, IOC
-lists, FIM watchlists and, later, YARA rules, in one directory tree. A
+lists, FIM watchlists and YARA rules, in one directory tree. A
 pack is loaded, replaced and rolled back as one unit. A tampered, partial
 or older pack would blind the agent, so the checks of this document are a
 trust boundary: they run before any content file is parsed.
@@ -57,15 +57,15 @@ The pack root holds the manifest and one directory per content kind.
 | `behavior` | `behavior/` | behavior rules | `behavior/<tactic-dir>/<ID>.yaml` | RULES.md | `load_compiled_rules` |
 | `ioc` | `ioc/` | IOC lists | `ioc/<id>.ioc.txt` | IOC-LISTS.md | `IocSetBuilder` |
 | `fim` | `fim/` | FIM watchlists | `fim/<id>.yaml` | FIM-WATCHLISTS.md | P3.4.1 |
-| `yara` | `yara/` | YARA rules | `yara/<name>.yar` | YARA-X rule syntax | P3.3.2 |
+| `yara` | `yara/` | YARA rules | `yara/<name>.yar` | YARA.md | `yara::compile` |
 
 - A **content file** is a file in a kind directory, at the path form's
   depth (three components for `behavior`, two for the others), with the
   kind's suffix. Every content file is in the inventory.
-- `yara` is named now so that adding YARA content is not a manifest
-  format change. This agent build reads no YARA content yet: a pack that
-  lists a `yara/` file is refused with P008 (4.4) until P3.3.2 defines
-  the supported version.
+- A `yara` file's name without `.yar` is its namespace: 1 to 64 bytes
+  of `A-Z`, `a-z`, `0-9`, `_`, `-` (YARA.md 2), stricter than the path
+  rules of 5.2; the compiler refuses other names (Y004).
+- For `format_yara: 1`, compilation errors reject the entire pack.
 - A new kind is a new manifest format version (section 9).
 
 ### 2.3 Other files
@@ -166,11 +166,13 @@ not one R008 per rule.
 | `behavior` | 1 | the rule parser (RULES.md 11.4) |
 | `ioc` | 1 | the list parser (IOC-LISTS.md 3) |
 | `fim` | 1 | FIM-WATCHLISTS.md 3.1; the parser is P3.4.1 |
-| `yara` | none yet | P3.3.2 |
+| `yara` | 1 | YARA.md 2.1 |
 
 - The manifest's value is a declaration; each content parser still
   checks every file's own version (R008, I004, F008). A file whose own
-  version differs from the manifest's fails the pack there.
+  version differs from the manifest's fails the pack there. A YARA file
+  declares no version of its own: the manifest's `format_yara` is the
+  only declaration.
 
 ### 4.3 Minimum agent version
 
@@ -401,8 +403,8 @@ reload behavior: [OVERVIEW.md](OVERVIEW.md), "Loading detection content".
    (paths relative to `behavior/`) into `load_compiled_rules` with the
    local files, candidate mode and home snapshot; the IOC files (paths
    relative to `ioc/`) into `IocSetBuilder`;
-   the watchlists (relative to `fim/`) into the P3.4.1 loader. Each format
-   keeps its own all-or-nothing policy for its pack files.
+   the YARA sources (relative to `yara/`) into `yara::compile`. The
+   inventory covers `fim/` bytes, but watchlist parsing is still P3.4.1.
 6. The pack becomes active only if every kind loaded
    (`PackStatus::Loaded` or absent for each): a pack is tested as one
    unit, and new rules with old lists would be a pack nobody tested.
@@ -441,8 +443,8 @@ are the listed ones; the parsers prove the files are valid.
   file. Monotonic versions (section 6) stop a replayed older pack.
 - Nothing in a pack is parsed before verification succeeds, and the
   content parsers still treat every file as hostile (THREAT-MODEL.md,
-  malicious rule content). YARA content is deserialized only after
-  verification.
+  malicious rule content). YARA rules are compiled from verified source,
+  never deserialized.
 
 ## 11. Example
 

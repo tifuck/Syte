@@ -27,7 +27,7 @@ window.Desktop = (() => {
   const modes = {
     Off: 'The rule or feature is disabled.',
     Audit: 'The rule reports detections without automatically stopping them.',
-    Protect: 'The rule may request a configured response, subject to agent safeguards.'
+    Protect: 'This version records Protect but runs in Audit. No enforcement is available.'
   };
   const routes = new Map();
   const nav = new Map();

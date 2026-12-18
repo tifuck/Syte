@@ -20,6 +20,7 @@ use syte_common::{
 use crate::alert::object::{file_object, object_of};
 use crate::ioc::HashMatch;
 use crate::rules::Rule;
+use crate::yara::RuleHit;
 
 /// An event a sequence or threshold match cites: the event itself while
 /// the caller still holds it, else only its key. Facts (files,
@@ -277,6 +278,42 @@ pub const IOC_RULE_PREFIX: &str = "ioc:";
 /// the monitored system.
 pub const KNOWN_BAD_TITLE: &str = "Known bad file content";
 
+/// The rule id prefix of YARA match alerts: `yara:<namespace>:<rule>`
+/// (YARA.md section 8).
+pub const YARA_RULE_PREFIX: &str = "yara:";
+
+/// The title of a YARA match alert, followed by `: <rule>`. Rule names are
+/// pack content, never text from the monitored system.
+pub const YARA_TITLE: &str = "YARA rule matched";
+
+/// One matched YARA rule on a scanned file (YARA.md section 8): a
+/// `Matched` verdict raises one per rule. The scanner (P3.3.3) passes it.
+#[derive(Debug, Clone, Copy)]
+pub struct YaraMatch<'a> {
+    /// The matched rule.
+    pub hit: &'a RuleHit,
+    /// The digest of the scanned bytes.
+    pub digest: Sha256,
+    /// The scanned file's path.
+    pub path: &'a PathText,
+    /// The scanned file's identity, when known.
+    pub file_id: Option<FileId>,
+    /// What led to the scan.
+    pub trigger: Trigger<'a>,
+    /// What the caller knows of the trigger event's process.
+    pub context: Context<'a>,
+}
+
+impl Trigger<'_> {
+    /// The alert's times: the event's, or the scan's.
+    pub(crate) const fn times(self) -> (MonoTime, WallTime) {
+        match self {
+            Self::Event(event) => (event.ts_mono_ns, event.ts_wall),
+            Self::Scan { mono, wall } => (mono, wall),
+        }
+    }
+}
+
 /// The fields of an alert that do not depend on the evidence.
 struct Head {
     rule_id: NameText,
@@ -318,15 +355,32 @@ pub(crate) fn rule_key(m: &RuleMatch<'_>) -> (NameText, DedupeKey) {
 /// The dedupe key of a known-bad match: the list's rule id, the trigger's
 /// process and the file (`file.id`, else `file.path`).
 pub(crate) fn known_bad_key(m: &KnownBad<'_>) -> (NameText, DedupeKey) {
-    let process = match m.trigger {
+    (
+        known_bad_rule_id(&m.hit),
+        content_key(m.trigger, m.file_id, m.path),
+    )
+}
+
+/// The dedupe key of a YARA match: the rule id, the trigger's process and
+/// the file, as for a known-bad match.
+pub(crate) fn yara_key(m: &YaraMatch<'_>) -> (NameText, DedupeKey) {
+    (
+        yara_rule_id(m.hit),
+        content_key(m.trigger, m.file_id, m.path),
+    )
+}
+
+/// The dedupe key of a content match: the trigger's process and the file
+/// (`file.id`, else `file.path`).
+fn content_key(trigger: Trigger<'_>, file_id: Option<FileId>, path: &PathText) -> DedupeKey {
+    let process = match trigger {
         Trigger::Event(event) => process_key(event),
         Trigger::Scan { .. } => None,
     };
-    let key = DedupeKey {
+    DedupeKey {
         process,
-        object: file_object(m.file_id, m.path),
-    };
-    (known_bad_rule_id(&m.hit), key)
+        object: file_object(file_id, path),
+    }
 }
 
 /// The dedupe key of an agent alert: its rule id alone.
@@ -336,6 +390,10 @@ pub(crate) fn agent_key(alert: AgentAlert) -> (NameText, DedupeKey) {
 
 fn known_bad_rule_id(hit: &HashMatch<'_>) -> NameText {
     NameText::from(format!("{IOC_RULE_PREFIX}{}", hit.list().id()).as_str())
+}
+
+fn yara_rule_id(hit: &RuleHit) -> NameText {
+    NameText::from(format!("{YARA_RULE_PREFIX}{}:{}", hit.namespace(), hit.rule()).as_str())
 }
 
 fn process_key(event: &Event) -> Option<ProcessKey> {
@@ -408,9 +466,43 @@ pub fn build_known_bad_alert(m: &KnownBad<'_>) -> SensorEvent {
         sha256: Some(m.hit.digest()),
     };
     let (_, key) = known_bad_key(m);
-    match m.trigger {
+    content_alert(head, file, key, m.trigger, &m.context)
+}
+
+/// The alert for a matched YARA rule (YARA.md section 8): rule id
+/// `yara:<namespace>:<rule>`, the fixed title with the rule name,
+/// category `malware`, severity `high`, confidence `medium`, no ATT&CK
+/// ids; the file with its digest, the trigger event and its process.
+pub fn build_yara_alert(m: &YaraMatch<'_>) -> SensorEvent {
+    let head = Head {
+        rule_id: yara_rule_id(m.hit),
+        title: TitleText::from(format!("{YARA_TITLE}: {}", m.hit.rule()).as_str()),
+        category: Category::Malware,
+        severity: Severity::High,
+        confidence: Confidence::Medium,
+        attack: List::new(),
+    };
+    let file = FileEvidence {
+        path: m.path.clone(),
+        id: m.file_id,
+        sha256: Some(m.digest),
+    };
+    let (_, key) = yara_key(m);
+    content_alert(head, file, key, m.trigger, &m.context)
+}
+
+/// The alert for a content match on `file`: with an event trigger, the
+/// event, its process and its times; with a scan, the scan's times only.
+fn content_alert(
+    head: Head,
+    file: FileEvidence,
+    key: DedupeKey,
+    trigger: Trigger<'_>,
+    context: &Context<'_>,
+) -> SensorEvent {
+    match trigger {
         Trigger::Event(event) => {
-            let mut evidence = process_evidence(event, &m.context);
+            let mut evidence = process_evidence(event, context);
             evidence.events = List::from_items([event.key()]);
             evidence.files = List::from_items([file]);
             evidence.dedupe = Some(Box::new(key));

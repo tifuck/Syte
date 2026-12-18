@@ -1,13 +1,8 @@
 # Project plan
 
-Draft 4, 2026-12-12. Pending owner decisions are listed in
-[progress/OPEN-QUESTIONS.md](progress/OPEN-QUESTIONS.md). Task-level status is
-in [progress/TRACKER.md](progress/TRACKER.md); this file is the "what and why".
-
-This plan is a living baseline, not a rigid contract. When implementation
-exposes an oversight, edge case or better approach, agents add tasks to
-`TRACKER.md`, record major trade-offs in `docs/decisions/`, and put scope or
-product questions in `OPEN-QUESTIONS.md`.
+This is the target design, not a coverage claim. For implementation status,
+see [what works](status/README.md) and [what remains](status/REMAINING.md).
+Record major trade-offs in [architecture decisions](decisions/README.md).
 
 ## 1. Vision
 
@@ -224,8 +219,8 @@ Research basis:
 - MVP: `ctl` CLI: status, alerts, scans (quick/full/custom), scan history and
   summary reports (`ctl report`), quarantine, rules, allowlist, mode, resume,
   unblock, config check, live event tail, process tree view. Read-only
-  commands for an admin group; changes for root only. `ctl update` comes with automatic
-  updates in v1.
+  commands for an admin group; changes for root only. `syte-ctl update` handles whole releases; independent
+  rule-pack updates are planned for v1.
 - MVP: first-run onboarding: initial scan of running binaries and quick paths,
   FIM baseline creation, audit learning window.
 - MVP: systemd service with resource limits (`MemoryHigh` throttle under a
@@ -323,9 +318,9 @@ How the agent stays instant without hammering CPU or disk:
 
 ## 9. Roadmap
 
-Phases (sub-phases, dependencies and tasks in
-[progress/TRACKER.md](progress/TRACKER.md)). Sub-phases and tasks may be added
-or split as implementation uncovers gaps:
+The 0.1.x Linux bundles are previews, not the MVP. These phases describe
+the intended scope. See [remaining work](status/REMAINING.md) for the
+current implementation order and release gates.
 
 - **P0** Foundation: repository, decisions, tooling.
 - **P1** Telemetry spike and event pipeline: aya spike, data model and platform-neutral core types, process telemetry, daemon skeleton, measurement, first end-to-end alert.
@@ -347,9 +342,8 @@ or split as implementation uncovers gaps:
   small C shims (ADR-0010; libbpf-rs as fallback). Mitigation: the P1.1 spike
   reads a field whose offset differs across kernels and runs one unrebuilt
   object on Rocky 9 and the newest kernel with the VM runner (P0.2.7).
-- **Concurrent agents on one main checkout.** Progress commits and merges
-  race on the shared index and files. Mitigation: one lock serializes every
-  main-checkout write (P0.2.6) before agents work in parallel.
+- **Overlapping changes.** Use separate worktrees, review pull requests, and
+  update [implementation status](status/README.md) with the code (ADR-0024).
 - **False positives with enforcement on.** Mitigation: audit by default,
   first-run learning period, confidence gating, allowlists, scenario tests for
   every rule.

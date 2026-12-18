@@ -6,11 +6,9 @@ no changelog, status, trackers or style rules.
 
 ## Project
 
-Real-time endpoint protection for Linux, named **Syte** (ADR-0023): a
-daemon and CLI that watch processes, files, network, logins and kernel
-changes, detect malicious behavior as it happens and stop it when confident.
-All on the host, no central server (ADR-0007). Linux, then Windows, then
-macOS. Plan: [docs/PLAN.md](docs/PLAN.md).
+**Syte** is a local Linux endpoint monitor (ADR-0007, ADR-0023). The
+daemon observes process activity and reports matches without enforcing.
+[Plan](docs/PLAN.md) and [current coverage](docs/status/README.md).
 
 ## Repository map
 
@@ -21,12 +19,12 @@ crates/
   common/                   event schema, IPC messages, config types, ids, errors,
                             release manifest and signature check
   trusted-files/            agent.toml reader shared by agent and ctl
-  sensor-linux/             userspace sensors: eBPF loader, fanotify, netlink, procfs
+  sensor-linux/             userspace eBPF loader and procfs observations
   sensor-linux-ebpf/        kernel-side eBPF programs (MIT OR GPL-2.0-only)
-  engine/                   detection: process tree, rules, IOC, FIM, scoring
-  response/                 actions: kill, suspend, quarantine, block, isolate
-  store/                    SQLite store: alerts, baselines, quarantine, allowlists, audit
-  agent/                    daemon: sensors -> engine -> response -> store -> outputs
+  engine/                   detection: process tree, rules, IOC, YARA-X, alerts
+  response/                 reserved for guarded enforcement; no actions yet
+  store/                    SQLite store: alerts, incidents, allowlists, audit
+  agent/                    daemon: sensors, detection, store and control socket
   ctl/                      admin CLI over a unix socket (incl. update), plus
                             syte-session (login notifications and tray indicator)
   desktop/                  unprivileged GTK 3 / WebKitGTK 4.1 app, 10 screens, read-only
@@ -40,10 +38,9 @@ tests/
   scenarios/                benign ATT&CK emulations, one per rule (VM only)
   desktop/                  native desktop capture in a VM
   desktop-ui/               isolated UI document checks
-scripts/                    check-hygiene.sh, vm-test.sh, ebpf-build.sh, progress.sh,
-                            hooks/, tests/
+scripts/                    check-hygiene.sh, vm-test.sh, ebpf-build.sh, hooks/, tests/
 docs/                       PLAN.md; architecture/ (design), decisions/ (ADRs),
-                            design/, research/, progress/ (history)
+                            design/, research/, status/ (implemented and remaining)
 .github/workflows/ci.yml    lint, test, deny, hygiene, secrets, ebpf, vm; release.yml
                             draft GitHub release on v* tags (signed offline)
 ```
@@ -66,8 +63,10 @@ Each directory's README states its purpose and status; update it, and
    ```
 
    Types: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `research`.
-   Stage explicit paths; commit often. `docs/progress/` is history: a PR
-   that changes it fails the hygiene check.
+   Stage explicit paths; commit often. Keep implementation status in
+   `docs/status/` only: update `README.md` for working features and
+   `REMAINING.md` for gaps in the same PR as the code (ADR-0024).
+   Use PRs for handoff, not per-task files or direct commits on `main`.
 3. Before opening a PR, run the checks below for what you changed, and the
    hygiene scan of the whole branch:
    `sh scripts/check-hygiene.sh --range origin/main...HEAD`.

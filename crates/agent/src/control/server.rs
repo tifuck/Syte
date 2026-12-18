@@ -332,7 +332,8 @@ impl StatusSource {
         let snapshot = self.stats.snapshot();
         let mut pipeline = snapshot.counters();
         pipeline.extend(control_counters(hub, counters, clients));
-        pipeline.extend(self.config.counters());
+        let (config, health) = self.config.status_counters();
+        pipeline.extend(config);
         pipeline.extend(alerts::status_counters(self.alerts.as_ref()));
         Status {
             agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
@@ -343,7 +344,7 @@ impl StatusSource {
             sensors: List::from_items(snapshot.sensor_statuses()),
             pipeline: List::from_items(pipeline),
             capabilities: List::from_items(self.capabilities.iter().cloned()),
-            rule_health: Some(Box::new(self.config.rule_health())),
+            rule_health: Some(Box::new(health)),
         }
     }
 }

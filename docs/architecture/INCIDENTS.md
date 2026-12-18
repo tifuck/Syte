@@ -229,13 +229,13 @@ severity. They stay visible as alerts.
 - The incident timeline of the desktop app (DESKTOP-APP.md) is the
   member alerts in store order with their cited events.
 
-## 9. Open questions for the owner
+## 9. Current grouping defaults
 
 - `INCIDENT_IDLE` 30 minutes, `INCIDENT_SPAN_MAX` 24 hours: how long a
   quiet incident stays open, and the longest one.
 - `INCIDENTS_OPEN_MAX` 256 and `INCIDENT_ALERTS_MAX` 64.
 - Escalation: one level at 3 distinct rules of at least `low`, capped at
-  `high`; or no escalation beyond the highest alert.
+  `high`.
 - Health alerts in no incident (section 7).
 - A login session needs a tty or a login address; graphical sessions
   without either group by process tree only.

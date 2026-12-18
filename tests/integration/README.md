@@ -7,7 +7,7 @@ How to create, use and destroy the VM, the distribution matrix and the safety ru
 
 Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
 
-Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch and centos9, fails on ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7). See docs/progress/TRACKER.md.
+Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch, centos9 and ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7).
 
 ## portable-cli.sh
 
@@ -375,12 +375,12 @@ malformed record or any ring drop fails. Read-only.
 
 The object and the reader come from two different target directories on
 disk, never from the repository: the eBPF build's (`CARGO_TARGET_DIR` of
-`ebpf-build.sh`) and the host build's (AGENTS.md section 10). From the
+`ebpf-build.sh`) and the host build's (AGENTS.md, Build and test). From the
 repository root:
 
 ```sh
 EBPF_DIR=<CARGO_TARGET_DIR used by scripts/ebpf-build.sh>
-HOST_DIR="${CARGO_TARGET_DIR:?see AGENTS.md section 10}"
+HOST_DIR="${CARGO_TARGET_DIR:?see AGENTS.md, Build and test}"
 cargo build --release --locked -p syte-sensor-linux --features exec-spike --example exec_spike
 OBJ="$EBPF_DIR/bpfel-unknown-none/release/exec-spike"
 SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
@@ -506,7 +506,7 @@ SHA=$(sha256sum "$OBJ" | cut -d' ' -f1)
 SYTE_EXEC_SENSOR_OBJECT="$OBJ" SYTE_EXEC_SENSOR_SHA256="$SHA" \
     cargo build --release --locked -p syte-agent --features require-exec-sensor
 cargo build --release --locked -p syte-ctl
-B="${CARGO_TARGET_DIR:?see AGENTS.md section 10}/release"
+B="${CARGO_TARGET_DIR:?see AGENTS.md, Build and test}/release"
 sh scripts/vm-test.sh rocky9 "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/exec-sensor.sh tests/integration/exec-sensor-lib.sh \
     -- sh exec-sensor.sh --in-disposable-vm "$SHA"
