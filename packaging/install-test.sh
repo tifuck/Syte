@@ -342,10 +342,15 @@ RECORDER
 	cmp "$agent" "$stage/$agent"
 	cmp "$unit" "$stage/$unit"
 	refuse sh "$remove" --stage "$stage"
+	mkdir -p "$stage/var/lib/syte-update" "$stage/var/lib/systemd/timers"
+	echo '{}' > "$stage/var/lib/syte-update/status.json"
+	: > "$stage/var/lib/systemd/timers/stamp-syte-update.timer"
 	sh "$remove" --stage "$stage" --all
-	for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest" "$stage/$update_timer" "$stage/$update_service"; do
+	for f in "$remove" "$receipt" "$stage/$agent" "$stage/$ctl" "$stage/$unit" "$stage/$pack/pack.manifest" "$stage/$update_timer" "$stage/$update_service" \
+		"$stage/var/lib/syte-update" "$stage/var/lib/systemd/timers/stamp-syte-update.timer" "$stage/usr/lib/syte" "$stage/usr/share/syte"; do
 		[ ! -e "$f" ] || exit 1
 	done
+	[ -d "$stage/var/lib/systemd/timers" ]
 	[ ! -L "$wanted" ]
 	[ -L "$admin" ] && [ "$(stat -c %i "$admin")" = "$admin_inode" ] || exit 1
 	echo retained > "$stage/var/lib/syte/store.db"
@@ -731,8 +736,14 @@ cp "$work/agent" "$agent"
 	cmp "$update_timer" "$stage/$update_timer"
 	cmp "$update_service" "$stage/$update_service"
 	[ "$(stat -c %a "$stage/$update_timer")" = 644 ]
+	# A file ctl did not finish keeps the status directory; nothing foreign is removed.
+	mkdir -p "$stage/var/lib/syte-update"
+	echo '{}' > "$stage/var/lib/syte-update/status.json"
+	echo partial > "$stage/var/lib/syte-update/.status-1.tmp"
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
+	[ ! -e "$stage/var/lib/syte-update/status.json" ] && [ -f "$stage/var/lib/syte-update/.status-1.tmp" ] || exit 1
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )
 # Fail after linking the old unit, when both binaries have been replaced
 # but the old unit and its backup still refer to the same inode.

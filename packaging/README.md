@@ -498,7 +498,11 @@ service too (noninteractive default: keep it). Keeping the service removes
 only the matching socket ACL and desktop files, then reloads systemd without
 restarting the agent. `--all` removes the whole portable install, retaining
 configuration (`agent.toml` and the `rules.d` directory, which a successful
-install creates `0755` for `ctl rules set` when it is absent), group and state. Both withdraw only installer-added membership;
+install creates `0755` for `ctl rules set` when it is absent), group and state
+(`/var/lib/syte`). It also removes the update status
+(`/var/lib/syte-update/status.json`, and the directory when empty), the
+timer's `/var/lib/systemd/timers/stamp-syte-update.timer` and the package
+directories `/usr/lib/syte` and `/usr/share/syte` when empty. Both withdraw only installer-added membership;
 pre-existing membership survives. Existing connections retain their roles
 until they close. A missing or modified managed file requires investigation,
 not a forced overwrite.
@@ -524,7 +528,7 @@ format and checks match `get-syte.sh`; ctl needs no `minisign` binary
 `syte-ctl update apply --auto`. It has no enablement link of its
 own: the agent unit `Wants=` it and the timer is `PartOf=` the agent, so it
 runs and stops with the agent, including on `remove.sh --all`, which also
-removes both units. `--auto` does nothing unless `[updates] enabled =
+removes both units, the timer's stamp and the update status. `--auto` does nothing unless `[updates] enabled =
 true` and only checks unless also `auto_apply = true`; both default to
 `false`. Without configured `public_keys`, only releases signed by the
 built-in release key are accepted (`docs/architecture/UPDATES.md`).
