@@ -92,7 +92,7 @@ pub const MESSAGE_MAX_BYTES: usize = 512;
 pub const STATUS_SENSORS_MAX: usize = 64;
 
 /// Most pipeline counters in a status response.
-pub const STATUS_COUNTERS_MAX: usize = 128;
+pub const STATUS_COUNTERS_MAX: usize = 256;
 
 /// Most capability probe results in a status response.
 pub const STATUS_CAPABILITIES_MAX: usize = 128;

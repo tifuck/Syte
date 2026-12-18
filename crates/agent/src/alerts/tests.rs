@@ -847,6 +847,7 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         refresh_at: None,
         incidents: Incidents::new(),
         incidents_failing: false,
+        incidents_retry: VecDeque::new(),
         incidents_at: None,
         incident_check: INCIDENT_CHECK,
         clock: health_clock,
@@ -2368,8 +2369,14 @@ fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
     assert_eq!(closed.alerts, [key], "the link stays");
 }
 
+/// The incident clock right after the tests' alerts: no incident of
+/// `write_alert` is due.
+fn just_after() -> (MonoTime, WallTime) {
+    (MonoTime::from_nanos(100), wall(0))
+}
+
 #[test]
-fn a_failed_incident_write_keeps_the_alert_and_a_later_change_records_the_incident() {
+fn failed_incident_writes_keep_the_alert_and_are_retried_in_order() {
     let tmp = TempDir::new("incidents-record-failed");
     let dir = tmp.path().join("state");
     let (mut worker, _forgotten) = worker(&tmp);
@@ -2392,36 +2399,148 @@ fn a_failed_incident_write_keeps_the_alert_and_a_later_change_records_the_incide
         worker.group(changes);
     }
     assert!(worker.incidents_failing, "logged once, then counted");
-    assert_eq!(load(&s.incidents_record_failed), 2);
+    assert_eq!(load(&s.incidents_record_failed), 2, "one try per change");
     assert_eq!(load(&s.incidents_recorded), 0);
+    assert_eq!(worker.incidents_retry.len(), 2);
+    assert_eq!(load(&s.incidents_record_lost), 0);
     assert_eq!(load(&s.incidents_opened), 1);
     assert_eq!(load(&s.incidents_joined), 1);
     assert_eq!(load(&s.incidents_open), 1);
-    assert!(worker.incidents_at.is_some(), "expiry stays planned");
+    assert!(worker.incidents_at.is_some(), "a retry is planned");
     assert!(worker.store.get_incident(id).unwrap().is_none());
     for alert in [&first, &second] {
         assert!(worker.store.get_alert(alert.key()).unwrap().is_some());
     }
 
-    // Writes succeed again: the next change carries the whole incident.
-    // Only the links of the failed calls are lost (INCIDENTS.md section 6).
+    // Writes succeed again: the next check writes what waited, in order,
+    // with every link, without a new alert.
     worker.store = writable;
-    let third = write_alert(&mut stamper, 3);
-    store(&mut worker, &third);
+    worker.clock = just_after;
+    worker.expire_incidents();
     assert!(!worker.incidents_failing);
-    assert_eq!(load(&s.incidents_recorded), 1);
+    assert_eq!(load(&s.incidents_recorded), 2);
+    assert!(worker.incidents_retry.is_empty());
     let stored = incident(&worker, id);
-    assert_eq!(stored.alerts, [third.key()]);
+    assert_eq!(stored.alerts, [id, second.key()]);
     assert_eq!(stored.incident.first_seen, first.ts_wall);
     assert!(stored.incident.closed.is_none());
 
+    let third = write_alert(&mut stamper, 3);
+    store(&mut worker, &third);
+    assert_eq!(
+        incident(&worker, id).alerts,
+        [id, second.key(), third.key()]
+    );
     worker.clock = an_hour_later;
     worker.expire_incidents();
     let closed = incident(&worker, id).incident.closed.unwrap();
     assert_eq!(closed.reason, "idle");
-    assert_eq!(load(&s.incidents_recorded), 2);
+    assert_eq!(load(&s.incidents_recorded), 4);
     assert_eq!(load(&s.incidents_record_failed), 2);
     assert_eq!(load(&s.incidents_open), 0);
+    assert!(worker.incidents_at.is_none(), "nothing open or waiting");
+}
+
+#[test]
+fn waiting_incident_writes_are_bounded_and_the_oldest_is_dropped() {
+    let tmp = TempDir::new("incidents-retry-bound");
+    let dir = tmp.path().join("state");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let Some(refusing) = read_only(&dir, || Store::open(&dir).unwrap()) else {
+        return;
+    };
+    let mut writable = std::mem::replace(&mut worker.store, refusing);
+    let mut stamper = stamper();
+    let mut changes = 0;
+    let mut id = 0;
+    while changes <= INCIDENT_RETRY_MAX {
+        id += 1;
+        let alert = write_alert(&mut stamper, id);
+        writable.store_alert(&alert, &[]).unwrap();
+        let raised = worker.incidents.raised(&alert);
+        changes += raised.len();
+        worker.group(raised);
+    }
+    let s = Arc::clone(&worker.shared);
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let max = u64::try_from(INCIDENT_RETRY_MAX).unwrap();
+    let lost = u64::try_from(changes).unwrap() - max;
+    assert_eq!(worker.incidents_retry.len(), INCIDENT_RETRY_MAX);
+    assert_eq!(load(&s.incidents_record_lost), lost);
+
+    worker.store = writable;
+    worker.write_incidents();
+    assert_eq!(load(&s.incidents_recorded), max);
+    assert!(worker.incidents_retry.is_empty());
+    // A link to an alert that is not stored can never be written: it is
+    // dropped and counted, not retried for ever.
+    let gone = write_alert(&mut stamper, id + 1);
+    let raised = worker.incidents.raised(&gone);
+    worker.group(raised);
+    assert_eq!(load(&s.incidents_record_lost), lost + 1);
+    assert!(worker.incidents_retry.is_empty());
+}
+
+#[test]
+fn a_restart_gives_alerts_whose_incident_writes_were_lost_an_incident() {
+    let tmp = TempDir::new("incidents-restart-recovery");
+    let state = tmp.path().join("state");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let mut stamper = stamper();
+    let first = write_alert(&mut stamper, 1);
+    store(&mut worker, &first);
+    assert_eq!(incident(&worker, first.key()).alerts, [first.key()]);
+
+    // The second alert's join meets a store that refuses writes, still at
+    // the stop: the change is lost and counted.
+    let Some(refusing) = read_only(&state, || Store::open(&state).unwrap()) else {
+        return;
+    };
+    let mut writable = std::mem::replace(&mut worker.store, refusing);
+    let second = write_alert(&mut stamper, 2);
+    writable.store_alert(&second, &[]).unwrap();
+    let changes = worker.incidents.raised(&second);
+    worker.group(changes);
+    worker.finish_incidents();
+    let s = Arc::clone(&worker.shared);
+    assert_eq!(s.incidents_record_lost.load(Ordering::Relaxed), 1);
+    assert!(worker.incidents_retry.is_empty());
+    drop(worker);
+    // A crash between the alert write and its incident write.
+    let third = write_alert(&mut stamper, 3);
+    writable.store_alert(&third, &[]).unwrap();
+    drop(writable);
+
+    let (service, _path) = AlertService::start(&state).unwrap();
+    let stats = service.stats();
+    assert_eq!(counter(&stats, "alerts.incidents_restart_split"), 2);
+    assert_eq!(counter(&stats, "alerts.incidents_restart_unlinked"), 0);
+    assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 1);
+    assert_eq!(counter(&stats, "alerts.incidents_restart_failed"), 0);
+    assert!(service.shutdown(Instant::now() + WAIT));
+    let store = Store::open(&state).unwrap();
+    let opened = store.get_incident(first.key()).unwrap().unwrap();
+    assert_eq!(opened.alerts, [first.key()], "no join by guess");
+    assert_eq!(
+        opened.incident.closed.unwrap().reason,
+        syte_store::RESTART_REASON
+    );
+    for alert in [&second, &third] {
+        let own = store.get_incident(alert.key()).unwrap().unwrap();
+        assert_eq!(own.alerts, [alert.key()]);
+        assert_eq!(
+            own.incident.closed.unwrap().reason,
+            syte_store::RECOVERED_REASON
+        );
+    }
+    drop(store);
+
+    // Recovered for good: the next start finds nothing to do.
+    let (service, _path) = AlertService::start(&state).unwrap();
+    let stats = service.stats();
+    assert_eq!(counter(&stats, "alerts.incidents_restart_split"), 0);
+    assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 0);
+    assert!(service.shutdown(Instant::now() + WAIT));
 }
 
 #[test]
