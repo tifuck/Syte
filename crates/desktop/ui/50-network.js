@@ -63,7 +63,7 @@ const observationScreen = (() => {
     if (processGaps) info.append(el('p', '', `Process or field gaps — ${processGaps}`));
     if (here.length) info.append(el('p', '', here.join(' · ')));
     if (other.length) info.append(el('p', '', `Other sample limitations: ${other.join(' · ')}`));
-    if (processGaps || socketGaps) info.append(el('p', '', 'Counts are gaps, not missing rows. Unmatched sockets may include non-IP sockets.'));
+    if (processGaps || socketGaps) info.append(el('p', '', 'Counts are gaps, not missing rows. Unmatched sockets are raw, packet or other unlisted sockets, or ones that closed.'));
     info.append(el('p', '', 'Reads are not simultaneous. A process can change or reuse a PID within one clock tick.'));
     info.append(el('p', '', stale ? 'This sample is stale. Refresh for a current sample.' : 'Sampled on the agent boot clock.'));
     disclosure.append(heading, info);

@@ -27,7 +27,8 @@ is partly implemented, only the working part is described here.
   A running service does not prove coverage. `events tail` streams events;
   the process view shows observed lineage. Socket, executable metadata and
   resource samples cover the whole live list (up to 512 processes) and are
-  snapshots, not network or file event streams. A
+  snapshots, not network or file event streams. Kernel threads and unix or
+  netlink sockets are not counted as gaps. A
   stalled sample is not waited for past its deadline: readers get the
   last one marked stale, or `unavailable`. (P1.4.4, P5.1.3, P10.1.2,
   P10.1.5, P10.1.8)

@@ -120,7 +120,11 @@ No arguments, environment, file contents or traffic are read.
   and `owner` to `processes` by both fields within `boot_id`.
 - `gaps` counts process and executable-metadata reads that did not count,
   `socket_gaps` descriptor and network table reads. Both count causes,
-  not processes, and stay separate. `incomplete` is true whenever
+  not processes, and stay separate. A kernel thread has no executable
+  (`null`, not a gap). `unmatched` counts socket holders in no TCP or
+  UDP table (raw, packet and other unlisted sockets, or closed ones);
+  unix and netlink sockets are local IPC and not counted: the kernel's
+  protocol name (`system.sockprotoname`) says so. `incomplete` is true whenever
   anything was not covered: fewer offered than eligible, an incomplete or
   cut process list, or any gap. Unknown values are `null`, never zero. A
   clean sample is not atomic and never proof of inactivity.

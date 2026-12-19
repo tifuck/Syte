@@ -917,7 +917,8 @@ pub struct ObservedProcess {
     pub rss_bytes: u64,
     /// Innermost cgroup v2 `.service` name: a display hint, not authority.
     pub service: Option<Text<255>>,
-    /// Executable metadata, `null` when not read (see `gaps`).
+    /// Executable metadata: `null` for a kernel thread, which has none,
+    /// or when not read (see `gaps`).
     pub executable: Option<ObservedExecutable>,
 }
 
@@ -953,7 +954,9 @@ pub struct ObservationGaps {
     pub limited: u32,
     /// Sockets of another network namespace, not listed.
     pub other_namespace: u32,
-    /// Socket holders not found in the tables (also non-Internet sockets).
+    /// Socket holders in no TCP or UDP table: raw, packet and other
+    /// sockets the sample does not list, or ones that closed. Unix and
+    /// netlink sockets are local IPC and not counted.
     pub unmatched: u32,
 }
 

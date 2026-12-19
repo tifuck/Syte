@@ -42,7 +42,9 @@ pub struct ObservationGaps {
     /// Number of limits reached, not an estimate of the unseen tail.
     pub limited: u32,
     pub other_namespace: u32,
-    /// Includes non-Internet sockets, as well as closed or unlisted ones.
+    /// Sockets in no TCP or UDP table: raw, packet and other network
+    /// sockets the sample does not list, and closed or unlisted ones. Unix
+    /// and netlink sockets are local IPC and not counted.
     pub unmatched: u32,
 }
 
@@ -81,6 +83,7 @@ pub struct ProcessObservation {
     pub rss_bytes: u64,
     /// Innermost cgroup v2 `.service` component; a display label, not authority.
     pub service: Option<String>,
+    /// `None` for a kernel thread, which has none, or when not read (a gap).
     pub executable: Option<ExecutableMetadata>,
 }
 
@@ -142,9 +145,9 @@ fn observe_with(
         }
         let dir = root.join(key.pid().to_string());
         check()?;
-        if activity(&dir, key, page_size, gaps).is_none() {
+        let Some((_, _, _, kernel_thread)) = activity(&dir, key, page_size, gaps) else {
             continue;
-        }
+        };
         check()?;
         let holders = if local_namespace(&dir, namespace, net) {
             descriptors(&dir, &mut remaining, net, &mut check)?
@@ -154,17 +157,22 @@ fn observe_with(
         for &(_, inode) in &holders {
             rows.insert(inode, Row::Missing);
         }
-        pending.push((key, holders));
+        pending.push((key, holders, kernel_thread));
     }
     if !rows.is_empty() {
         tables(root, &mut rows, net, &mut check)?;
     }
     between();
-    for (key, holders) in pending {
+    for (key, holders, kernel_thread) in pending {
         let dir = root.join(key.pid().to_string());
         check()?;
         let service = service(&dir, gaps);
-        let executable = executable(&dir, gaps, &mut check)?;
+        // A kernel thread has no executable: nothing to read, no gap.
+        let executable = if kernel_thread {
+            None
+        } else {
+            executable(&dir, gaps, &mut check)?
+        };
         let before = out.sockets.len();
         for (fd, inode) in holders {
             match rows.get(&inode) {
@@ -178,7 +186,13 @@ fn observe_with(
                     }
                 }
                 Some(Row::Ambiguous) => net.stale += 1,
-                _ => net.unmatched += 1,
+                _ => {
+                    let path = dir.join("fd").join(fd.to_string());
+                    check()?;
+                    if local_ipc(&path, inode, net) == Some(false) {
+                        net.unmatched += 1;
+                    }
+                }
             }
         }
         if out.sockets.len() != before {
@@ -188,7 +202,7 @@ fn observe_with(
             }
         }
         check()?;
-        let Some((state, cpu_ticks, rss_bytes)) = activity(&dir, key, page_size, gaps) else {
+        let Some((state, cpu_ticks, rss_bytes, _)) = activity(&dir, key, page_size, gaps) else {
             out.sockets.truncate(before);
             continue;
         };
@@ -205,12 +219,13 @@ fn observe_with(
     Some(out)
 }
 
+/// State, CPU ticks, RSS and whether it is a kernel thread (`PF_KTHREAD`).
 fn activity(
     dir: &Path,
     key: ProcessKey,
     page_size: u64,
     gaps: &mut ObservationGaps,
-) -> Option<(u8, u64, u64)> {
+) -> Option<(u8, u64, u64, bool)> {
     let bytes = gaps.bounded(&dir.join("stat"), STAT_MAX_BYTES)?;
     let Ok(stat) = parse_stat(&bytes) else {
         gaps.malformed += 1;
@@ -228,7 +243,7 @@ fn activity(
         gaps.malformed += 1;
         return None;
     };
-    Some((stat.state, ticks, rss))
+    Some((stat.state, ticks, rss, stat.kernel_thread))
 }
 
 fn usage(stat: &[u8], page_size: u64) -> Option<(u64, u64)> {
@@ -314,6 +329,28 @@ fn local_namespace(dir: &Path, expected: Option<FileId>, gaps: &mut ObservationG
         return false;
     }
     true
+}
+
+/// The extended attribute in which sockfs names a socket's protocol
+/// (`UNIX`, `UNIX-STREAM`, `NETLINK`, `TCP`, `UDPv6`, ...): the kernel's
+/// `struct proto` name, which no process chooses.
+const SOCKET_PROTOCOL: &str = "system.sockprotoname";
+
+/// Whether the socket behind the fd link `path`, still `inode`, is a unix
+/// or netlink socket: local IPC that the sample does not list, so not a
+/// gap. `None` when a read failed or the descriptor changed (counted).
+fn local_ipc(path: &Path, inode: u64, gaps: &mut ObservationGaps) -> Option<bool> {
+    let mut name = [0; 64];
+    let len =
+        gaps.read(rustix::fs::getxattr(path, SOCKET_PROTOCOL, &mut name[..]).map_err(Into::into))?;
+    let mut link = [0; 32];
+    let target = gaps.read(readlinkat_raw(CWD, path, &mut link[..]).map_err(Into::into))?;
+    if link.get(..target).and_then(parse_socket_link) != Some(inode) {
+        gaps.stale += 1;
+        return None;
+    }
+    let name = name.get(..len)?;
+    Some(name.starts_with(b"UNIX") || name.starts_with(b"NETLINK"))
 }
 
 fn socket_inode(path: &Path, gaps: &mut ObservationGaps) -> Option<u64> {
@@ -539,6 +576,52 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_thread_has_no_executable_and_no_gap() {
+        let (tree, dir) = fixture();
+        let stat = String::from_utf8(stat_line(70, b"kworker/0:1", 2, 5)).unwrap();
+        // flags 0x208040 has PF_KTHREAD (0x200000).
+        fs::write(dir.join("stat"), stat.replace(" 4194560 ", " 2129984 ")).unwrap();
+        fs::remove_file(dir.join("exe")).unwrap();
+        let out = sample(&tree.root, &[KEY], 4096, || {});
+        assert!(!out.gaps.is_partial(), "{:?}", out.gaps);
+        assert_eq!(out.processes.len(), 1);
+        assert!(out.processes[0].executable.is_none());
+    }
+
+    #[test]
+    fn unix_sockets_are_local_ipc_and_internet_sockets_are_not() {
+        use std::net::{TcpListener, UdpSocket};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let link = |fd: &dyn AsRawFd| PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (dgram, _other) = UnixDatagram::pair().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut gaps = ObservationGaps::default();
+        for (fd, want) in [
+            (&stream as &dyn AsRawFd, true),
+            (&dgram, true),
+            (&udp, false),
+            (&tcp, false),
+        ] {
+            let path = link(fd);
+            assert_eq!(local_ipc(&path, inode(&path), &mut gaps), Some(want));
+        }
+        assert!(!gaps.is_partial(), "{gaps:?}");
+        let path = link(&stream);
+        assert_eq!(
+            local_ipc(&path, inode(&path) + 1, &mut gaps),
+            None,
+            "changed"
+        );
+        assert_eq!(gaps.stale, 1);
+    }
+
+    #[test]
     fn rejects_reused_pid_before_and_after_socket_join() {
         let (tree, dir) = fixture();
         let stale = ProcessKey::new(KEY.pid(), KEY.start_ns() + NS_PER_TICK);
@@ -581,7 +664,10 @@ mod tests {
         fs::copy(tree.root.join("net/tcp"), tree.root.join("net/udp")).unwrap();
         let out = sample(&tree.root, &[KEY], 4096, || {});
         assert!(out.sockets.is_empty());
-        assert_eq!((out.socket_gaps.stale, out.socket_gaps.unmatched), (1, 1));
+        // Ambiguous 41 is stale; 42 is in no table, and its fake link has no
+        // protocol name to read, so it is missing rather than unmatched.
+        let gaps = out.socket_gaps;
+        assert_eq!((gaps.stale, gaps.missing, gaps.unmatched), (1, 1, 0));
         fs::remove_file(dir.join("ns/net")).unwrap();
         fs::write(dir.join("ns/net"), []).unwrap();
         let out = sample(&tree.root, &[KEY], 4096, || {});
