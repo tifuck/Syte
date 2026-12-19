@@ -13,8 +13,12 @@
 //!   read blocked in the kernel, or a worker that died) can no longer be
 //!   published, so every later request is answered at once from the cache,
 //!   marked stale, and starts no second sample until that one ends.
-//! - Window: at most [`OBSERVE_MAX_KEYS`] keys of the live list, starting
-//!   where the previous window ended, so larger lists rotate.
+//! - Window: the whole published live list, which holds at most
+//!   [`OBSERVE_MAX_KEYS`] keys. When the longest answer (largest request
+//!   id and age) would not fit one response line, which only escaped
+//!   hostile paths and labels can cause, the sample keeps its first
+//!   processes with their sockets, counts one `limited` gap, and the next
+//!   window starts at the first process cut.
 //! - Shutdown or a missed deadline discards a sample (also when rechecked
 //!   under the lock at publication): the previous sample stays with its
 //!   own time, marked stale. Without one the answer is `unavailable`,
@@ -22,6 +26,7 @@
 //! - Started only when the agent runs in the initial pid and time
 //!   namespaces, so keys from the live list match `/proc`.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use syte_common::{
     BootId, List, MonoTime, ObservationGaps, ObservationSample, ObservedExecutable,
-    ObservedProcess, ObservedSocket, ProcessKey, Text,
+    ObservedProcess, ObservedSocket, ProcessKey, RequestId, Response, ResponseLine, Text,
 };
 use syte_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
 
@@ -222,9 +227,9 @@ impl Observer {
             let partial = list.seeding || list.incomplete || list.processes.is_truncated();
             (list.boot_id, partial, keys)
         })?;
-        // shortcut: the window is an index into a list that changes between
-        // samples, so a rotation can skip or repeat a key; exact rotation
-        // would need a cursor by key.
+        // shortcut: after a cut the next window starts at an index into a
+        // list that changes between samples, so it can skip or repeat a
+        // key; exact rotation would need a cursor by key.
         let start = if start < keys.len() { start } else { 0 };
         let window: Vec<ProcessKey> = keys
             .iter()
@@ -240,15 +245,81 @@ impl Observer {
         if late() {
             return None;
         }
-        let sample = body(
+        let mut sample = body(
             found,
             boot_id,
             observed_ns,
             (keys.len(), window.len()),
             partial,
         );
+        let next = fit(&mut sample)
+            .and_then(|cut| window.iter().position(|&key| key == cut))
+            .map_or(next, |cut| (start + cut) % keys.len().max(1));
         Some((sample, next))
     }
+}
+
+/// Whether the longest answer to `sample`, with the largest request id and
+/// age, fits one response line.
+fn fits(sample: &ObservationSample) -> bool {
+    let mut longest = sample.clone();
+    longest.age_ns = u64::MAX;
+    ResponseLine {
+        id: Some(RequestId::new(u64::MAX)),
+        response: Response::Observations(Box::new(longest)),
+    }
+    .encode()
+    .is_ok()
+}
+
+/// `sample` with only its first `n` processes and their sockets.
+fn first(sample: &ObservationSample, n: usize) -> ObservationSample {
+    let processes = sample.processes.items().get(..n).unwrap_or_default();
+    let kept: HashSet<ProcessKey> = processes.iter().map(|p| p.key).collect();
+    ObservationSample {
+        boot_id: sample.boot_id,
+        observed_ns: sample.observed_ns,
+        age_ns: sample.age_ns,
+        stale: sample.stale,
+        incomplete: sample.incomplete,
+        eligible: sample.eligible,
+        offered: sample.offered,
+        processes: processes.iter().cloned().collect(),
+        sockets: sample
+            .sockets
+            .items()
+            .iter()
+            .filter(|s| kept.contains(&s.owner))
+            .cloned()
+            .collect(),
+        gaps: sample.gaps,
+        socket_gaps: sample.socket_gaps,
+    }
+}
+
+/// Cuts processes from the end of `sample`, with their sockets, until its
+/// longest answer fits one line (module docs). Returns the first process
+/// cut, `None` if it already fit.
+fn fit(sample: &mut ObservationSample) -> Option<ProcessKey> {
+    if fits(sample) {
+        return None;
+    }
+    // Without processes it fits: the other values are bounded far below.
+    let (mut kept, mut over) = (0, sample.processes.items().len());
+    while over - kept > 1 {
+        let mid = kept + (over - kept) / 2;
+        if fits(&first(sample, mid)) {
+            kept = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let cut = sample.processes.items().get(kept).map(|p| p.key);
+    let mut trimmed = first(sample, kept);
+    trimmed.gaps.limited = trimmed.gaps.limited.saturating_add(1);
+    trimmed.incomplete = true;
+    *sample = trimmed;
+    cut
 }
 
 fn gaps(g: procfs::ObservationGaps) -> ObservationGaps {

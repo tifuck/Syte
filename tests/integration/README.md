@@ -189,7 +189,9 @@ No bytes go into the FIFO. While Bash is held, the helper checks the
 FIFO, argv, credentials, `/proc` executable path and device/inode and
 records actor and parent pid/start-time pairs.
 
-1. Register both `--json --reconnect` tails, require a marked exec canary
+1. Require one `observations` sample that offers every live process
+   (`offered` equals `eligible`) and print its gaps. Register both
+   `--json --reconnect` tails, require a marked exec canary
    and stop the actual events ctl with SIGSTOP. A must reach the live
    alert tail within 3 s of launching the fixture. List and show A before
    continuing the event client. Require exactly one exec with the marker

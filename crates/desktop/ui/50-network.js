@@ -308,7 +308,7 @@ const observationScreen = (() => {
       gaps(sample.gaps);
       gaps(sample.socket_gaps);
       check(Array.isArray(sample.processes) && Array.isArray(sample.sockets) &&
-        sample.processes.length <= 128 && sample.sockets.length <= 1024);
+        sample.processes.length <= 512 && sample.sockets.length <= 4096);
       loading.remove();
       if (sample.boot_id !== ctx.status.boot_id) {
         Desktop.markStale?.();

@@ -82,10 +82,10 @@ What exists (P1.2.1 to P1.2.4):
   alert keys; P5.1.6), the change-role `allowlist.add` and
   `allowlist.remove` (`AllowlistChanged`), `rules.set`, `rules.reset`
   and `config.reload` (`PolicyChanged`) with no caller-supplied
-  operator, time or path (P5.1.9), `observations` (one `ObservationSample`: a window of
-  at most 128 processes and 1024 sockets with `ObservationGaps` for
+  operator, time or path (P5.1.9), `observations` (one `ObservationSample`: the live list of
+  at most 512 processes and 4096 sockets with `ObservationGaps` for
   processes and sockets kept apart; every gap field required, `u64` and
-  `i64` as decimal strings; the largest sample fits one line), the
+  `i64` as decimal strings; the agent trims an answer too long for one line), the
   change-role `scan` (`ScanParams` with one path; `scan_file` lines of
   `ScanFile`, one `scan` line of `ScanSummary`, then `end`; P3.3.8),
   `events.tail`, `alerts.list`, `alerts.get`,

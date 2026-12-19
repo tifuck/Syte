@@ -54,9 +54,10 @@ contain only public action metadata; see the
 on the control thread. `observations` (`control::observe`) is served by
 the `observe` thread, started only in the initial pid and time
 namespaces: on demand, one sample in flight for every client, at most
-one start per 5 s, `procfs::observe` on at most 128 keys of the
-published process list with a 2 s deadline, rotating through larger
-lists. Shutdown or a missed deadline discards the sample (also when
+one start per 5 s, `procfs::observe` on the whole published process
+list (at most 512 keys) with a 2 s deadline. An answer too long for one
+line keeps its first processes, counts one `limited` gap and starts the
+next sample at the first one cut. Shutdown or a missed deadline discards the sample (also when
 checked again at publication) and leaves the previous one, marked stale.
 The control thread waits for a sample in flight at most until its
 deadline, 2 s after the request that started it, then answers with the

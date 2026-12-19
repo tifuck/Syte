@@ -7,9 +7,9 @@ history.
 
 ## 1. Finish the existing Linux paths
 
-- **Bound resource use.** Extend the [process baseline](../research/2026-12-18-core-performance.md)
-  to a small uncapped process list, concurrent queue send latency at
-  saturation, rule and allowlist fan-out, and file and connection loads
+- **Bound resource use.** Repeat the [process baseline](../research/2026-12-18-core-performance.md)
+  now that one observation sample covers the whole live list, and extend
+  it to concurrent queue send latency at saturation, rule and allowlist fan-out, and file and connection loads
   once those sensors exist.
   Databases made before store retention keep `auto_vacuum` off: their file
   never shrinks. (P1.5.1, P1.5.8, P5.3.3)

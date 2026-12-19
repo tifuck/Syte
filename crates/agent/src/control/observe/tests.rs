@@ -41,20 +41,118 @@ fn own_key() -> ProcessKey {
 }
 
 #[test]
-fn larger_lists_rotate_in_windows_and_missing_reads_are_gaps() {
-    let tmp = TempDir::new("observe-rotate");
-    let keys: Vec<_> = (1..=130).map(|pid| ProcessKey::new(pid, 7)).collect();
+fn the_whole_live_list_is_one_window_and_missing_reads_are_gaps() {
+    let tmp = TempDir::new("observe-window");
+    let keys: Vec<_> = (1..=512).map(|pid| ProcessKey::new(pid, 7)).collect();
     let observer = Observer::new(hub_with(keys, false), tmp.path().to_path_buf());
     let (sample, next) = observer.sample(0, far()).unwrap();
     assert_eq!(sample.boot_id, BOOT);
-    assert_eq!((sample.eligible, sample.offered, next), (130, 128, 128));
+    assert_eq!((sample.eligible, sample.offered, next), (512, 512, 0));
     assert!(sample.processes.items().is_empty());
-    assert_eq!(sample.gaps.missing, 128);
-    assert!(sample.incomplete, "fewer offered than eligible, and gaps");
-    let (sample, next) = observer.sample(next, far()).unwrap();
-    assert_eq!((sample.offered, next), (128, 126));
-    let (_, next) = observer.sample(500, far()).unwrap();
-    assert_eq!(next, 128, "a start past the list begins again");
+    assert_eq!(sample.gaps.missing, 512);
+    assert_eq!(sample.gaps.limited, 0, "nothing to cut");
+    assert!(sample.incomplete, "gaps");
+    let (sample, next) = observer.sample(600, far()).unwrap();
+    assert_eq!(
+        (sample.offered, next),
+        (512, 0),
+        "a start past the list begins again"
+    );
+}
+
+fn observed(pid: u32, text: &[u8]) -> ObservedProcess {
+    ObservedProcess {
+        key: ProcessKey::new(pid, 7),
+        state: 'S',
+        cpu_ticks: 1,
+        rss_bytes: 4096,
+        service: Some(Text::from_partial_bytes(text.get(..255).unwrap_or(text))),
+        executable: Some(ObservedExecutable {
+            id: syte_common::FileId::new(1, 2),
+            path: Text::from_partial_bytes(text),
+            size_bytes: 1,
+            mode: 0o100_755,
+            mtime_secs: 0,
+        }),
+    }
+}
+
+fn holder(pid: u32) -> ObservedSocket {
+    ObservedSocket {
+        owner: ProcessKey::new(pid, 7),
+        inode: u64::from(pid),
+        connection: syte_common::Connection {
+            protocol: syte_common::Protocol::Tcp,
+            direction: None,
+            local: Some("192.0.2.1:3210".parse().unwrap()),
+            remote: Some("198.51.100.1:443".parse().unwrap()),
+        },
+        listening: false,
+    }
+}
+
+fn full_sample(text: &[u8]) -> ObservationSample {
+    ObservationSample {
+        boot_id: BOOT,
+        observed_ns: MonoTime::from_nanos(1),
+        age_ns: 0,
+        stale: false,
+        incomplete: false,
+        eligible: 512,
+        offered: 512,
+        processes: (1..=512).map(|pid| observed(pid, text)).collect(),
+        sockets: (1..=512)
+            .flat_map(|pid| [holder(pid), holder(pid)])
+            .collect(),
+        gaps: ObservationGaps::default(),
+        socket_gaps: ObservationGaps::default(),
+    }
+}
+
+#[test]
+fn a_full_ordinary_sample_fits_one_line_unchanged() {
+    let mut sample = full_sample(b"/usr/lib/x86_64-linux-gnu/libexec/gnome-session-binary");
+    let before = sample.clone();
+    assert_eq!(fit(&mut sample), None);
+    assert_eq!(sample, before);
+}
+
+#[test]
+fn escaped_text_cuts_the_tail_with_its_sockets_and_counts_one_limit() {
+    let mut sample = full_sample(&[0; 512]);
+    assert!(!fits(&sample));
+    let cut = fit(&mut sample).expect("too long for one line");
+    assert!(fits(&sample));
+    let kept = sample.processes.items();
+    assert!(!kept.is_empty() && kept.len() < 512, "{}", kept.len());
+    assert_eq!(
+        cut,
+        ProcessKey::new(u32::try_from(kept.len()).unwrap() + 1, 7),
+        "first cut"
+    );
+    assert!(
+        !fits(&first(&full_sample(&[0; 512]), kept.len() + 1)),
+        "as many as fit"
+    );
+    assert_eq!(
+        sample.sockets.items().len(),
+        2 * kept.len(),
+        "sockets go with their holder"
+    );
+    assert!(
+        sample
+            .sockets
+            .items()
+            .iter()
+            .all(|s| kept.iter().any(|p| p.key == s.owner))
+    );
+    assert_eq!(sample.gaps.limited, 1);
+    assert!(sample.incomplete);
+    assert_eq!(
+        (sample.eligible, sample.offered),
+        (512, 512),
+        "offered, then cut"
+    );
 }
 
 #[test]

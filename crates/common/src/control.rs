@@ -877,10 +877,11 @@ pub struct ScanSummary {
     pub stopped: Option<Ident>,
 }
 
-/// Most processes in one `observations` sample: one sampler window.
-pub const OBSERVATION_PROCESSES_MAX: usize = 128;
+/// Most processes in one `observations` sample: the whole live process
+/// list (`processes.list`).
+pub const OBSERVATION_PROCESSES_MAX: usize = 512;
 /// Most socket holders in one `observations` sample.
-pub const OBSERVATION_SOCKETS_MAX: usize = 1024;
+pub const OBSERVATION_SOCKETS_MAX: usize = 4096;
 
 /// Metadata of the file behind `/proc/<pid>/exe`; the file itself is never
 /// opened. Untrusted and private: the path is the link text, not checked.
@@ -888,7 +889,7 @@ pub const OBSERVATION_SOCKETS_MAX: usize = 1024;
 pub struct ObservedExecutable {
     /// Device and inode, unchanged across the link read.
     pub id: FileId,
-    /// Link text; shorter than events so a full sample fits one line.
+    /// Link text; shorter than events to keep samples small.
     pub path: Text<512>,
     /// Size in bytes.
     #[serde(with = "wire::decimal_u64")]
@@ -956,8 +957,10 @@ pub struct ObservationGaps {
     pub unmatched: u32,
 }
 
-/// Body of `observations`: one sample of a window of the live process
-/// list, not a census and not a history.
+/// Body of `observations`: one sample of the live process list, not a
+/// census and not a history. The agent drops processes from the end, with
+/// their sockets, when the answer would not fit one line, and counts that
+/// as one `limited` gap.
 ///
 /// `gaps` covers processes and executable metadata, `socket_gaps` the
 /// additional descriptor and table reads; both stay separate. `incomplete`
@@ -978,7 +981,7 @@ pub struct ObservationSample {
     pub incomplete: bool,
     /// Keys in the live process list when the sample started.
     pub eligible: u32,
-    /// Keys sampled: at most 128, rotating through larger lists.
+    /// Keys sampled: the whole live list, at most 512.
     pub offered: u32,
     /// Processes whose reads matched their key, in sample order.
     pub processes: List<ObservedProcess, OBSERVATION_PROCESSES_MAX>,
@@ -2763,25 +2766,10 @@ mod tests {
     }
 
     #[test]
-    fn largest_observation_sample_with_escaped_text_fits_one_line() {
-        let key = ProcessKey::new(u32::MAX, u64::MAX);
+    fn full_observation_samples_round_trip_and_escaped_text_needs_the_agent_to_trim() {
         let v6 = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
-        let process = ObservedProcess {
-            key,
-            state: '\u{1}',
-            cpu_ticks: u64::MAX,
-            rss_bytes: u64::MAX,
-            service: Some(Text::from_partial_bytes(&[0; 255])),
-            executable: Some(ObservedExecutable {
-                id: FileId::new(u64::MAX, u128::MAX),
-                path: Text::from_partial_bytes(&[0; 512]),
-                size_bytes: u64::MAX,
-                mode: u32::MAX,
-                mtime_secs: i64::MIN,
-            }),
-        };
-        let socket = ObservedSocket {
-            owner: key,
+        let socket = |owner| ObservedSocket {
+            owner,
             inode: u64::MAX,
             connection: Connection {
                 protocol: crate::Protocol::Tcp,
@@ -2801,26 +2789,56 @@ mod tests {
             other_namespace: u32::MAX,
             unmatched: u32::MAX,
         };
-        let sample = ObservationSample {
-            boot_id: BOOT.parse().unwrap(),
-            observed_ns: MonoTime::from_nanos(u64::MAX),
-            age_ns: u64::MAX,
-            stale: true,
-            incomplete: true,
-            eligible: u32::MAX,
-            offered: u32::MAX,
-            processes: List::from_items(std::iter::repeat_n(process, OBSERVATION_PROCESSES_MAX)),
-            sockets: List::from_items(std::iter::repeat_n(socket, OBSERVATION_SOCKETS_MAX)),
-            gaps,
-            socket_gaps: gaps,
+        let line = |path: &[u8], service: &[u8], sockets: usize| {
+            let process = |pid| ObservedProcess {
+                key: ProcessKey::new(pid, u64::MAX),
+                state: 'S',
+                cpu_ticks: u64::MAX,
+                rss_bytes: u64::MAX,
+                service: Some(Text::from_partial_bytes(service)),
+                executable: Some(ObservedExecutable {
+                    id: FileId::new(u64::MAX, u128::MAX),
+                    path: Text::from_partial_bytes(path),
+                    size_bytes: u64::MAX,
+                    mode: u32::MAX,
+                    mtime_secs: i64::MIN,
+                }),
+            };
+            let pids = (0..OBSERVATION_PROCESSES_MAX).map(|n| u32::MAX - u32::try_from(n).unwrap());
+            ResponseLine {
+                id: Some(id(u64::MAX)),
+                response: Response::Observations(Box::new(ObservationSample {
+                    boot_id: BOOT.parse().unwrap(),
+                    observed_ns: MonoTime::from_nanos(u64::MAX),
+                    age_ns: u64::MAX,
+                    stale: false,
+                    incomplete: true,
+                    eligible: u32::MAX,
+                    offered: u32::MAX,
+                    processes: List::from_items(pids.clone().map(process)),
+                    sockets: List::from_items(
+                        pids.flat_map(|pid| {
+                            std::iter::repeat_n(ProcessKey::new(pid, u64::MAX), sockets)
+                        })
+                        .map(socket),
+                    ),
+                    gaps,
+                    socket_gaps: gaps,
+                })),
+            }
         };
-        let line = ResponseLine {
-            id: Some(id(u64::MAX)),
-            response: Response::Observations(Box::new(sample)),
-        };
-        let encoded = line.encode().unwrap();
+        // A full list with ordinary paths and labels and 4 sockets each.
+        let full = line(
+            b"/usr/lib/x86_64-linux-gnu/libexec/gnome-session-binary",
+            b"gnome-session-manager@ubuntu.service",
+            4,
+        );
+        let encoded = full.encode().unwrap();
         assert!(encoded.len() <= LINE_MAX_BYTES, "{}", encoded.len());
-        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(full)));
+        // Escaping makes each control byte six: the agent trims those.
+        let escaped = line(&[0; 512], &[0; 255], 0);
+        assert_eq!(escaped.encode(), Err(LineError::TooLong));
     }
 
     #[test]

@@ -214,11 +214,21 @@ inspect() {
 	json check "$label"
 }
 received() { [ "$(wc -l <alerts)" -ge "$1" ]; }
+# One observations sample offers the whole live list.
+coverage() {
+	ctl observations --json >observations || fail 'ctl observations'
+	eligible=$(sed -n 's/.*"eligible":\([0-9]*\),.*/\1/p' observations)
+	offered=$(sed -n 's/.*"offered":\([0-9]*\),.*/\1/p' observations)
+	[ -n "$eligible" ] && [ "$offered" = "$eligible" ] || fail "observations offered $offered of $eligible"
+	echo "PASS observations: offered $offered of $eligible live processes" \
+		"$(grep -o '"gaps":{[^}]*}' observations) $(grep -o '"socket_gaps":{[^}]*}' observations)"
+}
 resumed() {
 	grep -F "reconnected (agent boot id $boot); sending the latest state of each alert changed after '$cursor_a'" alerts.err
 }
 
 start first
+coverage
 host_a=$host
 boot_a=$boot
 self_start=$(($(sed 's/.*) //' /proc/$$/stat | awk '{print $20}') * 10000000))

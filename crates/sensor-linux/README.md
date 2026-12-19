@@ -31,13 +31,13 @@ What exists:
     only the prefix examined. Cancellation between entries or in the join
     discards the result (`Ok(None)`); it cannot interrupt a blocked syscall.
   - `procfs::observe(proc_root, keys, cancelled) -> Option<Observations>`
-    (`procfs/observations.rs`): one read-only sample of up to 128 supplied
+    (`procfs/observations.rs`): one read-only sample of up to 512 supplied
     process keys, in input order, duplicates skipped. The agent supplies
     its trusted proc root and known keys after pid and time namespace
     checks. No scheduler, cache, IPC, proc-root enumeration or startup
     walk here.
-    - The agent must schedule one worker off the event path. Rotate
-      larger key sets and start at most once every five seconds. Keep one
+    - The agent must schedule one worker off the event path and start
+      at most once every five seconds. Keep one
       sample in flight across all clients: skip ticks while busy, even
       after a timeout. Serve only authorized readers from the cache.
     - Record sample start time and set a monotonic deadline before work.
@@ -57,11 +57,11 @@ What exists:
       metadata brackets readlink with device and inode checks. Never open
       the binary, resolve its link text as a path, or read argv or env.
     - Read up to 64 fd links initially per key (one extra directory entry
-      can signal a cut). Retain at most 1024 distinct holder/inode pairs
+      can signal a cut). Retain at most 4096 distinct holder/inode pairs
       across the sample. Read one 256 KiB prefix per local TCP/UDP IPv4/IPv6
       table. Match only complete rows and recheck descriptor inode and
       network namespace. These extra fd link reads are bounded by 64 per
-      key and 1024 across the entire sample.
+      key and 4096 across the entire sample.
       Ambiguous matches are dropped. Shared sockets can have several
       holders. No probes, other namespaces, direction or traffic history.
     - `gaps.is_partial()` reports process and field gaps. Also check
@@ -71,7 +71,7 @@ What exists:
       and changes between reads remain possible. Never use it to enforce.
     - Two 4 KiB stat reads and one 8 KiB cgroup read per key, plus one
       overflow byte per bounded file read (including network tables).
-      Retain at most 128 paths of 4096 bytes and service labels of 255
+      Retain at most 512 paths of 4096 bytes and service labels of 255
       bytes. Only one table buffer at a time; its index contains only
       requested inodes. These bounds exclude allocator overhead, directory
       buffering and time blocked in a syscall. Cost not yet measured.

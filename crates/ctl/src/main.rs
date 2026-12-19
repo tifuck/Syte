@@ -126,7 +126,7 @@ commands:
                                   one page of up to 64 loaded rules and
                                   effective modes, starting at index n
   config show [--json]            public running settings and capabilities
-  observations [--json]           one sample of up to 128 live processes:
+  observations [--json]           one sample of the live process list:
                                   resources, executable metadata, TCP and UDP
                                   sockets and both gap counts; refreshed at
                                   most every 5 s, stale samples flagged

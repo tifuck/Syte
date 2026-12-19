@@ -72,8 +72,8 @@ an empty environment and the system default socket:
   last `update check` (docs/architecture/UPDATES.md), never a live check or
   an install. Exactly seven fields; an available update requires a verified
   signature and a check time.
-- `observations`, `{}`: `observations --json`. One sample of at most 128
-  processes and 1024 socket holders with both gap groups, `eligible`,
+- `observations`, `{}`: `observations --json`. One sample of at most 512
+  processes and 4096 socket holders with both gap groups, `eligible`,
   `offered`, `stale` and `age_ns`. A cut list, a missing counter or more
   offered than eligible is refused; `unavailable` is an error, never empty.
 - `alerts.show`, `{id}`: a canonical `boot-uuid/decimal-event-id` string
