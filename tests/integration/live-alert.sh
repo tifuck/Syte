@@ -239,7 +239,7 @@ coverage() {
 	echo "PASS observations: offered $offered of $eligible live processes, $detailed with details" \
 		"$(grep -o '"gaps":{[^}]*}' observations) $(grep -o '"socket_gaps":{[^}]*}' observations)"
 	for pid in $sleepers; do kill -TERM "$pid"; done
-	for pid in $sleepers; do reap "$pid" 3; done
+	for pid in $sleepers; do wait_code "$pid" 143; done
 }
 resumed() {
 	grep -F "reconnected (agent boot id $boot); sending the latest state of each alert changed after '$cursor_a'" alerts.err
