@@ -214,14 +214,32 @@ inspect() {
 	json check "$label"
 }
 received() { [ "$(wc -l <alerts)" -ge "$1" ]; }
-# One observations sample offers the whole live list.
+# One observations sample offers the whole live list, past the former
+# 128-key window: 160 idle sleepers join the guest's own processes.
+listed() {
+	ctl processes --json >processes || return 1
+	grep -Eq '"seeding": *false' processes && [ "$(grep -o '"key":' processes | wc -l)" -gt 128 ]
+}
 coverage() {
+	sleepers=
+	n=0
+	while [ "$n" -lt 160 ]; do
+		sleep 60 &
+		track "$!"
+		sleepers="$sleepers $!"
+		n=$((n + 1))
+	done
+	wait_for listed
 	ctl observations --json >observations || fail 'ctl observations'
 	eligible=$(sed -n 's/.*"eligible":\([0-9]*\),.*/\1/p' observations)
 	offered=$(sed -n 's/.*"offered":\([0-9]*\),.*/\1/p' observations)
-	[ -n "$eligible" ] && [ "$offered" = "$eligible" ] || fail "observations offered $offered of $eligible"
-	echo "PASS observations: offered $offered of $eligible live processes" \
+	detailed=$(grep -o '"key":' observations | wc -l)
+	[ "${eligible:-0}" -gt 128 ] && [ "$offered" = "$eligible" ] && [ "$detailed" -gt 128 ] ||
+		fail "observations offered ${offered:-?} of ${eligible:-?}, $detailed with details"
+	echo "PASS observations: offered $offered of $eligible live processes, $detailed with details" \
 		"$(grep -o '"gaps":{[^}]*}' observations) $(grep -o '"socket_gaps":{[^}]*}' observations)"
+	for pid in $sleepers; do kill -TERM "$pid"; done
+	for pid in $sleepers; do reap "$pid" 3; done
 }
 resumed() {
 	grep -F "reconnected (agent boot id $boot); sending the latest state of each alert changed after '$cursor_a'" alerts.err
