@@ -64,6 +64,11 @@ What exists:
       key and 4096 across the entire sample.
       Ambiguous matches are dropped. Shared sockets can have several
       holders. No probes, other namespaces, direction or traffic history.
+      A holder in no table is a gap (`unmatched`) unless sockfs names its
+      protocol `UNIX*` or `NETLINK` (`system.sockprotoname`, rechecked
+      against the descriptor's inode): local IPC is not listed.
+    - A kernel thread (`PF_KTHREAD` in stat) has no executable: no exe
+      read and no gap.
     - `gaps.is_partial()` reports process and field gaps. Also check
       `socket_gaps.is_partial()` for sockets. Missing, denied, malformed,
       changed, unmatched and cut reads are not proof of inactivity. Even a

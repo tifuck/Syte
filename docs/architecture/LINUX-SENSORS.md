@@ -710,8 +710,9 @@ the eligible population; it offers its whole live process list. A clean
 result covers only that list. Preserve `gaps` for processes and executable metadata; socket
 coverage also depends on `socket_gaps`. These count causes, not distinct
 processes. Never turn missing fields, cancellation or a stale cache into
-zero activity. Executable paths, service labels and endpoints are untrusted
-and private. No file contents, arguments, environment or traffic are read.
+zero activity. Kernel threads have no executable, and unix and netlink
+sockets are local IPC: neither is a gap. Executable paths, service labels
+and endpoints are untrusted and private. No file contents, arguments, environment or traffic are read.
 See the [sensor contract](../../crates/sensor-linux/README.md) for identity
 checks, deadlines and the single-flight refresh policy.
 
