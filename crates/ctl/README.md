@@ -101,7 +101,7 @@ counters. The command does not return arguments, environment or login data.
 ## Process observations
 
 `observations` (request `observations`, read role like `processes`) prints
-one sample of a window of the live process list from the agent's
+one sample of the live process list from the agent's
 on-demand sampler: state, CPU ticks, RSS, a service label, executable
 metadata (file id, link text, size, mode, modification time; the file
 is never opened) and the TCP and UDP sockets each sampled process holds.
@@ -113,9 +113,11 @@ No arguments, environment, file contents or traffic are read.
   one comes back with `stale: true` (also once it is older than 10 s).
   Without any sample the agent answers `unavailable` (exit 1), never an
   empty sample. It samples only in the initial pid and time namespaces.
-- `offered` keys (at most 128) out of `eligible` keys in the live list
-  (at most 512); larger lists rotate across samples. Match `key` and
-  `owner` to `processes` by both fields within `boot_id`.
+- `offered` keys out of `eligible` keys in the live list (at most 512):
+  one sample covers the whole list. Only an answer too long for one line
+  (escaped paths and labels) keeps the first processes and counts one
+  `limited` gap; the next sample starts at the first one cut. Match `key`
+  and `owner` to `processes` by both fields within `boot_id`.
 - `gaps` counts process and executable-metadata reads that did not count,
   `socket_gaps` descriptor and network table reads. Both count causes,
   not processes, and stay separate. `incomplete` is true whenever

@@ -705,9 +705,9 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
 ### On-demand console observations (P10.1.5)
 
 `procfs::observe` samples supplied process keys, not the whole host. The
-agent must authorize readers, rotate larger sets and report how many keys
-were offered out of the eligible population. A clean result covers only
-that window. Preserve `gaps` for processes and executable metadata; socket
+agent must authorize readers and report how many keys were offered out of
+the eligible population; it offers its whole live process list. A clean
+result covers only that list. Preserve `gaps` for processes and executable metadata; socket
 coverage also depends on `socket_gaps`. These count causes, not distinct
 processes. Never turn missing fields, cancellation or a stale cache into
 zero activity. Executable paths, service labels and endpoints are untrusted
@@ -715,9 +715,9 @@ and private. No file contents, arguments, environment or traffic are read.
 See the [sensor contract](../../crates/sensor-linux/README.md) for identity
 checks, deadlines and the single-flight refresh policy.
 
-The 128-key window bounds stat, cgroup and four local table reads to 3 MiB
-plus up to 388 overflow bytes. This excludes link reads (128 executable,
-8192 descriptor and 1024 descriptor rechecks), metadata, directory buffers
+The 512-key window bounds stat, cgroup and four local table reads to 9 MiB
+plus up to 1540 overflow bytes. This excludes link reads (512 executable,
+32768 descriptor and 4096 descriptor rechecks), metadata, directory buffers
 and allocations. These are work limits, not measured overhead or a wall
 clock bound. A blocked syscall can outlast cancellation.
 

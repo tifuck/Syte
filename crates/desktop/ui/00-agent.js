@@ -300,8 +300,8 @@ window.Agent = (() => {
       Number.isSafeInteger(s.offered) && s.offered >= 0 && s.offered <= s.eligible);
     observationGaps(s.gaps);
     observationGaps(s.socket_gaps);
-    const processes = observationList(s.processes, 128);
-    const sockets = observationList(s.sockets, 1024);
+    const processes = observationList(s.processes, 512);
+    const sockets = observationList(s.sockets, 4096);
     for (const p of processes) {
       check(record(p) && Object.keys(p).length === 6 && processKey(p.key) &&
         typeof p.state === 'string' && p.state.length === 1 &&

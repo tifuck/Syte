@@ -77,15 +77,17 @@ pub const NET_MAX_LINES: usize = 1 << 20;
 /// (4194304), so a real `/proc` never reaches it.
 pub const PROCESSES_MAX: usize = 1 << 22;
 
-/// Maximum number of supplied process keys examined per observation.
-pub const OBSERVE_MAX_KEYS: usize = 128;
+/// Maximum number of supplied process keys examined per observation: the
+/// agent's whole published live process list, so one sample covers it.
+pub const OBSERVE_MAX_KEYS: usize = 512;
 
 /// Initial fd link reads per key. At most this many matches per key are
 /// rechecked, also subject to the global [`OBSERVE_MAX_SOCKETS`] cap.
 pub const OBSERVE_MAX_FDS: usize = 64;
 
-/// Maximum socket holders retained and rechecked across all observed processes.
-pub const OBSERVE_MAX_SOCKETS: usize = 1024;
+/// Maximum socket holders retained and rechecked across all observed
+/// processes: 8 per key on average.
+pub const OBSERVE_MAX_SOCKETS: usize = 4096;
 
 /// Maximum bytes per cgroup file for a service label.
 pub const OBSERVE_CGROUP_BYTES: usize = 8192;

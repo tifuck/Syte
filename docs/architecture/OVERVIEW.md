@@ -468,7 +468,7 @@ boundary; its crate docs have the details.
   role) each answer one line from state the agent already holds: the live
   process view, the running rule generation (64 rules per `offset` page,
   `next_offset` or `null`), public running settings (no paths, group
-  names or secrets) and a sample of up to 128 live processes. The
+  names or secrets) and a sample of the whole live process list. The
   `observe` thread takes that sample on demand, one at a time for every
   client, starting at most once per 5 s with a 2 s deadline; the control
   thread never reads `/proc` and waits for a sample in flight, without
