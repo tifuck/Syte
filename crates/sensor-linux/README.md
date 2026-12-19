@@ -56,12 +56,13 @@ What exists:
       page size. The cgroup v2 service component is a display hint. Exe
       metadata brackets readlink with device and inode checks. Never open
       the binary, resolve its link text as a path, or read argv or env.
-    - Read up to 64 fd links initially per key (one extra directory entry
-      can signal a cut). Retain at most 4096 distinct holder/inode pairs
+    - Read at most 32768 fd links across the sample: a shared budget, so
+      one process may hold many descriptors; an entry past it is a
+      `limited` gap. Retain at most 4096 distinct holder/inode pairs
       across the sample. Read one 256 KiB prefix per local TCP/UDP IPv4/IPv6
       table. Match only complete rows and recheck descriptor inode and
-      network namespace. These extra fd link reads are bounded by 64 per
-      key and 4096 across the entire sample.
+      network namespace. These extra fd link reads are bounded by 4096
+      across the entire sample.
       Ambiguous matches are dropped. Shared sockets can have several
       holders. No probes, other namespaces, direction or traffic history.
       A holder in no table is a gap (`unmatched`) unless sockfs names its

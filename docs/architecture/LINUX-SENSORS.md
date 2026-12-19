@@ -718,7 +718,8 @@ checks, deadlines and the single-flight refresh policy.
 
 The 512-key window bounds stat, cgroup and four local table reads to 9 MiB
 plus up to 1540 overflow bytes. This excludes link reads (512 executable,
-32768 descriptor and 4096 descriptor rechecks), metadata, directory buffers
+32768 descriptor reads shared by all keys and 4096 descriptor rechecks),
+metadata, directory buffers
 and allocations. These are work limits, not measured overhead or a wall
 clock bound. A blocked syscall can outlast cancellation.
 
