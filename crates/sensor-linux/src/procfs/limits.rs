@@ -81,9 +81,10 @@ pub const PROCESSES_MAX: usize = 1 << 22;
 /// agent's whole published live process list, so one sample covers it.
 pub const OBSERVE_MAX_KEYS: usize = 512;
 
-/// Initial fd link reads per key. At most this many matches per key are
-/// rechecked, also subject to the global [`OBSERVE_MAX_SOCKETS`] cap.
-pub const OBSERVE_MAX_FDS: usize = 64;
+/// `/proc/<pid>/fd` entries examined, one link read each, across one
+/// sample: 64 per key on average, but shared, so one process may hold
+/// many descriptors. An entry past the budget is a `limited` gap.
+pub const OBSERVE_MAX_FD_LINKS: usize = 64 * OBSERVE_MAX_KEYS;
 
 /// Maximum socket holders retained and rechecked across all observed
 /// processes: 8 per key on average.

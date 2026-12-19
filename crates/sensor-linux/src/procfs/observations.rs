@@ -11,8 +11,8 @@ use syte_common::limits::PATH_MAX_BYTES;
 use syte_common::{FileId, PathText, ProcessKey, Protocol};
 
 use super::limits::{
-    NET_MAX_LINE, OBSERVE_CGROUP_BYTES, OBSERVE_MAX_FDS, OBSERVE_MAX_KEYS, OBSERVE_MAX_SOCKETS,
-    OBSERVE_TABLE_BYTES, STAT_MAX_BYTES,
+    NET_MAX_LINE, OBSERVE_CGROUP_BYTES, OBSERVE_MAX_FD_LINKS, OBSERVE_MAX_KEYS,
+    OBSERVE_MAX_SOCKETS, OBSERVE_TABLE_BYTES, STAT_MAX_BYTES,
 };
 use super::net::{NetEntry, SocketRecord, TABLES, parse_net_line, parse_socket_link};
 use super::parse::{parse_cgroup, parse_stat, parse_u32, parse_u64};
@@ -137,6 +137,7 @@ fn observe_with(
     let mut seen = HashSet::new();
     let mut pending = Vec::new();
     let mut rows = HashMap::new();
+    let mut links = OBSERVE_MAX_FD_LINKS;
     let mut remaining = OBSERVE_MAX_SOCKETS;
     gaps.limited += u32::from(keys.len() > OBSERVE_MAX_KEYS);
     for &key in keys.iter().take(OBSERVE_MAX_KEYS) {
@@ -150,7 +151,7 @@ fn observe_with(
         };
         check()?;
         let holders = if local_namespace(&dir, namespace, net) {
-            descriptors(&dir, &mut remaining, net, &mut check)?
+            descriptors(&dir, &mut links, &mut remaining, net, &mut check)?
         } else {
             Vec::new()
         };
@@ -366,26 +367,32 @@ fn socket_inode(path: &Path, gaps: &mut ObservationGaps) -> Option<u64> {
     inode
 }
 
+/// The socket holders among a process's descriptors, each inode once.
+/// Every entry looked at spends one of the sample's `links`; socket
+/// inodes spend `remaining`. Running out of either is one `limited` gap.
 fn descriptors(
     dir: &Path,
+    links: &mut usize,
     remaining: &mut usize,
     gaps: &mut ObservationGaps,
     check: &mut dyn FnMut() -> Option<()>,
 ) -> Option<Vec<(u32, u64)>> {
     let mut found = Vec::new();
+    let mut inodes = HashSet::new();
     check()?;
     let Some(mut entries) = gaps.read(fs::read_dir(dir.join("fd"))) else {
         return Some(found);
     };
-    for count in 0..=OBSERVE_MAX_FDS {
+    loop {
         check()?;
         let Some(entry) = entries.next() else {
             break;
         };
-        if count == OBSERVE_MAX_FDS || *remaining == 0 {
+        if *links == 0 || *remaining == 0 {
             gaps.limited += 1;
             break;
         }
+        *links -= 1;
         let Some(entry) = gaps.read(entry) else {
             continue;
         };
@@ -395,7 +402,7 @@ fn descriptors(
         };
         check()?;
         if let Some(inode) = socket_inode(&entry.path(), gaps)
-            && !found.iter().any(|&(_, seen)| seen == inode)
+            && inodes.insert(inode)
         {
             found.push((fd, inode));
             *remaining -= 1;
@@ -679,15 +686,48 @@ mod tests {
     #[test]
     fn bounds_keys_fds_holders_and_truncated_tables() {
         let (tree, dir) = fixture();
-        for fd in 4..4 + OBSERVE_MAX_FDS {
+        // 65 descriptors, past the former 64 per process.
+        for fd in 4..68 {
             let link = format!("socket:[{}]", fd + 100);
             tree.link(&dir, &format!("fd/{fd}"), Path::new(&link));
         }
         let mut gaps = ObservationGaps::default();
-        let mut remaining = 1;
-        let found = descriptors(&dir, &mut remaining, &mut gaps, &mut || Some(())).unwrap();
+        let (mut links, mut remaining) = (OBSERVE_MAX_FD_LINKS, 1);
+        let found = descriptors(
+            &dir,
+            &mut links,
+            &mut remaining,
+            &mut gaps,
+            &mut || Some(()),
+        )
+        .unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!((remaining, gaps.limited), (0, 1));
+        assert_eq!((remaining, gaps.limited), (0, 1), "socket holders");
+        let mut gaps = ObservationGaps::default();
+        let (mut links, mut remaining) = (10, OBSERVE_MAX_SOCKETS);
+        let found = descriptors(
+            &dir,
+            &mut links,
+            &mut remaining,
+            &mut gaps,
+            &mut || Some(()),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 10);
+        assert_eq!((links, gaps.limited), (0, 1), "the sample's link budget");
+        let mut gaps = ObservationGaps::default();
+        let (mut links, mut remaining) = (OBSERVE_MAX_FD_LINKS, OBSERVE_MAX_SOCKETS);
+        let found = descriptors(
+            &dir,
+            &mut links,
+            &mut remaining,
+            &mut gaps,
+            &mut || Some(()),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 65, "one process may hold many");
+        assert_eq!(links, OBSERVE_MAX_FD_LINKS - 65);
+        assert!(!gaps.is_partial(), "{gaps:?}");
         let mut table = HEADER.to_owned();
         table.push_str(&"x".repeat(OBSERVE_TABLE_BYTES));
         table.push('\n');
@@ -696,7 +736,8 @@ mod tests {
         let keys = [KEY; OBSERVE_MAX_KEYS + 1];
         let out = sample(&tree.root, &keys, 4096, || {});
         assert_eq!(out.gaps.limited, 1);
-        assert_eq!(out.socket_gaps.limited, 2);
+        // Only the cut table: 65 descriptors fit the shared link budget.
+        assert_eq!(out.socket_gaps.limited, 1);
         assert!(out.sockets.is_empty());
     }
 
