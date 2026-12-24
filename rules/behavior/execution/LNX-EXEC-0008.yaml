@@ -1,0 +1,19 @@
+format: 1
+id: LNX-EXEC-0008
+title: Program executed from /dev/shm
+description: >
+  The executable of a new program is a file below /dev/shm, a
+  world-writable memory file system where programs are not normally
+  installed. The path alone does not establish malicious content.
+false_positives:
+  - Build systems and test suites that run generated programs from shared memory.
+  - Administrators staging tools in shared memory.
+attack: [T1059]
+severity: medium
+confidence: low
+status: experimental
+event: process.exec
+match:
+  # The executable the kernel ran, never an argument or argv[0].
+  process.exe: {glob: /dev/shm/**}
+response: []

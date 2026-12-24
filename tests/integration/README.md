@@ -72,8 +72,8 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v3 pack digests, three process
-hooks without observed loss, one rule and a healthy store. Both installed
+invocation's embedded object and default v5 pack digests, three process
+hooks without observed loss, five rules and a healthy store. Both installed
 binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
 as uid/gid 65534. No client stays connected during it. Two status snapshots
@@ -153,7 +153,7 @@ remained.
 ## live-alert.sh
 
 P1.6.1: one disposable x86_64 guest, one private audit configuration and
-state directory, three agent runs. No system installation, test hooks,
+state directory, four agent runs. No system installation, test hooks,
 response actions or generated traffic load. Requires VM recognition by
 `systemd-detect-virt --vm`, BTF, `setpriv`, GNU `timeout`, 100 Hz process
 ticks, `/usr/bin/bash` and writable `/dev/shm`. Missing prerequisites
@@ -179,7 +179,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v4 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v5 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -212,6 +212,10 @@ records actor and parent pid/start-time pairs.
    stream and complete list must agree in order: three different process
    keys, alert ids and cited exec ids, each count one. Require canonical
    `c<decimal>` cursors in numeric order `0 < A < B < C`.
+4. Restart once more and run the `LNX-EXEC-0001` and `LNX-EXEC-0008`
+   scenarios. Require exactly one stored alert each, from the scenario's
+   shell and program. The `LNX-PERSIST` scenarios are not run: this agent
+   has no file events to match.
 
 All checks require the packaged rule metadata, non-root Bash, parent
 immediately before actor in lineage and one exact citation. Audit mode,
@@ -679,7 +683,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v4. Do not run the Python file directly.
+attachments. It expects pack v5. Do not run the Python file directly.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the

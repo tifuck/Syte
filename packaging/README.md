@@ -258,11 +258,14 @@ Both modes include `/usr/bin/syte-agent`,
 `/usr/bin/syte-ctl`, `/usr/lib/systemd/system/syte-agent.service`,
 `syte-update.service` and `syte-update.timer` next to it,
 `/etc/syte/agent.toml` and `/usr/share/syte/rules/` (manifest,
-`behavior/execution/LNX-EXEC-0004.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`,
+`behavior/execution/LNX-EXEC-0001.yaml`, `LNX-EXEC-0004.yaml` and
+`LNX-EXEC-0008.yaml` next to it, `behavior/persistence/LNX-PERSIST-0001.yaml`
+and `LNX-PERSIST-0002.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`,
 `ioc/eset-linux.ioc.txt`, `yara/eset-linux.yar`, `yara/reversinglabs-linux.yar`,
 `yara/syte-test.yar`). A receipt from before the update units owns the
 other files only, and one from 0.1.3 or earlier, before the starter scan content,
-does not own the `ioc/` and `yara/` files; the next update adds them to it.
+does not own the `ioc/` and `yara/` files. A receipt of pack v4 or older owns
+no behavior rule but `LNX-EXEC-0004.yaml`. The next update adds what is missing.
 
 ### Verified support matrix
 

@@ -1,0 +1,21 @@
+format: 1
+id: LNX-PERSIST-0002
+title: File changed in /etc/systemd/system
+description: >
+  A file directly in /etc/systemd/system was created, written, replaced by a
+  rename or deleted. Units there start services and timers and override the
+  packaged units of the same name. The event does not show what changed or
+  that a unit was enabled.
+false_positives:
+  - systemctl enable, link, edit and mask, and package scripts that call them.
+  - Administrators and configuration management adding or editing units.
+attack: [T1543.002, T1053.006]
+severity: medium
+confidence: low
+class: sensitive
+status: experimental
+event: [file.create, file.write_close, file.rename_to, file.delete]
+match:
+  # Direct children only. For a rename this is the destination.
+  file.path: {glob: /etc/systemd/system/?*}
+response: []

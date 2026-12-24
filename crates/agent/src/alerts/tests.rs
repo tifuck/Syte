@@ -177,6 +177,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         pack.clone(),
         pack.join("behavior"),
         pack.join("behavior/execution"),
+        pack.join("behavior/persistence"),
         pack.join("fim"),
         pack.join("ioc"),
         pack.join("yara"),
@@ -192,7 +193,11 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     for name in [
         "pack.manifest",
+        "behavior/execution/LNX-EXEC-0001.yaml",
         "behavior/execution/LNX-EXEC-0004.yaml",
+        "behavior/execution/LNX-EXEC-0008.yaml",
+        "behavior/persistence/LNX-PERSIST-0001.yaml",
+        "behavior/persistence/LNX-PERSIST-0002.yaml",
         "fim/sensitive.yaml",
         "fim/system.yaml",
         "ioc/eset-linux.ioc.txt",
@@ -212,7 +217,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 4);
+    assert_eq!(rules.pack().unwrap().version(), 5);
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }
@@ -544,7 +549,11 @@ fn live_evidence_reload_applies_overrides_and_keeps_the_last_good_generation() {
     let mut send = |pid, mode| {
         let active = config.rules();
         let set = active.set();
-        let rule = &set.rules()[0];
+        let rule = set
+            .rules()
+            .iter()
+            .find(|r| r.id().as_str() == "LNX-EXEC-0004")
+            .unwrap();
         assert_eq!(set.effective_mode(rule, active.mode()), mode);
         assert!(rule.response().is_empty());
         assert!(set.overrides()[0].response().is_none());

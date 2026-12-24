@@ -149,7 +149,11 @@ impl World {
         }
         for rule in [
             "pack.manifest",
+            "behavior/execution/LNX-EXEC-0001.yaml",
             "behavior/execution/LNX-EXEC-0004.yaml",
+            "behavior/execution/LNX-EXEC-0008.yaml",
+            "behavior/persistence/LNX-PERSIST-0001.yaml",
+            "behavior/persistence/LNX-PERSIST-0002.yaml",
             "fim/sensitive.yaml",
             "fim/system.yaml",
             "ioc/eset-linux.ioc.txt",

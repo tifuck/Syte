@@ -2,6 +2,39 @@
 
 Benign emulations of attacker behavior, one per detection rule, named after the rule id. Each states the ATT&CK technique, what it does, how it cleans up, and the expected alert. No real payloads; network targets use documentation IP ranges or localhost.
 
+Run every scenario **only inside a disposable Linux VM**, offline. Each
+requires `systemd-detect-virt` to recognize the VM and the flag
+`--in-disposable-vm`. Exit zero means the scenario finished, not that
+detection ran. All rules are audit only: no response.
+
+## LNX-EXEC-0001 (T1059.004)
+
+As an unprivileged user with `/usr/bin/bash` and GNU `timeout`:
+`sh LNX-EXEC-0001.sh --in-disposable-vm`. Bash connects one UDP socket to
+loopback port 9, which sends no packet, and replaces itself with `/bin/sh`
+with that socket as stdin and stdout. The shell runs a fixed two-second
+sleep from its argument list; it reads nothing from the socket and writes
+nothing to it. Prints `pid=<pid>` of the shell. Nothing to clean up.
+Expected: one high severity, medium confidence `LNX-EXEC-0001` alert.
+
+## LNX-EXEC-0008 (T1059)
+
+As an unprivileged user, with `/dev/shm` writable and not mounted
+`noexec`: `sh LNX-EXEC-0008.sh --in-disposable-vm`. Copies the guest's own
+`sleep` into a private directory below `/dev/shm`, runs it for two seconds
+and removes it. Prints `program=<path>`. Expected: one medium severity, low
+confidence `LNX-EXEC-0008` alert.
+
+## LNX-PERSIST-0001 (T1053.003) and LNX-PERSIST-0002 (T1543.002)
+
+As guest root: `sh LNX-PERSIST-0001.sh --in-disposable-vm`, and the same for
+`LNX-PERSIST-0002.sh`. Each creates one uniquely named file, directly in
+`/etc/cron.d` or `/etc/systemd/system`, writes it, renames another file over
+it and deletes it. The files hold a comment only: no job, no unit, no
+`systemctl` call. Prints `path=<path>`. Expected, once a sensor reports file
+events: medium severity, low confidence alerts of the rule for that path, at
+least one. Without file events, none.
+
 ## LNX-EXEC-0004 (T1059.004)
 
 Run [LNX-EXEC-0004.sh](LNX-EXEC-0004.sh) **only inside a disposable Linux VM**
