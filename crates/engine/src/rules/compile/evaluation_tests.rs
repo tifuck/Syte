@@ -184,6 +184,80 @@ fn remote_ioc_is_absent_on_other_kinds_and_costs_a_direct_read() {
     exact(&rules, &connect, 4 + 1 + 4, &[0]);
 }
 
+const FIRST_SEEN: [&str; 5] = [
+    "event: [process.exec, process.exit]\nmatch:\n  process.first_seen.exe: true",
+    "event: [process.exec, process.exit]\nmatch:\n  process.first_seen.exe: false",
+    "event: [process.exec, process.exit]\nmatch:\n  process.first_seen.exe: {exists: false}",
+    "event: process.exec\nmatch:\n  none: [{process.first_seen.exe: true}]",
+    "event: process.exec\nmatch:\n  process.args: sh\n  any: [{process.first_seen.exe: true}, {process.pid: 4}]",
+];
+
+fn matched(hits: &super::EventMatches<'_>) -> Vec<String> {
+    let id = |(_, hit): (Mode, crate::alert::RuleMatch<'_>)| hit.rule.id().as_str().to_owned();
+    hits.iter().map(id).collect()
+}
+
+#[test]
+fn first_seen_exe_is_what_the_caller_knows_and_only_on_exec() {
+    let rules = compile(&FIRST_SEEN);
+    let tree = ProcessTree::new(0, 0);
+    let exec = event(P::ProcessExec(image(Argv::from_args(["sh"]))));
+    let exit = event(P::ProcessExit(Exit::default()));
+    let mut scratch = EvaluationScratch::default();
+    let mut ids = |event, seen| {
+        let hits = rules.rule_matches_with(event, &tree, &mut scratch, seen);
+        matched(&hits.unwrap())
+            .iter()
+            .map(|id| id.chars().last().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(ids(&exec, Some(true)), "04");
+    assert_eq!(ids(&exec, Some(false)), "13");
+    assert_eq!(ids(&exec, None), "23");
+    assert_eq!(ids(&exit, Some(true)), "2");
+    assert_eq!(indices(&rules, &exec, &tree), [2, 3]);
+}
+
+#[test]
+fn first_seen_matches_hold_only_what_a_new_path_adds() {
+    let rules = compile(&FIRST_SEEN);
+    let mut tree = ProcessTree::new(8, 1 << 20);
+    let exec = event(P::ProcessExec(image(Argv::from_args(["sh"]))));
+    tree.observe(&exec);
+    let mut scratch = EvaluationScratch::default();
+    let seen = rules.rule_matches(&exec, &tree, &mut scratch).unwrap();
+    let held = rules
+        .first_seen_matches(&seen, &tree, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.event(), &exec);
+    assert!(held.size_estimate() > exec.size_estimate());
+    let hits = rules.confirmed(&held);
+    assert_eq!(matched(&hits).len(), 2);
+    let with = rules
+        .rule_matches_with(&exec, &tree, &mut scratch, Some(true))
+        .unwrap();
+    assert_eq!(matched(&hits), matched(&with));
+    for ((_, held), (_, direct)) in hits.iter().zip(with.iter()) {
+        assert!(!held.context.lineage.is_empty());
+        assert_eq!(held.context.lineage, direct.context.lineage);
+    }
+
+    // Never read, also when an earlier condition decided: nothing to hold
+    // and no second evaluation.
+    for body in [
+        "event: process.exec",
+        "event: process.exec\nmatch:\n  process.pid: 4\n  process.first_seen.exe: true",
+    ] {
+        let rules = compile(&[body]);
+        let seen = rules.rule_matches(&exec, &tree, &mut scratch).unwrap();
+        let spent = scratch.balances();
+        let held = rules.first_seen_matches(&seen, &tree, &mut scratch);
+        assert!(held.unwrap().is_none());
+        assert_eq!(scratch.balances(), spent);
+    }
+}
+
 #[test]
 fn false_empty_and_absent_are_distinct() {
     let rules = compile(&[

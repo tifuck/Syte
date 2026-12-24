@@ -29,7 +29,8 @@ forms:
 
 Conditions read fields of the event, of the acting process and its
 lineage (parent and ancestors, from the process tree). Engine signals
-such as first-seen and provenance are reserved (4.13). There is no
+such as provenance are reserved (4.13), except `net.remote.ioc` (4.9) and
+`process.first_seen.exe` (4.5). There is no
 scripting and no user-defined function. Every construct has a bounded
 cost, and every limit is in section 10.
 
@@ -343,6 +344,42 @@ event, these fields are absent. The tree does not keep older argv.
 | `process.caps.permitted` | `Capabilities.permitted` | same | not read |
 | `process.caps.inheritable` | `Capabilities.inheritable` | same | not read |
 | `process.caps.ambient` | `Capabilities.ambient` | same | not read |
+| `process.first_seen.exe` | first-seen store | `bool` | see below; always on every kind but `process.exec` |
+
+`process.first_seen.exe` says whether the executable path is new on this
+host (P3.6.1). It is an anomaly, not a sign of malware: use it in rules of
+category `anomaly` and severity `low`, or together with other conditions.
+
+- **true** once per path, on the first `process.exec` seen of it after the
+  learning period, and only after the store has committed the path as new.
+  The agent evaluates the event at once with the field absent, holds the
+  matches that true would add, and raises them when the commit is
+  confirmed, normally about a second later. They cite the original event,
+  use its lineage and the rules in force at that time. A rule that already
+  matched without the field does not match again.
+- **false** when the store holds the path already.
+- **absent** otherwise: while learning for a path not stored yet, for an
+  exec still waiting for the store, and whenever novelty cannot be proven.
+  That is: no store or no readable baseline, a failed write, a full store
+  or queue, an exhausted evaluation (12.1), a clock before 2025, or no
+  verified path. A verified path is `process.exe` with a `process.exe_id`,
+  absolute, not truncated, not deleted or a memfd, not in a known
+  container. `process.args` is never used. After such a failure a later exec
+  of the path can still be the new one. `alerts.first_seen_*` in `status`
+  counts these cases.
+
+The learning period is the 24 hours from the first stored observation.
+It is finite and changes only this field: no rule, alert or severity is
+suppressed by it. The rest of it after a restart follows the wall clock,
+so a clock wrongly set ahead at that restart ends it early.
+
+Only the path counts. A changed file at a known path is not new, a known
+file at a new path is, and a path in a mount namespace the agent does not
+recognize is taken as it reads there. Execs the agent did not see, such as
+those of processes started before it, are not in the baseline. The store
+holds at most 16,384 paths and 1 MiB of path bytes and never forgets one;
+once full, no new path is reported. A crash between the commit and the
+alert loses that alert.
 
 The `process.env.*` values are colon- or space-separated lists, so they are
 `text`, not `path`: `~` does not expand in them.
@@ -521,14 +558,14 @@ Engine signals reach rules as fields, never as extra event kinds: the
 engine component that computes a signal sets it on the event before rule
 dispatch, so indexing by kind and every operator still apply, and no extra
 events are generated. A signal that is not ready when the event is
-evaluated is absent; the evaluator never waits for one (section 12).
+evaluated is absent; the evaluator never waits for one (section 12). For
+`process.first_seen.exe` the matches it would add are held instead (4.5).
 
 | Field | Class | Kinds | Source | Arrives with |
 |---|---|---|---|---|
 | `process.provenance` (also `process.parent.`, `process.ancestors.`, `target.` `provenance`) | `enum`: `packaged_unmodified`, `packaged_modified`, `local_known`, `unknown` | every kind with a process | binary provenance | P3.6.2 (type in P1.2.4) |
 | `process.exe_sha256` | `text`, 64 lowercase hex digits | every kind with a process | tree, exe hash (lazy) | P3.3.1 |
 | `process.cmdline_signals` | list of `enum`: `base64`, `hex`, `high_entropy` | `process.exec` | command-line analyzer | P3.6.3 |
-| `process.first_seen.exe` | `bool` | `process.exec` | first-seen: new binary on host | P3.6.1 |
 | `process.first_seen.parent_child` | `bool` | `process.exec` | first-seen: new parent-child pair | P3.6.1 |
 | `net.first_seen.remote` | `bool` | `net.connect` | first-seen: new destination for the process | P3.6.1 |
 | `auth.first_seen.source` | `bool` | `auth.login` | first-seen: SSH user and source IP | P3.6.1 |
@@ -1512,8 +1549,10 @@ So that rule authors know what is cheap:
   Arguments contribute separately to the same hit flags; `cmdline` is a
   different field. Hits never carry over to another event.
 - Fields cost by tier: (1) envelope, snapshot and payload fields, including
-  `target.key` and `target.pid`: direct reads, and `net.remote.ioc`: one
-  lookup per event (4.9); (2) tree fields: exec facts
+  `target.key` and `target.pid`: direct reads, `net.remote.ioc`: one
+  lookup per event (4.9), and `process.first_seen.exe`: one lookup per exec,
+  and a second evaluation of the event for a path that may be new, if a
+  rule read the field (4.5); (2) tree fields: exec facts
   on non-exec kinds, `process.parent.*`, other `target.*` fields and
   `process.ancestors.*` (up to 16 ancestors);
   (3) engine signals (4.13): read if present, never awaited; (4) sequence
