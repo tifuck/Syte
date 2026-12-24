@@ -58,6 +58,8 @@ it and deletes it. The files hold a comment only: no job, no unit, no
 directory watched (`sensor.file.cron_d.watched` or
 `sensor.file.systemd_system.watched` is 1): medium severity, low confidence
 alerts of the rule for that path, at least one.
+[file-alerts.sh](../integration/README.md#file-alertssh) runs both scenarios
+and checks their stored alerts.
 [file-notify.sh](../integration/README.md#file-notifysh) checks the events
 only and does not run these scenarios.
 
