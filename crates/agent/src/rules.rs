@@ -700,12 +700,15 @@ pub(crate) fn load_changed(
              rules only"
         );
     }
+    let local_skipped = local.findings.len() + set.skipped_files().len();
+    let ioc_local_skipped = local_ioc.findings.len() + lists.load.skipped_files().len();
+    let ioc = Arc::new(lists.load.into_set());
     let rules = Rules {
-        local_skipped: local.findings.len() + set.skipped_files().len(),
-        ioc_local_skipped: local_ioc.findings.len() + lists.load.skipped_files().len(),
-        ioc: Arc::new(lists.load.into_set()),
+        local_skipped,
+        ioc_local_skipped,
+        generation: generation.with_ioc(Arc::clone(&ioc)),
+        ioc,
         yara,
-        generation,
         mode,
         homes,
         home_diagnostics,

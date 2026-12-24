@@ -86,7 +86,7 @@ fn stateful_forms_fail_even_when_off_and_reserved_fields_stay_errors() {
     }
     let text = rule(
         "T",
-        "event: net.connect\nmatch:\n  net.remote.ioc: {exists: false}",
+        "event: net.connect\nmatch:\n  net.remote.domain: {exists: false}",
     );
     let parsed = parse_file(Source::Local, "t.rules.yaml", text.as_bytes());
     assert!(parsed.documents().is_empty());

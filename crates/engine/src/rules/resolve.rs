@@ -11,6 +11,7 @@ use syte_common::{
 
 use super::fields::RULE_KINDS;
 use super::{EnumValue, Field};
+use crate::ioc::IocSet;
 use crate::process_tree::{Process, ProcessTree};
 
 /// One present field value. As for [`super::Values`], a field's class
@@ -77,14 +78,32 @@ pub(super) fn cmdline(argv: &Argv) -> FieldValue<'_> {
 pub struct EventFields<'a> {
     event: &'a Event,
     tree: &'a ProcessTree,
+    remote_ioc: Option<bool>,
 }
 
 impl<'a> EventFields<'a> {
     /// Reject non-rule events (`alert.raise`) before reading any fields.
+    /// `net.remote.ioc` is absent: only [`super::CompiledRules`] has the
+    /// IOC set of its generation.
     pub fn new(event: &'a Event, tree: &'a ProcessTree) -> Option<Self> {
-        RULE_KINDS
-            .contains(event.kind())
-            .then_some(Self { event, tree })
+        RULE_KINDS.contains(event.kind()).then_some(Self {
+            event,
+            tree,
+            remote_ioc: None,
+        })
+    }
+
+    /// Look the remote address up in `ioc` for `net.remote.ioc`. An
+    /// unlisted address is false; without an address the field stays absent.
+    pub(super) fn with_ioc(self, ioc: &IocSet) -> Self {
+        let remote = match &self.event.payload {
+            P::NetConnect(c) | P::NetAccept(c) => c.remote,
+            _ => None,
+        };
+        Self {
+            remote_ioc: remote.map(|addr| ioc.lookup_ip(addr.ip()).is_some()),
+            ..self
+        }
     }
 
     /// One candidate per ancestor (nearest first), otherwise one candidate.
@@ -341,6 +360,7 @@ impl<'a> EventFields<'a> {
             F::NetLocalPort => V::Int(connection()?.local?.port().into()),
             F::NetRemoteIp => V::Ip(peer()?.remote?.ip().to_canonical()),
             F::NetRemotePort => V::Int(peer()?.remote?.port().into()),
+            F::NetRemoteIoc => V::Bool(self.remote_ioc?),
             F::NetRawFamily => V::Enum(E::Family(payload!(NetRawSocket).family)),
             F::NetRawProtocol => V::Int(payload!(NetRawSocket).protocol.into()),
             F::NetPromiscInterface => text(&payload!(NetPromisc).interface),

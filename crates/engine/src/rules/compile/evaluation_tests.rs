@@ -12,7 +12,9 @@ use super::matcher::EVENT_SCAN_LIMIT;
 use super::tests::{load, rule};
 use super::{CompiledRules, EvaluationScratch, Mode, WorkExhausted};
 use crate::alert::build_rule_alert;
+use crate::ioc::{IocSet, IocSetBuilder};
 use crate::process_tree::ProcessTree;
+use crate::rules::Source;
 
 fn compile(bodies: &[&str]) -> CompiledRules {
     let text = bodies
@@ -106,6 +108,80 @@ match:
         remote: Some("[::ffff:192.0.2.1]:443".parse().unwrap()),
     }));
     assert_eq!(indices(&rules, &connect, &ProcessTree::new(0, 0)), [0, 2]);
+}
+
+fn networks(entries: &str) -> Arc<IocSet> {
+    let list = format!(
+        "#ioc-list 1\n#type: ip\n#id: local-demo\n#source: in-house\n#license: MIT\n{entries}\n"
+    );
+    let mut builder = IocSetBuilder::new();
+    assert!(builder.add_file(Source::Local, "demo.ioc.txt", list.as_bytes()));
+    let load = builder.finish();
+    assert!(load.diagnostics().is_empty(), "{:?}", load.diagnostics());
+    let set = load.into_set();
+    assert_eq!(set.ip_len(), entries.lines().count());
+    Arc::new(set)
+}
+
+fn peer(remote: Option<&str>) -> Connection {
+    Connection {
+        protocol: Protocol::from_name("tcp").unwrap(),
+        direction: None,
+        local: Some("192.0.2.200:80".parse().unwrap()),
+        remote: remote.map(|addr| addr.parse().unwrap()),
+    }
+}
+
+const REMOTE_IOC: [&str; 4] = [
+    "event: [net.connect, net.accept]\nmatch:\n  net.remote.ioc: true",
+    "event: [net.connect, net.accept]\nmatch:\n  net.remote.ioc: false",
+    "event: [net.connect, net.accept]\nmatch:\n  net.remote.ioc: {exists: false}",
+    "event: [net.connect, net.accept]\nmatch:\n  none: [{net.remote.ioc: true}]",
+];
+
+#[test]
+fn remote_ioc_separates_listed_unlisted_and_unknown_peers() {
+    let rules = compile(&REMOTE_IOC).with_ioc(networks("192.0.2.0/25\n2001:db8:1::/48"));
+    let tree = ProcessTree::new(0, 0);
+    for (remote, expected) in [
+        (Some("192.0.2.1:443"), &[0][..]),
+        (Some("[::ffff:192.0.2.1]:443"), &[0]),
+        (Some("[2001:db8:1::5%3]:443"), &[0]),
+        // The local address is never looked up.
+        (Some("192.0.2.128:443"), &[1, 3]),
+        (Some("[::ffff:198.51.100.1]:443"), &[1, 3]),
+        (Some("[2001:db8:2::5]:443"), &[1, 3]),
+        (None, &[2, 3]),
+    ] {
+        for payload in [P::NetConnect(peer(remote)), P::NetAccept(peer(remote))] {
+            assert_eq!(indices(&rules, &event(payload), &tree), expected);
+        }
+    }
+}
+
+#[test]
+fn remote_ioc_is_false_with_empty_lists_and_absent_without_a_set() {
+    let tree = ProcessTree::new(0, 0);
+    let connect = event(P::NetConnect(peer(Some("192.0.2.1:443"))));
+    let unbound = compile(&REMOTE_IOC);
+    assert_eq!(indices(&unbound, &connect, &tree), [2, 3]);
+    let empty = unbound.with_ioc(Arc::new(IocSet::empty()));
+    assert_eq!(indices(&empty, &connect, &tree), [1, 3]);
+}
+
+#[test]
+fn remote_ioc_is_absent_on_other_kinds_and_costs_a_direct_read() {
+    let rules = compile(&[
+        "event: [net.connect, net.close]\nmatch:\n  net.remote.ioc: true",
+        "event: [net.connect, net.close]\nmatch:\n  net.remote.ioc: {exists: false}",
+    ])
+    .with_ioc(networks("192.0.2.0/24"));
+    let remote = Some("192.0.2.1:443");
+    let close = event(P::NetClose(peer(remote)));
+    assert_eq!(indices(&rules, &close, &ProcessTree::new(0, 0)), [1]);
+    // Each rule: one visit, entry, candidate and operator; a list item too.
+    let connect = event(P::NetConnect(peer(remote)));
+    exact(&rules, &connect, 4 + 1 + 4, &[0]);
 }
 
 #[test]
