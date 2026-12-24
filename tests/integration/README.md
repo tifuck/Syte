@@ -88,7 +88,7 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v6 pack digests, exec, fork and
+invocation's embedded object and default v7 pack digests, exec, fork and
 exit hooks without observed loss, seven rules and a healthy store. Both installed
 binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
@@ -195,7 +195,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v6 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v7 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -813,7 +813,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v6. Do not run the Python file directly.
+attachments. It expects pack v7. Do not run the Python file directly.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the

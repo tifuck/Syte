@@ -791,8 +791,8 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v6 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = a34dcdf19348dd1a2c2a7c690b3bf0cdb3d8b77a91c02acdb7de733a8b714c34 ] || die 'expected the default v6 pack'
+# Pin the default v7 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = 700521783c2fbcde8dac007b83fb9903d91842ca5585fe3e510f14823804b224 ] || die 'expected the default v7 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"

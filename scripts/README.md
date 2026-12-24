@@ -39,6 +39,11 @@ version branch and worktree. If `main` moved or the push is rejected, it
 stops and keeps the branch. With
 `--bump-only` it stops here.
 
+If `rules/pack.manifest` changed since the last tag and its `#min_agent` is not
+the target version, `--bump-only` prints a reminder and a draft is refused,
+also with `--dry-run`. Raise it [as described](../rules/README.md#pack-manifest)
+in a PR right after the bump.
+
 For a draft, the script waits for CI on the exact `main` commit, pushes an
 annotated `vX.Y.Z` tag, waits for `release.yml` and prints the draft URL.
 If `main` already has the requested untagged version, it skips the bump PR.

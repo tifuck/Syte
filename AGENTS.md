@@ -149,7 +149,8 @@ Each directory's README states its purpose and status; update it, and
    a version bump, tag or release. If the PR did not bump the workspace
    version, say “No version bump was made. Would you like one?” Include the
    current version and proposed next patch. Skip the question when the user
-   already decided or the PR itself bumped the version. A yes to a bump
+   already decided or the PR itself bumped the version. With the offer, list
+   what must be fixed before a release (Releases, step 1). A yes to a bump
    means `sh scripts/release.sh --bump-only X.Y.Z` (see Releases), not
    permission to tag, sign or publish.
 
@@ -212,14 +213,23 @@ order ([details](scripts/README.md#optional-release)). Run every step from
 the clean, current main checkout; `sh scripts/release.sh --dry-run`
 previews any of them.
 
-1. **Bump** (the user said yes in workflow step 6):
+1. **Check for blockers** before offering or running a bump. Read the
+   limits and release notes of every PR merged since the last tag, and run
+   `sh scripts/release.sh --dry-run --bump-only X.Y.Z`. Tell the user what is
+   open. Fix it first, except what needs the new version.
+2. **Bump** (the user said yes in workflow step 6):
    `sh scripts/release.sh --bump-only X.Y.Z`. It opens the version PR,
    waits for CI, merges it as in workflow step 5 and cleans up. No tag or release.
-2. **Draft** (only on an explicit release request):
+   If `rules/pack.manifest` changed since the last tag, the bump includes a
+   second PR right after it that sets `#min_agent` to the new version
+   ([steps](rules/README.md#pack-manifest)). It cannot come earlier: an agent
+   refuses a pack that asks for a newer one. The script refuses a draft
+   without it.
+3. **Draft** (only on an explicit release request):
    `sh scripts/release.sh X.Y.Z`. It bumps first if needed, waits for CI
    on `main`, pushes tag `vX.Y.Z` and waits for `release.yml` to build an
    unsigned draft GitHub release. It stops there.
-3. **Sign and publish**: the maintainer only, on the signing machine, with
+4. **Sign and publish**: the maintainer only, on the signing machine, with
    `packaging/sign-release.sh --publish vX.Y.Z`. Agents never sign or
    publish. Hosts install it with `syte-ctl update apply` or opt-in
    automatic updates.

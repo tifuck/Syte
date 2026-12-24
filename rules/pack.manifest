@@ -1,7 +1,7 @@
 #pack-manifest 1
 #pack: default
-#version: 6
-#min_agent: 0.1.3
+#version: 7
+#min_agent: 0.1.4
 #created: 2026-12-24
 #format_behavior: 1
 #format_fim: 1
@@ -11,9 +11,6 @@
 # Format: docs/architecture/PACKS.md. Inventory: SHA-256, size in bytes,
 # path, sorted by path. Regenerate it as rules/README.md says, and raise
 # #version with every change to it.
-# The rules that read net.remote.ioc and process.first_seen.exe need an agent
-# newer than the released 0.1.3, which refuses this pack. Raise #min_agent to
-# the first version that ships them before that release.
 f068595173d28850b0936357cf6c39ae831df119414da25374376e298d19bb23 742 behavior/command-and-control/LNX-C2-0001.yaml
 ab79282cc8b0d8b4739ef305c2b4f1d020b2200b6bd89d0279c9a89a8cac0935 794 behavior/execution/LNX-EXEC-0001.yaml
 e10ad10251edb7f39995f8bad37c202e5528477664e59dc603f3e1aebe3c5468 908 behavior/execution/LNX-EXEC-0004.yaml

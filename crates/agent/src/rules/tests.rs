@@ -310,7 +310,7 @@ fn the_repository_pack_loads() {
     let rules = load_at_start(&dirs.config);
     assert!(!rules.pack_refused());
     assert_eq!(rules.pack().map(PackRecord::pack), Some("default"));
-    assert_eq!(rules.pack().map(PackRecord::version), Some(6));
+    assert_eq!(rules.pack().map(PackRecord::version), Some(7));
     assert_eq!(
         ids(&rules),
         [

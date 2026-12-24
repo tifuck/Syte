@@ -97,6 +97,15 @@ if [ "$bump_only" = no ]; then
 else
 	echo 'Bump only. No tag or release.'
 fi
+# A pack changed since the last release may use what older agents lack, so it
+# must refuse them. Only after the bump: an agent refuses a newer min_agent.
+last=$(git describe --tags --match 'v*' --abbrev=0 2>/dev/null) || last=
+if [ -n "$last" ] && ! git diff --quiet "$last" HEAD -- rules/pack.manifest &&
+	! grep -qx "#min_agent: $target" rules/pack.manifest; then
+	stale="rules/pack.manifest changed since $last but its #min_agent is not $target"
+	[ "$bump_only" = yes ] || die "$stale; bump with --bump-only, then fix it in a PR (rules/README.md)"
+	echo "Before the release: $stale. Fix it in a PR right after this bump (rules/README.md)."
+fi
 [ "$dry" = no ] || exit 0
 clean_main
 if [ -z "$requested" ]; then
