@@ -12,6 +12,7 @@ use super::{
     CompilationPlan, CompileError, EventBudget, PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
 use crate::alert::{Context, Matched, RuleMatch};
+use crate::ioc::IocSet;
 use crate::process_tree::ProcessTree;
 use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX};
 use crate::rules::resolve::cmdline;
@@ -29,6 +30,7 @@ pub(super) const EVENT_WORK_LIMIT: usize = 64 << 20;
 pub struct CompiledRules {
     set: Arc<RuleSet>,
     dispatch: Dispatch,
+    ioc: Option<Arc<IocSet>>,
 }
 
 #[derive(Debug)]
@@ -109,6 +111,7 @@ impl Dispatch {
         CompiledRules {
             set,
             dispatch: self,
+            ioc: None,
         }
     }
 }
@@ -120,6 +123,16 @@ impl CompiledRules {
         let plan = CompilationPlan::new(&set, global, homes)?;
         let text = TextMatchers::new(&plan)?;
         Ok(Dispatch::new(plan, text).finish(set))
+    }
+
+    /// Bind the IOC set of the same generation, read by `net.remote.ioc`.
+    /// Without one the field is absent on every event.
+    #[must_use]
+    pub fn with_ioc(self, ioc: Arc<IocSet>) -> Self {
+        Self {
+            ioc: Some(ioc),
+            ..self
+        }
     }
 
     /// Validated sources, overrides and diagnostics for this generation.
@@ -178,6 +191,7 @@ impl CompiledRules {
         let kind = event.kind();
         let mut state = Evaluation {
             fields,
+            ioc: self.ioc.as_deref(),
             kind,
             text: &self.dispatch.text,
             hits: HashMap::new(),
@@ -220,6 +234,8 @@ impl CompiledRules {
 
 struct Evaluation<'event, 'rules, 'scratch> {
     fields: EventFields<'event>,
+    // Taken by the first `net.remote.ioc` test: at most one lookup per event.
+    ioc: Option<&'rules IocSet>,
     kind: EventKind,
     text: &'rules TextMatchers,
     // One bitmap per field and depth, never per rule, occurrence or argument.
@@ -275,6 +291,11 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
 
     fn field(&mut self, rule: usize, test: &FieldTest) -> Result<bool, WorkExhausted> {
         let field = test.field();
+        if field == Field::NetRemoteIoc
+            && let Some(ioc) = self.ioc.take()
+        {
+            self.fields = self.fields.with_ioc(ioc);
+        }
         // Resolve joined fields as argv first. Existence and truncation need
         // no join, and the first actual scan prepays the join before copying.
         let source = match field {

@@ -221,6 +221,7 @@ const FILE_META: KindSet = KindSet::of(&[
     K::FileAttrChange,
 ]);
 const CONN: KindSet = KindSet::of(&[K::NetConnect, K::NetAccept, K::NetListen, K::NetClose]);
+const CONN_START: KindSet = KindSet::of(&[K::NetConnect, K::NetAccept]);
 /// The auth kinds (4.10).
 pub(crate) const AUTH_KINDS: KindSet = KindSet::of(&[K::AuthLogin, K::AuthSudo, K::AuthSu]);
 const AUTH: KindSet = AUTH_KINDS;
@@ -413,6 +414,7 @@ fields! {
     NetLocalPort => "net.local.port", ValueClass::Port, CONN, true;
     NetRemoteIp => "net.remote.ip", ValueClass::Ip, CONN, true;
     NetRemotePort => "net.remote.port", ValueClass::Port, CONN, true;
+    NetRemoteIoc => "net.remote.ioc", ValueClass::Bool, CONN_START, true;
     NetRawFamily => "net.raw.family", ValueClass::Enum(EnumDomain::SocketFamily), RAW, false;
     NetRawProtocol => "net.raw.protocol", U16, RAW, false;
     NetPromiscInterface => "net.promisc.interface", NAME, PROMISC, false;
@@ -461,7 +463,6 @@ pub const RESERVED_FIELDS: &[(&str, &str)] = &[
     ("process.risk_score", "P6.6.1"),
     ("file.timestomp", "P3.4.1"),
     ("file.has_caps", "P3.5.3"),
-    ("net.remote.ioc", "P3.3.1"),
     ("net.remote.domain", "P6.7.2"),
 ];
 
