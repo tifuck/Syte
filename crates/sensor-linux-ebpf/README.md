@@ -36,15 +36,20 @@ What exists:
   (tracepoint `sched/sched_process_exit`): one `LifecycleRecord` each to
   the shared `EXEC_RECORDS` ring. `LIFECYCLE_COUNTS` tracks known thread
   creations and non-final exits filtered before output, and records the
-  ring refused per program. The same object passed verification and
-  attached all three programs on Rocky 9.9, Fedora 45 and Ubuntu 22.04.5
+  ring refused per program. The object of that change passed verification and
+  attached its three programs on Rocky 9.9, Fedora 45 and Ubuntu 22.04.5
   (stock 5.15.0-208, P1.3.7).
   [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
+- `src/connect.rs` (P2.2.1): the connect record layout (`ConnectRecord`,
+  48 bytes, first word `CONNECT_ABI`), the `CONNECT_COUNTS` indexes and its
+  decoder, with host unit tests. The program `inet_sock_set_state` (raw
+  tracepoint, in `src/exec_sensor.rs`) writes one per TCP socket that enters
+  `SYN_SENT` to the same ring, and none while more than half of it is unread.
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family),
   plus the fork and exit reads (`am_fork_ids`, `am_exit_live`,
-  `am_exit_status`, `am_exit_leader`).
+  `am_exit_status`, `am_exit_leader`) and the connect reads.
 - `shim/exec_task.c`: the CO-RE C shim. Reads
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.
@@ -76,7 +81,8 @@ Check a saved listing without building or loading anything:
   `sched_process_exec` in section `tracepoint`.
 - `sh scripts/ebpf-build.sh --check-sensor-listing <listing>`:
   `SENSOR_FIELDS` in `sched_process_exec`, `FORK_FIELDS` in
-  `sched_process_fork` and `EXIT_FIELDS` in `sched_process_exit`. Each
+  `sched_process_fork`, `EXIT_FIELDS` in `sched_process_exit` and
+  `CONNECT_FIELDS` in `inet_sock_set_state`. Each
   read must appear in its own program and section. The check requires
   inlined reads: an out-of-line shim alone does not prove who calls it.
   `sh scripts/tests/ebpf-build-test.sh` tests that boundary.
@@ -114,7 +120,8 @@ only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
-The production `exec-sensor` object covers exec, fork and exit. The CI
+The production `exec-sensor` object covers exec, fork, exit and outbound
+TCP connects. The CI
 `ebpf` job and the release workflow build it with the same pinned tools
 and both checks above (P0.2.11).
 

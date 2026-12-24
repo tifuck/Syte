@@ -73,8 +73,9 @@ formats), ADR-0006 (enforcement gating).
   reload, and `agent:local-rules-skipped` (severity `low`) when local
   rule entries or files are skipped (P1.6.2), and `agent:sensor-failed`
   (severity `high`) when a sensor the build promises (the process sensor
-  of a build with its eBPF program) cannot start or stops with an error
-  or a panic (P1.3.1). Other health signals
+  of a build with its eBPF program, or the file sensor) cannot start, covers
+  only part of its hooks or directories, or stops with an error or a panic
+  (P1.3.1, P2.1.1). Other health signals
   (skipped list files, state evictions) get their `agent:` names when
   they are wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
 - Incidents: alerts of the same process tree, or else the same login
@@ -120,7 +121,7 @@ shutdown flushes pending flags. Health alerts are not evaluated as inputs.
 Without storage, only aggregate diagnostics are logged (OVERVIEW.md,
 "Local storage").
 
-Tests feed synthetic exec events to the consumer with pack v3 and its
+Tests feed synthetic exec events to the consumer with the packaged
 experimental `LNX-EXEC-0004` rule. The rule matches an invocation, not
 proof of script execution. Real telemetry acceptance is P1.6.1.
 
@@ -190,13 +191,18 @@ expected-alert test.
 
 ## First-seen tracking and binary provenance (MVP)
 
-- **First-seen store (P3.6.1):** records observed `(exe hash/path)`,
-  `(parent -> child)`, `(process -> remote IP/domain)`, `(SSH user + source
-  IP)`, and `(user -> sudo)`. Seeded during the first-run audit learning
-  period (P5.3.4). After learning, unseen tuples emit a low-severity signal
-  or feed process-tree risk scoring; sensitive cases (new SSH source IP)
+- **First-seen store (P3.6.1):** holds executable paths only. For 24 hours
+  from the first stored one the agent only learns. After that
+  `process.first_seen.exe` is true once for each new verified path
+  ([RULES.md](RULES.md) 4.5), a low-severity anomaly, not a sign of malware.
+  A short-lived process often has no verified path and is missed. At 16,384
+  paths or 1 MiB of path bytes the store is full and no new path is reported
+  (`alerts.first_seen_full`).
+  Planned: executable hashes, `(parent -> child)`,
+  `(process -> remote IP/domain)`, `(SSH user + source IP)` and
+  `(user -> sudo)`, seeding in the first-run learning period (P5.3.4), and
+  process-tree risk scoring. Sensitive cases (new SSH source IP) are to
   alert directly.
-- **Binary provenance (P3.6.2):** resolves each executable against the OS
   package database (dpkg/rpm) and compares metadata/checksums. Labels each
   process as `packaged_unmodified`, `packaged_modified`, `local_known` or
   `unknown` (especially recently written or in a user-writable directory).
@@ -210,6 +216,8 @@ expected-alert test.
 - Baseline: path, SHA-256, size, mode, owner, group, xattrs (including
   security labels and capabilities), mtime, ctime, owning package if known.
 - Real time: file events on watched paths are diffed against the baseline.
+  Not built yet: there is no baseline, and the file sensor watches two fixed
+  directories, not the lists (FIM-WATCHLISTS.md 8.6).
 - Scheduled (P3.4.2): **metadata-first verification** checks size, mode,
   owner, mtime and `ctime` first, hashing only when metadata changed (plus
   periodic deep spot-checks). Package-owned files trust dpkg/rpm checksums
@@ -268,7 +276,8 @@ expected-alert test.
   executables/scripts/libraries, YARA-X on exec, boot and
   install scan of all running binaries and loaded libraries (P3.3.5), USB
   mount (P6.5.3), scheduled (P3.3.6). On demand (`ctl scan`, P3.3.8)
-  works: one path, bounded, no symlinks followed, matches stored as
+  works: one path, bounded, no symlinks followed below the requested path's
+  parent, matches stored as
   alerts ([ctl README](../../crates/ctl/README.md#scan)).
 - **After an exec (P3.3.3, SHA-256 lists only):** the agent hashes the
   executable of each new process and raises a listed digest as a
