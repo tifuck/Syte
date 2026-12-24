@@ -79,18 +79,29 @@ pub struct EventFields<'a> {
     event: &'a Event,
     tree: &'a ProcessTree,
     remote_ioc: Option<bool>,
+    first_seen_exe: Option<bool>,
 }
 
 impl<'a> EventFields<'a> {
     /// Reject non-rule events (`alert.raise`) before reading any fields.
     /// `net.remote.ioc` is absent: only [`super::CompiledRules`] has the
-    /// IOC set of its generation.
+    /// IOC set of its generation. So is `process.first_seen.exe`, which its
+    /// caller supplies.
     pub fn new(event: &'a Event, tree: &'a ProcessTree) -> Option<Self> {
         RULE_KINDS.contains(event.kind()).then_some(Self {
             event,
             tree,
             remote_ioc: None,
+            first_seen_exe: None,
         })
+    }
+
+    /// Set `process.first_seen.exe`; `None` leaves it absent.
+    pub(super) fn with_first_seen_exe(self, first_seen_exe: Option<bool>) -> Self {
+        Self {
+            first_seen_exe,
+            ..self
+        }
     }
 
     /// Look the remote address up in `ioc` for `net.remote.ioc`. An
@@ -295,6 +306,11 @@ impl<'a> EventFields<'a> {
             F::ProcessCapsPermitted => V::Int(exec()?.caps?.permitted),
             F::ProcessCapsInheritable => V::Int(exec()?.caps?.inheritable),
             F::ProcessCapsAmbient => V::Int(exec()?.caps?.ambient),
+
+            F::ProcessFirstSeenExe => {
+                payload!(ProcessExec);
+                V::Bool(self.first_seen_exe?)
+            }
 
             // The tree binds links to lifetimes. Never retry a missing
             // creator by key: it could now name a reaper or a reused pid.

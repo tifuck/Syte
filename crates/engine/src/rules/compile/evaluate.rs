@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry as Slot;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use syte_common::{Event, EventKind, Mode, ProcessEvidence, Severity};
+use syte_common::{Event, EventKind, Mode, PathText, ProcessEvidence, ProcessSnapshot, Severity};
 
 use super::matcher::EVENT_SCAN_LIMIT;
 use super::{
@@ -48,6 +48,45 @@ pub struct EventMatches<'a> {
     rules: Vec<PlannedRule<'a>>,
     lineage: Vec<ProcessEvidence>,
     target: Option<ProcessEvidence>,
+    /// A rule read `process.first_seen.exe`: another value can change the
+    /// matches.
+    first_seen_read: bool,
+}
+
+/// What a `process.exec` event matches in addition if its executable turns
+/// out to be new on the host, evaluated while the tree still shows the time
+/// of the event. Owned, so it can wait for the first-seen store
+/// ([`CompiledRules::first_seen_matches`]).
+#[derive(Debug)]
+pub struct FirstSeenMatches {
+    event: Event,
+    rules: Vec<usize>,
+    lineage: Vec<ProcessEvidence>,
+    target: Option<ProcessEvidence>,
+}
+
+impl FirstSeenMatches {
+    /// The event.
+    pub const fn event(&self) -> &Event {
+        &self.event
+    }
+
+    /// About the bytes this keeps alive.
+    pub fn size_estimate(&self) -> usize {
+        self.lineage
+            .iter()
+            .chain(&self.target)
+            .map(|process| {
+                let argv = process.argv.iter().flat_map(|argv| argv.args());
+                let snapshot = process.snapshot.as_ref().map_or(0, |s| {
+                    size_of::<ProcessSnapshot>() + s.exe.as_ref().map_or(0, PathText::len)
+                });
+                argv.map(|arg| size_of_val(arg) + arg.len()).sum::<usize>()
+                    + size_of::<ProcessEvidence>()
+                    + snapshot
+            })
+            .fold(self.event.size_estimate(), usize::saturating_add)
+    }
 }
 
 impl EventMatches<'_> {
@@ -148,12 +187,33 @@ impl CompiledRules {
         tree: &ProcessTree,
         scratch: &mut EvaluationScratch,
     ) -> Result<EventMatches<'a>, WorkExhausted> {
-        let rules = self.evaluate(event, tree, scratch)?;
+        self.rule_matches_with(event, tree, scratch, None)
+    }
+
+    /// [`Self::rule_matches`] with `process.first_seen.exe` set to
+    /// `first_seen_exe`; `None` when it is not known, which leaves the
+    /// field absent.
+    pub fn rule_matches_with<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+        first_seen_exe: Option<bool>,
+    ) -> Result<EventMatches<'a>, WorkExhausted> {
+        let (rules, first_seen_read) = self.run(
+            event,
+            tree,
+            scratch,
+            EVENT_WORK_LIMIT,
+            EVENT_SCAN_LIMIT,
+            first_seen_exe,
+        )?;
         let mut matches = EventMatches {
             event,
             rules,
             lineage: Vec::new(),
             target: None,
+            first_seen_read,
         };
         if !matches.rules.is_empty()
             && let Some(fields) = EventFields::new(event, tree)
@@ -162,6 +222,68 @@ impl CompiledRules {
             matches.target = fields.target_evidence();
         }
         Ok(matches)
+    }
+
+    /// The rules that match the event of `seen` with
+    /// `process.first_seen.exe` true and did not match in `seen`, for which
+    /// the field was absent. Call it with the same tree state. `None` if
+    /// there are none; without a rule that read the field this costs
+    /// nothing. Raise them with [`Self::confirmed`] once the path is known to
+    /// be new.
+    pub fn first_seen_matches(
+        &self,
+        seen: &EventMatches<'_>,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+    ) -> Result<Option<FirstSeenMatches>, WorkExhausted> {
+        if !seen.first_seen_read {
+            return Ok(None);
+        }
+        let matches = self.rule_matches_with(seen.event, tree, scratch, Some(true))?;
+        let rules: Vec<usize> = matches
+            .rules
+            .iter()
+            .map(|hit| hit.index)
+            .filter(|index| seen.rules.iter().all(|hit| hit.index != *index))
+            .collect();
+        Ok((!rules.is_empty()).then(|| FirstSeenMatches {
+            event: seen.event.clone(),
+            rules,
+            lineage: matches.lineage,
+            target: matches.target,
+        }))
+    }
+
+    /// The matches held in `held`, which this same generation returned from
+    /// [`Self::first_seen_matches`].
+    pub fn confirmed<'a>(&'a self, held: &'a FirstSeenMatches) -> EventMatches<'a> {
+        EventMatches {
+            event: &held.event,
+            rules: held
+                .rules
+                .iter()
+                .filter_map(|&index| self.planned(index))
+                .collect(),
+            lineage: held.lineage.clone(),
+            target: held.target.clone(),
+            first_seen_read: true,
+        }
+    }
+
+    fn planned(&self, index: usize) -> Option<PlannedRule<'_>> {
+        let rule = self.set.rules().get(index)?;
+        // CompilationPlan rejects every other form before publication.
+        let Form::Single(single) = rule.form() else {
+            return None;
+        };
+        let &(mode, severity_override) = self.dispatch.settings.get(index)?;
+        Some(PlannedRule {
+            index,
+            rule,
+            single,
+            mode,
+            severity_override,
+        })
     }
 
     /// Evaluate after `tree.observe(event)`. Return enabled matches in load
@@ -183,14 +305,29 @@ impl CompiledRules {
         units: usize,
         scan: u64,
     ) -> Result<Vec<PlannedRule<'_>>, WorkExhausted> {
+        self.run(event, tree, scratch, units, scan, None)
+            .map(|(matches, _)| matches)
+    }
+
+    /// The matches, and whether a rule read `process.first_seen.exe`.
+    fn run(
+        &self,
+        event: &Event,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+        units: usize,
+        scan: u64,
+        first_seen_exe: Option<bool>,
+    ) -> Result<(Vec<PlannedRule<'_>>, bool), WorkExhausted> {
         scratch.budget.reset(units.min(EVENT_WORK_LIMIT), scan);
         let mut matches = Vec::new();
         let Some(fields) = EventFields::new(event, tree) else {
-            return Ok(matches);
+            return Ok((matches, false));
         };
         let kind = event.kind();
         let mut state = Evaluation {
-            fields,
+            fields: fields.with_first_seen_exe(first_seen_exe),
+            first_seen_read: false,
             ioc: self.ioc.as_deref(),
             kind,
             text: &self.dispatch.text,
@@ -199,12 +336,10 @@ impl CompiledRules {
         };
         for &index in &self.dispatch.buckets[kind as usize] {
             state.budget.charge(1)?;
-            let rule = &self.set.rules()[index];
-            // CompilationPlan rejects every other form before publication.
-            let Form::Single(single) = rule.form() else {
+            let Some(planned) = self.planned(index) else {
                 continue;
             };
-            if let Some(condition) = single.condition() {
+            if let Some(condition) = planned.single.condition() {
                 let mut pass = Pass {
                     rule: index,
                     results: [None; DECISIONS_MAX],
@@ -219,21 +354,15 @@ impl CompiledRules {
                     continue;
                 }
             }
-            let (mode, severity_override) = self.dispatch.settings[index];
-            matches.push(PlannedRule {
-                index,
-                rule,
-                single,
-                mode,
-                severity_override,
-            });
+            matches.push(planned);
         }
-        Ok(matches)
+        Ok((matches, state.first_seen_read))
     }
 }
 
 struct Evaluation<'event, 'rules, 'scratch> {
     fields: EventFields<'event>,
+    first_seen_read: bool,
     // Taken by the first `net.remote.ioc` test: at most one lookup per event.
     ioc: Option<&'rules IocSet>,
     kind: EventKind,
@@ -296,6 +425,7 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
         {
             self.fields = self.fields.with_ioc(ioc);
         }
+        self.first_seen_read |= field == Field::ProcessFirstSeenExe;
         // Resolve joined fields as argv first. Existence and truncation need
         // no join, and the first actual scan prepays the join before copying.
         let source = match field {

@@ -58,7 +58,7 @@ mod yaml;
 
 pub use compile::{
     CompilationPlan, CompileError, CompiledRules, EvaluationScratch, EventBudget, EventMatches,
-    PlannedRule, TextHits, TextMatchers, WorkExhausted,
+    FirstSeenMatches, PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};

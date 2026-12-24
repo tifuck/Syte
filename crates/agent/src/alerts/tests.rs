@@ -19,6 +19,7 @@ use crate::stage::lineage::Lineage;
 use crate::test_support::{self, TempDir, WAIT};
 
 mod exec_ioc;
+mod first_seen;
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 const HOST: HostId = HostId::from_bytes([9; 16]);
@@ -884,6 +885,7 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         forget,
         shared,
         failing: false,
+        first_seen_failing: false,
         feed: None,
         next_expiry: None,
         refresh_at: None,

@@ -225,6 +225,7 @@ const CONN_START: KindSet = KindSet::of(&[K::NetConnect, K::NetAccept]);
 /// The auth kinds (4.10).
 pub(crate) const AUTH_KINDS: KindSet = KindSet::of(&[K::AuthLogin, K::AuthSudo, K::AuthSu]);
 const AUTH: KindSet = AUTH_KINDS;
+const EXEC: KindSet = KindSet::of(&[K::ProcessExec]);
 const EXIT: KindSet = KindSet::of(&[K::ProcessExit]);
 const CRED: KindSet = KindSet::of(&[K::ProcessCredChange]);
 const RENAME: KindSet = KindSet::of(&[K::ProcessRename]);
@@ -336,6 +337,7 @@ fields! {
     ProcessCapsPermitted => "process.caps.permitted", U64, ALL, true;
     ProcessCapsInheritable => "process.caps.inheritable", U64, ALL, true;
     ProcessCapsAmbient => "process.caps.ambient", U64, ALL, true;
+    ProcessFirstSeenExe => "process.first_seen.exe", ValueClass::Bool, EXEC, true;
     // 4.6 Lineage: the creator.
     ParentPid => "process.parent.pid", U32, ALL, true;
     ParentName => "process.parent.name", NAME, ALL, true;
@@ -452,7 +454,6 @@ pub const RESERVED_FIELDS: &[(&str, &str)] = &[
     ("target.provenance", "P3.6.2"),
     ("process.exe_sha256", "P3.3.1"),
     ("process.cmdline_signals", "P3.6.3"),
-    ("process.first_seen.exe", "P3.6.1"),
     ("process.first_seen.parent_child", "P3.6.1"),
     ("net.first_seen.remote", "P3.6.1"),
     ("auth.first_seen.source", "P3.6.1"),
