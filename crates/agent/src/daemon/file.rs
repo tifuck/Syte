@@ -1,0 +1,831 @@
+//! The file sensor's first slice (P2.1.1): a fanotify notification group on
+//! the direct children of `/etc/cron.d` and `/etc/systemd/system`. It only
+//! observes: the group's class has no permission events, so it never holds
+//! a file operation up.
+//!
+//! # Watches
+//!
+//! Inode marks on the two directories (the roots) and, to notice when a
+//! root is created, removed or replaced, on their parents `/etc` and
+//! `/etc/systemd`. Each directory is opened from its parent's descriptor
+//! without following symlinks. A directory's identity is its filesystem id
+//! and file handle; an event is matched to a directory by that identity
+//! only, never by a path read afterwards. A record of any other directory
+//! is counted (`records.unmatched`) and dropped.
+//!
+//! A change of a root's name in its parent, or a kernel queue overflow,
+//! resolves all four directories again. A root marked that late may hold
+//! entries nobody reported: `roots.late` counts it, no event is made up.
+//!
+//! # Events
+//!
+//! Subdirectories are not reported. `path` is the root's path and the
+//! entry's name. The process is never set: fanotify reports a pid, which
+//! is not a process key. The timestamps are those of the read.
+//!
+//! - Create, close after write, attribute change, delete: the kind of that
+//!   name. The kernel merges changes of one entry into one record; its
+//!   events come in that order. `records.order_unknown` counts records with
+//!   both an appearance and a removal, whose real order is not known.
+//! - Rename onto a name in a root: `file.rename_to`, when the source is in
+//!   a watched directory (a parent included). From elsewhere the source is
+//!   not known, so it is `file.create` of the destination, counted in
+//!   `renames.source_unknown`.
+//! - Rename out of a root: `file.delete` of the old name.
+//! - Kernels without `FAN_RENAME` (before 5.17, unless backported) report
+//!   the two ends separately and nothing safely joins them: `file.delete`
+//!   and `file.create` (`rename_pairs` 0).
+//!
+//! # Not seen
+//!
+//! Writes through `mmap` or another hard link's directory, files still
+//! open for writing, a filesystem mounted over a watched directory, and a
+//! replaced `/etc`.
+
+use std::fmt;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{CWD, Mode, OFlags, fstatvfs, openat};
+use rustix::io::Errno;
+use syte_common::{
+    Counter, EventKind, EventPayload, FileEvent, FileRename, Ident, MessageText, PathText, Sensor,
+    SensorContext, SensorError, SensorEvent,
+};
+use syte_engine::alert::AgentAlert;
+
+use crate::alerts::health_clock;
+use crate::pipeline::{CounterSource, PipelineStats};
+use crate::runner::MAX_POLL_TIMEOUT;
+
+/// Bytes per read; one record is below 1 KiB.
+const BUFFER_BYTES: usize = 64 * 1024;
+
+/// `sizeof(struct fanotify_event_metadata)`.
+const METADATA_BYTES: usize = 24;
+
+/// `MAX_HANDLE_SZ`.
+const HANDLE_BYTES: usize = 128;
+
+const KINDS: [EventKind; 5] = [
+    EventKind::FileCreate,
+    EventKind::FileWriteClose,
+    EventKind::FileRenameTo,
+    EventKind::FileDelete,
+    EventKind::FileAttrChange,
+];
+
+/// A watched directory.
+struct Spec {
+    path: &'static str,
+    /// Its name in the parent.
+    name: &'static str,
+    /// The parent's index in [`SPECS`], always a lower one.
+    parent: Option<usize>,
+    /// The coverage gauge of a root; `None` for a parent.
+    root: Option<&'static str>,
+}
+
+const SPECS: [Spec; 4] = [
+    Spec {
+        path: "/etc",
+        name: "etc",
+        parent: None,
+        root: None,
+    },
+    Spec {
+        path: "/etc/systemd",
+        name: "systemd",
+        parent: Some(0),
+        root: None,
+    },
+    Spec {
+        path: "/etc/cron.d",
+        name: "cron.d",
+        parent: Some(0),
+        root: Some("cron_d.watched"),
+    },
+    Spec {
+        path: "/etc/systemd/system",
+        name: "system",
+        parent: Some(1),
+        root: Some("systemd_system.watched"),
+    },
+];
+
+/// What identifies a directory in fanotify records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirId {
+    fsid: u64,
+    handle_type: i32,
+    handle: Vec<u8>,
+}
+
+/// The identities of the marked directories, by [`SPECS`] index.
+type Ids = [Option<DirId>; SPECS.len()];
+
+/// A directory entry as a record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry<'a> {
+    fsid: u64,
+    handle_type: i32,
+    handle: &'a [u8],
+    name: &'a [u8],
+}
+
+impl Entry<'_> {
+    /// The index of the marked directory that holds the entry.
+    fn dir(&self, ids: &Ids) -> Option<usize> {
+        ids.iter().position(|id| {
+            id.as_ref().is_some_and(|id| {
+                (id.fsid, id.handle_type, id.handle.as_slice())
+                    == (self.fsid, self.handle_type, self.handle)
+            })
+        })
+    }
+
+    fn path(&self, dir: usize) -> PathText {
+        let mut path = SPECS[dir].path.as_bytes().to_vec();
+        path.push(b'/');
+        path.extend_from_slice(self.name);
+        PathText::from_bytes(&path)
+    }
+}
+
+/// One fanotify record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Record<'a> {
+    mask: u64,
+    entry: Option<Entry<'a>>,
+    /// The source of a `FAN_RENAME`.
+    old: Option<Entry<'a>>,
+    /// Its destination.
+    new: Option<Entry<'a>>,
+}
+
+/// Why bytes are not a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Malformed {
+    /// A length or a field inside the record.
+    Record,
+    /// Another metadata version than [`libc::FANOTIFY_METADATA_VERSION`].
+    Version,
+}
+
+/// Splits what one read returned into records. After a bad record length
+/// the rest cannot be told apart and is dropped with it.
+struct Records<'a>(&'a [u8]);
+
+impl<'a> Iterator for Records<'a> {
+    type Item = Result<Record<'a>, Malformed>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let buf = std::mem::take(&mut self.0);
+        let length = buf
+            .first_chunk()
+            .and_then(|len| usize::try_from(u32::from_ne_bytes(*len)).ok())
+            .filter(|len| *len >= METADATA_BYTES);
+        let Some((record, rest)) = length.and_then(|len| buf.split_at_checked(len)) else {
+            return Some(Err(Malformed::Record));
+        };
+        if record[4] != libc::FANOTIFY_METADATA_VERSION {
+            return Some(Err(Malformed::Version));
+        }
+        self.0 = rest;
+        Some(parse_record(record).ok_or(Malformed::Record))
+    }
+}
+
+/// Takes `N` bytes off the front.
+fn take<const N: usize>(buf: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = buf.split_first_chunk()?;
+    *buf = rest;
+    Some(*head)
+}
+
+/// Parses `struct fanotify_event_metadata` and its information records.
+fn parse_record(record: &[u8]) -> Option<Record<'_>> {
+    let mut fields = record.get(6..)?;
+    let metadata = usize::from(u16::from_ne_bytes(take(&mut fields)?));
+    let mask = u64::from_ne_bytes(take(&mut fields)?);
+    let mut infos = record
+        .get(metadata..)
+        .filter(|_| metadata >= METADATA_BYTES)?;
+    let mut parsed = Record {
+        mask,
+        entry: None,
+        old: None,
+        new: None,
+    };
+    while !infos.is_empty() {
+        let len = usize::from(u16::from_ne_bytes([*infos.get(2)?, *infos.get(3)?]));
+        let (info, rest) = infos.split_at_checked(len)?;
+        let body = info.get(4..)?;
+        infos = rest;
+        let slot = match info[0] {
+            libc::FAN_EVENT_INFO_TYPE_DFID_NAME => &mut parsed.entry,
+            libc::FAN_EVENT_INFO_TYPE_OLD_DFID_NAME => &mut parsed.old,
+            libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME => &mut parsed.new,
+            _ => continue,
+        };
+        if slot.replace(parse_entry(body)?).is_some() {
+            return None;
+        }
+    }
+    Some(parsed)
+}
+
+/// Parses `struct fanotify_event_info_fid` after its header: filesystem id,
+/// file handle and the NUL-terminated name.
+fn parse_entry(mut body: &[u8]) -> Option<Entry<'_>> {
+    let low = u32::from_ne_bytes(take(&mut body)?);
+    let high = u32::from_ne_bytes(take(&mut body)?);
+    let len = usize::try_from(u32::from_ne_bytes(take(&mut body)?)).ok()?;
+    let handle_type = i32::from_ne_bytes(take(&mut body)?);
+    let (handle, name) = body.split_at_checked(len).filter(|_| len <= HANDLE_BYTES)?;
+    let name = &name[..name.iter().position(|b| *b == 0)?];
+    (!name.is_empty() && !name.contains(&b'/')).then_some(Entry {
+        fsid: fsid(low, high),
+        handle_type,
+        handle,
+        name,
+    })
+}
+
+/// A `__kernel_fsid_t` as `fstatvfs` gives it.
+fn fsid(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
+
+/// What to do about one record.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Outcome {
+    payloads: Vec<EventPayload>,
+    /// A watched directory may have been created, removed or replaced.
+    refresh: bool,
+    unmatched: bool,
+    order_unknown: bool,
+    source_unknown: bool,
+}
+
+fn file(path: PathText) -> FileEvent {
+    FileEvent {
+        path,
+        id: None,
+        meta: None,
+    }
+}
+
+/// The payload of a kind with [`FileEvent`].
+type ToPayload = fn(FileEvent) -> EventPayload;
+
+/// The entry with the index of its directory, if that is a marked one.
+fn locate<'a>(entry: Option<Entry<'a>>, ids: &Ids) -> Option<(Entry<'a>, usize)> {
+    entry.and_then(|entry| Some((entry, entry.dir(ids)?)))
+}
+
+/// Translates one record (module docs, events).
+fn translate(record: &Record<'_>, ids: &Ids) -> Outcome {
+    let mut out = Outcome::default();
+    let locate = |entry| locate(entry, ids);
+    let (entry, old, new) = (locate(record.entry), locate(record.old), locate(record.new));
+    out.unmatched = [entry, old, new].iter().all(Option::is_none);
+    out.refresh = [entry, old, new].into_iter().flatten().any(|(entry, dir)| {
+        SPECS
+            .iter()
+            .any(|spec| spec.parent == Some(dir) && spec.name.as_bytes() == entry.name)
+    });
+    if record.mask & libc::FAN_ONDIR != 0 {
+        return out;
+    }
+    let in_root = |(_, dir): &(Entry<'_>, usize)| SPECS[*dir].root.is_some();
+    if record.mask & libc::FAN_RENAME != 0 {
+        if let Some((entry, dir)) = new.filter(in_root) {
+            let path = entry.path(dir);
+            out.source_unknown = old.is_none();
+            out.payloads.push(match old {
+                Some((from, dir)) => EventPayload::FileRenameTo(FileRename {
+                    path,
+                    id: None,
+                    from: from.path(dir),
+                    meta: None,
+                }),
+                None => EventPayload::FileCreate(file(path)),
+            });
+        } else if let Some((entry, dir)) = old.filter(in_root) {
+            let path = entry.path(dir);
+            out.payloads.push(EventPayload::FileDelete(file(path)));
+        }
+        return out;
+    }
+    let Some((entry, dir)) = entry.filter(in_root) else {
+        return out;
+    };
+    let appeared = libc::FAN_CREATE | libc::FAN_MOVED_TO;
+    let removed = libc::FAN_DELETE | libc::FAN_MOVED_FROM;
+    let kinds: [(u64, ToPayload); 4] = [
+        (appeared, EventPayload::FileCreate),
+        (libc::FAN_CLOSE_WRITE, EventPayload::FileWriteClose),
+        (libc::FAN_ATTRIB, EventPayload::FileAttrChange),
+        (removed, EventPayload::FileDelete),
+    ];
+    for (mask, payload) in kinds {
+        if record.mask & mask != 0 {
+            out.payloads.push(payload(file(entry.path(dir))));
+        }
+    }
+    out.order_unknown = record.mask & appeared != 0 && record.mask & removed != 0;
+    out
+}
+
+/// Why a directory is not marked.
+#[derive(Debug)]
+enum Unmarked {
+    /// It does not exist; its parent's mark reports it when it appears.
+    Missing,
+    /// Its filesystem has no usable file handles or filesystem id.
+    Unsupported(io::Error),
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Unmarked {
+    fn from(e: io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(libc::ENOENT) => Self::Missing,
+            Some(libc::EOPNOTSUPP | libc::EXDEV | libc::ENODEV) => Self::Unsupported(e),
+            _ => Self::Failed(e),
+        }
+    }
+}
+
+impl From<Errno> for Unmarked {
+    fn from(e: Errno) -> Self {
+        io::Error::from(e).into()
+    }
+}
+
+/// The notification group and the marked directories. The descriptors keep
+/// each old directory reachable until its mark is removed.
+struct Group {
+    fd: OwnedFd,
+    dirs: [Option<OwnedFd>; SPECS.len()],
+    ids: Ids,
+    /// Whether the kernel has `FAN_RENAME`.
+    rename_pairs: bool,
+}
+
+impl Group {
+    fn new() -> io::Result<Self> {
+        let base = libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
+        // The target's identity (5.17) keeps the kernel from merging
+        // changes of different files under one name.
+        let fd = match fanotify_init(base | libc::FAN_REPORT_DFID_NAME_TARGET) {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                fanotify_init(base | libc::FAN_REPORT_DFID_NAME)
+            }
+            other => other,
+        }?;
+        Ok(Self {
+            fd,
+            dirs: [const { None }; SPECS.len()],
+            ids: [const { None }; SPECS.len()],
+            rename_pairs: true,
+        })
+    }
+
+    fn mask(&self, index: usize) -> u64 {
+        let moves = if self.rename_pairs {
+            libc::FAN_RENAME
+        } else {
+            libc::FAN_MOVE
+        };
+        let names = libc::FAN_CREATE | libc::FAN_DELETE | moves;
+        if SPECS[index].root.is_some() {
+            names | libc::FAN_CLOSE_WRITE | libc::FAN_ATTRIB | libc::FAN_EVENT_ON_CHILD
+        } else {
+            names | libc::FAN_ONDIR
+        }
+    }
+
+    /// Resolves the directory of `SPECS[index]` again and moves the mark if
+    /// it is another one. Whether a mark was added.
+    fn refresh(&mut self, index: usize) -> Result<bool, Unmarked> {
+        let Some(next) = self.resolve(index).transpose() else {
+            return Ok(false);
+        };
+        // The new mark is in place before the old one goes.
+        let old = self.dirs[index].take();
+        self.ids[index] = None;
+        if let Some(old) = old {
+            // A deleted directory took its mark with it.
+            let _ = fanotify_mark(&self.fd, libc::FAN_MARK_REMOVE, self.mask(index), &old);
+        }
+        let (dir, id) = next?;
+        self.dirs[index] = Some(dir);
+        self.ids[index] = Some(id);
+        Ok(true)
+    }
+
+    /// The directory now at the path, marked; `None` when it is the one
+    /// already marked.
+    fn resolve(&mut self, index: usize) -> Result<Option<(OwnedFd, DirId)>, Unmarked> {
+        let spec = &SPECS[index];
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir = match spec.parent {
+            None => openat(CWD, spec.path, flags, Mode::empty()),
+            Some(parent) => {
+                let parent = self.dirs[parent].as_ref().ok_or(Unmarked::Missing)?;
+                openat(parent, spec.name, flags, Mode::empty())
+            }
+        }?;
+        let id = identify(&dir)?;
+        if self.ids[index].as_ref() == Some(&id) {
+            return Ok(None);
+        }
+        let marked = fanotify_mark(&self.fd, libc::FAN_MARK_ADD, self.mask(index), &dir);
+        match marked {
+            // The first mark finds out whether the kernel has FAN_RENAME.
+            Err(e)
+                if e.raw_os_error() == Some(libc::EINVAL)
+                    && self.rename_pairs
+                    && self.dirs.iter().all(Option::is_none) =>
+            {
+                self.rename_pairs = false;
+                fanotify_mark(&self.fd, libc::FAN_MARK_ADD, self.mask(index), &dir)?;
+            }
+            other => other?,
+        }
+        Ok(Some((dir, id)))
+    }
+}
+
+/// Creates a fanotify group; libc's binding, as neither rustix nor std has
+/// one.
+#[allow(unsafe_code)]
+fn fanotify_init(flags: libc::c_uint) -> io::Result<OwnedFd> {
+    // SAFETY: the call takes two integers and touches no memory of ours.
+    // The second argument is O_RDONLY (0), the flags of event files; a
+    // group that reports identifiers opens none.
+    let fd = unsafe { libc::fanotify_init(flags, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is the new, valid descriptor the call just returned and
+    // nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Adds or removes the inode mark of the directory `dir`.
+#[allow(unsafe_code)]
+fn fanotify_mark(
+    group: &OwnedFd,
+    action: libc::c_uint,
+    mask: u64,
+    dir: &OwnedFd,
+) -> io::Result<()> {
+    let flags = action | libc::FAN_MARK_INODE | libc::FAN_MARK_ONLYDIR;
+    // SAFETY: both descriptors are open for the duration of the call, and a
+    // null path is allowed: the mark is then on `dir` itself.
+    let result = unsafe {
+        libc::fanotify_mark(
+            group.as_raw_fd(),
+            flags,
+            mask,
+            dir.as_raw_fd(),
+            std::ptr::null(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The identity fanotify records use for `dir`.
+#[allow(unsafe_code)]
+fn identify(dir: &OwnedFd) -> Result<DirId, Unmarked> {
+    /// `struct file_handle` with room for the largest handle.
+    #[repr(C)]
+    struct Handle {
+        header: libc::file_handle,
+        bytes: [u8; HANDLE_BYTES],
+    }
+    let mut handle = Handle {
+        header: libc::file_handle {
+            handle_bytes: 128,
+            handle_type: 0,
+            f_handle: [],
+        },
+        bytes: [0; HANDLE_BYTES],
+    };
+    let mut mount_id = 0;
+    // SAFETY: the path is an empty C string, which AT_EMPTY_PATH allows.
+    // The kernel writes one header, at most `handle_bytes` bytes after it,
+    // all inside `handle` (repr(C), no padding: the bytes follow the
+    // header), and one integer to `mount_id`. The pointer covers the whole
+    // struct, and both outlive the call.
+    let result = unsafe {
+        libc::name_to_handle_at(
+            dir.as_raw_fd(),
+            c"".as_ptr(),
+            (&raw mut handle).cast::<libc::file_handle>(),
+            &raw mut mount_id,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let bytes = usize::try_from(handle.header.handle_bytes)
+        .ok()
+        .and_then(|len| handle.bytes.get(..len))
+        .ok_or_else(|| Unmarked::Failed(io::ErrorKind::InvalidData.into()))?;
+    Ok(DirId {
+        fsid: fstatvfs(dir)?.f_fsid,
+        handle_type: handle.header.handle_type,
+        handle: bytes.to_vec(),
+    })
+}
+
+/// The sensor's counters under `sensor.file.` (module docs).
+#[derive(Debug, Default)]
+pub(super) struct FileCounters {
+    /// Per [`SPECS`] entry: 1 while it is marked.
+    watched: [AtomicU64; SPECS.len()],
+    rename_pairs: AtomicU64,
+    late: AtomicU64,
+    mark_failed: AtomicU64,
+    unsupported: AtomicU64,
+    overflow: AtomicU64,
+    malformed: AtomicU64,
+    unmatched: AtomicU64,
+    order_unknown: AtomicU64,
+    source_unknown: AtomicU64,
+}
+
+fn add(counter: &AtomicU64, happened: bool) {
+    counter.fetch_add(u64::from(happened), Ordering::Relaxed);
+}
+
+impl CounterSource for FileCounters {
+    fn counters(&self, out: &mut Vec<Counter>) {
+        let roots = SPECS
+            .iter()
+            .zip(&self.watched)
+            .filter_map(|(spec, watched)| Some((spec.root?, watched)));
+        for (name, value) in roots.chain([
+            ("rename_pairs", &self.rename_pairs),
+            ("roots.late", &self.late),
+            ("marks.failed", &self.mark_failed),
+            ("marks.unsupported_filesystem", &self.unsupported),
+            ("lost.overflow", &self.overflow),
+            ("records.malformed", &self.malformed),
+            ("records.unmatched", &self.unmatched),
+            ("records.order_unknown", &self.order_unknown),
+            ("renames.source_unknown", &self.source_unknown),
+        ]) {
+            if let Ok(name) = Ident::new(&format!("sensor.file.{name}")) {
+                let value = value.load(Ordering::Relaxed);
+                out.push(Counter { name, value });
+            }
+        }
+    }
+}
+
+/// Raises the sensor's health alerts; those from before
+/// [`connect`](Self::connect) are kept and raised then.
+#[derive(Default)]
+pub(super) struct FileHealth(Mutex<(Option<PipelineStats>, Vec<AgentAlert>)>);
+
+impl FileHealth {
+    /// Starts delivering to `stats`.
+    pub(super) fn connect(&self, stats: PipelineStats) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for alert in slot.1.drain(..) {
+            stats.raise_health(alert);
+        }
+        slot.0 = Some(stats);
+    }
+
+    fn raise(&self, alert: AgentAlert) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &slot.0 {
+            Some(stats) => stats.raise_health(alert),
+            None if !slot.1.contains(&alert) => slot.1.push(alert),
+            None => {}
+        }
+    }
+}
+
+/// The file sensor (module docs).
+pub(super) struct FileSensor {
+    name: Ident,
+    counters: Arc<FileCounters>,
+    health: Arc<FileHealth>,
+}
+
+impl fmt::Debug for FileSensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileSensor").finish_non_exhaustive()
+    }
+}
+
+/// Clears the coverage gauges when the sensor ends and raises
+/// `agent:sensor-failed` unless it ended cleanly, a panic included.
+struct Coverage<'a> {
+    sensor: &'a FileSensor,
+    clean: bool,
+}
+
+impl Drop for Coverage<'_> {
+    fn drop(&mut self) {
+        for watched in &self.sensor.counters.watched {
+            watched.store(0, Ordering::Relaxed);
+        }
+        if !self.clean {
+            self.sensor.health.raise(AgentAlert::SensorFailed);
+        }
+    }
+}
+
+fn failed(what: &str, e: impl fmt::Display) -> SensorError {
+    SensorError::Failed(MessageText::from(format!("{what}: {e}").as_str()))
+}
+
+impl FileSensor {
+    /// The sensor, its counters and its health path.
+    pub(super) fn new() -> Option<(Self, Arc<FileCounters>, Arc<FileHealth>)> {
+        let counters = Arc::<FileCounters>::default();
+        let health = Arc::<FileHealth>::default();
+        let sensor = Self {
+            name: Ident::new("file").ok()?,
+            counters: Arc::clone(&counters),
+            health: Arc::clone(&health),
+        };
+        Some((sensor, counters, health))
+    }
+
+    /// Resolves every directory again, parents first, so that a change
+    /// after a parent's mark is reported. Whether all are marked or missing.
+    fn refresh(&self, group: &mut Group, late: bool) -> bool {
+        let mut complete = true;
+        for (index, spec) in SPECS.iter().enumerate() {
+            let result = group.refresh(index);
+            let was = self.counters.watched[index]
+                .swap(u64::from(group.ids[index].is_some()), Ordering::Relaxed);
+            let error = match result {
+                Ok(true) => {
+                    log::info!("file sensor: watching {}", spec.path);
+                    if late && spec.root.is_some() {
+                        add(&self.counters.late, true);
+                        log::warn!(
+                            "file sensor: {} appeared or was replaced; changes made in it before \
+                             now were not reported",
+                            spec.path
+                        );
+                    }
+                    continue;
+                }
+                Ok(false) => continue,
+                Err(Unmarked::Missing) => {
+                    if !late || was == 1 {
+                        log::warn!(
+                            "file sensor: {} or its parent is missing; not covered",
+                            spec.path
+                        );
+                    }
+                    continue;
+                }
+                Err(Unmarked::Unsupported(e)) => {
+                    add(&self.counters.unsupported, true);
+                    e
+                }
+                Err(Unmarked::Failed(e)) => {
+                    add(&self.counters.mark_failed, true);
+                    e
+                }
+            };
+            log::error!("file sensor: cannot watch {}: {error}", spec.path);
+            complete = false;
+        }
+        self.counters
+            .rename_pairs
+            .store(u64::from(group.rename_pairs), Ordering::Relaxed);
+        complete
+    }
+
+    fn observe(&self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        let mut group = Group::new().map_err(|e| failed("fanotify_init", e))?;
+        if !self.refresh(&mut group, false) {
+            // One directory of the two is still worth watching.
+            if !(0..SPECS.len()).any(|i| SPECS[i].root.is_some() && group.ids[i].is_some()) {
+                return Err(failed("file sensor", "no directory can be watched"));
+            }
+            self.health.raise(AgentAlert::SensorFailed);
+        }
+        if group.ids[0].is_none() {
+            return Err(failed(SPECS[0].path, "does not exist"));
+        }
+        let timeout = Timespec::try_from(MAX_POLL_TIMEOUT).map_err(|e| failed("poll", e))?;
+        let mut buffer = vec![0; BUFFER_BYTES];
+        while !ctx.stop_requested() {
+            match poll(&mut [PollFd::new(&group.fd, PollFlags::IN)], Some(&timeout)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => return Err(failed("poll", e)),
+            }
+            let len = match rustix::io::read(&group.fd, &mut buffer[..]) {
+                Ok(len) => len,
+                Err(Errno::AGAIN | Errno::INTR) => continue,
+                Err(e) => return Err(failed("reading fanotify records", e)),
+            };
+            if !self.deliver(&buffer[..len], &mut group, ctx)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits the events of one read; `false` once the sink is closed.
+    fn deliver(
+        &self,
+        records: &[u8],
+        group: &mut Group,
+        ctx: SensorContext<'_>,
+    ) -> Result<bool, SensorError> {
+        let (ts_mono_ns, ts_wall) = health_clock();
+        for record in Records(records) {
+            ctx.seen(1);
+            let record = match record {
+                Ok(record) => record,
+                Err(Malformed::Record) => {
+                    add(&self.counters.malformed, true);
+                    continue;
+                }
+                Err(Malformed::Version) => {
+                    return Err(failed("fanotify", "unknown metadata version"));
+                }
+            };
+            let outcome = if record.mask & libc::FAN_Q_OVERFLOW != 0 {
+                add(&self.counters.overflow, true);
+                self.health.raise(AgentAlert::QueueLoss);
+                Outcome {
+                    refresh: true,
+                    ..Outcome::default()
+                }
+            } else {
+                translate(&record, &group.ids)
+            };
+            add(&self.counters.unmatched, outcome.unmatched);
+            add(&self.counters.order_unknown, outcome.order_unknown);
+            add(&self.counters.source_unknown, outcome.source_unknown);
+            if outcome.payloads.is_empty() {
+                ctx.filtered(1);
+            }
+            for payload in outcome.payloads {
+                let event = SensorEvent {
+                    ts_mono_ns,
+                    ts_wall,
+                    proc: None,
+                    payload,
+                };
+                if !ctx.emit(event) {
+                    return Ok(false);
+                }
+            }
+            if outcome.refresh && !self.refresh(group, true) {
+                self.health.raise(AgentAlert::SensorFailed);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Sensor for FileSensor {
+    fn name(&self) -> &Ident {
+        &self.name
+    }
+
+    fn kinds(&self) -> &[EventKind] {
+        &KINDS
+    }
+
+    fn run(&mut self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
+        let mut coverage = Coverage {
+            sensor: self,
+            clean: false,
+        };
+        let result = self.observe(ctx);
+        coverage.clean = result.is_ok();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

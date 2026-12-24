@@ -102,7 +102,7 @@ printf '%s\n' "$out" | grep -v '^$' | show
 
 # (a) start returns only after READY=1
 t=$(date +%s)
-if systemctl start "$UNIT" && is_active && [ "$(prop StatusText)" = "running, 0 sensors" ]; then
+if systemctl start "$UNIT" && is_active && [ "$(prop StatusText)" = "running, 1 sensors" ]; then
 	pass "(a) systemctl start returns after READY=1; active"
 else
 	fail "(a) start"
