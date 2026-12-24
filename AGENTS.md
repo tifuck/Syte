@@ -229,17 +229,29 @@ previews any of them.
    `sh scripts/release.sh X.Y.Z`. It bumps first if needed, waits for CI
    on `main`, pushes tag `vX.Y.Z` and waits for `release.yml` to build an
    unsigned draft GitHub release. It stops there.
-4. **Sign and publish**: the maintainer only, on the signing machine, with
-   `packaging/sign-release.sh --publish vX.Y.Z`. Agents never sign or
-   publish. Hosts install it with `syte-ctl update apply` or opt-in
-   automatic updates.
+4. **Sign and publish** (part of an explicit release request: a draft is
+   not a release, and GitHub shows the old version until this is done). The
+   minisign key pair is in `~/.config/syte-release/` on the maintainer's
+   machine (`minisign.key`, `minisign.pub`). If the folder is there, run:
+
+   ```sh
+   sh packaging/sign-release.sh --key ~/.config/syte-release/minisign.key --publish vX.Y.Z
+   ```
+
+   Never print, copy, move or commit the key; only pass its path. Without
+   `minisign` installed and without root, unpack the distribution's package
+   into a private temp directory (`apt-get download minisign`,
+   `dpkg-deb -x`) and put its `usr/bin` on `PATH`. If the folder is missing
+   or signing fails, give the maintainer the command and the error. Then
+   check that GitHub shows the version as Latest. Hosts install it with
+   `syte-ctl update apply` or opt-in automatic updates.
 
 Never choose a different version to work around an existing tag, failed
 build or conflicting version PR.
 
 The version is `[workspace.package] version` in `Cargo.toml`; the tag must
-be `v<version>`. `release.yml` builds a draft release; the maintainer signs
-it offline with `packaging/sign-release.sh` and publishes. The signing key
+be `v<version>`. `release.yml` builds a draft release; it is signed on the
+maintainer's machine with `packaging/sign-release.sh`. The signing key
 never enters CI or the repository (ADR-0012). `release.yml`, `get-syte.sh`,
 `sign-release.sh` and `crates/common/src/update.rs` share the release asset
 names and the manifest format: change them together
@@ -270,8 +282,9 @@ rewrite public history or change credentials without explicit approval.
 - Secrets: tokens, passwords, API keys, private keys, `.env` files,
   webhook URLs with tokens, private signing material. A test key that must
   be committed is named `*-TEST-ONLY*`.
-- Private operational details: actual key locations, key protection status,
-  backup locations, recovery procedures and machine-specific signing notes.
+- Private operational details: key protection status, backup locations,
+  recovery procedures, machine-specific signing notes and key locations
+  other than the release key folder named under Releases.
   Document generic commands with placeholders. Public verification keys and
   key IDs are intended to be public; private signing keys never are.
 - Personal or machine data: personal email addresses, home and temp paths
