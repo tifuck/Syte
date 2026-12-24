@@ -25,6 +25,29 @@ As an unprivileged user, with `/dev/shm` writable and not mounted
 and removes it. Prints `program=<path>`. Expected: one medium severity, low
 confidence `LNX-EXEC-0008` alert.
 
+## LNX-EXEC-0009
+
+As an unprivileged user with writable `/var/tmp` not mounted `noexec`:
+`sh LNX-EXEC-0009.sh --in-disposable-vm`. Copies the guest's own `sleep` into
+a new private directory, runs it for two seconds and again for one, and
+removes it. Prints `program=<path>`. Expected after the 24-hour learning
+period: one low severity, low confidence anomaly alert `LNX-EXEC-0009` for
+both runs. During it, none.
+
+## LNX-C2-0001 (T1071)
+
+As an unprivileged user with `/usr/bin/bash`:
+`sh LNX-C2-0001.sh --in-disposable-vm`. Bash tries to connect to TCP port 9 on
+`127.0.0.1` and then on `127.0.0.2`, sends nothing and sleeps two seconds.
+Prints `pid=<pid>`. Nothing to clean up. The rule needs a local list with
+`127.0.0.2` (`rules/behavior/command-and-control/README.md`), made for the
+test and removed after it. Expected: one high severity, medium confidence
+`LNX-C2-0001` alert for `127.0.0.2`, also if the port is closed, and none for
+`127.0.0.1`. Without the list, none.
+
+[ioc-first-seen.sh](../integration/README.md#ioc-first-seensh) runs both
+scenarios with their fixtures.
+
 ## LNX-PERSIST-0001 (T1053.003) and LNX-PERSIST-0002 (T1543.002)
 
 As guest root: `sh LNX-PERSIST-0001.sh --in-disposable-vm`, and the same for

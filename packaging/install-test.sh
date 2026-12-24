@@ -724,6 +724,7 @@ cp "$work/agent" "$agent"
 scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
 # The behavior rules after the first, absent from receipts of pack v4 and older.
 rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
+$pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
 $pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
 # Turns the installation in $stage into one an older installer left: the
 # files named in $@ and the pack directories they leave empty are gone,
@@ -735,7 +736,7 @@ legacy() (
 	for f in $(awk 'NR > 1 { print $2 }' "$receipt"); do
 		if printf '%s\n' "$@" | grep -Fxq "$f"; then rm "$f"; else sha256sum "$f"; fi
 	done >> "$work/receipt"
-	for d in "$pack/ioc" "$pack/yara" "$pack/behavior/persistence"; do
+	for d in "$pack/ioc" "$pack/yara" "$pack/behavior/persistence" "$pack/behavior/command-and-control"; do
 		if [ -z "$(ls -A "$d")" ]; then rmdir "$d"; fi
 	done
 	cat "$work/receipt" > "$receipt"
@@ -812,7 +813,8 @@ owns_pack() {
 	manifest 0.0.1
 	apply
 	legacy $rules
-	[ ! -e "$stage/$pack/behavior/persistence" ] && [ -e "$stage/$pack/ioc" ] || exit 1
+	[ ! -e "$stage/$pack/behavior/persistence" ] && [ ! -e "$stage/$pack/behavior/command-and-control" ] &&
+		[ -e "$stage/$pack/ioc" ] || exit 1
 	mkdir "$stage/$pack/behavior/persistence"
 	echo foreign > "$stage/$pack/behavior/persistence/LNX-PERSIST-0001.yaml"
 	manifest 0.0.2

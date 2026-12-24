@@ -12,9 +12,10 @@ use std::sync::Arc;
 use ioc_common::TempDir;
 use sha2::Digest;
 use syte_common::{
-    Alert, Argv, BootId, Category, Confidence, Event, EventId, EventPayload, Exec, FileEvent,
-    FileRename, HostId, Mode, MonoTime, PathText, ProcessKey, ProcessRef, ProcessSnapshot,
-    SensitiveRead, Severity, Sha256, Stdio, StdioKind, TechniqueId, WallTime,
+    Alert, Argv, BootId, Category, Confidence, Connection, Direction, Event, EventId, EventPayload,
+    Exec, FileEvent, FileRename, HostId, Mode, MonoTime, PathText, ProcessKey, ProcessRef,
+    ProcessSnapshot, Protocol, SensitiveRead, Severity, Sha256, Stdio, StdioKind, TechniqueId,
+    WallTime,
 };
 use syte_engine::alert::build_rule_alert;
 use syte_engine::ioc::{IocSetBuilder, Origin, open_regular, parse_list};
@@ -94,7 +95,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 5);
+    assert_eq!(verified.manifest().version(), 6);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Ioc), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Yara), Some(1));
@@ -103,7 +104,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         .map(|f| f.path())
         .collect();
     assert_eq!(fim, ["fim/sensitive.yaml", "fim/system.yaml"]);
-    assert_eq!(verified.files().len(), 11);
+    assert_eq!(verified.files().len(), 13);
     // The manifest's inventory is exactly what the documented procedure
     // gives, byte for byte.
     let text = String::from_utf8(manifest.clone()).unwrap();
@@ -118,9 +119,11 @@ fn repository_rules() -> RuleSet {
         assert_eq!(
             paths,
             [
+                "command-and-control/LNX-C2-0001.yaml",
                 "execution/LNX-EXEC-0001.yaml",
                 "execution/LNX-EXEC-0004.yaml",
                 "execution/LNX-EXEC-0008.yaml",
+                "execution/LNX-EXEC-0009.yaml",
                 "persistence/LNX-PERSIST-0001.yaml",
                 "persistence/LNX-PERSIST-0002.yaml",
             ]
@@ -210,7 +213,7 @@ fn the_starter_yara_rules_compile_and_match_only_the_generated_test_file() {
 #[test]
 fn the_repository_pack_matches_its_manifest() {
     let set = repository_rules();
-    assert_eq!(set.rules().len(), 5);
+    assert_eq!(set.rules().len(), 7);
     for rule in set.rules() {
         assert_eq!(rule.status(), Status::Experimental);
         assert!(rule.response().is_empty());
@@ -551,4 +554,134 @@ fn a_persistence_alert_needs_a_change_to_a_direct_child() {
             assert_eq!(only_alert(&rules, &file_event(payload)), None);
         }
     }
+}
+
+fn connection(remote: Option<&str>) -> Connection {
+    Connection {
+        protocol: Protocol::Tcp,
+        direction: Some(Direction::Outbound),
+        // Listed below: a local address must not count.
+        local: Some("192.0.2.1:40000".parse().unwrap()),
+        remote: remote.map(|addr| addr.parse().unwrap()),
+    }
+}
+
+/// The pack's rules with a local list, as an operator would add it.
+fn rules_with_addresses(mode: Mode, entries: &str) -> CompiledRules {
+    let list = format!("{}{entries}", ioc_common::head("ip"));
+    let mut builder = IocSetBuilder::new();
+    assert!(builder.add_file(Source::Local, "t.ioc.txt", list.as_bytes()));
+    let load = builder.finish();
+    assert!(load.diagnostics().is_empty(), "{:?}", load.diagnostics());
+    CompiledRules::new(Arc::new(repository_rules()), mode, &[])
+        .unwrap()
+        .with_ioc(Arc::new(load.into_set()))
+}
+
+#[test]
+fn a_connection_with_a_listed_address_raises_an_audit_alert() {
+    let rules = rules_with_addresses(Mode::Protect, "192.0.2.0/25\n2001:db8:1::/48\n");
+    for remote in [
+        "192.0.2.10:443",
+        "[::ffff:192.0.2.10]:443",
+        "[2001:db8:1::5]:80",
+    ] {
+        for payload in [EventPayload::NetConnect, EventPayload::NetAccept] {
+            let event = file_event(payload(connection(Some(remote))));
+            let hits = matches(&rules, &event);
+            assert_eq!(hits.iter().len(), 1, "{event:?}");
+            let (mode, hit) = hits.iter().next().unwrap();
+            assert_eq!(mode, Mode::Audit);
+            let EventPayload::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+                panic!("expected alert.raise")
+            };
+            assert_eq!(alert.rule_id.as_str(), Some("LNX-C2-0001"));
+            assert_eq!(alert.category, Category::Malware);
+            assert_eq!(alert.severity, Severity::High);
+            assert_eq!(alert.confidence, Confidence::Medium);
+            assert_eq!(
+                alert.attack.items(),
+                [TechniqueId::new(1071, None).unwrap()]
+            );
+            assert_eq!(alert.evidence.events.items(), [event.key()]);
+        }
+    }
+}
+
+#[test]
+fn a_connection_alert_needs_a_listed_remote_address() {
+    let rules = rules_with_addresses(Mode::Audit, "192.0.2.0/25\n2001:db8:1::/48\n");
+    for remote in [
+        None,
+        Some("192.0.2.128:443"),
+        Some("127.0.0.1:443"),
+        Some("[2001:db8:2::5]:443"),
+    ] {
+        for payload in [EventPayload::NetConnect, EventPayload::NetAccept] {
+            let event = file_event(payload(connection(remote)));
+            assert_eq!(only_alert(&rules, &event), None, "{event:?}");
+        }
+    }
+    let listed = connection(Some("192.0.2.10:443"));
+    let close = file_event(EventPayload::NetClose(listed.clone()));
+    assert_eq!(only_alert(&rules, &close), None);
+    // The pack itself has no address: without a local list nothing matches.
+    let shipped = repository_pack(|verified| {
+        let mut builder = IocSetBuilder::new();
+        for file in verified.files_of(ContentKind::Ioc) {
+            builder.add(parse_list(
+                Source::PackagedPack,
+                file.relative_path(),
+                file.bytes(),
+            ));
+        }
+        builder.finish().into_set()
+    });
+    assert_eq!(shipped.ip_len(), 0);
+    let connect = file_event(EventPayload::NetConnect(listed));
+    let plain = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    assert_eq!(only_alert(&plain, &connect), None);
+    let plain = plain.with_ioc(Arc::new(shipped));
+    assert_eq!(only_alert(&plain, &connect), None);
+}
+
+#[test]
+fn a_new_program_path_raises_an_audit_anomaly_only_once_confirmed() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    let event = exec(Some("/opt/tool".into()), Argv::from_args(["tool"]));
+    let mut tree = ProcessTree::new(8, 1 << 20);
+    tree.observe(&event);
+    let mut scratch = EvaluationScratch::default();
+    // A known path, and one the store has not answered for or never will.
+    for seen in [Some(false), None] {
+        let hits = rules
+            .rule_matches_with(&event, &tree, &mut scratch, seen)
+            .unwrap();
+        assert_eq!(hits.iter().len(), 0, "{seen:?}");
+    }
+    let unknown = rules.rule_matches(&event, &tree, &mut scratch).unwrap();
+    let held = rules
+        .first_seen_matches(&unknown, &tree, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let confirmed = rules.confirmed(&held);
+    assert_eq!(confirmed.iter().len(), 1);
+    let (mode, hit) = confirmed.iter().next().unwrap();
+    assert_eq!(mode, Mode::Audit);
+    let EventPayload::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+        panic!("expected alert.raise")
+    };
+    assert_eq!(alert.rule_id.as_str(), Some("LNX-EXEC-0009"));
+    assert_eq!(alert.category, Category::Anomaly);
+    assert_eq!(alert.severity, Severity::Low);
+    assert_eq!(alert.confidence, Confidence::Low);
+    assert!(alert.attack.items().is_empty());
+    assert_eq!(alert.evidence.events.items(), [event.key()]);
+
+    // The signal is for execs only.
+    let connect = file_event(EventPayload::NetConnect(connection(None)));
+    let hits = rules
+        .rule_matches_with(&connect, &tree, &mut scratch, Some(true))
+        .unwrap();
+    assert_eq!(hits.iter().len(), 0);
 }

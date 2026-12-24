@@ -1,0 +1,20 @@
+format: 1
+id: LNX-C2-0001
+title: Network connection with an IP address on an indicator list
+description: >
+  The remote address of a connection is in an active IP indicator list. For
+  an outbound connection the event is the attempt: it does not show that the
+  peer answered or that data was exchanged. The match is as good as the list.
+  The default pack ships no IP list, so the rule needs a local one.
+false_positives:
+  - Outdated list entries, and addresses shared or reassigned since listing.
+  - Security research, scanners and administrators testing a listed address.
+attack: [T1071]
+severity: high
+confidence: medium
+category: malware
+status: experimental
+event: [net.connect, net.accept]
+match:
+  net.remote.ioc: true
+response: []

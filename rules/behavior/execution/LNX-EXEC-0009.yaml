@@ -1,0 +1,20 @@
+format: 1
+id: LNX-EXEC-0009
+title: Program path not seen on this host before
+description: >
+  The first execution of this executable path since the 24-hour learning
+  period ended. Only the path is new: the event says nothing about the
+  content of the file, and most new paths are installed software.
+false_positives:
+  - Newly installed or upgraded software, above all with versioned paths.
+  - Build output, test programs and tools unpacked into temporary directories.
+  - Installed programs that did not run during the learning period.
+severity: low
+confidence: low
+category: anomaly
+status: experimental
+event: process.exec
+match:
+  # True once per path, after the first-seen store has recorded it as new.
+  process.first_seen.exe: true
+response: []

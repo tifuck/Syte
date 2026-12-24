@@ -72,8 +72,8 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v5 pack digests, three process
-hooks without observed loss, five rules and a healthy store. Both installed
+invocation's embedded object and default v6 pack digests, three process
+hooks without observed loss, seven rules and a healthy store. Both installed
 binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
 as uid/gid 65534. No client stays connected during it. Two status snapshots
@@ -179,7 +179,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v5 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v6 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -285,6 +285,40 @@ guest state removed and no runner VM or private scratch remained.
 The agent and ctl ran as root; only the benign empty-FIFO trigger ran
 as a non-root user. This did not test admin-group access, high load,
 desktop deployment or enforcement. A match is not a malware verdict.
+
+## ioc-first-seen.sh
+
+The pack rules `LNX-C2-0001` and `LNX-EXEC-0009` from kernel event to stored
+alert, in one disposable guest with three agent runs. Kept apart from
+`live-alert.sh`, whose fresh store is always learning and has no IP list, so
+its exact alert counts stay valid. Needs `python3` with SQLite 3.37 or later in
+the guest (`fedora`, `ubuntu2204`; not `rocky9`). Build the agent with `require-exec-sensor` as for `live-alert.sh`,
+then, from the repository root:
+
+```sh
+sh scripts/vm-test.sh --accel kvm --check --boot-timeout 240 --timeout 240 fedora \
+    "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/ioc-first-seen.sh tests/integration/exec-sensor-lib.sh \
+    tests/scenarios/LNX-C2-0001.sh tests/scenarios/LNX-EXEC-0009.sh \
+    rules/pack.manifest rules/behavior/*/*.yaml rules/fim/*.yaml \
+    rules/ioc/*.ioc.txt rules/yara/*.yar \
+    -- timeout --foreground -k 32 200 sh ioc-first-seen.sh --in-disposable-vm "$SHA"
+```
+
+1. Learning, no IP list: the connects raise nothing. With a temporary local
+   list of `127.0.0.2` and a reload, a refused connect raises exactly one
+   stored alert with the client's pid; `127.0.0.1` raises none. With the list
+   removed, no more. New program paths raise nothing.
+2. The agent is stopped and its own `first_seen` rows are moved 25 hours back
+   in the database. The guest clock is not set and the agent has no hook for
+   this. A new path then raises one alert for two runs, a learned path none.
+3. After another restart the reported paths stay silent and a further new
+   path raises one alert.
+
+Limits: this shows the end of learning at a start, not while the agent runs
+(agent unit tests), and no inbound connection, since no sensor reports
+`net.accept`. The guest's own programs can raise `LNX-EXEC-0009` too; the
+script counts them without failing.
 
 ## systemd-unit.sh
 
@@ -683,7 +717,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v5. Do not run the Python file directly.
+attachments. It expects pack v6. Do not run the Python file directly.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the

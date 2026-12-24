@@ -91,7 +91,7 @@ read -r format version arch offset bytes object <"$bundle/release.manifest"
 sed 's|  install[.]sh$|  usr/lib/syte/remove.sh|' payload >installed
 pack_sha=$(sha256sum <pack.manifest)
 pack_sha=${pack_sha%% *}
-grep -qx '#version: 5' pack.manifest || fail 'expected v5 pack'
+grep -qx '#version: 6' pack.manifest || fail 'expected v6 pack'
 printf '%s  %s%s/pack.manifest\n' "$pack_sha" "$bundle" "$pack" | sha256sum --strict -c -
 for rule in "$bundle$pack"/behavior/*/*.yaml; do
 	grep -qx 'response: \[\]' "$rule" || fail 'expected no actions'
@@ -108,7 +108,7 @@ health() {
 		{ c[$1]=$2 }
 		function check(k,v) { if (!(k in c) || c[k]!=v) { print k, "expected", v, "got", c[k]; bad=1 } }
 		END {
-			check("rules.pack.default.version",5); check("rules.loaded",5)
+			check("rules.pack.default.version",6); check("rules.loaded",7)
 			check("sensor.process.built_in",1); check("alerts.store_available",1)
 			check("alerts.raised",stored); check("alerts.stored",stored); check("control.clients",1)
 			n=split("rules.pack_refusals rules.local_skipped rules.overrides control.subscribers " \
@@ -144,7 +144,7 @@ ready() {
 	timeout -k 1 5 journalctl --sync
 	timeout -k 1 5 journalctl -b --no-pager -o cat -n 100 "_SYSTEMD_INVOCATION_ID=$invocation" >journal
 	grep -F "process sensor: exec-sensor object sha256 $sensor" journal || fail 'wrong running object'
-	grep -F "rules loaded: pack default version 5 (manifest SHA-256 $pack_sha, 5 rules), 0 local rules, 0 overrides, 0 local files skipped" journal || fail 'wrong active pack'
+	grep -F "rules loaded: pack default version 6 (manifest SHA-256 $pack_sha, 7 rules), 0 local rules, 0 overrides, 0 local files skipped" journal || fail 'wrong active pack'
 	[ "$(prop InvocationID)" = "$invocation" ] && [ "$(prop NRestarts)" = 0 ] || fail 'unexpected restart'
 	echo "PASS $1: enabled, active pid=$pid boot=$boot, hooks and store healthy"
 }

@@ -1,6 +1,6 @@
 # Linux execution rules
 
-All three rules are experimental and audit only, with no response actions.
+All four rules are experimental and audit only, with no response actions.
 
 ## LNX-EXEC-0001
 
@@ -26,6 +26,23 @@ an argument: a script there run through its `#!` line or by an interpreter
 has the interpreter as its executable and does not match. A missing path
 does not match; a path cut after `/dev/shm/` does. The path is the one in
 the process's own mount namespace.
+
+## LNX-EXEC-0009
+
+[LNX-EXEC-0009](LNX-EXEC-0009.yaml) reports the first execution of an
+executable path that this host has not run since the agent started to record
+paths. Category `anomaly`, low severity, low confidence. It is a hint for a
+review, not a sign of malware, and names no ATT&CK technique.
+
+- Nothing is reported in the first 24 hours, the learning period. Whatever
+  runs in it, wanted or not, becomes part of the baseline.
+- Each path is reported once, also across restarts. A replaced file at a known
+  path is not new; a known file at a new path is.
+- A script counts as its interpreter. Execs in known containers, of deleted
+  files and of processes that end before they can be read are not reported.
+- Expect alerts after updates and in build directories. Without a readable
+  store, or once it is full, the rule never matches. Details:
+  [RULES.md](../../../docs/architecture/RULES.md) 4.5.
 
 ## LNX-EXEC-0004
 

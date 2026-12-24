@@ -177,6 +177,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     for dir in [
         pack.clone(),
         pack.join("behavior"),
+        pack.join("behavior/command-and-control"),
         pack.join("behavior/execution"),
         pack.join("behavior/persistence"),
         pack.join("fim"),
@@ -194,9 +195,11 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     for name in [
         "pack.manifest",
+        "behavior/command-and-control/LNX-C2-0001.yaml",
         "behavior/execution/LNX-EXEC-0001.yaml",
         "behavior/execution/LNX-EXEC-0004.yaml",
         "behavior/execution/LNX-EXEC-0008.yaml",
+        "behavior/execution/LNX-EXEC-0009.yaml",
         "behavior/persistence/LNX-PERSIST-0001.yaml",
         "behavior/persistence/LNX-PERSIST-0002.yaml",
         "fim/sensitive.yaml",
@@ -218,7 +221,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 5);
+    assert_eq!(rules.pack().unwrap().version(), 6);
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }

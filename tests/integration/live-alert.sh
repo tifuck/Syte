@@ -54,7 +54,7 @@ trap 'exit 1' HUP INT TERM
 # scp preserves basenames and modes, not root ownership. Only the fixture
 # is readable by its group; the runner's artifacts directory need not be.
 mkdir "$W" "$W/state" "$W/rules.d" "$W/pack" "$W/pack/behavior" "$W/pack/behavior/execution" \
-	"$W/pack/behavior/persistence" "$W/pack/fim" \
+	"$W/pack/behavior/persistence" "$W/pack/behavior/command-and-control" "$W/pack/fim" \
 	"$W/pack/ioc" "$W/pack/yara"
 install -m 0440 -g 65534 LNX-EXEC-0004.sh "$root/fixture.sh"
 install -m 0440 -g 65534 LNX-EXEC-0001.sh LNX-EXEC-0008.sh "$root/"
@@ -63,6 +63,7 @@ chmod 0710 "$root"
 install -m 0600 pack.manifest "$W/pack/"
 install -m 0600 LNX-EXEC-*.yaml "$W/pack/behavior/execution/"
 install -m 0600 LNX-PERSIST-*.yaml "$W/pack/behavior/persistence/"
+install -m 0600 LNX-C2-*.yaml "$W/pack/behavior/command-and-control/"
 install -m 0600 sensitive.yaml system.yaml "$W/pack/fim/"
 install -m 0600 eset-linux.ioc.txt "$W/pack/ioc/"
 install -m 0600 eset-linux.yar reversinglabs-linux.yar syte-test.yar "$W/pack/yara/"
@@ -133,7 +134,7 @@ health() {
 	}
 	{c[$1]=$2}
 	END {
-		check("rules.pack.default.version", 5); check("rules.loaded", 5)
+		check("rules.pack.default.version", 6); check("rules.loaded", 7)
 		check("sensor.process.built_in", 1); check("alerts.store_available", 1)
 		check("alerts.raised", stored); check("alerts.stored", stored); check("alerts.published", published)
 		n=split("rules.pack_refusals rules.local_skipped rules.overrides evaluations_exhausted " \
@@ -160,7 +161,7 @@ start() {
 	track "$agent"
 	wait_for grep -qF 'agent ready' "$log"
 	grep -F "process sensor: exec-sensor object sha256 $object" "$log" || fail 'object mismatch'
-	grep -F "rules loaded: pack default version 5 (manifest SHA-256 $manifest, 5 rules), 0 local rules, 0 overrides, 0 local files skipped" "$log" || fail 'wrong pack'
+	grep -F "rules loaded: pack default version 6 (manifest SHA-256 $manifest, 7 rules), 0 local rules, 0 overrides, 0 local files skipped" "$log" || fail 'wrong pack'
 	wait_for attached
 	health 0 0
 	host=$(awk '/^host id / {print $3}' status)

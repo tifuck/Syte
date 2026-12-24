@@ -149,9 +149,11 @@ impl World {
         }
         for rule in [
             "pack.manifest",
+            "behavior/command-and-control/LNX-C2-0001.yaml",
             "behavior/execution/LNX-EXEC-0001.yaml",
             "behavior/execution/LNX-EXEC-0004.yaml",
             "behavior/execution/LNX-EXEC-0008.yaml",
+            "behavior/execution/LNX-EXEC-0009.yaml",
             "behavior/persistence/LNX-PERSIST-0001.yaml",
             "behavior/persistence/LNX-PERSIST-0002.yaml",
             "fim/sensitive.yaml",
