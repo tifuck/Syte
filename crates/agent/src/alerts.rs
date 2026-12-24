@@ -220,6 +220,14 @@
 //!   open makes the next update or incident write fail as "not found",
 //!   which the failure paths above already handle.
 //!
+//! # Exec checks (P3.3.3)
+//!
+//! [`LiveRules`] hands every `process.exec` to the `exec-ioc` worker, which
+//! compares the SHA-256 of the running executable with the IOC lists
+//! ([`exec_ioc`] module docs). A match is raised here like a rule match and
+//! cites the exec event. `alerts.exec_ioc_*` counts the checks and, by
+//! reason, the execs that were not checked.
+//!
 //! # Shutdown
 //!
 //! [`AlertService::shutdown`] runs after the pipeline and the control
@@ -252,6 +260,7 @@ use syte_engine::alert::{
 };
 use syte_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
 use syte_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
+use syte_engine::ioc::IocSet;
 use syte_engine::process_tree::ProcessTree;
 use syte_engine::rules::EvaluationScratch;
 use syte_store::{
@@ -265,6 +274,9 @@ use crate::control::server::alert_item;
 use crate::control::tap::{Hub, Subscription};
 use crate::reload::ConfigState;
 use crate::stage::Consumer;
+
+mod exec_ioc;
+use exec_ioc::{Checked, ExecIoc};
 
 /// Alert writes and updates the channel holds at once; their bytes are
 /// bounded too ([`WRITE_BYTES_MAX`]).
@@ -774,6 +786,7 @@ struct Shared {
     prune_failed: AtomicU64,
     store_bytes: AtomicU64,
     cap_health: CapHealth,
+    exec_ioc: Arc<exec_ioc::Stats>,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -1038,6 +1051,33 @@ impl AlertPath {
         self.handle(outcome, Vec::new(), stamp);
     }
 
+    /// Raises an executable of a live process whose digest `ioc` has, with
+    /// its exec event as trigger and evidence. Never blocks.
+    fn exec_finding(
+        &mut self,
+        checked: Checked,
+        ioc: &IocSet,
+        stamp: impl FnOnce(SensorEvent) -> Option<Event>,
+    ) {
+        let Some(hit) = ioc.lookup_sha256(&checked.digest) else {
+            return;
+        };
+        self.shared.exec_ioc.note_match();
+        let outcome = self.alerter().known_bad(&KnownBad {
+            hit,
+            path: &checked.path,
+            file_id: Some(checked.file_id),
+            trigger: Trigger::Event(&checked.event),
+            context: Context::default(),
+        });
+        let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+            vec![checked.event]
+        } else {
+            Vec::new()
+        };
+        self.handle(outcome, cited, stamp);
+    }
+
     /// Raises the health alerts set in `flags` whose gate is open (module
     /// docs), at the time `now` returns; `now` is called only if a flag is
     /// set. A gated flag stays set; returns how long until the first gate
@@ -1152,6 +1192,7 @@ pub(crate) struct LiveRules {
     output: Result<AlertPath, Arc<LocalActivity>>,
     /// Matches of on-demand scans, raised on every wake.
     scans: Arc<Inbox>,
+    exec: ExecIoc,
 }
 
 impl LiveRules {
@@ -1162,12 +1203,17 @@ impl LiveRules {
     ) -> (Self, Option<Arc<LocalActivity>>) {
         let output = path.ok_or_else(Arc::default);
         let local = output.as_ref().err().cloned();
+        let stats = output
+            .as_ref()
+            .map_or_else(|_| Arc::default(), |path| Arc::clone(&path.shared.exec_ioc));
+        let exec = ExecIoc::start(Arc::clone(&state), crate::probe::proc_root(), stats);
         (
             Self {
                 state,
                 scratch: EvaluationScratch::default(),
                 output,
                 scans,
+                exec,
             },
             local,
         )
@@ -1194,6 +1240,25 @@ impl LiveRules {
             }
         }
     }
+
+    /// Raises the finished exec checks that match the lists in force now;
+    /// without a store they are only counted with the rule matches.
+    fn raise_execs(&mut self, checks: Vec<Checked>, stamper: &mut EventStamper) {
+        if checks.is_empty() {
+            return;
+        }
+        let rules = self.state.rules();
+        for checked in checks {
+            match &mut self.output {
+                Ok(path) => path.exec_finding(checked, rules.ioc(), |alert| stamper.stamp(alert)),
+                Err(local) => {
+                    if rules.ioc().lookup_sha256(&checked.digest).is_some() {
+                        bump(&local.matches);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Consumer for LiveRules {
@@ -1208,6 +1273,7 @@ impl Consumer for LiveRules {
     ) {
         let Some(tree) = tree else { return };
         let rules = self.state.rules();
+        self.exec.submit(&event, rules.ioc());
         let Ok(matches) = rules
             .generation()
             .rule_matches(&event, tree, &mut self.scratch)
@@ -1244,11 +1310,19 @@ impl Consumer for LiveRules {
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.raise_scans(stamper);
-        self.output.as_mut().ok()?.health(flags, stamper)
+        let checks = self.exec.drain();
+        self.raise_execs(checks, stamper);
+        let gate = match &mut self.output {
+            Ok(path) => path.health(flags, stamper),
+            Err(_) => None,
+        };
+        [gate, self.exec.wait()].into_iter().flatten().min()
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
         self.raise_scans(stamper);
+        let checks = self.exec.finish();
+        self.raise_execs(checks, stamper);
         if let Ok(path) = &mut self.output {
             path.finish(flags, stamper);
         }
@@ -1414,6 +1488,7 @@ impl AlertStats {
             ("alerts.failed", u64::from(self.failed())),
         ]
         .into_iter()
+        .chain(s.exec_ioc.counters())
         .filter_map(|(name, value)| {
             Some(Counter {
                 name: Ident::new(name).ok()?,

@@ -264,11 +264,38 @@ expected-alert test.
   across workers (P3.3.2: compilation, content format 1, target
   selection, limits and verdicts in [YARA.md](YARA.md); rules are compiled
   from verified source, never deserialized). ClamAV is planned for P6.5.2.
-- **Planned triggers:** write-close of executables/scripts/libraries, exec, boot and
+- **Triggers:** exec, for SHA-256 lists (below). Planned: write-close of
+  executables/scripts/libraries, YARA-X on exec, boot and
   install scan of all running binaries and loaded libraries (P3.3.5), USB
   mount (P6.5.3), scheduled (P3.3.6). On demand (`ctl scan`, P3.3.8)
   works: one path, bounded, no symlinks followed, matches stored as
   alerts ([ctl README](../../crates/ctl/README.md#scan)).
+- **After an exec (P3.3.3, SHA-256 lists only):** the agent hashes the
+  executable of each new process and raises a listed digest as a
+  `malware` alert that cites the exec event. It never delays, denies or
+  stops the process.
+  - The consumer thread only queues the event. One thread at nice 10 opens
+    and hashes; at most 64 checks are pending, a file is at most 64 MiB and
+    2 seconds.
+  - No path is opened. The worker opens `/proc/<pid>`, matches the process
+    key, opens `exe` with `O_PATH`, and reads that descriptor only if its
+    device and inode are the ones the kernel reported for the exec. Process
+    and file are checked again after the hash. A deleted or memfd
+    executable is covered while its process runs.
+  - The digest is looked up in the lists in force when the check ends, so a
+    reload in between never raises a removed indicator. A reload does not
+    check processes that already run (P3.3.5).
+  - Gaps, each counted in `status` while SHA-256 lists are loaded:
+    `alerts.exec_ioc_gone` (the process ended first, common for short
+    commands), `_mismatched` (it runs another file now), `_changed`,
+    `_unverified` (no proven file identity: overlayfs, so most container
+    images, network and FUSE file systems), `_too_large`, `_timed_out`,
+    `_saturated`, `_failed` and `_abandoned` (pending at shutdown).
+    `_checked` and `_matched` count the rest. An unprivileged user can
+    fill the queue to hide an exec; the counter shows it. Only the
+    executable itself is hashed: a script's interpreter, not the script,
+    and no libraries.
+  - YARA-X on exec, write-close scans and exec permission are not done.
 - **Scan profiles (P3.3.4):**
   - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
     `/var/tmp`, `/dev/shm`, user Downloads.

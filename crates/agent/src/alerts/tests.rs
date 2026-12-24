@@ -18,6 +18,8 @@ use crate::stage::ConsumerStage;
 use crate::stage::lineage::Lineage;
 use crate::test_support::{self, TempDir, WAIT};
 
+mod exec_ioc;
+
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 const HOST: HostId = HostId::from_bytes([9; 16]);
 const SEC: u64 = 1_000_000_000;
