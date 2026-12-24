@@ -1,16 +1,20 @@
 # Syte: remaining work
 
-[What works today](README.md) is an audit-only preview with bounded
-on-demand scanning. Build live coverage before enforcement. Use disposable
+[What works today](README.md) is an audit-only preview with narrow live
+coverage. Widen it before enforcement. Use disposable
 guests for privileged checks. IDs refer to the original task details in Git
 history.
 
 ## 1. Finish the existing Linux paths
 
+- **Cover short-lived execs.** The executable path is read from `/proc`
+  after the exec. A process that exits first has none, so path rules, the
+  SHA-256 check and first-seen tracking miss it. Overlayfs executables have
+  the same gap. (P1.3.1, P3.3.3, P3.6.1)
 - **Bound resource use.** Repeat the [process baseline](../research/2026-12-18-core-performance.md)
   now that one observation sample covers the whole live list, and extend
-  it to concurrent queue send latency at saturation, rule and allowlist fan-out, and file and connection loads
-  once those sensors exist.
+  it to concurrent queue send latency at saturation, rule and allowlist
+  fan-out, and file and connection loads.
   Databases made before store retention keep `auto_vacuum` off: their file
   never shrinks. (P1.5.1, P1.5.8, P5.3.3)
 - **Verify the publication settings.** Confirm private vulnerability
@@ -20,26 +24,31 @@ history.
 
 ## 2. Start live coverage and broader detection
 
-- **Finish the capability probe.** Before the file sensors use them, probe
-  fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE` and
+- **Finish the capability probe.** Before the permission and wider file
+  sensors use them, probe fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE` and
   `FAN_REPORT_TARGET_FID`, and report the kernel against the support floor.
   Choose between backends once a fallback exists (P6.7.7). (P1.4.3)
-- **File events.** Use fanotify notifications for changes, attribute them to
-  process keys and include rule-derived paths. Add filtered sensitive reads.
-  Test rename, replacement and unreadable handles; count unresolved events.
-  (P2.1.1, P2.1.2, P3.1.5, P2.1.4)
-- **Integrity.** After file attribution, load watchlists and build a baseline.
+- **File events.** Only the direct children of two directories are watched,
+  without a process. Attribute changes to process keys, load the FIM
+  watchlists and rule-derived paths, and cover subdirectories. Rescan a
+  directory that appears late and notice file systems mounted over one. Add
+  filtered sensitive reads. Test rename, replacement and unreadable handles
+  on each new kind of watch. (P2.1.1, P2.1.2, P3.1.5, P2.1.4)
+- **Integrity.** After file attribution, build a baseline from the watchlists.
   Show sensitive overrides, flag real-time changes and backwards timestamps,
   schedule metadata-first checks and verify dpkg/rpm transactions. Distinguish
   expected updates from tampering. (P3.4.1, P3.4.2, P3.4.3)
 - **Live scans.** Keep the permission responder separate from notifications
   and analysis. Exempt tracked helpers, fail open on timeout and invalidate
   clean-file marks on change or rule reload. Then scan on write-close and
-  exec. Prove a stalled scanner cannot hang file opens. (P2.1.7, P2.1.6, P3.3.3)
+  extend the exec check, which only compares SHA-256 after the start, to
+  YARA-X and scripts. Prove a stalled scanner cannot hang file opens.
+  (P2.1.7, P2.1.6, P3.3.3)
 - **Scheduled scans.** Build quick, full and custom profiles on the same
   scanner. Cover running binaries and loaded libraries at install and boot.
   Throttle background work on battery or under load. (P3.3.4, P3.3.5, P3.3.6)
-- **Connections and identity.** Attribute TCP/UDP lifecycle, failed attempts,
+- **Connections and identity.** Only the start of an outbound TCP connect
+  is reported. Add its outcome and close, accept, listen, UDP,
   raw sockets and promiscuous mode. Join socket snapshots across namespaces
   to owners. Link journal authentication events to sessions and processes;
   add container context from cgroups. Test attribution across PID reuse.
@@ -49,10 +58,14 @@ history.
   mounts, credential changes and renames. Check event identity and loss
   reporting for each source. (P2.3.1, P2.3.2, P2.3.3, P2.3.4, P2.3.5)
 - **Rule inputs.** Add bounded sequences and thresholds with out-of-order
-  tests. Track first-seen activity after network and login coverage, derive
+  tests. First-seen history covers executable paths only and stops
+  reporting new ones once full: decide how to make room, then track content
+  hashes, parent-child pairs and, after network and login coverage,
+  destinations, logins and sudo. Derive
   provenance from package checks and classify suspicious command arguments.
   (P3.1.4, P3.6.1, P3.6.2, P3.6.3)
-- **Behavior pack.** As inputs land, cover execution, persistence, privilege
+- **Behavior pack.** Extend the few narrow experimental rules. As inputs
+  land, cover execution, persistence, privilege
   changes, credential access, command and control, exfiltration, impact,
   path/library hijacking, evasion, discovery and lateral movement. Require a
   benign scenario, positive test and false-positive check per rule.

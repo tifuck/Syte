@@ -16,9 +16,10 @@ alert outputs are not wired.
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
 configuration reload (P1.4.6), rule loader (P3.1.6), the process
-sensor (exec, fork and exit; P1.3.1, P1.3.2) when its object is embedded and the
-namespace checks pass (below, "Process sensor"); otherwise the pipeline
-runs with no sensor and says so. `alerts.list`, `alerts.get` and
+sensor (exec, fork and exit, P1.3.1, P1.3.2; outbound TCP connects,
+P2.2.1) when its object is embedded and the namespace checks pass (below,
+"Process sensor"); otherwise the agent runs without it and says so. The
+file sensor (P2.1.1, below, "File sensor") runs apart from it. `alerts.list`, `alerts.get` and
 `alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
 `control::server` module docs): lists in small chunks by change
 position, acknowledgements as the peer's uid at the agent's time.
@@ -68,8 +69,9 @@ it ends (P10.1.8); no status counters are added. See the
 [CLI contract](../ctl/README.md#process-observations).
 `scan` (change role, `control::scan`, P3.3.8) runs on the `scan`
 thread at nice 10, one scan at a time, with one published generation
-for the whole scan. It walks by descriptor (`openat`, never following a
-symlink or entering another file system, opening only regular files with
+for the whole scan. It walks by descriptor (`openat`; symlinks in the
+requested path's parent are resolved, none is followed below it, and no
+other file system is entered), opening only regular files with
 `O_NONBLOCK`), excludes a path on a virtual file system and bounds file
 size, time per file and scan, entries, depth and bytes. The control
 thread writes its `scan_file` lines under the soft buffer limit after
@@ -130,7 +132,8 @@ A library plus a thin binary, so the pipeline is unit-tested:
   `stage::lineage` owns the process tree and the startup handoff.
 - `pipeline`: the three together; counters for `ctl status`, including
   those of added sources (`CounterSource`).
-- `sensors`: the sensors of this build and their counters (below).
+- `sensors`: the built-in process sensor and its counters (below);
+  `daemon::file` is the file sensor.
 - `alerts`: the `alerts` thread, the only owner of the store in
   `agent.state_dir`; `LiveRules` (evaluation and output selection),
   `AlertPath` (consumer side: alerter, stamping,
@@ -193,18 +196,24 @@ check `syte-ctl --socket "$sock" status` against the guest's
 `control.socket_path`. The service can report ready without a sensor,
 pack or store. Check again after restart:
 
-- `sensor.process.built_in` and all three live gauges must be 1:
-  `sensor.process.attached` (exec), `sensor.process.fork.attached` and
-  `sensor.process.exit.attached`. Check the logged object SHA-256 too.
-- Expect `rules.pack.default.version` 3, `rules.loaded` 1, no overrides,
-  skipped files or pack refusals. Match the logged manifest SHA-256 to
-  the verified pack. The count alone does not identify the rule.
+- `sensor.process.built_in` and all four live gauges must be 1:
+  `sensor.process.attached` (exec), `sensor.process.fork.attached`,
+  `sensor.process.exit.attached` and `sensor.process.connect.attached`
+  (outbound TCP). Check the logged object SHA-256 too.
+- `sensor.file.cron_d.watched` and `sensor.file.systemd_system.watched` must
+  be 1 where the directory exists.
+- Expect `rules.pack.default.version` and the logged manifest SHA-256 to be
+  those of the verified pack, `rules.loaded` its number of behavior rules,
+  no overrides, skipped files or pack refusals. The count alone does not
+  identify the rules.
 - Require `alerts.store_available` 1. Compare `alerts.raised` and
   `alerts.stored` across the trigger; `alerts.published` can stay zero
   with no alert subscriber. Check `alerts.store_refused`,
   `alerts.store_failed`, `alerts.publish_failed` and `evaluations_exhausted`.
 - Look for loss at each hook (`lost.ring`), `sensor.process.lost.assembly`,
-  `sensor.process.count_read_failed`, `queue.refused`, `queue.evicted`,
+  `sensor.process.connect.lost.unreadable`,
+  `sensor.process.count_read_failed`, `sensor.file.lost.overflow`,
+  `queue.refused`, `queue.evicted`,
   `control.events.lost` and `control.alerts.lost`. The clean run expects
   zero; a sample cannot establish complete capture.
 
@@ -278,8 +287,8 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   `ioc.local_skipped` and `yara.rules` for the same pack generation.
   `rules.local_skipped` counts behavior input only. A refused pack
   raises `agent:pack-refused` (critical), skipped local rules or IOC lists
-  `agent:local-rules-skipped` (P1.6.2); a failed process
-  sensor `agent:sensor-failed` (P1.3.1, below, "Process sensor"); alerts
+  `agent:local-rules-skipped` (P1.6.2); a failed or partly covering process
+  or file sensor `agent:sensor-failed` (P1.3.1, P2.1.1, below); alerts
   removed at the store's size cap `agent:store-capped` (medium, P5.3.3).
 - Status reports `rule_health` outside the pipeline counters. It counts
   `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
@@ -302,7 +311,24 @@ store, `agent:rule-evaluation-exhausted` has its own one-second gate;
 several exhausted events can share one health report. Missing inputs stay
 absent. Sequences and thresholds are not evaluated yet (P3.1.4).
 
-Consumer tests load pack v3 and supply synthetic exec events for
+Two signals need more than the event:
+
+- `net.remote.ioc` looks the remote address up in the IP lists of the
+  generation. The pack ships none: add a `*.ioc.txt` list of type `ip` to
+  `rules.d` and reload. `rule_health.content` shows `ioc.ip` above 0.
+- `process.first_seen.exe` needs the store. For 24 hours from the first
+  stored path the agent only learns (`alerts.first_seen_learning` 1).
+  Afterwards a match on a new path is raised once the store has committed
+  the path. `alerts.first_seen_unverified`, `_saturated`, `_full`,
+  `_failed` and `_abandoned` count what gave no signal. A full store stays
+  full: from then on no new path is reported.
+
+Apart from the rules, the `exec-ioc` thread hashes the executable of each
+new process for the SHA-256 lists (P3.3.3); `alerts.exec_ioc_*` counts
+checks, matches and misses
+([limits](../../docs/architecture/DETECTION.md#content-scanning-and-updates)).
+
+Consumer tests load the packaged rules and supply synthetic exec events for
 `LNX-EXEC-0004`. The socket tests use a mock sensor and a local rule.
 [Real sensor results](../../tests/integration/README.md#live-alertsh-results-2026-12-16)
 cover the packaged rule with a benign, non-root Bash invocation.
@@ -424,7 +450,8 @@ unavailable with the reason. When `kernel.btf` or `bpf.ring_buffer` is known
 missing, an embedded sensor is left out as for the namespaces; when either
 is unknown, it is attempted. `status` marks the four capabilities an
 embedded sensor needs as `required`, so `ctl status` reports the agent as
-degraded while one of them is unavailable.
+degraded while one of them is unavailable. The file sensor adds `fanotify`
+to the required ones.
 
 `build.rs` embeds the exec-sensor eBPF object when the build names it;
 the agent never loads an eBPF object from a path at runtime. A wrong
@@ -479,23 +506,43 @@ a recognized earlier exec record stops the reader at that record.
 
 Registration, `READY=1` and the object digest do not confirm coverage.
 The sensor needs root, BTF, a successful object load and the exec hook.
-It then tries fork and exit independently. `HealthRelay::process_startup`
+It then tries fork, exit and connect independently. `HealthRelay::process_startup`
 retains the initial results, not live coverage. Check `ctl status` under
 `sensor.process.`:
 
-- `attached` is for exec only. `fork.attached` and `exit.attached` show
-  the other live hooks. A missing program, verifier rejection or attach
-  error for one optional hook increments its `attach_failed` and leaves
-  exec running. A missing `LIFECYCLE_COUNTS` map costs both optional
-  hooks, as with the archived exec-only v2 object.
+- `attached` is for exec only. `fork.attached`, `exit.attached` and
+  `connect.attached` show the other live hooks. A missing program, verifier
+  rejection or attach error for one optional hook increments its
+  `attach_failed` and leaves exec running. A missing `LIFECYCLE_COUNTS` map
+  costs fork and exit, as with the archived exec-only v2 object; a missing
+  `CONNECT_COUNTS` map costs connect.
 - Each failed hook is logged separately. Partial coverage or a sensor
   failure (error or panic, not a clean stop) raises `agent:sensor-failed`
   through the bounded health flags, not a separate alert per hook.
-- `fork.records.accepted` and `exit.records.accepted` count events before
-  queue drops. Check each hook's `lost.ring` and the shared
+- `fork.records.accepted`, `exit.records.accepted` and
+  `connect.records.accepted` count events before queue drops. Check each
+  hook's `lost.ring`, `connect.lost.unreadable` and the shared
   `count_read_failed` (failed reads retain the last values).
 
 [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
+
+## File sensor (P2.1.1)
+
+`daemon::file` watches the direct children of `/etc/cron.d` and
+`/etc/systemd/system` with a fanotify notification group. It needs root and
+fanotify, not the eBPF object or the namespace checks, and holds no file
+operation up. Events carry no process. Test-hook builds never register it.
+Check `ctl status` under `sensor.file.`:
+
+- `cron_d.watched` and `systemd_system.watched` are 1 for a watched
+  directory. A missing one is 0 and logged, without an alert, and is
+  watched once it appears.
+- `lost.overflow` raises `agent:queue-loss`; `marks.failed` and
+  `marks.unsupported_filesystem` raise `agent:sensor-failed`.
+  `roots.late` counts directories that appeared or were replaced: changes
+  made in them before the new mark are not reported.
+
+[Limits](../../docs/architecture/FIM-WATCHLISTS.md#86-first-slice-p211).
 
 ## Process lineage (P1.3.4)
 
@@ -520,10 +567,9 @@ thread encodes it, once per requested generation outside the lock. No
 request walks the tree, reads /proc or waits on the pipeline. See the
 [CLI output](../ctl/README.md#observed-processes) for limits and fields.
 
-`ctl status` lists these counters with the `tree.` prefix. The full status
-fixture (embedded sensor, verified pack and alerts) uses all 128
-`pipeline` slots without truncation, including 40 process sensor and
-10 tree counters. These are not tree occupancy or memory measurements.
+`ctl status` lists these counters with the `tree.` prefix. The list has
+a fixed bound (`STATUS_COUNTERS_MAX`); a test checks that a full status
+stays within it. These are not tree occupancy or memory measurements.
 
 - `live_events` counts stamped events observed, not distinct processes.
   `exit_visible` counts exits whose timestamp matches the latest record's

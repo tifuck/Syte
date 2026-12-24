@@ -1,9 +1,11 @@
 # Syte: what works today
 
 **Signed Linux preview, not the MVP.** Syte records process activity and
-raises local alerts. Only **exec, fork and exit** are live sensors. The
-pack ships **one experimental behavior rule**. Even with `protect` selected,
-Syte only reports matches. It cannot block, kill, suspend or quarantine.
+raises local alerts. Live sensors cover **process exec, fork and exit**,
+**outbound TCP connection attempts** and **changes in two persistence
+directories**. The pack ships a few experimental behavior rules. Even with
+`protect` selected, Syte only reports matches. It cannot block, kill,
+suspend or quarantine.
 
 See [remaining work](REMAINING.md) for gaps and release criteria. Task IDs
 connect these summaries to the detailed logs in Git history. Where a feature
@@ -22,6 +24,12 @@ is partly implemented, only the working part is described here.
   systemd. Without BTF or ring buffers the process sensor is not attempted.
   (P1.1.1, P1.1.2, P1.3.1, P1.3.2, P1.3.3, P1.3.4, P1.3.5, P1.3.6, P1.3.7,
   P1.4.3, P1.4.10)
+- The same sensor reports outbound TCP connection attempts over IPv4 and
+  IPv6 with the process that made them. It does not say whether an attempt
+  succeeded, and sees no UDP, DNS or incoming connections. (P2.2.1)
+- A fanotify sensor reports changes to the direct children of
+  `/etc/cron.d` and `/etc/systemd/system`, without the process that made
+  them. Subdirectories and other paths are not watched. (P2.1.1)
 - Check `syte-ctl status` for overall health, hook attachment, losses, store
   availability and each capability, with those the sensors require marked.
   A running service does not prove coverage. `events tail` streams events;
@@ -35,10 +43,12 @@ is partly implemented, only the working part is described here.
 
 ## Detect and investigate
 
-- [LNX-EXEC-0004](../../rules/behavior/execution/LNX-EXEC-0004.yaml) flags a
-  specific Bash invocation with a `.sh` path under `/dev/shm`. It does not
-  prove that the file ran or was malicious. A benign VM scenario exercises
-  the path from exec through stored alert to CLI. (P3.5.13, P1.6.1, P1.6.4)
+- The pack ships a few narrow [behavior rules](../../rules/README.md), all
+  experimental and audit only. A match does not prove malice. A benign VM
+  scenario for
+  [LNX-EXEC-0004](../../rules/behavior/execution/LNX-EXEC-0004.yaml)
+  exercises the path from exec through stored alert to CLI.
+  (P3.5.1, P3.5.2, P3.5.5, P3.5.13, P1.6.1, P1.6.4)
 - The engine validates behavior rules, resolves typed fields and matches
   single events and lineage. The agent verifies pack inventory, applies local
   overrides and publishes compiled rules together on reload. Evaluation limits
@@ -49,19 +59,31 @@ is partly implemented, only the working part is described here.
   reservation it is charged. A pack refused inside the compiler keeps its
   reason and findings when the local fallback fails too, and the running
   generation stays. (P3.1.11, P3.1.12)
-- **Scanning on demand only.** The engine supports SHA-256 and IP indicators
-  of compromise (IOCs), cached file verdicts and YARA-X. The agent loads pack
+- **File content.** After an exec the agent hashes the executable and
+  compares it with the loaded SHA-256 lists of indicators of compromise
+  (IOCs). It never delays the process, and misses one that exits first or
+  whose file identity is not proven (overlayfs, network and FUSE file
+  systems). YARA-X runs on demand only. The agent loads pack
   and local IOC lists, reading local lists one file at a time, and compiles
   YARA from verified pack bytes; a failed reload keeps the active generation.
   The pack ships licensed starter content: 311 Linux malware SHA-256 digests
   from ESET and 66 ESET and ReversingLabs YARA rules plus an EICAR test rule,
-  with [sources and refresh steps](../../rules/README.md). There are no live
-  scans. File integrity monitoring (FIM) has packaged
-  watchlists, not a baseline or event producer. (P3.3.1, P3.3.2, P3.3.7,
-  P3.3.9, P3.3.10, P3.5.9, P2.1.3)
+  with [sources and refresh steps](../../rules/README.md). File integrity
+  monitoring (FIM) has packaged watchlists, but no baseline, and the file
+  sensor does not read the lists. (P3.3.1, P3.3.2, P3.3.3, P3.3.7, P3.3.9,
+  P3.3.10, P3.5.9, P2.1.3)
+- A connection attempt to an address in an IP IOC list can match a rule.
+  The pack ships no IP list: supply one in the local rules directory
+  ([format](../architecture/IOC-LISTS.md)). (P3.3.1, P3.3.7, P3.5.5)
+- An executable path new to the host can match a rule, once the store has
+  recorded paths for 24 hours. It is a weak anomaly signal: only the path
+  counts, not the content, and only for an exec with a verified path. The
+  store holds a bounded number of paths and never forgets one; once it is
+  full, no new path is reported. (P3.6.1)
 - Root can run `syte-ctl scan <path>` on a file or directory. The agent
   scans it with the running content on a low-priority thread, one scan at
-  a time, never following symlinks or crossing file systems, within
+  a time, never following symlinks below the requested path's parent or
+  crossing file systems, within
   limits on size, time, entries and depth. Each file is reported matched,
   clean, skipped with the reason, or timed out; matches are stored as
   alerts. (P3.3.8)

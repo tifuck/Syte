@@ -21,8 +21,9 @@ current Linux preview, see [what works](../status/README.md).
 
 ## Data flow on one host
 
-Target design. The live process path updates the tree and tap, evaluates
-single-event behavior rules and sends alerts to the local store. It runs
+Target design. Live process, outbound TCP and file events update the tree
+and tap, run through single-event behavior rules and send alerts to the
+local store. The agent runs
 no response actions, even in `protect` mode.
 
 ```text
@@ -50,9 +51,9 @@ no response actions, even in `protect` mode.
 
 ## Process and thread model
 
-- One daemon process. Dedicated OS threads poll the eBPF ring buffers and the
-  two fanotify groups (notification and permission), so slow analysis never
-  delays the kernel side.
+- One daemon process. Dedicated OS threads poll the eBPF ring buffer and the
+  fanotify notification group. The permission group is planned with a thread
+  of its own, so slow analysis never delays the kernel side.
 - No async runtime (ADR-0020). One `control` thread serves the control
   socket with a `poll(2)` loop over the listening socket, the client
   sockets (non-blocking) and an `eventfd` for wake-ups; it sleeps until
@@ -97,8 +98,9 @@ no response actions, even in `protect` mode.
   recorded with the kinds it no longer covers; the others keep running.
   There is no in-process restart: systemd restarts the whole agent, which
   repeats the initial namespace checks and the capability probe (P1.4.3).
-- A planned worker pool handles hashing, YARA-X scans, archive
-  unpacking, optional `clamd` requests.
+- The `exec-ioc` thread at nice 10 hashes the executables of new processes
+  for the SHA-256 lists (P3.3.3). A planned worker pool handles live YARA-X
+  scans, archive unpacking, optional `clamd` requests.
 - Background and scheduled scans run at idle CPU and I/O priority
   (`nice`/`ionice`) and throttle or pause on battery or high host load
   (P3.3.6).
@@ -274,7 +276,8 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
   P6.5.3.
 - `file.rename_to` is one event: the destination in `path` and `id`, as
   for the other file kinds, and the source in `from`. Fileless execution is
-  a `fileless` flag (`memfd` or `deleted`) on `process.exec`, not a kind.
+  a `fileless` flag (`memfd` or `deleted`) on `process.exec`, not a kind;
+  the live exec sensor does not set it yet (P2.3.2).
 - `file.id` is the string `<volume>:<object>` in decimal (device and inode
   on Linux). User and group ids are strings (the decimal uid or gid today).
 - Paths, names and command lines are bounded (limits in
@@ -482,7 +485,8 @@ boundary; its crate docs have the details.
   [CLI contract](../../crates/ctl/README.md#process-observations).
 - `scan` (change role, P3.3.8): the `scan` thread scans one file or
   directory with the published IOC and YARA content, one scan at a time,
-  at nice 10, without following symlinks or crossing file systems, within
+  at nice 10, without following symlinks below the requested path's parent
+  or crossing file systems, within
   bounds on file size, time, entries, depth and bytes. The control thread
   waits for it without reading further requests, then writes one
   `scan_file` line per entry, a `scan` summary and `end`. Matches become
@@ -797,8 +801,9 @@ the process chain from the session leader down inside its evidence.
   ([INCIDENTS.md](INCIDENTS.md), P3.2.2).
 - `fim_baseline`: path, hash, size, mode, owner, group, xattrs, mtime,
   ctime, package owner, class.
-- `first_seen`: seen binaries, parent-child pairs, process destinations, SSH
-  origins and sudo users (P3.6.1).
+- `first_seen`: executable paths (P3.6.1), bounded and never pruned;
+  parent-child pairs, process destinations, SSH origins and sudo users are
+  planned.
 - `scan_history`, `scan_findings`: scan runs, profiles, counts and
   findings for `ctl report` (P5.1.4).
 - `quarantine`: index of vault entries with original metadata.
@@ -897,7 +902,8 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   `update_failed`, `update_refused`, `unstamped`, `forget_lost`,
   `reads`, `read_refused`, `failed`), and retention (`alerts.pruned`,
   `pruned_capped`, `pruned_incidents`, `pruned_events`, `pruned_audit`,
-  `prune_failed`, `store_bytes`).
+  `prune_failed`, `store_bytes`), exec hash checks (`alerts.exec_ioc_*`)
+  and first-seen paths (`alerts.first_seen_*`).
   The optional `rule_health` object sits beside `pipeline`, leaving its
   counters unchanged. It contains four counts since startup as decimal
   strings: `homes_dropped`, `homes_unresolved`, `home_read_failures` and

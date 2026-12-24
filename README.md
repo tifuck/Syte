@@ -52,9 +52,11 @@ reading a live agent in audit mode. Not mockups.
 
 - **Local only.** No cloud telemetry and no central server. Alerts,
   evidence and settings live in a SQLite store on the host.
-- **eBPF kernel telemetry.** CO-RE programs on `sched_process_exec`,
+- **Kernel telemetry.** eBPF CO-RE programs on `sched_process_exec`,
   `sched_process_fork` and `sched_process_exit` feed a live process tree
-  with full lineage.
+  with full lineage; one on `inet_sock_set_state` reports outbound TCP
+  connection attempts. fanotify reports changes in `/etc/cron.d` and
+  `/etc/systemd/system`.
 - **Native desktop app.** An unprivileged GTK 3 / WebKitGTK 4.1 app with
   10 screens, a Watcher status indicator in the top bar and login
   notifications, including a catch-up for alerts raised while you were
@@ -70,9 +72,10 @@ reading a live agent in audit mode. Not mockups.
 
 ## Status
 
-Syte is an **audit-only Linux preview**. Its one packaged behavior rule
-flags a narrow Bash invocation under `/dev/shm`. Neither the presence of
-the scanner library nor a running service implies broad malware coverage.
+Syte is an **audit-only Linux preview**. It ships a few experimental
+[behavior rules](rules/README.md), checks started executables against
+SHA-256 lists and scans files with YARA-X on demand only. Neither the
+scanner nor a running service implies broad malware coverage.
 
 See [what works on main](docs/status/README.md),
 [remaining work](docs/status/REMAINING.md) and the [design](docs/PLAN.md).

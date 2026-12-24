@@ -1,7 +1,8 @@
 # Linux sensors
 
-This design includes planned sensors. Only process exec, fork and exit
-currently produce live events; see [coverage](../status/README.md). Research basis:
+This design includes planned sensors. Live events today are process exec,
+fork and exit, outbound TCP connects, and changes to the direct children of
+two directories; see [coverage](../status/README.md). Research basis:
 [../research/2026-12-12-os-telemetry-apis.md](../research/2026-12-12-os-telemetry-apis.md).
 Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md).
 
@@ -27,7 +28,8 @@ each capability, marks those a built-in sensor needs and reports the agent
 as degraded while one is unavailable or a hook is not attached. Not probed
 yet: the kernel version, fanotify permission support, `FAN_MARK_IGNORE`,
 `FAN_MARK_EVICTABLE` and `FAN_REPORT_TARGET_FID`; there is no fallback
-backend to choose yet.
+backend to choose yet. The file sensor finds out itself whether the kernel
+has `FAN_RENAME`.
 Kernels below the support floor (ADR-0011) run with the sensors they support until
 the degraded backends land in v1 (P6.7.7).
 
@@ -35,12 +37,12 @@ the degraded backends land in v1 (P6.7.7).
 
 - eBPF on stable tracepoints first (`sched_process_exec`, `sched_process_fork`,
   `sched_process_exit`); kprobes or fentry only where no tracepoint exists.
-- Per exec: pid, tgid, ppid, process start time, uid/gid set, exe path,
+- Per exec, where known: pid, tgid, ppid, process start time, uid/gid set, exe path,
   argv (bounded, truncated flag), cwd, tty, session id, cgroup id, file
   identity of the exe (dev, inode), whether stdin/stdout/stderr are sockets
-  or pipes (reverse-shell signal), whether the exe is a memfd or deleted file,
-  relevant environment flags (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH`
-  anomalies when available).
+  or pipes (reverse-shell signal). Not reported yet: whether the exe is a
+  memfd or deleted file (P2.3.2) and relevant environment flags
+  (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH` anomalies).
 - Startup (P1.3.4): seed the tree from a bounded `/proc` walk of existing
   processes. Loaded mappings and open socket inventory belong to the
   separate full snapshot below.
@@ -291,7 +293,7 @@ check stay as they are.
   reports `sensor.process.built_in` 1 and `sensor.process.attached` 0.
   When both checks pass, the sensor runs on its own thread. Missing BTF,
   insufficient privileges, object-wide load failure or failure of the
-  required exec hook leaves all three kinds uncovered. Fork and exit
+  required exec hook leaves process and connect events uncovered. Fork, exit and connect
   failures after exec attaches are handled separately (below).
   A ring buffer that can no longer be waited on (a `poll` error, hang-up or invalid
   descriptor) ends the run as a failure after the usual shutdown. Its
@@ -399,8 +401,8 @@ check stay as they are.
 
 ### Fork and exit records (P1.3.2)
 
-The same `exec-sensor` object (`c5a94fde…a23b`) loaded and attached all
-three programs on Rocky 9.9 and Fedora 45. Both delivered ordered events
+The `exec-sensor` object of that change (`c5a94fde…a23b`) loaded and
+attached its three programs on Rocky 9.9 and Fedora 45. Both delivered ordered events
 through `ctl`, including a short-lived child and no spurious death on a
 worker exit. See [guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15)
 and [kernel semantics](../research/2026-12-15-linux-process-lifecycle.md).
@@ -429,7 +431,8 @@ exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
   in the order the kernel reserved them: a fork before the child's exec,
   an exec before its exit. This is not timestamp order across CPUs.
   Mixed batches retain that order through exec enrichment. Trade-off:
-  the three kinds share one 4 MiB ring, so a fork flood can make the ring
+  the process kinds share one 4 MiB ring (connects may fill half of it,
+  P2.2.1), so a fork flood can make the ring
   refuse exec records; each kind gets its own drop counter
   (`LIFECYCLE_COUNTS`, beside the unchanged `EXEC_RECORD_DROPS`; indexes in
   `lifecycle::counts`: fork and exit records the ring refused, thread
@@ -497,16 +500,17 @@ exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
   the creator, not sent as a second parent or substituted for the creator
   (RULES.md 6.2).
 - **Coverage.** Registration lists possible kinds, not live hooks. After
-  exec attaches, `ExecSensor` tries fork and exit independently. A missing
+  exec attaches, `ExecSensor` tries fork, exit and connect (P2.2.1)
+  independently. A missing
   program, verifier rejection or attach failure costs that hook. A missing
-  `LIFECYCLE_COUNTS` map costs both; the compatible exec-only v2 object
-  still delivers exec. `on_attach` reports both results once. The agent
+  `LIFECYCLE_COUNTS` map costs fork and exit; the compatible exec-only v2
+  object still delivers exec. `on_attach` reports the results once. The agent
   retains them in `HealthRelay::process_startup`, logs each failure and
   raises `agent:sensor-failed` on partial coverage. Live gauges under
-  `sensor.process.` are `attached` (exec only), `fork.attached` and
-  `exit.attached`; `fork.attach_failed` and `exit.attach_failed` count
-  failed attempts. The VM check covered the missing map; unit tests
-  simulate single-hook failures.
+  `sensor.process.` are `attached` (exec only), `fork.attached`,
+  `exit.attached` and `connect.attached`; `attach_failed` under each
+  optional hook counts failed attempts. The VM check covered the missing map;
+  unit tests simulate single-hook failures.
 - **Accounting.** The reader dispatches on the first word's family, not
   record size. `seen` includes rejects. Fork and exit each count malformed
   records, missing keys, filtered threads, ring losses and events accepted
@@ -530,9 +534,9 @@ exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
 ### Startup lineage (P1.3.4)
 
 The daemon calls `procfs::walk_seed(proc_root, cancelled)` at most once on a
-worker, only after both namespace checks pass and `ExecSensor::on_attach`
-confirms exec. The callback follows both optional hook attempts; neither
+confirms exec. The callback follows every optional hook attempt; none
 has to succeed. The sensor does not wait for the walk. Registration,
+`READY=1` and the first event are not attachment signals.
 `READY=1` and the first event are not attachment signals.
 
 - **Scope.** The seed shares the process reader below but skips `maps`,
@@ -765,24 +769,34 @@ share the worker and a missed deadline never publishes a fresh result.
 
 ## File sensor
 
+**Live today (P2.1.1, first slice):** a notification group with directory
+inode marks on `/etc/cron.d` and `/etc/systemd/system`, and on `/etc` and
+`/etc/systemd` to follow a root that is created or replaced. It reports
+changes to direct children, with no process. Limits and counters:
+[FIM-WATCHLISTS.md 8.6](FIM-WATCHLISTS.md#86-first-slice-p211). The rest of
+this section is design.
+
 - Two fanotify groups, because the kernel rejects permission classes on a
   group that reports file identifiers:
   - **Notification group (P2.1.1):** `FAN_CLASS_NOTIF` with
-    `FAN_REPORT_DFID_NAME` and FID reporting, filesystem or mount marks, for
-    create, write-close, move, delete and attribute change on watched trees.
-    File handles resolve with `open_by_handle_at`; filesystems without usable
-    handles (some FUSE mounts) produce counted, reported errors.
-  - **Permission group (P2.1.7):** `FAN_CLASS_CONTENT`, narrow marks,
+    `FAN_REPORT_DFID_NAME` and FID reporting, for create, write-close,
+    move, delete and attribute change on watched trees. Directory inode
+    marks where a root covers direct children; filesystem marks are an
+    option for whole trees, mount marks are not usable
+    (FIM-WATCHLISTS.md 8.3). Filesystems without usable handles (some FUSE
+    mounts) produce counted, reported errors.
     `FAN_OPEN_EXEC_PERM` (optionally `FAN_OPEN_PERM`), answered by a dedicated
     responder thread. The clean-file ignore marks live on this group.
-- Attribution: fanotify gives the pid; eBPF adds the full process key.
+- Attribution: fanotify gives the pid; eBPF is to add the full process key
+  (P2.1.2).
 - **Clean-file cache (P2.1.6):** a file with a clean verdict gets a fanotify
   inode ignore mark without `FAN_MARK_IGNORED_SURV_MODIFY`, so the kernel
   clears it on the next modification and the file is re-evaluated without
   polling. Marks use `FAN_MARK_EVICTABLE` when the probe finds it, so they
   never pin inodes; otherwise the agent keeps a bounded set and removes the
   oldest. A rule update flushes them.
-- Watch list from `rules/fim/` plus config. Sensitive paths are always watched.
+- Watch list from `rules/fim/` plus config. Sensitive paths are to be
+  watched always.
 - Permission events (`FAN_OPEN_EXEC_PERM`, optionally `FAN_OPEN_PERM`) only
   for enforcement and scan-on-exec, on narrow marks. The kernel holds each
   event until the agent answers or closes the fanotify descriptor; it has no
@@ -796,8 +810,9 @@ share the worker and a missed deadline never publishes a fresh result.
   (ADR-0013).
 - `FAN_OPEN_EXEC_PERM` fires only for `execve`, `execveat` and `uselib`.
   Scripts passed to an interpreter, binaries loaded by `ld.so <file>` and
-  memfd exec avoid it. The process sensor detects these; blocking them needs
-  BPF LSM (P7.3.5).
+  memfd exec avoid it. The process sensor reports the interpreter or loader
+  that ran, and a memfd exec without the fileless flag (P2.3.2); blocking
+  them needs BPF LSM (P7.3.5).
 - Exclude by filesystem type (proc, sysfs, network filesystems by default).
 - **Sensitive reads (P2.1.4):** reads of `/etc/shadow`, SSH private keys,
   cloud and Kubernetes credentials, browser profiles, crypto wallets,
@@ -813,7 +828,7 @@ share the worker and a missed deadline never publishes a fresh result.
 ### Outbound TCP connects (P2.2.1)
 
 The only live network events so far: `net.connect` for TCP over IPv4 and
-IPv6. The other bullets of this section are design.
+IPv6. The bullets under "Planned coverage" are design.
 
 - **Hook.** A raw tracepoint on `inet_sock_set_state` in the
   `exec-sensor` object
