@@ -22,8 +22,9 @@
 //!   so the unified hierarchy is mounted at `/sys/fs/cgroup`; a v1 or
 //!   hybrid layout is missing. No sensor uses cgroups yet.
 //! - [`FANOTIFY_CAPABILITY`]: `fanotify_init(FAN_CLASS_NOTIF)` succeeds, as
-//!   root only. No sensor uses fanotify yet; permission events and mark
-//!   flags are not probed.
+//!   root only. The file sensor uses it (`daemon` module docs) and finds
+//!   out itself which report flags the kernel has; permission events and
+//!   mark flags are not probed.
 //! - [`SYSTEMD_CAPABILITY`]: `<run>/systemd/system` is a directory, the
 //!   test of `sd_booted(3)`.
 //!

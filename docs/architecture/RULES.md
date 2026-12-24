@@ -29,7 +29,8 @@ forms:
 
 Conditions read fields of the event, of the acting process and its
 lineage (parent and ancestors, from the process tree). Engine signals
-such as first-seen and provenance are reserved (4.13). There is no
+such as provenance are reserved (4.13), except `net.remote.ioc` (4.9) and
+`process.first_seen.exe` (4.5). There is no
 scripting and no user-defined function. Every construct has a bounded
 cost, and every limit is in section 10.
 
@@ -343,6 +344,42 @@ event, these fields are absent. The tree does not keep older argv.
 | `process.caps.permitted` | `Capabilities.permitted` | same | not read |
 | `process.caps.inheritable` | `Capabilities.inheritable` | same | not read |
 | `process.caps.ambient` | `Capabilities.ambient` | same | not read |
+| `process.first_seen.exe` | first-seen store | `bool` | see below; always on every kind but `process.exec` |
+
+`process.first_seen.exe` says whether the executable path is new on this
+host (P3.6.1). It is an anomaly, not a sign of malware: use it in rules of
+category `anomaly` and severity `low`, or together with other conditions.
+
+- **true** once per path, on the first `process.exec` seen of it after the
+  learning period, and only after the store has committed the path as new.
+  The agent evaluates the event at once with the field absent, holds the
+  matches that true would add, and raises them when the commit is
+  confirmed, normally about a second later. They cite the original event,
+  use its lineage and the rules in force at that time. A rule that already
+  matched without the field does not match again.
+- **false** when the store holds the path already.
+- **absent** otherwise: while learning for a path not stored yet, for an
+  exec still waiting for the store, and whenever novelty cannot be proven.
+  That is: no store or no readable baseline, a failed write, a full store
+  or queue, an exhausted evaluation (12.1), a clock before 2025, or no
+  verified path. A verified path is `process.exe` with a `process.exe_id`,
+  absolute, not truncated, not deleted or a memfd, not in a known
+  container. `process.args` is never used. After such a failure a later exec
+  of the path can still be the new one. `alerts.first_seen_*` in `status`
+  counts these cases.
+
+The learning period is the 24 hours from the first stored observation.
+It is finite and changes only this field: no rule, alert or severity is
+suppressed by it. The rest of it after a restart follows the wall clock,
+so a clock wrongly set ahead at that restart ends it early.
+
+Only the path counts. A changed file at a known path is not new, a known
+file at a new path is, and a path in a mount namespace the agent does not
+recognize is taken as it reads there. Execs the agent did not see, such as
+those of processes started before it, are not in the baseline. The store
+holds at most 16,384 paths and 1 MiB of path bytes and never forgets one;
+once full, no new path is reported. A crash between the commit and the
+alert loses that alert.
 
 The `process.env.*` values are colon- or space-separated lists, so they are
 `text`, not `path`: `~` does not expand in them.
@@ -444,6 +481,7 @@ for `file.rename_to`) and `file.sensitive_read` (`SensitiveRead`).
 | `net.local.port` | `Connection.local` (port) | `port` | same | not known |
 | `net.remote.ip` | `Connection.remote` (address) | `ip` | same | `net.listen`, or not known |
 | `net.remote.port` | `Connection.remote` (port) | `port` | same | same |
+| `net.remote.ioc` | lookup of `Connection.remote` (address) | `bool` | `net.connect`, `net.accept` | remote address not known |
 | `net.raw.family` | `RawSocket.family` | `enum`: `inet`, `inet6`, `packet` | `net.raw_socket` | never |
 | `net.raw.protocol` | `RawSocket.protocol` | `int` (u16): IP protocol or EtherType | `net.raw_socket` | never |
 | `net.promisc.interface` | `Promisc.interface` | `text` (256) | `net.promisc` | never |
@@ -451,6 +489,13 @@ for `file.rename_to`) and `file.sensitive_read` (`SensitiveRead`).
 
 The IPv6 scope id of a `SocketAddr` is not part of `ip`. An IPv4-mapped
 IPv6 address (`::ffff:a.b.c.d`) compares as the IPv4 address (5.7).
+
+`net.remote.ioc` is true when a network of a loaded IP IOC list contains
+the remote address (IOC-LISTS.md 8) and false when none does, also while no
+IP list is loaded. It reads the IOC set of the same generation as the rule,
+so a reload changes both together and a refused reload changes neither. The
+lookup is in memory and runs at most once per event. A library caller that
+binds no set (`CompiledRules::with_ioc`) sees the field as absent.
 
 ### 4.10 Auth payloads
 
@@ -504,8 +549,7 @@ These fields exist in the event types but rules cannot name them.
 ### 4.13 Reserved fields
 
 These names are part of format v1 but not available to rules. The parser
-rejects them with R019, even if a source component already exists. For
-example, the IOC lookup API alone does not enable `net.remote.ioc`. Once
+rejects them with R019, even if a source component already exists. Once
 wired into rule resolution, a field becomes valid without a format change;
 a pack that uses it declares the minimum agent version in its manifest
 (PACKS.md 4.3).
@@ -514,14 +558,14 @@ Engine signals reach rules as fields, never as extra event kinds: the
 engine component that computes a signal sets it on the event before rule
 dispatch, so indexing by kind and every operator still apply, and no extra
 events are generated. A signal that is not ready when the event is
-evaluated is absent; the evaluator never waits for one (section 12).
+evaluated is absent; the evaluator never waits for one (section 12). For
+`process.first_seen.exe` the matches it would add are held instead (4.5).
 
 | Field | Class | Kinds | Source | Arrives with |
 |---|---|---|---|---|
 | `process.provenance` (also `process.parent.`, `process.ancestors.`, `target.` `provenance`) | `enum`: `packaged_unmodified`, `packaged_modified`, `local_known`, `unknown` | every kind with a process | binary provenance | P3.6.2 (type in P1.2.4) |
 | `process.exe_sha256` | `text`, 64 lowercase hex digits | every kind with a process | tree, exe hash (lazy) | P3.3.1 |
 | `process.cmdline_signals` | list of `enum`: `base64`, `hex`, `high_entropy` | `process.exec` | command-line analyzer | P3.6.3 |
-| `process.first_seen.exe` | `bool` | `process.exec` | first-seen: new binary on host | P3.6.1 |
 | `process.first_seen.parent_child` | `bool` | `process.exec` | first-seen: new parent-child pair | P3.6.1 |
 | `net.first_seen.remote` | `bool` | `net.connect` | first-seen: new destination for the process | P3.6.1 |
 | `auth.first_seen.source` | `bool` | `auth.login` | first-seen: SSH user and source IP | P3.6.1 |
@@ -531,7 +575,6 @@ evaluated is absent; the evaluator never waits for one (section 12).
 | `process.risk_score` | `int` (u32) | every kind with a process | process-tree risk score | P6.6.1 (v1) |
 | `file.timestomp` | `bool` | `file.attr_change`, `file.write_close` | FIM: mtime moved backwards | P3.4.1 |
 | `file.has_caps` | `bool` | file kinds with metadata | file capability xattr present | P3.5.3 (needs a `FileMeta` field, B.2) |
-| `net.remote.ioc` | `bool` | `net.connect`, `net.accept` | remote address is on an IOC IP list | P3.3.1 (IP lists, B.2) |
 | `net.remote.domain` | `text` (256) | `net.connect` | IP-to-domain cache | P6.7.2 (v1) |
 
 `process.cmdline_signals` is a list: the operators apply to any element,
@@ -1506,7 +1549,10 @@ So that rule authors know what is cheap:
   Arguments contribute separately to the same hit flags; `cmdline` is a
   different field. Hits never carry over to another event.
 - Fields cost by tier: (1) envelope, snapshot and payload fields, including
-  `target.key` and `target.pid`: direct reads; (2) tree fields: exec facts
+  `target.key` and `target.pid`: direct reads, `net.remote.ioc`: one
+  lookup per event (4.9), and `process.first_seen.exe`: one lookup per exec,
+  and a second evaluation of the event for a path that may be new, if a
+  rule read the field (4.5); (2) tree fields: exec facts
   on non-exec kinds, `process.parent.*`, other `target.*` fields and
   `process.ancestors.*` (up to 16 ancestors);
   (3) engine signals (4.13): read if present, never awaited; (4) sequence
@@ -1869,7 +1915,8 @@ match:
 Each line of the DETECTION.md default catalog for the MVP rule tasks,
 checked against v1. Verdicts:
 
-- **now**: expressible with fields that exist;
+- **now**: expressible with fields that exist, whether or not a sensor
+  reports the events yet;
 - **signal**: needs a reserved field (4.13) from the named task;
 - **partial**: expressible, but less precise than the catalog line; the
   gap is in B.2 or B.3;
@@ -1919,7 +1966,7 @@ File rules assume the file sensor watches the paths they name (B.2, item
 | Port scanning | P3.5.12 | partial | example LNX-DISC-0002 (ports) and a second rule with `distinct: net.remote.ip`; needs failed connection attempts reported (B.2-3) |
 | Outbound SSH from non-SSH clients | P3.5.12 | now | `net.connect`, `net.remote.port: 22`, `none` over `ssh`, `scp`, `sftp`, `rsync`, `git` |
 | SSH brute force against this host | P3.5.12 | now | example LNX-CRED-0010 |
-| Connections to IOC IPs | P3.5.5 | signal | `net.remote.ioc` (B.2-4) |
+| Connections to IOC IPs | P3.5.5 | now | `net.connect`, `net.accept` with `net.remote.ioc: true` (4.9) |
 | Raw or packet sockets, promiscuous interfaces | P3.5.5 | now | example LNX-CRED-0011; `net.promisc` with `net.promisc.enabled: true` |
 | Mass deletion in configured data directories | P3.5.5 | partial | threshold on `file.delete`, `by: [process.key]`; the directories are operator data, so it is a local rule written by the operator (B.3) |
 | v1 and later lines (IOC domains, large uploads, GeoIP, DGA, miners, ransomware, P6.6, P7) | P6.6, P6.7, P7 | not checked | outside the MVP rule tasks; `net.remote.domain` is reserved (P6.7.2) |
@@ -1944,9 +1991,8 @@ all-or-nothing packs and per-file local loading, and no `mode` in rules.
    P1.2 or P2.1.1).
 3. Failed connections: port-scan rules need connection attempts that fail
    (refused, timed out), with an outcome; P2.2.1 should report them.
-4. IP IOC lists: P3.3.1 supplies lookup. `net.remote.ioc` stays reserved
-   until the active generation includes the IOC set (P3.3.7) and field
-   resolution uses it.
+4. IP IOC lists: done. `net.remote.ioc` reads the IOC set of the active
+   generation (4.9).
 5. Watched paths: file events arrive only for watched trees. The rule
    loader must add the directory prefix of every `file.path` pattern of the
    loaded rules to the file sensor's watch set, or rules on unwatched paths

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use rusqlite::ErrorCode;
 use syte_common::EventKey;
 
-use crate::{ALLOWLIST_ENTRIES_MAX, AllowlistId};
+use crate::{ALLOWLIST_ENTRIES_MAX, AllowlistId, EXE_BATCH_MAX};
 
 /// Everything a store operation can fail with.
 ///
@@ -98,6 +98,9 @@ pub enum Error {
     DuplicateAllowlistEntry(AllowlistId),
     /// The store holds the most allowlist entries it may.
     AllowlistFull,
+    /// More than [`EXE_BATCH_MAX`] observations in one
+    /// [`Store::record_exe_paths`](crate::Store::record_exe_paths) call.
+    ExeBatchTooLarge,
 }
 
 /// Result of store operations.
@@ -165,6 +168,10 @@ impl fmt::Display for Error {
             Self::AllowlistFull => write!(
                 f,
                 "the allowlist holds {ALLOWLIST_ENTRIES_MAX} entries, the most it may"
+            ),
+            Self::ExeBatchTooLarge => write!(
+                f,
+                "more than {EXE_BATCH_MAX} executable observations in one batch"
             ),
         }
     }

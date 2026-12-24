@@ -104,6 +104,10 @@ I/O; the agent reads the directories.
   target evidence.
   For matches without evidence use `evaluate` **instead**; it returns
   `Result<Vec<PlannedRule<'_>>, WorkExhausted>`. Neither API runs actions.
+- `rule_matches` leaves `process.first_seen.exe` absent;
+  `rule_matches_with` takes its value. `first_seen_matches` returns, owned,
+  what a true value would add, evaluated against the same tree. The caller
+  raises it through `confirmed` once its store has recorded the path as new.
 - Each event has 67,108,864 ordinary work units and a separate 276,824,064
   units for regex and glob scans. Each such scan charges the group
   reservation times the input length in bytes plus one end position,
@@ -297,7 +301,8 @@ missing evidence, severity, closing, limits) and `tests/incident_flow.rs`
 ## IOC matching (`src/ioc/`)
 
 Known-bad indicators (IOC-LISTS.md): SHA-256 lists for files, IP lists for
-the rule field `net.remote.ioc`. Pure except for hashing, which reads an
+the rule field `net.remote.ioc` (`CompiledRules::with_ioc` binds the set of
+the same generation). Pure except for hashing, which reads an
 open file; no threads, events or directory walks.
 
 - `parse_list(source, path, bytes)`: one list file into its header,

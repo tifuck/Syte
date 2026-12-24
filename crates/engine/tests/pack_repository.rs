@@ -12,8 +12,10 @@ use std::sync::Arc;
 use ioc_common::TempDir;
 use sha2::Digest;
 use syte_common::{
-    Argv, BootId, Category, Confidence, Event, EventId, EventPayload, Exec, HostId, Mode, MonoTime,
-    PathText, ProcessKey, ProcessRef, ProcessSnapshot, Severity, Sha256, TechniqueId, WallTime,
+    Alert, Argv, BootId, Category, Confidence, Connection, Direction, Event, EventId, EventPayload,
+    Exec, FileEvent, FileRename, HostId, Mode, MonoTime, PathText, ProcessKey, ProcessRef,
+    ProcessSnapshot, Protocol, SensitiveRead, Severity, Sha256, Stdio, StdioKind, TechniqueId,
+    WallTime,
 };
 use syte_engine::alert::build_rule_alert;
 use syte_engine::ioc::{IocSetBuilder, Origin, open_regular, parse_list};
@@ -93,7 +95,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 4);
+    assert_eq!(verified.manifest().version(), 6);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Ioc), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Yara), Some(1));
@@ -102,7 +104,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         .map(|f| f.path())
         .collect();
     assert_eq!(fim, ["fim/sensitive.yaml", "fim/system.yaml"]);
-    assert_eq!(verified.files().len(), 7);
+    assert_eq!(verified.files().len(), 13);
     // The manifest's inventory is exactly what the documented procedure
     // gives, byte for byte.
     let text = String::from_utf8(manifest.clone()).unwrap();
@@ -113,8 +115,19 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
 fn repository_rules() -> RuleSet {
     repository_pack(|verified| {
         let files = verified.rule_files(Source::PackagedPack);
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, "execution/LNX-EXEC-0004.yaml");
+        let paths: Vec<&str> = files.iter().map(|f| f.path).collect();
+        assert_eq!(
+            paths,
+            [
+                "command-and-control/LNX-C2-0001.yaml",
+                "execution/LNX-EXEC-0001.yaml",
+                "execution/LNX-EXEC-0004.yaml",
+                "execution/LNX-EXEC-0008.yaml",
+                "execution/LNX-EXEC-0009.yaml",
+                "persistence/LNX-PERSIST-0001.yaml",
+                "persistence/LNX-PERSIST-0002.yaml",
+            ]
+        );
         let set = load_rule_set(&files);
         assert_eq!(set.pack(), PackStatus::Loaded, "{:?}", set.diagnostics());
         assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
@@ -200,12 +213,12 @@ fn the_starter_yara_rules_compile_and_match_only_the_generated_test_file() {
 #[test]
 fn the_repository_pack_matches_its_manifest() {
     let set = repository_rules();
-    assert_eq!(set.rules().len(), 1);
-    let rule = &set.rules()[0];
-    assert_eq!(rule.id().as_str(), "LNX-EXEC-0004");
-    assert_eq!(rule.status(), Status::Experimental);
-    assert!(rule.response().is_empty());
-    assert_eq!(set.effective_mode(rule, Mode::Protect), Mode::Audit);
+    assert_eq!(set.rules().len(), 7);
+    for rule in set.rules() {
+        assert_eq!(rule.status(), Status::Experimental);
+        assert!(rule.response().is_empty());
+        assert_eq!(set.effective_mode(rule, Mode::Protect), Mode::Audit);
+    }
 }
 
 const BASH: &str = "/usr/bin/bash";
@@ -319,4 +332,356 @@ fn bash_invocation_requires_the_actor_and_a_complete_direct_argument() {
     ] {
         reject(exec(Some(BASH.into()), Argv::from_args(args)));
     }
+}
+
+/// The alert of the only rule that matches `event`, or `None`.
+fn only_alert(rules: &CompiledRules, event: &Event) -> Option<Alert> {
+    let hits = matches(rules, event);
+    assert!(hits.iter().len() <= 1, "{event:?}");
+    let (mode, hit) = hits.iter().next()?;
+    assert_eq!(mode, Mode::Audit);
+    let EventPayload::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+        panic!("expected alert.raise")
+    };
+    assert_eq!(alert.category, Category::Behavior);
+    assert_eq!(alert.evidence.events.items(), [event.key()]);
+    Some(alert)
+}
+
+fn shell(name: Option<&str>, stdin: StdioKind, stdout: StdioKind) -> Event {
+    let snapshot = ProcessSnapshot {
+        name: name.map(Into::into),
+        ..ProcessSnapshot::default()
+    };
+    let mut event = exec(None, Argv::from_args(["sh"]));
+    event.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(42, 1),
+        Arc::new(snapshot),
+    ));
+    let EventPayload::ProcessExec(exec) = &mut event.payload else {
+        unreachable!()
+    };
+    exec.stdio = Some(Stdio {
+        stdin,
+        stdout,
+        stderr: StdioKind::Tty,
+    });
+    event
+}
+
+#[test]
+fn a_shell_on_network_sockets_raises_an_audit_alert() {
+    use StdioKind::NetSocket;
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    for name in ["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox"] {
+        let alert = only_alert(&rules, &shell(Some(name), NetSocket, NetSocket)).unwrap();
+        assert_eq!(alert.rule_id.as_str(), Some("LNX-EXEC-0001"));
+        assert_eq!(alert.severity, Severity::High);
+        assert_eq!(alert.confidence, Confidence::Medium);
+        let attack = TechniqueId::new(1059, Some(4)).unwrap();
+        assert_eq!(alert.attack.items(), [attack]);
+    }
+}
+
+#[test]
+fn a_socket_shell_needs_a_shell_and_both_network_streams() {
+    use StdioKind::NetSocket;
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    for name in [None, Some("python3"), Some("bash.sh"), Some("BASH")] {
+        assert_eq!(only_alert(&rules, &shell(name, NetSocket, NetSocket)), None);
+    }
+    for other in [
+        StdioKind::Closed,
+        StdioKind::Tty,
+        StdioKind::Pipe,
+        StdioKind::Socket,
+        StdioKind::File,
+        StdioKind::Other,
+        StdioKind::UnixSocket,
+    ] {
+        for (stdin, stdout) in [(NetSocket, other), (other, NetSocket), (other, other)] {
+            assert_eq!(only_alert(&rules, &shell(Some("sh"), stdin, stdout)), None);
+        }
+    }
+    let mut unread = shell(Some("sh"), NetSocket, NetSocket);
+    let EventPayload::ProcessExec(exec) = &mut unread.payload else {
+        unreachable!()
+    };
+    exec.stdio = None;
+    assert_eq!(only_alert(&rules, &unread), None);
+}
+
+#[test]
+fn a_program_below_dev_shm_raises_an_audit_alert() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    for exe in [
+        PathText::from("/dev/shm/a"),
+        PathText::from("/dev/shm/.hidden/dir/a b"),
+        PathText::from_partial_bytes(b"/dev/shm/long"),
+    ] {
+        let event = exec(Some(exe), Argv::from_args(["/usr/bin/true"]));
+        let alert = only_alert(&rules, &event).unwrap();
+        assert_eq!(alert.rule_id.as_str(), Some("LNX-EXEC-0008"));
+        assert_eq!(alert.severity, Severity::Medium);
+        assert_eq!(alert.confidence, Confidence::Low);
+        assert_eq!(
+            alert.attack.items(),
+            [TechniqueId::new(1059, None).unwrap()]
+        );
+    }
+}
+
+#[test]
+fn a_dev_shm_program_is_the_executable_and_not_an_argument() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    let argv = Argv::from_args(["/dev/shm/a", "/dev/shm/b"]);
+    for exe in [
+        None,
+        Some("/usr/bin/python3".into()),
+        Some("/dev/shm".into()),
+        Some("/dev/shm/".into()),
+        Some("/dev/shm2/a".into()),
+        Some("/srv/dev/shm/a".into()),
+        Some("/tmp/a".into()),
+        Some(PathText::from_partial_bytes(b"/dev/shm")),
+    ] {
+        let event = exec(exe, argv.clone());
+        assert_eq!(only_alert(&rules, &event), None, "{event:?}");
+    }
+    let mut other_kind = exec(Some("/dev/shm/a".into()), argv);
+    other_kind.payload = EventPayload::FileCreate(file("/tmp/a"));
+    assert_eq!(only_alert(&rules, &other_kind), None);
+}
+
+fn file(path: &str) -> FileEvent {
+    FileEvent {
+        path: path.into(),
+        id: None,
+        meta: None,
+    }
+}
+
+fn renamed(from: &str, path: &str) -> EventPayload {
+    EventPayload::FileRenameTo(FileRename {
+        path: path.into(),
+        id: None,
+        from: from.into(),
+        meta: None,
+    })
+}
+
+fn file_event(payload: EventPayload) -> Event {
+    let mut event = exec(Some("/usr/bin/cp".into()), Argv::from_args(["cp"]));
+    event.payload = payload;
+    event
+}
+
+#[test]
+fn a_changed_persistence_file_raises_an_audit_alert() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    let cron = [TechniqueId::new(1053, Some(3)).unwrap()];
+    let systemd = [
+        TechniqueId::new(1543, Some(2)).unwrap(),
+        TechniqueId::new(1053, Some(6)).unwrap(),
+    ];
+    for (id, attack, path) in [
+        ("LNX-PERSIST-0001", &cron[..], "/etc/cron.d/job"),
+        ("LNX-PERSIST-0001", &cron, "/etc/cron.d/.hidden"),
+        (
+            "LNX-PERSIST-0002",
+            &systemd,
+            "/etc/systemd/system/a.service",
+        ),
+        ("LNX-PERSIST-0002", &systemd, "/etc/systemd/system/a@.timer"),
+    ] {
+        for payload in [
+            EventPayload::FileCreate(file(path)),
+            EventPayload::FileWriteClose(file(path)),
+            EventPayload::FileDelete(file(path)),
+            renamed("/tmp/staged", path),
+        ] {
+            let mut event = file_event(payload);
+            let alert = only_alert(&rules, &event).unwrap();
+            assert_eq!(alert.rule_id.as_str(), Some(id));
+            assert_eq!(alert.severity, Severity::Medium);
+            assert_eq!(alert.confidence, Confidence::Low);
+            assert_eq!(alert.attack.items(), attack);
+            assert_eq!(alert.evidence.files.items()[0].path.as_str(), Some(path));
+            // A sensor that cannot name the process still reports the change.
+            event.proc = None;
+            assert!(only_alert(&rules, &event).is_some());
+        }
+    }
+}
+
+#[test]
+fn a_persistence_alert_needs_a_change_to_a_direct_child() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    for path in [
+        "/etc/cron.d",
+        "/etc/cron.d/",
+        "/etc/cron.d/sub/job",
+        "/etc/cron.daily/job",
+        "/etc/crontab",
+        "/srv/etc/cron.d/job",
+        "/etc/systemd/system",
+        "/etc/systemd/system/multi-user.target.wants/a.service",
+        "/etc/systemd/system/a.service.d/override.conf",
+        "/etc/systemd/system.conf",
+        "/etc/systemd/user/a.service",
+        "/usr/lib/systemd/system/a.service",
+    ] {
+        for payload in [
+            EventPayload::FileCreate(file(path)),
+            EventPayload::FileWriteClose(file(path)),
+            EventPayload::FileDelete(file(path)),
+            renamed("/etc/cron.d/job", path),
+            renamed("/etc/systemd/system/a.service", path),
+        ] {
+            let event = file_event(payload);
+            assert_eq!(only_alert(&rules, &event), None, "{event:?}");
+        }
+    }
+    for path in ["/etc/cron.d/job", "/etc/systemd/system/a.service"] {
+        for payload in [
+            EventPayload::FileAttrChange(file(path)),
+            EventPayload::FileSensitiveRead(SensitiveRead {
+                path: path.into(),
+                id: None,
+                target: None,
+            }),
+        ] {
+            assert_eq!(only_alert(&rules, &file_event(payload)), None);
+        }
+    }
+}
+
+fn connection(remote: Option<&str>) -> Connection {
+    Connection {
+        protocol: Protocol::Tcp,
+        direction: Some(Direction::Outbound),
+        // Listed below: a local address must not count.
+        local: Some("192.0.2.1:40000".parse().unwrap()),
+        remote: remote.map(|addr| addr.parse().unwrap()),
+    }
+}
+
+/// The pack's rules with a local list, as an operator would add it.
+fn rules_with_addresses(mode: Mode, entries: &str) -> CompiledRules {
+    let list = format!("{}{entries}", ioc_common::head("ip"));
+    let mut builder = IocSetBuilder::new();
+    assert!(builder.add_file(Source::Local, "t.ioc.txt", list.as_bytes()));
+    let load = builder.finish();
+    assert!(load.diagnostics().is_empty(), "{:?}", load.diagnostics());
+    CompiledRules::new(Arc::new(repository_rules()), mode, &[])
+        .unwrap()
+        .with_ioc(Arc::new(load.into_set()))
+}
+
+#[test]
+fn a_connection_with_a_listed_address_raises_an_audit_alert() {
+    let rules = rules_with_addresses(Mode::Protect, "192.0.2.0/25\n2001:db8:1::/48\n");
+    for remote in [
+        "192.0.2.10:443",
+        "[::ffff:192.0.2.10]:443",
+        "[2001:db8:1::5]:80",
+    ] {
+        for payload in [EventPayload::NetConnect, EventPayload::NetAccept] {
+            let event = file_event(payload(connection(Some(remote))));
+            let hits = matches(&rules, &event);
+            assert_eq!(hits.iter().len(), 1, "{event:?}");
+            let (mode, hit) = hits.iter().next().unwrap();
+            assert_eq!(mode, Mode::Audit);
+            let EventPayload::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+                panic!("expected alert.raise")
+            };
+            assert_eq!(alert.rule_id.as_str(), Some("LNX-C2-0001"));
+            assert_eq!(alert.category, Category::Malware);
+            assert_eq!(alert.severity, Severity::High);
+            assert_eq!(alert.confidence, Confidence::Medium);
+            assert_eq!(
+                alert.attack.items(),
+                [TechniqueId::new(1071, None).unwrap()]
+            );
+            assert_eq!(alert.evidence.events.items(), [event.key()]);
+        }
+    }
+}
+
+#[test]
+fn a_connection_alert_needs_a_listed_remote_address() {
+    let rules = rules_with_addresses(Mode::Audit, "192.0.2.0/25\n2001:db8:1::/48\n");
+    for remote in [
+        None,
+        Some("192.0.2.128:443"),
+        Some("127.0.0.1:443"),
+        Some("[2001:db8:2::5]:443"),
+    ] {
+        for payload in [EventPayload::NetConnect, EventPayload::NetAccept] {
+            let event = file_event(payload(connection(remote)));
+            assert_eq!(only_alert(&rules, &event), None, "{event:?}");
+        }
+    }
+    let listed = connection(Some("192.0.2.10:443"));
+    let close = file_event(EventPayload::NetClose(listed.clone()));
+    assert_eq!(only_alert(&rules, &close), None);
+    // The pack itself has no address: without a local list nothing matches.
+    let shipped = repository_pack(|verified| {
+        let mut builder = IocSetBuilder::new();
+        for file in verified.files_of(ContentKind::Ioc) {
+            builder.add(parse_list(
+                Source::PackagedPack,
+                file.relative_path(),
+                file.bytes(),
+            ));
+        }
+        builder.finish().into_set()
+    });
+    assert_eq!(shipped.ip_len(), 0);
+    let connect = file_event(EventPayload::NetConnect(listed));
+    let plain = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    assert_eq!(only_alert(&plain, &connect), None);
+    let plain = plain.with_ioc(Arc::new(shipped));
+    assert_eq!(only_alert(&plain, &connect), None);
+}
+
+#[test]
+fn a_new_program_path_raises_an_audit_anomaly_only_once_confirmed() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    let event = exec(Some("/opt/tool".into()), Argv::from_args(["tool"]));
+    let mut tree = ProcessTree::new(8, 1 << 20);
+    tree.observe(&event);
+    let mut scratch = EvaluationScratch::default();
+    // A known path, and one the store has not answered for or never will.
+    for seen in [Some(false), None] {
+        let hits = rules
+            .rule_matches_with(&event, &tree, &mut scratch, seen)
+            .unwrap();
+        assert_eq!(hits.iter().len(), 0, "{seen:?}");
+    }
+    let unknown = rules.rule_matches(&event, &tree, &mut scratch).unwrap();
+    let held = rules
+        .first_seen_matches(&unknown, &tree, &mut scratch)
+        .unwrap()
+        .unwrap();
+    let confirmed = rules.confirmed(&held);
+    assert_eq!(confirmed.iter().len(), 1);
+    let (mode, hit) = confirmed.iter().next().unwrap();
+    assert_eq!(mode, Mode::Audit);
+    let EventPayload::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+        panic!("expected alert.raise")
+    };
+    assert_eq!(alert.rule_id.as_str(), Some("LNX-EXEC-0009"));
+    assert_eq!(alert.category, Category::Anomaly);
+    assert_eq!(alert.severity, Severity::Low);
+    assert_eq!(alert.confidence, Confidence::Low);
+    assert!(alert.attack.items().is_empty());
+    assert_eq!(alert.evidence.events.items(), [event.key()]);
+
+    // The signal is for execs only.
+    let connect = file_event(EventPayload::NetConnect(connection(None)));
+    let hits = rules
+        .rule_matches_with(&connect, &tree, &mut scratch, Some(true))
+        .unwrap();
+    assert_eq!(hits.iter().len(), 0);
 }

@@ -20,8 +20,8 @@ rustc --edition=2024 --crate-name live_alert_json -O -D warnings \
     tests/integration/live-alert-json.rs -o "$art/live-alert-json"
 cp "$B/syte-agent" "$B/syte-ctl" \
     tests/integration/live-alert.sh tests/integration/exec-sensor-lib.sh \
-    tests/scenarios/LNX-EXEC-0004.sh rules/pack.manifest \
-    rules/behavior/execution/LNX-EXEC-0004.yaml \
+    tests/scenarios/LNX-EXEC-*.sh rules/pack.manifest \
+    rules/behavior/*/*.yaml \
     rules/fim/sensitive.yaml rules/fim/system.yaml \
     rules/ioc/eset-linux.ioc.txt rules/yara/eset-linux.yar \
     rules/yara/reversinglabs-linux.yar rules/yara/syte-test.yar "$art/"

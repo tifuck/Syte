@@ -89,7 +89,12 @@ update_units="usr/lib/systemd/system/syte-update.service usr/lib/systemd/system/
 # base_core and update_units only.
 scan_content="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar
 $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
-core="$base_core $update_units $scan_content"
+# The behavior rules after LNX-EXEC-0004. Receipts from before them own the
+# three lists above only.
+more_rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
+$pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
+$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
+core="$base_core $update_units $scan_content $more_rules"
 prior_core=$core
 access=usr/lib/syte/desktop-access.sh
 enrollment=usr/lib/syte/desktop-user
@@ -123,6 +128,8 @@ if ! absent "$root/$receipt"; then
 		prior_core=$base_core
 	elif ! grep -Fq "  ${scan_content%% *}" "$root/$receipt"; then
 		prior_core="$base_core $update_units"
+	elif ! grep -Fq "  ${more_rules%% *}" "$root/$receipt"; then
+		prior_core="$base_core $update_units $scan_content"
 	fi
 	case $old in
 		cli) owned=$prior_core ;;
@@ -144,7 +151,8 @@ fi
 check_tree() {
 	[ -d "$1" ] || return 0
 	entries=$(find "$1" -mindepth 1 ! \( -type d \( -path "$1/behavior" -o \
-		-path "$1/behavior/execution" -o -path "$1/fim" -o -path "$1/ioc" -o \
+		-path "$1/behavior/command-and-control" -o -path "$1/behavior/execution" -o \
+		-path "$1/behavior/persistence" -o -path "$1/fim" -o -path "$1/ioc" -o \
 		-path "$1/yara" \) \) -prune -printf .)
 	[ "$entries" = "$2" ] || die "foreign packaged content: $1"
 }
@@ -439,7 +447,7 @@ leftovers() {
 			rm "$root/$f" || echo "syte: could not remove /$f" >&2
 		fi
 	done
-	for d in var/lib/syte-update $pack/behavior/execution $pack/behavior $pack/fim $pack/ioc $pack/yara $pack usr/share/syte usr/lib/syte; do
+	for d in var/lib/syte-update $pack/behavior/command-and-control $pack/behavior/execution $pack/behavior/persistence $pack/behavior $pack/fim $pack/ioc $pack/yara $pack usr/share/syte usr/lib/syte; do
 		if [ ! -L "$root/$d" ] && [ -d "$root/$d" ]; then
 			rmdir --ignore-fail-on-non-empty "$root/$d" || echo "syte: could not remove /$d" >&2
 		fi
@@ -783,13 +791,14 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v4 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = 0f201583e8ba9ec3c9e60e86d26ba5ec3c93eb8a90090616be68c8eb6951d60b ] || die 'expected the default v4 pack'
+# Pin the default v6 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = a34dcdf19348dd1a2c2a7c690b3bf0cdb3d8b77a91c02acdb7de733a8b714c34 ] || die 'expected the default v6 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"
 done < "$pack/pack.manifest"
 check_tree "$pack" "$(pack_members "$core")"
+pack_version=$(sed -n 's/^#version: //p' "$pack/pack.manifest")
 
 # Parse only fixed ELF header fields, without running the binaries or ldd.
 elf() {
@@ -921,7 +930,7 @@ start_replacement
 # READY=1 precedes hook attachment. Never infer coverage from systemd, a
 # successful CLI exit alone, or counters collected across multiple samples.
 healthy() {
-	awk -v version="$version" '
+	awk -v version="$version" -v pack="$pack_version" '
 		function expect(key, value) {
 			if (seen[key] != 1 || c[key] != value) bad=1
 		}
@@ -930,7 +939,7 @@ healthy() {
 		/^$/ { counters=0 }
 		counters && NF == 2 { seen[$1]++; c[$1]=$2 }
 		END {
-			expect("rules.pack.default.version", "3")
+			expect("rules.pack.default.version", pack)
 			expect("rules.last_pack_refused", "0")
 			expect("sensor.process.built_in", "1")
 			expect("sensor.process.attached", "1")

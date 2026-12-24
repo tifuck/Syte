@@ -415,7 +415,7 @@ impl Scanner {
 
 /// Lowers the calling thread's priority to [`NICE`] unless it is lower
 /// already. `setpriority` on a thread id changes that thread only.
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     let tid = rustix::thread::gettid();
     let current = rustix::process::getpriority_process(Some(tid)).unwrap_or(0);
     if current < NICE

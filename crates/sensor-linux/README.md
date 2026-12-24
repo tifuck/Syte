@@ -1,6 +1,7 @@
 # crates/sensor-linux
 
-Userspace Linux telemetry: eBPF process events and bounded procfs reads.
+Userspace Linux telemetry: eBPF process and outbound TCP connect events and
+bounded procfs reads.
 See the [remaining sensors](../../docs/status/REMAINING.md) for planned coverage.
 
 What exists:
@@ -95,23 +96,28 @@ What exists:
   - `exec/sensor.rs`: `ExecSensor`, the `Sensor` that loads the
     `exec-sensor` object from bytes the caller trusts, waits on its ring
     buffer (`poll`, at most 100 ms) and reads at most 256 records per pass,
-    including rejects. Fork, exec and exit stay in reservation order through
+    including rejects. Fork, exec, exit and connect stay in reservation order through
     exec enrichment and the shutdown drain (attempt every detach first;
     at most 65536 records, stopping at an exec layout mismatch). A fork
     flood can cost exec records on this shared 4 MiB ring. Registration
     requires an embedded object, passing both namespace checks and no
     known missing BTF or ring buffer support; `ring_buffer_supported`
     is the agent's ring buffer probe (aya's map feature probe, root only).
-  - Exec is required. The reader tries fork and exit independently; a
-    missing lifecycle map or program, verifier rejection or attach failure
+  - Exec is required. The reader tries fork, exit and connect
+    independently; a missing map or program, verifier rejection or attach failure
     does not stop exec. Object-wide load or relocation failure and a known
     incompatible exec layout are fatal. `kinds()` lists possible events,
-    not coverage. `ExecSensor::on_attach` reports both attempts once exec
+    not coverage. `ExecSensor::on_attach` reports the optional attempts once exec
     is ready. `ExecCounters::snapshot().attached` is for exec alone;
     `ExecCounters::lifecycle()` gives the fork and exit gauges, losses and
-    filters (`exec/sensor/records.rs`). Kernel counters are sampled once a
+    filters and `ExecCounters::connect()` those of connect
+    (`exec/sensor/records.rs`). Kernel counters are sampled once a
     second and at shutdown; failed reads retain the last values. Runs
     skipped by the kernel before a program executes are not measured.
+
+- `connect` (P2.2.1): converts one connect record into a `net.connect`
+  event: the connecting process's key and the remote address, no outcome
+  and no local address.
 
 - `lifecycle` (P1.3.2): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,

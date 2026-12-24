@@ -501,14 +501,16 @@ fi
 # Parser fixtures only. They cannot attest to a running agent or service.
 sed -n '/^healthy() {$/,/^}$/p; /^webkit_floor() {$/,/^}$/p' install.sh > "$work/healthy.sh"
 . "$work/healthy.sh"
+# The gate must ask for the version of the pack it ships, as install.sh reads it.
+eval "$(sed -n '/^pack_version=/p' install.sh)"
 for version in 2.40.0 2.48.3-1 1:2.42.3-1; do echo "$version" | webkit_floor; done
 for version in 2.39.9 2.4 1.40.0 2.bad ''; do echo "$version" | refuse webkit_floor; done
 version=0.0.1
-cat > "$work/status" <<'STATUS'
+cat > "$work/status" <<STATUS
 agent version   0.0.1
 
 counters
-  rules.pack.default.version  3
+  rules.pack.default.version  $(awk '$1 == "#version:" { print $2 }' "$repo/rules/pack.manifest")
   rules.loaded  1
   rules.last_pack_refused  0
   sensor.process.built_in  1
@@ -720,6 +722,10 @@ cp "$work/agent" "$agent"
 
 # The pack's starter scan content, absent from receipts up to 0.1.3.
 scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
+# The behavior rules after the first, absent from receipts of pack v4 and older.
+rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
+$pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
+$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
 # Turns the installation in $stage into one an older installer left: the
 # files named in $@ and the pack directories they leave empty are gone,
 # and the receipt owns the rest, in the installer's order.
@@ -730,13 +736,13 @@ legacy() (
 	for f in $(awk 'NR > 1 { print $2 }' "$receipt"); do
 		if printf '%s\n' "$@" | grep -Fxq "$f"; then rm "$f"; else sha256sum "$f"; fi
 	done >> "$work/receipt"
-	for d in "$pack/ioc" "$pack/yara"; do
+	for d in "$pack/ioc" "$pack/yara" "$pack/behavior/persistence" "$pack/behavior/command-and-control"; do
 		if [ -z "$(ls -A "$d")" ]; then rmdir "$d"; fi
 	done
 	cat "$work/receipt" > "$receipt"
 )
-owns_scan() {
-	for f in $scan; do
+owns_pack() {
+	for f in $scan $rules; do
 		grep -Fq "  $f" "$stage/usr/lib/syte/portable.sha256" && cmp "$f" "$stage/$f" || exit 1
 	done
 }
@@ -755,7 +761,7 @@ owns_scan() {
 	apply
 	[ "$(stat -c %a "$work/linked-status")" = 700 ] || exit 1
 	rm "$stage/var/lib/syte-update"
-	legacy "$update_service" "$update_timer" $scan
+	legacy "$update_service" "$update_timer" $scan $rules
 	if grep -Fq syte-update "$stage/usr/lib/syte/portable.sha256"; then exit 1; fi
 	[ ! -e "$stage/$update_timer" ] && [ ! -e "$stage/$update_service" ] || exit 1
 	# ctl 0.1.0 under a strict root umask left the status unreadable;
@@ -770,7 +776,7 @@ owns_scan() {
 	cmp "$update_timer" "$stage/$update_timer"
 	cmp "$update_service" "$stage/$update_service"
 	[ "$(stat -c %a "$stage/$update_timer")" = 644 ]
-	owns_scan
+	owns_pack
 	# A file ctl did not finish keeps the status directory; nothing foreign is removed.
 	mkdir -p "$stage/var/lib/syte-update"
 	echo '{}' > "$stage/var/lib/syte-update/status.json"
@@ -789,11 +795,38 @@ owns_scan() {
 	install -m 0755 "$repo/packaging/install.sh" install.sh
 	manifest 0.0.1
 	apply
-	legacy $scan
+	legacy $scan $rules
 	[ ! -e "$stage/$pack/ioc" ] && [ ! -e "$stage/$pack/yara" ] || exit 1
 	manifest 0.0.2
 	apply
-	owns_scan
+	owns_pack
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+)
+# A pack v4 receipt, with the scan content but one behavior rule: an upgrade
+# that fails leaves it as it was, one that succeeds owns every rule.
+(
+	stage=$work/legacy-rules
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	install -m 0755 "$repo/packaging/install.sh" install.sh
+	manifest 0.0.1
+	apply
+	legacy $rules
+	[ ! -e "$stage/$pack/behavior/persistence" ] && [ ! -e "$stage/$pack/behavior/command-and-control" ] &&
+		[ -e "$stage/$pack/ioc" ] || exit 1
+	mkdir "$stage/$pack/behavior/persistence"
+	echo foreign > "$stage/$pack/behavior/persistence/LNX-PERSIST-0001.yaml"
+	manifest 0.0.2
+	unchanged 'foreign packaged content' apply
+	rm "$stage/$pack/behavior/persistence/LNX-PERSIST-0001.yaml"
+	interrupt_copy "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	interrupted apply
+	install -m 0755 "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	apply
+	owns_pack
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )

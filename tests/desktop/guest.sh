@@ -245,9 +245,11 @@ install_bundle() {
 	[ "$format" = portable-v1 ] && [ "$arch" = x86_64 ] && [ "$object" = "$sensor" ] || fail 'wrong sensor or format'
 	pack_sha=$(sha256sum <pack.manifest)
 	pack_sha=${pack_sha%% *}
-	grep -qx '#version: 3' pack.manifest || fail 'expected v3 pack'
+	grep -qx '#version: 6' pack.manifest || fail 'expected v6 pack'
 	printf '%s  %s/usr/share/syte/rules/pack.manifest\n' "$pack_sha" "$bundle" | sha256sum --strict -c -
-	grep -qx 'response: \[\]' "$bundle/usr/share/syte/rules/behavior/execution/LNX-EXEC-0004.yaml" || fail 'expected no actions in rule'
+	for file in "$bundle"/usr/share/syte/rules/behavior/*/*.yaml; do
+		grep -qx 'response: \[\]' "$file" || fail 'expected no actions in rule'
+	done
 	printf '%s %s\n' "$version" "$pack_sha" >"$root/bundle.facts"
 }
 
@@ -339,7 +341,7 @@ op_install() {
 		{ c[$1]=$2 }
 		function check(k,v) { if (!(k in c) || c[k]!=v) { print k, "expected", v, "got", c[k]; bad=1 } }
 		END {
-			check("rules.pack.default.version",3); check("rules.loaded",1)
+			check("rules.pack.default.version",6); check("rules.loaded",7)
 			check("sensor.process.built_in",1); check("alerts.store_available",1)
 			check("alerts.raised",0); check("alerts.stored",0)
 			n=split("rules.pack_refusals rules.local_skipped rules.overrides alerts.published alerts.failed alerts.store_failed alerts.store_refused control.panics", zero)
@@ -349,11 +351,11 @@ op_install() {
 	timeout -k 1 5 journalctl --sync
 	timeout -k 1 5 journalctl -b --no-pager -o cat -n 150 "_SYSTEMD_INVOCATION_ID=$invocation" >"$root/journal"
 	grep -F "process sensor: exec-sensor object sha256 $sensor" "$root/journal" || fail 'wrong running object'
-	grep -F "rules loaded: pack default version 3 (manifest SHA-256 $pack_sha, 1 rules), 0 local rules, 0 overrides, 0 local files skipped" "$root/journal" || fail 'wrong active pack'
+	grep -F "rules loaded: pack default version 6 (manifest SHA-256 $pack_sha, 7 rules), 0 local rules, 0 overrides, 0 local files skipped" "$root/journal" || fail 'wrong active pack'
 	[ "$(systemctl show --value -p MainPID $unit)" = "$pid" ] &&
 		[ "$(systemctl show --value -p InvocationID $unit)" = "$invocation" ] &&
 		[ "$(systemctl show --value -p NRestarts $unit)" = 0 ] || fail 'service restarted during install verification'
-	echo "PASS service enabled active pid=$pid invocation=$invocation object, v3 pack and 3 hooks verified"
+	echo "PASS service enabled active pid=$pid invocation=$invocation object, v6 pack and 3 hooks verified"
 	printf '%s %s\n' "$pid" "$invocation" >"$root/service.before"
 
 	# First access with no new login, no supplementary groups, no

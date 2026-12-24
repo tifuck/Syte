@@ -8,9 +8,11 @@ and is never stored.
 Status: schema (migrations 1 to 5) and the alert API (P1.4.5), with
 dedupe updates and catch-up by change (P3.2.1), filtered change pages
 and alert history (P5.1.7); the allowlist API with
-its audit trail (P3.2.3); incidents and their alert links (P3.2.2). The typed APIs for the other tables come with
-their tasks: FIM baseline P3.4.1, first-seen P3.6.1, scan history P3.3.2
-and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3;
+its audit trail (P3.2.3); incidents and their alert links (P3.2.2);
+first-seen executable paths (P3.6.1), which the agent uses for
+`process.first_seen.exe`. The typed APIs for the other tables come with
+their tasks: FIM baseline P3.4.1, the other
+first-seen kinds P3.6.1, scan history P3.3.2 and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3;
 retention and the size cap (P5.3.3, below).
 Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 [SCHEMA.md](SCHEMA.md).
@@ -24,6 +26,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/allowlists.rs`: the allowlist API.
 - `src/audit.rs`: bounded read-only action history (P10.1.6).
 - `src/incidents.rs`: the incident API.
+- `src/first_seen.rs`: first-seen executable paths (P3.6.1).
 - `src/retention.rs`: retention and the size cap (P5.3.3).
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
@@ -75,7 +78,8 @@ The API is synchronous and owns one connection; it is `Send`, not `Sync`.
 Every call blocks its thread until SQLite returns; the agent decides which
 thread that is. A writer holds the database lock for one transaction: the
 largest today is `store_alert`, one alert plus at most 32 cited events and
-their links, then one `fsync`, a few milliseconds on local storage.
+their links, then one `fsync`, a few milliseconds on local storage; a full
+`record_exe_paths` batch (256 paths) is of the same order.
 `Store::open` runs `quick_check`, which reads the whole file: its time
 grows with the database size, which the size cap bounds (P5.3.3; about
 half a second for 128 MiB in a debug build).
@@ -231,6 +235,35 @@ Design: docs/architecture/INCIDENTS.md (section 6).
   lists alert changes and incident changes after the same `ChangeSeq`.
 - Deleting an alert deletes its link; the incident stays, unless
   retention removes it with its last alert (below).
+
+## First-seen executables
+
+Which executable paths have run on this host (P3.6.1), kind `exe_path`.
+Content hashes will be another kind with bounds of their own.
+
+- `ExePath::new(&PathText)` accepts a complete, absolute path without a
+  NUL, at most `EXE_PATH_MAX_BYTES` (4095). That the path names the file
+  that ran (not a `memfd` or a deleted file) is the caller's to check.
+- `record_exe_paths(&[ExeObservation])`: at most `EXE_BATCH_MAX` (256)
+  observations (path, time, learned), one transaction, one `fsync`. The
+  outcomes are in input order: `New`, `Existing` (also for a repeat in
+  the same batch) or `Full`. A repeat adds one to the count; first seen
+  only falls, last seen only rises, `learned` stays as first written. A
+  larger batch is `Error::ExeBatchTooLarge`; an error stores nothing.
+- Bounds for the host: `EXE_PATHS_MAX` (16384) paths and
+  `EXE_PATHS_MAX_BYTES` (1 MiB) of path bytes. Beyond either a new path is
+  `Full`, with nothing written for it, and stays `Full` on every later
+  run: a caller must not take it for a first run. Stored paths still count.
+- `load_exe_paths()`: every path in byte order, within the same bounds,
+  and `started`, the earliest first seen, for a cache at startup. A caller
+  that skips known paths leaves their count and last seen behind.
+- Rows are never evicted or pruned, and their pages count towards the size
+  cap. Each path is stored twice (row and primary key index): about 3 MiB
+  for 16384 paths of 64 bytes, 6.3 MB for the costliest length tested
+  (1010 bytes, which uses overflow pages worst; `tests/first_seen.rs`
+  asserts 8 MiB), under the smallest cap of 16 MiB.
+- A batch with an unknown path reads the path index once to check the
+  bounds: a few milliseconds when full, in a debug build.
 
 ## Retention
 

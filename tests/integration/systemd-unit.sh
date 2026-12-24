@@ -102,7 +102,7 @@ printf '%s\n' "$out" | grep -v '^$' | show
 
 # (a) start returns only after READY=1
 t=$(date +%s)
-if systemctl start "$UNIT" && is_active && [ "$(prop StatusText)" = "running, 0 sensors" ]; then
+if systemctl start "$UNIT" && is_active && [ "$(prop StatusText)" = "running, 1 sensors" ]; then
 	pass "(a) systemctl start returns after READY=1; active"
 else
 	fail "(a) start"
@@ -275,7 +275,7 @@ restarts=$(prop NRestarts)
 sleep 10
 if [ "$(prop ActiveState)" = failed ] && [ "$(prop ExecMainStatus)" = 3 ] &&
 	[ "$(prop NRestarts)" = "$restarts" ] &&
-	journal_since "$t" | grep -q "line $line, key \`rules.bogus_key\`"; then
+	journal_since "$t" | grep -q "line $line, key \`updates.bogus_key\`"; then
 	pass "(h) unknown key: exit status 3, failed, not restarted (NRestarts stays $restarts)"
 else
 	fail "(h) configuration error"

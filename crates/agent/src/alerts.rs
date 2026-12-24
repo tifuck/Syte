@@ -220,6 +220,24 @@
 //!   open makes the next update or incident write fail as "not found",
 //!   which the failure paths above already handle.
 //!
+//! # Exec checks (P3.3.3)
+//!
+//! [`LiveRules`] hands every `process.exec` to the `exec-ioc` worker, which
+//! compares the SHA-256 of the running executable with the IOC lists
+//! ([`exec_ioc`] module docs). A match is raised here like a rule match and
+//! cites the exec event. `alerts.exec_ioc_*` counts the checks and, by
+//! reason, the execs that were not checked.
+//!
+//! # First-seen executables (P3.6.1)
+//!
+//! [`AlertPath`] sets the rule signal `process.first_seen.exe` from the
+//! executable paths of the store's `first_seen` table and sends unknown ones
+//! here in batches, each one write request ([`first_seen`] module docs). A
+//! rule that needs a new path matches after the store has committed it,
+//! while at most half of [`WRITES_MAX`] is queued, so a burst of new paths
+//! does not refuse its own alerts. `alerts.first_seen_*` counts the paths
+//! and the execs without a statement.
+//!
 //! # Shutdown
 //!
 //! [`AlertService::shutdown`] runs after the pipeline and the control
@@ -252,8 +270,9 @@ use syte_engine::alert::{
 };
 use syte_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
 use syte_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
+use syte_engine::ioc::IocSet;
 use syte_engine::process_tree::ProcessTree;
-use syte_engine::rules::EvaluationScratch;
+use syte_engine::rules::{EvaluationScratch, EventMatches};
 use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, AllowlistId, ChangeSeq, ConditionalAck,
     IncidentClose, IncidentRecord, ListedAlert, NewAllowlistEntry, Pruned, Retention, Store,
@@ -265,6 +284,11 @@ use crate::control::server::alert_item;
 use crate::control::tap::{Hub, Subscription};
 use crate::reload::ConfigState;
 use crate::stage::Consumer;
+
+mod exec_ioc;
+use exec_ioc::{Checked, ExecIoc};
+mod first_seen;
+use first_seen::{Batch, FirstSeen, Held, Seen};
 
 /// Alert writes and updates the channel holds at once; their bytes are
 /// bounded too ([`WRITE_BYTES_MAX`]).
@@ -774,6 +798,8 @@ struct Shared {
     prune_failed: AtomicU64,
     store_bytes: AtomicU64,
     cap_health: CapHealth,
+    exec_ioc: Arc<exec_ioc::Stats>,
+    first_seen: Arc<first_seen::Stats>,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -833,6 +859,11 @@ enum Request {
         bytes: usize,
     },
     Update(AlertUpdate),
+    FirstSeen {
+        batch: Batch,
+        /// Its [`Batch::cost`], taken from `write_bytes`.
+        bytes: usize,
+    },
     Client(ClientRequest, Reply),
     Stop,
 }
@@ -887,6 +918,8 @@ pub struct AlertPath {
     next_health: [u64; HEALTH_KINDS.len()],
     /// [`WRITE_BYTES_MAX`]; smaller in tests.
     write_bytes_max: usize,
+    /// Without a baseline until [`AlertService::start`] sets it.
+    first_seen: FirstSeen,
     shared: Arc<Shared>,
 }
 
@@ -906,6 +939,7 @@ impl AlertPath {
             forget,
             next_health: [0; HEALTH_KINDS.len()],
             write_bytes_max: WRITE_BYTES_MAX,
+            first_seen: FirstSeen::default(),
             shared,
         }
     }
@@ -1038,6 +1072,79 @@ impl AlertPath {
         self.handle(outcome, Vec::new(), stamp);
     }
 
+    /// Raises an executable of a live process whose digest `ioc` has, with
+    /// its exec event as trigger and evidence. Never blocks.
+    fn exec_finding(
+        &mut self,
+        checked: Checked,
+        ioc: &IocSet,
+        stamp: impl FnOnce(SensorEvent) -> Option<Event>,
+    ) {
+        let Some(hit) = ioc.lookup_sha256(&checked.digest) else {
+            return;
+        };
+        self.shared.exec_ioc.note_match();
+        let outcome = self.alerter().known_bad(&KnownBad {
+            hit,
+            path: &checked.path,
+            file_id: Some(checked.file_id),
+            trigger: Trigger::Event(&checked.event),
+            context: Context::default(),
+        });
+        let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+            vec![checked.event]
+        } else {
+            Vec::new()
+        };
+        self.handle(outcome, cited, stamp);
+    }
+
+    /// Raises the matches of one evaluated event. Never blocks.
+    fn rule_hits(&mut self, matches: &EventMatches<'_>, event: &Event, stamper: &mut EventStamper) {
+        for (_, hit) in matches.iter() {
+            let outcome = self.alerter().rule_match(&hit);
+            let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+                vec![event.clone()]
+            } else {
+                Vec::new()
+            };
+            self.handle(outcome, cited, |alert| stamper.stamp(alert));
+        }
+    }
+
+    /// Moves the first-seen paths on and raises the matches of the new ones
+    /// while there is room, or all of them with `last`. Never blocks.
+    fn poll_first_seen(&mut self, stamper: &mut EventStamper, last: bool) {
+        if self.first_seen.wait().is_none() {
+            return;
+        }
+        let mut first_seen = std::mem::take(&mut self.first_seen);
+        first_seen.poll(last, |batch| {
+            let bytes = batch.cost();
+            self.submit(Request::FirstSeen { batch, bytes }, bytes)
+        });
+        while last || self.shared.writes_queued.load(Ordering::Acquire) < WRITES_MAX / 2 {
+            let Some(Held { rules, matches }) = first_seen.next_confirmed() else {
+                break;
+            };
+            let hits = rules.generation().confirmed(&matches);
+            self.rule_hits(&hits, matches.event(), stamper);
+        }
+        self.first_seen = first_seen;
+    }
+
+    /// Stores and raises the first-seen paths still on their way, for at
+    /// most [`first_seen::FINISH_GRACE`]; the rest is counted.
+    fn finish_first_seen(&mut self, stamper: &mut EventStamper) {
+        let deadline = Instant::now() + first_seen::FINISH_GRACE;
+        self.poll_first_seen(stamper, true);
+        while self.first_seen.wait().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            self.poll_first_seen(stamper, true);
+        }
+        self.first_seen.abandon();
+    }
+
     /// Raises the health alerts set in `flags` whose gate is open (module
     /// docs), at the time `now` returns; `now` is called only if a flag is
     /// set. A gated flag stays set; returns how long until the first gate
@@ -1152,6 +1259,7 @@ pub(crate) struct LiveRules {
     output: Result<AlertPath, Arc<LocalActivity>>,
     /// Matches of on-demand scans, raised on every wake.
     scans: Arc<Inbox>,
+    exec: ExecIoc,
 }
 
 impl LiveRules {
@@ -1162,12 +1270,17 @@ impl LiveRules {
     ) -> (Self, Option<Arc<LocalActivity>>) {
         let output = path.ok_or_else(Arc::default);
         let local = output.as_ref().err().cloned();
+        let stats = output
+            .as_ref()
+            .map_or_else(|_| Arc::default(), |path| Arc::clone(&path.shared.exec_ioc));
+        let exec = ExecIoc::start(Arc::clone(&state), crate::probe::proc_root(), stats);
         (
             Self {
                 state,
                 scratch: EvaluationScratch::default(),
                 output,
                 scans,
+                exec,
             },
             local,
         )
@@ -1194,6 +1307,36 @@ impl LiveRules {
             }
         }
     }
+
+    /// Counts an event whose evaluation ran out of budget.
+    fn exhausted(&self, flags: &HealthFlags) {
+        self.state.note_evaluation_exhausted();
+        match &self.output {
+            Ok(_) => {
+                flags.raise(AgentAlert::RuleEvaluationExhausted);
+            }
+            Err(local) => bump(&local.exhausted),
+        }
+    }
+
+    /// Raises the finished exec checks that match the lists in force now;
+    /// without a store they are only counted with the rule matches.
+    fn raise_execs(&mut self, checks: Vec<Checked>, stamper: &mut EventStamper) {
+        if checks.is_empty() {
+            return;
+        }
+        let rules = self.state.rules();
+        for checked in checks {
+            match &mut self.output {
+                Ok(path) => path.exec_finding(checked, rules.ioc(), |alert| stamper.stamp(alert)),
+                Err(local) => {
+                    if rules.ioc().lookup_sha256(&checked.digest).is_some() {
+                        bump(&local.matches);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Consumer for LiveRules {
@@ -1208,19 +1351,26 @@ impl Consumer for LiveRules {
     ) {
         let Some(tree) = tree else { return };
         let rules = self.state.rules();
-        let Ok(matches) = rules
-            .generation()
-            .rule_matches(&event, tree, &mut self.scratch)
+        self.exec.submit(&event, rules.ioc());
+        let seen = self
+            .output
+            .as_mut()
+            .map_or(Seen::Unknown, |path| path.first_seen.look(&event));
+        let known = (seen == Seen::Known).then_some(false);
+        let generation = rules.generation();
+        let Ok(matches) = generation.rule_matches_with(&event, tree, &mut self.scratch, known)
         else {
-            self.state.note_evaluation_exhausted();
-            match &self.output {
-                Ok(_) => {
-                    flags.raise(AgentAlert::RuleEvaluationExhausted);
-                }
-                Err(local) => bump(&local.exhausted),
-            }
+            self.exhausted(flags);
             return;
         };
+        let held = match seen {
+            Seen::Candidate => generation.first_seen_matches(&matches, tree, &mut self.scratch),
+            _ => Ok(None),
+        };
+        // Without its matches the path stays unknown, for a later exec.
+        if held.is_err() {
+            self.exhausted(flags);
+        }
         let path = match &mut self.output {
             Ok(path) => path,
             Err(local) => {
@@ -1231,25 +1381,38 @@ impl Consumer for LiveRules {
                 return;
             }
         };
-        for (_, hit) in matches.iter() {
-            let outcome = path.alerter().rule_match(&hit);
-            let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
-                vec![event.clone()]
-            } else {
-                Vec::new()
-            };
-            path.handle(outcome, cited, |alert| stamper.stamp(alert));
+        path.rule_hits(&matches, &event, stamper);
+        if seen == Seen::Candidate
+            && let Ok(held) = held
+        {
+            let held = held.map(|matches| Held {
+                rules: Arc::clone(&rules),
+                matches,
+            });
+            path.first_seen.add(&event, held);
         }
     }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.raise_scans(stamper);
-        self.output.as_mut().ok()?.health(flags, stamper)
+        let checks = self.exec.drain();
+        self.raise_execs(checks, stamper);
+        let (gate, seen) = match &mut self.output {
+            Ok(path) => {
+                path.poll_first_seen(stamper, false);
+                (path.health(flags, stamper), path.first_seen.wait())
+            }
+            Err(_) => (None, None),
+        };
+        [gate, seen, self.exec.wait()].into_iter().flatten().min()
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
         self.raise_scans(stamper);
+        let checks = self.exec.finish();
+        self.raise_execs(checks, stamper);
         if let Ok(path) = &mut self.output {
+            path.finish_first_seen(stamper);
             path.finish(flags, stamper);
         }
     }
@@ -1414,6 +1577,8 @@ impl AlertStats {
             ("alerts.failed", u64::from(self.failed())),
         ]
         .into_iter()
+        .chain(s.exec_ioc.counters())
+        .chain(s.first_seen.counters())
         .filter_map(|(name, value)| {
             Some(Counter {
                 name: Ident::new(name).ok()?,
@@ -1449,6 +1614,8 @@ struct Worker {
     shared: Arc<Shared>,
     /// Whether the last write failed (logging only).
     failing: bool,
+    /// Whether the last first-seen batch failed (logging only).
+    first_seen_failing: bool,
     /// The hub of the `alerts.tail` subscribers, from the first
     /// [`ClientRequest::Subscribe`].
     feed: Option<Arc<Hub>>,
@@ -1500,6 +1667,11 @@ impl Worker {
                 release(&self.shared.writes_queued, 1);
                 self.update(update);
             }
+            Request::FirstSeen { batch, bytes } => {
+                release(&self.shared.writes_queued, 1);
+                self.record_first_seen(batch);
+                release(&self.shared.write_bytes, bytes);
+            }
             Request::Client(request, reply) => {
                 release(&self.shared.reads_queued, 1);
                 let answer = self.answer(request, reply.wake.as_ref());
@@ -1546,6 +1718,24 @@ impl Worker {
                 bump(&self.shared.update_failed);
                 self.failed("updating", update.alert, &e);
             }
+        }
+    }
+
+    fn record_first_seen(&mut self, batch: Batch) {
+        match batch.record(&mut self.store) {
+            Ok(()) if self.first_seen_failing => {
+                log::info!("alert store: first-seen writes succeed again");
+                self.first_seen_failing = false;
+            }
+            Ok(()) => {}
+            Err(e) if !self.first_seen_failing => {
+                log::error!(
+                    "alert store: recording first-seen executables failed: {e}; \
+                     further failures are counted until a write succeeds"
+                );
+                self.first_seen_failing = true;
+            }
+            Err(_) => {}
         }
     }
 
@@ -2195,12 +2385,14 @@ impl AlertService {
         let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let (forget, forgotten) = mpsc::sync_channel(FEEDBACK_MAX);
         let shared = Arc::new(Shared::default());
+        let first_seen = FirstSeen::load(&store, Arc::clone(&shared.first_seen));
         let mut worker = Worker {
             store,
             _claim: claim,
             forget,
             shared: Arc::clone(&shared),
             failing: false,
+            first_seen_failing: false,
             feed: None,
             next_expiry: None,
             refresh_at: None,
@@ -2236,7 +2428,8 @@ impl AlertService {
                 }
             })
             .map_err(StartError::Thread)?;
-        let path = AlertPath::new(requests.clone(), forgotten, Arc::clone(&shared));
+        let mut path = AlertPath::new(requests.clone(), forgotten, Arc::clone(&shared));
+        path.first_seen = first_seen;
         Ok((
             Self {
                 thread,

@@ -26,7 +26,7 @@ type of indicator:
   alert of category `malware` (DETECTION.md, alert model), built by the
   scanner (P3.3.3).
 - `ip`: IPv4 and IPv6 addresses and networks. A match sets the rule field
-  `net.remote.ioc` (RULES.md 4.13); rules decide what to alert on (P3.5.5).
+  `net.remote.ioc` (RULES.md 4.9); rules decide what to alert on (P3.5.5).
 - `domain`: reserved for v1 (DNS telemetry, P6.7.2). A v1.0 parser rejects
   such a list (I009) rather than load part of it.
 
@@ -338,7 +338,9 @@ Warnings (the list still loads):
   network IPv6 values only. The most specific network that contains the
   value wins. The set keeps one sorted array per prefix length in use and
   searches from the longest prefix down, at most 33 (IPv4) or 129 (IPv6)
-  binary searches and in practice a handful; no allocation.
+  binary searches and in practice a handful; no allocation. The rules of a
+  generation hold its set, so `net.remote.ioc` never reads a list from
+  another load.
 - Sets are immutable once built and safe to share between threads. Each
   set has a generation number, unique and increasing within the agent
   process, which a clean verdict quotes ("clean as of generation N").

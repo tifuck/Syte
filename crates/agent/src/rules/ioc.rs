@@ -108,3 +108,6 @@ impl Pending {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

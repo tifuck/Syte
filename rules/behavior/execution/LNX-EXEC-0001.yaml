@@ -1,0 +1,21 @@
+format: 1
+id: LNX-EXEC-0001
+title: Shell with network sockets as standard input and output
+description: >
+  A shell started with both stdin and stdout connected to IPv4 or IPv6
+  sockets. Reverse and bind shells have this shape, but so do services that
+  hand a connection to a shell by design. The match does not show who
+  opened the connection, its direction, or that any command was received.
+false_positives:
+  - Remote administration tools that run shells over their own sockets.
+  - inetd-style services and socket-activated units that start a shell script.
+attack: [T1059.004]
+severity: high
+confidence: medium
+status: experimental
+event: process.exec
+match:
+  process.name: [sh, bash, dash, zsh, ksh, ash, busybox]
+  process.stdin: net_socket
+  process.stdout: net_socket
+response: []

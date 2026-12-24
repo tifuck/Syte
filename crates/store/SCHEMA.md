@@ -236,20 +236,27 @@ too.
 
 ## `first_seen`
 
-Tuples seen on this host (DETECTION.md, first-seen tracking). Schema only;
-P3.6.1 adds the API and fixes the encoding of each kind.
+Tuples seen on this host (DETECTION.md, first-seen tracking). API in
+`src/first_seen.rs` for `exe_path` (P3.6.1); each other kind gets its
+encoding with its API.
 
-- `kind` TEXT: `exe` (executable hash or path), `parent_child`,
-  `process_dest` (process to remote IP or domain), `ssh_login` (user and
-  source IP) or `sudo` (user).
-- `subject` BLOB: first element of the tuple (bytes).
+- `kind` TEXT: `exe_path` (executable path; a hash will be a kind of its
+  own); reserved: `parent_child`, `process_dest` (process to remote IP or
+  domain), `ssh_login` (user and source IP) and `sudo` (user).
+- `subject` BLOB: first element of the tuple (bytes). For `exe_path` the
+  absolute path, 1 to 4095 bytes, no NUL, never truncated.
 - `object` BLOB: second element (bytes); empty for one-element kinds.
   Primary key with `kind` and `subject`.
 - `first_seen_ns` INTEGER: first seen (u64).
 - `last_seen_ns` INTEGER: last seen (u64).
-- `count` INTEGER: times seen, at least 1.
-- `learned` INTEGER: 1 if recorded during the learning period, kept for
-  review (THREAT-MODEL.md).
+- `count` INTEGER: times recorded, at least 1; a caller may skip known
+  tuples.
+- `learned` INTEGER: 1 if first recorded during the learning period, kept
+  for review (THREAT-MODEL.md); never changed later.
+
+Queries: a repeat, the count and bytes of a kind, and the load in `subject`
+order all search the primary key (tested with `EXPLAIN QUERY PLAN`). At
+most 16384 `exe_path` rows with 1 MiB of paths together.
 
 ## `scan_history`
 

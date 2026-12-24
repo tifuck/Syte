@@ -6,8 +6,8 @@
 //! state directory. The API is synchronous: every call blocks the calling
 //! thread until SQLite returns, and the agent decides which thread that is.
 //! A writer holds the database lock for one transaction: at most one alert
-//! with 32 cited events and their links plus one `fsync` today, a few
-//! milliseconds on local storage. Other connections wait up to 5 s for it.
+//! with 32 cited events and their links, one prune batch or 256 executable
+//! paths, plus one `fsync`, a few milliseconds on local storage. Other connections wait up to 5 s for it.
 //! The rolling event window is not stored; it stays in memory.
 //!
 //! # Rules for code in this crate
@@ -24,6 +24,7 @@ mod alerts;
 mod allowlists;
 mod audit;
 mod error;
+mod first_seen;
 mod incidents;
 mod migrate;
 mod open;
@@ -49,6 +50,10 @@ pub use allowlists::{
 };
 pub use audit::{ACTION_AUDIT_PAGE_MAX, ActionAuditRecord, AuditAllowlist, AuditedAction};
 pub use error::{Error, Result};
+pub use first_seen::{
+    EXE_BATCH_MAX, EXE_PATH_MAX_BYTES, EXE_PATHS_MAX, EXE_PATHS_MAX_BYTES, ExeBaseline,
+    ExeObservation, ExeOutcome, ExePath, StoredExePath,
+};
 pub use incidents::{
     INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RECOVERED_REASON, RESTART_REASON,
     StoredIncident, UnlinkedRecovery,

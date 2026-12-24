@@ -194,7 +194,7 @@ In this order; each guest step prints `PASS` lines into its log.
 2. Install, with the desktop user not logged in:
    `install.sh --desktop --user tester --sha256 <manifest>` from the
    authenticated bundle. Binaries, launcher, autostart entry and icon;
-   enabled and active service; embedded sensor object hash and the v3
+   enabled and active service; embedded sensor object hash and the v6
    default pack in the journal; all three process hooks attached; no
    restart; enrollment receipt `tester <uid> <gid> <syte-gid> added`.
    AppArmor: the installer installed Ubuntu's `bwrap-userns-restrict`

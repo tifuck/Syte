@@ -9,6 +9,22 @@ Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <comm
 
 Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `capability-probe.sh` (P1.4.3; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch, centos9 and ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7).
 
+## Live sensors
+
+A release agent registers the file sensor, plus the process sensor when the
+eBPF object is embedded and the guest can run it: one or two sensors in the ready line. The process
+sensor has four hooks: exec, fork, exit and connect. "All three hooks" below
+means exec, fork and exit; only `tcp-connect.sh` and `ioc-first-seen.sh`
+require connect.
+
+The file sensor makes `fanotify` a required capability: the guest kernel
+needs `fanotify_init(2)` and the agent runs as root, else `ctl status`
+reports `health degraded`. No fanotify permission events are used.
+
+Unless a section says otherwise, `B` is the absolute release directory of the
+[agent and ctl](../../crates/agent/README.md#process-sensor) and `SHA` the
+SHA-256 of the embedded object. Run the commands from the repository root.
+
 ## portable-cli.sh
 
 P5.3.5: **real install and removal in a fresh disposable VM only**. This is
@@ -72,8 +88,8 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v3 pack digests, three process
-hooks without observed loss, one rule and a healthy store. Both installed
+invocation's embedded object and default v6 pack digests, exec, fork and
+exit hooks without observed loss, seven rules and a healthy store. Both installed
 binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
 as uid/gid 65534. No client stays connected during it. Two status snapshots
@@ -153,7 +169,7 @@ remained.
 ## live-alert.sh
 
 P1.6.1: one disposable x86_64 guest, one private audit configuration and
-state directory, three agent runs. No system installation, test hooks,
+state directory, four agent runs. No system installation, test hooks,
 response actions or generated traffic load. Requires VM recognition by
 `systemd-detect-virt --vm`, BTF, `setpriv`, GNU `timeout`, 100 Hz process
 ticks, `/usr/bin/bash` and writable `/dev/shm`. Missing prerequisites
@@ -179,7 +195,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v4 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v6 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -212,6 +228,9 @@ records actor and parent pid/start-time pairs.
    stream and complete list must agree in order: three different process
    keys, alert ids and cited exec ids, each count one. Require canonical
    `c<decimal>` cursors in numeric order `0 < A < B < C`.
+4. Restart once more and run the `LNX-EXEC-0001` and `LNX-EXEC-0008`
+   scenarios. Require exactly one stored alert each, from the scenario's
+   shell and program. The `LNX-PERSIST` scenarios are not run.
 
 All checks require the packaged rule metadata, non-root Bash, parent
 immediately before actor in lineage and one exact citation. Audit mode,
@@ -282,6 +301,120 @@ The agent and ctl ran as root; only the benign empty-FIFO trigger ran
 as a non-root user. This did not test admin-group access, high load,
 desktop deployment or enforcement. A match is not a malware verdict.
 
+## ioc-first-seen.sh
+
+The pack rules `LNX-C2-0001` and `LNX-EXEC-0009` from kernel event to stored
+alert, in one disposable guest with three agent runs. Kept apart from
+`live-alert.sh`, whose fresh store is always learning and has no IP list, so
+its exact alert counts stay valid. Needs `python3` with SQLite 3.37 or later in
+the guest (`fedora`, `ubuntu2204`; not `rocky9`). Build the agent with `require-exec-sensor` as for `live-alert.sh`,
+then, from the repository root:
+
+```sh
+sh scripts/vm-test.sh --accel kvm --check --boot-timeout 240 --timeout 240 fedora \
+    "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/ioc-first-seen.sh tests/integration/exec-sensor-lib.sh \
+    tests/scenarios/LNX-C2-0001.sh tests/scenarios/LNX-EXEC-0009.sh \
+    rules/pack.manifest rules/behavior/*/*.yaml rules/fim/*.yaml \
+    rules/ioc/*.ioc.txt rules/yara/*.yar \
+    -- timeout --foreground -k 32 200 sh ioc-first-seen.sh --in-disposable-vm "$SHA"
+```
+
+1. Learning, no IP list: the connects raise nothing. With a temporary local
+   list of `127.0.0.2` and a reload, a refused connect raises exactly one
+   stored alert with the client's pid; `127.0.0.1` raises none. With the list
+   removed, no more. New program paths raise nothing.
+2. The agent is stopped and its own `first_seen` rows are moved 25 hours back
+   in the database. The guest clock is not set and the agent has no hook for
+   this. A new path then raises one alert for two runs, a learned path none.
+3. After another restart the reported paths stay silent and a further new
+   path raises one alert.
+
+Limits: this shows the end of learning at a start, not while the agent runs
+(agent unit tests), and no inbound connection, since no sensor reports
+`net.accept`. The guest's own programs can raise `LNX-EXEC-0009` too; the
+script counts them without failing.
+
+## tcp-connect.sh
+
+P2.2.1: outbound TCP connects as `net.connect` events, over loopback only.
+Needs an agent built with `require-exec-sensor`, and in the guest kernel BTF,
+100 Hz process ticks and `python3`.
+
+```sh
+sh scripts/vm-test.sh --timeout 180 rocky9 "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/tcp-connect.sh tests/integration/exec-sensor-lib.sh \
+    -- sh tcp-connect.sh --in-disposable-vm "$SHA"
+```
+
+1. One client connects over IPv4, IPv6 and a mapped address, from a second
+   thread, without blocking and to a closed port. Each attempt must give
+   exactly one event, in order, with the client's process key and the peer.
+   UDP and the accepting side give none.
+2. With the agent stopped by SIGSTOP, 45000 connects overflow the connect
+   share of the ring. The excess must be counted and no process record lost.
+
+An event means an attempt, not a success.
+
+## exec-ioc.sh
+
+P3.3.3: executables of new processes against SHA-256 IOC lists. Needs an
+agent with the embedded sensor, and in the guest overlayfs and executable
+`/tmp` and `/var/tmp`. The listed files are copies of the guest's `sleep`
+with random trailing bytes; no malware and no public indicator is used.
+
+```sh
+sh scripts/vm-test.sh --accel kvm fedora "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/exec-ioc.sh tests/integration/exec-sensor-lib.sh \
+    -- timeout --foreground -k 32 120 sh exec-ioc.sh --in-disposable-vm
+```
+
+Listed files must raise a stored alert that cites their exec, and keep
+running; an unlisted file raises nothing. An oversized file and one on
+overlayfs are counted as not checked. 2000 short execs must all be accounted
+for, a reload must swap the indicators, and the agent must stop cleanly.
+
+## file-notify.sh
+
+P2.1.1: the file sensor's events for direct children of `/etc/cron.d` and
+`/etc/systemd/system`. Changes both directories and the fanotify queue limit
+as guest root. Needs the `fanotify` capability, but no eBPF object: a plain
+release build is enough. `ENTRY` is a runner table entry.
+
+```sh
+sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/exec-sensor-lib.sh tests/integration/file-notify.sh \
+    -- sh file-notify.sh --in-disposable-vm
+```
+
+It checks writes, atomic replacement, moves in and out, deletion, a missing,
+replaced and symlinked directory, and a queue overflow (`agent:queue-loss`).
+Events must carry no process. Kernels without `FAN_RENAME` (before 5.17,
+unless backported) report a rename's two ends instead of a pair; the script
+prints `rename_pairs` and accepts both. No rule pack is loaded:
+[file-alerts.sh](#file-alertssh) tests the `LNX-PERSIST` alerts.
+
+## file-alerts.sh
+
+P2.1.1: from file sensor events to stored `LNX-PERSIST-0001` and
+`LNX-PERSIST-0002` alerts, with the default pack. Changes `/etc` as guest
+root. Needs the `fanotify` capability and the guest's `python3`, but no
+eBPF object: a release build is enough. `ENTRY` is a runner table entry.
+
+```sh
+sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" rules \
+    tests/scenarios/LNX-PERSIST-0001.sh tests/scenarios/LNX-PERSIST-0002.sh \
+    tests/integration/exec-sensor-lib.sh tests/integration/file-alerts.sh \
+    -- sh file-alerts.sh --in-disposable-vm
+```
+
+It runs both scenarios, then creates, writes, atomically replaces and deletes
+one file each per directory. Each of the ten files must have exactly one
+stored alert, citing its first event and no process. Existing files, reads,
+mode changes, subdirectories and files outside both directories must raise
+none. After a clean stop and a restart on the same store, every alert and
+cited event must be unchanged. Passed on `rocky9` and `fedora` with pack v6.
+
 ## systemd-unit.sh
 
 Installs the release `syte-agent` and `syte-ctl`, the unit
@@ -323,7 +456,8 @@ any failed and always ends with the last 50 journal lines of the unit.
 It does not reboot (the runner has one SSH session): a boot with nobody
 logged in is P5.3.6's acceptance.
 
-From the repository root, after a release build:
+From the repository root, after a release build without the eBPF object
+(check (a) expects the status text `running, 1 sensors`, the file sensor):
 
 ```sh
 cargo build --release --locked -p syte-agent -p syte-ctl
@@ -627,8 +761,8 @@ private mount namespace with a tmpfs over `/sys/kernel/btf`, so only BTF
 is missing. It must not start the sensor, log `kernel.btf` as the reason,
 store `agent:sensor-failed`, and show `kernel.btf unavailable required`,
 `health degraded` and `required capability kernel.btf unavailable`. Both
-report `bpf.lsm`, `cgroup.v2`, `fanotify` and `systemd` in either state,
-never required, need `sensor.process.built_in` 1 and stop cleanly on
+report `fanotify` available and required, and `bpf.lsm`, `cgroup.v2` and
+`systemd` in either state, never required. Both need `sensor.process.built_in` 1 and stop cleanly on
 SIGTERM. A missing ring buffer is not reproduced.
 
 ### capability-probe.sh results (2026-12-18)
@@ -679,7 +813,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v4. Do not run the Python file directly.
+attachments. It expects pack v6. Do not run the Python file directly.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the
