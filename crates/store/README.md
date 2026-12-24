@@ -9,8 +9,9 @@ Status: schema (migrations 1 to 5) and the alert API (P1.4.5), with
 dedupe updates and catch-up by change (P3.2.1), filtered change pages
 and alert history (P5.1.7); the allowlist API with
 its audit trail (P3.2.3); incidents and their alert links (P3.2.2);
-first-seen executable paths (P3.6.1, not used by the agent yet). The typed APIs
-for the other tables come with their tasks: FIM baseline P3.4.1, the other
+first-seen executable paths (P3.6.1), which the agent uses for
+`process.first_seen.exe`. The typed APIs for the other tables come with
+their tasks: FIM baseline P3.4.1, the other
 first-seen kinds P3.6.1, scan history P3.3.2 and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3;
 retention and the size cap (P5.3.3, below).
 Design: docs/architecture/OVERVIEW.md (local storage). Schema:

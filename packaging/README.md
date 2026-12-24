@@ -258,8 +258,10 @@ Both modes include `/usr/bin/syte-agent`,
 `/usr/bin/syte-ctl`, `/usr/lib/systemd/system/syte-agent.service`,
 `syte-update.service` and `syte-update.timer` next to it,
 `/etc/syte/agent.toml` and `/usr/share/syte/rules/` (manifest,
-`behavior/execution/LNX-EXEC-0001.yaml`, `LNX-EXEC-0004.yaml` and
-`LNX-EXEC-0008.yaml` next to it, `behavior/persistence/LNX-PERSIST-0001.yaml`
+`behavior/command-and-control/LNX-C2-0001.yaml`,
+`behavior/execution/LNX-EXEC-0001.yaml`, `LNX-EXEC-0004.yaml`,
+`LNX-EXEC-0008.yaml` and `LNX-EXEC-0009.yaml` next to it,
+`behavior/persistence/LNX-PERSIST-0001.yaml`
 and `LNX-PERSIST-0002.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`,
 `ioc/eset-linux.ioc.txt`, `yara/eset-linux.yar`, `yara/reversinglabs-linux.yar`,
 `yara/syte-test.yar`). A receipt from before the update units owns the
