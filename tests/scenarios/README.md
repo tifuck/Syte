@@ -54,9 +54,12 @@ As guest root: `sh LNX-PERSIST-0001.sh --in-disposable-vm`, and the same for
 `LNX-PERSIST-0002.sh`. Each creates one uniquely named file, directly in
 `/etc/cron.d` or `/etc/systemd/system`, writes it, renames another file over
 it and deletes it. The files hold a comment only: no job, no unit, no
-`systemctl` call. Prints `path=<path>`. Expected, once a sensor reports file
-events: medium severity, low confidence alerts of the rule for that path, at
-least one. Without file events, none.
+`systemctl` call. Prints `path=<path>`. Expected with the pack rules and the
+directory watched (`sensor.file.cron_d.watched` or
+`sensor.file.systemd_system.watched` is 1): medium severity, low confidence
+alerts of the rule for that path, at least one.
+[file-notify.sh](../integration/README.md#file-notifysh) checks the events
+only and does not run these scenarios.
 
 ## LNX-EXEC-0004 (T1059.004)
 

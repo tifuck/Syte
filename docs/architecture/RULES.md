@@ -1915,7 +1915,8 @@ match:
 Each line of the DETECTION.md default catalog for the MVP rule tasks,
 checked against v1. Verdicts:
 
-- **now**: expressible with fields that exist;
+- **now**: expressible with fields that exist, whether or not a sensor
+  reports the events yet;
 - **signal**: needs a reserved field (4.13) from the named task;
 - **partial**: expressible, but less precise than the catalog line; the
   gap is in B.2 or B.3;
