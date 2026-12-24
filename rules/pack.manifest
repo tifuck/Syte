@@ -1,8 +1,8 @@
 #pack-manifest 1
 #pack: default
-#version: 4
+#version: 5
 #min_agent: 0.1.3
-#created: 2026-12-18
+#created: 2026-12-24
 #format_behavior: 1
 #format_fim: 1
 #format_ioc: 1
@@ -11,7 +11,11 @@
 # Format: docs/architecture/PACKS.md. Inventory: SHA-256, size in bytes,
 # path, sorted by path. Regenerate it as rules/README.md says, and raise
 # #version with every change to it.
+ab79282cc8b0d8b4739ef305c2b4f1d020b2200b6bd89d0279c9a89a8cac0935 794 behavior/execution/LNX-EXEC-0001.yaml
 e10ad10251edb7f39995f8bad37c202e5528477664e59dc603f3e1aebe3c5468 908 behavior/execution/LNX-EXEC-0004.yaml
+95cdacab4c5711706983e32da9fdd9cc1a6f5743f9627bf33a18ac61a9ff8bf8 637 behavior/execution/LNX-EXEC-0008.yaml
+93618ced5fa3b6386d014ae5c65418081e2c1b8135f2f9e522234019f61f5e45 712 behavior/persistence/LNX-PERSIST-0001.yaml
+20a1d1efebc291068f4999d1b488093310857518da3f081c4dc2803898148e0c 811 behavior/persistence/LNX-PERSIST-0002.yaml
 76546d6f041a00572b27fb094e3c7d0ba167aab0aef3649cbf6d863f83e4f319 12320 fim/sensitive.yaml
 a6aba9daec8791c58230f0738a52c7a501c856dab85a7d92f6150ea28a007aaa 2445 fim/system.yaml
 66aeacf56a8216ee542b89b9af0cfe1012f48833228a67395ab455afc571d6c4 26033 ioc/eset-linux.ioc.txt

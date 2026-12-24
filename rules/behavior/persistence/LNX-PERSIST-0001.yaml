@@ -1,0 +1,20 @@
+format: 1
+id: LNX-PERSIST-0001
+title: File changed in /etc/cron.d
+description: >
+  A file directly in /etc/cron.d was created, written, replaced by a rename
+  or deleted. Cron runs the jobs these files define, as any user they name.
+  The event does not show what changed or that a job was added.
+false_positives:
+  - Package installation, upgrade and removal.
+  - Administrators and configuration management editing scheduled jobs.
+attack: [T1053.003]
+severity: medium
+confidence: low
+class: sensitive
+status: experimental
+event: [file.create, file.write_close, file.rename_to, file.delete]
+match:
+  # Direct children only. For a rename this is the destination.
+  file.path: {glob: /etc/cron.d/?*}
+response: []

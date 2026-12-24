@@ -37,12 +37,15 @@ or edited) updates the manifest in the same commit:
    the content needs a newer agent (a new event kind, enum value or
    reserved field).
 4. Update the pinned manifest digest and inventory version in
-   `packaging/bundle.sh` and `packaging/install.sh`.
+   `packaging/bundle.sh` and `packaging/install.sh`. For a new file, also
+   add its path to `install.sh`: to `more_rules` while no installation owns
+   the pack that introduced that list, else to a new list, so receipts
+   without the file stay valid.
 5. Run `cargo test -p syte-engine --test pack_repository`. It
    fails while the manifest and the files differ, and its message prints
    the inventory of the files present.
 
-Status: the default pack contains the [experimental execution audit rule](behavior/execution/README.md),
+Status: the default pack contains the [experimental audit-only behavior rules](behavior/README.md),
 both default [FIM watchlists](fim/README.md), a starter
 [SHA-256 list](ioc/README.md) and starter [YARA rules](yara/README.md)
 (P3.5.9). `scripts/refresh-scan-content.sh` regenerates the third-party
