@@ -22,6 +22,7 @@ struct map_def {
 MAP(EXEC_RECORDS, RING_TYPE, 0, 0, 4194304)
 MAP(EXEC_RECORD_DROPS, 6, 4, 8, 2)
 MAP(LIFECYCLE_COUNTS, 6, 4, 8, 4)
+MAP(CONNECT_COUNTS, 6, 4, 8, 3)
 #ifndef NO_SCRATCH
 MAP(EXEC_SCRATCH, 6, 4, 12744, 1)
 #endif
@@ -44,6 +45,10 @@ __attribute__((section(FORK_SECTION), used))
 int sched_process_fork(struct task *t) { return t->pid; }
 __attribute__((section("tracepoint/sched/sched_process_exit"), used))
 int sched_process_exit(struct task *t) { return t->tgid; }
+#ifndef NO_CONNECT
+__attribute__((section("raw_tp/inet_sock_set_state"), used))
+int inet_sock_set_state(struct task *t) { return t->tgid; }
+#endif
 EOF
 
 failures=0
@@ -70,6 +75,8 @@ check ring-as-array 1 'map EXEC_RECORDS: type 6 key 0 value 0, expected 27 0 0' 
 check no-scratch 1 'no 28-byte map definition EXEC_SCRATCH in section maps' -g -DNO_SCRATCH
 check fork-as-tracepoint 1 'no program sched_process_fork in section raw_tp/sched_process_fork' \
 	-g -DFORK_SECTION='"tracepoint/sched/sched_process_fork"'
+check no-connect 1 'no program inet_sock_set_state in section raw_tp/inet_sock_set_state' \
+	-g -DNO_CONNECT
 check license 1 "license is not 'Dual MIT/GPL'" -g -DLICENSE_TEXT='"GPL"'
 check no-core 1 '.BTF.ext has no CO-RE relocation records' -g -DNO_CORE
 check no-btf 1 'missing or truncated .BTF section'

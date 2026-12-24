@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 //
 // CO-RE field reads for the production exec program (P1.3.1, ADR-0010)
-// and the fork and exit programs of the same object (P1.3.2),
-// src/exec_sensor.rs. Reads only: no maps, no helpers beyond
+// and the fork, exit (P1.3.2) and connect (P2.2.1) programs of the same
+// object, src/exec_sensor.rs. Reads only: no maps, no helpers beyond
 // bpf_probe_read_kernel inside the read macros, and no decisions beyond
 // stopping at the first failed read. Pointers that may be NULL (the
 // controlling terminal, a descriptor's file, a socket) are returned to
@@ -71,6 +71,13 @@ struct am_exit_status {
 struct am_leader {
 	__s32 exit_state;
 	__s32 exit_code;
+};
+
+struct am_peer {
+	__u32 addr4;
+	__u16 family;
+	__u16 protocol;
+	__u16 port;
 };
 
 // The `__data_loc` word of the file name in the sched_process_exec
@@ -315,4 +322,39 @@ int am_exit_leader(const void *task, struct am_leader *out)
 	if (err)
 		return err;
 	return BPF_CORE_READ_INTO(&out->exit_code, t, group_leader, exit_code);
+}
+
+// task->flags: the connect program tells kernel threads by PF_KTHREAD.
+int am_task_flags(const void *task, __u32 *out)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(out, t, flags);
+}
+
+// A socket's family, protocol, peer port and IPv4 peer address, the last
+// two in network byte order. sk_protocol is a plain 16-bit member since
+// v5.6 (a bit-field before).
+int am_sock_peer(const void *sock, struct am_peer *out)
+{
+	const struct sock *sk = sock;
+	int err;
+
+	if ((err = BPF_CORE_READ_INTO(&out->family, sk,
+				      __sk_common.skc_family)) ||
+	    (err = BPF_CORE_READ_INTO(&out->protocol, sk, sk_protocol)) ||
+	    (err = BPF_CORE_READ_INTO(&out->port, sk, __sk_common.skc_dport)))
+		return err;
+	return BPF_CORE_READ_INTO(&out->addr4, sk, __sk_common.skc_daddr);
+}
+
+// A socket's IPv6 peer address. -ENOENT on a kernel built without IPv6,
+// which has no such member (and no such socket).
+int am_sock_peer6(const void *sock, struct in6_addr *out)
+{
+	const struct sock *sk = sock;
+
+	if (!bpf_core_field_exists(sk->__sk_common.skc_v6_daddr))
+		return -2;
+	return BPF_CORE_READ_INTO(out, sk, __sk_common.skc_v6_daddr);
 }

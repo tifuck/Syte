@@ -16,8 +16,8 @@
 //! it belongs to the record; [`sensor`] is the live reader.
 
 pub use sensor::{
-    ExecCounters, ExecCountersSnapshot, ExecSensor, HookSnapshot, LifecycleSnapshot,
-    ProcessAttachment, ring_buffer_supported,
+    ConnectSnapshot, ExecCounters, ExecCountersSnapshot, ExecSensor, HookSnapshot,
+    LifecycleSnapshot, ProcessAttachment, ring_buffer_supported,
 };
 
 pub mod enrich;

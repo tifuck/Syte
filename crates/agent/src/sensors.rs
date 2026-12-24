@@ -18,9 +18,10 @@
 //! The daemon registers the embedded sensor when both namespace checks
 //! pass. Registration lists possible kinds, not coverage. Only the attach
 //! callback confirms exec startup and reports each optional hook's result.
-//! `sensor.process.attached` tracks live exec coverage; `fork.attached`
-//! and `exit.attached` under the same prefix track the other hooks.
-//! A failed fork or exit hook leaves exec running. Each failure, including
+//! `sensor.process.attached` tracks live exec coverage; `fork.attached`,
+//! `exit.attached` and `connect.attached` (outbound TCP `net.connect`,
+//! P2.2.1) under the same prefix track the other hooks.
+//! A failed optional hook leaves the others running. Each failure, including
 //! running unprivileged or failing to load or attach, logs an error and
 //! raises a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
 //! clean stop raises none; builds without the object, and mock sensors,
@@ -150,16 +151,22 @@ impl HealthRelay {
 
     fn process_attached(&self, report: ProcessAttachment) {
         log::info!(
-            "process sensor attached: exec=true fork={} exit={}",
+            "process sensor attached: exec=true fork={} exit={} connect={}",
             report.fork.is_ok(),
-            report.exit.is_ok()
+            report.exit.is_ok(),
+            report.connect.is_ok()
         );
-        for (kind, result) in [("fork", &report.fork), ("exit", &report.exit)] {
+        let optional = [
+            ("process.fork", &report.fork),
+            ("process.exit", &report.exit),
+            ("net.connect", &report.connect),
+        ];
+        for (kind, result) in optional {
             if let Err(e) = result {
-                log::error!("process.{kind} not attached: {e}; process.exec remains attached");
+                log::error!("{kind} not attached: {e}; process.exec remains attached");
             }
         }
-        if report.fork.is_err() || report.exit.is_err() {
+        if optional.iter().any(|(_, result)| result.is_err()) {
             self.sensor_failed();
         }
         let _ = self.process_startup.set(report);
@@ -381,6 +388,19 @@ impl CounterSource for ProcessCounters {
                 push(out, &format!("{kind}.{name}"), value);
             }
         }
+        let connect = counters.connect();
+        for (name, value) in [
+            ("attached", connect.attached),
+            ("attach_failed", connect.attach_failed),
+            ("shutdown.detach_failed", connect.detach_failed),
+            ("lost.ring", connect.ring_lost),
+            ("lost.unreadable", connect.unreadable),
+            ("records.kernel_threads", connect.kernel_threads),
+            ("records.malformed", connect.malformed),
+            ("records.accepted", connect.accepted),
+        ] {
+            push(out, &format!("connect.{name}"), value);
+        }
         for (name, value) in [
             ("records.unknown_kind", life.unknown_kind),
             ("fork.missing_creator", life.missing_creator),
@@ -480,8 +500,14 @@ mod tests {
     }
 
     #[test]
-    fn either_missing_lifecycle_hook_raises_health_after_exec_attaches() {
-        for (fork, exit) in [(true, true), (true, false), (false, true), (false, false)] {
+    fn any_missing_optional_hook_raises_health_after_exec_attaches() {
+        for (fork, exit, connect) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
             let health = HealthRelay::default();
             let result = |ok: bool| {
                 ok.then_some(())
@@ -490,10 +516,13 @@ mod tests {
             health.process_attached(ProcessAttachment {
                 fork: result(fork),
                 exit: result(exit),
+                connect: result(connect),
             });
             let report = health.process_startup().unwrap();
             assert_eq!((report.fork.is_ok(), report.exit.is_ok()), (fork, exit));
-            assert_eq!(health.pending.load(Ordering::Acquire), !fork || !exit);
+            assert_eq!(report.connect.is_ok(), connect);
+            let missing = !fork || !exit || !connect;
+            assert_eq!(health.pending.load(Ordering::Acquire), missing);
         }
     }
 
@@ -540,6 +569,7 @@ mod tests {
                 health.process_attached(ProcessAttachment {
                     fork: Err(SensorError::Unavailable(Ident::new("fork").unwrap())),
                     exit: Ok(()),
+                    connect: Ok(()),
                 })
             };
             if case == "early failure" {
@@ -616,11 +646,17 @@ mod tests {
                 EventKind::ProcessExec,
                 EventKind::ProcessFork,
                 EventKind::ProcessExit,
+                EventKind::NetConnect,
             ]
         );
         let counters = names(registered.counters[0].as_ref());
-        assert_eq!(counters.len(), 40);
-        for gauge in ["attached", "fork.attached", "exit.attached"] {
+        assert_eq!(counters.len(), 48);
+        for gauge in [
+            "attached",
+            "fork.attached",
+            "exit.attached",
+            "connect.attached",
+        ] {
             assert!(counters.contains(&(format!("sensor.process.{gauge}"), 0)));
         }
         assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
@@ -651,7 +687,7 @@ mod tests {
             assert!(registered.health.process_startup().is_none());
             assert_eq!(registered.counters.len(), 1);
             let counters = names(registered.counters[0].as_ref());
-            assert_eq!(counters.len(), 40, "{namespaces:?}");
+            assert_eq!(counters.len(), 48, "{namespaces:?}");
             assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
             assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
             assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");

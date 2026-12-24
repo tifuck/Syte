@@ -37,25 +37,29 @@ fields() {
 	printf '%s\n' 'Disassembly of section tracepoint/sched/sched_process_exit:' '0000000000000000 <sched_process_exit>:'
 	type=task_struct fields signal exit_code exit_state group_leader start_boottime
 	type=signal_struct fields live.counter group_exit_code flags
+	printf '%s\n' 'Disassembly of section raw_tp/inet_sock_set_state:' '0000000000000000 <inet_sock_set_state>:'
+	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol
+	type=task_struct fields flags group_leader start_boottime
 	# A shared shim with the right field but no call from any program.
 	printf '%s\n' 'Disassembly of section .text:' '0000000000000000 <am_exec_start>:'
 	type=task_struct fields group_leader start_boottime
 } >"$tmp/full"
 
 sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/full" >/dev/null
-for scope in sensor fork exit; do
+for scope in sensor fork exit connect; do
 	case $scope in
-	sensor) program='exec' ;;
-	*) program=$scope ;;
+	sensor) program=sched_process_exec ;;
+	connect) program=inet_sock_set_state ;;
+	*) program=sched_process_$scope ;;
 	esac
-	awk -v name="<sched_process_$program>:" '
+	awk -v name="<$program>:" '
 		/^[0-9a-f]+ </ { omit = ($2 == name) }
 		!omit || !/task_struct::start_boottime /
 	' "$tmp/full" >"$tmp/missing"
 	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
-		echo "FAIL: sched_process_$program borrowed a relocation" >&2
+		echo "FAIL: $program borrowed a relocation" >&2
 		exit 1
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for task_struct::start_boottime ($scope)" "$tmp/error"
 done
-echo 'PASS: complete sensor listing and three program-local missing fields'
+echo 'PASS: complete sensor listing and four program-local missing fields'

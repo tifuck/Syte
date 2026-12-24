@@ -1,6 +1,7 @@
-//! The live process sensor: reads exec, fork and exit in reservation order
-//! from one ring and emits through the pipeline's [`SensorContext`]. The
-//! exec program is required; fork and exit are attempted independently.
+//! The live process sensor: reads exec, fork, exit and outbound TCP
+//! connects in reservation order from one ring and emits through the
+//! pipeline's [`SensorContext`]. The exec program is required; fork, exit
+//! and connect are attempted independently.
 //! [`ExecSensor::on_attach`] reports the actual coverage without polling.
 //!
 //! - **Trusted object.** The caller hands over the object's bytes; this
@@ -39,7 +40,7 @@
 
 mod records;
 
-pub use records::{HookSnapshot, LifecycleSnapshot};
+pub use records::{ConnectSnapshot, HookSnapshot, LifecycleSnapshot};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,11 +58,13 @@ use syte_common::{
     EventKind, Ident, MessageText, ParseError, ProcessKey, Sensor, SensorContext, SensorError,
     WallTime,
 };
+use syte_sensor_linux_ebpf::connect::{self as connect_abi, CONNECT_ABI};
 use syte_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
 use syte_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, counts, first_word};
 
 use super::enrich::{Enrichment, Skipped, enrich};
 use super::{ExecFacts, Rejected, convert, wall_ns};
+use crate::connect::ConnectFacts;
 use crate::lifecycle::{LifecycleFacts, RecentExits};
 
 /// Most records drained in one pass.
@@ -70,7 +73,8 @@ pub const BATCH: usize = 256;
 /// Longest wait on the ring buffer: the bound on noticing a stop request.
 pub const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// More than the 4 MiB ring holds even of 88-byte lifecycle records.
+/// More than the 4 MiB ring holds even when 48-byte connect records fill
+/// the half they may use and 88-byte lifecycle records the rest.
 /// Rejected records count against both drain bounds too.
 pub const SHUTDOWN_MAX: usize = 65_536;
 
@@ -80,7 +84,9 @@ const DROPS_EVERY: Duration = Duration::from_secs(1);
 const EXEC: &str = "sched_process_exec";
 const FORK: &str = "sched_process_fork";
 const EXIT: &str = "sched_process_exit";
+const CONNECT: &str = "inet_sock_set_state";
 const COUNTS: &str = "LIFECYCLE_COUNTS";
+const CONNECT_COUNTS: &str = "CONNECT_COUNTS";
 const RECORDS: &str = "EXEC_RECORDS";
 const DROPS: &str = "EXEC_RECORD_DROPS";
 const SCRATCH: &str = "EXEC_SCRATCH";
@@ -102,6 +108,7 @@ pub struct ExecCounters {
     attached: AtomicU64,
     exe_id_unverified: AtomicU64,
     lifecycle: records::LifecycleCounters,
+    connect: records::ConnectCounters,
 }
 
 /// A copy of [`ExecCounters`].
@@ -140,8 +147,8 @@ pub struct ExecCountersSnapshot {
     /// Shutdowns with an unknown backlog (detach failed, incompatible
     /// layout, or the shutdown drain reached [`SHUTDOWN_MAX`]).
     pub backlog_unknown: u64,
-    /// 1 while exec is attached and the reader is running. For fork and
-    /// exit, see [`ExecCounters::lifecycle`].
+    /// 1 while exec is attached and the reader is running. For the
+    /// others, see [`ExecCounters::lifecycle`] and [`ExecCounters::connect`].
     pub attached: u64,
     /// Events whose exe inode was read but whose `stat(2)` device could
     /// not be proven, so they carry no `exe_id` (and so no exe path).
@@ -205,13 +212,16 @@ impl ExecCounters {
     }
 }
 
-/// Outcome of both independent attempts, reported only after exec attached.
+/// Outcome of the independent attempts, reported only after exec attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessAttachment {
     /// Raw fork tracepoint, or why it could not be used.
     pub fork: Result<(), SensorError>,
     /// Exit tracepoint, or why it could not be used.
     pub exit: Result<(), SensorError>,
+    /// Raw socket state tracepoint (outbound TCP connects), or why it could
+    /// not be used.
+    pub connect: Result<(), SensorError>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +229,7 @@ enum Hook {
     Exec,
     Fork,
     Exit,
+    Connect,
 }
 
 /// The kernel side as the reader sees it: one ring, independent hooks.
@@ -235,6 +246,7 @@ trait Source {
     /// Exec drop counters: ring refused, not assembled.
     fn drops(&self) -> Option<[u64; 2]>;
     fn store_lifecycle_counts(&self, counters: &records::LifecycleCounters);
+    fn store_connect_counts(&self, counters: &ExecCounters);
 }
 
 /// Aya owns the links until explicitly detached or the object is dropped.
@@ -243,9 +255,11 @@ struct Kernel {
     exec: Option<TracePointLinkId>,
     fork: Option<RawTracePointLinkId>,
     exit: Option<TracePointLinkId>,
+    connect: Option<RawTracePointLinkId>,
     ring: RingBuf<MapData>,
     drops: PerCpuArray<MapData, u64>,
     counts: Result<PerCpuArray<MapData, u64>, SensorError>,
+    connect_counts: Result<PerCpuArray<MapData, u64>, SensorError>,
 }
 
 impl Kernel {
@@ -271,22 +285,27 @@ impl Kernel {
         let ring = RingBuf::try_from(map(RECORDS)?).map_err(|e| failed(&format!("{e}")))?;
         let drops = PerCpuArray::<MapData, u64>::try_from(map(DROPS)?)
             .map_err(|e| failed(&format!("{e}")))?;
-        // An old object or an unusable lifecycle map must not cost exec.
-        let counts = map(COUNTS).and_then(|m| {
-            let map = PerCpuArray::try_from(m).map_err(|e| failed(&format!("{COUNTS}: {e}")))?;
-            if map.len() < counts::LEN {
-                return Err(failed("short LIFECYCLE_COUNTS map"));
+        // An old object or an unusable count map must not cost exec.
+        let mut count_map = |name: &str, len: u32| {
+            let map = PerCpuArray::<MapData, u64>::try_from(map(name)?)
+                .map_err(|e| failed(&format!("{name}: {e}")))?;
+            if map.len() < len {
+                return Err(failed(&format!("short {name} map")));
             }
             Ok(map)
-        });
+        };
+        let counts = count_map(COUNTS, counts::LEN);
+        let connect_counts = count_map(CONNECT_COUNTS, connect_abi::counts::LEN);
         Ok(Self {
             ebpf,
             exec: None,
             fork: None,
             exit: None,
+            connect: None,
             ring,
             drops,
             counts,
+            connect_counts,
         })
     }
 }
@@ -298,11 +317,14 @@ fn tracepoint<'a>(ebpf: &'a mut Ebpf, name: &str) -> Result<&'a mut TracePoint, 
         .map_err(|e| failed(&format!("{name}: {e}")))
 }
 
-fn fork_program(ebpf: &mut Ebpf) -> Result<&mut RawTracePoint, SensorError> {
-    ebpf.program_mut(FORK)
-        .ok_or_else(|| failed(&format!("no program {FORK}")))?
+fn raw_tracepoint<'a>(
+    ebpf: &'a mut Ebpf,
+    name: &str,
+) -> Result<&'a mut RawTracePoint, SensorError> {
+    ebpf.program_mut(name)
+        .ok_or_else(|| failed(&format!("no program {name}")))?
         .try_into()
-        .map_err(|e| failed(&format!("{FORK}: {e}")))
+        .map_err(|e| failed(&format!("{name}: {e}")))
 }
 
 fn sum(map: &PerCpuArray<MapData, u64>, index: u32) -> Option<u64> {
@@ -312,20 +334,26 @@ fn sum(map: &PerCpuArray<MapData, u64>, index: u32) -> Option<u64> {
 
 impl Source for Kernel {
     fn attach(&mut self, hook: Hook) -> Result<(), SensorError> {
-        if hook != Hook::Exec {
-            self.counts.as_ref().map_err(Clone::clone)?;
-        }
-        let name = match hook {
-            Hook::Exec => EXEC,
-            Hook::Fork => FORK,
-            Hook::Exit => EXIT,
+        let (name, counts) = match hook {
+            Hook::Exec => (EXEC, None),
+            Hook::Fork => (FORK, Some(&self.counts)),
+            Hook::Exit => (EXIT, Some(&self.counts)),
+            Hook::Connect => (CONNECT, Some(&self.connect_counts)),
         };
+        if let Some(Err(e)) = counts {
+            return Err(e.clone());
+        }
         let verify = |e| failed(&format!("{name} verifier: {e}"));
         let attach = |e| failed(&format!("{name} attach: {e}"));
-        if hook == Hook::Fork {
-            let program = fork_program(&mut self.ebpf)?;
+        if matches!(hook, Hook::Fork | Hook::Connect) {
+            let program = raw_tracepoint(&mut self.ebpf, name)?;
             program.load().map_err(verify)?;
-            self.fork = Some(program.attach(name).map_err(attach)?);
+            let link = program.attach(name).map_err(attach)?;
+            if hook == Hook::Fork {
+                self.fork = Some(link);
+            } else {
+                self.connect = Some(link);
+            }
         } else {
             let program = tracepoint(&mut self.ebpf, name)?;
             program.load().map_err(verify)?;
@@ -364,7 +392,10 @@ impl Source for Kernel {
     fn detach(&mut self, hook: Hook) -> bool {
         match hook {
             Hook::Fork => self.fork.take().is_none_or(|link| {
-                fork_program(&mut self.ebpf).is_ok_and(|p| p.detach(link).is_ok())
+                raw_tracepoint(&mut self.ebpf, FORK).is_ok_and(|p| p.detach(link).is_ok())
+            }),
+            Hook::Connect => self.connect.take().is_none_or(|link| {
+                raw_tracepoint(&mut self.ebpf, CONNECT).is_ok_and(|p| p.detach(link).is_ok())
             }),
             Hook::Exit => self.exit.take().is_none_or(|link| {
                 tracepoint(&mut self.ebpf, EXIT).is_ok_and(|p| p.detach(link).is_ok())
@@ -384,6 +415,12 @@ impl Source for Kernel {
         // more failed reads every second on an exec-only object.
         if let Ok(map) = &self.counts {
             counters.store_counts(|index| sum(map, index));
+        }
+    }
+
+    fn store_connect_counts(&self, counters: &ExecCounters) {
+        if let Ok(map) = &self.connect_counts {
+            counters.store_connect_counts(|index| sum(map, index));
         }
     }
 }
@@ -441,7 +478,7 @@ impl ExecSensor {
     }
 
     /// Notify the caller once per successful exec startup, after trying
-    /// both lifecycle hooks and before reading the ring. The callback runs
+    /// the optional hooks and before reading the ring. The callback runs
     /// on the reader thread and must not block. Fatal startup failures go
     /// through `Sensor::run` as before, with no readiness notification.
     pub fn on_attach(mut self, notify: impl Fn(ProcessAttachment) + Send + 'static) -> Self {
@@ -465,6 +502,7 @@ impl Sensor for ExecSensor {
             EventKind::ProcessExec,
             EventKind::ProcessFork,
             EventKind::ProcessExit,
+            EventKind::NetConnect,
         ]
     }
 
@@ -506,20 +544,21 @@ struct Pending {
 enum Record {
     Exec(Pending),
     Lifecycle(LifecycleFacts),
+    Connect(ConnectFacts),
 }
 
 impl Record {
     fn exec(&mut self) -> Option<&mut Pending> {
         match self {
             Self::Exec(p) => Some(p),
-            Self::Lifecycle(_) => None,
+            Self::Lifecycle(_) | Self::Connect(_) => None,
         }
     }
 
     fn exec_key(&self) -> Option<ProcessKey> {
         match self {
             Self::Exec(p) => Some(p.facts.key),
-            Self::Lifecycle(_) => None,
+            Self::Lifecycle(_) | Self::Connect(_) => None,
         }
     }
 }
@@ -542,8 +581,10 @@ struct Ready<'a>(&'a ExecCounters);
 
 impl Drop for Ready<'_> {
     fn drop(&mut self) {
-        self.0.lifecycle.fork.attached.store(0, Ordering::Relaxed);
-        self.0.lifecycle.exit.attached.store(0, Ordering::Relaxed);
+        let (life, connect) = (&self.0.lifecycle, &self.0.connect);
+        for hook in [&life.fork, &life.exit, &connect.hook] {
+            hook.attached.store(0, Ordering::Relaxed);
+        }
         self.0.attached.store(0, Ordering::Release);
     }
 }
@@ -554,9 +595,14 @@ impl ExecSensor {
         let report = ProcessAttachment {
             fork: source.attach(Hook::Fork),
             exit: source.attach(Hook::Exit),
+            connect: source.attach(Hook::Connect),
         };
         let c = &self.counters.lifecycle;
-        for (hook, result) in [(&c.fork, &report.fork), (&c.exit, &report.exit)] {
+        for (hook, result) in [
+            (&c.fork, &report.fork),
+            (&c.exit, &report.exit),
+            (&self.counters.connect.hook, &report.connect),
+        ] {
             if result.is_ok() {
                 hook.attached.store(1, Ordering::Relaxed);
             } else {
@@ -631,7 +677,11 @@ impl ExecSensor {
     ) -> Result<(), SensorError> {
         let c = &self.counters.lifecycle;
         let mut detached = true;
-        for (hook, counters) in [(Hook::Fork, &c.fork), (Hook::Exit, &c.exit)] {
+        for (hook, counters) in [
+            (Hook::Connect, &self.counters.connect.hook),
+            (Hook::Fork, &c.fork),
+            (Hook::Exit, &c.exit),
+        ] {
             if !source.detach(hook) {
                 ExecCounters::add(&counters.detach_failed, 1);
                 detached = false;
@@ -687,10 +737,17 @@ impl ExecSensor {
             batch.read += 1;
             ctx.seen(1);
             // Dispatch on the family, not the size. Even a future or cut
-            // lifecycle layout must not be mistaken for an exec record.
-            if first_word(buf).is_some_and(|tag| tag >> 16 == LIFECYCLE_ABI >> 16) {
+            // lifecycle or connect layout must not be mistaken for an exec record.
+            let family = first_word(buf).map(|tag| tag >> 16);
+            if family == Some(LIFECYCLE_ABI >> 16) {
                 if let Some(facts) = self.counters.lifecycle.decode(ctx, recent, buf) {
                     batch.records.push(Record::Lifecycle(facts));
+                }
+                continue;
+            }
+            if family == Some(CONNECT_ABI >> 16) {
+                if let Some(facts) = self.counters.connect.decode(buf) {
+                    batch.records.push(Record::Connect(facts));
                 }
                 continue;
             }
@@ -741,6 +798,7 @@ impl ExecSensor {
                 }
                 Record::Lifecycle(LifecycleFacts::Fork(f)) => f.into_event(clock.wall(f.boot_ns)),
                 Record::Lifecycle(LifecycleFacts::Exit(e)) => e.into_event(clock.wall(e.boot_ns)),
+                Record::Connect(c) => c.into_event(clock.wall(c.boot_ns)),
             };
             open &= ctx.emit(event);
         }
@@ -788,6 +846,7 @@ impl ExecSensor {
             ExecCounters::add(&self.counters.lifecycle.count_read_failed, 1);
         }
         source.store_lifecycle_counts(&self.counters.lifecycle);
+        source.store_connect_counts(&self.counters);
     }
 }
 
@@ -872,6 +931,7 @@ mod tests {
         Argv, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError, SensorCounters,
         SensorEvent, StopSignal,
     };
+    use syte_sensor_linux_ebpf::connect::{AF_INET, ConnectRecord};
     use syte_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
     use syte_sensor_linux_ebpf::lifecycle::{KIND_EXIT, KIND_FORK, LifecycleRecord, flags as life};
 
@@ -890,6 +950,11 @@ mod tests {
     }
 
     impl Sink {
+        fn kinds(&self) -> Vec<EventKind> {
+            let events = self.0.lock().unwrap();
+            events.iter().map(SensorEvent::kind).collect()
+        }
+
         fn pids(&self) -> Vec<u32> {
             let events = self.0.lock().unwrap();
             events
@@ -1007,6 +1072,10 @@ mod tests {
                 (Some(index) != self.failed_index).then_some(10 + u64::from(index))
             });
         }
+
+        fn store_connect_counts(&self, counters: &ExecCounters) {
+            counters.store_connect_counts(|index| Some(20 + u64::from(index)));
+        }
     }
 
     /// A record for `pid` with only a start time: no exe id, so no
@@ -1069,13 +1138,63 @@ mod tests {
         }
     }
 
+    fn connect(pid: u32) -> ConnectRecord {
+        ConnectRecord {
+            abi: CONNECT_ABI,
+            family: AF_INET,
+            remote_port: 443,
+            ktime_boot_ns: 55_000_000,
+            start_boottime_ns: 50_000_000,
+            tgid: pid,
+            pid,
+            ..ConnectRecord::default()
+        }
+    }
+
     #[test]
-    fn lifecycle_hooks_fail_independently_and_never_cost_exec() {
+    fn a_connect_keeps_its_place_in_the_ring_and_its_own_losses() {
+        let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+        let mut cut = connect(70).to_bytes().to_vec();
+        cut.truncate(8);
+        let mut script = Script::new([
+            fork().to_bytes().to_vec(),
+            record(70),
+            cut,
+            connect(70).to_bytes().to_vec(),
+            exit().to_bytes().to_vec(),
+        ]);
+        script.stop_on_wait = Some(&stop);
+        let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(
+            sink.kinds(),
+            [
+                EventKind::ProcessFork,
+                EventKind::ProcessExec,
+                EventKind::NetConnect,
+                EventKind::ProcessExit,
+            ]
+        );
+        assert_eq!(sink.pids(), [10, 70, 70, 70]);
+        let status = counters.status(s.name().clone());
+        assert_eq!((status.seen, status.sent), (5, 4));
+        assert_eq!(s.counters.snapshot().malformed, 0);
+        let c = s.counters.connect();
+        assert_eq!((c.accepted, c.malformed), (1, 1));
+        assert_eq!((c.ring_lost, c.unreadable, c.kernel_threads), (20, 21, 22));
+        // A failed read of a kernel count keeps the last value.
+        s.counters.store_connect_counts(|_| None);
+        assert_eq!(s.counters.connect(), c);
+        assert_eq!(s.counters.lifecycle().count_read_failed, 3);
+    }
+
+    #[test]
+    fn optional_hooks_fail_independently_and_never_cost_exec() {
         for failures in [
             vec![],
             vec![Hook::Fork],
             vec![Hook::Exit],
-            vec![Hook::Fork, Hook::Exit],
+            vec![Hook::Connect],
+            vec![Hook::Fork, Hook::Exit, Hook::Connect],
         ] {
             let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
             let counters = s.counters();
@@ -1086,26 +1205,34 @@ mod tests {
                 let c = counters.lifecycle();
                 assert_eq!(c.fork.attached, u64::from(report.fork.is_ok()));
                 assert_eq!(c.exit.attached, u64::from(report.exit.is_ok()));
+                let connect = counters.connect().attached;
+                assert_eq!(connect, u64::from(report.connect.is_ok()));
                 capture.lock().unwrap().push(report);
             });
             let mut script = Script::new([record(1)]);
             script.stop_on_wait = Some(&stop);
             script.attach_failed = failures;
             run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
-            assert_eq!(script.attempted, [Hook::Exec, Hook::Fork, Hook::Exit]);
+            assert_eq!(
+                script.attempted,
+                [Hook::Exec, Hook::Fork, Hook::Exit, Hook::Connect]
+            );
             assert_eq!(sink.pids(), [1]);
             assert_eq!(script.waits.len(), 1);
             let reports = reports.lock().unwrap();
             assert_eq!(reports.len(), 1);
             let c = s.counters.lifecycle();
             assert_eq!(s.counters.snapshot().attached, 0);
+            let connect = s.counters.connect();
             assert_eq!((c.fork.attached, c.exit.attached), (0, 0));
-            for (hook, result, stats) in [
-                (Hook::Fork, &reports[0].fork, c.fork),
-                (Hook::Exit, &reports[0].exit, c.exit),
+            assert_eq!(connect.attached, 0);
+            for (hook, result, attach_failed) in [
+                (Hook::Fork, &reports[0].fork, c.fork.attach_failed),
+                (Hook::Exit, &reports[0].exit, c.exit.attach_failed),
+                (Hook::Connect, &reports[0].connect, connect.attach_failed),
             ] {
                 let missing = script.attach_failed.contains(&hook);
-                assert_eq!(stats.attach_failed, u64::from(missing));
+                assert_eq!(attach_failed, u64::from(missing));
                 assert_eq!(result.is_err(), missing);
                 assert_eq!(script.detaches.contains(&hook), !missing);
             }
@@ -1241,7 +1368,10 @@ mod tests {
         let mut script = Script::new([cut.clone(), cut, record(2)]);
         script.detach_ok = false;
         let counters = run(&s, &sink, &stop, &mut script, 2);
-        assert_eq!(script.detaches, [Hook::Fork, Hook::Exit, Hook::Exec]);
+        assert_eq!(
+            script.detaches,
+            [Hook::Connect, Hook::Fork, Hook::Exit, Hook::Exec]
+        );
         assert_eq!(counters.status(s.name().clone()).seen, 2);
         assert_eq!(script.records.len(), 1);
         assert_eq!(s.counters.snapshot().backlog_unknown, 1);
@@ -1415,7 +1545,10 @@ mod tests {
             let ctx = SensorContext::new(&sink, &counters, &stop);
             let result = s.read(&ctx, &mut script, SHUTDOWN_MAX);
             assert_eq!(result, Err(failed(&version_mismatch(1))));
-            assert_eq!(script.detaches, [Hook::Fork, Hook::Exit, Hook::Exec]);
+            assert_eq!(
+                script.detaches,
+                [Hook::Connect, Hook::Fork, Hook::Exit, Hook::Exec]
+            );
             assert!(script.waits.is_empty());
             assert_eq!(script.records.len(), 1);
             assert_eq!(sink.pids(), [1]);
