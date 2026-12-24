@@ -143,6 +143,27 @@ run 1.2.4 || { cat "$fixture/result"; exit 1; }
 grep -q '^release view v1.2.4' "$fixture/calls"
 echo 'PASS bump only, then draft the same version without a second PR'
 
+setup pack
+mkdir rules
+echo '#min_agent: 1.2.3' > rules/pack.manifest
+git add -- rules
+git commit -qm 'new pack'
+git push -q origin main
+refuse --dry-run 1.2.4
+refuse 1.2.4
+grep -q '#min_agent is not 1.2.4' "$fixture/result"
+[ ! -s "$fixture/calls" ]
+run --bump-only 1.2.4 || { cat "$fixture/result"; exit 1; }
+grep -q '#min_agent is not 1.2.4' "$fixture/result"
+refuse 1.2.4
+no_tag
+echo '#min_agent: 1.2.4' > rules/pack.manifest
+git commit -qam 'raise min_agent'
+git push -q origin main
+run 1.2.4 || { cat "$fixture/result"; exit 1; }
+git --git-dir="$fixture/origin" show-ref --verify --quiet refs/tags/v1.2.4
+echo 'PASS no draft while a changed pack accepts older agents'
+
 for stage in fail-1 checks-failed moved rejected fail-2 advanced fail-3 published; do
 	setup "$stage"
 	refuse 1.2.4

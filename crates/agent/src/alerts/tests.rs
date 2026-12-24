@@ -221,7 +221,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 6);
+    assert_eq!(rules.pack().unwrap().version(), 7);
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }

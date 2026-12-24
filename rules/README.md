@@ -33,9 +33,12 @@ or edited) updates the manifest in the same commit:
    with its output. The output is reproducible byte for byte.
 2. Raise `#version` by 1: two different packs never share a version.
 3. Add a `#format_<kind>` line when the first file of a kind arrives
-   (`format_behavior: 1`, `format_ioc: 1`), and raise `#min_agent` when
-   the content needs a newer agent (a new event kind, enum value or
-   reserved field).
+   (`format_behavior: 1`, `format_ioc: 1`).
+   Before a release, set `#min_agent` to its version if the pack changed
+   since the last one: the pack ships only with that agent, and an older
+   one may lack what it uses. This needs the version bump first, because an
+   agent refuses a pack that asks for a newer one. `scripts/release.sh`
+   refuses the draft until it is done.
 4. Update the pinned manifest digest and inventory version in
    `packaging/bundle.sh` and `packaging/install.sh`. For a new file, also
    add its path to `install.sh`: to `more_rules` while no installation owns
