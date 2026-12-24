@@ -418,6 +418,31 @@ The directory prefixes of behavior rules' `file.path` patterns (P3.1.5)
 are added to the watch set for event delivery only. They create no
 baseline rows and no FIM alerts.
 
+### 8.6 First slice (P2.1.1)
+
+The file sensor does not read watchlists yet. It covers the direct
+children of `/etc/cron.d` and `/etc/systemd/system`, whatever lists are
+loaded:
+
+- Directory inode marks on both, and on `/etc` and `/etc/systemd` for
+  creations, deletions and renames of the names on the way to them, which
+  handles missing and replaced roots (8.2) without polling. Directories
+  are opened without following symlinks.
+- Events are matched by filesystem id and directory file handle, never by
+  resolving a path later. No process is attached.
+- A rename from an unwatched directory reports a creation of the
+  destination: `file.rename_to` requires a source path, and the sensor
+  does not guess one. A rename out of a root reports a deletion.
+- Coverage, failed marks, unsupported filesystems, queue overflows and
+  ambiguous records are the `sensor.file.` counters of `ctl status`. An
+  overflow raises `agent:queue-loss`, an unwatchable root
+  `agent:sensor-failed`; a missing root only clears its gauge.
+
+Not in this slice: watchlist roots, `tree` roots, subdirectories (such as
+`*.service.d` and `*.wants`), file metadata, a rescan after a root appears
+(counted as `roots.late`) and filesystems mounted over a root. Details:
+`crates/agent/src/daemon/file.rs`.
+
 ## 9. Local customization
 
 ### 9.1 Local lists

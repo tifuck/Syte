@@ -104,11 +104,11 @@ wait_for status
 sed -n '/^health/,/^$/p;/^capabilities/,$p' "$W/status"
 [ "$(value health)" = "$health" ] || fail "expected health $health"
 [ "$(capability kernel.btf)" = "$btf required" ] || fail "expected kernel.btf $btf required"
-for name in namespace.pid.initial namespace.time.initial bpf.ring_buffer; do
+for name in namespace.pid.initial namespace.time.initial bpf.ring_buffer fanotify; do
 	[ "$(capability "$name")" = 'available required' ] || fail "expected $name available required"
 done
 # Host support, not required by any sensor: any state, never required.
-for name in bpf.lsm cgroup.v2 fanotify systemd; do
+for name in bpf.lsm cgroup.v2 systemd; do
 	case $(optional "$name") in
 	available | unavailable) ;;
 	*) fail "unexpected $name line" ;;

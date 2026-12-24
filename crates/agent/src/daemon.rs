@@ -67,6 +67,14 @@
 //! all within the one deadline, of which the `alerts` thread keeps
 //! `alerts::SHUTDOWN_RESERVE` for itself.
 //!
+//! # File sensor
+//!
+//! After the built-in sensors, the agent registers the file sensor (`file`
+//! module docs, P2.1.1): the direct children of `/etc/cron.d` and
+//! `/etc/systemd/system`. It needs root and the `fanotify` capability; one
+//! that cannot start raises `agent:sensor-failed` and leaves the rest
+//! running. Test-hook builds never register it: their sensors are mocks.
+//!
 //! # Namespaces and capabilities
 //!
 //! Before it registers sensors, the agent probes whether it runs in the
@@ -113,6 +121,7 @@ use crate::logger;
 use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
 use crate::policy::{self, Desk};
 use crate::probe;
+use crate::probe::features::FANOTIFY_CAPABILITY;
 use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::rules;
 use crate::sensors;
@@ -121,6 +130,8 @@ use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::lineage::Lineage;
 use crate::stage::{Consumer, Observed};
 use crate::test_hooks;
+
+mod file;
 
 /// Clean stop, or a successful check or `--version`.
 pub const EXIT_OK: u8 = 0;
@@ -254,6 +265,19 @@ pub(crate) fn live_consumer(
         .with_lineage(lineage)
         .with(Box::new(EventTap::new(Arc::clone(hub))));
     (Box::new(consumer), local)
+}
+
+/// The file sensor with its counters and health path; none in test-hook
+/// builds (module docs, file sensor).
+fn file_sensor() -> Option<(
+    file::FileSensor,
+    Arc<file::FileCounters>,
+    Arc<file::FileHealth>,
+)> {
+    if cfg!(all(feature = "test-hooks", debug_assertions)) {
+        return None;
+    }
+    file::FileSensor::new()
 }
 
 /// Raises the rule health flags `rules` calls for.
@@ -541,11 +565,18 @@ fn run_pipeline(
     // The sensors of this build (`sensors` module): the process sensor
     // when its program is embedded and the host can run it.
     let sensors::Registered {
-        sensors,
-        counters: sensor_counters,
+        mut sensors,
+        counters: mut sensor_counters,
         health: sensor_health,
         requires,
     } = sensors::registered(&host);
+    let mut requires = requires.to_vec();
+    let file_health = file_sensor().map(|(sensor, counters, health)| {
+        sensors.push(Box::new(sensor));
+        sensor_counters.push(counters);
+        requires.push(FANOTIFY_CAPABILITY);
+        health
+    });
     let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
     let scans = Arc::new(Inbox::default());
@@ -608,6 +639,9 @@ fn run_pipeline(
     pipeline.add_counters(tree_counters);
     let stats = pipeline.stats();
     sensor_health.connect(pipeline.stats());
+    if let Some(health) = file_health {
+        health.connect(pipeline.stats());
+    }
     if let Some(alerts) = &alerts {
         let stats = pipeline.stats();
         alerts.connect_health(move |kind| stats.raise_health(kind));
@@ -627,7 +661,7 @@ fn run_pipeline(
         started,
         config: Arc::clone(reloader.state),
         alerts: alert_stats,
-        capabilities: host.capabilities(requires),
+        capabilities: host.capabilities(&requires),
         observer,
         policy: Some(Arc::clone(&desk)),
         scanner,
