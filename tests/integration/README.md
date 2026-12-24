@@ -391,8 +391,29 @@ It checks writes, atomic replacement, moves in and out, deletion, a missing,
 replaced and symlinked directory, and a queue overflow (`agent:queue-loss`).
 Events must carry no process. Kernels without `FAN_RENAME` (before 5.17,
 unless backported) report a rename's two ends instead of a pair; the script
-prints `rename_pairs` and accepts both. No rule pack is loaded, so this does
-not test the `LNX-PERSIST` alerts.
+prints `rename_pairs` and accepts both. No rule pack is loaded:
+[file-alerts.sh](#file-alertssh) tests the `LNX-PERSIST` alerts.
+
+## file-alerts.sh
+
+P2.1.1: from file sensor events to stored `LNX-PERSIST-0001` and
+`LNX-PERSIST-0002` alerts, with the default pack. Changes `/etc` as guest
+root. Needs the `fanotify` capability and the guest's `python3`, but no
+eBPF object: a release build is enough. `ENTRY` is a runner table entry.
+
+```sh
+sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" rules \
+    tests/scenarios/LNX-PERSIST-0001.sh tests/scenarios/LNX-PERSIST-0002.sh \
+    tests/integration/exec-sensor-lib.sh tests/integration/file-alerts.sh \
+    -- sh file-alerts.sh --in-disposable-vm
+```
+
+It runs both scenarios, then creates, writes, atomically replaces and deletes
+one file each per directory. Each of the ten files must have exactly one
+stored alert, citing its first event and no process. Existing files, reads,
+mode changes, subdirectories and files outside both directories must raise
+none. After a clean stop and a restart on the same store, every alert and
+cited event must be unchanged. Passed on `rocky9` and `fedora` with pack v6.
 
 ## systemd-unit.sh
 
