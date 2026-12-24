@@ -27,7 +27,13 @@
 //! `LIFECYCLE_COUNTS` and never sent; so is a record the ring refused,
 //! under the index of the program that lost it. Each program touches only
 //! its own indexes and needs nothing from the others, so the loader can
-//! attach any subset of the three.
+//! attach any subset.
+//!
+//! So does the connect program (P2.2.1), a raw tracepoint on
+//! `inet_sock_set_state`: one `ConnectRecord` (`src/connect.rs`) when the
+//! current process moves a TCP socket to `SYN_SENT`. Connects may fill only
+//! half the ring, so a connect flood never costs process records. What is
+//! not sent is counted in `CONNECT_COUNTS`.
 //!
 //! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
@@ -56,6 +62,7 @@ mod program {
     };
     use core::ffi::c_void;
     use core::mem::size_of;
+    use syte_sensor_linux_ebpf::connect::{self, AF_INET, AF_INET6, CONNECT_ABI, ConnectRecord};
     use syte_sensor_linux_ebpf::exec::{
         EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_RECORD_MAX_SIZE, ExecHeader, flags,
         record_size,
@@ -159,6 +166,16 @@ mod program {
         exit_code: i32,
     }
 
+    /// Mirrors `struct am_peer`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Peer {
+        addr4: [u8; 4],
+        family: u16,
+        protocol: u16,
+        port: u16,
+    }
+
     unsafe extern "C" {
         fn am_exec_filename_loc(ctx: *const c_void, out: *mut u32) -> i32;
         fn am_exec_start(task: *const c_void, out: *mut u64) -> i32;
@@ -177,6 +194,9 @@ mod program {
         fn am_exit_live(task: *const c_void, out: *mut i32) -> i32;
         fn am_exit_status(task: *const c_void, out: *mut ExitStatus) -> i32;
         fn am_exit_leader(task: *const c_void, out: *mut Leader) -> i32;
+        fn am_task_flags(task: *const c_void, out: *mut u32) -> i32;
+        fn am_sock_peer(sock: *const c_void, out: *mut Peer) -> i32;
+        fn am_sock_peer6(sock: *const c_void, out: *mut [u8; 16]) -> i32;
     }
 
     /// One record under assembly: the header, then the file name and the
@@ -195,6 +215,15 @@ mod program {
     /// `EXIT_ZOMBIE` in `task_struct.exit_state` (include/linux/sched.h).
     const EXIT_ZOMBIE: i32 = 0x20;
 
+    /// `TCP_SYN_SENT` (include/net/tcp_states.h).
+    const TCP_SYN_SENT: i32 = 2;
+    /// `IPPROTO_TCP` (include/uapi/linux/in.h).
+    const IPPROTO_TCP: u16 = 6;
+    /// `PF_KTHREAD` in `task_struct.flags` (include/linux/sched.h).
+    const PF_KTHREAD: u32 = 0x0020_0000;
+    /// `BPF_RB_AVAIL_DATA` (include/uapi/linux/bpf.h).
+    const BPF_RB_AVAIL_DATA: u64 = 0;
+
     // `S_IFMT` and `S_IFSOCK` (include/uapi/linux/stat.h).
     const S_IFMT: u16 = 0o170_000;
     const S_IFSOCK: u16 = 0o140_000;
@@ -207,7 +236,13 @@ mod program {
     /// name and command line), about 300 of the largest. Measured sizing
     /// is P1.5.1.
     #[map]
-    static EXEC_RECORDS: RingBuf = RingBuf::with_byte_size(4 << 20, 0);
+    static EXEC_RECORDS: RingBuf = RingBuf::with_byte_size(RING_SIZE, 0);
+
+    const RING_SIZE: u32 = 4 << 20;
+
+    /// Unread bytes in the ring above which connects are not sent: the other
+    /// half stays free for process records.
+    const CONNECT_RING_SHARE: u64 = RING_SIZE as u64 / 2;
 
     /// Records not sent, per CPU: [`DROP_OUTPUT`] and [`DROP_INTERNAL`].
     #[map]
@@ -222,6 +257,11 @@ mod program {
     /// `lifecycle::counts`.
     #[map]
     static LIFECYCLE_COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(counts::LEN, 0);
+
+    /// Connects not sent, per CPU, at the indexes of `connect::counts`.
+    #[map]
+    static CONNECT_COUNTS: PerCpuArray<u64> =
+        PerCpuArray::with_max_entries(connect::counts::LEN, 0);
 
     #[map]
     static EXEC_SCRATCH: PerCpuArray<Scratch> = PerCpuArray::with_max_entries(1, 0);
@@ -662,6 +702,84 @@ mod program {
         r.flags = f;
         send(&r, counts::EXIT_OUTPUT);
         0
+    }
+
+    #[raw_tracepoint(tracepoint = "inet_sock_set_state")]
+    pub fn inet_sock_set_state(ctx: RawTracePointContext) -> u32 {
+        // TP_PROTO(const struct sock *sk, const int oldstate, const int
+        // newstate) (include/trace/events/sock.h).
+        if ctx.arg::<i32>(2) != TCP_SYN_SENT {
+            return 0;
+        }
+        let sock = ctx.arg::<u64>(0) as usize as *const c_void;
+        if let Err(index) = tcp_connect(sock) {
+            if let Some(n) = CONNECT_COUNTS.get_ptr_mut(index) {
+                // SAFETY: every `connect::counts` index exists and the
+                // per-CPU slot is only touched by this program on this CPU.
+                unsafe { *n += 1 };
+            }
+        }
+        0
+    }
+
+    /// Sends the record of `sock` entering `SYN_SENT`; when it is not
+    /// sent, the index to count it under. Other protocols are ignored.
+    #[inline(always)]
+    fn tcp_connect(sock: *const c_void) -> Result<(), u32> {
+        use connect::counts;
+        // SAFETY (every shim call in this function): `sock` and `task` are
+        // kernel addresses the shim only reads through
+        // `bpf_probe_read_kernel`; each output is valid writable storage
+        // of the layout the shim expects, used only when the call
+        // returned 0.
+        let mut peer = Peer::default();
+        if unsafe { am_sock_peer(sock, &mut peer) } != 0 {
+            return Err(counts::UNREADABLE);
+        }
+        if peer.protocol != IPPROTO_TCP {
+            return Ok(());
+        }
+        // TCP enters SYN_SENT only in the context of the task that
+        // connects, which is a process unless it is a kernel thread.
+        // SAFETY: helper without arguments.
+        let task = unsafe { bpf_get_current_task() } as usize as *const c_void;
+        let mut task_flags = 0;
+        let mut start = 0;
+        if unsafe { am_task_flags(task, &mut task_flags) } != 0 {
+            return Err(counts::UNREADABLE);
+        }
+        if task_flags & PF_KTHREAD != 0 {
+            return Err(counts::KERNEL_THREAD);
+        }
+        if unsafe { am_exec_start(task, &mut start) } != 0 {
+            return Err(counts::UNREADABLE);
+        }
+        let mut remote_addr = [0u8; 16];
+        match peer.family {
+            AF_INET => remote_addr[..4].copy_from_slice(&peer.addr4),
+            AF_INET6 => {
+                if unsafe { am_sock_peer6(sock, &mut remote_addr) } != 0 {
+                    return Err(counts::UNREADABLE);
+                }
+            }
+            _ => return Err(counts::UNREADABLE),
+        }
+        let pid_tgid = bpf_get_current_pid_tgid();
+        let r = ConnectRecord {
+            abi: CONNECT_ABI,
+            family: peer.family,
+            remote_port: u16::from_be(peer.port),
+            // SAFETY: helper without arguments.
+            ktime_boot_ns: unsafe { bpf_ktime_get_boot_ns() },
+            start_boottime_ns: start,
+            tgid: (pid_tgid >> 32) as u32,
+            pid: pid_tgid as u32,
+            remote_addr,
+        };
+        if EXEC_RECORDS.query(BPF_RB_AVAIL_DATA) > CONNECT_RING_SHARE {
+            return Err(counts::OUTPUT);
+        }
+        EXEC_RECORDS.output(&r, 0).map_err(|_| counts::OUTPUT)
     }
 
     #[panic_handler]

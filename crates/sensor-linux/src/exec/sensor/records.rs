@@ -1,12 +1,14 @@
-//! Lifecycle accounting for the shared process ring. Exec counters keep
+//! Lifecycle and connect accounting for the shared process ring. Exec counters keep
 //! their original meaning, including on older exec-only objects.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use syte_common::SensorContext;
+use syte_sensor_linux_ebpf::connect::counts as connect_counts;
 use syte_sensor_linux_ebpf::lifecycle::{KIND_EXIT, KIND_FORK, counts, first_word};
 
 use super::ExecCounters;
+use crate::connect::{self, ConnectFacts};
 use crate::lifecycle::{self, LifecycleFacts, RecentExits, Rejected, StatusSource};
 
 #[derive(Debug, Default)]
@@ -92,11 +94,82 @@ pub struct LifecycleSnapshot {
     pub duplicate: u64,
     /// Deaths reported with no termination status.
     pub status_unknown: u64,
-    /// Failed kernel counter reads (exec or lifecycle); last values retained.
+    /// Failed kernel counter reads (exec, lifecycle or connect); last values retained.
     pub count_read_failed: u64,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct ConnectCounters {
+    /// Its thread and key counters stay 0: a connect has neither.
+    pub(super) hook: HookCounters,
+    unreadable: AtomicU64,
+    kernel_threads: AtomicU64,
+}
+
+/// Coverage and losses of the TCP connect hook.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectSnapshot {
+    /// 1 only while the hook is attached and the reader is running.
+    pub attached: u64,
+    /// Runs without the hook (missing map or program, verifier or attach error).
+    pub attach_failed: u64,
+    /// Failed detach attempts.
+    pub detach_failed: u64,
+    /// Connects not sent: the ring refused them or was over the share they
+    /// may use.
+    pub ring_lost: u64,
+    /// Connects not sent: the socket or the process could not be read.
+    pub unreadable: u64,
+    /// Connects not sent: a kernel thread made them, for an owner that is
+    /// not known.
+    pub kernel_threads: u64,
+    /// Malformed records of the connect family.
+    pub malformed: u64,
+    /// Events accepted by the reader, before pipeline drops.
+    pub accepted: u64,
+}
+
+impl ConnectCounters {
+    pub(super) fn decode(&self, bytes: &[u8]) -> Option<ConnectFacts> {
+        let facts = connect::convert(bytes).ok();
+        let counter = match facts {
+            Some(_) => &self.hook.accepted,
+            None => &self.hook.malformed,
+        };
+        ExecCounters::add(counter, 1);
+        facts
+    }
+}
+
 impl ExecCounters {
+    /// Coverage and losses of the TCP connect hook.
+    pub fn connect(&self) -> ConnectSnapshot {
+        let hook = self.connect.hook.snapshot();
+        ConnectSnapshot {
+            attached: hook.attached,
+            attach_failed: hook.attach_failed,
+            detach_failed: hook.detach_failed,
+            ring_lost: hook.ring_lost,
+            unreadable: self.connect.unreadable.load(Ordering::Relaxed),
+            kernel_threads: self.connect.kernel_threads.load(Ordering::Relaxed),
+            malformed: hook.malformed,
+            accepted: hook.accepted,
+        }
+    }
+
+    pub(super) fn store_connect_counts(&self, read: impl Fn(u32) -> Option<u64>) {
+        for (index, counter) in [
+            (connect_counts::OUTPUT, &self.connect.hook.ring_lost),
+            (connect_counts::UNREADABLE, &self.connect.unreadable),
+            (connect_counts::KERNEL_THREAD, &self.connect.kernel_threads),
+        ] {
+            match read(index) {
+                Some(value) => counter.store(value, Ordering::Relaxed),
+                None => Self::add(&self.lifecycle.count_read_failed, 1),
+            }
+        }
+    }
+
     /// Per-hook coverage and lifecycle counters. `snapshot().attached`
     /// remains the readiness of exec, not a promise about the other hooks.
     pub fn lifecycle(&self) -> LifecycleSnapshot {

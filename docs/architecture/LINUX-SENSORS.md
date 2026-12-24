@@ -810,6 +810,53 @@ share the worker and a missed deadline never publishes a fresh result.
 
 ## Network sensor
 
+### Outbound TCP connects (P2.2.1)
+
+The only live network events so far: `net.connect` for TCP over IPv4 and
+IPv6. The other bullets of this section are design.
+
+- **Hook.** A raw tracepoint on `inet_sock_set_state` in the
+  `exec-sensor` object
+  ([arguments](https://github.com/torvalds/linux/blob/master/include/trace/events/sock.h):
+  the socket, old and new state). Only a TCP socket entering `SYN_SENT`
+  gives a record. `connect(2)` makes that transition in the caller's
+  context, after the peer is set and before the source port is chosen or
+  the SYN is sent
+  ([tcp_v4_connect](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_ipv4.c),
+  [tcp_v6_connect](https://github.com/torvalds/linux/blob/master/net/ipv6/tcp_ipv6.c)).
+- **Meaning.** The process started a connection. The event never says that
+  it succeeded or that a packet left: refused, filtered and timed-out
+  connects look the same. No probe is sent and no payload is read.
+- **Event.** `proc` is the current tgid with its group leader's start (the
+  process key, no snapshot); `protocol` `tcp`, `direction` `outbound` and
+  `remote`. `local` is absent. An IPv4-mapped peer is given as IPv4. The
+  IPv6 scope id is not read, so a link-local peer has none. The address is
+  the one the kernel connects to, in the process's own network namespace,
+  after any cgroup BPF rewrite.
+- **Owner.** The key is read from the connecting task, never looked up. A
+  connect by a kernel thread (network filesystems, extra MPTCP subflows)
+  acts for a process the program cannot name: it is counted
+  (`records.kernel_threads`) and gives no event. A connect the kernel makes
+  inside a process's system call, such as a mount, names that process.
+- **Ring and losses.** Records (48 bytes, `CONNECT_ABI`) share the process
+  ring, so an exec precedes its process's connects. Connects are refused
+  once the ring holds more than 2 MiB unread, half its size, so a connect
+  flood cannot make it refuse process records. The event queue behind the
+  reader is still shared. Counters under `sensor.process.connect.`:
+  `attached`, `attach_failed`, `shutdown.detach_failed`, `lost.ring`
+  (refused by the ring or its share), `lost.unreadable`,
+  `records.kernel_threads`, `records.malformed` and `records.accepted`.
+- **Failure.** The hook is optional: a missing program or `CONNECT_COUNTS`
+  map, a verifier rejection or a failed attach leaves exec, fork and exit
+  running, is logged and raises `agent:sensor-failed`.
+- **Not covered.** UDP, accept, listen, close, the outcome, and
+  connections open before the agent started (startup snapshot, P1.3.3).
+
+`tests/integration/tcp-connect.sh` checks this in a disposable guest over
+loopback.
+
+### Planned coverage
+
 - Connection lifecycle per process: connect, accept, listen, close for TCP
   and UDP, IPv4 and IPv6, from socket tracepoints and kprobes
   (`inet_sock_set_state`, connect and accept paths).
