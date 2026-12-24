@@ -139,6 +139,94 @@ fn an_event_below_everything_queued_is_refused() {
 }
 
 #[test]
+fn a_connect_flood_never_evicts_exec_exit_or_file_events() {
+    use syte_common::{Connection, Direction, EventPayload, FileEvent, FileRename, Protocol};
+
+    within(BODY, || {
+        let path = PathText::from("/etc/x");
+        let file = FileEvent {
+            path: path.clone(),
+            id: None,
+            meta: None,
+        };
+        let rename = FileRename {
+            path: path.clone(),
+            id: None,
+            from: path,
+            meta: None,
+        };
+        let others = [
+            exec(0, 1, 1, false).payload,
+            event(N, 0).payload,
+            EventPayload::FileCreate(file.clone()),
+            EventPayload::FileWriteClose(file.clone()),
+            EventPayload::FileRenameTo(rename),
+            EventPayload::FileDelete(file.clone()),
+            EventPayload::FileAttrChange(file),
+        ]
+        .map(|payload| SensorEvent {
+            payload,
+            ..event(N, 0)
+        });
+        let connect = SensorEvent {
+            payload: EventPayload::NetConnect(Connection {
+                protocol: Protocol::Tcp,
+                direction: Some(Direction::Outbound),
+                local: None,
+                remote: Some("192.0.2.1:443".parse().unwrap()),
+            }),
+            ..event(L, 0)
+        };
+        let bytes: usize = others.iter().map(SensorEvent::size_estimate).sum();
+        let budget = bytes + 2 * connect.size_estimate();
+
+        // Room for the other events and two connects, by count, then by bytes.
+        for q in [
+            Queue::new(others.len() + 2, 2),
+            Queue::with_budget(100, budget, 2),
+        ] {
+            let q = Arc::new(q);
+            let (process, files) = (q.sink(0).unwrap(), q.sink(1).unwrap());
+            let (counters, stop) = (SensorCounters::new(), StopSignal::new());
+            let ctx = SensorContext::new(&process, &counters, &stop);
+            ctx.emit(event(L, 0));
+            for e in &others {
+                files.try_send(e.clone()).unwrap();
+                for _ in 0..50 {
+                    ctx.emit(connect.clone());
+                }
+            }
+
+            // Only the fork and connects were given up, all but two connects.
+            let sent = 1 + 50 * to_u64(others.len());
+            let snap = q.snapshot();
+            assert_eq!((snap.evicted, snap.refused), (sent - 2, 0));
+            assert_eq!(snap.evicted_by_source, [sent - 2, 0]);
+            assert!(snap.losing);
+
+            // Two exits take the connects' room. With nothing low left, a
+            // connect is refused and evicts nothing.
+            files.try_send(event(N, 1)).unwrap();
+            files.try_send(event(N, 2)).unwrap();
+            ctx.emit(connect.clone());
+            let snap = q.snapshot();
+            assert_eq!((snap.evicted, snap.refused), (sent, 1));
+            assert_eq!(snap.evicted_by_source, [sent, 0]);
+            let status = counters.status(crate::test_support::ident("process"));
+            assert_eq!((status.sent, status.dropped), (sent, 1));
+
+            let mut got = Vec::new();
+            while !q.is_empty() {
+                got.push(q.pop().unwrap().1);
+            }
+            assert_eq!(got[..others.len()], others);
+            assert_eq!(got[others.len()..], [event(N, 1), event(N, 2)]);
+            assert_conserved(&q);
+        }
+    });
+}
+
+#[test]
 fn alerts_are_never_evicted() {
     within(BODY, || {
         let q = queue(3);

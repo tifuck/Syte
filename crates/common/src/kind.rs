@@ -15,7 +15,10 @@ use crate::wire;
 /// Drop policy: a full queue gives up the oldest event of the lowest
 /// priority it holds first, and never an `Alert` event. `Low` kinds are
 /// frequent and their loss is recoverable (the snapshot on later events
-/// still names the parent; a connection's close only ends it). `High`
+/// still names the parent; a connection's close only ends it), except
+/// `net.connect`: a lost connect is not reported again, but any process can
+/// make them in bulk, and that flood must not cost exec, exit or file
+/// events. `High`
 /// kinds are rare and each one is evidence (credential changes, process
 /// tampering, logins, kernel changes). The pipeline (P1.4.2) applies the
 /// policy; each kind's priority is in the kind table
@@ -136,7 +139,7 @@ event_kinds! {
     /// memory through `/proc/<pid>/mem`.
     FileSensitiveRead => "file.sensitive_read", High,
     /// A process connected a socket to a remote address.
-    NetConnect => "net.connect", Normal,
+    NetConnect => "net.connect", Low,
     /// A process accepted an incoming connection.
     NetAccept => "net.accept", Normal,
     /// A process started listening on a socket.
@@ -213,6 +216,7 @@ mod tests {
             );
         }
         assert_eq!(EventKind::ProcessFork.priority(), Priority::Low);
+        assert_eq!(EventKind::NetConnect.priority(), Priority::Low);
         assert_eq!(EventKind::ProcessExec.priority(), Priority::Normal);
         assert_eq!(EventKind::KernelModuleLoad.priority(), Priority::High);
         assert!(Priority::Low < Priority::Normal);

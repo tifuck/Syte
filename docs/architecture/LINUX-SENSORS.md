@@ -842,7 +842,13 @@ IPv6. The other bullets of this section are design.
   ring, so an exec precedes its process's connects. Connects are refused
   once the ring holds more than 2 MiB unread, half its size, so a connect
   flood cannot make it refuse process records. The event queue behind the
-  reader is still shared. Counters under `sensor.process.connect.`:
+  reader is still shared, so `net.connect` has low drop priority: under
+  congestion a connect never evicts exec, exit or file events. The cost:
+  they evict connects first, a connect is refused while nothing low is
+  queued, and connects and `process.fork` (also low) evict each other,
+  oldest first. A fork or connect flood can thus lose forks and connects,
+  including one an IOC would match; each loss is counted and raises
+  `agent:queue-loss`. Counters under `sensor.process.connect.`:
   `attached`, `attach_failed`, `shutdown.detach_failed`, `lost.ring`
   (refused by the ring or its share), `lost.unreadable`,
   `records.kernel_threads`, `records.malformed` and `records.accepted`.
