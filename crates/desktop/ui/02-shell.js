@@ -95,13 +95,13 @@ window.Desktop = (() => {
     byId('announce').textContent = message;
   }
 
-  function go(name, selection = null) {
+  function go(name, selection = null, { keepFilter = false } = {}) {
     if (!nav.has(name)) return;
     menu.close();
     overlay.close();
     route = name;
     selected = selection;
-    renderScreen();
+    renderScreen(false, !keepFilter);
     byId('screen-title').focus();
   }
 
@@ -196,22 +196,23 @@ window.Desktop = (() => {
   }
 
   const isOpen = a => a.state === 'open' || a.state === 'reopened';
-  const summary = a => `${a.severity} · ${a.state} · ${new Date(a.lastSeen).toLocaleString()}`;
+  const summary = a => `${a.severity} · ${a.activity ? 'Activity' : a.state} · ${new Date(a.lastSeen).toLocaleString()}`;
   const alertRow = a => result('alerts', a.title, summary(a), () => go('alerts', a.id), a.id);
 
   function alertList(openOnly) {
     const list = el('div', 'shell-results');
-    const { alerts, alertError, allAlerts } = snapshot;
+    const { alerts, findings, alertError, allAlerts } = snapshot;
     if (alertError) {
       list.append(el('p', '', `${alertError.title}. ${alertError.message}`), button('Retry', refresh));
       return list;
     }
-    const rows = openOnly ? alerts.filter(isOpen) : alerts;
+    const rows = openOnly ? findings.filter(isOpen) : findings;
     if (openOnly) list.append(el('p', '', `Open and reopened alerts · ${range.selectedOptions[0].textContent}`));
-    if (openOnly && alerts.some(a => a.state === 'unknown')) list.append(el('p', '', 'Alerts with unknown state are excluded.'));
+    if (openOnly && findings.some(a => a.state === 'unknown')) list.append(el('p', '', 'Alerts with unknown state are excluded.'));
     if (!rows.length) {
       const empty = !allAlerts.length ? 'The agent returned no alerts.' : !alerts.length ?
-        'No loaded alerts in this time range.' : 'No known open alerts in this selection.';
+        'No loaded alerts in this time range.' : !findings.length ? 'Only activity loaded in this range. See the Activity filter in Alerts.' :
+          'No known open alerts in this selection.';
       list.append(el('p', '', empty));
     }
     for (const alert of rows) list.append(alertRow(alert));
@@ -220,7 +221,7 @@ window.Desktop = (() => {
 
   function notifications() {
     modal('Notifications', alertList(true));
-    if (snapshot.truncated) content.prepend(el('p', '', 'Older alerts omitted.'));
+    if (snapshot.truncated) content.prepend(el('p', '', 'Some records omitted.'));
     if (snapshot.partial) content.prepend(button('Load newer alerts', refresh));
   }
 
@@ -229,7 +230,7 @@ window.Desktop = (() => {
     input.id = 'commands';
     input.type = 'search';
     input.placeholder = 'Search commands, alert titles, rule IDs…';
-    input.setAttribute('aria-label', 'Search commands and loaded alerts');
+    input.setAttribute('aria-label', 'Search commands, loaded alerts and activity');
     input.maxLength = 128;
     const list = el('div', 'shell-results');
     const count = el('small');
@@ -246,12 +247,12 @@ window.Desktop = (() => {
       list.replaceChildren();
       for (const command of commands) if (matches(command[1])) list.append(result(...command));
       for (const a of snapshot?.alerts ?? []) {
-        if (matches(`${a.title} ${a.rule} ${a.id}`)) list.append(alertRow(a));
+        if ((!a.activity || needle) && matches(`${a.title} ${a.rule} ${a.id}`)) list.append(alertRow(a));
       }
       const n = list.childElementCount;
       count.textContent = n ? `${n} result${n === 1 ? '' : 's'}` : 'No matches';
       if (snapshot?.alertError || !snapshot) count.textContent += ' · Alerts unavailable';
-      else count.textContent += snapshot.partial || snapshot.truncated ? ' · Partial alert history' : ' · Alerts in selected range';
+      else count.textContent += snapshot.partial || snapshot.truncated ? ' · Partial alert history' : ' · Records in selected range';
       if (focused) ([...list.children].find(row => row.dataset.result === focused) || input).focus();
     }
     input.addEventListener('input', update);
@@ -350,7 +351,7 @@ window.Desktop = (() => {
     }
   }
 
-  async function renderScreen(keepScroll = false) {
+  async function renderScreen(keepScroll = false, entering = false) {
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
@@ -374,7 +375,7 @@ window.Desktop = (() => {
     } else {
       const render = routes.get(route) || basic;
       try {
-        await render(root, { ...snapshot, selected, signal, tools });
+        await render(root, { ...snapshot, selected, entering, signal, tools });
         if (!signal.aborted) main.scrollTop = scroll;
       } catch (error) {
         if (signal.aborted) return;
@@ -394,7 +395,7 @@ window.Desktop = (() => {
     if (snapshot?.configError) notes.push(`Settings: ${snapshot.configError.title}. Refresh to retry.`);
     if (viewError) notes.push(`Last read: ${viewError.title}. Refresh to retry.`);
     if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
-    if (snapshot?.truncated) notes.push(`Older alerts omitted. Showing the latest ${snapshot.allAlerts.length} loaded alerts.`);
+    if (snapshot?.truncated) notes.push(`History truncated. Up to ${snapshot.allAlerts.length} records retained, alerts before activity.`);
     if ([s?.pipeline, s?.sensors, s?.capabilities].some(list => list?.truncated)) notes.push('Agent status truncated.');
     byId('notice-text').textContent = notes.join(' ');
     const newer = byId('newer');
@@ -414,7 +415,7 @@ window.Desktop = (() => {
     byId('effective').textContent = effective;
     byId('configured').textContent = current ? `Configured: ${running.configured_mode}` : 'Response mode';
     byId('modes').setAttribute('aria-label', `Response mode: ${effective}. ${byId('configured').textContent}. View definitions`);
-    const open = snapshot?.alerts.filter(isOpen).length || 0;
+    const open = snapshot?.findings.filter(isOpen).length || 0;
     badge.hidden = !open;
     badge.textContent = open;
     badge.setAttribute('aria-label', `${open} loaded open alerts`);
@@ -432,7 +433,7 @@ window.Desktop = (() => {
     const hours = Number(range.value);
     const from = hours ? snapshot.now - hours * 3600000 : null;
     const alerts = snapshot.allAlerts.filter(a => from === null || (a.lastSeen >= from && a.lastSeen <= snapshot.now));
-    Object.assign(snapshot, { hours, from, alerts });
+    Object.assign(snapshot, { hours, from, alerts, findings: alerts.filter(a => !a.activity) });
     showStatus();
     renderScreen(keepScroll);
   }
@@ -535,7 +536,8 @@ window.Desktop = (() => {
     range.addEventListener('change', () => {
       selected = null;
       applyRange();
-      announce(`${snapshot.alerts.length} loaded alerts in selected range`);
+      const activity = snapshot.alerts.length - snapshot.findings.length;
+      announce(`${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range`);
     });
     byId('search').prepend(icon('search'));
     byId('search').addEventListener('click', () => search());

@@ -1,8 +1,8 @@
 # Linux sensors
 
 This design includes planned sensors. Live events today are process exec,
-fork and exit, outbound TCP connects, and changes to the direct children of
-two directories; see [coverage](../status/README.md). Research basis:
+fork and exit, outbound TCP attempts, and changes at selected persistence
+paths; see [coverage](../status/README.md). Research basis:
 [../research/2026-12-12-os-telemetry-apis.md](../research/2026-12-12-os-telemetry-apis.md).
 Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md).
 
@@ -772,7 +772,8 @@ share the worker and a missed deadline never publishes a fresh result.
 **Live today (P2.1.1, first slice):** a notification group with directory
 inode marks on `/etc/cron.d` and `/etc/systemd/system`, and on `/etc` and
 `/etc/systemd` to follow a root that is created or replaced. It reports
-changes to direct children, with no process. Limits and counters:
+changes to the roots' direct children and to the exact name `ld.so.preload`
+under `/etc`, without process attribution. Limits and counters:
 [FIM-WATCHLISTS.md 8.6](FIM-WATCHLISTS.md#86-first-slice-p211). The rest of
 this section is design.
 

@@ -156,6 +156,7 @@ impl World {
             "behavior/execution/LNX-EXEC-0009.yaml",
             "behavior/persistence/LNX-PERSIST-0001.yaml",
             "behavior/persistence/LNX-PERSIST-0002.yaml",
+            "behavior/persistence/LNX-PERSIST-0003.yaml",
             "fim/sensitive.yaml",
             "fim/system.yaml",
             "ioc/eset-linux.ioc.txt",

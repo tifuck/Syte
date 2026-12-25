@@ -1,10 +1,12 @@
 # Linux persistence rules
 
-Both rules are experimental and audit only, with medium severity, low
-confidence and no response actions. Their events come from the agent's
+These rules are experimental and audit only, with low confidence and no
+response actions. Their events come from the agent's
 [file sensor](../../../crates/agent/README.md#file-sensor-p211): without
 fanotify, or while a directory is not watched, they load but cannot match.
 The events name no process.
+
+## Cron and systemd (medium severity)
 
 - [LNX-PERSIST-0001](LNX-PERSIST-0001.yaml) (T1053.003): `/etc/cron.d/?*`
 - [LNX-PERSIST-0002](LNX-PERSIST-0002.yaml) (T1543.002, T1053.006):
@@ -20,5 +22,14 @@ managers and administrators cause the same events. One change can give
 several events, which share an alert only when the deduplication key is the
 same.
 
-The [guest scenarios](../../../tests/scenarios/README.md) write files that
-hold only a comment and remove them.
+The [guest scenarios](../../../tests/scenarios/README.md) for these two rules
+write files that hold only a comment and remove them.
+
+## System-wide preload file (high severity)
+
+[LNX-PERSIST-0003](LNX-PERSIST-0003.yaml) (T1574.006) matches `file.create`,
+`file.write_close`, `file.rename_to`, `file.delete` and `file.attr_change`
+only at `/etc/ld.so.preload`. For a rename, the destination must match.
+Reads, backups and other files in `/etc` do not match. Installing monitoring
+software or restoring permissions can trigger the same alert. It does not
+show that a library was loaded.

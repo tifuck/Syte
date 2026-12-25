@@ -2,8 +2,8 @@
 
 **Signed Linux preview, not the MVP.** Syte records process activity and
 raises local alerts. Live sensors cover **process exec, fork and exit**,
-**outbound TCP connection attempts** and **changes in two persistence
-directories**. The pack ships a few experimental behavior rules. Even with
+**outbound TCP connection attempts** and **changes at a few persistence
+paths**. The pack ships a few experimental behavior rules. Even with
 `protect` selected, Syte only reports matches. It cannot block, kill,
 suspend or quarantine.
 
@@ -27,9 +27,10 @@ is partly implemented, only the working part is described here.
 - The same sensor reports outbound TCP connection attempts over IPv4 and
   IPv6 with the process that made them. It does not say whether an attempt
   succeeded, and sees no UDP, DNS or incoming connections. (P2.2.1)
-- A fanotify sensor reports changes to the direct children of
-  `/etc/cron.d` and `/etc/systemd/system`, without the process that made
-  them. Subdirectories and other paths are not watched. (P2.1.1)
+- A fanotify sensor reports changes to `/etc/ld.so.preload` and the direct
+  children of `/etc/cron.d` and `/etc/systemd/system`. It does not identify
+  the writer or cover subdirectories. `sensor.file.ld_so_preload.watched`
+  reports coverage of that exact name, not whether the file exists. (P2.1.1)
 - Check `syte-ctl status` for overall health, hook attachment, losses, store
   availability and each capability, with those the sensors require marked.
   A running service does not prove coverage. `events tail` streams events;
@@ -49,6 +50,9 @@ is partly implemented, only the working part is described here.
   [LNX-EXEC-0004](../../rules/behavior/execution/LNX-EXEC-0004.yaml)
   exercises the path from exec through stored alert to CLI.
   (P3.5.1, P3.5.2, P3.5.5, P3.5.13, P1.6.1, P1.6.4)
+- [LNX-PERSIST-0003](../../rules/behavior/persistence/LNX-PERSIST-0003.yaml)
+  reports changes to `/etc/ld.so.preload` at high severity. It does not
+  inspect the file or establish that a library loaded. (P3.5.10)
 - The engine validates behavior rules, resolves typed fields and matches
   single events and lineage. The agent verifies pack inventory, applies local
   overrides and publishes compiled rules together on reload. Evaluation limits
@@ -74,12 +78,19 @@ is partly implemented, only the working part is described here.
   P3.3.10, P3.5.9, P2.1.3)
 - A connection attempt to an address in an IP IOC list can match a rule.
   The pack ships no IP list: supply one in the local rules directory
-  ([format](../architecture/IOC-LISTS.md)). (P3.3.1, P3.3.7, P3.5.5)
+  ([format](../architecture/IOC-LISTS.md)). Desktop Network shows TCP hook
+  attachment separately from the loaded IP count. Check Rules for the effective
+  mode of `LNX-C2-0001`. (P3.3.1, P3.3.7, P3.5.5)
 - An executable path new to the host can match a rule, once the store has
   recorded paths for 24 hours. It is a weak anomaly signal: only the path
   counts, not the content, and only for an exec with a verified path. The
   store holds a bounded number of paths and never forgets one; once it is
   full, no new path is reported. (P3.6.1)
+- **Alerts → Activity** shows `LNX-EXEC-0009` only with category `anomaly`,
+  confidence `low` and severity `low` or `info`. These records stay in the
+  alert store and `syte-ctl alerts list` output, with their evidence. They
+  do not count toward the Alerts totals, review list or indicator attention.
+  Higher severities and other rules remain alerts.
 - Root can run `syte-ctl scan <path>` on a file or directory. The agent
   scans it with the running content on a low-priority thread, one scan at
   a time, never following symlinks below the requested path's parent or

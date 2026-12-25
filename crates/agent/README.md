@@ -528,12 +528,24 @@ retains the initial results, not live coverage. Check `ctl status` under
 
 ## File sensor (P2.1.1)
 
-`daemon::file` watches the direct children of `/etc/cron.d` and
-`/etc/systemd/system` with a fanotify notification group. It needs root and
-fanotify, not the eBPF object or the namespace checks, and holds no file
-operation up. Events carry no process. Test-hook builds never register it.
+`daemon::file` watches `/etc/ld.so.preload` and the direct children of
+`/etc/cron.d` and `/etc/systemd/system` with a fanotify notification group.
+It needs root and fanotify, not the eBPF object or the namespace checks,
+and holds no file operation up. Events carry no process. Test-hook builds
+never register it.
+
+The existing `/etc` mark matches the exact preload name for creation,
+close after write, attribute changes and deletion. Moving it away reports
+a deletion. A rename onto it reports `file.rename_to` only with a source
+in scope. Otherwise it reports `file.create` without the source name,
+including atomic replacement from a temporary sibling.
+If `/etc/ld.so.preload` is a symlink, the entry watch does not
+report writes to its target elsewhere.
+
 Check `ctl status` under `sensor.file.`:
 
+- `ld_so_preload.watched` is 1 while `/etc` is marked, even when the file
+  is absent. Losing that mark raises `agent:sensor-failed`.
 - `cron_d.watched` and `systemd_system.watched` are 1 for a watched
   directory. A missing one is 0 and logged, without an alert, and is
   watched once it appears.

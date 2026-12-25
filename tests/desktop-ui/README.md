@@ -76,12 +76,16 @@ Append `?case=NAME` to `fixture.html`:
   definitions and bell. Check loaded/open counts: last hour 1/1, last 24 hours
   3/2, last 7 days 4/2, all loaded 5/3. Unknown state must not count as open.
   Select a notification and check the matching alert detail. Refresh the route.
+- `activity` and `activity-mixed`: run the [first-seen checks](alerts/README.md#first-seen-activity-regression).
+  In `activity`, open Ctrl+K. No first-seen rows should appear until you type.
+  Search for `LNX-EXEC-0009`, select a result and return to Activity. Verify
+  the bell still shows no open alerts.
 - `long`: confirm literal angle brackets, Unicode, truncation and wrapping.
   `empty`: successful empty lists, not failed reads. `partial` and `truncated`:
   verify coverage notices for a full alert page and truncated status respectively.
 - `paged`: use **Load newer alerts** twice. Expect 100, then 200, then 199
   open alerts. There are 205 unique IDs plus a later acknowledgement of 95.
-  Look for the older-records notice; the Alerts list retains 200 distinct IDs,
+  Look for the history truncation notice; the Alerts list retains 200 distinct IDs,
   with Updated finding first and no old copy of 95. The bell starts at 205.
   Refresh again: no changes must not reset to the oldest page. Cursors contain
   punctuation so deriving an offset from the alert ID cannot work.

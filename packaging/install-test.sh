@@ -722,10 +722,11 @@ cp "$work/agent" "$agent"
 
 # The pack's starter scan content, absent from receipts up to 0.1.3.
 scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
+preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
 # The behavior rules after the first, absent from receipts of pack v4 and older.
 rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
 $pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
-$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
+$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml $preload_rule"
 # Turns the installation in $stage into one an older installer left: the
 # files named in $@ and the pack directories they leave empty are gone,
 # and the receipt owns the rest, in the installer's order.
@@ -827,6 +828,26 @@ owns_pack() {
 	manifest 0.0.2
 	apply
 	owns_pack
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+)
+# A pack v7 receipt does not authorize replacing or removing a foreign
+# preload rule. A clean upgrade adds it to the receipt.
+(
+	stage=$work/legacy-preload
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	manifest 0.0.1
+	apply
+	legacy "$preload_rule"
+	echo foreign > "$stage/$preload_rule"
+	manifest 0.0.2
+	unchanged 'foreign packaged content' apply
+	unchanged 'foreign packaged content' sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	rm "$stage/$preload_rule"
+	apply
+	owns_pack
+	legacy "$preload_rule"
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )

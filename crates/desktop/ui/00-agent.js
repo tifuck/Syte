@@ -153,6 +153,8 @@ window.Agent = (() => {
     return {
       id: `${event.boot_id}/${event.event_id}`, body,
       title: text(payload.title), rule: text(payload.rule_id), severity: text(payload.severity),
+      activity: payload.rule_id === 'LNX-EXEC-0009' && payload.category === 'anomaly' &&
+        payload.confidence === 'low' && ['low', 'info'].includes(payload.severity),
       lastSeen: Number(BigInt(ns) / 1000000n),
       state: !state ? 'unknown' : state.acknowledged ? 'acknowledged' : state.reopened ? 'reopened' : 'open'
     };
@@ -170,8 +172,12 @@ window.Agent = (() => {
     for (const row of [...rows.reverse(), ...(previous?.allAlerts ?? [])]) {
       if (!latest.has(row.id)) latest.set(row.id, row);
     }
-    const truncated = Boolean(previous?.truncated) || latest.size > 2 * limit;
-    return { allAlerts: [...latest.values()].slice(0, 2 * limit), cursor, truncated, partial: lines.length === limit };
+    // Keep change order, but spend the history budget on alerts before activity.
+    const history = [...latest.values()];
+    let slots = 2 * limit - history.filter(a => !a.activity).length;
+    const allAlerts = history.filter(a => !a.activity || slots-- > 0).slice(0, 2 * limit);
+    const truncated = Boolean(previous?.truncated) || latest.size > allAlerts.length;
+    return { allAlerts, cursor, truncated, partial: lines.length === limit };
   }
 
   async function show(id) {

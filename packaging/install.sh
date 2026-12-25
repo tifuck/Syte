@@ -94,7 +94,9 @@ $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
 more_rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
 $pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
 $pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
-core="$base_core $update_units $scan_content $more_rules"
+# Pack v7 receipts have the earlier behavior rules but not the preload rule.
+preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
+core="$base_core $update_units $scan_content $more_rules $preload_rule"
 prior_core=$core
 access=usr/lib/syte/desktop-access.sh
 enrollment=usr/lib/syte/desktop-user
@@ -130,6 +132,8 @@ if ! absent "$root/$receipt"; then
 		prior_core="$base_core $update_units"
 	elif ! grep -Fq "  ${more_rules%% *}" "$root/$receipt"; then
 		prior_core="$base_core $update_units $scan_content"
+	elif ! grep -Fq "  $preload_rule" "$root/$receipt"; then
+		prior_core="$base_core $update_units $scan_content $more_rules"
 	fi
 	case $old in
 		cli) owned=$prior_core ;;
@@ -791,8 +795,8 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v7 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = 700521783c2fbcde8dac007b83fb9903d91842ca5585fe3e510f14823804b224 ] || die 'expected the default v7 pack'
+# Pin the default v8 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = d53db3c156dd30d0315287f018a8a5c761f7502d525822f9d2a37fd0ec529c81 ] || die 'expected the default v8 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"

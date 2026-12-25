@@ -13,6 +13,35 @@ cat tests/desktop-ui/fixture.js tests/desktop-ui/alerts/fixture.js > "$out/tests
 sh "$out/tests/desktop-ui/assemble.sh" --fixture > "$out/alerts.html"
 ```
 
+## First-seen activity regression
+
+Open each local file below in a fresh page, wait for Overview to finish its
+first process read, then run `await window.checkActivity()` once in browser
+automation or the console. It throws on failure. Repeat at 1280×800, 900×600
+and 450×300. The check ends back on Activity; run `await window.checkPagination()`
+there to exercise keyboard paging. Reload before other checks.
+
+- `alerts.html?case=activity`: 31 distinct, open first-seen executable paths.
+  No badge, attention, notifications or review rows. All, Open and Acknowledged
+  show zero; Activity shows all 31.
+- `alerts.html?case=activity-mixed`: 31 activity records (one acknowledged,
+  one informational) plus 10 alerts, 9 open or reopened. The latter include
+  severity overrides, a different rule with the same ID prefix, wrong category
+  or confidence, unknown severity and truncated fields. Check Overview and
+  All show 10 alerts, Open and notifications 9, Acknowledged 1.
+
+In both cases Last hour leaves 30 activity records and zero alerts. Back on
+Last 24 hours, tab to Activity and open the newest row. Check Process lineage,
+Raw event (ID 41, `/opt/example/worker-41`) and focus return to that record.
+
+For `alerts.html?case=activity-retention`, run the same `await window.checkActivity()`
+from a fresh Overview. Two older alerts (open and acknowledged) precede 205
+first-seen paths. The check clicks **Load newer alerts** twice. Both alerts
+must survive alongside the newest 198 paths, with a truncation notice and a
+badge of 1. Last hour shows only 60 paths and no badge.
+
+## Alert detail and acknowledgement
+
 Open `alerts.html?case=chain` locally, choose Alerts and open the first row.
 On short windows expand **ID & review** for the full identifier, time, copy
 action and unavailable-helper explanation. Check the **Fixture**

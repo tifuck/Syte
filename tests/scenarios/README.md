@@ -63,6 +63,24 @@ and checks their stored alerts.
 [file-notify.sh](../integration/README.md#file-notifysh) checks the events
 only and does not run these scenarios.
 
+## LNX-PERSIST-0003 (T1574.006)
+
+As guest root in the disposable `testvm` runner guest with Python 3 and
+`/etc/cron.d`: `sh LNX-PERSIST-0003.sh --in-disposable-vm`. It refuses any
+existing fixture path (including symlinks). All fixtures stay empty. It
+creates `/etc/ld.so.preload`, changes its mode, closes and deletes it,
+then moves `/etc/cron.d/syte-preload-stage` to the vacant path without
+replacement. It checks fixture identity before removal and prints
+`path=/etc/ld.so.preload` after cleanup. No library is named or loaded
+by the fixture.
+
+With `sensor.file.ld_so_preload.watched` and `sensor.file.cron_d.watched`
+both 1, expect one high severity, low confidence `LNX-PERSIST-0003` alert
+and a separate `LNX-PERSIST-0001` alert for the watched staging file.
+The empty sibling `/etc/ld.so.preload.syte-test` must produce neither an
+event nor an alert. [file-alerts.sh](../integration/README.md#file-alertssh)
+checks both rename reporting modes and the stored evidence.
+
 ## LNX-EXEC-0004 (T1059.004)
 
 Run [LNX-EXEC-0004.sh](LNX-EXEC-0004.sh) **only inside a disposable Linux VM**

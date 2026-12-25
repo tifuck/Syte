@@ -58,6 +58,7 @@ fn labels_are_distinct_and_never_claim_watching_otherwise() {
         Paused,
         Limited(Limit::Coverage),
         Limited(Limit::Store),
+        Limited(Limit::Review),
         Limited(Limit::Failed),
         Stale,
         Unavailable(Why::Checking),
@@ -111,6 +112,20 @@ fn failures_are_stale_only_briefly_after_a_confirmed_read() {
         monitor.observe(Ok(Err(Stop::Protocol)), now),
         Indication::Unavailable(Why::Incompatible)
     );
+}
+
+#[test]
+fn only_a_resumable_capped_probe_shortens_the_wait() {
+    for limit in [Limit::Review, Limit::Failed] {
+        let capped = Ok(Ok(reading(false, None, Some(limit))));
+        assert_eq!(probe_delay(&capped, true), PROBE_GAP);
+        assert_eq!(probe_delay(&capped, false), PROBE_INTERVAL);
+    }
+    for open in [true, false] {
+        let complete = Ok(Ok(reading(false, Some(open), None)));
+        assert_eq!(probe_delay(&complete, true), PROBE_INTERVAL);
+    }
+    assert_eq!(probe_delay(&Ok(Err(Stop::Busy)), false), PROBE_INTERVAL);
 }
 
 #[test]

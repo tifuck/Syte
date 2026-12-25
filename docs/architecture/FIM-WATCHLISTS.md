@@ -420,19 +420,22 @@ baseline rows and no FIM alerts.
 
 ### 8.6 First slice (P2.1.1)
 
-The file sensor does not read watchlists yet. It covers the direct
-children of `/etc/cron.d` and `/etc/systemd/system`, whatever lists are
-loaded:
+The file sensor does not read watchlists yet. Its fixed scope is the direct
+children of `/etc/cron.d` and `/etc/systemd/system` and the exact name
+`/etc/ld.so.preload`:
 
 - Directory inode marks on both, and on `/etc` and `/etc/systemd` for
   creations, deletions and renames of the names on the way to them, which
   handles missing and replaced roots (8.2) without polling. Directories
-  are opened without following symlinks.
+  are opened without following symlinks. The `/etc` mark also covers the
+  preload name even when absent, not a subtree or a filename prefix.
 - Events are matched by filesystem id and directory file handle, never by
   resolving a path later. No process is attached.
 - A rename from an unwatched directory reports a creation of the
   destination: `file.rename_to` requires a source path, and the sensor
-  does not guess one. A rename out of a root reports a deletion.
+  does not guess one. This also applies to replacing `ld.so.preload` from
+  a temporary sibling: the source is outside the watch. A rename away from
+  the preload name or out of the watched directories reports a deletion.
 - Coverage, failed marks, unsupported filesystems, queue overflows and
   ambiguous records are the `sensor.file.` counters of `ctl status`. An
   overflow raises `agent:queue-loss`, an unwatchable root

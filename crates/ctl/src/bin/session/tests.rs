@@ -67,9 +67,13 @@ fn subscribed() -> Response {
 }
 
 fn page_end() -> Response {
+    page_end_at("page-end")
+}
+
+fn page_end_at(at: &str) -> Response {
     Response::End(End {
         reason: EndReason::Complete,
-        cursor: Some(cursor("page-end")),
+        cursor: Some(cursor(at)),
     })
 }
 
@@ -721,13 +725,20 @@ const COVERED: [(&str, u64); 4] = [
 fn probe_with(
     replies: impl IntoIterator<Item = (RequestId, Response)>,
 ) -> (Result<status::Reading, Stop>, Vec<Request>) {
+    probe_again(&mut None, replies)
+}
+
+fn probe_again(
+    progress: &mut Option<status::Progress>,
+    replies: impl IntoIterator<Item = (RequestId, Response)>,
+) -> (Result<status::Reading, Stop>, Vec<Request>) {
     let (client, peer) = scripted_pair(replies);
-    let result = status::probe(client);
+    let result = status::probe(client, progress);
     (result, requests(peer))
 }
 
 #[test]
-fn probe_reads_mode_coverage_and_one_open_alert_only() {
+fn probe_reads_mode_coverage_and_unacknowledged_alerts_only() {
     let (status_id, config_id, open_id) = (RequestId::new(1), RequestId::new(2), RequestId::new(3));
     let (reading, sent) = probe_with([
         (status_id, status_with(&COVERED)),
@@ -739,7 +750,7 @@ fn probe_reads_mode_coverage_and_one_open_alert_only() {
         sent[2],
         Request::AlertsList(AlertsListParams {
             since: None,
-            limit: PageSize::new(1),
+            limit: PageSize::new(32),
             acknowledged: Some(false),
         })
     );
@@ -793,6 +804,237 @@ fn probe_reads_mode_coverage_and_one_open_alert_only() {
     assert_eq!(reading, Err(Stop::Denied));
     let (reading, _) = probe_with([(status_id, status_with(&COVERED))]);
     assert_eq!(reading, Err(Stop::Link));
+}
+
+fn activity(id: u64, severity: Severity) -> AlertItem {
+    let mut item = alert(id, severity);
+    let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+        unreachable!()
+    };
+    alert.rule_id = NameText::from("LNX-EXEC-0009");
+    alert.category = Category::Anomaly;
+    alert.confidence = Confidence::Low;
+    item
+}
+
+fn probe_replies() -> Vec<(RequestId, Response)> {
+    vec![
+        (RequestId::new(1), status_with(&COVERED)),
+        (RequestId::new(2), config(Mode::Audit)),
+    ]
+}
+
+#[test]
+fn probe_skips_only_exact_low_confidence_activity() {
+    let id = RequestId::new(3);
+    let mut replies = probe_replies();
+    replies.extend((1..=30).map(|n| (id, change(activity(n, Severity::Low)))));
+    replies.push((id, change(activity(31, Severity::Info))));
+    replies.push((id, page_end()));
+    let (reading, sent) = probe_with(replies);
+    assert_eq!(reading.unwrap().indication(), status::Indication::Watching);
+    assert_eq!(sent.len(), 3);
+
+    for variant in 0..5 {
+        let mut item = activity(1, Severity::Low);
+        let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+            unreachable!()
+        };
+        match variant {
+            0 => alert.rule_id = NameText::from("LNX-EXEC-00090"),
+            1 => alert.rule_id = NameText::from_partial_bytes(b"LNX-EXEC-0009"),
+            2 => alert.category = Category::Behavior,
+            3 => alert.confidence = Confidence::Medium,
+            _ => alert.severity = Severity::Medium,
+        }
+        let mut replies = probe_replies();
+        replies.extend([(id, change(item)), (id, page_end())]);
+        assert_eq!(probe_with(replies).0.unwrap().open, Some(true), "{variant}");
+    }
+}
+
+#[test]
+fn probe_follows_activity_page_cursor_to_a_later_urgent_alert() {
+    let first = RequestId::new(3);
+    let next = RequestId::new(4);
+    let mut replies = probe_replies();
+    replies.extend((1..=32).map(|n| (first, change(activity(n, Severity::Low)))));
+    replies.push((first, page_end()));
+    let mut interrupted = replies.clone();
+    interrupted.push((next, error(ErrorCode::Busy)));
+    assert_eq!(probe_with(interrupted).0, Err(Stop::Busy));
+    let mut stalled = replies.clone();
+    stalled.extend([
+        (next, change(activity(33, Severity::Low))),
+        (next, page_end()),
+    ]);
+    assert_eq!(probe_with(stalled).0, Err(Stop::Protocol));
+
+    replies.extend([
+        (next, change(activity(33, Severity::Critical))),
+        (next, page_end_at("next-page")),
+    ]);
+    let (reading, sent) = probe_with(replies);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Alert {
+            paused: false,
+            limited: false,
+        }
+    );
+    assert_eq!(
+        sent[3],
+        Request::AlertsList(AlertsListParams {
+            since: Some(cursor("page-end")),
+            limit: PageSize::new(32),
+            acknowledged: Some(false),
+        })
+    );
+}
+
+#[test]
+fn notifications_keep_high_and_critical_alerts_after_activity() {
+    let mut session = Session::default();
+    let mut replies = (1..=31)
+        .map(|n| (LIST, change(activity(n, Severity::Low))))
+        .collect::<Vec<_>>();
+    replies.extend([
+        (LIST, change(activity(32, Severity::High))),
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(activity(33, Severity::Critical))),
+    ]);
+    exchange(&mut session, replies, Stop::Link);
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 2));
+}
+
+fn passive_pages(offset: u64, pages: u64) -> Vec<(RequestId, Response)> {
+    let mut replies = probe_replies();
+    for page in 0..pages {
+        let id = RequestId::new(3 + page);
+        replies.extend(
+            (1..=32).map(|n| (id, change(activity(offset + page * 32 + n, Severity::Low)))),
+        );
+        replies.push((id, page_end_at(&format!("page-{}", offset + page))));
+    }
+    replies
+}
+
+fn probe_since(request: &Request) -> Option<Cursor> {
+    let Request::AlertsList(list) = request else {
+        unreachable!()
+    };
+    assert_eq!(list.acknowledged, Some(false));
+    list.since.clone()
+}
+
+#[test]
+fn probe_resumes_after_the_cap_and_never_skips_the_critical_row() {
+    for caps in [1, 2] {
+        let mut progress = None;
+        for cap in 0..caps {
+            let (reading, sent) = probe_again(&mut progress, passive_pages(cap * 255, 8));
+            let reading = reading.unwrap();
+            assert_eq!(sent.len(), 10);
+            if cap == 1 {
+                assert_eq!(probe_since(&sent[2]), Some(cursor("change-255")));
+            }
+            assert_eq!(reading.open, None);
+            assert_eq!(
+                reading.indication(),
+                status::Indication::Limited(status::Limit::Review)
+            );
+        }
+        let through = caps * 255;
+        let id = RequestId::new(3);
+        for urgent in [true, true, false] {
+            let mut replies = probe_replies();
+            replies.push((id, change(activity(through + 1, Severity::Low))));
+            if urgent {
+                replies.push((id, change(alert(through + 2, Severity::Critical))));
+            }
+            replies.push((id, page_end()));
+            let (reading, sent) = probe_again(&mut progress, replies);
+            assert_eq!(
+                probe_since(&sent[2]),
+                Some(cursor(&format!("change-{through}")))
+            );
+            assert_eq!(reading.unwrap().open, Some(urgent));
+        }
+    }
+}
+
+#[test]
+fn probe_cap_does_not_mask_a_failed_component() {
+    let mut replies = passive_pages(0, 8);
+    let mut counters = COVERED;
+    counters[2] = ("consumer.failed", 1);
+    replies[0].1 = status_with(&counters);
+    let (reading, _) = probe_with(replies);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Limited(status::Limit::Failed)
+    );
+}
+
+fn probe_checkpoint() -> Option<status::Progress> {
+    let mut progress = None;
+    let mut replies = passive_pages(0, 1);
+    replies.push((RequestId::new(4), page_end()));
+    let (reading, _) = probe_again(&mut progress, replies);
+    assert_eq!(reading.unwrap().open, Some(false));
+    assert!(progress.is_some());
+    progress
+}
+
+#[test]
+fn probe_restarts_if_the_store_no_longer_contains_the_overlap() {
+    // The store may echo the old position or return a different boundary.
+    for boundary in ["change-31", "change-1"] {
+        let mut progress = probe_checkpoint();
+        let mut replies = probe_replies();
+        replies.extend([
+            (RequestId::new(3), page_end_at(boundary)),
+            (RequestId::new(4), change(alert(1, Severity::Critical))),
+            (RequestId::new(4), page_end()),
+        ]);
+        let (reading, sent) = probe_again(&mut progress, replies);
+        assert_eq!(probe_since(&sent[2]), Some(cursor("change-31")));
+        assert_eq!(probe_since(&sent[3]), None);
+        assert_eq!(reading.unwrap().open, Some(true));
+        assert!(progress.is_none());
+    }
+}
+
+#[test]
+fn probe_discards_progress_on_error_restart_or_generation_change() {
+    let mut progress = probe_checkpoint();
+    let mut replies = probe_replies();
+    replies.push((RequestId::new(3), error(ErrorCode::Busy)));
+    assert_eq!(probe_again(&mut progress, replies).0, Err(Stop::Busy));
+    assert!(progress.is_none());
+
+    for change in 0..3 {
+        let mut progress = probe_checkpoint();
+        let mut replies = probe_replies();
+        let [(_, Response::Status(status)), (_, Response::Config(config))] = replies.as_mut_slice()
+        else {
+            unreachable!()
+        };
+        match change {
+            0 => {
+                status.boot_id = BootId::from_bytes([4; 16]);
+                config.boot_id = status.boot_id;
+            }
+            1 => config.generation += 1,
+            _ => status.uptime_ns = 0,
+        }
+        replies.push((RequestId::new(3), page_end()));
+        let (reading, sent) = probe_again(&mut progress, replies);
+        assert_eq!(probe_since(&sent[2]), None);
+        assert_eq!(reading.unwrap().open, Some(false));
+        assert!(progress.is_none());
+    }
 }
 
 #[test]

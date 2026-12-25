@@ -202,6 +202,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         "behavior/execution/LNX-EXEC-0009.yaml",
         "behavior/persistence/LNX-PERSIST-0001.yaml",
         "behavior/persistence/LNX-PERSIST-0002.yaml",
+        "behavior/persistence/LNX-PERSIST-0003.yaml",
         "fim/sensitive.yaml",
         "fim/system.yaml",
         "ioc/eset-linux.ioc.txt",
@@ -221,7 +222,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 7);
+    assert_eq!(rules.pack().unwrap().version(), 8);
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }

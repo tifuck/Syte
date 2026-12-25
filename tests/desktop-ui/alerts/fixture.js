@@ -95,6 +95,132 @@
   });
 })();
 
+// Run once from a fresh Overview with a shared activity case.
+window.checkActivity = async () => {
+  'use strict';
+  const scenario = new URLSearchParams(location.search).get('case');
+  const get = selector => document.querySelector(selector);
+  const all = selector => [...document.querySelectorAll(selector)];
+  const assert = (ok, message) => { if (!ok) throw new Error(message); };
+  const waitFor = selector => new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (!get(selector)) return;
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve();
+    });
+    const timer = setTimeout(() => { observer.disconnect(); reject(new Error(`Missing ${selector}`)); }, 3000);
+    observer.observe(get('#screen'), { childList: true, subtree: true });
+  });
+  const retention = scenario === 'activity-retention';
+  const mixed = scenario === 'activity-mixed';
+  assert((scenario === 'activity' || mixed || retention) && get('.ov-review') && get('#range').value === '24',
+    'Use a fresh activity case on Overview');
+  const loaded = retention ? 2 : mixed ? 10 : 0;
+  const open = retention ? 1 : mixed ? 9 : 0;
+  const first = retention ? 98 : 31;
+  const { allAlerts } = await Agent.alerts();
+  assert(allAlerts.length === first + loaded, 'Lost stored records');
+  const paths = new Set();
+  for (const row of allAlerts) {
+    const event = row.body.alert;
+    assert(row.activity === (Number(event.event_id) >= 11), `Wrong classification for #${event.event_id}`);
+    if (row.activity) paths.add(event.payload.evidence.processes[0].snapshot.exe);
+  }
+  assert(paths.size === first, 'Expected distinct executable paths');
+
+  function attention(count) {
+    const badge = get('#sections .badge');
+    assert(count ? !badge.hidden && badge.textContent === String(count) : badge.hidden, 'Incorrect Alerts badge');
+    assert(['#watcher', '#bell'].every(id => get(id).classList.contains('attention') === Boolean(count)), 'Attention indicators');
+    assert(get('#bell').getAttribute('aria-label') === (count ? `Notifications, ${count} loaded open alerts` : 'Notifications'),
+      'Incorrect accessible notification count');
+  }
+  attention(open);
+  assert(get('.ov-review header small').textContent === `${open} open`, 'Wrong Overview open count');
+  assert(all('.ov-review .ov-finding').length === Math.min(3, open) &&
+    !get('.ov-review').textContent.includes('Program path not seen'), 'Activity leaked into review');
+  assert(all('.ov-bars button').reduce((sum, bar) => sum + Number(bar.textContent), 0) === loaded, 'Wrong Overview total');
+  get('#bell').click();
+  const notifications = all('#overlay-body [data-result]');
+  assert(notifications.length === open && notifications.every(row => /\/[1-9]$/.test(row.dataset.result)), 'Wrong notifications');
+
+  Desktop.go('alerts');
+  function filter(name, count) {
+    const button = all('.alert-filters button').find(b => b.textContent === `${name} ${count}`);
+    assert(button, `Missing ${name} ${count} filter`);
+    return button;
+  }
+  function selected(name, count) {
+    assert(filter(name, count).getAttribute('aria-pressed') === 'true' && all('.alert-row').length === count,
+      `Wrong ${name} selection or rows`);
+  }
+  if (retention) {
+    const newer = get('#newer');
+    for (const count of [98, 198]) {
+      filter('Activity', count);
+      attention(1);
+      assert(!newer.hidden && !get('#notice').hidden, 'Missing Load newer alerts');
+      newer.click();
+      await waitFor('#newer[aria-disabled="false"]');
+    }
+    assert(newer.hidden && !get('#notice').hidden && get('#notice-text').textContent.includes('History truncated'),
+      'Missing retention warning after the final batch');
+    attention(1);
+  }
+  selected('All', loaded);
+  const rows = all('.alert-row');
+  assert(allAlerts.filter(row => !row.activity).every(row => rows.some(node => node.textContent.includes(row.title))),
+    'Missing non-activity alert');
+  const openFilter = filter('Open', open);
+  const reviewed = filter('Acknowledged', loaded - open);
+  if (mixed) {
+    openFilter.click();
+    selected('Open', open);
+    reviewed.click();
+    selected('Acknowledged', 1);
+    assert(get('.alert-row').textContent.includes('Reviewed low rule'), 'Wrong reviewed record');
+    filter('All', loaded).click();
+  }
+  const range = get('#range');
+  range.value = '1';
+  range.dispatchEvent(new Event('change'));
+  attention(0);
+  selected('All', 0);
+  filter('Activity', retention ? 60 : 30);
+  range.value = '24';
+  range.dispatchEvent(new Event('change'));
+  attention(open);
+  if (retention) {
+    filter('Activity', 198).click();
+    selected('Activity', 198);
+    assert(all('.alert-row').every((node, i) => node.querySelector('strong')?.textContent === `/opt/example/worker-${215 - i}`),
+      'Expected the newest 198 paths in change order');
+    return;
+  }
+  const activity = filter('Activity', 31);
+  activity.focus();
+  assert(activity.tabIndex === 0 && document.activeElement === activity, 'Activity must be keyboard reachable');
+  activity.click();
+  selected('Activity', 31);
+  assert(all('.alert-row small').every(row => row.textContent.startsWith('LNX-EXEC-0009 · ')), 'Unrelated activity row');
+  const displayed = new Set(all('.alert-row strong').map(node => node.textContent));
+  assert([...paths].every(path => displayed.has(path)), 'Activity rows must distinguish all 31 executable paths');
+  assert(get('.alert-rows').getAttribute('aria-label').startsWith('Activity'), 'Unlabelled activity list');
+  get('.alert-row:not([hidden])').click();
+  await waitFor('#alert-content');
+  assert(get('.alert-detail').getAttribute('aria-label') === 'Selected activity' &&
+    get('.alert-detail .alert-state').textContent === 'Activity' && !get('.alert-ack'), 'Activity detail shown as alert');
+  assert(all('#alert-content h3').some(h => h.textContent === 'Process lineage'), 'Missing process lineage');
+  all('.alert-tabs [role=tab]').find(tab => tab.textContent === 'Raw event').click();
+  const event = JSON.parse(get('#alert-content pre').textContent);
+  assert(event.event_id === '41' && event.payload.rule_id === 'LNX-EXEC-0009' && event.payload.severity === (mixed ? 'info' : 'low') &&
+    event.payload.evidence.processes[0].snapshot.exe === '/opt/example/worker-41', 'Changed activity evidence');
+  get('.alert-back').click();
+  selected('Activity', 31);
+  assert(document.activeElement === get('.alert-row[tabindex="0"]'), 'Lost activity row focus');
+};
+
 // Stand-in for the native acknowledgement channel (ack-* cases only). It
 // replays fixed state sequences; it authenticates nothing and writes nothing.
 (() => {

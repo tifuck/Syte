@@ -24,7 +24,7 @@ use syte_engine::pack::{
 };
 use syte_engine::process_tree::ProcessTree;
 use syte_engine::rules::{
-    CompiledRules, EvaluationScratch, EventMatches, PackStatus, RuleSet, Source, Status,
+    CompiledRules, EvaluationScratch, EventMatches, PackStatus, RuleClass, RuleSet, Source, Status,
     load_rule_set,
 };
 use syte_engine::yara::{RuleSource, ScanLimits, YaraScanner, YaraVerdict, compile};
@@ -95,7 +95,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 7);
+    assert_eq!(verified.manifest().version(), 8);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Ioc), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Yara), Some(1));
@@ -104,7 +104,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         .map(|f| f.path())
         .collect();
     assert_eq!(fim, ["fim/sensitive.yaml", "fim/system.yaml"]);
-    assert_eq!(verified.files().len(), 13);
+    assert_eq!(verified.files().len(), 14);
     // The manifest's inventory is exactly what the documented procedure
     // gives, byte for byte.
     let text = String::from_utf8(manifest.clone()).unwrap();
@@ -126,6 +126,7 @@ fn repository_rules() -> RuleSet {
                 "execution/LNX-EXEC-0009.yaml",
                 "persistence/LNX-PERSIST-0001.yaml",
                 "persistence/LNX-PERSIST-0002.yaml",
+                "persistence/LNX-PERSIST-0003.yaml",
             ]
         );
         let set = load_rule_set(&files);
@@ -213,8 +214,11 @@ fn the_starter_yara_rules_compile_and_match_only_the_generated_test_file() {
 #[test]
 fn the_repository_pack_matches_its_manifest() {
     let set = repository_rules();
-    assert_eq!(set.rules().len(), 7);
+    assert_eq!(set.rules().len(), 8);
     for rule in set.rules() {
+        if rule.id().as_str().starts_with("LNX-PERSIST-") {
+            assert_eq!(rule.class(), RuleClass::Sensitive);
+        }
         assert_eq!(rule.status(), Status::Experimental);
         assert!(rule.response().is_empty());
         assert_eq!(set.effective_mode(rule, Mode::Protect), Mode::Audit);
@@ -553,6 +557,50 @@ fn a_persistence_alert_needs_a_change_to_a_direct_child() {
         ] {
             assert_eq!(only_alert(&rules, &file_event(payload)), None);
         }
+    }
+}
+
+const PRELOAD: &str = "/etc/ld.so.preload";
+
+#[test]
+fn preload_changes_raise_high_severity_audit_alerts_without_an_actor() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    let attack = TechniqueId::new(1574, Some(6)).unwrap();
+    for payload in [
+        EventPayload::FileCreate(file(PRELOAD)),
+        EventPayload::FileWriteClose(file(PRELOAD)),
+        renamed("/etc/ld.so.preload.tmp", PRELOAD),
+        EventPayload::FileDelete(file(PRELOAD)),
+        EventPayload::FileAttrChange(file(PRELOAD)),
+    ] {
+        let mut event = file_event(payload);
+        event.proc = None;
+        let alert = only_alert(&rules, &event).unwrap();
+        assert_eq!(alert.rule_id.as_str(), Some("LNX-PERSIST-0003"));
+        assert_eq!(alert.severity, Severity::High);
+        assert_eq!(alert.confidence, Confidence::Low);
+        assert_eq!(alert.attack.items(), [attack]);
+        assert_eq!(alert.evidence.files.items()[0].path.as_str(), Some(PRELOAD));
+    }
+}
+
+#[test]
+fn preload_alert_requires_a_change_at_the_exact_path() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    for payload in [
+        EventPayload::FileCreate(file("/etc/ld.so.preload.bak")),
+        EventPayload::FileWriteClose(file("/srv/etc/ld.so.preload")),
+        renamed(PRELOAD, "/etc/ld.so.preload.old"),
+        EventPayload::FileDelete(file("/etc/ld.so.conf")),
+        EventPayload::FileAttrChange(file("/etc/LD.SO.PRELOAD")),
+        EventPayload::FileSensitiveRead(SensitiveRead {
+            path: PRELOAD.into(),
+            id: None,
+            target: None,
+        }),
+    ] {
+        let event = file_event(payload);
+        assert_eq!(only_alert(&rules, &event), None, "{event:?}");
     }
 }
 

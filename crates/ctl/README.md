@@ -634,14 +634,27 @@ ASCII). Nothing changes protection or asks for authentication.
 
 A second thread reads the state on its own short connection every 30 s,
 and at most every 2 s after an alert change on the stream: `status`,
-`config.show` and `alerts.list` with one unacknowledged alert. States:
+`config.show` and unacknowledged `alerts.list` pages. Only `LNX-EXEC-0009`
+with a complete rule ID, category `anomaly`, confidence `low` and severity
+`info` or `low` counts as activity rather than needing review. This affects
+only the indicator, not the stored records or the notification threshold.
+
+The check follows each full page's end cursor until a page contains an
+alert needing review or a short page confirms there are no more alerts.
+It reads at most eight pages of 32 alerts under one 10 s read deadline.
+Eight full pages of activity leave review status unknown. With saved
+progress, the next probe resumes the capped scan after 2 s instead of
+30 s, overlapping one activity row to verify the saved position. It
+never advances past an alert needing review. A missing or
+changed overlap invalidates the position, as do errors, agent restarts,
+configuration generation changes and store unavailability. States:
 
 | State | Shown when | Mark |
 | --- | --- | --- |
-| Watching | mode not `off`, `sensor.process.attached` 1, `alerts.store_available` 1, no `alerts.failed` or `consumer.failed`, no open alert | design mark |
-| Alert | at least one unacknowledged alert (label adds paused or limited) | red eye, `NeedsAttention` |
+| Watching | mode not `off`, `sensor.process.attached` 1, `alerts.store_available` 1, no `alerts.failed` or `consumer.failed`, no open alert needing review | design mark |
+| Alert | at least one unacknowledged alert needing review (label adds paused or limited) | red eye, `NeedsAttention` |
 | Paused | effective mode `off` | whole mark at 40% |
-| Limited | any coverage counter missing or not as above, or no alert store | eye without pupil |
+| Limited | any coverage counter missing or not as above, no alert store, or activity scan cap reached | eye without pupil |
 | Stale | a read timed out, broke off or was `busy` within 2 min of a confirmed read | 40%, eye without pupil |
 | Unavailable | no socket or refused, denied, unexpected reply, no confirmed read yet or for 2 min | 40% dots, closed eye |
 

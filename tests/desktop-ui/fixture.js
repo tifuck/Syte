@@ -70,6 +70,38 @@
     row(5, 'Review local activity', 12, { history: [] })
   ];
   if (scenario === 'empty') rows = [];
+  if (['activity', 'activity-mixed', 'activity-retention'].includes(scenario)) {
+    const retention = scenario === 'activity-retention';
+    const mixed = scenario === 'activity-mixed';
+    const rule_id = 'LNX-EXEC-0009';
+    const acknowledged = { acknowledged: { at: timestamp(45), by: { id: '1000' } }, history: [] };
+    function finding(id, title, age, fields, state = { history: [] }) {
+      const line = row(id, title, age, state);
+      const event = line.body.alert;
+      Object.assign(event.payload, { rule_id, category: 'anomaly', severity: 'low', confidence: 'low' }, fields);
+      const name = `worker-${id}`;
+      event.proc = { key: { pid: 500 + id, start_ns: String(id) }, snapshot: { name, exe: `/opt/example/${name}` } };
+      event.payload.evidence.processes = [event.proc];
+      return line;
+    }
+    rows = retention ? [row(1, 'Earlier open alert', 240, {}), row(2, 'Earlier reviewed alert', 230, acknowledged)] : mixed ? [
+      finding(1, 'Raised severity', 100, { severity: 'high' }, { reopened: true, history: [] }),
+      finding(2, 'Other low rule', 99, { rule_id: 'LNX-EXEC-00090' }),
+      finding(3, 'Raised confidence', 98, { confidence: 'medium' }),
+      finding(4, 'Other category', 97, { category: 'behavior' }),
+      finding(5, 'Unknown severity', 96, { severity: 'unknown' }),
+      finding(6, 'Incomplete rule', 95, { rule_id: { str: rule_id, truncated: true } }),
+      finding(7, 'Incomplete category', 94, { category: { str: 'anomaly', truncated: true } }),
+      finding(8, 'Incomplete confidence', 93, { confidence: { str: 'low', truncated: true } }),
+      finding(9, 'Medium override', 92, { severity: 'medium' }),
+      finding(10, 'Reviewed low rule', 91, { rule_id: 'TEST-10' }, acknowledged)
+    ] : [];
+    for (let id = 11; id <= (retention ? 215 : 41); id++) {
+      const age = retention ? 216 - id : id === 11 ? 70 : 42 - id;
+      rows.push(finding(id, 'Program path not seen on this host before', age,
+        { severity: mixed && id === 41 ? 'info' : 'low' }, mixed && id === 11 ? acknowledged : undefined));
+    }
+  }
   if (scenario === 'partial') rows = Array.from({ length: 100 }, (_, i) => row(i + 1, `Test record ${i + 1}`, 100 - i, {}));
   if (scenario === 'paged') {
     rows = Array.from({ length: 205 }, (_, i) => row(i + 1, `Review record ${i + 1}`, 206 - i, {}));

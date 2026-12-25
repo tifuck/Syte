@@ -55,12 +55,12 @@ reading a live agent in audit mode. Not mockups.
 - **Kernel telemetry.** eBPF CO-RE programs on `sched_process_exec`,
   `sched_process_fork` and `sched_process_exit` feed a live process tree
   with full lineage; one on `inet_sock_set_state` reports outbound TCP
-  connection attempts. fanotify reports changes in `/etc/cron.d` and
-  `/etc/systemd/system`.
+  connection attempts. fanotify reports changes to `/etc/ld.so.preload`
+  and the direct children of `/etc/cron.d` and `/etc/systemd/system`.
 - **Native desktop app.** An unprivileged GTK 3 / WebKitGTK 4.1 app with
   10 screens, a Watcher status indicator in the top bar and login
-  notifications, including a catch-up for alerts raised while you were
-  logged out.
+  notifications, including a catch-up for open high and critical alerts
+  raised while you were logged out.
 - **Local CLI.** `syte-ctl` covers status, processes, alerts,
   incidents, rules, allowlists, mode and updates over a local Unix socket.
 - **Audit only.** Setting `protect` does not enable blocking, process

@@ -35,6 +35,17 @@
 .obs-view .obs-coverage summary::-webkit-details-marker { display: none; }
 .obs-view .obs-coverage summary:hover { color: var(--text); }
 .obs-view .obs-coverage[open] summary svg:last-child { transform: rotate(180deg); }
+.obs-network .obs-destination {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  text-align: left;
+  color: var(--muted);
+  border-color: var(--line);
+}
 .obs-view .obs-warning, .obs-view summary.obs-warning { color: var(--mid); }
 .obs-view .obs-status:has(.obs-warning) .obs-count { display: none; }
 .obs-view .obs-notes p { margin-top: 10px; color: var(--muted); }

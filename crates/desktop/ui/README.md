@@ -47,16 +47,21 @@ usable. No background polling, command execution or mutations in screens.
   `ctx.now`: snapshot epoch ms.
   `ctx.hours`: 1, 24, 168 or 0 (all loaded); `ctx.from`: epoch ms or null.
   Range applies to alert last-seen **only**, not cumulative counters or uptime.
-- `ctx.allAlerts`: latest 200 loaded alerts in reverse change order;
-  `ctx.alerts`: those in range. Each refresh takes **one** page (up to 100)
+- `ctx.allAlerts`: up to 200 records in reverse change order. Alerts take
+  priority over activity when the window fills. `ctx.alerts`: all retained
+  records in range, including activity. `ctx.findings`: those in range without
+  activity, for alert counts and review. Each refresh takes **one** page (up to 100)
   after the last opaque cursor. Later rows replace earlier ones by alert ID.
   A host or boot change, a lower uptime or a failed read resets this window.
   `ctx.partial` means the page filled and newer records might be missing;
-  the shell offers Load newer alerts. `ctx.truncated` means older rows were
+  the shell offers Load newer alerts. `ctx.truncated` means rows were
   evicted. `ctx.alertError` is null or an Error with `title`
   and `message`; on error the arrays are empty, **not** evidence of zero alerts.
   No timestamp is passed as `--since`: it accepts opaque change cursors only.
-- Each row is `{id, title, rule, severity, state, lastSeen, body}`. `id` is
+- Each row is `{id, title, rule, severity, activity, state, lastSeen, body}`.
+  `activity` is a boolean computed from the original payload, not display text.
+  Only exact `LNX-EXEC-0009`, `anomaly`, `low` confidence and `low` or `info`
+  severity qualify. Missing, unknown or truncated values do not. `id` is
   `boot_id/event_id`; `state` is `open`, `reopened`, `acknowledged` or `unknown`.
   `lastSeen` is epoch ms. `body` is the original `AlertItem` (`body.alert` is
   the event, `body.alert.payload` is the finding). Do not equate unknown to open.

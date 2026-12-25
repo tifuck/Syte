@@ -5,6 +5,49 @@ coverage. Widen it before enforcement. Use disposable
 guests for privileged checks. IDs refer to the original task details in Git
 history.
 
+## Detection handoffs
+
+Run the detection work in sections 1–3 in these waves. Keep the release
+boundaries below: offline enrichment needs attributed traffic and DNS in
+v1; feed ingestion stays after v1.
+
+Use up to ten workers per wave. One owner settles shared event, evidence,
+store and IPC changes (including unknown values and compatibility) with
+example inputs and outputs first. Split up to seven independent slices by
+file ownership; serialize edits to shared wiring and the pack manifest.
+One worker maintains regression fixtures. Each slice hands its tests and
+expected results to one integrator. Run one combined build and test pass
+per wave, including applicable UI and disposable guest checks, not a build
+per worker. Replay benign installs, upgrades, builds and logins every wave;
+compare alert and notification counts, losses and latency to the baseline.
+Require all expected matches and no unexpected alerts or notifications.
+
+1. **Now: separate activity from alerts.** Split client presentation,
+   network readiness, the exact `/etc/ld.so.preload` watch and its rule.
+   Fixtures must keep low-confidence first-seen paths visible as activity
+   without hiding stronger matches or changing stored evidence. Distinguish
+   TCP sensor coverage from IP list availability. Match the watched path,
+   not a sibling. This does not establish writer identity.
+2. **Establish trustworthy inputs.** In parallel, cover short-lived execs,
+   probe file capabilities, resolve package owners, validate local IP lists
+   and extend socket and session attribution. Hand off stable identities
+   or explicit gaps. Test PID reuse, unowned files and missing lists.
+3. **Verify and scan.** After the probes, attribute file events. Use verified
+   file identities for package checks and automatic post-exec scans; add
+   FIM and write-close scans once writer events land. Test expected upgrades,
+   changed bytes, replacement races and scanner stalls independently.
+4. **Correlate and notify.** Feed attributed events and verified provenance
+   into bounded sequences. Develop rules and client views against the same
+   evidence fixtures. Require one actionable notification with reason and
+   affected process for a qualifying chain, none for isolated novelty or a
+   replayed duplicate. Test window expiry and out-of-order delivery.
+5. **Manual response first.** After policy and dry-run checks, split local
+   and network actions from authorized CLI controls. Demonstrate refusal,
+   audit records and recovery for each applicable action in a guest.
+6. **Opt-in protection last.** Reuse the tested guards and live scanner.
+   Prove audit never intervenes, protected targets survive and timeouts
+   fail open within the limits in section 3.
+
 ## 1. Finish the existing Linux paths
 
 - **Cover short-lived execs.** The executable path is read from `/proc`
@@ -28,16 +71,20 @@ history.
   sensors use them, probe fanotify permission events, `FAN_MARK_IGNORE`, `FAN_MARK_EVICTABLE` and
   `FAN_REPORT_TARGET_FID`, and report the kernel against the support floor.
   Choose between backends once a fallback exists (P6.7.7). (P1.4.3)
-- **File events.** Only the direct children of two directories are watched,
-  without a process. Attribute changes to process keys, load the FIM
-  watchlists and rule-derived paths, and cover subdirectories. Rescan a
-  directory that appears late and notice file systems mounted over one. Add
-  filtered sensitive reads. Test rename, replacement and unreadable handles
-  on each new kind of watch. (P2.1.1, P2.1.2, P3.1.5, P2.1.4)
+- **File events.** Beyond narrow path watches, attribute changes to process
+  keys, load the FIM watchlists and rule-derived paths, and cover
+  subdirectories. Rescan a directory that appears late and notice file
+  systems mounted over one. Retry transient failures when refreshing
+  parent-directory marks, especially if the `/etc` mark is lost after a
+  queue overflow. Add filtered sensitive reads. Test rename, replacement
+  and unreadable handles on each new kind of watch.
+  (P2.1.1, P2.1.2, P3.1.5, P2.1.4)
 - **Integrity.** After file attribution, build a baseline from the watchlists.
   Show sensitive overrides, flag real-time changes and backwards timestamps,
   schedule metadata-first checks and verify dpkg/rpm transactions. Distinguish
-  expected updates from tampering. (P3.4.1, P3.4.2, P3.4.3)
+  expected updates from tampering. Ownership alone is not verification:
+  compare the observed file with package metadata and checksums. Missing
+  proof must never mark it unmodified. (P3.4.1, P3.4.2, P3.4.3)
 - **Live scans.** Keep the permission responder separate from notifications
   and analysis. Exempt tracked helpers, fail open on timeout and invalidate
   clean-file marks on change or rule reload. Then scan on write-close and
@@ -57,6 +104,11 @@ history.
   access, memory-backed or deleted executables, module/BPF loads, kexec,
   mounts, credential changes and renames. Check event identity and loss
   reporting for each source. (P2.3.1, P2.3.2, P2.3.3, P2.3.4, P2.3.5)
+- **Network indicators.** Require a trusted source, licence review and
+  explicit expiry policy before relying on fresh IP indicators. A reload
+  time cannot prove source freshness. Test fresh, expired, untrusted and
+  failed-reload cases; never present stale or unknown data as current, or
+  a TCP attempt as a successful connection. (P3.5.5)
 - **Rule inputs.** Add bounded sequences and thresholds with out-of-order
   tests. First-seen history covers executable paths only and stops
   reporting new ones once full: decide how to make room, then track content

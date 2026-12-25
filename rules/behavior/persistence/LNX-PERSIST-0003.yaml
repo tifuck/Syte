@@ -1,0 +1,20 @@
+format: 1
+id: LNX-PERSIST-0003
+title: System-wide loader configuration changed at /etc/ld.so.preload
+description: >
+  The system-wide preload file was created, closed after a writable open,
+  replaced by a rename, deleted or had its attributes changed. It can direct
+  the dynamic linker to preload shared libraries. The event does not show
+  the file contents or whether a library was loaded.
+false_positives:
+  - Installing, updating or removing system-wide monitoring libraries.
+  - Administrators or configuration management restoring the file or its permissions.
+attack: [T1574.006]
+severity: high
+confidence: low
+class: sensitive
+status: experimental
+event: [file.create, file.write_close, file.rename_to, file.delete, file.attr_change]
+match:
+  file.path: /etc/ld.so.preload
+response: []

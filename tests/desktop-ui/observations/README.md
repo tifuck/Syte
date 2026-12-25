@@ -19,7 +19,28 @@ Run `window.checkObservations()` once on each fresh view via browser automation.
 It throws on failure and changes filters. Repeat on both routes for `obs-key`,
 `obs-expire`, `obs-stale`, `obs-boot`, `obs-socket-gap`, `obs-file-gap`,
 `obs-partial`, `obs-aggregate`, `obs-empty`, `obs-gap-empty` and `obs-long`;
-run `obs-reused` on Network. Reload for manual captures.
+run `obs-reused` and the destination cases below on Network. Reload for manual captures.
+
+## Destination IP coverage
+
+Run `window.checkObservations()` for each case. The same socket sample must
+remain visible regardless of the rule content and sensor counters.
+
+- `obs-ip-zero`: no IP indicators, attached TCP hook. Open the summary for
+  local list and reload instructions. A nonzero hash count does not help.
+- `obs-ip-missing`: no content or hook counter. `obs-ip-incomplete`: other
+  content but no IP count. Neither means zero.
+- `obs-ip-loaded`: seven IP indicators with an attached hook. Check that the
+  dialog distinguishes attempts from sampled sockets and directs users to
+  check the rule's effective mode. Manually try View rules; the shared
+  fixture has no rules, so a loaded IP count alone cannot imply coverage.
+- `obs-ip-detached`: seven indicators without a TCP hook. `obs-ip-off`:
+  attached hook and seven indicators but the global mode is off. A local override
+  can still change a rule's effective mode.
+- `obs-ip-limited`: no process sensor in this build, unreadable configuration
+  and two skipped local lists of unspecified type. The check advances the clock
+  one minute before opening the dialog. Expect stale status, unlike `obs-stale`
+  where only the socket sample is old.
 
 ## Process selection contract
 

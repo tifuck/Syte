@@ -12,6 +12,12 @@ for details. Escape or Back returns to the list. Paging is local: **Load
 newer alerts**, **Load more** rules and **Older** history fetch separate
 batches. Rule page preferences cap the number of visible rows.
 
+In Alerts, choose **Activity** to inspect low-confidence first-seen paths
+separately from **All**, **Open** and **Acknowledged**. A new path alone
+does not mean a new or malicious file. Search with Ctrl+K and a title or
+rule ID to find activity in the selected range. The CLI still lists those
+records as alerts. See [coverage](../../docs/status/README.md#detect-and-investigate).
+
 ## Build and install boundary
 
 `cargo build --locked -p syte-desktop` links the GTK 3, GLib, GObject,

@@ -44,6 +44,7 @@
       if (parent && parent !== row) parent.children.push(row);
     }
     for (const alert of ctx.allAlerts) {
+      if (alert.activity) continue;
       const event = alert.body.alert;
       if (event.boot_id !== data.boot_id || event.host_id !== ctx.status.host_id) continue;
       const evidence = event.payload.evidence;

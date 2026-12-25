@@ -107,7 +107,8 @@
       box.append(el('p', 'ov-note', `${ctx.alertError.title}. ${ctx.alertError.message}`), button('Retry', refresh, 'ov-retry'));
     } else if (!open.length) {
       const message = !ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
-        'No loaded alerts in this range. Change the time range to see other records.' : 'No known open alerts in this range.';
+        'No loaded alerts in this range. Change the time range to see other records.' : !ctx.findings.length ?
+          'Only activity loaded in this range.' : 'No known open alerts in this range.';
       box.append(el('p', 'ov-note', message));
       if (!ctx.alerts.length) box.append(button('Explore processes', () => go('processes'), 'ov-retry'));
     }
@@ -119,13 +120,16 @@
       return box;
     }
     for (const a of open.slice(0, 3)) box.append(finding(a, ctx.now));
-    const others = ctx.alerts.filter(a => !isOpen(a));
+    const others = ctx.findings.filter(a => !isOpen(a));
     if (others.length) {
       const other = el('details');
       other.open = showOther ?? !open.length;
       other.addEventListener('toggle', () => { showOther = other.open; });
       other.append(el('summary', '', 'Other loaded alerts'), ...others.slice(0, 3).map(alertLink));
       box.append(other);
+    }
+    if (ctx.alerts.length > ctx.findings.length) {
+      box.append(el('small', 'ov-note', 'See the Activity filter in Alerts for first-seen paths.'));
     }
     const all = button('All alerts', () => go('alerts'), 'ov-more');
     all.append(icon('right'));
@@ -298,14 +302,14 @@
   }
 
   function activity(ctx) {
-    const title = el('small', '', `${ctx.alerts.length} loaded by last seen`);
-    const box = panel('Alert activity', 'ov-activity', title);
-    const times = ctx.alerts.map(a => a.lastSeen);
+    const title = el('small', '', `${ctx.findings.length} loaded by last seen`);
+    const box = panel('Alerts over time', 'ov-activity', title);
+    const times = ctx.findings.map(a => a.lastSeen);
     const end = ctx.hours ? ctx.now : Math.max(...times);
     const start = ctx.from ?? Math.min(...times);
     const bins = Array.from({ length: end === start ? 1 : 24 }, () => []);
     const width = (end - start) / bins.length;
-    for (const a of ctx.alerts) {
+    for (const a of ctx.findings) {
       const index = width ? Math.floor((a.lastSeen - start) / width) : 0;
       bins[Math.min(index, bins.length - 1)].push(a);
     }
@@ -317,7 +321,7 @@
     const detail = el('div', 'ov-scroll');
     detail.hidden = true;
     function showBin(bin, time, trigger) {
-      const back = button('Back to activity', () => {
+      const back = button('Back to chart', () => {
         detail.hidden = true;
         plot.hidden = false;
         trigger.focus();
@@ -347,7 +351,7 @@
     });
     for (const t of (width ? [start, start + (end - start) / 2, end] : [start])) axis.append(el('small', '', label(t)));
     plot.append(bars, axis);
-    if (ctx.alerts.some(isOpen)) plot.append(el('small', 'ov-legend', 'Includes open alerts'));
+    if (ctx.findings.some(isOpen)) plot.append(el('small', 'ov-legend', 'Includes open alerts'));
     box.append(plot, detail);
     return box;
   }
@@ -405,7 +409,7 @@
   }
 
   Desktop.register('overview', async (root, ctx) => {
-    const open = ctx.alerts.filter(isOpen);
+    const open = ctx.findings.filter(isOpen);
     const page = el('div', 'overview');
     const title = el('h2', '', 'Observed processes');
     title.setAttribute('aria-live', 'polite');
@@ -414,7 +418,7 @@
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
     atlas.append(map, review(ctx, open));
     page.append(intro(ctx, title), atlas, strip(ctx.status));
-    if (!ctx.alertError && ctx.alerts.length) page.append(activity(ctx));
+    if (!ctx.alertError && ctx.findings.length) page.append(activity(ctx));
     root.append(page);
     await processMap(map, title, ctx, open);
   });

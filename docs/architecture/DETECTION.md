@@ -216,8 +216,8 @@ expected-alert test.
 - Baseline: path, SHA-256, size, mode, owner, group, xattrs (including
   security labels and capabilities), mtime, ctime, owning package if known.
 - Real time: file events on watched paths are diffed against the baseline.
-  Not built yet: there is no baseline, and the file sensor watches two fixed
-  directories, not the lists (FIM-WATCHLISTS.md 8.6).
+  Not built yet: there is no baseline. The sensor uses
+  [fixed watches](FIM-WATCHLISTS.md#86-first-slice-p211), not the lists.
 - Scheduled (P3.4.2): **metadata-first verification** checks size, mode,
   owner, mtime and `ctime` first, hashing only when metadata changed (plus
   periodic deep spot-checks). Package-owned files trust dpkg/rpm checksums

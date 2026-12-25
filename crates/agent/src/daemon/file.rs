@@ -1,13 +1,14 @@
 //! The file sensor's first slice (P2.1.1): a fanotify notification group on
-//! the direct children of `/etc/cron.d` and `/etc/systemd/system`. It only
-//! observes: the group's class has no permission events, so it never holds
-//! a file operation up.
+//! `/etc/ld.so.preload` and the direct children of `/etc/cron.d` and
+//! `/etc/systemd/system`. It only observes: the group's class has no
+//! permission events, so it never holds a file operation up.
 //!
 //! # Watches
 //!
 //! Inode marks on the two directories (the roots) and, to notice when a
 //! root is created, removed or replaced, on their parents `/etc` and
-//! `/etc/systemd`. Each directory is opened from its parent's descriptor
+//! `/etc/systemd`. The `/etc` mark also covers the exact preload name,
+//! even when absent. Each directory is opened from its parent's descriptor
 //! without following symlinks. A directory's identity is its filesystem id
 //! and file handle; an event is matched to a directory by that identity
 //! only, never by a path read afterwards. A record of any other directory
@@ -31,7 +32,10 @@
 //!   a watched directory (a parent included). From elsewhere the source is
 //!   not known, so it is `file.create` of the destination, counted in
 //!   `renames.source_unknown`.
-//! - Rename out of a root: `file.delete` of the old name.
+//! - Rename onto `/etc/ld.so.preload`: only a source in scope can be
+//!   included. Other sources give `file.create` and `renames.source_unknown`.
+//! - Rename out of a root or away from the preload name: `file.delete`
+//!   of the old name.
 //! - Kernels without `FAN_RENAME` (before 5.17, unless backported) report
 //!   the two ends separately and nothing safely joins them: `file.delete`
 //!   and `file.create` (`rename_pairs` 0).
@@ -41,6 +45,9 @@
 //! Writes through `mmap` or another hard link's directory, files still
 //! open for writing, a filesystem mounted over a watched directory, and a
 //! replaced `/etc`.
+//!
+//! If `/etc/ld.so.preload` is a symlink, the entry watch does not
+//! report writes to its target elsewhere.
 
 use std::fmt;
 use std::io;
@@ -89,6 +96,8 @@ struct Spec {
     root: Option<&'static str>,
 }
 
+const ETC: usize = 0;
+
 const SPECS: [Spec; 4] = [
     Spec {
         path: "/etc",
@@ -99,13 +108,13 @@ const SPECS: [Spec; 4] = [
     Spec {
         path: "/etc/systemd",
         name: "systemd",
-        parent: Some(0),
+        parent: Some(ETC),
         root: None,
     },
     Spec {
         path: "/etc/cron.d",
         name: "cron.d",
-        parent: Some(0),
+        parent: Some(ETC),
         root: Some("cron_d.watched"),
     },
     Spec {
@@ -304,12 +313,25 @@ fn translate(record: &Record<'_>, ids: &Ids) -> Outcome {
     if record.mask & libc::FAN_ONDIR != 0 {
         return out;
     }
-    let in_root = |(_, dir): &(Entry<'_>, usize)| SPECS[*dir].root.is_some();
+    let watched = |(entry, dir): &(Entry<'_>, usize)| {
+        SPECS[*dir].root.is_some() || (*dir == ETC && entry.name == b"ld.so.preload")
+    };
     if record.mask & libc::FAN_RENAME != 0 {
-        if let Some((entry, dir)) = new.filter(in_root) {
+        let new = new.filter(watched);
+        // The preload entry and the two roots are separate scopes. A move
+        // between scopes also removes a name from the source watch.
+        if let Some((entry, dir)) = old.filter(watched)
+            && new.is_none_or(|(_, dest)| (dir == ETC) != (dest == ETC))
+        {
             let path = entry.path(dir);
-            out.source_unknown = old.is_none();
-            out.payloads.push(match old {
+            out.payloads.push(EventPayload::FileDelete(file(path)));
+        }
+        if let Some((entry, dir)) = new {
+            let path = entry.path(dir);
+            // A sibling used for atomic replacement is outside the preload watch.
+            let source = if dir == ETC { old.filter(watched) } else { old };
+            out.source_unknown = source.is_none();
+            out.payloads.push(match source {
                 Some((from, dir)) => EventPayload::FileRenameTo(FileRename {
                     path,
                     id: None,
@@ -318,13 +340,10 @@ fn translate(record: &Record<'_>, ids: &Ids) -> Outcome {
                 }),
                 None => EventPayload::FileCreate(file(path)),
             });
-        } else if let Some((entry, dir)) = old.filter(in_root) {
-            let path = entry.path(dir);
-            out.payloads.push(EventPayload::FileDelete(file(path)));
         }
         return out;
     }
-    let Some((entry, dir)) = entry.filter(in_root) else {
+    let Some((entry, dir)) = entry.filter(watched) else {
         return out;
     };
     let appeared = libc::FAN_CREATE | libc::FAN_MOVED_TO;
@@ -405,12 +424,14 @@ impl Group {
         } else {
             libc::FAN_MOVE
         };
-        let names = libc::FAN_CREATE | libc::FAN_DELETE | moves;
-        if SPECS[index].root.is_some() {
-            names | libc::FAN_CLOSE_WRITE | libc::FAN_ATTRIB | libc::FAN_EVENT_ON_CHILD
-        } else {
-            names | libc::FAN_ONDIR
+        let mut mask = libc::FAN_CREATE | libc::FAN_DELETE | moves;
+        if SPECS[index].root.is_none() {
+            mask |= libc::FAN_ONDIR;
         }
+        if SPECS[index].root.is_some() || index == ETC {
+            mask |= libc::FAN_CLOSE_WRITE | libc::FAN_ATTRIB | libc::FAN_EVENT_ON_CHILD;
+        }
+        mask
     }
 
     /// Resolves the directory of `SPECS[index]` again and moves the mark if
@@ -580,6 +601,7 @@ impl CounterSource for FileCounters {
             .zip(&self.watched)
             .filter_map(|(spec, watched)| Some((spec.root?, watched)));
         for (name, value) in roots.chain([
+            ("ld_so_preload.watched", &self.watched[ETC]),
             ("rename_pairs", &self.rename_pairs),
             ("roots.late", &self.late),
             ("marks.failed", &self.mark_failed),
@@ -672,7 +694,8 @@ impl FileSensor {
     }
 
     /// Resolves every directory again, parents first, so that a change
-    /// after a parent's mark is reported. Whether all are marked or missing.
+    /// after a parent's mark is reported. Only a missing child directory
+    /// can recover through a parent mark.
     fn refresh(&self, group: &mut Group, late: bool) -> bool {
         let mut complete = true;
         for (index, spec) in SPECS.iter().enumerate() {
@@ -717,20 +740,17 @@ impl FileSensor {
         self.counters
             .rename_pairs
             .store(u64::from(group.rename_pairs), Ordering::Relaxed);
-        complete
+        complete && group.ids[ETC].is_some()
     }
 
     fn observe(&self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
         let mut group = Group::new().map_err(|e| failed("fanotify_init", e))?;
         if !self.refresh(&mut group, false) {
-            // One directory of the two is still worth watching.
-            if !(0..SPECS.len()).any(|i| SPECS[i].root.is_some() && group.ids[i].is_some()) {
+            if group.ids[ETC].is_none() {
                 return Err(failed("file sensor", "no directory can be watched"));
             }
+            // Keep the preload watch even if both roots failed.
             self.health.raise(AgentAlert::SensorFailed);
-        }
-        if group.ids[0].is_none() {
-            return Err(failed(SPECS[0].path, "does not exist"));
         }
         let timeout = Timespec::try_from(MAX_POLL_TIMEOUT).map_err(|e| failed("poll", e))?;
         let mut buffer = vec![0; BUFFER_BYTES];

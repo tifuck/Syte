@@ -88,8 +88,8 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v7 pack digests, exec, fork and
-exit hooks without observed loss, seven rules and a healthy store. Both installed
+invocation's embedded object and default v8 pack digests, exec, fork and
+exit hooks without observed loss, eight rules and a healthy store. Both installed
 binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
 as uid/gid 65534. No client stays connected during it. Two status snapshots
@@ -195,7 +195,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v7 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v8 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -396,24 +396,32 @@ prints `rename_pairs` and accepts both. No rule pack is loaded:
 
 ## file-alerts.sh
 
-P2.1.1: from file sensor events to stored `LNX-PERSIST-0001` and
-`LNX-PERSIST-0002` alerts, with the default pack. Changes `/etc` as guest
-root. Needs the `fanotify` capability and the guest's `python3`, but no
-eBPF object: a release build is enough. `ENTRY` is a runner table entry.
+P2.1.1: from file sensor events to stored `LNX-PERSIST-0001`,
+`LNX-PERSIST-0002` and `LNX-PERSIST-0003` alerts, with the default v8 pack.
+Changes `/etc` as guest root. Requires the disposable runner guest `testvm`,
+no existing `/etc/ld.so.preload` (including dangling symlinks), `fanotify`
+and the guest's `python3`, but no eBPF object: a release build is enough.
+`ENTRY` is a runner table entry.
 
 ```sh
 sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" rules \
     tests/scenarios/LNX-PERSIST-0001.sh tests/scenarios/LNX-PERSIST-0002.sh \
+    tests/scenarios/LNX-PERSIST-0003.sh \
     tests/integration/exec-sensor-lib.sh tests/integration/file-alerts.sh \
     -- sh file-alerts.sh --in-disposable-vm
 ```
 
-It runs both scenarios, then creates, writes, atomically replaces and deletes
-one file each per directory. Each of the ten files must have exactly one
-stored alert, citing its first event and no process. Existing files, reads,
-mode changes, subdirectories and files outside both directories must raise
-none. After a clean stop and a restart on the same store, every alert and
-cited event must be unchanged. Passed on `rocky9` and `fedora` with pack v6.
+It runs all three [scenarios](../scenarios/README.md), then creates, writes,
+atomically replaces and deletes one file each per directory. The original
+ten paths, the empty cron staging file and `/etc/ld.so.preload` must each
+have one stored alert citing the first event and no process. The high
+severity preload alert counts create, attribute change, writable close,
+delete, rename into the vacant path (create without `FAN_RENAME`) and final
+delete. A similar sibling name must produce neither an event nor an alert.
+Existing files, reads, mode changes in the two directories and nested files
+must raise none. After a clean stop and a restart on the same store, every
+alert and cited event must be unchanged. The original two scenarios passed
+on `rocky9` and `fedora` with pack v6.
 
 ## systemd-unit.sh
 
@@ -813,7 +821,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v7. Do not run the Python file directly.
+attachments. It expects pack v8. Do not run the Python file directly.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the

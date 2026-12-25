@@ -4,7 +4,6 @@ use syte_common::{EventSink, SendError, SensorCounters, StopSignal};
 
 use super::*;
 
-const ETC: usize = 0;
 const SYSTEMD: usize = 1;
 const CRON: usize = 2;
 const SYSTEM: usize = 3;
@@ -88,18 +87,69 @@ fn each_change_of_a_direct_child_gives_its_kind_and_path() {
         (libc::FAN_MOVED_FROM, EventPayload::FileDelete),
     ];
     for (mask, payload) in cases {
-        for (dir, path) in [
-            (CRON, "/etc/cron.d/job"),
-            (SYSTEM, "/etc/systemd/system/job"),
+        for (dir, name, path) in [
+            (CRON, "job", "/etc/cron.d/job"),
+            (SYSTEM, "job", "/etc/systemd/system/job"),
+            (ETC, "ld.so.preload", "/etc/ld.so.preload"),
         ] {
             assert_eq!(
-                outcome(&named(mask, dir, "job")),
+                outcome(&named(mask, dir, name)),
                 Outcome {
                     payloads: vec![payload(event(path))],
                     ..Outcome::default()
                 }
             );
         }
+    }
+}
+
+#[test]
+fn preload_requires_the_exact_non_directory_entry_under_etc() {
+    let mask = libc::FAN_CREATE | libc::FAN_CLOSE_WRITE | libc::FAN_ATTRIB | libc::FAN_DELETE;
+    for (dir, name) in [
+        (ETC, "ld.so.preload.tmp"),
+        (ETC, ".ld.so.preload"),
+        (ETC, "LD.SO.PRELOAD"),
+        (ETC, "passwd"),
+        (SYSTEMD, "ld.so.preload"),
+    ] {
+        assert_eq!(outcome(&named(mask, dir, name)), Outcome::default());
+    }
+    let directory = named(mask | libc::FAN_ONDIR, ETC, "ld.so.preload");
+    assert_eq!(outcome(&directory), Outcome::default());
+    let bytes = named(mask, ETC, "ld.so.preload");
+    let record = Records(&bytes).next().unwrap().unwrap();
+    let mut marks = ids();
+    marks[ETC] = None;
+    let missing = translate(&record, &marks);
+    assert!(missing.unmatched && missing.payloads.is_empty());
+}
+
+#[test]
+fn preload_replacement_and_removal_omit_unwatched_names() {
+    let preload = Some((ETC, "ld.so.preload"));
+    let path = event("/etc/ld.so.preload");
+    for other in [
+        None,
+        Some((ETC, "temp")),
+        Some((SYSTEMD, "temp")),
+        Some((99, "temp")),
+    ] {
+        assert_eq!(
+            outcome(&renamed(other, preload)),
+            Outcome {
+                payloads: vec![EventPayload::FileCreate(path.clone())],
+                source_unknown: true,
+                ..Outcome::default()
+            }
+        );
+        assert_eq!(
+            outcome(&renamed(preload, other)),
+            Outcome {
+                payloads: vec![EventPayload::FileDelete(path.clone())],
+                ..Outcome::default()
+            }
+        );
     }
 }
 
@@ -143,6 +193,17 @@ fn renames_name_the_destination_and_never_guess_a_source() {
         from_etc.payloads,
         to("/etc/systemd/system/a.service", "/etc/job")
     );
+    // A move between a root and the exact entry covers both watches.
+    let preload = Some((ETC, "ld.so.preload"));
+    let job = Some((CRON, "job"));
+    for (old, new, from, dest) in [
+        (preload, job, "/etc/ld.so.preload", "/etc/cron.d/job"),
+        (job, preload, "/etc/cron.d/job", "/etc/ld.so.preload"),
+    ] {
+        let mut expected = vec![EventPayload::FileDelete(event(from))];
+        expected.extend(to(dest, from));
+        assert_eq!(outcome(&renamed(old, new)).payloads, expected);
+    }
     // Only the destination, or a source in a directory nobody marked.
     for old in [None, Some((99, "job"))] {
         let moved_in = outcome(&renamed(old, Some((CRON, "job"))));
@@ -250,6 +311,30 @@ fn malformed_records_are_bounded_and_do_not_hide_the_next() {
     assert_eq!(Records(&version).next(), Some(Err(Malformed::Version)));
 }
 
+/// No fanotify descriptor: only for tests that never refresh marks.
+fn group() -> Group {
+    Group {
+        fd: std::fs::File::open("/dev/null").unwrap().into(),
+        dirs: [const { None }; SPECS.len()],
+        ids: ids(),
+        rename_pairs: true,
+    }
+}
+
+#[test]
+fn etc_mark_watches_both_child_writes_and_directory_changes() {
+    let mut group = group();
+    for (pairs, moves) in [(true, libc::FAN_RENAME), (false, libc::FAN_MOVE)] {
+        group.rename_pairs = pairs;
+        let names = libc::FAN_CREATE | libc::FAN_DELETE | moves;
+        let files = names | libc::FAN_ATTRIB | libc::FAN_CLOSE_WRITE | libc::FAN_EVENT_ON_CHILD;
+        assert_eq!(group.mask(ETC), files | libc::FAN_ONDIR);
+        assert_eq!(group.mask(SYSTEMD), names | libc::FAN_ONDIR);
+        assert_eq!(group.mask(CRON), files);
+        assert_eq!(group.mask(SYSTEM), files);
+    }
+}
+
 #[test]
 fn delivery_counts_losses_and_emits_without_a_process() {
     #[derive(Default)]
@@ -265,17 +350,12 @@ fn delivery_counts_losses_and_emits_without_a_process() {
         }
     }
     let (sensor, counters, health) = FileSensor::new().unwrap();
-    // A group without a fanotify descriptor: nothing here refreshes it.
-    let mut group = Group {
-        fd: std::fs::File::open("/dev/null").unwrap().into(),
-        dirs: [const { None }; SPECS.len()],
-        ids: ids(),
-        rename_pairs: true,
-    };
+    let mut group = group();
     let (sink, own, stop) = (Sink::default(), SensorCounters::new(), StopSignal::new());
     let ctx = SensorContext::new(&sink, &own, &stop);
     let mut bytes = named(libc::FAN_CREATE, CRON, "a");
     bytes.extend(named(libc::FAN_CREATE, 99, "b"));
+    bytes.extend(named(libc::FAN_CLOSE_WRITE, ETC, "unrelated"));
     bytes.extend(renamed(None, Some((CRON, "c"))));
     assert!(sensor.deliver(&bytes, &mut group, ctx).unwrap());
     let events = sink.0.lock().unwrap().clone();
@@ -293,13 +373,15 @@ fn delivery_counts_losses_and_emits_without_a_process() {
     let status = own.status(sensor.name().clone());
     assert_eq!(
         (status.seen, status.filtered, status.sent, status.dropped),
-        (4, 1, 2, 1)
+        (5, 2, 2, 1)
     );
+    counters.watched[ETC].store(1, Ordering::Relaxed);
     let mut out = Vec::new();
     counters.counters(&mut out);
-    assert_eq!(out.len(), 11);
+    assert_eq!(out.len(), 12);
     for (name, value) in [
         ("cron_d.watched", 0),
+        ("ld_so_preload.watched", 1),
         ("records.unmatched", 1),
         ("renames.source_unknown", 1),
     ] {
@@ -318,11 +400,13 @@ fn an_unclean_end_clears_coverage_and_raises_health() {
     for clean in [true, false] {
         let (sensor, counters, health) = FileSensor::new().unwrap();
         counters.watched[CRON].store(1, Ordering::Relaxed);
+        counters.watched[ETC].store(1, Ordering::Relaxed);
         drop(Coverage {
             sensor: &sensor,
             clean,
         });
         assert_eq!(counters.watched[CRON].load(Ordering::Relaxed), 0);
+        assert_eq!(counters.watched[ETC].load(Ordering::Relaxed), 0);
         let pending = &health.0.lock().unwrap().1;
         assert_eq!(pending.is_empty(), clean);
     }

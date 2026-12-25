@@ -5,6 +5,7 @@ document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case') || '';
   if (!scenario.startsWith('obs-')) return;
+  const limited = scenario === 'obs-ip-limited';
 
   const boot = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
   const otherBoot = '12345678-1234-1234-1234-123456789abc';
@@ -105,7 +106,24 @@ document.addEventListener('DOMContentLoaded', () => {
   // Processes screen gets the same exact key so View process can select it.
   const processReads = new Set();
   const inject = reply => {
-    const body = processReads.delete(reply?.id) && reply.ok && reply.data?.[0];
+    const result = reply.ok && reply.data?.[0];
+    if (scenario.startsWith('obs-ip-') && result?.pipeline && scenario !== 'obs-ip-missing') {
+      const content = [{ name: 'ioc.sha256', value: '42' }];
+      if (scenario !== 'obs-ip-incomplete') content.push({ name: 'ioc.ip', value: scenario === 'obs-ip-zero' ? '0' : '7' });
+      result.rule_health = {
+        homes_dropped: '0', homes_unresolved: '0', home_read_failures: '0', evaluations_exhausted: '0', content
+      };
+      if (limited) {
+        content.push({ name: 'ioc.local_skipped', value: '2' });
+        result.pipeline = result.pipeline.filter(row => !row.name.startsWith('sensor.process.'));
+        result.pipeline.push({ name: 'sensor.process.built_in', value: '0' });
+      } else result.pipeline.push({ name: 'sensor.process.connect.attached', value: scenario === 'obs-ip-detached' ? '0' : '1' });
+    }
+    if (scenario === 'obs-ip-off' && result?.configured_mode) {
+      result.configured_mode = 'off';
+      if (result.effective_mode) result.effective_mode = 'off';
+    }
+    const body = processReads.delete(reply?.id) && result;
     if (body?.processes && Array.isArray(body.processes) && !body.processes.some(p => p?.key?.pid === 501 && p.key.start_ns === '9007199254740993')) {
       body.processes = [{ key: { pid: 501, start_ns: '9007199254740993' }, parent: null,
         name: 'relay', exe: '/opt/example/bin/relay', uid: '1000', tty: null, has_tty: false,
@@ -119,6 +137,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const post = bridge.postMessage;
   bridge.postMessage = message => {
     const request = JSON.parse(message);
+    if (limited && request.op === 'config.show') {
+      return window.agentReply({ id: request.id, ok: false, data: [], error: 'Permission denied on the agent socket' });
+    }
     if (request.op === 'processes') processReads.add(request.id);
     if (request.op !== 'observations') return post.call(bridge, message);
     calls++;
@@ -142,7 +163,38 @@ document.addEventListener('DOMContentLoaded', () => {
     const link = () => query('.obs-detail .shell-link');
     const summary = query('.obs-coverage summary')?.textContent || '';
     const coverageText = query('.obs-coverage')?.textContent || '';
-    if (scenario === 'obs-key' || scenario === 'obs-expire') {
+    const destination = query('.obs-destination');
+    if (!network) assert(!destination, 'Destination coverage leaked into Files');
+    if (scenario.startsWith('obs-ip-')) {
+      assert(network && rows() === 42 && destination, 'Destination status must not replace the sample');
+      const zero = scenario === 'obs-ip-zero';
+      const missing = scenario === 'obs-ip-missing';
+      const detached = scenario === 'obs-ip-detached';
+      const off = scenario === 'obs-ip-off';
+      const count = missing || scenario === 'obs-ip-incomplete' ? 'not reported' : zero ? '0 loaded' : '7 loaded';
+      const sensor = missing ? 'not reported' : limited ? 'not built in' : detached ? 'not attached' : 'attached';
+      assert(destination.textContent.includes(`IP indicators: ${count} · TCP hook: ${sensor}`), destination.textContent);
+      assert(destination.textContent.includes('Global mode: off') === off, 'Wrong mode');
+      assert(destination.classList.contains('obs-warning') === (zero || detached || off || limited), 'Wrong coverage warning');
+      const now = Date.now;
+      try {
+        if (limited) Date.now = () => now() + 60001;
+        destination.click();
+      } finally {
+        Date.now = now;
+      }
+      const notes = query('#overlay[open] #overlay-body')?.textContent || '';
+      assert(destination.textContent.includes('Last snapshot') && notes.includes('Refresh to check'), 'Unclear snapshot age');
+      assert(notes.includes('Stale status snapshot') === limited, 'Status age not checked on open');
+      assert(notes.includes('global mode unknown') === limited, 'Wrong configuration availability');
+      assert(notes.includes('lacks the process sensor') === limited, 'Missing sensor confused with unknown status');
+      if (limited) assert(notes.includes('lists skipped: 2') && notes.includes('all list types') && notes.includes('agent log'), 'Missing skipped lists');
+      assert(notes.includes('sampled socket holders') && notes.includes('outbound connection attempts'), 'Missing source distinction');
+      assert(notes.includes('effective mode of LNX-C2-0001') && notes.includes('does not block'), 'Rule activation overstated');
+      assert(notes.includes('*.ioc.txt') === zero && notes.includes('reload the agent') === zero, 'Wrong list guidance');
+      assert(notes.includes('Without the TCP hook') === detached, 'Wrong sensor guidance');
+      query('#close').click();
+    } else if (scenario === 'obs-key' || scenario === 'obs-expire') {
       const original = window.Desktop;
       const now = Date.now;
       const calls = [];
@@ -180,14 +232,21 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(query('.obs-page').textContent.includes('Coverage is uncertain') === affected, 'Wrong empty state');
     } else if (scenario === 'obs-stale' || scenario === 'obs-boot') {
       assert(!link(), 'Stale or cross-boot process link');
-      if (scenario === 'obs-stale') assert(rows() === 42 && summary.includes('Stale'), 'Unmarked stale rows');
-      else assert(!rows() && query('.obs-page').textContent.includes('Boot changed'), 'Cross-boot records');
+      if (scenario === 'obs-stale') {
+        assert(rows() === 42 && summary.includes('Stale'), 'Unmarked stale rows');
+        if (network) {
+          destination.click();
+          assert(query('#overlay-body').textContent.includes('Last status snapshot'), 'Stale sample aged fresh status');
+          query('#close').click();
+        }
+      } else assert(!rows() && query('.obs-page').textContent.includes('Boot changed'), 'Cross-boot records');
     } else if (scenario === 'obs-reused') {
       assert(network && inspect().includes('9007199254740993') && !inspect().includes('relay.service'), 'Wrong lifetime joined');
     } else if (scenario === 'obs-aggregate') {
       assert(coverageText.includes('42 offered of 512 eligible'), 'Missing offered/eligible: ' + coverageText);
       assert(summary.includes('Partial'), 'Aggregate incompleteness must be partial: ' + summary);
     } else if (scenario === 'obs-empty') {
+      if (network) assert(destination?.textContent.includes('IP indicators: not reported'), 'Empty sockets do not imply zero IPs');
       assert(rows() === 0 && summary.includes('Sample details') && coverageText.includes('0 offered of 0 eligible') &&
         !query('.obs-page').textContent.includes('Coverage is uncertain'), 'Empty sample ' + summary);
     } else if (scenario === 'obs-gap-empty') {

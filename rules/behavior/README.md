@@ -4,8 +4,8 @@ YAML behavior rules, one rule per file: `<tactic-dir>/<ID>.yaml`, for example `p
 
 Format specification: docs/architecture/RULES.md (rule format v1, P3.1.1).
 
-The default pack contains seven original rules, four for
-[execution](execution/README.md), two for [persistence](persistence/README.md)
+The default pack contains eight original rules, four for
+[execution](execution/README.md), three for [persistence](persistence/README.md)
 and one for [command and control](command-and-control/README.md),
 all experimental and audit only. `LNX-C2-0001` and `LNX-EXEC-0009` read fields
 that agents before 0.1.4 do not have, so those refuse this pack. Never install

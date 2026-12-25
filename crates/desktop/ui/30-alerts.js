@@ -1,11 +1,12 @@
 (() => {
   'use strict';
   const { register, go, refresh, announce, show, el, button, text, items, icon, pager, ackSupport, acknowledge } = window.Desktop;
-  const open = a => a.state === 'open' || a.state === 'reopened';
+  const open = a => !a.activity && (a.state === 'open' || a.state === 'reopened');
   const filters = [
-    ['All', () => true],
+    ['All', a => !a.activity],
     ['Open', open],
-    ['Acknowledged', a => a.state === 'acknowledged']
+    ['Acknowledged', a => !a.activity && a.state === 'acknowledged'],
+    ['Activity', a => a.activity]
   ];
   const tabs = ['Summary', 'Process tree', 'Timeline', 'Raw event'];
   let filter = 'All';
@@ -84,9 +85,24 @@
     });
   }
 
+  function findingObject(row) {
+    const evt = row.body.alert;
+    const ev = evt.payload.evidence;
+    const fields = items(ev.dedupe?.object).slice(0, 4);
+    const match = name => fields.find(part => text(part?.field) === name)?.value;
+    const exe = evt.proc?.snapshot?.exe ?? items(ev.processes).at(-1)?.snapshot?.exe ?? match('process.exe');
+    const file = items(ev.files)[0]?.path ?? match('file.path');
+    const remote = items(ev.connections)[0]?.remote;
+    if (row.rule.startsWith('LNX-EXEC-') && exe != null) return ['Executable', text(exe)];
+    if (file != null) return ['File', text(file)];
+    if (remote != null) return ['Remote', text(remote)];
+    if (exe != null) return ['Executable', text(exe)];
+    return null;
+  }
+
   function browser(page, ctx, selected) {
     const rail = el('section', 'alert-rail panel');
-    rail.setAttribute('aria-label', 'Loaded alerts');
+    rail.setAttribute('aria-label', 'Loaded alerts and activity');
     page.append(rail);
     if (ctx.alertError) {
       const error = el('div', 'alert-error');
@@ -94,15 +110,25 @@
       rail.append(error);
       return;
     }
+    function emptyMessage(name) {
+      if (ctx.partial || ctx.truncated) {
+        const kind = name === 'Activity' ? 'activity' : name === 'All' ? 'alerts' : `${name.toLowerCase()} alerts`;
+        return `No ${kind} in the loaded records for this range. History is incomplete.`;
+      }
+      if (!ctx.allAlerts.length) return 'The agent returned no alerts or activity.';
+      if (name === 'Activity') return 'No activity in this range.';
+      if (!ctx.alerts.length) return 'No alerts in this range. Try All loaded.';
+      if (ctx.alerts.every(a => a.activity)) return 'No alerts in this range. Select Activity to see first-seen paths.';
+      return 'No matches. Select All to see other alert states.';
+    }
     const controls = el('div', 'alert-filters');
     controls.setAttribute('role', 'group');
-    controls.setAttribute('aria-label', 'Alert state');
+    controls.setAttribute('aria-label', 'Alerts and activity');
     const columns = el('div', 'alert-columns');
     columns.setAttribute('aria-hidden', 'true');
     for (const label of ['Finding', 'Severity', 'State', 'Last seen (UTC)']) columns.append(el('span', '', label));
     const list = el('div', 'alert-rows');
     list.setAttribute('role', 'group');
-    list.setAttribute('aria-label', 'Alerts by latest change. Use up and down arrows to browse. Times in UTC.');
     let rows;
     // Browsing the queue never replaces an open detail or restarts its acknowledgement.
     function move(index) {
@@ -116,16 +142,18 @@
     rail.append(controls, columns, list, pages.footer);
     for (const [name, matches] of filters) {
       const count = ctx.alerts.filter(matches).length;
-      const choice = button(`${name} ${count}`, () => {
+      const choice = button(name, () => {
         if (filter === name) return;
         filter = name;
         queueId = selected && matches(selected) ? selected.id : null;
         if (ctx.selected && !queueId) {
-          go('alerts');
+          go('alerts', null, { keepFilter: true });
           document.querySelector('.alert-filters [aria-pressed="true"]')?.focus();
         } else populate();
-        announce(`${count} ${name.toLowerCase()} alerts in this range`);
+        announce(!count ? emptyMessage(name) : name === 'Activity' ?
+          `${count} activity records loaded in this range` : `${name} alerts loaded in this range: ${count}`);
       });
+      choice.append(' ', el('span', '', count));
       controls.append(choice);
     }
     controls.append(el('small', '', 'Latest changes first'));
@@ -133,14 +161,14 @@
     function populate() {
       const index = filters.findIndex(([name]) => name === filter);
       filters.forEach((_, i) => controls.children[i].setAttribute('aria-pressed', String(i === index)));
+      const label = filter === 'Activity' ? 'Activity' : 'Alerts';
+      list.setAttribute('aria-label', `${label} by latest change. Use up and down arrows to browse. Times in UTC.`);
+      pages.footer.setAttribute('aria-label', `${label} pages`);
       rows = ctx.alerts.filter(filters[index][1]);
       const anchor = Math.max(0, rows.findIndex(row => row.id === queueId));
       list.replaceChildren();
       columns.hidden = !rows.length;
-      if (!rows.length) {
-        list.append(note(!ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
-          'No alerts in this range. Try All loaded.' : 'No matches. Select All to see other states.'));
-      }
+      if (!rows.length) list.append(note(emptyMessage(filter)));
       for (const [i, row] of rows.entries()) {
         const item = button('', () => {
           if (row.id === ctx.selected) move(i);
@@ -156,9 +184,14 @@
         time.title = `${when.slice(0, 19).replace('T', ' ')} UTC`;
         time.append(el('span', date === today ? 'alert-extended' : '', `${date} `),
           el('span', date !== today ? 'alert-extended' : '', when.slice(11, 16)));
-        item.append(el('strong', '', row.title || 'Untitled alert'), el('small', 'mono', row.rule),
+        const object = findingObject(row);
+        const title = row.title || 'Untitled alert';
+        const primary = row.activity && object ? object[1] : title;
+        const secondary = !object ? row.rule : row.activity ? `${row.rule} · ${title}` : `${object[1]} · ${row.rule}`;
+        if (object) item.title = `${object[0]}: ${object[1]} · ${title}`;
+        item.append(el('strong', '', primary), el('small', 'mono', secondary),
           el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Unknown'),
-          el('span', 'alert-state', titleCase(row.state)), time);
+          el('span', 'alert-state', row.activity ? 'Activity' : titleCase(row.state)), time);
         item.tabIndex = i === anchor ? 0 : -1;
         if (row.id === ctx.selected) item.setAttribute('aria-current', 'true');
         list.append(item);
@@ -189,9 +222,9 @@
         feedback.textContent = copied ? 'ID copied' : 'ID selected. Press Ctrl+C to copy.';
       }
     });
-    copy.setAttribute('aria-label', 'Copy alert ID');
+    copy.setAttribute('aria-label', row.activity ? 'Copy activity ID' : 'Copy alert ID');
     bar.append(el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Severity unknown'),
-      el('span', 'alert-state', titleCase(row.state)));
+      el('span', 'alert-state', row.activity ? 'Activity' : titleCase(row.state)));
     const info = el('p', 'muted', `Last seen ${wall(evt.payload.evidence.last_seen ?? evt.ts_wall)} UTC · Rule `);
     info.append(el('code', '', row.rule));
     identity.append(id, copy, feedback);
@@ -203,8 +236,8 @@
     }, 'alert-more');
     toggle.setAttribute('aria-expanded', 'false');
     toggle.setAttribute('aria-controls', context.id);
-    toggle.append(icon('right'), el('span', '', `Alert #${text(evt.event_id)}`),
-      el('small', 'mono', row.rule), el('span', '', 'ID & review'));
+    toggle.append(icon('right'), el('span', '', `${row.activity ? 'Activity' : 'Alert'} #${text(evt.event_id)}`),
+      el('small', 'mono', row.rule), el('span', '', row.activity ? 'Details' : 'ID & review'));
     detail.append(el('h2', '', row.title || 'Untitled alert'), toggle, context);
     return context;
   }
@@ -214,7 +247,7 @@
   async function acknowledgement(after, alert, current, signal) {
     const shown = ackResult?.id === alert.id ? ackResult.state : null;
     ackResult = null;
-    if (!open(alert) && !shown) return;
+    if (alert.activity || (!open(alert) && !shown)) return;
     const box = el('div', 'alert-ack');
     const status = el('p', 'alert-note', shown ? ackText[shown] : '');
     status.setAttribute('role', 'status');
@@ -282,7 +315,7 @@
     const ev = evt.payload.evidence;
     const chain = items(ev.processes).slice(-16);
     if (!chain.length && evt.proc) chain.push(evt.proc);
-    const lineage = chain.map((proc, i) => processNode(proc, i === chain.length - 1 ? 'Alert process' : 'Ancestor'));
+    const lineage = chain.map((proc, i) => processNode(proc, i === chain.length - 1 ? 'Process' : 'Ancestor'));
     const related = [];
     if (ev.target) related.push(processNode(ev.target, 'Target process'));
     for (const conn of items(ev.connections).slice(0, 16)) {
@@ -324,9 +357,9 @@
 
   function graph({ lineage, related }, severity) {
     const heading = lineage.length ? `${lineage.length} in lineage` : 'No lineage reported';
-    const section = card('Attack chain', related.length ? `${heading} · ${related.length} related` : heading);
+    const section = card('Process lineage', related.length ? `${heading} · ${related.length} related` : heading);
     if (!lineage.length && !related.length) {
-      section.append(note('No process, connection or file evidence was supplied for this alert.'));
+      section.append(note('No process, connection or file evidence was supplied.'));
       return section;
     }
     const view = el('div', `alert-chain ${tone(severity)}`);
@@ -345,14 +378,14 @@
           inspector.replaceChildren(el('h3', '', node.role), facts(node.fields));
           reveal();
           inspector.firstElementChild.scrollIntoView({ block: 'nearest' });
-          announce(`${node.role} details below the chain`);
+          announce(`${node.role} details below the diagram`);
         }
       }, branch ? 'alert-branch' : 'alert-node');
       choice.addEventListener('focus', () => {
         if (choice.matches(':focus-visible')) reveal();
       });
       choice.setAttribute('aria-pressed', 'false');
-      if (node.role === 'Alert process') choice.classList.add('subject');
+      if (node.role === 'Process') choice.classList.add('subject');
       const label = el('span');
       label.append(el('strong', '', node.name), el('small', 'mono', node.label));
       choice.append(el('small', 'alert-role', node.role), mark(), label);
@@ -446,10 +479,54 @@
     return section;
   }
 
-  function explanation(evt) {
-    const p = evt.payload;
+  function guidance(row, object) {
+    const file = object?.[0] === 'File' ? object[1] : null;
+    const p = row.body.alert.payload;
+    if (typeof p.rule_id !== 'string') return;
+    switch (p.rule_id) {
+      case 'LNX-EXEC-0009':
+        return 'After its 24-hour learning period, Syte saw a program run at a path it had not recorded on this host. First seen does not mean the file is new or malicious. Check for a recent update or build and look at the parent process.';
+      case 'LNX-EXEC-0001':
+        return 'Network sockets on both shell input and output can allow remote control. Check whether the parent service normally starts a shell this way. The match does not show that commands arrived.';
+      case 'LNX-EXEC-0004':
+        return 'Bash received a script path in /dev/shm, a shared writable area. Check the arguments and parent for a build or maintenance job. The arguments do not show that the script ran.';
+      case 'LNX-EXEC-0008':
+        return 'Programs rarely run from /dev/shm, a shared writable area. Check the executable and parent against expected builds or tests. The path alone does not establish malicious content.';
+      case 'LNX-PERSIST-0001':
+        return 'Files in /etc/cron.d can schedule commands. Compare the file with expected package or administrator changes. A file event does not prove a job was added.';
+      case 'LNX-PERSIST-0002':
+        return 'Systemd units can start services or timers. Check the unit against expected system changes. A file event does not prove a unit was enabled.';
+      case 'LNX-PERSIST-0003':
+        if (file !== '/etc/ld.so.preload') return;
+        return 'A change to /etc/ld.so.preload can affect which libraries programs load system-wide. Compare the file and its permissions with expected maintenance. This event does not identify the writer, show the contents or prove a library was loaded.';
+      case 'LNX-C2-0001': {
+        const direction = items(p.evidence.connections)[0]?.direction;
+        const match = 'The remote address matched an indicator list. Check whether the listing is current.';
+        if (direction === 'inbound') return `${match} Check whether the service normally accepts inbound connections from this address. The match does not prove any data was exchanged.`;
+        if (direction === 'outbound') return `${match} Check which process made the outbound attempt. The match does not prove the peer answered or data was exchanged.`;
+        return `${match} Check the process and connection details. The match alone does not establish direction or data transfer.`;
+      }
+      case 'agent:store-capped':
+        return 'Older evidence may be missing. Check the alert volume and storage limit before relying on this history.';
+      case 'agent:pack-refused':
+      case 'agent:local-rules-skipped':
+      case 'agent:rule-homes-dropped':
+      case 'agent:rule-homes-read-failed':
+        return 'Some rules or paths may not be monitored. Check the loaded rules and agent logs for configuration errors.';
+      case 'agent:sensor-failed':
+      case 'agent:queue-loss':
+      case 'agent:rule-evaluation-exhausted':
+        return 'Syte may have missed events or matches. Check sensor health, dropped events and the agent logs for this period.';
+    }
+    if (!file || p.category !== 'malware') return;
+    if (p.rule_id.startsWith('ioc:')) return 'The file hash matched an indicator list. Verify the hash, source and list entry. A match alone does not show the file ran.';
+    if (p.rule_id.startsWith('yara:')) return 'A YARA rule matched file content. Check the rule and file source. A match alone does not show the file ran.';
+  }
+
+  function explanation(row) {
+    const p = row.body.alert.payload;
     const ev = p.evidence;
-    const section = card('Why it alerted');
+    const section = card(row.activity ? 'About this activity' : 'Why it alerted');
     const rule = el('p', '', 'Rule ');
     rule.append(el('code', '', text(p.rule_id)), Number.isSafeInteger(p.count) && p.count > 0 ?
       ` matched ${p.count === 1 ? 'once' : `${p.count} times`}.` : ' matched.');
@@ -521,7 +598,7 @@
     if (cut.length) detail.append(warning(`Truncated evidence: ${cut.join(', ')}.`));
     const strip = el('div', 'alert-tabs');
     strip.setAttribute('role', 'tablist');
-    strip.setAttribute('aria-label', 'Alert details');
+    strip.setAttribute('aria-label', data.alert.activity ? 'Activity details' : 'Alert details');
     const panel = el('div', 'alert-content');
     panel.id = 'alert-content';
     panel.setAttribute('role', 'tabpanel');
@@ -536,8 +613,16 @@
       panel.setAttribute('aria-labelledby', strip.children[index].id);
       if (index === 0) {
         const pair = el('div', 'alert-pair');
-        pair.append(timeline(data.alert, cited, true), explanation(evt));
+        pair.append(timeline(data.alert, cited, true), explanation(data.alert));
         panel.replaceChildren(graph(nodes, data.alert.severity), pair);
+        const object = findingObject(data.alert);
+        const advice = guidance(data.alert, object);
+        if (advice) panel.prepend(el('p', 'alert-guidance', advice));
+        if (object) {
+          const path = el('p', 'alert-object');
+          path.append(el('span', 'muted', `${object[0]}: `), el('code', '', object[1]));
+          panel.prepend(path);
+        }
         const subject = panel.querySelector('.alert-node.subject');
         if (subject) {
           const view = subject.closest('.alert-chain');
@@ -567,8 +652,14 @@
 
   register('alerts', async (root, ctx) => {
     const id = ctx.selected;
+    // Explicit list navigation opens All, even from Alerts. Back and refresh keep the filter.
+    if (ctx.entering && !id) {
+      filter = 'All';
+      queueId = null;
+    }
     const listed = ctx.alerts.find(a => a.id === id);
-    if (listed && !filters.find(([name]) => name === filter)[1](listed)) filter = 'All';
+    const linked = listed ?? ctx.allAlerts.find(a => a.id === id);
+    if (linked && !filters.find(([name]) => name === filter)[1](linked)) filter = linked.activity ? 'Activity' : 'All';
     if (id !== currentId) {
       if (id) queueId = id;
       currentTab = 0;
@@ -582,15 +673,15 @@
     if (!id) return;
 
     const article = el('article', 'alert-detail panel');
-    article.setAttribute('aria-label', 'Selected alert');
+    article.setAttribute('aria-label', linked?.activity ? 'Selected activity' : 'Selected alert');
     const bar = el('header', 'alert-bar');
     const detail = el('div', 'alert-body');
     detail.tabIndex = 0;
-    const back = button('Back to alerts', () => {
+    const back = button(linked?.activity ? 'Back to activity' : 'Back to alerts', () => {
       queueId = id;
-      go('alerts');
+      go('alerts', null, { keepFilter: true });
       const row = root.querySelector('.alert-row[tabindex="0"]');
-      (row || root.querySelector('.alert-rail button'))?.focus();
+      (row || root.querySelector('.alert-filters [aria-pressed="true"]') || root.querySelector('.alert-rail button'))?.focus();
     }, 'alert-back');
     back.prepend(icon('right'));
     bar.append(back);
@@ -601,7 +692,7 @@
       event.preventDefault();
       back.click();
     }, { signal: ctx.signal });
-    const pending = note('Reading alert…');
+    const pending = note(linked?.activity ? 'Reading activity…' : 'Reading alert…');
     detail.append(pending);
     let data;
     try {
@@ -614,12 +705,13 @@
     }
     if (ctx.signal.aborted) return;
     pending.remove();
-    const current = listed && listed.body.cursor === data.alert.body.cursor && listed.state === data.alert.state;
+    const current = listed && listed.body.cursor === data.alert.body.cursor && listed.state === data.alert.state &&
+      listed.activity === data.alert.activity;
     if (!listed) detail.append(warning('Selected alert is outside the loaded list or time range.'));
     else if (!current) detail.append(warning('Alert changed since the list was read. Refresh to update the list.'));
     const info = header(detail, bar, data.alert, ctx.signal);
     evidence(detail, data);
-    announce(`${data.alert.title} · ${data.alert.severity} · ${data.alert.state}`);
+    announce(`${data.alert.title} · ${data.alert.severity} · ${data.alert.activity ? 'activity' : data.alert.state}`);
     acknowledgement(info, data.alert, current, ctx.signal);
   });
 })();

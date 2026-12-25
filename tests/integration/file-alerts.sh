@@ -1,19 +1,20 @@
 #!/bin/sh
 # P2.1.1: file sensor events to stored alerts. Runs the agent with the
-# default pack and checks the alerts of LNX-PERSIST-0001 (/etc/cron.d) and
-# LNX-PERSIST-0002 (/etc/systemd/system): one stored alert per direct
-# child created, written, atomically replaced or deleted, citing its event
-# and no process, and none for anything else. Changes /etc as root.
+# default pack and checks LNX-PERSIST-0001 (/etc/cron.d), LNX-PERSIST-0002
+# (/etc/systemd/system) and LNX-PERSIST-0003 (/etc/ld.so.preload): one
+# stored alert per changed path, citing its event and no process, and none
+# for anything else. Changes /etc as root.
 # Disposable VM only:
 #
 #   sh scripts/vm-test.sh <entry> <agent> <ctl> rules \
 #       tests/scenarios/LNX-PERSIST-0001.sh tests/scenarios/LNX-PERSIST-0002.sh \
+#       tests/scenarios/LNX-PERSIST-0003.sh \
 #       tests/integration/exec-sensor-lib.sh tests/integration/file-alerts.sh \
 #       -- sh file-alerts.sh --in-disposable-vm
 #
-# The agent is a release build; it needs no eBPF object. Every file holds a
-# comment only: no job, no unit, no systemctl call. Needs the guest's Python 3
-# to compare the JSON. The pack may hold any other rules.
+# The agent is a release build; it needs no eBPF object. Fixtures are empty
+# or comment only: no job, no unit, no systemctl call, no library. Needs
+# the guest's Python 3 for the preload scenario and JSON checks.
 set -u
 
 fail() { echo "FAIL $*" >&2; exit 1; }
@@ -23,6 +24,9 @@ if [ "$*" != --in-disposable-vm ]; then
 fi
 [ "$(id -u)" = 0 ] || fail 'not root'
 systemd-detect-virt --quiet --vm || fail 'disposable VM required'
+[ "$(uname -n)" = testvm ] || fail 'test VM required'
+[ ! -L /etc ] && [ ! -L /etc/cron.d ] || fail 'symlinked fixture directory'
+[ ! -e /etc/ld.so.preload ] && [ ! -L /etc/ld.so.preload ] || fail 'existing preload path'
 command -v python3 >/dev/null 2>&1 || fail 'python3 required'
 # shellcheck source=tests/integration/exec-sensor-lib.sh
 . ./exec-sensor-lib.sh
@@ -45,7 +49,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$W/state" "$W/rules.d" "$W/show" || exit 1
 # Copied without -p: root owns the pack, as the agent requires.
 cp -R rules "$W/pack" || exit 1
-for rule in LNX-PERSIST-0001 LNX-PERSIST-0002; do
+for rule in LNX-PERSIST-0001 LNX-PERSIST-0002 LNX-PERSIST-0003; do
 	grep -qx 'response: \[\]' "$W/pack/behavior/persistence/$rule.yaml" || fail "$rule is not audit only"
 done
 manifest=$(sha256sum <"$W/pack/pack.manifest" | cut -d' ' -f1)
@@ -64,7 +68,7 @@ packaged_dir = "$W/pack"
 local_dir = "$W/rules.d"
 EOF
 
-# check.py EXPECTED ABSENT: compares the stored alerts (list, show/<n>), the
+# check.py EXPECTED ABSENT PAIRS: compares the stored alerts (list, show/<n>), the
 # alert tail and the event tap. EXPECTED lines: rule, path, kind of the first
 # event, source of the rename or -, number of matches or -.
 cat >"$W/check.py" <<'EOF' || exit 1
@@ -72,7 +76,7 @@ import json
 import sys
 
 KINDS = {"file.create", "file.write_close", "file.rename_to", "file.delete"}
-RULES = ("LNX-PERSIST-0001", "LNX-PERSIST-0002")
+RULES = ("LNX-PERSIST-0001", "LNX-PERSIST-0002", "LNX-PERSIST-0003")
 
 
 def check(ok, what):
@@ -114,7 +118,8 @@ wanted = set()
 for line in open(sys.argv[1], encoding="utf-8"):
     rule, path, kind, source, matches = line.split()
     wanted.add((rule, path))
-    mine = [e for e in events if e["kind"] in KINDS and e["payload"]["path"] == path]
+    kinds = KINDS | {"file.attr_change"} if rule == "LNX-PERSIST-0003" else KINDS
+    mine = [e for e in events if e["kind"] in kinds and e["payload"]["path"] == path]
     check(mine, f"no event for {path}")
     first = mine[0]
     same(first["kind"], kind, f"first event of {path}")
@@ -134,6 +139,15 @@ for line in open(sys.argv[1], encoding="utf-8"):
         same(payload[field], facts[field], f"{field} of {path}")
     same(payload["attack"], facts["attack"].strip("[]").split(", "), path)
     same(payload["category"], "behavior", path)
+    if rule == "LNX-PERSIST-0003":
+        same(payload["severity"], "high", path)
+        moved = "file.rename_to" if sys.argv[3] == "1" else "file.create"
+        expected = ["file.create", "file.attr_change", "file.write_close", "file.delete", moved, "file.delete"]
+        # The kernel may combine the chmod and close in either read.
+        same(sorted(e["kind"] for e in mine), sorted(expected), path)
+        if moved == "file.rename_to":
+            same([e["payload"] for e in mine if e["kind"] == moved],
+                 [{"path": path, "from": "/etc/cron.d/syte-preload-stage"}], "rename source")
     same(payload["count"], len(mine), f"count of {path}")
     # The whole evidence: the first event, the file, no process or user.
     same(
@@ -155,7 +169,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
     same(show[1]["body"], first, f"cited event of {path}")
     same(tail.get(alert["event_id"]), row["body"], f"alert stream for {path}")
     print(f"PASS {rule} {kind} {path}: one stored alert, count {len(mine)}, no process")
-same(set(stored), wanted, "alerts of both rules")
+same(set(stored), wanted, "alerts of all three rules")
 
 for line in open(sys.argv[2], encoding="utf-8"):
     path, kind = line.split()
@@ -188,9 +202,10 @@ start() {
 	agent=$!
 	track "$agent"
 	wait_for ready
-	grep -F 'rules loaded: pack default version ' "$W/agent.log" | grep -F "$manifest" || fail 'wrong pack'
+	grep -F "rules loaded: pack default version 8 (manifest SHA-256 $manifest, 8 rules)" "$W/agent.log" || fail 'wrong pack'
 	wait_for is sensor.file.cron_d.watched 1
 	wait_for is sensor.file.systemd_system.watched 1
+	wait_for is sensor.file.ld_so_preload.watched 1
 }
 stop() {
 	kill -TERM "$agent" || fail 'agent already gone'
@@ -229,7 +244,7 @@ for root in "$SYSTEM" "$CRON"; do
 done
 start
 pairs=$(value sensor.file.rename_pairs)
-echo "PASS both directories watched, rename_pairs $pairs"
+echo "PASS both directories and preload path watched, rename_pairs $pairs"
 timeout 120 ./syte-ctl --socket "$W/ctl.sock" events tail --json >"$W/events" 2>"$W/events.err" &
 events=$!
 track "$events"
@@ -258,6 +273,15 @@ echo '--- packaged scenarios'
 for rule in LNX-PERSIST-0001 LNX-PERSIST-0002; do
 	path=$(sh "$rule.sh" --in-disposable-vm) || fail "$rule.sh"
 	expect "$rule" "${path#path=}" file.create - -
+done
+
+path=$(sh LNX-PERSIST-0003.sh --in-disposable-vm) || fail 'LNX-PERSIST-0003.sh'
+[ "$path" = path=/etc/ld.so.preload ] || fail 'wrong preload path'
+expect LNX-PERSIST-0003 /etc/ld.so.preload file.create - 6
+expect LNX-PERSIST-0001 "$CRON/syte-preload-stage" file.create - 3
+absent /etc/ld.so.preload.syte-test
+for path in /etc/ld.so.preload /etc/ld.so.preload.syte-test "$CRON/syte-preload-stage"; do
+	[ ! -e "$path" ] && [ ! -L "$path" ] || fail "leftover fixture: $path"
 done
 
 echo '--- one change per file'
@@ -289,7 +313,7 @@ arrived() {
 }
 wait_for arrived
 show_all "$W/list" "$W/show"
-(cd "$W" && python3 check.py expected absent) || fail 'stored alerts'
+(cd "$W" && python3 check.py expected absent "$pairs") || fail 'stored alerts'
 
 ctl status >"$W/status" || fail 'ctl status'
 for name in sensor.file.lost.overflow sensor.file.records.malformed sensor.file.records.unmatched \

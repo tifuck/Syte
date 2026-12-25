@@ -28,6 +28,52 @@ const observationScreen = (() => {
     return labels.join(' · ');
   }
 
+  function staleStatus(now) {
+    // The shell defers its one-minute refresh while a control has focus.
+    const age = Date.now() - now;
+    return !(age >= 0 && age < 60000);
+  }
+
+  function destinationCoverage({ status, config, now }) {
+    function counter(list, name) {
+      const value = Desktop.items(list).find(row => row?.name === name)?.value;
+      return decimal(value) ? BigInt(value) : null;
+    }
+    const count = counter(status.rule_health?.content, 'ioc.ip');
+    const skipped = counter(status.rule_health?.content, 'ioc.local_skipped');
+    const absent = counter(status.pipeline, 'sensor.process.built_in') === 0n;
+    const hook = counter(status.pipeline, 'sensor.process.connect.attached');
+    const sensor = absent ? 'not built in' : hook === 1n ? 'attached' : hook === 0n ? 'not attached' : 'not reported';
+    const off = config?.effective_mode === 'off';
+    const indicators = count === null ? 'not reported' : `${count} loaded`;
+    const summary = `Destination IP indicators: ${indicators} · TCP hook: ${sensor}${off ? ' · Global mode: off' : ''}`;
+    const control = button(`Last snapshot · ${summary}`, () => {
+      const stale = staleStatus(now);
+      const notes = [el('strong', '', summary), el('small', stale ? 'shell-warning' : '',
+        `${stale ? 'Stale status snapshot' : 'Last status snapshot'} · ${new Date(now).toLocaleTimeString()}. Refresh to check for changes.`),
+        el('p', '', 'These are sampled socket holders, not connection history. The TCP hook reports outbound connection attempts, ' +
+          'not success or data transfer. It does not cover UDP or inbound connections.')];
+      if (count === 0n) notes.push(el('p', '', 'With no IP indicators, no destination can match the list. ' +
+        'Ask an administrator to add a trusted *.ioc.txt list of type ip to the local rules directory ' +
+        '(default /etc/syte/rules.d), reload the agent and verify ioc.ip in syte-ctl status.'));
+      if (skipped > 0n) notes.push(el('p', '', `Local indicator lists skipped: ${skipped}. This includes all list types, ` +
+        'not just IP lists. Check the agent log for details.'));
+      if (absent) notes.push(el('p', '', 'This agent build lacks the process sensor needed to observe outbound TCP attempts.'));
+      else if (hook === 0n) notes.push(el('p', '', 'Without the TCP hook, the agent cannot observe outbound TCP attempts. ' +
+        'Check the process sensor in the agent logs.'));
+      const policy = config ? 'Overrides can change the global default.' : 'Configuration unavailable; global mode unknown.';
+      notes.push(el('p', '', `Loaded indicators do not mean a rule is active. ${policy} ` +
+        'In Rules, check the effective mode of LNX-C2-0001. ' +
+        'Off skips evaluation. Audit only reports matches; it does not block connections.'),
+        button('View rules', () => Desktop.go('rules')));
+      Desktop.modal('Destination IP matching', ...notes);
+    }, 'obs-destination');
+    control.setAttribute('aria-haspopup', 'dialog');
+    control.classList.toggle('obs-warning', off || count === 0n || skipped > 0n || absent || hook === 0n);
+    control.append(icon('right', 14));
+    return control;
+  }
+
   function coverage(sample, screen, processes, rows, stale) {
     const processGaps = gaps(sample.gaps);
     const socketGaps = gaps(sample.socket_gaps);
@@ -136,7 +182,7 @@ const observationScreen = (() => {
     return cell;
   }
 
-  function browse(page, screen, rows, filters, origin, { disclosure, state }) {
+  function browse(page, screen, rows, filters, origin, { disclosure, state, destination }) {
     const bar = el('div', 'obs-bar');
     const search = el('input');
     search.type = 'search';
@@ -173,6 +219,7 @@ const observationScreen = (() => {
       (selected || list.querySelector('button')).focus();
     }, 'obs-show shell-link'));
     bar.append(field, toggle, options, status);
+    if (destination) bar.append(destination);
 
     const browser = el('div', 'obs-browser');
     const table = el('div', 'panel obs-table');
@@ -349,21 +396,21 @@ const observationScreen = (() => {
       const origin = {
         boot_id: sample.boot_id, signal: ctx.signal,
         stale() {
-          // The shell defers its one-minute refresh while a control has focus.
-          const age = Date.now() - ctx.now;
-          return sample.stale || sample.boot_id !== ctx.status.boot_id || !(age >= 0 && age < 60000);
+          return sample.stale || sample.boot_id !== ctx.status.boot_id || staleStatus(ctx.now);
         }
       };
       const { disclosure, state } = coverage(sample, screen, processes, rows, origin.stale());
+      const destination = screen.route === 'network' ? destinationCoverage(ctx) : null;
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
+        if (destination) page.append(destination);
         page.append(disclosure, el('p', 'muted', message), button('Refresh', Desktop.refresh));
         announce(`${state} ${screen.title}. ${message}`);
         return;
       }
       frame.classList.add('paged-route');
       page.className = 'obs-page';
-      browse(page, screen, rows, filters, origin, { disclosure, state });
+      browse(page, screen, rows, filters, origin, { disclosure, state, destination });
     });
   };
 })();

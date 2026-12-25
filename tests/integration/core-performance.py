@@ -45,7 +45,7 @@ def status():
     for key in ('alerts.store_available', SENSOR + 'built_in', SENSOR + 'attached',
                 SENSOR + 'fork.attached', SENSOR + 'exit.attached'):
         require(counters[key] == 1, key)
-    require(counters['rules.loaded'] == 7, 'rules.loaded')
+    require(counters['rules.loaded'] == 8, 'rules.loaded')
     require(counters['rules.pack_refusals'] == 0, 'pack refused')
     return counters
 
@@ -60,7 +60,7 @@ def usage(pid):
 
 
 @contextmanager
-def daemon(version=7):
+def daemon(version=8):
     with tempfile.TemporaryDirectory(dir=os.getcwd()) as state, open('daemon.log', 'w') as log:
         Path('agent.toml').write_text(f'''[agent]
 state_dir = "{state}"
@@ -83,7 +83,7 @@ local_dir = "{Path.cwd()}/local"
             text = Path(log.name).read_text()
             digest = hashlib.sha256(PACK.read_bytes()).hexdigest()
             require(f'process sensor: exec-sensor object sha256 {sys.argv[2]}' in text, 'object')
-            require(f'pack default version {version} (manifest SHA-256 {digest}, 7 rules)' in text, 'pack')
+            require(f'pack default version {version} (manifest SHA-256 {digest}, 8 rules)' in text, 'pack')
             # The process view can still be a partial startup snapshot.
             while status()['tree.seed_pending']:
                 require(time.monotonic() < end, 'seed pending')
@@ -255,7 +255,7 @@ def pad_pack():
         name = f'fim/pad{i}.yaml'
         (PACK.parent / name).write_bytes(pad)
         extra += f'{sha} {len(pad)} {name}\n'
-    text = PACK.read_text().replace('#version: 7', '#version: 8')
+    text = PACK.read_text().replace('#version: 8', '#version: 9')
     first = next(line for line in text.splitlines() if line.endswith(' fim/sensitive.yaml'))
     PACK.write_text(text.replace(first, extra + first))
 
@@ -302,7 +302,7 @@ def main():
                 modes = modes[1:] + modes[:1]
     pad_pack()
     for mode in ('alone', 'refresh'):
-        with daemon(8) as pid:
+        with daemon(9) as pid:
             measure(pid, mode, 'padded', scan)
 
 
