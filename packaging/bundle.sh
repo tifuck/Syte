@@ -140,10 +140,37 @@ reject() {
 	grep -a -l "$@" || rc=$?
 	[ "$rc" = 1 ] || die 'test hooks, local path or failed scan'
 }
-reject -F -e "$root" -e "$HOME" -e "$target" -e "$cargo_home" -e "$sysroot" -e "$OBJ" -- "$@"
-reject -E 'SYTE_TEST_|/(home|Users)/[^/[:space:]]+/|/\.(cargo|rustup)/|/(tmp|var/tmp|root)/[^[:cntrl:] ]+/[^[:cntrl:] ]+\.(rs|c|h)\b' -- "$@"
+scan_privacy() {
+	reject -F -e "$root" -e "$HOME" -e "$target" -e "$cargo_home" -e "$sysroot" -e "$OBJ" -- "$@"
+	reject -E 'SYTE_TEST_|/Users/[^/[:space:]]+/|/\.(cargo|rustup)/|/(tmp|var/tmp|root)/[^[:cntrl:] ]+/[^[:cntrl:] ]+\.(rs|c|h)\b' -- "$@"
+	for path do
+		case $path in
+			"$agent") kind=agent ;;
+			"$pack/behavior/persistence/LNX-PERSIST-0007.yaml") kind=rule ;;
+			*) reject -E '/home/[^/[:space:]]+/' -- "$path"; continue ;;
+		esac
+		# Some awk implementations truncate at NUL. Substitute a non-space,
+		# non-slash byte absent from both the pinned rule syntax and Rust marker.
+		tr '\000' '#' 2>/dev/null < "$path" > "$target/home-scan" || die 'failed home path scan'
+		rc=0
+		awk -v kind="$kind" '
+		{
+			while (match($0, /\/home\/[^\/[:space:]]+\//)) {
+				p = substr($0, RSTART, RLENGTH)
+				# Keep the final slash: it can start another match.
+				$0 = substr($0, RSTART + RLENGTH - 1)
+				if (kind == "agent" && p == "/home/\300\001/") continue
+				if (kind == "rule" && (p == "/home/?*/" || p == "/home/./" || p == "/home/../")) continue
+				exit 1
+			}
+		}' "$target/home-scan" 2>/dev/null || rc=$?
+		rm -f "$target/home-scan" 2>/dev/null || die 'failed home path scan cleanup'
+		[ "$rc" = 0 ] || die 'local path or failed scan'
+	done
+}
 
 agent=usr/bin/syte-agent
+scan_privacy "$@"
 grep -aFq "$SHA" "$agent" || die 'missing sensor digest in agent'
 # Locate by ELF magic, then compare the full object, not just its header or digest string.
 grep -aboF "$(printf '\177ELF\002\001')" "$agent" > "$target/offsets"

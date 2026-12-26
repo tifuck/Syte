@@ -204,6 +204,12 @@ inventory, sizes and hashes. The inventory below is pack v11 in this
 source tree, not pack v10 in the `v0.1.5` release. No loose BPF object
 is installed.
 
+The generic home-path check makes two exceptions: the literal `?*`, `.` and
+`..` components in the pinned `LNX-PERSIST-0007` rule and the `c0 01` format
+marker in the agent's `/home/{}/` template. Known build paths and test hooks
+are checked against the original bytes of every file. Run
+`sh scripts/tests/bundle-privacy-test.sh` to exercise the scan without a build.
+
 Outputs under `CARGO_TARGET_DIR`: `syte-VERSION-linux-ARCH-MODE.tar.gz`,
 the same-named directory without `.tar.gz` and inspection files outside it.
 The script prints archive and manifest SHA-256 values. `release.manifest`
