@@ -28,7 +28,7 @@ crates/
   sensor-linux/             userspace eBPF loader and procfs observations
   sensor-linux-ebpf/        kernel-side eBPF programs (MIT OR GPL-2.0-only)
   engine/                   detection: process tree, rules, IOC, YARA-X, alerts
-  response/                 reserved for guarded enforcement; no actions yet
+  response/                 guarded manual actions and receipt-based recovery
   store/                    SQLite store: alerts, incidents, allowlists, audit
   agent/                    daemon: sensors, detection, store and control socket
   ctl/                      admin CLI over a unix socket (incl. update), plus

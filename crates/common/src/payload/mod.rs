@@ -529,6 +529,7 @@ mod tests {
             (
                 EventPayload::ProcessExec(Exec {
                     argv: Argv::from_args(["id"]),
+                    requested_path: None,
                     cwd: None,
                     env: None,
                     stdio: None,
@@ -897,6 +898,7 @@ mod tests {
                 "-o",
                 "/tmp/install.sh",
             ]),
+            requested_path: None,
             cwd: Some(PathText::from("/root")),
             env: Some(ExecEnv {
                 ld_preload: None,

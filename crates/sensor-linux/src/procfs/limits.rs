@@ -93,7 +93,8 @@ pub const OBSERVE_MAX_SOCKETS: usize = 4096;
 /// Maximum bytes per cgroup file for a service label.
 pub const OBSERVE_CGROUP_BYTES: usize = 8192;
 
-/// Per TCP or UDP table. A partial final row is never joined.
+/// Per TCP or UDP table name across all sampled network namespaces.
+/// A partial final row is never joined.
 pub const OBSERVE_TABLE_BYTES: usize = 256 << 10;
 
 /// Most processes collected for startup lineage (not the full snapshot).

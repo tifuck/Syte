@@ -110,6 +110,27 @@ existing local-rules health signal, not a separate pipeline counter.
 A list file without entries and without errors loads, with warning I103:
 an empty in-house list is a valid placeholder.
 
+### 2.4 Local IP list dates
+
+`status.rule_health.ip_quality` reports four counters for the running
+snapshot, including zeros. An absent field means the agent did not report
+these counts. `ioc.ip.local.lists` counts loaded local `ip` lists, including
+empty lists, not addresses. Skipped files count only toward the existing
+`rule_health.content` counter `ioc.local_skipped`, not toward these totals.
+
+At each status request the agent compares the declared `#date` with the
+current UTC calendar day, never the file timestamp or reload time:
+
+- `ioc.ip.local.stale`: generated more than 30 days ago (not exactly 30).
+- `ioc.ip.local.future`: dated after today.
+- `ioc.ip.local.undated`: no usable date. This includes an absent header,
+  an impossible calendar date accepted by the format checks, or all loaded
+  local IP lists if the clock is outside 1970–9999 UTC. A malformed header
+  rejected by the loader still skips the file (I007).
+
+These counts are advisory. A date does not verify a list's contents or
+source. Neither age nor missing date information disables matching.
+
 ## 3. Header
 
 The first line is the magic line `#ioc-list 1`: the format name and the

@@ -13,6 +13,70 @@ document.addEventListener('DOMContentLoaded', () => {
     boot_id: scenario === 'rules-stale' ? restarted : boot,
     generation: '9007199254740993', configured_mode: off ? 'off' : 'protect'
   };
+  if (scenario?.startsWith('rules-preexec-')) {
+    const reply = window.agentReply;
+    const variant = scenario.slice('rules-preexec-'.length);
+    if (variant === 'audit' || variant === 'conflict') shared.configured_mode = 'audit';
+    window.agentReply = response => {
+      const status = response.data?.[0];
+      if (Array.isArray(status?.pipeline)) {
+        const counters = {
+          configured: variant === 'disabled' ? '0' : '1',
+          armed: ['disabled', 'audit', 'inactive'].includes(variant) ? '0' : '1',
+          seen: '9007199254740993', allowed: '9007199254740991', denied: '2',
+          timed_out: '3', saturated: '4', missed: '5', cached: '6', protected: '7', audit_failed: '8', errors: '9'
+        };
+        if (variant === 'partial') delete counters.armed;
+        for (const [name, value] of Object.entries(counters)) status.pipeline.push({ name: `preexec.${name}`, value });
+        if (variant === 'duplicate') status.pipeline.push({ name: 'preexec.armed', value: '0' });
+        if (variant === 'partial') status.pipeline = { items: status.pipeline, truncated: true };
+      }
+      reply(response);
+    };
+  }
+  if (scenario?.startsWith('rules-ip-')) {
+    const reply = window.agentReply;
+    const zero = scenario === 'rules-ip-zero';
+    const partial = scenario === 'rules-ip-partial';
+    const missing = scenario === 'rules-ip-missing';
+    window.agentReply = response => {
+      const status = response.data?.[0];
+      if (Array.isArray(status?.pipeline)) {
+        const content = [{ name: 'ioc.ip', value: '42' }, { name: 'ioc.local_skipped', value: '4' }];
+        status.rule_health = { content };
+        if (!missing) {
+          const rows = [
+            { name: 'ioc.ip.local.lists', value: zero ? '0' : '9' },
+            { name: 'ioc.ip.local.stale', value: zero ? '0' : '3' },
+            { name: 'ioc.ip.local.future', value: partial ? '<tag>' : zero ? '0' : '2' }
+          ];
+          if (!partial) rows.push({ name: 'ioc.ip.local.undated', value: zero ? '0' : '1' });
+          status.rule_health.ip_quality = partial ? { items: rows, truncated: true } : rows;
+        }
+      }
+      reply(response);
+    };
+    window.checkRuleIpQuality = () => {
+      const assert = (ok, message) => { if (!ok) throw new Error(message); };
+      const open = document.querySelector('.rules-pack button');
+      assert(open, 'Open Rules first');
+      open.click();
+      const body = document.querySelector('#overlay[open] .rules-generation');
+      const facts = new Map([...body.querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
+      assert(facts.get('Local IP lists loaded') === (missing ? 'Not reported' : zero ? '0' : '9'), 'Loaded list count');
+      assert(facts.get('Local IOC skips (all types)') === '4' && facts.get('Local rule entries skipped') === '0', 'Separate skips');
+      assert(body.textContent.includes('Local IP list counters truncated') === partial, 'Truncation notice');
+      if (zero || missing) {
+        assert(!facts.has('Missing or unusable date') && !facts.has('Future date') && !facts.has('Older than 30 UTC days'), 'Unexpected dates');
+      } else {
+        assert(facts.get('Missing or unusable date') === (partial ? 'Not reported' : '1'), 'Missing or unusable date count');
+        assert(facts.get('Future date') === (partial ? 'Not reported' : '2') && !body.querySelector('tag'), 'Future date count');
+        assert(facts.get('Older than 30 UTC days') === '3', 'Old list count');
+        assert(body.textContent.includes('Dates are advisory. They do not establish trust or expire lists.'), 'Date limits');
+      }
+      return true;
+    };
+  }
   // Feed the synthetic counter through the shell's normal status validator.
   if (['rules-generation', 'rules-generation-truncated', 'rules-reload', 'rules-no-counter'].includes(scenario)) {
     const reply = window.agentReply;

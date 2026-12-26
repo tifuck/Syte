@@ -4,14 +4,17 @@ use syte_common::limits::{ALERT_PROCESSES_MAX, ARGV_MAX_ARGS, ARGV_MAX_BYTES};
 use syte_common::{
     Argv, BootId, Connection, Event, EventId, EventPayload as P, Evidence, Exec, Exit, FileEvent,
     Fork, HostId, MonoTime, PathText, ProcessAccess, ProcessKey, ProcessRef, ProcessSnapshot,
-    Promisc, Protocol, SensitiveRead, WallTime,
+    Promisc, Protocol, SensitiveRead, Severity, WallTime,
 };
 
 use super::evaluate::EVENT_WORK_LIMIT;
 use super::matcher::EVENT_SCAN_LIMIT;
 use super::tests::{load, rule};
-use super::{CompiledRules, EvaluationScratch, Mode, WorkExhausted};
-use crate::alert::build_rule_alert;
+use super::{
+    CompiledRules, EvaluationScratch, EventBudget, Mode, SequenceMatches, SequenceState,
+    WorkExhausted,
+};
+use crate::alert::{Cited, Matched, build_rule_alert};
 use crate::ioc::{IocSet, IocSetBuilder};
 use crate::process_tree::ProcessTree;
 use crate::rules::Source;
@@ -41,6 +44,7 @@ fn event(payload: P) -> Event {
 fn image(argv: Argv) -> Exec {
     Exec {
         argv,
+        requested_path: None,
         cwd: None,
         env: None,
         stdio: None,
@@ -258,6 +262,348 @@ fn first_seen_matches_hold_only_what_a_new_path_adds() {
     }
 }
 
+fn stamped(at: u64, payload: P) -> Event {
+    Event {
+        event_id: EventId::new(at),
+        ts_mono_ns: MonoTime::from_nanos(at),
+        ..event(payload)
+    }
+}
+
+fn correlate<'a>(
+    rules: &'a CompiledRules,
+    state: &mut SequenceState,
+    tree: &mut ProcessTree,
+    event: &'a Event,
+) -> SequenceMatches<'a> {
+    tree.observe(event);
+    rules
+        .correlate(event, tree, &mut EvaluationScratch::default(), state)
+        .unwrap()
+}
+
+fn sequence_ids(matches: &SequenceMatches<'_>) -> Vec<String> {
+    let mut ids = Vec::new();
+    matches.visit(|_, hit| ids.push(hit.rule.id().as_str().to_owned()));
+    ids
+}
+
+#[test]
+fn sequence_keeps_exec_evidence_and_settings_separate_from_first_seen() {
+    let body = "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: process.exec
+      match: {process.args: {regex: '^worker$'}}
+    - event: net.connect
+      match: {process.args: {prefix: work}, net.remote.ioc: true}";
+    let text = [
+        rule("A", body),
+        rule("B", &format!("status: disabled\n{body}")),
+        rule("C", FIRST_SEEN[0]),
+        "format: 1\noverride: LOCAL-A\nmode: audit\nseverity: critical\n".to_owned(),
+    ]
+    .join("---\n");
+    let rules = CompiledRules::new(Arc::new(load(&text)), Mode::Protect, &[])
+        .unwrap()
+        .with_ioc(networks("192.0.2.0/24"));
+    let mut tree = ProcessTree::new(8, 128 * 1024);
+    let mut state = SequenceState::default();
+    let mut exec = stamped(1, P::ProcessExec(image(Argv::from_args(["worker"]))));
+    let snapshot = Arc::new(ProcessSnapshot {
+        exe: Some("/bin/worker".into()),
+        ..ProcessSnapshot::default()
+    });
+    exec.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(3, 1),
+        snapshot.clone(),
+    ));
+    tree.observe(&exec);
+    let mut scratch = EvaluationScratch::default();
+    let seen = rules.rule_matches(&exec, &tree, &mut scratch).unwrap();
+    assert!(seen.iter().next().is_none());
+    assert_eq!(scratch.balances().unwrap().1, EVENT_SCAN_LIMIT);
+    let held = rules
+        .first_seen_matches(&seen, &tree, &mut scratch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(matched(&rules.confirmed(&held)), ["LOCAL-C"]);
+    let start = rules
+        .correlate(&exec, &tree, &mut scratch, &mut state)
+        .unwrap();
+    assert!(sequence_ids(&start).is_empty());
+    assert!(scratch.balances().unwrap().1 < EVENT_SCAN_LIMIT);
+    let listed = peer(Some("192.0.2.1:443"));
+    let other_kind = stamped(2, P::NetAccept(listed.clone()));
+    let unlisted = stamped(3, P::NetConnect(peer(Some("198.51.100.1:443"))));
+    for event in [other_kind, unlisted] {
+        let hits = correlate(&rules, &mut state, &mut tree, &event);
+        assert!(sequence_ids(&hits).is_empty());
+    }
+    let last = stamped(4, P::NetConnect(listed));
+    let hits = correlate(&rules, &mut state, &mut tree, &last);
+    assert_eq!(sequence_ids(&hits), ["LOCAL-A"]);
+    let replay = correlate(&rules, &mut state, &mut tree, &last);
+    assert!(sequence_ids(&replay).is_empty());
+    state.clear();
+    hits.visit(|mode, hit| {
+        assert_eq!(mode, Mode::Audit);
+        assert_eq!(hit.severity_override, Some(Severity::Critical));
+        let Matched::Sequence { earlier, last: end } = hit.matched else {
+            panic!()
+        };
+        assert_eq!(earlier, [Cited::Event(&exec)]);
+        assert_eq!(end, &last);
+        let P::AlertRaise(alert) = build_rule_alert(&hit).payload else {
+            panic!()
+        };
+        assert_eq!(alert.evidence.events.items(), [exec.key(), last.key()]);
+        assert_eq!(
+            alert.evidence.processes.items()[0].snapshot,
+            Some(snapshot.clone())
+        );
+    });
+}
+
+#[test]
+fn sequence_reference_requires_a_present_equal_peer() {
+    let rules = compile(&["sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: net.connect
+      as: outbound
+    - event: net.accept
+      match: {net.remote.ip: {ref: outbound.net.remote.ip}}"]);
+    let mut tree = ProcessTree::new(0, 0);
+    let mut state = SequenceState::default();
+    let first = stamped(1, P::NetConnect(peer(Some("192.0.2.1:443"))));
+    correlate(&rules, &mut state, &mut tree, &first);
+    for (at, remote) in [(2, None), (3, Some("192.0.2.2:443"))] {
+        let wrong = stamped(at, P::NetAccept(peer(remote)));
+        let hits = correlate(&rules, &mut state, &mut tree, &wrong);
+        assert!(sequence_ids(&hits).is_empty());
+    }
+    let last = stamped(4, P::NetAccept(peer(Some("[::ffff:192.0.2.1]:80"))));
+    let hits = correlate(&rules, &mut state, &mut tree, &last);
+    assert_eq!(sequence_ids(&hits), ["LOCAL-R0"]);
+}
+
+fn create(at: u64, path: &str) -> Event {
+    stamped(
+        at,
+        P::FileCreate(FileEvent {
+            path: path.into(),
+            id: None,
+            meta: None,
+        }),
+    )
+}
+
+#[test]
+fn sequence_steps_share_text_scans_but_not_hits_or_exhausted_updates() {
+    let first = "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: file.create
+      match: {file.path: /start}
+    - event: file.create
+      match: {file.path: /end}";
+    let second = "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: file.create
+      match: {file.path: /start}
+    - event: file.create
+      match: {process.pid: 3, none: [{process.cmdline: {regex: '^ignore'}}]}";
+    let rules = compile(&[first, second]);
+    let mut tree = ProcessTree::new(8, 128 * 1024);
+    let mut state = SequenceState::default();
+    let exec = stamped(1, P::ProcessExec(image(Argv::from_args(["worker"]))));
+    correlate(&rules, &mut state, &mut tree, &exec);
+    let start = create(2, "/start");
+    let hits = correlate(&rules, &mut state, &mut tree, &start);
+    assert!(sequence_ids(&hits).is_empty());
+    let partials = state.len();
+    assert!(partials > 0);
+    let end = create(3, "/end");
+    tree.observe(&end);
+    for (work, scan) in [(1, EVENT_SCAN_LIMIT), (EVENT_WORK_LIMIT, 0)] {
+        let mut budget = EventBudget::new(work);
+        budget.reset(work, scan);
+        let result = rules.correlate_budgeted(&end, &tree, &mut budget, &mut state);
+        assert_eq!(result.unwrap_err(), WorkExhausted);
+        assert_eq!(budget.balances(), Err(WorkExhausted));
+        assert_eq!(state.len(), partials);
+    }
+    let hits = correlate(&rules, &mut state, &mut tree, &end);
+    assert_eq!(sequence_ids(&hits), ["LOCAL-R0", "LOCAL-R1"]);
+}
+
+#[test]
+fn same_field_text_budget_is_independent_across_rule_forms() {
+    let single = "event: process.exec\nmatch: {process.args: {regex: '^work'}}";
+    let sequence = "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: process.exec
+      match: {process.args: {regex: 'ker$'}}
+    - event: net.connect";
+    let mixed = compile(&[single, sequence]);
+    let exec = stamped(1, P::ProcessExec(image(Argv::from_args(["worker"]))));
+    let mut tree = ProcessTree::new(0, 0);
+    tree.observe(&exec);
+    let single_cost = |rules: &CompiledRules| {
+        let mut scratch = EvaluationScratch::default();
+        let hits = rules.rule_matches(&exec, &tree, &mut scratch).unwrap();
+        assert_eq!(matched(&hits), ["LOCAL-R0"]);
+        scratch.balances().unwrap()
+    };
+    let sequence_cost = |rules: &CompiledRules| {
+        let mut scratch = EvaluationScratch::default();
+        let mut state = SequenceState::default();
+        rules
+            .correlate(&exec, &tree, &mut scratch, &mut state)
+            .unwrap();
+        assert_eq!(state.len(), 1);
+        scratch.balances().unwrap()
+    };
+    assert_eq!(single_cost(&mixed), single_cost(&compile(&[single])));
+    assert_eq!(sequence_cost(&mixed), sequence_cost(&compile(&[sequence])));
+}
+
+#[test]
+fn exhausted_lifecycle_invalidates_only_its_actor_and_accepts_no_steps_even_on_retry() {
+    let rules = compile(&[
+        "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: [file.create, process.exec, process.exit]
+    - event: net.connect",
+        "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: file.create
+    - event: net.connect",
+    ]);
+    for payload in [
+        P::ProcessExec(image(Argv::default())),
+        P::ProcessExit(Exit::default()),
+    ] {
+        let mut tree = ProcessTree::new(0, 0);
+        let mut state = SequenceState::default();
+        let mut other = create(1, "/other");
+        other.proc = Some(ProcessRef::new(ProcessKey::new(4, 1)));
+        correlate(&rules, &mut state, &mut tree, &other);
+        correlate(&rules, &mut state, &mut tree, &create(2, "/start"));
+        assert_eq!(state.len(), 4);
+
+        // A rule and two step visits: the first mask is staged, the second
+        // rule hasn't run, and both must discard the old actor's partials.
+        let barrier = stamped(3, payload);
+        tree.observe(&barrier);
+        let mut budget = EventBudget::new(3);
+        let failed = rules.correlate_budgeted(&barrier, &tree, &mut budget, &mut state);
+        assert_eq!(failed.unwrap_err(), WorkExhausted);
+        assert_eq!(state.len(), 2);
+        correlate(&rules, &mut state, &mut tree, &barrier);
+        let end = stamped(4, P::NetConnect(peer(None)));
+        let hits = correlate(&rules, &mut state, &mut tree, &end);
+        assert!(sequence_ids(&hits).is_empty());
+        let mut end = stamped(5, P::NetConnect(peer(None)));
+        end.proc = other.proc;
+        let hits = correlate(&rules, &mut state, &mut tree, &end);
+        assert_eq!(sequence_ids(&hits), ["LOCAL-R0", "LOCAL-R1"]);
+
+        correlate(&rules, &mut state, &mut tree, &create(6, "/again"));
+        let end = stamped(7, P::NetConnect(peer(None)));
+        let hits = correlate(&rules, &mut state, &mut tree, &end);
+        if matches!(barrier.payload, P::ProcessExit(_)) {
+            assert!(sequence_ids(&hits).is_empty());
+        } else {
+            assert_eq!(sequence_ids(&hits), ["LOCAL-R0", "LOCAL-R1"]);
+        }
+    }
+}
+
+#[test]
+fn sequence_eighth_step_requires_all_prior_text_hits_in_order() {
+    let mut body = "sequence:\n  window: 1m\n  by: [process.key]\n  steps:\n".to_owned();
+    for i in 1..=8 {
+        body.push_str(&format!(
+            "    - event: file.create\n      match: {{file.path: /step{i}}}\n"
+        ));
+    }
+    let rules = compile(&[&body]);
+    let mut tree = ProcessTree::new(0, 0);
+    let mut state = SequenceState::default();
+    for i in 1..=8 {
+        let event = create(i, &format!("/step{i}"));
+        let hits = correlate(&rules, &mut state, &mut tree, &event);
+        if i < 8 {
+            assert!(sequence_ids(&hits).is_empty());
+        } else {
+            assert_eq!(sequence_ids(&hits), ["LOCAL-R0"]);
+            hits.visit(|_, hit| {
+                let Matched::Sequence { earlier, .. } = hit.matched else {
+                    panic!()
+                };
+                assert_eq!(earlier.len(), 7);
+                for (i, cited) in (1..=7).zip(earlier) {
+                    assert_eq!(*cited, Cited::Event(&create(i, &format!("/step{i}"))));
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn process_group_invalidates_on_lifecycle_kinds_outside_the_steps() {
+    let rules = compile(&["sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: file.create
+      match: {file.path: /start}
+    - event: file.create
+      match: {file.path: /end}"]);
+    let mut tree = ProcessTree::new(0, 0);
+    for barrier in [
+        P::ProcessExec(image(Argv::default())),
+        P::ProcessExit(Exit::default()),
+    ] {
+        let mut state = SequenceState::default();
+        let mut run = |event| sequence_ids(&correlate(&rules, &mut state, &mut tree, &event));
+        assert!(run(create(1, "/start")).is_empty());
+        assert!(run(create(2, "/start")).is_empty());
+        let exited = matches!(barrier, P::ProcessExit(_));
+        assert!(run(stamped(3, barrier)).is_empty());
+        assert!(run(create(4, "/end")).is_empty());
+        assert!(run(create(5, "/start")).is_empty());
+        let hits = run(create(6, "/end"));
+        if exited {
+            assert!(hits.is_empty());
+            // Same pid, different start time: only this lifetime is eligible.
+            let restarted = |at, path: &str| Event {
+                proc: Some(ProcessRef::new(ProcessKey::new(3, 7))),
+                ..create(at, path)
+            };
+            assert!(run(restarted(7, "/start")).is_empty());
+            assert_eq!(run(restarted(8, "/end")), ["LOCAL-R0"]);
+            assert!(run(restarted(9, "/end")).is_empty());
+        } else {
+            assert_eq!(hits, ["LOCAL-R0"]);
+            assert!(run(create(7, "/end")).is_empty());
+        }
+    }
+}
+
 #[test]
 fn false_empty_and_absent_are_distinct() {
     let rules = compile(&[
@@ -300,6 +646,66 @@ match:
     assert_eq!(run(partial), [0, 1, 3]);
     assert_eq!(run(Argv::from_args(["x"])), [1, 2, 3, 5]);
     assert_eq!(run(Argv::default()), [5]);
+}
+
+#[test]
+fn requested_path_matches_only_the_exec_event_without_supplying_an_exe() {
+    let rules = compile(&[
+        "event: process.exec\nmatch:\n  process.requested_path: /tmp/job",
+        "event: process.exec\nmatch:\n  process.requested_path: {glob: '/tmp/**', truncated: true}",
+        "event: process.exec\nmatch:\n  process.exe: /tmp/job",
+        "event: [process.exec, process.exit]\nmatch:\n  process.requested_path: {exists: false}",
+    ]);
+    let mut tree = ProcessTree::new(8, 64 * 1024);
+    let hinted = |path| {
+        let mut exec = image(Argv::default());
+        exec.requested_path = Some(path);
+        event(P::ProcessExec(exec))
+    };
+    let mut early = hinted("/tmp/job".into());
+    assert_eq!(indices(&rules, &early, &tree), [0]);
+    early.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(3, 1),
+        Arc::new(ProcessSnapshot {
+            name: Some("job".into()),
+            ..ProcessSnapshot::default()
+        }),
+    ));
+    tree.observe(&early);
+    assert_eq!(indices(&rules, &early, &tree), [0]);
+    let mut exit = event(P::ProcessExit(Exit::default()));
+    exit.ts_mono_ns = MonoTime::from_nanos(2);
+    tree.observe(&exit);
+    assert_eq!(indices(&rules, &exit, &tree), [3]);
+
+    let cut = hinted(PathText::from_partial_bytes(b"/tmp/job"));
+    assert_eq!(indices(&rules, &cut, &tree), [1]);
+    let mut resolved = event(P::ProcessExec(image(Argv::from_args(["/tmp/job"]))));
+    resolved.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(3, 1),
+        Arc::new(ProcessSnapshot {
+            exe: Some("/tmp/job".into()),
+            ..ProcessSnapshot::default()
+        }),
+    ));
+    assert_eq!(indices(&rules, &resolved, &tree), [2, 3]);
+}
+
+#[test]
+fn requested_path_matches_raw_names_without_resolving_them() {
+    let rules = compile(&[
+        "event: process.exec\nmatch:\n  process.requested_path: ./job",
+        "event: process.exec\nmatch:\n  process.requested_path: {glob: '/tmp/**'}",
+    ]);
+    let tree = ProcessTree::new(0, 0);
+    let run = |path: &str| {
+        let mut exec = image(Argv::default());
+        exec.cwd = Some("/tmp".into());
+        exec.requested_path = Some(path.into());
+        indices(&rules, &event(P::ProcessExec(exec)), &tree)
+    };
+    assert_eq!(run("./job"), [0]);
+    assert_eq!(run("/tmp/../job"), [1]);
 }
 
 #[test]

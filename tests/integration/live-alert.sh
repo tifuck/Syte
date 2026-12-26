@@ -134,7 +134,7 @@ health() {
 	}
 	{c[$1]=$2}
 	END {
-		check("rules.pack.default.version", 8); check("rules.loaded", 8)
+		check("rules.pack.default.version", 9); check("rules.loaded", 10)
 		check("sensor.process.built_in", 1); check("alerts.store_available", 1)
 		check("alerts.raised", stored); check("alerts.stored", stored); check("alerts.published", published)
 		n=split("rules.pack_refusals rules.local_skipped rules.overrides evaluations_exhausted " \
@@ -161,7 +161,7 @@ start() {
 	track "$agent"
 	wait_for grep -qF 'agent ready' "$log"
 	grep -F "process sensor: exec-sensor object sha256 $object" "$log" || fail 'object mismatch'
-	grep -F "rules loaded: pack default version 8 (manifest SHA-256 $manifest, 8 rules), 0 local rules, 0 overrides, 0 local files skipped" "$log" || fail 'wrong pack'
+	grep -F "rules loaded: pack default version 9 (manifest SHA-256 $manifest, 10 rules), 0 local rules, 0 overrides, 0 local files skipped" "$log" || fail 'wrong pack'
 	wait_for attached
 	health 0 0
 	host=$(awk '/^host id / {print $3}' status)

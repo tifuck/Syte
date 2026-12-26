@@ -137,6 +137,14 @@ impl IocSet {
         self.digests.len()
     }
 
+    /// Whether this list still owns a digest after precedence and deduplication.
+    /// Linear in the retained digests; check at configuration time, not per file.
+    pub fn has_sha256_for(&self, id: &str) -> bool {
+        self.digest_meta
+            .iter()
+            .any(|&index| self.meta(index).is_some_and(|(list, _)| list.id() == id))
+    }
+
     /// Distinct IP networks in the set.
     pub fn ip_len(&self) -> usize {
         let v4: usize = self.v4.iter().map(|t| t.nets.len()).sum();
@@ -578,4 +586,28 @@ fn tables<T: Ord + Copy + Default>(mut nets: Vec<(u8, T, u32)>) -> Box<[PrefixTa
             meta: group.iter().map(|g| g.2).collect(),
         })
         .collect()
+}
+
+#[test]
+fn only_retained_digests_count_for_a_list() {
+    let mut builder = IocSetBuilder::new();
+    let digest = "ab".repeat(32);
+    for (id, body) in [
+        ("local-a", &digest[..]),
+        ("local-b", &digest[..]),
+        ("local-c", ""),
+    ] {
+        let text = format!(
+            "#ioc-list 1\n#type: sha256\n#id: {id}\n#source: in-house\n\
+             #license: MIT OR Apache-2.0\n{body}\n"
+        );
+        builder.add_file(Source::Local, &format!("{id}.ioc.txt"), text.as_bytes());
+    }
+    let set = builder.finish().into_set();
+    assert_eq!(set.lists().len(), 3);
+    assert_eq!(set.sha256_len(), 1);
+    assert!(set.has_sha256_for("local-a"));
+    assert!(!set.has_sha256_for("local-b"));
+    assert!(!set.has_sha256_for("local-c"));
+    assert!(!set.has_sha256_for("local-unknown"));
 }

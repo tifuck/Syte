@@ -84,6 +84,11 @@ fn live_ioc_peers_raise_alerts_from_the_active_generation_only() {
     assert!(!rules.pack_refused());
     assert_eq!(rules.local_skipped(), 0);
     let state = Arc::new(ConfigState::new(config, Origin::File, rules));
+    let quality = || {
+        let counts = state.status_counters().1.ip_quality.unwrap();
+        counts.items().iter().map(|c| c.value).collect::<Vec<_>>()
+    };
+    assert_eq!(quality(), [0, 0, 0, 0], "pack lists do not count");
     let publish = || {
         reload(
             &state,
@@ -138,6 +143,7 @@ fn live_ioc_peers_raise_alerts_from_the_active_generation_only() {
         &list("local-net", "198.51.100.0/24"),
     );
     assert!(matches!(publish(), Outcome::Reloaded { .. }));
+    assert_eq!(quality(), [1, 0, 0, 1]);
     send(Some("192.0.2.1:443"), false);
     listed.push(send(Some("198.51.100.7:443"), false));
     listed.push(send(Some("203.0.113.9:443"), false));
@@ -149,6 +155,7 @@ fn live_ioc_peers_raise_alerts_from_the_active_generation_only() {
     put(&pack.join("ioc/pack-net.ioc.txt"), "tampered\n");
     assert!(matches!(publish(), Outcome::Refused(_)));
     assert!(Arc::ptr_eq(&running, &state.rules()));
+    assert_eq!(quality(), [1, 0, 0, 1], "still running the undated list");
     send(Some("192.0.2.1:443"), false);
     listed.push(send(Some("198.51.100.7:443"), false));
 

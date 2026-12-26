@@ -18,13 +18,45 @@ Append `?case=obs-full`, open Network or Files and wait for the results.
 Run `window.checkObservations()` once on each fresh view via browser automation.
 It throws on failure and changes filters. Repeat on both routes for `obs-key`,
 `obs-expire`, `obs-stale`, `obs-boot`, `obs-socket-gap`, `obs-file-gap`,
-`obs-partial`, `obs-aggregate`, `obs-empty`, `obs-gap-empty` and `obs-long`;
-run `obs-reused` and the destination cases below on Network. Reload for manual captures.
+`obs-partial`, `obs-aggregate`, `obs-empty`, `obs-gap-empty`, `obs-long`,
+`obs-context` and `obs-context-missing`;
+run `obs-reused`, `obs-tcp-states` and the destination cases below on Network.
+Reload for manual captures.
+
+## Sampled TCP states
+
+- `obs-tcp-states`: check all thirteen `tcp_state` values in rows and details,
+  including sockets with a peer. Search for `FIN wait 1` and `new_syn_recv`.
+  Expect one established socket, three pending (SYN) sockets and two TCP
+  listeners, one from an older sample. PID 515 has a peer but unknown TCP
+  state. PID 516 is UDP, not a TCP state. The check also sends invalid
+  state names, listener mismatches and a UDP socket with a TCP state.
+- `obs-full`: no state field, so neither Established nor Pending (SYN)
+  matches any holder. A holder does not establish traffic direction, bytes
+  transferred, history or the outcome of a connection attempt.
+
+## Process context
+
+- `obs-context`: inspect PID 501 on both routes. Check the exact session
+  leader key and network namespace ID beyond JavaScript's safe integer range.
+  A host dpkg path match establishes neither file integrity nor ownership of
+  the running executable or files in a container. No login or socket origin
+  is implied. PIDs 502 and 503 show truncated text and hex without marking
+  socket coverage partial. The dpkg checksum is unknown for PID 501, matches
+  for 504 and differs for 505. Neither result is a trust verdict. The check
+  also sends malformed replies to `Agent.observations` to test field bounds,
+  non-boolean checksums, checksums without a package and unknown fields.
+- `obs-context-missing`: PID 501 omits all new fields, like an older sample.
+  PID 502 has only a namespace; PID 503 only a session leader. Missing fields
+  must read **Not reported** or **Unknown** for the checksum. Network `obs-reused` must not borrow any
+  of these facts from the other lifetime.
 
 ## Destination IP coverage
 
 Run `window.checkObservations()` for each case. The same socket sample must
-remain visible regardless of the rule content and sensor counters.
+remain visible regardless of the rule content and sensor counters. Check that
+**Check details** stays visible at 450×300 for loss, date, skipped-list and
+truncation warnings.
 
 - `obs-ip-zero`: no IP indicators, attached TCP hook. Open the summary for
   local list and reload instructions. A nonzero hash count does not help.
@@ -34,8 +66,25 @@ remain visible regardless of the rule content and sensor counters.
   dialog distinguishes attempts from sampled sockets and directs users to
   check the rule's effective mode. Manually try View rules; the shared
   fixture has no rules, so a loaded IP count alone cannot imply coverage.
-- `obs-ip-detached`: seven indicators without a TCP hook. `obs-ip-off`:
-  attached hook and seven indicators but the global mode is off. A local override
+  All date and loss counters here explicitly report zero.
+- `obs-ip-loss`: check advisory generation dates on seven loaded local IP
+  lists (three older than 30 UTC days, two future, one undated). Check
+  separate TCP ring, unreadable and malformed counts, including a count
+  above 2^53. Shared queue evictions and refusals cover all event types,
+  not just TCP attempts. All loss counts are since agent startup.
+- `obs-ip-dates`: the date concerns alone warrant a warning. `obs-ip-impossible`:
+  six date concerns across five lists make the date breakdown unknown.
+- `obs-ip-duplicate`: duplicate IP count, date, attachment and ring counters
+  and missing undated and refusal counts. They are unknown; the unique
+  malformed count remains visible. `obs-ip-truncated`: truncated content,
+  quality and pipeline counters must not imply complete coverage or zero loss.
+- `obs-ip-detached` and `obs-ip-absent`: a detached hook or missing sensor
+  with zero recorded losses is not evidence that attempts were observed.
+  `obs-ip-detached-loss` retains a historical ring loss after detachment.
+- `obs-ip-conflict`, `obs-ip-invalid-built` and `obs-ip-duplicate-built`:
+  an attached flag with a missing sensor, invalid build flag or repeated
+  build flag must show **not reported**, not **attached**.
+- `obs-ip-off`: attached hook and seven indicators but the global mode is off. A local override
   can still change a rule's effective mode.
 - `obs-ip-limited`: no process sensor in this build, unreadable configuration
   and two skipped local lists of unspecified type. The check advances the clock

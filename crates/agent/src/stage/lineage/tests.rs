@@ -91,6 +91,7 @@ fn observe_before_tap_and_forward_the_same_lifetime_aware_tree() {
         ));
         e.payload = EventPayload::ProcessExec(Exec {
             argv: Argv::from_args(["worker"]),
+            requested_path: None,
             cwd: None,
             env: None,
             stdio: None,
@@ -161,6 +162,7 @@ fn seed(key: ProcessKey) -> SeedRecord {
         snapshot: ProcessSnapshot::default(),
         exec: Exec {
             argv: Argv::from_args(["seed"]),
+            requested_path: None,
             cwd: None,
             env: None,
             stdio: None,

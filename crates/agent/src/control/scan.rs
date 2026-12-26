@@ -4,9 +4,12 @@
 //! served from memory runs on a worker that hands its answer back through
 //! the control socket's `eventfd`).
 //!
-//! - Single flight: at most one scan runs; a request while one runs is
+//! - Single flight: at most one scan runs; a request while one runs or
+//!   while its client still owns the pending answer is
 //!   refused ([`Scanner::request`] gives no ticket, the client gets
-//!   `busy`). Without a request the worker sleeps.
+//!   `busy`). A restore can request a single-file recheck only while idle
+//!   with no outstanding answer. It never owns a client ticket or follows
+//!   symlinks, even in the parent path. Without a request the worker sleeps.
 //! - Priority: the thread sets its own nice value to at least [`NICE`]
 //!   when it starts. The kernel derives the best-effort I/O priority from
 //!   it while no I/O class is set (`ioprio_set(2)`); rustix has no
@@ -54,13 +57,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
 use syte_common::{
     BootId, ErrorCode, FileId, Ident, List, MonoTime, NameText, PathText, ScanFile, ScanSummary,
     Sha256, WallTime,
 };
-use syte_engine::ioc::open_regular_at;
-use syte_engine::ioc::{FileHasher, FileKind, HashLimits, IocSet, NotChecked, OpenError};
+use syte_engine::ioc::{
+    FileHasher, FileIdentity, FileKind, HashLimits, IocSet, NotChecked, OpenError, OpenedFile,
+    open_regular_at,
+};
 use syte_engine::yara::limits::{SCAN_MAX_BYTES, SCAN_TIMEOUT};
 use syte_engine::yara::{RuleHit, ScanLimits, Skip, YaraScanner, YaraVerdict};
 
@@ -210,15 +215,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Debug)]
+enum Job {
+    Client(u64, PathBuf),
+    Restored(PathBuf, FileId, Sha256),
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// The scan asked for, until the worker takes it.
-    wanted: Option<(u64, PathBuf)>,
+    wanted: Option<Job>,
     running: bool,
     /// The last ticket given.
     ticket: u64,
-    /// The last answer, until its client takes it or the next scan starts.
+    /// The client still waiting for the running scan, if any.
+    waiting: Option<u64>,
+    /// The last answer, until its client takes it or abandons its ticket.
     done: Option<(u64, Answer)>,
+}
+
+impl State {
+    fn finish_client(&mut self, ticket: u64, answer: Answer) {
+        self.running = false;
+        if self.waiting.take() == Some(ticket) {
+            self.done = Some((ticket, answer));
+        }
+    }
 }
 
 /// The scanner shared by the worker and the control thread.
@@ -287,19 +309,61 @@ impl Scanner {
         self.bounds
     }
 
-    /// Starts a scan of `path`: its ticket, or `None` while another runs.
+    /// Starts a scan of `path` only when no scan or answer occupies the slot.
     pub fn request(&self, path: PathBuf) -> Option<u64> {
         let mut state = lock(&self.state);
-        if state.running {
+        if state.running || state.done.is_some() || self.stopped() {
             return None;
         }
-        state.ticket += 1;
+        state.ticket = state.ticket.checked_add(1)?;
         let ticket = state.ticket;
-        state.wanted = Some((ticket, path));
+        state.wanted = Some(Job::Client(ticket, path));
         state.running = true;
-        state.done = None;
+        state.waiting = Some(ticket);
         self.wake.notify_one();
         Some(ticket)
+    }
+
+    /// Best effort only: never wait for a slot or displace a client answer.
+    pub(super) fn rescan(&self, path: &PathText, id: FileId, digest: Sha256) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        if state.running
+            || state.wanted.is_some()
+            || state.done.is_some()
+            || self.stopped()
+            || self.alerts.is_none()
+        {
+            return false;
+        }
+        let bytes = path.as_bytes();
+        if path.is_truncated()
+            || !bytes.starts_with(b"/")
+            || bytes.contains(&0)
+            || bytes[1..]
+                .split(|&b| b == b'/')
+                .any(|s| s.is_empty() || s == b"." || s == b"..")
+        {
+            return false;
+        }
+        let path = PathBuf::from(OsStr::from_bytes(bytes));
+        state.wanted = Some(Job::Restored(path, id, digest));
+        state.running = true;
+        self.wake.notify_one();
+        true
+    }
+
+    /// A dropped client relinquishes only its own answer. A running scan
+    /// still owns the worker until it finishes, but won't leave a reply.
+    pub(super) fn abandon(&self, ticket: u64) {
+        let mut state = lock(&self.state);
+        if state.waiting == Some(ticket) {
+            state.waiting = None;
+        }
+        if matches!(&state.done, Some((done, _)) if *done == ticket) {
+            state.done = None;
+        }
     }
 
     /// The answer of the scan `ticket`, once it finished; taken once.
@@ -317,10 +381,13 @@ impl Scanner {
 
     fn run(&self) {
         loop {
-            let (ticket, path) = {
+            let job = {
                 let mut state = lock(&self.state);
                 loop {
                     if self.stopped() {
+                        if matches!(state.wanted, Some(Job::Restored(..))) {
+                            log::warn!("scan: shutdown prevented the scheduled restore rescan");
+                        }
                         return;
                     }
                     if let Some(wanted) = state.wanted.take() {
@@ -332,22 +399,34 @@ impl Scanner {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            let answer =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.scan(&path)))
-                    .unwrap_or_else(|_| {
-                        log::error!("scan: the scanner panicked; the scan has no result");
-                        Err((ErrorCode::Internal, "the scanner failed".to_owned()))
-                    });
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.scan(&job)))
+                .unwrap_or_else(|_| {
+                    log::error!("scan: the scanner panicked; the scan has no result");
+                    Err((ErrorCode::Internal, "the scanner failed".to_owned()))
+                });
             let mut state = lock(&self.state);
-            state.running = false;
-            state.done = Some((ticket, answer));
-            drop(state);
-            self.hub.waker().wake();
+            if let Job::Client(ticket, _) = job {
+                state.finish_client(ticket, answer);
+                drop(state);
+                self.hub.waker().wake();
+            } else {
+                state.running = false;
+                drop(state);
+                if !answer.is_ok_and(|r| {
+                    r.summary.stopped.is_none()
+                        && r.summary.files == 1
+                        && r.summary.skipped == 0
+                        && r.summary.timed_out == 0
+                        && (r.summary.ioc_hashes > 0 || r.summary.yara_rules > 0)
+                }) {
+                    log::warn!("scan: restore rescan incomplete; check the restored file manually");
+                }
+            }
         }
     }
 
-    /// One scan of `path` (module docs).
-    fn scan(&self, path: &Path) -> Answer {
+    /// One scan with a single snapshot of the current rules.
+    fn scan(&self, job: &Job) -> Answer {
         let start = Instant::now();
         let (generation, _, rules) = self.config.published();
         let yara_limits = ScanLimits {
@@ -379,7 +458,10 @@ impl Scanner {
             summary: Counts::default(),
             stopped: None,
         };
-        walk.root(path)?;
+        match job {
+            Job::Client(_, path) => walk.root(path)?,
+            Job::Restored(path, id, digest) => walk.restored(path, *id, *digest),
+        }
         let Walk {
             files,
             summary: counts,
@@ -625,6 +707,39 @@ impl Walk<'_> {
         }
     }
 
+    /// A restored path is never a walk root, even if replaced by a directory.
+    fn restored(&mut self, path: &Path, id: FileId, digest: Sha256) {
+        if self.halted() || self.bounds.files == 0 {
+            return;
+        }
+        let shown = path.as_os_str().as_bytes();
+        let open = || {
+            let dir = openat2(
+                rustix::fs::CWD,
+                path.parent()?,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+            .ok()?;
+            let name = CString::new(path.file_name()?.as_bytes()).ok()?;
+            open_regular_at(dir.as_fd(), &name).ok()
+        };
+        let Some(opened) = open() else {
+            return self.skip(shown, "unreadable");
+        };
+        if opened.identity().file_id() != id || on_virtual_fs(opened.file()) {
+            return self.skip(shown, "changed");
+        }
+        if opened.identity().size() > self.bounds.bytes {
+            return self.skip(shown, "too_large");
+        }
+        if self.halted() {
+            return;
+        }
+        self.read_file(opened, shown, Some(digest));
+    }
+
     /// The regular file `name` of `parent`, of `size` bytes when listed.
     fn file(&mut self, parent: BorrowedFd<'_>, name: &CStr, path: &[u8], size: u64) {
         if size > self.bounds.file_bytes {
@@ -639,6 +754,10 @@ impl Walk<'_> {
             Err(OpenError::NotRegular(kind)) => return self.skip(path, kind_reason(kind)),
             Err(OpenError::Io(_)) => return self.skip(path, "unreadable"),
         };
+        self.read_file(opened, path, None);
+    }
+
+    fn read_file(&mut self, opened: OpenedFile, path: &[u8], restored: Option<Sha256>) {
         let identity = opened.identity();
         if identity.size() > self.bounds.file_bytes {
             return self.skip(path, "too_large");
@@ -682,6 +801,25 @@ impl Walk<'_> {
                 Ok(hashed) => digest = Some(hashed.digest),
                 Err(NotChecked::BudgetExceeded { .. }) => timed_out = true,
                 Err(other) => return self.skip(path, not_checked_reason(other)),
+            }
+        }
+        if let Some(expected) = restored {
+            if timed_out || digest != Some(expected) {
+                return self.skip(path, if timed_out { "timed_out" } else { "changed" });
+            }
+            // Re-resolve the full path without following any link. Compare
+            // device, inode, size and both change times with the scanned fd.
+            let current = openat2(
+                rustix::fs::CWD,
+                OsStr::from_bytes(path),
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+            .ok()
+            .and_then(|fd| FileIdentity::of(&std::fs::File::from(fd)).ok());
+            if current != Some(identity) || self.halted() {
+                return self.skip(path, "changed");
             }
         }
         let ioc = digest.and_then(|d| self.ioc.lookup_sha256(&d));

@@ -13,10 +13,38 @@ newer alerts**, **Load more** rules and **Older** history fetch separate
 batches. Rule page preferences cap the number of visible rows.
 
 In Alerts, choose **Activity** to inspect low-confidence first-seen paths
-separately from **All**, **Open** and **Acknowledged**. A new path alone
-does not mean a new or malicious file. Search with Ctrl+K and a title or
+and informational `fim:content-changed` integrity records separately from
+**All**, **Open** and **Acknowledged**. A first-seen path need not be a new
+file. A changed digest means the observed bytes differ, not that the change
+was malicious. Other integrity alerts still count for review. A refresh
+reads up to four pages of 100 changes, continuing only after a full page
+of Activity while time permits. It retains up to 200 records, alerts first.
+If history is partial, choose **Load newer alerts** to continue.
+
+Search with Ctrl+K and a title or
 rule ID to find activity in the selected range. The CLI still lists those
 records as alerts. See [coverage](../../docs/status/README.md#detect-and-investigate).
+
+`LNX-C2-0002` and `LNX-PERSIST-0005` stay in Alerts. Their timeline pairs
+verified execution with an outbound TCP attempt or a watched file event
+observed under the same process key within 60 seconds. The interval is
+between observations; it does not date the file change or identify the
+writer. Check the cited events and parent against expected activity.
+These events do not prove connection success, enablement or malware.
+
+Overview separates agent health from the TCP attempt hook, three file
+watches and losses since startup. Refresh stale results. Check Network
+for TCP gaps and IP list dates, and Rules for effective modes. For an
+outbound `LNX-C2-0001` match, check the process, destination, port and
+whether the listing is current. For `LNX-C2-0002`, compare the parent and
+destination with expected builds or tests. This sequence excludes listed
+IPs even if `LNX-C2-0001` is off.
+
+Network shows sampled holders. **Established** and **Pending (SYN)**
+filter TCP states, not event outcomes. UDP has no TCP state. A peer does
+not establish direction, data transfer or history. Samples trigger no
+alerts or actions. They are not linked to `net.connect` events, which
+include refused attempts.
 
 ## Build and install boundary
 
@@ -70,7 +98,9 @@ an empty environment and the system default socket:
   identity). `before` is a positive signed 64-bit canonical decimal sequence,
   exclusive; `next_before` is the last returned sequence or `null`. The store
   reads one lookahead row, so a non-null continuation is present only when an
-  older row exists.
+  older row exists. Response log and Quarantine read this redacted history,
+  not current process, firewall or vault state. `pending` records intent
+  only. The bridge exposes no `respond`, recovery or vault access.
 - `allowlist.list`, `{before?}`: `allowlist list --json`. One page of up
   to 8 stored entries, same cursor rules with entry ids. Stored entries are
   not the effective engine allowlist; read-only access redacts names/notes.
@@ -82,6 +112,11 @@ an empty environment and the system default socket:
   processes and 4096 socket holders with both gap groups, `eligible`,
   `offered`, `stale` and `age_ns`. A cut list, a missing counter or more
   offered than eligible is refused; `unavailable` is an error, never empty.
+  The [observation fields](../ctl/README.md#process-observations) for
+  session leader, network namespace, package, checksum comparison and
+  `tcp_state` are optional. Use matching CLI and desktop versions. An older
+  desktop's strict native bridge can reject a newer CLI sample containing
+  `tcp_state`.
 - `alerts.show`, `{id}`: a canonical `boot-uuid/decimal-event-id` string
   (lowercase hyphenated UUID, unsigned decimal without padding); the alert
   envelope followed by up to 32 cited event envelopes.
@@ -100,11 +135,14 @@ An alert detail must match the requested key. Cited events may be absent;
 new event kinds still need a valid envelope. Additive fields survive validation
 except in the two public rule and configuration projections. These must round
 trip through bounded types without adding, dropping or truncating fields.
-Generations and pack versions are canonical unsigned decimal strings. This
-agent reports no automatic enforcement; a `protect` policy runs as `audit`.
-An older CLI may not provide these reads; do not infer settings from counters.
-except in the two public record projections (action history and allowlist),
-which must match bounded types with no added, missing or truncated field. Store
+Generations and pack versions are canonical unsigned decimal strings.
+`enforcement_supported` refers to rule automation: `protect` rules run
+as `audit`. Local root confirms manual actions outside the desktop.
+Settings reads [experimental pre-exec status](../ctl/README.md#rules-and-running-settings)
+separately; it cannot select a list or arm the agent. An older CLI may not
+provide these reads. The two public record projections (action history
+and allowlist) must also match bounded types with no added, missing or
+truncated field. Store
 keys and cursors are exact decimal strings; wall times and event ids keep the
 full unsigned range.
 

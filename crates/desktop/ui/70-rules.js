@@ -22,7 +22,7 @@ function checkRuleSnapshot(status, snapshot, first) {
   const filters = { search: '', status: '', mode: '' };
   const severities = ['critical', 'high', 'medium', 'low', 'info'];
   const count = n => Number.isSafeInteger(n) && n >= 0;
-  const counter = s => typeof s === 'string' && /^\d{1,20}$/.test(s);
+  const counter = s => typeof s === 'string' && /^\d{1,20}$/.test(s) && BigInt(s) <= 18446744073709551615n;
 
   function facts(pairs) {
     const list = el('dl');
@@ -40,13 +40,29 @@ function checkRuleSnapshot(status, snapshot, first) {
     if (page.diagnostics) line.append(el('span', 'rules-warning', `Diagnostics: ${page.diagnostics}`));
     const body = el('div', 'rules-generation');
     const { pack } = page;
+    const quality = items(status.rule_health?.ip_quality);
+    const ip = key => quality.find(row => row?.name === `ioc.ip.local.${key}`)?.value;
+    const lists = ip('lists');
+    const skipped = items(status.rule_health?.content).find(row => row?.name === 'ioc.local_skipped')?.value;
+    const reported = value => counter(value) ? value : 'Not reported';
     const load = facts([
       ['Generation', page.generation], ['Configured mode', page.configured_mode],
       ['Boot ID', page.boot_id], ['Active pack', pack ? `${text(pack.id)} · v${text(pack.version)}` : 'None · local only'],
       ...(pack ? [['Manifest SHA-256', text(pack.manifest_sha256)]] : []),
-      ['Pack refused', page.pack_refused ? 'Yes' : 'No'], ['Local entries skipped', page.local_skipped],
-      ['Diagnostics', page.diagnostics], ['Loaded overrides', page.overrides]
+      ['Pack refused', page.pack_refused ? 'Yes' : 'No'], ['Local rule entries skipped', page.local_skipped],
+      ['Diagnostics', page.diagnostics], ['Loaded overrides', page.overrides],
+      ['Local IP lists loaded', reported(lists)], ['Local IOC skips (all types)', reported(skipped)]
     ]);
+    body.append(load);
+    const undated = ip('undated'), future = ip('future'), stale = ip('stale');
+    if ([lists, undated, future, stale].some(value => counter(value) && BigInt(value) > 0n)) {
+      const info = el('div');
+      info.append(el('h3', '', 'Generation dates of loaded local IP lists'),
+        facts([['Missing or unusable date', reported(undated)], ['Future date', reported(future)], ['Older than 30 UTC days', reported(stale)]]),
+        el('p', 'muted', 'Dates are advisory. They do not establish trust or expire lists.'));
+      body.append(info);
+    }
+    if (status.rule_health?.ip_quality?.truncated) body.append(el('p', 'rules-warning', 'Local IP list counters truncated.'));
     const health = el('div');
     health.append(el('h3', '', 'Agent counters since startup'));
     health.append(facts([
@@ -54,10 +70,10 @@ function checkRuleSnapshot(status, snapshot, first) {
       ['Home read failures', 'home_read_failures'], ['Evaluations exhausted', 'evaluations_exhausted']
     ].map(([label, key]) => {
       const value = status.rule_health?.[key];
-      return [label, counter(value) ? value : 'Not reported'];
+      return [label, reported(value)];
     })));
     health.append(el('p', 'muted', 'Override counts include entries without a matching rule. Diagnostic messages are not published here.'));
-    body.append(load, health);
+    body.append(health);
     return line;
   }
 

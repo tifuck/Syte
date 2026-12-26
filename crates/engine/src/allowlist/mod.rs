@@ -5,20 +5,21 @@
 //! store, validates each with [`Entry::parse`] (an invalid row is left out
 //! and counted), builds an [`Allowlist`] and hands it to the alerter
 //! ([`Alerter::set_allowlist`](crate::alert::Alerter::set_allowlist)),
-//! which checks every alert before dedupe. Response (P4.1.2) calls
-//! [`Allowlist::check`] on the alert it acts on.
+//! which checks every alert before dedupe. Manual response checks each
+//! current entry with [`Entry::blocks_manual`] instead.
 //!
 //! Entry values are hostile input: every part is bounded, over-broad paths
 //! and the superuser are refused, and a path from an alert that is
 //! truncated or not normal never matches. Health alerts (`agent:`) and
-//! `critical` alerts are never exempt.
+//! `critical` alerts are never suppressed. That exception does not authorize
+//! an operator to act on an exempt target.
 
 mod entry;
 
 use std::fmt;
 
 use syte_common::limits::PATH_MAX_BYTES;
-use syte_common::{Alert, Severity, WallTime};
+use syte_common::{Alert, Event, PathText, Severity, WallTime};
 
 pub use entry::{Entry, EntryError, EntryId, RULE_ID_MAX_BYTES, Scope, Value};
 
@@ -58,6 +59,85 @@ impl fmt::Display for TooManyEntries {
 }
 
 impl std::error::Error for TooManyEntries {}
+
+impl Entry {
+    /// Whether this live entry could exempt a manual target. Unlike alert
+    /// suppression, even a critical alert and any one file in a sequence
+    /// must be checked. Missing evidence is not proof of a non-match.
+    /// The caller checks expiry and guards tree descendants separately.
+    pub fn blocks_manual(&self, event: &Event) -> bool {
+        let Some(alert) = event.alert() else {
+            return true;
+        };
+        if alert.rule_id.is_truncated() || alert.rule_id.is_empty() {
+            return true;
+        }
+        if self
+            .rule()
+            .is_some_and(|rule| rule != alert.rule_id.as_bytes())
+        {
+            return false;
+        }
+        let evidence = &alert.evidence;
+        let files = evidence.files.items();
+        let chain = evidence.processes.items();
+        let subject = chain.last();
+        let snapshot = subject.and_then(|process| process.snapshot.as_deref());
+        let observed = event.proc.as_ref().and_then(|p| p.snapshot.as_deref());
+        let incomplete = evidence.processes.is_truncated()
+            || subject.map(|p| p.key) != event.proc.as_ref().map(|p| p.key)
+            || observed.and_then(|s| s.exe.as_ref()) != snapshot.and_then(|s| s.exe.as_ref())
+            || observed.and_then(|s| s.exe_id) != snapshot.and_then(|s| s.exe_id);
+        match self.value() {
+            Value::Rule(_) => self.matches(alert),
+            Value::User(id) => {
+                let user = evidence.user.as_ref().and_then(|u| u.id);
+                user.is_none_or(|uid| uid == *id)
+                    || snapshot.and_then(|s| s.effective_user()) == Some(*id)
+                    || observed.and_then(|s| s.effective_user()) == Some(*id)
+            }
+            Value::Lineage(paths) => {
+                incomplete
+                    || chain.len() < paths.len()
+                    || chain.iter().rev().take(paths.len()).any(|p| {
+                        manual_path(p.snapshot.as_deref().and_then(|s| s.exe.as_ref())).is_none()
+                    })
+                    || self.matches(alert)
+            }
+            Value::Path(path) => {
+                let possible = |candidate| {
+                    manual_path(candidate).is_none_or(|bytes| {
+                        bytes == path.as_ref() || (path.ends_with(b"/") && bytes.starts_with(path))
+                    })
+                };
+                incomplete
+                    || evidence.files.is_truncated()
+                    || files.iter().any(|file| possible(Some(&file.path)))
+                    || (subject.is_some() && possible(snapshot.and_then(|s| s.exe.as_ref())))
+                    || (subject.is_none() && files.is_empty())
+            }
+            Value::Hash(hash) => {
+                let exe = snapshot.and_then(|s| s.exe_id);
+                incomplete
+                    || evidence.files.is_truncated()
+                    || files.is_empty()
+                    || files.iter().any(|f| f.sha256.is_none_or(|h| h == *hash))
+                    || (subject.is_some()
+                        && !exe.is_some_and(|id| files.iter().any(|f| f.id == Some(id))))
+            }
+        }
+    }
+}
+
+/// Only a complete, normal file path can rule out a path exemption.
+fn manual_path(path: Option<&PathText>) -> Option<&[u8]> {
+    let path = path?;
+    let bytes = path.as_bytes();
+    if path.is_truncated() || bytes.ends_with(b"/") {
+        return None;
+    }
+    Value::parse(Scope::Path, bytes).ok().map(|_| bytes)
+}
 
 /// The entries in force, ordered by id. Immutable: the agent builds a new
 /// set after every change and swaps it in whole.

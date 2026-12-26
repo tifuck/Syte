@@ -256,6 +256,7 @@ pub fn event(n: u64) -> SensorEvent {
     let payload = match n % 6 {
         0 => EventPayload::ProcessExec(Exec {
             argv: Argv::from_args(["/usr/bin/mock", "--n", &n.to_string()]),
+            requested_path: None,
             cwd: Some(PathText::from("/")),
             env: None,
             stdio: None,

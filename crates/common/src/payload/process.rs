@@ -162,12 +162,18 @@ pub struct Container {
 /// file id, name, parent and credentials are in the event's process
 /// snapshot, which shows the process after the exec.
 ///
-/// Wire form: `{"argv":<Argv>,"cwd":..,"env":..,"stdio":..,"fileless":..,
-/// "caps":..}`; `argv` required, the others omitted when not known.
+/// Wire form: `{"argv":<Argv>,"requested_path":<Text>,"cwd":..,"env":..,
+/// "stdio":..,"fileless":..,"caps":..}`; `argv` required, the others
+/// omitted when not known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exec {
     /// The command line, bounded.
     pub argv: Argv,
+    /// Unverified filename captured at exec when [`ProcessSnapshot::exe`]
+    /// is unavailable. May be relative, a symlink or a script. Never use
+    /// this hint to open a file or establish the executable's identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_path: Option<PathText>,
     /// The working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathText>,
@@ -464,10 +470,23 @@ mod tests {
     }
 
     #[test]
+    fn requested_path_is_bounded_on_input() {
+        let path = "x".repeat(crate::limits::PATH_MAX_BYTES + 1);
+        let exec: Exec = serde_json::from_value(serde_json::json!({
+            "argv": [], "requested_path": path
+        }))
+        .unwrap();
+        let hint = exec.requested_path.unwrap();
+        assert_eq!(hint.len(), crate::limits::PATH_MAX_BYTES);
+        assert!(hint.is_truncated());
+    }
+
+    #[test]
     fn process_payloads_have_the_pinned_wire_form() {
         check(
             &Exec {
                 argv: Argv::from_args(["ls"]),
+                requested_path: None,
                 cwd: None,
                 env: None,
                 stdio: None,
@@ -479,6 +498,7 @@ mod tests {
         check(
             &Exec {
                 argv: Argv::from_args(["/proc/self/fd/3", "-x"]),
+                requested_path: Some(PathText::from_partial_bytes(b"./x")),
                 cwd: Some(PathText::from("/tmp")),
                 env: Some(ExecEnv {
                     ld_preload: Some(EnvText::from("/tmp/x.so")),
@@ -499,7 +519,8 @@ mod tests {
                 }),
             },
             concat!(
-                r#"{"argv":["/proc/self/fd/3","-x"],"cwd":"/tmp","#,
+                r#"{"argv":["/proc/self/fd/3","-x"],"#,
+                r#""requested_path":{"str":"./x","truncated":true},"cwd":"/tmp","#,
                 r#""env":{"ld_preload":"/tmp/x.so","path":"/usr/bin"},"#,
                 r#""stdio":{"stdin":"net_socket","stdout":"socket","stderr":"closed"},"#,
                 r#""fileless":"memfd","caps":{"effective":"0","permitted":"2097152","#,

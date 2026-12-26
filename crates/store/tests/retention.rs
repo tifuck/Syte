@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, params};
 use support::TempDir;
 use syte_common::{
-    Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload, Evidence,
-    FileEvent, HostId, List, MonoTime, NameText, PathText, ProcessKey, ProcessRef, Severity,
-    TitleText, User, UserId, WallTime,
+    ActionOutcome, Alert, BootId, Category, Confidence, Event, EventId, EventKey, EventPayload,
+    Evidence, FileEvent, FileId, Guard, HostId, List, ManualAction, ManualProcess, ManualTarget,
+    MessageText, MonoTime, NameText, PathText, ProcessKey, ProcessRef, Severity, Sha256, TitleText,
+    User, UserId, WallTime,
 };
 use syte_store::{
-    AlertChangeQuery, AlertQuery, IncidentClose, IncidentRecord, NewAllowlistEntry, Pruned,
-    Retention, Store,
+    AlertChangeQuery, AlertQuery, AuditedAction, IncidentClose, IncidentRecord, ManualLog,
+    NewAllowlistEntry, Pruned, Retention, Store,
 };
 
 const BOOT: BootId = BootId::from_bytes([6; 16]);
@@ -256,6 +257,421 @@ fn acknowledged_alerts_age_out_with_their_events_and_closed_incidents() {
         assert_eq!(count(&f.dir, table), 0, "{table}");
     }
     assert_eq!(count(&f.dir, "alerts"), 1);
+}
+
+fn quarantine() -> ManualLog {
+    ManualLog {
+        alert: key(1),
+        action: ManualAction::Quarantine,
+        by: operator(),
+        at: wall(1),
+        target: Some(ManualTarget::File {
+            path: PathText::from("/opt/private"),
+            id: FileId::new(1, 9),
+            sha256: Sha256::from_bytes([3; 32]),
+            mode: 0o100_600,
+        }),
+        receipt: None,
+        dry_run: false,
+        outcome: None,
+    }
+}
+
+#[test]
+fn restart_and_pruning_keep_exact_receipts_until_one_successful_recovery() {
+    for pending in [true, false] {
+        let mut f = fixture();
+        let log = quarantine();
+        f.store
+            .store_alert(&alert(1, &[101]), &[file_event(101)])
+            .unwrap();
+        let id = f.store.record_manual(&log).unwrap();
+        if !pending {
+            f.store.finish_manual(id, &ActionOutcome::Done).unwrap();
+            f.store.finish_manual(id, &ActionOutcome::Done).unwrap();
+        }
+        ack(&mut f, 1, 2);
+        let history = f.store.alert_history(key(1), 8).unwrap().unwrap();
+        assert_eq!(history.records.len(), 1);
+        assert!(!history.reopened);
+        f.store.store_alert(&alert(2, &[]), &[]).unwrap();
+        let mut limits = retention(0, 0);
+        limits.max_bytes = 0;
+        let pruned = f.store.prune(&limits, wall(3), 8).unwrap();
+        assert_eq!((pruned.expired, pruned.capped, pruned.audit), (1, 1, 1));
+        assert!(!stored(&f, 1) && !stored(&f, 2));
+        drop(f.store);
+        f.store = Store::open(&f.dir).unwrap();
+        let receipt = f.store.manual_receipt(id).unwrap().unwrap();
+        assert_eq!((receipt.seq, receipt.alert), (id, key(1)));
+        assert_eq!(receipt.action, log.action);
+        assert_eq!(Some(receipt.target), log.target);
+        let undo = ManualLog {
+            action: ManualAction::Restore,
+            receipt: Some(id),
+            ..log
+        };
+        let preview = ManualLog {
+            dry_run: true,
+            outcome: Some(ActionOutcome::Simulated),
+            ..undo.clone()
+        };
+        let preview_id = f.store.record_manual(&preview).unwrap();
+        assert!(f.store.manual_receipt(preview_id).unwrap().is_none());
+        assert!(
+            f.store
+                .finish_manual(preview_id, &ActionOutcome::Done)
+                .is_err()
+        );
+        let attempt = f.store.record_manual(&undo).unwrap();
+        drop(f.store);
+        f.store = Store::open(&f.dir).unwrap();
+        assert!(f.store.manual_receipt(id).unwrap().is_none());
+        assert!(f.store.record_manual(&undo).is_err());
+        let failure = ActionOutcome::Failed {
+            reason: MessageText::from("private failure"),
+        };
+        f.store.finish_manual(attempt, &failure).unwrap();
+        assert!(
+            f.store
+                .finish_manual(attempt, &ActionOutcome::Done)
+                .is_err()
+        );
+        assert!(f.store.manual_receipt(id).unwrap().is_some());
+        let retry = f.store.record_manual(&undo).unwrap();
+        f.store.finish_manual(retry, &ActionOutcome::Done).unwrap();
+        f.store.finish_manual(retry, &ActionOutcome::Done).unwrap();
+        assert!(f.store.manual_receipt(id).unwrap().is_none());
+        assert!(f.store.record_manual(&undo).is_err());
+        let rows = f.store.list_action_audit(None, 8).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0].action,
+            AuditedAction::Manual {
+                action: undo.action,
+                alert: key(1)
+            }
+        );
+        assert_eq!(rows[0].outcome, "done");
+        assert_eq!(rows[1].outcome, "failed");
+        assert_eq!(rows[2].outcome, "simulated");
+        assert_eq!(rows[3].outcome, if pending { "pending" } else { "done" });
+        assert!(!format!("{rows:?}").contains("private"));
+        assert!(!format!("{rows:?}").contains("admin"));
+        let pruned = f.store.prune(&limits, wall(4), 8).unwrap();
+        assert_eq!((pruned.expired, pruned.audit), (0, 4));
+        assert!(f.store.manual_receipt(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn manual_receipts_require_a_real_reversible_intent_and_matching_recovery() {
+    let mut f = fixture();
+    let log = quarantine();
+    assert!(f.store.record_manual(&log).is_err());
+    for n in [1, 2] {
+        f.store.store_alert(&alert(n, &[]), &[]).unwrap();
+    }
+    let member = ManualProcess {
+        key: ProcessKey::new(42, 99),
+        exe_id: FileId::new(2, 3),
+    };
+    let mut process = ManualLog {
+        action: ManualAction::SuspendTree,
+        ..log.clone()
+    };
+    for n in [0, 2, 33] {
+        process.target = Some(ManualTarget::Processes {
+            boot: BOOT,
+            members: List::from_items(std::iter::repeat_n(member, n)),
+        });
+        assert!(f.store.record_manual(&process).is_err());
+    }
+    process.target = Some(ManualTarget::Processes {
+        boot: BOOT,
+        members: List::from_items([member]),
+    });
+    let seq = f.store.record_manual(&process).unwrap();
+    let refused = ActionOutcome::Refused {
+        guard: Guard::CriticalProcess,
+    };
+    f.store.finish_manual(seq, &refused).unwrap();
+    assert!(f.store.manual_receipt(seq).unwrap().is_none());
+    process.action = ManualAction::Kill;
+    let seq = f.store.record_manual(&process).unwrap();
+    f.store.finish_manual(seq, &ActionOutcome::Done).unwrap();
+    assert!(f.store.manual_receipt(seq).unwrap().is_none());
+    let id = f.store.record_manual(&log).unwrap();
+    assert!(
+        f.store
+            .finish_manual(id, &ActionOutcome::Simulated)
+            .is_err()
+    );
+    let mut undo = ManualLog {
+        action: ManualAction::Restore,
+        receipt: Some(id),
+        ..log.clone()
+    };
+    for bad in [
+        ManualLog {
+            target: None,
+            ..log.clone()
+        },
+        ManualLog {
+            dry_run: true,
+            ..log.clone()
+        },
+        ManualLog {
+            outcome: Some(ActionOutcome::Done),
+            ..log.clone()
+        },
+        ManualLog {
+            action: ManualAction::BlockIp,
+            ..log.clone()
+        },
+        ManualLog {
+            receipt: Some(id),
+            ..log
+        },
+        ManualLog {
+            receipt: None,
+            ..undo.clone()
+        },
+        ManualLog {
+            receipt: Some(seq),
+            ..undo.clone()
+        },
+        ManualLog {
+            alert: key(2),
+            ..undo.clone()
+        },
+    ] {
+        assert!(f.store.record_manual(&bad).is_err());
+    }
+    if let Some(ManualTarget::File { mode, .. }) = &mut undo.target {
+        *mode = 0o100_777;
+    }
+    assert!(f.store.record_manual(&undo).is_err());
+    assert_eq!(count(&f.dir, "action_audit"), 3);
+    assert!(f.store.manual_receipt(id).unwrap().is_some());
+}
+
+#[test]
+fn manual_operator_must_be_root_on_write_and_read() {
+    let mut f = fixture();
+    f.store.store_alert(&alert(1, &[]), &[]).unwrap();
+    let mut log = quarantine();
+    for id in [None, Some(UserId::from_uid(1000))] {
+        log.by.id = id;
+        assert!(f.store.record_manual(&log).is_err());
+    }
+    assert_eq!(count(&f.dir, "action_audit"), 0);
+    let seq = f.store.record_manual(&quarantine()).unwrap();
+    raw(&f.dir)
+        .execute(
+            "UPDATE action_audit SET actor_user = ?1",
+            [serde_json::to_string(&log.by).unwrap()],
+        )
+        .unwrap();
+    assert!(f.store.manual_receipt(seq).is_err());
+    assert!(f.store.finish_manual(seq, &ActionOutcome::Done).is_err());
+    assert!(f.store.list_action_audit(None, 1).is_err());
+}
+
+#[test]
+fn a_pending_suspension_stays_auditable_but_cannot_authorize_resume() {
+    for action in [ManualAction::Suspend, ManualAction::SuspendTree] {
+        let mut f = fixture();
+        f.store.store_alert(&alert(1, &[]), &[]).unwrap();
+        let log = ManualLog {
+            action,
+            target: Some(ManualTarget::Processes {
+                boot: BOOT,
+                members: List::from_items([ManualProcess {
+                    key: ProcessKey::new(42, 99),
+                    exe_id: FileId::new(2, 3),
+                }]),
+            }),
+            ..quarantine()
+        };
+        let seq = f.store.record_manual(&log).unwrap();
+        let resume = ManualLog {
+            action: ManualAction::Resume,
+            receipt: Some(seq),
+            ..log
+        };
+        ack(&mut f, 1, 2);
+        f.store.prune(&retention(0, 0), wall(days(2)), 8).unwrap();
+        assert_eq!(
+            f.store.list_action_audit(None, 1).unwrap()[0].outcome,
+            "pending"
+        );
+        assert!(f.store.manual_receipt(seq).unwrap().is_none());
+        assert!(f.store.record_manual(&resume).is_err());
+        let preview = ManualLog {
+            dry_run: true,
+            outcome: Some(ActionOutcome::Simulated),
+            ..resume.clone()
+        };
+        assert!(f.store.record_manual(&preview).is_err());
+        f.store.finish_manual(seq, &ActionOutcome::Done).unwrap();
+        assert!(f.store.manual_receipt(seq).unwrap().is_some());
+        f.store.record_manual(&preview).unwrap();
+        let undo = f.store.record_manual(&resume).unwrap();
+        f.store.finish_manual(undo, &ActionOutcome::Done).unwrap();
+        assert!(f.store.manual_receipt(seq).unwrap().is_none());
+    }
+}
+
+fn block() -> ManualLog {
+    ManualLog {
+        action: ManualAction::BlockIp,
+        target: Some(ManualTarget::Address {
+            ip: "192.0.2.1".parse().unwrap(),
+        }),
+        ..quarantine()
+    }
+}
+
+fn unknown_commit() -> ActionOutcome {
+    ActionOutcome::Failed {
+        reason: MessageText::from("nft transaction unsuccessful or result unknown"),
+    }
+}
+
+#[test]
+fn only_the_exact_uncertain_nft_result_on_a_real_block_allows_recovery() {
+    let mut f = fixture();
+    f.store.store_alert(&alert(1, &[]), &[]).unwrap();
+    let early = ManualLog {
+        outcome: Some(unknown_commit()),
+        ..block()
+    };
+    assert!(f.store.record_manual(&early).is_err());
+    let seq = f.store.record_manual(&quarantine()).unwrap();
+    f.store.finish_manual(seq, &unknown_commit()).unwrap();
+    assert!(f.store.manual_receipt(seq).unwrap().is_none());
+    let seq = f.store.record_manual(&block()).unwrap();
+    let other = ActionOutcome::Failed {
+        reason: MessageText::from("nft transaction unsuccessful or result unknown."),
+    };
+    f.store.finish_manual(seq, &other).unwrap();
+    assert!(f.store.manual_receipt(seq).unwrap().is_none());
+    let mut undo = ManualLog {
+        action: ManualAction::Unblock,
+        receipt: Some(seq),
+        ..block()
+    };
+    assert!(f.store.record_manual(&undo).is_err());
+    let id = f.store.record_manual(&block()).unwrap();
+    f.store.finish_manual(id, &unknown_commit()).unwrap();
+    undo.receipt = Some(id);
+    ack(&mut f, 1, 2);
+    f.store.prune(&retention(0, 0), wall(600), 8).unwrap();
+    assert!(f.store.manual_receipt(id).unwrap().is_some());
+    let claim = f.store.record_manual(&undo).unwrap();
+    f.store.prune(&retention(0, 0), wall(days(2)), 8).unwrap();
+    assert_eq!(count(&f.dir, "action_audit"), 2);
+    assert!(f.store.manual_receipt(id).unwrap().is_none());
+    f.store.finish_manual(claim, &ActionOutcome::Done).unwrap();
+    assert!(f.store.manual_receipt(id).unwrap().is_none());
+    assert!(f.store.record_manual(&undo).is_err());
+    assert_eq!(
+        f.store.list_action_audit(None, 2).unwrap()[1].outcome,
+        "failed"
+    );
+    f.store.prune(&retention(0, 0), wall(days(3)), 8).unwrap();
+    assert_eq!(count(&f.dir, "action_audit"), 0);
+}
+
+#[test]
+fn expired_unclaimed_blocks_still_observe_the_normal_audit_retention() {
+    for outcome in [None, Some(ActionOutcome::Done), Some(unknown_commit())] {
+        let mut f = fixture();
+        f.store.store_alert(&alert(1, &[]), &[]).unwrap();
+        let seq = f.store.record_manual(&block()).unwrap();
+        if let Some(result) = outcome {
+            f.store.finish_manual(seq, &result).unwrap();
+        }
+        ack(&mut f, 1, 2);
+        f.store.prune(&retention(0, 0), wall(1_201), 8).unwrap();
+        assert!(f.store.manual_receipt(seq).unwrap().is_some());
+        f.store.prune(&retention(0, 1), wall(1_202), 8).unwrap();
+        assert!(f.store.manual_receipt(seq).unwrap().is_some());
+        f.store.prune(&retention(0, 0), wall(1_202), 8).unwrap();
+        // Advancing the wall clock alone cannot establish expiry, even
+        // after a restart. Confirmed recovery can still retire the block.
+        assert!(f.store.manual_receipt(seq).unwrap().is_some());
+        drop(f.store);
+        f.store = Store::open(&f.dir).unwrap();
+        f.store.prune(&retention(0, 0), wall(days(30)), 8).unwrap();
+        assert!(f.store.manual_receipt(seq).unwrap().is_some());
+        let undo = ManualLog {
+            action: ManualAction::Unblock,
+            receipt: Some(seq),
+            ..block()
+        };
+        let claim = f.store.record_manual(&undo).unwrap();
+        f.store.finish_manual(claim, &ActionOutcome::Done).unwrap();
+        f.store.prune(&retention(0, 0), wall(days(31)), 8).unwrap();
+        assert!(f.store.manual_receipt(seq).unwrap().is_none());
+        assert_eq!(count(&f.dir, "action_audit"), 0);
+    }
+}
+
+#[test]
+fn early_refusals_and_failures_are_audited_without_a_target_or_live_alert() {
+    let mut f = fixture();
+    for dry_run in [true, false] {
+        for outcome in [
+            ActionOutcome::Refused {
+                guard: Guard::Allowlist,
+            },
+            ActionOutcome::Failed {
+                reason: MessageText::from("private reason"),
+            },
+        ] {
+            let log = ManualLog {
+                target: None,
+                dry_run,
+                outcome: Some(outcome.clone()),
+                ..quarantine()
+            };
+            let seq = f.store.record_manual(&log).unwrap();
+            let row = f.store.list_action_audit(None, 1).unwrap()[0];
+            assert_eq!(row.seq, seq);
+            assert_eq!(row.actor_kind, "operator");
+            assert_eq!((row.dry_run, row.outcome), (dry_run, outcome.as_str()));
+            assert!(!format!("{row:?}").contains("private"));
+            assert!(f.store.manual_receipt(seq).unwrap().is_none());
+            assert!(f.store.finish_manual(seq, &ActionOutcome::Done).is_err());
+        }
+    }
+}
+
+#[test]
+fn hostile_manual_data_neither_issues_receipts_nor_leaks_into_history() {
+    let mut f = fixture();
+    f.store.store_alert(&alert(1, &[]), &[]).unwrap();
+    let conn = raw(&f.dir);
+    for sql in [
+        "UPDATE action_audit SET target = hex(zeroblob(16385))",
+        "UPDATE action_audit SET target = NULL",
+        "UPDATE action_audit SET target = json_object('address',json_object('ip','192.0.2.1'))",
+        "UPDATE action_audit SET detail = '[1,null,null]'",
+        "UPDATE action_audit SET actor_user = '{}'",
+        "UPDATE action_audit SET actor_rule = X'01'",
+        "UPDATE action_audit SET outcome = 'done'",
+        "UPDATE action_audit SET dry_run = 1",
+        "UPDATE action_audit SET actor_kind = 'rule'",
+    ] {
+        let id = f.store.record_manual(&quarantine()).unwrap();
+        conn.execute(sql, []).unwrap();
+        let err = f.store.manual_receipt(id).unwrap_err();
+        assert!(!format!("{err:?}").contains("private"));
+        assert!(f.store.finish_manual(id, &ActionOutcome::Done).is_err());
+    }
+    assert!(f.store.list_action_audit(None, 1).is_err());
 }
 
 #[test]

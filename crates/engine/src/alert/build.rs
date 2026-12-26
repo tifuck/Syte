@@ -17,7 +17,7 @@ use syte_common::{
     ProcessRef, SensorEvent, Severity, Sha256, TechniqueId, TitleText, User, WallTime,
 };
 
-use crate::alert::object::{file_object, object_of};
+use crate::alert::object::{file_object, key_part, object_of};
 use crate::ioc::HashMatch;
 use crate::rules::Rule;
 use crate::yara::RuleHit;
@@ -476,6 +476,54 @@ pub fn build_known_bad_alert(m: &KnownBad<'_>) -> SensorEvent {
     };
     let (_, key) = known_bad_key(m);
     content_alert(head, file, key, m.trigger, &m.context)
+}
+
+/// Only the current file is evidence for hash allowlisting. The baseline
+/// belongs to the watched path, possibly a different inode. Keep both
+/// hashes in the dedupe object so only identical transitions merge.
+pub(super) fn integrity_alert(
+    event: &Event,
+    path: &PathText,
+    id: FileId,
+    previous: Sha256,
+    digest: Sha256,
+) -> (NameText, DedupeKey, SensorEvent) {
+    let rule_id = NameText::from("fim:content-changed");
+    let head = Head {
+        rule_id: rule_id.clone(),
+        title: TitleText::from("Watched file content changed"),
+        category: Category::Integrity,
+        severity: Severity::Info,
+        confidence: Confidence::Medium,
+        attack: List::new(),
+    };
+    let file = FileEvidence {
+        path: path.clone(),
+        id: Some(id),
+        sha256: Some(digest),
+    };
+    let parts = [
+        key_part("file.id", id.to_string().as_bytes()),
+        key_part("fim.previous_sha256", previous.to_string().as_bytes()),
+        key_part("fim.current_sha256", digest.to_string().as_bytes()),
+    ];
+    let key = DedupeKey {
+        process: process_key(event),
+        object: file_object(None, path)
+            .items()
+            .iter()
+            .cloned()
+            .chain(parts.into_iter().flatten())
+            .collect(),
+    };
+    let alert = content_alert(
+        head,
+        file,
+        key.clone(),
+        Trigger::Event(event),
+        &Context::default(),
+    );
+    (rule_id, key, alert)
 }
 
 /// The alert for a matched YARA rule (YARA.md section 8): rule id

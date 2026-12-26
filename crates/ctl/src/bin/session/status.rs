@@ -219,11 +219,20 @@ pub fn probe(stream: UnixStream, progress: &mut Option<Progress>) -> Result<Read
 }
 
 fn activity(alert: &Alert) -> bool {
-    !alert.rule_id.is_truncated()
-        && alert.rule_id.as_str() == Some("LNX-EXEC-0009")
-        && alert.category == Category::Anomaly
-        && alert.confidence == Confidence::Low
-        && matches!(alert.severity, Severity::Low | Severity::Info)
+    if alert.rule_id.is_truncated() {
+        return false;
+    }
+    match alert.rule_id.as_str() {
+        Some("LNX-EXEC-0009") => {
+            alert.category == Category::Anomaly
+                && alert.confidence == Confidence::Low
+                && matches!(alert.severity, Severity::Low | Severity::Info)
+        }
+        Some("fim:content-changed") => {
+            alert.category == Category::Integrity && alert.severity == Severity::Info
+        }
+        _ => false,
+    }
 }
 
 // Only a short, complete page proves there are no more open alerts. Share

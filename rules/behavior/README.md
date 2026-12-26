@@ -4,10 +4,14 @@ YAML behavior rules, one rule per file: `<tactic-dir>/<ID>.yaml`, for example `p
 
 Format specification: docs/architecture/RULES.md (rule format v1, P3.1.1).
 
-The default pack contains eight original rules, four for
-[execution](execution/README.md), three for [persistence](persistence/README.md)
-and one for [command and control](command-and-control/README.md),
-all experimental and audit only. `LNX-C2-0001` and `LNX-EXEC-0009` read fields
+The default pack contains ten original rules, four for
+[execution](execution/README.md), four for [persistence](persistence/README.md)
+and two for [command and control](command-and-control/README.md),
+all experimental and audit only. `LNX-C2-0002` and `LNX-PERSIST-0005` need
+sequence evaluation: neither an isolated event nor a new path suffices.
+Each links two observations under the same process key within 60 seconds.
+The key identifies a process lifetime, not a particular executable image.
+`LNX-C2-0001` and `LNX-EXEC-0009` read fields
 that agents before 0.1.4 do not have, so those refuse this pack. Never install
 the pack without the agent it is released with. The repository pack test verifies
 the manifest, parses the verified bytes and checks the resulting alerts:

@@ -24,7 +24,10 @@ What exists (P1.2.1 to P1.2.4):
   `KeyPart`s, P3.2.1). Every
   closed enum comes from one `closed_enum!` table: `as_str`, `ALL`,
   `from_name` and the wire form, so the rule parser and other readers use
-  the same names.
+  the same names. When the Linux sensor cannot verify the executable
+  path, `process.exec` may carry `requested_path`: the bounded filename
+  captured at exec, including any truncation flag. This unverified hint
+  is separate from the snapshot's `exe` and is omitted when absent.
 - `bounded.rs`: `Text` (paths, names, arguments: bounded, truncation flag,
   exact bytes with non-UTF-8 as hex), `Argv` and `List`.
 - `limits.rs`: every size limit, in one place.
@@ -45,7 +48,17 @@ What exists (P1.2.1 to P1.2.4):
 - `response.rs`: the response boundary. `Mode`, `ActionKind`, `Action`
   and its targets, `Actor`, `ActionRequest`, `Guard`, `ActionOutcome`,
   and `ActionExecutor`, which takes only the policy crate's `Approval`
-  type.
+  type. `ManualAction` is separate from rule actions. `ManualTarget`,
+  `ManualProcess` and `ManualReceipt` are private to the backend and
+  store, never accepted from a client.
+- `control.rs` manual requests: `RespondParams` carries `alert`, `action`
+  (wire names use underscores), optional `apply` (agent boot and preview
+  sequence as an event key), `receipt` (positive decimal sequence required
+  only for recovery) and `force` (true only for quarantine). Missing
+  `apply` means preview. `RespondResult` gives `boot_id`, `alert`, `action`,
+  `seq`, `dry_run`, `outcome` and a bounded operator `summary`. This is
+  not the redacted `actions.list` projection. See the
+  [manual protocol](../../docs/architecture/RESPONSE.md).
 - `error.rs`: `ParseError` and `LineError`.
 - `wire.rs`: serde helpers. Every `u64` is a decimal string on the wire.
 - `line.rs`: JSON lines. `SCHEMA_VERSION` (written as `v` on every
@@ -71,7 +84,10 @@ What exists (P1.2.1 to P1.2.4):
   is the product name in one place; `CONFIG_PATH` the file and
   `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file
-  must check.
+  must check. `ResponseConfig` adds three reloadable fields: `pre_exec_list`
+  (`String`), `pre_exec_timeout_ms` (`u16`) and `pre_exec_max_bytes` (`u64`).
+  [Validation](../../docs/architecture/OVERVIEW.md#configuration) checks syntax and limits,
+  not whether an agent can arm the selected list.
 - `control.rs`: control-socket messages. `RequestLine` and `Request`
   (`status`, `processes.list`, `rules.list` (`offset` pages of
   `RULE_PAGE_SIZE`), `config.show` (`PublicConfig` only),
@@ -88,6 +104,7 @@ What exists (P1.2.1 to P1.2.4):
   `i64` as decimal strings; the agent trims an answer too long for one line), the
   change-role `scan` (`ScanParams` with one path; `scan_file` lines of
   `ScanFile`, one `scan` line of `ScanSummary`, then `end`; P3.3.8),
+  `respond` (change role, local root only, one `RespondResult`),
   `events.tail`, `alerts.list`, `alerts.get`,
   `alerts.tail`, `alerts.ack` (change role), with an
   optional `AckCondition` sent as both `if_cursor` and `if_agent_boot_id`
@@ -104,7 +121,18 @@ What exists (P1.2.1 to P1.2.4):
   `AuditAction` and `ActorKind`, in audit order, with a flag for earlier
   ones left out; more records than its limit do not decode) and the `acknowledged`
   filter of `alerts.list`, both optional and additive (P5.1.1).
-  `Status::health_problems` derives the CLI and desktop coverage reasons
+  `ObservedProcess` can carry `session_leader` (`ProcessKey` of a sampled
+  kernel session leader, not a login) and `net_namespace` (`FileId`).
+  `ObservedExecutable.package` is a host dpkg path hint, not proof of
+  identity or integrity. `package_checksum` is `true` for a match with
+  that package's recorded checksum and `false` for a mismatch. It is
+  discarded without `package`. Unknown fields of the sample are omitted.
+  `ObservedSocket.tcp_state` is an optional `ObservedTcpState` with the
+  same spelling on the wire and in `as_str()`. `valid_tcp_state()` accepts
+  absence even on older listeners. A reported state requires TCP and must
+  be `listen` exactly when `listening` is true. It belongs to the sample,
+  not to `Connection` or a `net.connect` event.
+  `Status::health_problems` derives the CLI and desktop agent health reasons
   from pipeline counters and required probes without changing the wire form.
   `Status.rule_health` (P1.6.7) is an optional `RuleHealth` object
   alongside `pipeline`, leaving all counter slots intact. Its four
@@ -112,6 +140,10 @@ What exists (P1.2.1 to P1.2.4):
   object means the agent does not report these counts, not four zeros.
   An optional `content` list carries up to five `Counter` values for
   the active IOC lists and entries, skipped local lists and YARA rules.
+  The separate optional `rule_health.ip_quality` list (`List<Counter, 4>`)
+  reports `ioc.ip.local.{lists,stale,future,undated}` for loaded local IP
+  lists. Current agents include all four counts, even zeros. Absence means
+  unreported. These dates are advisory, not an expiry policy.
 
 The crate docs (`cargo doc -p syte-common --no-deps`) give the exact
 wire form of each type.

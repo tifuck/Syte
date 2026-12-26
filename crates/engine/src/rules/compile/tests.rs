@@ -1,7 +1,9 @@
 use syte_common::Argv;
 
 use super::*;
-use crate::rules::{Code, FieldValue, RuleFile, Source, load_rule_set, parse_file};
+use crate::rules::{
+    Code, FieldValue, RuleFile, Source, load_compiled_rules, load_rule_set, parse_file,
+};
 
 pub(super) fn rule(id: &str, body: &str) -> String {
     format!(
@@ -73,17 +75,174 @@ fn dispatch_uses_candidate_mode_status_and_overrides() {
 }
 
 #[test]
-fn stateful_forms_fail_even_when_off_and_reserved_fields_stay_errors() {
-    for form in [
-        "sequence:\n  window: 1s\n  by: []\n  steps:\n    - event: process.fork\n    - event: process.exec",
-        "threshold:\n  event: auth.login\n  by: []\n  window: 1m\n  count: 2",
-    ] {
-        let set = load(&rule("T", form));
-        assert_eq!(
-            CompilationPlan::new(&set, Mode::Off, &[]).unwrap_err(),
-            CompileError::UnsupportedForm(set.rules()[0].id().clone())
+fn sequences_dispatch_once_per_kind_even_with_repeated_steps() {
+    for count in 2..=8 {
+        let steps = "\n    - event: process.exec".repeat(count - 1);
+        let body = format!(
+            "sequence:
+  window: 1s
+  by: []
+  steps:
+    - event: process.fork{steps}"
         );
+        let set = load(&rule("T", &body));
+        let plan = CompilationPlan::new(&set, Mode::Audit, &[]).unwrap();
+        assert_eq!(plan.bucket(EventKind::ProcessFork).len(), 1);
+        assert_eq!(plan.bucket(EventKind::ProcessExec).len(), 1);
+        let off = CompilationPlan::new(&set, Mode::Off, &[]).unwrap();
+        assert_eq!(off.bucket(EventKind::ProcessExec).len(), 0);
     }
+}
+
+#[test]
+fn sequence_matchers_use_rule_wide_indices_but_only_step_kinds() {
+    let set = load(&rule(
+        "T",
+        "sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - as: a
+      event: [process.exec, process.fork]
+      match:
+        any:
+          - process.name: one
+    - event: process.exec
+      match:
+        process.pid: {ref: a.process.pid}
+        process.name: two",
+    ));
+    for mode in [Mode::Off, Mode::Audit] {
+        let plan = CompilationPlan::new(&set, mode, &[]).unwrap();
+        assert_eq!(plan.literal_bytes(), 6);
+        assert_eq!(plan.budget.inputs, 3);
+        let m = TextMatchers::new(&plan).unwrap();
+        let hits = |kind, bytes: &[u8]| {
+            m.matches_sequence(
+                kind,
+                Field::ProcessName,
+                &value(bytes, false),
+                &mut EventBudget::new(1 << 24),
+            )
+            .unwrap()
+        };
+        for kind in [EventKind::ProcessExec, EventKind::ProcessFork] {
+            let one = hits(kind, b"one");
+            let two = hits(kind, b"two");
+            assert_eq!(one.contains(0, 0, 0), mode == Mode::Audit);
+            assert!(!one.contains(0, 2, 0));
+            assert!(!two.contains(0, 0, 0));
+            assert_eq!(
+                two.contains(0, 2, 0),
+                mode == Mode::Audit && kind == EventKind::ProcessExec
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_fields_keep_scan_costs_and_hits_in_their_own_pass() {
+    let text = [
+        rule("A", "event: process.exec\nmatch:\n  process.name: a"),
+        rule(
+            "B",
+            "sequence:
+  window: 1s
+  by: []
+  steps:
+    - event: process.exec
+      match:
+        process.name: {regex: a}
+    - event: process.fork",
+        ),
+    ]
+    .join("---\n");
+    let m = matchers(&text, &[]).unwrap();
+    let kind = EventKind::ProcessExec;
+    let field = Field::ProcessName;
+    let name = value(b"a", false);
+    let mut budget = EventBudget::new(9);
+    // Exactly one equality hit, with no regex allowance.
+    budget.reset(9, 0);
+    let single = m.matches(kind, field, &name, &mut budget).unwrap();
+    assert!(single.contains(0, 0, 0));
+    assert!(!single.contains(1, 0, 0));
+    assert_eq!(budget.balances(), Ok((0, 0)));
+    budget.reset(9, 0);
+    let exhausted = m.matches_sequence(kind, field, &name, &mut budget);
+    assert_eq!(exhausted.unwrap_err(), WorkExhausted);
+    let mut budget = EventBudget::new(6);
+    let sequence = m.matches_sequence(kind, field, &name, &mut budget).unwrap();
+    assert!(sequence.contains(1, 0, 0));
+    assert!(!sequence.contains(0, 0, 0));
+    assert_eq!(budget.remaining(), Ok(0));
+}
+
+#[test]
+fn unsupported_sequence_shapes_reject_the_file_even_when_off() {
+    let valid = "sequence:
+  window: 1m
+  by: []
+  steps:
+    - as: a
+      event: process.exec
+    - event: process.exec
+      match:
+        process.pid: {ref: a.process.pid}";
+    let mut cases = vec![
+        (valid.replace("[]", "[process.ancestors.pid]"), Code::R030),
+        (valid.replace("[]", "[process.first_seen.exe]"), Code::R019),
+        (
+            format!("{valid}\n        none:\n          - process.first_seen.exe: true"),
+            Code::R019,
+        ),
+        (format!("{valid}\n    - event: process.exec"), Code::R029),
+        (
+            valid.replace("a.process.pid", "a.process.ancestors.pid"),
+            Code::R029,
+        ),
+        (
+            valid.replace("process.pid:", "process.ancestors.pid:"),
+            Code::R029,
+        ),
+    ];
+    for group in ["all", "any", "none"] {
+        cases.push((
+            valid.replace(
+                "process.pid:",
+                &format!("{group}:\n          - process.pid:"),
+            ),
+            Code::R029,
+        ));
+    }
+    for (body, code) in cases {
+        let text = rule("T", &body);
+        load(&text); // These shapes are valid in the model, rejected by preflight.
+        let file = RuleFile {
+            source: Source::Local,
+            path: "plan.rules.yaml",
+            bytes: text.as_bytes(),
+        };
+        for mode in [Mode::Off, Mode::Audit] {
+            let compiled = load_compiled_rules(&[file], mode, &[]).unwrap();
+            let set = compiled.set();
+            assert!(set.rules().is_empty(), "{body}");
+            assert_eq!(set.skipped_files(), [Box::from(file.path)]);
+            assert_eq!(set.diagnostics()[0].code(), code, "{body}");
+        }
+    }
+}
+
+#[test]
+fn thresholds_fail_even_when_off_and_reserved_fields_stay_errors() {
+    let set = load(&rule(
+        "T",
+        "threshold:\n  event: auth.login\n  by: []\n  window: 1m\n  count: 2",
+    ));
+    assert_eq!(
+        CompilationPlan::new(&set, Mode::Off, &[]).unwrap_err(),
+        CompileError::UnsupportedForm(set.rules()[0].id().clone())
+    );
     let text = rule(
         "T",
         "event: net.connect\nmatch:\n  net.remote.domain: {exists: false}",
@@ -106,7 +265,10 @@ match:
     let raw: &[u8] = b"/a*\xff";
     let plan = CompilationPlan::new(&set, Mode::Audit, &[raw, b"/b", raw]).unwrap();
     assert_eq!(plan.bucket(EventKind::ProcessExec).len(), 1);
-    let condition = plan.rules()[0].single.condition().unwrap();
+    let Form::Single(single) = plan.rules()[0].rule.form() else {
+        panic!()
+    };
+    let condition = single.condition().unwrap();
     let Entry::Field(test) = &condition.entries()[0] else {
         panic!()
     };
@@ -291,7 +453,10 @@ match:
     let kind = EventKind::ProcessExec;
     let planned = plan.bucket(kind).next().unwrap();
     // Visit the last field and last operator first, without a running count.
-    let entries = planned.single.condition().unwrap().entries();
+    let Form::Single(single) = planned.rule.form() else {
+        panic!()
+    };
+    let entries = single.condition().unwrap().entries();
     let Entry::Field(test) = &entries[1] else {
         panic!()
     };

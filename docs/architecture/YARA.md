@@ -12,10 +12,11 @@ The engine compiles YARA rule files into one rule set and scans one open
 file with it, within size, time and memory limits. It returns a verdict;
 a match becomes an alert through the alert builder (section 8).
 
-Not here: when files are scanned (write-close P3.3.3, startup P3.3.5,
-schedules P3.3.6; on demand, the agent's `scan` worker of P3.3.8 in
-`crates/agent/src/control/scan.rs`), archives (P6.5.1), verdict caching
-for YARA and the scanner sandbox (P6.3.2). The starter rules of the
+The agent runs `scan` on demand and `live-scan` for pinned executables
+**after** exec and verified targets in the fixed watches. See
+[triggers and bounds](DETECTION.md#content-scanning-and-updates).
+Startup scans (P3.3.5), schedules (P3.3.6), archives (P6.5.1) and the
+scanner sandbox (P6.3.2) are planned. The starter rules of the
 default pack (P3.5.9) are listed in
 [rules/yara/](../../rules/yara/README.md). YARA-X never runs on the exec path (ADR-0013).
 
@@ -92,9 +93,10 @@ are kept in all, and the rest are counted (`dropped_findings`).
 The compiled set is immutable and shared between scanning threads
 (`Arc`). It has a generation, unique and increasing within the process,
 like the IOC set: a cached YARA verdict must name the generation it was
-made with, so that a new rule set never reuses an old verdict. This task
-caches nothing; the verdict carries the generation for the caller that
-will (P3.3.3).
+made with, so that a new rule set never reuses an old verdict. The engine
+itself caches nothing. The live worker reuses only completed `Clean` exec
+scans by SHA-256 and active rule set. A skip, failure or timeout never
+populates that cache.
 
 Compiled rules are never read from bytes: the agent compiles from
 verified source (THREAT-MODEL.md, GHSA-2jx3-ff3v-j7jj), and the
@@ -152,8 +154,8 @@ defaults the caller may change per scan (`ScanLimits`).
 
 ## 6. Scanning and verdicts
 
-The caller opens the file with `open_regular` (or holds a descriptor
-from fanotify) and passes it with its path; one `YaraScanner` per worker
+The caller passes an open descriptor and its path as a target selection
+hint, not as authority to reopen it. One `YaraScanner` per worker
 thread holds the YARA-X scanner, a `FileHasher` and the read buffer. A
 scan:
 
@@ -164,7 +166,7 @@ scan:
    deadline, keeping each hashed chunk in the buffer: one read, and the
    scanned bytes are exactly the hashed bytes. `FileHasher` refuses a
    file that changed while it was read. The digest is the alert's
-   evidence and the future cache key.
+   evidence and the cache key.
 4. Matches the buffer with the time left; a panic inside YARA-X is
    caught. No match but the deadline passed meanwhile (YARA-X checks
    its timeout once per second) is `TimedOut`, not `Clean`.
@@ -217,6 +219,6 @@ A `Matched` verdict raises one alert per matched rule through
   are heuristics, so by default they do not meet the `high` confidence
   automatic response needs (RESPONSE.md, condition 2). No ATT&CK ids.
 - Evidence: the file with path, id and digest; for an event trigger the
-  event and its process, as for an IOC hash match.
+  event and its process when known, as for an IOC hash match.
 - Dedupe key: the rule id, the trigger's process and the file, as for an
   IOC hash match.

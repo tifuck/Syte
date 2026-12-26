@@ -10,7 +10,7 @@ use super::{Assembly, Outcome, PackStatus, RuleFile, Totals, effective_mode, fin
 use crate::rules::compile::{Dispatch, Homes};
 use crate::rules::diag::{Code, Diagnostic, Diagnostics, excerpt};
 use crate::rules::{
-    CompilationPlan, CompileError, CompiledRules, Document, Override, Rule, TextMatchers,
+    CompilationPlan, CompileError, CompiledRules, Document, Field, Override, Rule, TextMatchers,
 };
 
 // One failed build, an effective pack baseline, at most 13 bisections
@@ -230,10 +230,21 @@ pub(super) fn diagnose(
         CompileError::PathTooLong(_) => (Code::R022, "expanded literal exceeds the path limit"),
         CompileError::UnsupportedForm(_) => (
             Code::R012,
-            "sequence and threshold rules are not supported by this evaluator",
+            "threshold rules are not supported by this evaluator",
+        ),
+        CompileError::UnsupportedField(_, Field::ProcessFirstSeenExe) => (
+            Code::R019,
+            "asynchronous `process.first_seen.exe` is not supported in sequences",
         ),
         CompileError::UnsupportedField(..) => (Code::R019, "field has no evaluator"),
-        CompileError::UnsupportedRef(_) => (Code::R021, "step reference in a single-event rule"),
+        CompileError::UnsupportedBy(_, field) => {
+            build_error = format!("sequence `by` requires a scalar, not `{}`", field.name());
+            (Code::R030, build_error.as_str())
+        }
+        CompileError::UnsupportedRef(_) => (
+            Code::R029,
+            "`ref` requires a top-level scalar comparison in step 2 of a two-step sequence",
+        ),
         CompileError::MatcherInputs(_) => (Code::R037, "expanded matcher link limit exceeded"),
         CompileError::Limit(_) => (Code::R037, "expanded literal byte limit exceeded"),
         CompileError::MatcherMemory => (Code::R037, "shared matcher memory budget exceeded"),

@@ -21,6 +21,7 @@ fn snapshot(parent: Option<ProcessKey>, name: &str) -> ProcessSnapshot {
 fn image(name: &str) -> Exec {
     Exec {
         argv: Argv::from_args([name]),
+        requested_path: None,
         cwd: None,
         env: None,
         stdio: None,

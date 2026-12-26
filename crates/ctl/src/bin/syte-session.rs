@@ -1,5 +1,5 @@
-//! Read-only graphical login client. Only a closed severity enum and a
-//! count cross to the desktop, never a title, id or evidence. The top bar
+//! Read-only graphical login client. Notifications use severity, count,
+//! fixed reasons and numeric PIDs, never agent-supplied text. The top bar
 //! indicator (`session/indicator.rs`) shows a closed state from
 //! `session/status.rs`, never agent text.
 
@@ -61,18 +61,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let changed = start_indicator();
+    let mut session = Session {
+        changed: start_indicator(),
+        ..Session::default()
+    };
     loop {
-        let session = Session {
-            changed: changed.clone(),
-            ..Session::default()
-        };
         let _ = run(
-            session,
+            &mut session,
             || UnixStream::connect(SOCKET_PATH),
             notify,
             thread::sleep,
         );
+        session.refresh();
         eprintln!("syte-session: trying again in five minutes");
         thread::sleep(RECHECK);
     }
@@ -100,9 +100,9 @@ fn start_indicator() -> Option<SyncSender<()>> {
 }
 
 fn run(
-    mut session: Session,
+    session: &mut Session,
     mut connect: impl FnMut() -> io::Result<UnixStream>,
-    mut deliver: impl FnMut(Severity, usize) -> bool,
+    mut deliver: impl FnMut(Notice) -> bool,
     mut backoff: impl FnMut(Duration),
 ) -> ExitCode {
     let mut delay = FIRST_RETRY;
@@ -126,7 +126,7 @@ fn run(
                 return ExitCode::FAILURE;
             }
             Err(Stop::Reset) => {
-                session.checkpoint = None;
+                session.refresh();
                 "agent refused the checkpoint; refreshing open alerts"
             }
             Err(Stop::Busy) => "agent busy",
@@ -309,6 +309,47 @@ struct Mark {
     severity: Severity,
 }
 
+#[derive(Clone, Copy)]
+struct Chain {
+    severity: Severity,
+    pid: Option<u32>,
+    reason: &'static str,
+}
+
+impl Chain {
+    fn from_alert(alert: &syte_common::Alert, item: &AlertItem) -> Option<Self> {
+        if alert.rule_id.is_truncated() || alert.category != syte_common::Category::Behavior {
+            return None;
+        }
+        let reason = match alert.rule_id.as_str()? {
+            "LNX-C2-0002" => {
+                "launch from shared memory and TCP connection attempt observed. Success unknown. Open Syte to review."
+            }
+            "LNX-PERSIST-0005" => {
+                "temporary program launch and cron or systemd file change observed. Persistence not confirmed. Check timing in Syte."
+            }
+            _ => return None,
+        };
+        let pid = item.alert.proc.as_ref().map(|p| p.key.pid());
+        Some(Self {
+            severity: alert.severity,
+            pid: pid.filter(|&p| p != 0),
+            reason,
+        })
+    }
+}
+
+struct Pending {
+    mark: Mark,
+    chain: Option<Chain>,
+}
+
+struct Notice {
+    severity: Severity,
+    count: usize,
+    chain: Option<Chain>,
+}
+
 #[derive(Default)]
 struct Session {
     // Keep the committed checkpoint, successful marks and rate limit on reconnect.
@@ -316,17 +357,25 @@ struct Session {
     recent: VecDeque<Mark>,
     next_allowed: Option<Instant>,
     through: Option<Cursor>,
-    pending: Vec<Mark>,
+    pending: Vec<Pending>,
     due: Option<Instant>,
     /// Asks the status thread to read the state again (bounded, lossy).
     changed: Option<SyncSender<()>>,
 }
 
 impl Session {
+    // Re-list open alerts without dispatching stale work or losing delivered marks.
+    fn refresh(&mut self) {
+        self.pending.clear();
+        self.due = None;
+        self.through = None;
+        self.checkpoint = None;
+    }
+
     fn follow(
         &mut self,
         stream: UnixStream,
-        mut deliver: impl FnMut(Severity, usize) -> bool,
+        mut deliver: impl FnMut(Notice) -> bool,
     ) -> Result<(), Stop> {
         self.pending.clear();
         self.due = None;
@@ -399,7 +448,8 @@ impl Session {
     }
 
     fn change(&mut self, item: &AlertItem) -> Result<(), Stop> {
-        let severity = item.alert.alert().ok_or(Stop::Protocol)?.severity;
+        let alert = item.alert.alert().ok_or(Stop::Protocol)?;
+        let severity = alert.severity;
         let key = item.alert.key();
         let Some(state) = item
             .state
@@ -408,7 +458,7 @@ impl Session {
         else {
             // Unknown is not open. An observed acknowledgement also ends
             // deduplication so the next reopen can notify again.
-            self.pending.retain(|m| m.key != key);
+            self.pending.retain(|p| p.mark.key != key);
             self.recent.retain(|m| m.key != key);
             return Ok(());
         };
@@ -418,14 +468,19 @@ impl Session {
             reopened: state.reopened,
             severity,
         };
-        if let Some(old) = self.pending.iter_mut().find(|m| m.key == key) {
-            *old = mark;
+        // Presentation details are not part of replay identity.
+        let pending = Pending {
+            mark,
+            chain: Chain::from_alert(alert, item),
+        };
+        if let Some(old) = self.pending.iter_mut().find(|p| p.mark.key == key) {
+            *old = pending;
         } else if !self.recent.contains(&mark) {
             if self.pending.len() == BATCH_LIMIT {
                 // Never evict a pending alert or pass the overflow cursor.
                 return Err(Stop::Full);
             }
-            self.pending.push(mark);
+            self.pending.push(pending);
         }
         Ok(())
     }
@@ -436,20 +491,25 @@ impl Session {
         }
     }
 
-    fn flush(&mut self, now: Instant, mut deliver: impl FnMut(Severity, usize) -> bool) {
+    fn flush(&mut self, now: Instant, mut deliver: impl FnMut(Notice) -> bool) {
         if self.due.is_none_or(|due| now < due) {
             return;
         }
-        let Some(highest) = self.pending.iter().map(|m| m.severity).max() else {
+        let Some(severity) = self.pending.iter().map(|p| p.mark.severity).max() else {
             return;
         };
+        let notice = Notice {
+            severity,
+            count: self.pending.len(),
+            chain: self.pending.iter().find_map(|p| p.chain),
+        };
         self.next_allowed = Some(now + NOTICE_INTERVAL);
-        if !deliver(highest, self.pending.len()) {
+        if !deliver(notice) {
             eprintln!("syte-session: desktop notification failed; retrying");
             self.due = self.next_allowed;
             return;
         }
-        for mark in self.pending.drain(..) {
+        for Pending { mark, .. } in self.pending.drain(..) {
             self.recent.retain(|m| m.key != mark.key);
             if self.recent.len() == BATCH_LIMIT {
                 self.recent.pop_front();
@@ -461,22 +521,44 @@ impl Session {
     }
 }
 
-fn notification(severity: Severity, count: usize) -> (&'static str, Vec<String>) {
+fn notification(notice: Notice) -> (&'static str, Vec<String>) {
+    let Notice {
+        severity,
+        count,
+        chain,
+    } = notice;
     let mut args = Vec::new();
     if severity == Severity::Critical {
         args.push("--urgency=critical".into());
     }
     let alerts = if count == 1 { "alert" } else { "alerts" };
     args.extend(["--icon=syte", "--app-name=Syte", "--", "Syte"].map(String::from));
-    args.push(format!(
-        "{count} {alerts}. Highest severity: {}. Open Syte to review.",
+    let mut body = format!(
+        "{count} {alerts}. Highest severity: {}. ",
         severity.as_str()
-    ));
+    );
+    if let Some(chain) = chain {
+        if count > 1 {
+            body.push_str(if chain.severity == Severity::Critical {
+                "Critical alert: "
+            } else {
+                "High alert: "
+            });
+        }
+        match chain.pid {
+            Some(pid) => body.push_str(&format!("PID {pid}: ")),
+            None => body.push_str("PID unavailable: "),
+        }
+        body.push_str(chain.reason);
+    } else {
+        body.push_str("Open Syte to review.");
+    }
+    args.push(body);
     ("/usr/bin/notify-send", args)
 }
 
-fn notify(severity: Severity, count: usize) -> bool {
-    let (program, args) = notification(severity, count);
+fn notify(notice: Notice) -> bool {
+    let (program, args) = notification(notice);
     let env = std::env::vars_os().collect();
     let Ok(mut child) = spawn::spawn(OsStr::new(program), &args, env, None) else {
         return false;

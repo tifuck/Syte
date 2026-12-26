@@ -1,0 +1,47 @@
+format: 1
+id: LNX-C2-0002
+title: Program from /dev/shm attempted an outbound TCP connection
+description: >
+  Syte observed execution below /dev/shm and an outbound TCP attempt within
+  60 seconds under the same process key. The destination is outside the
+  excluded address ranges, but may still be on this host. The attempt does
+  not prove that the destination was reached or that the program is malicious.
+false_positives:
+  - Build and test tools running from shared memory and fetching dependencies.
+  - Administrators staging network diagnostics in shared memory.
+attack: [T1071]
+severity: high
+confidence: medium
+class: sensitive
+status: experimental
+sequence:
+  window: 60s
+  by: [process.key]
+  steps:
+    - event: process.exec
+      match:
+        process.exe_id: {exists: true}
+        process.exe: {glob: /dev/shm/**, truncated: false}
+    - event: net.connect
+      match:
+        net.protocol: tcp
+        net.direction: outbound
+        net.remote.ip: {exists: true}
+        none:
+          - net.remote.ioc: true  # Excluded even if LNX-C2-0001 is overridden.
+          - net.remote.ip:
+              cidr:
+                - 0.0.0.0/8
+                - 10.0.0.0/8
+                - 100.64.0.0/10
+                - 127.0.0.0/8
+                - 169.254.0.0/16
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 224.0.0.0/3
+                - '::/127'
+                - 'fc00::/7'
+                - 'fe80::/10'
+                - 'fec0::/10'
+                - 'ff00::/8'
+response: []

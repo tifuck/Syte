@@ -220,6 +220,13 @@
 .alert-page li.alert-match::before { background: var(--signal, var(--text)); }
 .alert-page li time { grid-column: 1; grid-row: 1; color: var(--muted); }
 .alert-page li small { display: block; }
+.alert-page .alert-sequence li small { white-space: pre-wrap; unicode-bidi: plaintext; }
+@container (max-width: 420px) {
+  .alert-page .alert-sequence li { grid-template-columns: 6px minmax(0, 1fr); gap: 3px 8px; }
+  .alert-page .alert-sequence li::before { grid-column: 1; }
+  .alert-page .alert-sequence li time, .alert-page .alert-sequence li div { grid-column: 2; }
+  .alert-page .alert-sequence li time small { display: inline; margin-right: 8px; }
+}
 .alert-page summary {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto;

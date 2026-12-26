@@ -47,14 +47,50 @@
     const mode = el('div', 'settings-mode');
     const effective = el('strong', '', config.effective_mode);
     if (config.effective_mode === 'audit') effective.classList.add('settings-audit');
-    mode.append(effective, el('span', 'muted', 'Effective global mode'));
+    mode.append(effective, el('span', 'muted', 'Effective global rule mode'));
     box.append(mode, facts([
       ['Configured mode', config.configured_mode],
-      ['Automatic enforcement', config.enforcement_supported ? 'Supported' : 'Not supported']
+      ['Automatic rule enforcement', config.enforcement_supported ? 'Supported' : 'Not supported']
     ]));
-    const note = config.effective_mode === 'audit' ? 'Audit reports detections without stopping them automatically.' :
+    const note = config.effective_mode === 'audit' ? 'Rules report detections without stopping them automatically.' :
       'The global default is off. Individual rules may have overrides.';
     box.append(el('p', 'muted', note));
+    if (config.configured_mode === 'protect') {
+      box.append(el('p', 'muted', 'Protect allows a local root operator to confirm manual actions outside this window.'));
+    }
+    return box;
+  }
+
+  function preexec(pipeline, mode) {
+    const box = panel('Experimental pre-exec denial', 'shield');
+    const rows = items(pipeline).filter(row => row.name.startsWith('preexec.'));
+    if (!rows.length) {
+      box.append(el('p', 'muted', !pipeline || pipeline.truncated ? 'Status unknown: incomplete counters.' :
+        'Not supported by this agent build.'));
+      return box;
+    }
+    const count = key => {
+      const matches = rows.filter(row => row.name === `preexec.${key}`);
+      return matches.length === 1 ? matches[0].value : 'Not reported';
+    };
+    const configured = count('configured');
+    const armed = count('armed');
+    let state = 'Unknown: incomplete or inconsistent counters';
+    if (!pipeline.truncated) {
+      if (configured === '0' && armed === '0') state = 'Disabled: no list selected';
+      if (configured === '1' && armed === '0') state = 'Configured but not armed';
+      if (configured === '1' && armed === '1' && mode === 'protect') state = 'Armed';
+    }
+    box.append(facts([['At snapshot', state]]),
+      el('p', 'muted', 'Separate opt-in in Protect. Only eligible files directly in /var/tmp matching a known-bad SHA-256 can be denied. Timeouts allow execution.'));
+    const totals = el('details', 'shell-details');
+    totals.append(el('summary', '', 'Pre-exec counters'), facts([
+      ['Seen', count('seen')], ['Allowed', count('allowed')], ['Denied', count('denied')],
+      ['Timed out', count('timed_out')], ['Saturated', count('saturated')], ['Missed', count('missed')],
+      ['Cached', count('cached')], ['Skipped (guard or rate limit)', count('protected')],
+      ['Audit failures', count('audit_failed')], ['Errors', count('errors')]
+    ]));
+    box.append(totals);
     return box;
   }
 
@@ -146,7 +182,8 @@
           items(probes).some(row => typeof row?.name !== 'string' || typeof row.available !== 'boolean')) {
         throw new Error('The agent returned an incomplete or incompatible configuration. Check the client and agent versions.');
       }
-      agent.replaceChildren(response(config), running(config), capabilities(probes));
+      agent.replaceChildren(response(config), preexec(ctx.status.pipeline, config.configured_mode),
+        running(config), capabilities(probes));
     } catch (error) {
       if (ctx.signal.aborted) return;
       const notice = panel(error.title || 'Configuration unavailable', 'info');

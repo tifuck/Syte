@@ -63,11 +63,16 @@ use syte_trusted_files::config_file::{LoadError, Origin};
 use crate::logger;
 use crate::rules::{self, Rules};
 
+/// Executable digests per agent, about 200 bytes each.
+pub(crate) const EXEC_CACHE_ENTRIES: usize = 4096;
+
 /// The running configuration as later consumers read it, and the reload
 /// counters for `status`.
 #[derive(Debug)]
 pub struct ConfigState {
     running: Mutex<Running>,
+    #[cfg(feature = "preexec-lab")]
+    preexec_cache: Arc<syte_engine::ioc::VerdictCache>,
     reloads: AtomicU64,
     failures: AtomicU64,
     last_failed: AtomicBool,
@@ -104,6 +109,8 @@ impl ConfigState {
                 rules: Arc::new(rules),
                 rule_health,
             }),
+            #[cfg(feature = "preexec-lab")]
+            preexec_cache: Arc::new(syte_engine::ioc::VerdictCache::new(EXEC_CACHE_ENTRIES)),
             reloads: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             last_failed: AtomicBool::new(false),
@@ -111,6 +118,26 @@ impl ConfigState {
             pack_refusals: AtomicU64::new(u64::from(refused)),
             last_pack_refused: AtomicBool::new(refused),
         }
+    }
+
+    /// Share only digests across exec checks and reloads, never a policy verdict.
+    #[cfg(feature = "preexec-lab")]
+    pub(crate) fn preexec_cache(&self) -> Arc<syte_engine::ioc::VerdictCache> {
+        Arc::clone(&self.preexec_cache)
+    }
+
+    /// Read on the publishing thread before considering pre-exec admission.
+    #[cfg(feature = "preexec-lab")]
+    pub(crate) fn last_reload_failed(&self) -> bool {
+        self.last_failed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn refuse(&self, why: String) -> Outcome {
+        // Whoever sees the log line sees the counters that go with it.
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        self.last_failed.store(true, Ordering::Relaxed);
+        log::error!("reload: configuration refused: {why}; keeping the running configuration");
+        Outcome::Refused(why)
     }
 
     /// Records whether the latest rule load refused the configured pack.
@@ -202,6 +229,7 @@ impl ConfigState {
             (Arc::clone(&running.rules), running.rule_health.clone())
         };
         health.content = rules.content_counters();
+        health.ip_quality = Some(rules.ip_quality(SystemTime::now()));
         (self.pipeline_counters(&rules), health)
     }
 
@@ -301,35 +329,27 @@ pub fn reload(
             Arc::clone(&running.rules),
         )
     };
-    // Counters first, the log line last: whoever sees the line sees the
-    // counters that go with it.
-    let refuse = |why: String| {
-        state.failures.fetch_add(1, Ordering::Relaxed);
-        state.last_failed.store(true, Ordering::Relaxed);
-        log::error!("reload: configuration refused: {why}; keeping the running configuration");
-        Outcome::Refused(why)
-    };
     let shown = logger::escape(&path.to_string_lossy());
     let (file, origin) = match loaded {
         Ok(loaded) => loaded,
-        Err(e) => return refuse(e.to_string()),
+        Err(e) => return state.refuse(e.to_string()),
     };
     if origin == Origin::Defaults && running_origin == Origin::File {
-        return refuse(format!(
+        return state.refuse(format!(
             "{shown}: the file was removed since it was read; restore it, or write an empty \
              file for the defaults"
         ));
     }
     let next = match running.reloaded(&file) {
         Ok(next) => next,
-        Err(e) => return refuse(format!("{shown}: {e}")),
+        Err(e) => return state.refuse(format!("{shown}: {e}")),
     };
     let rules = match load_rules(&next, &running_rules) {
         Ok(rules) => rules,
         Err(error) => {
             state.note_pack(error.pack_refused);
             error.home_diagnostics.record(&mut state.lock().rule_health);
-            return refuse(error.reason);
+            return state.refuse(error.reason);
         }
     };
     state.note_pack(rules.pack_refused());
@@ -380,6 +400,78 @@ impl Requests {
     pub fn take(&self) -> bool {
         self.0.swap(false, Ordering::AcqRel)
     }
+}
+
+#[cfg(all(test, feature = "preexec-lab"))]
+#[test]
+fn preexec_reload_gate_stays_closed_until_a_successful_publication() {
+    let config =
+        Config::from_toml_str("[response]\nmode = 'protect'\npre_exec_list = 'local-demo'")
+            .unwrap();
+    let state = ConfigState::new(config.clone(), Origin::File, Rules::empty());
+    let attempt = |candidate| {
+        reload(
+            &state,
+            Path::new("agent.toml"),
+            Ok((config.clone(), Origin::File)),
+            |_, _| candidate,
+            |_| {},
+        )
+    };
+    assert!(!state.last_reload_failed());
+    for pack_refused in [true, false] {
+        let refused = attempt(Err(rules::LoadError {
+            reason: "invalid candidate".into(),
+            pack_refused,
+            home_diagnostics: rules::homes::Diagnostics::default(),
+        }));
+        assert!(matches!(refused, Outcome::Refused(_)));
+        assert!(state.last_reload_failed());
+        let (generation, running, _) = state.published();
+        assert_eq!(generation, 0);
+        assert_eq!(running.response().pre_exec_list, "local-demo");
+    }
+    let accepted = attempt(Ok(Rules::empty()));
+    assert!(matches!(accepted, Outcome::Reloaded { .. }));
+    assert_eq!(state.published().0, 1);
+    assert!(!state.last_reload_failed());
+}
+
+#[cfg(all(test, feature = "preexec-lab"))]
+#[test]
+fn preexec_cache_is_per_agent_and_does_not_pin_a_publication() {
+    let state = || ConfigState::new(Config::default(), Origin::File, Rules::empty());
+    let agent = state();
+    let cache = agent.preexec_cache();
+    assert!(!Arc::ptr_eq(&cache, &state().preexec_cache()));
+    let old = Arc::downgrade(&agent.rules());
+    let next = Config::from_toml_str(
+        "[response]\nmode = 'protect'\npre_exec_list = 'local-demo'\n\
+         pre_exec_timeout_ms = 25\npre_exec_max_bytes = 512\n",
+    )
+    .unwrap();
+    let outcome = reload(
+        &agent,
+        Path::new("agent.toml"),
+        Ok((next, Origin::File)),
+        |_, _| Ok(Rules::empty()),
+        |_| {},
+    );
+    assert!(matches!(outcome, Outcome::Reloaded { .. }));
+    assert!(old.upgrade().is_none());
+    let (generation, config, rules) = agent.published();
+    assert_eq!(generation, 1);
+    let response = config.response();
+    assert_eq!(response.mode, syte_common::Mode::Protect);
+    assert_eq!(response.pre_exec_list, "local-demo");
+    assert_eq!(response.pre_exec_timeout_ms, 25);
+    assert_eq!(response.pre_exec_max_bytes, 512);
+    assert!(matches!(agent.refuse("busy".into()), Outcome::Refused(_)));
+    let (after, active, running) = agent.published();
+    assert_eq!(after, generation);
+    assert!(Arc::ptr_eq(&active, &config));
+    assert!(Arc::ptr_eq(&running, &rules));
+    assert!(Arc::ptr_eq(&cache, &agent.preexec_cache()));
 }
 
 #[cfg(test)]

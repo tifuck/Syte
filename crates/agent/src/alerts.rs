@@ -22,20 +22,24 @@
 //!   [`Pending`] answer at once; the `alerts` thread fills it and wakes the
 //!   control thread through the control socket's `eventfd`
 //!   ([`Waker`](crate::control::tap::Waker)), and the control thread takes
-//!   it with [`Pending::try_take`]. Neither side waits on the disk.
+//!   it with [`Pending::try_take`]. The manual response worker instead
+//!   uses `Pending::wait` with a deadline. Intent acknowledgements have no
+//!   buffer: if the response worker is not waiting, the store owner cancels
+//!   the intent. The control and consumer threads never wait on the disk.
 //!
 //! One state directory has one owner per process: [`AlertService::start`]
 //! refuses a directory whose `alerts` thread has not ended, also one left
 //! running after a shutdown deadline passed. No lock is held across a
-//! database call and no other thread waits for one.
+//! database call. Manual requests carry data only, never executable work.
 //!
 //! # Bounds
 //!
-//! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 1 entries.
-//! Writes in the channel are capped at [`WRITES_MAX`] and client requests
-//! at [`READS_MAX`], so neither can take the other's room and the last
-//! entry is always free for the stop request. A client request holds two
-//! places: one in the channel until the `alerts` thread takes it (a
+//! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 2 entries.
+//! One place is reserved for a manual finish and another for stop. The
+//! writer reserves the finish place before approving an intent. Only its
+//! sequence can claim it until the finish and its answer are both dropped.
+//! Writes and ordinary clients cannot take either reserve. An ordinary
+//! request holds two places: one in the channel until it is taken (a
 //! dropped [`Pending`] does not free it), and one answer place from
 //! [`AlertClient::request`] until its [`Pending`] is dropped, answered or
 //! not. So a stalled or vanished client holds at most [`READS_MAX`]
@@ -59,8 +63,14 @@
 //! again, which is harmless. If the feedback channel is full the key is
 //! lost and counted: the next update of that alert fails the same way and
 //! sends it again. The first failure after a success is logged; later ones
-//! are only counted until a write succeeds again. No failure is retried
-//! and nothing loops back into the event queue.
+//! are only counted until a write succeeds again. Alert writes are not
+//! retried and nothing loops back into the event queue. Audit finalization
+//! alone gets one immediate retry on database or I/O failure.
+//! An unresolved manual outcome prevents further manual intents and is
+//! reconciled when idle and at shutdown, never by repeating the effect.
+//! With `preexec-lab`, one separate intent uses ordinary read capacity for
+//! admission and an atomic outcome swept by the writer. An uncertain result
+//! or failed finalization closes that slot for the rest of the run.
 //!
 //! # Live alert feed (P1.6.3)
 //!
@@ -116,6 +126,8 @@
 //!   match is already checked against it. A row the engine refuses is left
 //!   out, counted (`alerts.allowlist_invalid`) and logged by id and reason,
 //!   never by value, at most [`INVALID_LOGGED_MAX`] lines per build.
+//!   The writer retains the same `Arc` for manual checks only after a
+//!   complete, valid refresh. Until then forward requests are refused.
 //! - A new set goes into one shared slot, replacing a set the consumer
 //!   has not taken yet, and a flag is raised. [`AlertPath::alerter`]
 //!   checks the flag before every match and takes the slot with
@@ -220,13 +232,23 @@
 //!   open makes the next update or incident write fail as "not found",
 //!   which the failure paths above already handle.
 //!
-//! # Exec checks (P3.3.3)
+//! # Live content checks
 //!
-//! [`LiveRules`] hands every `process.exec` to the `exec-ioc` worker, which
-//! compares the SHA-256 of the running executable with the IOC lists
-//! ([`exec_ioc`] module docs). A match is raised here like a rule match and
-//! cites the exec event. `alerts.exec_ioc_*` counts the checks and, by
-//! reason, the execs that were not checked.
+//! [`LiveRules`] hands `process.exec` to the `exec-ioc` worker for hashing
+//! ([`exec_ioc`] module docs). The live scanner receives verified executable
+//! descriptors for YARA and file events for content checks. Only the consumer
+//! publishes matches, against the active lists and YARA generation, citing
+//! the triggering event. `alerts.exec_ioc_*` counts the executable checks
+//! and, by reason, the execs that were not checked.
+//!
+//! # Live sequences
+//!
+//! [`LiveRules`] correlates each original event once. Partial sequences and
+//! replay state never cross rule publications. `alerts.sequence_active`
+//! counts partials; `alerts.sequence_evicted` and `alerts.sequence_barrier_evicted`
+//! count partial and barrier evictions across publications. Only partial loss
+//! shares the rate gate for exhausted rule evaluations.
+//! Verified digests are optional evidence, never a prerequisite for matching.
 //!
 //! # First-seen executables (P3.6.1)
 //!
@@ -243,9 +265,9 @@
 //! [`AlertService::shutdown`] runs after the pipeline and the control
 //! thread, which stop by [`others_deadline`]: [`SHUTDOWN_RESERVE`] of the
 //! daemon's one deadline is kept for storing alerts, however slowly the
-//! pipeline stops. It refuses
-//! new requests, stores what is already queued (at most one
-//! channel's worth) and ends the thread by the deadline. A thread still
+//! pipeline stops. It refuses new work except the exact outstanding
+//! manual finish, drains queued requests and waits for that finish only
+//! until the same deadline, never for its answer to be dropped. A thread still
 //! busy then stays detached, keeps its claim on the state directory and
 //! ends with the process. A client request still queued when the channel
 //! goes away answers [`Refused::Stopped`].
@@ -257,22 +279,24 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syte_common::{
-    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventStamper,
-    Ident, MonoTime, RequestId, SensorEvent, SharedBody, StoreConfig, User, WallTime,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventPayload,
+    EventStamper, FileId, Ident, MonoTime, RequestId, SensorEvent, Sha256, SharedBody, StoreConfig,
+    User, WallTime,
 };
 use syte_engine::alert::{
-    AgentAlert, AlertOutcome, AlertUpdate, Alerter, Context, KnownBad, Raise, Trigger, YaraMatch,
+    AgentAlert, AlertOutcome, AlertUpdate, Alerter, Cited, Context, KnownBad,
+    Matched as RuleMatched, Raise, RuleMatch, Trigger, YaraMatch,
 };
 use syte_engine::allowlist::{Allowlist, Entry, EntryError, EntryId};
 use syte_engine::incident::{Incident, IncidentChange, IncidentCounters, Incidents};
 use syte_engine::ioc::IocSet;
 use syte_engine::process_tree::ProcessTree;
-use syte_engine::rules::{EvaluationScratch, EventMatches};
+use syte_engine::rules::{EvaluationScratch, EventMatches, SequenceMatches, SequenceState};
 use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AlertChangeQuery, AllowlistId, ChangeSeq, ConditionalAck,
     IncidentClose, IncidentRecord, ListedAlert, NewAllowlistEntry, Pruned, Retention, Store,
@@ -283,12 +307,18 @@ use crate::control::scan::{Finding, Inbox, Matched};
 use crate::control::server::alert_item;
 use crate::control::tap::{Hub, Subscription};
 use crate::reload::ConfigState;
+use crate::rules::Rules;
 use crate::stage::Consumer;
 
 mod exec_ioc;
 use exec_ioc::{Checked, ExecIoc};
 mod first_seen;
 use first_seen::{Batch, FirstSeen, Held, Seen};
+mod live;
+#[cfg(feature = "preexec-lab")]
+mod preexec;
+#[cfg(feature = "preexec-lab")]
+pub(crate) use preexec::PreExecPermit;
 
 /// Alert writes and updates the channel holds at once; their bytes are
 /// bounded too ([`WRITE_BYTES_MAX`]).
@@ -299,8 +329,8 @@ pub const WRITES_MAX: usize = 32;
 /// cited events each (about 1.3 MiB per alert).
 pub const WRITE_BYTES_MAX: usize = 8 << 20;
 
-/// Client requests at once, all clients together. Each holds one place
-/// in the channel until the `alerts` thread takes it, and one answer
+/// Ordinary client requests at once, excluding the reserved manual finish.
+/// Each holds one channel place until the `alerts` thread takes it, and one answer
 /// place until its [`Pending`] is dropped; both are capped.
 pub const READS_MAX: usize = 4;
 
@@ -358,8 +388,14 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// milliseconds of work (module docs, retention).
 pub const PRUNE_BATCH: usize = 256;
 
-/// The request channel: writes, client requests and the stop request.
-const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 1;
+/// Writes, ordinary clients, one manual finish and one stop request.
+const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 2;
+
+/// Not a SQLite sequence (positive signed integers only).
+const FINISH_BUSY: u64 = u64::MAX;
+
+/// Time between idle attempts to persist the single known outcome.
+const FINISH_RETRY: Duration = Duration::from_secs(5);
 
 /// Every health alert kind, in flag order.
 const HEALTH_KINDS: [AgentAlert; AgentAlert::ALL.len()] = AgentAlert::ALL;
@@ -461,6 +497,26 @@ pub enum ClientRequest {
     Actions(Option<u64>),
     /// One alert by its exact key, with its state ([`AlertState`]).
     Get(EventKey),
+    /// Read the stored evidence and check the current allowlist. Pass
+    /// `true` for kill-tree and suspend-tree to guard descendants too.
+    ManualReview(EventKey, bool),
+    /// Look up an original effect for recovery, by audit sequence.
+    ManualReceipt(u64),
+    /// Record a manual request from the response worker.
+    ManualRecord {
+        /// The worker fills the operator from authenticated peer credentials.
+        log: Box<syte_store::ManualLog>,
+        /// Required for a forward intent: recheck this open revision and
+        /// the allowlist immediately before writing the intent.
+        expected: Option<u64>,
+    },
+    /// Complete an intent after the response worker reports its outcome.
+    ManualFinish {
+        /// The intent's audit sequence.
+        seq: u64,
+        /// The result of the attempt.
+        outcome: syte_common::ActionOutcome,
+    },
     /// Acknowledges one alert by its exact key and reads its state back in
     /// the same request, so no repeat can reopen it in between.
     Acknowledge {
@@ -520,6 +576,12 @@ pub enum ClientRequest {
     },
 }
 
+impl ClientRequest {
+    fn manual_intent(&self) -> bool {
+        matches!(self, Self::ManualRecord { log, .. } if log.outcome.is_none())
+    }
+}
+
 /// One page of [`ClientRequest::List`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertPage {
@@ -576,8 +638,16 @@ pub enum ClientAnswer {
     /// The acknowledgement and the state after it, or `None` for an
     /// unknown key.
     Acknowledge(syte_store::Result<Option<Box<Acknowledged>>>),
-    /// A conditional acknowledgement found another revision: nothing was
-    /// written, audited, positioned or published.
+    /// The alert and whether an exemption applies or cannot be ruled out.
+    ManualReview(syte_store::Result<Option<(Box<StoredAlert>, bool)>>),
+    /// The original effect, if still available for recovery.
+    ManualReceipt(syte_store::Result<Option<syte_common::ManualReceipt>>),
+    /// Audit sequence of a recorded preview, refusal or intent.
+    ManualRecord(syte_store::Result<u64>),
+    /// Whether the intent was completed in the audit.
+    ManualFinish(syte_store::Result<()>),
+    /// A conditional acknowledgement or manual guard failed. Nothing
+    /// was written; the response worker must audit a refusal separately.
     Stale,
     /// The new subscriber, or `None` for a client without a hub.
     Subscribe(syte_store::Result<Option<AlertFeed>>),
@@ -753,6 +823,9 @@ struct Shared {
     merged: AtomicU64,
     dedupe_evicted: AtomicU64,
     dedupe_full: AtomicU64,
+    sequence_active: AtomicU64,
+    sequence_evicted: AtomicU64,
+    sequence_barrier_evicted: AtomicU64,
     suppressed: AtomicU64,
     unstamped: AtomicU64,
     store_refused: AtomicU64,
@@ -800,6 +873,7 @@ struct Shared {
     cap_health: CapHealth,
     exec_ioc: Arc<exec_ioc::Stats>,
     first_seen: Arc<first_seen::Stats>,
+    live: Arc<live::Stats>,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -811,6 +885,13 @@ struct Shared {
     reads_queued: AtomicUsize,
     /// Client requests whose [`Pending`] is not dropped yet.
     reads_held: AtomicUsize,
+    /// Zero if free, FINISH_BUSY while recording or finishing, otherwise
+    /// the one audit sequence whose completion has reserved the channel.
+    finish: AtomicU64,
+    /// A known outcome is still awaiting a durable store update.
+    unresolved: AtomicBool,
+    /// Published before stopping, so a late completion gets no extra time.
+    shutdown_deadline: OnceLock<Instant>,
     stopping: AtomicBool,
     failed: AtomicBool,
 }
@@ -831,21 +912,75 @@ impl Shared {
     }
 }
 
-/// Where the `alerts` thread puts one client answer: a one-slot channel
-/// and the control thread's wake-up.
+/// The queued finish and its Pending share this permit. Dropping either
+/// side early cannot admit another finish or intent while the other lives.
+#[derive(Debug)]
+struct FinishSlot(Arc<Shared>);
+
+impl FinishSlot {
+    fn claim(shared: &Arc<Shared>, seq: u64) -> Option<Arc<Self>> {
+        if seq == 0 || seq == FINISH_BUSY {
+            return None;
+        }
+        // An idle slot permits an idempotent replay only during normal service.
+        let owner = shared
+            .finish
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |owner| {
+                if shared.unresolved.load(Ordering::Acquire) {
+                    return None;
+                }
+                if shared.stopping.load(Ordering::Acquire) {
+                    let deadline = shared.shutdown_deadline.get()?;
+                    return (owner == seq && Instant::now() < *deadline).then_some(FINISH_BUSY);
+                }
+                (owner == 0 || owner == seq).then_some(FINISH_BUSY)
+            })
+            .ok()?;
+        let slot = Self(Arc::clone(shared));
+        if owner == 0 && shared.stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Arc::new(slot))
+    }
+}
+
+impl Drop for FinishSlot {
+    fn drop(&mut self) {
+        self.0.finish.store(0, Ordering::Release);
+    }
+}
+
+/// One answer slot (a rendezvous for intents) and the control thread's wake-up.
 struct Reply {
     answer: SyncSender<ClientAnswer>,
     wake: Option<Arc<Hub>>,
+    queued_read: Option<Arc<Shared>>,
+    _finish: Option<Arc<FinishSlot>>,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        // Also return the place on send failure or channel teardown.
+        self.dequeue();
+    }
 }
 
 impl Reply {
-    /// Never blocks: the slot is empty, or the client is gone.
-    fn send(self, answer: ClientAnswer) {
-        if self.answer.try_send(answer).is_ok()
-            && let Some(hub) = &self.wake
-        {
+    fn dequeue(&mut self) {
+        if let Some(shared) = self.queued_read.take() {
+            release(&shared.reads_queued, 1);
+        }
+    }
+
+    /// Never wait for a receiver, even for an intent acknowledgement.
+    fn send(self, answer: ClientAnswer) -> bool {
+        if self.answer.try_send(answer).is_err() {
+            return false;
+        }
+        if let Some(hub) = &self.wake {
             hub.waker().wake();
         }
+        true
     }
 }
 
@@ -865,17 +1000,18 @@ enum Request {
         bytes: usize,
     },
     Client(ClientRequest, Reply),
+    #[cfg(feature = "preexec-lab")]
+    PreExec(Box<preexec::Submission>),
     Stop,
 }
 
-/// The answer to one client request, owned by the control thread. Holds
-/// one of the [`READS_MAX`] answer places until dropped; the request's
-/// channel place is freed when the `alerts` thread takes it, whether or
-/// not the `Pending` still exists.
+/// Holds one of the [`READS_MAX`] ordinary answer places until dropped,
+/// or shares the dedicated manual finish place with the queued request.
 #[derive(Debug)]
 pub struct Pending {
     answer: Receiver<ClientAnswer>,
     shared: Arc<Shared>,
+    finish: Option<Arc<FinishSlot>>,
 }
 
 impl Pending {
@@ -890,9 +1026,10 @@ impl Pending {
         }
     }
 
-    /// Waits up to `timeout` for the answer (tests).
-    #[cfg(test)]
-    fn wait(&self, timeout: Duration) -> Option<Result<ClientAnswer, Refused>> {
+    /// Waits up to `timeout` on the response worker, never on the control
+    /// thread. A timeout never authorizes an effect. An intent can still
+    /// be recorded, but the writer cancels it if the handoff fails.
+    pub(crate) fn wait(&self, timeout: Duration) -> Option<Result<ClientAnswer, Refused>> {
         match self.answer.recv_timeout(timeout) {
             Ok(answer) => Some(Ok(answer)),
             Err(RecvTimeoutError::Timeout) => None,
@@ -903,7 +1040,9 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        release(&self.shared.reads_held, 1);
+        if self.finish.is_none() {
+            release(&self.shared.reads_held, 1);
+        }
     }
 }
 
@@ -1244,7 +1383,7 @@ impl LocalActivity {
         if let Some((matches, exhausted)) = self.take() {
             log::warn!(
                 "alert store unavailable: {matches} rule matches without allowlist checks, \
-                 {exhausted} events exhausted the evaluation budget; no alerts stored"
+                 {exhausted} events exhausted the work or sequence state budget; no alerts stored"
             );
         }
     }
@@ -1256,10 +1395,14 @@ impl LocalActivity {
 pub(crate) struct LiveRules {
     state: Arc<ConfigState>,
     scratch: EvaluationScratch,
+    sequences: SequenceState,
+    publication: Weak<Rules>,
+    exec_digests: VecDeque<(EventKey, FileId, Sha256)>,
     output: Result<AlertPath, Arc<LocalActivity>>,
     /// Matches of on-demand scans, raised on every wake.
     scans: Arc<Inbox>,
     exec: ExecIoc,
+    live: live::Live,
 }
 
 impl LiveRules {
@@ -1270,17 +1413,26 @@ impl LiveRules {
     ) -> (Self, Option<Arc<LocalActivity>>) {
         let output = path.ok_or_else(Arc::default);
         let local = output.as_ref().err().cloned();
-        let stats = output
-            .as_ref()
-            .map_or_else(|_| Arc::default(), |path| Arc::clone(&path.shared.exec_ioc));
-        let exec = ExecIoc::start(Arc::clone(&state), crate::probe::proc_root(), stats);
+        let (exec_stats, live_stats) = output.as_ref().map_or_else(
+            |_| (Arc::default(), Arc::default()),
+            |path| {
+                let shared = &path.shared;
+                (Arc::clone(&shared.exec_ioc), Arc::clone(&shared.live))
+            },
+        );
+        let exec = ExecIoc::start(Arc::clone(&state), crate::probe::proc_root(), exec_stats);
+        let live = live::Live::start(Arc::clone(&state), live_stats);
         (
             Self {
                 state,
                 scratch: EvaluationScratch::default(),
+                sequences: SequenceState::default(),
+                publication: Weak::new(),
+                exec_digests: VecDeque::new(),
                 output,
                 scans,
                 exec,
+                live,
             },
             local,
         )
@@ -1308,15 +1460,107 @@ impl LiveRules {
         }
     }
 
-    /// Counts an event whose evaluation ran out of budget.
-    fn exhausted(&self, flags: &HealthFlags) {
-        self.state.note_evaluation_exhausted();
+    /// Signal a work or state budget loss once per event. Capacity evictions
+    /// have their own counter, not part of the evaluation work counter.
+    fn evaluation_loss(&self, flags: &HealthFlags, exhausted: bool) {
+        if exhausted {
+            self.state.note_evaluation_exhausted();
+        }
         match &self.output {
             Ok(_) => {
                 flags.raise(AgentAlert::RuleEvaluationExhausted);
             }
             Err(local) => bump(&local.exhausted),
         }
+    }
+
+    fn sync_publication(&mut self, rules: &Arc<Rules>) {
+        // The weak reference prevents address reuse without retaining the pack.
+        if self.publication.as_ptr() != Arc::as_ptr(rules) {
+            self.sequences.clear();
+            self.exec_digests.clear();
+            self.publication = Arc::downgrade(rules);
+        }
+    }
+
+    fn publish_sequences(&self) {
+        if let Ok(path) = &self.output {
+            let active = u64::try_from(self.sequences.len()).unwrap_or(u64::MAX);
+            path.shared.sequence_active.store(active, Ordering::Relaxed);
+            path.shared
+                .sequence_evicted
+                .store(self.sequences.evicted(), Ordering::Relaxed);
+            path.shared
+                .sequence_barrier_evicted
+                .store(self.sequences.barrier_evicted(), Ordering::Relaxed);
+        }
+    }
+
+    fn idle_sequences(&mut self, now: MonoTime) {
+        self.sync_publication(&self.state.rules());
+        self.sequences.expire(now);
+        self.publish_sequences();
+    }
+
+    fn sequence_wait(&mut self) -> Option<Duration> {
+        if self.sequences.is_empty() {
+            self.exec_digests.clear();
+            None
+        } else {
+            Some(HEALTH_INTERVAL)
+        }
+    }
+
+    /// Context indexes digests by FileId alone. Enrich only the unambiguous
+    /// exec in a pair; a later write may have reused the very same inode.
+    fn sequence_digest(&self, earlier: &[Cited<'_>], last: &Event) -> Option<(FileId, Sha256)> {
+        let [Cited::Event(exec)] = earlier else {
+            return None;
+        };
+        if !matches!(exec.payload, EventPayload::ProcessExec(_)) {
+            return None;
+        }
+        let id = exec.proc.as_ref()?.snapshot.as_ref()?.exe_id?;
+        match &last.payload {
+            EventPayload::NetConnect(_) => {}
+            EventPayload::FileWriteClose(file) if file.id != Some(id) => {}
+            EventPayload::FileRenameTo(file) if file.id != Some(id) => {}
+            _ => return None,
+        }
+        self.exec_digests
+            .iter()
+            .find(|(key, file, _)| *key == exec.key() && *file == id)
+            .map(|(_, _, digest)| (id, *digest))
+    }
+
+    fn sequence_hits(&mut self, matches: &SequenceMatches<'_>, stamper: &mut EventStamper) {
+        matches.visit(|_, hit| {
+            let RuleMatched::Sequence { earlier, last } = hit.matched else {
+                return;
+            };
+            let digest = self.sequence_digest(earlier, last);
+            let path = match &mut self.output {
+                Ok(path) => path,
+                Err(local) => return bump(&local.matches),
+            };
+            let outcome = path.alerter().rule_match(&RuleMatch {
+                context: Context {
+                    digests: digest.as_slice(),
+                    ..hit.context
+                },
+                ..hit
+            });
+            let mut cited = Vec::new();
+            if matches!(outcome, AlertOutcome::Raise(_)) {
+                for citation in earlier {
+                    if let Cited::Event(event) = *citation {
+                        cited.push(event.clone());
+                    }
+                }
+                cited.push(last.clone());
+            }
+            path.handle(outcome, cited, |alert| stamper.stamp(alert));
+        });
     }
 
     /// Raises the finished exec checks that match the lists in force now;
@@ -1326,7 +1570,15 @@ impl LiveRules {
             return;
         }
         let rules = self.state.rules();
-        for checked in checks {
+        for mut checked in checks {
+            self.live.submit_exec(&mut checked);
+            if self.output.is_ok() && !self.sequences.is_empty() {
+                if self.exec_digests.len() == exec_ioc::PENDING_MAX {
+                    self.exec_digests.pop_front();
+                }
+                self.exec_digests
+                    .push_back((checked.event.key(), checked.file_id, checked.digest));
+            }
             match &mut self.output {
                 Ok(path) => path.exec_finding(checked, rules.ioc(), |alert| stamper.stamp(alert)),
                 Err(local) => {
@@ -1334,6 +1586,74 @@ impl LiveRules {
                         bump(&local.matches);
                     }
                 }
+            }
+        }
+    }
+
+    /// Bind the ticket and submit its evidence before building the next match.
+    fn live_match(
+        &mut self,
+        event: &Event,
+        stamper: &mut EventStamper,
+        build: impl FnOnce(&mut Alerter) -> AlertOutcome,
+    ) {
+        match &mut self.output {
+            Ok(path) => {
+                let outcome = build(path.alerter());
+                let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+                    vec![event.clone()]
+                } else {
+                    Vec::new()
+                };
+                path.handle(outcome, cited, |alert| stamper.stamp(alert));
+            }
+            Err(local) => bump(&local.matches),
+        }
+    }
+
+    fn raise_live(&mut self, items: Vec<live::ResultItem>, stamper: &mut EventStamper) {
+        for item in items {
+            let rules = self.state.rules();
+            let event = &item.event;
+            let trigger = Trigger::Event(event);
+            let file_id = Some(item.file_id);
+            let mut matched = false;
+            // Exec IOC matches were already handled when the hash arrived.
+            if item.check_ioc
+                && let Some(hit) = rules.ioc().lookup_sha256(&item.digest)
+            {
+                matched = true;
+                self.live_match(event, stamper, |alerter| {
+                    alerter.known_bad(&KnownBad {
+                        hit,
+                        path: &item.path,
+                        file_id,
+                        trigger,
+                        context: Context::default(),
+                    })
+                });
+            }
+            if let (Some(scanned), Some(active)) = (&item.yara, rules.yara())
+                && Arc::ptr_eq(scanned, active)
+            {
+                for hit in &item.hits {
+                    matched = true;
+                    self.live_match(event, stamper, |alerter| {
+                        alerter.yara(&YaraMatch {
+                            hit,
+                            digest: item.digest,
+                            path: &item.path,
+                            file_id,
+                            trigger,
+                            context: Context::default(),
+                        })
+                    });
+                }
+            }
+            if !matched && let Some(previous) = item.previous {
+                self.live_match(event, stamper, |alerter| {
+                    alerter.integrity(event, &item.path, item.file_id, previous, item.digest)
+                });
             }
         }
     }
@@ -1349,28 +1669,37 @@ impl Consumer for LiveRules {
         flags: &HealthFlags,
         stamper: &mut EventStamper,
     ) {
-        let Some(tree) = tree else { return };
+        self.live.submit_file(&event);
         let rules = self.state.rules();
-        self.exec.submit(&event, rules.ioc());
+        self.exec.submit(&event, &rules);
+        let Some(tree) = tree else { return };
         let seen = self
             .output
             .as_mut()
             .map_or(Seen::Unknown, |path| path.first_seen.look(&event));
         let known = (seen == Seen::Known).then_some(false);
+        self.sync_publication(&rules);
         let generation = rules.generation();
-        let Ok(matches) = generation.rule_matches_with(&event, tree, &mut self.scratch, known)
-        else {
-            self.exhausted(flags);
-            return;
-        };
-        let held = match seen {
-            Seen::Candidate => generation.first_seen_matches(&matches, tree, &mut self.scratch),
+        let evicted = self.sequences.evicted();
+        let sequences = generation.correlate(&event, tree, &mut self.scratch, &mut self.sequences);
+        self.publish_sequences();
+        let lost = self.sequences.evicted() != evicted;
+        let matches = generation.rule_matches_with(&event, tree, &mut self.scratch, known);
+        let held = match (&matches, seen) {
+            (Ok(hits), Seen::Candidate) => {
+                generation.first_seen_matches(hits, tree, &mut self.scratch)
+            }
             _ => Ok(None),
         };
-        // Without its matches the path stays unknown, for a later exec.
-        if held.is_err() {
-            self.exhausted(flags);
+        let exhausted = sequences.is_err() || matches.is_err() || held.is_err();
+        if exhausted || lost {
+            self.evaluation_loss(flags, exhausted);
         }
+        if let Ok(hits) = &sequences {
+            self.sequence_hits(hits, stamper);
+        }
+        // Without its matches the path stays unknown, for a later exec.
+        let Ok(matches) = matches else { return };
         let path = match &mut self.output {
             Ok(path) => path,
             Err(local) => {
@@ -1393,8 +1722,18 @@ impl Consumer for LiveRules {
         }
     }
 
+    fn idle(&mut self) {
+        // Health also runs between queued events. Only an empty queue lets
+        // us advance beyond their timestamps to the current boot clock.
+        if !self.sequences.is_empty() {
+            self.idle_sequences(health_clock().0);
+        }
+    }
+
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
         self.raise_scans(stamper);
+        let items = self.live.drain();
+        self.raise_live(items, stamper);
         let checks = self.exec.drain();
         self.raise_execs(checks, stamper);
         let (gate, seen) = match &mut self.output {
@@ -1404,13 +1743,21 @@ impl Consumer for LiveRules {
             }
             Err(_) => (None, None),
         };
-        [gate, seen, self.exec.wait()].into_iter().flatten().min()
+        let sequences = self.sequence_wait();
+        [gate, seen, sequences, self.exec.wait(), self.live.wait()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
         self.raise_scans(stamper);
         let checks = self.exec.finish();
+        let items = self.live.drain();
+        self.raise_live(items, stamper);
         self.raise_execs(checks, stamper);
+        let items = self.live.finish();
+        self.raise_live(items, stamper);
         if let Ok(path) = &mut self.output {
             path.finish_first_seen(stamper);
             path.finish(flags, stamper);
@@ -1450,28 +1797,50 @@ impl AlertClient {
     /// queued.
     pub fn request(&self, request: ClientRequest) -> Result<Pending, Refused> {
         let shared = &self.shared;
-        if shared.stopping.load(Ordering::Acquire) {
-            bump(&shared.read_refused);
-            return Err(Refused::Stopped);
-        }
-        if !acquire(&shared.reads_held, 1, READS_MAX) {
-            bump(&shared.read_refused);
-            return Err(Refused::Busy);
-        }
-        if !acquire(&shared.reads_queued, 1, READS_MAX) {
-            release(&shared.reads_held, 1);
-            bump(&shared.read_refused);
-            return Err(Refused::Busy);
-        }
+        let finish = if let ClientRequest::ManualFinish { seq, .. } = &request {
+            let Some(slot) = FinishSlot::claim(shared, *seq) else {
+                bump(&shared.read_refused);
+                return Err(if shared.stopping.load(Ordering::Acquire) {
+                    Refused::Stopped
+                } else {
+                    Refused::Busy
+                });
+            };
+            Some(slot)
+        } else {
+            if shared.stopping.load(Ordering::Acquire) {
+                bump(&shared.read_refused);
+                return Err(Refused::Stopped);
+            }
+            if (request.manual_intent()
+                && (shared.finish.load(Ordering::Acquire) != 0
+                    || shared.unresolved.load(Ordering::Acquire)))
+                || !acquire(&shared.reads_held, 1, READS_MAX)
+            {
+                bump(&shared.read_refused);
+                return Err(Refused::Busy);
+            }
+            if !acquire(&shared.reads_queued, 1, READS_MAX) {
+                release(&shared.reads_held, 1);
+                bump(&shared.read_refused);
+                return Err(Refused::Busy);
+            }
+            None
+        };
         // From here the `Pending` gives back its answer place on drop.
-        let (answer, receiver) = mpsc::sync_channel(1);
+        // An intent may only be acknowledged to a waiting response worker.
+        // A buffered answer could outlive the caller's deadline and strand a claim.
+        let (answer, receiver) = mpsc::sync_channel(usize::from(!request.manual_intent()));
         let pending = Pending {
             answer: receiver,
             shared: Arc::clone(shared),
+            finish: finish.clone(),
         };
         let reply = Reply {
             answer,
             wake: self.wake.clone(),
+            queued_read: finish.is_none().then(|| Arc::clone(shared)),
+            _finish: finish,
         };
         match self.requests.try_send(Request::Client(request, reply)) {
             Ok(()) => {
@@ -1479,7 +1848,6 @@ impl AlertClient {
                 Ok(pending)
             }
             Err(e) => {
-                release(&shared.reads_queued, 1);
                 bump(&shared.read_refused);
                 Err(match e {
                     TrySendError::Full(_) => Refused::Busy,
@@ -1512,6 +1880,12 @@ impl AlertStats {
             ("alerts.merged", load(&s.merged)),
             ("alerts.dedupe_evicted", load(&s.dedupe_evicted)),
             ("alerts.dedupe_full", load(&s.dedupe_full)),
+            ("alerts.sequence_active", load(&s.sequence_active)),
+            ("alerts.sequence_evicted", load(&s.sequence_evicted)),
+            (
+                "alerts.sequence_barrier_evicted",
+                load(&s.sequence_barrier_evicted),
+            ),
             ("alerts.suppressed", load(&s.suppressed)),
             ("alerts.unstamped", load(&s.unstamped)),
             ("alerts.store_refused", load(&s.store_refused)),
@@ -1579,6 +1953,7 @@ impl AlertStats {
         .into_iter()
         .chain(s.exec_ioc.counters())
         .chain(s.first_seen.counters())
+        .chain(s.live.counters())
         .filter_map(|(name, value)| {
             Some(Counter {
                 name: Ident::new(name).ok()?,
@@ -1605,6 +1980,17 @@ pub fn status_counters(stats: Option<&AlertStats>) -> Vec<Counter> {
         .collect()
 }
 
+/// Only a delivered intent can be waiting for an executor. Once its
+/// outcome is known, only the identical audit update can be retried.
+enum ManualFlight {
+    Awaiting(u64),
+    Unresolved {
+        seq: u64,
+        outcome: syte_common::ActionOutcome,
+        retry_at: Instant,
+    },
+}
+
 /// The `alerts` thread's state. `store` is declared before `_claim`, so
 /// the database is closed before the directory is released.
 struct Worker {
@@ -1619,6 +2005,13 @@ struct Worker {
     /// The hub of the `alerts.tail` subscribers, from the first
     /// [`ClientRequest::Subscribe`].
     feed: Option<Arc<Hub>>,
+    /// Independent of the consumer taking its slot. Never retain a stale
+    /// or partially validated set for manual forward requests.
+    manual_allowlist: Option<Arc<Allowlist>>,
+    /// At most one reserved manual outcome, independent of answer lifetimes.
+    manual: Option<ManualFlight>,
+    #[cfg(feature = "preexec-lab")]
+    preexec: Option<preexec::Flight>,
     /// The earliest expiry of a stored allowlist row at the last build.
     next_expiry: Option<WallTime>,
     /// When to run [`Worker::refresh_allowlist`] next; `None` waits only
@@ -1672,11 +2065,23 @@ impl Worker {
                 self.record_first_seen(batch);
                 release(&self.shared.write_bytes, bytes);
             }
-            Request::Client(request, reply) => {
-                release(&self.shared.reads_queued, 1);
+            Request::Client(request, mut reply) => {
+                reply.dequeue();
+                let intent = request.manual_intent();
                 let answer = self.answer(request, reply.wake.as_ref());
-                reply.send(answer);
+                let pending = match &answer {
+                    ClientAnswer::ManualRecord(Ok(seq)) if intent => Some(*seq),
+                    _ => None,
+                };
+                let stopping = pending.is_some() && self.shared.stopping.load(Ordering::Acquire);
+                if (stopping || !reply.send(answer))
+                    && let Some(seq) = pending
+                {
+                    self.cancel_intent(seq);
+                }
             }
+            #[cfg(feature = "preexec-lab")]
+            Request::PreExec(submission) => submission.run(self),
             Request::Stop => {}
         }
     }
@@ -1768,6 +2173,16 @@ impl Worker {
                 ClientAnswer::Actions(self.store.list_action_audit(before, ACTIONS_PAGE_SIZE + 1))
             }
             ClientRequest::Get(key) => ClientAnswer::Get(self.state(key).map(|s| s.map(Box::new))),
+            ClientRequest::ManualReview(key, tree) => {
+                ClientAnswer::ManualReview(self.manual_review(key, tree))
+            }
+            ClientRequest::ManualReceipt(seq) => {
+                ClientAnswer::ManualReceipt(self.store.manual_receipt(seq))
+            }
+            ClientRequest::ManualRecord { log, expected } => self.record_manual(&log, expected),
+            ClientRequest::ManualFinish { seq, outcome } => {
+                ClientAnswer::ManualFinish(self.finish_manual(seq, &outcome))
+            }
             ClientRequest::Acknowledge {
                 alert,
                 expected: None,
@@ -1817,6 +2232,8 @@ impl Worker {
                     expires,
                     reason: &reason,
                 };
+                #[cfg(feature = "preexec-lab")]
+                self.revoke_preexec();
                 let added = match self.store.add_allowlist_entry(&entry, &by, at) {
                     Ok(id) => id,
                     Err(
@@ -1824,7 +2241,10 @@ impl Worker {
                         | syte_store::Error::DuplicateAllowlistEntry(_)
                         | syte_store::Error::AllowlistFull),
                     ) => return ClientAnswer::AllowlistAdd(Ok(Err(e.to_string()))),
-                    Err(e) => return ClientAnswer::AllowlistAdd(Err(e)),
+                    Err(e) => {
+                        self.retry_allowlist();
+                        return ClientAnswer::AllowlistAdd(Err(e));
+                    }
                 };
                 log::info!(
                     "allowlist: entry {} ({scope}) added by uid {}",
@@ -1844,6 +2264,8 @@ impl Worker {
                 }))))
             }
             ClientRequest::AllowlistRemove { id, by, at } => {
+                #[cfg(feature = "preexec-lab")]
+                self.revoke_preexec();
                 let removed = self
                     .store
                     .remove_allowlist_entry(AllowlistId::new(id), &by, at);
@@ -1855,10 +2277,157 @@ impl Worker {
                         by.id.map_or_else(|| "?".to_owned(), |id| id.to_string())
                     );
                     self.refresh_allowlist(at);
+                } else if removed.is_err() {
+                    self.retry_allowlist();
                 }
                 ClientAnswer::AllowlistRemove(removed.map(|e| e.map(Box::new)))
             }
         }
+    }
+
+    /// Evaluate expiry at each operation, not at the last refresh. Descendants
+    /// have no independently stored allowlist evidence.
+    fn manual_blocked(&self, event: &Event, tree: bool) -> bool {
+        let Some(set) = &self.manual_allowlist else {
+            return true;
+        };
+        let now = (self.clock)().1;
+        set.entries()
+            .iter()
+            .any(|entry| entry.is_live(now) && (tree || entry.blocks_manual(event)))
+    }
+
+    fn manual_review(
+        &self,
+        key: EventKey,
+        tree: bool,
+    ) -> syte_store::Result<Option<(Box<StoredAlert>, bool)>> {
+        let Some(detail) = self.store.get_alert(key)? else {
+            return Ok(None);
+        };
+        let alert = detail.alert;
+        let blocked = alert.event.key() != key || self.manual_blocked(&alert.event, tree);
+        Ok(Some((Box::new(alert), blocked)))
+    }
+
+    /// No receiver took the intent, so no effect can have started. Finalize
+    /// before the next request, releasing any reserved recovery receipt.
+    fn cancel_intent(&mut self, seq: u64) {
+        use syte_common::{ActionOutcome, Guard, MessageText};
+
+        let outcome = match Guard::from_name("handoff_cancelled") {
+            Ok(guard) => ActionOutcome::Refused { guard },
+            Err(_) => ActionOutcome::Failed {
+                reason: MessageText::from("intent not delivered; no action taken"),
+            },
+        };
+        let _ = self.finish_manual(seq, &outcome);
+        // On failure the unresolved gate now owns the reservation.
+        let _ = self
+            .shared
+            .finish
+            .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn finish_manual(
+        &mut self,
+        seq: u64,
+        outcome: &syte_common::ActionOutcome,
+    ) -> syte_store::Result<()> {
+        match self.manual {
+            Some(ManualFlight::Awaiting(owner)) if owner == seq => {}
+            None if !self.shared.stopping.load(Ordering::Acquire) => {
+                // Idle idempotent replay cannot create a new outstanding intent.
+                return retry_finish(|| self.store.finish_manual(seq, outcome));
+            }
+            _ => return Err(syte_store::Error::Malformed("action_audit.manual")),
+        }
+        let result = retry_finish(|| self.store.finish_manual(seq, outcome));
+        if let Err(e) = &result {
+            self.shared.unresolved.store(true, Ordering::Release);
+            self.manual = Some(ManualFlight::Unresolved {
+                seq,
+                outcome: outcome.clone(),
+                retry_at: Instant::now() + FINISH_RETRY,
+            });
+            log::error!("manual audit {seq}: finalization failed: {e}; further intents disabled");
+        } else {
+            self.manual = None;
+        }
+        result
+    }
+
+    /// One idempotent store update. No re-execution or inferred result.
+    fn reconcile_manual(&mut self) {
+        let Some(ManualFlight::Unresolved {
+            seq,
+            outcome,
+            retry_at,
+        }) = &mut self.manual
+        else {
+            return;
+        };
+        if self.store.finish_manual(*seq, outcome).is_err() {
+            *retry_at = Instant::now() + FINISH_RETRY;
+            return;
+        }
+        log::info!("manual audit {seq}: outcome persisted");
+        self.manual = None;
+        self.shared.unresolved.store(false, Ordering::Release);
+    }
+
+    /// The store has one writer: no acknowledgement, repeat or allowlist
+    /// change can interleave this last check and the pending audit write.
+    fn record_manual(
+        &mut self,
+        log: &syte_store::ManualLog,
+        expected: Option<u64>,
+    ) -> ClientAnswer {
+        use syte_common::ManualAction;
+
+        if log.outcome.is_none()
+            && (log.dry_run
+                || log.target.is_none()
+                || !log.by.id.is_some_and(|uid| uid.is_superuser())
+                || (!log.action.is_recovery() && expected.is_none()))
+        {
+            return ClientAnswer::Stale;
+        }
+        if let Some(revision) = expected {
+            let tree = matches!(
+                log.action,
+                ManualAction::KillTree | ManualAction::SuspendTree
+            );
+            let Ok(Some((alert, false))) = self.manual_review(log.alert, tree) else {
+                return ClientAnswer::Stale;
+            };
+            if revision == 0 || alert.changed.get() != revision || alert.acknowledged.is_some() {
+                return ClientAnswer::Stale;
+            }
+        }
+        // Admission may have raced a finish or another intent in the queue.
+        // Claim before committing, then publish the exact sequence before
+        // handing it off: the response worker may finish immediately.
+        if log.outcome.is_none()
+            && (self.shared.stopping.load(Ordering::Acquire)
+                || self.manual.is_some()
+                || self
+                    .shared
+                    .finish
+                    .compare_exchange(0, FINISH_BUSY, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err())
+        {
+            return ClientAnswer::Stale;
+        }
+        let recorded = self.store.record_manual(log);
+        if log.outcome.is_none() {
+            let owner = recorded.as_ref().ok().copied();
+            self.manual = owner.map(ManualFlight::Awaiting);
+            self.shared
+                .finish
+                .store(owner.unwrap_or(0), Ordering::Release);
+        }
+        ClientAnswer::ManualRecord(recorded)
     }
 
     /// Attaches a subscriber to `hub`. Nothing else runs on the store
@@ -1972,6 +2541,8 @@ impl Worker {
     /// the rest, offers it to the consumer and plans the next run (module
     /// docs, allowlists).
     fn refresh_allowlist(&mut self, now: WallTime) {
+        #[cfg(feature = "preexec-lab")]
+        self.revoke_preexec();
         let expired = match self.store.expire_allowlist_entries(now) {
             Ok(ids) => {
                 if !ids.is_empty() {
@@ -1995,15 +2566,21 @@ impl Worker {
                 Instant::now() + Duration::from_nanos(left).min(EXPIRY_CHECK_MAX)
             });
         } else {
-            self.refresh_at = Some(Instant::now() + ALLOWLIST_RETRY);
+            self.retry_allowlist();
         }
+    }
+
+    fn retry_allowlist(&mut self) {
+        self.manual_allowlist = None;
+        self.refresh_at = Some(Instant::now() + ALLOWLIST_RETRY);
     }
 
     /// Builds the engine's set from every stored row and offers it;
     /// `false`, keeping the set in force, if the rows cannot be read or
     /// the set is refused.
     fn load_allowlist(&mut self) -> bool {
-        let rows = match self.store.list_allowlist_entries() {
+        self.manual_allowlist = None;
+        let rows = match allowlist_rows(&self.store, syte_store::ALLOWLIST_ENTRIES_MAX) {
             Ok(rows) => rows,
             Err(e) => {
                 bump(&self.shared.allowlist_load_failed);
@@ -2035,7 +2612,11 @@ impl Worker {
         let count = entries.len();
         match Allowlist::new(entries) {
             Ok(set) => {
-                self.shared.offer_allowlist(Arc::new(set));
+                let set = Arc::new(set);
+                if invalid == 0 {
+                    self.manual_allowlist = Some(Arc::clone(&set));
+                }
+                self.shared.offer_allowlist(set);
                 let gauge = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
                 let shared = &self.shared;
                 shared
@@ -2288,6 +2869,15 @@ impl Worker {
     }
 }
 
+/// Only the identical, idempotent store update may be retried, never an
+/// intent or an effect. No backoff or wait on the response worker.
+fn retry_finish(mut write: impl FnMut() -> syte_store::Result<()>) -> syte_store::Result<()> {
+    match write() {
+        Err(syte_store::Error::Database(_) | syte_store::Error::Io { .. }) => write(),
+        result => result,
+    }
+}
+
 /// The store's form of a tracker incident.
 fn incident_record(incident: &Incident) -> IncidentRecord {
     IncidentRecord {
@@ -2301,6 +2891,28 @@ fn incident_record(incident: &Incident) -> IncidentRecord {
             at: closed.at,
             reason: closed.reason.as_str().to_owned(),
         }),
+    }
+}
+
+/// The bulk list silently caps at the store limit. Use validated pages
+/// and require a short final page, including after an exactly full set.
+fn allowlist_rows(store: &Store, limit: usize) -> syte_store::Result<Vec<StoredAllowlistEntry>> {
+    use syte_store::ALLOWLIST_PAGE_MAX;
+
+    let mut rows = Vec::new();
+    let mut before = None;
+    loop {
+        let page = store.list_allowlist_page(before, ALLOWLIST_PAGE_MAX)?;
+        if page.len() > limit - rows.len() {
+            return Err(syte_store::Error::AllowlistFull);
+        }
+        let complete = page.len() < ALLOWLIST_PAGE_MAX;
+        before = page.last().map(|row| row.id.get());
+        rows.extend(page);
+        if complete {
+            rows.reverse();
+            return Ok(rows);
+        }
     }
 }
 
@@ -2329,14 +2941,31 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         if worker.prune_at.is_some_and(|at| at <= Instant::now()) {
             worker.prune();
         }
-        let wake = [worker.refresh_at, worker.incidents_at, worker.prune_at]
-            .into_iter()
-            .flatten()
-            .min();
+        let retry = match worker.manual {
+            Some(ManualFlight::Unresolved { retry_at, .. }) => Some(retry_at),
+            _ => None,
+        };
+        let wake = [
+            worker.refresh_at,
+            worker.incidents_at,
+            worker.prune_at,
+            retry,
+            #[cfg(feature = "preexec-lab")]
+            worker.sweep_preexec(Instant::now()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let request = match wake {
             Some(at) => match requests.recv_timeout(at.saturating_duration_since(Instant::now())) {
                 Ok(request) => request,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    // Queued reads win over reconciliation, even when due.
+                    if retry.is_some_and(|at| at <= Instant::now()) {
+                        worker.reconcile_manual();
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             },
             None => match requests.recv() {
@@ -2350,12 +2979,49 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
             break;
         }
     }
+    worker.shared.stopping.store(true, Ordering::Release);
+    let deadline = worker.shared.shutdown_deadline.get().copied();
+    #[cfg(feature = "preexec-lab")]
+    if deadline.is_none_or(|end| Instant::now() < end) {
+        // Waiting for a manual finish can consume the entire drain budget.
+        let _ = worker.sweep_preexec(Instant::now());
+    }
     for _ in 0..CHANNEL_CAPACITY {
         match requests.try_recv() {
             Ok(request) => worker.run(request),
-            Err(_) => break,
+            Err(TryRecvError::Empty) => {
+                let Some(ManualFlight::Awaiting(_)) = worker.manual else {
+                    break;
+                };
+                let Some(end) = deadline else {
+                    break;
+                };
+                let left = end.saturating_duration_since(Instant::now());
+                let Ok(request) = requests.recv_timeout(left) else {
+                    break;
+                };
+                worker.run(request);
+            }
+            Err(TryRecvError::Disconnected) => break,
         }
     }
+    if deadline.is_none_or(|end| Instant::now() < end) {
+        worker.reconcile_manual();
+        #[cfg(feature = "preexec-lab")]
+        let _ = worker.sweep_preexec(Instant::now());
+    }
+    match worker.manual {
+        Some(ManualFlight::Awaiting(seq)) => {
+            log::error!("manual audit {seq}: no outcome received before shutdown");
+        }
+        Some(ManualFlight::Unresolved { seq, .. }) => {
+            log::error!("manual audit {seq}: outcome not persisted before shutdown");
+        }
+        None => {}
+    }
+    // Admission is closed. A completed answer may still be held by its
+    // client, but it cannot leave the writer waiting for another finish.
+    worker.shared.finish.store(0, Ordering::Release);
     worker.finish_incidents();
 }
 
@@ -2394,6 +3060,10 @@ impl AlertService {
             failing: false,
             first_seen_failing: false,
             feed: None,
+            manual_allowlist: None,
+            manual: None,
+            #[cfg(feature = "preexec-lab")]
+            preexec: None,
             next_expiry: None,
             refresh_at: None,
             incidents: Incidents::new(),
@@ -2464,9 +3134,9 @@ impl AlertService {
         }
     }
 
-    /// Refuses new requests, stores what is queued and ends the thread, by
-    /// `deadline`. Returns whether it ended; if not, it stays detached and
-    /// keeps the directory claimed.
+    /// Refuses new work, drains queued requests and accepts only an already
+    /// reserved finish by `deadline`. Returns whether the thread ended;
+    /// otherwise it stays detached and keeps the directory claimed.
     pub fn shutdown(self, deadline: Instant) -> bool {
         let Self {
             thread,
@@ -2474,6 +3144,7 @@ impl AlertService {
             requests,
             shared,
         } = self;
+        let _ = shared.shutdown_deadline.set(deadline);
         shared.stopping.store(true, Ordering::Release);
         // Writes and client requests never take the last entry, so this
         // fits unless a request raced the flag; the thread then checks

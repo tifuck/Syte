@@ -15,8 +15,7 @@
 //!   marked stale, and starts no second sample until that one ends.
 //! - Window: the whole published live list, which holds at most
 //!   [`OBSERVE_MAX_KEYS`] keys. When the longest answer (largest request
-//!   id and age) would not fit one response line, which only escaped
-//!   hostile paths and labels can cause, the sample keeps its first
+//!   id and age) would not fit one response line, the sample keeps its first
 //!   processes with their sockets, counts one `limited` gap, and the next
 //!   window starts at the first process cut.
 //! - Shutdown or a missed deadline discards a sample (also when rechecked
@@ -26,7 +25,7 @@
 //! - Started only when the agent runs in the initial pid and time
 //!   namespaces, so keys from the live list match `/proc`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,12 +35,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use syte_common::{
-    BootId, List, MonoTime, ObservationGaps, ObservationSample, ObservedExecutable,
+    BootId, List, MonoTime, NameText, ObservationGaps, ObservationSample, ObservedExecutable,
     ObservedProcess, ObservedSocket, ProcessKey, RequestId, Response, ResponseLine, Text,
 };
 use syte_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
 
 use super::tap::Hub;
+
+mod packages;
 
 /// The shortest time between two sample starts.
 pub const INTERVAL: Duration = Duration::from_secs(5);
@@ -49,6 +50,9 @@ pub const INTERVAL: Duration = Duration::from_secs(5);
 /// How long one sample may take, from the request that started it,
 /// before it is discarded; also the longest a client waits for it.
 pub const DEADLINE: Duration = Duration::from_secs(2);
+
+/// Leave time to fit and publish the sample after optional package lookup.
+const PUBLISH_RESERVE: Duration = Duration::from_millis(200);
 
 /// A cached sample older than this is stale even without a missed refresh.
 const STALE_AFTER: Duration = Duration::from_secs(10);
@@ -242,11 +246,20 @@ impl Observer {
         let observed_ns = crate::alerts::health_clock().0;
         let late = || self.stopped() || Instant::now() >= deadline;
         let found = procfs::observe(&self.proc_root, &window, late)?;
+        let cancel_lookup = || {
+            self.stopped() || deadline.saturating_duration_since(Instant::now()) <= PUBLISH_RESERVE
+        };
+        let owners = if cancel_lookup() {
+            HashMap::new()
+        } else {
+            packages::owners(&found.processes, cancel_lookup)
+        };
         if late() {
             return None;
         }
         let mut sample = body(
             found,
+            owners,
             boot_id,
             observed_ns,
             (keys.len(), window.len()),
@@ -284,7 +297,14 @@ fn first(sample: &ObservationSample, n: usize) -> ObservationSample {
         incomplete: sample.incomplete,
         eligible: sample.eligible,
         offered: sample.offered,
-        processes: processes.iter().cloned().collect(),
+        processes: processes
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                p.session_leader = p.session_leader.filter(|key| kept.contains(key));
+                p
+            })
+            .collect(),
         sockets: sample
             .sockets
             .items()
@@ -304,6 +324,9 @@ fn fit(sample: &mut ObservationSample) -> Option<ProcessKey> {
     if fits(sample) {
         return None;
     }
+    // Include the limit in each size check: the count can gain a digit.
+    sample.gaps.limited = sample.gaps.limited.saturating_add(1);
+    sample.incomplete = true;
     // Without processes it fits: the other values are bounded far below.
     let (mut kept, mut over) = (0, sample.processes.items().len());
     while over - kept > 1 {
@@ -315,10 +338,7 @@ fn fit(sample: &mut ObservationSample) -> Option<ProcessKey> {
         }
     }
     let cut = sample.processes.items().get(kept).map(|p| p.key);
-    let mut trimmed = first(sample, kept);
-    trimmed.gaps.limited = trimmed.gaps.limited.saturating_add(1);
-    trimmed.incomplete = true;
-    *sample = trimmed;
+    *sample = first(sample, kept);
     cut
 }
 
@@ -337,11 +357,22 @@ fn gaps(g: procfs::ObservationGaps) -> ObservationGaps {
 
 fn body(
     found: Observations,
+    mut owners: HashMap<ProcessKey, (NameText, Option<bool>)>,
     boot_id: BootId,
     observed_ns: MonoTime,
     (eligible, offered): (usize, usize),
     partial: bool,
 ) -> ObservationSample {
+    // Even a non-leader with a reused PID makes that SID ambiguous.
+    let mut leaders = HashMap::new();
+    for p in &found.processes {
+        let pid = p.key.pid();
+        let leader = (pid != 0 && p.session_id == Some(pid)).then_some(p.key);
+        leaders
+            .entry(pid)
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(leader);
+    }
     let processes: List<ObservedProcess, _> = found
         .processes
         .into_iter()
@@ -351,17 +382,27 @@ fn body(
             cpu_ticks: p.cpu_ticks,
             rss_bytes: p.rss_bytes,
             service: p.service.as_deref().map(|s| Text::from_bytes(s.as_bytes())),
-            executable: p.executable.map(|exe| ObservedExecutable {
-                id: exe.id,
-                path: if exe.path.is_truncated() {
-                    Text::from_partial_bytes(exe.path.as_bytes())
-                } else {
-                    Text::from_bytes(exe.path.as_bytes())
-                },
-                size_bytes: exe.size_bytes,
-                mode: exe.mode,
-                mtime_secs: exe.mtime_secs,
+            executable: p.executable.map(|exe| {
+                let (package, checksum) = owners.remove(&p.key).unzip();
+                ObservedExecutable {
+                    id: exe.id,
+                    path: if exe.path.is_truncated() {
+                        Text::from_partial_bytes(exe.path.as_bytes())
+                    } else {
+                        Text::from_bytes(exe.path.as_bytes())
+                    },
+                    size_bytes: exe.size_bytes,
+                    mode: exe.mode,
+                    mtime_secs: exe.mtime_secs,
+                    package,
+                    package_checksum: checksum.flatten(),
+                }
             }),
+            session_leader: p
+                .session_id
+                .and_then(|sid| *leaders.get(&sid)?)
+                .filter(|key| key.start_ns() <= p.key.start_ns()),
+            net_namespace: p.net_namespace,
         })
         .collect();
     let sockets: List<ObservedSocket, _> = found
@@ -372,6 +413,7 @@ fn body(
             inode: s.inode,
             connection: s.connection,
             listening: s.listening,
+            tcp_state: s.tcp_state,
         })
         .collect();
     let incomplete = partial

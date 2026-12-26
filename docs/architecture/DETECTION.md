@@ -92,28 +92,51 @@ semantics on truncated and non-UTF-8 values, lineage, sequences and
 thresholds with bounded state, alerts, response and overrides, limits and
 validation errors.
 
-The engine can compile single-event rules with lineage (P3.1.3). It indexes
-by event kind and shares matchers by field. After process-tree observation,
-`CompiledRules::rule_matches` returns all matches with shared evidence or
-`WorkExhausted` for the entire event (RULES.md 12.1). The daemon publishes
-compiled generations at startup and on SIGHUP (P3.1.9).
+The engine indexes rules by event kind. Single-event and sequence passes
+use separate field matchers under one compilation memory budget.
+After process-tree observation and the tap,
+the live consumer calls `CompiledRules::correlate` once per stamped input,
+separately from `rule_matches_with`. Both passes borrow the same tree and
+rule generation. First-seen retries never advance a sequence. Publishing
+a new generation clears partials and replay history. Missing sensor fields
+and unknown ancestors stay absent. See RULES.md 7 for the supported subset
+and limits; thresholds remain unsupported.
 
-The live consumer (P1.6.4) calls `rule_matches` once per stamped input,
-after observation and the event tap. It borrows the same tree, keeps one
-generation through all matches and reuses bounded scratch. Missing sensor
-fields and unknown ancestors stay absent (RULES.md 5.10, 6); the consumer
-neither waits for enrichment nor replays earlier events after seeding.
-Stateful sequences and thresholds remain deferred (P3.1.4).
+The default pack has two experimental, high-severity, medium-confidence
+sequences. Both require a complete resolved `process.exe`, `process.exe_id`
+and a second observation under the same `process.key` within 60 seconds.
+The key identifies a process lifetime. Neither argv, `process.requested_path`
+nor a PID alone suffices.
+
+- `LNX-C2-0002`: execution under `/dev/shm`, then an outbound TCP
+  `net.connect` attempt. The rule excludes loopback, unspecified, private,
+  link-local and other ranges by CIDR, not by consulting host routes.
+  It excludes listed IPs (`net.remote.ioc: true`) to avoid duplicating
+  `LNX-C2-0001`, even if that rule is off or overridden.
+  The attempt does not establish success.
+- `LNX-PERSIST-0005`: execution under `/tmp`, `/var/tmp` or `/dev/shm`,
+  then `file.write_close` or a paired `file.rename_to` with `file.id` for
+  a direct child of `/etc/cron.d` or `/etc/systemd/system`. Moves reported
+  as `file.create`, nested files and `/etc/ld.so.preload` do not qualify.
+  The window measures time between observations. A delayed fanotify read
+  can report a change that predates exec. The pair does not identify the
+  writer, date the change or prove that a job or unit was enabled.
+
+Neither sequence proves malware. Isolated first-seen paths and informational
+content changes remain Activity; independent rules can still report.
 
 With storage, each hit goes through `Alerter::rule_match`: allowlist
 suppression precedes dedupe. Two rules can raise separate alerts citing
 the same input, even if the tap dropped it. Each new alert and its cited
-event travel together in one bounded write. The consumer never waits for
-storage. Refusing a new alert forgets its dedupe key so a later match can
+events travel together in one bounded write. Sequences cite the original
+events in step order, with lineage for the last step. An unambiguous
+verified exec digest can enrich a pair; matching never waits for it.
+The consumer never waits for storage. Refusing a new alert forgets its
+dedupe key so a later match can
 raise again. `off` rules do not run; neither `audit` nor `protect` invokes
 response actions here (ADR-0006).
 
-Exhaustion discards even earlier hits for the input. It counts once in
+Exhaustion discards all hits in the affected pass. It counts once per input in
 `rule_health.evaluations_exhausted` and, with storage, flags
 `agent:rule-evaluation-exhausted`. The consumer checks that flag after
 the event. Its one-second gate coalesces reports, not the status count;
@@ -152,8 +175,7 @@ match:
 response: []              # detect only
 ```
 
-Sequence example (parsed but rejected by the single-event compiler;
-stateful evaluation is P3.1.4):
+Two-step reference example (not shipped; requires both file identities):
 
 ```yaml
 format: 1
@@ -195,29 +217,42 @@ expected-alert test.
   from the first stored one the agent only learns. After that
   `process.first_seen.exe` is true once for each new verified path
   ([RULES.md](RULES.md) 4.5), a low-severity anomaly, not a sign of malware.
-  A short-lived process often has no verified path and is missed. At 16,384
-  paths or 1 MiB of path bytes the store is full and no new path is reported
-  (`alerts.first_seen_full`).
+  A rapid exit can leave just the unverified `process.requested_path`
+  hint. It never enters the first-seen store or selects a file to hash.
+  At 16,384 paths or 1 MiB of path bytes the store is full and no new
+  path is reported (`alerts.first_seen_full`).
   Planned: executable hashes, `(parent -> child)`,
   `(process -> remote IP/domain)`, `(SSH user + source IP)` and
   `(user -> sudo)`, seeding in the first-run learning period (P5.3.4), and
   process-tree risk scoring. Sensitive cases (new SSH source IP) are to
   alert directly.
-  package database (dpkg/rpm) and compares metadata/checksums. Labels each
-  process as `packaged_unmodified`, `packaged_modified`, `local_known` or
-  `unknown` (especially recently written or in a user-writable directory).
-  Rules can filter on provenance to cut noise while scrutinizing unknown
-  binaries harder.
+- **Binary provenance (P3.6.2):** observations can show a host dpkg path
+  owner and an optional comparison with the recorded checksum. Neither
+  verifies the running image nor affects rules. Planned: full verification
+  against dpkg/rpm metadata and checksums before
+  assigning `packaged_unmodified` or `packaged_modified`. Keep `local_known`
+  and `unknown` distinct; never infer trust from a path match.
 - **Command-line analyzer (P3.6.3):** flags base64/hex blobs, encoded
   payloads and high-entropy argument strings on shells and interpreters.
 
 ## File integrity monitoring
 
-- Baseline: path, SHA-256, size, mode, owner, group, xattrs (including
-  security labels and capabilities), mtime, ctime, owning package if known.
-- Real time: file events on watched paths are diffed against the baseline.
-  Not built yet: there is no baseline. The sensor uses
-  [fixed watches](FIM-WATCHLISTS.md#86-first-slice-p211), not the lists.
+The live worker keeps the last verified SHA-256 per path in the
+[fixed watches](FIM-WATCHLISTS.md#86-first-slice-p211), not the packaged
+watchlists. The first observation establishes no trust. Up to 4,096 paths
+fit in memory; new names cannot evict old ones. A processed delete forgets
+the path, a rename forgets the old name and a restart clears the history.
+An exchange of two names or a missed filesystem event can leave a path
+without a baseline or with a stale digest.
+A changed digest without an active IOC or YARA-X match produces an `info`
+`integrity` record (`fim:content-changed`) with the event and any verified
+process key. This describes different bytes, not a verdict on the change.
+
+Planned watchlist design:
+
+- Persistent baseline: path, SHA-256, size, mode, owner, group, xattrs
+  (including security labels and capabilities), mtime, ctime, owning
+  package if known.
 - Scheduled (P3.4.2): **metadata-first verification** checks size, mode,
   owner, mtime and `ctime` first, hashing only when metadata changed (plus
   periodic deep spot-checks). Package-owned files trust dpkg/rpm checksums
@@ -268,19 +303,19 @@ expected-alert test.
 
 - **Engines:** SHA-256 IOC lists (P3.3.1; format, limits and matching in
   [IOC-LISTS.md](IOC-LISTS.md), which also holds the IP lists behind
-  `net.remote.ioc`), YARA-X compiled rule sets shared
-  across workers (P3.3.2: compilation, content format 1, target
+  `net.remote.ioc`; local list dates are advisory and never disable a
+  match), YARA-X compiled rule sets shared across workers (P3.3.2:
+  compilation, content format 1, target
   selection, limits and verdicts in [YARA.md](YARA.md); rules are compiled
   from verified source, never deserialized). ClamAV is planned for P6.5.2.
-- **Triggers:** exec, for SHA-256 lists (below). Planned: write-close of
-  executables/scripts/libraries, YARA-X on exec, boot and
-  install scan of all running binaries and loaded libraries (P3.3.5), USB
+- **Triggers:** post-exec and watched-file events (below). Planned: boot
+  and install scans of running binaries and loaded libraries (P3.3.5), USB
   mount (P6.5.3), scheduled (P3.3.6). On demand (`ctl scan`, P3.3.8)
   works: one path, bounded, no symlinks followed below the requested path's
   parent, matches stored as
   alerts ([ctl README](../../crates/ctl/README.md#scan)).
-- **After an exec (P3.3.3, SHA-256 lists only):** the agent hashes the
-  executable of each new process and raises a listed digest as a
+- **After an exec (P3.3.3):** with SHA-256 lists or YARA-X rules loaded,
+  the agent hashes each verified executable and raises a listed digest as a
   `malware` alert that cites the exec event. It never delays, denies or
   stops the process.
   - The consumer thread only queues the event. One thread at nice 10 opens
@@ -294,7 +329,7 @@ expected-alert test.
   - The digest is looked up in the lists in force when the check ends, so a
     reload in between never raises a removed indicator. A reload does not
     check processes that already run (P3.3.5).
-  - Gaps, each counted in `status` while SHA-256 lists are loaded:
+  - Hash gaps, each counted in `status` while either input is loaded:
     `alerts.exec_ioc_gone` (the process ended first, common for short
     commands), `_mismatched` (it runs another file now), `_changed`,
     `_unverified` (no proven file identity: overlayfs, so most container
@@ -304,7 +339,32 @@ expected-alert test.
     fill the queue to hide an exec; the counter shows it. Only the
     executable itself is hashed: a script's interpreter, not the script,
     and no libraries.
-  - YARA-X on exec, write-close scans and exec permission are not done.
+  - The consumer offers the pinned descriptor to `live-scan` for YARA-X.
+    The worker checks identity before and after and requires the digest
+    to match the exec hash. IOC lookup does not wait for YARA-X.
+- **Watched files:** `file.write_close` and `file.rename_to` can establish
+  a digest. A `file.create` is eligible only for a path with a previous
+  digest, since an atomic replacement from outside the watch can appear
+  as a creation. `live-scan` pins the regular target beneath `/` without
+  following symlinks or crossing mounts. It matches identity and metadata
+  to the event before reading. A non-YARA target
+  can still be hashed for IOC lookup and [integrity](#file-integrity-monitoring).
+- **Live scan limits:** 32 MiB, a 2 s scan budget and 80 outstanding jobs.
+  At 64 pending jobs, new exec scans stop entering the queue, reserving
+  16 slots for file events. At most eight creates can be pending.
+  `alerts.live_saturated` counts jobs refused at these limits; `_cached` counts reused
+  results and `_abandoned` unfinished jobs. A watched file can count as both
+  `_checked` and `_missed` if YARA-X times out after hashing: the verified
+  digest still serves IOC and integrity checks. The consumer checks the
+  active IOC lists and discards YARA-X hits from replaced rule sets.
+  None of these checks is an exec permission decision.
+- **Experimental pre-exec check:** in [preexec-lab](RESPONSE.md#experimental-pre-exec-denial)
+  the analyst and post-exec IOC worker share a bounded digest cache, not
+  verdicts. A hit still requires lookup in the current generation. For a
+  duplicate digest only the highest-precedence list counts, not every
+  list containing it. Neither YARA-X nor the watched-file scanner runs
+  in the permission path. After an allow, a reported exec is eligible for
+  normal post-exec checks, not a guaranteed continuation of a timed-out job.
 - **Scan profiles (P3.3.4):**
   - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
     `/var/tmp`, `/dev/shm`, user Downloads.
@@ -332,9 +392,9 @@ expected-alert test.
   portable code (64 MiB in 151 ms). ADR-0013's 64 MiB in 100 ms holds only
   on CPUs with SHA extensions and for files in the page cache; without
   them the budget covers about 44 MiB (P4.2.3).
-- **Caching:** verdicts cached by file identity in userspace; clean files get
-  a fanotify ignore mark (P2.1.6), which the kernel clears when the file is
-  modified. A rule update flushes the marks.
+- **Caching:** the userspace digest cache is separate from the planned
+  fanotify ignore marks (P2.1.6). Those marks would clear on modification
+  or rule update.
   - The userspace cache (P3.3.1) maps the identity (device, inode, size,
     mtime, ctime, times in nanoseconds) to the content digest, not to a
     verdict: the verdict is the digest looked up in the current IOC set,

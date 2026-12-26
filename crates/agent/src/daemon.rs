@@ -63,7 +63,8 @@
 //! interval and once more on shutdown. A refused rule pack or skipped local
 //! files, at start or on a reload, raise their health flags once the
 //! pipeline runs; with a store these become health alerts. Shutdown
-//! stops the pipeline, then the control thread, then the `alerts` thread,
+//! closes manual admission before draining the pipeline, control thread
+//! and workers, then stops the `alerts` thread,
 //! all within the one deadline, of which the `alerts` thread keeps
 //! `alerts::SHUTDOWN_RESERVE` for itself.
 //!
@@ -110,6 +111,7 @@ use syte_trusted_files::config_file::{self, LoadError, Origin};
 use crate::alerts::{
     AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity, retention,
 };
+use crate::control::manual::Manual;
 use crate::control::observe::Observer;
 use crate::control::scan::{Inbox, ScanAlerts, ScanBounds, Scanner};
 use crate::control::server::{ControlServer, StatusSource};
@@ -132,6 +134,8 @@ use crate::stage::{Consumer, Observed};
 use crate::test_hooks;
 
 mod file;
+#[cfg(feature = "preexec-lab")]
+mod preexec;
 
 /// Clean stop, or a successful check or `--version`.
 pub const EXIT_OK: u8 = 0;
@@ -269,7 +273,9 @@ pub(crate) fn live_consumer(
 
 /// The file sensor with its counters and health path; none in test-hook
 /// builds (module docs, file sensor).
-fn file_sensor() -> Option<(
+fn file_sensor(
+    initial_namespaces: bool,
+) -> Option<(
     file::FileSensor,
     Arc<file::FileCounters>,
     Arc<file::FileHealth>,
@@ -277,7 +283,101 @@ fn file_sensor() -> Option<(
     if cfg!(all(feature = "test-hooks", debug_assertions)) {
         return None;
     }
-    file::FileSensor::new()
+    file::FileSensor::new(initial_namespaces)
+}
+
+/// `SO_PEERCRED` uids are relative to the agent's user namespace. A
+/// namespace-local uid 0 must not grant host response privileges.
+fn manual_host(euid: u32, namespaces: &probe::Namespaces, user: &probe::NsFile) -> bool {
+    // USER_NS_INIT_INO (linux/nsfs.h).
+    const USER_NS_INIT_INO: u64 = 0xEFFF_FFFD;
+    euid == 0
+        && namespaces.is_initial()
+        && matches!(
+            user,
+            probe::NsFile::Nsfs {
+                ino: USER_NS_INIT_INO
+            }
+        )
+}
+
+#[cfg(not(feature = "preexec-lab"))]
+fn warn_preexec(config: &Config) {
+    if !config.response().pre_exec_list.is_empty() {
+        log::warn!("response.pre_exec_list ignored: pre-exec support is not compiled in");
+    }
+}
+
+#[cfg(feature = "preexec-lab")]
+fn preexec_host(
+    host: &probe::Host,
+    uid: u32,
+    euid: u32,
+    user: &probe::NsFile,
+    mount: &probe::NsFile,
+    init_mount: &probe::NsFile,
+) -> bool {
+    uid == 0
+        && manual_host(euid, &host.namespaces, user)
+        && matches!(mount, probe::NsFile::Nsfs { .. })
+        && mount == init_mount
+        && host.features.fanotify.is_available()
+        && host.features.fanotify_permission.is_available()
+}
+
+/// Registration and the startup hook report are not evidence of live coverage.
+#[cfg(feature = "preexec-lab")]
+const PREEXEC_GAUGES: [&str; 8] = [
+    "sensor.process.built_in",
+    "sensor.process.attached",
+    "sensor.process.fork.attached",
+    "sensor.process.exit.attached",
+    "sensor.process.connect.attached",
+    "sensor.file.ld_so_preload.watched",
+    "sensor.file.cron_d.watched",
+    "sensor.file.systemd_system.watched",
+];
+
+#[cfg(feature = "preexec-lab")]
+fn preexec_coverage(sources: &[syte_common::Counter]) -> bool {
+    PREEXEC_GAUGES.iter().all(|name| {
+        sources
+            .iter()
+            .any(|c| c.name.as_str() == *name && c.value == 1)
+    })
+}
+
+#[cfg(feature = "preexec-lab")]
+fn preexec_ready(stats: &PipelineStats, store: &AlertService, deadline: Instant) -> bool {
+    let store = store.stats();
+    loop {
+        let live = stats.snapshot();
+        if store.failed()
+            || live.sensors.iter().any(|sensor| !sensor.covers())
+            || live
+                .stage
+                .iter()
+                .any(|c| c.name.as_str() == "consumer.failed" && c.value != 0)
+        {
+            return false;
+        }
+        if preexec_coverage(&live.sources) {
+            return store.counters().iter().all(|c| {
+                c.value == 0
+                    || !matches!(
+                        c.name.as_str(),
+                        "alerts.store_failed"
+                            | "alerts.update_failed"
+                            | "alerts.allowlist_invalid"
+                            | "alerts.allowlist_load_failed"
+                    )
+            });
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Raises the rule health flags `rules` calls for.
@@ -373,6 +473,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         }
     };
     logger::set_level(config.agent().log_level);
+    #[cfg(not(feature = "preexec-lab"))]
+    warn_preexec(&config);
     let rules = match rules::load(&config, None, Path::new(access::PASSWD_FILE)) {
         Ok(rules) => rules,
         Err(error) => {
@@ -449,17 +551,6 @@ struct Reloader<'a> {
 }
 
 impl Reloader<'_> {
-    /// Runs one reload if one is pending (`reload` module docs);
-    /// `status` is the service status text without it. Raises the rule
-    /// health flags the reload calls for.
-    fn run(&self, hub: &Hub, notifier: &Notifier, status: &str, stats: &PipelineStats) {
-        if !self.requests.take() {
-            return;
-        }
-        log::info!("SIGHUP: reloading the configuration");
-        self.apply(hub, notifier, status, stats);
-    }
-
     /// Reloads now (a pending SIGHUP included) and returns what it did.
     fn apply(
         &self,
@@ -479,6 +570,8 @@ impl Reloader<'_> {
         };
         let outcome = reload::reload(self.state, path, loaded, load_rules, |config| {
             logger::set_level(config.agent().log_level);
+            #[cfg(not(feature = "preexec-lab"))]
+            warn_preexec(config);
             let buffer = config.control().client_buffer_bytes.get();
             hub.set_limit(usize::try_from(buffer).unwrap_or(usize::MAX));
         });
@@ -571,12 +664,13 @@ fn run_pipeline(
         requires,
     } = sensors::registered(&host);
     let mut requires = requires.to_vec();
-    let file_health = file_sensor().map(|(sensor, counters, health)| {
-        sensors.push(Box::new(sensor));
-        sensor_counters.push(counters);
-        requires.push(FANOTIFY_CAPABILITY);
-        health
-    });
+    let file_health =
+        file_sensor(host.namespaces.is_initial()).map(|(sensor, counters, health)| {
+            sensors.push(Box::new(sensor));
+            sensor_counters.push(counters);
+            requires.push(FANOTIFY_CAPABILITY);
+            health
+        });
     let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
     let scans = Arc::new(Inbox::default());
@@ -615,21 +709,47 @@ fn run_pipeline(
                 .ok()
         })
         .unzip();
-    let wake_stats = pipeline.stats();
-    let scan_alerts = ScanAlerts {
-        inbox: scans,
-        wake: Box::new(move || wake_stats.wake_consumer()),
+    let scan_alerts = || {
+        let wake_stats = pipeline.stats();
+        ScanAlerts {
+            inbox: Arc::clone(&scans),
+            wake: Box::new(move || wake_stats.wake_consumer()),
+        }
     };
     let (scanner, scanner_thread) = Scanner::start(
         Arc::clone(reloader.state),
         Arc::clone(&hub),
         boot_id,
         test_hooks::scan_bounds(ScanBounds::default()),
-        Some(scan_alerts),
+        Some(scan_alerts()),
     )
     .map_err(|e| log::error!("scans unavailable: cannot start the scanner: {e}"))
     .ok()
     .unzip();
+    #[cfg(feature = "preexec-lab")]
+    let host_ok = !cfg!(any(test, feature = "test-hooks"))
+        && alerts.is_some()
+        && sensor_health.seed.is_some()
+        && preexec_host(
+            &host,
+            rustix::process::getuid().as_raw(),
+            euid,
+            &probe::read_ns_file(Path::new("/proc/self/ns/user")),
+            &probe::read_ns_file(Path::new("/proc/self/ns/mnt")),
+            &probe::read_ns_file(Path::new("/proc/1/ns/mnt")),
+        );
+    #[cfg(feature = "preexec-lab")]
+    let mut preexec = (!cfg!(any(test, feature = "test-hooks"))).then(|| {
+        preexec::Controller::new(
+            alerts.as_ref().map(|service| service.client(None)),
+            scan_alerts(),
+            host_ok,
+        )
+    });
+    #[cfg(feature = "preexec-lab")]
+    if let Some(controller) = &preexec {
+        pipeline.add_counters(controller.counters());
+    }
     if let Some(seed) = &sensor_health.seed {
         pipeline.start_seed(Arc::clone(seed), proc_root);
     }
@@ -650,6 +770,36 @@ fn run_pipeline(
     reloader
         .state
         .raise_home_health(&RuleHealth::default(), |kind| stats.raise_health(kind));
+    // Only the main thread waits for asynchronous sensor attachment, and
+    // only during startup. Each reload samples live coverage again.
+    #[cfg(feature = "preexec-lab")]
+    let attach_deadline = Instant::now() + std::time::Duration::from_secs(1);
+    #[cfg(feature = "preexec-lab")]
+    let configure = |controller: &mut preexec::Controller| {
+        let config = reloader.state.current();
+        let response = config.response();
+        controller.note_configured(!response.pre_exec_list.is_empty());
+        // Detection keeps the old publication on refusal. Denial must not.
+        if reloader.state.last_reload_failed() {
+            return;
+        }
+        if host_ok
+            && response.mode == syte_common::Mode::Protect
+            && !response.pre_exec_list.is_empty()
+            && response.pre_exec_timeout_ms != 0
+            && alerts
+                .as_ref()
+                .is_none_or(|store| !preexec_ready(&stats, store, attach_deadline))
+        {
+            log::warn!("pre-exec unavailable: unhealthy store or incomplete live coverage");
+            return;
+        }
+        controller.configure(reloader.state);
+    };
+    #[cfg(feature = "preexec-lab")]
+    if let Some(controller) = preexec.as_mut() {
+        configure(controller);
+    }
     let policy_tx = wake_tx.clone();
     let desk = Arc::new(Desk::new(Arc::clone(&hub), move || {
         let _ = policy_tx.send(Wake::Policy);
@@ -671,14 +821,42 @@ fn run_pipeline(
     let alert_client = alerts
         .as_ref()
         .map(|service| service.client(Some(Arc::clone(&hub))));
+    let (manual, manual_thread) = alert_client
+        .as_ref()
+        .filter(|_| socket.is_some() && !cfg!(any(test, feature = "test-hooks")))
+        .filter(|_| {
+            let user = probe::read_ns_file(Path::new("/proc/self/ns/user"));
+            manual_host(euid, namespaces, &user)
+        })
+        .and_then(|client| {
+            Manual::start(
+                client.clone(),
+                Arc::clone(reloader.state),
+                Arc::clone(&hub),
+                boot_id,
+                state_dir.to_path_buf(),
+                status.scanner.clone(),
+            )
+            .map_err(|e| log::error!("manual response unavailable: cannot start worker: {e}"))
+            .ok()
+        })
+        .unzip();
     let control = socket.and_then(|socket| {
         let path = socket.path().to_path_buf();
-        ControlServer::start(socket, Arc::clone(&hub), alert_client, status, limits, euid)
-            .map_err(|e| {
-                log::error!("control socket unavailable: cannot start its thread: {e}");
-                let _ = std::fs::remove_file(&path);
-            })
-            .ok()
+        ControlServer::start_with_manual(
+            socket,
+            Arc::clone(&hub),
+            alert_client,
+            manual,
+            status,
+            limits,
+            euid,
+        )
+        .map_err(|e| {
+            log::error!("control socket unavailable: cannot start its thread: {e}");
+            let _ = std::fs::remove_file(&path);
+        })
+        .ok()
     });
     log::info!(
         "{READY}: version {}, host id {host_id}, boot id {boot_id}, {sensor_count} sensors, \
@@ -706,20 +884,18 @@ fn run_pipeline(
         } else {
             wake.recv().map_err(mpsc::RecvTimeoutError::from)
         };
-        match message {
+        let change = match message {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Ok(Wake::Reload) => reloader.run(&hub, notifier, &running, &stats),
-            Ok(Wake::Policy) => {
-                if let Some((ticket, request)) = desk.take() {
-                    let answer = policy::execute(
-                        request,
-                        reloader.state,
-                        boot_id,
-                        Path::new(access::PASSWD_FILE),
-                        || reloader.apply(&hub, notifier, &running, &stats),
-                    );
-                    desk.finish(ticket, answer);
+            Ok(Wake::Reload) => {
+                if !reloader.requests.take() {
+                    continue;
                 }
+                log::info!("SIGHUP: reloading the configuration");
+                None
+            }
+            Ok(Wake::Policy) => {
+                let Some(job) = desk.take() else { continue };
+                Some(job)
             }
             Ok(Wake::Signal(name)) => {
                 log::info!("{name}: shutting down");
@@ -733,13 +909,59 @@ fn run_pipeline(
                 log::error!("wake channel closed: shutting down");
                 break;
             }
+        };
+        // Stop before even writing a managed override. A timeout is not
+        // evidence that the old generation can no longer answer an exec.
+        #[cfg(feature = "preexec-lab")]
+        if let Some(controller) = preexec.as_mut()
+            && !controller.disarm()
+        {
+            let why = "pre-exec shutdown not confirmed; retry the reload";
+            reloader.state.refuse(why.to_owned());
+            if let Some((ticket, _)) = change {
+                desk.finish(ticket, Err((syte_common::ErrorCode::Busy, why.to_owned())));
+            } else {
+                notifier.reloading(&format!("{running}; reloading the configuration"));
+                notifier.ready(&format!("{running}; configuration reload failed: {why}"));
+            }
+            continue;
+        }
+        let apply = || reloader.apply(&hub, notifier, &running, &stats);
+        let answer = if let Some((ticket, request)) = change {
+            let result = policy::execute(
+                request,
+                reloader.state,
+                boot_id,
+                Path::new(access::PASSWD_FILE),
+                apply,
+            );
+            Some((ticket, result))
+        } else {
+            apply();
+            None
+        };
+        // A managed change can fail before calling apply at all.
+        #[cfg(feature = "preexec-lab")]
+        if let Some(controller) = preexec.as_mut()
+            && answer.as_ref().is_none_or(|(_, result)| result.is_ok())
+        {
+            configure(controller);
+        }
+        if let Some((ticket, result)) = answer {
+            desk.finish(ticket, result);
         }
     }
+    // The control socket stays open while the pipeline drains.
+    if let Some(thread) = manual_thread.as_ref() {
+        thread.stop();
+    }
+    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    #[cfg(feature = "preexec-lab")]
+    let preexec_finished = preexec.as_mut().is_none_or(preexec::Controller::disarm);
     if let Some(watchdog) = watchdog {
         watchdog.stop();
     }
     notifier.stopping("shutting down");
-    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
     // The alerts thread keeps its reserve of the one deadline.
     let others = if alerts.is_some() {
         crate::alerts::others_deadline(deadline)
@@ -749,6 +971,7 @@ fn run_pipeline(
     // The pipeline first, so subscribers get every event before `end`.
     let report = pipeline.shutdown(others);
     let control_finished = control.is_none_or(|control| control.shutdown(others));
+    let manual_finished = manual_thread.is_none_or(|thread| thread.shutdown(others));
     let observer_finished = observer_thread.is_none_or(|thread| thread.shutdown(others));
     let scanner_finished = scanner_thread.is_none_or(|thread| thread.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
@@ -765,8 +988,13 @@ fn run_pipeline(
         queue.refused,
         queue.length
     );
-    if report.is_clean()
+    #[cfg(feature = "preexec-lab")]
+    let clean = report.is_clean() && preexec_finished;
+    #[cfg(not(feature = "preexec-lab"))]
+    let clean = report.is_clean();
+    if clean
         && control_finished
+        && manual_finished
         && observer_finished
         && scanner_finished
         && alerts_finished
@@ -781,6 +1009,74 @@ fn run_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_host_requires_root_and_initial_namespaces() {
+        use probe::{Namespaces, NsFile, NsState};
+
+        let mut namespaces = Namespaces {
+            pid: NsState::Initial,
+            time: NsState::Initial,
+        };
+        let user = NsFile::Nsfs { ino: 0xEFFF_FFFD };
+        assert!(manual_host(0, &namespaces, &user));
+        assert!(!manual_host(1000, &namespaces, &user));
+        assert!(!manual_host(0, &namespaces, &NsFile::Missing));
+        let nested = NsFile::Nsfs {
+            ino: probe::DYNAMIC_FIRST_INO,
+        };
+        assert!(!manual_host(0, &namespaces, &nested));
+        namespaces.time = NsState::Unknown("unreadable".into());
+        assert!(!manual_host(0, &namespaces, &user));
+        namespaces.time = NsState::Initial;
+        namespaces.pid = NsState::NonInitial {
+            ino: probe::DYNAMIC_FIRST_INO,
+        };
+        assert!(!manual_host(0, &namespaces, &user));
+    }
+
+    #[cfg(feature = "preexec-lab")]
+    #[test]
+    fn preexec_requires_host_credentials_mount_and_permission_evidence() {
+        use probe::features::{Features, Probed};
+        use probe::{Host, Namespaces, NsFile, NsState};
+
+        let mut host = Host {
+            namespaces: Namespaces {
+                pid: NsState::Initial,
+                time: NsState::Initial,
+            },
+            features: Features::all_available(),
+        };
+        let user = NsFile::Nsfs { ino: 0xEFFF_FFFD };
+        let mount = NsFile::Nsfs { ino: 123 };
+        let other = NsFile::Nsfs { ino: 124 };
+        assert!(preexec_host(&host, 0, 0, &user, &mount, &mount));
+        assert!(!preexec_host(&host, 1, 0, &user, &mount, &mount));
+        assert!(!preexec_host(&host, 0, 1, &user, &mount, &mount));
+        assert!(!preexec_host(&host, 0, 0, &other, &mount, &mount));
+        assert!(!preexec_host(&host, 0, 0, &user, &mount, &other));
+        let missing = NsFile::Missing;
+        assert!(!preexec_host(&host, 0, 0, &user, &missing, &missing));
+        host.features.fanotify_permission = Probed::Unknown("unverified".into());
+        assert!(!preexec_host(&host, 0, 0, &user, &mount, &mount));
+    }
+
+    #[cfg(feature = "preexec-lab")]
+    #[test]
+    fn preexec_coverage_requires_every_live_gauge_on_each_check() {
+        let mut counters = PREEXEC_GAUGES.map(|name| syte_common::Counter {
+            name: syte_common::Ident::new(name).unwrap(),
+            value: 1,
+        });
+        assert!(!preexec_coverage(&counters[1..]));
+        for i in 0..counters.len() {
+            counters[i].value = 0;
+            assert!(!preexec_coverage(&counters));
+            counters[i].value = 1;
+            assert!(preexec_coverage(&counters));
+        }
+    }
 
     fn empty_config() -> Arc<ConfigState> {
         Arc::new(ConfigState::new(

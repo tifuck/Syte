@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use syte_common::limits::STATUS_COUNTERS_MAX;
 use syte_common::{
-    Decoded, EventKey, EventStamper, MonoTime, Priority, RuleHealth, Severity, WallTime,
+    ActionOutcome, Decoded, EventId, EventKey, EventStamper, ManualAction, MonoTime, Priority,
+    RuleHealth, Severity, WallTime,
 };
 use syte_engine::alert::{AgentAlert, build_agent_alert};
 use syte_store::{IncidentRecord, Store};
@@ -116,6 +117,7 @@ impl Fixture {
         Ctx {
             hub: &self.hub,
             alerts: self.alerts.as_ref(),
+            manual: None,
             status: &self.status,
             counters: &self.counters,
             limits: &self.limits,
@@ -362,7 +364,7 @@ fn every_request_is_checked_against_the_role() {
     let line = read_line(&mut r);
     assert!(matches!(line.response, Response::Status(_)), "{line:?}");
     // Every request type is read-only except acknowledging an alert,
-    // the local policy changes and scans,
+    // the local policy changes, scans and manual responses,
     // which the admin group is denied by the same check. No wildcard: a
     // new request type must choose its role here.
     for ty in RequestType::ALL {
@@ -386,7 +388,8 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::RulesSet
             | RequestType::RulesReset
             | RequestType::ConfigReload
-            | RequestType::Scan => Role::Change,
+            | RequestType::Scan
+            | RequestType::Respond => Role::Change,
         };
         assert_eq!(ty.role(), role, "{}", ty.as_str());
     }
@@ -407,6 +410,157 @@ fn every_request_is_checked_against_the_role() {
 }
 
 #[test]
+fn respond_requires_change_access_and_a_visible_root_peer_even_for_preview() {
+    let fx = Fixture::new();
+    let key = EventKey {
+        boot_id: fx.status.boot_id,
+        event_id: EventId::new(1),
+    };
+    for apply in [None, Some(key)] {
+        let input = RequestLine {
+            id: RequestId::new(1),
+            request: Request::Respond(RespondParams {
+                alert: key,
+                action: ManualAction::Suspend,
+                apply,
+                receipt: None,
+                force: false,
+            }),
+        }
+        .encode()
+        .unwrap();
+        for (access, uid, pid, code) in [
+            (Access::ReadOnly, 0, 77, ErrorCode::PermissionDenied),
+            (Access::Full, 1000, 77, ErrorCode::PermissionDenied),
+            (Access::Full, 0, 0, ErrorCode::PermissionDenied),
+            (Access::Full, 0, 77, ErrorCode::Unavailable),
+        ] {
+            let (mut c, w, mut r) = pair_with_writer(access);
+            c.peer.uid = uid;
+            c.peer.pid = pid;
+            serve_input(&mut c, &w, &fx, &input);
+            assert_eq!(error_code(&read_line(&mut r)), code);
+        }
+    }
+    assert_eq!(fx.counters.denied.load(Ordering::Relaxed), 6);
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 2);
+    assert_eq!(fx.counters.served.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn manual_answers_wait_without_polling_or_reading_another_request() {
+    let fx = Fixture::new();
+    let result = RespondResult {
+        boot_id: fx.status.boot_id,
+        alert: EventKey {
+            boot_id: fx.status.boot_id,
+            event_id: EventId::new(2),
+        },
+        action: ManualAction::Suspend,
+        seq: 3,
+        dry_run: true,
+        outcome: ActionOutcome::Simulated,
+        summary: MessageText::from("preview"),
+    };
+    for outcome in [Ok(result), Err((ErrorCode::Stale, "stale".to_owned()))] {
+        let (mut c, _w, mut r) = pair_with_writer(Access::Full);
+        let (tx, answer) = mpsc::sync_channel(1);
+        let id = RequestId::new(7);
+        let now = Instant::now();
+        let until = now + MANUAL_WAIT;
+        c.mode = Mode::Manual { id, answer, until };
+        c.service(PollFlags::empty(), &fx.ctx(), now);
+        assert!(!c.busy(now));
+        assert!(c.interest().is_empty());
+        assert_eq!(c.deadline(&fx.hub, &fx.limits), Some(until));
+        tx.send(outcome.clone()).unwrap();
+        c.service(PollFlags::empty(), &fx.ctx(), now);
+        assert!(matches!(c.mode, Mode::Requests));
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(id));
+        match outcome {
+            Ok(done) => assert_eq!(line.response, Response::Respond(done)),
+            Err((code, _)) => assert_eq!(error_code(&line), code),
+        }
+    }
+}
+
+#[test]
+fn manual_timeout_shutdown_or_lost_worker_never_reports_success() {
+    let fx = Fixture::new();
+    for (shutdown, disconnected, code) in [
+        (false, false, ErrorCode::Busy),
+        (true, false, ErrorCode::Unavailable),
+        (false, true, ErrorCode::Unavailable),
+    ] {
+        let (mut c, _w, mut r) = pair_with_writer(Access::Full);
+        let (tx, answer) = mpsc::sync_channel(1);
+        let id = RequestId::new(8);
+        let now = Instant::now();
+        let until = now + MANUAL_WAIT;
+        c.mode = Mode::Manual { id, answer, until };
+        if disconnected {
+            drop(tx);
+            c.step_manual(&fx.ctx(), now);
+        } else {
+            if shutdown {
+                c.shut_down(&fx.hub, now);
+            } else {
+                c.step_manual(&fx.ctx(), until);
+            }
+            assert!(tx.send(Err((ErrorCode::Internal, "late".into()))).is_err());
+        }
+        c.flush(now);
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(id));
+        assert_eq!(line, error_line(id, code, MANUAL_UNKNOWN));
+    }
+}
+
+#[test]
+fn manual_audit_rows_only_expose_public_action_and_alert_metadata() {
+    let alert = EventKey {
+        boot_id: BootId::from_bytes([3; 16]),
+        event_id: EventId::new(1),
+    };
+    for &action in ManualAction::ALL {
+        let row = action_row(ActionAuditRecord {
+            seq: 2,
+            at: WallTime::from_unix_nanos(3),
+            action: AuditedAction::Manual { action, alert },
+            actor_kind: "operator",
+            outcome: "pending",
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(row.action.as_str(), format!("manual.{}", action.as_str()));
+        assert_eq!(row.actor, ActorKind::Operator);
+        assert_eq!(row.alert, Some(alert));
+        assert_eq!(row.allowlist, None);
+        assert_eq!(row.outcome.as_str(), "pending");
+        assert!(!row.dry_run);
+    }
+}
+
+fn empty_rule_health() -> RuleHealth {
+    RuleHealth {
+        ip_quality: Some(List::from_items(
+            [
+                "ioc.ip.local.lists",
+                "ioc.ip.local.stale",
+                "ioc.ip.local.future",
+                "ioc.ip.local.undated",
+            ]
+            .map(|name| syte_common::Counter {
+                name: syte_common::Ident::new(name).unwrap(),
+                value: 0,
+            }),
+        )),
+        ..RuleHealth::default()
+    }
+}
+
+#[test]
 fn status_reports_identity_and_counters() {
     let fx = Fixture::new();
     let (mut c, w, mut r) = pair_with_writer(Access::Full);
@@ -423,7 +577,7 @@ fn status_reports_identity_and_counters() {
     assert_eq!(status.host_id, fx.status.host_id);
     assert_eq!(status.boot_id, fx.status.boot_id);
     assert!(status.sensors.items().is_empty());
-    assert_eq!(status.rule_health.as_deref(), Some(&RuleHealth::default()));
+    assert_eq!(status.rule_health.as_deref(), Some(&empty_rule_health()));
     assert!(status.capabilities.items().is_empty());
     let names: Vec<&str> = status
         .pipeline
@@ -639,7 +793,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 166);
+    assert_eq!(counters.len(), 174);
     assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters
@@ -673,7 +827,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         .map(|c| c.name.as_str())
         .collect();
     assert_eq!(required, crate::sensors::PROCESS_REQUIRES);
-    assert_eq!(status.capabilities.items().len(), 8);
+    assert_eq!(status.capabilities.items().len(), 13);
 
     // The missing fixture home list was counted once, outside the full pipeline.
     let health = status.rule_health.as_mut().unwrap();
@@ -681,7 +835,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         **health,
         RuleHealth {
             home_read_failures: 1,
-            ..RuleHealth::default()
+            ..empty_rule_health()
         }
     );
     // Round-trip the full daemon snapshot with synthetic rule counters.
@@ -2270,6 +2424,7 @@ fn server(fx: &Fixture, dir: &test_support::TempDir, euid: u32, admin_gid: Optio
         socket: Some(socket),
         hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
         alerts: None,
+        manual: None,
         status: fx.status.clone(),
         limits: Limits::default(),
         counters: Counters::default(),
@@ -2925,6 +3080,67 @@ fn an_alert_service_without_a_hub_makes_tails_unavailable() {
     assert_eq!(body.code, ErrorCode::Unavailable);
     assert_eq!(body.message.as_str(), Some(FEED_UNAVAILABLE));
     assert_eq!(fx.hub.alert_subscribers(), 0);
+}
+
+#[test]
+fn lost_scan_clients_release_only_their_own_outstanding_ticket() {
+    let mut fx = Fixture::new();
+    let (scanner, thread) = Scanner::start(
+        Arc::clone(&fx.status.config),
+        Arc::clone(&fx.hub),
+        fx.status.boot_id,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    fx.status.scanner = Some(Arc::clone(&scanner));
+    let temp = TempDir::new("scan-abandon");
+    let missing = temp.path().join("missing");
+    let path = PathText::from(missing.to_str().unwrap());
+    let ready = |client: &mut Client| {
+        client.start_scan(RequestId::new(1), &path, &fx.ctx(), Instant::now());
+        let Mode::Scan(op) = &client.mode else {
+            panic!("scan not admitted");
+        };
+        let mut fds = [PollFd::new(fx.hub.waker(), PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&timespec(WAIT))).unwrap(), 1);
+        fx.hub.waker().reset();
+        op.pending.as_ref().unwrap().1
+    };
+
+    let (mut gone, w, r) = pair_with_writer(Access::Full);
+    let first = ready(&mut gone);
+    drop((w, r));
+    gone.service(PollFlags::HUP, &fx.ctx(), Instant::now());
+    assert!(gone.done);
+    gone.release(&fx.hub);
+    assert!(scanner.take(first).is_none());
+
+    let (mut closing, _w, _r) = pair_with_writer(Access::Full);
+    let second = ready(&mut closing);
+    closing.shut_down(&fx.hub, Instant::now());
+    assert!(scanner.take(second).is_none());
+
+    let (mut waiting, _w, mut r) = pair_with_writer(Access::Full);
+    let third = ready(&mut waiting);
+    assert_ne!(second, third);
+    assert!(scanner.request(missing).is_none(), "answer still owed");
+    // A stale timeout must not discard a later client's waiting answer.
+    let (mut late, _w, mut late_reader) = pair_with_writer(Access::Full);
+    let now = Instant::now();
+    late.mode = Mode::Scan(Box::new(ScanOp {
+        id: RequestId::new(2),
+        pending: Some((Arc::clone(&scanner), second)),
+        until: now,
+        report: None,
+    }));
+    late.step_scan(&fx.ctx(), now);
+    late.flush(now);
+    assert_eq!(error_code(&read_line(&mut late_reader)), ErrorCode::Busy);
+    waiting.step_scan(&fx.ctx(), now);
+    waiting.flush(now);
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::NotFound);
+    assert!(thread.shutdown(Instant::now() + WAIT));
 }
 
 #[test]

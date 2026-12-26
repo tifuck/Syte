@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use syte_common::{
-    ActionKind, BootId, EventKey, Ident, List, MessageText, NameText, Text, User, WallTime,
+    ActionKind, BootId, EventKey, Ident, List, ManualAction, MessageText, NameText, Text, User,
+    WallTime,
 };
 
 use super::{PROTOCOL, Result};
@@ -78,6 +79,16 @@ impl Action {
     fn valid(&self) -> bool {
         let actor = self.actor.as_str();
         let outcome = self.outcome.as_str();
+        if let Some(name) = self.action.as_str().strip_prefix("manual.") {
+            return actor == "operator"
+                && self.alert.is_some()
+                && self.allowlist.is_none()
+                && ManualAction::from_name(name).is_ok()
+                && matches!(
+                    (outcome, self.dry_run),
+                    ("pending" | "done", false) | ("simulated", true) | ("failed" | "refused", _)
+                );
+        }
         let administrative = !self.dry_run && outcome == "ok";
         match (self.action.as_str(), actor) {
             ("alert.acknowledge", "operator") | ("alert.reopen", "agent") => {
@@ -90,6 +101,9 @@ impl Action {
                         .allowlist
                         .as_ref()
                         .is_some_and(|s| key(&s.id).is_some())
+            }
+            ("block_exec", "rule") if outcome == "pending" => {
+                !self.dry_run && self.alert.is_none() && self.allowlist.is_none()
             }
             (name, "agent" | "operator" | "rule") => {
                 ActionKind::from_name(name).is_ok()

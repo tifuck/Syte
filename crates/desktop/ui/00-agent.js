@@ -153,21 +153,43 @@ window.Agent = (() => {
     return {
       id: `${event.boot_id}/${event.event_id}`, body,
       title: text(payload.title), rule: text(payload.rule_id), severity: text(payload.severity),
-      activity: payload.rule_id === 'LNX-EXEC-0009' && payload.category === 'anomaly' &&
-        payload.confidence === 'low' && ['low', 'info'].includes(payload.severity),
+      activity: (payload.rule_id === 'LNX-EXEC-0009' && payload.category === 'anomaly' &&
+        payload.confidence === 'low' && ['low', 'info'].includes(payload.severity)) ||
+        (payload.rule_id === 'fim:content-changed' && payload.category === 'integrity' && payload.severity === 'info'),
       lastSeen: Number(BigInt(ns) / 1000000n),
       state: !state ? 'unknown' : state.acknowledged ? 'acknowledged' : state.reopened ? 'reopened' : 'open'
     };
   }
 
   async function alerts(previous) {
-    // ctl lists changes oldest first. Advance only by the last returned cursor.
-    const since = previous?.cursor;
-    const lines = await read('alerts.list', { limit, since });
-    check(lines.length <= limit);
-    const rows = lines.map(alertRecord);
-    const cursor = rows.at(-1)?.body.cursor ?? since;
-    check(!rows.length || cursor !== since);
+    // ctl lists changes oldest first. Look past full activity-only pages, but
+    // never advance the opaque cursor on a failed, malformed or repeated page.
+    const deadline = performance.now() + 1500;
+    const rows = [];
+    let cursor = previous?.cursor;
+    const seen = new Set([cursor]);
+    let partial = false;
+    let newerError = null;
+    for (let page = 0; page < 4; page++) {
+      try {
+        const lines = await read('alerts.list', { limit, since: cursor });
+        check(lines.length <= limit);
+        const batch = lines.map(alertRecord);
+        for (const row of batch) {
+          check(!seen.has(row.body.cursor));
+          seen.add(row.body.cursor);
+        }
+        rows.push(...batch);
+        cursor = batch.at(-1)?.body.cursor ?? cursor;
+        partial = batch.length === limit;
+        if (!partial || batch.some(a => !a.activity) || performance.now() >= deadline) break;
+      } catch (error) {
+        if (cursor === undefined) throw error;
+        partial = true;
+        newerError = error;
+        break;
+      }
+    }
     const latest = new Map();
     for (const row of [...rows.reverse(), ...(previous?.allAlerts ?? [])]) {
       if (!latest.has(row.id)) latest.set(row.id, row);
@@ -177,7 +199,7 @@ window.Agent = (() => {
     let slots = 2 * limit - history.filter(a => !a.activity).length;
     const allAlerts = history.filter(a => !a.activity || slots-- > 0).slice(0, 2 * limit);
     const truncated = Boolean(previous?.truncated) || latest.size > allAlerts.length;
-    return { allAlerts, cursor, truncated, partial: lines.length === limit };
+    return { allAlerts, cursor, truncated, partial, newerError };
   }
 
   async function show(id) {
@@ -217,6 +239,12 @@ window.Agent = (() => {
       const agent = action === 'alert.reopen' || action === 'allowlist.expire';
       check(outcome === 'ok' && !dry_run && actor === (agent ? 'agent' : 'operator'));
       check(action.startsWith('alert.') ? alert && !allowlist : allowlist && !alert);
+    } else if (['manual.kill', 'manual.kill_tree', 'manual.suspend', 'manual.suspend_tree', 'manual.resume',
+      'manual.quarantine', 'manual.restore', 'manual.block_ip', 'manual.unblock'].includes(action)) {
+      check(actor === 'operator' && alert !== null && allowlist === null &&
+        (dry_run ? ['simulated', 'failed', 'refused'] : ['pending', 'done', 'failed', 'refused']).includes(outcome));
+    } else if (action === 'block_exec' && outcome === 'pending') {
+      check(actor === 'rule' && !dry_run && alert === null && allowlist === null);
     } else {
       check(['kill', 'suspend', 'quarantine', 'block_exec', 'block_ip'].includes(action) && !allowlist &&
         (dry_run ? ['simulated', 'refused'] : ['done', 'failed', 'refused']).includes(outcome));
@@ -273,6 +301,8 @@ window.Agent = (() => {
   const observationCauses = ['missing', 'denied', 'failed', 'malformed', 'stale', 'limited', 'other_namespace', 'unmatched'];
   const canonical = (s, max) => typeof s === 'string' && /^(0|[1-9]\d*)$/.test(s) && s.length <= max && BigInt(s) <= 18446744073709551615n;
   const ipv4 = s => s.split('.').length === 4 && s.split('.').every(o => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
+  const tcpStates = ['established', 'syn_sent', 'syn_recv', 'fin_wait1', 'fin_wait2', 'time_wait', 'close',
+    'close_wait', 'last_ack', 'listen', 'closing', 'new_syn_recv', 'bound_inactive'];
   const socketAddress = s => {
     if (typeof s !== 'string' || s.length > 64) return false;
     const m = /^(?:\[([0-9a-fA-F:.]+(?:%[0-9A-Za-z_.-]{1,32})?)\]|([0-9.]+)):(\d{1,5})$/.exec(s);
@@ -282,8 +312,20 @@ window.Agent = (() => {
     if (m[2] !== undefined) return ipv4(m[2]);
     return m[1].includes(':') && m[1].split('%')[0].length >= 2;
   };
-  const processKey = k => record(k) && Number.isSafeInteger(k.pid) && k.pid >= 0 && k.pid <= 4294967295 &&
-    canonical(k.start_ns, 20);
+  const processKey = k => record(k) && Object.keys(k).length === 2 && Number.isSafeInteger(k.pid) &&
+    k.pid >= 0 && k.pid <= 4294967295 && canonical(k.start_ns, 20);
+  function fileId(value) {
+    const parts = typeof value === 'string' && /^(0|[1-9]\d{0,19}):(0|[1-9]\d{0,38})$/.exec(value);
+    return parts && unsigned(parts[1]) && BigInt(parts[2]) <= 340282366920938463463374607431768211455n;
+  }
+
+  // A source can mark a prefix truncated before reaching the NameText byte limit.
+  function packageName(value) {
+    if (value?.truncated === true && typeof value.hex === 'string' && Object.keys(value).length === 2) {
+      return wireText({ hex: value.hex }, 256);
+    }
+    return wireText(value, 256);
+  }
 
   // The agent never cuts these lists and ctl refuses a cut one: anything else is invalid.
   function observationList(value, max) {
@@ -309,21 +351,28 @@ window.Agent = (() => {
     const processes = observationList(s.processes, 512);
     const sockets = observationList(s.sockets, 4096);
     for (const p of processes) {
-      check(record(p) && Object.keys(p).length === 6 && processKey(p.key) &&
+      check(record(p) && Object.keys(p).every(k => ['key', 'state', 'cpu_ticks', 'rss_bytes', 'service',
+        'executable', 'session_leader', 'net_namespace'].includes(k)) && processKey(p.key) &&
+        (p.session_leader === undefined || processKey(p.session_leader)) &&
+        (p.net_namespace === undefined || fileId(p.net_namespace)) &&
         typeof p.state === 'string' && p.state.length === 1 &&
         canonical(p.cpu_ticks, 20) && canonical(p.rss_bytes, 20) &&
         (p.service === null || wireText(p.service, 255)));
       const f = p.executable;
-      check(f === null || (record(f) && Object.keys(f).length === 5 && typeof f.id === 'string' &&
-        /^(0|[1-9]\d{0,19}):(0|[1-9]\d{0,38})$/.test(f.id) && wireText(f.path, 512) &&
+      check(f === null || (record(f) && Object.keys(f).every(k =>
+        ['id', 'path', 'size_bytes', 'mode', 'mtime_secs', 'package', 'package_checksum'].includes(k)) &&
+        fileId(f.id) && wireText(f.path, 512) && (f.package === undefined || packageName(f.package)) &&
+        (f.package_checksum === undefined || (typeof f.package_checksum === 'boolean' && f.package !== undefined && nonEmpty(f.package))) &&
         canonical(f.size_bytes, 20) && Number.isSafeInteger(f.mode) && f.mode >= 0 && f.mode <= 4294967295 &&
         typeof f.mtime_secs === 'string' && /^-?(0|[1-9]\d{0,18})$/.test(f.mtime_secs) &&
         BigInt(f.mtime_secs) >= -9223372036854775808n && BigInt(f.mtime_secs) <= 9223372036854775807n));
     }
     for (const so of sockets) {
       const c = so?.connection;
-      check(record(so) && Object.keys(so).length === 4 && processKey(so.owner) && canonical(so.inode, 20) &&
-        typeof so.listening === 'boolean' && record(c) &&
+      check(record(so) && Object.keys(so).every(k => ['owner', 'inode', 'connection', 'listening', 'tcp_state'].includes(k)) &&
+        processKey(so.owner) && canonical(so.inode, 20) && typeof so.listening === 'boolean' && record(c) &&
+        (!Object.hasOwn(so, 'tcp_state') || (c.protocol === 'tcp' && tcpStates.includes(so.tcp_state) &&
+          (so.tcp_state === 'listen') === so.listening)) &&
         Object.keys(c).every(k => ['protocol', 'local', 'remote'].includes(k)) &&
         typeof c.protocol === 'string' && /^[a-z][a-z0-9._-]{0,63}$/.test(c.protocol) && socketAddress(c.local) &&
         (c.remote === undefined || socketAddress(c.remote)));
@@ -404,5 +453,5 @@ window.Agent = (() => {
     return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
   }
 
-  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, updateStatus, recordScopes, items, text, ackSupport, acknowledge });
+  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
 })();

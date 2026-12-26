@@ -1574,12 +1574,14 @@ version = "0.1.4"
 dependencies = [
  "libc",
  "log",
+ "md-5",
  "rustix",
  "sha2 0.11.3",
  "signal-hook",
  "syte-agent",
  "syte-common",
  "syte-engine",
+ "syte-response",
  "syte-sensor-linux",
  "syte-sensor-linux-ebpf",
  "syte-store",
@@ -1648,6 +1650,14 @@ dependencies = [
 [[package]]
 name = "syte-response"
 version = "0.1.4"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.3",
+ "syte-common",
+ "syte-sensor-linux",
+]
 
 [[package]]
 name = "syte-sensor-linux"

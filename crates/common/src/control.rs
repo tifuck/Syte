@@ -20,10 +20,10 @@ use crate::line::{
 };
 use crate::payload::{closed_enum, is_name, open_enum};
 use crate::{
-    BootId, Confidence, Connection, Event, EventId, EventKey, EventKind, FileId, HostId, LineError,
-    List, LogLevel, MessageText, Mode, MonoTime, NameText, ParseError, PathText, ProcessKey,
-    RequestId, SCHEMA_VERSION, Severity, Sha256, TechniqueId, Text, TitleText, User, UserId,
-    WallTime, wire,
+    ActionOutcome, BootId, Confidence, Connection, Event, EventId, EventKey, EventKind, FileId,
+    HostId, LineError, List, LogLevel, ManualAction, MessageText, Mode, MonoTime, NameText,
+    ParseError, PathText, ProcessKey, RequestId, SCHEMA_VERSION, Severity, Sha256, TechniqueId,
+    Text, TitleText, User, UserId, WallTime, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -309,6 +309,9 @@ requests! {
     /// ([`ScanFile`]), one `scan` line with the summary ([`ScanSummary`]),
     /// then `end`.
     Scan(ScanParams) => "scan", Change, Finite;
+    /// `respond`: preview or confirm a manual action on a stored alert.
+    /// Root only, including previews. Answer: one `respond` line.
+    Respond(RespondParams) => "respond", Change, One;
 }
 
 impl Request {
@@ -799,6 +802,122 @@ pub struct PolicyChanged {
     pub generation: u64,
 }
 
+/// Parameters of `respond`. The peer supplies the operator identity and
+/// the agent resolves the target; neither is accepted in the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RespondWire")]
+pub struct RespondParams {
+    /// Stored alert that prompted the request.
+    pub alert: EventKey,
+    /// Operator's choice, independent of any rule actions.
+    pub action: ManualAction,
+    /// Omitted for preview. Otherwise the preview's agent boot and audit
+    /// sequence, not the alert's boot and event id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply: Option<EventKey>,
+    /// Original effect audit sequence, required exactly for recovery.
+    #[serde(
+        serialize_with = "wire::opt_decimal_u64::serialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub receipt: Option<u64>,
+    /// Permit quarantine of a package-owned file. No other override.
+    #[serde(skip_serializing_if = "is_false")]
+    pub force: bool,
+}
+
+// Unlike additive event data, a selector must be an object with exactly
+// the two key fields. Do not change EventKey decoding for older clients.
+struct RespondKey(EventKey);
+
+impl<'de> Deserialize<'de> for RespondKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = RespondKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an event key object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RespondKey, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Key {
+                    boot_id: BootId,
+                    event_id: EventId,
+                }
+                let Key { boot_id, event_id } =
+                    Key::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(RespondKey(EventKey { boot_id, event_id }))
+            }
+        }
+        d.deserialize_map(KeyVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ReceiptSeq(#[serde(with = "wire::decimal_u64")] u64);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RespondWire {
+    alert: RespondKey,
+    action: ManualAction,
+    #[serde(default, deserialize_with = "present")]
+    apply: Option<RespondKey>,
+    #[serde(default, deserialize_with = "present")]
+    receipt: Option<ReceiptSeq>,
+    #[serde(default)]
+    force: bool,
+}
+
+impl TryFrom<RespondWire> for RespondParams {
+    type Error = &'static str;
+
+    fn try_from(wire: RespondWire) -> Result<Self, Self::Error> {
+        let apply = wire.apply.map(|key| key.0);
+        let receipt = wire.receipt.map(|seq| seq.0);
+        if apply.is_some_and(|key| key.event_id.get() == 0) || receipt == Some(0) {
+            return Err("expected a positive audit sequence");
+        }
+        if wire.action.is_recovery() != receipt.is_some() {
+            return Err("receipt required exactly for recovery");
+        }
+        if wire.force && wire.action != ManualAction::Quarantine {
+            return Err("force applies only to quarantine");
+        }
+        Ok(Self {
+            alert: wire.alert.0,
+            action: wire.action,
+            apply,
+            receipt,
+            force: wire.force,
+        })
+    }
+}
+
+/// One `respond` answer, without private target or operator metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RespondResult {
+    /// Agent that audited this request.
+    pub boot_id: BootId,
+    /// Reviewed alert.
+    pub alert: EventKey,
+    /// Requested action.
+    pub action: ManualAction,
+    /// Audit sequence of this result. Only a successful preview can be confirmed.
+    #[serde(with = "wire::decimal_u64")]
+    pub seq: u64,
+    /// Whether the request was a preview.
+    pub dry_run: bool,
+    /// Recorded result of the request.
+    pub outcome: ActionOutcome,
+    /// Bounded explanation for the operator.
+    pub summary: MessageText,
+}
+
 /// Parameters of `observations`: none. Unknown fields are rejected.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -883,9 +1002,10 @@ pub const OBSERVATION_PROCESSES_MAX: usize = 512;
 /// Most socket holders in one `observations` sample.
 pub const OBSERVATION_SOCKETS_MAX: usize = 4096;
 
-/// Metadata of the file behind `/proc/<pid>/exe`; the file itself is never
-/// opened. Untrusted and private: the path is the link text, not checked.
+/// Metadata of the file behind `/proc/<pid>/exe`. Untrusted and private:
+/// the path is the link text, not proof of identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ObservedExecutable {
     /// Device and inode, unchanged across the link read.
     pub id: FileId,
@@ -899,9 +1019,38 @@ pub struct ObservedExecutable {
     /// Modification time in seconds since the epoch, possibly negative.
     #[serde(with = "wire::decimal_i64")]
     pub mtime_secs: i64,
+    /// Local package ownership hint, not proof of file integrity or trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<NameText>,
+    /// Whether the file checksum agrees with the host dpkg record for
+    /// `package`. Absent when unknown; agreement does not establish trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_checksum: Option<bool>,
 }
 
-/// One sampled process. Unknown facts are `null`, never zero.
+// Keep the derived wire format, but discard an orphaned checksum in both directions.
+impl Serialize for ObservedExecutable {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.package.is_none() && self.package_checksum.is_some() {
+            let mut exe = self.clone();
+            exe.package_checksum = None;
+            return Self::serialize(&exe, s);
+        }
+        Self::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ObservedExecutable {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut exe = Self::deserialize(d)?;
+        if exe.package.is_none() {
+            exe.package_checksum = None;
+        }
+        Ok(exe)
+    }
+}
+
+/// One sampled process. Unknown facts are omitted or `null`, never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedProcess {
     /// The exact lifetime both `stat` reads matched.
@@ -920,6 +1069,46 @@ pub struct ObservedProcess {
     /// Executable metadata: `null` for a kernel thread, which has none,
     /// or when not read (see `gaps`).
     pub executable: Option<ObservedExecutable>,
+    /// Observed leader of the kernel session, not a login identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_leader: Option<ProcessKey>,
+    /// Device and inode of the sampled network namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_namespace: Option<FileId>,
+}
+
+closed_enum! {
+    /// TCP state at the sample, not a history, direction, byte count or
+    /// outcome of a particular connection attempt.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    ObservedTcpState {
+        /// Established connection.
+        Established => "established",
+        /// Waiting for a reply to a SYN.
+        SynSent => "syn_sent",
+        /// Waiting for acknowledgment of a SYN-ACK.
+        SynRecv => "syn_recv",
+        /// Waiting for acknowledgment of a FIN or the peer's FIN.
+        FinWait1 => "fin_wait1",
+        /// Waiting for the peer's FIN after acknowledgment of a FIN.
+        FinWait2 => "fin_wait2",
+        /// Waiting for delayed segments to expire.
+        TimeWait => "time_wait",
+        /// Closed socket.
+        Close => "close",
+        /// Waiting for a local close after the peer's FIN.
+        CloseWait => "close_wait",
+        /// Waiting for acknowledgment of the final FIN.
+        LastAck => "last_ack",
+        /// Listening socket.
+        Listen => "listen",
+        /// Simultaneous close in progress.
+        Closing => "closing",
+        /// Half-open request socket.
+        NewSynRecv => "new_syn_recv",
+        /// Bound but inactive socket.
+        BoundInactive => "bound_inactive",
+    }
 }
 
 /// One TCP or UDP socket held by a sampled process.
@@ -934,6 +1123,19 @@ pub struct ObservedSocket {
     pub connection: Connection,
     /// A TCP listener or a UDP socket without a peer.
     pub listening: bool,
+    /// Absent for UDP, unknown states and older samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_state: Option<ObservedTcpState>,
+}
+
+impl ObservedSocket {
+    /// Whether a reported state agrees with the protocol and listener flag.
+    pub fn valid_tcp_state(&self) -> bool {
+        self.tcp_state.is_none_or(|state| {
+            self.connection.protocol == crate::Protocol::Tcp
+                && (state == ObservedTcpState::Listen) == self.listening
+        })
+    }
 }
 
 /// Reads that did not count, by cause. Counts of causes, not of distinct
@@ -1406,6 +1608,8 @@ pub enum Response {
     /// Wire type `policy`: the answer to `rules.set`, `rules.reset` and
     /// `config.reload`.
     Policy(PolicyChanged),
+    /// Wire type `respond`: one audited manual action result.
+    Respond(RespondResult),
     /// Wire type `scan_file`: one entry of a `scan`.
     ScanFile(Box<ScanFile>),
     /// Wire type `scan`: the summary of a `scan`.
@@ -1442,6 +1646,7 @@ impl Response {
             Self::Incident(_) => "incident",
             Self::AllowlistChanged(_) => "allowlist_changed",
             Self::Policy(_) => "policy",
+            Self::Respond(_) => "respond",
             Self::ScanFile(_) => "scan_file",
             Self::Scan(_) => "scan",
             Self::Error(_) => "error",
@@ -1473,6 +1678,7 @@ impl Serialize for ResponseBody<'_> {
             Response::Incident(body) => body.serialize(s),
             Response::AllowlistChanged(body) => body.serialize(s),
             Response::Policy(body) => body.serialize(s),
+            Response::Respond(body) => body.serialize(s),
             Response::ScanFile(body) => body.serialize(s),
             Response::Scan(body) => body.serialize(s),
             Response::Error(body) => body.serialize(s),
@@ -1531,6 +1737,7 @@ impl ResponseLine {
             "incident" => Response::Incident(read_body(text).map_err(invalid)?),
             "allowlist_changed" => Response::AllowlistChanged(read_body(text).map_err(invalid)?),
             "policy" => Response::Policy(read_body(text).map_err(invalid)?),
+            "respond" => Response::Respond(read_body(text).map_err(invalid)?),
             "scan_file" => Response::ScanFile(read_body(text).map_err(invalid)?),
             "scan" => Response::Scan(read_body(text).map_err(invalid)?),
             "error" => Response::Error(read_body(text).map_err(invalid)?),
@@ -1755,6 +1962,10 @@ pub struct RuleHealth {
     /// Omitted by older agents and when no content was loaded or skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<List<Counter, 5>>,
+    /// `ioc.ip.local` list counts: `lists`, `stale`, `future`, `undated`.
+    /// Absent means unreported, not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_quality: Option<List<Counter, 4>>,
 }
 
 /// One sensor's counters since the agent started (LINUX-SENSORS.md,
@@ -2454,10 +2665,117 @@ mod tests {
                 line(22, Request::ConfigReload(ConfigReloadParams {})),
                 r#"{"v":1,"id":"22","type":"config.reload","body":{}}"#.to_owned(),
             ),
+            (
+                line(
+                    23,
+                    Request::Respond(RespondParams {
+                        alert: EventKey {
+                            boot_id: BOOT.parse().unwrap(),
+                            event_id: EventId::new(9),
+                        },
+                        action: ManualAction::Suspend,
+                        apply: None,
+                        receipt: None,
+                        force: false,
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"23","type":"respond","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}},"action":"suspend"}}}}"#
+                ),
+            ),
+            (
+                line(
+                    24,
+                    Request::Respond(RespondParams {
+                        alert: EventKey {
+                            boot_id: BOOT.parse().unwrap(),
+                            event_id: EventId::new(9),
+                        },
+                        action: ManualAction::Resume,
+                        apply: Some(EventKey {
+                            boot_id: OTHER_BOOT.parse().unwrap(),
+                            event_id: EventId::new(u64::MAX),
+                        }),
+                        receipt: Some(u64::MAX - 1),
+                        force: false,
+                    }),
+                ),
+                format!(
+                    r#"{{"v":1,"id":"24","type":"respond","body":{{"alert":{{"boot_id":"{BOOT}","event_id":"9"}},"action":"resume","apply":{{"boot_id":"{OTHER_BOOT}","event_id":"18446744073709551615"}},"receipt":"18446744073709551614"}}}}"#
+                ),
+            ),
         ]
     }
 
     const OTHER_BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    #[test]
+    fn respond_accepts_only_alert_bound_requests_and_explicit_confirmations() {
+        let key = format!(r#"{{"boot_id":"{BOOT}","event_id":"9"}}"#);
+        let request = |alert: &str, fields: &str| {
+            format!(r#"{{"v":1,"id":"3","type":"respond","body":{{"alert":{alert},{fields}}}}}"#)
+        };
+        let invalid = |line: String| {
+            let error = request_error(&line);
+            assert_eq!(error.id, Some(id(3)), "{line}");
+            assert_eq!(error.code(), ErrorCode::InvalidRequest, "{line}");
+        };
+        for fields in [
+            r#""action":"kill","actor":{"id":"0"}"#,
+            r#""action":"kill","by":"root""#,
+            r#""action":"kill","operator_pid":1"#,
+            r#""action":"kill","uid":0"#,
+            r#""action":"kill","target":{}"#,
+            r#""action":"kill","pid":1"#,
+            r#""action":"block_ip","ip":"192.0.2.1""#,
+            r#""action":"quarantine","path":"/bin/example""#,
+            r#""action":"kill","dry_run":false"#,
+            r#""action":"kill","force":true"#,
+            r#""action":"quarantine","force":1"#,
+            r#""action":"kill","action":"kill_tree""#,
+            r#""action":"block_exec""#,
+            r#""action":"Kill""#,
+            r#""action":"kill","apply":true"#,
+            r#""action":"kill","apply":null"#,
+            r#""action":"kill","apply":"1""#,
+            r#""action":"kill","receipt":"1""#,
+            r#""action":"kill","receipt":null"#,
+            r#""action":"resume""#,
+            r#""action":"restore","receipt":1"#,
+            r#""action":"restore","receipt":"0""#,
+            r#""action":"restore","receipt":"01""#,
+            r#""action":"unblock","receipt":"18446744073709551616""#,
+            r#""action":"unblock","receipt":"1","force":true"#,
+        ] {
+            invalid(request(&key, fields));
+        }
+        for bad in [
+            format!(r#"{{"boot_id":"{BOOT}","event_id":"1","actor":"root"}}"#),
+            format!(r#"{{"boot_id":"{BOOT}","event_id":1}}"#),
+            format!(r#"{{"boot_id":"{BOOT}"}}"#),
+            format!(r#"["{BOOT}","1"]"#),
+        ] {
+            invalid(request(&bad, r#""action":"kill""#));
+            invalid(request(&key, &format!(r#""action":"kill","apply":{bad}"#)));
+        }
+        invalid(request(
+            &key,
+            &format!(r#""action":"kill","apply":{{"boot_id":"{BOOT}","event_id":"0"}}"#),
+        ));
+        for &action in ManualAction::ALL {
+            let line = RequestLine {
+                id: id(3),
+                request: Request::Respond(RespondParams {
+                    alert: serde_json::from_str(&key).unwrap(),
+                    action,
+                    apply: None,
+                    receipt: action.is_recovery().then_some(1),
+                    force: action == ManualAction::Quarantine,
+                }),
+            };
+            assert_eq!(RequestLine::decode(&line.encode().unwrap()), Ok(line));
+        }
+    }
 
     #[test]
     fn conditional_acks_need_both_conditions_and_older_agents_refuse_them() {
@@ -2498,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn only_alert_acks_and_policy_changes_need_the_change_role() {
+    fn every_request_has_the_expected_role_and_reply() {
         for ty in RequestType::ALL {
             // No wildcard: a new request type must choose its role here.
             let (role, reply) = match ty {
@@ -2520,7 +2838,8 @@ mod tests {
                 | RequestType::AllowlistRemove
                 | RequestType::RulesSet
                 | RequestType::RulesReset
-                | RequestType::ConfigReload => (Role::Change, Reply::One),
+                | RequestType::ConfigReload
+                | RequestType::Respond => (Role::Change, Reply::One),
                 RequestType::Scan => (Role::Change, Reply::Finite),
             };
             assert_eq!(ty.role(), role, "{}", ty.as_str());
@@ -2734,6 +3053,20 @@ mod tests {
                 refused: Some(MessageText::from("why")),
                 generation: u64::MAX,
             }),
+            Response::Respond(RespondResult {
+                boot_id,
+                alert: EventKey {
+                    boot_id: OTHER_BOOT.parse().unwrap(),
+                    event_id: EventId::new(u64::MAX),
+                },
+                action: ManualAction::Quarantine,
+                seq: u64::MAX,
+                dry_run: false,
+                outcome: ActionOutcome::Failed {
+                    reason: MessageText::from_partial_bytes(&[0; 512]),
+                },
+                summary: MessageText::from_partial_bytes(&[0; 512]),
+            }),
             Response::ScanFile(Box::new(ScanFile {
                 path: PathText::from_partial_bytes(&[0xff; 4096]),
                 outcome: ident("matched"),
@@ -2781,6 +3114,7 @@ mod tests {
                 remote: Some(v6.parse().unwrap()),
             },
             listening: false,
+            tcp_state: Some(ObservedTcpState::Established),
         };
         let gaps = ObservationGaps {
             missing: u32::MAX,
@@ -2805,7 +3139,11 @@ mod tests {
                     size_bytes: u64::MAX,
                     mode: u32::MAX,
                     mtime_secs: i64::MIN,
+                    package: Some(NameText::from("gnome-session-bin")),
+                    package_checksum: Some(false),
                 }),
+                session_leader: Some(ProcessKey::new(pid, u64::MAX)),
+                net_namespace: Some(FileId::new(u64::MAX, u128::MAX)),
             };
             let pids = (0..OBSERVATION_PROCESSES_MAX).map(|n| u32::MAX - u32::try_from(n).unwrap());
             ResponseLine {
@@ -2842,6 +3180,101 @@ mod tests {
         // Escaping makes each control byte six: the agent trims those.
         let escaped = line(&[0; 512], &[0; 255], 0);
         assert_eq!(escaped.encode(), Err(LineError::TooLong));
+    }
+
+    #[test]
+    fn older_observations_keep_unreported_facts_absent() {
+        let old = serde_json::json!({
+            "key": {"pid": 7, "start_ns": "12"}, "state": "S",
+            "cpu_ticks": "5", "rss_bytes": "4096", "service": null,
+            "executable": {"id": "1:2", "path": "/bin/example", "size_bytes": "4",
+                           "mode": 0, "mtime_secs": "-1"}
+        });
+        let process: ObservedProcess = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(process.session_leader, None);
+        assert_eq!(process.net_namespace, None);
+        assert_eq!(process.executable.as_ref().unwrap().package, None);
+        assert_eq!(process.executable.as_ref().unwrap().package_checksum, None);
+        assert_eq!(serde_json::to_value(process).unwrap(), old);
+    }
+
+    #[test]
+    fn observed_tcp_states_use_exact_wire_names() {
+        let names = [
+            "established",
+            "syn_sent",
+            "syn_recv",
+            "fin_wait1",
+            "fin_wait2",
+            "time_wait",
+            "close",
+            "close_wait",
+            "last_ack",
+            "listen",
+            "closing",
+            "new_syn_recv",
+            "bound_inactive",
+        ];
+        assert_eq!(ObservedTcpState::ALL.len(), names.len());
+        for (&state, name) in ObservedTcpState::ALL.iter().zip(names) {
+            assert_eq!(state.as_str(), name);
+            let wire = serde_json::to_value(state).unwrap();
+            assert_eq!(wire, name);
+            let decoded: ObservedTcpState = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded, state);
+        }
+        assert!(serde_json::from_str::<ObservedTcpState>(r#""LISTEN""#).is_err());
+        assert!(serde_json::from_str::<ObservedTcpState>("10").is_err());
+    }
+
+    #[test]
+    fn observed_tcp_state_is_optional_and_must_agree_with_the_socket() {
+        let old = serde_json::json!({
+            "owner": {"pid": 7, "start_ns": "12"}, "inode": "42",
+            "connection": {"protocol": "tcp"}, "listening": true
+        });
+        let mut socket: ObservedSocket = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(socket.tcp_state, None);
+        assert!(socket.valid_tcp_state());
+        assert_eq!(serde_json::to_value(&socket).unwrap(), old);
+
+        socket.tcp_state = Some(ObservedTcpState::Listen);
+        assert!(socket.valid_tcp_state());
+        socket.listening = false;
+        assert!(!socket.valid_tcp_state());
+        socket.tcp_state = Some(ObservedTcpState::Established);
+        assert!(socket.valid_tcp_state());
+        socket.listening = true;
+        assert!(!socket.valid_tcp_state());
+        socket.connection.protocol = crate::Protocol::Udp;
+        socket.tcp_state = Some(ObservedTcpState::Listen);
+        assert!(!socket.valid_tcp_state());
+        socket.tcp_state = None;
+        assert!(socket.valid_tcp_state());
+    }
+
+    #[test]
+    fn observation_checksums_round_trip_only_with_package_ownership() {
+        let mut wire = serde_json::json!({
+            "id": "1:2", "path": "/bin/example", "size_bytes": "4", "mode": 0,
+            "mtime_secs": "-1", "package": "example"
+        });
+        let mut exe: ObservedExecutable = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(exe.package_checksum, None);
+        assert_eq!(serde_json::to_value(&exe).unwrap(), wire);
+        for agrees in [true, false] {
+            wire["package_checksum"] = agrees.into();
+            exe = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(exe.package_checksum, Some(agrees));
+            assert_eq!(serde_json::to_value(&exe).unwrap(), wire);
+        }
+        exe.package = None;
+        let unowned = serde_json::to_value(&exe).unwrap();
+        assert!(unowned.get("package_checksum").is_none());
+        wire["package"] = serde_json::Value::Null;
+        wire["package_checksum"] = true.into();
+        let orphan: ObservedExecutable = serde_json::from_value(wire).unwrap();
+        assert_eq!(orphan.package_checksum, None);
     }
 
     #[test]
@@ -3143,8 +3576,7 @@ mod tests {
                     .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_'),
                 "{name}"
             );
-            // Only acknowledging and local policy changes change state;
-            // a scan reads anything root can, so it is root's too.
+            // Include previews and scans: the agent uses its own privileges.
             let changes = matches!(
                 ty,
                 RequestType::AlertsAck
@@ -3153,6 +3585,7 @@ mod tests {
                     | RequestType::RulesSet
                     | RequestType::RulesReset
                     | RequestType::ConfigReload
+                    | RequestType::Respond
                     | RequestType::Scan
             );
             let role = if changes { Role::Change } else { Role::Read };
@@ -3741,6 +4174,8 @@ mod tests {
                 format!(r#","body":{{"since":"{long_cursor}"}}"#),
             ),
             ("alerts.list", r#","body":{"since":1}"#.to_owned()),
+            ("respond", r#","body":{}"#.to_owned()),
+            ("respond", r#","body":{"action":"kill"}"#.to_owned()),
             ("alerts.get", r#","body":{}"#.to_owned()),
             (
                 "alerts.get",
@@ -3924,6 +4359,7 @@ mod tests {
         for line in [
             r#"{"v":1,"id":"1","type":"status","body":{}}"#,
             r#"{"v":1,"id":"1","type":"status","body":[]}"#,
+            r#"{"v":1,"id":"1","type":"respond","body":{}}"#,
             r#"{"v":1,"id":"1","type":"error","body":{"code":"internal"}}"#,
             r#"{"v":1,"id":"1","type":"error","body":{"code":"Internal","message":"m"}}"#,
             r#"{"v":1,"id":"1","type":"lost","body":{"count":12}}"#,
@@ -4055,6 +4491,56 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn respond_result_is_additive_and_carries_only_audit_metadata_and_summary() {
+        let line = ResponseLine {
+            id: Some(id(23)),
+            response: Response::Respond(RespondResult {
+                boot_id: OTHER_BOOT.parse().unwrap(),
+                alert: EventKey {
+                    boot_id: BOOT.parse().unwrap(),
+                    event_id: EventId::new(9),
+                },
+                action: ManualAction::Suspend,
+                seq: 11,
+                dry_run: true,
+                outcome: ActionOutcome::Simulated,
+                summary: MessageText::from("one process"),
+            }),
+        };
+        let json = format!(
+            r#"{{"v":1,"id":"23","type":"respond","body":{{"boot_id":"{OTHER_BOOT}","alert":{{"boot_id":"{BOOT}","event_id":"9"}},"action":"suspend","seq":"11","dry_run":true,"outcome":{{"outcome":"simulated"}},"summary":"one process"}}}}"#
+        );
+        assert_eq!(line.encode().unwrap(), format!("{json}\n").as_bytes());
+        assert_eq!(
+            decode_before_the_additions(json.as_bytes()),
+            Ok(Decoded::Skipped(Skipped {
+                id: Some(id(23)),
+                reason: SkipReason::UnknownType,
+            }))
+        );
+        let future = json.replace(r#""seq":"#, r#""future":1,"seq":"#);
+        for valid in [&json, &future] {
+            assert_eq!(
+                ResponseLine::decode(valid.as_bytes()),
+                Ok(Decoded::Message(line.clone()))
+            );
+        }
+        for bad in [
+            json.replace(r#""11""#, "11"),
+            json.replace("suspend", "block_exec"),
+            json.replace("simulated", "unknown"),
+            json.replace(r#""dry_run":true,"#, ""),
+            json.replace(r#","summary":"one process""#, ""),
+        ] {
+            assert_eq!(
+                ResponseLine::decode(bad.as_bytes()),
+                Err(LineError::InvalidBody),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn the_additions_have_pinned_wire_forms() {
         let line = |n, response| ResponseLine {
@@ -4235,6 +4721,7 @@ mod tests {
             home_read_failures: 3,
             evaluations_exhausted: u64::MAX,
             content: None,
+            ip_quality: None,
         }));
         let line = ResponseLine {
             id: Some(id(1)),
@@ -4260,6 +4747,36 @@ mod tests {
                 Err(LineError::InvalidBody)
             );
         }
+    }
+
+    #[test]
+    fn ip_quality_reports_zero_separately_from_unreported_and_bounds_the_list() {
+        let mut body = status();
+        let counters = ["lists", "stale", "future", "undated"].map(|suffix| Counter {
+            name: ident(&format!("ioc.ip.local.{suffix}")),
+            value: 0,
+        });
+        body.rule_health = Some(Box::new(RuleHealth {
+            ip_quality: Some(List::from_items(counters)),
+            ..RuleHealth::default()
+        }));
+        let mut wire = serde_json::to_value(&body).unwrap();
+        let quality = &wire["rule_health"]["ip_quality"];
+        assert_eq!(quality[3]["name"], "ioc.ip.local.undated");
+        assert_eq!(quality[3]["value"], "0");
+        assert_eq!(
+            serde_json::from_value::<Status>(wire.clone()).unwrap(),
+            body
+        );
+        wire["rule_health"]["ip_quality"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"name": "extra", "value": "1"}));
+        let read: Status = serde_json::from_value(wire).unwrap();
+        let quality = read.rule_health.unwrap().ip_quality.unwrap();
+        assert_eq!(quality.items().len(), 4);
+        assert!(quality.is_truncated());
+        assert_eq!(read.pipeline, body.pipeline);
     }
 
     #[test]

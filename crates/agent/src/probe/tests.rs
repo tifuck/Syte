@@ -142,7 +142,7 @@ fn the_startup_probe_of_an_unusable_proc_is_not_initial() {
     let found = startup(empty.path(), empty.path(), empty.path(), false);
     assert!(!found.namespaces.is_initial(), "{found:?}");
     let caps = found.capabilities(&[]);
-    assert_eq!(caps.len(), 8);
+    assert_eq!(caps.len(), 13);
     for c in &caps {
         assert!(!c.available && !c.required, "{c:?}");
         assert!(c.detail.is_some(), "{c:?}");
@@ -194,6 +194,11 @@ fn host_capabilities_mark_requirements_and_say_why() {
             ("cgroup.v2", true, false, None),
             ("fanotify", true, false, None),
             ("systemd", true, false, None),
+            ("kernel.version_floor", true, false, None),
+            ("fanotify.permission", true, false, None),
+            ("fanotify.mark_ignore", true, false, None),
+            ("fanotify.mark_evictable", true, false, None),
+            ("fanotify.report_target_fid", true, false, None),
         ]
     );
 }

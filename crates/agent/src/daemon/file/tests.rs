@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use syte_common::{EventSink, SendError, SensorCounters, StopSignal};
+use syte_common::{EventSink, FileId, FileMeta, SendError, SensorCounters, StopSignal, WallTime};
 
 use super::*;
 
@@ -302,6 +302,8 @@ fn malformed_records_are_bounded_and_do_not_hide_the_next() {
     for bad in [
         named(libc::FAN_CREATE, CRON, ""),
         named(libc::FAN_CREATE, CRON, "../passwd"),
+        named(libc::FAN_CREATE, CRON, "."),
+        named(libc::FAN_CREATE, CRON, ".."),
         record(libc::FAN_CREATE, &[twice.clone(), twice]),
     ] {
         assert_eq!(Records(&bad).next(), Some(Err(Malformed::Record)));
@@ -349,7 +351,7 @@ fn delivery_counts_losses_and_emits_without_a_process() {
             Ok(())
         }
     }
-    let (sensor, counters, health) = FileSensor::new().unwrap();
+    let (sensor, counters, health) = FileSensor::new(true).unwrap();
     let mut group = group();
     let (sink, own, stop) = (Sink::default(), SensorCounters::new(), StopSignal::new());
     let ctx = SensorContext::new(&sink, &own, &stop);
@@ -357,7 +359,11 @@ fn delivery_counts_losses_and_emits_without_a_process() {
     bytes.extend(named(libc::FAN_CREATE, 99, "b"));
     bytes.extend(named(libc::FAN_CLOSE_WRITE, ETC, "unrelated"));
     bytes.extend(renamed(None, Some((CRON, "c"))));
-    assert!(sensor.deliver(&bytes, &mut group, ctx).unwrap());
+    assert!(
+        sensor
+            .deliver(&bytes, HashMap::new(), &mut group, ctx)
+            .unwrap()
+    );
     let events = sink.0.lock().unwrap().clone();
     assert_eq!(
         events.iter().map(|e| e.payload.clone()).collect::<Vec<_>>(),
@@ -369,7 +375,11 @@ fn delivery_counts_losses_and_emits_without_a_process() {
     assert!(events.iter().all(|e| e.proc.is_none()));
     // The sink closes on the third event.
     let more = named(libc::FAN_DELETE, CRON, "a");
-    assert!(!sensor.deliver(&more, &mut group, ctx).unwrap());
+    assert!(
+        !sensor
+            .deliver(&more, HashMap::new(), &mut group, ctx)
+            .unwrap()
+    );
     let status = own.status(sensor.name().clone());
     assert_eq!(
         (status.seen, status.filtered, status.sent, status.dropped),
@@ -378,12 +388,16 @@ fn delivery_counts_losses_and_emits_without_a_process() {
     counters.watched[ETC].store(1, Ordering::Relaxed);
     let mut out = Vec::new();
     counters.counters(&mut out);
-    assert_eq!(out.len(), 12);
+    assert_eq!(out.len(), 16);
     for (name, value) in [
         ("cron_d.watched", 0),
         ("ld_so_preload.watched", 1),
         ("records.unmatched", 1),
         ("renames.source_unknown", 1),
+        ("records.actor_known", 0),
+        ("records.actor_unknown", 3),
+        ("records.target_known", 0),
+        ("records.target_unknown", 2),
     ] {
         let name = format!("sensor.file.{name}");
         assert!(
@@ -395,10 +409,238 @@ fn delivery_counts_losses_and_emits_without_a_process() {
     assert!(health.0.lock().unwrap().1.is_empty());
 }
 
+fn pidfd_info(key: i32) -> Vec<u8> {
+    let mut bytes = vec![libc::FAN_EVENT_INFO_TYPE_PIDFD, 0];
+    bytes.extend(8u16.to_ne_bytes());
+    bytes.extend(key.to_ne_bytes());
+    bytes
+}
+
+#[test]
+fn old_kernels_keep_the_best_supported_group_and_only_retry_einval() {
+    for unsupported in [
+        0,
+        libc::FAN_REPORT_PIDFD,
+        libc::FAN_REPORT_TARGET_FID,
+        libc::FAN_REPORT_PIDFD | libc::FAN_REPORT_TARGET_FID,
+    ] {
+        let mut chosen = 0;
+        let _fd = notification_group(true, |flags| {
+            if flags & unsupported != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            chosen = flags;
+            Ok(group().fd)
+        })
+        .unwrap();
+        let optional = libc::FAN_REPORT_PIDFD | libc::FAN_REPORT_TARGET_FID;
+        assert_eq!(chosen & optional, optional & !unsupported);
+        assert_eq!(
+            chosen & libc::FAN_REPORT_DFID_NAME,
+            libc::FAN_REPORT_DFID_NAME
+        );
+    }
+    let mut calls = 0;
+    let err = notification_group(true, |_| {
+        calls += 1;
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    })
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+}
+
+#[test]
+fn noninitial_namespaces_keep_file_events_and_target_reporting_without_actors() {
+    let _fd = notification_group(false, |flags| {
+        assert_eq!(flags & libc::FAN_REPORT_PIDFD, 0);
+        assert_ne!(flags & libc::FAN_REPORT_TARGET_FID, 0);
+        Ok(group().fd)
+    })
+    .unwrap();
+    struct Sink;
+    impl EventSink for Sink {
+        fn try_send(&self, message: SensorEvent) -> Result<(), SendError> {
+            assert!(message.proc.is_none());
+            assert_eq!(
+                message.payload,
+                EventPayload::FileWriteClose(event("/etc/cron.d/job"))
+            );
+            Ok(())
+        }
+    }
+    let (sensor, counters, _) = FileSensor::new(false).unwrap();
+    let (own, stop) = (SensorCounters::new(), StopSignal::new());
+    let ctx = SensorContext::new(&Sink, &own, &stop);
+    let name = info(libc::FAN_EVENT_INFO_TYPE_DFID_NAME, CRON, "job");
+    let bytes = record(libc::FAN_CLOSE_WRITE, &[name, target_info(), pidfd_info(9)]);
+    let fds = HashMap::from([(9, group().fd)]);
+    assert!(sensor.deliver(&bytes, fds, &mut group(), ctx).unwrap());
+    assert_eq!(own.status(sensor.name().clone()).sent, 1);
+    assert_eq!(counters.actor_unknown.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.actor_known.load(Ordering::Relaxed), 0);
+    // No pinned directory in this fixture, but the proof is still tried.
+    assert_eq!(counters.target_unknown.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn unknown_metadata_stops_before_any_pidfd_layout_is_interpreted() {
+    let mut bytes = record(0, &[pidfd_info(7)]);
+    bytes[4] = libc::FANOTIFY_METADATA_VERSION.wrapping_add(1);
+    bytes.extend(record(0, &[pidfd_info(8)]));
+    let fds = collect_pidfds(&bytes, |_| group().fd);
+    assert!(fds.is_empty());
+    assert_eq!(
+        Records(&bytes).collect::<Vec<_>>(),
+        [Err(Malformed::Version)]
+    );
+}
+
+#[test]
+fn malformed_filtered_and_unvisited_records_release_every_owned_descriptor() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    struct Closed;
+    impl EventSink for Closed {
+        fn try_send(&self, event: SensorEvent) -> Result<(), SendError> {
+            assert!(event.proc.is_none());
+            Err(SendError::Closed)
+        }
+    }
+    let (sensor, counters, _) = FileSensor::new(true).unwrap();
+    let (own, stop) = (SensorCounters::new(), StopSignal::new());
+    let ctx = SensorContext::new(&Closed, &own, &stop);
+    let named = |name| info(libc::FAN_EVENT_INFO_TYPE_DFID_NAME, CRON, name);
+    let mut bytes = record(libc::FAN_CREATE, &[named("../bad"), pidfd_info(1)]);
+    bytes.extend(record(0, &[pidfd_info(2)]));
+    bytes.extend(record(0, &[pidfd_info(3), pidfd_info(4)]));
+    bytes.extend(record(libc::FAN_CREATE, &[pidfd_info(-2), named("job")]));
+    bytes.extend(record(0, &[pidfd_info(5)]));
+    // Synthetic integers only index the fixture. They are never adopted.
+    let mut peers = Vec::new();
+    let fds = collect_pidfds(&bytes, |key| {
+        assert!((1..=5).contains(&key));
+        let (peer, owned) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        peers.push(peer);
+        owned.into()
+    });
+    assert_eq!(peers.len(), 5);
+    assert!(!sensor.deliver(&bytes, fds, &mut group(), ctx).unwrap());
+    assert_eq!(counters.malformed.load(Ordering::Relaxed), 2);
+    for mut peer in peers {
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+fn target_info() -> Vec<u8> {
+    let mut target = info(libc::FAN_EVENT_INFO_TYPE_FID, 8, "");
+    target.truncate(28); // FID has no name.
+    target[2..4].copy_from_slice(&28u16.to_ne_bytes());
+    target
+}
+
+fn metadata() -> FileMeta {
+    FileMeta {
+        mode: Some(0o100644),
+        owner: None,
+        group: None,
+        size: 12,
+        mtime: WallTime::from_unix_nanos(13),
+        ctime: WallTime::from_unix_nanos(14),
+    }
+}
+
+#[test]
+fn preload_replacement_without_source_and_close_share_the_verified_destination() {
+    let file_id = FileId::from_dev_inode(1, 2);
+    let expected = FileEvent {
+        path: PathText::from("/etc/ld.so.preload"),
+        id: Some(file_id),
+        meta: Some(metadata()),
+    };
+    for (mask, kind, payload) in [
+        (
+            libc::FAN_RENAME,
+            libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME,
+            EventPayload::FileCreate(expected.clone()),
+        ),
+        (
+            libc::FAN_CLOSE_WRITE,
+            libc::FAN_EVENT_INFO_TYPE_DFID_NAME,
+            EventPayload::FileWriteClose(expected),
+        ),
+    ] {
+        let bytes = record(mask, &[info(kind, ETC, "ld.so.preload"), target_info()]);
+        let record = Records(&bytes).next().unwrap().unwrap();
+        let mut out = translate(&record, &ids());
+        assert_eq!(out.source_unknown, mask == libc::FAN_RENAME);
+        let known = attribution::annotate_with(&record, &mut out.payloads, &ids(), |dir, name| {
+            assert_eq!(dir, ETC);
+            assert_eq!(name, b"ld.so.preload");
+            Some((id(8), file_id, metadata()))
+        });
+        assert_eq!(known, Some(true));
+        assert_eq!(out.payloads, [payload]);
+    }
+}
+
+#[test]
+fn rename_metadata_requires_the_exact_destination_handle_not_just_the_name() {
+    let bytes = record(
+        libc::FAN_RENAME,
+        &[
+            info(
+                libc::FAN_EVENT_INFO_TYPE_OLD_DFID_NAME,
+                ETC,
+                "ld.so.preload",
+            ),
+            target_info(),
+            info(libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, CRON, "job"),
+        ],
+    );
+    let record = Records(&bytes).next().unwrap().unwrap();
+    let file_id = FileId::from_dev_inode(1, 2);
+    let meta = metadata();
+    for actual in [
+        Some(id(8)),
+        Some(id(9)), // Replacement under the same name.
+        Some(DirId { fsid: 0, ..id(8) }),
+        Some(DirId {
+            handle_type: 2,
+            ..id(8)
+        }),
+        None,
+    ] {
+        let matches = actual == Some(id(8));
+        let mut payloads = translate(&record, &ids()).payloads;
+        let known = attribution::annotate_with(&record, &mut payloads, &ids(), |dir, name| {
+            assert_eq!(dir, CRON);
+            assert_eq!(name, b"job");
+            Some((actual?, file_id, meta))
+        });
+        assert_eq!(known, Some(matches));
+        assert_eq!(
+            payloads[0],
+            EventPayload::FileDelete(event("/etc/ld.so.preload"))
+        );
+        assert_eq!(
+            payloads[1],
+            EventPayload::FileRenameTo(FileRename {
+                path: PathText::from("/etc/cron.d/job"),
+                from: PathText::from("/etc/ld.so.preload"),
+                id: matches.then_some(file_id),
+                meta: matches.then_some(meta),
+            })
+        );
+    }
+}
+
 #[test]
 fn an_unclean_end_clears_coverage_and_raises_health() {
     for clean in [true, false] {
-        let (sensor, counters, health) = FileSensor::new().unwrap();
+        let (sensor, counters, health) = FileSensor::new(true).unwrap();
         counters.watched[CRON].store(1, Ordering::Relaxed);
         counters.watched[ETC].store(1, Ordering::Relaxed);
         drop(Coverage {

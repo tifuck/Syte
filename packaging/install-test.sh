@@ -511,7 +511,7 @@ agent version   0.0.1
 
 counters
   rules.pack.default.version  $(awk '$1 == "#version:" { print $2 }' "$repo/rules/pack.manifest")
-  rules.loaded  1
+  rules.loaded  10
   rules.last_pack_refused  0
   sensor.process.built_in  1
   sensor.process.attached  1
@@ -520,6 +520,9 @@ counters
   alerts.store_available  1
 STATUS
 healthy < "$work/status"
+# The gate accepts a positive count but rejects the previous pack version.
+awk '$1 == "rules.loaded" { $2 = 1 } { print }' "$work/status" | healthy
+awk '$1 == "rules.pack.default.version" { $2-- } { print }' "$work/status" | refuse healthy
 for key in rules.pack.default.version rules.loaded sensor.process.built_in sensor.process.attached \
 	sensor.process.fork.attached sensor.process.exit.attached alerts.store_available; do
 	awk -v key="$key" '$1 != key' "$work/status" > "$work/bad"
@@ -723,10 +726,11 @@ cp "$work/agent" "$agent"
 # The pack's starter scan content, absent from receipts up to 0.1.3.
 scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
 preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
+temp_exec_rules="$pack/behavior/command-and-control/LNX-C2-0002.yaml $pack/behavior/persistence/LNX-PERSIST-0005.yaml"
 # The behavior rules after the first, absent from receipts of pack v4 and older.
 rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
 $pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
-$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml $preload_rule"
+$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml $preload_rule $temp_exec_rules"
 # Turns the installation in $stage into one an older installer left: the
 # files named in $@ and the pack directories they leave empty are gone,
 # and the receipt owns the rest, in the installer's order.
@@ -839,7 +843,7 @@ owns_pack() {
 	cp "$os" "$stage/usr/lib/os-release"
 	manifest 0.0.1
 	apply
-	legacy "$preload_rule"
+	legacy "$preload_rule" $temp_exec_rules
 	echo foreign > "$stage/$preload_rule"
 	manifest 0.0.2
 	unchanged 'foreign packaged content' apply
@@ -847,7 +851,37 @@ owns_pack() {
 	rm "$stage/$preload_rule"
 	apply
 	owns_pack
-	legacy "$preload_rule"
+	legacy "$preload_rule" $temp_exec_rules
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+)
+# A pack v8 receipt owns neither new rule. Refuse either foreign file,
+# roll back an interrupted upgrade, then verify both receipt generations.
+(
+	stage=$work/legacy-temp-exec
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	manifest 0.0.1
+	apply
+	legacy $temp_exec_rules
+	manifest 0.0.2
+	for rule in $temp_exec_rules; do
+		echo foreign > "$stage/$rule"
+		unchanged 'foreign packaged content' apply
+		unchanged 'foreign packaged content' sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+		rm "$stage/$rule"
+	done
+	interrupt_copy "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	interrupted apply
+	install -m 0755 "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	apply
+	owns_pack
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+	apply
+	legacy $temp_exec_rules
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )

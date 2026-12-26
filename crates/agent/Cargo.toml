@@ -10,12 +10,15 @@ license.workspace = true
 syte-common.workspace = true
 # Pack verification and the rule parser (P3.1.6).
 syte-engine.workspace = true
+syte-response = { path = "../response" }
 # The alert store, owned by the `alerts` thread (P1.6.2).
 syte-store = { path = "../store" }
 syte-trusted-files.workspace = true
 # The process sensor (P1.3.1): the exec reader and its record layout.
 syte-sensor-linux = { path = "../sensor-linux" }
 log.workspace = true
+# Compare sampled executables to dpkg's recorded checksums, not for authentication.
+md-5 = { version = "0.11.0", default-features = false }
 # `fs`: open without following symlinks; `rand`: getrandom(2) for ids;
 # `std`: paths, `std::io::Error` and `OwnedFd` interoperate with std;
 # `net`: control socket setup; `event`: poll(2) and
@@ -34,6 +37,8 @@ libc = { version = "0.2.191", default-features = false }
 sha2.workspace = true
 
 [features]
+# Experimental exec permission responder. Never enabled by default.
+preexec-lab = []
 # Mock sensor and short control-socket timeouts for the integration tests
 # (src/test_hooks.rs). Inert in release builds; never enabled by packaging.
 test-hooks = []

@@ -2,7 +2,7 @@
 const RecordViews = (() => {
   'use strict';
   const { register, el, icon, button, announce, go, refresh, text } = window.Desktop;
-  const outcomes = ['ok', 'done', 'simulated', 'refused', 'failed'];
+  const outcomes = ['ok', 'pending', 'done', 'simulated', 'refused', 'failed'];
   const wall = ns => new Date(Number(BigInt(ns) / 1000000n)).toISOString().slice(0, 23).replace('T', ' ') + ' UTC';
   const filters = { query: '', choice: '' };
 
@@ -11,6 +11,9 @@ const RecordViews = (() => {
     const recorded = wall(at);
     const facts = [['Sequence', seq], ['Recorded', recorded], ['Actor', actor],
       ['Outcome', outcome], ['Dry run', dry_run ? 'Yes' : 'No']];
+    if (outcome === 'pending') facts.push(['Intent', action === 'block_exec' ?
+      'Experimental pre-exec denial requested. No final result recorded. Execution may have been allowed.' :
+      'No final result recorded. The effect is unknown.']);
     let alertId;
     if (alert != null) {
       alertId = `${alert.boot_id}/${alert.event_id}`;
@@ -28,8 +31,8 @@ const RecordViews = (() => {
       source: quarantine ? 'Quarantine actions' : 'Action history', project: action,
       filter: 'outcomes', choices: quarantine ? outcomes.slice(1) : outcomes,
       columns: [quarantine ? 'Request' : 'Action', 'Actor', 'Outcome', 'Recorded (UTC)'],
-      context: quarantine || el('small', '', 'Recorded outcomes, not current state.'),
-      note: 'The local action log shows recorded outcomes, not current state. Names, raw targets and reasons are not included.'
+      context: quarantine || el('small', '', 'Action history, not current state. Pending means intent only.'),
+      note: 'The local action log shows requests and recorded results, not current state. Names, raw targets and reasons are not included.'
     });
   }
 
@@ -112,7 +115,7 @@ const RecordViews = (() => {
       // The continuation belongs to the whole batch, even if no quarantine actions matched.
       const now = Date.now();
       rows = data[spec.collection]
-        .filter(row => spec.name !== 'quarantine' || row.action === 'quarantine')
+        .filter(row => spec.name !== 'quarantine' || ['quarantine', 'manual.quarantine', 'manual.restore'].includes(row.action))
         .map(row => ({ id: row.seq ?? row.id, ...spec.project(row, now) }));
       if (before !== state.before) state.selected = undefined;
       state.before = before;
@@ -242,7 +245,7 @@ const RecordViews = (() => {
   }
 
   function tag(record) {
-    const tone = record.choice === 'failed' ? 'hot' : ['simulated', 'refused'].includes(record.choice) ? 'warm' : '';
+    const tone = record.choice === 'failed' ? 'hot' : ['pending', 'simulated', 'refused'].includes(record.choice) ? 'warm' : '';
     return el('span', `records-tag ${tone}`, record.choice);
   }
 

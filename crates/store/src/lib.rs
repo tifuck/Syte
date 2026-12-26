@@ -26,8 +26,10 @@ mod audit;
 mod error;
 mod first_seen;
 mod incidents;
+mod manual;
 mod migrate;
 mod open;
+mod preexec;
 mod retention;
 mod sql;
 #[cfg(test)]
@@ -58,12 +60,15 @@ pub use incidents::{
     INCIDENT_PAGE_MAX, IncidentClose, IncidentRecord, RECOVERED_REASON, RESTART_REASON,
     StoredIncident, UnlinkedRecovery,
 };
+pub use manual::ManualLog;
+pub use preexec::ExecIntent;
 pub use retention::{PRUNE_BATCH_MAX, Pruned, Retention};
 
 /// The local store: one connection to the database in the state directory.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    block_age: retention::BlockAge,
 }
 
 impl Store {
@@ -87,6 +92,13 @@ impl Store {
         let version = migrate::version(&conn, migrations.len())?;
         open::configure(&conn, version == 0)?;
         migrate::migrate(&mut conn, migrations)?;
-        Ok(Self { conn })
+        Ok(Self::from_connection(conn))
+    }
+
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn,
+            block_age: retention::BlockAge::default(),
+        }
     }
 }

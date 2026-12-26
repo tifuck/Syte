@@ -21,8 +21,10 @@
 //! # Events
 //!
 //! Subdirectories are not reported. `path` is the root's path and the
-//! entry's name. The process is never set: fanotify reports a pid, which
-//! is not a process key. The timestamps are those of the read.
+//! entry's name. The process requires initial pid and time namespaces and
+//! a live event pidfd bracketing a matching `/proc` start time. File
+//! metadata requires a pinned regular destination matching the event's
+//! target handle. The timestamps are those of the read.
 //!
 //! - Create, close after write, attribute change, delete: the kind of that
 //!   name. The kernel merges changes of one entry into one record; its
@@ -49,6 +51,9 @@
 //! If `/etc/ld.so.preload` is a symlink, the entry watch does not
 //! report writes to its target elsewhere.
 
+mod attribution;
+
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -136,24 +141,33 @@ struct DirId {
 /// The identities of the marked directories, by [`SPECS`] index.
 type Ids = [Option<DirId>; SPECS.len()];
 
-/// A directory entry as a record names it.
+/// A borrowed directory or target handle in an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Entry<'a> {
+struct Fid<'a> {
     fsid: u64,
     handle_type: i32,
     handle: &'a [u8],
+}
+
+impl Fid<'_> {
+    fn matches(self, id: &DirId) -> bool {
+        (id.fsid, id.handle_type, id.handle.as_slice())
+            == (self.fsid, self.handle_type, self.handle)
+    }
+}
+
+/// A directory entry as a record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry<'a> {
+    fid: Fid<'a>,
     name: &'a [u8],
 }
 
 impl Entry<'_> {
     /// The index of the marked directory that holds the entry.
     fn dir(&self, ids: &Ids) -> Option<usize> {
-        ids.iter().position(|id| {
-            id.as_ref().is_some_and(|id| {
-                (id.fsid, id.handle_type, id.handle.as_slice())
-                    == (self.fsid, self.handle_type, self.handle)
-            })
-        })
+        ids.iter()
+            .position(|id| id.as_ref().is_some_and(|id| self.fid.matches(id)))
     }
 
     fn path(&self, dir: usize) -> PathText {
@@ -168,6 +182,10 @@ impl Entry<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Record<'a> {
     mask: u64,
+    pid: i32,
+    /// Lookup key only. Parsing bytes never grants ownership.
+    pidfd: Option<i32>,
+    target: Option<Fid<'a>>,
     entry: Option<Entry<'a>>,
     /// The source of a `FAN_RENAME`.
     old: Option<Entry<'a>>,
@@ -195,18 +213,13 @@ impl<'a> Iterator for Records<'a> {
         if self.0.is_empty() {
             return None;
         }
-        let buf = std::mem::take(&mut self.0);
-        let length = buf
-            .first_chunk()
-            .and_then(|len| usize::try_from(u32::from_ne_bytes(*len)).ok())
-            .filter(|len| *len >= METADATA_BYTES);
-        let Some((record, rest)) = length.and_then(|len| buf.split_at_checked(len)) else {
+        let Some(record) = take_record(&mut self.0) else {
             return Some(Err(Malformed::Record));
         };
         if record[4] != libc::FANOTIFY_METADATA_VERSION {
+            self.0 = &[];
             return Some(Err(Malformed::Version));
         }
-        self.0 = rest;
         Some(parse_record(record).ok_or(Malformed::Record))
     }
 }
@@ -218,26 +231,90 @@ fn take<const N: usize>(buf: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
+fn take_record<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let buf = std::mem::take(input);
+    let len = usize::try_from(u32::from_ne_bytes(*buf.first_chunk()?)).ok()?;
+    let (record, rest) = buf
+        .split_at_checked(len)
+        .filter(|_| len >= METADATA_BYTES)?;
+    *input = rest;
+    Some(record)
+}
+
+fn infos(record: &[u8]) -> Option<&[u8]> {
+    let len = usize::from(u16::from_ne_bytes([*record.get(6)?, *record.get(7)?]));
+    record.get(len..).filter(|_| len >= METADATA_BYTES)
+}
+
+fn take_info<'a>(input: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
+    let len = usize::from(u16::from_ne_bytes([*input.get(2)?, *input.get(3)?]));
+    let (info, rest) = input.split_at_checked(len)?;
+    let body = info.get(4..)?;
+    *input = rest;
+    Some((info[0], body))
+}
+
+/// Collect every kernel-issued pidfd before any filtering, parsing of
+/// variable-length names, or early return. Only walk framed info records;
+/// bytes within a name or handle are never descriptors.
+fn collect_pidfds(
+    mut input: &[u8],
+    mut receive: impl FnMut(i32) -> OwnedFd,
+) -> HashMap<i32, OwnedFd> {
+    let mut owned = HashMap::new();
+    while let Some(record) = take_record(&mut input) {
+        // Records rejects the read at this point. Never interpret unknown
+        // layouts, even when bytes resemble a PIDFD info record.
+        if record[4] != libc::FANOTIFY_METADATA_VERSION {
+            break;
+        }
+        let Some(mut fields) = infos(record) else {
+            continue;
+        };
+        while let Some((kind, mut body)) = take_info(&mut fields) {
+            if kind == libc::FAN_EVENT_INFO_TYPE_PIDFD
+                && let Some(fd) = take(&mut body).map(i32::from_ne_bytes)
+                && fd >= 0
+            {
+                owned.entry(fd).or_insert_with(|| receive(fd));
+            }
+        }
+    }
+    owned
+}
+
 /// Parses `struct fanotify_event_metadata` and its information records.
 fn parse_record(record: &[u8]) -> Option<Record<'_>> {
-    let mut fields = record.get(6..)?;
-    let metadata = usize::from(u16::from_ne_bytes(take(&mut fields)?));
+    let mut fields = record.get(8..)?;
     let mask = u64::from_ne_bytes(take(&mut fields)?);
-    let mut infos = record
-        .get(metadata..)
-        .filter(|_| metadata >= METADATA_BYTES)?;
+    let _fd = i32::from_ne_bytes(take(&mut fields)?);
+    let pid = i32::from_ne_bytes(take(&mut fields)?);
+    let mut infos = infos(record)?;
     let mut parsed = Record {
         mask,
+        pid,
+        pidfd: None,
+        target: None,
         entry: None,
         old: None,
         new: None,
     };
     while !infos.is_empty() {
-        let len = usize::from(u16::from_ne_bytes([*infos.get(2)?, *infos.get(3)?]));
-        let (info, rest) = infos.split_at_checked(len)?;
-        let body = info.get(4..)?;
-        infos = rest;
-        let slot = match info[0] {
+        let (kind, mut body) = take_info(&mut infos)?;
+        let slot = match kind {
+            libc::FAN_EVENT_INFO_TYPE_PIDFD => {
+                let fd = i32::from_ne_bytes(body.try_into().ok()?);
+                if parsed.pidfd.replace(fd).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            libc::FAN_EVENT_INFO_TYPE_FID => {
+                if parsed.target.replace(parse_fid(&mut body)?).is_some() {
+                    return None;
+                }
+                continue;
+            }
             libc::FAN_EVENT_INFO_TYPE_DFID_NAME => &mut parsed.entry,
             libc::FAN_EVENT_INFO_TYPE_OLD_DFID_NAME => &mut parsed.old,
             libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME => &mut parsed.new,
@@ -251,20 +328,26 @@ fn parse_record(record: &[u8]) -> Option<Record<'_>> {
 }
 
 /// Parses `struct fanotify_event_info_fid` after its header: filesystem id,
-/// file handle and the NUL-terminated name.
-fn parse_entry(mut body: &[u8]) -> Option<Entry<'_>> {
-    let low = u32::from_ne_bytes(take(&mut body)?);
-    let high = u32::from_ne_bytes(take(&mut body)?);
-    let len = usize::try_from(u32::from_ne_bytes(take(&mut body)?)).ok()?;
-    let handle_type = i32::from_ne_bytes(take(&mut body)?);
-    let (handle, name) = body.split_at_checked(len).filter(|_| len <= HANDLE_BYTES)?;
-    let name = &name[..name.iter().position(|b| *b == 0)?];
-    (!name.is_empty() && !name.contains(&b'/')).then_some(Entry {
+/// file handle and, for directory entries, a following name.
+fn parse_fid<'a>(body: &mut &'a [u8]) -> Option<Fid<'a>> {
+    let low = u32::from_ne_bytes(take(body)?);
+    let high = u32::from_ne_bytes(take(body)?);
+    let len = usize::try_from(u32::from_ne_bytes(take(body)?)).ok()?;
+    let handle_type = i32::from_ne_bytes(take(body)?);
+    let (handle, rest) = body.split_at_checked(len).filter(|_| len <= HANDLE_BYTES)?;
+    *body = rest;
+    Some(Fid {
         fsid: fsid(low, high),
         handle_type,
         handle,
-        name,
     })
+}
+
+fn parse_entry(mut body: &[u8]) -> Option<Entry<'_>> {
+    let fid = parse_fid(&mut body)?;
+    let name = &body[..body.iter().position(|b| *b == 0)?];
+    (!name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/'))
+        .then_some(Entry { fid, name })
 }
 
 /// A `__kernel_fsid_t` as `fstatvfs` gives it.
@@ -399,17 +482,34 @@ struct Group {
     rename_pairs: bool,
 }
 
-impl Group {
-    fn new() -> io::Result<Self> {
-        let base = libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
-        // The target's identity (5.17) keeps the kernel from merging
-        // changes of different files under one name.
-        let fd = match fanotify_init(base | libc::FAN_REPORT_DFID_NAME_TARGET) {
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                fanotify_init(base | libc::FAN_REPORT_DFID_NAME)
+/// Prefer the target identity (also prevents merging different files
+/// under one name). Kernels can support either reporting flag alone.
+fn notification_group(
+    initial_namespaces: bool,
+    mut init: impl FnMut(u32) -> io::Result<OwnedFd>,
+) -> io::Result<OwnedFd> {
+    let base = libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
+    for flags in [
+        libc::FAN_REPORT_DFID_NAME_TARGET,
+        libc::FAN_REPORT_DFID_NAME,
+    ] {
+        if initial_namespaces {
+            match init(base | flags | libc::FAN_REPORT_PIDFD) {
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+                other => return other,
             }
-            other => other,
-        }?;
+        }
+        match init(base | flags) {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => continue,
+            other => return other,
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+impl Group {
+    fn new(initial_namespaces: bool) -> io::Result<Self> {
+        let fd = notification_group(initial_namespaces, fanotify_init)?;
         Ok(Self {
             fd,
             dirs: [const { None }; SPECS.len()],
@@ -528,7 +628,7 @@ fn fanotify_mark(
     Ok(())
 }
 
-/// The identity fanotify records use for `dir`.
+/// The identity fanotify records use for a directory or pinned file.
 #[allow(unsafe_code)]
 fn identify(dir: &OwnedFd) -> Result<DirId, Unmarked> {
     /// `struct file_handle` with room for the largest handle.
@@ -588,6 +688,12 @@ pub(super) struct FileCounters {
     unmatched: AtomicU64,
     order_unknown: AtomicU64,
     source_unknown: AtomicU64,
+    /// Once per record translated into at least one payload.
+    actor_known: AtomicU64,
+    actor_unknown: AtomicU64,
+    /// Once per record with at least one non-delete payload.
+    target_known: AtomicU64,
+    target_unknown: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, happened: bool) {
@@ -611,6 +717,10 @@ impl CounterSource for FileCounters {
             ("records.unmatched", &self.unmatched),
             ("records.order_unknown", &self.order_unknown),
             ("renames.source_unknown", &self.source_unknown),
+            ("records.actor_known", &self.actor_known),
+            ("records.actor_unknown", &self.actor_unknown),
+            ("records.target_known", &self.target_known),
+            ("records.target_unknown", &self.target_unknown),
         ]) {
             if let Ok(name) = Ident::new(&format!("sensor.file.{name}")) {
                 let value = value.load(Ordering::Relaxed);
@@ -648,6 +758,7 @@ impl FileHealth {
 /// The file sensor (module docs).
 pub(super) struct FileSensor {
     name: Ident,
+    initial_namespaces: bool,
     counters: Arc<FileCounters>,
     health: Arc<FileHealth>,
 }
@@ -682,11 +793,14 @@ fn failed(what: &str, e: impl fmt::Display) -> SensorError {
 
 impl FileSensor {
     /// The sensor, its counters and its health path.
-    pub(super) fn new() -> Option<(Self, Arc<FileCounters>, Arc<FileHealth>)> {
+    pub(super) fn new(
+        initial_namespaces: bool,
+    ) -> Option<(Self, Arc<FileCounters>, Arc<FileHealth>)> {
         let counters = Arc::<FileCounters>::default();
         let health = Arc::<FileHealth>::default();
         let sensor = Self {
             name: Ident::new("file").ok()?,
+            initial_namespaces,
             counters: Arc::clone(&counters),
             health: Arc::clone(&health),
         };
@@ -744,7 +858,8 @@ impl FileSensor {
     }
 
     fn observe(&self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
-        let mut group = Group::new().map_err(|e| failed("fanotify_init", e))?;
+        let mut group =
+            Group::new(self.initial_namespaces).map_err(|e| failed("fanotify_init", e))?;
         if !self.refresh(&mut group, false) {
             if group.ids[ETC].is_none() {
                 return Err(failed("file sensor", "no directory can be watched"));
@@ -765,7 +880,15 @@ impl FileSensor {
                 Err(Errno::AGAIN | Errno::INTR) => continue,
                 Err(e) => return Err(failed("reading fanotify records", e)),
             };
-            if !self.deliver(&buffer[..len], &mut group, ctx)? {
+            let bytes = &buffer[..len];
+            #[allow(unsafe_code)]
+            let pidfds = collect_pidfds(bytes, |fd| {
+                // SAFETY: only a successful read from our notification
+                // group reaches here. Each distinct nonnegative PIDFD info
+                // value transfers a newly installed descriptor to us once.
+                unsafe { OwnedFd::from_raw_fd(fd) }
+            });
+            if !self.deliver(bytes, pidfds, &mut group, ctx)? {
                 break;
             }
         }
@@ -776,6 +899,7 @@ impl FileSensor {
     fn deliver(
         &self,
         records: &[u8],
+        mut pidfds: HashMap<i32, OwnedFd>,
         group: &mut Group,
         ctx: SensorContext<'_>,
     ) -> Result<bool, SensorError> {
@@ -792,7 +916,8 @@ impl FileSensor {
                     return Err(failed("fanotify", "unknown metadata version"));
                 }
             };
-            let outcome = if record.mask & libc::FAN_Q_OVERFLOW != 0 {
+            let pidfd = record.pidfd.and_then(|fd| pidfds.remove(&fd));
+            let mut outcome = if record.mask & libc::FAN_Q_OVERFLOW != 0 {
                 add(&self.counters.overflow, true);
                 self.health.raise(AgentAlert::QueueLoss);
                 Outcome {
@@ -805,14 +930,27 @@ impl FileSensor {
             add(&self.counters.unmatched, outcome.unmatched);
             add(&self.counters.order_unknown, outcome.order_unknown);
             add(&self.counters.source_unknown, outcome.source_unknown);
-            if outcome.payloads.is_empty() {
+            let proc = if outcome.payloads.is_empty() {
                 ctx.filtered(1);
-            }
+                None
+            } else {
+                let actor = pidfd
+                    .as_ref()
+                    .filter(|_| self.initial_namespaces)
+                    .and_then(|fd| attribution::actor(record.pid, fd));
+                add(&self.counters.actor_known, actor.is_some());
+                add(&self.counters.actor_unknown, actor.is_none());
+                if let Some(known) = attribution::annotate(&record, &mut outcome.payloads, group) {
+                    add(&self.counters.target_known, known);
+                    add(&self.counters.target_unknown, !known);
+                }
+                actor
+            };
             for payload in outcome.payloads {
                 let event = SensorEvent {
                     ts_mono_ns,
                     ts_wall,
-                    proc: None,
+                    proc: proc.clone(),
                     payload,
                 };
                 if !ctx.emit(event) {

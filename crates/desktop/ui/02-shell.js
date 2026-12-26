@@ -27,7 +27,7 @@ window.Desktop = (() => {
   const modes = {
     Off: 'The rule or feature is disabled.',
     Audit: 'The rule reports detections without automatically stopping them.',
-    Protect: 'This version records Protect but runs in Audit. No enforcement is available.'
+    Protect: 'Rules still run in Audit. Local root can confirm manual actions outside this window. Experimental pre-exec denial requires separate opt-in. See Settings for its status.'
   };
   const routes = new Map();
   const nav = new Map();
@@ -37,6 +37,7 @@ window.Desktop = (() => {
   let loading = false;
   let problem = null;
   let snapshot = null;
+  let alertHistory = null;
   let staleTimer;
   let stale = false;
   let viewError = null;
@@ -206,6 +207,7 @@ window.Desktop = (() => {
       list.append(el('p', '', `${alertError.title}. ${alertError.message}`), button('Retry', refresh));
       return list;
     }
+    if (snapshot.partial || snapshot.truncated) list.append(el('p', '', 'Partial alert history. Some alerts may be missing.'));
     const rows = openOnly ? findings.filter(isOpen) : findings;
     if (openOnly) list.append(el('p', '', `Open and reopened alerts · ${range.selectedOptions[0].textContent}`));
     if (openOnly && findings.some(a => a.state === 'unknown')) list.append(el('p', '', 'Alerts with unknown state are excluded.'));
@@ -221,7 +223,6 @@ window.Desktop = (() => {
 
   function notifications() {
     modal('Notifications', alertList(true));
-    if (snapshot.truncated) content.prepend(el('p', '', 'Some records omitted.'));
     if (snapshot.partial) content.prepend(button('Load newer alerts', refresh));
   }
 
@@ -394,7 +395,8 @@ window.Desktop = (() => {
     if (snapshot?.alertError) notes.push(`Alerts: ${snapshot.alertError.title}.`);
     if (snapshot?.configError) notes.push(`Settings: ${snapshot.configError.title}. Refresh to retry.`);
     if (viewError) notes.push(`Last read: ${viewError.title}. Refresh to retry.`);
-    if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
+    if (snapshot?.newerError) notes.push(`Partial alert history: ${snapshot.newerError.title}. Use Load newer alerts to retry.`);
+    else if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
     if (snapshot?.truncated) notes.push(`History truncated. Up to ${snapshot.allAlerts.length} records retained, alerts before activity.`);
     if ([s?.pipeline, s?.sensors, s?.capabilities].some(list => list?.truncated)) notes.push('Agent status truncated.');
     byId('notice-text').textContent = notes.join(' ');
@@ -403,7 +405,7 @@ window.Desktop = (() => {
     newer.hidden = !snapshot?.partial;
     newer.setAttribute('aria-disabled', String(loading));
     byId('notice').hidden = !notes.length;
-    const failures = [problem, snapshot?.alertError, snapshot?.configError, viewError].filter(Boolean);
+    const failures = [problem, snapshot?.alertError, snapshot?.newerError, snapshot?.configError, viewError].filter(Boolean);
     const error = failures.find(e => e.title === 'Disconnected') || failures[0];
     const state = error?.title || (stale ? 'Stale snapshot' : loading ? 'Connecting…' : 'Connected');
     const connected = Boolean(s) && !stale && !error && !loading;
@@ -411,7 +413,7 @@ window.Desktop = (() => {
     const running = snapshot?.config;
     const current = running && !stale && !loading && error?.title !== 'Disconnected' &&
       items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
-    const effective = current ? (running.effective_mode === 'audit' ? 'Audit only' : 'Off') : 'Not reported';
+    const effective = current ? (running.effective_mode === 'audit' ? 'Rules: Audit' : 'Rules: Off') : 'Not reported';
     byId('effective').textContent = effective;
     byId('configured').textContent = current ? `Configured: ${running.configured_mode}` : 'Response mode';
     byId('modes').setAttribute('aria-label', `Response mode: ${effective}. ${byId('configured').textContent}. View definitions`);
@@ -462,11 +464,13 @@ window.Desktop = (() => {
     if (!snapshot) renderScreen();
     showStatus();
     let next = null;
+    let previous = null;
     let failure = null;
     try {
       const status = await Agent.status();
-      const previous = snapshot?.status.host_id === status.host_id && snapshot.status.boot_id === status.boot_id &&
-        BigInt(status.uptime_ns) >= BigInt(snapshot.status.uptime_ns) ? snapshot : null;
+      if (alertHistory?.host_id === status.host_id && alertHistory.boot_id === status.boot_id &&
+          BigInt(status.uptime_ns) >= BigInt(alertHistory.uptime_ns)) previous = alertHistory;
+      else alertHistory = null;
       next = { status, now: Date.now(), allAlerts: [], partial: false, truncated: false, alertError: null };
       try { Object.assign(next, await Agent.alerts(previous)); } catch (error) { next.alertError = error; }
       try { next.config = await Agent.config(status); } catch (error) { next.configError = error; }
@@ -477,11 +481,20 @@ window.Desktop = (() => {
     staleTimer = setTimeout(expire, 60000);
     // Do not replace a control the user began editing during a background read.
     if (background && !canUpdate()) {
-      viewError = failure || next?.alertError || next?.configError || viewError;
+      viewError = failure || next?.alertError || next?.newerError || next?.configError || viewError;
       showStatus();
       return;
     }
     if (document.activeElement.closest('#screen, #screen-tools')) byId('refresh').focus();
+    if (!previous) {
+      if (!next || route === 'alerts') selected = null;
+      if (overlay.open && !byId('commands')) overlay.close();
+    }
+    // A failed status read hides the snapshot. Keep only the scoped alert window for recovery.
+    if (next) {
+      const { status: { host_id, boot_id, uptime_ns }, allAlerts, cursor, truncated } = next;
+      alertHistory = { host_id, boot_id, uptime_ns, allAlerts, cursor, truncated };
+    }
     snapshot = next;
     problem = failure;
     viewError = null;
@@ -537,7 +550,8 @@ window.Desktop = (() => {
       selected = null;
       applyRange();
       const activity = snapshot.alerts.length - snapshot.findings.length;
-      announce(`${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range`);
+      const coverage = snapshot.partial || snapshot.truncated ? ' · Partial alert history' : '';
+      announce(`${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range${coverage}`);
     });
     byId('search').prepend(icon('search'));
     byId('search').addEventListener('click', () => search());

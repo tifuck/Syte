@@ -20,6 +20,10 @@ use crate::test_support::{self, TempDir, WAIT};
 
 mod exec_ioc;
 mod first_seen;
+mod manual;
+#[cfg(feature = "preexec-lab")]
+mod preexec;
+mod sequences;
 
 const BOOT: BootId = BootId::from_bytes([7; 16]);
 const HOST: HostId = HostId::from_bytes([9; 16]);
@@ -196,6 +200,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     for name in [
         "pack.manifest",
         "behavior/command-and-control/LNX-C2-0001.yaml",
+        "behavior/command-and-control/LNX-C2-0002.yaml",
         "behavior/execution/LNX-EXEC-0001.yaml",
         "behavior/execution/LNX-EXEC-0004.yaml",
         "behavior/execution/LNX-EXEC-0008.yaml",
@@ -203,6 +208,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         "behavior/persistence/LNX-PERSIST-0001.yaml",
         "behavior/persistence/LNX-PERSIST-0002.yaml",
         "behavior/persistence/LNX-PERSIST-0003.yaml",
+        "behavior/persistence/LNX-PERSIST-0005.yaml",
         "fim/sensitive.yaml",
         "fim/system.yaml",
         "ioc/eset-linux.ioc.txt",
@@ -222,7 +228,16 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 8);
+    assert_eq!(rules.pack().unwrap().version(), 9);
+    assert_eq!(
+        rules
+            .set()
+            .rules()
+            .iter()
+            .filter(|rule| rule.source() == syte_engine::rules::Source::PackagedPack)
+            .count(),
+        10
+    );
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
 }
@@ -244,6 +259,7 @@ fn bash(pid: u32, parent: Option<ProcessKey>, arg: &str) -> SensorEvent {
         )),
         payload: EventPayload::ProcessExec(Exec {
             argv: Argv::from_args(["/usr/bin/bash", arg]),
+            requested_path: None,
             cwd: None,
             env: None,
             stdio: None,
@@ -891,6 +907,10 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         failing: false,
         first_seen_failing: false,
         feed: None,
+        manual_allowlist: None,
+        manual: None,
+        #[cfg(feature = "preexec-lab")]
+        preexec: None,
         next_expiry: None,
         refresh_at: None,
         incidents: Incidents::new(),
@@ -1053,6 +1073,12 @@ fn writes_and_reads_are_capped_apart_and_the_stop_request_always_fits() {
         client.request(ClientRequest::Get(key(0))).err(),
         Some(Refused::Busy)
     );
+    let finish = ClientRequest::ManualFinish {
+        seq: 1,
+        outcome: syte_common::ActionOutcome::Done,
+    };
+    let completion = client.request(finish.clone()).unwrap();
+    assert_eq!(client.request(finish).err(), Some(Refused::Busy));
     assert!(
         path.requests.try_send(Request::Stop).is_ok(),
         "the last entry is the stop request's"
@@ -1063,6 +1089,11 @@ fn writes_and_reads_are_capped_apart_and_the_stop_request_always_fits() {
     for p in &pending {
         assert!(matches!(p.try_take(), Some(Err(Refused::Stopped))));
     }
+    assert!(matches!(completion.try_take(), Some(Err(Refused::Stopped))));
+    drop(completion);
+    assert_eq!(client.shared.finish.load(Ordering::Acquire), 0);
+    assert_eq!(client.shared.reads_queued.load(Ordering::Acquire), 0);
+    assert_eq!(client.shared.reads_held.load(Ordering::Acquire), READS_MAX);
     drop(pending);
     assert_eq!(client.shared.reads_held.load(Ordering::Acquire), 0);
 }
@@ -1180,7 +1211,19 @@ fn the_alerts_thread_keeps_its_reserve_of_the_shutdown_deadline() {
 /// answer.
 fn ask(worker: &mut Worker, request: ClientRequest) -> ClientAnswer {
     let (answer, receiver) = mpsc::sync_channel(1);
-    worker.run(Request::Client(request, Reply { answer, wake: None }));
+    let finish = match &request {
+        ClientRequest::ManualFinish { seq, .. } => {
+            Some(FinishSlot::claim(&worker.shared, *seq).unwrap())
+        }
+        _ => None,
+    };
+    let reply = Reply {
+        answer,
+        wake: None,
+        queued_read: None,
+        _finish: finish,
+    };
+    worker.run(Request::Client(request, reply));
     receiver.try_recv().unwrap()
 }
 
@@ -2321,6 +2364,7 @@ fn a_failed_expiry_keeps_the_set_by_wall_time_and_the_retry_removes_the_row() {
     let before = Instant::now();
     worker.refresh_allowlist(wall(20));
     assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
+    assert!(worker.manual_allowlist.is_none());
     assert_eq!(counter(&stats, "alerts.allowlist_expired"), 0);
     assert_eq!(counter(&stats, "alerts.allowlist_load_failed"), 0);
     // The rows are still read: the expired one is in the new set.
@@ -2348,6 +2392,7 @@ fn a_failed_expiry_keeps_the_set_by_wall_time_and_the_retry_removes_the_row() {
     assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
     assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
     assert!(worker.refresh_at.is_none(), "nothing left to expire");
+    assert!(worker.manual_allowlist.is_some());
     let rows = worker.store.list_allowlist_entries().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id.get(), 2);

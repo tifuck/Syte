@@ -44,3 +44,19 @@ use a third-party list before you copy it.
 
 The [guest scenario](../../../tests/scenarios/README.md) connects to loopback
 addresses only.
+
+## LNX-C2-0002
+
+[LNX-C2-0002](LNX-C2-0002.yaml) correlates two observations under one
+process key: execution below `/dev/shm`, then an outbound TCP attempt within
+60 seconds. It needs a complete resolved executable path and file identity,
+not an argument or requested path. This high-severity, medium-confidence
+sequence is experimental and audit only. Build tools can produce the same
+events. Neither observation proves malicious intent.
+
+It needs no IP list. It excludes destinations on active IP lists even if a
+local override disables `LNX-C2-0001` or changes its severity. The address
+filter excludes unspecified, loopback, private, shared, link-local,
+site-local and multicast ranges, plus reserved high IPv4 addresses. An
+address outside these ranges may still be on this host. The attempt does
+not show that the destination was reached.

@@ -123,7 +123,7 @@ start() {
 	track "$agent"
 	wait_for grep -qF 'agent ready' agent.log
 	grep -qF "process sensor: exec-sensor object sha256 $object" agent.log || fail 'object mismatch'
-	grep -qF "pack default version 8 (manifest SHA-256 $manifest, 8 rules)" agent.log || fail 'wrong pack'
+	grep -qF "pack default version 9 (manifest SHA-256 $manifest, 10 rules)" agent.log || fail 'wrong pack'
 	wait_for at_least sensor.process.attached 1
 	wait_for at_least sensor.process.connect.attached 1
 	is rules.pack_refusals 0

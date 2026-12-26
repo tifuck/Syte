@@ -138,6 +138,11 @@ agent version   0.1.0\\x1b[31m
 schema version  1
 host id         01234567-89ab-cdef-0123-456789abcdef
 boot id         0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0
+pre-exec        unavailable (no preexec-lab counters)
+outbound TCP    attempt hook: unknown (includes refused attempts; no outcomes)
+IP indicators   unknown (not rule status)
+local IP dates  unknown
+session losses  TCP ring=? unreadable=? malformed=?; shared queue evicted=? refused=?
 uptime          01:02:03
 health          degraded
   alert store unavailable (alerts.store_available not reported)
@@ -165,6 +170,7 @@ capabilities
             name: ident("yara.rules"),
             value: 42,
         }])),
+        ip_quality: None,
     }));
     let section = "
 rule health
@@ -175,6 +181,12 @@ rule health
 ";
     assert!(output_status(&status).contains(section));
     assert!(output_status(&status).contains("  yara.rules                       42\n"));
+    assert!(!output_status(&status).contains("ioc.ip.local."));
+    status.rule_health.as_mut().unwrap().ip_quality = Some(List::from_items([Counter {
+        name: ident("ioc.ip.local.stale"),
+        value: 0,
+    }]));
+    assert!(output_status(&status).contains("  ioc.ip.local.stale                0\n"));
 
     let empty = Status {
         sensors: List::new(),
@@ -188,6 +200,194 @@ rule health
 
 fn output_status(status: &Status) -> String {
     super::status(status)
+}
+
+#[test]
+fn tcp_status_separates_attempts_list_dates_and_shared_queue_losses() {
+    let count = |name: &str, value| Counter {
+        name: ident(name),
+        value,
+    };
+    let hook = count("sensor.process.connect.attached", 1);
+    let ring = count("sensor.process.connect.lost.ring", u64::MAX);
+    let ip = count("ioc.ip", 0);
+    let quality = |lists| {
+        List::from_items([
+            count("ioc.ip.local.lists", lists),
+            count("ioc.ip.local.stale", 2),
+            count("ioc.ip.local.future", 1),
+            count("ioc.ip.local.undated", 3),
+        ])
+    };
+    let mut status = Status {
+        agent_version: NameText::from("1"),
+        schema_version: 1,
+        host_id: HOST.parse().unwrap(),
+        boot_id: BOOT.parse().unwrap(),
+        uptime_ns: 0,
+        sensors: List::new(),
+        pipeline: List::from_items([
+            hook.clone(),
+            ring.clone(),
+            count("sensor.process.connect.lost.unreadable", 2),
+            count("sensor.process.connect.records.malformed", 3),
+            count("sensor.process.count_read_failed", 7),
+            count("queue.evicted", 4),
+            count("queue.refused", 5),
+        ]),
+        capabilities: List::new(),
+        rule_health: Some(Box::new(RuleHealth {
+            content: Some(List::from_items([
+                ip.clone(),
+                count("ioc.local_skipped", 1),
+            ])),
+            ip_quality: Some(quality(6)),
+            ..RuleHealth::default()
+        })),
+    };
+    let shown = output_status(&status);
+    for line in [
+        "outbound TCP    attempt hook: attached (includes refused attempts; no outcomes)",
+        "IP indicators   0 loaded (not rule status); local IOC skips (all types)=1",
+        "local IP dates  lists=6 stale (>30 days)=2 future=1 undated=3 (advisory)",
+        "session losses  TCP ring=18446744073709551615 unreadable=2 malformed=3; \
+         shared queue evicted=4 refused=5; process counter read failures=7",
+        "health          degraded",
+    ] {
+        assert!(shown.lines().any(|l| l == line), "{line}: {shown}");
+    }
+
+    let health = status.rule_health.as_mut().unwrap();
+    health.content = Some(List::from_items([ip.clone(), ip]));
+    health.ip_quality = Some(quality(5));
+    status.pipeline = List::from_items([hook.clone(), hook.clone(), ring.clone(), ring]);
+    assert!(tcp_hook(&status).contains("unknown"));
+    assert!(session_losses(&status).contains("ring=?"));
+    assert!(ip_indicators(&status).starts_with("unknown"));
+    assert_eq!(ip_dates(&status), None);
+
+    let absent = count("sensor.process.built_in", 0);
+    status.pipeline = List::from_items([absent.clone()]);
+    assert!(tcp_hook(&status).contains("not built in"));
+    status.pipeline = List::from_items([absent.clone(), absent, hook.clone()]);
+    assert!(tcp_hook(&status).contains("unknown"));
+    status.pipeline = List::from_items([count("sensor.process.connect.attached", 2)]);
+    assert!(tcp_hook(&status).contains("unknown"));
+    status.pipeline = List::from_items([count("sensor.process.connect.attached", 0)]);
+    assert!(tcp_hook(&status).contains("not attached"));
+    let mut cut = vec![count("queue.length", 0); 4096];
+    cut[0] = hook;
+    cut[1] = count("queue.refused", 0);
+    status.pipeline = List::from_items(cut);
+    assert!(tcp_hook(&status).contains("unknown"));
+    assert!(session_losses(&status).contains("refused=?"));
+}
+
+#[test]
+fn pre_exec_requires_two_unambiguous_live_flags() {
+    let state = |flags: &[(&str, u64)]| {
+        pre_exec_state(&Status {
+            agent_version: NameText::from("1"),
+            schema_version: 1,
+            host_id: HOST.parse().unwrap(),
+            boot_id: BOOT.parse().unwrap(),
+            uptime_ns: 0,
+            sensors: List::new(),
+            pipeline: List::from_items(flags.iter().map(|&(name, value)| Counter {
+                name: ident(name),
+                value,
+            })),
+            capabilities: List::new(),
+            rule_health: None,
+        })
+    };
+    let configured = "preexec.configured";
+    let armed = "preexec.armed";
+    assert_eq!(state(&[(configured, 0), (armed, 0)]), "not configured");
+    assert_eq!(
+        state(&[(configured, 1), (armed, 0), ("preexec.denied", 3)]),
+        "configured, not armed (needs protect, positive timeout, eligible list and host; \
+         0 ms allows immediately)"
+    );
+    assert_eq!(
+        state(&[(armed, 1), (configured, 1)]),
+        "armed (eligible files directly in /var/tmp; selected local SHA-256 list only)"
+    );
+    for flags in [
+        &[(configured, 1)][..],
+        &[(armed, 1)],
+        &[(configured, 0), (armed, 1)],
+        &[(configured, 1), (armed, 2)],
+        &[(configured, 1), (armed, 1), (armed, 0)],
+    ] {
+        assert_eq!(state(flags), "unknown (missing or invalid flags)");
+    }
+    let mut over_limit = vec![("queue.capacity", 1); 4096];
+    assert_eq!(state(&over_limit), "unknown (incomplete counters)");
+    over_limit[0] = (configured, 1);
+    over_limit[1] = (armed, 1);
+    assert_eq!(state(&over_limit), "unknown (incomplete counters)");
+}
+
+#[test]
+fn observations_show_optional_context_and_escape_unverified_package_names() {
+    use syte_common::{FileId, ObservedExecutable, ObservedProcess};
+
+    let mut process = ObservedProcess {
+        key: ProcessKey::new(42, 9),
+        state: 'S',
+        cpu_ticks: 2,
+        rss_bytes: 123,
+        service: None,
+        session_leader: None,
+        net_namespace: None,
+        executable: Some(ObservedExecutable {
+            id: FileId::new(1, 2),
+            path: Text::from("/bin/example"),
+            size_bytes: 100,
+            mode: 0o755,
+            mtime_secs: 3,
+            package: None,
+            package_checksum: None,
+        }),
+    };
+    let render = |p| {
+        observations(&ObservationSample {
+            boot_id: BOOT.parse().unwrap(),
+            observed_ns: MonoTime::from_nanos(1),
+            age_ns: 0,
+            stale: false,
+            incomplete: false,
+            offered: 1,
+            eligible: 1,
+            processes: List::from_items([p]),
+            sockets: List::new(),
+            gaps: ObservationGaps::default(),
+            socket_gaps: ObservationGaps::default(),
+        })
+    };
+    assert!(render(process.clone()).contains(
+        "  42@9 state=S cpu_ticks=2 rss_bytes=123 service=? exe=/bin/example id=1:2 size=100 mode=755 mtime=3\n"
+    ));
+    process.session_leader = Some(ProcessKey::new(13, 4));
+    process.net_namespace = Some(FileId::new(5, 6));
+    process.executable.as_mut().unwrap().package = Some(NameText::from("ex\nample"));
+    let line = render(process.clone());
+    assert!(line.contains(" session_leader=13@4 net_namespace=5:6 "));
+    assert!(
+        line.contains(" package=ex\\nample (host dpkg path hint only, executable not verified)\n")
+    );
+    for (agrees, label) in [(false, "differs"), (true, "agrees")] {
+        process.executable.as_mut().unwrap().package_checksum = Some(agrees);
+        let line = render(process.clone());
+        assert!(line.contains(&format!(
+            " package=ex\\nample (host dpkg checksum {label}, content untrusted)\n"
+        )));
+    }
+    process.executable.as_mut().unwrap().package = None;
+    let line = render(process);
+    assert!(!line.contains("package="));
+    assert!(!line.contains("checksum"));
 }
 
 #[test]
@@ -337,6 +537,7 @@ fn events_print_on_one_line_per_kind() {
     let exec = event(
         EventPayload::ProcessExec(Exec {
             argv: Argv::from_args(["/bin/sh", "-c", "echo \u{1b}[2J; id"]),
+            requested_path: None,
             cwd: Some(PathText::from("/root")),
             env: None,
             stdio: None,
@@ -484,6 +685,44 @@ fn cited_key(event_id: u64) -> EventKey {
         boot_id: BOOT.parse::<BootId>().unwrap(),
         event_id: EventId::new(event_id),
     }
+}
+
+#[test]
+fn respond_separates_confirmation_and_receipt_and_escapes_untrusted_text() {
+    let mut result = RespondResult {
+        boot_id: BOOT.parse().unwrap(),
+        alert: cited_key(7),
+        action: ManualAction::SuspendTree,
+        seq: 9,
+        dry_run: true,
+        outcome: ActionOutcome::Simulated,
+        summary: MessageText::from("target\n\x1b\u{009b}\u{202e}"),
+    };
+    let shown = respond(&result);
+    assert!(shown.contains("manual preview: suspend-tree"));
+    assert!(shown.contains(r"target\n\x1b\u{009b}\u{202e}"));
+    assert!(shown.contains(&format!("--apply {BOOT}/9")));
+    assert!(!shown.contains("--receipt"));
+
+    result.seq = 10;
+    result.dry_run = false;
+    result.outcome = ActionOutcome::Done;
+    let shown = respond(&result);
+    assert!(shown.contains(&format!("respond resume {BOOT}/7 --receipt 10")));
+    assert!(!shown.contains("--apply"));
+
+    result.outcome = ActionOutcome::Failed {
+        reason: MessageText::from("failed\r\u{2028}"),
+    };
+    let shown = respond(&result);
+    assert!(shown.contains(r"reason: failed\r\u{2028}"));
+    assert!(!shown.contains("--receipt") && !shown.contains("--apply"));
+    let encoded = respond_json(&result).unwrap();
+    assert!(!encoded.trim_end_matches('\n').chars().any(is_unsafe));
+    assert_eq!(
+        serde_json::from_str::<RespondResult>(&encoded).unwrap(),
+        result
+    );
 }
 
 /// An alert item with hostile text, and its payload.

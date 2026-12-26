@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use syte_common::{Connection, ProcessKey, Protocol};
+use syte_common::{Connection, ObservedTcpState, ProcessKey, Protocol};
 
 use super::limits::{NET_MAX_LINE, NET_MAX_LINES, UNIX_MAX_LINE};
 use super::parse::{Line, Lines, Malformed, parse_hex_u64, parse_u64};
@@ -36,6 +36,8 @@ pub struct SocketRecord {
     /// receives from anyone): the sockets a new-listening-port check looks
     /// at.
     pub listening: bool,
+    /// TCP state at the table read, absent for UDP or an unknown kernel state.
+    pub tcp_state: Option<ObservedTcpState>,
 }
 
 /// The `/proc/net` tables, in the order they are read.
@@ -46,8 +48,25 @@ pub(crate) const TABLES: [(&str, Protocol, bool); 4] = [
     ("udp6", Protocol::Udp, true),
 ];
 
-/// The kernel's `TCP_LISTEN` state (include/net/tcp_states.h).
-const TCP_LISTEN: u8 = 0x0a;
+/// Linux TCP states from include/net/tcp_states.h.
+fn tcp_state(state: u8) -> Option<ObservedTcpState> {
+    Some(match state {
+        1 => ObservedTcpState::Established,
+        2 => ObservedTcpState::SynSent,
+        3 => ObservedTcpState::SynRecv,
+        4 => ObservedTcpState::FinWait1,
+        5 => ObservedTcpState::FinWait2,
+        6 => ObservedTcpState::TimeWait,
+        7 => ObservedTcpState::Close,
+        8 => ObservedTcpState::CloseWait,
+        9 => ObservedTcpState::LastAck,
+        10 => ObservedTcpState::Listen,
+        11 => ObservedTcpState::Closing,
+        12 => ObservedTcpState::NewSynRecv,
+        13 => ObservedTcpState::BoundInactive,
+        _ => return None,
+    })
+}
 
 /// One row of a `/proc/net/{tcp,udp}{,6}` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +85,12 @@ impl NetEntry {
     /// The record for the process `owner` holding this socket.
     pub(crate) fn record(&self, owner: ProcessKey, protocol: Protocol) -> SocketRecord {
         let no_peer = self.remote.ip().is_unspecified() && self.remote.port() == 0;
-        let listening = match protocol {
-            Protocol::Tcp => self.state == TCP_LISTEN,
-            _ => no_peer,
+        let (tcp_state, listening) = match protocol {
+            Protocol::Tcp => {
+                let state = tcp_state(self.state);
+                (state, state == Some(ObservedTcpState::Listen))
+            }
+            _ => (None, no_peer),
         };
         SocketRecord {
             owner,
@@ -80,6 +102,7 @@ impl NetEntry {
                 remote: (!no_peer).then_some(self.remote),
             },
             listening,
+            tcp_state,
         }
     }
 }
@@ -309,7 +332,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(entry.local, "127.0.0.1:8080".parse().unwrap());
-        assert_eq!(entry.state, TCP_LISTEN);
+        assert_eq!(entry.state, 0x0a);
         assert_eq!(entry.inode, 42);
         let record = entry.record(ProcessKey::new(1, 2), Protocol::Tcp);
         assert!(record.listening);
@@ -323,12 +346,46 @@ pub(crate) mod tests {
         assert_eq!(entry.remote, "[2001:db8::2]:443".parse().unwrap());
         let record = entry.record(ProcessKey::new(1, 2), Protocol::Tcp);
         assert!(!record.listening);
+        assert_eq!(record.tcp_state, Some(ObservedTcpState::Established));
         assert_eq!(record.connection.remote, Some(entry.remote));
 
         let udp = parse_net_line(row("192.0.2.1:53", "0.0.0.0:0", 7, 9).as_bytes(), false)
             .unwrap()
             .record(ProcessKey::new(1, 2), Protocol::Udp);
         assert!(udp.listening);
+    }
+
+    #[test]
+    fn only_tcp_records_report_known_linux_states() {
+        let owner = ProcessKey::new(1, 2);
+        for (code, expected) in [
+            (0, None),
+            (1, Some("established")),
+            (2, Some("syn_sent")),
+            (3, Some("syn_recv")),
+            (4, Some("fin_wait1")),
+            (5, Some("fin_wait2")),
+            (6, Some("time_wait")),
+            (7, Some("close")),
+            (8, Some("close_wait")),
+            (9, Some("last_ack")),
+            (10, Some("listen")),
+            (11, Some("closing")),
+            (12, Some("new_syn_recv")),
+            (13, Some("bound_inactive")),
+            (14, None),
+            (255, None),
+        ] {
+            let line = row("192.0.2.1:8080", "0.0.0.0:0", code, 42);
+            let entry = parse_net_line(line.as_bytes(), false).unwrap();
+            let tcp = entry.record(owner, Protocol::Tcp);
+            assert_eq!(tcp.tcp_state.map(|s| s.as_str()), expected, "{code}");
+            assert_eq!(tcp.listening, code == 10);
+            assert_eq!(tcp.connection.direction, None);
+            let udp = entry.record(owner, Protocol::Udp);
+            assert_eq!(udp.tcp_state, None);
+            assert!(udp.listening);
+        }
     }
 
     #[test]

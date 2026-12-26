@@ -21,6 +21,7 @@ fn key(pid: u32) -> ProcessKey {
 fn image(name: &str) -> Exec {
     Exec {
         argv: Argv::from_args([name]),
+        requested_path: None,
         cwd: None,
         env: None,
         stdio: None,

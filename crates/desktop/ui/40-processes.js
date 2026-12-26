@@ -268,6 +268,8 @@
         button('Show processes', () => Desktop.go('processes')));
       return;
     }
+    // Keep retained alerts browsable elsewhere, but don't join them to a fresh process snapshot after a failed read.
+    if (ctx.newerError) ctx = { ...ctx, alertError: ctx.newerError, allAlerts: [] };
     const { rows, chainTruncated } = inventory(data, ctx);
     const all = [...rows.values()];
     const initial = !session;

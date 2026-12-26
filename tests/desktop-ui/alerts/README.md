@@ -36,9 +36,72 @@ Raw event (ID 41, `/opt/example/worker-41`) and focus return to that record.
 
 For `alerts.html?case=activity-retention`, run the same `await window.checkActivity()`
 from a fresh Overview. Two older alerts (open and acknowledged) precede 205
-first-seen paths. The check clicks **Load newer alerts** twice. Both alerts
-must survive alongside the newest 198 paths, with a truncation notice and a
-badge of 1. Last hour shows only 60 paths and no badge.
+first-seen paths. The first read stops on the mixed page. One click on
+**Load newer alerts** reads the full activity page and the short final page.
+Both alerts must survive alongside the newest 198 paths, with a truncation
+notice and a badge of 1. Last hour shows only 60 paths and no badge.
+
+## Activity backlog and outbound indicator
+
+Open each case on a fresh Overview, wait for the first process read, then run
+`await window.checkActivity()` once. The check makes any required clicks and
+checks the 100-row requests and their cursors. Each full passive page mixes
+first-seen paths and informational file changes.
+
+- `alerts.html?case=activity-backlog`: the initial load reads two passive
+  pages and one urgent alert. Overview shows the alert and a badge of 1.
+- `alerts.html?case=activity-cap`: stop after four passive pages, retaining
+  200 records. Only **Load newer alerts** brings in the urgent alert.
+- `alerts.html?case=activity-error`: the second read fails once with Agent
+  busy. Check the partial-history notice and 100 retained records. **Load
+  newer alerts** retries from the same cursor and clears the warning.
+- `alerts.html?case=activity-cycle`: page three repeats page one's cursor.
+  Reject the whole page and retry from page two's cursor on the next click.
+- `alerts.html?case=activity-refresh`: keep this tab visible. After two
+  activity records load, the first read on refresh fails with Agent busy.
+  The check advances the next scheduled refresh without waiting a minute.
+  Only that refresh retries the last cursor and finds the urgent alert.
+- `alerts.html?case=indicator-outbound`: the same high-severity alert alone.
+
+Each check opens the `LNX-C2-0001` alert. The queue, Summary and Timeline
+must show an outbound TCP attempt to `203.0.113.24:443`, not a successful
+connection. The cited `net.connect` does not show whether the peer answered.
+
+Repeat with `alerts.html?case=indicator-mismatch`. The cited peer differs
+from the alert. Detail must say **IP indicator match** without labeling an
+attempted destination or a connection attempt.
+
+## File evidence
+
+From a fresh Overview at `alerts.html?case=activity-files`, run
+`await window.checkActivity()`. Only the informational integrity change is
+Activity. The higher severity change, truncated rule ID, IOC and YARA matches
+stay in review. The check compares the previous and current digests, current
+file ID, and cited file actor with an exact start time. A missing actor or
+PID alone must read as unknown.
+
+## Two-event rules
+
+From a fresh Overview at `alerts.html?case=chain-rules`, run
+`await window.checkActivity()`. The check opens a shared-memory execution and
+outbound TCP attempt, a temporary executable and systemd rename, a cron file
+close with missing execution, a reused PID and a legacy alert. Replies return
+sources in reverse order. Check the cited order, 1250 ms monotonic interval
+(despite a one-second wall interval), literal markup and escaped direction
+control, exact process lifetime, and each available Raw event. Neither the
+missing event nor PID reuse should produce a same-process conclusion.
+The interval is between observations. A delayed file report can cross an
+exec; it identifies neither the writer nor when the change occurred. Events
+can be missed on exit, and an unpaired rename can appear as `file.create`.
+A destination outside the excluded ranges can still be on this host, and a
+connection attempt does not establish contact.
+
+Repeat with `alerts.html?case=chain-identities`. Only the complete pair of
+absolute hex paths should show the interval. A mismatched alert process key,
+wrong-host citation, truncated executable or missing file ID must not. The
+wrong-host event must also be absent from Raw event.
+At 450×300, check the long executable and target wrap without horizontal
+scrolling. Repeat `activity` and `activity-files` above on fresh pages.
 
 ## Alert detail and acknowledgement
 

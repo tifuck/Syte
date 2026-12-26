@@ -2,9 +2,11 @@
 //! request, read decoded lines.
 
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use syte_common::limits::LINE_MAX_BYTES;
 use syte_common::{
@@ -42,8 +44,7 @@ pub struct Failure {
     pub link_lost: bool,
 }
 
-/// How a `busy` answer starts, for every command but `alerts ack`
-/// (`main.rs`, `ack_outcome_unknown`).
+/// `alerts ack` and `respond` remove this retry advice after a send.
 pub const BUSY_PREFIX: &str = "the agent is busy, try again later: ";
 
 impl Failure {
@@ -100,6 +101,14 @@ pub struct Conn {
     stream: UnixStream,
     splitter: LineSplitter,
     buf: Vec<u8>,
+    deadline: Option<Instant>,
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, Failure> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(timeout)
 }
 
 impl Conn {
@@ -130,7 +139,56 @@ impl Conn {
             stream,
             splitter: LineSplitter::new(LINE_MAX_BYTES),
             buf: vec![0; 64 << 10],
+            deadline: None,
         })
+    }
+
+    /// `respond` only. A full listener backlog can block even connect(2).
+    /// This worker never gets the request; a late connection is just dropped.
+    pub fn connect_until(path: &Path, deadline: Instant) -> Result<Self, Failure> {
+        remaining(deadline)?;
+        let path = path.to_owned();
+        let (send, receive) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(Self::connect(&path));
+            })
+            .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot start connection: {e}")))?;
+        let mut conn = receive
+            .recv_timeout(remaining(deadline)?)
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => timeout(),
+                mpsc::RecvTimeoutError::Disconnected => Failure::closed(),
+            })??;
+        remaining(deadline)?;
+        conn.deadline = Some(deadline);
+        Ok(conn)
+    }
+
+    /// Only a verified root peer can explain a changed boot as a stale preview.
+    #[allow(unsafe_code)]
+    pub fn root_peer(&self) -> bool {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let Ok(size) = libc::socklen_t::try_from(size_of::<libc::ucred>()) else {
+            return false;
+        };
+        let mut len = size;
+        // SAFETY: the borrowed stream stays open. Both outputs are writable,
+        // with the exact size and layout that SO_PEERCRED requires.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        };
+        rc == 0 && len == size && cred.pid > 0 && cred.uid == 0
     }
 
     /// Read and write timeout; `None` waits forever.
@@ -146,7 +204,20 @@ impl Conn {
         let line = RequestLine { id: ID, request }
             .encode()
             .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot encode the request: {e}")))?;
-        self.stream.write_all(&line).map_err(|e| match e.kind() {
+        let sent = if let Some(deadline) = self.deadline {
+            self.set_timeout(Some(remaining(deadline)?))?;
+            // A partial manual request lacks its newline. Do not retry it.
+            self.stream.write(&line).and_then(|n| {
+                if n == line.len() {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::WriteZero.into())
+                }
+            })
+        } else {
+            self.stream.write_all(&line)
+        };
+        sent.map_err(|e| match e.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => timeout(),
             _ => Failure::new(EXIT_PROTOCOL, format!("cannot send the request: {e}")).link(),
         })
@@ -171,9 +242,16 @@ impl Conn {
     /// alert with its events) can refuse them instead of looking complete.
     pub fn next_item(&mut self) -> Result<Option<(Vec<u8>, Item)>, Failure> {
         loop {
+            if let Some(deadline) = self.deadline {
+                self.set_timeout(Some(remaining(deadline)?))?;
+            }
             if let Some(line) = self.splitter.pop() {
                 let raw = line.map_err(|e| protocol(&e))?;
-                match ResponseLine::decode(raw) {
+                let decoded = ResponseLine::decode(raw);
+                if let Some(deadline) = self.deadline {
+                    remaining(deadline)?;
+                }
+                match decoded {
                     Ok(Decoded::Message(message)) => {
                         let raw = raw.to_vec();
                         return check(message).map(|message| Some((raw, Item::Message(message))));
@@ -260,7 +338,9 @@ fn protocol(error: &LineError) -> Failure {
 
 /// Accepts lines for this request; turns `error` lines into failures.
 fn check(line: ResponseLine) -> Result<ResponseLine, Failure> {
-    if let Response::Error(error) = &line.response {
+    if let Response::Error(error) = &line.response
+        && (line.id.is_none() || line.id == Some(ID))
+    {
         return Err(agent_error(error, line.id.is_none()));
     }
     if line.id != Some(ID) {
@@ -270,4 +350,43 @@ fn check(line: ResponseLine) -> Result<ResponseLine, Failure> {
         ));
     }
     Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_manual_deadline_prevents_connect_and_send() {
+        let deadline = Instant::now();
+        let result = Conn::connect_until(Path::new(""), deadline);
+        assert!(matches!(result, Err(failure) if failure.code == EXIT_TIMEOUT));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut conn = Conn {
+            stream,
+            splitter: LineSplitter::new(LINE_MAX_BYTES),
+            buf: vec![0; 16],
+            deadline: Some(deadline),
+        };
+        let request = Request::Status(syte_common::StatusParams {});
+        assert_eq!(conn.send(request).unwrap_err().code, EXIT_TIMEOUT);
+        drop(conn);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn partial_answer_does_not_renew_manual_deadline() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut conn = Conn {
+            stream,
+            splitter: LineSplitter::new(LINE_MAX_BYTES),
+            buf: vec![0; 16],
+            deadline: Some(Instant::now()),
+        };
+        conn.splitter.push(b"{");
+        peer.write_all(b"}\n").unwrap();
+        drop(peer);
+        assert!(matches!(conn.next_item(), Err(failure) if failure.code == EXIT_TIMEOUT));
+        assert!(conn.splitter.has_partial());
+    }
 }

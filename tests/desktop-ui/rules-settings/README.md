@@ -37,6 +37,37 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
   successful retry. Preferences should still work. `rules-slow`: switch routes
   during a read; late replies must not restore an old screen.
 
+## Experimental pre-exec status
+
+In Settings, default shows an unsupported agent build. Use `rules-preexec-`
+with each suffix below. Automatic rule enforcement stays unsupported and
+rules remain in audit. No response controls should appear.
+
+- `disabled`: no list selected. `inactive` and `audit`: configured but not
+  armed in Protect and Audit respectively.
+- `armed`: armed at snapshot, limited to eligible direct files in `/var/tmp`.
+  Expand Pre-exec counters: seen `9007199254740993`, denied `2`, timed out
+  `3`, saturated `4`, missed `5`, skipped (guard or rate limit) `7`, audit
+  failures `8`, errors `9`. The skipped count reflects requests bypassed by
+  a guard or rate limit, not protected executions.
+- `partial`, `duplicate`, `conflict`: missing, duplicate or mode-inconsistent
+  armed gauge. Show unknown status, not armed or disabled.
+
+## Local IP list dates
+
+Open Rules in a fresh `rules.html?case=NAME` for each case below. Once the
+rows appear, run `window.checkRuleIpQuality()` in the console. It opens
+**Pack & counters** and returns `true` or throws. Verify all text fits by
+scrolling the dialog at 450×300. Each case has 42 IP indicators and four
+local IOC skips across all types, independent of the loaded IP list count.
+
+- `rules-ip-mixed`: nine loaded local IP lists; one with a missing or unusable
+  date, two future, three older than 30 UTC days. Dates are advisory, not trust or expiry checks.
+- `rules-ip-zero`, `rules-ip-missing`: zero versus **Not reported** for an
+  older agent. Neither needs a date breakdown.
+- `rules-ip-partial`: truncated counters retain the reported counts. Missing
+  and malformed values show **Not reported**, not zero or markup.
+
 ## Snapshot checks (planned)
 
 Use a fresh document for each case. Check **both** Rules and Settings against

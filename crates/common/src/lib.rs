@@ -137,8 +137,10 @@
 //!
 //! Each request type has a [`Role`] ([`RequestType::role`]); the agent
 //! checks it against the peer credentials of the connection for every
-//! request (P1.4.4) and answers `permission_denied` otherwise. Every
-//! request is [`Role::Read`] except `alerts.ack` ([`Role::Change`]).
+//! request (P1.4.4) and answers `permission_denied` otherwise. Changes,
+//! privileged scans and manual actions (including previews) require
+//! [`Role::Change`]. A `respond` request selects an alert and an action,
+//! never a target or actor. Without a preview token it can only preview.
 //!
 //! ## Untrusted input
 //!
@@ -203,12 +205,12 @@ pub use control::{
     IncidentClosed, IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage,
     IncidentsShowParams, KindFilter, LineHead, Lost, OBSERVATION_PROCESSES_MAX,
     OBSERVATION_SOCKETS_MAX, ObservationGaps, ObservationSample, ObservationsParams,
-    ObservedExecutable, ObservedProcess, ObservedSocket, PageSize, PolicyChanged, ProcessInfo,
-    ProcessList, ProcessesListParams, PublicConfig, RULE_PAGE_SIZE, RecordsParams, Reply, Request,
-    RequestError, RequestLine, RequestType, Response, ResponseLine, Role, RuleHealth, RuleInfo,
-    RuleList, RuleOverrides, RulePack, RuleSource, RuleStatus, RulesListParams, RulesResetParams,
-    RulesSetParams, SCAN_MATCHES_MAX, ScanFile, ScanParams, ScanSummary, SensorStatus, SharedBody,
-    Status, StatusParams, Subscribed,
+    ObservedExecutable, ObservedProcess, ObservedSocket, ObservedTcpState, PageSize, PolicyChanged,
+    ProcessInfo, ProcessList, ProcessesListParams, PublicConfig, RULE_PAGE_SIZE, RecordsParams,
+    Reply, Request, RequestError, RequestLine, RequestType, RespondParams, RespondResult, Response,
+    ResponseLine, Role, RuleHealth, RuleInfo, RuleList, RuleOverrides, RulePack, RuleSource,
+    RuleStatus, RulesListParams, RulesResetParams, RulesSetParams, SCAN_MATCHES_MAX, ScanFile,
+    ScanParams, ScanSummary, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
 };
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
@@ -233,7 +235,7 @@ pub use payload::{Event, EventPayload};
 pub use provenance::{BinaryProvenance, Provenance};
 pub use response::{
     Action, ActionExecutor, ActionKind, ActionOutcome, ActionRequest, Actor, Approval, FileTarget,
-    Guard, IpTarget, Mode, ProcessTarget,
+    Guard, IpTarget, ManualAction, ManualProcess, ManualReceipt, ManualTarget, Mode, ProcessTarget,
 };
 pub use sensor::{
     EventSink, EventStamper, SendError, Sensor, SensorContext, SensorCounters, SensorError,

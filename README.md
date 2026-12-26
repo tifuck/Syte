@@ -63,8 +63,11 @@ reading a live agent in audit mode. Not mockups.
   raised while you were logged out.
 - **Local CLI.** `syte-ctl` covers status, processes, alerts,
   incidents, rules, allowlists, mode and updates over a local Unix socket.
-- **Audit only.** Setting `protect` does not enable blocking, process
-  termination or quarantine in this build.
+- **Audit by default.** Rules never act automatically. In this source tree,
+  [manual response](crates/ctl/README.md#manual-response) starts with a
+  local root preview of an alert and requires Linux `SO_PEERPIDFD` on
+  x86_64 or aarch64. Forward actions require configured `protect` and a
+  one-use confirmation within 60 seconds, including system suspend.
 - **Signed releases, opt-in updates.** Releases are built by CI and signed
   offline with minisign (Ed25519); the installer and updater verify the
   signed manifest before trusting any archive. Automatic updates are off
@@ -72,12 +75,23 @@ reading a live agent in audit mode. Not mockups.
 
 ## Status
 
-Syte is an **audit-only Linux preview**. It ships a few experimental
-[behavior rules](rules/README.md), checks started executables against
-SHA-256 lists and scans files with YARA-X on demand only. Neither the
-scanner nor a running service implies broad malware coverage.
+Syte is a **Linux preview** with 10 experimental
+[behavior rules](rules/README.md). Two pair verified execution with an
+outbound TCP attempt or a watched cron or systemd file event observed
+within 60 seconds under the same process key. These observations do not
+identify the file writer or prove malware.
 
-See [what works on main](docs/status/README.md),
+Syte checks SHA-256 lists and runs YARA-X
+on demand, after exec and on verified writes and replacements within the
+watches above. These checks are bounded and never gate execution.
+A process can exit before verification, leaving only a filename hint.
+Neither the scanner nor a running service implies broad malware coverage.
+
+Stock builds never install exec permission marks. The separate
+[preexec-lab experiment](docs/architecture/RESPONSE.md#experimental-pre-exec-denial)
+is for isolated disposable guests only, not general endpoint protection.
+
+See [current coverage](docs/status/README.md),
 [remaining work](docs/status/REMAINING.md) and the [design](docs/PLAN.md).
 
 ## Quick install (Linux)
@@ -121,6 +135,7 @@ syte-ctl rules list
 syte-ctl rules set ...           # local override of a rule
 syte-ctl allowlist add ...
 syte-ctl allowlist list
+syte-ctl actions list            # redacted history, not live state
 syte-ctl mode audit              # off | audit | protect
 syte-ctl update check           # verify the latest signed release (root)
 syte-ctl update status          # last recorded check, any user

@@ -1,7 +1,7 @@
 # crates/engine
 
-The engine maintains process lineage, evaluates single-event behavior
-rules, verifies content packs and supports SHA-256/IP lists and YARA-X.
+The engine maintains process lineage, evaluates single events and bounded
+sequences, verifies content packs and supports SHA-256/IP lists and YARA-X.
 It builds and deduplicates alerts, applies allowlists and groups incidents.
 See [detection design](../../docs/architecture/DETECTION.md) and
 [implementation status](../../docs/status/README.md).
@@ -75,22 +75,26 @@ I/O; the agent reads the directories.
   enum (one variant per name of RULES.md section 4, with class, kinds and
   absence); literals are typed; globs are tokens of the 5.5 dialect;
   regexes are kept as source, validated by compiling them.
-- `CompilationPlan::new(&set, global, homes)` indexes enabled single-event
-  rules by kind with effective modes and override severities. The caller
+- `CompilationPlan::new(&set, global, homes)` indexes enabled rules and
+  steps by kind with effective modes and override severities. The caller
   supplies canonical home bytes (at most 65,536 inputs, 4,096 distinct);
   the engine never reads `/etc/passwd`. Even `off` rules count toward
   the 16 MiB expanded literal and glob total and the 1,048,576 matcher
-  links (expanded text patterns times applicable kinds). Stateful forms
-  are rejected until P3.1.4.
-- `TextMatchers::new(&plan)` groups enabled operators by kind and field.
-  Before copying expanded keys it charges replicated inputs against one
+  links (expanded text patterns times applicable kinds). Sequences support
+  2–8 steps with scalar `by` keys. Only two-step sequences allow direct
+  top-level `ref` equality in step two. Other references, asynchronous
+  first-seen checks in sequences and thresholds fail preflight.
+- `TextMatchers::new(&plan)` groups enabled operators by kind and field
+  separately for single-event and sequence passes. Before copying expanded
+  keys it charges replicated inputs from both passes against one
   64 MiB construction budget, including up to 32 MiB of byte `RegexSet`
   reservations for regexes and globs. Aho-Corasick suffix fanout is charged
   before each build. These are accounting limits, not a peak RSS bound.
   Over-budget or failed builds return `CompileError`, never partial sets.
-  `matches(kind, field, &value, &mut budget)` returns
-  `Result<TextHits<'_>, WorkExhausted>` for one candidate, keyed by rule,
-  field test and operator indices. See RULES.md sections 9.3, 10 and 12.
+  `matches(kind, field, &value, &mut budget)` covers single-event rules
+  only. It returns `Result<TextHits<'_>, WorkExhausted>` for one candidate,
+  keyed by rule, field test and operator indices. See RULES.md sections
+  9.3, 10 and 12.
 - `CompiledRules::new(Arc<RuleSet>, global, homes)` builds a generation's
   rules, dispatch buckets, effective settings and shared matchers together
   or returns `CompileError`. The caller can drop the home slices afterward.
@@ -108,15 +112,29 @@ I/O; the agent reads the directories.
   `rule_matches_with` takes its value. `first_seen_matches` returns, owned,
   what a true value would add, evaluated against the same tree. The caller
   raises it through `confirmed` once its store has recorded the path as new.
-- Each event has 67,108,864 ordinary work units and a separate 276,824,064
+- Separately, keep one `rules::SequenceState::default()` per consumer.
+  Call `CompiledRules::correlate(&event, &tree, &mut scratch, &mut state)`
+  once per stamped input, not on first-seen retries. On success,
+  `SequenceMatches::visit` passes `(Mode, RuleMatch)` to the callback.
+  `Matched::Sequence` cites original earlier steps as `Cited::Event` and
+  the last event with its lineage and the rule's severity override.
+  Every `process.key` chain respects exec and exit, even on exhaustion.
+  An explicit step can advance across exec or finish at exit. Otherwise
+  stale evidence is discarded. Let event time drive expiry during backlog;
+  use `expire(now)` with boot time only when idle and `clear()` on publication.
+  The longest enabled sequence window grouped by `process.key` sets the
+  lifetime of exec and exit barriers. `len()` and `is_empty()` describe
+  live partials. `evicted()` counts partial evictions and `barrier_evicted()`
+  counts barrier evictions separately across clears.
+- Each pass has 67,108,864 ordinary work units and a separate 276,824,064
   units for regex and glob scans. Each such scan charges the group
   reservation times the input length in bytes plus one end position,
   even on a miss or empty argument. Either overrun returns
   `Err(WorkExhausted)`, never a nonmatch or earlier partial hits. Reuse the
   scratch on the next event. See [RULES.md](../../docs/architecture/RULES.md)
   section 12 for calibration and scoped measurements. The daemon publishes
-  compiled generations (P3.1.9) and calls `rule_matches` once per live
-  input, counting exhaustion per event (P1.6.4, [agent](../agent/README.md)).
+  compiled generations (P3.1.9) and counts exhaustion once per input
+  across passes (P1.6.4, [agent](../agent/README.md)).
 
 Files: `limits.rs` (every section 10 limit), `diag.rs` (codes and
 diagnostics), `yaml.rs` (YAML subset), `fields.rs` (field table),
@@ -231,6 +249,11 @@ I/O, no lookups; no dependency on the store.
   below). `forget` after a
   failed store; `abandon` if the alert was never emitted. Counters:
   raised, merged, evicted, table full.
+- `Alerter::integrity` builds `fim:content-changed` from a watched event.
+  `evidence.files[0]` holds the current path, ID and SHA-256. Only this file
+  qualifies for hash allowlisting. `evidence.dedupe.object` holds `file.path`,
+  `file.id`, `fim.previous_sha256` and `fim.current_sha256` in that order.
+  The previous file's identity is unknown.
 - What callers pass: the evaluator (P3.1.3, P3.1.4) a `RuleMatch` with
   the effective override severity, the step or group events it still
   holds (`Cited::Event`) or their keys (`Cited::Key`), a threshold's

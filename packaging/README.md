@@ -82,11 +82,11 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   has no restart backoff (`RestartSteps=` arrived in 254).
 - Watchdog: `WatchdogSec=10s`, `WatchdogSignal=SIGKILL`. The agent sends
   a keep-alive every 2.5 s, only while its consumer, control and sensor
-  threads all make progress (`crates/agent`, `service::watchdog`). A
-  hung or stopped agent stalls file access under fanotify permission
-  marks until it dies (THREAT-MODEL.md); the kill releases them. Worst
-  case an end user waits about 12.5 s for a hung thread, 10 s for a
-  stopped (`SIGSTOP`) agent, then the restart follows after `RestartSec`.
+  threads all make progress (`crates/agent`, `service::watchdog`). Stock
+  bundles install no fanotify permission marks. In a lab build, closing
+  the permission group releases outstanding execs but cannot reverse a
+  [kernel denial during delivery](../docs/architecture/LINUX-SENSORS.md#file-sensor).
+  The watchdog is not a per-event timeout or proof of responder progress.
   SIGKILL instead of the default SIGABRT: no core dump holding the events
   for longer or holding scanned data on disk.
 - Timeouts: `TimeoutStartSec=30s`; `TimeoutStopSec=15s`, above the
@@ -123,23 +123,23 @@ Deliberately not set, each with the reason in the unit:
   `ProtectControlGroups`, `ProtectProc`, `ReadWritePaths` and the like:
   each gives the agent its own mount namespace. fanotify mount marks
   would then watch the agent's copies of the mounts instead of the
-  host's, event paths would be the agent's view, and quarantine restore
-  writes anywhere. `ProtectSystem=strict` with `ReadWritePaths` for the
-  state directory fails on the last point alone.
+  host's and event paths would be the agent's view. Manual quarantine
+  and restore require the original host staging directory (`/tmp` or
+  `/var/tmp`) and the private state directory on the same supported root
+  mount. State-directory write access alone is insufficient.
 - `PrivateNetwork`, `ProtectHostname`: nftables, netlink and the
   hostname must be the host's.
 - `CapabilityBoundingSet`: needs the capability list of every planned
   sensor and action (`CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN` for
   fanotify, `CAP_KILL`, `CAP_NET_ADMIN`, `CAP_DAC_READ_SEARCH`,
-  `CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE`, `CAP_CHOWN` and `CAP_FOWNER` for
-  quarantine restore, and more); a wrong set fails closed in confusing
-  ways in a later task. Left to a hardening review once the sensors and
-  actions exist.
+  `CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE` and more). The manual vault checks
+  for `CAP_DAC_OVERRIDE` and `CAP_SYS_ADMIN`; it does not change ownership.
+  A full capability review remains open.
 - `SystemCallFilter`: left to the sandboxed scanner (P6.3.2).
 - `RestrictAddressFamilies`: unix, netlink, inet and later `AF_PACKET`
   (packet capture, P7) are all needed.
 - `RestrictNamespaces` (the scanner sandbox may unshare),
-  `RestrictSUIDSGID` (restoring a quarantined setuid file),
+  `RestrictSUIDSGID` (the manual vault rejects setuid and setgid files),
   `RestrictRealtime` (the permission responder, P2.1.7, may need it),
   `MemoryDenyWriteExecute` (YARA-X runs a JIT), `ProtectClock` (implies
   a device policy), `UMask` (would silently narrow files a later task
@@ -258,17 +258,19 @@ Both modes include `/usr/bin/syte-agent`,
 `/usr/bin/syte-ctl`, `/usr/lib/systemd/system/syte-agent.service`,
 `syte-update.service` and `syte-update.timer` next to it,
 `/etc/syte/agent.toml` and `/usr/share/syte/rules/` (manifest,
-`behavior/command-and-control/LNX-C2-0001.yaml`,
+`behavior/command-and-control/LNX-C2-0001.yaml` and `LNX-C2-0002.yaml`,
 `behavior/execution/LNX-EXEC-0001.yaml`, `LNX-EXEC-0004.yaml`,
 `LNX-EXEC-0008.yaml` and `LNX-EXEC-0009.yaml` next to it,
-`behavior/persistence/LNX-PERSIST-0001.yaml`, `LNX-PERSIST-0002.yaml`
-and `LNX-PERSIST-0003.yaml`, `fim/sensitive.yaml`, `fim/system.yaml`,
+`behavior/persistence/LNX-PERSIST-0001.yaml`, `LNX-PERSIST-0002.yaml`,
+`LNX-PERSIST-0003.yaml` and `LNX-PERSIST-0005.yaml`,
+`fim/sensitive.yaml`, `fim/system.yaml`,
 `ioc/eset-linux.ioc.txt`, `yara/eset-linux.yar`, `yara/reversinglabs-linux.yar`,
 `yara/syte-test.yar`). A receipt from before the update units owns the
 other files only, and one from 0.1.3 or earlier, before the starter scan content,
 does not own the `ioc/` and `yara/` files. A receipt of pack v4 or older owns
 no behavior rule but `LNX-EXEC-0004.yaml`. Receipts through pack v7 do not own
-`LNX-PERSIST-0003.yaml`. The next update adds what is missing.
+`LNX-PERSIST-0003.yaml`. Receipts through pack v8 do not own `LNX-C2-0002.yaml`
+or `LNX-PERSIST-0005.yaml`. The next update adds what is missing.
 
 ### Verified support matrix
 
@@ -424,7 +426,7 @@ connect without refreshed groups. A later ACL failure does not fail the
 service. Installation requires the ACL and successful `ctl status` and
 `ctl alerts list` as that uid with no supplementary groups or elevated
 capabilities. Both modes verify the running executable, version, process
-hooks, default v4 pack and store through systemd and `ctl`.
+hooks, default v9 pack and store through systemd and `ctl`.
 
 Also test from the actual **already logged-in** desktop session without
 sudo, `newgrp` or relogin: check `syte-ctl status --json` and
@@ -634,13 +636,29 @@ journalctl -u syte-agent -n 20 # what changed, what needs a restart
 
 `ctl config check` reads the file with the agent's own reader, so its
 verdict and message are the agent's. `systemctl reload` only sends SIGHUP: it
-succeeds even when the agent refuses the file. A refused file changes
-nothing; the journal has one error line with the key and line, the status
-text (`systemctl status`) says the reload failed, and
+succeeds even when the agent refuses the file. A refusal preserves the
+running configuration; the journal has one error line with the key and
+line, the status text (`systemctl status`) says the reload failed, and
 `syte-ctl status` counts it (`config.reload_failures`,
 `config.last_reload_failed` 1 until a reload succeeds).
 
-A reload applies `agent.log_level`, `response.mode`, the `rules.*`
+The default `response.mode` is `audit`. Setting `protect` permits a
+separately confirmed [manual forward action](../docs/architecture/RESPONSE.md)
+by local root. It does not activate rule enforcement or grant desktop
+access. Recovery requires the original receipt and fresh confirmation in
+any mode. Even preview requires working Linux `SO_PEERPIDFD` on x86_64
+or aarch64. Meeting the sensor kernel baseline alone is insufficient.
+Vault moves require active fs-verity on the file in both directions;
+earlier entries without it cannot be restored through the CLI. IP actions
+need trusted `nft` and access to host nftables. Blocking also needs
+iproute2 `ip` with JSON output. The worker checks `/usr/sbin` and
+`/usr/bin` for these tools. The installer does not relax these guards.
+
+Stock bundles omit the non-default `preexec-lab` Cargo feature. The
+[experimental settings](../docs/architecture/RESPONSE.md#experimental-pre-exec-denial)
+are parsed but cannot enable exec denial in those builds.
+
+A reload applies `agent.log_level`, `response.*`, the `rules.*`
 directories and `control.client_buffer_bytes` (for clients that attach
 later). It reads the rule pack and `rules.d` again: their files and
 directories must be owned by root and not writable by group or others,

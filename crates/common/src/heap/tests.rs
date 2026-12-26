@@ -144,6 +144,7 @@ fn process_payloads_count_their_texts_and_argument_slots() {
     let slots = argv().capacity() * size_of::<crate::ArgText>();
     let exec = |cwd, env| Exec {
         argv: argv(),
+        requested_path: None,
         cwd,
         env,
         stdio: None,
@@ -403,6 +404,7 @@ fn maximal_exec() -> (SensorEvent, usize) {
     let slots = argv.capacity() * size_of::<crate::ArgText>();
     let exec = Exec {
         argv,
+        requested_path: Some(text(PATH_MAX_BYTES)),
         cwd: Some(text(PATH_MAX_BYTES)),
         env: Some(ExecEnv {
             ld_preload: Some(text(ENV_MAX_BYTES)),
@@ -413,7 +415,7 @@ fn maximal_exec() -> (SensorEvent, usize) {
         fileless: None,
         caps: None,
     };
-    let texts = ARGV_MAX_BYTES + PATH_MAX_BYTES * 2 + ENV_MAX_BYTES * 3 + NAME_MAX_BYTES * 4;
+    let texts = ARGV_MAX_BYTES + PATH_MAX_BYTES * 3 + ENV_MAX_BYTES * 3 + NAME_MAX_BYTES * 4;
     let event = event(
         Some(ProcessRef::with_snapshot(key(), snapshot)),
         EventPayload::ProcessExec(exec),
@@ -442,6 +444,7 @@ fn the_estimate_grows_with_every_byte_and_argument() {
             None,
             EventPayload::ProcessExec(Exec {
                 argv,
+                requested_path: None,
                 cwd: None,
                 env: None,
                 stdio: None,

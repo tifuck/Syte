@@ -285,8 +285,8 @@ pub fn namespaces(proc_root: &Path) -> Namespaces {
     }
 }
 
-/// Probes the namespaces under `proc_root` and the features under
-/// `sys_root` and `run_root` (the system calls only when `privileged`),
+/// Probes namespaces and kernel release under `proc_root`, other files under
+/// `sys_root` and `run_root` (BPF and fanotify only when `privileged`),
 /// and logs the result. Namespaces: info when both are initial, warn
 /// otherwise, saying what the agent leaves out. Features: one info line;
 /// the sensors that need one log their own error.
@@ -304,7 +304,7 @@ pub fn startup(proc_root: &Path, sys_root: &Path, run_root: &Path, privileged: b
             found.time
         );
     }
-    let features = Features::probe(sys_root, run_root, privileged);
+    let features = Features::probe(proc_root, sys_root, run_root, privileged);
     let summary: Vec<String> = features
         .entries()
         .into_iter()

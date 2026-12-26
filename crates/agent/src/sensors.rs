@@ -707,6 +707,16 @@ mod tests {
     }
 
     #[test]
+    fn optional_probes_do_not_gate_the_process_sensor() {
+        let mut host = initial();
+        host.features.kernel_version_floor = Probed::Missing("below 5.14".to_owned());
+        host.features.fanotify_permission = Probed::Unknown("denied".to_owned());
+        let registered = with_embedded_object(&host);
+        assert_eq!(registered.sensors.len(), 1);
+        assert!(!registered.health.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn a_known_missing_requirement_keeps_the_promised_sensor_out() {
         let missing = || Probed::Missing("absent".to_owned());
         let unknown = || Probed::Unknown("needs root".to_owned());
