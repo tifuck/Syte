@@ -9,7 +9,8 @@ Rust workspace members are listed in the root `Cargo.toml`. See
 - `sensor-linux`: userspace Linux sensors
 - `sensor-linux-ebpf`: kernel-side eBPF programs
 - `engine`: process tree, behavior rules, alert building, IOC and YARA-X matching
-- `response`: placeholder for guarded enforcement
+- `response`: experimental root-only [manual response](ctl/README.md#manual-response)
+  and receipt-based recovery; no automatic rule actions
 - `store`: local SQLite storage
 - `agent`: daemon binary
 - `ctl`: admin CLI and login notifications

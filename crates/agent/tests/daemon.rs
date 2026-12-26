@@ -20,7 +20,9 @@ use syte_agent::daemon::{EXIT_CONFIG, EXIT_STARTUP, EXIT_UNREADABLE, EXIT_USAGE,
 use syte_agent::pipeline::SHUTDOWN_DEADLINE;
 use syte_agent::probe::features::{
     BPF_LSM_CAPABILITY, BTF_CAPABILITY, CGROUP_V2_CAPABILITY, FANOTIFY_CAPABILITY,
-    RING_BUFFER_CAPABILITY, SYSTEMD_CAPABILITY,
+    FANOTIFY_MARK_EVICTABLE_CAPABILITY, FANOTIFY_MARK_IGNORE_CAPABILITY,
+    FANOTIFY_PERMISSION_CAPABILITY, FANOTIFY_REPORT_TARGET_FID_CAPABILITY,
+    KERNEL_VERSION_FLOOR_CAPABILITY, RING_BUFFER_CAPABILITY, SYSTEMD_CAPABILITY,
 };
 use syte_agent::probe::{self, PID_NS_CAPABILITY, PROC_VAR, RUN_VAR, SYS_VAR, TIME_NS_CAPABILITY};
 use syte_common::{Decoded, Response, ResponseLine, Status};
@@ -322,7 +324,7 @@ fn status_reports_the_startup_namespace_probe() {
         .map(|c| (c.name.as_str().to_owned(), c.available))
         .collect();
     assert_eq!(listed[..2], want, "{expected:?}");
-    assert_eq!(listed.len(), 8);
+    assert_eq!(listed.len(), 13);
     for line in ["namespaces: pid ", "capabilities: kernel.btf "] {
         assert!(
             agent.seen.iter().any(|l| l.contains(line)),
@@ -382,7 +384,10 @@ fn an_unusable_proc_degrades_the_start_and_keeps_the_mock_sensor() {
 fn status_reports_the_capability_probe_of_the_given_host() {
     let tmp = TempDir::new("capabilities");
     let config = tmp.config("", 0o600);
-    // A v1 cgroup host without BTF or systemd, with the BPF LSM active.
+    // A below-floor v1 cgroup host without BTF or systemd, with the BPF LSM active.
+    let proc_root = tmp.0.join("fake-proc");
+    fs::create_dir_all(proc_root.join("sys/kernel")).unwrap();
+    fs::write(proc_root.join("sys/kernel/osrelease"), "5.13.0-test\n").unwrap();
     let sys = tmp.0.join("fake-sys");
     fs::create_dir_all(sys.join("kernel/security")).unwrap();
     fs::write(sys.join("kernel/security/lsm"), "capability,yama,bpf\n").unwrap();
@@ -393,6 +398,7 @@ fn status_reports_the_capability_probe_of_the_given_host() {
     let mut agent = Agent::start_with(
         &config,
         &[
+            (PROC_VAR, proc_root.to_str().unwrap()),
             (SYS_VAR, sys.to_str().unwrap()),
             (RUN_VAR, run.to_str().unwrap()),
         ],
@@ -428,11 +434,19 @@ fn status_reports_the_capability_probe_of_the_given_host() {
                     sys.join("fs/cgroup").display()
                 )
             ),
-            unavailable(FANOTIFY_CAPABILITY, needs_root),
+            unavailable(FANOTIFY_CAPABILITY, needs_root.clone()),
             unavailable(
                 SYSTEMD_CAPABILITY,
                 format!("no {}", run.join("systemd/system").display())
             ),
+            unavailable(
+                KERNEL_VERSION_FLOOR_CAPABILITY,
+                "kernel 5.13 is below 5.14".to_owned()
+            ),
+            unavailable(FANOTIFY_PERMISSION_CAPABILITY, needs_root.clone()),
+            unavailable(FANOTIFY_MARK_IGNORE_CAPABILITY, needs_root.clone()),
+            unavailable(FANOTIFY_MARK_EVICTABLE_CAPABILITY, needs_root.clone()),
+            unavailable(FANOTIFY_REPORT_TARGET_FID_CAPABILITY, needs_root),
         ]
     );
     // This build has no process sensor, so nothing is required.

@@ -15,6 +15,11 @@ What exists:
     `cgroup`, `mountinfo`, tty numbers and the fileless rule.
   - `procfs/maps.rs`, `procfs/net.rs`: `maps` lines; fd socket links,
     `/proc/net/{tcp,udp}{,6}` rows and `/proc/net/unix` inodes.
+    `SocketRecord.tcp_state` maps Linux TCP codes 1 through 13 to
+    `ObservedTcpState`. UDP and unknown codes give `None`. The separate
+    `listening` flag still includes UDP sockets without a peer. A holder
+    proves neither direction, bytes transferred nor the outcome of a
+    `net.connect` attempt.
   - `procfs/stdio.rs`: the standard-stream rule (fd link text, then the
     file type for paths, and the socket family from the `/proc/net`
     tables: `net_socket`, `unix_socket` or `socket` when unknown).
@@ -57,15 +62,22 @@ What exists:
       page size. The cgroup v2 service component is a display hint. Exe
       metadata brackets readlink with device and inode checks. Never open
       the binary, resolve its link text as a path, or read argv or env.
+    - `session_id` is a positive kernel session ID stable across both
+      `stat` reads, not a login identity. `net_namespace` is the device
+      and inode of `ns/net` when both reads agree.
     - Read at most 32768 fd links across the sample: a shared budget, so
       one process may hold many descriptors; an entry past it is a
       `limited` gap. Retain at most 4096 distinct holder/inode pairs
-      across the sample. Read one 256 KiB prefix per local TCP/UDP IPv4/IPv6
-      table. Match only complete rows and recheck descriptor inode and
-      network namespace. These extra fd link reads are bounded by 4096
-      across the entire sample.
-      Ambiguous matches are dropped. Shared sockets can have several
-      holders. No probes, other namespaces, direction or traffic history.
+      across the sample. The agent’s namespace gets first use of descriptor
+      and table budgets. Read its tables from `/proc/net`. For other
+      namespaces, check a holder’s key and namespace immediately before
+      and after reading `/proc/<pid>/net`. On identity failure try the
+      next holder. All attempts share 256 KiB per TCP/UDP IPv4/IPv6 table
+      name across namespaces.
+      Recheck each holder’s key, namespace and descriptor inode (up to
+      4096 extra fd link reads). Match only complete,
+      unambiguous rows. Shared sockets can have several holders. A socket
+      from another namespace may be missed. No probes or traffic history.
       A holder in no table is a gap (`unmatched`) unless sockfs names its
       protocol `UNIX*` or `NETLINK` (`system.sockprotoname`, rechecked
       against the descriptor's inode): local IPC is not listed.
@@ -76,8 +88,9 @@ What exists:
       changed, unmatched and cut reads are not proof of inactivity. Even a
       clean sample is not atomic: same-tick pid reuse, exec, inode reuse
       and changes between reads remain possible. Never use it to enforce.
-    - Two 4 KiB stat reads and one 8 KiB cgroup read per key, plus one
-      overflow byte per bounded file read (including network tables).
+    - Two 4 KiB stat reads and one 8 KiB cgroup read per key, plus up to
+      two more stat reads per key tried as a foreign table provider. Allow
+      one overflow byte per bounded file read (one per table name).
       Retain at most 512 paths of 4096 bytes and service labels of 255
       bytes. Only one table buffer at a time; its index contains only
       requested inodes. These bounds exclude allocator overhead, directory
@@ -91,8 +104,10 @@ What exists:
   `ts_mono_ns` on `CLOCK_BOOTTIME` (LINUX-SENSORS.md, live exec records).
   - `exec/enrich.rs`: the exe path from `/proc`, kept only when `stat`
     (before and after) shows the key's start time and the exe file is the
-    record's (device and inode). No cwd: `/proc` shows only the current
-    one.
+    record's (device and inode). If a rapid exit or another gap leaves no
+    resolved path, `into_event` passes the captured filename, if any, as
+    `Exec.requested_path`. This unverified hint never supplies `exe`.
+    No cwd: `/proc` shows only the current one.
   - `exec/sensor.rs`: `ExecSensor`, the `Sensor` that loads the
     `exec-sensor` object from bytes the caller trusts, waits on its ring
     buffer (`poll`, at most 100 ms) and reads at most 256 records per pass,

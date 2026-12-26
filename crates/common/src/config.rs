@@ -1080,15 +1080,71 @@ impl Default for ControlConfig {
     }
 }
 
-/// `[response]`: what the agent does about alerts (RESPONSE.md).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// `[response]`: manual actions and experimental pre-exec policy (RESPONSE.md).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResponseConfig {
     /// `mode`: the global response mode, `off`, `audit` or `protect`
-    /// (RESPONSE.md, modes). Default `audit` (ADR-0006). The agent reports
-    /// the configured mode but caps `protect` at `audit`.
+    /// (RESPONSE.md). Default `audit` (ADR-0006). Rules cap `protect`
+    /// at `audit`. Only configured `protect` permits local root to confirm
+    /// a manual forward action. Receipt-based recovery is mode-independent.
     #[serde(deserialize_with = "mode")]
     pub mode: Mode,
+    /// `pre_exec_list`: one exact local SHA-256 IOC list ID (at most 48 bytes).
+    /// Empty by default (disabled). Requires `preexec-lab` and `protect`.
+    #[serde(deserialize_with = "pre_exec_list")]
+    pub pre_exec_list: String,
+    /// `pre_exec_timeout_ms`: hash budget, 0 to 250 ms (ADR-0013).
+    /// Default 100 ms. Zero allows immediately.
+    #[serde(deserialize_with = "pre_exec_timeout_ms")]
+    pub pre_exec_timeout_ms: u16,
+    /// `pre_exec_max_bytes`: file size cap for hashing (ADR-0013).
+    /// Range 1 byte to 64 MiB. Default 64 MiB.
+    #[serde(deserialize_with = "pre_exec_max_bytes")]
+    pub pre_exec_max_bytes: u64,
+}
+
+impl Default for ResponseConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            pre_exec_list: String::new(),
+            pre_exec_timeout_ms: 100,
+            pre_exec_max_bytes: 64 << 20,
+        }
+    }
+}
+
+fn pre_exec_list<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let id = String::deserialize(d)?;
+    // Match the engine's local IOC list grammar without depending on the engine.
+    if id.is_empty()
+        || (id.len() <= 48
+            && id.starts_with("local-")
+            && !id.ends_with('-')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    {
+        Ok(id)
+    } else {
+        Err(de::Error::custom(
+            "expected an empty string or one `local-` IOC list ID: at most 48 bytes of \
+             `a-z`, `0-9` and `-`, ending with a letter or digit",
+        ))
+    }
+}
+
+fn pre_exec_timeout_ms<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let value = d.deserialize_i64(RangedInt { min: 0, max: 250 })?;
+    u16::try_from(value).map_err(de::Error::custom)
+}
+
+fn pre_exec_max_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    d.deserialize_i64(RangedInt {
+        min: 1,
+        max: 64 << 20,
+    })
 }
 
 /// `[rules]`: where detection content is loaded from (OVERVIEW.md,
@@ -1386,6 +1442,21 @@ pub const RELOAD: &[KeyReload] = &[
         reason: "rule loading applies the current mode",
     },
     KeyReload {
+        key: "response.pre_exec_list",
+        reload: Reload::Applied,
+        reason: PRE_EXEC_REASON,
+    },
+    KeyReload {
+        key: "response.pre_exec_timeout_ms",
+        reload: Reload::Applied,
+        reason: PRE_EXEC_REASON,
+    },
+    KeyReload {
+        key: "response.pre_exec_max_bytes",
+        reload: Reload::Applied,
+        reason: PRE_EXEC_REASON,
+    },
+    KeyReload {
         key: "rules.packaged_dir",
         reload: Reload::Applied,
         reason: "the rule loader (P3.1.6) reads the rule directories again on reload",
@@ -1429,6 +1500,8 @@ pub const RELOAD: &[KeyReload] = &[
 
 const STORE_REASON: &str = "the alerts thread takes the store limits when it starts";
 
+const PRE_EXEC_REASON: &str = "the pre-exec policy is evaluated again with the reloaded IOC lists";
+
 const UPDATES_REASON: &str = "read by syte-ctl update on every run, never by the agent";
 
 /// What [`Change`] shows instead of the value of a secret key.
@@ -1459,9 +1532,10 @@ impl Config {
     }
 
     /// Every key and its value as text, in file order.
-    fn values(&self) -> [(&'static str, String); 19] {
+    fn values(&self) -> [(&'static str, String); RELOAD.len()] {
         let (agent, pipeline, control) = (&self.agent, &self.pipeline, &self.control);
         let store = &self.store;
+        let response = &self.response;
         let updates = &self.updates;
         let keys: Vec<&str> = updates
             .public_keys
@@ -1495,7 +1569,16 @@ impl Config {
                 "control.client_buffer_bytes",
                 control.client_buffer_bytes.get().to_string(),
             ),
-            ("response.mode", self.response.mode.to_string()),
+            ("response.mode", response.mode.to_string()),
+            ("response.pre_exec_list", response.pre_exec_list.clone()),
+            (
+                "response.pre_exec_timeout_ms",
+                response.pre_exec_timeout_ms.to_string(),
+            ),
+            (
+                "response.pre_exec_max_bytes",
+                response.pre_exec_max_bytes.to_string(),
+            ),
             ("rules.packaged_dir", self.rules.packaged_dir.to_string()),
             ("rules.local_dir", self.rules.local_dir.to_string()),
             ("updates.enabled", updates.enabled.to_string()),
@@ -1549,7 +1632,7 @@ impl Config {
         let mut next = self.clone();
         next.agent.log_level = file.agent.log_level;
         next.control.client_buffer_bytes = file.control.client_buffer_bytes;
-        next.response.mode = file.response.mode;
+        next.response = file.response.clone();
         next.rules = file.rules.clone();
         next.updates = file.updates.clone();
         if let Some((first, second)) = next.overlap() {
@@ -1683,6 +1766,9 @@ client_buffer_bytes = 8388608
 
 [response]
 mode = "protect"
+pre_exec_list = "local-demo-1"
+pre_exec_timeout_ms = 0
+pre_exec_max_bytes = 1_048_576
 
 [rules]
 packaged_dir = "/opt/am/rules"
@@ -1723,6 +1809,9 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(control.admin_group.as_str(), "secops");
         assert_eq!(control.client_buffer_bytes.get(), 8 << 20);
         assert_eq!(config.response().mode, Mode::Protect);
+        assert_eq!(config.response().pre_exec_list, "local-demo-1");
+        assert_eq!(config.response().pre_exec_timeout_ms, 0);
+        assert_eq!(config.response().pre_exec_max_bytes, 1 << 20);
         assert_eq!(config.rules().packaged_dir.as_str(), "/opt/am/rules");
         assert_eq!(config.rules().local_dir.as_str(), "/etc/am/rules.d");
         let updates = config.updates();
@@ -1750,6 +1839,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         for &mode in Mode::ALL {
             let config = parse_ok(&format!("[response]\nmode = \"{mode}\""));
             assert_eq!(config.response().mode, mode);
+            assert!(config.response().pre_exec_list.is_empty());
         }
     }
 
@@ -1867,6 +1957,21 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 "[response]\nmode = 1",
                 "response.mode",
                 "expected one of `off`, `audit`, `protect`",
+            ),
+            (
+                "[response]\npre_exec_list = [\"local-demo\"]",
+                "response.pre_exec_list",
+                "a string",
+            ),
+            (
+                "[response]\npre_exec_timeout_ms = \"100\"",
+                "response.pre_exec_timeout_ms",
+                "an integer",
+            ),
+            (
+                "[response]\npre_exec_max_bytes = 1.5",
+                "response.pre_exec_max_bytes",
+                "an integer",
             ),
             (
                 "[rules]\nlocal_dir = false",
@@ -2137,6 +2242,9 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(control.admin_group.as_str(), "syte");
         assert_eq!(control.client_buffer_bytes.get(), 2 * 1024 * 1024);
         assert_eq!(config.response().mode, Mode::Audit);
+        assert!(config.response().pre_exec_list.is_empty());
+        assert_eq!(config.response().pre_exec_timeout_ms, 100);
+        assert_eq!(config.response().pre_exec_max_bytes, 64 << 20);
         let rules = config.rules();
         assert_eq!(rules.packaged_dir.as_str(), "/usr/share/syte/rules");
         assert_eq!(rules.local_dir.as_str(), "/etc/syte/rules.d");
@@ -2289,6 +2397,8 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
             ("pipeline", "queue_capacity", 1024, 262_144),
             ("pipeline", "queue_bytes", 4 << 20, 256 << 20),
             ("control", "client_buffer_bytes", 1 << 20, 16 << 20),
+            ("response", "pre_exec_timeout_ms", 0, 250),
+            ("response", "pre_exec_max_bytes", 1, 64 << 20),
         ] {
             let text = |value: i64| format!("[{section}]\n{key} = {value}\n");
             let path = format!("{section}.{key}");
@@ -2296,7 +2406,11 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 parse_ok(&text(good));
             }
             let range = format!("out of range: expected {min} to {max}");
-            for bad in [min - 1, max + 1, 0, i64::MAX] {
+            if min > 0 {
+                check_err(&text(0), Some(&path), 2, &range);
+                check_err(&text(min - 1), Some(&path), 2, &range);
+            }
+            for bad in [max + 1, i64::MAX] {
                 check_err(&text(bad), Some(&path), 2, &range);
             }
             for negative in [-1, i64::MIN] {
@@ -2311,6 +2425,30 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
             QueueCapacity::new(262_144).unwrap()
         );
         assert_eq!(config.control().client_buffer_bytes.get(), 1 << 20);
+    }
+
+    #[test]
+    fn pre_exec_list_is_empty_or_one_exact_local_id() {
+        let text = |id: &str| format!("[response]\npre_exec_list = '{id}'\n");
+        let longest = format!("local-{}", "a".repeat(42));
+        for id in ["", "local-0", "local-a--b", &longest] {
+            assert_eq!(parse_ok(&text(id)).response().pre_exec_list, id);
+        }
+        for id in [
+            "local-",
+            "local-a-",
+            "local-A",
+            "local-x_y",
+            "local-ä",
+            "demo",
+            "local-*.ioc.txt",
+            "local-a/b",
+            "local-a,local-b",
+            "local-a ",
+            &format!("{longest}b"),
+        ] {
+            check_err(&text(id), Some("response.pre_exec_list"), 2, "`local-`");
+        }
     }
 
     #[test]
@@ -2598,6 +2736,9 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 "agent.log_level",
                 "control.client_buffer_bytes",
                 "response.mode",
+                "response.pre_exec_list",
+                "response.pre_exec_timeout_ms",
+                "response.pre_exec_max_bytes",
                 "rules.packaged_dir",
                 "rules.local_dir",
                 "updates.enabled",
@@ -2676,6 +2817,9 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(next.agent().log_level, LogLevel::Debug);
         assert_eq!(next.control().client_buffer_bytes.get(), 8 << 20);
         assert_eq!(next.response().mode, Mode::Protect);
+        assert_eq!(next.response(), file.response());
+        let reset = next.reloaded(&running).unwrap();
+        assert_eq!(reset.response(), running.response());
         assert_eq!(next.rules(), file.rules());
         assert_eq!(next.agent().state_dir, running.agent().state_dir);
         assert_eq!(next.store(), running.store());
@@ -2711,6 +2855,14 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 new: "4096".to_owned(),
             }
         );
+        for (key, old, new) in [
+            ("response.pre_exec_list", "", "local-demo-1"),
+            ("response.pre_exec_timeout_ms", "100", "0"),
+            ("response.pre_exec_max_bytes", "67108864", "1048576"),
+        ] {
+            let change = find(key);
+            assert_eq!((change.old.as_str(), change.new.as_str()), (old, new));
+        }
         let socket = find("control.socket_path");
         assert_eq!(
             (socket.old.as_str(), socket.new.as_str()),

@@ -26,8 +26,12 @@ struct Exec {
 
 impl Exec {
     fn new(label: &str) -> Self {
+        Self::with_config(label, |tmp| live_config(tmp, ""))
+    }
+
+    fn with_config(label: &str, load: impl FnOnce(&TempDir) -> Arc<ConfigState>) -> Self {
         let mut fx = Fixture::new(label);
-        let config = live_config(&fx.tmp, "");
+        let config = load(&fx.tmp);
         let root = fx.tmp.path().to_owned();
         fs::create_dir(root.join("proc")).unwrap();
         // The service keeps running; its path moves to the consumer.
@@ -171,6 +175,106 @@ fn a_listed_executable_is_raised_once_and_cites_its_exec() {
     );
 }
 
+fn yara_only(tmp: &TempDir) -> Arc<ConfigState> {
+    let pack = tmp.path().join("pack");
+    let local = tmp.path().join("rules.d");
+    for dir in [pack.clone(), pack.join("yara"), local.clone()] {
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+    }
+    let rule = b"rule marker { strings: $a = \"fixture text\" condition: $a }";
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(rule).into());
+    let manifest = format!(
+        "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n#format_yara: 1\n\n{digest} {} yara/demo.yar\n",
+        rule.len()
+    );
+    fs::write(pack.join("yara/demo.yar"), rule).unwrap();
+    fs::write(pack.join("pack.manifest"), manifest).unwrap();
+    for path in [pack.join("yara/demo.yar"), pack.join("pack.manifest")] {
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    }
+    let config = Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {pack:?}\nlocal_dir = {local:?}\n"
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
+    assert!(rules.yara().is_some());
+    assert_eq!(rules.ioc().sha256_len(), 0);
+    Arc::new(ConfigState::new(config, Origin::File, rules))
+}
+
+#[test]
+fn yara_without_hash_lists_scans_the_verified_executable_and_cites_the_exec() {
+    let mut exec = Exec::with_config("exec-yara", yara_only);
+    let (event, digest) = exec.process("script", b"#!/bin/sh\n# fixture text\n");
+    let trigger = exec.run(event);
+    assert_eq!((exec.count("checked"), exec.count("matched")), (1, 0));
+    assert_eq!(counter(&exec.stats, "alerts.live_checked"), 1);
+    let client = exec.fx.as_ref().unwrap().client();
+    let pending = client.request(ClientRequest::Get(key(1))).unwrap();
+    let ClientAnswer::Get(Ok(Some(detail))) = answer(&pending) else {
+        panic!("missing YARA alert");
+    };
+    assert_eq!(detail.events.as_slice(), std::slice::from_ref(&trigger));
+    let alerts = exec.stored();
+    assert_eq!(alerts.len(), 1);
+    let alert = alerts[0].alert().unwrap();
+    assert_eq!(alert.rule_id.as_str(), Some("yara:demo:marker"));
+    assert_eq!(alert.evidence.events.items(), [trigger.key()]);
+    assert_eq!(alert.evidence.files.items()[0].sha256, Some(digest));
+}
+
+#[test]
+fn write_uses_current_lists_not_stale_yara_and_does_not_also_raise_integrity() {
+    use syte_engine::yara::{ScanLimits, YaraScanner, YaraVerdict};
+
+    let mut exec = Exec::with_config("write-reload", yara_only);
+    let file = exec.root.join("script");
+    fs::write(&file, b"#!/bin/sh\n# fixture text\n").unwrap();
+    let yara = Arc::clone(exec.config.rules().yara().unwrap());
+    let verdict = YaraScanner::new(&yara, ScanLimits::default())
+        .unwrap()
+        .scan(&file, &fs::File::open(&file).unwrap());
+    let YaraVerdict::Matched {
+        hits,
+        identity,
+        digest,
+        ..
+    } = verdict
+    else {
+        panic!("{verdict:?}");
+    };
+    let path = PathText::from("/etc/cron.d/example");
+    let mut write = bash(PID, None, "unit");
+    write.payload = EventPayload::FileWriteClose(syte_common::FileEvent {
+        path: path.clone(),
+        id: Some(identity.file_id()),
+        meta: None,
+    });
+    let event = exec.ids.stamp(write).unwrap();
+    let trigger = event.key();
+    let item = live::ResultItem {
+        event,
+        path,
+        file_id: identity.file_id(),
+        digest,
+        check_ioc: true,
+        hits,
+        yara: Some(yara),
+        previous: Some(Sha256::from_bytes([0; 32])),
+    };
+    exec.list(&[digest]);
+    exec.rules.raise_live(vec![item], &mut exec.ids);
+    assert_eq!(exec.count("matched"), 0);
+    let alerts = exec.stored();
+    assert_eq!(alerts.len(), 1);
+    let alert = alerts[0].alert().unwrap();
+    assert_eq!(alert.rule_id.as_str(), Some("ioc:local-test"));
+    assert_eq!(alert.evidence.events.items(), [trigger]);
+    assert_eq!(alert.evidence.files.items()[0].sha256, Some(digest));
+}
+
 #[test]
 fn another_process_or_file_is_never_attributed_to_the_event() {
     let mut exec = Exec::new("exec-ioc-identity");
@@ -229,6 +333,7 @@ fn the_lists_in_force_when_a_check_ends_decide() {
             path: "/x".into(),
             file_id: FileId::new(1, 2),
             digest,
+            pinned: None,
         }]
     };
     let mut ids = stamper();
@@ -247,7 +352,7 @@ fn pressure_is_counted_and_a_stuck_worker_does_not_hold_the_shutdown() {
     let (event, digest) = exec.process("listed", b"generated");
     exec.list(&[digest]);
     let event = stamper().stamp(event).unwrap();
-    let ioc = Arc::clone(exec.config.rules().ioc());
+    let rules = exec.config.rules();
     let stats = Arc::new(Stats::default());
     let count = |name: &str| {
         let name = format!("alerts.exec_ioc_{name}");
@@ -257,7 +362,7 @@ fn pressure_is_counted_and_a_stuck_worker_does_not_hold_the_shutdown() {
     // Both ends are held and nothing is taken: a worker stuck in a read.
     let (mut path, jobs, done) = ExecIoc::channels(Arc::clone(&stats));
     for _ in 0..PENDING_MAX + 3 {
-        path.submit(&event, &ioc);
+        path.submit(&event, &rules);
     }
     assert_eq!(count("saturated"), 3);
     assert!(path.drain().is_empty());
@@ -265,10 +370,10 @@ fn pressure_is_counted_and_a_stuck_worker_does_not_hold_the_shutdown() {
     // A finished check frees its place only once it is drained.
     jobs.recv().unwrap();
     done.send(Err(Miss::Changed)).unwrap();
-    path.submit(&event, &ioc);
+    path.submit(&event, &rules);
     assert_eq!(count("saturated"), 4);
     assert!(path.drain().is_empty());
-    path.submit(&event, &ioc);
+    path.submit(&event, &rules);
     assert_eq!((count("saturated"), count("changed")), (4, 1));
     let start = Instant::now();
     assert!(path.finish().is_empty());
@@ -278,10 +383,10 @@ fn pressure_is_counted_and_a_stuck_worker_does_not_hold_the_shutdown() {
 
     // A worker that died: pending and later execs are failures.
     let (mut path, jobs, done) = ExecIoc::channels(Arc::clone(&stats));
-    path.submit(&event, &ioc);
+    path.submit(&event, &rules);
     drop((jobs, done));
     assert!(path.drain().is_empty());
-    path.submit(&event, &ioc);
+    path.submit(&event, &rules);
     assert_eq!(count("failed"), 2);
 }
 

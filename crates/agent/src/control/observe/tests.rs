@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use syte_common::{ProcessInfo, ProcessList};
+use syte_common::{FileId, ObservedTcpState, ProcessInfo, ProcessList};
 use syte_sensor_linux::procfs::parse::parse_stat;
 
 use super::*;
@@ -60,6 +60,99 @@ fn the_whole_live_list_is_one_window_and_missing_reads_are_gaps() {
     );
 }
 
+fn process(pid: u32, start: u64, session_id: Option<u32>) -> procfs::ProcessObservation {
+    procfs::ProcessObservation {
+        key: ProcessKey::new(pid, start),
+        state: b'S',
+        cpu_ticks: 1,
+        rss_bytes: 4096,
+        service: None,
+        executable: None,
+        session_id,
+        net_namespace: None,
+    }
+}
+
+#[test]
+fn only_a_unique_observed_leader_can_identify_a_session() {
+    let processes = vec![
+        process(10, 5, Some(2)), // member first, same tick as leader
+        process(2, 5, Some(2)),
+        process(11, 4, Some(2)), // leader PID reused after member started
+        process(12, 6, Some(3)), // not observed
+        process(13, 6, None),
+        process(14, 6, Some(4)), // observed but not its own leader
+        process(4, 5, Some(2)),
+        process(15, 6, Some(7)), // ambiguous lifetime
+        process(7, 1, Some(7)),
+        process(7, 2, None),
+    ];
+    let leader = Some(processes[1].key);
+    let n = processes.len();
+    let found = Observations {
+        processes,
+        ..Observations::default()
+    };
+    let sample = body(
+        found,
+        HashMap::new(),
+        BOOT,
+        MonoTime::from_nanos(8),
+        (n, n),
+        false,
+    );
+    let leaders: Vec<_> = sample
+        .processes
+        .items()
+        .iter()
+        .map(|p| p.session_leader)
+        .collect();
+    assert_eq!(
+        leaders,
+        [
+            leader, leader, None, None, None, None, leader, None, None, None
+        ]
+    );
+    assert_eq!(first(&sample, 1).processes.items()[0].session_leader, None);
+}
+
+#[test]
+fn namespace_and_package_are_joined_by_lifetime_not_pid_or_executable() {
+    let mut member = process(1, 2, None);
+    member.net_namespace = Some(FileId::new(1, 9));
+    member.executable = Some(procfs::ExecutableMetadata {
+        id: FileId::new(1, 2),
+        path: "/bin/example".into(),
+        size_bytes: 1,
+        mode: 0o100_755,
+        mtime_secs: 0,
+    });
+    let mut other = process(2, 3, None);
+    other.executable.clone_from(&member.executable);
+    for checksum in [None, Some(true), Some(false)] {
+        let owners = HashMap::from([
+            (member.key, (NameText::from("example"), checksum)),
+            (ProcessKey::new(2, 1), (NameText::from("old"), Some(true))),
+        ]);
+        let found = Observations {
+            processes: vec![member.clone(), other.clone()],
+            ..Observations::default()
+        };
+        let sample = body(found, owners, BOOT, MonoTime::from_nanos(4), (2, 2), false);
+        let [member, other] = sample.processes.items() else {
+            panic!("{sample:?}");
+        };
+        assert_eq!(member.net_namespace, Some(FileId::new(1, 9)));
+        let exe = member.executable.as_ref().unwrap();
+        assert_eq!(exe.package, Some(NameText::from("example")));
+        assert_eq!(exe.package_checksum, checksum);
+        assert_eq!(other.net_namespace, None);
+        let other_exe = other.executable.as_ref().unwrap();
+        assert_eq!(other_exe.package, None);
+        assert_eq!(other_exe.package_checksum, None);
+    }
+}
+
 fn observed(pid: u32, text: &[u8]) -> ObservedProcess {
     ObservedProcess {
         key: ProcessKey::new(pid, 7),
@@ -68,12 +161,16 @@ fn observed(pid: u32, text: &[u8]) -> ObservedProcess {
         rss_bytes: 4096,
         service: Some(Text::from_partial_bytes(text.get(..255).unwrap_or(text))),
         executable: Some(ObservedExecutable {
-            id: syte_common::FileId::new(1, 2),
+            id: FileId::new(1, 2),
             path: Text::from_partial_bytes(text),
             size_bytes: 1,
             mode: 0o100_755,
             mtime_secs: 0,
+            package: Some(NameText::from_bytes(text)),
+            package_checksum: Some(false),
         }),
+        session_leader: Some(ProcessKey::new(1, 7)),
+        net_namespace: Some(FileId::new(1, 9)),
     }
 }
 
@@ -88,6 +185,7 @@ fn holder(pid: u32) -> ObservedSocket {
             remote: Some("198.51.100.1:443".parse().unwrap()),
         },
         listening: false,
+        tcp_state: Some(ObservedTcpState::Established),
     }
 }
 
@@ -118,6 +216,55 @@ fn a_full_ordinary_sample_fits_one_line_unchanged() {
 }
 
 #[test]
+fn socket_heavy_samples_keep_tcp_states_with_their_holders_when_trimmed() {
+    let mut found = Observations::default();
+    let local = "[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535"
+        .parse()
+        .unwrap();
+    let remote = "[2001:db8:aaaa:aaaa:aaaa:aaaa:aaaa:aaaa]:65535"
+        .parse()
+        .unwrap();
+    for pid in 1..=512 {
+        let p = process(pid, u64::MAX, None);
+        // Eight shared sockets fill the holder budget across 512 processes.
+        for n in 0..8 {
+            found.sockets.push(procfs::SocketRecord {
+                owner: p.key,
+                inode: u64::MAX - n,
+                connection: syte_common::Connection {
+                    protocol: syte_common::Protocol::Tcp,
+                    direction: None,
+                    local: Some(local),
+                    remote: Some(remote),
+                },
+                listening: false,
+                tcp_state: Some(ObservedTcpState::CloseWait),
+            });
+        }
+        found.processes.push(p);
+    }
+    let mut sample = body(
+        found,
+        HashMap::new(),
+        BOOT,
+        MonoTime::from_nanos(1),
+        (512, 512),
+        false,
+    );
+    assert!(fit(&mut sample).is_some());
+    assert!(fits(&sample));
+    let kept = sample.processes.items();
+    assert!(!kept.is_empty());
+    assert_eq!(sample.sockets.items().len(), 8 * kept.len());
+    for (sockets, process) in sample.sockets.items().as_chunks::<8>().0.iter().zip(kept) {
+        for socket in sockets {
+            assert_eq!(socket.owner, process.key);
+            assert_eq!(socket.tcp_state, Some(ObservedTcpState::CloseWait));
+        }
+    }
+}
+
+#[test]
 fn escaped_text_cuts_the_tail_with_its_sockets_and_counts_one_limit() {
     let mut sample = full_sample(&[0; 512]);
     assert!(!fits(&sample));
@@ -125,6 +272,7 @@ fn escaped_text_cuts_the_tail_with_its_sockets_and_counts_one_limit() {
     assert!(fits(&sample));
     let kept = sample.processes.items();
     assert!(!kept.is_empty() && kept.len() < 512, "{}", kept.len());
+    assert_eq!(kept[0], observed(1, &[0; 512]));
     assert_eq!(
         cut,
         ProcessKey::new(u32::try_from(kept.len()).unwrap() + 1, 7),

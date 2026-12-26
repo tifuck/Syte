@@ -928,8 +928,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use syte_common::{
-        Argv, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError, SensorCounters,
-        SensorEvent, StopSignal,
+        Argv, EventPayload, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError,
+        SensorCounters, SensorEvent, StopSignal,
     };
     use syte_sensor_linux_ebpf::connect::{AF_INET, ConnectRecord};
     use syte_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
@@ -1271,7 +1271,9 @@ mod tests {
         assert_eq!(script.emitted_at_wait, [4]);
         assert_eq!(sink.pids(), [10, 70, 70, 70]);
         assert_eq!(exe_of(&sink, 1), None);
+        assert_eq!(requested_path_of(&sink, 1), Some(PathText::from("./tool")));
         assert!(exe_of(&sink, 2).is_some());
+        assert_eq!(requested_path_of(&sink, 2), None);
         let events = sink.0.lock().unwrap();
         assert_eq!(events[0].kind(), EventKind::ProcessFork);
         assert_eq!(events[1].kind(), EventKind::ProcessExec);
@@ -1666,6 +1668,7 @@ mod tests {
             },
             exec: Exec {
                 argv: Argv::from_args(["x"]),
+                requested_path: None,
                 cwd: None,
                 env: None,
                 stdio: None,
@@ -1692,9 +1695,11 @@ mod tests {
         let (dev, ino) = (meta.dev(), meta.ino());
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000);
         let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+        let filename = b"./tool";
         let h = ExecHeader {
             abi: EXEC_ABI,
-            flags: flags::START | flags::EXE,
+            flags: flags::START | flags::EXE | flags::FILENAME,
+            filename_len: u16::try_from(filename.len()).unwrap(),
             start_boottime_ns: 50_000_000,
             tgid: 70,
             exe_dev: u32::try_from((major << 20) | minor).unwrap(),
@@ -1705,12 +1710,36 @@ mod tests {
             exe_magic: 0xEF53,
             ..ExecHeader::default()
         };
-        (tree, h.to_bytes().to_vec())
+        let mut record = h.to_bytes().to_vec();
+        record.extend_from_slice(filename);
+        (tree, record)
+    }
+
+    fn requested_path_of(sink: &Sink, i: usize) -> Option<PathText> {
+        let events = sink.0.lock().unwrap();
+        let EventPayload::ProcessExec(exec) = &events[i].payload else {
+            unreachable!();
+        };
+        exec.requested_path.clone()
     }
 
     fn exe_of(sink: &Sink, i: usize) -> Option<PathText> {
         let events = sink.0.lock().unwrap();
         events[i].proc.as_ref()?.snapshot.as_ref()?.exe.clone()
+    }
+
+    #[test]
+    fn an_exited_process_keeps_only_the_requested_path() {
+        let (tree, rec) = enrichable();
+        let (sink, stop, mut s) = (Sink::default(), StopSignal::new(), sensor());
+        s.proc_root = tree.root.clone();
+        drop(tree);
+        let mut script = Script::new([rec, exit().to_bytes().to_vec()]);
+        script.stop_on_wait = Some(&stop);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(s.counters.snapshot().gone, 1);
+        assert_eq!(exe_of(&sink, 0), None);
+        assert_eq!(requested_path_of(&sink, 0), Some(PathText::from("./tool")));
     }
 
     #[test]

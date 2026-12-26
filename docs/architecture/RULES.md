@@ -3,7 +3,8 @@
 Status: specification v1 (P3.1.1). The engine parses rules (P3.1.2),
 resolves typed fields (P3.1.8) and evaluates single events with lineage
 (P3.1.3). The agent publishes compiled generations (P3.1.9) and evaluates
-live inputs for alerts only (P1.6.4). Stateful evaluation (P3.1.4) is pending.
+live inputs for alerts only (P1.6.4). Section 7 distinguishes supported
+sequences from the full stateful design (P3.1.4).
 
 Decisions: ADR-0004 (our own YAML format, no embedded scripting), ADR-0006
 (audit by default, no automatic kill in the built-in pack). Context:
@@ -268,8 +269,8 @@ only test presence, compare with another step (`ref`, 7.4) or group by it
 - `event.*`: the envelope.
 - `process.*`: the acting process. Snapshot fields come from the event's
   `ProcessRef.snapshot`. Exec fields come from the `Exec` payload on
-  `process.exec` and from the tree's copy of the latest exec on every
-  other kind (4.5).
+  `process.exec`. Other kinds can read retained exec facts from the tree
+  but never `process.requested_path` (4.5).
 - `process.parent.*`, `process.ancestors.*`: lineage from the tree
   (section 6).
 - `target.*`: the process acted on (`process.ptrace`, `process.vm_write`,
@@ -322,17 +323,18 @@ snapshot never fills it in.
 
 ### 4.5 Acting process: exec facts
 
-On `process.exec` these come straight from the event's `Exec` payload,
-even if the tree holds a newer image. On other kinds they come from the
-latest `Exec` retained for the actor's lifetime (6.1), including a seed
-if supplied. If the latest image is missing or its exec is later than the
-event, these fields are absent. The tree does not keep older argv.
+On `process.exec` the `Exec` fields come straight from the event's payload,
+even if the tree holds a newer image. On other kinds all but `requested_path`
+come from the latest `Exec` retained for the actor's lifetime (6.1), including
+a seed if supplied. If the latest image is missing or its exec is later than
+the event, these fields are absent. The tree does not keep older argv.
 
 | Field | Rust | Class | Absent when |
 |---|---|---|---|
 | `process.args` | `Exec.argv` | `args` | never on `process.exec` |
 | `process.cmdline` | `Exec.argv`, joined (5.8) | `text` | as `process.args` |
 | `process.cwd` | `Exec.cwd` | `path` | not read |
+| `process.requested_path` | `Exec.requested_path` | `path` | not captured, or any kind other than `process.exec` |
 | `process.env.ld_preload` | `ExecEnv.ld_preload` (`Exec.env`) | `text` (4096) | not set, or environment not read |
 | `process.env.ld_library_path` | `ExecEnv.ld_library_path` | `text` (4096) | same |
 | `process.env.path` | `ExecEnv.path` | `text` (4096) | same |
@@ -345,6 +347,14 @@ event, these fields are absent. The tree does not keep older argv.
 | `process.caps.inheritable` | `Capabilities.inheritable` | same | not read |
 | `process.caps.ambient` | `Capabilities.ambient` | same | not read |
 | `process.first_seen.exe` | first-seen store | `bool` | see below; always on every kind but `process.exec` |
+
+`process.requested_path` is an **unverified** filename hint from eBPF when
+no resolved executable path is available, for example after an early exit.
+Rules match the raw, possibly truncated bytes lexically (5.4–5.5).
+A relative name cannot match an absolute glob. Even an absolute hint can
+contain `..` or traverse symlinks, so a match never proves the executable's
+location. The hint never supplies `process.exe`, lineage, first-seen or
+allowlist identity.
 
 `process.first_seen.exe` says whether the executable path is new on this
 host (P3.6.1). It is an anomaly, not a sign of malware: use it in rules of
@@ -690,12 +700,15 @@ A glob matches the whole value, from the first byte to the last, on bytes.
 - `{` and `}` are errors: there is no brace alternation; use a list of
   globs. Any other escape is an error.
 - A leading `.` is not special: `*` matches hidden names.
-- Paths are compared as the sensor reports them: absolute, and the matcher
-  does no `..` resolution. A `path` glob must start with `/` or `~` (5.6).
+- A `path` glob must start with `/` or `~` (5.6). Matching is lexical:
+  the matcher does not resolve `..` or follow symlinks. Unlike resolved
+  paths, `process.requested_path` can be relative (4.5). The matcher does
+  not prepend a working directory, so absolute globs miss relative names.
 - Case is exact unless `nocase` is set.
 - On a truncated value a glob is false, except a glob `P/**`: it is true
-  when the kept bytes begin with a match of `P` followed by `/`. A
-  truncated path is still known to lie below `P`.
+  when the kept bytes begin with a match of `P` followed by `/`. For a
+  truncated `process.requested_path`, this proves only the byte prefix,
+  not that the executable lies below `P`.
 - Reference semantics: the parser compiles each glob into an anchored
   byte regex with Unicode off.
 
@@ -903,6 +916,15 @@ not the kernel session id.
 
 ## 7. Sequences and thresholds
 
+**Supported subset.** The compiler accepts 2–8 ordered steps with scalar
+`by` fields. In a two-step sequence only, step two can use `ref` on a
+field directly in its top-level conjunction to compare with step one.
+The evaluator checks presence, then looks up the exact typed tuple of
+`by` and reference values. Missing values never join. Preflight rejects
+nested or other references, multi-valued keys, `process.first_seen.exe`
+(asynchronous) in sequences, and all thresholds, even for disabled rules.
+The broader reference and threshold semantics below are design targets.
+
 ### 7.1 Sequence form
 
 ```text
@@ -996,12 +1018,22 @@ process.exe_id: {ref: download.file.id}
 - Completion: when the last step matches, the alert is raised (section 8)
   and the partial is removed.
 - Expiry: a partial expires when the clock passes its first step's time
-  plus the window. Expired partials are removed when next touched and by a
-  sweep at least once per second.
+  plus the window. While draining queued events the consumer advances
+  expiry by monotonic event time, never backwards. Only an empty queue
+  permits an idle sweep using the current boot clock.
 - Negative steps (absence of an event) are not in v1: no MVP catalog rule
   needs them (Appendix A).
-- State lives in memory. An agent restart clears it. A rule reload keeps
-  the state of rules whose compiled form did not change and drops the rest.
+- State lives in memory. A restart, host or boot change, or publication of
+  a new rule generation clears all partials and replay history. Within a
+  stream, event ids at or below the last processed id are ignored.
+- Every chain grouped by `process.key` respects exec and exit boundaries,
+  regardless of its first step. An explicit matching step can advance a
+  chain across exec or complete it at exit. Otherwise exec drops pending
+  evidence from the previous image; exit leaves no pending chain for that
+  lifetime. Bounded exec and exit records (barriers) reject late starts
+  from an older image. Barriers expire once their age exceeds the longest
+  window among enabled sequences grouped by `process.key`, not the format's
+  one-hour maximum.
 
 ### 7.6 Threshold form
 
@@ -1034,9 +1066,15 @@ top-level `event` or `match`.
 
 ### 7.7 State limits
 
-Sequence and threshold state is bounded per rule and in total. Hitting a
-bound evicts, counts and reports; it never grows and never drops
-silently (PLAN.md: no unbounded queues).
+Sequence partials retain the original step events. In addition to the
+count limits below, a 16 MiB budget on estimated retained event bytes
+can force earlier eviction. This is not a bound on total memory usage.
+`alerts.sequence_active` counts live partials. `alerts.sequence_evicted`
+and `alerts.sequence_barrier_evicted` count capacity evictions of partials
+and barriers respectively across publications. Only partial evictions
+trigger the rule evaluation health gate. Neither counter contributes to
+work exhaustion. Thresholds,
+per-rule health reports and the sizing model below are targets.
 
 | State | Per rule | Total |
 |---|---|---|
@@ -1048,13 +1086,13 @@ silently (PLAN.md: no unbounded queues).
   step for a partial, oldest last update for a group) is evicted. At a
   total bound, the oldest entry of the rule with the most entries is
   evicted.
-- Every eviction increments a per-rule counter. The first eviction of a
-  rule in each 60 s interval raises a health signal with the rule id and
+- Target reporting: the first eviction of a rule in each 60 s interval
+  raises a health signal with the rule id and
   the counts, shown by `ctl status`.
 - Why evict the oldest: old partials are the likeliest to expire unmatched;
   an attacker who floods a rule's first step to push out a real partial
   also raises the health signal.
-- Worst case at these bounds: 16384 partials of under 1 KiB each and 4096
+- Target sizing model: 16384 partials of under 1 KiB each and 4096
   groups of at most 256 entries of 24 bytes, about 40 MiB in total, inside
   the memory budget (PLAN.md section 8); typical use is far below. The
   engine config may lower the bounds, not raise them.
@@ -1387,7 +1425,7 @@ command list (about 40 names). A format revision can raise them.
 | `block_ip` `expiry` | 1m to 30d | blocks always expire |
 | State | 7.7 | bounded memory |
 
-Single-event compilation checks **all** loaded rules, even `off` ones
+Compilation checks **all** loaded rules, even `off` ones
 (9.3). The 16 MiB total counts each expanded literal or glob once, not
 once per kind. The separate 1,048,576-link cap counts each expanded text
 pattern (including regexes, duplicates and empty strings) once per rule
@@ -1498,7 +1536,7 @@ Warnings (the document still loads):
   (R033); the files that fail are skipped together and the rest is checked
   again without them. A skipped file holds no id, override or total.
 - `load_compiled_rules` checks expansion limits and rejects unsupported
-  forms (sequence and threshold, R012) even when off. Healthy input needs
+  constructs (section 7) even when off. Healthy input needs
   one shared matcher build. A failed build is isolated by testing prefixes
   of enabled contributions, keeping disables in effect. An override that
   enables an otherwise off rule owns its activation. Skip the responsible
@@ -1540,25 +1578,29 @@ Warnings (the document still loads):
 So that rule authors know what is cheap:
 
 - Rules are indexed by event kind. An event visits only the rules of its
-  kind; a rule that lists several kinds is entered in several buckets.
-  There is no wildcard kind.
-- Each kind and field shares byte matchers across enabled rules: `eq`
+  kind; each step contributes its kinds and field tests. Process-key
+  sequences also see exec and exit for invalidation. There is no wildcard kind.
+- Single-event and sequence passes use separate byte matchers under one
+  construction budget (section 10). Within each pass, enabled rules share
+  matchers by kind and field: `eq`
   uses hash lookups, `prefix`, `suffix` and `contains` use overlapping
   Aho-Corasick searches, `glob` and `regex` share a `RegexSet`. The first
-  text test computes hits for that field and ancestor depth for all rules.
+  text test computes hits for that field and ancestor depth in that pass.
   Arguments contribute separately to the same hit flags; `cmdline` is a
   different field. Hits never carry over to another event.
 - Fields cost by tier: (1) envelope, snapshot and payload fields, including
   `target.key` and `target.pid`: direct reads, `net.remote.ioc`: one
-  lookup per event (4.9), and `process.first_seen.exe`: one lookup per exec,
+  lookup per pass (4.9), and `process.first_seen.exe`: one lookup per exec,
   and a second evaluation of the event for a path that may be new, if a
   rule read the field (4.5); (2) tree fields: exec facts
   on non-exec kinds, `process.parent.*`, other `target.*` fields and
   `process.ancestors.*` (up to 16 ancestors);
   (3) engine signals (4.13): read if present, never awaited; (4) sequence
   and threshold state. The evaluator tests tier 1 conditions first and
-  goes further only while the rule can still match; state changes only
-  after a step's condition is true.
+  goes further only while the rule can still match. Correlation stages
+  all step results before advancing any chain. Even when the pass exhausts
+  its work budget, exec and exit still invalidate pending evidence for
+  `process.key` without advancing or starting a chain.
 - Authors should give every rule a cheap, selective tier 1 condition
   (`process.exe`, `process.name`, `file.path`), prefer `prefix` and `glob`
   to `regex`, and use lists rather than regex alternation.
@@ -1566,8 +1608,8 @@ So that rule authors know what is cheap:
 
 ### 12.1 Single-event work limits
 
-Two independent allowances cover **one event**, not one rule, argument or
-ancestor. They limit work, not elapsed time or memory. Compilation success
+Two allowances cover **one pass on one event**, not one rule, argument
+or ancestor. They limit work, not time or memory. Compilation success
 (section 10) does not guarantee every input will fit.
 
 - **67,108,864 ordinary units** cover rule and condition visits, field
@@ -1599,12 +1641,13 @@ when both fields are searched. A 255-byte `cwd` leaves room for exactly
 not even a ten-byte home. These boundaries assume no other scans.
 
 An exact fit succeeds. Arithmetic overflow or either allowance running
-short returns `WorkExhausted` for the **whole event**, never a missing
+short returns `WorkExhausted` for the **whole pass**, never a missing
 field, a false predicate under `none` or a partial list of matches. Even
 under `any`, exhaustion aborts before a later true alternative and discards
 earlier rule hits. Both allowances reset on the next evaluation. The live
-consumer (P1.6.4) counts an exhausted evaluation once and emits no behavior
-alerts from it. It uses the separate health alert gate with a store and
+consumer (P1.6.4) counts exhaustion once per input. Single-event and
+sequence passes are independent: a successful pass can still report.
+The consumer uses the separate health alert gate with a store and
 aggregate logging without one (OVERVIEW.md).
 
 ### 12.2 Scoped release sample

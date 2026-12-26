@@ -16,8 +16,8 @@
 //! - bytes that are not UTF-8 (a [`Text`] kept as hex) become `\xNN`,
 //!   with the valid parts around them shown as text.
 //!
-//! `--json` output is the agent's JSON as it arrived, already escaped
-//! JSON; it is not escaped further.
+//! Streams keep the agent's JSON lines. `respond --json` re-encodes the
+//! validated body and escapes terminal controls that JSON permits literally.
 //!
 //! # Human-readable forms
 //!
@@ -39,10 +39,10 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use syte_common::{
-    ActionsPage, Alert, AlertItem, AlertState, AllowlistChanged, AllowlistPage, Argv, Event,
-    EventKey, EventPayload, IncidentDetail, IncidentRow, ObservationGaps, ObservationSample,
-    PolicyChanged, ProcessEvidence, ProcessKey, ProcessList, PublicConfig, RuleList, ScanFile,
-    ScanSummary, Status, Text, User, WallTime,
+    ActionOutcome, ActionsPage, Alert, AlertItem, AlertState, AllowlistChanged, AllowlistPage,
+    Argv, Event, EventKey, EventPayload, IncidentDetail, IncidentRow, ManualAction,
+    ObservationGaps, ObservationSample, PolicyChanged, ProcessEvidence, ProcessKey, ProcessList,
+    PublicConfig, RespondResult, RuleList, ScanFile, ScanSummary, Status, Text, User, WallTime,
 };
 
 /// Whether `c` must be escaped (module docs).
@@ -203,8 +203,10 @@ pub fn processes(list: &ProcessList) -> String {
 /// Public running settings, not the candidate file on disk.
 pub fn config(config: &PublicConfig) -> String {
     let mut out = format!(
-        "Boot {} generation {}\nConfigured mode: {}\nEffective mode: {}\n\
-         Enforcement supported: {}\nLog level: {}\nQueue capacity: {}\nQueue bytes: {}\n\
+        "Boot {} generation {}\nConfigured mode: {}\nEffective mode: {} (behavior rules only)\n\
+         Enforcement supported: {} (behavior rules only)\n\
+         Experimental pre-exec denial: separate opt-in; see `status`\n\
+         Log level: {}\nQueue capacity: {}\nQueue bytes: {}\n\
          Client buffer bytes: {}\n",
         config.boot_id,
         config.generation,
@@ -401,9 +403,15 @@ pub fn observations(sample: &ObservationSample) -> String {
             p.cpu_ticks,
             p.rss_bytes
         );
+        if let Some(leader) = p.session_leader {
+            let _ = write!(out, " session_leader={leader}");
+        }
+        if let Some(namespace) = p.net_namespace {
+            let _ = write!(out, " net_namespace={namespace}");
+        }
         match &p.executable {
             Some(exe) => {
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     " exe={} id={} size={} mode={:o} mtime={}",
                     text(&exe.path),
@@ -412,26 +420,107 @@ pub fn observations(sample: &ObservationSample) -> String {
                     exe.mode,
                     exe.mtime_secs
                 );
+                if let Some(package) = &exe.package {
+                    let hint = match exe.package_checksum {
+                        Some(true) => "checksum agrees, content untrusted",
+                        Some(false) => "checksum differs, content untrusted",
+                        None => "path hint only, executable not verified",
+                    };
+                    let _ = write!(out, " package={} (host dpkg {hint})", text(package));
+                }
+                out.push('\n');
             }
             None => out.push_str(" exe=?\n"),
         }
     }
-    let _ = writeln!(out, "Sockets: {}", sample.sockets.items().len());
+    let _ = writeln!(
+        out,
+        "Sockets: {} (sampled holders; no direction, traffic, outcome or history)",
+        sample.sockets.items().len()
+    );
     for s in sample.sockets.items() {
         let addr =
             |a: Option<std::net::SocketAddr>| a.map_or_else(|| "-".into(), |a| a.to_string());
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "  {} {} {} -> {}{} inode={}",
+            "  {} {} local={} peer={}",
             s.owner,
             escape(&s.connection.protocol.to_string()),
             addr(s.connection.local),
-            addr(s.connection.remote),
-            if s.listening { " listening" } else { "" },
-            s.inode
+            addr(s.connection.remote)
         );
+        if s.connection.protocol == syte_common::Protocol::Tcp {
+            let state = match s.tcp_state {
+                Some(state) => state.as_str(),
+                None if s.listening => "unknown listening",
+                None => "unknown",
+            };
+            let _ = write!(out, " tcp_state={state}");
+        }
+        let _ = writeln!(out, " inode={}", s.inode);
     }
     out
+}
+
+/// Only a successful preview gives a confirmation token. Only a reversible
+/// effect gives a recovery receipt.
+pub fn respond(result: &RespondResult) -> String {
+    let phase = if result.dry_run { "preview" } else { "apply" };
+    let mut out = format!(
+        "manual {phase}: {} alert={} outcome={} seq={}\nsummary: {}\n",
+        result.action.as_str().replace('_', "-"),
+        result.alert,
+        result.outcome,
+        result.seq,
+        text(&result.summary)
+    );
+    match &result.outcome {
+        ActionOutcome::Simulated => {
+            let _ = writeln!(
+                out,
+                "No effect. After review, use the same arguments with --apply {}/{} (once, 60 s).",
+                result.boot_id, result.seq
+            );
+        }
+        ActionOutcome::Done => {
+            let recovery = match result.action {
+                ManualAction::Suspend | ManualAction::SuspendTree => "resume",
+                ManualAction::Quarantine => "restore",
+                ManualAction::BlockIp => "unblock",
+                _ => return out,
+            };
+            let _ = writeln!(
+                out,
+                "Recovery preview: respond {recovery} {} --receipt {}",
+                result.alert, result.seq
+            );
+        }
+        ActionOutcome::Refused { guard } => {
+            let _ = writeln!(out, "guard: {}", escape(guard.as_str()));
+        }
+        ActionOutcome::Failed { reason } => {
+            let _ = writeln!(out, "reason: {}", text(reason));
+            if !result.dry_run {
+                out.push_str("Check for partial effects before any further action.\n");
+            }
+        }
+    }
+    out
+}
+
+/// Escape C1, line and bidi controls without changing the decoded strings.
+pub fn respond_json(result: &RespondResult) -> serde_json::Result<String> {
+    let encoded = serde_json::to_string(result)?;
+    let mut out = String::with_capacity(encoded.len() + 1);
+    for c in encoded.chars() {
+        if is_unsafe(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+    Ok(out)
 }
 
 /// Keep audit sequence order even when the wall clock moved backwards.
@@ -532,6 +621,107 @@ pub fn rules(list: &RuleList) -> String {
     out
 }
 
+fn counter<const N: usize>(
+    list: &syte_common::List<syte_common::Counter, N>,
+    name: &str,
+) -> Option<u64> {
+    if list.is_truncated() {
+        return None;
+    }
+    let mut matches = list.items().iter().filter(|c| c.name.as_str() == name);
+    let value = matches.next()?.value;
+    matches.next().is_none().then_some(value)
+}
+
+fn pre_exec_state(status: &Status) -> &'static str {
+    if status.pipeline.is_truncated() {
+        return "unknown (incomplete counters)";
+    }
+    let counters = status.pipeline.items();
+    if !counters
+        .iter()
+        .any(|c| c.name.as_str().starts_with("preexec."))
+    {
+        return "unavailable (no preexec-lab counters)";
+    }
+    let flag = |name| counter(&status.pipeline, name);
+    match (flag("preexec.configured"), flag("preexec.armed")) {
+        (Some(0), Some(0)) => "not configured",
+        (Some(1), Some(0)) => {
+            "configured, not armed (needs protect, positive timeout, eligible list and host; \
+             0 ms allows immediately)"
+        }
+        (Some(1), Some(1)) => {
+            "armed (eligible files directly in /var/tmp; selected local SHA-256 list only)"
+        }
+        _ => "unknown (missing or invalid flags)",
+    }
+}
+
+fn tcp_hook(status: &Status) -> String {
+    let built = "sensor.process.built_in";
+    let attached = "sensor.process.connect.attached";
+    let flag = |name| counter(&status.pipeline, name);
+    let counters = status.pipeline.items();
+    let reported = |name| counters.iter().any(|c| c.name.as_str() == name);
+    let hook = match (flag(built), flag(attached)) {
+        (None, _) if reported(built) => "unknown",
+        (Some(0), None) if !reported(attached) => "not built in",
+        (Some(0), Some(0)) => "not built in",
+        (None | Some(1), Some(1)) => "attached",
+        (None | Some(1), Some(0)) => "not attached",
+        _ => "unknown",
+    };
+    format!("attempt hook: {hook} (includes refused attempts; no outcomes)")
+}
+
+fn ip_indicators(status: &Status) -> String {
+    let health = status.rule_health.as_deref();
+    let content = |name| counter(health?.content.as_ref()?, name);
+    let mut summary = match content("ioc.ip") {
+        Some(count) => format!("{count} loaded"),
+        None => "unknown".into(),
+    };
+    summary.push_str(" (not rule status)");
+    if let Some(skipped @ 1..) = content("ioc.local_skipped") {
+        let _ = write!(summary, "; local IOC skips (all types)={skipped}");
+    }
+    summary
+}
+
+fn ip_dates(status: &Status) -> Option<String> {
+    let quality = status.rule_health.as_ref()?.ip_quality.as_ref()?;
+    let lists = counter(quality, "ioc.ip.local.lists")?;
+    let stale = counter(quality, "ioc.ip.local.stale")?;
+    let future = counter(quality, "ioc.ip.local.future")?;
+    let undated = counter(quality, "ioc.ip.local.undated")?;
+    if stale.checked_add(future)?.checked_add(undated)? > lists {
+        return None;
+    }
+    Some(format!(
+        "lists={lists} stale (>30 days)={stale} future={future} undated={undated} (advisory)"
+    ))
+}
+
+fn session_losses(status: &Status) -> String {
+    let count = |name| match counter(&status.pipeline, name) {
+        Some(value) => value.to_string(),
+        None => "?".into(),
+    };
+    let mut summary = format!(
+        "TCP ring={} unreadable={} malformed={}; shared queue evicted={} refused={}",
+        count("sensor.process.connect.lost.ring"),
+        count("sensor.process.connect.lost.unreadable"),
+        count("sensor.process.connect.records.malformed"),
+        count("queue.evicted"),
+        count("queue.refused")
+    );
+    if let Some(failed @ 1..) = counter(&status.pipeline, "sensor.process.count_read_failed") {
+        let _ = write!(summary, "; process counter read failures={failed}");
+    }
+    summary
+}
+
 /// The human-readable `status`.
 pub fn status(status: &Status) -> String {
     let mut out = String::new();
@@ -541,6 +731,14 @@ pub fn status(status: &Status) -> String {
         ("schema version", status.schema_version.to_string()),
         ("host id", status.host_id.to_string()),
         ("boot id", status.boot_id.to_string()),
+        ("pre-exec", pre_exec_state(status).to_owned()),
+        ("outbound TCP", tcp_hook(status)),
+        ("IP indicators", ip_indicators(status)),
+        (
+            "local IP dates",
+            ip_dates(status).unwrap_or_else(|| "unknown".into()),
+        ),
+        ("session losses", session_losses(status)),
         ("uptime", uptime(status.uptime_ns)),
         (
             "health",
@@ -611,10 +809,13 @@ pub fn status(status: &Status) -> String {
         ] {
             let _ = writeln!(out, "  {name:<21}  {value:>12}");
         }
-        if let Some(content) = &health.content {
-            for c in content.items() {
-                let _ = writeln!(out, "  {:<21}  {:>12}", c.name.as_str(), c.value);
-            }
+        for c in health
+            .content
+            .iter()
+            .flat_map(|list| list.items())
+            .chain(health.ip_quality.iter().flat_map(|list| list.items()))
+        {
+            let _ = writeln!(out, "  {:<21}  {:>12}", c.name.as_str(), c.value);
         }
     }
 

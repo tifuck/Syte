@@ -511,7 +511,7 @@ agent version   0.0.1
 
 counters
   rules.pack.default.version  $(awk '$1 == "#version:" { print $2 }' "$repo/rules/pack.manifest")
-  rules.loaded  1
+  rules.loaded  10
   rules.last_pack_refused  0
   sensor.process.built_in  1
   sensor.process.attached  1
@@ -520,6 +520,9 @@ counters
   alerts.store_available  1
 STATUS
 healthy < "$work/status"
+# The gate accepts a positive count but rejects the previous pack version.
+awk '$1 == "rules.loaded" { $2 = 1 } { print }' "$work/status" | healthy
+awk '$1 == "rules.pack.default.version" { $2-- } { print }' "$work/status" | refuse healthy
 for key in rules.pack.default.version rules.loaded sensor.process.built_in sensor.process.attached \
 	sensor.process.fork.attached sensor.process.exit.attached alerts.store_available; do
 	awk -v key="$key" '$1 != key' "$work/status" > "$work/bad"
@@ -666,6 +669,54 @@ sed 's/^#enabled = false$/enabled = true # daily/
 	"$repo/packaging/agent.toml" > "$stage/$config"
 grep -Fxq 'enabled = true # daily' "$stage/$config"
 apply
+# Upgrade the file ctl writes, including the commented default and the
+# multi-line update key list. Each release must leave every byte intact.
+cp "$stage/$config" "$work/with-updates"
+(
+	stage=$work/modes
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	apply
+	patch=1
+	for response in off audit protect; do
+		sed "/^\[response\]$/a mode = \"$response\"" "$work/with-updates" > "$stage/$config"
+		grep -Fxq "mode = \"$response\"" "$stage/$config"
+		cp "$stage/$config" "$work/expected-config"
+		patch=$((patch + 1))
+		manifest "0.0.$patch"
+		apply
+		read -r installed _ < "$stage/usr/lib/syte/portable.sha256"
+		[ "$installed" = "0.0.$patch" ]
+		cmp "$work/expected-config" "$stage/$config"
+	done
+)
+manifest 0.0.1
+printf '[updates]\npublic_keys = [\n]\n[response] # local\n\tmode=\t"audit"  # keep\n' > "$stage/$config"
+cp "$stage/$config" "$work/expected-config"
+apply
+cmp "$work/expected-config" "$stage/$config"
+bad_config() {
+	printf '%s\n' "$@" > "$stage/$config"
+	unchanged 'cannot safely resolve control.socket_path' apply
+}
+bad_config 'response.mode = "off"'
+bad_config '[control]' 'mode = "audit"'
+bad_config '[updates]' 'mode = "protect"'
+bad_config '[updates]' '"mode" = "invalid"'
+bad_config '[response]' '[response]' 'mode = "audit"'
+bad_config '[response]' "$(printf 'mode = "off" # \303\251')"
+bad_config '[response]' 'mode = "off"' '[updates]' 'response.mode = "audit"'
+bad_config '[response]' 'mode = "off"' '[response]' 'mode = "audit"'
+bad_config '[response]' 'mode = "audit"' '  mode="audit" # duplicate'
+bad_config '[response]' 'mode = "protect"' '[control]' 'socket_path = "/run/example.sock"'
+bad_config '[response]' 'mode = "audit"' '[agent]' 'state_dir = "/var/lib/example"'
+bad_config '[response]' 'mode = "protect"' 'pre_exec_timeout_ms = 1'
+bad_config '[updates]' 'base_url = """' '[response]' 'mode = "off" # """'
+bad_config '[updates]' "base_url = '''" '[response]' "mode = \"off\" # '''"
+for invalid in 'mode = "invalid"' 'mode = off' "mode = 'audit'" '"mode" = "off"' \
+	'mode = """audit"""' 'mode = "off" extra' 'mode = "off"; mode = "protect"'; do
+	bad_config '[response]' "$invalid"
+done
 for injected in '  [agent]' '[agent.x]' '[[rules]]' '[ agent ]' 'x = """' 'agent.state_dir = "/x"'; do
 	printf '%s\n' '[updates]' 'enabled = true' "$injected" '[agent]' 'state_dir = "/var/lib/example"' '"""' > "$stage/$config"
 	unchanged 'cannot safely resolve control.socket_path' apply
@@ -722,10 +773,12 @@ cp "$work/agent" "$agent"
 
 # The pack's starter scan content, absent from receipts up to 0.1.3.
 scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
+preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
+temp_exec_rules="$pack/behavior/command-and-control/LNX-C2-0002.yaml $pack/behavior/persistence/LNX-PERSIST-0005.yaml"
 # The behavior rules after the first, absent from receipts of pack v4 and older.
 rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
 $pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
-$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
+$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml $preload_rule $temp_exec_rules"
 # Turns the installation in $stage into one an older installer left: the
 # files named in $@ and the pack directories they leave empty are gone,
 # and the receipt owns the rest, in the installer's order.
@@ -827,6 +880,56 @@ owns_pack() {
 	manifest 0.0.2
 	apply
 	owns_pack
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+)
+# A pack v7 receipt does not authorize replacing or removing a foreign
+# preload rule. A clean upgrade adds it to the receipt.
+(
+	stage=$work/legacy-preload
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	manifest 0.0.1
+	apply
+	legacy "$preload_rule" $temp_exec_rules
+	echo foreign > "$stage/$preload_rule"
+	manifest 0.0.2
+	unchanged 'foreign packaged content' apply
+	unchanged 'foreign packaged content' sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	rm "$stage/$preload_rule"
+	apply
+	owns_pack
+	legacy "$preload_rule" $temp_exec_rules
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+)
+# A pack v8 receipt owns neither new rule. Refuse either foreign file,
+# roll back an interrupted upgrade, then verify both receipt generations.
+(
+	stage=$work/legacy-temp-exec
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	manifest 0.0.1
+	apply
+	legacy $temp_exec_rules
+	manifest 0.0.2
+	for rule in $temp_exec_rules; do
+		echo foreign > "$stage/$rule"
+		unchanged 'foreign packaged content' apply
+		unchanged 'foreign packaged content' sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+		rm "$stage/$rule"
+	done
+	interrupt_copy "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	interrupted apply
+	install -m 0755 "$repo/packaging/install.sh" install.sh
+	manifest 0.0.2
+	apply
+	owns_pack
+	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
+	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
+	apply
+	legacy $temp_exec_rules
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )

@@ -175,13 +175,19 @@ impl HeapSize for Exec {
     fn heap_size(&self) -> usize {
         let Self {
             argv,
+            requested_path,
             cwd,
             env,
             stdio: _,
             fileless: _,
             caps: _,
         } = self;
-        total([argv.heap_size(), cwd.heap_size(), env.heap_size()])
+        total([
+            argv.heap_size(),
+            requested_path.heap_size(),
+            cwd.heap_size(),
+            env.heap_size(),
+        ])
     }
 }
 

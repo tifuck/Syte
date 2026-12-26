@@ -12,8 +12,9 @@ its audit trail (P3.2.3); incidents and their alert links (P3.2.2);
 first-seen executable paths (P3.6.1), which the agent uses for
 `process.first_seen.exe`. The typed APIs for the other tables come with
 their tasks: FIM baseline P3.4.1, the other
-first-seen kinds P3.6.1, scan history P3.3.2 and P5.1.4, quarantine P4.2.2, response actions in the audit P4.1.3;
-retention and the size cap (P5.3.3, below).
+first-seen kinds P3.6.1, scan history P3.3.2 and P5.1.4, quarantine index
+P4.2.2. The action audit supports manual requests, recovery receipts and
+pre-exec intents; retention and the size cap (P5.3.3, below).
 Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 [SCHEMA.md](SCHEMA.md).
 
@@ -25,6 +26,8 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/alerts.rs`: the alert API.
 - `src/allowlists.rs`: the allowlist API.
 - `src/audit.rs`: bounded read-only action history (P10.1.6).
+- `src/manual.rs`: private operator intents, results and recovery receipts.
+- `src/preexec.rs`: private audit of proposed known-bad exec denials.
 - `src/incidents.rs`: the incident API.
 - `src/first_seen.rs`: first-seen executable paths (P3.6.1).
 - `src/retention.rs`: retention and the size cap (P5.3.3).
@@ -177,11 +180,46 @@ returns no rows. This cursor is independent of `ChangeSeq`.
 
 Each record has a time, actor kind, outcome, dry-run flag and `AuditedAction`:
 an alert key for an acknowledgement or reopen, or an entry id and scope for
-an allowlist addition, removal or expiry. The reader also recognizes common
-`ActionKind` names and an optional triggering alert; the response writer is
-pending P4.1.3. No actor names, rule ids, paths, reasons, raw targets or
-extra details are returned. Malformed projected metadata fails the page.
+an allowlist addition, removal or expiry. Manual actions report their
+`ManualAction` and alert key. The reader also recognizes common `ActionKind`
+names and an optional triggering alert. No actor names, rule ids, paths,
+reasons, raw targets or extra details are returned. Malformed projected
+metadata fails the page.
 The agent owns the store; desktop and CLI clients do not open the database.
+
+## Pre-execution audit
+
+`begin_preexec(&ExecIntent)` commits one real `pending` intent and returns
+its audit sequence. History shows a `block_exec` response by a `rule`
+without an alert: the permission request precedes any exec event. The
+store checks complete identities, path and local IOC id syntax, not live
+file identity, list membership or policy. The caller must check those.
+These synchronous calls belong on the store owner, never the permission
+responder. Recording an intent neither enables nor performs a denial.
+
+`finish_preexec(seq, true)` records `done` only for a confirmed denial;
+`false` records `failed` for confirmed non-denial. Identical retries are
+safe. Conflicting results and unrelated sequences are rejected. Leave an
+unknown result pending for investigation, never replay it. Neither method
+changes alerts or grants recovery authority.
+
+## Manual response
+
+`record_manual` commits an operator's preview, early refusal or failure, or
+real pending intent. The worker must wait for that commit before execution.
+`finish_manual` finalizes that sequence once; repeating the same result is
+safe. These writes do not acknowledge, reopen or otherwise change alerts.
+
+Only UID 0 can be the operator, checked on write and read. An unclaimed,
+unretired receipt is evidence, not approval. Resume requires a completed
+suspension; a pending suspension stays available for investigation only.
+Restore and unblock require independent proof of the original sequence
+in vault metadata or the active nft entry. Those receipts may come from
+pending or completed intents, or a real block with the exact indeterminate
+nft result documented in [SCHEMA.md](SCHEMA.md).
+A pending resume, restore or unblock reserves the matching receipt across
+restarts. Success retires it, refusal or failure releases it, and an
+interrupted recovery requires reconciliation rather than automatic replay.
 
 ## Allowlists
 
@@ -280,7 +318,15 @@ call again while set. The agent calls it from its `alerts` thread.
   too young. Unacknowledged alerts never age out.
 - Audit records older than `audit_max_age` whose alert is not stored,
   or that name none. The records of a stored alert stay, so its reopened
-  state and history do not change.
+  state and history do not change. Pending pre-exec intents stay until
+  finalized. Pending manual intents and outstanding reversible effects
+  stay even after their alerts are gone; their private
+  receipts are needed for recovery. Unclaimed IP block receipts lose this
+  extra protection only after both 1,200 seconds of wall age (600-second
+  timeout plus margin) and 1,200 seconds of monotonic observation on this
+  connection. A restart resets that observation; a clock jump alone cannot
+  expire a receipt. The normal audit age and stored-alert protections still
+  apply, and a pending recovery keeps its claim.
 - By the cap: while the pages in use (`page_count - freelist_count`)
   exceed `max_bytes`, the least recently changed alerts, acknowledged
   first, whatever their age or incident. Checked after each removal, so

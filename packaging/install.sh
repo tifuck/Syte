@@ -94,7 +94,11 @@ $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
 more_rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
 $pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
 $pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml"
-core="$base_core $update_units $scan_content $more_rules"
+# Pack v7 receipts have the earlier behavior rules but not the preload rule.
+preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
+# Pack v8 receipts own the preload rule but neither temporary-exec sequence.
+temp_exec_rules="$pack/behavior/command-and-control/LNX-C2-0002.yaml $pack/behavior/persistence/LNX-PERSIST-0005.yaml"
+core="$base_core $update_units $scan_content $more_rules $preload_rule $temp_exec_rules"
 prior_core=$core
 access=usr/lib/syte/desktop-access.sh
 enrollment=usr/lib/syte/desktop-user
@@ -130,6 +134,10 @@ if ! absent "$root/$receipt"; then
 		prior_core="$base_core $update_units"
 	elif ! grep -Fq "  ${more_rules%% *}" "$root/$receipt"; then
 		prior_core="$base_core $update_units $scan_content"
+	elif ! grep -Fq "  $preload_rule" "$root/$receipt"; then
+		prior_core="$base_core $update_units $scan_content $more_rules"
+	elif ! grep -Fq "  ${temp_exec_rules%% *}" "$root/$receipt"; then
+		prior_core="$base_core $update_units $scan_content $more_rules $preload_rule"
 	fi
 	case $old in
 		cli) owned=$prior_core ;;
@@ -763,13 +771,13 @@ restore_store() {
 	rmdir "$store_backup"
 }
 
-# Only allow the known defaults, inert ASCII comments, the bare section
-# headers of the packaged file and keys of [updates]. ctl config check does
-# not expose the effective paths; never try to parse TOML here. Any line
-# starting with "[" must be one of those headers, unindented, so no other
-# table can begin inside [updates]; a header inside a multi-line string is
-# refused too (stricter than TOML, never looser).
-default_config=276f9f85da44fbc10f2740bb5881cb45bd6d508bea467fccdf2dfa88d66bfb27
+# Allow only defaults, ASCII comments, bare packaged headers, [updates]
+# and the single literal [response] mode written by ctl. ctl config check
+# does not expose effective paths; never try to parse TOML here. Require
+# unindented known headers even in [updates]. After a possible multi-line
+# string opener there, a later [response] could be string content, so do
+# not trust it to authorize a mode line.
+default_config=933086d739bf7f2cec2d89ef7b993a9fe9c75540047f4c951834cd3f22f94ab3
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
@@ -778,9 +786,20 @@ if ! absent "$root/$config"; then
 		awk '
 			/^[[:blank:]]*(#[[:print:][:blank:]]*)?$/ { next }
 			/^\[(agent|store|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
-				updates = ($0 ~ /^\[updates\]/); next
+				updates = ($0 ~ /^\[updates\]/)
+				response = ($0 ~ /^\[response\]/)
+				if (response && seen_response++) { bad = 1; exit }
+				next
 			}
-			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ { next }
+			response && !ambiguous && !seen_mode &&
+			    /^[[:blank:]]*mode[[:blank:]]*=[[:blank:]]*"(off|audit|protect)"[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+				seen_mode = 1; next
+			}
+			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
+				if (/^[^=#]*mode["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/"""|\047\047\047/) ambiguous = 1
+				next
+			}
 			{ bad = 1; exit }
 			END { exit bad }' "$root/$config" || rc=$?
 		case $rc in
@@ -791,8 +810,8 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v7 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = 700521783c2fbcde8dac007b83fb9903d91842ca5585fe3e510f14823804b224 ] || die 'expected the default v7 pack'
+# Pin the default v9 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = 1faded918ccb5c5f490bf2d081bf058c13af014873db39abd4981645ec72d20d ] || die 'expected the default v9 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"

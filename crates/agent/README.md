@@ -5,13 +5,14 @@ ids, runs each sensor on its own thread, moves their events through one
 bounded queue to a consumer thread that stamps them, logs to stderr for
 journald, serves its control socket to `ctl` and other clients, and
 shuts down within a deadline on SIGTERM or SIGINT, and reloads its
-configuration on SIGHUP without stopping anything. Under systemd it
+configuration on SIGHUP without restarting the daemon. Under systemd it
 reports readiness and stopping and feeds the watchdog. It loads the
 detection rules (the packaged pack and `rules.d`) at start and on
 reload. The consumer checks live events against compiled behavior rules
 (P1.6.4). The `alerts` thread owns the local store and writes behavior
-and health alerts. Detection is audit-only; response actions and external
-alert outputs are not wired.
+and health alerts. Behavior rules only report. The manual worker
+accepts explicit local root requests only. External alert outputs are not
+wired.
 
 Status: pipeline (P1.4.2) and control socket with `status` and
 `events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
@@ -51,6 +52,26 @@ used only to decide whether to send a continuation cursor. Read-only peers
 get no free-form operator notes or names on stored exemptions. Audit pages
 contain only public action metadata; see the
 [CLI contract](../ctl/README.md#stored-allowlist-and-action-history).
+
+`respond` (`control::manual`) requires a uid 0 `SO_PEERCRED` peer with a
+nonzero PID and matching live Linux `SO_PEERPIDFD`, even for preview.
+Only x86_64 and aarch64 are supported. The worker needs the control socket,
+store and a root agent in the initial user, PID and time namespaces. It is
+disabled under `cfg(test)` and `test-hooks`. It checks operator namespaces
+and liveness and handles one request at a time with a 10-second budget.
+The control thread waits up to 15 seconds. A timeout is not cancellation.
+
+Only configured `protect` allows forward apply. Rules remain capped at
+`audit`. The worker caches up to 32 one-use previews, including process
+pidfds when applicable. Tokens expire after 60 seconds on `CLOCK_BOOTTIME`
+(including system suspend). Apply rechecks the generation, request and
+exact selection. The `alerts` thread rechecks forward alert revision,
+acknowledgement and stored exemptions for preview and intent. Resume
+requires `done` for a single suspended task. Recovery uses a matching
+receipt and separate preview even if the mode changes. The worker executes
+outside the store thread and requests finalization. Never replay intents.
+See [guards and recovery](../../docs/architecture/RESPONSE.md).
+
 `rules.list` and `config.show` read the published configuration state
 on the control thread. `observations` (`control::observe`) is served by
 the `observe` thread, started only in the initial pid and time
@@ -67,6 +88,23 @@ cached one marked stale or `unavailable`. A sample past its deadline
 later requests get that answer at once and start no second sample until
 it ends (P10.1.8); no status counters are added. See the
 [CLI contract](../ctl/README.md#process-observations).
+
+The worker links a stable session ID only to a unique sampled process
+whose PID and session ID both match it and whose start is no later than
+the member’s. A size cut drops links to omitted leaders. This identifies
+a kernel session leader, not a login.
+
+Outside locks, the worker looks for one installed host dpkg package
+claiming the exact executable path. It excludes both ends of each
+diversion. The cache covers at most two scan windows, including misses,
+and rechecks database metadata before reuse. Each sample also requires
+the host path to match the observed device and inode. `openat2` from `/`
+follows no links and crosses no mounts. For eligible sampled files only,
+the worker can compare bytes against dpkg's `md5sums` within a separate
+50 ms budget and 4 MiB content limit per sample. A missing comparison
+leaves `package_checksum` absent without negating an owner hint. Neither
+agreement nor disagreement changes trust, raises an alert or takes action.
+
 `scan` (change role, `control::scan`, P3.3.8) runs on the `scan`
 thread at nice 10, one scan at a time, with one published generation
 for the whole scan. It walks by descriptor (`openat`; symlinks in the
@@ -156,6 +194,11 @@ A library plus a thin binary, so the pipeline is unit-tested:
 - `service`: systemd integration: `notify` (the `sd_notify` protocol)
   and `watchdog` (liveness check and keep-alives).
 - `daemon`: command line, signals, exit codes.
+  `daemon::preexec` is absent in stock builds. For isolated disposable
+  guest validation only, compile `syte-agent` with the non-default Cargo
+  feature `preexec-lab`. Neither `cfg(test)` nor `test-hooks` can arm it.
+  See [eligibility, deadlines and audit](../../docs/architecture/RESPONSE.md#experimental-pre-exec-denial).
+  Never enable it on a workstation.
 - `test_hooks`: mock sensor and short timeouts for the integration
   tests; only in debug builds with the `test-hooks` feature.
 
@@ -194,14 +237,16 @@ refused, 4 startup error (including another agent on the socket);
 For the [disposable guest validation](../../tests/integration/README.md#live-alertsh),
 check `syte-ctl --socket "$sock" status` against the guest's
 `control.socket_path`. The service can report ready without a sensor,
-pack or store. Check again after restart:
+pack or store. Even `health ok` does not confirm TCP attachment, file
+watches or lossless delivery. Check again after restart:
 
 - `sensor.process.built_in` and all four live gauges must be 1:
   `sensor.process.attached` (exec), `sensor.process.fork.attached`,
   `sensor.process.exit.attached` and `sensor.process.connect.attached`
   (outbound TCP). Check the logged object SHA-256 too.
-- `sensor.file.cron_d.watched` and `sensor.file.systemd_system.watched` must
-  be 1 where the directory exists.
+- Check `sensor.file.ld_so_preload.watched` for the exact name, even when
+  the file is absent. `sensor.file.cron_d.watched` and
+  `sensor.file.systemd_system.watched` must be 1 where the directory exists.
 - Expect `rules.pack.default.version` and the logged manifest SHA-256 to be
   those of the verified pack, `rules.loaded` its number of behavior rules,
   no overrides, skipped files or pack refusals. The count alone does not
@@ -214,7 +259,8 @@ pack or store. Check again after restart:
   `sensor.process.connect.lost.unreadable`,
   `sensor.process.count_read_failed`, `sensor.file.lost.overflow`,
   `queue.refused`, `queue.evicted`,
-  `control.events.lost` and `control.alerts.lost`. The clean run expects
+  `control.events.lost` and `control.alerts.lost`. Compare cumulative counts
+  before and after the trigger within one agent run. The clean run expects
   zero; a sample cannot establish complete capture.
 
 Use [list, show and tail](../ctl/README.md#inspect-alerts) to confirm
@@ -227,16 +273,18 @@ SIGHUP (`systemctl reload`, or `kill -HUP`) re-reads the file the agent
 started with, with the same checks, on the main thread; the `signals`
 thread only forwards it, and signals during a reload give one more reload
 at most. A file that cannot be read, is invalid or unsafe, or was removed
-changes nothing: one error line (`reload: configuration refused: ...`,
-the `--check-config` text) and the counters `config.reload_failures` and
-`config.last_reload_failed` in `ctl status`. Once the rule generation
+leaves the running configuration intact. Check the error line
+(`reload: configuration refused: ...`, the `--check-config` text) and `ctl status`
+(`config.reload_failures`, `config.last_reload_failed`). Once the rule generation
 also passes the checks below, reloadable keys apply at once
 (`agent.log_level`; `control.client_buffer_bytes` for subscribers that
-attach later; `response.mode` and `rules.*` for compilation), each change
-logged with old and new value, and restart-only keys keep their values
-with a warning. Sensors, queue, consumer and control thread are not
-touched. The `RELOAD` table in `crates/common` says which key is which;
-the `reload` module docs give the full rule.
+attach later; `response.*` and `rules.*`), each change logged with old
+and new value, and restart-only keys keep their values with a warning.
+The agent disarms the [lab responder](../../docs/architecture/RESPONSE.md#arming-and-opt-out)
+before reload. Refusal preserves reporting without rearming. If disarm
+fails, group closure is unconfirmed. Sensors, queue,
+consumer and control thread keep running. The `RELOAD` table in `crates/common`
+says which key is which; the `reload` module docs give the full rule.
 
 ## Rules
 
@@ -285,6 +333,9 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   `rules.pack_refusals` and `rules.last_pack_refused`. The optional
   `rule_health.content` list holds `ioc.lists`, `ioc.sha256`, `ioc.ip`,
   `ioc.local_skipped` and `yara.rules` for the same pack generation.
+  A separate `rule_health.ip_quality` counts loaded local IP lists by
+  generation date at status time, even without a reload. It does not
+  change matching or the active generation.
   `rules.local_skipped` counts behavior input only. A refused pack
   raises `agent:pack-refused` (critical), skipped local rules or IOC lists
   `agent:local-rules-skipped` (P1.6.2); a failed or partly covering process
@@ -302,14 +353,27 @@ input to `events.tail`, then evaluates one published generation against
 that event and tree. A lost tap item does not drop a match. `off` rules
 are excluded; `audit` and `protect` both only report. With a store,
 `Alerter::rule_match` checks allowlists before dedupe. Each new alert gets
-its own id and cites the same triggering event, available via `alerts.get`.
-Repeats keep the first evidence. Derived alerts never reenter the queue.
+its own id and cites the triggering events in order, available via
+`alerts.get`. Repeats keep the first evidence. Derived alerts never
+reenter the queue.
 
-An exhausted work budget discards all matches for that event and increments
+`LiveRules` advances bounded sequences once per original input, separately
+from single-event matching and never on first-seen retries. While draining
+queued events it expires partials by event time. Only an idle consumer
+uses the current boot clock for expiry. Exec and exit still invalidate
+stale `process.key` evidence when the sequence pass exhausts its budget.
+A verified exec digest can enrich a pair but is not required. A new publication
+clears partials, replay state and cached sequence digests. With storage,
+`alerts.sequence_active` reports live partials. `alerts.sequence_evicted`
+counts partial evictions and `alerts.sequence_barrier_evicted` counts
+lifecycle barrier evictions across publications. Only partial evictions
+share the health gate below. Neither counts as an exhausted evaluation.
+
+An exhausted work budget discards matches for the affected pass and increments
 `rule_health.evaluations_exhausted` once, even without a store. With a
 store, `agent:rule-evaluation-exhausted` has its own one-second gate;
 several exhausted events can share one health report. Missing inputs stay
-absent. Sequences and thresholds are not evaluated yet (P3.1.4).
+absent. Thresholds are not supported (P3.1.4).
 
 Two signals need more than the event:
 
@@ -323,9 +387,10 @@ Two signals need more than the event:
   `_failed` and `_abandoned` count what gave no signal. A full store stays
   full: from then on no new path is reported.
 
-Apart from the rules, the `exec-ioc` thread hashes the executable of each
-new process for the SHA-256 lists (P3.3.3); `alerts.exec_ioc_*` counts
-checks, matches and misses
+Apart from the rules, `exec-ioc` hashes verified executables after exec
+(P3.3.3); `alerts.exec_ioc_*` counts checks, matches and misses. The
+consumer passes pinned descriptors to a separate bounded worker for YARA-X.
+Neither the consumer nor the sensor waits for a scan result
 ([limits](../../docs/architecture/DETECTION.md#content-scanning-and-updates)).
 
 Consumer tests load the packaged rules and supply synthetic exec events for
@@ -402,8 +467,8 @@ that the systemd unit and the code agree. The unit runs for real in
 `flood`, or `burst`: a counted burst on each write of the trigger file
 `SYTE_TEST_BURST`) adds a mock sensor and `SYTE_TEST_CONTROL`
 (`request=,idle=,write=,too_slow=` in milliseconds) shortens the control
-timeouts. `SYTE_TEST_PROC` points only the namespace probe at a
-fixture directory instead of `/proc`; `SYTE_TEST_SYS` and `SYTE_TEST_RUN`
+timeouts. `SYTE_TEST_PROC` points the namespace and kernel version probes
+at a fixture directory instead of `/proc`; `SYTE_TEST_SYS` and `SYTE_TEST_RUN`
 do the same for the capability probe's `/sys` and `/run`. All these hooks
 require a debug build with `test-hooks`; release builds ignore them.
 
@@ -428,8 +493,8 @@ require a debug build with `test-hooks`; release builds ignore them.
 - `libc`: `getsockopt(2)` reads `SO_PEERCRED` into a type that can hold
   pid 0 (a peer invisible in the agent's pid namespace). Before assigning a
   role, the control socket refuses a failed read, a wrong reply length
-  or a nonpositive pid. The capability probe calls `fanotify_init(2)`,
-  which neither rustix nor std binds.
+  or a nonpositive pid. The capability probe calls `fanotify_init(2)` and
+  `fanotify_mark(2)` with `FAN_MARK_REMOVE` only.
 
 ## Process sensor
 
@@ -451,7 +516,8 @@ missing, an embedded sensor is left out as for the namespaces; when either
 is unknown, it is attempted. `status` marks the four capabilities an
 embedded sensor needs as `required`, so `ctl status` reports the agent as
 degraded while one of them is unavailable. The file sensor adds `fanotify`
-to the required ones.
+to the required ones. The [kernel version and fanotify API checks](../../docs/architecture/LINUX-SENSORS.md#backends)
+are optional; they do not change sensor registration or enable enforcement.
 
 `build.rs` embeds the exec-sensor eBPF object when the build names it;
 the agent never loads an eBPF object from a path at runtime. A wrong
@@ -528,15 +594,36 @@ retains the initial results, not live coverage. Check `ctl status` under
 
 ## File sensor (P2.1.1)
 
-`daemon::file` watches the direct children of `/etc/cron.d` and
-`/etc/systemd/system` with a fanotify notification group. It needs root and
-fanotify, not the eBPF object or the namespace checks, and holds no file
-operation up. Events carry no process. Test-hook builds never register it.
+`daemon::file` watches `/etc/ld.so.preload` and the direct children of
+`/etc/cron.d` and `/etc/systemd/system` with a fanotify notification group.
+It needs root and fanotify, not the eBPF object, and holds no file
+operation up. Only process attribution (`proc`) requires the initial PID
+and time namespaces, a live event pidfd and a verified process key.
+Non-delete `id` and `meta` require a pinned regular child matching the
+kernel's target handle. Missing fields mean unknown. Test-hook builds
+never register the sensor.
+
+The existing `/etc` mark matches the exact preload name for creation,
+close after write, attribute changes and deletion. Moving it away reports
+a deletion. A rename onto it reports `file.rename_to` only with a source
+in scope. Otherwise it reports `file.create` without the source name,
+including atomic replacement from a temporary sibling. Verified
+`file.write_close` and `file.rename_to` targets feed live IOC, YARA-X and
+[in-memory digest checks](../../docs/architecture/DETECTION.md#file-integrity-monitoring).
+A verified `file.create` qualifies only for a path with a prior digest.
+If `/etc/ld.so.preload` is a symlink, the entry watch does not
+report writes to its target elsewhere.
+
 Check `ctl status` under `sensor.file.`:
 
+- `ld_so_preload.watched` is 1 while `/etc` is marked, even when the file
+  is absent. Losing that mark raises `agent:sensor-failed`.
 - `cron_d.watched` and `systemd_system.watched` are 1 for a watched
   directory. A missing one is 0 and logged, without an alert, and is
   watched once it appears.
+- `records.actor_known` and `records.actor_unknown` count attribution
+  outcomes. `records.target_known` and `records.target_unknown` count
+  target checks, excluding deletions.
 - `lost.overflow` raises `agent:queue-loss`; `marks.failed` and
   `marks.unsupported_filesystem` raise `agent:sensor-failed`.
   `roots.late` counts directories that appeared or were replaced: changes

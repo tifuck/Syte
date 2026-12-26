@@ -9,7 +9,8 @@ The configured admin group has read access. `alerts ack`,
 `allowlist add` and `remove`, `rules set` and `reset` and `mode` change
 state and require root on the production agent; so does `scan`, which
 reads files with the agent's privileges. `config check` reads a local
-file without contacting the agent. There is no enforcement command.
+file without contacting the agent. `respond` requires local root even
+for an audited preview. It is separate from rule evaluation.
 
 ## Usage
 
@@ -21,6 +22,7 @@ syte-ctl [--socket <path>] rules list [--offset <n>] [--json]
 syte-ctl [--socket <path>] config show [--json]
 syte-ctl [--socket <path>] allowlist list [--before <id>] [--json]
 syte-ctl [--socket <path>] actions list [--before <seq>] [--json]
+syte-ctl [--socket <path>] respond <kill|kill-tree|suspend|suspend-tree|resume|quarantine|restore|block-ip|unblock> <alert-id> [--receipt <seq>] [--force] [--apply <agent-boot>/<preview-seq>] [--json]
 syte-ctl [--socket <path>] events tail [--kind <kind>]... [--json] [--reconnect]
 syte-ctl [--socket <path>] alerts list [--since <cursor>] [--limit <n>] [--unacked] [--json]
 syte-ctl [--socket <path>] alerts show <boot id>/<event id> [--json]
@@ -103,9 +105,9 @@ counters. The command does not return arguments, environment or login data.
 `observations` (request `observations`, read role like `processes`) prints
 one sample of the live process list from the agent's
 on-demand sampler: state, CPU ticks, RSS, a service label, executable
-metadata (file id, link text, size, mode, modification time; the file
-is never opened) and the TCP and UDP sockets each sampled process holds.
-No arguments, environment, file contents or traffic are read.
+metadata (file id, link text, size, mode, modification time) and the
+TCP and UDP sockets each sampled process holds.
+No arguments, environment, executable contents or traffic are read.
 
 - The agent starts at most one sample per 5 s, shared by every client and
   only when asked; requests in between get the cached sample. A sample
@@ -115,9 +117,27 @@ No arguments, environment, file contents or traffic are read.
   empty sample. It samples only in the initial pid and time namespaces.
 - `offered` keys out of `eligible` keys in the live list (at most 512):
   one sample covers the whole list. Only an answer too long for one line
-  (escaped paths and labels) keeps the first processes and counts one
-  `limited` gap; the next sample starts at the first one cut. Match `key`
-  and `owner` to `processes` by both fields within `boot_id`.
+  keeps the first processes and counts one `limited` gap; the next sample
+  starts at the first one cut. Match `key` and `owner` to `processes` by
+  both fields within `boot_id`.
+- Optional process fields: `session_leader` is the exact key of a kernel
+  session leader in this sample, not a login. `net_namespace` identifies
+  the holder’s network namespace (`device:inode`), not necessarily where
+  a socket was created. The agent samples TCP/UDP tables across readable
+  namespaces within shared limits. It cannot infer direction or activity.
+  `executable.package` is a host dpkg path hint, not an integrity check.
+  The host path must match the sampled device and inode without following
+  links or crossing mounts.
+  An omitted package does not establish that a file is unowned. With a
+  package, `executable.package_checksum` is `true` if the sampled file
+  matches the recorded checksum, `false` if it differs and omitted if
+  unchecked or unknown. Neither result establishes trust or raises an alert.
+- A TCP holder can report `tcp_state` from the Linux table, for example
+  `established`, `syn_sent` or `listen`. UDP never has this field. Unknown
+  codes and older samples omit it, even for TCP listeners. Do not infer
+  direction, bytes transferred or history from a holder. No sample is
+  linked to a `net.connect` event, which records an outbound attempt
+  even if refused.
 - `gaps` counts process and executable-metadata reads that did not count,
   `socket_gaps` descriptor and network table reads. Both count causes,
   not processes, and stay separate. A kernel thread has no executable
@@ -126,8 +146,8 @@ No arguments, environment, file contents or traffic are read.
   unix and netlink sockets are local IPC and not counted: the kernel's
   protocol name (`system.sockprotoname`) says so. `incomplete` is true whenever
   anything was not covered: fewer offered than eligible, an incomplete or
-  cut process list, or any gap. Unknown values are `null`, never zero. A
-  clean sample is not atomic and never proof of inactivity.
+  cut process list, or any gap. Unknown values are omitted or `null`,
+  never zero. A clean sample is not atomic or proof of inactivity.
 - `observed_ns` is the sample start on BOOTTIME, as in `processes`;
   `age_ns` its age when answered. `u64` and `i64` values are decimal
   strings; `mode` (with the file type bits) and the counts are numbers.
@@ -138,10 +158,12 @@ No arguments, environment, file contents or traffic are read.
 {"boot_id":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","observed_ns":"9000000000",
  "age_ns":"1200000000","stale":false,"incomplete":true,"eligible":2,"offered":2,
  "processes":[{"key":{"pid":42,"start_ns":"10000000"},"state":"S","cpu_ticks":"381",
+   "session_leader":{"pid":42,"start_ns":"10000000"},"net_namespace":"4:1024",
    "rss_bytes":"4096000","service":"example.service","executable":{"id":"2049:1234",
-   "path":"/opt/example/worker","size_bytes":"17","mode":33261,"mtime_secs":"1768000000"}}],
+   "path":"/opt/example/worker","size_bytes":"17","mode":33261,"mtime_secs":"1768000000",
+   "package":"example-worker"}}],
  "sockets":[{"owner":{"pid":42,"start_ns":"10000000"},"inode":"41",
-   "connection":{"protocol":"tcp","local":"192.0.2.1:8080"},"listening":true}],
+   "connection":{"protocol":"tcp","local":"192.0.2.1:8080"},"listening":true,"tcp_state":"listen"}],
  "gaps":{"missing":1,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
    "other_namespace":0,"unmatched":0},
  "socket_gaps":{"missing":0,"denied":0,"failed":0,"malformed":0,"stale":0,"limited":0,
@@ -149,8 +171,9 @@ No arguments, environment, file contents or traffic are read.
 ```
 
 The text form prints the counts, both gap groups in full, one line per
-process and per socket, and `?` for unknown values. `ctl` refuses a
-sample with cut lists or a missing count (exit 5).
+process and per socket. A missing TCP state prints as `tcp_state=unknown`;
+`listening` can still be reported. `ctl` refuses cut lists, missing counts
+and states inconsistent with the protocol or listener flag (exit 5).
 
 ## Rules and running settings
 
@@ -163,6 +186,23 @@ before joining pages: a reload can change the rules between them.
 configured and effective mode, enforcement support, log level, queue and
 buffer limits and capabilities; no paths, group names or secrets, and
 not the file on disk. `--json` writes each typed response body.
+
+For [experimental exec denial](../../docs/architecture/RESPONSE.md#experimental-pre-exec-denial)
+read the separate `pre-exec` line in `status`. In `status --json`, the
+`pipeline` counter `preexec.configured` is 1 when a list is selected,
+even in `audit` or `off`. Only `preexec.armed` at 1 indicates a live
+permission group at that instant. A complete snapshot without `preexec.*`
+means no lab support, as in stock builds. Incomplete data is unknown.
+Neither service health nor `config show` proves arming. After confirmed
+disarm and a refused reload, a selected list stays configured but the
+responder remains unarmed until a later successful reload. If disarm
+failed, do not infer closure.
+
+The other `preexec.` counters are totals: `seen`, `allowed`, `denied`,
+`timed_out`, `saturated`, `missed`, `cached`, `protected`, `audit_failed`
+and `errors`. These overlap: a saturated or timed-out request can also
+count as allowed. A cached digest is not a denial. A kernel denial before
+event delivery appears in neither `preexec.denied` nor `actions list`.
 
 ## Stored allowlist and action history
 
@@ -188,8 +228,10 @@ and a redacted note. Full access includes the stored `User` and note.
              "expires":null,"added":"200","added_by":{"id":"0"},"reason":"[redacted]"}]}
 ```
 
-`actions list` shows up to 32 records, including acknowledgements, reopens
-and allowlist changes. `actor` is a kind (`agent`, `operator`, `rule`), not
+`actions list` shows up to 32 records, including acknowledgements, reopens,
+allowlist changes, `manual.*` requests (including previews) and lab
+`block_exec` intents (`rule` actor, no alert link).
+`actor` is a kind (`agent`, `operator`, `rule`), not
 an identity. No notes, operator details, paths or raw targets. `alert` is
 an event key (`boot_id`, `event_id`) or `null`; `allowlist` is the entry id
 and scope or `null`. This history does not imply response is enabled.
@@ -199,6 +241,76 @@ and scope or `null`. This history does not imply response is enabled.
  "actions":[{"seq":"19","at":"200","action":"allowlist.add","actor":"operator",
              "outcome":"ok","dry_run":false,"alert":null,"allowlist":{"id":"7","scope":"path"}}]}
 ```
+
+## Manual response
+
+Stock builds include experimental `respond` for local root only. Rules never
+invoke it. Even preview requires `SO_PEERPIDFD` (Linux 6.5+ or a working
+backport) on x86_64 or aarch64. The CLI and agent must both be in the
+initial PID and time namespaces. Admin-group read access is not enough.
+See [live coverage](../../docs/status/README.md#experimental-manual-response).
+
+Copy the complete `<boot-uuid>/<event-id>` from `alerts list` and inspect it with
+`alerts show`. Do not supply a PID, path or address. A forward action
+requires an unacknowledged behavior or malware alert from this agent boot,
+originally raised less than five minutes ago, with high or critical severity
+and live evidence. Reversible actions require medium or high confidence;
+`kill` and `kill-tree` require high confidence. See the
+[eligibility and target limits](../../docs/architecture/RESPONSE.md).
+
+1. **Preview.** Omit `--apply`. The agent audits the request but does not
+   act. Review the summary. Only `simulated` gives a confirmation token.
+   - Process actions require an eligible user session distinct from the
+     operator's. `kill` and `kill-tree` are irreversible. Check every member.
+     The worker pins each reviewed task with a pidfd, but cannot distinguish
+     every re-exec of the same inode with an identical image layout.
+     `suspend-tree` and `resume` refuse more than one member.
+   - Quarantine and restore require active, pre-existing fs-verity and
+     exact path spelling directly under `/tmp` or `/var/tmp`. Ordinary
+     files and older vault entries without that proof are unsupported.
+     `--force` on both quarantine requests acknowledges possible package
+     ownership only. It never overrides these checks.
+   - `block-ip` requires trusted iproute2 `ip` JSON and `nft`. For ten
+     minutes it drops only `ct state new` traffic for the address on
+     input, output and forward, including container transit. It does not
+     drop related, established, invalid or untracked traffic.
+2. **Confirm separately.** For a forward apply the running agent must
+   already have `response.mode = "protect"` configured. The default is
+   `audit`; changing mode never confirms a request. Preview again after reload.
+   Repeat the same arguments with `--apply <agent-boot>/<preview-seq>`
+   as printed. The single-use token expires after 60 seconds, including
+   system suspend. It binds the action, arguments, configuration, forward
+   alert revision and target.
+   With `--json` read the one result body's `boot_id` and `seq` for a
+   simulated preview, **not** the nested alert ID. Keep the result private:
+   the summary can contain a path, process keys or an IP address.
+3. **Recover separately.** Keep the original alert ID and the forward
+   **apply** sequence, not the preview sequence. Only `resume` (after
+   `suspend` or `suspend-tree`), `restore` (after `quarantine`) and
+   `unblock` (before block expiry) take and require `--receipt <seq>`.
+   A mode change does not disable recovery. Review the new preview and
+   confirm with its own token; the recorded target must still match.
+   A restore can schedule a rescan even if the final audit reply is lost.
+   Scheduling is not a verdict. Check the file manually if the scan is
+   unavailable or incomplete.
+
+For example, if suspension was recorded as `done` at sequence `42`, the
+recovery review and confirmation are distinct requests:
+
+```text
+syte-ctl respond resume <original-alert-id> --receipt 42
+syte-ctl respond resume <original-alert-id> --receipt 42 --apply <agent-boot>/<resume-preview-seq>
+```
+
+**Never retry automatically.** If the reply is missing, late or unclear,
+check `actions list` and verify actual state. `pending` means intent only,
+not proof of an effect. Only `done` authorizes review for `resume`, never
+`pending`, even if the task is stopped. Pending quarantine or block records
+need independent vault or live nft proof. A `failed` block can qualify only
+for an indeterminate nft transaction with the matching live tag. Other
+failures may leave partial effects but do not authorize recovery. A pending
+recovery reserves the receipt; success retires it. Stop and investigate if
+the state or receipt is uncertain.
 
 ## Inspect alerts
 
@@ -225,7 +337,11 @@ syte-ctl --socket "$sock" alerts tail --since "${cursor:?change cursor}" --recon
 syte-ctl --socket "$sock" events tail --json --reconnect
 ```
 
-`show` includes the lineage and cited evidence. Alert replay gives the
+`show` includes the lineage and cited evidence. For `LNX-C2-0002` and
+`LNX-PERSIST-0005`, compare the cited exec and follow-up event using the
+process key, not just the PID. The key links observations to a lifetime,
+not a known file writer. The events show neither TCP success nor job or
+unit enablement. Alert replay gives the
 latest state per changed alert, then live changes. Omit `--since` to
 start live. The event tap has no replay: after a restart, reconnect
 reports a gap with both agent boot ids and an unknown count on stderr.
@@ -263,8 +379,11 @@ file stays and applies at the next reload or start that accepts it.
 `--config`), keeping comments and every other line: the file is checked
 as `config check` does before and after the edit, written to a temporary
 file with the old owner and mode and renamed into place. Then `ctl` asks
-the agent to reload and prints the configured and effective mode. This
-build does not enforce: `protect` is recorded, rules still only detect.
+the agent to reload and prints the configured and effective mode.
+`protect` permits a separately confirmed [manual response](#manual-response).
+Rules still only detect: effective mode and enforcement support describe
+rule automation, not permission to use `respond`. In a `preexec-lab` build,
+a successful reload into `protect` can arm a previously selected list.
 With the agent stopped the file is saved and `ctl` exits 12 (in force
 at the next start). A key set in a form `ctl` does not edit (an inline
 table, twice) is refused: edit it by hand.
@@ -344,23 +463,35 @@ strings.
   sensors, counters, capabilities). `health` is `ok` only when the alert
   store is available, neither the consumer nor the alert service failed,
   exec, fork and exit are attached and every required capability is
-  available; otherwise `degraded`, followed by one line per problem. A
-  counter that is not reported counts as a problem. Each capability shows
-  `available` or `unavailable` (also when not determined), `required`
-  when a built-in sensor needs it, and the agent's reason. The exit code
-  does not depend on health. `--json` prints the response body as one JSON
+  available; otherwise `degraded`, followed by one line per problem.
+  Check `outbound TCP` for hook attachment, `IP indicators` for loaded
+  entries and `local IP dates` for date concerns, not rule status.
+  `session losses` reports cumulative TCP gaps and shared queue drops
+  since agent startup. Compare reads in one run. `?` means unknown; zero
+  does not rule out loss. Even with `ok`, check the
+  [hook and file watch counters](../agent/README.md#check-audit-coverage).
+  Each capability shows `available` or `unavailable` (also when not
+  determined), `required` when a built-in sensor needs it, and the agent's
+  reason. The exit code does not depend on health. `--json` prints the response body as one JSON
   document: the protocol's `Status` form, stable for scripts. If the agent
   supplies `rule_health`, `status` shows a separate `rule health` section.
   The four cumulative counts are decimal strings. `rule_health.content`
   adds active `ioc.lists`, `ioc.sha256`, `ioc.ip`, `ioc.local_skipped`
   and `yara.rules` counts when content is loaded or skipped, without
   taking any `pipeline` slots. Loaded rules are not a count of detections.
+  `rule_health.ip_quality` counts loaded local IP lists, not addresses:
+  `ioc.ip.local.lists` is the total, `.stale` means generated over 30 UTC
+  days ago, `.future` after today and `.undated` no usable date comparison.
+  Zero is reported explicitly; absence means unreported. Dates neither
+  verify a source nor expire a list.
 - `events tail`: one line per event: wall time (UTC, milliseconds), kind,
   pid, process name and the main payload fields. For people; it may
   change. `--json` prints each event line exactly as the agent sent it,
   which is the stable form: event lines only, one per line, nothing else
-  on stdout. A `lost` line from the agent prints a notice on stderr with
-  the count; the stream goes on.
+  on stdout. In `process.exec`, `requested_path` is an unverified filename
+  hint when the resolved path is absent, never the executable identity.
+  A `lost` line from the agent prints a notice on stderr with the count;
+  the stream goes on.
 - `alerts list`: one page of current alert states in increasing order
   of latest change (store, repeat or acknowledgement, not event time).
   `--since` selects changes strictly after the cursor. Each line gives
@@ -507,7 +638,8 @@ strings.
   line-separator and bidi controls as `\u{NNNN}`, bytes that are not
   UTF-8 as `\xNN`. `--json` output is JSON as received.
 - No colours, no pager. Closing stdout (`ctl events tail | head`) ends
-  `ctl` quietly with 0; SIGINT ends it silently.
+  `ctl` quietly with 0; SIGINT ends it silently. `respond` treats a lost
+  result on stdout as an error, not a successful receipt.
 
 ## Updates
 
@@ -556,10 +688,12 @@ seconds), `error`.
 | 7 | the agent ended a stream (`events tail`, `alerts tail`) because `ctl` read too slowly, or ended an alert answer early (shutdown) |
 | 8 | `config check`: the agent would refuse the file (invalid or unsafe); the agent's message names file, line and key |
 | 9 | `config check`: the file could not be read (missing, permission denied), so it was not checked |
-| 10 | the agent is busy (error code `busy`, for example too many clients): try again later |
+| 10 | the agent is busy (`busy`); for `respond`, check history before any further action |
 | 11 | `alerts ack` only: the request may have reached the agent and its outcome is unknown |
 | 12 | a change was saved but is not in force; check the agent and reload result |
 | 13 | `scan`: at least one file matched |
+| 14 | `respond`: a guard refused the request |
+| 15 | `respond`: failed; check for partial effects after apply |
 
 `alerts ack` and exit 11: once the request may have reached the agent,
 any failure but a definite refusal exits 11, whatever the reason (`busy`
@@ -590,7 +724,11 @@ that page's end cursor, even on an empty page. Replay covers later changes.
 Only known-open **high** and **critical** alerts qualify. After subscription,
 the first qualifying alert starts a one-second window. Later changes do not
 postpone delivery. At most once every ten seconds, `notify-send` gets fixed
-text and the installed `syte` icon, the number of distinct pending alerts and their highest severity.
+text and the installed `syte` icon, the number of distinct pending alerts
+and their highest severity. For a behavior alert with the exact, complete
+ID `LNX-C2-0002` or `LNX-PERSIST-0005`, the batch can include one example:
+a fixed reason and the numeric PID when available. No rule title, path,
+command line, address or other agent-supplied text goes to `notify-send`.
 Critical batches request critical urgency. Before dispatch the helper
 processes complete lines already buffered by the last 8 KiB read without
 waiting for more. An acknowledgement removes that pending alert. It cannot
@@ -634,14 +772,30 @@ ASCII). Nothing changes protection or asks for authentication.
 
 A second thread reads the state on its own short connection every 30 s,
 and at most every 2 s after an alert change on the stream: `status`,
-`config.show` and `alerts.list` with one unacknowledged alert. States:
+`config.show` and unacknowledged `alerts.list` pages. The indicator skips
+review for two kinds of activity, each requiring a complete, exact rule ID:
+
+- `LNX-EXEC-0009`: `anomaly`, `low` confidence and `info` or `low` severity.
+- `fim:content-changed`: `integrity` and `info` severity.
+
+This does not change stored records or the notification threshold.
+
+The check follows each full page's end cursor until a page contains an
+alert needing review or a short page confirms there are no more alerts.
+It reads at most eight pages of 32 alerts under one 10 s read deadline.
+Eight full pages of activity leave review status unknown. With saved
+progress, the next probe resumes the capped scan after 2 s instead of
+30 s, overlapping one activity row to verify the saved position. It
+never advances past an alert needing review. A missing or
+changed overlap invalidates the position, as do errors, agent restarts,
+configuration generation changes and store unavailability. States:
 
 | State | Shown when | Mark |
 | --- | --- | --- |
-| Watching | mode not `off`, `sensor.process.attached` 1, `alerts.store_available` 1, no `alerts.failed` or `consumer.failed`, no open alert | design mark |
-| Alert | at least one unacknowledged alert (label adds paused or limited) | red eye, `NeedsAttention` |
+| Watching | mode not `off`, `sensor.process.attached` 1, `alerts.store_available` 1, no `alerts.failed` or `consumer.failed`, no open alert needing review | design mark |
+| Alert | at least one unacknowledged alert needing review (label adds paused or limited) | red eye, `NeedsAttention` |
 | Paused | effective mode `off` | whole mark at 40% |
-| Limited | any coverage counter missing or not as above, or no alert store | eye without pupil |
+| Limited | any coverage counter missing or not as above, no alert store, or activity scan cap reached | eye without pupil |
 | Stale | a read timed out, broke off or was `busy` within 2 min of a confirmed read | 40%, eye without pupil |
 | Unavailable | no socket or refused, denied, unexpected reply, no confirmed read yet or for 2 min | 40% dots, closed eye |
 

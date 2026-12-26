@@ -70,6 +70,67 @@
     row(5, 'Review local activity', 12, { history: [] })
   ];
   if (scenario === 'empty') rows = [];
+  const backlog = new Map([
+    ['activity-backlog', 200], ['activity-cap', 400], ['activity-error', 100], ['activity-cycle', 300], ['activity-refresh', 2]
+  ]).get(scenario);
+  const retention = scenario === 'activity-retention';
+  if (backlog || retention) window.activityReads = [];
+  if (backlog || retention || ['activity', 'activity-mixed'].includes(scenario)) {
+    const mixed = scenario === 'activity-mixed';
+    const rule_id = 'LNX-EXEC-0009';
+    const acknowledged = { acknowledged: { at: timestamp(45), by: { id: '1000' } }, history: [] };
+    function finding(id, title, age, fields, state = { history: [] }) {
+      const line = row(id, title, age, state);
+      const event = line.body.alert;
+      Object.assign(event.payload, { rule_id, category: 'anomaly', severity: 'low', confidence: 'low' }, fields);
+      const name = `worker-${id}`;
+      event.proc = { key: { pid: 500 + id, start_ns: String(id) }, snapshot: { name, exe: `/opt/example/${name}` } };
+      event.payload.evidence.processes = [event.proc];
+      return line;
+    }
+    rows = retention ? [row(1, 'Earlier open alert', 240, {}), row(2, 'Earlier reviewed alert', 230, acknowledged)] : mixed ? [
+      finding(1, 'Raised severity', 100, { severity: 'high' }, { reopened: true, history: [] }),
+      finding(2, 'Other low rule', 99, { rule_id: 'LNX-EXEC-00090' }),
+      finding(3, 'Raised confidence', 98, { confidence: 'medium' }),
+      finding(4, 'Other category', 97, { category: 'behavior' }),
+      finding(5, 'Unknown severity', 96, { severity: 'unknown' }),
+      finding(6, 'Incomplete rule', 95, { rule_id: { str: rule_id, truncated: true } }),
+      finding(7, 'Incomplete category', 94, { category: { str: 'anomaly', truncated: true } }),
+      finding(8, 'Incomplete confidence', 93, { confidence: { str: 'low', truncated: true } }),
+      finding(9, 'Medium override', 92, { severity: 'medium' }),
+      finding(10, 'Reviewed low rule', 91, { rule_id: 'TEST-10' }, acknowledged)
+    ] : [];
+    const last = backlog ? 10 + backlog : retention ? 215 : 41;
+    for (let id = 11; id <= last; id++) {
+      const age = retention || backlog ? last + 1 - id : id === 11 ? 70 : 42 - id;
+      if (backlog && id % 2 === 0) {
+        const change = row(id, 'File content changed', age, { history: [] });
+        const payload = change.body.alert.payload;
+        Object.assign(payload, { rule_id: 'fim:content-changed', category: 'integrity', severity: 'info' });
+        payload.evidence.files = [{ path: `/etc/example/file-${id}` }];
+        rows.push(change);
+        continue;
+      }
+      rows.push(finding(id, 'Program path not seen on this host before', age,
+        { severity: mixed && id === 41 ? 'info' : 'low' }, mixed && id === 11 ? acknowledged : undefined));
+    }
+  }
+  let connection, nextAlert;
+  const indicator = scenario === 'indicator-outbound' || scenario === 'indicator-mismatch';
+  if (indicator) rows = [];
+  if (backlog || indicator) {
+    const urgent = row(502, 'Network connection with an IP address on an indicator list', 0, { history: [] });
+    const { boot_id, host_id, ts_wall, proc, payload } = urgent.body.alert;
+    const peer = { protocol: 'tcp', direction: 'outbound', remote: '203.0.113.24:443' };
+    const ref = { boot_id, event_id: '501' };
+    proc.snapshot = { name: 'example', exe: '/opt/example/worker' };
+    connection = { ...ref, host_id, ts_wall, ts_mono_ns: '50100', kind: 'net.connect', proc, payload: peer };
+    if (scenario === 'indicator-mismatch') connection.payload = { ...peer, remote: '203.0.113.25:443' };
+    Object.assign(payload, { rule_id: 'LNX-C2-0001', category: 'malware', severity: 'high', attack: ['T1071'] });
+    Object.assign(payload.evidence, { events: [ref], processes: [proc], connections: [peer] });
+    if (scenario === 'activity-refresh') nextAlert = urgent;
+    else rows.push(urgent);
+  }
   if (scenario === 'partial') rows = Array.from({ length: 100 }, (_, i) => row(i + 1, `Test record ${i + 1}`, 100 - i, {}));
   if (scenario === 'paged') {
     rows = Array.from({ length: 205 }, (_, i) => row(i + 1, `Review record ${i + 1}`, 206 - i, {}));
@@ -103,6 +164,7 @@
         if (scenario === 'reconnect' && reads === 1) error = errors.disconnected;
         if (scenario === 'drop' && reads === 2) error = errors.disconnected;
         if (scenario === 'changing' && reads === 2) rows.push(row(6, 'New observation', 0, {}));
+        if (nextAlert && reads === 2) rows.push(nextAlert);
         if (scenario === 'silent') return;
         data = [scenario === 'malformed' ? {} : status];
         break;
@@ -132,17 +194,28 @@
         }];
         break;
       case 'alerts.list': {
+        if (backlog || retention) {
+          window.activityReads.push(args);
+          if (['activity-error', 'activity-refresh'].includes(scenario) && window.activityReads.length === 2) error = errors.busy;
+        }
         if (scenario === 'alerts-denied') error = errors.denied;
         if (scenario === 'alerts-drop') error = errors.disconnected;
         const start = args.since === undefined ? 0 : rows.findIndex(r => r.body.cursor === args.since) + 1;
         if (args.since !== undefined && !start) error = 'Invalid desktop request';
         data = rows.slice(start, start + args.limit);
+        if (scenario === 'activity-cycle' && window.activityReads.length === 3 && data.length) {
+          const last = data.at(-1);
+          data[data.length - 1] = { ...last, body: { ...last.body, cursor: 'c110' } };
+        }
         break;
       }
       case 'alerts.show':
         if (scenario === 'detail-drop') error = errors.disconnected;
         data = rows.filter(r => `${r.body.alert.boot_id}/${r.body.alert.event_id}` === args.id).slice(-1);
         if (!data.length || scenario === 'vanished') error = 'not_found';
+        else if (connection && data[0].body.alert.payload.rule_id === 'LNX-C2-0001') {
+          data.push({ v: 1, id: '1', type: 'event', body: connection });
+        }
         break;
       case 'processes':
         if (scenario === 'unsupported') error = errors.incompatible;

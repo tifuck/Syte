@@ -1,19 +1,20 @@
 #!/bin/sh
 # P2.1.1: file sensor events to stored alerts. Runs the agent with the
-# default pack and checks the alerts of LNX-PERSIST-0001 (/etc/cron.d) and
-# LNX-PERSIST-0002 (/etc/systemd/system): one stored alert per direct
-# child created, written, atomically replaced or deleted, citing its event
-# and no process, and none for anything else. Changes /etc as root.
+# default pack and checks LNX-PERSIST-0001 (/etc/cron.d), LNX-PERSIST-0002
+# (/etc/systemd/system) and LNX-PERSIST-0003 (/etc/ld.so.preload): one
+# stored behavior alert per rule, actor and file object, citing its first
+# event, and none for anything else. Changes /etc as root.
 # Disposable VM only:
 #
 #   sh scripts/vm-test.sh <entry> <agent> <ctl> rules \
 #       tests/scenarios/LNX-PERSIST-0001.sh tests/scenarios/LNX-PERSIST-0002.sh \
+#       tests/scenarios/LNX-PERSIST-0003.sh \
 #       tests/integration/exec-sensor-lib.sh tests/integration/file-alerts.sh \
 #       -- sh file-alerts.sh --in-disposable-vm
 #
-# The agent is a release build; it needs no eBPF object. Every file holds a
-# comment only: no job, no unit, no systemctl call. Needs the guest's Python 3
-# to compare the JSON. The pack may hold any other rules.
+# The agent is a release build; it needs no eBPF object. Fixtures are empty
+# or comment only: no job, no unit, no systemctl call, no library. Needs
+# the guest's Python 3 for the preload scenario and JSON checks.
 set -u
 
 fail() { echo "FAIL $*" >&2; exit 1; }
@@ -23,6 +24,14 @@ if [ "$*" != --in-disposable-vm ]; then
 fi
 [ "$(id -u)" = 0 ] || fail 'not root'
 systemd-detect-virt --quiet --vm || fail 'disposable VM required'
+[ "$(uname -n)" = testvm ] || fail 'test VM required'
+for dir in /etc /etc/cron.d /etc/systemd /etc/systemd/system; do
+	[ ! -L "$dir" ] || fail "symlinked fixture directory: $dir"
+done
+for path in /etc/syte-fa-* /etc/cron.d/syte-fa-* /etc/systemd/system/syte-fa-*; do
+	[ ! -e "$path" ] && [ ! -L "$path" ] || fail "existing fixture: $path"
+done
+[ ! -e /etc/ld.so.preload ] && [ ! -L /etc/ld.so.preload ] || fail 'existing preload path'
 command -v python3 >/dev/null 2>&1 || fail 'python3 required'
 # shellcheck source=tests/integration/exec-sensor-lib.sh
 . ./exec-sensor-lib.sh
@@ -45,7 +54,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$W/state" "$W/rules.d" "$W/show" || exit 1
 # Copied without -p: root owns the pack, as the agent requires.
 cp -R rules "$W/pack" || exit 1
-for rule in LNX-PERSIST-0001 LNX-PERSIST-0002; do
+for rule in LNX-PERSIST-0001 LNX-PERSIST-0002 LNX-PERSIST-0003; do
 	grep -qx 'response: \[\]' "$W/pack/behavior/persistence/$rule.yaml" || fail "$rule is not audit only"
 done
 manifest=$(sha256sum <"$W/pack/pack.manifest" | cut -d' ' -f1)
@@ -64,15 +73,18 @@ packaged_dir = "$W/pack"
 local_dir = "$W/rules.d"
 EOF
 
-# check.py EXPECTED ABSENT: compares the stored alerts (list, show/<n>), the
+# check.py EXPECTED ABSENT PAIRS PID: compares the stored alerts (list, show/<n>), the
 # alert tail and the event tap. EXPECTED lines: rule, path, kind of the first
 # event, source of the rename or -, number of matches or -.
 cat >"$W/check.py" <<'EOF' || exit 1
 import json
+import os
+import stat
 import sys
+from pathlib import Path
 
 KINDS = {"file.create", "file.write_close", "file.rename_to", "file.delete"}
-RULES = ("LNX-PERSIST-0001", "LNX-PERSIST-0002")
+RULES = ("LNX-PERSIST-0001", "LNX-PERSIST-0002", "LNX-PERSIST-0003")
 
 
 def check(ok, what):
@@ -106,46 +118,144 @@ stored = {}
 for number, row in enumerate(listed, 1):
     alert = row["body"]["alert"]
     if alert["payload"]["rule_id"] in RULES:
-        key = (alert["payload"]["rule_id"], *(f["path"] for f in alert["payload"]["evidence"]["files"]))
+        key = (alert["payload"]["rule_id"], alert["payload"]["evidence"]["events"][0]["event_id"])
         check(key not in stored, f"two alerts for {key}")
         stored[key] = (row, number)
 
-wanted = set()
+
+# Two live writers on one inode. Even in a plain build the sensor can
+# establish a lifetime independently of the process tree.
+pid = int(sys.argv[4])
+ticks = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+shell = {"key": {"pid": pid, "start_ns": str(ticks * 1_000_000_000 // os.sysconf("SC_CLK_TCK"))}}
+writer = json.loads(Path("writer").read_text())
+preload = json.loads(Path("preload").read_text())
+modern = tuple(map(int, os.uname().release.split(".")[:2])) >= (5, 17)
+if not modern:
+    print("Legacy kernel: checking optional actor and target when present")
+
+
+def dedupe(event):
+    proc, data = event["proc"], event["payload"]
+    field = "id" if "id" in data else "path"
+    key = {"object": [{"field": "file." + field, "value": data[field]}]}
+    if proc is not None:
+        actor = proc["key"]
+        same(proc, {"key": {"pid": actor["pid"], "start_ns": actor["start_ns"]}}, "process reference")
+        check(actor["pid"] > 0 and 0 < int(actor["start_ns"]) <= int(event["ts_mono_ns"]), "lifetime")
+        key["process"] = actor
+    return key
+
+
+def check_preload(event, target, final=False):
+    # Only the final unlink can race the exit of the scenario's Python process.
+    if event["proc"] is not None or (modern and not final):
+        same(event["proc"], preload["actor"], "preload writer lifetime")
+    data = event["payload"]
+    if target is None or (not modern and "id" not in data):
+        return
+    observed = preload[target]
+    same(data.get("id"), observed["id"], f"{target} identity")
+    meta = data["meta"]
+    expected = observed["meta"]
+    if target == "initial" and event["kind"] == "file.create" and meta["mode"] == stat.S_IFREG | 0o600:
+        # The sensor may pin the new entry just before fchmod(0400).
+        check(0 < int(meta["ctime"]) <= int(expected["ctime"]), "pre-chmod ctime")
+        expected = dict(expected, mode=stat.S_IFREG | 0o600, ctime=meta["ctime"])
+    same(meta, expected, f"{target} metadata")
+
+
+matched = {}
 for line in open(sys.argv[1], encoding="utf-8"):
     rule, path, kind, source, matches = line.split()
-    wanted.add((rule, path))
-    mine = [e for e in events if e["kind"] in KINDS and e["payload"]["path"] == path]
+    kinds = KINDS | {"file.attr_change"} if rule == "LNX-PERSIST-0003" else KINDS
+    mine = [e for e in events if e["kind"] in kinds and e["payload"]["path"] == path]
     check(mine, f"no event for {path}")
     first = mine[0]
     same(first["kind"], kind, f"first event of {path}")
     payload = {"path": path} if source == "-" else {"path": path, "from": source}
-    same(first["payload"], payload, f"event payload of {path}")
-    check(all(e["proc"] is None for e in mine), f"a process was attributed to {path}")
+    for e in mine:
+        data = e["payload"]
+        plain = {k: v for k, v in data.items() if k not in ("id", "meta")}
+        if e == first:
+            same(plain, payload, f"event payload of {path}")
+        if e["kind"] != "file.rename_to":
+            same(plain, {"path": path}, path)
+        same("id" in data, "meta" in data, f"partial identity of {path}")
+        if "id" in data:
+            check(e["kind"] != "file.delete" and stat.S_ISREG(data["meta"]["mode"]), path)
+        matched[e["event_id"]] = rule
+    if path in ("/etc/cron.d/syte-fa-write", "/etc/cron.d/syte-fa-create"):
+        s = os.stat(path, follow_symlinks=False)
+        new = kind == "file.create"
+        same([e["kind"] for e in mine], [kind, "file.write_close"], path)
+        for e, actor in zip(mine, (shell if new else writer, shell)):
+            if modern or e["proc"] is not None:
+                same(e["proc"], actor, "stable writer")
+            if modern or "id" in e["payload"]:
+                same(e["payload"]["id"], f"{s.st_dev}:{s.st_ino}", "same inode")
     check(matches == "-" or len(mine) == int(matches), f"{path}: {len(mine)} events, want {matches}")
 
-    check((rule, path) in stored, f"no {rule} alert for {path}")
-    row, number = stored[rule, path]
+    if path == "/etc/cron.d/syte-preload-stage":
+        same([e["kind"] for e in mine], ["file.create", "file.write_close", "file.delete"], path)
+        for e in mine:
+            check_preload(e, None if e["kind"] == "file.delete" else "staged")
+    if rule == "LNX-PERSIST-0003":
+        moved = "file.rename_to" if sys.argv[3] == "1" else "file.create"
+        # The kernel may combine the chmod and close in either read.
+        same(sorted(e["kind"] for e in mine[1:3]), ["file.attr_change", "file.write_close"], path)
+        same([e["kind"] for e in mine[3:]], ["file.delete", moved, "file.delete"], path)
+        for e in mine[:3]:
+            check_preload(e, "initial")
+        check_preload(mine[3], None)
+        check_preload(mine[4], "renamed")
+        check_preload(mine[5], None, final=True)
+        if moved == "file.rename_to":
+            same([e["payload"]["from"] for e in mine if e["kind"] == moved],
+                 ["/etc/cron.d/syte-preload-stage"], "rename source")
+
+# Group in delivery order, including deletes with no id and moves across scopes.
+groups = {}
+for e in events:
+    if e["event_id"] in matched:
+        rule = matched[e["event_id"]]
+        groups.setdefault((rule, json.dumps(dedupe(e), sort_keys=True)), []).append(e)
+wanted = set()
+for (rule, _), mine in groups.items():
+    first = mine[0]
+    proc, data = first["proc"], first["payload"]
+    path = data["path"]
+    key = (rule, first["event_id"])
+    wanted.add(key)
+    check(key in stored, f"no {rule} alert for {path}, first event {key}")
+    row, number = stored[key]
     alert, facts = row["body"]["alert"], rule_file(rule)
     same(alert["kind"], "alert.raise", path)
-    same(alert.get("proc"), None, f"alert process of {path}")
+    same(alert["proc"], proc, f"alert process of {path}")
     same((alert["host_id"], alert["boot_id"]), (first["host_id"], first["boot_id"]), path)
     payload = alert["payload"]
     for field in ("title", "severity", "confidence"):
         same(payload[field], facts[field], f"{field} of {path}")
     same(payload["attack"], facts["attack"].strip("[]").split(", "), path)
     same(payload["category"], "behavior", path)
+    if rule == "LNX-PERSIST-0003":
+        same(payload["severity"], "high", path)
     same(payload["count"], len(mine), f"count of {path}")
-    # The whole evidence: the first event, the file, no process or user.
+    chain = payload["evidence"]["processes"]
+    if proc is not None:
+        check(chain and chain[-1]["key"] == proc["key"], f"wrong actor for {path}")
+    else:
+        same(chain, [], "no actor without a lifetime")
     same(
         payload["evidence"],
         {
             "events": [{"boot_id": first["boot_id"], "event_id": first["event_id"]}],
-            "processes": [],
-            "files": [{"path": path}],
+            "processes": chain,
+            "files": [{k: data[k] for k in ("path", "id") if k in data}],
             "connections": [],
             "first_seen": first["ts_wall"],
             "last_seen": mine[-1]["ts_wall"],
-            "dedupe": {"object": [{"field": "file.path", "value": path}]},
+            "dedupe": dedupe(first),
         },
         f"evidence of {path}",
     )
@@ -154,16 +264,16 @@ for line in open(sys.argv[1], encoding="utf-8"):
     same(show[0]["body"], row["body"], f"shown alert of {path}")
     same(show[1]["body"], first, f"cited event of {path}")
     same(tail.get(alert["event_id"]), row["body"], f"alert stream for {path}")
-    print(f"PASS {rule} {kind} {path}: one stored alert, count {len(mine)}, no process")
-same(set(stored), wanted, "alerts of both rules")
+    print(f"PASS {rule} {first['kind']} {path}: one stored alert per key, count {len(mine)}")
+same(set(stored), wanted, "alerts of all three rules")
 
 for line in open(sys.argv[2], encoding="utf-8"):
     path, kind = line.split()
-    text = json.dumps(path)[1:-1]
-    # A source is named only as the `from` of a rename.
+    # A source may appear in `from` or argv, never as an alert's target.
     kinds = {e["kind"] for e in events if e["payload"].get("path", "").startswith(path)}
     same(kinds, set() if kind == "-" else {kind}, f"events of {path}")
-    check(all(text not in json.dumps(row) for row, _ in stored.values()), f"an alert names {path}")
+    check(not any(f["path"].startswith(path) for row, _ in stored.values()
+                  for f in row["body"]["alert"]["payload"]["evidence"]["files"]), f"alert for {path}")
     print(f"PASS no alert for {path}" + ("" if kind == "-" else f", only {kind}"))
 EOF
 
@@ -188,9 +298,10 @@ start() {
 	agent=$!
 	track "$agent"
 	wait_for ready
-	grep -F 'rules loaded: pack default version ' "$W/agent.log" | grep -F "$manifest" || fail 'wrong pack'
+	grep -F "rules loaded: pack default version 9 (manifest SHA-256 $manifest, 10 rules)" "$W/agent.log" || fail 'wrong pack'
 	wait_for is sensor.file.cron_d.watched 1
 	wait_for is sensor.file.systemd_system.watched 1
+	wait_for is sensor.file.ld_so_preload.watched 1
 }
 stop() {
 	kill -TERM "$agent" || fail 'agent already gone'
@@ -229,7 +340,7 @@ for root in "$SYSTEM" "$CRON"; do
 done
 start
 pairs=$(value sensor.file.rename_pairs)
-echo "PASS both directories watched, rename_pairs $pairs"
+echo "PASS both directories and preload path watched, rename_pairs $pairs"
 timeout 120 ./syte-ctl --socket "$W/ctl.sock" events tail --json >"$W/events" 2>"$W/events.err" &
 events=$!
 track "$events"
@@ -260,14 +371,93 @@ for rule in LNX-PERSIST-0001 LNX-PERSIST-0002; do
 	expect "$rule" "${path#path=}" file.create - -
 done
 
-echo '--- one change per file'
+# The scenario execs Python in place. Sample its lifetime and the three
+# empty-file states during its holds, independently of the event stream.
+sh LNX-PERSIST-0003.sh --in-disposable-vm >"$W/preload-path" &
+scenario=$!
+track "$scenario"
+python3 -I - "$scenario" >"$W/preload" <<'EOF' || fail 'preload observations'
+import json
+import os
+import stat
+import sys
+import time
+from pathlib import Path
+
+pid = int(sys.argv[1])
+ticks = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+start = ticks * 1_000_000_000 // os.sysconf('SC_CLK_TCK')
+observed = {'actor': {'key': {'pid': pid, 'start_ns': str(start)}}}
+end = time.monotonic() + 10
+for state, path, mode in [('initial', '/etc/ld.so.preload', 0o400),
+                          ('staged', '/etc/cron.d/syte-preload-stage', 0o600),
+                          ('renamed', '/etc/ld.so.preload', 0o600)]:
+    while time.monotonic() < end:
+        try:
+            s = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if s.st_mode == stat.S_IFREG | mode and s.st_size == 0 and s.st_nlink == 1:
+                observed[state] = {'id': f'{s.st_dev}:{s.st_ino}', 'meta': {
+                    'mode': s.st_mode, 'owner': str(s.st_uid), 'group': str(s.st_gid),
+                    'size': '0', 'mtime': str(s.st_mtime_ns), 'ctime': str(s.st_ctime_ns)}}
+                break
+        time.sleep(0.02)
+    else:
+        sys.exit(f'missed preload state: {state}')
+if observed['staged']['id'] != observed['renamed']['id']:
+    sys.exit('preload rename changed identity')
+print(json.dumps(observed))
+EOF
+wait "$scenario"
+rc=$?
+untrack "$scenario"
+[ "$rc" = 0 ] || fail 'LNX-PERSIST-0003.sh'
+[ "$(cat "$W/preload-path")" = path=/etc/ld.so.preload ] || fail 'wrong preload path'
+expect LNX-PERSIST-0003 /etc/ld.so.preload file.create - 6
+expect LNX-PERSIST-0001 "$CRON/syte-preload-stage" file.create - 3
+absent /etc/ld.so.preload.syte-test
+for path in /etc/ld.so.preload /etc/ld.so.preload.syte-test "$CRON/syte-preload-stage"; do
+	[ ! -e "$path" ] && [ ! -L "$path" ] || fail "leftover fixture: $path"
+done
+
+echo '--- same file, two writers'
+python3 -I - "$W/events" >"$W/writer" <<'EOF' || fail 'second writer fixture'
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+path = '/etc/cron.d/syte-fa-write'
+ticks = int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])
+start = ticks * 1_000_000_000 // os.sysconf('SC_CLK_TCK')
+print(json.dumps({'key': {'pid': os.getpid(), 'start_ns': str(start)}}))
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_APPEND), 'ab') as out:
+    out.write(b'# no job\n')
+# Keep this lifetime live until its event is delivered.
+for _ in range(100):
+    with open(sys.argv[1], encoding='utf-8') as stream:
+        rows = (json.loads(line) for line in stream if line.endswith('\n'))
+        if any(row['type'] == 'event' and row['body']['kind'] == 'file.write_close'
+               and row['body']['payload']['path'] == path for row in rows):
+            break
+    time.sleep(0.1)
+else:
+    sys.exit('no first writer event')
+EOF
+
+echo '--- individual changes'
 for rule in LNX-PERSIST-0002 LNX-PERSIST-0001; do
 	root=$SYSTEM
 	[ "$rule" = LNX-PERSIST-0002 ] || root=$CRON
 	note >"$root/syte-fa-create"
 	expect "$rule" "$root/syte-fa-create" file.create - 2
 	note >>"$root/syte-fa-write"
-	expect "$rule" "$root/syte-fa-write" file.write_close - 1
+	writes=1
+	[ "$root" != "$CRON" ] || writes=2
+	expect "$rule" "$root/syte-fa-write" file.write_close - "$writes"
 	staged=/etc/syte-fa-staged-$rule
 	note >"$staged"
 	mv -f "$staged" "$root/syte-fa-replace"
@@ -289,7 +479,7 @@ arrived() {
 }
 wait_for arrived
 show_all "$W/list" "$W/show"
-(cd "$W" && python3 check.py expected absent) || fail 'stored alerts'
+(cd "$W" && python3 -I check.py expected absent "$pairs" "$$") || fail 'stored alerts'
 
 ctl status >"$W/status" || fail 'ctl status'
 for name in sensor.file.lost.overflow sensor.file.records.malformed sensor.file.records.unmatched \

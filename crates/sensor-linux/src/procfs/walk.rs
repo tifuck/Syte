@@ -590,6 +590,7 @@ impl Reader<'_> {
             },
             exec: Exec {
                 argv,
+                requested_path: None,
                 cwd: cwd.as_deref().map(PathText::from_bytes),
                 env: None,
                 stdio,

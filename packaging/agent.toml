@@ -51,8 +51,18 @@
 
 [response]
 # Response mode: off, audit (detect and alert) or protect.
-# This build records protect but caps it at audit. It does not enforce.
+# protect lets local root confirm manual actions. Rules never act automatically.
 #mode = "audit"
+# Experimental exec denial for direct files in /var/tmp requires a preexec-lab
+# build and protect mode. Empty disables it. Select one exact local SHA-256 IOC
+# list ID (high confidence, high or critical severity), not a path or glob.
+# ID: starts with local-, at most 48 lowercase ASCII letters, digits and
+# hyphens in total, ending with a letter or digit.
+#pre_exec_list = ""
+# Hash budget in milliseconds (0 to 250). Zero allows immediately.
+#pre_exec_timeout_ms = 100
+# File size cap in bytes (1 to 67108864). Larger files are allowed.
+#pre_exec_max_bytes = 67108864
 
 [rules]
 # The rule pack shipped with the package (pack.manifest and its files);

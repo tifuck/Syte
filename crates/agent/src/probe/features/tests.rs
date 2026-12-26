@@ -3,9 +3,12 @@ use std::fs;
 use super::*;
 use crate::test_support::TempDir;
 
-/// A fake `/sys` and `/run` with what a current systemd host has.
+/// A fake `/proc`, `/sys` and `/run` with what a current systemd host has.
 fn host_tree(name: &str) -> TempDir {
     let tmp = TempDir::new(name);
+    let kernel = tmp.path().join("proc/sys/kernel");
+    fs::create_dir_all(&kernel).unwrap();
+    fs::write(kernel.join("osrelease"), "5.14.0-1.el9.x86_64\n").unwrap();
     let sys = tmp.path().join("sys");
     fs::create_dir_all(sys.join("kernel/btf")).unwrap();
     fs::write(sys.join("kernel/btf/vmlinux"), b"\x9f\xeb\x01\x00").unwrap();
@@ -26,7 +29,12 @@ fn host_tree(name: &str) -> TempDir {
 }
 
 fn probe(tmp: &TempDir) -> Features {
-    Features::probe(&tmp.path().join("sys"), &tmp.path().join("run"), false)
+    Features::probe(
+        &tmp.path().join("proc"),
+        &tmp.path().join("sys"),
+        &tmp.path().join("run"),
+        false,
+    )
 }
 
 fn is_missing(probed: &Probed) -> bool {
@@ -41,12 +49,25 @@ fn is_unknown(probed: &Probed) -> bool {
 fn a_complete_tree_has_every_file_feature() {
     let tmp = host_tree("features-full");
     let found = probe(&tmp);
-    for probed in [&found.btf, &found.bpf_lsm, &found.cgroup_v2, &found.systemd] {
+    for probed in [
+        &found.btf,
+        &found.bpf_lsm,
+        &found.cgroup_v2,
+        &found.systemd,
+        &found.kernel_version_floor,
+    ] {
         assert_eq!(probed, &Probed::Available, "{found:?}");
         assert_eq!(probed.detail(), None);
     }
     // The system call probes never run unprivileged.
-    for probed in [&found.ring_buffer, &found.fanotify] {
+    for probed in [
+        &found.ring_buffer,
+        &found.fanotify,
+        &found.fanotify_permission,
+        &found.fanotify_mark_ignore,
+        &found.fanotify_mark_evictable,
+        &found.fanotify_report_target_fid,
+    ] {
         assert_eq!(probed, &Probed::Unknown("needs root".to_owned()));
         assert_eq!(
             probed.detail().as_deref(),
@@ -126,6 +147,46 @@ fn the_bpf_lsm_must_be_listed_by_its_exact_name() {
     assert!(is_unknown(&probe(&tmp).bpf_lsm));
     fs::remove_file(&lsm).unwrap();
     assert!(is_unknown(&probe(&tmp).bpf_lsm));
+}
+
+#[test]
+fn release_floor_is_numeric_and_independent_of_backports() {
+    let tmp = host_tree("features-release");
+    let root = tmp.path().join("proc");
+    let path = root.join("sys/kernel/osrelease");
+    for release in ["5.14", "5.100.1+", "6.0.0-rc1\n"] {
+        fs::write(&path, release).unwrap();
+        assert_eq!(kernel_version_floor(&root), Probed::Available, "{release}");
+    }
+    for release in ["4.19.0", "5.9.1", "5.13.99-vendor"] {
+        fs::write(&path, release).unwrap();
+        assert!(is_missing(&kernel_version_floor(&root)), "{release}");
+    }
+    let long = format!("6.1.0-{}", "x".repeat(64));
+    for release in ["", "6", "5.x", "5.14junk", "6.1.0\n5.1.0", &long] {
+        fs::write(&path, release).unwrap();
+        assert!(is_unknown(&kernel_version_floor(&root)), "{release}");
+    }
+}
+
+#[test]
+fn remove_only_checks_require_mask_validation_and_an_absent_mark() {
+    let os = io::Error::from_raw_os_error;
+    let check = |errno| {
+        check_remove(libc::FAN_OPEN_PERM, |mask| {
+            Err(os(if mask == 0 { libc::EINVAL } else { errno }))
+        })
+    };
+    assert_eq!(check(libc::ENOENT), Probed::Available);
+    for errno in [libc::EPERM, libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+        let result = check(errno);
+        assert!(is_unknown(&result), "{result:?}");
+        assert!(result.detail().unwrap().contains(&os(errno).to_string()));
+    }
+    // A filter returning ENOENT indiscriminately must not pass the probe.
+    let blanket = check_remove(libc::FAN_OPEN, |_| Err(os(libc::ENOENT)));
+    assert!(is_unknown(&blanket));
+    assert!(is_unknown(&check_remove(libc::FAN_OPEN, |_| Ok(()))));
 }
 
 #[test]

@@ -182,6 +182,7 @@ impl Operation {
                     let sample: ObservationSample = public_body(line, &row)?;
                     if sample.processes.is_truncated()
                         || sample.sockets.is_truncated()
+                        || sample.sockets.items().iter().any(|s| !s.valid_tcp_state())
                         || sample.offered > sample.eligible
                         || sample.processes.items().len() > sample.offered as usize
                     {

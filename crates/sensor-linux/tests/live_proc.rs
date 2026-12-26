@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
-use syte_common::{Protocol, StdioKind};
+use syte_common::{ObservedTcpState, Protocol, StdioKind};
 use syte_sensor_linux::procfs::{self, MappingKind, NS_PER_TICK, USER_HZ};
 
 /// `AT_CLKTCK` from include/uapi/linux/auxvec.h.
@@ -210,6 +210,7 @@ fn walk_finds_a_listening_socket_of_this_process() {
     assert_eq!(socket.connection.protocol, Protocol::Tcp);
     assert_eq!(socket.connection.remote, None);
     assert!(socket.listening);
+    assert_eq!(socket.tcp_state, Some(ObservedTcpState::Listen));
     let me = snapshot
         .processes
         .iter()

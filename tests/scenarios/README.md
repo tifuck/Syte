@@ -48,6 +48,29 @@ test and removed after it. Expected: one high severity, medium confidence
 [ioc-first-seen.sh](../integration/README.md#ioc-first-seensh) runs both
 scenarios with their fixtures.
 
+## LNX-C2-0002 (T1071)
+
+As guest root in a fresh `testvm` NoCloud runner guest with `unshare`,
+`ip`, `setpriv`, GNU `timeout`, Python 3 and executable `/dev/shm`:
+`sh LNX-C2-0002.sh --in-disposable-vm`. A new network namespace has only
+loopback, no outside route and `192.0.2.1/32` assigned to `lo`. After dropping
+to uid/gid 65534, the fixture copies Python into a private `/dev/shm`
+directory. That interpreter checks isolation and attempts TCP port 9 on
+`127.0.0.1` and `192.0.2.1`. Both must be refused. No application data is
+sent. It prints `pid=<pid> program=<path>`. The copy and directory are
+removed; the namespace disappears on exit. Never remount a `noexec` path.
+
+With pack v9, the exec and connect hooks, verified executable identity and
+no local IP list, expect one high severity, medium confidence `LNX-C2-0002`
+alert citing the exec and only the `192.0.2.1` attempt under the same process
+key within 60 seconds. A listed destination should yield `LNX-C2-0001`
+instead. The separate `LNX-EXEC-0008` alert is expected. This proves neither
+connection success nor malware.
+
+Both `LNX-C2-0002` and `LNX-PERSIST-0005` require a stable process identity
+(PID and start time). A fast exit can prevent executable verification or
+writer attribution, so the sensor may miss the sequence.
+
 ## LNX-PERSIST-0001 (T1053.003) and LNX-PERSIST-0002 (T1543.002)
 
 As guest root: `sh LNX-PERSIST-0001.sh --in-disposable-vm`, and the same for
@@ -62,6 +85,47 @@ alerts of the rule for that path, at least one.
 and checks their stored alerts.
 [file-notify.sh](../integration/README.md#file-notifysh) checks the events
 only and does not run these scenarios.
+
+## LNX-PERSIST-0003 (T1574.006)
+
+As guest root in the disposable `testvm` runner guest with Python 3 and
+`/etc/cron.d`: `sh LNX-PERSIST-0003.sh --in-disposable-vm`. It refuses any
+existing fixture path (including symlinks). All fixtures stay empty. It
+creates `/etc/ld.so.preload`, changes its mode, closes and deletes it,
+then moves `/etc/cron.d/syte-preload-stage` to the vacant path without
+replacement. It checks fixture identity before removal and prints
+`path=/etc/ld.so.preload` after cleanup. No library is named or loaded
+by the fixture.
+
+With `sensor.file.ld_so_preload.watched` and `sensor.file.cron_d.watched`
+both 1, expect one high severity, low confidence `LNX-PERSIST-0003` alert
+and a separate `LNX-PERSIST-0001` alert for the watched staging file.
+The empty sibling `/etc/ld.so.preload.syte-test` must produce neither an
+event nor an alert. [file-alerts.sh](../integration/README.md#file-alertssh)
+checks both rename reporting modes and the stored evidence.
+
+## LNX-PERSIST-0005 (T1543.002, systemd branch)
+
+As guest root in a fresh `testvm` NoCloud runner guest with Python 3,
+`/usr/bin/bash` and executable `/var/tmp`:
+`sh LNX-PERSIST-0005.sh --in-disposable-vm`. Python exclusively creates a
+non-unit name directly under `/etc/systemd/system`. A private copy of Bash
+in `/var/tmp` writes one comment to that file and closes it, then stays
+alive for attribution. Python prints `pid=<pid> program=<path> path=<path>`,
+checks file identity before unlinking and removes the temporary program.
+No unit, job, `systemctl` call or mount change is involved.
+
+With pack v9, the exec hook and `sensor.file.systemd_system.watched` set to
+1, expect one high severity, medium confidence `LNX-PERSIST-0005` alert
+citing the verified exec and identified `file.write_close` under the same
+process key within 60 seconds. Missing actor or file identity must not
+match. Separate `LNX-PERSIST-0002` alerts are expected. The sequence proves
+neither enablement nor malware.
+
+The 60-second window uses the time the sensor reads the fanotify notification,
+not the exact time of the file operation. Delayed delivery can affect a match
+near the cutoff. Unpaired moves into a watched directory appear as
+`file.create`, not `file.rename_to`, and cannot complete this sequence.
 
 ## LNX-EXEC-0004 (T1059.004)
 

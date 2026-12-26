@@ -131,7 +131,24 @@
 .overview .ov-strip > dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .overview .ov-strip dt { font-size: 13px; color: var(--muted); }
 .overview .ov-strip > dl dd { margin-top: 2px; font-size: 20px; font-weight: 550; letter-spacing: -.025em; }
-.overview .ov-sensors, .overview .ov-strip .ov-note { grid-column: 1 / -1; }
+.overview .ov-sensors, .overview .ov-strip .ov-note, .overview .ov-pipeline { grid-column: 1 / -1; }
+.overview .ov-pipeline {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 12px;
+}
+.overview .ov-pipeline small { display: block; }
+.overview .ov-pipeline strong { color: var(--text); }
+.overview .ov-history { display: grid; gap: 3px; margin-top: 8px; }
+.overview .ov-history small { display: flex; flex-wrap: wrap; gap: 3px 18px; }
+.overview .ov-history small > * {
+  flex: none;
+  min-width: min(11em, 100%);
+  max-width: 100%;
+  text-wrap: balance;
+}
+.overview .ov-investigate { display: grid; justify-items: end; font-size: 13px; }
 .overview summary { padding: 9px 0; min-height: var(--control); cursor: pointer; }
 .overview summary:hover { background-color: var(--raise); }
 .overview summary::marker { color: var(--muted); }
@@ -217,7 +234,7 @@
 @media (min-width: 860px) and (max-height: 700px) {
   .overview .ov-strip { grid-template-columns: 146px minmax(0, 1fr); align-items: center; }
   .overview .ov-strip header { flex-direction: column; align-items: start; gap: 0; }
-  .overview .ov-strip .ov-more { margin-left: -6px; }
+  .overview .ov-strip header .ov-more { margin-left: -6px; }
 }
 @media (max-width: 859px) {
   .overview { padding-block: 14px; }
@@ -228,6 +245,8 @@
   .overview { --cloud: 64px; }
   .overview header { column-gap: 8px; }
   .overview .ov-strip > dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview .ov-pipeline { grid-template-columns: minmax(0, 1fr); }
+  .overview .ov-investigate { display: flex; gap: 12px; margin-left: -6px; }
   .overview .ov-gauge { gap: 8px; grid-template-columns: 6px minmax(0, 1fr) minmax(0, .75fr) minmax(0, 1.3fr); }
   .overview .ov-bars { gap: 1px; }
   .overview .ov-bars button { font-size: 12px; }

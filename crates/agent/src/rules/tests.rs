@@ -310,20 +310,23 @@ fn the_repository_pack_loads() {
     let rules = load_at_start(&dirs.config);
     assert!(!rules.pack_refused());
     assert_eq!(rules.pack().map(PackRecord::pack), Some("default"));
-    assert_eq!(rules.pack().map(PackRecord::version), Some(7));
+    assert_eq!(rules.pack().map(PackRecord::version), Some(9));
     assert_eq!(
         ids(&rules),
         [
             "LNX-C2-0001",
+            "LNX-C2-0002",
             "LNX-EXEC-0001",
             "LNX-EXEC-0004",
             "LNX-EXEC-0008",
             "LNX-EXEC-0009",
             "LNX-PERSIST-0001",
-            "LNX-PERSIST-0002"
+            "LNX-PERSIST-0002",
+            "LNX-PERSIST-0003",
+            "LNX-PERSIST-0005"
         ]
     );
-    assert_eq!(counter(&rules, "rules.loaded"), Some(7));
+    assert_eq!(counter(&rules, "rules.loaded"), Some(10));
     // The starter scan content loads with the pack: every entry of the
     // list and every YARA file.
     let list = fs::read_to_string(root.join("ioc/eset-linux.ioc.txt")).unwrap();
@@ -695,6 +698,7 @@ fn matches<'a>(rules: &'a Rules, cwd: &str) -> Vec<(&'a str, Mode)> {
     let mut input = event(Priority::Normal, 1);
     input.payload = EventPayload::ProcessExec(Exec {
         argv: Argv::from_args(["example"]),
+        requested_path: None,
         cwd: Some(cwd.into()),
         env: None,
         stdio: None,
@@ -962,6 +966,7 @@ fn home_health_counts_each_lookup_even_when_the_pack_is_refused() {
                 home_read_failures: failures,
                 evaluations_exhausted: 0,
                 content: None,
+                ip_quality: None,
             }
         );
     };
@@ -1475,12 +1480,56 @@ fn an_empty_set_has_no_lists() {
 }
 
 #[test]
+fn local_ip_quality_uses_declared_utc_days_without_expiring_lists() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dirs = Dirs::new("ioc-dates");
+    dirs.ioc_pack(1, &local_net("demo-hashes", "203.0.113.0/24"));
+    put(
+        &dirs.local(),
+        "hash.ioc.txt",
+        ioc_list("local-hash", "sha256", &[]).as_bytes(),
+    );
+    for (id, date, addr) in [
+        ("old", "2024-02-28", "192.0.2.1"),
+        ("leap", "2024-02-29", "192.0.2.2"),
+        ("next", "2024-03-31", "192.0.2.3"),
+        ("impossible", "2023-02-29", "192.0.2.4"),
+        ("bad", "not-a-date", "192.0.2.5"),
+    ] {
+        let text = local_net(&format!("local-{id}"), addr)
+            .replace("#type: ip", &format!("#type: ip\n#date: {date}"));
+        put(&dirs.local(), &format!("{id}.ioc.txt"), text.as_bytes());
+    }
+    let rules = load_at_start(&dirs.config);
+    assert!(!rules.pack_refused());
+    assert_eq!(rules.ioc_local_skipped(), 1);
+    assert_eq!(listed(&rules, "192.0.2.5"), None);
+    let counts = |now| {
+        let counts = rules.ip_quality(now);
+        counts.items().iter().map(|c| c.value).collect::<Vec<_>>()
+    };
+    // March 30 UTC: February 29 is exactly 30 days ago, not stale.
+    let today = UNIX_EPOCH + Duration::from_secs(1_711_756_800);
+    assert_eq!(counts(today - Duration::from_nanos(1)), [4, 0, 1, 1]);
+    assert_eq!(counts(today), [4, 1, 1, 1]);
+    assert_eq!(counts(today + Duration::from_secs(86_400)), [4, 2, 0, 1]);
+    assert_eq!(counts(UNIX_EPOCH - Duration::from_secs(1)), [4, 0, 0, 4]);
+    assert_eq!(listed(&rules, "192.0.2.1").as_deref(), Some("local-old"));
+    assert_eq!(listed(&rules, "192.0.2.3").as_deref(), Some("local-next"));
+}
+
+#[test]
 fn status_distinguishes_a_skipped_list_from_no_input() {
     let dirs = Dirs::new("ioc-status");
     dirs.good_pack(1);
     assert_eq!(load_at_start(&dirs.config).content_counters(), None);
     put(&dirs.local(), "bad.ioc.txt", b"invalid");
-    let skipped = load_at_start(&dirs.config).content_counters().unwrap();
+    let rules = load_at_start(&dirs.config);
+    let quality = rules.ip_quality(SystemTime::now());
+    assert_eq!(quality.items().len(), 4);
+    assert!(quality.items().iter().all(|c| c.value == 0));
+    let skipped = rules.content_counters().unwrap();
     assert!(
         skipped
             .items()

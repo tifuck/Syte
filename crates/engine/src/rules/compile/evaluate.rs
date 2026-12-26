@@ -1,9 +1,14 @@
-//! Single-event dispatch and condition evaluation (RULES.md 5, 6, 12).
+//! Single-event and sequence dispatch and condition evaluation (RULES.md 5–7, 12).
+
+mod sequence;
+
+pub use sequence::SequenceState;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use syte_common::{Event, EventKind, Mode, PathText, ProcessEvidence, ProcessSnapshot, Severity};
 
@@ -11,10 +16,10 @@ use super::matcher::EVENT_SCAN_LIMIT;
 use super::{
     CompilationPlan, CompileError, EventBudget, PlannedRule, TextHits, TextMatchers, WorkExhausted,
 };
-use crate::alert::{Context, Matched, RuleMatch};
+use crate::alert::{Cited, Context, Matched, RuleMatch};
 use crate::ioc::IocSet;
 use crate::process_tree::ProcessTree;
-use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX};
+use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX, SEQUENCE_STEPS_MAX};
 use crate::rules::resolve::cmdline;
 use crate::rules::{
     Cidr, Compare, Condition, Entry, EventFields, Field, FieldTest, FieldValue, Form, Op, RuleSet,
@@ -37,6 +42,8 @@ pub struct CompiledRules {
 pub(in crate::rules) struct Dispatch {
     settings: Vec<(Mode, Option<Severity>)>,
     buckets: [Vec<usize>; EventKind::ALL.len()],
+    sequences: [Vec<usize>; EventKind::ALL.len()],
+    barrier_horizon: Duration,
     text: TextMatchers,
 }
 
@@ -51,6 +58,65 @@ pub struct EventMatches<'a> {
     /// A rule read `process.first_seen.exe`: another value can change the
     /// matches.
     first_seen_read: bool,
+}
+
+/// Completed sequences, retaining the events of all earlier steps independently
+/// of the mutable state and borrowing the triggering event and generation.
+#[derive(Debug)]
+pub struct SequenceMatches<'a> {
+    event: &'a Event,
+    rules: Vec<(PlannedRule<'a>, Vec<Arc<Event>>)>,
+    lineage: Vec<ProcessEvidence>,
+    target: Option<ProcessEvidence>,
+}
+
+impl SequenceMatches<'_> {
+    // Only restore a missing snapshot when the tree still identifies the
+    // cited exec's exact observation at the last step. A key can span execs.
+    fn complete_actor(&mut self, tree: &ProcessTree) {
+        let Some(actor) = self.lineage.last_mut() else {
+            return;
+        };
+        if actor.snapshot.is_some() || self.event.kind() == EventKind::ProcessExec {
+            return;
+        }
+        let at = self.event.ts_mono_ns;
+        let Some(current) = tree.get_at(actor.key, at).and_then(|p| p.snapshot_at(at)) else {
+            return;
+        };
+        for event in self.rules.iter().flat_map(|(_, events)| events) {
+            if event.kind() == EventKind::ProcessExec
+                && let Some(process) = &event.proc
+                && process.key == actor.key
+                && let Some(snapshot) = &process.snapshot
+                && std::ptr::eq(snapshot.as_ref(), current)
+            {
+                actor.snapshot = Some(Arc::clone(snapshot));
+                break;
+            }
+        }
+    }
+
+    /// Visit in load order. The cited events live through the callback.
+    pub fn visit(&self, mut f: impl FnMut(Mode, RuleMatch<'_>)) {
+        for (hit, events) in &self.rules {
+            let earlier: Vec<_> = events.iter().map(|event| Cited::Event(event)).collect();
+            let matched = RuleMatch {
+                rule: hit.rule,
+                severity_override: hit.severity_override,
+                matched: Matched::Sequence {
+                    earlier: &earlier,
+                    last: self.event,
+                },
+                context: Context {
+                    lineage: &self.lineage,
+                    target: self.target.as_ref(),
+                    ..Context::default()
+                },
+            };
+            f(hit.mode, matched);
+        }
+    }
 }
 
 /// What a `process.exec` event matches in addition if its executable turns
@@ -139,8 +205,33 @@ impl Dispatch {
             .iter()
             .map(|r| (r.mode, r.severity_override))
             .collect();
+        let mut sequences = std::array::from_fn(|_| Vec::new());
+        let mut barrier_horizon = Duration::ZERO;
+        for planned in plan.rules() {
+            if planned.mode != Mode::Off
+                && let Form::Sequence(sequence) = planned.rule.form()
+            {
+                let mut kinds = planned.rule.form().kinds();
+                // Invalidate a prior image even when neither kind is a step.
+                if sequence.by().contains(&Field::ProcessKey) {
+                    barrier_horizon = barrier_horizon.max(sequence.window());
+                    kinds = kinds
+                        .with(EventKind::ProcessExec)
+                        .with(EventKind::ProcessExit);
+                }
+                for kind in kinds.iter() {
+                    sequences[kind as usize].push(planned.index);
+                }
+            }
+        }
+        let mut buckets = plan.buckets;
+        for bucket in &mut buckets {
+            bucket.retain(|&i| matches!(plan.rules[i].rule.form(), Form::Single(_)));
+        }
         Self {
-            buckets: plan.buckets,
+            buckets,
+            sequences,
+            barrier_horizon,
             settings,
             text,
         }
@@ -263,6 +354,7 @@ impl CompiledRules {
                 .rules
                 .iter()
                 .filter_map(|&index| self.planned(index))
+                .filter(|hit| matches!(hit.rule.form(), Form::Single(_)))
                 .collect(),
             lineage: held.lineage.clone(),
             target: held.target.clone(),
@@ -272,22 +364,133 @@ impl CompiledRules {
 
     fn planned(&self, index: usize) -> Option<PlannedRule<'_>> {
         let rule = self.set.rules().get(index)?;
-        // CompilationPlan rejects every other form before publication.
-        let Form::Single(single) = rule.form() else {
-            return None;
-        };
         let &(mode, severity_override) = self.dispatch.settings.get(index)?;
         Some(PlannedRule {
             index,
             rule,
-            single,
             mode,
             severity_override,
         })
     }
 
-    /// Evaluate after `tree.observe(event)`. Return enabled matches in load
-    /// order or discard the whole event on exhaustion. Alerts never dispatch.
+    /// Advance sequences once per observed event, not on first-seen retries.
+    /// Exhaustion accepts no steps, but an exec or exit still invalidates the
+    /// previous image and cannot be retried. Clear `state` on generation change.
+    pub fn correlate<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+        state: &mut SequenceState,
+    ) -> Result<SequenceMatches<'a>, WorkExhausted> {
+        scratch.budget.reset(EVENT_WORK_LIMIT, EVENT_SCAN_LIMIT);
+        self.correlate_budgeted(event, tree, &mut scratch.budget, state)
+    }
+
+    pub(super) fn correlate_budgeted<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        budget: &mut EventBudget,
+        state: &mut SequenceState,
+    ) -> Result<SequenceMatches<'a>, WorkExhausted> {
+        let mut matches = SequenceMatches {
+            event,
+            rules: Vec::new(),
+            lineage: Vec::new(),
+            target: None,
+        };
+        let Some(fields) = EventFields::new(event, tree) else {
+            return Ok(matches);
+        };
+        let kind = event.kind();
+        let mut evaluation = self.evaluation(fields, kind, MatchLane::Sequence, budget);
+        let lifecycle = matches!(kind, EventKind::ProcessExec | EventKind::ProcessExit);
+        let bucket = &self.dispatch.sequences[kind as usize];
+        let sequences = || {
+            bucket.iter().filter_map(|&index| {
+                let planned = self.planned(index)?;
+                let Form::Sequence(sequence) = planned.rule.form() else {
+                    return None;
+                };
+                Some((planned, sequence))
+            })
+        };
+        // Stage every mask before accepting any steps.
+        let mut staged = Vec::new();
+        let result = sequences().try_for_each(|(planned, sequence)| {
+            evaluation.budget.charge(1)?;
+            let mut mask = 0;
+            for (i, step) in sequence.steps().iter().enumerate() {
+                evaluation.budget.charge(1)?;
+                if step.kinds().contains(kind)
+                    && evaluation.accepts(planned.index, step.condition())?
+                {
+                    mask |= 1 << i;
+                }
+            }
+            if mask != 0 || lifecycle {
+                staged.push((planned, sequence, mask));
+            }
+            Ok(())
+        });
+        let begin = |state: &mut SequenceState| {
+            state.set_horizon(self.dispatch.barrier_horizon);
+            state.begin(event)
+        };
+        if let Err(error) = result {
+            // An image boundary applies even to rules not reached before
+            // exhaustion. Visit the whole bounded bucket without predicates.
+            if lifecycle && begin(state) {
+                for (planned, sequence) in sequences() {
+                    if sequence.by().contains(&Field::ProcessKey) {
+                        let _ = state.advance(planned.index, sequence, event, fields, 0);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        if !begin(state) || staged.is_empty() {
+            return Ok(matches);
+        }
+        // A `by` field may require IOC data even if no predicate read it.
+        evaluation.resolve_ioc();
+        for (planned, sequence, mask) in staged {
+            if let Some(earlier) =
+                state.advance(planned.index, sequence, event, evaluation.fields, mask)
+            {
+                matches.rules.push((planned, earlier));
+            }
+        }
+        if !matches.rules.is_empty() {
+            matches.lineage = fields.lineage();
+            matches.target = fields.target_evidence();
+            matches.complete_actor(tree);
+        }
+        Ok(matches)
+    }
+
+    fn evaluation<'event, 'scratch>(
+        &self,
+        fields: EventFields<'event>,
+        kind: EventKind,
+        lane: MatchLane,
+        budget: &'scratch mut EventBudget,
+    ) -> Evaluation<'event, '_, 'scratch> {
+        Evaluation {
+            fields,
+            first_seen_read: false,
+            ioc: self.ioc.as_deref(),
+            kind,
+            lane,
+            text: &self.dispatch.text,
+            hits: HashMap::new(),
+            budget,
+        }
+    }
+
+    /// Evaluate after `tree.observe(event)`. Return enabled single-event matches
+    /// in load order or discard the whole event on exhaustion. Alerts never dispatch.
     pub fn evaluate(
         &self,
         event: &Event,
@@ -325,39 +528,26 @@ impl CompiledRules {
             return Ok((matches, false));
         };
         let kind = event.kind();
-        let mut state = Evaluation {
-            fields: fields.with_first_seen_exe(first_seen_exe),
-            first_seen_read: false,
-            ioc: self.ioc.as_deref(),
-            kind,
-            text: &self.dispatch.text,
-            hits: HashMap::new(),
-            budget: &mut scratch.budget,
-        };
+        let fields = fields.with_first_seen_exe(first_seen_exe);
+        let mut state = self.evaluation(fields, kind, MatchLane::Single, &mut scratch.budget);
         for &index in &self.dispatch.buckets[kind as usize] {
             state.budget.charge(1)?;
             let Some(planned) = self.planned(index) else {
                 continue;
             };
-            if let Some(condition) = planned.single.condition() {
-                let mut pass = Pass {
-                    rule: index,
-                    results: [None; DECISIONS_MAX],
-                    allow_tree: false,
-                };
-                let mut result = state.condition(condition, &mut pass)?;
-                if result.is_none() {
-                    pass.allow_tree = true;
-                    result = state.condition(condition, &mut pass)?;
-                }
-                if result != Some(true) {
-                    continue;
-                }
+            if let Form::Single(single) = planned.rule.form()
+                && state.accepts(index, single.condition())?
+            {
+                matches.push(planned);
             }
-            matches.push(planned);
         }
         Ok((matches, state.first_seen_read))
     }
+}
+
+enum MatchLane {
+    Single,
+    Sequence,
 }
 
 struct Evaluation<'event, 'rules, 'scratch> {
@@ -366,6 +556,7 @@ struct Evaluation<'event, 'rules, 'scratch> {
     // Taken by the first `net.remote.ioc` test: at most one lookup per event.
     ioc: Option<&'rules IocSet>,
     kind: EventKind,
+    lane: MatchLane,
     text: &'rules TextMatchers,
     // One bitmap per field and depth, never per rule, occurrence or argument.
     // At most 16 copies of this kind's compiled predicate slots (RULES.md 6.3).
@@ -373,9 +564,10 @@ struct Evaluation<'event, 'rules, 'scratch> {
     budget: &'scratch mut EventBudget,
 }
 
-// One root map, then at most one group and one child map per depth
-// on each field's path. Every validated branch ends in a field.
-const DECISIONS_MAX: usize = 1 + FIELD_CONDITIONS_MAX * (1 + 2 * COMBINATOR_DEPTH_MAX);
+// Slots are rule-local across steps. One root map per step, then at most
+// one group and one child map per depth on each field's path.
+const DECISIONS_MAX: usize =
+    SEQUENCE_STEPS_MAX + FIELD_CONDITIONS_MAX * (1 + 2 * COMBINATOR_DEPTH_MAX);
 
 struct Pass {
     rule: usize,
@@ -388,6 +580,27 @@ struct Pass {
 type Decision = Result<Option<bool>, WorkExhausted>;
 
 impl<'rules> Evaluation<'_, 'rules, '_> {
+    fn accepts(
+        &mut self,
+        rule: usize,
+        condition: Option<&Condition>,
+    ) -> Result<bool, WorkExhausted> {
+        let Some(condition) = condition else {
+            return Ok(true);
+        };
+        let mut pass = Pass {
+            rule,
+            results: [None; DECISIONS_MAX],
+            allow_tree: false,
+        };
+        let mut result = self.condition(condition, &mut pass)?;
+        if result.is_none() {
+            pass.allow_tree = true;
+            result = self.condition(condition, &mut pass)?;
+        }
+        Ok(result == Some(true))
+    }
+
     fn condition(&mut self, condition: &Condition, pass: &mut Pass) -> Decision {
         if let Some(result) = pass.results[condition.slot] {
             return Ok(Some(result));
@@ -418,12 +631,16 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
         Ok(result)
     }
 
+    fn resolve_ioc(&mut self) {
+        if let Some(ioc) = self.ioc.take() {
+            self.fields = self.fields.with_ioc(ioc);
+        }
+    }
+
     fn field(&mut self, rule: usize, test: &FieldTest) -> Result<bool, WorkExhausted> {
         let field = test.field();
-        if field == Field::NetRemoteIoc
-            && let Some(ioc) = self.ioc.take()
-        {
-            self.fields = self.fields.with_ioc(ioc);
+        if field == Field::NetRemoteIoc {
+            self.resolve_ioc();
         }
         self.first_seen_read |= field == Field::ProcessFirstSeenExe;
         // Resolve joined fields as argv first. Existence and truncation need
@@ -442,6 +659,9 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
                 let matched = match (op, value.as_ref()) {
                     (Op::Exists(want), value) => *want == value.is_some(),
                     (_, None) => false,
+                    // Preflight permits only positive root references; the
+                    // state's lookup compares the complete typed tuple.
+                    (Op::Ref(_), Some(_)) => true,
                     (Op::Text(_) | Op::Regex(_) | Op::Glob(_), Some(value)) => self
                         .text_hits(field, depth, value, field != source)?
                         .contains(rule, test.index(), index),
@@ -480,7 +700,13 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
         } else {
             value
         };
-        Ok(slot.insert(self.text.matches(self.kind, field, input, self.budget)?))
+        let hits = match self.lane {
+            MatchLane::Single => self.text.matches(self.kind, field, input, self.budget),
+            MatchLane::Sequence => self
+                .text
+                .matches_sequence(self.kind, field, input, self.budget),
+        }?;
+        Ok(slot.insert(hits))
     }
 }
 
@@ -550,7 +776,7 @@ fn scalar(
         (Op::AnyBits(mask), V::Int(n)) => n & mask != 0,
         (Op::AllBits(mask), V::Int(n)) => n & mask == *mask,
         (Op::Cidr(list), V::Ip(ip)) => any(list, budget, |net| in_network(*ip, *net))?,
-        // The parser checks operand classes; the plan rejects step refs.
+        // The parser checks operand classes.
         _ => false,
     })
 }

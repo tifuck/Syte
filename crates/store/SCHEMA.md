@@ -179,8 +179,9 @@ alert retention.
 - `action` TEXT: what, a dotted name. Used today: `alert.acknowledge`
   (by an operator), `alert.reopen` (by the agent, when a dedupe update
   reaches an acknowledged alert), `allowlist.add` and `allowlist.remove`
-  (by an operator) and `allowlist.expire` (by the agent). P4.1.3 adds the
-  response actions.
+  (by an operator), `allowlist.expire` (by the agent), `manual.` plus
+  a `ManualAction` name (operator, always with an alert key), and
+  `block_exec` (pre-exec rule, no alert key).
 - `alert_boot_id` BLOB: why: the alert's boot id; NULL for an action no
   alert caused.
 - `alert_event_id` INTEGER: the alert's event id (u64); NULL with
@@ -191,8 +192,11 @@ alert retention.
 - `actor_user` TEXT: for `operator`: the user (json, `User`).
 - `target` TEXT: what the action acted on (json, shape per action): a
   process key, path, address or allowlist entry (the whole entry, see
-  `allowlists`). NULL for alert actions.
-- `outcome` TEXT: result. Used today: `ok`. P4.1.3 adds the rest.
+  `allowlists`). NULL for acknowledgement and reopen. For manual actions,
+  the private `ManualTarget`, or NULL on an early refusal or failure.
+- `outcome` TEXT: `ok` for administrative changes. Manual previews use
+  `simulated`, `refused` or `failed`; real requests use `pending`, `done`,
+  `refused` or `failed`.
 - `dry_run` INTEGER: 1 if only simulated.
 - `detail` TEXT: extra facts per action (json); NULL if none.
 - Index `action_audit_by_alert` on `(alert_boot_id, alert_event_id)`:
@@ -205,9 +209,53 @@ with `LIMIT` capped at 64. It needs no offset, join or new index. Labels
 are restricted to known names. Only allowlist targets are read, capped at
 128 KiB before JSON decoding, to recover the entry id and scope without
 looking up a possibly deleted entry. Duplicate top-level target keys are
-rejected, including escaped spellings. The query omits `actor_rule`,
-`actor_user` and `detail` entirely. The response label spelling must be
-checked against the writer when P4.1.3 lands.
+rejected, including escaped spellings. For manual actions the reader
+validates a bounded `actor_user` (UID 0) and requires a NULL `actor_rule`.
+It returns neither field nor `detail`. Manual rows never enter the alert's
+acknowledgement/reopen history or advance its change cursor.
+
+A pre-exec intent has `actor_kind` `rule`, `actor_rule` `ioc:<local-id>`,
+`dry_run` 0 and NULL alert key, `actor_user` and `detail`. Its private
+`target` is a JSON object with `process`, `file_id`, `path`, `digest` and
+`list` in common-crate wire form. Only the finalizer reads that target,
+bounded at 32 KiB, checking canonical encoding and agreement with the rule.
+An unresolved `pending` intent survives pruning. A confirmed denial becomes
+`done`, a confirmed non-denial `failed`; neither is a manual receipt.
+
+Manual `detail` is private JSON `[receipt, outcome, claim]`. Receipt and
+claim are positive audit sequences or null; outcome is `ActionOutcome` or
+null for a pending intent. A recovery names its original receipt; that
+original's claim names the pending recovery. The store checks the alert,
+action pair and exact target and reserves the receipt in the same immediate
+transaction as the intent. A successful recovery replaces the original's
+`detail` with the JSON string `"retired"`; refusal or failure clears the
+claim instead. An interrupted recovery stays claimed, never auto-retried.
+The public outcome of a recovered pending original remains `pending`: the
+original result was never confirmed.
+
+Private lookup reads one primary key, bounds `actor_user`, `target` and
+`detail` at 2, 32 and 4 KiB respectively, and checks canonical encoding,
+target shape and outcome consistency. Only a completed suspension permits
+resume. Pending quarantine or block intents require independent vault or
+active nft proof, as do completed ones. Only a real IP block finalized with
+failure reason `nft transaction unsuccessful or result unknown` qualifies
+for the same proof check. A retired failed block implies that exact reason.
+
+Age pruning preserves unresolved pending intents and unretired reversible
+originals even after alert removal. Unclaimed IP blocks, including pending
+and indeterminate commits, require both more than 1,200 seconds of wall
+age since intent (600-second nft timeout plus margin) and at least 1,200
+seconds of monotonic time since observation before losing this protection.
+A recovery claim pins the original until resolved. Normal audit age and
+stored-alert rules always apply.
+
+Each connection tracks two audit sequences in memory: the largest observed
+at a prune and the last observation that has aged a full monotonic window.
+At most once per window, under the immediate write lock, pruning promotes
+the previous observation and samples the newest sequence by primary key.
+Later inserts cannot inherit the earlier age because sequences are never
+reused. Reopening starts with no mature sequence. Infrequent pruning and
+restarts may therefore extend retention.
 
 ## `fim_baseline`
 

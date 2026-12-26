@@ -5,6 +5,22 @@ document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case') || '';
   if (!scenario.startsWith('obs-')) return;
+  const limited = scenario === 'obs-ip-limited';
+  const absent = scenario === 'obs-ip-absent';
+  const pastLoss = scenario === 'obs-ip-detached-loss';
+  const detached = scenario === 'obs-ip-detached' || pastLoss;
+  const loss = scenario === 'obs-ip-loss';
+  const impossible = scenario === 'obs-ip-impossible';
+  const dates = loss || impossible || scenario === 'obs-ip-dates';
+  const conflict = ['obs-ip-conflict', 'obs-ip-invalid-built', 'obs-ip-duplicate-built'].includes(scenario);
+  const duplicate = scenario === 'obs-ip-duplicate';
+  const truncated = scenario === 'obs-ip-truncated';
+  const states = [
+    ['established', 'Established'], ['syn_sent', 'SYN sent'], ['syn_recv', 'SYN received'],
+    ['fin_wait1', 'FIN wait 1'], ['fin_wait2', 'FIN wait 2'], ['time_wait', 'Time wait'], ['close', 'Closed'],
+    ['close_wait', 'Close wait'], ['last_ack', 'Last ACK'], ['listen', 'Listening'], ['closing', 'Closing'],
+    ['new_syn_recv', 'New SYN received'], ['bound_inactive', 'Bound inactive']
+  ];
 
   const boot = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
   const otherBoot = '12345678-1234-1234-1234-123456789abc';
@@ -12,6 +28,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const names = ['relay', 'indexer', 'session', 'archive', 'worker', 'notifier', 'preview', 'monitor'];
   const modes = [0o755, 0o775, 0o757, 0o4755, 0o2750, 0o1755, 0o4555, 0o700];
   let calls = 0;
+  let corrupt;
 
   function sample() {
     const processes = Array.from({ length: 42 }, (_, i) => {
@@ -49,6 +66,34 @@ document.addEventListener('DOMContentLoaded', () => {
         data.processes = []; data.sockets = []; data.eligible = 0; data.offered = 0;
         if (scenario === 'obs-gap-empty') { data.incomplete = true; data.gaps.denied = 3; data.gaps.missing = 1; }
         break;
+      case 'obs-tcp-states':
+        sockets.length = 17;
+        states.forEach(([state], i) => {
+          const socket = sockets[i];
+          socket.inode = String(100 + i);
+          socket.tcp_state = state;
+          socket.listening = state === 'listen';
+          socket.connection = { protocol: 'tcp', local: `192.0.2.5:${8080 + i}` };
+          if (!socket.listening && state !== 'bound_inactive') socket.connection.remote = '203.0.113.7:443';
+        });
+        corrupt?.(sockets);
+        break;
+      case 'obs-context':
+        processes[0].key.start_ns = '9007199254740994';
+        processes[1].key.start_ns = '9007199254740993';
+        processes[0].session_leader = processes[1].key;
+        processes[0].net_namespace = '4:9007199254740995';
+        processes[0].executable.package = 'example-relay';
+        processes[1].executable.package = { str: '<indexer>', truncated: true };
+        processes[2].executable.package = { hex: 'ff', truncated: true };
+        Object.assign(processes[3].executable, { package: 'example-archive', package_checksum: true });
+        Object.assign(processes[4].executable, { package: 'example-worker', package_checksum: false });
+        corrupt?.(processes[0]);
+        break;
+      case 'obs-context-missing':
+        processes[1].net_namespace = '4:123';
+        processes[2].session_leader = processes[0].key;
+        break;
       case 'obs-key':
         processes[0].key.start_ns = '9007199254740993';
         processes[1].key.pid = 1501; processes[1].key.start_ns = '9007199254740993';
@@ -63,6 +108,10 @@ document.addEventListener('DOMContentLoaded', () => {
         break;
       case 'obs-reused':
         processes[0].key = { pid: 501, start_ns: '9007199254740992' };
+        processes[0].net_namespace = '4:123';
+        processes[0].session_leader = processes[0].key;
+        processes[0].executable.package = 'example-relay';
+        processes[0].executable.package_checksum = true;
         sockets[0].owner = { pid: 501, start_ns: '9007199254740993' };
         break;
       case 'obs-truncated':
@@ -105,7 +154,54 @@ document.addEventListener('DOMContentLoaded', () => {
   // Processes screen gets the same exact key so View process can select it.
   const processReads = new Set();
   const inject = reply => {
-    const body = processReads.delete(reply?.id) && reply.ok && reply.data?.[0];
+    const result = reply.ok && reply.data?.[0];
+    if (scenario.startsWith('obs-ip-') && result?.pipeline && scenario !== 'obs-ip-missing') {
+      const content = [{ name: 'ioc.sha256', value: '42' }];
+      if (scenario !== 'obs-ip-incomplete') content.push({ name: 'ioc.ip', value: scenario === 'obs-ip-zero' ? '0' : '7' });
+      result.rule_health = {
+        homes_dropped: '0', homes_unresolved: '0', home_read_failures: '0', evaluations_exhausted: '0', content
+      };
+      if (limited) {
+        content.push({ name: 'ioc.local_skipped', value: '2' });
+        result.pipeline = result.pipeline.filter(row => !row.name.startsWith('sensor.process.'));
+        result.pipeline.push({ name: 'sensor.process.built_in', value: '0' });
+      } else {
+        result.pipeline.push({ name: 'sensor.process.connect.attached', value: detached || absent ? '0' : '1' });
+        const built = value => result.pipeline.push({ name: 'sensor.process.built_in', value });
+        if (absent || scenario === 'obs-ip-conflict') built('0');
+        if (scenario === 'obs-ip-invalid-built') built('2');
+        if (scenario === 'obs-ip-duplicate-built') { built('1'); built('1'); }
+      }
+      if (dates || detached || absent || duplicate || truncated || scenario === 'obs-ip-loaded') {
+        const quality = [
+          { name: 'ioc.ip.local.lists', value: impossible ? '5' : '7' },
+          { name: 'ioc.ip.local.stale', value: dates ? '3' : '0' },
+          { name: 'ioc.ip.local.future', value: dates ? '2' : '0' },
+          { name: duplicate ? 'ioc.ip.local.stale' : 'ioc.ip.local.undated', value: dates ? '1' : '0' }
+        ];
+        result.rule_health.ip_quality = quality;
+        result.pipeline.push(
+          { name: 'sensor.process.connect.lost.ring', value: loss || pastLoss ? '9007199254740993' : '0' },
+          { name: 'sensor.process.connect.lost.unreadable', value: loss ? '5' : '0' },
+          { name: 'sensor.process.connect.records.malformed', value: loss || duplicate ? '6' : '0' },
+          { name: 'queue.evicted', value: loss ? '7' : '0' },
+          { name: duplicate ? 'sensor.process.connect.lost.ring' : 'queue.refused', value: loss ? '8' : '0' });
+        if (duplicate) {
+          content.push({ name: 'ioc.ip', value: '0' });
+          result.pipeline.push({ name: 'sensor.process.connect.attached', value: '0' });
+        }
+        if (truncated) {
+          result.rule_health.content = { items: content, truncated: true };
+          result.rule_health.ip_quality = { items: quality, truncated: true };
+          result.pipeline = { items: result.pipeline, truncated: true };
+        }
+      }
+    }
+    if (scenario === 'obs-ip-off' && result?.configured_mode) {
+      result.configured_mode = 'off';
+      if (result.effective_mode) result.effective_mode = 'off';
+    }
+    const body = processReads.delete(reply?.id) && result;
     if (body?.processes && Array.isArray(body.processes) && !body.processes.some(p => p?.key?.pid === 501 && p.key.start_ns === '9007199254740993')) {
       body.processes = [{ key: { pid: 501, start_ns: '9007199254740993' }, parent: null,
         name: 'relay', exe: '/opt/example/bin/relay', uid: '1000', tty: null, has_tty: false,
@@ -119,6 +215,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const post = bridge.postMessage;
   bridge.postMessage = message => {
     const request = JSON.parse(message);
+    if (limited && request.op === 'config.show') {
+      return window.agentReply({ id: request.id, ok: false, data: [], error: 'Permission denied on the agent socket' });
+    }
     if (request.op === 'processes') processReads.add(request.id);
     if (request.op !== 'observations') return post.call(bridge, message);
     calls++;
@@ -132,6 +231,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const assert = (ok, message) => { if (!ok) throw new Error(message); };
     const rows = () => document.querySelectorAll('.obs-record').length;
     const inspect = () => query('.obs-detail')?.textContent || '';
+    const fact = name => [...document.querySelectorAll('.obs-detail dt')].find(dt => dt.textContent === name)?.nextElementSibling.textContent;
     const network = Boolean(query('.obs-network'));
     const filter = name => [...document.querySelectorAll('.obs-chips button')].find(b => b.textContent === name).click();
     const search = value => {
@@ -142,7 +242,152 @@ document.addEventListener('DOMContentLoaded', () => {
     const link = () => query('.obs-detail .shell-link');
     const summary = query('.obs-coverage summary')?.textContent || '';
     const coverageText = query('.obs-coverage')?.textContent || '';
-    if (scenario === 'obs-key' || scenario === 'obs-expire') {
+    const destination = query('.obs-destination');
+    if (!network) assert(!destination, 'Destination coverage leaked into Files');
+    if (scenario.startsWith('obs-ip-')) {
+      assert(network && rows() === 42 && destination, 'Destination status must not replace the sample');
+      const zero = scenario === 'obs-ip-zero';
+      const missing = scenario === 'obs-ip-missing';
+      const off = scenario === 'obs-ip-off';
+      const unknown = missing || duplicate || truncated;
+      const count = unknown || scenario === 'obs-ip-incomplete' ? 'not reported' : zero ? '0 loaded' : '7 loaded';
+      const sensor = unknown || conflict ? 'not reported' : limited || absent ? 'not built in' : detached ? 'not attached' : 'attached';
+      assert(destination.textContent.includes(`IP indicators: ${count} · TCP hook: ${sensor}`), destination.textContent);
+      assert(destination.textContent.includes('Global mode: off') === off, 'Wrong mode');
+      const details = limited || dates || pastLoss || duplicate || truncated;
+      assert(destination.textContent.includes('Check details') === details, 'Wrong visible coverage warning');
+      assert(destination.classList.contains('obs-warning') === (zero || detached || off || absent || details), 'Wrong coverage warning');
+      const now = Date.now;
+      try {
+        if (limited) Date.now = () => now() + 60001;
+        destination.click();
+      } finally {
+        Date.now = now;
+      }
+      const notes = query('#overlay[open] #overlay-body')?.textContent || '';
+      assert(destination.textContent.includes('Last snapshot') && notes.includes('Refresh to check'), 'Unclear snapshot age');
+      assert(notes.includes('Stale status snapshot') === limited, 'Status age not checked on open');
+      assert(notes.includes('global mode unknown') === limited, 'Wrong configuration availability');
+      assert(notes.includes('lacks the process sensor') === (limited || absent), 'Missing sensor confused with unknown status');
+      if (limited) assert(notes.includes('lists skipped: 2') && notes.includes('all list types') && notes.includes('agent log'), 'Missing skipped lists');
+      assert(notes.includes('sampled socket holders') && notes.includes('outbound connection attempts') &&
+        notes.includes('including refused attempts'), 'Missing source distinction');
+      assert(notes.includes('Status counters truncated') === truncated, 'Wrong counter truncation');
+      if (impossible || duplicate || missing || truncated) {
+        assert(notes.includes('Local IP list dates: not reported') && !notes.includes('Date concerns:') &&
+          !notes.includes('Older than 30 UTC days:') && !notes.includes('Future date:') &&
+          !notes.includes('Missing or unusable date:'), 'Incomplete or impossible dates treated as valid');
+      } else if (dates) {
+        assert(notes.includes('Local IP lists loaded: 7') && notes.includes('Older than 30 UTC days: 3') &&
+          notes.includes('Future date: 2') && notes.includes('Missing or unusable date: 1') &&
+          notes.includes('do not establish trust or expire lists'), 'Missing advisory dates');
+      }
+      if (loss) {
+        assert(notes.includes('TCP attempt gaps since agent startup — Ring loss: 9007199254740993 · Unreadable: 5 · Malformed: 6') &&
+          notes.includes('Shared queue losses since agent startup (all event types) — Evicted: 7 · Refused: 8'), 'Wrong loss scope or counts');
+      } else if (pastLoss) {
+        assert(notes.includes('TCP attempt gaps since agent startup — Ring loss: 9007199254740993'), 'Detached hook lost historical counts');
+      } else if (duplicate || missing || truncated) {
+        assert(notes.includes('Ring loss: not reported') && notes.includes('Refused: not reported') &&
+          !notes.includes('0 recorded') && !notes.includes('None reported'), 'Unknown counters treated as zero');
+        if (duplicate) assert(notes.includes('Malformed: 6') && !notes.includes('Unreadable:'), 'Mixed counters mishandled');
+      } else if (scenario === 'obs-ip-loaded' || detached || absent) {
+        assert(notes.includes('Date concerns: 0 recorded') && notes.includes('TCP attempt gaps since agent startup — 0 recorded') &&
+          notes.includes('all event types) — 0 recorded'), 'Complete zero counters not distinguished');
+        assert(notes.includes('Zero gaps do not mean that attempts were observed'), 'Zero losses imply observation');
+      } else if (limited) {
+        assert(notes.includes('Current destination coverage unknown') && !notes.includes('0 recorded') &&
+          !notes.includes('None reported'), 'Stale status treated as current');
+      }
+      assert(notes.includes('effective mode of LNX-C2-0001') && notes.includes('does not block'), 'Rule activation overstated');
+      assert(notes.includes('*.ioc.txt') === zero && notes.includes('reload the agent') === zero, 'Wrong list guidance');
+      assert(notes.includes('Without the TCP hook') === detached, 'Wrong sensor guidance');
+      query('#close').click();
+    } else if (scenario === 'obs-tcp-states') {
+      assert(network && rows() === 17, 'Mixed state sample unavailable');
+      for (const [i, [, label]] of states.entries()) {
+        search(`${501 + i}@${1 + i}`);
+        const row = query('.obs-record .obs-extra')?.textContent;
+        assert(rows() === 1 && row.startsWith(label) && fact('State') === label, `Wrong sampled state: ${label}`);
+        if (i === 0) assert(row.includes('203.0.113.7:443') && fact('Peer') === '203.0.113.7:443', 'State hid peer');
+      }
+      search('515@15');
+      assert(fact('State') === 'Unknown' && query('.obs-record .obs-extra').textContent.startsWith('Unknown') &&
+        fact('Peer') === '203.0.113.24:457', 'Inferred TCP state from peer');
+      search('516@16');
+      assert(fact('State') === 'Not applicable (UDP)' && !query('.obs-record').textContent.includes('Unknown'), 'Implied TCP state on UDP');
+      search('FIN wait 1');
+      assert(rows() === 1 && fact('State') === 'FIN wait 1', 'Human state search');
+      search('new_syn_recv');
+      assert(rows() === 1 && fact('State') === 'New SYN received', 'Wire state search');
+      search('');
+      filter('Established'); assert(rows() === 1 && fact('State') === 'Established', 'Established filter');
+      filter('Pending (SYN)'); assert(rows() === 3 && fact('State') === 'SYN sent', 'Pending filter');
+      filter('TCP listeners'); assert(rows() === 2 && fact('State') === 'Listening', 'Legacy and current listeners');
+      try {
+        for (const change of [
+          s => { s[0].tcp_state = 'connected'; },
+          s => { s[0].tcp_state = 'listen'; },
+          s => { s[9].tcp_state = 'established'; },
+          s => { s[15].tcp_state = 'established'; }
+        ]) {
+          corrupt = change;
+          const error = await window.Agent.observations().catch(e => e);
+          assert(error.title === 'Invalid response', `Accepted malformed TCP state: ${change}`);
+        }
+      } finally {
+        corrupt = undefined;
+      }
+    } else if (scenario === 'obs-context') {
+      search('501@9007199254740994');
+      assert(rows() === 1 && fact('Session leader') === '502@9007199254740993' &&
+        fact('Network namespace') === '4:9007199254740995' && fact('Package') === 'example-relay', 'Lost process context');
+      assert(inspect().includes('host dpkg path owner, not proof of integrity or trust') &&
+        inspect().includes('does not establish ownership of the running executable or files inside a container'), 'Overstated package evidence');
+      assert(fact('dpkg checksum') === 'Unknown', 'Inferred checksum from package name');
+      assert(inspect().includes('not a login identity'), 'Implied login identity');
+      if (network) assert(inspect().includes('holder') && inspect().includes('does not prove where'), 'Implied socket origin');
+      search('502@9007199254740993');
+      assert(rows() === 1 && fact('Package') === '<indexer> … (truncated)' && !query('.obs-detail indexer'), 'Unsafe package text');
+      search('503@3');
+      assert(fact('Package') === 'hex: ff … (truncated)' && coverageText.includes('Package name truncated'), 'Missing truncation');
+      if (network) assert(!summary.includes('Partial'), 'Truncated package name changed socket coverage');
+      search('504@4');
+      assert(fact('dpkg checksum') === 'Matches' && inspect().includes('does not establish trust'), 'Overstated checksum match');
+      search('505@5');
+      assert(fact('dpkg checksum') === 'Differs' && inspect().includes('alone does not show malware'), 'Lost checksum difference');
+      try {
+        for (const change of [
+          p => { p.session_leader = { pid: 1, start_ns: '18446744073709551616' }; },
+          p => { p.session_leader = { ...p.key, extra: true }; },
+          p => { p.net_namespace = '4:340282366920938463463374607431768211456'; },
+          p => { p.net_namespace = '04:123'; },
+          p => { p.executable.package = 'é'.repeat(129); },
+          p => { p.executable.package_checksum = 'false'; },
+          p => { p.executable.package_checksum = null; },
+          p => { p.executable.package_checksum = 0; },
+          p => { delete p.executable.package; p.executable.package_checksum = false; },
+          p => { p.executable.package = ''; p.executable.package_checksum = true; },
+          p => { delete p.executable.package; p.executable.extra = true; },
+          p => { delete p.net_namespace; p.extra = true; }
+        ]) {
+          corrupt = change;
+          const error = await window.Agent.observations().catch(e => e);
+          assert(error.title === 'Invalid response', `Accepted malformed context: ${change}`);
+        }
+      } finally {
+        corrupt = undefined;
+      }
+    } else if (scenario === 'obs-context-missing') {
+      search('501@1');
+      assert(fact('dpkg checksum') === 'Unknown', 'Inferred checksum without package');
+      assert(rows() === 1 && fact('Package') === 'Not reported' && !inspect().includes('path owner') &&
+        fact('Session leader') === 'Not reported' && fact('Network namespace') === 'Not reported', 'Inferred missing context');
+      search('502@2');
+      assert(fact('Network namespace') === '4:123' && fact('Session leader') === 'Not reported', 'Namespace alone');
+      search('503@3');
+      assert(fact('Session leader') === '501@1' && fact('Network namespace') === 'Not reported', 'Leader alone');
+    } else if (scenario === 'obs-key' || scenario === 'obs-expire') {
       const original = window.Desktop;
       const now = Date.now;
       const calls = [];
@@ -180,14 +425,23 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(query('.obs-page').textContent.includes('Coverage is uncertain') === affected, 'Wrong empty state');
     } else if (scenario === 'obs-stale' || scenario === 'obs-boot') {
       assert(!link(), 'Stale or cross-boot process link');
-      if (scenario === 'obs-stale') assert(rows() === 42 && summary.includes('Stale'), 'Unmarked stale rows');
-      else assert(!rows() && query('.obs-page').textContent.includes('Boot changed'), 'Cross-boot records');
+      if (scenario === 'obs-stale') {
+        assert(rows() === 42 && summary.includes('Stale'), 'Unmarked stale rows');
+        if (network) {
+          destination.click();
+          assert(query('#overlay-body').textContent.includes('Last status snapshot'), 'Stale sample aged fresh status');
+          query('#close').click();
+        }
+      } else assert(!rows() && query('.obs-page').textContent.includes('Boot changed'), 'Cross-boot records');
     } else if (scenario === 'obs-reused') {
-      assert(network && inspect().includes('9007199254740993') && !inspect().includes('relay.service'), 'Wrong lifetime joined');
+      assert(fact('dpkg checksum') === 'Unknown', 'Borrowed checksum across process lifetimes');
+      assert(network && inspect().includes('9007199254740993') && !inspect().includes('relay.service') &&
+        !inspect().includes('example-relay') && !inspect().includes('4:123') && !inspect().includes('501@'), 'Wrong lifetime joined');
     } else if (scenario === 'obs-aggregate') {
       assert(coverageText.includes('42 offered of 512 eligible'), 'Missing offered/eligible: ' + coverageText);
       assert(summary.includes('Partial'), 'Aggregate incompleteness must be partial: ' + summary);
     } else if (scenario === 'obs-empty') {
+      if (network) assert(destination?.textContent.includes('IP indicators: not reported'), 'Empty sockets do not imply zero IPs');
       assert(rows() === 0 && summary.includes('Sample details') && coverageText.includes('0 offered of 0 eligible') &&
         !query('.obs-page').textContent.includes('Coverage is uncertain'), 'Empty sample ' + summary);
     } else if (scenario === 'obs-gap-empty') {
@@ -204,7 +458,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (network) {
         filter('TCP'); assert(rows() === 21, 'TCP ' + rows());
         filter('UDP'); assert(rows() === 21, 'UDP ' + rows());
-        filter('TCP listeners'); assert(rows() === 11, 'TCP listeners only ' + rows());
+        filter('TCP listeners'); assert(rows() === 11 && fact('State') === 'Listening', 'TCP listeners only ' + rows());
+        filter('Established'); assert(!rows(), 'Inferred established state');
+        filter('Pending (SYN)'); assert(!rows(), 'Inferred pending state');
         filter('With peer'); assert(rows() === 12, 'Expected peers ' + rows());
         filter('All');
         if (scenario !== 'obs-long') {

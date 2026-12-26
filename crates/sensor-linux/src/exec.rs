@@ -72,7 +72,8 @@ pub struct ExecFacts {
     pub stdio_state: StdioState,
     /// The file name passed to exec, unresolved (relative, through
     /// symlinks or `/dev/fd/<n>`). Not the exe path. `None` when the
-    /// program could not read it; the event is kept.
+    /// program could not read it; the event is kept. Moved to
+    /// [`Exec::requested_path`] at delivery only if enrichment is absent.
     pub filename: Option<PathText>,
     /// The exe's inode was read but the device `stat(2)` would report
     /// could not be proven (a filesystem whose `getattr` may report
@@ -142,6 +143,7 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
     let (stdio, stdio_state) = stdio(h, tty_nr.unwrap_or(0));
     let exec = Exec {
         argv,
+        requested_path: None,
         cwd: None,
         env: None,
         stdio,
@@ -174,7 +176,10 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
 impl ExecFacts {
     /// The `process.exec` event, stamped with [`boot_ns`](Self::boot_ns)
     /// and the given wall time ([`wall_ns`]).
-    pub fn into_event(self, wall: WallTime) -> SensorEvent {
+    pub fn into_event(mut self, wall: WallTime) -> SensorEvent {
+        if self.snapshot.exe.is_none() {
+            self.exec.requested_path = self.filename;
+        }
         SensorEvent {
             ts_mono_ns: MonoTime::from_nanos(self.boot_ns),
             ts_wall: wall,
@@ -475,6 +480,17 @@ mod tests {
             (None, None)
         );
         assert_eq!(facts.filename, Some(PathText::from("/bin/bash")));
+    }
+
+    #[test]
+    fn argv_does_not_supply_a_missing_filename() {
+        let h = with(flags::START | flags::ARGS);
+        let facts = convert(&record(h, b"", b"/bin/claimed\0")).unwrap();
+        let event = facts.into_event(WallTime::from_unix_nanos(0));
+        assert!(matches!(
+            event.payload,
+            EventPayload::ProcessExec(exec) if exec.requested_path.is_none()
+        ));
     }
 
     #[test]
@@ -806,7 +822,7 @@ mod tests {
             )
         };
         let facts = convert(&record(h, &name, &args)).unwrap();
-        let filename = facts.filename.unwrap();
+        let filename = facts.filename.clone().unwrap();
         assert!(filename.is_truncated());
         assert_eq!(filename.as_bytes(), &name[..]);
         assert_eq!(filename.as_str(), None);
@@ -814,6 +830,11 @@ mod tests {
         assert_eq!(kept[0].as_bytes(), b"a");
         assert!(kept[1].as_bytes().starts_with(b"b\xffc"));
         assert!(facts.exec.argv.is_truncated());
+        let event = facts.into_event(WallTime::from_unix_nanos(0));
+        assert!(matches!(
+            event.payload,
+            EventPayload::ProcessExec(exec) if exec.requested_path == Some(filename)
+        ));
         // A cut the decoder cannot confirm is refused, not guessed.
         let h = with(flags::START | flags::ARGS | flags::ARGS_CUT);
         assert_eq!(

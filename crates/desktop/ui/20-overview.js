@@ -39,7 +39,69 @@
 
   let showSensors = false;
 
-  function strip(status) {
+  function coverage(ctx) {
+    const box = el('div', 'ov-pipeline');
+    const report = el('div');
+    const links = el('div', 'ov-investigate');
+    const network = button('Network', () => go('network'), 'ov-more');
+    const host = button('Host details', () => document.getElementById('host').click(), 'ov-more');
+    for (const link of [network, host]) link.append(icon('right', 14));
+    links.append(network, host);
+    box.append(report, links);
+    function stale() {
+      report.replaceChildren(el('small', '', 'Coverage and loss totals unknown. Refresh the stale snapshot.'));
+    }
+    const age = Date.now() - ctx.now;
+    const pipeline = ctx.status.pipeline;
+    if (!(age >= 0 && age < 60000) || [ctx.configError, ctx.alertError, ctx.newerError].some(e =>
+      e?.title === 'Stale snapshot' || e?.title === 'Disconnected')) {
+      stale();
+    } else if (pipeline?.truncated) {
+      report.append(el('small', '', 'Coverage and loss totals unknown. Pipeline counters truncated.'));
+    } else {
+      const values = new Map();
+      for (const { name, value } of items(pipeline)) values.set(name, values.has(name) ? null : BigInt(value));
+      const built = values.get('sensor.process.built_in');
+      const hook = values.get('sensor.process.connect.attached');
+      function flag(label, value) {
+        const state = value === 1n ? 'on' : value === 0n ? 'off' : 'unknown';
+        return el('span', value === 0n ? 'ov-warn' : '', `${label}: ${state}`);
+      }
+      const tcp = built === 0n && (hook === undefined || hook === 0n) ? el('span', 'ov-warn', 'TCP attempts: not built in') :
+        flag('TCP attempts', built === undefined || built === 1n ? hook : null);
+      const current = el('small', 'ov-current');
+      current.append(el('strong', '', 'Coverage now'), ' · ', tcp, ' · Watches: ',
+        flag('preload', values.get('sensor.file.ld_so_preload.watched')), ', ',
+        flag('cron.d', values.get('sensor.file.cron_d.watched')), ', ',
+        flag('systemd', values.get('sensor.file.systemd_system.watched')));
+      const history = el('div', 'ov-history');
+      history.append(el('div', 'sr-only', 'Since startup: '));
+      const groups = [
+        [['TCP ring drops', 'sensor.process.connect.lost.ring'], ['TCP unreadable', 'sensor.process.connect.lost.unreadable']],
+        [['Queue evicted', 'queue.evicted'], ['Queue refused', 'queue.refused']],
+        [['Missed automatic live checks', 'alerts.live_missed'], ['Live checks refused (at capacity)', 'alerts.live_saturated']]
+      ];
+      for (const group of groups) {
+        const row = el('small');
+        for (const [label, key] of group) {
+          const value = values.get(key);
+          if (value != null) row.append(el(value ? 'strong' : 'span', '', `${label}: ${value.toLocaleString()}`));
+        }
+        if (row.childElementCount) history.append(row);
+      }
+      const totals = groups.flat();
+      const missing = totals.filter(([, key]) => values.get(key) == null).length;
+      if (missing) history.append(el('small', '', missing === totals.length ? 'Loss totals not reported' : 'Some loss totals unknown'));
+      report.append(current, history);
+      // A focused control can defer the shell's refresh.
+      const timer = setTimeout(stale, 60000 - age);
+      ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    }
+    return { box, stale };
+  }
+
+  function strip(ctx) {
+    const { status } = ctx;
     const sensors = items(status.sensors);
     const details = sensorPanel(status, sensors);
     const toggle = button('Sensor details', () => {
@@ -66,8 +128,9 @@
     }
     bar.append(stats);
     if (status.sensors?.truncated) bar.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
-    bar.append(details);
-    return bar;
+    const { box, stale } = coverage(ctx);
+    bar.append(box, details);
+    return { bar, stale };
   }
 
   function age(now, lastSeen) {
@@ -102,16 +165,21 @@
   let showOther;
 
   function review(ctx, open) {
-    const box = panel('Review', 'ov-review', el('small', '', ctx.alertError ? 'Unavailable' : `${open.length} open`));
+    const incomplete = ctx.partial || ctx.truncated;
+    const count = `${open.length} open${incomplete ? ' in loaded records' : ''}`;
+    const box = panel('Review', 'ov-review', el('small', '', ctx.alertError ? 'Unavailable' : count));
     if (ctx.alertError) {
       box.append(el('p', 'ov-note', `${ctx.alertError.title}. ${ctx.alertError.message}`), button('Retry', refresh, 'ov-retry'));
+    } else if (incomplete) {
+      box.append(el('small', 'ov-note', ctx.partial ? 'Newer alerts may be missing.' : 'History truncated. Some alerts may be missing.'));
     } else if (!open.length) {
       const message = !ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
-        'No loaded alerts in this range. Change the time range to see other records.' : 'No known open alerts in this range.';
+        'No loaded alerts in this range. Change the time range to see other records.' : !ctx.findings.length ?
+          'Only activity loaded in this range.' : 'No known open alerts in this range.';
       box.append(el('p', 'ov-note', message));
-      if (!ctx.alerts.length) box.append(button('Explore processes', () => go('processes'), 'ov-retry'));
     }
     if (ctx.alertError || !ctx.alerts.length) {
+      if (!ctx.alertError) box.append(button('Explore processes', () => go('processes'), 'ov-retry'));
       const probes = Desktop.capabilityRows(ctx.status.capabilities);
       probes.classList.add('ov-scroll');
       probes.tabIndex = 0;
@@ -119,13 +187,16 @@
       return box;
     }
     for (const a of open.slice(0, 3)) box.append(finding(a, ctx.now));
-    const others = ctx.alerts.filter(a => !isOpen(a));
+    const others = ctx.findings.filter(a => !isOpen(a));
     if (others.length) {
       const other = el('details');
       other.open = showOther ?? !open.length;
       other.addEventListener('toggle', () => { showOther = other.open; });
       other.append(el('summary', '', 'Other loaded alerts'), ...others.slice(0, 3).map(alertLink));
       box.append(other);
+    }
+    if (ctx.alerts.length > ctx.findings.length) {
+      box.append(el('small', 'ov-note', 'See the Activity filter in Alerts for first-seen paths and informational file content changes.'));
     }
     const all = button('All alerts', () => go('alerts'), 'ov-more');
     all.append(icon('right'));
@@ -249,12 +320,13 @@
     return [map, footer];
   }
 
-  async function processMap(box, title, ctx, open) {
+  async function processMap(box, title, ctx, open, stale) {
     let snapshot;
     try {
       [snapshot] = await Desktop.processes();
     } catch (error) {
       if (ctx.signal.aborted) return;
+      if (error.title === 'Disconnected') stale();
       title.textContent = 'Processes unavailable';
       box.lastElementChild.replaceWith(el('p', 'ov-note', `${error.title}. ${error.message}`), button('Retry', refresh, 'ov-retry'));
       return;
@@ -263,6 +335,7 @@
     box.lastElementChild.remove();
     if (snapshot.boot_id !== ctx.status.boot_id) {
       Desktop.markStale();
+      stale();
       title.textContent = 'Processes unavailable';
       box.append(el('p', 'ov-note ov-warn', 'Boot ID changed. Refresh before comparing processes.'), button('Refresh', refresh, 'ov-retry'));
       return;
@@ -293,19 +366,22 @@
     const head = box.firstElementChild;
     head.append(el('small', 'ov-legend ov-parent-key', 'Parent'));
     if (ctx.alertError) head.append(el('small', '', 'Matches unavailable'));
-    else head.append(el('small', matches ? 'ov-legend' : 'ov-legend ov-none', `${matches} open match${matches === 1 ? '' : 'es'}`));
+    else {
+      const scope = ctx.partial || ctx.truncated ? ' in loaded alerts' : '';
+      head.append(el('small', matches ? 'ov-legend' : 'ov-legend ov-none', `${matches} open match${matches === 1 ? '' : 'es'}${scope}`));
+    }
     box.append(...hive(rows, links, ctx.status, previous, missing));
   }
 
   function activity(ctx) {
-    const title = el('small', '', `${ctx.alerts.length} loaded by last seen`);
-    const box = panel('Alert activity', 'ov-activity', title);
-    const times = ctx.alerts.map(a => a.lastSeen);
+    const title = el('small', '', `${ctx.findings.length} loaded by last seen`);
+    const box = panel('Alerts over time', 'ov-activity', title);
+    const times = ctx.findings.map(a => a.lastSeen);
     const end = ctx.hours ? ctx.now : Math.max(...times);
     const start = ctx.from ?? Math.min(...times);
     const bins = Array.from({ length: end === start ? 1 : 24 }, () => []);
     const width = (end - start) / bins.length;
-    for (const a of ctx.alerts) {
+    for (const a of ctx.findings) {
       const index = width ? Math.floor((a.lastSeen - start) / width) : 0;
       bins[Math.min(index, bins.length - 1)].push(a);
     }
@@ -317,7 +393,7 @@
     const detail = el('div', 'ov-scroll');
     detail.hidden = true;
     function showBin(bin, time, trigger) {
-      const back = button('Back to activity', () => {
+      const back = button('Back to chart', () => {
         detail.hidden = true;
         plot.hidden = false;
         trigger.focus();
@@ -347,7 +423,7 @@
     });
     for (const t of (width ? [start, start + (end - start) / 2, end] : [start])) axis.append(el('small', '', label(t)));
     plot.append(bars, axis);
-    if (ctx.alerts.some(isOpen)) plot.append(el('small', 'ov-legend', 'Includes open alerts'));
+    if (ctx.findings.some(isOpen)) plot.append(el('small', 'ov-legend', 'Includes open alerts'));
     box.append(plot, detail);
     return box;
   }
@@ -391,7 +467,8 @@
     }
     if (sensors.length) list.append(el('small', 'ov-note',
       'Bars show the share of all records seen by reported sensors. Drops include refusals and evictions. Evicted events also count as accepted.'));
-    const losses = items(status.pipeline).filter(row => /(?:^|[._])(?:lost|dropped|refused|evicted|failed)(?:[._]|$)/.test(row.name));
+    const losses = items(status.pipeline).filter(row => /^alerts\.live_(missed|saturated|abandoned)$/.test(row.name) ||
+      /(?:^|[._])(?:lost|dropped|refused|evicted|failed)(?:[._]|$)/.test(row.name));
     const warnings = losses.filter(row => BigInt(row.value) > 0n).length;
     const coverage = disclosure(null);
     coverage.append(el('summary', warnings ? 'ov-warn' : '', `Loss and failure counters${warnings ? ` · ${warnings} nonzero` : ''}`));
@@ -405,7 +482,7 @@
   }
 
   Desktop.register('overview', async (root, ctx) => {
-    const open = ctx.alerts.filter(isOpen);
+    const open = ctx.findings.filter(isOpen);
     const page = el('div', 'overview');
     const title = el('h2', '', 'Observed processes');
     title.setAttribute('aria-live', 'polite');
@@ -413,9 +490,10 @@
     const map = panel('By parent', 'ov-map');
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
     atlas.append(map, review(ctx, open));
-    page.append(intro(ctx, title), atlas, strip(ctx.status));
-    if (!ctx.alertError && ctx.alerts.length) page.append(activity(ctx));
+    const { bar, stale } = strip(ctx);
+    page.append(intro(ctx, title), atlas, bar);
+    if (!ctx.alertError && ctx.findings.length) page.append(activity(ctx));
     root.append(page);
-    await processMap(map, title, ctx, open);
+    await processMap(map, title, ctx, open, stale);
   });
 })();

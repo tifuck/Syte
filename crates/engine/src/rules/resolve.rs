@@ -295,6 +295,7 @@ impl<'a> EventFields<'a> {
             F::ProcessArgs => V::Args(&exec()?.argv),
             F::ProcessCmdline => cmdline(&exec()?.argv),
             F::ProcessCwd => text(exec()?.cwd.as_ref()?),
+            F::ProcessRequestedPath => text(payload!(ProcessExec).requested_path.as_ref()?),
             F::ProcessEnvLdPreload => text(exec()?.env.as_ref()?.ld_preload.as_ref()?),
             F::ProcessEnvLdLibraryPath => text(exec()?.env.as_ref()?.ld_library_path.as_ref()?),
             F::ProcessEnvPath => text(exec()?.env.as_ref()?.path.as_ref()?),

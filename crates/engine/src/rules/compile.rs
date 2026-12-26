@@ -1,4 +1,4 @@
-//! Preflight and dispatch for single-event rules (RULES.md 5.6, 9.3, 10, 12).
+//! Preflight and dispatch for single-event and sequence rules (RULES.md 5.6, 7, 9.3, 10, 12).
 
 use std::collections::BTreeSet;
 
@@ -10,7 +10,7 @@ use super::limits::{
 };
 use super::{
     Condition, Entry, Field, Form, Glob, GlobOp, KindSet, Op, Override, Rule, RuleId, RuleSet,
-    Single, TextOp,
+    TextOp,
 };
 
 /// Why a candidate set could not be planned. No partial plan is returned.
@@ -32,11 +32,13 @@ pub enum CompileError {
     MatcherBuild(Field),
     /// Isolation ran out of attempts; refuse the entire load, not just the pack.
     IsolationExhausted,
-    /// Sequence and threshold rules require a stateful evaluator.
+    /// Threshold evaluation is not supported.
     UnsupportedForm(RuleId),
-    /// No resolver for this field on any of the rule's kinds.
+    /// No synchronous resolver for this field in this form.
     UnsupportedField(RuleId, Field),
-    /// Step references have no meaning in a single-event condition.
+    /// A sequence grouping field is not scalar.
+    UnsupportedBy(RuleId, Field),
+    /// Only direct scalar references from step two to one in a two-step sequence.
     UnsupportedRef(RuleId),
 }
 
@@ -47,8 +49,6 @@ pub struct PlannedRule<'a> {
     pub index: usize,
     /// The original validated rule, including alert metadata.
     pub rule: &'a Rule,
-    /// The supported form, without a second form check at dispatch.
-    pub single: &'a Single,
     /// Effective mode, including status and local overrides.
     pub mode: Mode,
     /// Severity replacement for the alert builder, if any.
@@ -87,12 +87,11 @@ impl<'a> CompilationPlan<'a> {
         let mut budget = Budget::default();
         let mut rules = Vec::with_capacity(input.size_hint().0);
         for (index, rule) in input.enumerate() {
-            let single = budget.check_rule(rule, &homes)?;
+            budget.check_rule(rule, &homes)?;
             let item = override_for(rule.id());
             rules.push(PlannedRule {
                 index,
                 rule,
-                single,
                 mode: super::effective_mode(item.and_then(Override::mode), rule.status(), global),
                 severity_override: item.and_then(Override::severity),
             });
@@ -100,7 +99,7 @@ impl<'a> CompilationPlan<'a> {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for planned in &rules {
             if planned.mode != Mode::Off {
-                for kind in planned.single.kinds().iter() {
+                for kind in planned.rule.form().kinds().iter() {
                     buckets[kind as usize].push(planned.index);
                 }
             }
@@ -196,19 +195,44 @@ pub(super) struct Budget {
     inputs: usize,
 }
 
+// The parser checks classes and kind coverage. Ancestor fields can still
+// resolve to multiple candidates, even when each candidate is scalar.
+fn scalar(field: Field) -> bool {
+    !field.name().starts_with("process.ancestors.")
+}
+
 impl Budget {
-    pub(super) fn check_rule<'a>(
+    pub(super) fn check_rule(
         &mut self,
-        rule: &'a Rule,
+        rule: &Rule,
         homes: &Homes<'_>,
-    ) -> Result<&'a Single, CompileError> {
-        let Form::Single(single) = rule.form() else {
-            return Err(CompileError::UnsupportedForm(rule.id().clone()));
-        };
-        if let Some(condition) = single.condition() {
-            self.check(condition, rule.id(), single.kinds(), homes)?;
+    ) -> Result<(), CompileError> {
+        match rule.form() {
+            Form::Single(single) => {
+                if let Some(condition) = single.condition() {
+                    self.check(condition, rule, single.kinds(), homes, false)?;
+                }
+            }
+            Form::Sequence(sequence) => {
+                for &field in sequence.by() {
+                    if field == Field::ProcessFirstSeenExe {
+                        return Err(CompileError::UnsupportedField(rule.id().clone(), field));
+                    }
+                    if !scalar(field) {
+                        return Err(CompileError::UnsupportedBy(rule.id().clone(), field));
+                    }
+                }
+                let steps = sequence.steps();
+                for (index, step) in steps.iter().enumerate() {
+                    if let Some(condition) = step.condition() {
+                        let allow_refs = steps.len() == 2 && index == 1;
+                        self.check(condition, rule, step.kinds(), homes, allow_refs)?;
+                    }
+                }
+            }
+            Form::Threshold(_) => return Err(CompileError::UnsupportedForm(rule.id().clone())),
         }
-        Ok(single)
+        Ok(())
     }
 
     // Depth and field count are bounded by the validated model. Charge a
@@ -216,23 +240,28 @@ impl Budget {
     fn check(
         &mut self,
         condition: &Condition,
-        id: &RuleId,
+        rule: &Rule,
         kinds: KindSet,
         homes: &Homes<'_>,
+        allow_refs: bool,
     ) -> Result<(), CompileError> {
+        let id = rule.id();
         for entry in condition.entries() {
             let test = match entry {
                 Entry::Field(test) => test,
                 Entry::All(group) | Entry::Any(group) | Entry::None(group) => {
                     for child in group {
-                        self.check(child, id, kinds, homes)?;
+                        self.check(child, rule, kinds, homes, false)?;
                     }
                     continue;
                 }
             };
             // W002: the field is genuinely absent on the remaining kinds.
             let width = kinds.intersection(test.field().kinds()).len();
-            if width == 0 {
+            if width == 0
+                || (test.field() == Field::ProcessFirstSeenExe
+                    && matches!(rule.form(), Form::Sequence(_)))
+            {
                 return Err(CompileError::UnsupportedField(id.clone(), test.field()));
             }
             for op in test.ops() {
@@ -253,8 +282,16 @@ impl Budget {
                         }
                     }
                     Op::Regex(patterns) => self.fanout(id, width, patterns.len())?,
-                    Op::Ref(_) => return Err(CompileError::UnsupportedRef(id.clone())),
-                    Op::Eq(_)
+                    Op::Ref(reference)
+                        if !allow_refs
+                            || reference.step() != 0
+                            || !scalar(test.field())
+                            || !scalar(reference.field()) =>
+                    {
+                        return Err(CompileError::UnsupportedRef(id.clone()));
+                    }
+                    Op::Ref(_)
+                    | Op::Eq(_)
                     | Op::Compare(..)
                     | Op::AnyBits(_)
                     | Op::AllBits(_)
@@ -302,7 +339,10 @@ impl Budget {
 mod evaluate;
 pub(super) use evaluate::Dispatch;
 mod matcher;
-pub use evaluate::{CompiledRules, EvaluationScratch, EventMatches, FirstSeenMatches};
+pub use evaluate::{
+    CompiledRules, EvaluationScratch, EventMatches, FirstSeenMatches, SequenceMatches,
+    SequenceState,
+};
 pub use matcher::{EventBudget, TextHits, TextMatchers, WorkExhausted};
 
 #[cfg(test)]

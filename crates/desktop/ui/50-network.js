@@ -28,6 +28,89 @@ const observationScreen = (() => {
     return labels.join(' · ');
   }
 
+  function staleStatus(now) {
+    // The shell defers its one-minute refresh while a control has focus.
+    const age = Date.now() - now;
+    return !(age >= 0 && age < 60000);
+  }
+
+  function destinationCoverage({ status, config, configError, now }) {
+    const { content, ip_quality: quality } = status.rule_health || {};
+    const { pipeline } = status;
+    const truncated = [content, quality, pipeline].some(list => list?.truncated);
+    function counter(list, name) {
+      if (list?.truncated) return null;
+      const matches = Desktop.items(list).filter(row => row?.name === name);
+      const value = matches.length === 1 ? matches[0].value : null;
+      return decimal(value) ? BigInt(value) : null;
+    }
+    const count = counter(content, 'ioc.ip');
+    const skipped = counter(content, 'ioc.local_skipped');
+    // A missing build flag is compatible with older agents; an invalid one is not.
+    const flag = name => Desktop.items(pipeline).some(row => row.name === name) ? counter(pipeline, name) : undefined;
+    const built = flag('sensor.process.built_in');
+    const hook = flag('sensor.process.connect.attached');
+    const absent = built === 0n && (hook === undefined || hook === 0n);
+    const available = built === undefined || built === 1n;
+    const detached = available && hook === 0n;
+    const sensor = absent ? 'not built in' : detached ? 'not attached' : available && hook === 1n ? 'attached' : 'not reported';
+    const lists = counter(quality, 'ioc.ip.local.lists');
+    const dates = [
+      ['Older than 30 UTC days', counter(quality, 'ioc.ip.local.stale')],
+      ['Future date', counter(quality, 'ioc.ip.local.future')],
+      ['Missing or unusable date', counter(quality, 'ioc.ip.local.undated')]
+    ];
+    const validDates = lists !== null && dates.every(([, n]) => n !== null) &&
+      dates.reduce((total, [, n]) => total + n, 0n) <= lists;
+    const attempts = [
+      ['Ring loss', counter(pipeline, 'sensor.process.connect.lost.ring')],
+      ['Unreadable', counter(pipeline, 'sensor.process.connect.lost.unreadable')],
+      ['Malformed', counter(pipeline, 'sensor.process.connect.records.malformed')]
+    ];
+    const queue = [['Evicted', counter(pipeline, 'queue.evicted')], ['Refused', counter(pipeline, 'queue.refused')]];
+    function concerns(rows) {
+      return rows.filter(([, n]) => n !== 0n).map(([label, n]) => `${label}: ${n ?? 'not reported'}`).join(' · ') || '0 recorded';
+    }
+    const details = truncated || skipped > 0n || (quality != null && !validDates) ||
+      [...dates, ...attempts, ...queue].some(([, n]) => n > 0n);
+    const off = config?.effective_mode === 'off';
+    const indicators = count === null ? 'not reported' : `${count} loaded`;
+    const summary = `Destination IP indicators: ${indicators} · TCP hook: ${sensor}${off ? ' · Global mode: off' : ''}`;
+    const control = button(`Last snapshot · ${summary}${details ? ' · Check details' : ''}`, () => {
+      const stale = staleStatus(now) || configError?.title === 'Stale snapshot';
+      const notes = [el('strong', '', stale ? 'Current destination coverage unknown' : summary), el('small', stale ? 'shell-warning' : '',
+        `${stale ? 'Stale status snapshot' : 'Last status snapshot'} · ${new Date(now).toLocaleTimeString()}. Refresh to check for changes.`),
+        el('p', '', 'These are sampled socket holders, not connection history. The TCP hook reports outbound connection attempts, ' +
+          'including refused attempts, not success or data transfer. It does not cover UDP or inbound connections.')];
+      if (truncated) notes.push(el('small', 'shell-warning', 'Status counters truncated. Affected counts are unknown.'));
+      if (!stale) notes.push(
+        el('p', '', validDates ? `Local IP lists loaded: ${lists}. Date concerns: ${concerns(dates)}. ` +
+          'Generation dates are advisory. They do not establish trust or expire lists.' :
+          'Local IP list dates: not reported. Counts are missing, incomplete or inconsistent.'),
+        el('p', '', `TCP attempt gaps since agent startup — ${concerns(attempts)}. ` +
+          'Zero gaps do not mean that attempts were observed.'),
+        el('p', '', `Shared queue losses since agent startup (all event types) — ${concerns(queue)}`));
+      if (!stale && count === 0n) notes.push(el('p', '', 'With no IP indicators, no destination can match the list. ' +
+        'Ask an administrator to add a trusted *.ioc.txt list of type ip to the local rules directory ' +
+        '(default /etc/syte/rules.d), reload the agent and verify ioc.ip in syte-ctl status.'));
+      if (skipped > 0n) notes.push(el('p', '', `Local indicator lists skipped: ${skipped}. This includes all list types, ` +
+        'not just IP lists. Check the agent log for details.'));
+      if (absent) notes.push(el('p', '', 'This agent build lacks the process sensor needed to observe outbound TCP attempts.'));
+      else if (detached) notes.push(el('p', '', 'Without the TCP hook, the agent cannot observe outbound TCP attempts. ' +
+        'Check the process sensor in the agent logs.'));
+      const policy = config ? 'Overrides can change the global default.' : 'Configuration unavailable; global mode unknown.';
+      notes.push(el('p', '', `Loaded indicators do not mean a rule is active. ${policy} ` +
+        'In Rules, check the effective mode of LNX-C2-0001. ' +
+        'Off skips evaluation. Audit only reports matches; it does not block connections.'),
+        button('View rules', () => Desktop.go('rules')));
+      Desktop.modal('Destination IP matching', ...notes);
+    }, 'obs-destination');
+    control.setAttribute('aria-haspopup', 'dialog');
+    control.classList.toggle('obs-warning', off || count === 0n || absent || detached || details);
+    control.append(icon('right', 14));
+    return control;
+  }
+
   function coverage(sample, screen, processes, rows, stale) {
     const processGaps = gaps(sample.gaps);
     const socketGaps = gaps(sample.socket_gaps);
@@ -58,6 +141,7 @@ const observationScreen = (() => {
       el('p', 'mono', `Observed (ns): ${sample.observed_ns} · age (ns): ${sample.age_ns}`),
       el('p', '', `Process keys: ${sample.offered} offered of ${sample.eligible} eligible · ${processes.length} with details · ${sample.sockets.length} socket holders`));
     if (sample.incomplete) info.append(el('p', '', 'The agent marked the overall sample incomplete.'));
+    if (rows.some(row => row.process?.executable?.package?.truncated)) info.append(el('p', '', 'Package name truncated.'));
     if (fewer) info.append(el('p', '', 'Fewer process keys were offered than were eligible; others are not in this window.'));
     if (unread) info.append(el('p', '', `${sample.offered - processes.length} offered process keys could not be read.`));
     if (processGaps) info.append(el('p', '', `Process or field gaps — ${processGaps}`));
@@ -86,12 +170,16 @@ const observationScreen = (() => {
       return dl;
     }
     const process = row.process;
+    const pkg = process?.executable?.package;
     const owner = el('section');
     owner.append(el('h3', '', `Process ${row.key.pid}`));
     const identity = [['Start (ns)', row.key.start_ns]];
     if (process) identity.push(['Service', row.service || 'Not reported'],
+      ['Session leader', process.session_leader ? key(process.session_leader) : 'Not reported'],
+      ['Network namespace', process.net_namespace || 'Not reported'],
       ['CPU ticks', process.cpu_ticks], ['RSS (bytes)', process.rss_bytes]);
     owner.append(facts(identity));
+    if (process?.session_leader) owner.append(el('p', 'muted', 'The session leader is a process key (PID@start in ns), not a login identity.'));
     if (!process) owner.append(el('p', 'muted', 'No process details for this exact start time.'));
     const actions = el('footer');
     if (!stale) {
@@ -113,7 +201,13 @@ const observationScreen = (() => {
     }
     const body = el('div', 'obs-facts');
     body.tabIndex = 0;
-    body.append(heading, facts(row.fields), el('p', 'muted', screen.note), owner);
+    const checksum = process?.executable?.package_checksum;
+    body.append(heading, facts([...row.fields, ['Package', pkg ? text(pkg) : 'Not reported'],
+      ['dpkg checksum', checksum === true ? 'Matches' : checksum === false ? 'Differs' : 'Unknown']]));
+    if (pkg) body.append(el('p', 'muted', 'Package: host dpkg path owner, not proof of integrity or trust. ' +
+      'This path match does not establish ownership of the running executable or files inside a container. ' +
+      'The comparison uses the checksum recorded by dpkg. A match does not establish trust, and a difference alone does not show malware.'));
+    body.append(el('p', 'muted', screen.note), owner);
     panel.replaceChildren(head, body, actions);
     return heading;
   }
@@ -128,19 +222,19 @@ const observationScreen = (() => {
     const service = el('span', grouped ? 'obs-group' : '', row.service || 'No service reported');
     if (grouped) owner.append(service, pid);
     else owner.append(pid, service);
-    cell.append(main, el('span', 'obs-tag mono', row.tag),
-      el('span', row.socket?.connection.remote ? 'obs-extra mono' : 'obs-extra', row.size || row.subtitle),
-      owner, icon('right', 14));
+    const extra = el('span', 'obs-extra', row.size || row.subtitle);
+    if (row.peer) extra.append(el('small', 'mono', ` Peer ${row.peer}`));
+    cell.append(main, el('span', 'obs-tag mono', row.tag), extra, owner, icon('right', 14));
     cell.tabIndex = -1;
     cell.setAttribute('aria-pressed', 'false');
     return cell;
   }
 
-  function browse(page, screen, rows, filters, origin, { disclosure, state }) {
+  function browse(page, screen, rows, filters, origin, { disclosure, state, destination }) {
     const bar = el('div', 'obs-bar');
     const search = el('input');
     search.type = 'search';
-    search.placeholder = screen.search;
+    search.placeholder = screen.placeholder ?? screen.search;
     search.setAttribute('aria-label', screen.search);
     search.maxLength = 160;
     search.value = filters.query;
@@ -173,6 +267,7 @@ const observationScreen = (() => {
       (selected || list.querySelector('button')).focus();
     }, 'obs-show shell-link'));
     bar.append(field, toggle, options, status);
+    if (destination) bar.append(destination);
 
     const browser = el('div', 'obs-browser');
     const table = el('div', 'panel obs-table');
@@ -344,26 +439,27 @@ const observationScreen = (() => {
         const socket = row.socket;
         const resource = socket ? [socket.inode, socket.connection.protocol, socket.connection.local, socket.connection.remote] : row.file.id;
         row.id = JSON.stringify([ctx.status.host_id, sample.boot_id, row.identity, resource]);
-        row.search = [row.identity, row.service, row.tag, row.title, row.subtitle, ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
+        row.search = [row.identity, row.service, row.tag, row.title, row.subtitle, socket?.tcp_state,
+          ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
       }
       const origin = {
         boot_id: sample.boot_id, signal: ctx.signal,
         stale() {
-          // The shell defers its one-minute refresh while a control has focus.
-          const age = Date.now() - ctx.now;
-          return sample.stale || sample.boot_id !== ctx.status.boot_id || !(age >= 0 && age < 60000);
+          return sample.stale || sample.boot_id !== ctx.status.boot_id || staleStatus(ctx.now);
         }
       };
       const { disclosure, state } = coverage(sample, screen, processes, rows, origin.stale());
+      const destination = screen.route === 'network' ? destinationCoverage(ctx) : null;
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
+        if (destination) page.append(destination);
         page.append(disclosure, el('p', 'muted', message), button('Refresh', Desktop.refresh));
         announce(`${state} ${screen.title}. ${message}`);
         return;
       }
       frame.classList.add('paged-route');
       page.className = 'obs-page';
-      browse(page, screen, rows, filters, origin, { disclosure, state });
+      browse(page, screen, rows, filters, origin, { disclosure, state, destination });
     });
   };
 })();
@@ -373,14 +469,21 @@ const observationScreen = (() => {
   const portOf = address => { const i = address.lastIndexOf(':'); return i < 0 ? 65536 : Number(address.slice(i + 1)); };
   const remotePort = address => address === undefined ? 65536 : portOf(address);
   const endpoint = address => Desktop.text(address);
+  const states = {
+    established: 'Established', syn_sent: 'SYN sent', syn_recv: 'SYN received', fin_wait1: 'FIN wait 1',
+    fin_wait2: 'FIN wait 2', time_wait: 'Time wait', close: 'Closed', close_wait: 'Close wait',
+    last_ack: 'Last ACK', listen: 'Listening', closing: 'Closing', new_syn_recv: 'New SYN received',
+    bound_inactive: 'Bound inactive'
+  };
   observationScreen({
     route: 'network', title: 'Socket holders', detail: 'Local endpoint',
-    columns: ['Local endpoint', 'Protocol', 'Peer or state'],
-    source: 'Local TCP and UDP sample · Agent network namespace',
-    scope: 'Each row starts with a local address and port. One record per sampled socket holder. A shared socket can appear more than once.',
-    note: 'A peer does not indicate traffic direction or activity. Only TCP listeners are marked as listening.',
-    empty: 'No socket holders in this sample. Short-lived sockets and other namespaces may not appear.',
-    search: 'Address, port, PID, service or path',
+    columns: ['Local endpoint', 'Protocol', 'State / peer'],
+    source: 'Local TCP and UDP sample · One record per socket holder',
+    scope: 'A shared socket can appear more than once. Short-lived sockets and sockets in unreadable or unsampled network namespaces can be missed.',
+    note: 'The network namespace belongs to the holder and does not prove where the socket was created. A sampled socket cannot tell you traffic direction, bytes transferred, connection history or whether an attempt succeeded.',
+    empty: 'No socket holders in this sample. Refresh to check another sample.',
+    placeholder: 'State, address or PID',
+    search: 'State, address, port, PID, service or path',
     orders: {
       'Local port': (a, b) => portOf(a.socket.connection.local) - portOf(b.socket.connection.local),
       'Peer port': (a, b) => remotePort(a.socket.connection.remote) - remotePort(b.socket.connection.remote)
@@ -388,19 +491,21 @@ const observationScreen = (() => {
     tests: {
       TCP: r => r.socket.connection.protocol === 'tcp', UDP: r => r.socket.connection.protocol === 'udp',
       'TCP listeners': r => r.socket.connection.protocol === 'tcp' && r.socket.listening,
+      Established: r => r.socket.tcp_state === 'established',
+      'Pending (SYN)': r => ['syn_sent', 'syn_recv', 'new_syn_recv'].includes(r.socket.tcp_state),
       'With peer': r => r.socket.connection.remote !== undefined
     },
     rows: (_, sockets, owner) => sockets.map(socket => {
       const process = owner(socket.owner);
       const c = socket.connection;
       const local = endpoint(c.local);
-      const peer = c.remote === undefined ? 'None reported' : endpoint(c.remote);
+      const peer = c.remote === undefined ? null : endpoint(c.remote);
       const tag = c.protocol.toUpperCase();
-      const status = tag === 'TCP' && socket.listening ? 'Listening' : c.remote === undefined ? 'No peer' : 'Peer listed';
+      const status = tag === 'UDP' ? 'Not applicable (UDP)' : socket.listening ? 'Listening' : states[socket.tcp_state] ?? 'Unknown';
       return {
-        socket, process, tag, key: socket.owner, title: local,
-        subtitle: c.remote === undefined ? status : `Peer ${peer}`,
-        fields: [['Protocol', tag], ['State', status], ['Local', local], ['Peer', peer],
+        socket, process, tag, peer, key: socket.owner, title: local,
+        subtitle: tag === 'UDP' ? (peer ? '' : 'No peer') : status,
+        fields: [['Protocol', tag], ['State', status], ['Local', local], ['Peer', peer || 'None reported'],
           ['Inode', socket.inode], ['Executable', Desktop.text(process?.executable?.path)]]
       };
     })

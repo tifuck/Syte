@@ -48,6 +48,24 @@ console has no CSP or network errors.
   `allowlist.add`. Allowlist shows the stored set: expired lineage row, unknown
   added-by user, rule entry with no filter, seven-segment hash, expiry times.
   Search by reason, scope, sequence or actor; combine with outcome/scope filter.
+- `records-preexec`: filter Response log by pending. The `block_exec` row has
+  actor `rule`, no dry run, alert link or allowlist. Details explain that
+  execution may have been allowed. Quarantine excludes the row. Append
+  `-actor`, `-preview`, `-alert`, `-allowlist` or `-action` to reject the whole
+  page on both routes.
+- `records-manual`: Response log shows all nine `manual.*` names across
+  three batches, each with actor `operator`, **Open alert** and no allowlist.
+  Quarantine shows only `manual.quarantine` (pending) and `manual.restore`
+  (done) on the first page. Filter by pending: the inspector reports intent
+  with unknown effect, not success. No vault state or response controls.
+  Confirm the failed `manual.kill_tree` preview shows Dry run in Response log.
+  Clear filters and check both failed and refused with and without Dry run
+  across the batches. Older still works on the empty middle Quarantine batch.
+- `records-manual-` with suffix `name`, `actor`, `alert`, `allowlist`, `extra`,
+  `outcome` or `preview`: reject the whole page even on Quarantine, where the
+  malformed third action would be hidden. `records-manual-live`: reject a
+  non-preview simulation. `records-manual-legacy`: reject pending on an
+  unprefixed quarantine action.
 - `records-gap`: no quarantine actions on the newest page; Older still works.
 - `records-empty`: successful empty page with no invented rows.
   `records-long`: literal angle brackets, Unicode, truncation, hex name and

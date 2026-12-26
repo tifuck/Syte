@@ -1,0 +1,31 @@
+format: 1
+id: LNX-PERSIST-0005
+title: Temporary directory execution and a cron or systemd file event
+description: >
+  Syte observed execution below /tmp, /var/tmp or /dev/shm and within 60
+  seconds recorded a writable close or rename into /etc/cron.d or
+  /etc/systemd/system under the same process key. The observations do not
+  identify the writer, establish when the file changed or show that a job
+  or unit was enabled. Neither event proves malicious activity.
+false_positives:
+  - Software installers staging setup programs in temporary directories.
+  - Configuration management deploying scheduled jobs or service units.
+  - A delayed fanotify read after exec can report a change made before exec.
+attack: [T1053.003, T1543.002, T1053.006]
+severity: high
+confidence: medium
+class: sensitive
+status: experimental
+sequence:
+  window: 60s
+  by: [process.key]
+  steps:
+    - event: process.exec
+      match:
+        process.exe_id: {exists: true}
+        process.exe: {glob: [/tmp/**, /var/tmp/**, /dev/shm/**], truncated: false}
+    - event: [file.write_close, file.rename_to]
+      match:
+        file.id: {exists: true}
+        file.path: {glob: ['/etc/cron.d/?*', '/etc/systemd/system/?*']}
+response: []

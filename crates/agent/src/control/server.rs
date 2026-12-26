@@ -96,6 +96,9 @@
 //!   from its start, so an overdue refresh is not waited for); then the
 //!   cached sample marked stale, or `unavailable`
 //!   ([`OBSERVATIONS_UNAVAILABLE`]) without one or without a sampler.
+//! - `respond` requires both change access and a uid 0 peer with a
+//!   visible pid. The worker wakes the loop with one answer. Neither
+//!   a lost connection nor an answer timeout retries the action.
 //! - `scan` (change role, P3.3.8) goes to the `scan` worker
 //!   ([`Scanner`]): a path that is cut, not absolute or with a NUL
 //!   byte is `invalid_request`; a scan already
@@ -135,8 +138,9 @@ use syte_common::{
     End, EndReason, ErrorBody, ErrorCode, Event, HostId, INCIDENTS_PAGE_SIZE, Ident,
     IncidentClosed, IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage, LineHead,
     LineSplitter, List, Lost, MessageText, NameText, PageSize, ParseError, PathText, PublicConfig,
-    Request, RequestError, RequestId, RequestLine, RequestType, Response, ResponseLine, Role,
-    SCHEMA_VERSION, ScanFile, ScanSummary, Status, Subscribed, Text, User, UserId,
+    Request, RequestError, RequestId, RequestLine, RequestType, RespondParams, RespondResult,
+    Response, ResponseLine, Role, SCHEMA_VERSION, ScanFile, ScanSummary, Status, Subscribed, Text,
+    User, UserId,
 };
 use syte_store::{
     ActionAuditRecord, AlertAuditRecord, AuditedAction, ChangeSeq, ListedAlert, StoredAlert,
@@ -144,6 +148,7 @@ use syte_store::{
 };
 
 use super::access::{self, Access, Peer};
+use super::manual::Manual;
 use super::observe::{Observer, Ticket};
 use super::scan::{ANSWER_GRACE, Scanner};
 use super::socket::ControlSocket;
@@ -400,6 +405,12 @@ impl Chunk {
     }
 }
 
+// Longer than the manual worker's ten-second budget. Losing its answer
+// does not prove that the action had no effect.
+const MANUAL_WAIT: Duration = Duration::from_secs(15);
+const MANUAL_UNKNOWN: &str =
+    "manual response outcome unknown; review the action audit before trying again";
+
 /// What a connection is doing.
 enum Mode {
     /// Answering requests.
@@ -420,6 +431,12 @@ enum Mode {
         id: RequestId,
         ticket: u64,
         asked: Instant,
+    },
+    /// A single `respond` answer, or its deadline.
+    Manual {
+        id: RequestId,
+        answer: Receiver<Result<RespondResult, (ErrorCode, String)>>,
+        until: Instant,
     },
     /// Waiting for a `scan`, then writing its lines.
     Scan(Box<ScanOp>),
@@ -502,11 +519,19 @@ struct ListOp {
 /// still to write.
 struct ScanOp {
     id: RequestId,
-    ticket: u64,
+    pending: Option<(Arc<Scanner>, u64)>,
     /// The longest the connection waits for the report.
     until: Instant,
     /// The lines still to write and the summary, once the scan finished.
     report: Option<(VecDeque<ScanFile>, ScanSummary)>,
+}
+
+impl Drop for ScanOp {
+    fn drop(&mut self) {
+        if let Some((scanner, ticket)) = &self.pending {
+            scanner.abandon(*ticket);
+        }
+    }
 }
 
 /// What the loop shares with every client it serves.
@@ -514,6 +539,7 @@ struct Ctx<'a> {
     hub: &'a Hub,
     /// The `alerts` thread; `None` without an alert store.
     alerts: Option<&'a AlertClient>,
+    manual: Option<&'a Manual>,
     status: &'a StatusSource,
     counters: &'a Counters,
     limits: &'a Limits,
@@ -622,7 +648,9 @@ impl Client {
                 op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
             }
             Mode::Scan(op) => op.report.is_some() && self.out_bytes < OUT_SOFT_MAX_BYTES,
-            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Closing => false,
+            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Manual { .. } | Mode::Closing => {
+                false
+            }
         }
     }
 
@@ -634,6 +662,7 @@ impl Client {
             Mode::Alerts(_)
             | Mode::Observe { .. }
             | Mode::Policy { .. }
+            | Mode::Manual { .. }
             | Mode::Scan(_)
             | Mode::Closing => false,
         };
@@ -670,7 +699,9 @@ impl Client {
                     .flatten()
                     .min()
             }
-            Mode::Observe { until, .. } => [writing, Some(*until)].into_iter().flatten().min(),
+            Mode::Observe { until, .. } | Mode::Manual { until, .. } => {
+                [writing, Some(*until)].into_iter().flatten().min()
+            }
             Mode::Policy { asked, .. } => [writing, Some(*asked + POLICY_WAIT)]
                 .into_iter()
                 .flatten()
@@ -696,7 +727,11 @@ impl Client {
         if revents.contains(PollFlags::HUP)
             && matches!(
                 self.mode,
-                Mode::Alerts(_) | Mode::Observe { .. } | Mode::Policy { .. } | Mode::Scan(_)
+                Mode::Alerts(_)
+                    | Mode::Observe { .. }
+                    | Mode::Policy { .. }
+                    | Mode::Manual { .. }
+                    | Mode::Scan(_)
             )
         {
             self.done = true;
@@ -710,6 +745,7 @@ impl Client {
             self.step_alerts(ctx, now);
             self.step_observe(ctx, now);
             self.step_policy(ctx, now);
+            self.step_manual(ctx, now);
             self.step_scan(ctx, now);
             self.pull(ctx.hub, now);
             self.flush(now);
@@ -731,6 +767,7 @@ impl Client {
                         | Mode::Alerts(_)
                         | Mode::Observe { .. }
                         | Mode::Policy { .. }
+                        | Mode::Manual { .. }
                         | Mode::Scan(_)
                 ) {
                     self.splitter.push(buf.get(..n).unwrap_or_default());
@@ -787,7 +824,10 @@ impl Client {
             }
         };
         let ty = line.request.request_type();
-        if !self.access.allows(ty.role()) {
+        // Full access also covers the agent's own uid, even when unprivileged.
+        if !self.access.allows(ty.role())
+            || (ty == RequestType::Respond && (self.peer.uid != 0 || self.peer.pid == 0))
+        {
             bump(&ctx.counters.denied);
             self.note_denied(ty, now);
             let message = format!(
@@ -963,6 +1003,7 @@ impl Client {
                 let request = PolicyRequest::Reload { by: self.peer.uid };
                 self.start_policy(line.id, request, ctx, now);
             }
+            Request::Respond(params) => self.start_manual(line.id, params, ctx, now),
             Request::Scan(params) => self.start_scan(line.id, &params.path, ctx, now),
             Request::IncidentsList(params) => self.start_incidents(line.id, params, ctx, now),
             Request::IncidentsShow(params) => self.start_alerts(
@@ -1175,7 +1216,7 @@ impl Client {
                     self.store_timed_out(id, ack, ctx, now);
                 }
             }
-            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Scan(_) => {
+            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Manual { .. } | Mode::Scan(_) => {
                 if write_stalled {
                     self.time_out(ctx, "answers not read");
                 }
@@ -1222,6 +1263,9 @@ impl Client {
                     self.respond(&end_line(op.id, EndReason::Shutdown), now);
                 }
             },
+            Mode::Manual { id, .. } => {
+                self.respond(&error_line(id, ErrorCode::Unavailable, MANUAL_UNKNOWN), now);
+            }
             Mode::Scan(op) => self.respond(&end_line(op.id, EndReason::Shutdown), now),
             Mode::Observe { .. } | Mode::Policy { .. } | Mode::Requests | Mode::Closing => {}
         }
@@ -1309,11 +1353,68 @@ impl Client {
     }
 }
 
+/// `respond` (module docs).
+impl Client {
+    fn start_manual(&mut self, id: RequestId, params: RespondParams, ctx: &Ctx<'_>, now: Instant) {
+        let Some(manual) = ctx.manual else {
+            bump(&ctx.counters.unavailable);
+            let message = "manual response is not available in this agent";
+            self.respond(&error_line(id, ErrorCode::Unavailable, message), now);
+            return;
+        };
+        let Some(answer) =
+            manual
+                .connected(&self.stream)
+                .request(params, self.peer.uid, self.peer.pid)
+        else {
+            let message = "another manual response is in progress";
+            self.respond(&error_line(id, ErrorCode::Busy, message), now);
+            return;
+        };
+        bump(&ctx.counters.served);
+        self.mode = Mode::Manual {
+            id,
+            answer,
+            until: now + MANUAL_WAIT,
+        };
+    }
+
+    fn step_manual(&mut self, ctx: &Ctx<'_>, now: Instant) {
+        let Mode::Manual { id, answer, until } = &self.mode else {
+            return;
+        };
+        let id = *id;
+        let line = if now >= *until {
+            error_line(id, ErrorCode::Busy, MANUAL_UNKNOWN)
+        } else {
+            match answer.try_recv() {
+                Ok(Ok(result)) => ResponseLine {
+                    id: Some(id),
+                    response: Response::Respond(result),
+                },
+                Ok(Err((code, message))) => {
+                    if code == ErrorCode::InvalidRequest {
+                        bump(&ctx.counters.invalid);
+                    }
+                    error_line(id, code, &message)
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    bump(&ctx.counters.unavailable);
+                    error_line(id, ErrorCode::Unavailable, MANUAL_UNKNOWN)
+                }
+            }
+        };
+        self.mode = Mode::Requests;
+        self.respond(&line, now);
+    }
+}
+
 /// `scan` (module docs).
 impl Client {
     /// Checks the path and starts the scan, waiting in [`Mode::Scan`].
     fn start_scan(&mut self, id: RequestId, path: &PathText, ctx: &Ctx<'_>, now: Instant) {
-        let Some(scanner) = ctx.status.scanner.as_deref() else {
+        let Some(scanner) = ctx.status.scanner.as_ref() else {
             bump(&ctx.counters.unavailable);
             let message = "scans are not available in this agent";
             self.respond(&error_line(id, ErrorCode::Unavailable, message), now);
@@ -1334,7 +1435,7 @@ impl Client {
         let until = now + scanner.bounds().total_timeout + ANSWER_GRACE;
         self.mode = Mode::Scan(Box::new(ScanOp {
             id,
-            ticket,
+            pending: Some((Arc::clone(scanner), ticket)),
             until,
             report: None,
         }));
@@ -1346,14 +1447,20 @@ impl Client {
         let Mode::Scan(op) = &mut self.mode else {
             return;
         };
-        let Some(scanner) = ctx.status.scanner.as_deref() else {
-            return;
-        };
         let id = op.id;
-        if op.report.is_none() {
-            match scanner.take(op.ticket) {
-                Some(Ok(report)) => op.report = Some((report.files.into(), report.summary)),
-                Some(Err((code, message))) => {
+        if let Some((scanner, ticket)) = &op.pending {
+            let Some(answer) = scanner.take(*ticket) else {
+                if now >= op.until {
+                    self.mode = Mode::Requests;
+                    let message = "the scan did not finish in time; try again when it is done";
+                    self.respond(&error_line(id, ErrorCode::Busy, message), now);
+                }
+                return;
+            };
+            op.pending = None;
+            match answer {
+                Ok(report) => op.report = Some((report.files.into(), report.summary)),
+                Err((code, message)) => {
                     if code == ErrorCode::InvalidRequest {
                         bump(&ctx.counters.invalid);
                     }
@@ -1361,13 +1468,6 @@ impl Client {
                     self.respond(&error_line(id, code, &message), now);
                     return;
                 }
-                None if now >= op.until => {
-                    self.mode = Mode::Requests;
-                    let message = "the scan did not finish in time; try again when it is done";
-                    self.respond(&error_line(id, ErrorCode::Busy, message), now);
-                    return;
-                }
-                None => return,
             }
         }
         while self.out_bytes < OUT_SOFT_MAX_BYTES {
@@ -2149,6 +2249,7 @@ fn incident_row(stored: &StoredIncident) -> Result<IncidentRow, ParseError> {
 }
 
 fn action_row(row: ActionAuditRecord) -> Result<ActionRow, ParseError> {
+    let manual_name;
     let (name, alert, entry) = match row.action {
         AuditedAction::Acknowledge(key) => ("alert.acknowledge", Some(key), None),
         AuditedAction::Reopen(key) => ("alert.reopen", Some(key), None),
@@ -2156,6 +2257,10 @@ fn action_row(row: ActionAuditRecord) -> Result<ActionRow, ParseError> {
         AuditedAction::AllowlistRemove(entry) => ("allowlist.remove", None, Some(entry)),
         AuditedAction::AllowlistExpire(entry) => ("allowlist.expire", None, Some(entry)),
         AuditedAction::Response { kind, alert } => (kind.as_str(), alert, None),
+        AuditedAction::Manual { action, alert } => {
+            manual_name = format!("manual.{}", action.as_str());
+            (manual_name.as_str(), Some(alert), None)
+        }
     };
     let allowlist = match entry {
         Some(entry) => Some(ActionAllowlist {
@@ -2352,6 +2457,7 @@ struct Server {
     socket: Option<ControlSocket>,
     hub: Arc<Hub>,
     alerts: Option<AlertClient>,
+    manual: Option<Arc<Manual>>,
     status: StatusSource,
     limits: Limits,
     counters: Counters,
@@ -2442,6 +2548,7 @@ impl Server {
             clients,
             hub,
             alerts,
+            manual,
             status,
             counters,
             limits,
@@ -2450,6 +2557,7 @@ impl Server {
         let ctx = Ctx {
             hub,
             alerts: alerts.as_ref(),
+            manual: manual.as_deref(),
             status: &*status,
             counters: &*counters,
             limits: &*limits,
@@ -2622,6 +2730,19 @@ impl ControlServer {
         limits: Limits,
         euid: u32,
     ) -> io::Result<Self> {
+        Self::start_with_manual(socket, hub, alerts, None, status, limits, euid)
+    }
+
+    /// Only the daemon can supply a manual worker after its startup checks.
+    pub(crate) fn start_with_manual(
+        socket: ControlSocket,
+        hub: Arc<Hub>,
+        alerts: Option<AlertClient>,
+        manual: Option<Arc<Manual>>,
+        status: StatusSource,
+        limits: Limits,
+        euid: u32,
+    ) -> io::Result<Self> {
         let stop: StopRequest = Arc::new(Mutex::new(None));
         let beat = Arc::new(Heartbeat::new());
         let mut server = Server {
@@ -2629,6 +2750,7 @@ impl ControlServer {
             socket: Some(socket),
             hub: Arc::clone(&hub),
             alerts,
+            manual,
             status,
             limits,
             counters: Counters::default(),

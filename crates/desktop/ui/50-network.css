@@ -20,6 +20,7 @@
 .obs-view .obs-status { gap: 18px; font-size: 13px; }
 .obs-view .obs-toggle, .obs-view .obs-show, .obs-view .obs-brief { display: none; }
 .obs-view .obs-chips { display: flex; gap: 4px; }
+.obs-network .obs-chips { flex-wrap: wrap; }
 .obs-view .obs-chips button { font-size: 13px; padding-inline: 9px; color: var(--muted); background: transparent; border-color: transparent; }
 .obs-view .obs-chips button:hover, .obs-view .obs-detail header button:hover { color: var(--text); background: var(--raise); }
 .obs-view .obs-options button[aria-pressed="true"] { color: var(--text); background: var(--line); border-color: var(--edge); }
@@ -35,6 +36,17 @@
 .obs-view .obs-coverage summary::-webkit-details-marker { display: none; }
 .obs-view .obs-coverage summary:hover { color: var(--text); }
 .obs-view .obs-coverage[open] summary svg:last-child { transform: rotate(180deg); }
+.obs-network .obs-destination {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  text-align: left;
+  color: var(--muted);
+  border-color: var(--line);
+}
 .obs-view .obs-warning, .obs-view summary.obs-warning { color: var(--mid); }
 .obs-view .obs-status:has(.obs-warning) .obs-count { display: none; }
 .obs-view .obs-notes p { margin-top: 10px; color: var(--muted); }
@@ -120,6 +132,7 @@
   }
   .obs-view .obs-record .obs-main { align-self: end; }
   .obs-view .obs-record .obs-extra { align-self: start; }
+  .obs-network .obs-record .obs-extra small { display: inline; }
   .obs-view .obs-record .obs-owner { text-align: right; }
 }
 @media (max-width: 1100px) {
@@ -143,6 +156,7 @@
   .obs-view .obs-bar .obs-full, .obs-view .obs-bar summary svg:last-child { display: none; }
   .obs-view .obs-bar .obs-brief { display: inline; }
   .obs-view .obs-toggle { padding-inline: 8px; font-size: 13px; }
+  .obs-network .obs-destination { padding: 2px 8px; line-height: 1.25; }
 }
 @media (max-height: 499px) {
   .obs-view .obs-list { --page-row: 48px; }

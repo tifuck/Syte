@@ -1,4 +1,4 @@
-//! Behavior rule parsing, typed event fields and single-event evaluation (RULES.md).
+//! Behavior rule parsing, typed event fields and evaluation (RULES.md).
 //!
 //! [`EventFields`] reads validated [`Field`]s against a stamped event and
 //! its process tree without matching operators or doing I/O.
@@ -15,12 +15,14 @@
 //! operator fits its field's class, literals are typed, globs are tokens
 //! of the dialect, regexes compile within their size limit, `ref`s point
 //! at earlier steps with matching classes, actions fit their targets, and
-//! the pre-expansion limits hold. [`CompilationPlan`] checks single-event
-//! rules against caller-supplied homes and indexes enabled rules by kind
+//! the pre-expansion limits hold. [`CompilationPlan`] checks single-event and
+//! sequence rules against supplied homes and indexes enabled rules by kind
 //! before matcher construction. [`CompiledRules`] owns the resulting
 //! generation and evaluates one event with consumer-local [`EvaluationScratch`].
 //! [`CompiledRules::rule_matches`] gives the alert consumer [`EventMatches`]
 //! with shared evidence and the effective mode for each match.
+//! [`CompiledRules::correlate`] separately advances [`SequenceState`] and
+//! returns [`SequenceMatches`]. Clear that state on generation changes.
 //!
 //! ```
 //! use syte_engine::rules::{Document, Form, Source, parse_file};
@@ -58,7 +60,8 @@ mod yaml;
 
 pub use compile::{
     CompilationPlan, CompileError, CompiledRules, EvaluationScratch, EventBudget, EventMatches,
-    FirstSeenMatches, PlannedRule, TextHits, TextMatchers, WorkExhausted,
+    FirstSeenMatches, PlannedRule, SequenceMatches, SequenceState, TextHits, TextMatchers,
+    WorkExhausted,
 };
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};

@@ -48,6 +48,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use syte_common::{
     BootId, Config, Counter, Ident, List, Mode, RULE_PAGE_SIZE, RuleInfo, RuleList, RuleOverrides,
@@ -289,14 +290,12 @@ impl Rules {
                 self.yara.as_ref().map_or(0, |rules| rules.rule_count()),
             ),
         ];
-        Some(List::from_items(counts.into_iter().filter_map(
-            |(name, n)| {
-                Some(Counter {
-                    name: Ident::new(name).ok()?,
-                    value: len(n),
-                })
-            },
-        )))
+        Some(content_counts(counts))
+    }
+
+    /// Local IP list dates evaluated at status time, including zero counts.
+    pub(crate) fn ip_quality(&self, now: SystemTime) -> List<Counter, 4> {
+        content_counts(ioc::ip_quality(&self.ioc, now))
     }
 
     /// The counters `status` lists for this set: `rules.loaded`,
@@ -335,6 +334,15 @@ pub(crate) fn runtime_mode(mode: Mode) -> Mode {
         Mode::Off => Mode::Off,
         Mode::Audit | Mode::Protect => Mode::Audit,
     }
+}
+
+fn content_counts<const N: usize>(counts: [(&str, usize); N]) -> List<Counter, N> {
+    List::from_items(counts.into_iter().filter_map(|(name, n)| {
+        Some(Counter {
+            name: Ident::new(name).ok()?,
+            value: len(n),
+        })
+    }))
 }
 
 fn len(n: usize) -> u64 {

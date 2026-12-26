@@ -1,9 +1,8 @@
 //! Kernel and system features the sensors depend on (P1.4.3), probed once
 //! at startup after the namespaces. Read-only and bounded: a few `stat`s,
-//! one small file under `/sys` and, as root only, two system calls that
-//! create a descriptor and close it again (a one-page BPF ring buffer and
-//! a fanotify notification group without marks). Neither is a permission
-//! group or loads a program.
+//! small files under `/sys` and `/proc` and, as root only, a one-page BPF
+//! ring buffer and short-lived fanotify groups. No program is loaded and
+//! no mark is ever installed, so no event can be intercepted.
 //!
 //! Each feature is [`Probed::Available`], [`Probed::Missing`] (the host
 //! lacks it) or [`Probed::Unknown`] (not determined; never counts as
@@ -23,10 +22,17 @@
 //!   hybrid layout is missing. No sensor uses cgroups yet.
 //! - [`FANOTIFY_CAPABILITY`]: `fanotify_init(FAN_CLASS_NOTIF)` succeeds, as
 //!   root only. The file sensor uses it (`daemon` module docs) and finds
-//!   out itself which report flags the kernel has; permission events and
-//!   mark flags are not probed.
+//!   out itself which report flags the kernel has.
 //! - [`SYSTEMD_CAPABILITY`]: `<run>/systemd/system` is a directory, the
 //!   test of `sd_booted(3)`.
+//! - [`KERNEL_VERSION_FLOOR_CAPABILITY`]: the version part of ADR-0011
+//!   (5.14+). BTF is separate; never infer features from the release.
+//! - [`FANOTIFY_PERMISSION_CAPABILITY`], [`FANOTIFY_MARK_IGNORE_CAPABILITY`]
+//!   and [`FANOTIFY_MARK_EVICTABLE_CAPABILITY`]: the kernel accepts the
+//!   masks or flags on a remove-only request to an empty group. This tests
+//!   the API, not a particular filesystem or the delivery of events.
+//! - [`FANOTIFY_REPORT_TARGET_FID_CAPABILITY`]: the kernel accepts
+//!   `FAN_REPORT_TARGET_FID` with all prerequisite flags.
 //!
 //! A file that does not exist means missing only when its parent
 //! directory is there; otherwise the filesystem is not usable and the
@@ -34,7 +40,8 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// The `status` capability: the kernel's BTF is readable.
@@ -54,6 +61,21 @@ pub const FANOTIFY_CAPABILITY: &str = "fanotify";
 
 /// The `status` capability: systemd is the init system.
 pub const SYSTEMD_CAPABILITY: &str = "systemd";
+
+/// The `status` capability: the kernel release meets the 5.14 version floor.
+pub const KERNEL_VERSION_FLOOR_CAPABILITY: &str = "kernel.version_floor";
+
+/// The `status` capability: fanotify accepts permission masks.
+pub const FANOTIFY_PERMISSION_CAPABILITY: &str = "fanotify.permission";
+
+/// The `status` capability: fanotify accepts `FAN_MARK_IGNORE`.
+pub const FANOTIFY_MARK_IGNORE_CAPABILITY: &str = "fanotify.mark_ignore";
+
+/// The `status` capability: fanotify accepts `FAN_MARK_EVICTABLE`.
+pub const FANOTIFY_MARK_EVICTABLE_CAPABILITY: &str = "fanotify.mark_evictable";
+
+/// The `status` capability: fanotify accepts `FAN_REPORT_TARGET_FID`.
+pub const FANOTIFY_REPORT_TARGET_FID_CAPABILITY: &str = "fanotify.report_target_fid";
 
 /// Most bytes read from the LSM list; real lists are far shorter.
 pub const LSM_LIST_MAX_BYTES: u64 = 4096;
@@ -100,14 +122,30 @@ pub struct Features {
     pub fanotify: Probed,
     /// [`SYSTEMD_CAPABILITY`].
     pub systemd: Probed,
+    /// [`KERNEL_VERSION_FLOOR_CAPABILITY`].
+    pub kernel_version_floor: Probed,
+    /// [`FANOTIFY_PERMISSION_CAPABILITY`].
+    pub fanotify_permission: Probed,
+    /// [`FANOTIFY_MARK_IGNORE_CAPABILITY`].
+    pub fanotify_mark_ignore: Probed,
+    /// [`FANOTIFY_MARK_EVICTABLE_CAPABILITY`].
+    pub fanotify_mark_evictable: Probed,
+    /// [`FANOTIFY_REPORT_TARGET_FID_CAPABILITY`].
+    pub fanotify_report_target_fid: Probed,
 }
 
 impl Features {
-    /// Probes under `sys` (`/sys`) and `run` (`/run`); the system call
-    /// probes run only when `privileged` (the agent is root), else they
-    /// are unknown.
-    pub fn probe(sys: &Path, run: &Path, privileged: bool) -> Self {
+    /// Probes under `/proc`, `/sys` and `/run`. BPF and fanotify probes run
+    /// only when `privileged` (the agent is root), else they are unknown.
+    pub fn probe(proc_root: &Path, sys: &Path, run: &Path, privileged: bool) -> Self {
         let needs_root = || Probed::Unknown("needs root".to_owned());
+        let optional = |flags, mark| {
+            if privileged {
+                fanotify_option(flags, mark)
+            } else {
+                needs_root()
+            }
+        };
         Self {
             btf: btf(sys),
             ring_buffer: if privileged {
@@ -118,11 +156,28 @@ impl Features {
             bpf_lsm: bpf_lsm(sys),
             cgroup_v2: cgroup_v2(sys),
             fanotify: if privileged {
-                fanotify(fanotify_init())
+                fanotify(fanotify_init(libc::FAN_CLASS_NOTIF).map(drop))
             } else {
                 needs_root()
             },
             systemd: systemd(run),
+            kernel_version_floor: kernel_version_floor(proc_root),
+            fanotify_permission: optional(
+                libc::FAN_CLASS_CONTENT,
+                Some((
+                    0,
+                    libc::FAN_OPEN_PERM | libc::FAN_ACCESS_PERM | libc::FAN_OPEN_EXEC_PERM,
+                )),
+            ),
+            fanotify_mark_ignore: optional(
+                libc::FAN_CLASS_NOTIF,
+                Some((libc::FAN_MARK_IGNORE, libc::FAN_OPEN)),
+            ),
+            fanotify_mark_evictable: optional(
+                libc::FAN_CLASS_NOTIF,
+                Some((libc::FAN_MARK_EVICTABLE, libc::FAN_OPEN)),
+            ),
+            fanotify_report_target_fid: optional(libc::FAN_REPORT_DFID_NAME_TARGET, None),
         }
     }
 
@@ -136,11 +191,16 @@ impl Features {
             cgroup_v2: Probed::Available,
             fanotify: Probed::Available,
             systemd: Probed::Available,
+            kernel_version_floor: Probed::Available,
+            fanotify_permission: Probed::Available,
+            fanotify_mark_ignore: Probed::Available,
+            fanotify_mark_evictable: Probed::Available,
+            fanotify_report_target_fid: Probed::Available,
         }
     }
 
     /// Each feature with its `status` name, in `status` order.
-    pub fn entries(&self) -> [(&'static str, &Probed); 6] {
+    pub fn entries(&self) -> [(&'static str, &Probed); 11] {
         [
             (BTF_CAPABILITY, &self.btf),
             (RING_BUFFER_CAPABILITY, &self.ring_buffer),
@@ -148,6 +208,17 @@ impl Features {
             (CGROUP_V2_CAPABILITY, &self.cgroup_v2),
             (FANOTIFY_CAPABILITY, &self.fanotify),
             (SYSTEMD_CAPABILITY, &self.systemd),
+            (KERNEL_VERSION_FLOOR_CAPABILITY, &self.kernel_version_floor),
+            (FANOTIFY_PERMISSION_CAPABILITY, &self.fanotify_permission),
+            (FANOTIFY_MARK_IGNORE_CAPABILITY, &self.fanotify_mark_ignore),
+            (
+                FANOTIFY_MARK_EVICTABLE_CAPABILITY,
+                &self.fanotify_mark_evictable,
+            ),
+            (
+                FANOTIFY_REPORT_TARGET_FID_CAPABILITY,
+                &self.fanotify_report_target_fid,
+            ),
         ]
     }
 
@@ -181,6 +252,39 @@ fn absent(parent: &Path, why: String) -> Probed {
         Ok(_) => Probed::Unknown(format!("{} is not a directory", parent.display())),
         Err(e) => Probed::Unknown(e),
     }
+}
+
+fn kernel_version_floor(proc_root: &Path) -> Probed {
+    let path = proc_root.join("sys/kernel/osrelease");
+    // UTS releases have at most 64 bytes, plus the procfs newline.
+    let mut text = String::new();
+    if let Err(e) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+        .and_then(|file| file.take(66).read_to_string(&mut text))
+    {
+        return Probed::Unknown(format!("{}: {e}", path.display()));
+    }
+    let release = text.strip_suffix('\n').unwrap_or(&text);
+    match kernel_version(release) {
+        Some(v) if v >= (5, 14) => Probed::Available,
+        Some((major, minor)) => Probed::Missing(format!("kernel {major}.{minor} is below 5.14")),
+        None => Probed::Unknown(format!("invalid kernel release in {}", path.display())),
+    }
+}
+
+fn kernel_version(release: &str) -> Option<(u32, u32)> {
+    if release.len() > 64 || !release.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let mut parts = release.split(['-', '+']).next()?.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    if let Some(patch) = parts.next() {
+        patch.parse::<u32>().ok()?;
+    }
+    Some((major, minor))
 }
 
 fn btf(sys: &Path) -> Probed {
@@ -259,11 +363,58 @@ pub fn fanotify(result: io::Result<()>) -> Probed {
     }
 }
 
-/// Creates a fanotify notification group and closes it: no marks, so it
-/// never sees an event. libc's binding, as neither rustix nor std has one.
+/// A content group alone does not prove CONFIG_FANOTIFY_ACCESS_PERMISSIONS:
+/// Linux checks permission masks in fanotify_mark, not fanotify_init.
+fn fanotify_option(flags: u32, mark: Option<(u32, u64)>) -> Probed {
+    let group = match fanotify_init(flags) {
+        Ok(group) => group,
+        Err(e) => return Probed::Unknown(format!("fanotify_init: {e}")),
+    };
+    let Some((extra, mask)) = mark else {
+        return Probed::Available;
+    };
+    check_remove(mask, |mask| remove_mark(&group, extra, mask))
+}
+
+/// Linux validates flags and masks before looking for the mark. With no
+/// pathname and a valid fd, ENOENT means the empty group had no mark.
+/// Require EINVAL for a zero mask too: a blanket ENOENT is inconclusive.
+fn check_remove(mask: u64, remove: impl Fn(u64) -> io::Result<()>) -> Probed {
+    for (mask, expected) in [(0, libc::EINVAL), (mask, libc::ENOENT)] {
+        match remove(mask) {
+            Err(e) if e.raw_os_error() == Some(expected) => {}
+            Err(e) => return Probed::Unknown(format!("fanotify_mark remove: {e}")),
+            Ok(()) => return Probed::Unknown("unexpected mark in empty group".to_owned()),
+        }
+    }
+    Probed::Available
+}
+
+/// Only the fresh group's own anonymous descriptor, never a host path.
 #[allow(unsafe_code)]
-fn fanotify_init() -> io::Result<()> {
-    let flags = libc::FAN_CLASS_NOTIF | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
+fn remove_mark(group: &OwnedFd, extra: u32, mask: u64) -> io::Result<()> {
+    let fd = group.as_raw_fd();
+    // SAFETY: `fd` stays open for both arguments. A null pathname selects
+    // the descriptor itself. REMOVE cannot install a mark.
+    let result = unsafe {
+        libc::fanotify_mark(
+            fd,
+            libc::FAN_MARK_REMOVE | extra,
+            mask,
+            fd,
+            std::ptr::null(),
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Creates an empty group. libc's binding, as neither rustix nor std has one.
+#[allow(unsafe_code)]
+fn fanotify_init(flags: u32) -> io::Result<OwnedFd> {
+    let flags = flags | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
     // SAFETY: the call takes two integers and touches no memory of ours.
     // The second argument is O_RDONLY (0), the flags of event files that
     // are never read.
@@ -273,8 +424,7 @@ fn fanotify_init() -> io::Result<()> {
     }
     // SAFETY: `fd` is the new, valid descriptor the call just returned and
     // nothing else owns; dropping it closes it once.
-    drop(unsafe { OwnedFd::from_raw_fd(fd) });
-    Ok(())
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(test)]

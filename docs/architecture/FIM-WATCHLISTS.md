@@ -420,26 +420,31 @@ baseline rows and no FIM alerts.
 
 ### 8.6 First slice (P2.1.1)
 
-The file sensor does not read watchlists yet. It covers the direct
-children of `/etc/cron.d` and `/etc/systemd/system`, whatever lists are
-loaded:
+The file sensor does not read watchlists yet. Its fixed scope is the direct
+children of `/etc/cron.d` and `/etc/systemd/system` and the exact name
+`/etc/ld.so.preload`:
 
 - Directory inode marks on both, and on `/etc` and `/etc/systemd` for
   creations, deletions and renames of the names on the way to them, which
   handles missing and replaced roots (8.2) without polling. Directories
-  are opened without following symlinks.
-- Events are matched by filesystem id and directory file handle, never by
-  resolving a path later. No process is attached.
+  are opened without following symlinks. The `/etc` mark also covers the
+  preload name even when absent, not a subtree or a filename prefix.
+- Events are matched by filesystem id and directory file handle, not by
+  pathname. Process and target evidence are independently optional
+  ([sensor checks](LINUX-SENSORS.md)). See the [live scan criteria](DETECTION.md#content-scanning-and-updates)
+  for verified writes, renames and replacements of previously observed files.
 - A rename from an unwatched directory reports a creation of the
   destination: `file.rename_to` requires a source path, and the sensor
-  does not guess one. A rename out of a root reports a deletion.
+  does not guess one. This also applies to replacing `ld.so.preload` from
+  a temporary sibling: the source is outside the watch. A rename away from
+  the preload name or out of the watched directories reports a deletion.
 - Coverage, failed marks, unsupported filesystems, queue overflows and
   ambiguous records are the `sensor.file.` counters of `ctl status`. An
   overflow raises `agent:queue-loss`, an unwatchable root
   `agent:sensor-failed`; a missing root only clears its gauge.
 
 Not in this slice: watchlist roots, `tree` roots, subdirectories (such as
-`*.service.d` and `*.wants`), file metadata, a rescan after a root appears
+`*.service.d` and `*.wants`), a rescan after a root appears
 (counted as `roots.late`) and filesystems mounted over a root. Details:
 `crates/agent/src/daemon/file.rs`.
 

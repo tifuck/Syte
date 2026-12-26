@@ -75,6 +75,7 @@ fn exec_event(id: u64, mono: u64) -> Event {
         mono,
         EventPayload::ProcessExec(Exec {
             argv: Argv::from_args(["/tmp/x"]),
+            requested_path: None,
             cwd: None,
             env: None,
             stdio: None,
@@ -845,6 +846,7 @@ fn object(payload: EventPayload, proc: Option<ProcessRef>) -> Vec<(String, Strin
 fn process_objects() {
     let exec = EventPayload::ProcessExec(Exec {
         argv: Argv::default(),
+        requested_path: None,
         cwd: None,
         env: None,
         stdio: None,
@@ -1513,6 +1515,102 @@ fn the_alerter_builds_only_new_alerts_and_merges_repeats() {
     assert!(!alerter.is_empty());
     alerter.forget(key(50));
     assert!(alerter.is_empty());
+}
+
+#[test]
+fn integrity_cites_the_event_without_inventing_a_writer_or_baseline_identity() {
+    let name = "/etc/example\nforged";
+    let path = PathText::from(name);
+    let id = FileId::new(1, 9);
+    let previous = Sha256::from_bytes([0xab; 32]);
+    let digest = Sha256::from_bytes([0xcd; 32]);
+    let mut event = file_event(8, 80, name, Some(id));
+    event.proc = None;
+    event.boot_id = BootId::from_bytes([9; 16]);
+    let mut alerter = Alerter::new();
+    let AlertOutcome::Raise(raise) = alerter.integrity(&event, &path, id, previous, digest) else {
+        panic!()
+    };
+    assert_eq!(raise.event.proc, None);
+    assert_eq!(raise.event.ts_mono_ns, event.ts_mono_ns);
+    assert_eq!(raise.event.ts_wall, event.ts_wall);
+    let alert = alert_of(&raise.event);
+    assert_eq!(alert.rule_id.as_str(), Some("fim:content-changed"));
+    assert_eq!(alert.title.as_str(), Some("Watched file content changed"));
+    assert_eq!(alert.category, syte_common::Category::Integrity);
+    assert_eq!(alert.severity, Severity::Info);
+    let evidence = &alert.evidence;
+    assert_eq!(evidence.events.items(), [event.key()]);
+    assert!(evidence.processes.items().is_empty());
+    assert_eq!(evidence.user, None);
+    assert_eq!(
+        evidence.files.items(),
+        [syte_common::FileEvidence {
+            path,
+            id: Some(id),
+            sha256: Some(digest),
+        }]
+    );
+    let dedupe = evidence.dedupe.as_deref().unwrap();
+    assert_eq!(dedupe.process, None);
+    assert!(!dedupe.object.is_truncated());
+    assert_eq!(
+        parts(dedupe.object.items()),
+        pairs(&[
+            ("file.path", name),
+            ("file.id", "1:9"),
+            ("fim.previous_sha256", &"ab".repeat(32)),
+            ("fim.current_sha256", &"cd".repeat(32)),
+        ])
+    );
+}
+
+#[test]
+fn integrity_merges_only_the_same_transition_and_allowlists_only_current_content() {
+    use crate::allowlist::Entry;
+
+    let path = PathText::from("/etc/example");
+    let id = FileId::new(1, 9);
+    let previous = Sha256::from_bytes([1; 32]);
+    let digest = Sha256::from_bytes([2; 32]);
+    let other = Sha256::from_bytes([3; 32]);
+    let event = file_event(8, 80, "/etc/example", Some(id));
+    let entry = EntryId::new(7);
+    let allowed = |hash: Sha256| {
+        let row = Entry::parse(entry, "hash", hash.to_string().as_bytes(), None, None).unwrap();
+        Arc::new(Allowlist::new(vec![row]).unwrap())
+    };
+    let mut alerter = Alerter::new();
+    alerter.set_allowlist(allowed(previous));
+    let AlertOutcome::Raise(raise) = alerter.integrity(&event, &path, id, previous, digest) else {
+        panic!("the old hash must not exempt the current file")
+    };
+    assert_eq!(raise.event.proc, event.proc);
+    let evidence = &alert_of(&raise.event).evidence;
+    assert_eq!(evidence.processes.items()[0].key, actor().key);
+    assert_eq!(evidence.processes.items()[0].provenance, None);
+    assert_eq!(evidence.dedupe.as_ref().unwrap().process, Some(actor().key));
+    assert_eq!(alerter.bind(raise.ticket.unwrap(), key(50)), None);
+    let again = file_event(9, 90, "/etc/example", Some(id));
+    let AlertOutcome::Update(update) = alerter.integrity(&again, &path, id, previous, digest)
+    else {
+        panic!()
+    };
+    assert_eq!(update.alert, key(50));
+    assert_eq!(update.count.get(), 2);
+    assert_eq!(update.last_seen, again.ts_wall);
+    for (from, to) in [(previous, other), (other, digest)] {
+        assert!(matches!(
+            alerter.integrity(&again, &path, id, from, to),
+            AlertOutcome::Raise(_)
+        ));
+    }
+    alerter.set_allowlist(allowed(digest));
+    assert_eq!(
+        alerter.integrity(&again, &path, id, previous, digest),
+        AlertOutcome::Suppressed(entry)
+    );
+    assert_eq!(alerter.counters().merged, 1);
 }
 
 #[test]

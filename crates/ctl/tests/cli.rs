@@ -304,6 +304,7 @@ fn status_shows_identity_and_counters() {
         "\n  kernel.btf ",
         "\n  bpf.lsm ",
         "\n  cgroup.v2 ",
+        "\n  kernel.version_floor ",
         "\n  systemd ",
         // The mock sensor is not the process sensor; nothing is required.
         "\nhealth          degraded\n",
@@ -313,7 +314,14 @@ fn status_shows_identity_and_counters() {
     }
     assert!(!stdout.contains("required"), "{stdout}");
     // The system call probes never run unprivileged.
-    for name in ["bpf.ring_buffer", "fanotify"] {
+    for name in [
+        "bpf.ring_buffer",
+        "fanotify",
+        "fanotify.permission",
+        "fanotify.mark_ignore",
+        "fanotify.mark_evictable",
+        "fanotify.report_target_fid",
+    ] {
         let line = stdout
             .lines()
             .find(|l| l.split_whitespace().next() == Some(name))
@@ -354,6 +362,32 @@ fn status_json_keeps_rule_health_outside_the_pipeline() {
     let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(printed["rule_health"], sent["body"]["rule_health"]);
     assert!(printed["pipeline"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn pre_exec_summary_is_text_only() {
+    let flag = |name: &str| syte_common::Counter {
+        name: syte_common::Ident::new(name).unwrap(),
+        value: 1,
+    };
+    let reply = serde_json::json!({
+        "v":1,"id":"1","type":"status","body":{
+            "agent_version":"1","schema_version":1,"boot_id":BOOT,
+            "host_id":"01234567-89ab-cdef-0123-456789abcdef","uptime_ns":"0",
+            "pipeline":[flag("preexec.configured"),flag("preexec.armed")]
+        }
+    });
+    let line = format!("{reply}\n");
+    let (code, shown, err) = against_fake("preexec", &["status"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(shown.contains("pre-exec        armed (eligible files directly in /var/tmp"));
+    assert!(shown.contains("selected local SHA-256 list only"));
+    assert!(!shown.contains("0 ms"));
+    let (code, out, err) = against_fake("preexec-json", &["status", "--json"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(printed["pipeline"], reply["body"]["pipeline"]);
+    assert!(printed.get("preexec").is_none());
 }
 
 #[test]
@@ -742,6 +776,17 @@ fn usage_and_help() {
         "rules list",
         "allowlist list",
         "actions list",
+        "respond <action> <alert-id>",
+        "--apply <agent-boot>/<preview-seq>",
+        "peer PIDFD support required",
+        "multi-member suspend-tree and resume refused",
+        "quarantine requires pre-existing fs-verity",
+        "and --force even for preview",
+        "conntrack NEW only",
+        "Behavior rules remain report-only",
+        "preexec-lab with pre_exec_list",
+        "known-bad files directly in /var/tmp",
+        "0 ms timeout allows immediately",
         "observations",
         "--before",
         "--reconnect",
@@ -753,6 +798,8 @@ fn usage_and_help() {
         "  10 ",
         "  11 ",
         "  13 ",
+        "  14 ",
+        "  15 ",
     ] {
         assert!(help.contains(needle), "{needle}");
     }
@@ -2178,7 +2225,7 @@ fn allowlist_rule_and_mode_changes_against_the_real_agent() {
         ("audit".to_owned(), "low".to_owned())
     );
 
-    // Global mode: the file keeps its other lines; protect enforces nothing.
+    // Protect permits manual approval, not automatic behavior rule actions.
     let out = ctl(
         &socket,
         &["mode", "protect", "--config", config.to_str().unwrap()],
@@ -2187,10 +2234,15 @@ fn allowlist_rule_and_mode_changes_against_the_real_agent() {
     let shown = text(&out.stdout);
     assert!(shown.contains("response.mode set to protect"), "{shown}");
     assert!(
-        shown.contains("configured mode protect, effective mode audit"),
+        shown.contains("configured mode protect, effective mode audit (behavior rules only)"),
         "{shown}"
     );
-    assert!(shown.contains("does not enforce"), "{shown}");
+    assert!(
+        shown.contains("behavior rule engine does not enforce automatically"),
+        "{shown}"
+    );
+    assert!(shown.contains("pre-exec denial is a separate opt-in; see `status`"));
+    assert!(shown.contains("permits approved manual actions"), "{shown}");
     let file = fs::read_to_string(&config).unwrap();
     assert!(file.contains("# operator notes stay\n[rules]\n"), "{file}");
     assert!(
@@ -2298,6 +2350,147 @@ fn changes_report_refusals_and_unapplied_reloads_from_the_agent() {
 }
 
 #[test]
+fn respond_sends_only_the_reviewed_selectors_and_prints_typed_json() {
+    let id = format!("{BOOT}/7");
+    let alert = serde_json::json!({"boot_id":BOOT,"event_id":"7"});
+    let mut reply = serde_json::json!({
+        "v":1,"id":"1","type":"respond","body":{
+            "boot_id":BOOT,"alert":alert,"action":"quarantine","seq":"9007199254740993",
+            "dry_run":true,"outcome":{"outcome":"simulated"},"summary":"review file"
+        }
+    });
+    let expected = reply["body"].clone();
+    reply["body"]["extra"] = serde_json::json!("ignored");
+    let tmp = TempDir::new("respond-preview");
+    let (path, seen) = fake_agent_seeing(&tmp, format!("{reply}\n"));
+    let out = ctl(&path, &["respond", "quarantine", &id, "--force", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let request: serde_json::Value = serde_json::from_str(&next_line(&seen, "preview")).unwrap();
+    assert_eq!(request["type"], "respond");
+    assert_eq!(
+        request["body"],
+        serde_json::json!({"alert":alert,"action":"quarantine","force":true})
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, expected);
+
+    let token = format!("{HOST}/11");
+    reply["body"] = serde_json::json!({
+        "boot_id":HOST,"alert":alert,"action":"restore","seq":"12",
+        "dry_run":false,"outcome":{"outcome":"done"},"summary":"file restored"
+    });
+    let tmp = TempDir::new("respond-recovery");
+    let (path, seen) = fake_agent_seeing(&tmp, format!("{reply}\n"));
+    let out = ctl(
+        &path,
+        &[
+            "respond",
+            "restore",
+            &id,
+            "--receipt",
+            "8",
+            "--apply",
+            &token,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let request: serde_json::Value = serde_json::from_str(&next_line(&seen, "apply")).unwrap();
+    assert_eq!(
+        request["body"],
+        serde_json::json!({
+            "alert":alert,"action":"restore","receipt":"8",
+            "apply":{"boot_id":HOST,"event_id":"11"}
+        })
+    );
+    assert!(text(&out.stdout).contains("outcome=done seq=12"));
+}
+
+#[test]
+fn respond_rejects_mismatches_and_never_advises_retry_on_lost_apply() {
+    let id = format!("{BOOT}/7");
+    let token = format!("{BOOT}/11");
+    let args = ["respond", "suspend", &id, "--apply", &token, "--json"];
+    let mut reply = serde_json::json!({
+        "v":1,"id":"1","type":"respond","body":{
+            "boot_id":BOOT,"alert":{"boot_id":BOOT,"event_id":"7"},"action":"suspend",
+            "seq":"12","dry_run":false,"outcome":{"outcome":"done"},"summary":"reviewed"
+        }
+    });
+    for (field, value) in [
+        ("action", serde_json::json!("kill")),
+        ("alert", serde_json::json!({"boot_id":BOOT,"event_id":"8"})),
+        ("boot_id", serde_json::json!(HOST)),
+        ("seq", serde_json::json!("11")),
+        ("dry_run", serde_json::json!(true)),
+        ("outcome", serde_json::json!({"outcome":"simulated"})),
+        ("summary", serde_json::json!({"str":"cut","truncated":true})),
+    ] {
+        let mut bad = reply.clone();
+        bad["body"][field] = value;
+        let (code, shown, err) = against_fake(field, &args, &format!("{bad}\n"));
+        assert_eq!(code, Some(5), "{field}: {err}");
+        assert!(shown.is_empty() && err.contains("outcome unknown"));
+    }
+    // Matching the token alone is insufficient: a forward success must
+    // also be from the alert's boot, with or without --apply.
+    let mut other = reply.clone();
+    other["body"]["boot_id"] = serde_json::json!(HOST);
+    let other_token = format!("{HOST}/11");
+    let (code, shown, err) = against_fake(
+        "respond-wrong-boot",
+        &["respond", "suspend", &id, "--apply", &other_token],
+        &format!("{other}\n"),
+    );
+    assert_eq!(code, Some(5));
+    assert!(shown.is_empty() && err.contains("outcome unknown"));
+    other["body"]["dry_run"] = serde_json::json!(true);
+    other["body"]["outcome"] = serde_json::json!({"outcome":"simulated"});
+    let (code, shown, _) = against_fake(
+        "respond-wrong-preview-boot",
+        &["respond", "suspend", &id, "--json"],
+        &format!("{other}\n"),
+    );
+    assert_eq!(code, Some(5));
+    assert!(shown.is_empty());
+
+    let mut bad_preview = reply.clone();
+    bad_preview["body"]["dry_run"] = serde_json::json!(true);
+    let (code, shown, _) = against_fake(
+        "respond-bad-preview",
+        &["respond", "suspend", &id],
+        &format!("{bad_preview}\n"),
+    );
+    assert_eq!(code, Some(5));
+    assert!(shown.is_empty());
+
+    let foreign = error_line("permission_denied", "denied").replace("\"id\":\"1\"", "\"id\":\"2\"");
+    let (code, shown, err) = against_fake("respond-foreign", &args, &foreign);
+    assert_eq!(code, Some(5));
+    assert!(shown.is_empty() && err.contains("outcome unknown"));
+    let (code, shown, err) = against_fake("respond-busy", &args, &error_line("busy", "busy"));
+    assert_eq!(code, Some(10));
+    assert!(shown.is_empty() && err.contains("outcome unknown"));
+    assert!(!err.contains("try again"));
+
+    for (outcome, expected) in [
+        (
+            serde_json::json!({"outcome":"refused","guard":"critical_process"}),
+            14,
+        ),
+        (
+            serde_json::json!({"outcome":"failed","reason":"failed"}),
+            15,
+        ),
+    ] {
+        reply["body"]["outcome"] = outcome;
+        let (code, shown, err) = against_fake("respond-error", &args, &format!("{reply}\n"));
+        assert_eq!(code, Some(expected), "{err}");
+        let body: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(body, reply["body"]);
+    }
+}
+
+#[test]
 fn actions_list_requests_an_exclusive_sequence_and_only_prints_metadata() {
     let mut reply = serde_json::json!({
         "v":1,"id":"1","type":"actions","body":{
@@ -2367,7 +2560,9 @@ fn config_show_prints_only_typed_running_settings() {
     let (code, shown, err) = against_fake("config-text", &["config", "show"], &line);
     assert_eq!(code, Some(0), "{err}");
     assert!(shown.contains("Configured mode: protect\nEffective mode: audit"));
-    assert!(shown.contains("Enforcement supported: false"));
+    assert!(shown.contains("Effective mode: audit (behavior rules only)"));
+    assert!(shown.contains("Enforcement supported: false (behavior rules only)"));
+    assert!(shown.contains("pre-exec denial: separate opt-in; see `status`"));
     assert!(!shown.contains("private-state"));
     let (code, stdout, _) = against_fake("wrong-rules", &["rules", "list", "--json"], &line);
     assert_eq!(code, Some(5));
@@ -2451,7 +2646,13 @@ fn observations_keep_both_gap_groups_and_refuse_cut_or_partial_answers() {
             {"owner":owner,"inode":"41","connection":{"protocol":"tcp","local":"192.0.2.1:8080"},
              "listening":true},
             {"owner":owner,"inode":"42","connection":{"protocol":"udp",
-             "local":"[2001:db8::1]:53","remote":"[2001:db8::2]:5353"},"listening":false}
+             "local":"[2001:db8::1]:53","remote":"[2001:db8::2]:5353"},"listening":false},
+            {"owner":owner,"inode":"43","connection":{"protocol":"udp","local":"192.0.2.1:53"},
+             "listening":true},
+            {"owner":owner,"inode":"44","connection":{"protocol":"tcp","local":"192.0.2.1:80",
+             "remote":"192.0.2.2:4567"},"listening":false,"tcp_state":"syn_recv"},
+            {"owner":owner,"inode":"45","connection":{"protocol":"tcp","local":"192.0.2.1:80"},
+             "listening":false}
         ],
         "gaps":gaps,"socket_gaps":socket_gaps
     });
@@ -2477,12 +2678,25 @@ fn observations_keep_both_gap_groups_and_refuse_cut_or_partial_answers() {
         "5@9007199254740993 state=S cpu_ticks=18446744073709551615 rss_bytes=4096 service=? \
          exe=/opt/example/a\\x1b id=2049:12 size=9007199254740993 mode=100755 mtime=-1\n",
         "6@7 state=R cpu_ticks=0 rss_bytes=0 service=web.service exe=?\n",
-        "5@9007199254740993 tcp 192.0.2.1:8080 -> - listening inode=41\n",
-        "udp [2001:db8::1]:53 -> [2001:db8::2]:5353 inode=42\n",
+        "5@9007199254740993 tcp local=192.0.2.1:8080 peer=- tcp_state=unknown listening inode=41\n",
+        "udp local=[2001:db8::1]:53 peer=[2001:db8::2]:5353 inode=42\n",
+        "udp local=192.0.2.1:53 peer=- inode=43\n",
+        "tcp local=192.0.2.1:80 peer=192.0.2.2:4567 tcp_state=syn_recv inode=44\n",
+        "tcp local=192.0.2.1:80 peer=- tcp_state=unknown inode=45\n",
     ] {
         assert!(shown.contains(needle), "{needle}\n{shown}");
     }
     assert!(!shown.contains('\u{1b}'));
+    assert!(!shown.contains(" -> "));
+    for (index, state) in [(0, "established"), (1, "close"), (3, "listen")] {
+        let mut bad = reply.clone();
+        bad["body"]["sockets"][index]["tcp_state"] = serde_json::json!(state);
+        for args in [&["observations"][..], &["observations", "--json"]] {
+            let (code, stdout, _) = against_fake("bad-state", args, &format!("{bad}\n"));
+            assert_eq!(code, Some(5), "{state}");
+            assert!(stdout.is_empty(), "{state}");
+        }
+    }
     let mut cut = reply.clone();
     cut["body"]["sockets"] = serde_json::json!({"items":[],"truncated":true});
     let mut partial = reply.clone();

@@ -942,6 +942,7 @@ fn exec(n: u32, args: usize, arg_len: usize, full: bool) -> SensorEvent {
     };
     let exec = Exec {
         argv: Argv::from_args(vec![vec![b'a'; arg_len]; args]),
+        requested_path: None,
         cwd: Some(PathText::from_bytes(&text(PATH_MAX_BYTES, "/root"))),
         env: full.then(|| ExecEnv {
             ld_preload: env(),

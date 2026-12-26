@@ -59,6 +59,35 @@ document.addEventListener('DOMContentLoaded', () => {
   ];
   let actionRows = actions();
   let entryRows = entries();
+  if (scenario.startsWith('records-preexec')) {
+    const row = actionRows[2];
+    Object.assign(row, { action: 'block_exec', actor: 'rule', outcome: 'pending', allowlist: null });
+    if (scenario === 'records-preexec-actor') row.actor = 'agent';
+    if (scenario === 'records-preexec-preview') row.dry_run = true;
+    if (scenario === 'records-preexec-alert') row.alert = alert();
+    if (scenario === 'records-preexec-allowlist') row.allowlist = { id: '1', scope: 'hash' };
+    if (scenario === 'records-preexec-action') row.action = 'block_ip';
+  }
+  if (scenario.startsWith('records-manual')) {
+    actionRows = [
+      ['quarantine', 'pending', false], ['restore', 'done', false], ['kill_tree', 'failed', true],
+      ['suspend_tree', 'simulated', true], ['resume', 'refused', false], ['block_ip', 'failed', false],
+      ['unblock', 'refused', true], ['suspend', 'done', false], ['kill', 'simulated', true]
+    ].map(([name, outcome, dry_run], i) => ({
+      seq: String(90 - i), at: at(i), action: `manual.${name}`, actor: 'operator', outcome, dry_run,
+      alert: alert(), allowlist: null
+    }));
+    const row = actionRows[2];
+    if (scenario === 'records-manual-name') row.action = 'manual.block_exec';
+    if (scenario === 'records-manual-actor') row.actor = 'rule';
+    if (scenario === 'records-manual-alert') row.alert = null;
+    if (scenario === 'records-manual-allowlist') row.allowlist = { id: '1', scope: 'path' };
+    if (scenario === 'records-manual-extra') row.target = 'private';
+    if (scenario === 'records-manual-outcome') row.outcome = 'unknown';
+    if (scenario === 'records-manual-preview') row.outcome = 'pending';
+    if (scenario === 'records-manual-live') actionRows[0].outcome = 'simulated';
+    if (scenario === 'records-manual-legacy') actionRows[0].action = 'quarantine';
+  }
   if (scenario === 'records-long') {
     entryRows[0].value = { str: '/opt/<tag>/' + '東京'.repeat(200), truncated: true };
     entryRows[0].reason = '<b>Not markup</b> \u202e Example';

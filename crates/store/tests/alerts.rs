@@ -536,6 +536,7 @@ fn hostile_strings_are_stored_verbatim() {
             id + 100,
             EventPayload::ProcessExec(Exec {
                 argv: Argv::from_args([text, text]),
+                requested_path: None,
                 cwd: Some(PathText::from(text)),
                 env: None,
                 stdio: None,

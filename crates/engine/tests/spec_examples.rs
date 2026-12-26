@@ -243,6 +243,7 @@ fn linux_exec_examples_raise_with_one_shared_chain_and_the_stamped_event() {
     let key = |pid| ProcessKey::new(pid, 1);
     let image = |argv, stdio| Exec {
         argv,
+        requested_path: None,
         cwd: None,
         env: None,
         stdio,

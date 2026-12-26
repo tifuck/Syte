@@ -8,8 +8,10 @@
 //! `ioc/`, so a diagnostic of a pack list is the one whose path does not
 //! start with `/`.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use syte_engine::ioc::limits::FILE_MAX_BYTES;
-use syte_engine::ioc::{IocLoad, IocSetBuilder, parse_list};
+use syte_engine::ioc::{IocLoad, IocSet, IocSetBuilder, ListType, parse_list};
 use syte_engine::pack::ContentKind;
 use syte_engine::rules::Source;
 
@@ -107,6 +109,59 @@ impl Pending {
             entries: self.entries,
         }
     }
+}
+
+/// Advisory only: sample the published lists, not files or load times.
+pub(super) fn ip_quality(set: &IocSet, now: SystemTime) -> [(&'static str, usize); 4] {
+    let today = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| days_before(1970) + elapsed.as_secs() / 86_400)
+        .filter(|day| *day < days_before(10_000));
+    let (mut lists, mut stale, mut future, mut undated) = (0, 0, 0, 0);
+    for list in set.lists() {
+        if list.source() != Source::Local || list.list_type() != ListType::Ip {
+            continue;
+        }
+        lists += 1;
+        match today.zip(list.date().and_then(generated_day)) {
+            None => undated += 1,
+            Some((now, date)) if date > now => future += 1,
+            Some((now, date)) if now - date > 30 => stale += 1,
+            Some(_) => {}
+        }
+    }
+    [
+        ("ioc.ip.local.lists", lists),
+        ("ioc.ip.local.stale", stale),
+        ("ioc.ip.local.future", future),
+        ("ioc.ip.local.undated", undated),
+    ]
+}
+
+/// Gregorian days before January 1 of a positive year.
+fn days_before(year: u64) -> u64 {
+    let y = year - 1;
+    365 * y + y / 4 - y / 100 + y / 400
+}
+
+/// The loader checks YYYY-MM-DD and field ranges, not calendar validity.
+fn generated_day(date: &str) -> Option<u64> {
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let year = year.parse::<u64>().ok()?;
+    let month = month.parse::<usize>().ok()?.checked_sub(1)?;
+    let day = day.parse::<u64>().ok()?;
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let feb = 28 + u64::from(leap);
+    let months = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > *months.get(month)? {
+        return None;
+    }
+    Some(days_before(year) + months[..month].iter().sum::<u64>() + day - 1)
 }
 
 #[cfg(test)]

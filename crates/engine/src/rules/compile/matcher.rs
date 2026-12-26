@@ -11,7 +11,7 @@ use super::{CompilationPlan, CompileError};
 use crate::rules::limits::{MATCHER_BYTES_MAX, MATCHER_REGEX_BYTES_MAX};
 use crate::rules::pattern::regex_set;
 use crate::rules::{
-    Condition, Entry, Field, FieldTest, FieldValue, Glob, GlobToken, Op, TextMatch,
+    Condition, Entry, Field, FieldTest, FieldValue, Form, Glob, GlobToken, Op, TextMatch,
 };
 
 type Predicate = (usize, usize, usize);
@@ -87,10 +87,19 @@ impl EventBudget {
     }
 }
 
+// Each pass pays only for its own scans. Both reserve from one Memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Pass {
+    Single,
+    Sequence,
+}
+
+type Group = (EventKind, Field, Pass);
+
 /// Owned matchers. No references to the plan, rule set or passwd snapshot.
 #[derive(Debug)]
 pub struct TextMatchers {
-    kinds: [HashMap<Field, FieldMatcher>; EventKind::ALL.len()],
+    kinds: [HashMap<(Field, Pass), FieldMatcher>; EventKind::ALL.len()],
 }
 
 /// Results for one field candidate. Cache separately for each ancestor.
@@ -117,15 +126,15 @@ impl TextMatchers {
         let mut budget = Memory::new();
         // Construction order must be reproducible for failure attribution.
         let mut groups: Vec<_> = budget.group(plan)?.into_iter().collect();
-        groups.sort_unstable_by_key(|&((kind, field), _)| (kind as usize, field as usize));
+        groups.sort_unstable_by_key(|&((k, f, pass), _)| (k as usize, f as usize, pass));
         let mut kinds = std::array::from_fn(|_| HashMap::new());
-        for ((kind, field), inputs) in groups {
-            kinds[kind as usize].insert(field, inputs.build(plan, field, &mut budget)?);
+        for ((kind, field, pass), inputs) in groups {
+            kinds[kind as usize].insert((field, pass), inputs.build(plan, field, &mut budget)?);
         }
         Ok(Self { kinds })
     }
 
-    /// Test a present candidate once for every rule sharing its field.
+    /// Test a present candidate once for every single-event rule sharing its field.
     /// Arguments contribute independently to the same operator hit flags.
     /// Pass the same budget to every call for the event and abort on error.
     pub fn matches(
@@ -135,8 +144,29 @@ impl TextMatchers {
         value: &FieldValue<'_>,
         budget: &mut EventBudget,
     ) -> Result<TextHits<'_>, WorkExhausted> {
+        self.matches_for(Pass::Single, kind, field, value, budget)
+    }
+
+    pub(super) fn matches_sequence(
+        &self,
+        kind: EventKind,
+        field: Field,
+        value: &FieldValue<'_>,
+        budget: &mut EventBudget,
+    ) -> Result<TextHits<'_>, WorkExhausted> {
+        self.matches_for(Pass::Sequence, kind, field, value, budget)
+    }
+
+    fn matches_for(
+        &self,
+        pass: Pass,
+        kind: EventKind,
+        field: Field,
+        value: &FieldValue<'_>,
+        budget: &mut EventBudget,
+    ) -> Result<TextHits<'_>, WorkExhausted> {
         budget.charge(1)?;
-        let Some(matcher) = self.kinds[kind as usize].get(&field) else {
+        let Some(matcher) = self.kinds[kind as usize].get(&(field, pass)) else {
             return Ok(TextHits::default());
         };
         budget.charge(matcher.predicates.len())?;
@@ -195,26 +225,43 @@ impl Memory {
     fn group<'a>(
         &mut self,
         plan: &'a CompilationPlan<'a>,
-    ) -> Result<HashMap<(EventKind, Field), Inputs<'a>>, CompileError> {
+    ) -> Result<HashMap<Group, Inputs<'a>>, CompileError> {
         // Preflight the fanout before copying any expanded patterns. Keep
         // just one reference per operator, not one per home or list item.
-        let mut groups = HashMap::<(EventKind, Field), Inputs<'_>>::new();
+        let mut groups = HashMap::<Group, Inputs<'_>>::new();
         for kind in EventKind::ALL.iter().copied() {
-            for rule in plan.bucket(kind) {
-                if let Some(condition) = rule.single.condition() {
-                    visit(condition, &mut |test| {
-                        let field = test.field();
-                        if field.kinds().contains(kind) {
-                            for (i, op) in test.indexed_ops() {
-                                if let Some(limit) = self.reserve(plan, op)? {
-                                    let inputs = groups.entry((kind, field)).or_default();
-                                    inputs.limit += limit;
-                                    inputs.ops.push(((rule.index, test.index(), i), op));
-                                }
+            for planned in plan.bucket(kind) {
+                let mut add = |pass, test: &'a FieldTest| {
+                    let field = test.field();
+                    if field.kinds().contains(kind) {
+                        for (i, op) in test.indexed_ops() {
+                            if let Some(limit) = self.reserve(plan, op)? {
+                                let inputs = groups.entry((kind, field, pass)).or_default();
+                                inputs.limit += limit;
+                                inputs.ops.push(((planned.index, test.index(), i), op));
                             }
                         }
-                        Ok(())
-                    })?;
+                    }
+                    Ok(())
+                };
+                match planned.rule.form() {
+                    Form::Single(single) => {
+                        if let Some(condition) = single.condition() {
+                            visit(condition, &mut |test| add(Pass::Single, test))?;
+                        }
+                    }
+                    Form::Sequence(sequence) => {
+                        for step in sequence.steps() {
+                            if step.kinds().contains(kind)
+                                && let Some(condition) = step.condition()
+                            {
+                                visit(condition, &mut |test| add(Pass::Sequence, test))?;
+                            }
+                        }
+                    }
+                    Form::Threshold(_) => {
+                        return Err(CompileError::UnsupportedForm(planned.rule.id().clone()));
+                    }
                 }
             }
         }
@@ -650,7 +697,7 @@ mod tests {
         let m = TextMatchers::new(&plan).unwrap();
         let kind = EventKind::ProcessExec;
         let field = Field::ProcessArgs;
-        let matcher = &m.kinds[kind as usize][&field];
+        let matcher = &m.kinds[kind as usize][&(field, Pass::Single)];
         assert_eq!(matcher.targets.len(), 2);
         assert!(matcher.regex_work >= set.rules()[0].regex_bytes());
         // Two scans of two positions, two result slots per scan, but only
@@ -710,6 +757,51 @@ mod tests {
     }
 
     #[test]
+    fn both_passes_share_one_construction_and_regex_limit() {
+        let single = rule(
+            "A",
+            "event: process.exec\nmatch:\n  process.name: {regex: a}",
+        );
+        let sequence = rule(
+            "B",
+            "sequence:
+  window: 1s
+  by: []
+  steps:
+    - event: process.fork
+    - event: process.exec
+      match:
+        process.name: {regex: a}",
+        );
+        let set = load(&format!("{single}---\n{sequence}"));
+        let plan = CompilationPlan::new(&set, Mode::Audit, &[]).unwrap();
+        let per_pass = 512 + set.rules()[0].regex_bytes();
+        let regex = 2 * per_pass;
+        let bytes = regex + 2 * (96 + 128 + 1);
+        // Fill both absolute limits up to the reservations of these two operators.
+        let reserved = |extra_bytes: usize, extra_regex: usize| {
+            let mut budget = Memory::new();
+            let nfa = MATCHER_REGEX_BYTES_MAX - regex + extra_regex;
+            budget.nfa(nfa).unwrap();
+            let other = MATCHER_BYTES_MAX - bytes - nfa;
+            budget.charge(other + extra_bytes).unwrap();
+            budget
+        };
+        let mut exact = reserved(0, 0);
+        let groups = exact.group(&plan).unwrap();
+        assert_eq!((exact.remaining, exact.regex), (0, 0));
+        assert_eq!(groups.len(), 2);
+        for pass in [Pass::Single, Pass::Sequence] {
+            let inputs = &groups[&(EventKind::ProcessExec, Field::ProcessName, pass)];
+            assert_eq!(inputs.limit, per_pass);
+            assert_eq!(inputs.ops.len(), 1);
+        }
+        for mut short in [reserved(1, 0), reserved(0, 1)] {
+            assert_eq!(short.group(&plan).err(), Some(CompileError::MatcherMemory));
+        }
+    }
+
+    #[test]
     fn group_reserves_regex_and_both_glob_forms_per_home_and_kind() {
         let body = "event: [process.exec, process.fork]
 match:
@@ -732,7 +824,8 @@ match:
         assert_eq!((exact.remaining, exact.regex), (0, 0));
         assert_eq!(groups.len(), 2);
         for kind in [EventKind::ProcessExec, EventKind::ProcessFork] {
-            assert_eq!(groups[&(kind, Field::ProcessExe)].limit, per_kind);
+            let inputs = &groups[&(kind, Field::ProcessExe, Pass::Single)];
+            assert_eq!(inputs.limit, per_kind);
         }
         for (remaining, regex) in [(remaining - 1, regex), (remaining, regex - 1)] {
             let mut short = Memory { remaining, regex };

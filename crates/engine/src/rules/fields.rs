@@ -326,6 +326,7 @@ fields! {
     ProcessArgs => "process.args", ValueClass::Args, ALL, true;
     ProcessCmdline => "process.cmdline", CMDLINE, ALL, true;
     ProcessCwd => "process.cwd", ValueClass::Path, ALL, true;
+    ProcessRequestedPath => "process.requested_path", ValueClass::Path, EXEC, true;
     ProcessEnvLdPreload => "process.env.ld_preload", ENV, ALL, true;
     ProcessEnvLdLibraryPath => "process.env.ld_library_path", ENV, ALL, true;
     ProcessEnvPath => "process.env.path", ENV, ALL, true;

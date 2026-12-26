@@ -44,6 +44,7 @@
       if (parent && parent !== row) parent.children.push(row);
     }
     for (const alert of ctx.allAlerts) {
+      if (alert.activity) continue;
       const event = alert.body.alert;
       if (event.boot_id !== data.boot_id || event.host_id !== ctx.status.host_id) continue;
       const evidence = event.payload.evidence;
@@ -267,6 +268,8 @@
         button('Show processes', () => Desktop.go('processes')));
       return;
     }
+    // Keep retained alerts browsable elsewhere, but don't join them to a fresh process snapshot after a failed read.
+    if (ctx.newerError) ctx = { ...ctx, alertError: ctx.newerError, allAlerts: [] };
     const { rows, chainTruncated } = inventory(data, ctx);
     const all = [...rows.values()];
     const initial = !session;

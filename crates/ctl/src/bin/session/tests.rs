@@ -67,9 +67,13 @@ fn subscribed() -> Response {
 }
 
 fn page_end() -> Response {
+    page_end_at("page-end")
+}
+
+fn page_end_at(at: &str) -> Response {
     Response::End(End {
         reason: EndReason::Complete,
-        cursor: Some(cursor("page-end")),
+        cursor: Some(cursor(at)),
     })
 }
 
@@ -111,7 +115,7 @@ fn exchange(
     // Hold the deadline beyond this exchange. Drive flush with the exact
     // deadline in each test rather than sleeping or racing the reader.
     session.next_allowed = Some(Instant::now() + Duration::from_secs(3600));
-    assert_eq!(session.follow(client, |_, _| unreachable!()), Err(stop));
+    assert_eq!(session.follow(client, |_| unreachable!()), Err(stop));
     requests(peer)
 }
 
@@ -128,8 +132,8 @@ fn requests(peer: UnixStream) -> Vec<Request> {
 
 fn flush(session: &mut Session, success: bool) -> (Severity, usize) {
     let mut notices = Vec::new();
-    session.flush(session.due.unwrap(), |severity, count| {
-        notices.push((severity, count));
+    session.flush(session.due.unwrap(), |notice| {
+        notices.push((notice.severity, notice.count));
         success
     });
     assert_eq!(notices.len(), 1);
@@ -165,7 +169,7 @@ fn catch_up_then_resume_before_loss_not_at_the_live_boundary() {
     );
     assert_eq!(session.checkpoint, None);
     let due = session.due.unwrap();
-    session.flush(due - Duration::from_nanos(1), |_, _| unreachable!());
+    session.flush(due - Duration::from_nanos(1), |_| unreachable!());
     assert_eq!(flush(&mut session, true), (Severity::Critical, 34));
     assert_eq!(session.next_allowed, Some(due + NOTICE_INTERVAL));
     let resumed = exchange(&mut session, [(TAIL, subscribed())], Stop::Link);
@@ -347,7 +351,11 @@ fn burst_bounds_memory_and_never_checkpoints_the_overflow() {
     assert_eq!(flush(&mut session, true), (Severity::Critical, 1));
     assert_eq!(session.recent.len(), BATCH_LIMIT);
     assert_eq!(session.checkpoint, Some(cursor("change-999")));
-    let (program, args) = notification(Severity::Critical, 1);
+    let (program, args) = notification(Notice {
+        severity: Severity::Critical,
+        count: 1,
+        chain: None,
+    });
     assert_eq!(program, "/usr/bin/notify-send");
     assert_eq!(
         args,
@@ -448,10 +456,7 @@ fn interrupted_frame_replays_from_last_complete_change() {
     .unwrap();
     peer.write_all(line.trim_ascii_end()).unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(
-        session.follow(client, |_, _| unreachable!()),
-        Err(Stop::Link)
-    );
+    assert_eq!(session.follow(client, |_| unreachable!()), Err(Stop::Link));
     assert!(session.pending.is_empty());
     let resumed = exchange(
         &mut session,
@@ -585,10 +590,10 @@ fn login_coalesces_offline_and_live_alerts_then_reconnects_until_denied() {
     let mut notices = Vec::new();
     let mut delays = Vec::new();
     let exit = run(
-        Session::default(),
+        &mut Session::default(),
         || connections.next().unwrap(),
-        |severity, count| {
-            notices.push((severity, count));
+        |notice| {
+            notices.push((notice.severity, notice.count));
             true
         },
         |delay| delays.push(delay.as_secs()),
@@ -721,13 +726,20 @@ const COVERED: [(&str, u64); 4] = [
 fn probe_with(
     replies: impl IntoIterator<Item = (RequestId, Response)>,
 ) -> (Result<status::Reading, Stop>, Vec<Request>) {
+    probe_again(&mut None, replies)
+}
+
+fn probe_again(
+    progress: &mut Option<status::Progress>,
+    replies: impl IntoIterator<Item = (RequestId, Response)>,
+) -> (Result<status::Reading, Stop>, Vec<Request>) {
     let (client, peer) = scripted_pair(replies);
-    let result = status::probe(client);
+    let result = status::probe(client, progress);
     (result, requests(peer))
 }
 
 #[test]
-fn probe_reads_mode_coverage_and_one_open_alert_only() {
+fn probe_reads_mode_coverage_and_unacknowledged_alerts_only() {
     let (status_id, config_id, open_id) = (RequestId::new(1), RequestId::new(2), RequestId::new(3));
     let (reading, sent) = probe_with([
         (status_id, status_with(&COVERED)),
@@ -739,7 +751,7 @@ fn probe_reads_mode_coverage_and_one_open_alert_only() {
         sent[2],
         Request::AlertsList(AlertsListParams {
             since: None,
-            limit: PageSize::new(1),
+            limit: PageSize::new(32),
             acknowledged: Some(false),
         })
     );
@@ -793,6 +805,433 @@ fn probe_reads_mode_coverage_and_one_open_alert_only() {
     assert_eq!(reading, Err(Stop::Denied));
     let (reading, _) = probe_with([(status_id, status_with(&COVERED))]);
     assert_eq!(reading, Err(Stop::Link));
+}
+
+fn activity(id: u64, severity: Severity) -> AlertItem {
+    let mut item = alert(id, severity);
+    let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+        unreachable!()
+    };
+    alert.rule_id = NameText::from("LNX-EXEC-0009");
+    alert.category = Category::Anomaly;
+    alert.confidence = Confidence::Low;
+    item
+}
+
+fn probe_replies() -> Vec<(RequestId, Response)> {
+    vec![
+        (RequestId::new(1), status_with(&COVERED)),
+        (RequestId::new(2), config(Mode::Audit)),
+    ]
+}
+
+#[test]
+fn probe_skips_only_exact_low_confidence_activity() {
+    let id = RequestId::new(3);
+    let mut replies = probe_replies();
+    replies.extend((1..=30).map(|n| (id, change(activity(n, Severity::Low)))));
+    replies.push((id, change(activity(31, Severity::Info))));
+    replies.push((id, page_end()));
+    let (reading, sent) = probe_with(replies);
+    assert_eq!(reading.unwrap().indication(), status::Indication::Watching);
+    assert_eq!(sent.len(), 3);
+
+    for variant in 0..5 {
+        let mut item = activity(1, Severity::Low);
+        let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+            unreachable!()
+        };
+        match variant {
+            0 => alert.rule_id = NameText::from("LNX-EXEC-00090"),
+            1 => alert.rule_id = NameText::from_partial_bytes(b"LNX-EXEC-0009"),
+            2 => alert.category = Category::Behavior,
+            3 => alert.confidence = Confidence::Medium,
+            _ => alert.severity = Severity::Medium,
+        }
+        let mut replies = probe_replies();
+        replies.extend([(id, change(item)), (id, page_end())]);
+        assert_eq!(probe_with(replies).0.unwrap().open, Some(true), "{variant}");
+    }
+}
+
+#[test]
+fn probe_skips_only_exact_informational_integrity_changes() {
+    let open = |rule_id, category, severity| {
+        let mut item = alert(1, severity);
+        let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+            unreachable!()
+        };
+        alert.rule_id = rule_id;
+        alert.category = category;
+        let id = RequestId::new(3);
+        let mut replies = probe_replies();
+        replies.extend([(id, change(item)), (id, page_end())]);
+        probe_with(replies).0.unwrap().open
+    };
+    let rule = || NameText::from("fim:content-changed");
+    let partial = NameText::from_partial_bytes(b"fim:content-changed");
+    let other = NameText::from("fim:content-changed-extra");
+    assert_eq!(
+        open(rule(), Category::Integrity, Severity::Info),
+        Some(false)
+    );
+    assert_eq!(
+        open(partial, Category::Integrity, Severity::Info),
+        Some(true)
+    );
+    assert_eq!(open(other, Category::Integrity, Severity::Info), Some(true));
+    assert_eq!(open(rule(), Category::Behavior, Severity::Info), Some(true));
+    for severity in [
+        Severity::Low,
+        Severity::Medium,
+        Severity::High,
+        Severity::Critical,
+    ] {
+        assert_eq!(open(rule(), Category::Integrity, severity), Some(true));
+    }
+}
+
+#[test]
+fn probe_follows_activity_page_cursor_to_a_later_urgent_alert() {
+    let first = RequestId::new(3);
+    let next = RequestId::new(4);
+    let mut replies = probe_replies();
+    replies.extend((1..=32).map(|n| (first, change(activity(n, Severity::Low)))));
+    replies.push((first, page_end()));
+    let mut interrupted = replies.clone();
+    interrupted.push((next, error(ErrorCode::Busy)));
+    assert_eq!(probe_with(interrupted).0, Err(Stop::Busy));
+    let mut stalled = replies.clone();
+    stalled.extend([
+        (next, change(activity(33, Severity::Low))),
+        (next, page_end()),
+    ]);
+    assert_eq!(probe_with(stalled).0, Err(Stop::Protocol));
+
+    replies.extend([
+        (next, change(activity(33, Severity::Critical))),
+        (next, page_end_at("next-page")),
+    ]);
+    let (reading, sent) = probe_with(replies);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Alert {
+            paused: false,
+            limited: false,
+        }
+    );
+    assert_eq!(
+        sent[3],
+        Request::AlertsList(AlertsListParams {
+            since: Some(cursor("page-end")),
+            limit: PageSize::new(32),
+            acknowledged: Some(false),
+        })
+    );
+}
+
+#[test]
+fn notifications_keep_high_and_critical_alerts_after_activity() {
+    let mut session = Session::default();
+    let mut replies = (1..=31)
+        .map(|n| (LIST, change(activity(n, Severity::Low))))
+        .collect::<Vec<_>>();
+    replies.extend([
+        (LIST, change(activity(32, Severity::High))),
+        (LIST, page_end()),
+        (TAIL, subscribed()),
+        (TAIL, change(activity(33, Severity::Critical))),
+    ]);
+    exchange(&mut session, replies, Stop::Link);
+    assert_eq!(flush(&mut session, true), (Severity::Critical, 2));
+}
+
+fn chain_alert(rule: &str) -> AlertItem {
+    use syte_common::{ProcessKey, ProcessRef, ProcessSnapshot};
+
+    let mut item = alert(7, Severity::High);
+    let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+        unreachable!()
+    };
+    alert.rule_id = NameText::from(rule);
+    item.alert.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(4242, 1),
+        ProcessSnapshot {
+            name: Some(NameText::from("<b>private</b>\n\u{202e}")),
+            ..ProcessSnapshot::default()
+        }
+        .into(),
+    ));
+    item
+}
+
+fn delivered_args(session: &mut Session) -> Vec<String> {
+    let mut deliveries = Vec::new();
+    session.flush(session.due.unwrap(), |notice| {
+        deliveries.push(notification(notice).1);
+        true
+    });
+    assert_eq!(deliveries.len(), 1);
+    deliveries.pop().unwrap()
+}
+
+#[test]
+fn chain_catch_up_notifies_once_despite_activity_replay_and_reconnect() {
+    let mut session = Session::default();
+    let item = chain_alert("LNX-C2-0002");
+    exchange(
+        &mut session,
+        [
+            (LIST, change(activity(1, Severity::Low))),
+            (LIST, change(item.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(item.clone())),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(
+        delivered_args(&mut session),
+        [
+            "--icon=syte",
+            "--app-name=Syte",
+            "--",
+            "Syte",
+            "1 alert. Highest severity: high. PID 4242: launch from shared memory and TCP connection attempt observed. Success unknown. Open Syte to review.",
+        ]
+    );
+    let mut replay = item.clone();
+    replay.alert.proc = None;
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(replay)),
+            (TAIL, change(activity(2, Severity::Info))),
+        ],
+        Stop::Link,
+    );
+    assert!(session.due.is_none() && session.pending.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("change-2")));
+
+    // Denial cancels undelivered work. Re-listing still dedupes by mark.
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(alert(8, Severity::Critical))),
+            (TAIL, error(ErrorCode::PermissionDenied)),
+        ],
+        Stop::Denied,
+    );
+    assert!(session.due.is_some());
+    session.refresh();
+    assert!(session.due.is_none() && session.pending.is_empty());
+    exchange(
+        &mut session,
+        [
+            (LIST, change(item.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+        ],
+        Stop::Link,
+    );
+    assert!(session.due.is_none() && session.pending.is_empty());
+    let mut reopened = item.clone();
+    reopened.state.as_mut().unwrap().reopened = true;
+    exchange(
+        &mut session,
+        [
+            (TAIL, subscribed()),
+            (TAIL, change(ack(item))),
+            (TAIL, change(reopened)),
+            (TAIL, change(alert(8, Severity::Critical))),
+        ],
+        Stop::Link,
+    );
+    let args = delivered_args(&mut session);
+    assert_eq!(args[0], "--urgency=critical");
+    assert_eq!(
+        args.last().unwrap(),
+        "2 alerts. Highest severity: critical. High alert: PID 4242: launch from shared memory and TCP connection attempt observed. Success unknown. Open Syte to review."
+    );
+}
+
+#[test]
+fn batch_labels_a_critical_chain_after_a_high_alert() {
+    let mut item = chain_alert("LNX-PERSIST-0005");
+    let EventPayload::AlertRaise(alert_body) = &mut item.alert.payload else {
+        unreachable!()
+    };
+    alert_body.severity = Severity::Critical;
+    let mut session = Session::default();
+    session.change(&alert(1, Severity::High)).unwrap();
+    session.change(&item).unwrap();
+    session.schedule(Instant::now());
+    assert_eq!(
+        delivered_args(&mut session).last().unwrap(),
+        "2 alerts. Highest severity: critical. Critical alert: PID 4242: temporary program launch and cron or systemd file change observed. Persistence not confirmed. Check timing in Syte."
+    );
+}
+
+#[test]
+fn persistence_notice_uses_only_exact_rule_and_never_guesses_a_missing_pid() {
+    let mut item = chain_alert("LNX-PERSIST-0005");
+    item.alert.proc = None;
+    let mut session = Session::default();
+    session.change(&item).unwrap();
+    session.schedule(Instant::now());
+    assert_eq!(
+        delivered_args(&mut session).last().unwrap(),
+        "1 alert. Highest severity: high. PID unavailable: temporary program launch and cron or systemd file change observed. Persistence not confirmed. Check timing in Syte."
+    );
+    for rule in [
+        NameText::from_partial_bytes(b"LNX-PERSIST-0005"),
+        NameText::from("LNX-PERSIST-0005-extra"),
+        NameText::from("LNX-C2-0001"),
+    ] {
+        let mut item = chain_alert("LNX-PERSIST-0005");
+        let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+            unreachable!()
+        };
+        alert.rule_id = rule;
+        let mut session = Session::default();
+        session.change(&item).unwrap();
+        session.schedule(Instant::now());
+        assert_eq!(
+            delivered_args(&mut session).last().unwrap(),
+            "1 alert. Highest severity: high. Open Syte to review."
+        );
+    }
+}
+
+fn passive_pages(offset: u64, pages: u64) -> Vec<(RequestId, Response)> {
+    let mut replies = probe_replies();
+    for page in 0..pages {
+        let id = RequestId::new(3 + page);
+        replies.extend(
+            (1..=32).map(|n| (id, change(activity(offset + page * 32 + n, Severity::Low)))),
+        );
+        replies.push((id, page_end_at(&format!("page-{}", offset + page))));
+    }
+    replies
+}
+
+fn probe_since(request: &Request) -> Option<Cursor> {
+    let Request::AlertsList(list) = request else {
+        unreachable!()
+    };
+    assert_eq!(list.acknowledged, Some(false));
+    list.since.clone()
+}
+
+#[test]
+fn probe_resumes_after_the_cap_and_never_skips_the_critical_row() {
+    for caps in [1, 2] {
+        let mut progress = None;
+        for cap in 0..caps {
+            let (reading, sent) = probe_again(&mut progress, passive_pages(cap * 255, 8));
+            let reading = reading.unwrap();
+            assert_eq!(sent.len(), 10);
+            if cap == 1 {
+                assert_eq!(probe_since(&sent[2]), Some(cursor("change-255")));
+            }
+            assert_eq!(reading.open, None);
+            assert_eq!(
+                reading.indication(),
+                status::Indication::Limited(status::Limit::Review)
+            );
+        }
+        let through = caps * 255;
+        let id = RequestId::new(3);
+        for urgent in [true, true, false] {
+            let mut replies = probe_replies();
+            replies.push((id, change(activity(through + 1, Severity::Low))));
+            if urgent {
+                replies.push((id, change(alert(through + 2, Severity::Critical))));
+            }
+            replies.push((id, page_end()));
+            let (reading, sent) = probe_again(&mut progress, replies);
+            assert_eq!(
+                probe_since(&sent[2]),
+                Some(cursor(&format!("change-{through}")))
+            );
+            assert_eq!(reading.unwrap().open, Some(urgent));
+        }
+    }
+}
+
+#[test]
+fn probe_cap_does_not_mask_a_failed_component() {
+    let mut replies = passive_pages(0, 8);
+    let mut counters = COVERED;
+    counters[2] = ("consumer.failed", 1);
+    replies[0].1 = status_with(&counters);
+    let (reading, _) = probe_with(replies);
+    assert_eq!(
+        reading.unwrap().indication(),
+        status::Indication::Limited(status::Limit::Failed)
+    );
+}
+
+fn probe_checkpoint() -> Option<status::Progress> {
+    let mut progress = None;
+    let mut replies = passive_pages(0, 1);
+    replies.push((RequestId::new(4), page_end()));
+    let (reading, _) = probe_again(&mut progress, replies);
+    assert_eq!(reading.unwrap().open, Some(false));
+    assert!(progress.is_some());
+    progress
+}
+
+#[test]
+fn probe_restarts_if_the_store_no_longer_contains_the_overlap() {
+    // The store may echo the old position or return a different boundary.
+    for boundary in ["change-31", "change-1"] {
+        let mut progress = probe_checkpoint();
+        let mut replies = probe_replies();
+        replies.extend([
+            (RequestId::new(3), page_end_at(boundary)),
+            (RequestId::new(4), change(alert(1, Severity::Critical))),
+            (RequestId::new(4), page_end()),
+        ]);
+        let (reading, sent) = probe_again(&mut progress, replies);
+        assert_eq!(probe_since(&sent[2]), Some(cursor("change-31")));
+        assert_eq!(probe_since(&sent[3]), None);
+        assert_eq!(reading.unwrap().open, Some(true));
+        assert!(progress.is_none());
+    }
+}
+
+#[test]
+fn probe_discards_progress_on_error_restart_or_generation_change() {
+    let mut progress = probe_checkpoint();
+    let mut replies = probe_replies();
+    replies.push((RequestId::new(3), error(ErrorCode::Busy)));
+    assert_eq!(probe_again(&mut progress, replies).0, Err(Stop::Busy));
+    assert!(progress.is_none());
+
+    for change in 0..3 {
+        let mut progress = probe_checkpoint();
+        let mut replies = probe_replies();
+        let [(_, Response::Status(status)), (_, Response::Config(config))] = replies.as_mut_slice()
+        else {
+            unreachable!()
+        };
+        match change {
+            0 => {
+                status.boot_id = BootId::from_bytes([4; 16]);
+                config.boot_id = status.boot_id;
+            }
+            1 => config.generation += 1,
+            _ => status.uptime_ns = 0,
+        }
+        replies.push((RequestId::new(3), page_end()));
+        let (reading, sent) = probe_again(&mut progress, replies);
+        assert_eq!(probe_since(&sent[2]), None);
+        assert_eq!(reading.unwrap().open, Some(false));
+        assert!(progress.is_none());
+    }
 }
 
 #[test]

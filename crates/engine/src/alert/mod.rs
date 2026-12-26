@@ -48,7 +48,10 @@ mod object;
 
 use std::sync::Arc;
 
-use syte_common::{DedupeKey, EventKey, EventPayload, MonoTime, NameText, SensorEvent, WallTime};
+use syte_common::{
+    DedupeKey, Event, EventKey, EventPayload, FileId, MonoTime, NameText, PathText, SensorEvent,
+    Sha256, WallTime,
+};
 
 pub use build::{
     AGENT_RULE_PREFIX, AgentAlert, Cited, Context, IOC_RULE_PREFIX, KNOWN_BAD_TITLE, KnownBad,
@@ -132,6 +135,20 @@ impl Alerter {
         let (mono, wall) = m.trigger.times();
         let (rule_id, key) = build::known_bad_key(m);
         self.admit(rule_id, key, mono, wall, build_known_bad_alert(m))
+    }
+
+    /// A watched path's verified SHA-256 changed. The caller supplies the
+    /// triggering event and the current file's identity, not the baseline's.
+    pub fn integrity(
+        &mut self,
+        event: &Event,
+        path: &PathText,
+        id: FileId,
+        previous: Sha256,
+        digest: Sha256,
+    ) -> AlertOutcome {
+        let (rule_id, key, alert) = build::integrity_alert(event, path, id, previous, digest);
+        self.admit(rule_id, key, event.ts_mono_ns, event.ts_wall, alert)
     }
 
     /// A YARA rule matched a file.

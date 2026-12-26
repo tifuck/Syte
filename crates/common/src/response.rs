@@ -71,10 +71,13 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::payload::{closed_enum, open_enum};
-use crate::{EventKey, FileId, MessageText, NameText, PathText, ProcessKey, User, WallTime};
+use crate::{
+    BootId, EventKey, FileId, List, MessageText, NameText, PathText, ProcessKey, Sha256, User,
+    WallTime,
+};
 
 closed_enum! {
     /// The response mode (RESPONSE.md, modes; ADR-0006), global or per
@@ -117,6 +120,110 @@ closed_enum! {
         /// on Linux; P4.3.1).
         BlockIp => "block_ip",
     }
+}
+
+closed_enum! {
+    /// A local operator's choice for `respond`. Separate from [`ActionKind`]:
+    /// these names do not extend the rule language.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    ManualAction {
+        /// Kill the subject process.
+        Kill => "kill",
+        /// Kill the reviewed process tree.
+        KillTree => "kill_tree",
+        /// Suspend the subject process.
+        Suspend => "suspend",
+        /// Suspend the reviewed process tree.
+        SuspendTree => "suspend_tree",
+        /// Resume processes from a suspension receipt.
+        Resume => "resume",
+        /// Quarantine the evidenced file.
+        Quarantine => "quarantine",
+        /// Restore a file from a quarantine receipt.
+        Restore => "restore",
+        /// Block the evidenced address.
+        BlockIp => "block_ip",
+        /// Remove a block from its receipt.
+        Unblock => "unblock",
+    }
+}
+
+impl ManualAction {
+    /// Whether an original effect receipt is required, even for a preview.
+    pub const fn is_recovery(self) -> bool {
+        matches!(self, Self::Resume | Self::Restore | Self::Unblock)
+    }
+}
+
+/// Identity of one process and its executable at review time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualProcess {
+    /// Process id and start time.
+    pub key: ProcessKey,
+    /// Identity of the executable, not just its name.
+    pub exe_id: FileId,
+}
+
+/// Private store evidence. Never a client-supplied selector or a public audit row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManualTarget {
+    /// The exact processes reviewed, not a tree to expand later.
+    Processes {
+        /// OS boot, distinct from the agent boot of a preview token.
+        boot: BootId,
+        /// Subject first, followed by any reviewed descendants.
+        #[serde(deserialize_with = "complete_members")]
+        members: List<ManualProcess, 32>,
+    },
+    /// File identity and contents at review time.
+    File {
+        /// Complete original absolute path.
+        #[serde(deserialize_with = "complete_path")]
+        path: PathText,
+        /// Original file identity.
+        id: FileId,
+        /// Digest of the reviewed contents.
+        sha256: Sha256,
+        /// Original mode.
+        mode: u32,
+    },
+    /// A single remote address.
+    Address {
+        /// Address from alert evidence.
+        ip: IpAddr,
+    },
+}
+
+// Bounded evidence normally keeps a prefix. A prefix cannot identify a target.
+fn complete_members<'de, D: Deserializer<'de>>(d: D) -> Result<List<ManualProcess, 32>, D::Error> {
+    let members = List::<ManualProcess, 32>::deserialize(d)?;
+    if members.is_truncated() || members.items().is_empty() {
+        return Err(de::Error::custom("incomplete process target"));
+    }
+    Ok(members)
+}
+
+fn complete_path<'de, D: Deserializer<'de>>(d: D) -> Result<PathText, D::Error> {
+    let path = PathText::deserialize(d)?;
+    if path.is_truncated() || !path.as_bytes().starts_with(b"/") || path.as_bytes().contains(&0) {
+        return Err(de::Error::custom("invalid file target path"));
+    }
+    Ok(path)
+}
+
+/// A stored effect and the evidence needed to check a recovery request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualReceipt {
+    /// Original effect audit sequence.
+    pub seq: u64,
+    /// Alert that prompted the effect.
+    pub alert: EventKey,
+    /// Original action, not the recovery action.
+    pub action: ManualAction,
+    /// Exact subject of the effect.
+    pub target: ManualTarget,
 }
 
 /// The process an action acts on.
@@ -325,7 +432,7 @@ pub trait ActionExecutor: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BootId, EventId, ParseError};
+    use crate::{EventId, ParseError};
 
     fn check<T>(value: &T, json: &str)
     where
@@ -352,6 +459,72 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<Mode>("1").is_err());
+    }
+
+    #[test]
+    fn manual_actions_are_separate_from_rule_actions() {
+        let names = [
+            "kill",
+            "kill_tree",
+            "suspend",
+            "suspend_tree",
+            "resume",
+            "quarantine",
+            "restore",
+            "block_ip",
+            "unblock",
+        ];
+        assert_eq!(ManualAction::ALL.len(), names.len());
+        for (&action, name) in ManualAction::ALL.iter().zip(names) {
+            check(&action, &format!("\"{name}\""));
+            assert_eq!(ManualAction::from_name(name), Ok(action));
+            assert_eq!(
+                action.is_recovery(),
+                matches!(name, "resume" | "restore" | "unblock")
+            );
+            if action.is_recovery() || name.ends_with("_tree") {
+                assert!(ActionKind::from_name(name).is_err());
+            }
+        }
+        assert!(ManualAction::from_name("block_exec").is_err());
+    }
+
+    #[test]
+    fn stored_targets_round_trip_without_accepting_partial_evidence() {
+        let boot = BootId::from_bytes([1; 16]);
+        let processes = |count: u32| ManualTarget::Processes {
+            boot,
+            members: List::from_items((2..2 + count).map(|pid| ManualProcess {
+                key: ProcessKey::new(pid, u64::MAX),
+                exe_id: FileId::new(1, 2),
+            })),
+        };
+        let file = |path| ManualTarget::File {
+            path,
+            id: FileId::new(1, 3),
+            sha256: Sha256::from_bytes([1; 32]),
+            mode: 0o700,
+        };
+        for target in [
+            processes(32),
+            file(PathText::from("/bin/example")),
+            ManualTarget::Address {
+                ip: "192.0.2.1".parse().unwrap(),
+            },
+        ] {
+            let json = serde_json::to_string(&target).unwrap();
+            assert_eq!(serde_json::from_str::<ManualTarget>(&json).unwrap(), target);
+        }
+        for target in [
+            processes(0),
+            processes(33),
+            file(PathText::from_partial_bytes(b"/bin/ex")),
+            file(PathText::from("/bin/ex\0ample")),
+            file(PathText::from("relative")),
+        ] {
+            let json = serde_json::to_string(&target).unwrap();
+            assert!(serde_json::from_str::<ManualTarget>(&json).is_err());
+        }
     }
 
     fn samples() -> Vec<(Action, String)> {

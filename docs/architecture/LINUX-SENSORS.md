@@ -1,8 +1,8 @@
 # Linux sensors
 
 This design includes planned sensors. Live events today are process exec,
-fork and exit, outbound TCP connects, and changes to the direct children of
-two directories; see [coverage](../status/README.md). Research basis:
+fork and exit, outbound TCP attempts, and changes at selected persistence
+paths; see [coverage](../status/README.md). Research basis:
 [../research/2026-12-12-os-telemetry-apis.md](../research/2026-12-12-os-telemetry-apis.md).
 Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md).
 
@@ -11,7 +11,7 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 | Backend | Gives us | Needs |
 |---|---|---|
 | eBPF (aya; CO-RE field reads via C shims, ADR-0010) | process, syscall, file attribution, network, kernel events | BTF and ring buffer; supported floor 5.14 (ADR-0011) |
-| fanotify | file create/modify/move/delete, open/exec permission decisions (block), clean-file ignore marks | `CONFIG_FANOTIFY_ACCESS_PERMISSIONS`; exec perm since 5.0; `FAN_MARK_IGNORE` and evictable marks probed at startup (upstream 6.0 and 5.19, backported to 5.10.220 and 5.15.154) |
+| fanotify | file create/modify/move/delete, lab-only exec permission decisions, planned clean-file ignore marks | `CONFIG_FANOTIFY_ACCESS_PERMISSIONS`; exec perm since 5.0; `FAN_MARK_IGNORE` and evictable marks probed at startup (upstream 6.0 and 5.19, backported to 5.10.220 and 5.15.154) |
 | netlink proc connector | exec/fork/exit (pid only) | fallback for kernels without usable eBPF (v1, P6.7.7) |
 | netlink sock_diag | socket snapshot with owner inode | startup snapshot, cross-view checks |
 | netlink uevent / udev | USB device attach and mount events | v1 USB monitoring |
@@ -25,13 +25,17 @@ The **capability probe** (P1.4.3) checks BTF, BPF ring buffers, the BPF LSM,
 cgroup v2, fanotify and systemd at startup. The process sensor is not
 attempted when BTF or ring buffers are known missing. `ctl status` lists
 each capability, marks those a built-in sensor needs and reports the agent
-as degraded while one is unavailable or a hook is not attached. Not probed
-yet: the kernel version, fanotify permission support, `FAN_MARK_IGNORE`,
-`FAN_MARK_EVICTABLE` and `FAN_REPORT_TARGET_FID`; there is no fallback
-backend to choose yet. The file sensor finds out itself whether the kernel
-has `FAN_RENAME`.
-Kernels below the support floor (ADR-0011) run with the sensors they support until
-the degraded backends land in v1 (P6.7.7).
+as degraded while a required capability is unavailable or a hook is not attached.
+
+Optional checks do not gate the sensors. `kernel.version_floor` compares
+`/proc/sys/kernel/osrelease` with 5.14 (ADR-0011), independently of BTF
+and backported APIs. As root, `fanotify.permission`, `fanotify.mark_ignore`
+and `fanotify.mark_evictable` test permission masks and mark flags with
+remove-only requests on empty groups. `fanotify.report_target_fid` tests
+group creation with `FAN_REPORT_TARGET_FID` and its prerequisites. No
+probe installs a mark or intercepts an open. API acceptance does not prove
+event delivery on a filesystem. The file sensor still checks `FAN_RENAME`
+itself. Fallback backends remain planned for v1 (P6.7.7).
 
 ## Process sensor
 
@@ -255,7 +259,11 @@ check stay as they are.
 - **File name.** Its `__data_loc` word is read through the tracepoint
   record's BTF type (`trace_event_raw_sched_process_exec`), so the loader
   relocates its offset. A `FILENAME` bit tells a name read (possibly
-  empty) from one not read; an unread name keeps the event.
+  empty) from one not read; an unread name keeps the event. Only when the
+  resolved exe path is absent, for example after a rapid exit, does the
+  sensor pass a captured name through as `Exec.requested_path`. The
+  unverified name may be relative, truncated or name a script rather than
+  its interpreter. Never open it or treat it as file identity.
 - **Drops.** `EXEC_RECORD_DROPS` counts records not sent, per CPU: index
   0 the ring refused them (full or another output error), index 1 the
   program could not assemble them. Missing values are not drops.
@@ -394,7 +402,7 @@ check stay as they are.
   links; P2.3.2), login origin and container. They are never inferred
   from the exec file name or from `/proc` without a key check: the name is
   unresolved, and a fast-exiting process's pid may already be reused.
-  Enrichment from `/proc` (next steps) reads `stat` before and after and
+  Enrichment from `/proc` reads `stat` before and after and
   keeps a value only when both show this key's start time, else leaves it
   absent and counted. The exe file id is `st_dev:st_ino` (exe identity above), or absent
   where the volume is not proven (overlayfs, modular btrfs; P2.1.1).
@@ -692,16 +700,16 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
   ([proc_pid_maps(5)](https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html)).
   The boot scan (P3.3.5) scans each distinct `FileId` once and must check
   the id of what it opens.
-- **Sockets.** First version: socket inodes from `/proc/<pid>/fd`
+- **Sockets (full walk, not console observations).** Socket inodes from `/proc/<pid>/fd`
   (`socket:[<inode>]`) joined with `/proc/net/{tcp,tcp6,udp,udp6}`, giving
-  the common `Connection` (protocol, local, remote) plus the owner key and a
-  listening flag. Covered: TCP and UDP of the agent's network namespace.
+  the common `Connection` (protocol, local, remote), holder key, listening
+  flag and optional TCP state. Covered: TCP and UDP in the agent's
+  network namespace.
   Not covered: other network namespaces, raw, packet, unix and netlink
   sockets (counted as unmatched; `/proc/net/unix` serves only the
   standard-stream family). Netlink `sock_diag` would add namespaces
-  and socket owners' uids; it is left for a later task. Consumers treat
-  listening sockets like `net.listen` and the others like open
-  connections of unknown direction; no new event kind is defined.
+  and socket owners' uids; it is left for a later task. These are holder
+  records, not `net.listen` events or evidence that every peer is connected.
 - **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
   `fd` give `EACCES`; the record keeps what was readable and the
   `files_denied` and `stdio_denied` counters show the gap.
@@ -720,10 +728,32 @@ and endpoints are untrusted and private. No file contents, arguments, environmen
 See the [sensor contract](../../crates/sensor-linux/README.md) for identity
 checks, deadlines and the single-flight refresh policy.
 
-The 512-key window bounds stat, cgroup and four local table reads to 9 MiB
-plus up to 1540 overflow bytes. This excludes link reads (512 executable,
-32768 descriptor reads shared by all keys and 4096 descriptor rechecks),
-metadata, directory buffers
+Unlike the full walk, the sampler groups holders by the device and inode
+of `/proc/<pid>/ns/net`. The agent’s namespace gets first use of the
+descriptor and table budgets. Its tables come from `/proc/net`, independent
+of any sampled holder. For other namespaces the sampler checks a holder’s
+process key and namespace immediately before and after reading its
+`/proc/<pid>/net` tables. If either check fails, it discards those rows
+and tries the next holder in that namespace without refunding bytes.
+Joins stay within a namespace; sockets passed between namespaces can be
+missed. This is not a stream of network events.
+
+Both walks read the table's state column. For TCP, Linux codes 1 through
+13 map in order to `established`, `syn_sent`, `syn_recv`, `fin_wait1`,
+`fin_wait2`, `time_wait`, `close`, `close_wait`, `last_ack`, `listen`,
+`closing`, `new_syn_recv` and `bound_inactive`. Omit `tcp_state` for UDP
+and unknown codes. The state describes the socket at the read, not its
+history, direction or bytes transferred. Neither a SYN state nor
+`established` is joined to a `net.connect` attempt or used to infer its
+outcome. Rows without an inode (for example, `TIME_WAIT`) are not holder
+observations; an empty **Pending (SYN)** filter cannot rule out pending
+handshakes. The sample triggers no alert or action.
+
+The 512-key window bounds stat, cgroup and table reads to 13 MiB plus up
+to 2564 overflow bytes, including two extra stat reads per foreign table
+provider. Each table name shares one 256 KiB budget across all namespaces.
+This excludes link reads (512 executable, 32768 descriptor reads shared
+by all keys and 4096 descriptor rechecks), metadata, directory buffers
 and allocations. These are work limits, not measured overhead or a wall
 clock bound. A blocked syscall can outlast cancellation.
 
@@ -772,9 +802,42 @@ share the worker and a missed deadline never publishes a fresh result.
 **Live today (P2.1.1, first slice):** a notification group with directory
 inode marks on `/etc/cron.d` and `/etc/systemd/system`, and on `/etc` and
 `/etc/systemd` to follow a root that is created or replaced. It reports
-changes to direct children, with no process. Limits and counters:
-[FIM-WATCHLISTS.md 8.6](FIM-WATCHLISTS.md#86-first-slice-p211). The rest of
-this section is design.
+changes to the roots' direct children and to the exact name `ld.so.preload`
+under `/etc`. The agent attaches a process key only in the initial PID and
+time namespaces, with a live event pidfd bracketing the `/proc` start-time
+lookup. A PID alone never suffices.
+For non-deletes, `id` and `meta` require a pinned regular child matching
+the kernel's target handle. Missing evidence is unknown. Limits and counters:
+[FIM-WATCHLISTS.md 8.6](FIM-WATCHLISTS.md#86-first-slice-p211).
+
+**Experimental permission group (P2.1.7):** only the separately opted-in
+[preexec-lab responder](RESPONSE.md#experimental-pre-exec-denial) can
+create a nonblocking `FAN_CLASS_CONTENT` group with `FAN_REPORT_PIDFD`.
+The sole directory inode mark requests `FAN_OPEN_EXEC_PERM` with
+`FAN_EVENT_ON_CHILD`. It covers direct children of root-owned `01777`
+`/var/tmp`, never a mount or subtree. Require ext-family, XFS or Btrfs
+on the root mount, root-owned `/` and `/var` without group/other write,
+no symlink or mount crossing (including bind mounts). The mark follows
+the directory inode, so the analyst rechecks the current entry using
+metadata-only pins. There is no general open permission or ignore mark.
+
+**Linux delivery failure:** `fanotify_read` can deny an exec before returning
+if event descriptor creation or copying to userspace fails (Linux v6.12,
+`fs/notify/fanotify/fanotify_user.c`). Syte then has no event to decide
+or audit. Before marking and before each actual read, Syte probes for
+six free descriptor slots. It releases the probes before proceeding.
+This reduces `EMFILE` risk but cannot rule out an allocation race,
+system-wide file exhaustion (`ENFILE`) or memory failure (`ENOMEM`).
+
+For a delivered event the responder retains the original file for the
+kernel reply and gives the analyst duplicate descriptors. Malformed
+records, missing pidfds, read or reply errors and shutdown close the
+group. This releases outstanding execs, not one already denied by Linux.
+The kernel has no permission timeout. The mark does not cover scripts
+read as data, objects read by a loader or memory-backed execution
+outside the directory.
+
+The rest of this section is design.
 
 - Two fanotify groups, because the kernel rejects permission classes on a
   group that reports file identifiers:
@@ -785,8 +848,8 @@ this section is design.
     option for whole trees, mount marks are not usable
     (FIM-WATCHLISTS.md 8.3). Filesystems without usable handles (some FUSE
     mounts) produce counted, reported errors.
-    `FAN_OPEN_EXEC_PERM` (optionally `FAN_OPEN_PERM`), answered by a dedicated
-    responder thread. The clean-file ignore marks live on this group.
+  - **Permission group:** separate from notifications as above. Broader
+    open checks and clean-file ignore marks are not part of the experiment.
 - Attribution: fanotify gives the pid; eBPF is to add the full process key
   (P2.1.2).
 - **Clean-file cache (P2.1.6):** a file with a clean verdict gets a fanotify
@@ -797,22 +860,8 @@ this section is design.
   oldest. A rule update flushes them.
 - Watch list from `rules/fim/` plus config. Sensitive paths are to be
   watched always.
-- Permission events (`FAN_OPEN_EXEC_PERM`, optionally `FAN_OPEN_PERM`) only
-  for enforcement and scan-on-exec, on narrow marks. The kernel holds each
-  event until the agent answers or closes the fanotify descriptor; it has no
-  timeout of its own. A dedicated responder thread (P2.1.7) answers every
-  event within the deadline (allow on timeout) and never waits on analysis;
-  the systemd watchdog kills a hung agent, which releases pending events.
-  fanotify has no pid exclusion, so the responder allows the agent's own pid
-  and the helper processes it spawned (package verification, `nft`, the
-  scanner child) without analysis. On a cache miss in `protect` mode it
-  waits up to a short budget for a hash and IOC lookup, then fails open
-  (ADR-0013).
-- `FAN_OPEN_EXEC_PERM` fires only for `execve`, `execveat` and `uselib`.
-  Scripts passed to an interpreter, binaries loaded by `ld.so <file>` and
-  memfd exec avoid it. The process sensor reports the interpreter or loader
-  that ran, and a memfd exec without the fileless flag (P2.3.2); blocking
-  them needs BPF LSM (P7.3.5).
+- Broader execution coverage, including memory-backed files, needs a
+  different hook such as BPF LSM (P7.3.5).
 - Exclude by filesystem type (proc, sysfs, network filesystems by default).
 - **Sensitive reads (P2.1.4):** reads of `/etc/shadow`, SSH private keys,
   cloud and Kubernetes credentials, browser profiles, crypto wallets,

@@ -44,22 +44,40 @@ usable. No background polling, command execution or mutations in screens.
   the verdict and reasons from the bridge; absent `health_problems` means
   unavailable, not healthy. `Desktop.capabilityRows(list)` shows the reported
   requirements and probe details. Only `required: true` gets a marker.
+  Overview reports the TCP hook and three file watches separately from
+  health. Its cumulative TCP losses, shared queue drops and missed live
+  checks are not current coverage. Stale or truncated summaries are unknown.
   `ctx.now`: snapshot epoch ms.
   `ctx.hours`: 1, 24, 168 or 0 (all loaded); `ctx.from`: epoch ms or null.
   Range applies to alert last-seen **only**, not cumulative counters or uptime.
-- `ctx.allAlerts`: latest 200 loaded alerts in reverse change order;
-  `ctx.alerts`: those in range. Each refresh takes **one** page (up to 100)
-  after the last opaque cursor. Later rows replace earlier ones by alert ID.
-  A host or boot change, a lower uptime or a failed read resets this window.
-  `ctx.partial` means the page filled and newer records might be missing;
-  the shell offers Load newer alerts. `ctx.truncated` means older rows were
-  evicted. `ctx.alertError` is null or an Error with `title`
-  and `message`; on error the arrays are empty, **not** evidence of zero alerts.
+- `ctx.allAlerts`: up to 200 records in reverse change order. Alerts take
+  priority over activity when the window fills. `ctx.alerts`: all retained
+  records in range, including activity. `ctx.findings`: those in range without
+  activity, for alert counts and review. Each refresh reads up to four
+  pages of 100 changes after the last opaque cursor. Continue only after
+  a full page containing nothing but Activity, and only while the 1.5 s
+  catch-up budget lasts. Later rows replace earlier ones by alert ID.
+  A host or boot change or lower uptime resets the window. `ctx.partial`
+  means the last page filled or a continuation failed. On `ctx.newerError`,
+  the shell keeps the last good cursor and records and retries at the next
+  scheduled refresh. Use **Load newer alerts** to retry sooner.
+  `ctx.truncated` means rows were evicted. An initial read failure sets
+  `ctx.alertError`; empty arrays do **not** mean zero alerts.
   No timestamp is passed as `--since`: it accepts opaque change cursors only.
-- Each row is `{id, title, rule, severity, state, lastSeen, body}`. `id` is
-  `boot_id/event_id`; `state` is `open`, `reopened`, `acknowledged` or `unknown`.
+- Each row is `{id, title, rule, severity, activity, state, lastSeen, body}`.
+  `activity` is a boolean computed from the original payload, not display text.
+  It requires an exact, untruncated rule ID: `LNX-EXEC-0009` with `anomaly`,
+  `low` confidence and `low` or `info` severity, or `fim:content-changed`
+  with `integrity` and `info` severity. No other integrity record qualifies.
+  `id` is `boot_id/event_id`; `state` is `open`, `reopened`, `acknowledged`
+  or `unknown`.
   `lastSeen` is epoch ms. `body` is the original `AlertItem` (`body.alert` is
   the event, `body.alert.payload` is the finding). Do not equate unknown to open.
+- For `LNX-C2-0002` and `LNX-PERSIST-0005`, Alerts leads with the timeline.
+  Resolve citations in evidence order by host, boot and event ID, not by
+  response order. The summary checks both process keys and the 60-second
+  monotonic window. Missing or inconsistent steps warrant a warning, not
+  reconstruction from a PID or filename.
 - `ctx.selected`: null, or the selection passed to `Desktop.go(name, selection)`;
   use the full alert id for Alerts. Range changes clear selection. Navigation
   and command search work with the same route names. `Desktop.refresh()` rereads
@@ -86,6 +104,13 @@ usable. No background polling, command execution or mutations in screens.
   and both routes until refresh; stale is not replaced by unrelated read
   failures, and a deferred refresh keeps it. Buttons explain modes; rule order
   and page size affect this window only.
+  Settings reads `preexec.configured` and `preexec.armed` separately from
+  rule mode. It shows Armed only for a complete pipeline with both flags
+  at 1 and configured `protect`. No lab counters in a complete snapshot
+  means unsupported, not disabled. Inconsistent flags give unknown.
+  Rules shows `rule_health.ip_quality` separately from skipped local IOC
+  files of all types. Missing counts mean not reported. The generation
+  dates of loaded local IP lists are advisory, not an expiry policy.
 - `await Desktop.observations()` returns one validated sample body: arrays of
   `processes` and `sockets` (each socket has `connection` with `protocol`,
   `local` and optional `remote`), `gaps`, `socket_gaps`, `eligible`,
@@ -93,6 +118,18 @@ usable. No background polling, command execution or mutations in screens.
   its `boot_id` with `ctx.status`; it rejects like other reads. Fewer offered
   than eligible, unread offered keys and either gap group mean partial
   coverage, never an empty result. A missing method means unavailable.
+  Optional socket `tcp_state` requires TCP and `listen` exactly when
+  `listening` is true. **Established** matches `established`; **Pending
+  (SYN)** matches `syn_sent`, `syn_recv` and `new_syn_recv`. Neither
+  includes UDP or unknown states. Older TCP listeners can still match
+  **TCP listeners**. Never join holder states to alert evidence.
+  Network and Files details can show `session_leader`, `net_namespace`
+  and `executable.package`. Join by full process key. These are a kernel
+  session leader, the holder’s namespace and a path owner, not a login,
+  the socket’s origin or proof of file integrity. The bridge accepts an
+  optional boolean `executable.package_checksum` only with a package.
+  Network shows `Matches`, `Differs` or `Unknown` for the dpkg checksum.
+  An absent comparison means unknown, not a mismatch.
 - `await Desktop.updateStatus()` returns the recorded result of the last
   `syte-ctl update check` (seven fields; `checked_at` null when never
   checked). Not an agent read: a failure does not mark the view. Settings
@@ -129,6 +166,17 @@ usable. No background polling, command execution or mutations in screens.
   contrast; `--dim` is decorative only. Never put wire values into CSS, markup,
   attributes controlling resources, icon names or executable code. Use local SVG
   geometry with validated numeric inputs and keyboard alternatives.
+
+## Response history
+
+Response log and Quarantine read `actions.list` via `Desktop.actions`.
+Quarantine filters each batch for quarantine and restore records, not
+vault contents. A batch with no matches can still have an older batch.
+Show the dry-run flag and outcome separately. `pending` means intent only;
+`done` records a past result, not current state. The data excludes operator
+identities, reasons and raw targets. Neither screen can preview, apply or
+undo an action. A `block_exec` intent belongs in Response log, not
+Quarantine; it has neither an alert link nor a recovery action.
 
 ## List pages
 

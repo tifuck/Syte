@@ -19,11 +19,206 @@ require connect.
 
 The file sensor makes `fanotify` a required capability: the guest kernel
 needs `fanotify_init(2)` and the agent runs as root, else `ctl status`
-reports `health degraded`. No fanotify permission events are used.
+reports `health degraded`. Ordinary builds use no fanotify permission
+marks. The separate `preexec-lab` acceptance test below requires them.
 
 Unless a section says otherwise, `B` is the absolute release directory of the
 [agent and ctl](../../crates/agent/README.md#process-sensor) and `SHA` the
 SHA-256 of the embedded object. Run the commands from the repository root.
+
+## trustworthy-inputs.py
+
+Use matching agent and ctl binaries without test hooks. No pack, installation,
+external traffic or eBPF object is needed for the IOC and probe checks. The
+disposable runner guest `testvm` needs Python 3, `setsid`, GNU `timeout`
+and `systemd-detect-virt`. The live check writes only comments to a fresh
+non-unit name directly under `/etc/systemd/system` and removes it.
+
+```sh
+sh scripts/vm-test.sh --accel kvm --timeout 120 debian13 "$B/syte-agent" "$B/syte-ctl" \
+    tests/integration/trustworthy-inputs.py -- setsid --fork --wait timeout -k 10 90 \
+    python3 -I trustworthy-inputs.py --in-disposable-vm
+```
+
+The stock Debian 13 guest with full root privileges must report the kernel
+version floor, base fanotify and all four optional fanotify features as
+available. Other guests may report unavailable features with a reason.
+The private audit agent counts local IP lists by declared UTC date, not file
+modification time or number of entries. Two SIGHUPs check repair of a
+malformed list, removal and explicit zero counts with no lists.
+
+With the process sensor embedded, the script checks sockets opened before
+agent startup. The first fresh seeded sample must show `listen` for the
+loopback TCP listener, `established` for both ends of a loopback pair and
+no `tcp_state` for unconnected UDP. It checks listener flags, inodes,
+addresses without direction, holder lifetime, network namespace and the
+distinct live session leader from `setsid`. On Debian 13 the executable must
+also match the unique owner reported by `dpkg-query` for the system Python
+interpreter. Only stale or unavailable samples get up to two retries, five
+seconds apart. Without the embedded sensor the script skips these socket
+and holder checks and reports the gap.
+
+A third reload adds a local SHA-256 list for the first comment. Its stored
+`ioc:local-file` match proves the first observation completed before a second
+comment is appended. Only then should `fim:content-changed` appear, with
+category `integrity`, severity `info` and the previous and current digests.
+Both alerts must cite the exact writable close, writer lifetime and file
+identity and metadata. Rewriting the same non-IOC bytes must neither raise
+nor merge a FIM alert. The test waits for a completed live check and a later
+stored IOC match on a separate comment-only file before comparing alerts.
+This check needs no process sensor or rule pack.
+It is required on Debian 13; older guests without the modern fanotify
+interfaces report the gap.
+
+## preexec.py
+
+**Real exec denial, offline disposable guest only. Not runnable with the
+current `vm-test.sh` transport.** The runner provisions a locked `tester`
+account, forwards SSH over a network device and has no interactive VT.
+`unshare --net` alone does not isolate PID 1's services. The harness refuses
+that setup. It needs offline staging and genuine local console access in a
+fresh project KVM guest before it can be run. Do not substitute a PTY,
+fabricate login metadata, weaken guards or enable network access.
+
+One earlier offline `preexec.py` comparison passed on stock Debian 13 KVM
+(`6.12.122+deb13-cloud-amd64`) after the real VT login shell dropped an
+inherited capability. See [coverage and limits](../../docs/status/README.md#experimental-pre-exec-denial-lab-only).
+Verified agent SHA-256 digests for that run, not the final release:
+
+- Stock: `2d5b090cd18b719b221f288d6f5ea3376734beab51f2fa5a1a96d01b03a4dc4c`
+- Lab: `b010d309c8da03e2c26b6e57f81cca7358438a072bc0601bd48bfa8b8accb565`
+
+Hard prerequisites:
+
+- Verified `vm-test.sh` Debian 13 x86_64 image, new `testvm` NoCloud instance
+  under 15 minutes old, systemd PID 1, **only loopback in the guest itself**,
+  no installed Syte, other workloads or shared host directories. Start the
+  root controller in a separate loopback-only net namespace. The root
+  controller and console communicate over a pathname Unix socket.
+- In `/var/lib/artifacts`, root-owned and protected against other writers:
+  `preexec.py`, `syte-ctl`, `syte-agent-ordinary` (default build) and
+  `syte-agent` (nondefault `preexec-lab`), verified matching release builds
+  without test hooks. Require the production embedded process sensor with
+  live exec, fork, exit and connect hooks, all three file watches, a healthy
+  store, `nogroup`, Python 3, `systemd-run`, `systemctl`, `systemd-detect-virt`,
+  `unshare`, `setpriv`, `pidfd_open`, `SO_PEERPIDFD` and working `FAN_REPORT_PIDFD` with
+  `FAN_OPEN_EXEC_PERM`. Require executable, root-owned sticky `/var/tmp`
+  on the same ext-family, XFS or Btrfs root mount, without inherited xattrs.
+- Separate real `tester` login on tty1–63, UID = GID in 1000–59999, no
+  extra groups or capabilities. Require matching loginuid, valid audit
+  session and numeric logind session scope. Start the console directly from
+  the unprivileged tester login shell, not via a wrapper or nested shell.
+  The controller checks the VT and ancestry before starting any probes.
+  The shell may lead a PID 1 supervised VT session or share a VT session
+  with a PID 1 supervised root `login` leader. For util-linux `fork_session`,
+  the shell itself must lead the VT session directly under the PID 1
+  supervised root `login` session leader, which must have no controlling
+  terminal (tty 0). All three must share loginuid and audit session in
+  this layout. Both actor and agent need initial guest namespaces.
+
+Guest entry points only, both from `/var/lib/artifacts` under an independent
+VM destruction deadline. Do not rely on guest timeouts to destroy the VM.
+First, as root:
+
+```sh
+unshare --net python3 -I -B preexec.py --in-disposable-vm
+```
+
+At the waiting message, within 60 seconds, from the genuine tester VT:
+
+```sh
+setpriv --no-new-privs python3 -I -B preexec.py --in-disposable-vm --console
+```
+
+Only the root controller prepares fixtures and config. The console checks
+root peer credentials, fixture metadata, bytes and digest before asking a
+forked child to exec. It blocks on the child's pidfd for at most three
+seconds before reaping. Each fixture is a new single-link `0700` copy of the
+guest's `true` plus a runtime nonce, owned by the tester. The synthetic pack
+contains an inert behavior rule and a medium-confidence control hash. Only
+the selected local high-confidence hash can qualify for denial.
+
+Before even the first negative lab case, the harness waits up to eight
+seconds for all eight live coverage gauges: embedded sensor, exec, fork,
+exit, connect and the preload, cron and systemd file watches. Missing or
+lost coverage fails the check. Each agent runs under PID 1 in its own
+transient unit, with 10-second start and 90-second runtime limits. Cleanup
+covers startup failures too. PID 1 can force-stop that unit after five
+seconds; forced shutdown fails acceptance. No unit file is installed.
+
+The checks compare kernel mark snapshots, `status`, serving generation,
+actual exec outcome and `actions list`. Expect no marks for ordinary
+builds, audit, off, missing or unset selection, medium confidence or zero
+budget. Require a cold denial on a new inode and a finalized public
+`block_exec` row (`rule`, `done`, not dry-run, no alert or target details).
+Check the control, protected basename, live hash exemption, size cap,
+replacement of the selected IOC contents, disarming on reload and successful
+exec after armed shutdown. Generic rule enforcement stays unsupported.
+
+The zero-budget case tests immediate allow, not a nonzero deadline expiring
+mid-hash. No reliable fault injection covers stalled I/O, queue saturation,
+audit failures, in-flight reload or shutdown races. Mark snapshots cannot
+exclude transient registrations between samples. A timeout, missing
+prerequisite or guard refusal on the positive path is **not** a pass.
+Discard the entire overlay even on failure.
+
+## manual-response.py
+
+**Real file quarantine and restore, only in a fresh disposable guest.** Use
+`vm-test.sh` without `--keep`, never a workstation or an existing installation.
+Use verified matching release binaries with the production exec sensor and
+no test hooks. Live manual response requires `SO_PEERPIDFD` (Linux 6.5 or
+later, or a working backport). Before creating fixtures the harness probes
+this option on a local Unix socket pair; failure aborts the test.
+The x86_64 Debian 13 guest needs Python 3, `unshare`, GNU `timeout`,
+`systemd-detect-virt`, group `nogroup` (65534), 100 Hz process ticks, and
+executable `/var/tmp` on the same local root mount as `/var/lib`. Both the
+kernel and this mount must already support fs-verity with SHA-256 and 4096-byte
+blocks. The stock image may lack this feature. The fixture and private state
+must be free of extended attributes. Do not install tools, change filesystem
+features or relax protections to run the test.
+
+```sh
+sh scripts/vm-test.sh --accel kvm --check --timeout 120 debian13 \
+    "$B/syte-agent" "$B/syte-ctl" tests/integration/manual-response.py \
+    -- timeout -k 15 90 unshare --net python3 -I -B manual-response.py --in-disposable-vm
+```
+
+The harness checks the runner's `testvm` hostname, NoCloud instance ID,
+virtualization, guest root, initial PID and time namespaces, and a separate
+loopback-only network namespace before setup. It creates a fresh private
+root-owned copy of the guest's `sleep` with a random suffix. After closing
+the writer it verifies identity and content, then enables and measures
+fs-verity only on the pinned read-only descriptor of that new inode. Failure
+aborts before agent startup; the original executable is never modified.
+The harness starts a private audit agent, not a service. The fixture runs as
+uid/gid 65534. A local SHA-256 list identifies only these bytes. Before
+asking for any response, the harness matches the alert and cited exec to
+its own child, pinned inode, path and digest. Only this fixture is eligible
+for the package-ownership acknowledgement (`--force`).
+
+A read-only peer must be able to read status but get an agent denial for
+`respond`. Root must get a preview without moving the file and a refusal
+when applying in audit mode. At startup and after each reload, `config show
+--json` must report the alert's agent boot ID, configured mode and generation
+(`audit` 0, `protect` 1, `audit` 2). The effective rule mode stays `audit`
+with automatic enforcement disabled. Switching the private config to `protect`
+invalidates the old preview. Only a fresh confirmed quarantine may seal the
+inode. Replay must fail. Back in audit mode, restore requires both the
+original effect receipt and a new preview. Check permissions, content,
+identity, child liveness and the ordered action log, including refusals.
+A timeout, missing prerequisite or failed assertion is not a pass. Discard
+the overlay even on failure.
+
+The runner child shares the operator login, so the suspension preview must
+be refused. This does not exercise live suspend/resume, tree signals, kills,
+IP blocks, firewall changes or wall-clock preview expiry. No other login,
+service changes, external traffic or pre-existing target is needed.
+
+A separate supplemental Debian 13 KVM check with a distinct console login
+passed suspend and receipt-bound resume. This was not a `manual-response.py`
+pass: the guest root filesystem lacked fs-verity support. See
+[manual coverage and limits](../../docs/status/README.md#experimental-manual-response).
 
 ## portable-cli.sh
 
@@ -88,8 +283,8 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v7 pack digests, exec, fork and
-exit hooks without observed loss, seven rules and a healthy store. Both installed
+invocation's embedded object and default v9 pack digests, exec, fork and
+exit hooks without observed loss, ten rules and a healthy store. Both installed
 binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
 as uid/gid 65534. No client stays connected during it. Two status snapshots
@@ -195,7 +390,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v7 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v9 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -378,8 +573,9 @@ for, a reload must swap the indicators, and the agent must stop cleanly.
 
 P2.1.1: the file sensor's events for direct children of `/etc/cron.d` and
 `/etc/systemd/system`. Changes both directories and the fanotify queue limit
-as guest root. Needs the `fanotify` capability, but no eBPF object: a plain
-release build is enough. `ENTRY` is a runner table entry.
+as guest root. Needs the disposable runner guest `testvm`, Python 3 and the
+`fanotify` capability, but no eBPF object: a plain release build is enough.
+`ENTRY` is a runner table entry.
 
 ```sh
 sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" \
@@ -389,31 +585,49 @@ sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" \
 
 It checks writes, atomic replacement, moves in and out, deletion, a missing,
 replaced and symlinked directory, and a queue overflow (`agent:queue-loss`).
-Events must carry no process. Kernels without `FAN_RENAME` (before 5.17,
-unless backported) report a rename's two ends instead of a pair; the script
-prints `rename_pairs` and accepts both. No rule pack is loaded:
+On modern guests (kernel 5.17 or newer) the live shell's writable close
+must carry its PID and start time, plus the direct child's device, inode and
+full metadata. On legacy kernels the script reports the fallback and checks
+available evidence. A symlink and deletes must never carry target identity.
+Kernels without `FAN_RENAME` (before 5.17, unless backported) report a
+rename's two ends instead of a pair; the script prints `rename_pairs` and
+accepts both. No rule pack is loaded:
 [file-alerts.sh](#file-alertssh) tests the `LNX-PERSIST` alerts.
 
 ## file-alerts.sh
 
-P2.1.1: from file sensor events to stored `LNX-PERSIST-0001` and
-`LNX-PERSIST-0002` alerts, with the default pack. Changes `/etc` as guest
-root. Needs the `fanotify` capability and the guest's `python3`, but no
-eBPF object: a release build is enough. `ENTRY` is a runner table entry.
+P2.1.1: from file sensor events to stored `LNX-PERSIST-0001`,
+`LNX-PERSIST-0002` and `LNX-PERSIST-0003` alerts, with the default v9 pack.
+Changes `/etc` as guest root. Requires the disposable runner guest `testvm`,
+no existing `/etc/ld.so.preload` (including dangling symlinks), `fanotify`
+and the guest's `python3`, but no eBPF object: a release build is enough.
+`ENTRY` is a runner table entry.
 
 ```sh
 sh scripts/vm-test.sh "$ENTRY" "$B/syte-agent" "$B/syte-ctl" rules \
     tests/scenarios/LNX-PERSIST-0001.sh tests/scenarios/LNX-PERSIST-0002.sh \
+    tests/scenarios/LNX-PERSIST-0003.sh \
     tests/integration/exec-sensor-lib.sh tests/integration/file-alerts.sh \
     -- sh file-alerts.sh --in-disposable-vm
 ```
 
-It runs both scenarios, then creates, writes, atomically replaces and deletes
-one file each per directory. Each of the ten files must have exactly one
-stored alert, citing its first event and no process. Existing files, reads,
-mode changes, subdirectories and files outside both directories must raise
-none. After a clean stop and a restart on the same store, every alert and
-cited event must be unchanged. Passed on `rocky9` and `fedora` with pack v6.
+It runs all three [scenarios](../scenarios/README.md), then creates, writes,
+atomically replaces and deletes files in both directories. Each behavior
+alert must cite the first event for its rule, actor lifetime (when proven)
+and file ID (path if unknown). Counts and timestamps must match the event
+stream for that key. Two writers kept alive through delivery must yield
+separate alerts for the same inode on modern guests. Unknown actors remain
+unattributed. The high severity preload alerts together cover create,
+attribute change, writable close, delete, rename into the vacant path
+(create without `FAN_RENAME`) and final delete. On modern guests the test
+compares the preload and staging events to the scenario's live process key
+and independent file metadata samples. Only the final unlink can race the
+writer's exit. A similar sibling name must produce neither an event nor an
+alert.
+Existing files, reads, mode changes in the two directories and nested files
+must raise none. After a clean stop and a restart on the same store, every
+alert and cited event must be unchanged. The original two scenarios passed
+on `rocky9` and `fedora` with pack v6.
 
 ## systemd-unit.sh
 
@@ -813,7 +1027,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v7. Do not run the Python file directly.
+attachments. It expects pack v9. Do not run the Python file directly.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the

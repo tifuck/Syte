@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use syte_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use syte_common::{
     AlertsListParams, AlertsTailParams, AllowlistAddParams, BootId, Cursor, EventId, EventKey,
-    EventKind, INCIDENTS_PAGE_SIZE, Ident, IncidentsListParams, MessageText, Mode, NameText,
-    PageSize, RecordsParams, RulesListParams, RulesSetParams, SOCKET_PATH, Severity, Text,
-    WallTime,
+    EventKind, INCIDENTS_PAGE_SIZE, Ident, IncidentsListParams, ManualAction, MessageText, Mode,
+    NameText, PageSize, RecordsParams, RespondParams, RulesListParams, RulesSetParams, SOCKET_PATH,
+    Severity, Text, WallTime,
 };
 
 /// What to do.
@@ -34,6 +34,8 @@ pub enum Command {
     AllowlistList { params: RecordsParams, json: bool },
     /// `actions list [--before <seq>] [--json]`.
     ActionsList { params: RecordsParams, json: bool },
+    /// `respond <action> <alert-id>`: preview unless given a confirmation token.
+    Respond { params: RespondParams, json: bool },
     /// `config show [--json]`.
     ConfigShow { json: bool },
     /// `events tail [--kind <name>]... [--json] [--reconnect]`.
@@ -324,6 +326,7 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
             }
         }
         name @ "actions" => parse_records_list(args, name),
+        "respond" => parse_respond(args),
         "rules" => {
             let sub = args
                 .next()
@@ -457,6 +460,81 @@ fn parse_records(args: &mut impl Iterator<Item = OsString>, name: &str) -> Resul
         Command::AllowlistList { params, json }
     } else {
         Command::ActionsList { params, json }
+    })
+}
+
+/// Require the exact printed spelling, including the decimal sequence.
+fn response_key(value: &str, what: &str, source: &str) -> Result<EventKey, String> {
+    let key = event_key(value, what, source)?;
+    if key.boot_id == BootId::from_bytes([0; 16])
+        || key.event_id.get() == 0
+        || key.to_string() != value
+    {
+        return Err(format!(
+            "pass {what} id unchanged from `{source}` (nonzero)"
+        ));
+    }
+    Ok(key)
+}
+
+fn parse_respond(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let action = args.next().ok_or("`respond` needs an action")?;
+    let action = match text(&action)? {
+        "kill" => ManualAction::Kill,
+        "kill-tree" => ManualAction::KillTree,
+        "suspend" => ManualAction::Suspend,
+        "suspend-tree" => ManualAction::SuspendTree,
+        "resume" => ManualAction::Resume,
+        "quarantine" => ManualAction::Quarantine,
+        "restore" => ManualAction::Restore,
+        "block-ip" => ManualAction::BlockIp,
+        "unblock" => ManualAction::Unblock,
+        _ => return Err("unknown action for `respond`".to_owned()),
+    };
+    let alert = args.next().ok_or("`respond` needs an alert id")?;
+    let alert = response_key(text(&alert)?, "an alert", "alerts list")?;
+    let mut apply = None;
+    let mut receipt = None;
+    let mut force = false;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" if !json => json = true,
+            "--force" if !force && action == ManualAction::Quarantine => force = true,
+            "--apply" => once(&mut apply, args, "--apply", "<agent-boot>/<preview-seq>")?,
+            "--receipt" => once(&mut receipt, args, "--receipt", "an effect sequence")?,
+            "--json" => return Err("--json given twice".to_owned()),
+            "--force" => return Err("--force is allowed once for quarantine only".to_owned()),
+            other => return Err(unknown("respond", other)),
+        }
+    }
+    if action.is_recovery() != receipt.is_some() {
+        return Err("--receipt is required only for resume, restore and unblock".to_owned());
+    }
+    let receipt = receipt
+        .map(|value| {
+            decimal(&value)
+                .filter(|n| *n != 0 && n.to_string() == value)
+                .ok_or("--receipt takes a positive decimal audit sequence")
+        })
+        .transpose()?;
+    let apply = apply
+        .map(|value| response_key(&value, "a preview", "respond"))
+        .transpose()?;
+    if let (Some(token), Some(seq)) = (apply, receipt)
+        && token.event_id.get() <= seq
+    {
+        return Err("--apply needs a preview newer than the effect receipt".to_owned());
+    }
+    Ok(Command::Respond {
+        params: RespondParams {
+            alert,
+            action,
+            apply,
+            receipt,
+            force,
+        },
+        json,
     })
 }
 
@@ -1035,6 +1113,79 @@ mod tests {
 
     fn parse_str(args: &[&str]) -> Result<Options, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn respond_previews_by_default_and_requires_a_receipt_only_for_recovery() {
+        let alert = EventKey {
+            boot_id: BootId::from_bytes([1; 16]),
+            event_id: EventId::new(7),
+        };
+        let id = alert.to_string();
+        for &action in ManualAction::ALL {
+            let name = action.as_str().replace('_', "-");
+            let mut args = vec!["respond", &name, &id];
+            let recovery = matches!(
+                action,
+                ManualAction::Resume | ManualAction::Restore | ManualAction::Unblock
+            );
+            if recovery {
+                assert!(parse_str(&args).is_err());
+                args.extend(["--receipt", "3"]);
+            }
+            assert_eq!(
+                parse_str(&args).unwrap().command,
+                Command::Respond {
+                    params: RespondParams {
+                        alert,
+                        action,
+                        apply: None,
+                        receipt: recovery.then_some(3),
+                        force: false,
+                    },
+                    json: false,
+                }
+            );
+            args.extend(["--receipt", "4"]);
+            assert!(parse_str(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn respond_rejects_ambiguous_selectors_and_overrides() {
+        let boot = BootId::from_bytes([0xab; 16]);
+        let id = format!("{boot}/7");
+        for bad in [
+            "42".to_owned(),
+            format!("{boot}/0"),
+            format!("{boot}/01"),
+            format!("{boot}/+1"),
+            format!("{boot}/1/2"),
+            format!("{boot}/18446744073709551616"),
+            format!("{}/7", BootId::from_bytes([0; 16])),
+            id.to_uppercase(),
+        ] {
+            assert!(parse_str(&["respond", "kill", &bad]).is_err());
+            assert!(parse_str(&["respond", "kill", &id, "--apply", &bad]).is_err());
+        }
+        for args in [
+            &["kill_tree", &id][..],
+            &["kill", &id, "--pid", "42"],
+            &["kill", &id, "--force"],
+            &["quarantine", &id, "--force", "--force"],
+            &["suspend", &id, "--json", "--json"],
+            &["block-ip", &id, "--apply"],
+            &["block-ip", &id, "--apply", &id, "--apply", &id],
+            &["resume", &id, "--receipt", "0"],
+            &["resume", &id, "--receipt", "+1"],
+            &["restore", &id, "--receipt", "05"],
+            &["restore", &id, "--receipt", "1", "--force"],
+            &["unblock", &id, "--receipt", "7", "--apply", &id],
+        ] {
+            let mut command = vec!["respond"];
+            command.extend_from_slice(args);
+            assert!(parse_str(&command).is_err(), "{command:?}");
+        }
     }
 
     #[test]

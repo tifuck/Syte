@@ -49,3 +49,33 @@ visible Fixture label, use UTC and capture the same states at 1280×800,
   `alerts-denied`, `processes-timeout`, `partial`, `seeding`, `truncated`,
   `long`, `paged`, `slow` and `drop`. Change routes during a pending process
   read and check that its late result cannot replace the new screen.
+
+## Coverage and loaded history
+
+Use the same initialization script. On a fresh Overview, wait for the
+process reply (`.ov-hive`, or **Boot ID changed** in `coverage-stale`).
+Run `window.checkOverviewCoverage()` once per case. It checks the summary
+with sensor details closed, opens Host details and ends on Network. This
+fixture checks navigation, not a socket sample.
+
+- `coverage-zero`: all four gauges on, six reported zero totals. No IP
+  indicators; core agent health stays OK in all these cases.
+- `coverage-off`: TCP attempts and all three file watches off.
+- `coverage-partial`: missing TCP, systemd and missed-check counters, preload
+  on and cron.d off. `coverage-legacy`: none of the new counters reported.
+  `coverage-legacy-hook`: TCP attempts on with an explicit hook but no build flag.
+- `coverage-conflict`: contradictory build and hook flags, invalid preload
+  flag, duplicate cron.d and queue eviction counters. None implies zero or on.
+- `coverage-truncated`, `coverage-stale`: a cut pipeline or a changed boot
+  makes the summary unknown even though the reply contains positive flags.
+- `coverage-losses`: TCP ring drops and unreadable attempts stay distinct.
+  Four evictions and seven refusals are already in the eleven sensor drops.
+  Missed automatic live checks retain the exact count above `2^53`.
+  Abandoned checks appear in the details only.
+- `coverage-saturated`: six live checks refused at capacity despite zero
+  missed checks. Both counters appear separately in the summary and details.
+
+For `partial` and `activity-retention`, run `await window.checkOverviewHistory()`
+instead. It checks the first full page and refreshes. The former returns to
+an unqualified count. The latter keeps the loaded-record scope after
+truncation, including zero open in the last hour.

@@ -32,7 +32,9 @@
 //! At most [`PENDING_MAX`] checks are queued, running or waiting to be
 //! drained; a file is at most [`EXEC_HASH_MAX_BYTES`] and [`BUDGET`]. An
 //! exec that gets no digest is counted under the reason ([`Stats`]); without
-//! loaded SHA-256 lists nothing is submitted or counted.
+//! SHA-256 lists or YARA rules nothing is submitted or counted. With YARA,
+//! each completed check can hold one verified, readable descriptor until
+//! the consumer transfers it to the bounded live scanner.
 //!
 //! At shutdown [`ExecIoc::finish`] waits at most [`FINISH_GRACE`] for the
 //! pending checks, counts the rest as abandoned and detaches the thread,
@@ -54,7 +56,7 @@ use rustix::io::Errno;
 use syte_common::{Event, EventPayload, FileId, PathText, ProcessKey, Sha256};
 use syte_engine::ioc::limits::EXEC_HASH_MAX_BYTES;
 use syte_engine::ioc::{
-    FileHasher, FileIdentity, FileVerdict, HashLimits, IocSet, NotChecked, OpenError, VerdictCache,
+    FileHasher, FileIdentity, FileVerdict, HashLimits, NotChecked, OpenError, VerdictCache,
     check_file,
 };
 use syte_sensor_linux::procfs::limits::STAT_MAX_BYTES;
@@ -62,6 +64,7 @@ use syte_sensor_linux::procfs::parse::parse_stat;
 
 use crate::control::scan::lower_priority;
 use crate::reload::ConfigState;
+use crate::rules::Rules;
 
 /// Checks queued, running or waiting for the consumer at once. Each holds
 /// one exec event.
@@ -71,17 +74,13 @@ pub(super) const PENDING_MAX: usize = 64;
 /// (ADR-0013) do not apply: no process waits for this hash.
 const BUDGET: Duration = Duration::from_secs(2);
 
-/// Digests kept, about 200 bytes each.
-const CACHE_ENTRIES: usize = 4096;
-
 /// How often the consumer looks for finished checks while some are pending.
 const POLL: Duration = Duration::from_millis(50);
 
 /// The longest [`ExecIoc::finish`] waits for pending checks.
 const FINISH_GRACE: Duration = Duration::from_millis(250);
 
-/// What happened to the execs seen while SHA-256 lists were loaded. Written
-/// by the consumer thread only.
+/// Exec checks for SHA-256 lists or live YARA. Written by the consumer only.
 #[derive(Debug, Default)]
 pub(super) struct Stats {
     /// A digest was looked up.
@@ -165,6 +164,8 @@ pub(super) struct Checked {
     pub(super) file_id: FileId,
     /// The digest of its content.
     pub(super) digest: Sha256,
+    /// For YARA only. The scanner must match both this identity and `digest`.
+    pub(super) pinned: Option<(File, FileIdentity)>,
 }
 
 /// The process key and executable identity an exec event proves.
@@ -192,7 +193,10 @@ impl ExecIoc {
         let stop = Arc::clone(&exec.stop);
         let worker = Worker {
             proc_root,
-            cache: VerdictCache::new(CACHE_ENTRIES),
+            #[cfg(not(feature = "preexec-lab"))]
+            cache: VerdictCache::new(crate::reload::EXEC_CACHE_ENTRIES),
+            #[cfg(feature = "preexec-lab")]
+            cache: config.preexec_cache(),
             hasher: FileHasher::new(),
         };
         let spawned = thread::Builder::new()
@@ -224,10 +228,11 @@ impl ExecIoc {
         (exec, submitted, finished)
     }
 
-    /// Queues the executable of a `process.exec` event if `ioc` has digests
-    /// to compare. Never blocks and touches no file.
-    pub(super) fn submit(&mut self, event: &Event, ioc: &IocSet) {
-        if !matches!(event.payload, EventPayload::ProcessExec(_)) || ioc.sha256_len() == 0 {
+    /// Queues an exec if either content check needs it. Never touches a file.
+    pub(super) fn submit(&mut self, event: &Event, rules: &Rules) {
+        if !matches!(event.payload, EventPayload::ProcessExec(_))
+            || (rules.ioc().sha256_len() == 0 && rules.yara().is_none())
+        {
             return;
         }
         if subject(event).is_none() {
@@ -308,7 +313,10 @@ impl Drop for ExecIoc {
 /// The `exec-ioc` thread's state.
 struct Worker {
     proc_root: PathBuf,
+    #[cfg(not(feature = "preexec-lab"))]
     cache: VerdictCache,
+    #[cfg(feature = "preexec-lab")]
+    cache: Arc<VerdictCache>,
     hasher: FileHasher,
 }
 
@@ -324,15 +332,14 @@ impl Worker {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let ioc = Arc::clone(config.rules().ioc());
-            if done.send(self.check(event, &ioc)).is_err() {
+            if done.send(self.check(event, &config.rules())).is_err() {
                 return;
             }
         }
     }
 
     /// Hashes the executable of `event`'s process (module docs).
-    fn check(&mut self, event: Event, ioc: &IocSet) -> Result<Checked, Miss> {
+    fn check(&mut self, event: Event, rules: &Rules) -> Result<Checked, Miss> {
         let (key, file_id) = subject(&event).ok_or(Miss::Failed)?;
         // The descriptor stays with this process: once it is gone, reads
         // through it fail even if the pid is used again.
@@ -348,16 +355,16 @@ impl Worker {
         let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
         let file =
             File::from(rustix::fs::open(&link, flags, Mode::empty()).map_err(|_| Miss::Failed)?);
-        match FileIdentity::of(&file) {
-            Ok(identity) if identity.file_id() == file_id => {}
+        let identity = match FileIdentity::of(&file) {
+            Ok(identity) if identity.file_id() == file_id => identity,
             Ok(_) | Err(OpenError::NotRegular(_)) => return Err(Miss::Mismatched),
             Err(OpenError::Io(_)) => return Err(Miss::Failed),
-        }
+        };
         let limits = HashLimits {
             max_bytes: EXEC_HASH_MAX_BYTES,
             deadline: Some(Instant::now() + BUDGET),
         };
-        let digest = match check_file(&file, ioc, &self.cache, &mut self.hasher, &limits) {
+        let digest = match check_file(&file, rules.ioc(), &self.cache, &mut self.hasher, &limits) {
             FileVerdict::Clean { digest, .. } => digest,
             FileVerdict::KnownBad { hit, .. } => hit.digest(),
             FileVerdict::NotChecked(why) => {
@@ -372,6 +379,9 @@ impl Worker {
         };
         executable(&dir, file_id)?;
         same_process(&dir, key)?;
+        if FileIdentity::of(&file).map_err(|_| Miss::Failed)? != identity {
+            return Err(Miss::Changed);
+        }
         let known = event
             .proc
             .as_ref()
@@ -388,6 +398,7 @@ impl Worker {
             path,
             file_id,
             digest,
+            pinned: rules.yara().map(|_| (file, identity)),
         })
     }
 }

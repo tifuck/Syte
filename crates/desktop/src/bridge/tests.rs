@@ -404,6 +404,7 @@ fn cursor_is_one_opaque_argument_with_common_limits() {
 fn requests_reject_changes_extra_arguments_and_invalid_limits() {
     for request in [
         json!({"op":"alerts.ack", "args":{"id":format!("{BOOT}/7")}}),
+        json!({"op":"respond", "args":{"alert":{"boot_id":BOOT,"event_id":"7"},"action":"kill"}}),
         json!({"op":"status", "args":{"socket":"other"}}),
         json!({"op":"processes", "args":{}, "command":"other"}),
         json!({"op":"alerts.list", "args":{"limit":0}}),
@@ -505,6 +506,86 @@ fn action_history_is_metadata_only_and_alerts_can_refer_to_an_earlier_boot() {
 }
 
 #[test]
+fn pending_exec_denial_requires_a_live_rule_intent_without_references() {
+    let op = Operation::Actions { before: None };
+    let mut page = actions_page();
+    page["actions"][0] = json!({
+        "seq":"3","at":"1","action":"block_exec","actor":"rule","outcome":"pending",
+        "dry_run":false,"alert":null,"allowlist":null
+    });
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for (field, bad) in [
+        ("action", json!("block_ip")),
+        ("actor", json!("agent")),
+        ("actor", json!("operator")),
+        ("dry_run", json!(true)),
+        ("alert", json!({"boot_id":BOOT,"event_id":"1"})),
+        ("allowlist", json!({"id":"1","scope":"hash"})),
+        ("target", json!("private")),
+    ] {
+        let mut invalid = page.clone();
+        invalid["actions"][0][field] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+}
+
+#[test]
+fn manual_history_distinguishes_intent_preview_and_final_outcomes() {
+    let op = Operation::Actions { before: None };
+    let mut page = actions_page();
+    for action in syte_common::ManualAction::ALL {
+        page["actions"][0]["action"] = json!(format!("manual.{}", action.as_str()));
+        for (outcome, live, preview) in [
+            ("pending", true, false),
+            ("done", true, false),
+            ("simulated", false, true),
+            ("failed", true, true),
+            ("refused", true, true),
+            ("ok", false, false),
+            ("unknown", false, false),
+        ] {
+            page["actions"][0]["outcome"] = json!(outcome);
+            for (dry_run, valid) in [(false, live), (true, preview)] {
+                page["actions"][0]["dry_run"] = json!(dry_run);
+                if valid {
+                    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+                } else {
+                    assert_eq!(one(&op, &page), Err(PROTOCOL));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn manual_history_requires_redacted_operator_and_alert_metadata() {
+    let op = Operation::Actions { before: None };
+    let mut page = actions_page();
+    page["actions"][0]["action"] = json!("manual.restore");
+    page["actions"][0]["outcome"] = json!("done");
+    for (field, bad) in [
+        ("action", json!("manual.block_exec")),
+        ("action", json!("manual.restore.extra")),
+        ("actor", json!("rule")),
+        ("actor", json!("agent")),
+        ("alert", Value::Null),
+        ("allowlist", json!({"id":"1","scope":"path"})),
+        ("target", json!("private")),
+        ("receipt", json!("1")),
+    ] {
+        let mut invalid = page.clone();
+        invalid["actions"][0][field] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    }
+    page["actions"][0]["action"] = json!("quarantine");
+    for (outcome, dry_run) in [("pending", false), ("failed", true)] {
+        page["actions"][0]["outcome"] = json!(outcome);
+        page["actions"][0]["dry_run"] = json!(dry_run);
+        assert_eq!(one(&op, &page), Err(PROTOCOL));
+    }
+}
+
+#[test]
 fn allowlist_preserves_redaction_optional_user_fields_and_bounded_text() {
     let op = Operation::Allowlist { before: None };
     let mut page = entries_page();
@@ -595,12 +676,10 @@ fn observations_allow_only_the_fixed_sample_read() {
     }
 }
 
-#[test]
-fn observation_samples_keep_both_gap_groups_and_connection_fields() {
-    let op = Operation::Observations {};
+fn observation_sample() -> Value {
     let gaps = json!({"missing":0,"denied":1,"failed":0,"malformed":0,"stale":0,"limited":0,
         "other_namespace":0,"unmatched":0});
-    let doc = json!({
+    json!({
         "boot_id":BOOT,"observed_ns":"9007199254740993","age_ns":"18446744073709551615",
         "stale":false,"incomplete":true,"eligible":512,"offered":1,
         "processes":[{"key":{"pid":42,"start_ns":"9007199254740993"},"state":"S",
@@ -612,7 +691,13 @@ fn observation_samples_keep_both_gap_groups_and_connection_fields() {
             "listening":false}],
         "gaps":gaps,"socket_gaps":{"missing":0,"denied":0,"failed":0,"malformed":0,
             "stale":0,"limited":0,"other_namespace":3,"unmatched":0}
-    });
+    })
+}
+
+#[test]
+fn observation_samples_keep_both_gap_groups_and_connection_fields() {
+    let op = Operation::Observations {};
+    let doc = observation_sample();
     assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
     assert_eq!(decode(&op, b""), Err(PROTOCOL));
     assert_eq!(
@@ -657,6 +742,38 @@ fn observation_samples_keep_both_gap_groups_and_connection_fields() {
         .unwrap()
         .remove("remote");
     assert!(one(&op, &no_remote).is_ok());
+}
+
+#[test]
+fn observation_tcp_state_is_optional_and_must_match_the_socket() {
+    let op = Operation::Observations {};
+    let mut doc = observation_sample();
+    let mut listener = doc["sockets"][0].clone();
+    listener["inode"] = json!("42");
+    listener["listening"] = json!(true);
+    listener["connection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("remote");
+    doc["sockets"].as_array_mut().unwrap().push(listener);
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+
+    doc["sockets"][0]["tcp_state"] = json!("established");
+    doc["sockets"][1]["tcp_state"] = json!("listen");
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+    for (path, bad) in [
+        ("/sockets/0/tcp_state", json!("listen")),
+        ("/sockets/1/tcp_state", json!("established")),
+        ("/sockets/0/connection/protocol", json!("udp")),
+        ("/sockets/0/tcp_state", json!("ESTABLISHED")),
+        ("/sockets/0/tcp_state", Value::Null),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+    doc["sockets"][1]["extra"] = json!(true);
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
 }
 
 #[test]

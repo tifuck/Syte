@@ -340,9 +340,8 @@ fn matches_go_to_the_inbox_until_it_is_full() {
     assert_eq!(result.counts.matched, 2, "results stay whole");
 }
 
-#[test]
-fn one_scan_runs_at_a_time() {
-    let scanner = Scanner {
+fn idle_scanner(alerts: Option<ScanAlerts>) -> Scanner {
+    Scanner {
         config: Arc::new(ConfigState::new(
             syte_common::Config::default(),
             syte_trusted_files::config_file::Origin::File,
@@ -351,20 +350,136 @@ fn one_scan_runs_at_a_time() {
         hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
         boot_id: BootId::from_bytes([1; 16]),
         bounds: ScanBounds::default(),
-        alerts: None,
+        alerts,
         stop: AtomicBool::new(false),
         state: Mutex::new(State::default()),
         wake: Condvar::new(),
-    };
+    }
+}
+
+#[test]
+fn one_scan_runs_at_a_time() {
+    let scanner = idle_scanner(None);
     let first = scanner.request(PathBuf::from("/a")).unwrap();
     assert_eq!(scanner.request(PathBuf::from("/b")), None);
     assert!(scanner.take(first).is_none());
-    lock(&scanner.state).running = false;
-    lock(&scanner.state).done = Some((first, Err((ErrorCode::Internal, String::new()))));
+    finish(&scanner, first);
+    scanner.abandon(first + 1);
+    assert!(scanner.request(PathBuf::from("/b")).is_none());
+    assert!(scanner.take(first).unwrap().is_err());
     let second = scanner.request(PathBuf::from("/b")).unwrap();
     assert_ne!(first, second);
-    assert!(
-        scanner.take(first).is_none(),
-        "a new scan drops the old answer"
-    );
+    scanner.abandon(first);
+    finish(&scanner, second);
+    assert!(scanner.take(first).is_none());
+    assert!(scanner.take(second).unwrap().is_err());
+}
+
+fn finish(scanner: &Scanner, ticket: u64) {
+    let mut state = lock(&scanner.state);
+    assert!(matches!(state.wanted.take(), Some(Job::Client(t, _)) if t == ticket));
+    state.finish_client(ticket, Err((ErrorCode::Internal, String::new())));
+}
+
+#[test]
+fn abandoning_before_or_after_completion_frees_the_rescan_slot() {
+    for before in [true, false] {
+        let scanner = idle_scanner(Some(ScanAlerts {
+            inbox: Arc::new(Inbox::default()),
+            wake: Box::new(|| {}),
+        }));
+        let ticket = scanner.request(PathBuf::from("/client")).unwrap();
+        if before {
+            scanner.abandon(ticket);
+            assert!(scanner.request(PathBuf::from("/other")).is_none());
+        }
+        finish(&scanner, ticket);
+        if !before {
+            scanner.abandon(ticket);
+        }
+        assert!(scanner.take(ticket).is_none());
+        assert!(scanner.rescan(
+            &PathText::from("/sample"),
+            FileId::from_dev_inode(1, 2),
+            Sha256::from_bytes([1; 32]),
+        ));
+    }
+}
+
+#[test]
+fn restored_scan_cannot_displace_or_consume_a_client_ticket() {
+    let scanner = idle_scanner(Some(ScanAlerts {
+        inbox: Arc::new(Inbox::default()),
+        wake: Box::new(|| {}),
+    }));
+    let path = PathText::from("/sample");
+    let id = FileId::from_dev_inode(1, 2);
+    let digest = Sha256::from_bytes([1; 32]);
+    let schedule = || scanner.rescan(&path, id, digest);
+    let first = scanner.request(PathBuf::from("/client")).unwrap();
+    assert!(!schedule());
+    {
+        let _state = lock(&scanner.state);
+        assert!(!schedule(), "admission never waits for the lock");
+    }
+    finish(&scanner, first);
+    assert!(!schedule());
+    assert!(scanner.take(first).unwrap().is_err());
+    assert!(schedule());
+    assert!(!schedule());
+    assert!(scanner.request(PathBuf::from("/other")).is_none());
+    let state = lock(&scanner.state);
+    assert_eq!(state.ticket, first);
+    assert!(state.done.is_none());
+    assert!(matches!(&state.wanted, Some(Job::Restored(_, i, d)) if *i == id && *d == digest));
+}
+
+#[test]
+fn restored_scan_requires_the_exact_regular_file_and_digest() {
+    let tmp = TempDir::new("scan-restored");
+    let dir = tmp.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("sample");
+    fs::write(&path, KNOWN_BAD).unwrap();
+    let id = FileIdentity::of(&fs::File::open(&path).unwrap())
+        .unwrap()
+        .file_id();
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(KNOWN_BAD).into());
+    let leaf_link = tmp.path().join("link");
+    let parent_link = tmp.path().join("alias");
+    symlink(&path, &leaf_link).unwrap();
+    symlink(&dir, &parent_link).unwrap();
+    let ioc = ioc_set();
+    let alerts = ScanAlerts {
+        inbox: Arc::new(Inbox::default()),
+        wake: Box::new(|| {}),
+    };
+    let bounds = ScanBounds::default();
+    let mut walk = Walk {
+        bounds,
+        deadline: Instant::now() + bounds.total_timeout,
+        stop: &AtomicBool::new(false),
+        alerts: Some(&alerts),
+        ioc: &ioc,
+        yara: None,
+        hasher: FileHasher::new(),
+        root_dev: 0,
+        entries: 0,
+        files: Vec::new(),
+        summary: Counts::default(),
+        stopped: None,
+    };
+    walk.restored(&dir, id, digest);
+    walk.restored(&leaf_link, id, digest);
+    walk.restored(&parent_link.join("sample"), id, digest);
+    walk.restored(&path, FileId::from_dev_inode(0, 0), digest);
+    walk.restored(&path, id, Sha256::from_bytes([0; 32]));
+    assert!(alerts.inbox.drain().is_empty());
+    assert_eq!(walk.summary.skipped, 5);
+    assert_eq!(walk.entries, 0);
+    walk.restored(&path, id, digest);
+    let found = alerts.inbox.drain();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file_id, id);
+    assert_eq!(found[0].digest, digest);
 }

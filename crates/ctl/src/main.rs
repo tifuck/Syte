@@ -27,16 +27,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use syte_common::limits::ALERT_EVENTS_MAX;
 use syte_common::{
-    Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams, AlertsTailParams,
-    AllowlistRemoveParams, CONFIG_PATH, Config, ConfigReloadParams, ConfigShowParams, Cursor,
-    EndReason, ErrorCode, EventKey, EventsTailParams, INCIDENTS_PAGE_SIZE, IncidentsListParams,
-    IncidentsShowParams, KindFilter, Mode, NAME, ObservationsParams, PageSize, PathText,
-    ProcessesListParams, Request, RequestType, Response, ResponseLine, RulesResetParams,
-    SCHEMA_VERSION, ScanParams, SkipReason, StatusParams,
+    ActionOutcome, Alert, AlertItem, AlertsAckParams, AlertsGetParams, AlertsListParams,
+    AlertsTailParams, AllowlistRemoveParams, BootId, CONFIG_PATH, Config, ConfigReloadParams,
+    ConfigShowParams, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams,
+    INCIDENTS_PAGE_SIZE, IncidentsListParams, IncidentsShowParams, KindFilter, Mode, NAME,
+    ObservationsParams, PageSize, PathText, ProcessesListParams, Request, RequestType,
+    RespondParams, RespondResult, Response, ResponseLine, RulesResetParams, SCHEMA_VERSION,
+    ScanParams, SkipReason, StatusParams,
 };
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -80,8 +81,8 @@ pub const EXIT_ACK_UNKNOWN: u8 = 11;
 /// after it, or is not running (`mode`).
 pub const EXIT_NOT_APPLIED: u8 = 12;
 
-/// How long `allowlist add` and `remove`, `rules set` and `reset` and
-/// `mode` wait for the agent's answer: past its own 30 s limit for a
+/// How long `respond`, `allowlist add` and `remove`, `rules set` and `reset`
+/// and `mode` wait for the agent's answer: past its own 30 s limit for a
 /// policy change, so the agent says first when the outcome is unknown.
 pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -92,6 +93,10 @@ pub const SCAN_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// `scan`: at least one file matched.
 pub const EXIT_SCAN_MATCHED: u8 = 13;
+/// `respond`: a guard refused the action.
+pub const EXIT_REFUSED: u8 = 14;
+/// `respond`: the agent reported an action failure.
+pub const EXIT_ACTION_FAILED: u8 = 15;
 
 /// How long `status` waits for its answer, `events tail` and `alerts
 /// tail` for the acknowledgement of their subscription, and `alerts list` and `alerts
@@ -135,6 +140,27 @@ commands:
   actions list [--before <seq>] [--json]
                                   up to 32 audit records, newest sequence first;
                                   both lists exclude the --before cursor
+  respond <action> <alert-id> [--receipt <seq>] [--force]
+          [--apply <agent-boot>/<preview-seq>] [--json]
+                                  local root only; peer PIDFD support required
+                                  use the alert id from alerts list, never a
+                                  PID, path or IP
+                                  kill, kill-tree (irreversible), suspend,
+                                  suspend-tree, quarantine, block-ip (10 min,
+                                  conntrack NEW only)
+                                  multi-member suspend-tree and resume refused
+                                  resume, restore and unblock require the
+                                  original effect's --receipt (only these)
+                                  default: audited preview, no effect; review
+                                  before repeating with --apply and the exact
+                                  one-use token (60 s), including recovery
+                                  quarantine requires pre-existing fs-verity
+                                  and --force even for preview; --force only
+                                  acknowledges possible package ownership
+                                  for quarantine, bypasses no other guard
+                                  --json prints the result body (preview
+                                  token: boot_id/seq on simulated only)
+                                  never retry automatically; check actions list
   events tail [--kind <kind>]... [--json] [--reconnect]
                                   live events, one line each, until the agent
                                   stops or ctl is interrupted; --kind selects
@@ -199,8 +225,13 @@ commands:
                                   set response.mode in agent.toml (default
                                   /etc/syte/agent.toml; comments and
                                   other keys kept), then ask the agent to
-                                  reload; this build only detects: protect
-                                  enforces nothing yet
+                                  reload; protect permits approved manual
+                                  actions (recovery does not require protect).
+                                  Behavior rules remain report-only.
+                                  In protect, preexec-lab with pre_exec_list
+                                  may deny known-bad files directly in /var/tmp
+                                  by SHA-256. A 0 ms timeout allows immediately.
+                                  See status for the separate pre-exec state.
   scan <path> [--json]            scan a file or directory with the running
                                   IOC lists and YARA rules (root only), one
                                   line per file (matched, clean, skipped
@@ -259,12 +290,14 @@ exit codes:
   7  the agent ended a stream (this client read too slowly) or an answer early
   8  config check: the agent would refuse the file
   9  config check: the file could not be read (missing, permission denied)
-  10 the agent is busy (too many clients): try again later
+  10 the agent is busy (respond: check actions list; do not retry blindly)
   11 alerts ack: the outcome is unknown (the alert may be acknowledged, or
      reopened since): do not retry automatically; check it with alerts show
   12 a change was saved but is not in force: the agent refused the reload,
      or is not running (mode: it applies at the next start)
   13 scan: at least one file matched
+  14 respond: action refused by a guard
+  15 respond: action failed; check actions list for possible partial effects
   (update: 1 when a release is refused, a download or install fails; 8 and
   9 as for config check)
 
@@ -299,6 +332,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::ActionsList { params, json } => {
             snapshot(&options, Request::ActionsList(*params), *json)
         }
+        Command::Respond { params, json } => respond(&options, params, *json),
         Command::ConfigShow { json } => {
             snapshot(&options, Request::ConfigShow(ConfigShowParams {}), *json)
         }
@@ -407,7 +441,9 @@ fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failu
         }
         // The agent never cuts these lists: a cut one is not its answer.
         (RequestType::Observations, Response::Observations(sample))
-            if !sample.processes.is_truncated() && !sample.sockets.is_truncated() =>
+            if !sample.processes.is_truncated()
+                && !sample.sockets.is_truncated()
+                && sample.sockets.items().iter().all(|s| s.valid_tcp_state()) =>
         {
             if !json {
                 return print(&output::observations(&sample));
@@ -1345,6 +1381,112 @@ fn ack_answer(conn: &mut Conn, key: EventKey) -> Result<(Vec<u8>, Box<AlertItem>
     })
 }
 
+/// One request, one answer. Never skip a line, reconnect or fall back to preview.
+fn respond_answer(conn: &mut Conn, params: &RespondParams) -> Result<RespondResult, Failure> {
+    conn.send(Request::Respond(*params))?;
+    let (_, item) = conn.next_item()?.ok_or_else(Failure::closed)?;
+    let Item::Message(line) = item else {
+        return Err(Failure::new(
+            EXIT_PROTOCOL,
+            "unreadable `respond` answer".to_owned(),
+        ));
+    };
+    let result = match line.response {
+        Response::Respond(result) => result,
+        other => return Err(Failure::unexpected(&other)),
+    };
+    validate_respond(params, &result, conn.root_peer())?;
+    Ok(result)
+}
+
+fn validate_respond(
+    params: &RespondParams,
+    result: &RespondResult,
+    root_peer: bool,
+) -> Result<(), Failure> {
+    // A restarted agent has lost the preview. Only its explicit negative
+    // answer can cross the token's boot boundary, never a success.
+    let stale = root_peer
+        && matches!(
+            &result.outcome,
+            ActionOutcome::Refused { guard } if guard.as_str() == "stale_preview"
+        );
+    let success = matches!(
+        result.outcome,
+        ActionOutcome::Done | ActionOutcome::Simulated
+    );
+    if result.alert != params.alert
+        || result.action != params.action
+        || result.dry_run != params.apply.is_none()
+        || result.boot_id == BootId::from_bytes([0; 16])
+        || result.seq == 0
+        || params.receipt.is_some_and(|seq| result.seq <= seq)
+        || (success && !params.action.is_recovery() && result.boot_id != params.alert.boot_id)
+        || params.apply.is_some_and(|token| {
+            result.seq <= token.event_id.get() || (result.boot_id != token.boot_id && !stale)
+        })
+        || result.summary.is_truncated()
+        || result.summary.as_bytes().trim_ascii().is_empty()
+        || matches!(result.outcome, ActionOutcome::Done) && result.dry_run
+        || matches!(result.outcome, ActionOutcome::Simulated) && !result.dry_run
+    {
+        return Err(Failure::new(
+            EXIT_PROTOCOL,
+            "incomplete or mismatched `respond` answer".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn respond_failure(mut failure: Failure, applying: bool) -> Failure {
+    if let Some(message) = failure.message.strip_prefix(conn::BUSY_PREFIX) {
+        failure.message = format!("the agent is busy: {message}");
+    }
+    if applying
+        && !failure.connection_error
+        && matches!(
+            failure.agent,
+            None | Some(ErrorCode::Busy | ErrorCode::Internal | ErrorCode::Other(_))
+        )
+    {
+        failure.message.push_str(
+            "; manual action outcome unknown: check `actions list`; do not retry automatically",
+        );
+    }
+    failure
+}
+
+fn respond(options: &Options, params: &RespondParams, json: bool) -> Result<u8, Failure> {
+    let deadline = Instant::now() + CHANGE_TIMEOUT;
+    let mut conn = Conn::connect_until(&options.socket, deadline)?;
+    let result = respond_answer(&mut conn, params)
+        .map_err(|failure| respond_failure(failure, params.apply.is_some()))?;
+    let code = match result.outcome {
+        ActionOutcome::Done | ActionOutcome::Simulated => EXIT_OK,
+        ActionOutcome::Refused { .. } => EXIT_REFUSED,
+        ActionOutcome::Failed { .. } => EXIT_ACTION_FAILED,
+    };
+    let shown = if json {
+        output::respond_json(&result).map_err(|e| {
+            Failure::new(EXIT_ERROR, format!("cannot encode the manual action: {e}"))
+        })?
+    } else {
+        output::respond(&result)
+    };
+    // A lost receipt is not a successful command, even on a broken pipe.
+    print(&shown).map_err(|_| {
+        Failure::new(
+            EXIT_ERROR,
+            format!(
+                "cannot write manual action result: check audit sequence {} in `actions list`; \
+                 do not retry automatically",
+                result.seq
+            ),
+        )
+    })?;
+    Ok(code)
+}
+
 /// Sends a change and reads its one answer, waiting [`CHANGE_TIMEOUT`]. A
 /// timeout after sending leaves the outcome unknown, and says so.
 fn change_answer(options: &Options, request: Request) -> Result<(Vec<u8>, Response), Failure> {
@@ -1593,7 +1735,7 @@ fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Fa
         other => return Err(Failure::unexpected(&other)),
     };
     let mut text = format!(
-        "reloaded: configured mode {}, effective mode {}\n",
+        "reloaded: configured mode {}, effective mode {} (behavior rules only)\n",
         config.configured_mode, config.effective_mode
     );
     if config.configured_mode != mode {
@@ -1604,8 +1746,12 @@ fn set_mode(options: &Options, mode: Mode, file: Option<&Path>) -> Result<u8, Fa
         ));
     } else if config.effective_mode != mode && !config.enforcement_supported {
         text.push_str(
-            "this agent does not enforce: rules run in audit (detect only) whatever the mode\n",
+            "the behavior rule engine does not enforce automatically; \
+             configured protect permits approved manual actions\n",
         );
+    }
+    if config.configured_mode == Mode::Protect {
+        text.push_str("experimental pre-exec denial is a separate opt-in; see `status`\n");
     }
     print(&text)
 }
@@ -1658,6 +1804,67 @@ fn permission_message(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_authenticated_stale_refusal_can_cross_the_preview_boot() {
+        use syte_common::{EventId, Guard, ManualAction, MessageText};
+
+        let alert = EventKey {
+            boot_id: BootId::from_bytes([1; 16]),
+            event_id: EventId::new(7),
+        };
+        let mut params = RespondParams {
+            alert,
+            action: ManualAction::Suspend,
+            apply: Some(EventKey {
+                boot_id: alert.boot_id,
+                event_id: EventId::new(11),
+            }),
+            receipt: None,
+            force: false,
+        };
+        let mut result = RespondResult {
+            boot_id: BootId::from_bytes([2; 16]),
+            alert,
+            action: params.action,
+            seq: 12,
+            dry_run: false,
+            outcome: ActionOutcome::Refused {
+                guard: Guard::from_name("stale_preview").unwrap(),
+            },
+            summary: MessageText::from("manual response not approved"),
+        };
+        assert!(validate_respond(&params, &result, true).is_ok());
+        assert!(validate_respond(&params, &result, false).is_err());
+        result.seq = 11;
+        assert!(validate_respond(&params, &result, true).is_err());
+        result.seq = 12;
+        result.outcome = ActionOutcome::Refused {
+            guard: Guard::Allowlist,
+        };
+        assert!(validate_respond(&params, &result, true).is_err());
+        result.outcome = ActionOutcome::Done;
+        assert!(validate_respond(&params, &result, true).is_err());
+
+        params.action = ManualAction::Resume;
+        params.receipt = Some(8);
+        result.action = params.action;
+        assert!(validate_respond(&params, &result, true).is_err());
+        params.apply = None;
+        result.dry_run = true;
+        result.outcome = ActionOutcome::Simulated;
+        assert!(validate_respond(&params, &result, true).is_ok());
+    }
+
+    #[test]
+    fn respond_timeout_does_not_claim_an_effect_or_suggest_a_retry() {
+        let timeout = Failure::new(EXIT_TIMEOUT, "no answer".to_owned()).link();
+        let apply = respond_failure(timeout.clone(), true);
+        assert_eq!(apply.code, EXIT_TIMEOUT);
+        assert!(apply.message.contains("outcome unknown"));
+        assert!(apply.message.contains("do not retry automatically"));
+        assert_eq!(respond_failure(timeout.clone(), false), timeout);
+    }
 
     #[test]
     fn the_mode_edit_keeps_everything_else() {

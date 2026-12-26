@@ -19,6 +19,7 @@
 //! - [`tap`]: the `events.tail` fan-out and its per-subscriber buffers.
 //! - [`observe`]: the `observations` sampler and its worker thread.
 //! - [`scan`]: the on-demand `scan` worker thread.
+//! - `manual`: the single-flight worker for root's `respond` requests.
 //! - [`server`]: the loop, the clients, the requests, `status`.
 //!
 //! # Limits
@@ -80,6 +81,7 @@
 //! before the shutdown deadline; then every connection is closed.
 
 pub mod access;
+pub(crate) mod manual;
 pub mod observe;
 pub mod scan;
 pub mod server;
