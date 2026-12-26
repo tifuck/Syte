@@ -155,22 +155,27 @@ is partly implemented, only the working part is described here.
   P3.2.1, P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9,
   P5.3.3, P10.1.6)
 
-## Experimental pre-exec denial (source only)
+## Experimental pre-exec denial (lab only)
 
 Stock builds have no exec permission responder. The non-default
 [preexec-lab feature](../architecture/RESPONSE.md#experimental-pre-exec-denial)
 adds a separate opt-in for known-bad SHA-256 matches on eligible files
 directly in `/var/tmp`. The bundled list cannot arm it. Check `syte-ctl status`
-for actual arming, not just the configured mode. This is unvalidated;
-use only synthetic fixtures in an isolated disposable guest.
+for actual arming, not just the configured mode. Use only synthetic fixtures
+in an isolated disposable guest.
 
-**Pre-exec release blocker:** [Linux can deny an exec before event delivery](../architecture/LINUX-SENSORS.md#file-sensor),
+In an offline Debian 13 KVM guest, earlier stock and lab builds passed the
+[`preexec.py` comparison](../../tests/integration/README.md#preexecpy)
+after an inherited capability was dropped. This does not establish fail-open
+behavior. **Release blocker for the experiment:**
+[Linux can deny an exec before event delivery](../architecture/LINUX-SENSORS.md#file-sensor),
 without a Syte decision or audit.
 
-## Manual response in the source tree
+## Experimental manual response
 
-Only local root can use [`syte-ctl respond`](../../crates/ctl/README.md#manual-response).
-Even preview needs working Linux `SO_PEERPIDFD` (x86_64 or aarch64).
+Stock builds include [`syte-ctl respond`](../../crates/ctl/README.md#manual-response)
+for local root only. Even preview requires `SO_PEERPIDFD` (Linux 6.5+ or a
+working backport) on x86_64 or aarch64.
 Preview is audited and takes no action. Forward apply requires configured
 `protect` and a separate one-use confirmation within 60 seconds, including
 system suspend. Kill is irreversible. Only `kill-tree` supports multiple tree
@@ -180,8 +185,15 @@ only to new tracked traffic, including forwarded container traffic. All
 recovery needs a matching receipt and fresh confirmation in any mode.
 `actions list` and the read-only desktop show
 redacted history, not live state. A pending result means the effect is
-unknown. See [limits](../architecture/RESPONSE.md) and
-[guest validation still needed](REMAINING.md).
+unknown. See [limits](../architecture/RESPONSE.md).
+
+A supplemental Debian 13 KVM check used the stock build, production sensor
+and an inert `sleep` copy in a separate `tty1` login. Suspend and
+receipt-bound resume succeeded. In `audit`, preview returned `simulated`
+and forward apply was refused. The agent also refused a read-only peer,
+token replay, a spent receipt and quarantine preview of an unsealed file.
+The guest root filesystem lacked fs-verity support. Successful quarantine
+and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-validate-guarded-response-and-operator-controls).
 
 ## Install and use the desktop
 

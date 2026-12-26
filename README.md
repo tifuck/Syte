@@ -63,11 +63,12 @@ reading a live agent in audit mode. Not mockups.
   raised while you were logged out.
 - **Local CLI.** `syte-ctl` covers status, processes, alerts,
   incidents, rules, allowlists, mode and updates over a local Unix socket.
-- **Audit by default.** Rules never act automatically. In this source tree,
-  [manual response](crates/ctl/README.md#manual-response) starts with a
-  local root preview of an alert and requires Linux `SO_PEERPIDFD` on
-  x86_64 or aarch64. Forward actions require configured `protect` and a
-  one-use confirmation within 60 seconds, including system suspend.
+- **Audit by default.** Rules never act automatically. Stock builds include
+  experimental [manual response](crates/ctl/README.md#manual-response)
+  for local root only. Preview an eligible alert first. Forward actions
+  require configured `protect` and a one-use confirmation within 60 seconds,
+  including system suspend. Recovery requires a matching receipt and fresh
+  confirmation. Kills cannot be undone.
 - **Signed releases, opt-in updates.** Releases are built by CI and signed
   offline with minisign (Ed25519); the installer and updater verify the
   signed manifest before trusting any archive. Automatic updates are off
@@ -161,10 +162,14 @@ key; keys set here replace it), `enabled = true` to let the daily timer check, a
 | Arch Linux | Server CLI | rolling kernel |
 | CentOS Stream 9 | Server CLI | kernel 5.14, glibc 2.34 |
 
-Requirements: Linux 5.14+ with BTF (`/sys/kernel/btf/vmlinux`), systemd as
-PID 1 and glibc 2.34+. The desktop app also needs WebKitGTK 4.1 2.40+.
-The CLI bundle passes the automated install checks in fresh VMs on all four;
+Monitoring requires Linux 5.14+ with BTF (`/sys/kernel/btf/vmlinux`),
+systemd as PID 1 and glibc 2.34+. The desktop app also needs WebKitGTK 4.1
+2.40+. The CLI bundle passed install checks in fresh VMs on all four;
 the desktop install was checked by hand on Ubuntu 24.04 GNOME only.
+
+Even a manual response preview requires `SO_PEERPIDFD` (Linux 6.5+ or a
+working backport) on x86_64 or aarch64. Install checks do not establish
+[manual response coverage](docs/status/README.md#experimental-manual-response).
 
 ## Build from source
 

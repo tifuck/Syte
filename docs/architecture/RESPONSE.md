@@ -211,7 +211,8 @@ other checks fixed. These are expected decisions, not live operations.
 
 ## Experimental pre-exec denial
 
-**Unvalidated. Isolated disposable guests and synthetic fixtures only.**
+**Lab-tested only, not validated for general use.** Use synthetic fixtures
+in isolated disposable guests only.
 No configuration can enable exec permission marks in a stock agent.
 The non-default `syte-agent` feature `preexec-lab` implements a narrow
 subset of [ADR-0013](../decisions/0013-pre-exec-cache-miss-policy.md): deny one

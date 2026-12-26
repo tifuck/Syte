@@ -40,10 +40,10 @@ Require all expected matches and no unexpected alerts or notifications.
    Require one notification with a fixed reason and PID for a qualifying
    chain, none for isolated novelty or a replayed duplicate. Check expiry,
    out-of-order delivery, reload boundaries and losses under pressure.
-5. **Manual response first.** Validate the root-only preview and apply
-   path in disposable guests, including refusal, partial effects, unknown
-   outcomes, redacted history and each supported recovery.
-6. **Opt-in protection last.** Validate the permission path separately from live scans.
+5. **Manual response.** Extend the [stock guest checks](README.md#experimental-manual-response)
+   to partial effects, unknown outcomes, redacted history and the remaining
+   actions and recoveries.
+6. **Lab-only protection.** Validate the permission path separately from live scans.
    Prove audit never intervenes, protected targets survive and timeouts
    fail open within the limits in section 3.
 
@@ -134,7 +134,9 @@ Require all expected matches and no unexpected alerts or notifications.
   failure before and after intent, recovery after restart and concurrent
   changes. Resolve stranded receipts and partial effects without automatic
   replay. (P4.1.1, P4.1.2, P4.1.3)
-- **Local actions.** Validate `SO_PEERPIDFD` availability and refusal,
+- **Local actions.** Live tests of kill, kill-tree and successful quarantine
+  and restore are still needed. Use files already sealed with fs-verity on
+  a supported filesystem. Validate `SO_PEERPIDFD` availability and refusal,
   suspend-aware expiry, task pins, PID reuse, tree changes, protected
   processes, operator SSH and incomplete rollback. A same-layout re-exec
   may be indistinguishable. Multi-member suspension and resume need
@@ -142,12 +144,13 @@ Require all expected matches and no unexpected alerts or notifications.
   unsupported earlier vault entries and occupied restore paths. Package
   ownership, broader file support, vault inventory and retention remain
   open. (P4.2.1, P4.2.2)
-- **Network actions.** Validate single-peer evidence, iproute2 JSON and
+- **Network actions.** Test block and unblock live in an isolated guest.
+  Validate single-peer evidence, iproute2 JSON and
   nft compatibility, NEW-only filtering including forwarded container
   traffic, expiry and receipt ownership alongside other firewall managers.
   Forward hooks do not prove full coverage. A ruleset flush is not repaired.
   (P4.3.1)
-- **Pre-exec release blocker.** Keep the experiment out of stock builds.
+- **Release blocker for `preexec-lab` only.** Keep it out of stock builds.
   [Linux event delivery errors](../architecture/LINUX-SENSORS.md#file-sensor)
   can deny an exec without a Syte decision or audit. Descriptor headroom
   checks and group closure do not guarantee fail-open behavior.

@@ -455,13 +455,18 @@ only within these boundaries:
   `store.db` or SQLite side file without a portable receipt still blocks
   install, except for the verified first-start retry described below. Do
   not remove the receipt or database to bypass this check.
-- The installer accepts only the pinned default `agent.toml`, no file,
-  empty/ASCII comment-only configuration, or such a file with the packaged
-  section headers and keys under `[updates]` (a line starting with `[` must
-  be one of those headers, unindented). It checks the default socket
-  `/run/syte/ctl.sock` explicitly. Other configuration blocks an
-  install or update before any changes. `ctl config check` validates but
-  does not return effective paths. Supporting custom paths needs a trusted
+- The installer accepts a missing, empty or default `agent.toml`, ASCII
+  comments, the packaged section headers (unindented), `[updates]` settings
+  and one optional `mode = "off"`, `mode = "audit"` or `mode = "protect"`
+  line under `[response]`, as written by `syte-ctl mode`. Spaces, tabs and
+  an inline ASCII comment are allowed. Upgrades preserve the file unchanged.
+  Dotted `response.mode`, duplicate modes and other response settings are
+  refused. Multi-line `public_keys` arrays are allowed. If an `[updates]`
+  setting contains triple quotes, the installer refuses a later mode line:
+  the `[response]` header could be part of a string. The installer checks
+  the default socket `/run/syte/ctl.sock` explicitly. Other configuration
+  blocks an install or update before any changes. `ctl config check`
+  validates but does not return effective paths. Custom paths need a trusted
   offline query using that reader for `control.socket_path`,
   `control.admin_group` and `agent.state_dir`. Return effective defaults
   too, in a bounded machine-readable format with unambiguous escaping.

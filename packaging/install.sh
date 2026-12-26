@@ -771,12 +771,12 @@ restore_store() {
 	rmdir "$store_backup"
 }
 
-# Only allow the known defaults, inert ASCII comments, the bare section
-# headers of the packaged file and keys of [updates]. ctl config check does
-# not expose the effective paths; never try to parse TOML here. Any line
-# starting with "[" must be one of those headers, unindented, so no other
-# table can begin inside [updates]; a header inside a multi-line string is
-# refused too (stricter than TOML, never looser).
+# Allow only defaults, ASCII comments, bare packaged headers, [updates]
+# and the single literal [response] mode written by ctl. ctl config check
+# does not expose effective paths; never try to parse TOML here. Require
+# unindented known headers even in [updates]. After a possible multi-line
+# string opener there, a later [response] could be string content, so do
+# not trust it to authorize a mode line.
 default_config=933086d739bf7f2cec2d89ef7b993a9fe9c75540047f4c951834cd3f22f94ab3
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
@@ -786,9 +786,20 @@ if ! absent "$root/$config"; then
 		awk '
 			/^[[:blank:]]*(#[[:print:][:blank:]]*)?$/ { next }
 			/^\[(agent|store|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
-				updates = ($0 ~ /^\[updates\]/); next
+				updates = ($0 ~ /^\[updates\]/)
+				response = ($0 ~ /^\[response\]/)
+				if (response && seen_response++) { bad = 1; exit }
+				next
 			}
-			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ { next }
+			response && !ambiguous && !seen_mode &&
+			    /^[[:blank:]]*mode[[:blank:]]*=[[:blank:]]*"(off|audit|protect)"[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+				seen_mode = 1; next
+			}
+			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
+				if (/^[^=#]*mode["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/"""|\047\047\047/) ambiguous = 1
+				next
+			}
 			{ bad = 1; exit }
 			END { exit bad }' "$root/$config" || rc=$?
 		case $rc in

@@ -156,11 +156,13 @@ store, a failed start after a simulated migration (exact service call
 order, original inodes restored), an unfinished backup, and an upgrade
 from a receipt without the update units.
 
-`install.sh` accepts an existing `agent.toml` that holds only comments,
-the packaged section headers and keys of `[updates]`, so enabling updates
-does not block upgrades. A line starting with `[` must be one of those
-headers, unindented; anything else is still refused, since the installer
-must not guess `agent.state_dir` or `control.socket_path`.
+`install.sh` accepts ASCII comments, unindented packaged section headers,
+`[updates]` settings and one optional literal `mode = "off"`, `mode = "audit"`
+or `mode = "protect"` under `[response]`. Other settings, duplicate modes
+and dotted `response.mode` are refused (see [installer limits](../../packaging/README.md)).
+Upgrades preserve `agent.toml`. Hosts upgrading from 0.1.4 with `protect`
+retain it: local root can now confirm eligible [manual actions](RESPONSE.md).
+Rules never act automatically.
 
 ## Timer
 

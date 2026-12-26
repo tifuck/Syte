@@ -78,8 +78,15 @@ account, forwards SSH over a network device and has no interactive VT.
 `unshare --net` alone does not isolate PID 1's services. The harness refuses
 that setup. It needs offline staging and genuine local console access in a
 fresh project KVM guest before it can be run. Do not substitute a PTY,
-fabricate login metadata, weaken guards or enable network access. No live
-result is claimed here.
+fabricate login metadata, weaken guards or enable network access.
+
+One earlier offline `preexec.py` comparison passed on stock Debian 13 KVM
+(`6.12.122+deb13-cloud-amd64`) after the real VT login shell dropped an
+inherited capability. See [coverage and limits](../../docs/status/README.md#experimental-pre-exec-denial-lab-only).
+Verified agent SHA-256 digests for that run, not the final release:
+
+- Stock: `2d5b090cd18b719b221f288d6f5ea3376734beab51f2fa5a1a96d01b03a4dc4c`
+- Lab: `b010d309c8da03e2c26b6e57f81cca7358438a072bc0601bd48bfa8b8accb565`
 
 Hard prerequisites:
 
@@ -207,6 +214,11 @@ The runner child shares the operator login, so the suspension preview must
 be refused. This does not exercise live suspend/resume, tree signals, kills,
 IP blocks, firewall changes or wall-clock preview expiry. No other login,
 service changes, external traffic or pre-existing target is needed.
+
+A separate supplemental Debian 13 KVM check with a distinct console login
+passed suspend and receipt-bound resume. This was not a `manual-response.py`
+pass: the guest root filesystem lacked fs-verity support. See
+[manual coverage and limits](../../docs/status/README.md#experimental-manual-response).
 
 ## portable-cli.sh
 

@@ -669,6 +669,54 @@ sed 's/^#enabled = false$/enabled = true # daily/
 	"$repo/packaging/agent.toml" > "$stage/$config"
 grep -Fxq 'enabled = true # daily' "$stage/$config"
 apply
+# Upgrade the file ctl writes, including the commented default and the
+# multi-line update key list. Each release must leave every byte intact.
+cp "$stage/$config" "$work/with-updates"
+(
+	stage=$work/modes
+	mkdir -p "$stage/usr/lib"
+	cp "$os" "$stage/usr/lib/os-release"
+	apply
+	patch=1
+	for response in off audit protect; do
+		sed "/^\[response\]$/a mode = \"$response\"" "$work/with-updates" > "$stage/$config"
+		grep -Fxq "mode = \"$response\"" "$stage/$config"
+		cp "$stage/$config" "$work/expected-config"
+		patch=$((patch + 1))
+		manifest "0.0.$patch"
+		apply
+		read -r installed _ < "$stage/usr/lib/syte/portable.sha256"
+		[ "$installed" = "0.0.$patch" ]
+		cmp "$work/expected-config" "$stage/$config"
+	done
+)
+manifest 0.0.1
+printf '[updates]\npublic_keys = [\n]\n[response] # local\n\tmode=\t"audit"  # keep\n' > "$stage/$config"
+cp "$stage/$config" "$work/expected-config"
+apply
+cmp "$work/expected-config" "$stage/$config"
+bad_config() {
+	printf '%s\n' "$@" > "$stage/$config"
+	unchanged 'cannot safely resolve control.socket_path' apply
+}
+bad_config 'response.mode = "off"'
+bad_config '[control]' 'mode = "audit"'
+bad_config '[updates]' 'mode = "protect"'
+bad_config '[updates]' '"mode" = "invalid"'
+bad_config '[response]' '[response]' 'mode = "audit"'
+bad_config '[response]' "$(printf 'mode = "off" # \303\251')"
+bad_config '[response]' 'mode = "off"' '[updates]' 'response.mode = "audit"'
+bad_config '[response]' 'mode = "off"' '[response]' 'mode = "audit"'
+bad_config '[response]' 'mode = "audit"' '  mode="audit" # duplicate'
+bad_config '[response]' 'mode = "protect"' '[control]' 'socket_path = "/run/example.sock"'
+bad_config '[response]' 'mode = "audit"' '[agent]' 'state_dir = "/var/lib/example"'
+bad_config '[response]' 'mode = "protect"' 'pre_exec_timeout_ms = 1'
+bad_config '[updates]' 'base_url = """' '[response]' 'mode = "off" # """'
+bad_config '[updates]' "base_url = '''" '[response]' "mode = \"off\" # '''"
+for invalid in 'mode = "invalid"' 'mode = off' "mode = 'audit'" '"mode" = "off"' \
+	'mode = """audit"""' 'mode = "off" extra' 'mode = "off"; mode = "protect"'; do
+	bad_config '[response]' "$invalid"
+done
 for injected in '  [agent]' '[agent.x]' '[[rules]]' '[ agent ]' 'x = """' 'agent.state_dir = "/x"'; do
 	printf '%s\n' '[updates]' 'enabled = true' "$injected" '[agent]' 'state_dir = "/var/lib/example"' '"""' > "$stage/$config"
 	unchanged 'cannot safely resolve control.socket_path' apply

@@ -244,9 +244,13 @@ and scope or `null`. This history does not imply response is enabled.
 
 ## Manual response
 
-Use the local root CLI. Even preview requires working Linux `SO_PEERPIDFD`
-(currently x86_64 or aarch64). Admin-group read access is not enough. Copy the
-complete `<boot-uuid>/<event-id>` from `alerts list` and inspect it with
+Stock builds include experimental `respond` for local root only. Rules never
+invoke it. Even preview requires `SO_PEERPIDFD` (Linux 6.5+ or a working
+backport) on x86_64 or aarch64. The CLI and agent must both be in the
+initial PID and time namespaces. Admin-group read access is not enough.
+See [live coverage](../../docs/status/README.md#experimental-manual-response).
+
+Copy the complete `<boot-uuid>/<event-id>` from `alerts list` and inspect it with
 `alerts show`. Do not supply a PID, path or address. A forward action
 requires an unacknowledged behavior or malware alert from this agent boot,
 originally raised less than five minutes ago, with high or critical severity
@@ -256,8 +260,9 @@ and live evidence. Reversible actions require medium or high confidence;
 
 1. **Preview.** Omit `--apply`. The agent audits the request but does not
    act. Review the summary. Only `simulated` gives a confirmation token.
-   - `kill` and `kill-tree` are irreversible. Check every member. The
-     worker pins each reviewed task with a pidfd, but cannot distinguish
+   - Process actions require an eligible user session distinct from the
+     operator's. `kill` and `kill-tree` are irreversible. Check every member.
+     The worker pins each reviewed task with a pidfd, but cannot distinguish
      every re-exec of the same inode with an identical image layout.
      `suspend-tree` and `resume` refuse more than one member.
    - Quarantine and restore require active, pre-existing fs-verity and
