@@ -56,6 +56,21 @@ window.addEventListener('DOMContentLoaded', () => {
       return true;
     };
   }
+  const modeLabels = ['Effective global rule mode', 'Configured mode'];
+  const noModeLabels = page => modeLabels.every(label => !page.textContent.includes(label));
+  if (scenario === 'config-denied' || scenario === 'config-stale') {
+    window.checkOverviewStatus = async () => {
+      Desktop.go('settings');
+      await new Promise(requestAnimationFrame);
+      const page = document.querySelector('.settings-view');
+      const notice = scenario === 'config-denied' ? 'Access denied' : 'Stale snapshot';
+      if (!page.querySelector('[role="alert"]')?.textContent.includes(notice) || page.querySelector('.settings-mode') || !noModeLabels(page)) {
+        throw new Error(`Expected ${notice} without current modes`);
+      }
+      return true;
+    };
+    return;
+  }
   if (scenario?.startsWith('protection-')) {
     const variant = scenario.slice('protection-'.length);
     const generation = '9007199254740993';
@@ -245,8 +260,20 @@ window.addEventListener('DOMContentLoaded', () => {
         const page = query(settings ? '.settings-view' : '.overview');
         const box = page.querySelector('.shell-coverage');
         if (variant === 'generation') {
-          assert(!box && page.textContent.toLowerCase().includes('stale snapshot') && !page.querySelector('.settings-mode, .shell-health'), 'Mixed generations');
+          assert(!box && page.textContent.toLowerCase().includes('stale snapshot') && !page.querySelector('.settings-mode, .shell-health') &&
+            noModeLabels(page), 'Mixed generations');
           return;
+        }
+        if (settings) {
+          const terms = [...page.querySelectorAll('dl > dt')].filter(dt => modeLabels.includes(dt.textContent));
+          const modes = optional ? ['off', 'off'] : ['audit', 'protect'];
+          assert(terms.length === 2 && terms[0].parentElement === terms[1].parentElement, 'Missing or duplicate response modes');
+          terms.forEach((dt, i) => {
+            const dd = dt.nextElementSibling;
+            assert(dt.textContent === modeLabels[i] && dt.offsetHeight && dd?.matches('dd') && dd.offsetHeight &&
+              !dd.childElementCount && dd.textContent === modes[i], `Missing or incorrect ${modeLabels[i]}`);
+          });
+          assert(terms[0].nextElementSibling.matches('.settings-mode'), 'Effective mode lost its pill');
         }
         assert(box?.offsetHeight && box.scrollWidth <= box.clientWidth + 1, 'Missing or clipped status');
         const has = phrase => box.textContent.includes(phrase);
@@ -356,7 +383,8 @@ window.addEventListener('DOMContentLoaded', () => {
           assert(query('.ov-pipeline').textContent.includes('stale snapshot') && !query('.overview .shell-coverage, .overview .shell-health'),
             'Expired Overview kept a live verdict or report');
           Desktop.go('settings');
-          assert(query('.settings-view').textContent.includes('Stale snapshot') && !query('.settings-mode, .shell-coverage, .shell-health'),
+          const page = query('.settings-view');
+          assert(page.textContent.includes('Stale snapshot') && noModeLabels(page) && !query('.settings-mode, .shell-coverage, .shell-health'),
             'Expired settings still showed live coverage');
         } finally {
           Date.now = now;

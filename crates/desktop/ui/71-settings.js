@@ -12,7 +12,7 @@
 
   function facts(pairs) {
     const list = el('dl');
-    for (const [label, value] of pairs) list.append(el('dt', '', label), el('dd', 'mono', value));
+    for (const [label, value, className = 'mono'] of pairs) list.append(el('dt', '', label), el('dd', className, value));
     return list;
   }
 
@@ -44,17 +44,15 @@
 
   function response(config, values) {
     const box = panel('Response mode', 'response');
-    const mode = el('div', 'settings-mode');
-    const effective = el('strong', '', config.effective_mode);
-    if (config.effective_mode === 'audit') effective.classList.add('settings-audit');
-    mode.append(effective, el('span', 'muted', 'Effective global rule mode'));
-    box.append(mode, facts([
+    const audit = config.effective_mode === 'audit';
+    box.append(facts([
+      ['Effective global rule mode', config.effective_mode, audit ? 'settings-mode settings-audit' : 'settings-mode'],
       ['Configured mode', config.configured_mode],
       ['Active rules', values.get('rules.active') ?? 'Unknown'],
       ['Loaded rule overrides', values.get('rules.overrides') ?? 'Unknown'],
       ['Automatic rule enforcement', config.enforcement_supported ? 'Supported' : 'Not supported']
     ]));
-    const note = config.effective_mode === 'audit' ? 'Rules report detections without stopping them automatically.' :
+    const note = audit ? 'Rules report detections without stopping them automatically.' :
       'Off is a rule default, not a privacy pause. Collection and content checks can continue.';
     box.append(el('p', 'muted', note),
       el('p', 'muted', 'Overrides may change individual rules. Not every loaded override applies. Check effective modes in Rules.'));

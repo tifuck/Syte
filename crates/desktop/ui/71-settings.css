@@ -23,20 +23,22 @@
 .settings-view details p { margin: 6px 0; }
 .settings-view p, .settings-view .mono, .settings-view dt { font-size: 13px; line-height: 1.55; }
 .settings-view dl { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: 12px; }
-.settings-view .settings-mode, .settings-view label {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
-.settings-view .settings-mode strong {
+.settings-view .settings-mode {
+  place-self: center start;
   background: var(--raise);
   padding: 3px 12px;
   border-radius: 99px;
+  font-weight: 600;
 }
 .settings-view .settings-audit { color: var(--mid); }
-.settings-view .settings-mode .settings-audit { background: rgb(242 179 61 / 12%); }
-.settings-view label { justify-content: space-between; }
+.settings-view .settings-mode.settings-audit { background: rgb(242 179 61 / 12%); }
+.settings-view label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
 .settings-view select { width: 150px; }
 .settings-view button .icon { margin-left: 6px; }
 @media (max-width: 960px) {
