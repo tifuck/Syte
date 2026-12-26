@@ -263,14 +263,17 @@ used both opt-ins and local hashes, not defaults.
   dropped findings; a queued finding is not a committed alert. Status shows
   the last manual summary without paths and marks an older generation stale.
   (P3.3.8)
-- With unchanged audit defaults, the direct CLI check found no Activity and
-  two reviewable alerts (low exec, high scan). The unseen alert replayed
-  once. Only the scan qualified for a notice; the CLI check did not test
-  notifications. Separate state yielded no Activity and four alerts: pack
-  refusal, a mixed scan and two opt-in Downloads alerts. Both downloads
-  replayed once. Scan exits were 0 for complete clean checks, 16 for skips,
-  no detector or a file limit without a match, and 13 for a match with or
-  without gaps.
+- **Installed CLI.** Both phases of the [Debian 13 guest
+  case](../../tests/integration/README.md#wave10py) passed with a local,
+  unsigned preview bundle (release build, production sensor, pack v11).
+  With unchanged defaults, scans returned 0 for complete checks without a
+  match, 16 for skips, 1 for a missing path and 13 for a match. One scan
+  alert survived restart, with no Activity. Only the directly staged
+  pre-check included a second, low-severity exec alert.
+  Separate state produced no Activity and four alerts: pack refusal, a mixed
+  scan and two opt-in Downloads alerts. With no detector the scan returned
+  16; a partial match gave 13. A refused reload kept the generation. Both
+  downloads replayed once, one across restart. Neither phase tested notices.
 - **Storage is best effort.** If SQLite cannot open, rules can still run
   without stored alerts or allowlists until restart. The agent deduplicates
   repeats, applies expiring allowlists and records health alerts. It retries
@@ -295,17 +298,22 @@ used both opt-ins and local hashes, not defaults.
   cover opening, paging and pruning a 100k-alert store and, separately,
   replay of an unseen open alert after pruning with and without reopening
   the store. (P5.3.3)
-- The direct guest reported two lost findings and one warning without a
-  store. At a 16 MiB cap, 44 inserts and four updates failed. After
-  acknowledgements, writes recovered at the same cap. Two unseen Downloads
-  alerts survived forced pruning and replayed once each with their original
-  close citations, one without and one with an agent restart. The incident
-  tracker reported 3,159 overflow closures, distinct from lost writes.
-- A partial contention check (exit 3) showed insert and update queue
-  refusals, SQLite timeouts and recovery only after later commits. In a
-  separate check, retrying an idle incident close succeeded but delivery
-  stayed degraded until a later alert commit. A host timeout left no runner
-  exit status for that check. Neither check counts as a pass.
+- **Supplemental installed CLI checks** used separate Debian 13 guests
+  before the fanotify directory-self fix. File, byte and entry limits gave
+  16. Read-only startup lost two queued findings with one warning. A full
+  filesystem (`ENOSPC`) exhausted two retries each for an insert and an
+  update. Queue saturation refused both kinds of write; admitted inserts
+  drained in order. SQLite lock timeouts exceeded the retry window. An idle
+  incident close succeeded on retry. Neither unlocking, freeing space nor
+  closing the incident restored delivery before a later alert commit.
+  These passes are separate from the incomplete direct contention and
+  idle-close pre-checks.
+- In the same supplemental checks, 44 inserts and four updates failed
+  at 16 MiB. Acknowledgements allowed recovery at the same cap. Two unseen
+  Downloads alerts survived forced pruning and replayed once each with their
+  original close citations, one without and one with an agent restart. The
+  3,159 incident overflow closures were distinct from the 48 lost writes.
+  This check did not measure desktop replay or notifications.
 - The CLI lists, shows and tails alerts, inspects incidents and exposes
   action history.
   Root can acknowledge alerts, edit allowlists, set or reset rule overrides
@@ -404,9 +412,8 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   Groups navigation and the Atlas overview lead to
   [eight adaptive lists](../../crates/desktop/ui/README.md#list-pages). Page
   controls stay visible as the list resizes, independently of agent batches.
-  No desktop acknowledgement helper ships. Earlier installed desktop checks
-  cover Ubuntu 24.04 GNOME on X11 and Wayland, not the full CLI matrix.
-  They do not validate these unreleased changes.
+  Settings pairs each configured and effective mode label with its value.
+  No desktop acknowledgement helper ships.
   (P10.1.1, P10.1.3, P10.1.4, P10.2.1, P10.2.2, P10.2.3, P10.2.4,
   P10.2.5, P10.2.6, P10.2.7, P10.2.8, P10.3.6)
 - XDG autostart launches the indicator and login helper. **Watching**
@@ -426,15 +433,32 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   for `syte-ctl alerts show`. It can include a fixed sequence reason and PID,
   never captured command lines, paths or addresses. Closing the window
   leaves the helper and agent running. (P6.7.6, P6.7.8, P10.3.1, P10.3.3)
-- Under Xvfb, Dunst received two scan notices across an agent restart.
-  In a separate login backlog of 401 Activity rows and 257 high alerts,
-  the tracker reported two incident overflows. Dunst received two redacted
-  batches (256 + 1), then one notice for a new high alert after restart.
-  No extra notices appeared during observation. The tray signalled attention.
-  Using the full alert ID from a pre-restart notice, **Ctrl+K** opened the
-  alert outside the desktop's 200 rows. At 450×300, native GTK/WebKit
-  Overview matched CLI `health ok`; the toolbar stayed fixed, content
-  scrolled to the last panel and AT-SPI showed focus on Overview after Home.
+- **Installed desktop.** The local unsigned pack v11 preview passed the
+  [Ubuntu 24.04 GNOME check](../../tests/desktop/README.md#what-a-pass-verifies)
+  on X11 and native Wayland. It uses a severity override, not default alert
+  counts. The earlier baseline passed, but a separate no-loss check failed
+  with one malformed file record. An independent observer saw a directory-self
+  attribute notification at the same time, not necessarily the same event.
+  After the fanotify parser fix, the installed CLI guest case passed again.
+  Only the desktop binary changed after that retest. All 18 final samples
+  had the monitored loss counters present and zero. This does not establish
+  coverage of all optional monitors.
+- On Wayland, 14 supplemental comparisons matched CLI and tray health to
+  Overview and Settings across restart without a verified write, a verified
+  write, refused reload, restart pending, `off`, configured `protect` with
+  effective `audit`, and restored audit. GNOME accepted a redacted request
+  on each backend; this does not prove display. The Wayland notice ID opened
+  an alert with acknowledgement disabled. At 450×300 on X11 the toolbar
+  stayed fixed, only content scrolled and End/Home reached the last panel
+  and returned to the top.
+- **Installed Debian 13 under Xvfb, not GNOME.** In an earlier supplement,
+  the login helper recovered from failed submission across agent restart.
+  In the final backlog check, 401 Activity rows and 257 high alerts produced
+  two incident overflows. Dunst received two redacted batches (256 + 1),
+  then one notice for a new high alert after restart. No extras appeared
+  during observation. All three notice IDs resolved. **Ctrl+K** opened a
+  prior-boot alert outside the 200 loaded rows. AT-SPI exposed both Settings
+  mode pairs. This is not a screen reader test.
 
 ## Project foundations
 

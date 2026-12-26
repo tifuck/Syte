@@ -48,66 +48,61 @@ Apply these rules to **every wave**, including each part of wave 11:
 ### Wave 10. Trustworthy protection status and alert delivery
 
 **Acceptance remains open.** The **common types lead** owns the status and
-delivery contract across existing sensors, store and clients. The [direct
-Debian 13 checks](README.md#monitor-a-host) do not verify installation.
-Build the official CLI and desktop bundles from a clean, trusted checkout;
-`packaging/bundle.sh` rejects a dirty tree. Keep that guard intact.
+delivery contract across existing sensors, store and clients. The [installed
+CLI](README.md#detect-and-investigate) and [desktop
+checks](README.md#install-and-use-the-desktop) cover local preview bundles,
+not a signed release. Keep the clean-tree guard in `packaging/bundle.sh`.
+Use disposable guests for the remaining checks;
+report faults that cannot be induced safely or deterministically as unverified.
 
 - **Coverage.** Record the last successful check per sensor, watch, detector
   and output where it is still missing. Do not infer it from observation
   time, attachment or cumulative digest counts across generations.
   Keep missing evidence and gaps before restart unknown. Verify degraded
-  health on the installed service with missing or truncated required evidence,
-  a refused pack, zero effective detectors or an open store without a verified
-  write. Check for a timing gap between `alerts.stored` and verified delivery.
-- **Clients.** Compare health across all four installed clients on GNOME
-  Wayland (`syte-ctl status`, the tray, Overview and Settings). Test missing
-  and truncated counters, stale evidence and unknown last-success ages. Check
-  that the CLI and both screens distinguish unknown ages from zero and that
-  past success never masks failure. The tray shows health, not individual
-  ages. Repeat on failed startup or reload, an unreachable agent and optional
-  monitors paused or awaiting restart. Verify requested versus running settings,
+  health with missing, truncated, stale or malformed required evidence.
+  Check for a timing gap between `alerts.stored` and verified delivery.
+- **Clients.** Compare `syte-ctl status`, tray, Overview and Settings on
+  installed GNOME Wayland for those gaps, failed startup, an unreachable
+  agent, pack refusal, zero effective detectors and paused optional monitors.
+  Check that the CLI and both screens distinguish unknown last-success ages
+  from zero and never let past success mask failure. The tray shows health,
+  not individual ages. Verify requested versus running settings, per-rule
   overrides, effective report-only behavior and actual arming separately.
-  `off` must not imply a privacy pause. Repeat the [Overview scroll
-  check](../../tests/desktop-ui/overview/README.md) at 450×300 in installed
-  GTK/WebKit: wheel over toolbar then content, reach the last panel and
-  return by keyboard. Only `#main` should scroll. Verify focus, accessible
-  labels and screen reader navigation without a blank window or lost controls.
-- **Scan answers.** Run both phases of the installed
-  [CLI guest case](../../tests/integration/README.md#wave10py): untouched
-  stock first, then separate state for pack refusal, reload, opt-in Downloads
-  and offline replay. Force timeouts, early stops other than the file limit,
-  missing proof and dropped findings. Compare per-file checks, the last
-  manual summary and stored alerts. Require exit 0 only for complete checks
-  with no match, 16 for incomplete results without a match and 13 for a
-  match even with gaps.
-  No `clean` on a digest alone or without an applicable detector. Verify
-  that CLI and UI distinguish queued findings from committed alerts.
-- **Delivery.** Force read-only and full storage, lost feedback, scan inbox
-  overflow and transient insert and update failures within the one-second
-  retry window. A five-second SQLite wait misses that window. Check retry
-  count, bytes, age, ordering, deduplication and losses. Complete the idle
-  close check and force initial incident link retries, queue overflow,
-  expiry and exhaustion. Repeat store-open failure, `alerts.store_refused`
-  and `alerts.update_refused` with installed clients. Require live status,
-  one local warning per episode even without SQLite and a later committed
-  alert write for recovery. No response action may repeat.
+  `off` must not imply a privacy pause. Repeat the [450×300 Overview
+  check](../../tests/desktop-ui/overview/README.md) on Wayland: wheel over
+  toolbar then content, reach the last panel and return by keyboard. Only
+  `#main` should scroll. Verify focus, accessible labels and full screen
+  reader navigation without a blank window or lost controls.
+- **Scan answers.** Exercise file and scan timeouts, shutdown, missing or
+  unreported check results and dropped findings. Compare per-file checks,
+  the last manual summary and stored alerts. Require exit 0 only for complete
+  checks with no match, 16 for incomplete results without a match and 13 for
+  a match even with gaps. No `clean` on a digest alone or without an applicable
+  detector. Verify that CLI and UI distinguish queued findings from commits.
+- **Delivery.** Test lost feedback, scan inbox overflow and successful insert
+  and update retries starting within one second. A five-second SQLite wait
+  misses that window. Check retry count, byte and age boundaries, ordering,
+  deduplication and losses. Force initial incident link retries, retry queue
+  overflow, expiry and exhaustion. Check installed desktop and tray behavior
+  on store-open failure, full storage, `alerts.store_refused` and
+  `alerts.update_refused`. Require live status, one local warning per episode
+  even without SQLite and a later committed alert write for recovery. No
+  response action may repeat.
 - **Catch-up.** Repeat the [alert cases](../../tests/desktop-ui/alerts/README.md)
-  with installed clients and GNOME notifications. Use 401 Activity rows
-  and 257 high alerts across reconnect and restart. Distinguish live
-  delivery from replay and test failed submission and checkpoint recovery.
-  Check redaction and follow the notice's full ID outside the 200-record
-  window. Verify smaller retries on oversized pages, interrupted reads and
-  explicit failures for an unreadable row, missing target or broken cursor.
-  No loops, silent skips, false completion or duplicate findings.
-- **Retention gate.** Repeat the direct pruning check for
-  [ADR-0016](../decisions/0016-always-on-service-and-clients.md) with the
-  installed service and clients. Disconnect, raise an alert, force size
-  pruning and resume at the saved cursor with and without an agent restart.
-  Require one replay of the unseen open alert with its original evidence.
-  Force refusal of a new alert and an update, then acknowledge eligible
-  records and verify recovery at the same cap. Reconcile incident overflow
-  separately from lost writes and check notification counts under pressure.
+  with GNOME notifications, 401 Activity rows and 257 high alerts across
+  reconnect and restart. Distinguish live delivery from replay. Test failed
+  submission and checkpoint recovery. Check redaction and follow the full ID
+  outside the 200-record window. Verify smaller retries on oversized pages,
+  interrupted reads and explicit failures for an unreadable row, missing
+  target or broken cursor. No loops, silent skips, false completion or
+  duplicate findings.
+- **Retention gate.** Extend the installed CLI pruning check for
+  [ADR-0016](../decisions/0016-always-on-service-and-clients.md) to the
+  desktop and login helper. Disconnect, raise an alert, force size pruning
+  and resume at the saved cursor with and without an agent restart. Require
+  one replay of the unseen open alert with its original evidence. Reconcile
+  notification counts under pressure, including refused inserts and updates,
+  incident overflow and recovery after acknowledgement at the same cap.
   A [valid cursor](../../crates/store/SCHEMA.md#alert_change_counter)
   cannot prove replay. Only a superseding ADR may permit a durable, explicit
   gap instead of retention until acknowledgement.

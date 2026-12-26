@@ -710,8 +710,12 @@ name notifications without either. A process key requires a live event
 pidfd bracketing the `/proc` start-time lookup. A PID alone never suffices;
 the key does not prove who wrote bytes. For non-deletes, `id` and `meta`
 require a pinned regular child matching the kernel's target handle. Missing
-evidence need not lose the name event. Overflow triggers a directory
-recheck, not a replay. Limits and counters:
+evidence need not lose the name event. A single `DFID_NAME` with the
+padded name `.` and exactly `FAN_ONDIR | FAN_ATTRIB` identifies the
+marked directory itself. The sensor filters it without a child lookup or
+loss; an unknown handle still counts as unmatched. The name `.` in a child or
+rename record remains malformed. Overflow triggers a directory recheck,
+not a replay. Limits and counters:
 [FIM-WATCHLISTS.md 8.6](FIM-WATCHLISTS.md#86-first-slice-p211).
 
 **Optional home watches.** A separate inotify sensor treats close-write

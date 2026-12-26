@@ -65,14 +65,21 @@ With the same initialization script, open each `?case=protection-…` below
 on a fresh Overview. Wait for the process map, then run
 `await window.checkOverviewStatus()` once. It checks Overview and Settings,
 including required versus optional checks, generation and observation time.
-These are synthetic snapshots; an armed pre-exec label is not a live denial.
+In current Settings snapshots, expect two visible `dt`/`dd` pairs in order:
+**Effective global rule mode** (`audit`) and **Configured mode** (`protect`),
+both `off` in `protection-optional`. Only the effective value has the mode
+pill. Also run the helper on fresh `?case=config-denied` and `?case=config-stale`
+pages. Settings must show **Access denied** or **Stale snapshot** respectively,
+with neither mode label nor pill. These are synthetic snapshots; an armed
+pre-exec label is not a live denial.
 
 - `protection-live`: complete scan and verified write. Distinguish the audit
   default, one override and pre-exec arming. Seven failed TCP connections
   are not sensor losses. Ordinary process expiry and thread filtering are
-  not gaps. Last successful checks: exec 17 s ago, fork 0 s ago, exit unknown.
+  not gaps. Last successful checks: manual scan 17 s ago, delivery 0 s ago,
+  observations 4 s ago, probes 273600 s ago; exec, fork, exit and TCP unknown.
   These ages are relative to the snapshot, not event times. Advancing the
-  clock one minute removes live verdicts.
+  clock one minute removes live verdicts and both Settings mode labels.
 - `protection-losses`: seven nonzero loss counters and degraded process,
   file and process-tree checks.
 - `protection-seed-race`: two rejected startup records leave optional
