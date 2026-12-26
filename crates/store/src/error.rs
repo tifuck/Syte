@@ -89,6 +89,9 @@ pub enum Error {
     EventNotCited(EventKey),
     /// An alert with this key is already stored.
     DuplicateAlert(EventKey),
+    /// Committing an alert or repeat would exceed its live-page budget
+    /// including acknowledgement headroom.
+    Capacity,
     /// No alert with this key is stored.
     NotFound(EventKey),
     /// A new allowlist entry is out of bounds. Names the field (`scope`,
@@ -154,6 +157,7 @@ impl fmt::Display for Error {
             Self::NotAnAlert => f.write_str("the event is not an alert.raise event"),
             Self::EventNotCited(key) => write!(f, "event {key} is not cited by the alert"),
             Self::DuplicateAlert(key) => write!(f, "alert {key} is already stored"),
+            Self::Capacity => f.write_str("alert write would exceed its live-page budget"),
             Self::NotFound(key) => write!(f, "no alert {key}"),
             Self::InvalidAllowlistEntry(field) => {
                 write!(f, "allowlist entry {field} is out of bounds")

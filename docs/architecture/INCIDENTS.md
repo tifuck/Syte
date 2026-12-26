@@ -1,6 +1,6 @@
 # Incidents
 
-Status: v1 specification (P3.2.2). Code: `crates/engine/src/incident/`
+Code: `crates/engine/src/incident/`
 (grouping, lifecycle, severity, limits), `crates/store/src/incidents.rs`
 (storage, alert links, catch-up). Earlier context: DETECTION.md (alert
 model), ALLOWLISTS.md (section 5), OVERVIEW.md (local storage).
@@ -10,26 +10,28 @@ model), ALLOWLISTS.md (section 5), OVERVIEW.md (local storage).
 An incident is a group of alerts that belong to one activity: the same
 process tree, or the same login session. It has its own id, a severity
 that follows its alerts, a time span (first and last seen) and a state
-(open or closed with a reason). An operator triages incidents; the alerts
-stay whole and are never changed by grouping.
+(open or closed with a reason). Grouping does not change member alerts.
+Use `syte-ctl incidents list` for one page in change order and
+`syte-ctl incidents show <id>` for the member alert ids in store order.
+Use `syte-ctl alerts show <alert-id>` for evidence and retained cited events.
 
 - Id: the key of the `alert.raise` event of the alert that opened the
   incident (`IncidentId`). It is unique across agent restarts, as alert
   keys are, and needs no counter of its own.
-- The tracker assigns each stored non-health alert to exactly one
-  incident for good. Health alerts belong to none (section 7). A failed
-  incident write is retried; a link lost anyway is recovered at the next
-  start, as the incident the alert opened or one of its own (section 6).
-- Grouping never drops, hides or delays an alert: the alert is stored and
-  sent before it is grouped, and every limit makes an alert open a new
-  incident, never lose its own.
+- The tracker assigns each stored non-health alert to one incident,
+  including alerts the desktop displays as Activity. Health alerts belong
+  to none (section 7).
+- The agent commits the alert and attempts publication before grouping it.
+  A stream loss need not mean storage failed. The incident link may be
+  missing until a retry or startup recovery (section 6).
 
 ## 2. Grouping keys
 
 Both keys come from the alert itself, not from a live process tree: the
 process chain in `evidence.processes` (oldest first, ending with the
-alert's process; the `alert.raise` event's `proc` when the chain is empty)
-and the process snapshots in it.
+alert's process) and the process snapshots in it. If the chain does not
+end with the `alert.raise` event's `proc`, the tracker appends that process
+when present.
 
 - **Process tree**: an incident holds the processes of its alerts (the
   last entry of each alert's chain). A new alert's tree matches an open
@@ -77,16 +79,13 @@ cut.
 
 | Evidence | Effect |
 |---|---|
-| Chain truncated (more than 32 processes) | only the kept, newest entries are compared; an alerted ancestor that was cut does not match, and the alert opens a new incident |
+| Chain truncated (more than 16 processes, including the actor) | only the newest 16 remain in evidence; a cut ancestor cannot match, but a retained process or session still can |
 | Chain empty, `proc` present | the chain is that one process |
 | No process at all (a scan without an event) | no tree key and no session key: the alert opens an incident of its own that no other alert can join by tree or session |
 | No snapshot, no session id, leader not in the chain, leader without tty and login address | no session key |
 
-Every gap splits; none merges. An attacker who can trim evidence can only
-make more, smaller incidents. Making two activities share a key needs a
-process in the other's chain (being its descendant) or a place in the
-other's login session, which a process cannot gain for itself: `setsid`
-only starts a new session, and a key includes the start time.
+If neither key matches, the alert starts a new incident. A shared session
+can group alerts without a known ancestor in common.
 
 ## 3. Lifecycle
 
@@ -95,8 +94,9 @@ only starts a new session, and a key includes the start time.
   session key the alert's.
 - **Grow**: an alert that joins, or a repeat of a member alert (a dedupe
   update), moves the incident's last seen to the newest of the alert's
-  times and its activity time forward. A join can raise the severity
-  (section 4).
+  times and its activity time forward. A repeat retains the first match's
+  evidence and severity. It adds no member, grouping key or distinct rule.
+  A join can raise the severity (section 4).
 - **Close**: an open incident closes, and nothing joins it afterwards,
   when
   - `idle`: no member alert was raised or repeated for
@@ -129,7 +129,9 @@ repeat of an alert whose incident is closed changes no incident.
 - Escalation: when its alerts come from `INCIDENT_ESCALATION_RULES` (3)
   distinct rules of at least `low` severity, the incident is one level
   above its highest alert, but never above `high` by escalation alone. A
-  `critical` alert makes it `critical`.
+  `critical` alert makes it `critical`. Activity is a display distinction:
+  a `low` first-seen `LNX-EXEC-0009` counts toward the three rules; an
+  `info` alert such as `fim:content-changed` can join but does not count.
 - Severity never goes down while the incident exists, and alerts keep
   their own severity.
 
@@ -182,53 +184,59 @@ created by migration 4. API in `crates/store/src/incidents.rs`:
 - `get_incident(id)` and `list_incident_changes(after, limit)`: the
   incident with its member alert keys in store order.
 
-Catch-up: incident writes take their position from the same counter as
-alert writes (`alert_change_counter`). One cursor serves both lists: a
-client that lists alert changes and incident changes after the same
-`ChangeSeq` sees every alert and incident that changed, once each, with
-its current state, including a new link (the incident changes when an
-alert joins it).
+Catch-up: alert and incident writes share `alert_change_counter`. Page the
+lists separately from the same starting `ChangeSeq`. Each returns the latest
+state of retained records changed after it. Linking a new alert advances
+the incident's position; removing a link does not report a deletion or take
+a position. Read the incident again for current membership.
+
+The agent's [retention policy](../../crates/store/README.md#retention)
+protects unacknowledged alerts, including reopened ones. Age pruning also
+spares members of open incidents. Size pressure can remove acknowledged
+members even from an open incident, leaving it empty. Removing the last
+member of a closed incident also removes the incident. Removals to admit
+an alert or repeat commit with that write or roll back with it.
 
 The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
 `crates/agent/src/alerts.rs` module docs):
 
 - On start, before it takes a request: `recover_unlinked_alerts` with
   the wall time, at most 4096 alerts per start
-  (`alerts.incidents_restart_linked`, `_split`, and `_unlinked` for
-  those left to the next start), then `close_open_incidents`
+  (relinks are logged; `alerts.incidents_restart_split` counts separate
+  recovered incidents and `alerts.incidents_restart_unlinked` counts
+  alerts left for another start), then `close_open_incidents`
   (`alerts.incidents_restart_closed`). A failure of either is counted
   (`alerts.incidents_restart_failed`) and logged, and alerts are stored
   all the same. An alert committed right before a crash, without its
   incident write, is recovered this way.
-- After `store_alert` of a raised alert succeeds:
+- After `store_alert_bounded` commits a raised alert:
   `Incidents::raised(&stamped_event)`, then `record_incident` for each
   change it returns, with the linked alert where it names one.
-- After an `AlertUpdate` is applied (an `Update` outcome or the update
-  `bind` returned): `Incidents::repeated(&update)`, then the same.
+- After `update_alert_bounded` applies an `AlertUpdate` (an `Update`
+  outcome or the update `bind` returned): `Incidents::repeated(&update)`,
+  then the same.
 - `Suppressed` and `Merged` outcomes reach no incident: an allowlisted
   match is not stored, and a merged repeat arrives later as an update.
   Neither does a failed or refused write, or a stale update.
 - While an incident is open: `Incidents::expire` on the health clock
   (`CLOCK_BOOTTIME`, the clock of `ts_mono_ns`) every minute
   (`INCIDENT_CHECK`), idle or busy: a due check runs before the next
-  queued request is taken. With none open the thread only waits for
-  requests. The check is a monotonic deadline, which stops during a
-  suspend while the health clock does not, so after a resume an incident
-  past its limit closes at the next check, at most a minute later, with
-  that check's wall time.
-- A failed `record_incident` is counted
-  (`alerts.incidents_record_failed`) and logged once until one
-  succeeds. The alert stays stored and the change waits, with its link
-  and close, at most 256 (`alerts.incidents_pending`). The next change
-  or check (`INCIDENT_CHECK`, also with no incident open) writes the
-  waiting ones first, in order, stopping at the first failure; a
-  retried write is harmless. A change dropped at the limit (the oldest),
-  one whose alert is gone, or one still waiting when the thread stops
-  after a last try is lost, counted (`alerts.incidents_record_lost`)
-  and logged. The next start recovers a lost link as above; a lost
-  close leaves the incident open until that start closes it with
-  reason `restart`, so the original reason and time are gone.
-- `ctl status` shows the tracker's counters
+  queued request is taken. With no open incident or pending incident write
+  there is no incident timer. The wait stops during suspend but the health
+  clock does not. After resume, overdue incidents close at the next check
+  with that check's wall time.
+- A failed `record_incident` does not undo the alert. The worker counts
+  failed attempts (`alerts.incidents_record_failed`) and retries in order
+  on the next change or minute check, even with no open incidents. The
+  first retryable failure holds up later changes. The queue holds 256
+  changes, dropping the oldest at overflow. Each change gets at most 256
+  retries and expires after 300 s on `CLOCK_BOOTTIME`. A missing alert is
+  final. Discarded changes, including those left after a final shutdown
+  attempt, count in `alerts.incidents_record_lost` and delivery `losses`.
+  A successful incident retry does not verify alert delivery. Startup can
+  repair links only for retained alerts; a lost close can become `restart`,
+  losing the original reason and time.
+- `syte-ctl status` shows the tracker's counters
   (`alerts.incidents_opened`, `_joined`, `_closed`, `_overflow`), the
   open incidents (`alerts.incidents_open`), writes
   (`alerts.incidents_recorded`) and the start's recovery counters
@@ -246,8 +254,10 @@ severity. They stay visible as alerts.
 
 - Risk score per process tree (P6.6.1) can read an incident's alerts and
   root; nothing here scores.
-- The incident timeline of the desktop app (DESKTOP-APP.md) is the
-  member alerts in store order with their cited events.
+- The planned desktop incident timeline would show member alerts and
+  their cited events. `syte-session` uses unacknowledged `high` and
+  `critical` **alerts** for notifications.
+  Incident escalation alone does not trigger a notification.
 
 ## 9. Current grouping defaults
 

@@ -28,7 +28,7 @@ patch if the workspace version already has a local tag, otherwise the current
 untagged version. Bump-only always suggests a new patch. Fetch tags first
 if the local clone is missing them. An explicit `X.Y.Z` argument instead of
 the prompt authorizes that exact version; for example,
-`sh scripts/release.sh --bump-only 0.1.3` merges only a version PR. Use
+`sh scripts/release.sh --bump-only X.Y.Z` merges only a version PR. Use
 `--dry-run` with any choice to preview it without contacting GitHub.
 
 For a new version, the script prepares `Cargo.toml` and `Cargo.lock` in a
@@ -39,10 +39,14 @@ version branch and worktree. If `main` moved or the push is rejected, it
 stops and keeps the branch. With
 `--bump-only` it stops here.
 
-If `rules/pack.manifest` changed since the last tag and its `#min_agent` is not
-the target version, `--bump-only` prints a reminder and a draft is refused,
-also with `--dry-run`. Raise it [as described](../rules/README.md#pack-manifest)
-in a PR right after the bump.
+If `rules/pack.manifest` differs from the nearest reachable `v*` tag and
+its `#min_agent` is not the target version, `--bump-only` warns. Draft
+preparation refuses the mismatch, even with `--dry-run`. The script does
+**not** open a second PR. After the version bump, raise `#min_agent` and
+refresh the installer and bundle pins in a separate PR
+[as described](../rules/README.md#pack-manifest). In that same PR, update
+`copy_pack` in `tests/integration/visibility-files.py` to expect the new
+`#min_agent` value. Merge it before drafting.
 
 For a draft, the script waits for CI on the exact `main` commit, pushes an
 annotated `vX.Y.Z` tag, waits for `release.yml` and prints the draft URL.
@@ -55,9 +59,11 @@ script, substituting the actual tag:
 sh packaging/sign-release.sh --publish vX.Y.Z
 ```
 
-Only the [maintainer signing step](../packaging/README.md#github-releases-and-offline-signing)
-checks the assets against the manifest, signs, verifies and publishes.
-Do not put a signing key or passphrase in CI.
+The [maintainer signing step](../packaging/README.md#github-releases-and-offline-signing)
+checks the assets, signs `release-manifest.txt`, verifies the signature and
+publishes with `--publish`. The manifest covers both whole bundles including
+the packaged rules, not a separate pack update. Keep signing keys and
+passphrases out of CI.
 
 ### If preparation stops
 

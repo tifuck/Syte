@@ -14,16 +14,13 @@ and health alerts. Behavior rules only report. The manual worker
 accepts explicit local root requests only. External alert outputs are not
 wired.
 
-Status: pipeline (P1.4.2) and control socket with `status` and
-`events.tail` (P1.4.4), systemd notifications and watchdog (P5.3.1),
-configuration reload (P1.4.6), rule loader (P3.1.6), the process
-sensor (exec, fork and exit, P1.3.1, P1.3.2; outbound TCP connects,
-P2.2.1) when its object is embedded and the namespace checks pass (below,
-"Process sensor"); otherwise the agent runs without it and says so. The
-file sensor (P2.1.1, below, "File sensor") runs apart from it. `alerts.list`, `alerts.get` and
-`alerts.ack` are served from the store by the `alerts` thread (P5.1.1,
-`control::server` module docs): lists in small chunks by change
-position, acknowledgements as the peer's uid at the agent's time.
+Process and system file sensors start independently. Check their live
+coverage [after startup](#check-audit-coverage), not just readiness.
+
+`alerts.list`, `alerts.get` and `alerts.ack` are served from the store by
+the `alerts` thread (P5.1.1, `control::server` module docs): lists in
+small chunks by change position, acknowledgements as the peer's uid at
+the agent's time.
 A conditional `alerts.ack` (P5.1.8, `if_cursor` and `if_agent_boot_id`)
 must name this run's boot id (checked on the control thread, no store
 request) and goes to `Store::acknowledge_alert_if` with the cursor's
@@ -31,8 +28,11 @@ exact change position; a mismatch answers `stale` and writes, audits and
 publishes nothing. The key-only form is unchanged and idempotent.
 `alerts.tail` (P1.6.3) sends `subscribed` with the live boundary the
 `alerts` thread read while attaching the subscriber, replays the latest
-state of alerts changed after `since` up to that boundary, then streams
+retained states changed after `since` up to that boundary, then streams
 live changes through the subscriber's bounded buffer (`lost`, `too_slow`).
+After `lost`, resume from the last safe cursor before the gap and replace
+rows by alert key. Catch-up cannot recover uncommitted writes, intermediate
+states or deletions.
 `incidents.list` and `incidents.show` (P5.1.6) read
 `Store::list_incident_changes` and `Store::get_incident` on the same
 thread: one page of at most 100 incidents by change position (the
@@ -75,18 +75,29 @@ See [guards and recovery](../../docs/architecture/RESPONSE.md).
 `rules.list` and `config.show` read the published configuration state
 on the control thread. `observations` (`control::observe`) is served by
 the `observe` thread, started only in the initial pid and time
-namespaces: on demand, one sample in flight for every client, at most
-one start per 5 s, `procfs::observe` on the whole published process
-list (at most 512 keys) with a 2 s deadline. An answer too long for one
-line keeps its first processes, counts one `limited` gap and starts the
-next sample at the first one cut. Shutdown or a missed deadline discards the sample (also when
-checked again at publication) and leaves the previous one, marked stale.
+namespaces. Authorized readers share one refresh at a time, at most one
+start per 5 s. With no request the worker sleeps. `procfs::observe` samples
+the published process list (at most 512 keys), not the host. `eligible`
+and `offered` refer to that list before read gaps and response trimming.
+`gaps` and `socket_gaps` count causes, not distinct processes. Socket
+rows show sampled holders, not who connected or sent data. The worker
+appends independent TCP transitions and optional UDP observations only
+from sources reporting active at sampling time.
+
+An oversized answer sets `incomplete` and gives holders priority over
+recent activity. If the first holder alone is too large, the agent keeps
+that process, trims its socket list to fit and increments `socket_gaps.limited`.
+If processes are omitted, it increments `gaps.limited` and resumes at the
+first omitted index. A changed list can skip or repeat keys. Shutdown or a
+missed deadline discards the sample, including at publication. The previous
+sample keeps its original time and is marked stale. A cached sample older
+than 10 s is stale even without a missed refresh.
 The control thread waits for a sample in flight at most until its
 deadline, 2 s after the request that started it, then answers with the
 cached one marked stale or `unavailable`. A sample past its deadline
 (a read blocked in the kernel, or a dead worker) is not waited for:
 later requests get that answer at once and start no second sample until
-it ends (P10.1.8); no status counters are added. See the
+it ends (P10.1.8). See the
 [CLI contract](../ctl/README.md#process-observations).
 
 The worker links a stable session ID only to a unique sampled process
@@ -94,15 +105,19 @@ whose PID and session ID both match it and whose start is no later than
 the member’s. A size cut drops links to omitted leaders. This identifies
 a kernel session leader, not a login.
 
-Outside locks, the worker looks for one installed host dpkg package
-claiming the exact executable path. It excludes both ends of each
-diversion. The cache covers at most two scan windows, including misses,
-and rechecks database metadata before reuse. Each sample also requires
-the host path to match the observed device and inode. `openat2` from `/`
-follows no links and crosses no mounts. For eligible sampled files only,
-the worker can compare bytes against dpkg's `md5sums` within a separate
-50 ms budget and 4 MiB content limit per sample. A missing comparison
-leaves `package_checksum` absent without negating an owner hint. Neither
+An `observations` refresh can read host package records and executable
+bytes without a `scan` request. The worker looks for one installed dpkg
+package claiming the exact path, excluding both ends of diversions. It
+budgets 400 ms for lookup, reserving the last 200 ms of the sample for
+publication. Database scans start at most once per minute. The cache
+covers at most two scan windows including misses and rechecks database metadata.
+The host file must still match the sampled device, inode, size, mode and
+mtime in seconds. `openat2` from `/` follows no links and crosses no mounts.
+For eligible files, comparison with dpkg's `md5sums` has a 50 ms work
+budget and 4 MiB content limit per pass. Checks of executables up to
+256 MiB can resume across samples while the file and manifest still match.
+There is no RPM comparison. A pending or missing comparison leaves
+`package_checksum` absent without negating an owner hint. Neither
 agreement nor disagreement changes trust, raises an alert or takes action.
 
 `scan` (change role, `control::scan`, P3.3.8) runs on the `scan`
@@ -113,10 +128,14 @@ other file system is entered), opening only regular files with
 `O_NONBLOCK`), excludes a path on a virtual file system and bounds file
 size, time per file and scan, entries, depth and bytes. The control
 thread writes its `scan_file` lines under the soft buffer limit after
-the scan finished, waiting at most the scan limit plus 10 s. Matches go
-to the consumer through a bounded inbox and become alerts with a scan
-trigger; a full inbox drops the alert and logs it, never the result. See
-the [CLI contract](../ctl/README.md#scan).
+the scan finished, waiting at most the scan limit plus 10 s. The summary
+counts findings queued for the consumer and findings dropped. A full or
+closed inbox drops the finding, not the file result, and counts a delivery
+loss. A queued finding is not a committed alert. On shutdown the consumer
+closes the inbox before its final drain. If it fails or times out, the
+daemon counts findings it takes from the remaining inbox as lost. See the
+[CLI contract](../ctl/README.md#scan).
+
 The `alerts` thread also builds the allowlist set from the store at
 start, leaves out and counts rows the engine refuses, removes expired
 rows when they are due and hands each new set to the consumer without
@@ -124,31 +143,33 @@ blocking it (P1.6.5, `alerts` module docs, ALLOWLISTS.md section 9);
 `ctl status` shows `alerts.allowlist_entries`, `alerts.allowlist_invalid`,
 `alerts.allowlist_expired`, `alerts.allowlist_load_failed`,
 `alerts.allowlist_expire_failed` and `alerts.suppressed`. It groups
-stored alerts and their repeats into incidents, writes each change,
-closes quiet incidents on a timer while one is open and, at start, those
-a previous run left open (P1.6.5, INCIDENTS.md section 6); `ctl status`
-shows them as `alerts.incidents_*`. A failed expiry, restart close or
-incident write is counted and logged; a failed expiry runs again after
-60 seconds. A failed incident write waits, bounded, and is retried in
-order with the next change or check; what is dropped or still waiting at
-a stop is counted (`alerts.incidents_record_lost`). At start, alerts
-that lost their incident are linked again to the one they opened or get
-one of their own, closed as `recovered` (P1.6.6,
-`alerts.incidents_restart_linked`, `_split`, `_unlinked`). An expired entry never suppresses (the engine checks the alert's wall
-time), and a stored alert stays stored whatever its incident write did.
-The `alerts` thread also prunes the store to the `[store]` limits
-(P5.3.3; `alerts` module docs, "Retention"): after start, every minute,
-and while work is left one bounded batch after each request
-(`alerts.pruned`, `_capped`, `_incidents`, `_events`, `_audit`,
-`alerts.prune_failed`, `alerts.store_bytes`).
-The store is owned and written by the `alerts` thread (P1.6.2); a store
-that does not open leaves the agent running with
-`alerts.store_available` 0 in `ctl status` and the alert requests
-answering `unavailable`. Rule evaluation continues until restart without
-stored allowlists, dedupe, alert ids, incidents or a live alert feed.
-The main thread logs a warning with aggregate rule matches and exhausted
-events once per active one-second interval and drains any remainder on
-shutdown. These are raw counts, not alerts or event details.
+stored non-health alerts and their repeats into incidents, writes each
+change and closes quiet incidents on a timer. At startup it attempts
+[recovery](../../docs/architecture/INCIDENTS.md#6-storage-and-catch-up)
+before closing incidents left open. It logs relinks and reports separate
+recovered incidents and alerts left unlinked (`alerts.incidents_restart_split`,
+`alerts.incidents_restart_unlinked`). Discarding a pending change after
+bounded retries counts in `alerts.incidents_record_lost` but does not undo
+the alert. Failed allowlist expiry retries after 60 s; expired entries
+never suppress (the engine checks the alert's wall time).
+
+In this unreleased source, the restart-only `[store]` limits govern
+[retention and admission](../store/README.md#retention). Only acknowledged
+alerts can be removed. A new alert or repeat must leave 64 KiB of headroom
+for acknowledgements. If bounded reclamation cannot make it fit, the write
+and any removals roll back together. The worker retries only transient
+alert write errors, not capacity refusals. It prunes at startup and normally
+every minute, scheduling another batch after 100 ms when more work remains.
+`alerts.store_bytes` is the last successful prune's live-page measurement,
+not disk use or a guarantee the next write will fit. See
+[write limits and counters](../../docs/architecture/OVERVIEW.md#local-storage).
+
+If the store cannot start, `alerts.store_available` is 0 and alert requests
+answer `unavailable`. Evaluation continues without stored allowlists, dedupe,
+alert ids, incidents or a live alert feed until restart. Delivery stays
+degraded. The main thread logs aggregate matches and exhausted events at
+one-second intervals when active and once more at shutdown, not alert or
+event details.
 
 Every accepted `events.tail` starts with a `subscribed` line that names
 the first event id the stream may carry; a connection over the limit gets
@@ -237,24 +258,50 @@ refused, 4 startup error (including another agent on the socket);
 For the [disposable guest validation](../../tests/integration/README.md#live-alertsh),
 check `syte-ctl --socket "$sock" status` against the guest's
 `control.socket_path`. The service can report ready without a sensor,
-pack or store. Even `health ok` does not confirm TCP attachment, file
-watches or lossless delivery. Check again after restart:
+pack or store. With the matching unreleased CLI and agent, `health ok`
+requires live **core** checks, including TCP, system watches, detectors,
+workers and verified alert delivery. Read each `state` and `reason`;
+optional gaps can remain. Missing coverage on older agents is unknown,
+not success.
+
+In `syte-ctl status --json`, `coverage.checks[].last_success_age_s` is the
+age of a successful check in whole seconds, not the age of an event. For
+`probes`, agent uptime bounds the age of successful startup probes. For
+`delivery`, it dates the last verified alert write; for `last_scan`, the
+last complete manual scan in this generation; for `observations`, the last
+complete process sample published. An absent age means unknown, not zero.
+A previous success can coexist with a current failure or incomplete result.
+
+Check again after restart:
 
 - `sensor.process.built_in` and all four live gauges must be 1:
   `sensor.process.attached` (exec), `sensor.process.fork.attached`,
   `sensor.process.exit.attached` and `sensor.process.connect.attached`
   (outbound TCP). Check the logged object SHA-256 too.
+- `sensor.process.tcp.available` reports separate TCP tracking, not IP rule
+  coverage. Compare `established`, `closed`, `failed` (a subset of closes),
+  `missed`, `lost` and `invalid` under that prefix. LRU eviction can leave
+  uncounted gaps. See [optional monitors](#optional-monitors) for UDP and homes.
 - Check `sensor.file.ld_so_preload.watched` for the exact name, even when
-  the file is absent. `sensor.file.cron_d.watched` and
-  `sensor.file.systemd_system.watched` must be 1 where the directory exists.
+  the file is absent. `sensor.file.shell_startup.watched` shares that mark.
+  Check `cron_d.watched`, `profile_d.watched` and `systemd_system.watched`
+  under `sensor.file.` where the directories exist.
 - Expect `rules.pack.default.version` and the logged manifest SHA-256 to be
   those of the verified pack, `rules.loaded` its number of behavior rules,
   no overrides, skipped files or pack refusals. The count alone does not
   identify the rules.
-- Require `alerts.store_available` 1. Compare `alerts.raised` and
-  `alerts.stored` across the trigger; `alerts.published` can stay zero
-  with no alert subscriber. Check `alerts.store_refused`,
-  `alerts.store_failed`, `alerts.publish_failed` and `evaluations_exhausted`.
+- Require `alerts.store_available` 1 and `alerts.failed` 0. Compare
+  `alerts.raised`, `alerts.stored` and `alerts.updated` across the trigger.
+  `alerts.published` can stay zero without subscribers. Check
+  `alerts.store_refused`, `alerts.update_refused`, `alerts.store_failed`,
+  `alerts.update_failed`, `alerts.publish_failed` and `evaluations_exhausted`.
+- Read `delivery` (`coverage.delivery` in `syte-ctl status --json`).
+  `last_write_age_s` is unknown until an insert or changed repeat commits
+  this run. Reads, acknowledgements and pruning do not verify delivery.
+  Check `degraded` and `over_budget` even with a recent write. `episodes`,
+  `retries` and `losses` survive recovery, not restart. A live `delivery`
+  check can coexist with degraded `delivery_history`: earlier losses are
+  not repaired by a later commit.
 - Look for loss at each hook (`lost.ring`), `sensor.process.lost.assembly`,
   `sensor.process.connect.lost.unreadable`,
   `sensor.process.count_read_failed`, `sensor.file.lost.overflow`,
@@ -310,7 +357,11 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   through `IocSetBuilder`. The pack's bytes are released before the local
   list walk, and each local file's bytes after parsing. `Rules::yara`
   (P3.3.9) holds YARA-X rules compiled only from verified `yara/*.yar`
-  sources, or `None` without rules. Only `scan` (P3.3.8) scans with them.
+  sources, or `None` without rules. Both on-demand `scan` and eligible
+  [live checks](#live-rule-matches-p164) use them.
+- Pack verification covers `fim/*.yaml` bytes, not watchlist semantics.
+  The agent does not load FIM lists, local `*.fim.yaml` overrides or a
+  built-in self-watch list. Rule paths do not install watches.
 - Any pack walk finding, failed verification, older or conflicting pack
   (`decide`), invalid behavior rule, invalid IOC list or YARA compilation
   error refuses the entire pack. At start or without an active pack,
@@ -328,9 +379,14 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   A refused pack gets an error line. Findings, diagnostics and IOC list
   details (id, type, entries, file) share a cap of 100 escaped lines per
   load, followed by a count of omitted lines.
-- `ctl status` counters: `rules.loaded`, `rules.overrides`,
-  `rules.local_skipped`, `rules.pack.<id>.version` (the active pack),
-  `rules.pack_refusals` and `rules.last_pack_refused`. The optional
+- In `syte-ctl status`, `rules.loaded` counts all loaded behavior rules.
+  For a nonempty set, `rules.active` counts those whose effective mode is
+  not `off` after rule status and overrides. `rules.overrides` counts loaded
+  overrides, not active rules. Global `off` is a default, not a pause in
+  collection; an override can still enable a rule. Check `syte-ctl rules list`
+  for effective modes and the separate `pre-exec` status for lab arming.
+- Other counters: `rules.local_skipped`, `rules.pack.<id>.version` (the
+  active pack), `rules.pack_refusals` and `rules.last_pack_refused`. The optional
   `rule_health.content` list holds `ioc.lists`, `ioc.sha256`, `ioc.ip`,
   `ioc.local_skipped` and `yara.rules` for the same pack generation.
   A separate `rule_health.ip_quality` counts loaded local IP lists by
@@ -339,8 +395,9 @@ PACKS.md, RULES.md, IOC-LISTS.md and YARA.md).
   `rules.local_skipped` counts behavior input only. A refused pack
   raises `agent:pack-refused` (critical), skipped local rules or IOC lists
   `agent:local-rules-skipped` (P1.6.2); a failed or partly covering process
-  or file sensor `agent:sensor-failed` (P1.3.1, P2.1.1, below); alerts
-  removed at the store's size cap `agent:store-capped` (medium, P5.3.3).
+  or file sensor `agent:sensor-failed` (P1.3.1, P2.1.1, below). Reclaiming
+  acknowledged alerts by size signals `agent:store-capped` (medium), not
+  necessarily a failed write. This alert itself can fail to store.
 - Status reports `rule_health` outside the pipeline counters. It counts
   `homes_dropped`, `homes_unresolved` and `home_read_failures` once per
   lookup, even on refused reloads. Drops and read failures have separate
@@ -377,8 +434,9 @@ absent. Thresholds are not supported (P3.1.4).
 
 Two signals need more than the event:
 
-- `net.remote.ioc` looks the remote address up in the IP lists of the
-  generation. The pack ships none: add a `*.ioc.txt` list of type `ip` to
+- `net.remote.ioc` looks up the remote address of an outbound TCP attempt
+  (`net.connect`), not a successful connection, sampled socket or packet.
+  The pack has no IP lists: add a `*.ioc.txt` list of type `ip` to
   `rules.d` and reload. `rule_health.content` shows `ioc.ip` above 0.
 - `process.first_seen.exe` needs the store. For 24 hours from the first
   stored path the agent only learns (`alerts.first_seen_learning` 1).
@@ -387,10 +445,14 @@ Two signals need more than the event:
   `_failed` and `_abandoned` count what gave no signal. A full store stays
   full: from then on no new path is reported.
 
-Apart from the rules, `exec-ioc` hashes verified executables after exec
-(P3.3.3); `alerts.exec_ioc_*` counts checks, matches and misses. The
-consumer passes pinned descriptors to a separate bounded worker for YARA-X.
-Neither the consumer nor the sensor waits for a scan result
+With SHA-256 lists or YARA rules, `exec-ioc` checks the process key and
+`exe_id` around hashing `/proc/<pid>/exe`, never opening `requested_path`.
+A fast exit or identity change can cost a check. `alerts.exec_ioc_*` counts
+checks, matches and misses. A separate worker handles eligible pinned exec
+files, system file events and opt-in downloads. Live YARA-X checks have a
+32 MiB file limit and a 2 s scan budget, not an end-to-end deadline. Only
+hits from the still-active YARA generation count. Neither the consumer nor
+the sensor waits for a scan result
 ([limits](../../docs/architecture/DETECTION.md#content-scanning-and-updates)).
 
 Consumer tests load the packaged rules and supply synthetic exec events for
@@ -588,48 +650,132 @@ retains the initial results, not live coverage. Check `ctl status` under
 - `fork.records.accepted`, `exit.records.accepted` and
   `connect.records.accepted` count events before queue drops. Check each
   hook's `lost.ring`, `connect.lost.unreadable` and the shared
-  `count_read_failed` (failed reads retain the last values).
+  `count_read_failed` (failed reads retain the last values). `tcp.invalid`
+  includes failures to read the separate flow counters.
+- `exe.enriched` counts successful lookups, not delivered paths. A later
+  exec or full batch can discard enrichment (`exe.superseded`, `exe.busy`).
+  Live `fileless` needs zero links at exec and verified `/proc` evidence;
+  missing evidence is unknown, not proof of a disk-backed executable.
 
 [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 
 ## File sensor (P2.1.1)
 
-`daemon::file` watches `/etc/ld.so.preload` and the direct children of
-`/etc/cron.d` and `/etc/systemd/system` with a fanotify notification group.
+`daemon::file` watches `/etc/ld.so.preload`, `/etc/profile`, `/etc/bash.bashrc`,
+`/etc/crontab` and direct children of `/etc/cron.d`, `/etc/profile.d` and
+`/etc/systemd/system` with a fanotify notification group.
 It needs root and fanotify, not the eBPF object, and holds no file
 operation up. Only process attribution (`proc`) requires the initial PID
 and time namespaces, a live event pidfd and a verified process key.
 Non-delete `id` and `meta` require a pinned regular child matching the
-kernel's target handle. Missing fields mean unknown. Test-hook builds
-never register the sensor.
+kernel's target handle. The sensor timestamps a batch at read time.
+A process key does not identify the writer of the bytes. The two checks
+are independent; missing fields mean unknown. Debug builds with
+`test-hooks` do not register this sensor.
 
-The existing `/etc` mark matches the exact preload name for creation,
-close after write, attribute changes and deletion. Moving it away reports
-a deletion. A rename onto it reports `file.rename_to` only with a source
+The `/etc` mark matches exact names for creation, close after write,
+attribute changes and deletion. Moving a name away reports a deletion.
+A rename onto it reports `file.rename_to` only with a source
 in scope. Otherwise it reports `file.create` without the source name,
-including atomic replacement from a temporary sibling. Verified
-`file.write_close` and `file.rename_to` targets feed live IOC, YARA-X and
-[in-memory digest checks](../../docs/architecture/DETECTION.md#file-integrity-monitoring).
-A verified `file.create` qualifies only for a path with a prior digest.
+including atomic replacement from a temporary sibling.
+
+Verified `file.write_close` and `file.rename_to` targets are eligible for
+live IOC, YARA-X and [in-memory digest checks](../../docs/architecture/DETECTION.md#file-integrity-monitoring),
+but a verified target does not guarantee a scan. The worker resolves system
+paths from `/` without following links or crossing mounts (`NO_XDEV`), then
+rechecks identity and metadata. A watched directory on a separate mount can
+therefore produce events without content checks.
+
+A verified `file.create` normally requires a prior digest for a content
+check. The exact shell startup and crontab names and direct
+`profile.d/*.sh` entries also qualify on first create, without seeding a
+baseline.
 If `/etc/ld.so.preload` is a symlink, the entry watch does not
 report writes to its target elsewhere.
 
 Check `ctl status` under `sensor.file.`:
 
-- `ld_so_preload.watched` is 1 while `/etc` is marked, even when the file
-  is absent. Losing that mark raises `agent:sensor-failed`.
-- `cron_d.watched` and `systemd_system.watched` are 1 for a watched
+- `ld_so_preload.watched` and `shell_startup.watched` are 1 while `/etc` is
+  marked, even when files are absent. Losing that mark raises `agent:sensor-failed`.
+- `cron_d.watched`, `profile_d.watched` and `systemd_system.watched` are 1 for a watched
   directory. A missing one is 0 and logged, without an alert, and is
   watched once it appears.
-- `records.actor_known` and `records.actor_unknown` count attribution
-  outcomes. `records.target_known` and `records.target_unknown` count
-  target checks, excluding deletions.
-- `lost.overflow` raises `agent:queue-loss`; `marks.failed` and
+- `rename_pairs` 0 means moves can only yield separate create/delete
+  events for in-scope ends. `records.actor_known` and `records.actor_unknown`
+  count attribution once per record producing events. `records.target_known`
+  and `records.target_unknown` exclude deletion-only records.
+- `lost.overflow` raises `agent:queue-loss` and triggers a directory
+  recheck, not a rescan or replay. `marks.failed` and
   `marks.unsupported_filesystem` raise `agent:sensor-failed`.
   `roots.late` counts directories that appeared or were replaced: changes
   made in them before the new mark are not reported.
 
 [Limits](../../docs/architecture/FIM-WATCHLISTS.md#86-first-slice-p211).
+
+## Optional monitors
+
+**For builds from this source only.** Omit all four keys below on v0.1.5:
+its `agent.toml` parser rejects them as unknown even when set to `false`.
+
+Edit the existing `[agent]` section in `/etc/syte/agent.toml`. These are the
+**defaults**. Enable only what you need. Authorized readers can see network
+endpoints and DNS names in `observations`, and home paths and metadata in
+`events.tail`. Download checks read file contents locally and can produce
+alerts. `syte-ctl config check` validates `agent.toml`, not coverage or rule
+files. Restart the service; reload keeps the running values. Compare
+`requested` (last accepted configuration) with `running` (startup settings)
+in `syte-ctl status`. A mismatch reports `restart_required`, even for a
+pending opt-out. Check each optional row's `state` and `reason` for actual
+coverage; neither setting proves activity. These monitors observe without
+blocking and do not replay past activity.
+
+```toml
+[agent]
+udp_monitor = false
+dns_queries = false
+scan_downloads = false
+watch_user_persistence = false
+```
+
+- **UDP:** `udp_monitor = true` starts a host packet worker. Ordinary UDP
+  capture is header-only. `dns_queries = true` requires UDP and permits a
+  bounded look at outgoing UDP/53 candidates to extract a question name.
+  No other payload is reported. No packet is attributed to a process or
+  sent to rules. Forwarding, ambiguous addresses, bridges or any link
+  other than Ethernet or loopback (including TUN or WireGuard) stop UDP
+  capture for the whole host. Check `network.udp.active`, `sent`,
+  `received`, `invalid`, `dropped` and `pauses`, and `network.dns.enabled`
+  and `queries`. Capture or revalidation failure clears the worker's history
+  and both active flags. Retries back off from 1 to 30 s. `pauses` counts
+  outages, not retries. Cached `observations` can still show earlier packets
+  and names. Drops count reported socket losses and discarded pending
+  packets, not filter exclusions, history rotation or unseen traffic during
+  pauses. A zero count does not prove complete coverage.
+- **Homes:** `scan_downloads` checks eligible direct children of Downloads
+  on writable close and move-in. `watch_user_persistence` reports selected
+  startup and SSH authorization metadata only. Both use `daemon::homes`
+  (inotify, no process attribution); see [scope and path checks](../../docs/architecture/FIM-WATCHLISTS.md#home-notifications).
+  `sensor.home.downloads.watched` and `sensor.home.persistence.watched`
+  count marked directories. Late watches do not scan existing files.
+  Inotify overflow raises `agent:queue-loss` without forcing a refresh.
+  Under `sensor.home.` check `roots.*`, `homes.limited`, `passwd.failed`,
+  `lost.overflow`, `records.rejected` and `failed`.
+- **Download checks:** the worker rechecks the account, directories and
+  single-link, user-owned file. It skips common partial-download suffixes.
+  Eight download slots are separate from system and exec work. A 2 s
+  deadline from submission is checked before opening and before scanning;
+  it does not interrupt a scan. `alerts.download_checked` counts verified
+  digests delivered to the consumer, not distinct downloads, clean verdicts
+  or completed YARA matches. A YARA failure or timeout can still leave a
+  usable digest and increment `alerts.live_missed`. `alerts.download_missed`
+  counts missing evidence or undelivered digests. `alerts.download_saturated`
+  counts refusals at the slot limit. Downloads do not seed a baseline.
+
+Home monitoring and UDP require real and effective root, initial user,
+PID and time namespaces and the mount namespace of PID 1. UDP also requires
+PID 1's network namespace. `sensor.home.*` is absent when both home options are
+off. UDP monitoring supplies both `network.udp.*` and `network.dns.*`.
+Missing counters are unknown, not zeros.
 
 ## Process lineage (P1.3.4)
 
@@ -642,16 +788,20 @@ even if fork or exit failed. The worker hands the consumer one bounded
 not events. The consumer applies up to 16 records after each event or
 idle wake. The consumer takes one BOOTTIME reading at handoff. Rules do
 not see seed facts on earlier queued events. Live observations win over
-seeds. Missing hooks, dropped events and unreadable processes can leave
-gaps or stale records.
+seeds. Seed `fileless` is a link-text and path-identity hint, not evidence
+of the link count at exec. Re-exec keeps the process key; same-tick PID
+reuse, missing hooks, dropped events and unreadable processes can leave
+ambiguous or stale records.
 
 The read-only `processes.list` request gets one immutable view of the
 observed live records. The consumer coalesces changes at one-second
 intervals, even when the last event leaves the queue idle. It copies at
 most 512 rows plus a truncation probe from the live index and swaps the
-view with a nonblocking lock, retrying on contention. Only the control
-thread encodes it, once per requested generation outside the lock. No
-request walks the tree, reads /proc or waits on the pipeline. See the
+view with a nonblocking lock, retrying on contention. The view can shorten
+names and paths and omits exec-only fields such as argv and `fileless`.
+Only the control thread encodes it, once per requested generation outside
+the lock. No list request walks the tree, reads `/proc` or waits on the
+pipeline. See the
 [CLI output](../ctl/README.md#observed-processes) for limits and fields.
 
 `ctl status` lists these counters with the `tree.` prefix. The list has

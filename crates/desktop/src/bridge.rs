@@ -139,6 +139,7 @@ impl Operation {
         let text = std::str::from_utf8(output).map_err(|_| PROTOCOL)?;
         let mut rows = Vec::new();
         let mut cited = Vec::new();
+        let mut alert_host = None;
         for line in text.lines() {
             check_time(deadline, closed)?;
             if line.len() > LINE_MAX_BYTES {
@@ -159,6 +160,14 @@ impl Operation {
                         || ["sensors", "pipeline", "capabilities"]
                             .iter()
                             .any(|key| row.get(*key).is_none())
+                    {
+                        return Err(PROTOCOL);
+                    }
+                    // A bounded decoder can cut a list. Only forward the exact
+                    // public coverage projection, never extra scan fields.
+                    if let Some(coverage) = &status.coverage
+                        && row["coverage"]
+                            != serde_json::to_value(coverage).map_err(|_| PROTOCOL)?
                     {
                         return Err(PROTOCOL);
                     }
@@ -183,6 +192,7 @@ impl Operation {
                     if sample.processes.is_truncated()
                         || sample.sockets.is_truncated()
                         || sample.sockets.items().iter().any(|s| !s.valid_tcp_state())
+                        || !sample.valid_activity()
                         || sample.offered > sample.eligible
                         || sample.processes.items().len() > sample.offered as usize
                     {
@@ -202,11 +212,12 @@ impl Operation {
                     if item.alert.key().to_string() != *id {
                         return Err(PROTOCOL);
                     }
+                    alert_host = Some(item.alert.host_id);
                     let finding = item.alert.alert().ok_or(PROTOCOL)?;
                     cited.extend_from_slice(finding.evidence.events.items());
                 }
                 Self::Show { .. } if rows.len() <= ALERT_EVENTS_MAX => {
-                    let key = event_key(line, &row)?;
+                    let key = event_key(line, &row, alert_host.ok_or(PROTOCOL)?)?;
                     let index = cited.iter().position(|k| *k == key).ok_or(PROTOCOL)?;
                     cited.swap_remove(index);
                 }
@@ -428,13 +439,13 @@ fn alert(line: &str, row: &Value) -> Result<Box<syte_common::AlertItem>> {
     }
 }
 
-fn event_key(line: &str, row: &Value) -> Result<EventKey> {
+fn event_key(line: &str, row: &Value, host: HostId) -> Result<EventKey> {
     let body = &row["body"];
     match ResponseLine::decode(line.as_bytes()).map_err(|_| PROTOCOL)? {
         Decoded::Message(ResponseLine {
             id: Some(_),
             response: Response::Event(event),
-        }) if canonical(body, event.key(), event.host_id) => Ok(event.key()),
+        }) if canonical(body, event.key(), host) => Ok(event.key()),
         // Like ctl, preserve future event kinds. Only their envelope is known.
         Decoded::Skipped(skipped)
             if skipped.id.is_some()
@@ -448,7 +459,6 @@ fn event_key(line: &str, row: &Value) -> Result<EventKey> {
                 && Option::<ProcessRef>::deserialize(&body["proc"]).is_ok() =>
         {
             let key = EventKey::deserialize(body).map_err(|_| PROTOCOL)?;
-            let host = HostId::deserialize(&body["host_id"]).map_err(|_| PROTOCOL)?;
             canonical(body, key, host).then_some(key).ok_or(PROTOCOL)
         }
         _ => Err(PROTOCOL),
@@ -466,6 +476,7 @@ fn check_exit(status: ExitStatus) -> Result<()> {
         Some(6) => "Agent timed out",
         Some(7) => "Agent ended the response early; records may be missing",
         Some(10) => "Agent is busy",
+        Some(17) => "Not found",
         _ => "syte-ctl failed",
     })
 }

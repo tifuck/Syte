@@ -51,7 +51,8 @@ fn status_requires_one_cli_document_with_real_counter_types() {
     let mut expected = status.clone();
     expected["health_problems"] = json!([
         "alert store unavailable (alerts.store_available not reported)",
-        "process.exec not covered (sensor.process.attached not reported)"
+        "process.exec not covered (sensor.process.attached not reported)",
+        "coverage unknown (not reported)"
     ]);
     assert_eq!(one(&op, &status).unwrap(), [expected]);
     assert_eq!(decode(&op, b""), Err(PROTOCOL));
@@ -68,36 +69,81 @@ fn status_requires_one_cli_document_with_real_counter_types() {
     assert_eq!(one(&op, &status), Err(PROTOCOL));
 }
 
+#[path = "../../../ctl/src/output/fixture.rs"]
+mod fixture;
+
 #[test]
 fn status_derives_health_and_keeps_capability_details() {
     let op = Operation::Status {};
-    let mut status = json!({
-        "agent_version":"0.1.0", "schema_version":1, "host_id":HOST,
-        "boot_id":BOOT, "uptime_ns":"1", "sensors":[], "health_problems":[],
-        "pipeline":[
-            {"name":"alerts.store_available","value":"1"},
-            {"name":"sensor.process.attached","value":"1"},
-            {"name":"sensor.process.fork.attached","value":"1"},
-            {"name":"sensor.process.exit.attached","value":"1"}
-        ],
-        "capabilities":[
-            {"name":"kernel.btf","available":false,"required":true,"detail":"<missing>\n"},
-            {"name":"bpf.lsm","available":false,"detail":{"hex":"ff","truncated":true}}
-        ]
-    });
+    let mut status = json!(fixture::healthy());
+    status["health_problems"] = json!([]);
+    let probes = status["capabilities"].as_array_mut().unwrap();
+    let btf = probes
+        .iter()
+        .position(|p| p["name"] == "kernel.btf")
+        .unwrap();
+    probes[btf]["available"] = json!(false);
+    probes[btf]["detail"] = json!("<missing>\n");
+    probes.push(json!({
+        "name":"bpf.lsm", "available":false, "detail":{"hex":"ff","truncated":true}
+    }));
     let rows = one(&op, &status).unwrap();
     assert_eq!(rows[0]["capabilities"], status["capabilities"]);
     assert_eq!(
         rows[0]["health_problems"],
-        json!(["required capability kernel.btf unavailable"])
+        json!([
+            "required capability kernel.btf unavailable",
+            "probes unavailable (probe_failed)"
+        ])
     );
-    status["capabilities"][0]["available"] = json!(true);
+    status["capabilities"][btf]["available"] = json!(true);
     assert_eq!(one(&op, &status).unwrap()[0]["health_problems"], json!([]));
+    let mut incomplete = status.clone();
+    incomplete["coverage"]["delivery"]["last_write_age_s"] = Value::Null;
+    assert_eq!(
+        one(&op, &incomplete).unwrap()[0]["health_problems"],
+        json!(["delivery unknown (no_verified_write)"])
+    );
     for (key, bad) in [("required", json!(1)), ("detail", json!(false))] {
         let mut invalid = status.clone();
-        invalid["capabilities"][0][key] = bad;
+        invalid["capabilities"][btf][key] = bad;
         assert_eq!(one(&op, &invalid), Err(PROTOCOL));
     }
+}
+
+#[test]
+fn coverage_keeps_exact_counters_and_only_public_scan_fields() {
+    let op = Operation::Status {};
+    let mut status = json!(fixture::healthy());
+    status["coverage"]["delivery"]["degraded"] = json!(true);
+    status["coverage"]["delivery"]["losses"] = json!(u64::MAX.to_string());
+    status["coverage"]["last_scan"] = json!({
+        "boot_id":status["boot_id"], "generation":"0", "ioc_hashes":"0", "yara_rules":"0",
+        "files":1, "matched":0, "clean":0, "skipped":1, "timed_out":0,
+        "bytes":"123", "elapsed_ns":"987", "stopped":null,
+        "complete":false, "findings_queued":0, "findings_dropped":0
+    });
+    let row = &one(&op, &status).unwrap()[0];
+    assert_eq!(row["coverage"], status["coverage"]);
+    assert_eq!(
+        row["health_problems"],
+        json!(["delivery degraded (delivery_failure)"])
+    );
+    let oversized = vec![status["coverage"]["checks"][0].clone(); 65];
+    for (field, bad) in [
+        ("/coverage/generation", json!(1)),
+        ("/coverage/running/udp_monitor", json!(1)),
+        ("/coverage/checks", json!(oversized)),
+        ("/coverage/delivery/losses", json!("18446744073709551616")),
+        ("/coverage/last_scan/complete", json!(0)),
+        ("/coverage/last_scan/findings_dropped", json!(-1)),
+    ] {
+        let mut invalid = status.clone();
+        *invalid.pointer_mut(field).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{field}");
+    }
+    status["coverage"]["last_scan"]["path"] = json!("not public");
+    assert_eq!(one(&op, &status), Err(PROTOCOL));
 }
 
 #[test]
@@ -351,6 +397,12 @@ fn show_accepts_missing_evidence_and_future_kinds_but_not_unrelated_or_invalid_e
         .is_err()
     );
     assert_eq!(show(&event()).unwrap(), [alert.clone(), event()]);
+    for kind in ["file.create", "future.kind"] {
+        let mut other = event();
+        other["body"]["kind"] = json!(kind);
+        other["body"]["host_id"] = json!(BOOT);
+        assert_eq!(show(&other), Err(PROTOCOL));
+    }
     let mut e = event();
     e["body"]["payload"] = json!({});
     assert_eq!(show(&e), Err(PROTOCOL));
@@ -777,6 +829,60 @@ fn observation_tcp_state_is_optional_and_must_match_the_socket() {
 }
 
 #[test]
+fn observation_flows_keep_exact_counts_and_independent_lifetimes() {
+    let op = Operation::Observations {};
+    let mut doc = observation_sample();
+    doc["tcp_flows"] = json!([
+        {"process":{"pid":7,"start_ns":"10"},"remote":"[2001:db8::1]:443",
+         "started":"11","closed":"9007199254740994","failed":false,
+         "sent":"18446744073709551615","received":"0"},
+        {"process":{"pid":8,"start_ns":"1"},"remote":"192.0.2.2:80",
+         "started":"2","established":"12","failed":false}
+    ]);
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+    for (path, bad) in [
+        ("/tcp_flows/0/sent", json!(1)),
+        ("/tcp_flows/0/received", json!("00")),
+        ("/tcp_flows/0/closed", json!("11")),
+        ("/tcp_flows/1/failed", json!(true)),
+        ("/tcp_flows/1/established", Value::Null),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+    doc["tcp_flows"][0]["extra"] = json!(true);
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
+}
+
+#[test]
+fn observation_datagrams_require_complete_lists_and_plain_questions() {
+    let op = Operation::Observations {};
+    let mut doc = observation_sample();
+    let packet = json!({"local":"192.0.2.1:4000","remote":"192.0.2.2:53","outbound":true,
+        "at":"9007199254740995","bytes":29,"query":"example.com"});
+    doc["udp_activity"] = json!([packet]);
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+    doc["tcp_flows"] = json!([]);
+    assert_eq!(one(&op, &doc).unwrap(), std::slice::from_ref(&doc));
+    for (field, bad) in [
+        ("outbound", json!(false)),
+        ("bytes", json!(28)),
+        ("query", json!("Example.com")),
+        ("query", json!({"str":"example.com","truncated":true})),
+        ("payload", json!("raw")),
+    ] {
+        let mut invalid = doc.clone();
+        invalid["udp_activity"][0][field] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{field}");
+    }
+    doc["udp_activity"] = json!({"items":[packet],"truncated":true});
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
+    doc["udp_activity"] = Value::Array(vec![packet; 65]);
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
+}
+
+#[test]
 fn dropping_reader_reaps_a_blocked_child() {
     use rustix::process::{WaitOptions, waitpid};
 
@@ -831,6 +937,64 @@ fn malformed_or_oversized_output_never_returns_partial_data() {
         check_exit(ExitStatus::from_raw(3 << 8)),
         Err("Agent is not running")
     );
+}
+
+#[test]
+fn missing_alert_exit_is_distinct_from_a_refused_read() {
+    assert_eq!(check_exit(ExitStatus::from_raw(17 << 8)), Err("Not found"));
+    assert_eq!(
+        check_exit(ExitStatus::from_raw(1 << 8)),
+        Err("Agent refused the request or the data is unavailable")
+    );
+}
+
+#[test]
+fn oversized_alert_detail_rejects_the_whole_evidence_set() {
+    let show = Operation::Show {
+        id: format!("{BOOT}/7"),
+    };
+    let mut alert = item();
+    alert["body"]["alert"]["payload"]["evidence"]["events"] = Value::Array(
+        (1..=5)
+            .map(|i| json!({"boot_id":BOOT, "event_id":i.to_string()}))
+            .collect(),
+    );
+    let mut detail = alert.to_string();
+    for i in 1..=5 {
+        let mut cited = event();
+        cited["body"]["event_id"] = json!(i.to_string());
+        cited["body"]["future"] = json!("x".repeat(LINE_MAX_BYTES - 1024));
+        detail.push('\n');
+        detail.push_str(&cited.to_string());
+        if i == 4 {
+            assert_eq!(decode(&show, detail.as_bytes()).unwrap().len(), 5);
+        }
+    }
+    assert!(detail.len() > MAX_OUTPUT);
+    assert_eq!(decode(&show, detail.as_bytes()), Err(TOO_LARGE));
+}
+
+#[test]
+fn oversized_alert_page_must_be_read_again_without_committing_a_prefix() {
+    let list = Operation::List {
+        since: None,
+        limit: Some(5),
+        unacked: false,
+    };
+    let mut page = String::new();
+    for i in 1..=5 {
+        let mut line = item();
+        line["body"]["alert"]["event_id"] = json!(i.to_string());
+        line["body"]["cursor"] = json!(format!("opaque:{i}"));
+        line["body"]["future"] = json!("x".repeat(LINE_MAX_BYTES - 1024));
+        page.push_str(&line.to_string());
+        page.push('\n');
+        if i == 1 {
+            assert_eq!(decode(&list, page.as_bytes()).unwrap(), [line]);
+        }
+    }
+    assert!(page.len() > MAX_OUTPUT);
+    assert_eq!(decode(&list, page.as_bytes()), Err(TOO_LARGE));
 }
 
 #[test]

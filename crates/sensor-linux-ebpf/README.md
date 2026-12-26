@@ -2,7 +2,7 @@
 
 Kernel-side eBPF programs written with `aya-ebpf` (no_std), with small C shims for CO-RE kernel-struct reads (ADR-0010). Tracepoints first, kprobes or fentry only where needed. License `MIT OR GPL-2.0-only` (LICENSE-MIT and LICENSE-GPL-2.0 in this directory); programs declare `Dual MIT/GPL` (ADR-0009).
 
-What exists:
+Programs and record layouts:
 
 - `src/lib.rs`: `ExecEvent`, the ring buffer record layout, and its
   decoder for the host. No dependencies; host unit tests.
@@ -11,20 +11,23 @@ What exists:
   `EXEC_EVENTS` ring buffer (256 KiB) and counts records it could not
   reserve in `EXEC_DROPS`. On the host it compiles to an empty stub.
 - `src/exec.rs` (P1.3.1): the production exec record layout (`ExecHeader`
-  plus file name and argument bytes, ABI version 2: exe filesystem magic
-  and, on btrfs, the subvolume device) and its decoder, with
-  host unit tests.
+  plus file name and argument bytes, ABI version 2) and decoder. The exe
+  fields include device, inode, link count and filesystem magic when read,
+  plus the Btrfs subvolume device when available. `exe_nlink` zero is
+  evidence only with the `EXE` flag. The program does not label an exec
+  `memfd` or `deleted`: [userspace](../sensor-linux/README.md) also needs
+  matching process and pinned file evidence. The tracepoint filename is
+  not a resolved executable path.
 - `src/exec_sensor.rs` (P1.3.1, binary `exec-sensor`): the production
   program on `sched/sched_process_exec`. Read-only, audit-only: assembles
   one record per exec in a per-CPU scratch buffer and copies only its used
   bytes to the `EXEC_RECORDS` ring buffer (4 MiB). Records not sent count
   in `EXEC_RECORD_DROPS`: index 0 the ring refused them, index 1 the
   program could not assemble them. Flags are written into the header in
-  the per-CPU map value, and the sent length is the header's stored
-  lengths checked in `exec::record_size`, so the 5.15 verifier (Ubuntu
-  22.04) accepts the object without losing its bounds (P1.3.7). The file
-  name's `__data_loc` word is
-  read through the tracepoint record's BTF type
+  the per-CPU map value, and `exec::record_size` checks the stored lengths
+  before output. Neither counter measures invocations skipped by the kernel
+  or userspace losses. The filename's `__data_loc` word is read through
+  the tracepoint record's BTF type
   (`trace_event_raw_sched_process_exec`), so its offset is relocated, not
   assumed. Never reads the environment.
 - `src/lifecycle.rs` (P1.3.2): the fork and exit record
@@ -36,15 +39,30 @@ What exists:
   (tracepoint `sched/sched_process_exit`): one `LifecycleRecord` each to
   the shared `EXEC_RECORDS` ring. `LIFECYCLE_COUNTS` tracks known thread
   creations and non-final exits filtered before output, and records the
-  ring refused per program. The object of that change passed verification and
-  attached its three programs on Rocky 9.9, Fedora 45 and Ubuntu 22.04.5
-  (stock 5.15.0-208, P1.3.7).
+  ring refused per program. An exit with unknown last-thread state cannot
+  establish process death. Racing final exits can yield duplicate records.
   [Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 - `src/connect.rs` (P2.2.1): the connect record layout (`ConnectRecord`,
   48 bytes, first word `CONNECT_ABI`), the `CONNECT_COUNTS` indexes and its
   decoder, with host unit tests. The program `inet_sock_set_state` (raw
-  tracepoint, in `src/exec_sensor.rs`) writes one per TCP socket that enters
-  `SYN_SENT` to the same ring, and none while more than half of it is unread.
+  tracepoint, in `src/exec_sensor.rs`) reports outbound IPv4/IPv6 TCP
+  attempts entering `SYN_SENT`, not packet delivery or success. It counts
+  kernel-thread attempts, unreadable records and output losses separately.
+  Output skips the shared ring when more than half is unread.
+  After successful output, only `CLOSE` to `SYN_SENT` with a socket
+  association can start tracking in `FLOW_STATE`, a private 16,384-entry
+  LRU. Tracking failure does not retract the attempt. Establishment and
+  close transitions use `FLOW_EVENTS` (1 MiB); neither ring exposes a
+  kernel pointer.
+  `FlowRecord::decode` checks the native 88-byte `FLOW_RECORD_SIZE` layout:
+  original `ConnectRecord`, `at_ns`, `established_ns` (zero if unknown),
+  `sent`, `received`, flags and reserved word. `FLOW_CLOSED` marks close,
+  `FLOW_FAILED` only `SYN_SENT` to `CLOSE`, and `FLOW_BYTES` both readable
+  `tcp_sock` counters at close. `FLOW_COUNTS` is a per-CPU `u64` array:
+  0 missed tracking, 1 ring loss, 2 invalid or unreadable. It cannot count
+  every LRU eviction. Missing establishment is not a failure. Byte counts
+  belong to the socket at close, not necessarily to the connecting task.
+  These observations do not change `net.connect` or enter the event ring.
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family),
@@ -120,15 +138,11 @@ only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
-The production `exec-sensor` object covers exec, fork, exit and outbound
-TCP connects. The CI
-`ebpf` job and the release workflow build it with the same pinned tools
+The production `exec-sensor` object contains the exec, fork, exit and
+outbound TCP programs. A build check does not verify runtime attachment.
+The CI `ebpf` job and the release workflow build it with the same tools
 and both checks above (P0.2.11).
 
-Historical spike: P1.1.1 done on the oldest matrix kernel: the object builds,
-carries the four CO-RE records, loads and delivers correct exec records on
-Rocky 9. Object identity for P1.1.2: SHA-256
-`e0d24baee9c15b46ae5f91a4c413fa13b125ca5d79fd1aec40b037a092c51bd9`, built
-from commit 7134e90 with the tools above. P1.1.2 loads that same file on
-the newest kernel; a rebuild would not test relocation (aya book).
+For the historical object and cross-kernel relocation check, see the
+[spike harness](../../tests/integration/README.md#exec-spikesh).
 Design: docs/architecture/LINUX-SENSORS.md, docs/decisions/0002-linux-telemetry-ebpf-aya-fanotify.md, docs/decisions/0010-ebpf-core-c-shims.md

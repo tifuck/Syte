@@ -103,6 +103,8 @@ pub struct Registered {
     pub sensors: Vec<Box<dyn Sensor>>,
     /// Added to the pipeline's counters.
     pub counters: Vec<Arc<dyn CounterSource>>,
+    /// Shared with the observation sampler only for a registered process sensor.
+    pub exec: Option<Arc<ExecCounters>>,
     /// Carries promised sensors' failures to the health flags; connect it
     /// once the pipeline runs ([`HealthRelay::connect`]).
     pub health: Arc<HealthRelay>,
@@ -230,6 +232,7 @@ pub fn registered(host: &Host) -> Registered {
         return Registered {
             sensors: mock,
             counters: Vec::new(),
+            exec: None,
             health: Arc::default(),
             requires: &[],
         };
@@ -247,6 +250,7 @@ fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
         return Registered {
             sensors: Vec::new(),
             counters: vec![Arc::new(ProcessCounters(None))],
+            exec: None,
             health: Arc::default(),
             requires: &[],
         };
@@ -276,6 +280,7 @@ fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
         return Registered {
             sensors: Vec::new(),
             counters: vec![Arc::new(ProcessCounters(Some(Arc::default())))],
+            exec: None,
             health,
             requires: &PROCESS_REQUIRES,
         };
@@ -295,7 +300,8 @@ fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
                     inner: Box::new(sensor),
                     health: Arc::clone(&health),
                 })],
-                counters: vec![Arc::new(ProcessCounters(Some(counters)))],
+                counters: vec![Arc::new(ProcessCounters(Some(Arc::clone(&counters))))],
+                exec: Some(counters),
                 health,
                 requires: &PROCESS_REQUIRES,
             }
@@ -308,6 +314,7 @@ fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
             Registered {
                 sensors: Vec::new(),
                 counters: vec![Arc::new(ProcessCounters(Some(Arc::default())))],
+                exec: None,
                 health,
                 requires: &PROCESS_REQUIRES,
             }
@@ -401,7 +408,23 @@ impl CounterSource for ProcessCounters {
         ] {
             push(out, &format!("connect.{name}"), value);
         }
+        let [
+            available,
+            established,
+            closed,
+            failed,
+            missed,
+            lost,
+            invalid,
+        ] = counters.flow_counts();
         for (name, value) in [
+            ("tcp.available", available),
+            ("tcp.established", established),
+            ("tcp.closed", closed),
+            ("tcp.failed", failed),
+            ("tcp.missed", missed),
+            ("tcp.lost", lost),
+            ("tcp.invalid", invalid),
             ("records.unknown_kind", life.unknown_kind),
             ("fork.missing_creator", life.missing_creator),
             ("fork.parent_differs", life.parent_differs),
@@ -623,6 +646,7 @@ mod tests {
     fn a_build_without_the_object_registers_nothing_and_says_so() {
         let registered = register(None, &initial());
         assert!(registered.sensors.is_empty());
+        assert!(registered.exec.is_none());
         assert!(registered.health.seed.is_none());
         assert!(registered.health.process_startup().is_none());
         assert_eq!(registered.counters.len(), 1);
@@ -650,12 +674,20 @@ mod tests {
             ]
         );
         let counters = names(registered.counters[0].as_ref());
-        assert_eq!(counters.len(), 48);
+        assert_eq!(registered.exec.as_ref().unwrap().flow_counts(), [0; 7]);
+        assert_eq!(counters.len(), 55);
         for gauge in [
             "attached",
             "fork.attached",
             "exit.attached",
             "connect.attached",
+            "tcp.available",
+            "tcp.established",
+            "tcp.closed",
+            "tcp.failed",
+            "tcp.missed",
+            "tcp.lost",
+            "tcp.invalid",
         ] {
             assert!(counters.contains(&(format!("sensor.process.{gauge}"), 0)));
         }
@@ -687,7 +719,8 @@ mod tests {
             assert!(registered.health.process_startup().is_none());
             assert_eq!(registered.counters.len(), 1);
             let counters = names(registered.counters[0].as_ref());
-            assert_eq!(counters.len(), 48, "{namespaces:?}");
+            assert!(registered.exec.is_none());
+            assert_eq!(counters.len(), 55, "{namespaces:?}");
             assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
             assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
             assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");
@@ -742,6 +775,7 @@ mod tests {
         ] {
             let registered = with_embedded_object(&host);
             assert_eq!(registered.sensors.len(), usize::from(attempted), "{host:?}");
+            assert_eq!(registered.exec.is_some(), attempted, "{host:?}");
             assert_eq!(registered.requires, PROCESS_REQUIRES);
             assert_eq!(
                 registered.health.pending.load(Ordering::Acquire),

@@ -53,7 +53,7 @@ const DOTS: [(f32, f32); 6] = [
 ];
 
 /// How the Watcher mark is drawn for a state (docs/design/DESKTOP-APP.md:
-/// the eye carries the state; paused is the whole mark at 40%).
+/// the eye carries the state; rule default off retains an open eye).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     pub dots: f32,
@@ -63,38 +63,40 @@ pub struct Look {
     pub closed: bool,
 }
 
+const FULL: Look = Look {
+    dots: 1.0,
+    eye: 1.0,
+    red: false,
+    pupil: true,
+    closed: false,
+};
+const ATTENTION: Look = Look { red: true, ..FULL };
+
 pub fn look(indication: Indication) -> Look {
-    let full = Look {
-        dots: 1.0,
-        eye: 1.0,
-        red: false,
-        pupil: true,
-        closed: false,
-    };
     match indication {
-        Indication::Watching => full,
-        Indication::Alert { .. } => Look { red: true, ..full },
-        Indication::Paused => Look {
+        Indication::Watching(_) => FULL,
+        Indication::Alert { .. } => ATTENTION,
+        Indication::DefaultOff(_) => Look {
             dots: 0.4,
             eye: 0.4,
-            ..full
+            ..FULL
         },
-        Indication::Limited(_) => Look {
+        Indication::Limited(..) => Look {
             pupil: false,
-            ..full
+            ..FULL
         },
         Indication::Stale => Look {
             dots: 0.4,
             eye: 0.4,
             pupil: false,
-            ..full
+            ..FULL
         },
         Indication::Unavailable(_) => Look {
             dots: 0.4,
             eye: 0.4,
             pupil: false,
             closed: true,
-            ..full
+            ..FULL
         },
     }
 }
@@ -348,10 +350,7 @@ impl Item {
             registered: false,
             app,
             icon: pixmaps(look(state)),
-            attention: pixmaps(look(Indication::Alert {
-                paused: false,
-                limited: false,
-            })),
+            attention: pixmaps(ATTENTION),
             host: None,
             token: None,
             child: None,

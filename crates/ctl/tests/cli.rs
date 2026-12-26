@@ -9,6 +9,8 @@
 //! `support::WAIT`.
 #![cfg(test)]
 
+#[path = "../src/output/fixture.rs"]
+mod fixture;
 mod support;
 
 use std::fs::{self, Permissions};
@@ -343,6 +345,11 @@ fn status_shows_identity_and_counters() {
     assert_eq!(status.sensors.items()[0].name.as_str(), "mock");
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert!(value["pipeline"].is_array());
+    assert!(value["coverage"]["generation"].is_string());
+    assert!(!status.health_problems().is_empty());
+    assert!(stdout.contains("coverage  generation="));
+    assert!(stdout.contains("udp_monitor requested=false running=false"));
+    assert!(stdout.contains("gaps across restarts unknown"));
     drop(agent);
 }
 
@@ -362,6 +369,12 @@ fn status_json_keeps_rule_health_outside_the_pipeline() {
     let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(printed["rule_health"], sent["body"]["rule_health"]);
     assert!(printed["pipeline"].as_array().unwrap().is_empty());
+    assert!(printed.get("coverage").is_none());
+    let (code, out, err) = against_fake("legacy-health", &["status"], reply);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("health          degraded"));
+    assert!(out.contains("coverage unknown (not reported)"));
+    assert!(out.contains("delivery unknown"));
 }
 
 #[test]
@@ -688,11 +701,7 @@ fn a_status_wait_survives_a_stop_and_continue() {
             schema_version: SCHEMA_VERSION,
             host_id: "01234567-89ab-cdef-0123-456789abcdef".parse().unwrap(),
             boot_id: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".parse().unwrap(),
-            uptime_ns: 0,
-            sensors: List::new(),
-            pipeline: List::new(),
-            capabilities: List::new(),
-            rule_health: None,
+            ..fixture::healthy()
         };
         let line = ResponseLine {
             id: Some(RequestId::new(1)),
@@ -730,6 +739,7 @@ fn a_status_wait_survives_a_stop_and_continue() {
     join_within(server, "the fake agent");
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains("agent version   0.0.0-fake\n"));
+    assert!(text(&out.stdout).contains("health          ok\n"));
 }
 
 /// A `ctl` stopped with SIGSTOP when an assertion fails is killed and
@@ -1689,6 +1699,34 @@ fn alerts_show_prints_one_alert_with_its_events() {
             "{label}: nothing printed from an incomplete answer"
         );
         assert!(err.contains(&message), "{label}: {err}");
+    }
+}
+
+#[test]
+fn alerts_show_json_distinguishes_a_missing_target_from_a_failed_lookup() {
+    let id = format!("{BOOT}/7");
+    let missing = error_line("not_found", "not retained");
+    let alert = alert_line(alert_item(7, Some(acked())));
+    for (label, reply, expected) in [
+        ("missing", missing.clone(), 17),
+        ("unavailable", error_line("unavailable", "not_found"), 1),
+        (
+            "internal",
+            error_line("internal", "not_found: not retained"),
+            1,
+        ),
+        ("connection", missing.replace(r#""id":"1","#, ""), 1),
+        ("after-alert", format!("{alert}{missing}"), 1),
+        ("wrong-id", missing.replace(r#""id":"1""#, r#""id":"2""#), 5),
+    ] {
+        let (code, out, err) = against_fake(
+            &format!("show-json-{label}"),
+            &["alerts", "show", &id, "--json"],
+            &reply,
+        );
+        assert_eq!(code, Some(expected), "{label}: {err}");
+        assert!(out.is_empty(), "{label}: {out}");
+        assert!(!err.is_empty(), "{label}");
     }
 }
 
@@ -2724,6 +2762,67 @@ fn observations_keep_both_gap_groups_and_refuse_cut_or_partial_answers() {
 }
 
 #[test]
+fn observations_validate_recent_activity_before_printing_text_or_json() {
+    let gaps = syte_common::ObservationGaps::default();
+    let process = serde_json::json!({"pid":5,"start_ns":"1"});
+    let reply = serde_json::json!({"v":1,"id":"1","type":"observations","body":{
+        "boot_id":BOOT,"observed_ns":"10","age_ns":"0","stale":false,"incomplete":false,
+        "eligible":0,"offered":0,"processes":[],"sockets":[],"gaps":gaps,"socket_gaps":gaps,
+        "tcp_flows":[
+            {"process":process,"remote":"[2001:db8::1]:443","started":"6","established":"7",
+             "closed":"9","failed":false,"sent":"18446744073709551615","received":"0"},
+            {"process":process,"remote":"192.0.2.2:80","started":"5","closed":"8","failed":false},
+            {"process":process,"remote":"192.0.2.3:80","started":"4","closed":"6","failed":true},
+            {"process":process,"remote":"192.0.2.4:80","started":"2",
+             "established":"3","failed":false}
+        ],
+        "udp_activity":[
+            {"local":"192.0.2.1:45678","remote":"192.0.2.5:53","outbound":true,
+             "at":"8","bytes":29,"query":"example.com"},
+            {"local":"192.0.2.1:45678","remote":"192.0.2.5:53","outbound":false,
+             "at":"7","bytes":0}
+        ]
+    }});
+    let line = format!("{reply}\n");
+    let (code, shown, err) = against_fake("activity-text", &["observations"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    for needle in [
+        "independent of sampled holders",
+        "TCP flows: 4",
+        "closed connector=5@1 remote=[2001:db8::1]:443 started_ns=6 established_ns=7 \
+         closed_ns=9 sent_bytes=18446744073709551615 received_bytes=0",
+        "closed connector=5@1 remote=192.0.2.2:80 started_ns=5 established_ns=? closed_ns=8",
+        "failed connector=5@1 remote=192.0.2.3:80",
+        "establishment observed; close not observed connector=5@1 remote=192.0.2.4:80",
+        "closed_ns=? sent_bytes=? received_bytes=?",
+        "UDP packets: 2",
+        "outbound local=192.0.2.1:45678 remote=192.0.2.5:53 at_ns=8 payload_bytes=29 \
+         dns_query=example.com\n",
+        "inbound local=192.0.2.1:45678 remote=192.0.2.5:53 at_ns=7 payload_bytes=0\n",
+    ] {
+        assert!(shown.contains(needle), "{needle}: {shown}");
+    }
+    let (code, out, err) = against_fake("activity-json", &["observations", "--json"], &line);
+    assert_eq!(code, Some(0), "{err}");
+    let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(printed, reply["body"]);
+
+    let mut bad_flow = reply.clone();
+    bad_flow["body"]["tcp_flows"][0]["failed"] = serde_json::json!(true);
+    let mut bad_query = reply.clone();
+    bad_query["body"]["udp_activity"][0]["query"] = serde_json::json!("Example.com");
+    let mut cut = reply;
+    cut["body"]["udp_activity"] = serde_json::json!({"items":[],"truncated":true});
+    for bad in [bad_flow, bad_query, cut] {
+        for args in [&["observations"][..], &["observations", "--json"]] {
+            let (code, stdout, _) = against_fake("bad-activity", args, &format!("{bad}\n"));
+            assert_eq!(code, Some(5));
+            assert!(stdout.is_empty());
+        }
+    }
+}
+
+#[test]
 fn observations_against_the_real_agent() {
     let tmp = TempDir::new("observations-real");
     let agent = Agent::start(&tmp, Some("tick"));
@@ -2920,6 +3019,10 @@ fn alerts_against_the_real_agent_and_its_store() {
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         assert!(text(&out.stderr).contains("not_found"), "{args:?}");
     }
+    let out = ctl(&socket, &["alerts", "show", &missing, "--json"]);
+    assert_eq!(out.status.code(), Some(17), "{}", text(&out.stderr));
+    assert!(out.stdout.is_empty());
+    assert!(text(&out.stderr).contains("not_found"));
     let out = ctl(&socket, &["alerts", "list", "--since", "x1"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("invalid_request"));
@@ -4371,6 +4474,95 @@ fn abandoned_streams_give_their_slots_back() {
 }
 
 #[test]
+fn scan_exit_distinguishes_missing_proof_limits_and_matches_even_with_loss() {
+    use serde_json::json;
+
+    let scan = |label, file: &serde_json::Value, summary: &serde_json::Value, expected| {
+        let reply = format!(
+            "{}\n{}\n{}",
+            json!({"v":1,"id":"1","type":"scan_file","body":file}),
+            json!({"v":1,"id":"1","type":"scan","body":summary}),
+            end_line("complete", None)
+        );
+        let (code, out, err) = against_fake(label, &["scan", "/fixture"], &reply);
+        assert_eq!(code, Some(expected), "{label}: {out} {err}");
+        let (code, raw, err) = against_fake(
+            &format!("{label}-json"),
+            &["scan", "/fixture", "--json"],
+            &reply,
+        );
+        assert_eq!(code, Some(expected), "{label}: {raw} {err}");
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(rows.iter().all(|row| row["body"]["outcome"] != "clean"));
+        assert_eq!(&rows.last().unwrap()["body"], summary);
+        if file["outcome"] != "clean" {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(&rows[0]["body"], file);
+            assert!(out.contains("Overall scan incomplete."));
+        }
+        out
+    };
+    let mut file = json!({
+        "path":"/fixture", "outcome":"clean", "matches":[],
+        "sha256":syte_common::Sha256::from_bytes([1; 32])
+    });
+    let mut summary = json!({
+        "boot_id":BOOT, "generation":"1", "ioc_hashes":"0", "yara_rules":"0",
+        "files":1, "matched":0, "clean":1, "skipped":0, "timed_out":0,
+        "bytes":"1", "elapsed_ns":"1"
+    });
+    let old = scan("legacy-scan", &file, &summary, 16);
+    assert!(old.contains("unverified") && !old.contains("clean"));
+    assert!(old.contains("digest=read ioc=unknown yara=unknown"));
+    assert!(old.contains("complete=unknown  findings: queued=unknown dropped=unknown"));
+
+    file["ioc_check"] = json!("unavailable");
+    file["yara_check"] = json!("unavailable");
+    summary["complete"] = json!(false);
+    summary["findings_queued"] = json!(0);
+    summary["findings_dropped"] = json!(0);
+    let unavailable = scan("no-engines", &file, &summary, 16);
+    assert!(unavailable.contains("unverified") && !unavailable.contains("clean"));
+    assert!(unavailable.contains("ioc=unavailable yara=unavailable"));
+
+    file["yara_check"] = json!("not_target");
+    file["outcome"] = json!("skipped");
+    file["reason"] = json!("no_detector");
+    summary["skipped"] = json!(1);
+    summary["clean"] = json!(0);
+    let skipped = scan("no-detector", &file, &summary, 16);
+    assert!(skipped.contains("(no_detector)") && !skipped.contains("clean"));
+    assert!(skipped.contains("digest=read ioc=unavailable yara=not_target"));
+
+    file["outcome"] = json!("timed_out");
+    file["reason"] = json!(null);
+    file["yara_check"] = json!("timed_out");
+    summary["yara_rules"] = json!("1");
+    summary["skipped"] = json!(0);
+    summary["timed_out"] = json!(1);
+    summary["stopped"] = json!("time_limit");
+    let timed = scan("timeout", &file, &summary, 16);
+    assert!(timed.contains("yara=timed_out") && !timed.contains("clean"));
+    assert!(timed.contains("stopped early (time_limit)"));
+
+    file["outcome"] = json!("matched");
+    file["ioc_check"] = json!("checked");
+    file["matches"] = json!(["ioc:fixture"]);
+    summary["ioc_hashes"] = json!("1");
+    summary["matched"] = json!(1);
+    summary["timed_out"] = json!(0);
+    summary["findings_dropped"] = json!(1);
+    let dropped = scan("lost-finding", &file, &summary, 13);
+    assert!(dropped.contains("matched    /fixture  ioc:fixture"));
+    assert!(dropped.contains("ioc=checked yara=timed_out"));
+    assert!(dropped.contains("queued=0 dropped=1 (queued does not mean committed)"));
+    assert!(!dropped.contains("clean"));
+}
+
+#[test]
 fn scan_prints_each_file_and_a_summary_and_exits_13_on_a_match() {
     use sha2::Digest;
     use std::os::unix::fs::symlink;
@@ -4414,12 +4606,36 @@ fn scan_prints_each_file_and_a_summary_and_exits_13_on_a_match() {
         format!("matched    {shown}/bad.bin  ioc:local-scan\n"),
         format!("clean      {shown}/clean.txt\n"),
         format!("skipped    {shown}/link  (symlink)\n"),
-        "3 entries: 1 matched, 1 clean, 1 skipped, 0 timed out; ".to_owned(),
+        "  digest=read ioc=checked yara=unavailable\n".to_owned(),
+        "  digest=unknown ioc=skipped yara=skipped\n".to_owned(),
+        "3 entries: 1 matched, 1 no match reported, 1 skipped, 0 timed out; ".to_owned(),
+        "scan complete=false  findings: queued=1 dropped=0 (queued does not mean committed)"
+            .to_owned(),
         "content: 1 IOC hashes, 0 YARA rules".to_owned(),
     ] {
         assert!(printed.contains(&line), "{line:?} in {printed}");
     }
 
+    assert_eq!(printed.matches("digest=read ioc=checked").count(), 2);
+    assert!(
+        printed
+            .contains("Overall scan incomplete. Per-file verdicts apply only to completed checks.")
+    );
+    let out = ctl(&tmp.socket(), &["scan", &shown, "--json"]);
+    assert_eq!(out.status.code(), Some(13), "{}", text(&out.stderr));
+    let mixed: Vec<serde_json::Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(mixed.len(), 4);
+    assert_eq!(mixed[0]["body"]["outcome"], "matched");
+    assert_eq!(mixed[1]["body"]["outcome"], "clean");
+    assert_eq!(mixed[1]["body"]["ioc_check"], "checked");
+    assert_eq!(mixed[2]["body"]["outcome"], "skipped");
+    assert_eq!(mixed[2]["body"]["reason"], "symlink");
+    assert_eq!(mixed[3]["body"]["complete"], false);
+    assert_eq!(mixed[3]["body"]["findings_queued"], 1);
+    assert_eq!(mixed[3]["body"]["findings_dropped"], 0);
     let clean = dir.join("clean.txt");
     let out = ctl(&tmp.socket(), &["scan", clean.to_str().unwrap(), "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
@@ -4432,9 +4648,24 @@ fn scan_prints_each_file_and_a_summary_and_exits_13_on_a_match() {
         .collect();
     assert!(
         matches!(&lines[..], [Response::ScanFile(f), Response::Scan(s)]
-            if f.outcome.as_str() == "clean" && s.files == 1),
+            if f.outcome.as_str() == "clean" && s.files == 1
+                && f.sha256.is_some()
+                && f.ioc_check.as_ref().unwrap().as_str() == "checked"
+                && f.yara_check.as_ref().unwrap().as_str() == "unavailable"
+                && s.complete == Some(true)
+                && s.findings_queued == Some(0) && s.findings_dropped == Some(0)),
         "{lines:?}"
     );
+
+    let link = dir.join("link");
+    let out = ctl(&tmp.socket(), &["scan", link.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(16), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("(symlink)"));
+    assert!(shown.contains("scan complete=false"));
+    let status = status_of(&tmp.socket());
+    let summary = status.coverage.unwrap().last_scan.unwrap();
+    assert_eq!((summary.skipped, summary.complete), (1, Some(false)));
 
     let out = ctl(&tmp.socket(), &["scan", dir.join("gone").to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));

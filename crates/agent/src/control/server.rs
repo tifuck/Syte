@@ -317,7 +317,7 @@ pub struct StatusSource {
     pub started: Instant,
     /// The running configuration and its reload counters.
     pub config: Arc<ConfigState>,
-    /// The alert service's counters; `None` when the store did not open.
+    /// Delivery evidence, including local counters when the store did not open.
     pub alerts: Option<AlertStats>,
     /// The startup probe's results (`probe::Host::capabilities`).
     pub capabilities: Vec<Capability>,
@@ -354,10 +354,25 @@ impl StatusSource {
         let snapshot = self.stats.snapshot();
         let mut pipeline = snapshot.counters();
         pipeline.extend(control_counters(hub, counters, clients));
-        let (config, health) = self.config.status_counters();
+        // A just-finished scan may predate this publication, never postdate it.
+        let (last_scan, last_success) = self
+            .scanner
+            .as_deref()
+            .map(Scanner::status_snapshot)
+            .unwrap_or_default();
+        let (config, health, mut coverage) = self.config.status_counters();
         pipeline.extend(config);
         pipeline.extend(alerts::status_counters(self.alerts.as_ref()));
-        Status {
+        coverage.delivery = self.alerts.as_ref().map(AlertStats::delivery);
+        coverage.last_scan = last_scan;
+        let last_scan_age_s = last_success
+            .filter(|(generation, _)| *generation == coverage.generation)
+            .map(|(_, age_s)| age_s);
+        let observation_age_s = self
+            .observer
+            .as_deref()
+            .and_then(Observer::last_success_age_s);
+        let mut status = Status {
             agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
             schema_version: SCHEMA_VERSION,
             host_id: self.host_id,
@@ -367,7 +382,23 @@ impl StatusSource {
             pipeline: List::from_items(pipeline),
             capabilities: List::from_items(self.capabilities.iter().cloned()),
             rule_health: Some(Box::new(health)),
-        }
+            coverage: None,
+        };
+        coverage.observe_with_ages(
+            &status,
+            |name| match name {
+                "scanner" => self.scanner.as_deref().is_some_and(Scanner::healthy),
+                "observer" => self.observer.as_deref().is_some_and(Observer::healthy),
+                _ => snapshot
+                    .sensors
+                    .iter()
+                    .any(|s| s.counters.name.as_str() == name && s.covers()),
+            },
+            last_scan_age_s,
+            observation_age_s,
+        );
+        status.coverage = Some(Box::new(coverage));
+        status
     }
 }
 
@@ -2831,6 +2862,248 @@ impl Watch for ControlWatch {
     fn sample(&self, out: &mut Vec<Watched>) {
         out.push(Watched::new("control", self.beat.progress()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn status_distinguishes_unstarted_workers_and_refused_policy_from_live_settings() {
+    use syte_common::{Config, EventStamper};
+    use syte_trusted_files::config_file::Origin;
+
+    use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+    use crate::rules::Rules;
+    use crate::stage::CountingConsumer;
+
+    let boot_id = BootId::from_bytes([3; 16]);
+    let host_id = HostId::from_bytes([4; 16]);
+    let pipeline = Pipeline::start(
+        1024,
+        Vec::new(),
+        EventStamper::new(boot_id, host_id),
+        Box::new(CountingConsumer::new()),
+        Box::new(|| {}),
+    )
+    .unwrap();
+    let config = Config::from_toml_str("[agent]\nudp_monitor = true").unwrap();
+    let source = StatusSource {
+        stats: pipeline.stats(),
+        host_id,
+        boot_id,
+        started: Instant::now(),
+        config: Arc::new(ConfigState::new(config, Origin::File, Rules::empty())),
+        alerts: None,
+        capabilities: vec![],
+        observer: None,
+        policy: None,
+        scanner: None,
+    };
+    source.config.refuse("invalid candidate".into());
+    let hub = Hub::new(1 << 20, 1 << 22).unwrap();
+    let status = source.status(&hub, &Counters::default(), 1);
+    assert!(
+        pipeline
+            .shutdown(Instant::now() + SHUTDOWN_DEADLINE)
+            .is_clean()
+    );
+    assert!(!status.health_problems().is_empty());
+    let coverage = status.coverage.unwrap();
+    assert_eq!(coverage.generation, 0);
+    assert!(coverage.requested.udp_monitor && coverage.running.udp_monitor);
+    assert!(coverage.delivery.is_none());
+    assert!(coverage.last_scan.is_none());
+    assert!(!coverage.checks.is_truncated());
+    for (key, state) in [
+        ("configuration", "stale"),
+        ("scan_worker", "unavailable"),
+        ("store", "unavailable"),
+        ("delivery", "unavailable"),
+        ("detectors", "unavailable"),
+        ("udp_monitor", "unknown"),
+        ("dns_queries", "off"),
+    ] {
+        assert!(
+            coverage
+                .checks
+                .items()
+                .iter()
+                .any(|check| check.name.as_str() == key && check.state.as_str() == state),
+            "{key}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use sha2::Digest;
+    use syte_common::limits::STATUS_COUNTERS_MAX;
+    use syte_common::{Config, EventStamper, Sha256};
+    use syte_trusted_files::config_file::Origin;
+
+    use crate::alerts::{AlertService, KEEP_ALL};
+    use crate::daemon::datagrams::Datagrams;
+    use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+    use crate::probe::features::Features;
+    use crate::probe::{Host, Namespaces, NsState};
+    use crate::stage::CountingConsumer;
+    use crate::stage::lineage::Lineage;
+    use crate::test_support::TempDir;
+
+    let tmp = TempDir::new("coverage-shape");
+    let pack = tmp.path().join("pack");
+    for name in ["", "behavior", "behavior/execution", "yara"] {
+        let dir = pack.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut manifest = String::from(
+        "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n#format_behavior: 1\n#format_yara: 1\n\n",
+    );
+    for (name, text) in [
+        (
+            "behavior/execution/LNX-EXEC-0001.yaml",
+            "format: 1\nid: LNX-EXEC-0001\ntitle: T\ndescription: D\n\
+             false_positives: [none known]\nseverity: low\nconfidence: low\nevent: process.exec\n",
+        ),
+        ("yara/check.yar", "rule demo { condition: false }"),
+    ] {
+        let digest = Sha256::from_bytes(sha2::Sha256::digest(text.as_bytes()).into());
+        manifest.push_str(&format!("{digest} {} {name}\n", text.len()));
+        fs::write(pack.join(name), text).unwrap();
+        fs::set_permissions(pack.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let path = pack.join("pack.manifest");
+    fs::write(&path, manifest).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[agent]\nudp_monitor = true\ndns_queries = true\nscan_downloads = true\n\
+         watch_user_persistence = true\n[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}",
+        tmp.path().join("local")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
+    assert!(rules.pack().is_some());
+    let config = Arc::new(ConfigState::new(config, Origin::File, rules));
+    let host = Host {
+        namespaces: Namespaces {
+            pid: NsState::Initial,
+            time: NsState::Initial,
+        },
+        features: Features::all_available(),
+    };
+    let registered = crate::sensors::with_embedded_object(&host);
+    let boot_id = BootId::from_bytes([3; 16]);
+    let host_id = HostId::from_bytes([4; 16]);
+    let mut pipeline = Pipeline::start(
+        1024,
+        vec![],
+        EventStamper::new(boot_id, host_id),
+        Box::new(CountingConsumer::new()),
+        Box::new(|| {}),
+    )
+    .unwrap();
+    // Only the counter sources, never the sensors or kernel programs.
+    for counters in registered.counters {
+        pipeline.add_counters(counters);
+    }
+    pipeline.add_counters(Lineage::new(registered.health.seed.clone()).stats());
+    pipeline.add_counters(Arc::<Datagrams>::default());
+    let (service, path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
+    let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    let (observer, observe_thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
+    let (scanner, scan_thread) = Scanner::start(
+        Arc::clone(&config),
+        Arc::clone(&hub),
+        boot_id,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let source = StatusSource {
+        stats: pipeline.stats(),
+        host_id,
+        boot_id,
+        started: Instant::now(),
+        config,
+        alerts: Some(service.stats()),
+        capabilities: host.capabilities(registered.requires),
+        observer: Some(observer),
+        policy: None,
+        scanner: Some(scanner),
+    };
+    let status = source.status(&hub, &Counters::default(), 1);
+    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    assert!(observe_thread.shutdown(deadline));
+    assert!(scan_thread.shutdown(deadline));
+    let stopped = source.status(&hub, &Counters::default(), 1);
+    drop(path);
+    assert!(service.shutdown(deadline));
+    assert!(pipeline.shutdown(deadline).is_clean());
+    assert!(!status.pipeline.is_truncated());
+    // Leave room for daemon-private file, home and pre-exec counter sources.
+    assert!(status.pipeline.items().len() + 18 + 11 + 12 <= STATUS_COUNTERS_MAX);
+    for key in [
+        "sensor.process.records.no_key",
+        "sensor.process.fork.records.no_key",
+        "sensor.process.exit.records.no_key",
+        "sensor.process.records.unknown_kind",
+        "sensor.process.exit.last_thread_unknown",
+        "tree.evicted",
+        "tree.seeds_rejected",
+        "network.udp.active",
+        "network.dns.enabled",
+    ] {
+        assert!(
+            status
+                .pipeline
+                .items()
+                .iter()
+                .any(|c| c.name.as_str() == key),
+            "{key}"
+        );
+    }
+    for key in [
+        "alerts.store_available",
+        "rules.active",
+        "yara.public_rules",
+    ] {
+        assert!(
+            status
+                .pipeline
+                .items()
+                .iter()
+                .any(|c| c.name.as_str() == key && c.value == 1),
+            "{key}"
+        );
+    }
+    for (report, expected) in [(&status, "live"), (&stopped, "unavailable")] {
+        let coverage = report.coverage.as_ref().unwrap();
+        assert!(!coverage.checks.is_truncated());
+        assert!(coverage.running.scan_downloads && coverage.running.watch_user_persistence);
+        assert!(coverage.running.udp_monitor && coverage.running.dns_queries);
+        for name in ["scan_worker", "observations"] {
+            assert!(
+                coverage
+                    .checks
+                    .items()
+                    .iter()
+                    .any(|c| c.name.as_str() == name && c.state.as_str() == expected)
+            );
+        }
+    }
+    let line = ResponseLine {
+        id: Some(RequestId::new(1)),
+        response: Response::Status(status),
+    };
+    let wire = line.encode().unwrap();
+    assert_eq!(
+        ResponseLine::decode(&wire),
+        Ok(syte_common::Decoded::Message(line))
+    );
 }
 
 #[cfg(test)]

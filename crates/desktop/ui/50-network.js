@@ -34,16 +34,17 @@ const observationScreen = (() => {
     return !(age >= 0 && age < 60000);
   }
 
+  function counter(list, name) {
+    if (list?.truncated) return null;
+    const matches = Desktop.items(list).filter(row => row?.name === name);
+    const value = matches.length === 1 ? matches[0].value : null;
+    return decimal(value) ? BigInt(value) : null;
+  }
+
   function destinationCoverage({ status, config, configError, now }) {
     const { content, ip_quality: quality } = status.rule_health || {};
     const { pipeline } = status;
     const truncated = [content, quality, pipeline].some(list => list?.truncated);
-    function counter(list, name) {
-      if (list?.truncated) return null;
-      const matches = Desktop.items(list).filter(row => row?.name === name);
-      const value = matches.length === 1 ? matches[0].value : null;
-      return decimal(value) ? BigInt(value) : null;
-    }
     const count = counter(content, 'ioc.ip');
     const skipped = counter(content, 'ioc.local_skipped');
     // A missing build flag is compatible with older agents; an invalid one is not.
@@ -80,8 +81,9 @@ const observationScreen = (() => {
       const stale = staleStatus(now) || configError?.title === 'Stale snapshot';
       const notes = [el('strong', '', stale ? 'Current destination coverage unknown' : summary), el('small', stale ? 'shell-warning' : '',
         `${stale ? 'Stale status snapshot' : 'Last status snapshot'} · ${new Date(now).toLocaleTimeString()}. Refresh to check for changes.`),
-        el('p', '', 'These are sampled socket holders, not connection history. The TCP hook reports outbound connection attempts, ' +
-          'including refused attempts, not success or data transfer. It does not cover UDP or inbound connections.')];
+        el('p', '', 'These are sampled socket holders, not connection history. IP matching uses outbound connection attempts, ' +
+          'including refused attempts, not success or data transfer. It does not cover UDP or inbound connections. ' +
+          'Recent activity is separate from IP matching.')];
       if (truncated) notes.push(el('small', 'shell-warning', 'Status counters truncated. Affected counts are unknown.'));
       if (!stale) notes.push(
         el('p', '', validDates ? `Local IP lists loaded: ${lists}. Date concerns: ${concerns(dates)}. ` +
@@ -111,6 +113,157 @@ const observationScreen = (() => {
     return control;
   }
 
+  function scaled(value, unit, label) {
+    const hundredths = (value * 100n + unit / 2n) / unit;
+    const fraction = String(hundredths % 100n).padStart(2, '0').replace(/0+$/, '');
+    const prefix = hundredths * unit === value * 100n ? '' : '≈';
+    return `${prefix}${hundredths / 100n}${fraction ? '.' + fraction : ''} ${label}`;
+  }
+
+  function byteSize(value) {
+    if (value === undefined) return 'unknown';
+    const bytes = BigInt(value);
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+    let scale = 1n, index = 0;
+    while (index < units.length - 1 && bytes >= scale * 1024n) {
+      scale *= 1024n;
+      index++;
+    }
+    return scaled(bytes, scale, units[index]);
+  }
+
+  function elapsed(ns) {
+    if (ns < 1000n) return `${ns} ns`;
+    if (ns < 1000000n) return scaled(ns, 1000n, 'µs');
+    if (ns < 1000000000n) return scaled(ns, 1000000n, 'ms');
+    if (ns < 60000000000n) return scaled(ns, 1000000000n, 's');
+    const seconds = ns / 1000000000n;
+    const hours = seconds / 3600n;
+    return [hours >= 24n && `${hours / 24n}d`, hours > 0n && `${hours % 24n}h`,
+      `${seconds / 60n % 60n}m`, `${seconds % 60n}s`].filter(Boolean).join(' ');
+  }
+
+  function exactValues(label, index, ...lines) {
+    const details = el('details');
+    const summary = el('summary', '', label);
+    summary.append(el('span', 'sr-only', ` for record ${index + 1}`));
+    details.append(summary, el('small', '', 'Times in ns since boot'), ...lines.map(line => el('div', 'mono', line)));
+    return details;
+  }
+
+  function flowRow(flow, index) {
+    const item = el('li');
+    const outcome = flow.failed ? 'Failed (SYN sent to close)' : flow.closed === undefined ? 'Establishment observed · no close observed' :
+      flow.established === undefined ? 'Closed · establishment unknown' : 'Established then closed';
+    const start = BigInt(flow.started);
+    const times = [`Started ${elapsed(start)} after boot`];
+    if (flow.established !== undefined) times.push(`Setup ${elapsed(BigInt(flow.established) - start)}`);
+    if (flow.closed !== undefined) times.push(`Start to close ${elapsed(BigInt(flow.closed) - start)}`);
+    item.append(el('strong', '', outcome), el('span', 'mono', `Remote ${flow.remote} · Connector PID ${flow.process.pid}`),
+      el('small', '', times.join(' · ')), el('span', '', `Sent: ${byteSize(flow.sent)} · Received: ${byteSize(flow.received)}`),
+      exactValues('Connector and exact values', index, `Connector (PID@start) ${key(flow.process)}`,
+        `Started ${flow.started} · Established ${flow.established ?? 'unknown'} · Closed ${flow.closed ?? 'unknown'}`,
+        `Bytes sent: ${flow.sent ?? 'unknown'} · Received: ${flow.received ?? 'unknown'}`));
+    return item;
+  }
+
+  function packetRow(packet, index) {
+    const item = el('li');
+    item.append(el('strong', '', packet.outbound ? 'Observed outgoing' : 'Observed incoming'),
+      el('span', 'mono', `Local ${packet.local} · Remote ${packet.remote}`),
+      el('small', '', `${elapsed(BigInt(packet.at))} after boot · Payload: ${byteSize(packet.bytes)}`));
+    if (packet.query !== undefined) item.append(el('span', 'mono', `DNS question: ${packet.query}`));
+    item.append(exactValues('Exact values', index, `At ${packet.at} · Payload: ${packet.bytes} B`));
+    return item;
+  }
+
+  function networkControls(ctx, sample) {
+    const controls = el('div', 'obs-reports');
+    const open = button('Recent activity', () => {
+      if (ctx.signal.aborted) return;
+      show(tcp);
+      Desktop.modal('Recent activity', filters, panel);
+    }, 'obs-recent');
+    open.setAttribute('aria-haspopup', 'dialog');
+    controls.append(destinationCoverage(ctx), open);
+    const filters = el('div', 'shell-row obs-activity-filters');
+    filters.setAttribute('role', 'group');
+    filters.setAttribute('aria-label', 'Activity type');
+    const flows = button('TCP outcomes', () => show(true));
+    const packets = button('UDP / DNS', () => show(false));
+    filters.append(flows, packets);
+    const panel = el('section', 'obs-activity');
+    panel.tabIndex = 0;
+    const report = el('div');
+    report.setAttribute('role', 'status');
+    const note = el('p');
+    const list = el('ol');
+    panel.append(report, el('p', '', 'Separate from socket holders. Up to 64 recent records per protocol.'), note, list);
+    let tcp = true;
+
+    function describe() {
+      const { pipeline } = ctx.status;
+      const { stale, checks, cut, values } = agentCoverage.snapshot(ctx);
+      const count = name => stale ? null : values.get(name);
+      function flag(name, yes, no) {
+        const value = count(name);
+        return value === 1n ? yes : value === 0n ? no : 'unknown';
+      }
+      function monitor(name, live, off, legacy) {
+        if (!ctx.status.coverage) return legacy;
+        const state = checks.get(name)?.state ?? 'unknown';
+        return state === 'live' ? live : state === 'off' ? off : state.replaceAll('_', ' ');
+      }
+      // A pause clears both legacy gauges, even when DNS was requested.
+      const udp = monitor('udp_monitor', 'active', 'inactive', flag('network.udp.active', 'active', 'inactive'));
+      const dns = monitor('dns_queries', 'enabled', 'disabled', count('network.udp.active') === 1n ?
+        flag('network.dns.enabled', 'enabled', 'disabled') : 'unknown');
+      const tracking = monitor('tcp_flows', 'available', 'off', flag('sensor.process.tcp.available', 'available', 'unavailable'));
+      const availability = tcp ? `TCP tracking: ${tracking}` : `UDP: ${udp} · DNS questions: ${dns}`;
+      const losses = tcp ? ['missed', 'lost', 'invalid'] : ['dropped', 'invalid'];
+      if (!tcp && Desktop.items(pipeline).some(row => row.name === 'network.udp.pauses')) losses.push('pauses');
+      const counts = losses.map(name => [name, count((tcp ? 'sensor.process.tcp.' : 'network.udp.') + name)]);
+      const rows = tcp ? sample.tcp_flows : sample.udp_activity;
+      const summary = rows === undefined ? 'List not reported · activity unknown' :
+        rows.length ? `${rows.length} shown · newest first` : 'No entries in this snapshot';
+      report.replaceChildren(el('strong', '', `Last status · ${availability}`), el('div', '', summary));
+      const warnings = [sample.stale && 'Stale sample', stale && 'Stale status', pipeline?.truncated && 'Status counters truncated',
+        cut && 'Coverage checks truncated', sample.incomplete && 'Partial sample; older activity may be omitted'];
+      if (warnings.some(Boolean)) report.append(el('div', 'shell-warning', warnings.filter(Boolean).join(' · ')));
+      const failed = count('sensor.process.tcp.failed');
+      if (tcp && failed != null) report.append(el('small', '', `Failed connections observed since startup: ${failed} (not sensor loss)`));
+      if (!tcp && ctx.status.coverage && !stale) {
+        for (const [key, label] of [['udp_monitor', 'UDP'], ['dns_queries', 'DNS']]) {
+          report.append(el('small', '', `${label} · ${agentCoverage.monitorSettings(ctx.status.coverage, key)}`));
+        }
+      }
+      report.append(el('small', counts.some(([, n]) => n > 0n) ? 'shell-warning' : '',
+        `Gaps since startup — ${counts.map(([name, n]) => `${name}: ${n ?? 'unknown'}`).join(' · ')}`));
+    }
+
+    function show(isTcp) {
+      tcp = isTcp;
+      flows.setAttribute('aria-pressed', String(tcp));
+      packets.setAttribute('aria-pressed', String(!tcp));
+      panel.setAttribute('aria-label', tcp ? 'TCP outcomes' : 'UDP and DNS observations');
+      describe();
+      note.textContent = tcp ? 'A close can be missed. The original connector may not own every byte. Per-socket counters at close are not wire totals.' :
+        'UDP monitoring and DNS questions are opt-in. Local observations only; no process attribution, proof of delivery or response.';
+      const rows = tcp ? sample.tcp_flows : sample.udp_activity;
+      list.replaceChildren(...(rows ?? []).map(tcp ? flowRow : packetRow));
+      panel.scrollTop = 0;
+    }
+
+    const expiry = setTimeout(() => { if (panel.isConnected) describe(); }, Math.max(0, ctx.now + 60000 - Date.now()));
+    ctx.signal.addEventListener('abort', () => {
+      clearTimeout(expiry);
+      panel.closest('dialog')?.close();
+      filters.remove();
+      panel.remove();
+    }, { once: true });
+    return controls;
+  }
+
   function coverage(sample, screen, processes, rows, stale) {
     const processGaps = gaps(sample.gaps);
     const socketGaps = gaps(sample.socket_gaps);
@@ -126,9 +279,10 @@ const observationScreen = (() => {
     const fewer = sample.offered < sample.eligible;
     const unread = processes.length < sample.offered;
     // Socket rows depend on offered process details; fewer or unread keys can omit holders on Network.
-    const partial = here.length || processGaps || unread || fewer ||
-      (screen.route === 'network' && socketGaps) || (sample.incomplete && !other.length);
-    const state = [stale && 'Stale sample', partial && `Partial ${label} coverage`].filter(Boolean).join(' · ');
+    const routeGaps = here.length || processGaps || unread || fewer;
+    const unspecified = sample.incomplete && !routeGaps && !other.length;
+    const partial = routeGaps ? `Partial ${label} coverage` : unspecified ? 'Partial sample' : '';
+    const state = [stale && 'Stale sample', partial].filter(Boolean).join(' · ');
     const disclosure = el('details', 'obs-coverage');
     const heading = el('summary', state ? 'obs-warning' : '');
     const title = state || (other.length ? 'Other sample limitations' : 'Sample details');
@@ -141,6 +295,7 @@ const observationScreen = (() => {
       el('p', 'mono', `Observed (ns): ${sample.observed_ns} · age (ns): ${sample.age_ns}`),
       el('p', '', `Process keys: ${sample.offered} offered of ${sample.eligible} eligible · ${processes.length} with details · ${sample.sockets.length} socket holders`));
     if (sample.incomplete) info.append(el('p', '', 'The agent marked the overall sample incomplete.'));
+    if (unspecified) info.append(el('p', '', 'The cause is unknown. Trimming recent network activity alone can mark a sample incomplete.'));
     if (rows.some(row => row.process?.executable?.package?.truncated)) info.append(el('p', '', 'Package name truncated.'));
     if (fewer) info.append(el('p', '', 'Fewer process keys were offered than were eligible; others are not in this window.'));
     if (unread) info.append(el('p', '', `${sample.offered - processes.length} offered process keys could not be read.`));
@@ -449,7 +604,7 @@ const observationScreen = (() => {
         }
       };
       const { disclosure, state } = coverage(sample, screen, processes, rows, origin.stale());
-      const destination = screen.route === 'network' ? destinationCoverage(ctx) : null;
+      const destination = screen.route === 'network' ? networkControls(ctx, sample) : null;
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
         if (destination) page.append(destination);

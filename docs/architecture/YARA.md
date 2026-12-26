@@ -1,6 +1,6 @@
 # YARA-X scanning
 
-- Status: content format 1, engine part of P3.3.2
+- Content format: 1 (P3.3.2)
 - Code: `crates/engine/src/yara/`
 - Related: [DETECTION.md](DETECTION.md) (content scanning),
   [IOC-LISTS.md](IOC-LISTS.md) (hashing and the verdict cache),
@@ -10,10 +10,11 @@
 
 The engine compiles YARA rule files into one rule set and scans one open
 file with it, within size, time and memory limits. It returns a verdict;
-a match becomes an alert through the alert builder (section 8).
+a retained hit can become an alert through the alert builder (section 8).
 
-The agent runs `scan` on demand and `live-scan` for pinned executables
-**after** exec and verified targets in the fixed watches. See
+The agent uses a separate `scan` worker on demand. One `live-scan` worker
+serves pinned executables **after** exec, fixed system watches and opt-in
+Downloads checks. See
 [triggers and bounds](DETECTION.md#content-scanning-and-updates).
 Startup scans (P3.3.5), schedules (P3.3.6), archives (P6.5.1) and the
 scanner sandbox (P6.3.2) are planned. The starter rules of the
@@ -34,9 +35,9 @@ bytes. The caller reads the files; for a pack they are the files of
 - A file's name is `<namespace>.yar`. The namespace is 1 to 64 bytes of
   `A-Z`, `a-z`, `0-9`, `_`, `-`. Each file compiles in its own namespace,
   so two files may use the same rule name.
-- The set loads all or nothing: any finding refuses the whole set, and
-  the caller keeps the set it had. YARA content comes only from packs,
-  which load all or nothing too (PACKS.md 7.4).
+- YARA content comes only from packs. A compilation error refuses the
+  whole pack. A refused reload keeps the active pack; without an active
+  pack, local behavior and IOC files can load without YARA (PACKS.md 7.4).
 - Compilation never panics toward the caller: a panic inside YARA-X is
   caught and reported as Y010. Rule sources are hostile input
   (THREAT-MODEL.md); the limits of section 5 are checked before any byte
@@ -61,7 +62,13 @@ syntax with these restrictions, enforced by the compiler.
 - No external variables are defined: a rule that uses one fails with an
   unknown identifier.
 - Rule metadata is free; this format gives no key a meaning. Private
-  rules never appear in a verdict.
+  rules count toward `yara.rules` in `syte-ctl status` and `yara_rules`
+  in a scan summary, but never appear in a verdict.
+  `YaraRules::public_rule_count()` excludes those helpers; `status` reports
+  it as `yara.public_rules` when a set is loaded. Neither count establishes
+  that a file was checked. The
+  [source inventory](../../rules/README.md) distinguishes public rules,
+  private helpers and the public test rule.
 
 A change that would refuse a file this agent accepts today is a new
 format version (PACKS.md 4.2).
@@ -137,7 +144,7 @@ defaults the caller may change per scan (`ScanLimits`).
 | Patterns | 16384 | with the match cap, bounds scan memory |
 | Compiled size | 64 MiB | serialized form of the set |
 | Scanned file size | 32 MiB | one buffer per scanner |
-| Scan time | 5 s | per file: hashing (with the read) and matching |
+| Scan time | 5 s | default and on demand; 2 s for live scans, including hashing and matching |
 | Matches kept per pattern | 64 | with the pattern limit, bounds scan memory |
 | Matched rules per verdict | 16 | further matches are counted |
 | Metadata entries per rule | 16 | further entries are dropped |
@@ -180,8 +187,19 @@ scan:
 | `NotChecked` | the file changed while it was read, is not a regular file, or an I/O error (`NotChecked` of the IOC check) |
 | `Failed` | YARA-X returned another error or panicked; a short message |
 
-Only `Clean` says nothing matched. `TimedOut` and `Failed` are not
-clean: the caller retries later or reports them (P3.3.3 decides).
+Only `Clean` means YARA-X completed without a hit. The agent's
+[on-demand results](../../crates/ctl/README.md#scan) combine this verdict
+with SHA-256 lookup but keep `yara_check` separate from `ioc_check`:
+
+- A non-target (`not_target`) needs a completed IOC lookup for `clean`.
+  A digest alone gives `skipped` with reason `no_detector`. A set of
+  private helpers alone makes YARA `unavailable` and the scan incomplete,
+  even with a hash list. An IOC hit still counts.
+- An IOC hit on a verified digest can yield `matched` despite a YARA
+  timeout; without a hit that timeout yields `timed_out`. Neither is a
+  complete scan. A YARA failure gives `skipped` with reason `error` on
+  demand. The live file worker can still try hashing within its budget;
+  it never caches a failed scan as clean.
 
 ## 7. Memory
 
@@ -206,19 +224,22 @@ scanning workers (P3.3.3) times the buffer is the main lever.
 
 ## 8. Alerts
 
-A `Matched` verdict raises one alert per matched rule through
-`build_yara_alert` (or `Alerter::yara`):
+A `Matched` verdict supplies up to 16 public hits. On demand, further hits
+count toward `findings_dropped`, not additional matched files. Each retained
+hit is eligible for a separate alert through `build_yara_alert` (or
+`Alerter::yara`), subject to delivery, allowlisting and deduplication:
 
-- Rule id: `yara:<namespace>:<rule>`, for example `yara:demo:eicar_test`.
+- Rule id: `yara:<namespace>:<rule>`, for example
+  `yara:syte-test:eicar_test_file`.
   Allowlist entries of the rule scope use this id. The whole id must fit
   the 256-byte name limit of the alert (`NAME_MAX_BYTES`), so it is never
   cut: a public rule whose id is longer refuses the set (Y011).
 - Title: `YARA rule matched: <rule>`; the rule name is pack content, not
   text from the monitored system.
-- Category `malware`, severity `high`, confidence `medium`: YARA rules
-  are heuristics, so by default they do not meet the `high` confidence
-  automatic response needs (RESPONSE.md, condition 2). No ATT&CK ids.
+- Category `malware`, severity `high`, confidence `medium`. No ATT&CK ids.
+  A hit does not trigger automatic response.
 - Evidence: the file with path, id and digest; for an event trigger the
-  event and its process when known, as for an IOC hash match.
+  event and its process when known, as for an IOC hash match. Rule metadata
+  and the count of further hits stay in the engine verdict, not the alert.
 - Dedupe key: the rule id, the trigger's process and the file, as for an
   IOC hash match.

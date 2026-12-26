@@ -441,9 +441,29 @@ impl Store {
     /// `last_seen`, each the event's `ts_wall` when absent. The alert
     /// takes the next change position.
     pub fn store_alert(&mut self, alert: &Event, events: &[Event]) -> Result<AlertSeq> {
+        self.store_alert_bounded(alert, events, u64::MAX)
+    }
+
+    /// [`Store::store_alert`] with a ceiling on live database pages, in
+    /// bytes, including [`crate::ACK_HEADROOM_BYTES`] for acknowledgements.
+    /// Checks the complete insert, including links and indices, under the
+    /// write lock. Only if needed, tries to reclaim space from the oldest
+    /// acknowledged alerts (at most eight, 32 links, 1 MiB of payload,
+    /// 25 ms cooperative time budget). [`Error::Capacity`] rolls back
+    /// all removals and both sequence numbers with the failed insert.
+    /// A slice larger than the evidence list can represent is [`Error::Encode`].
+    pub fn store_alert_bounded(
+        &mut self,
+        alert: &Event,
+        events: &[Event],
+        max_bytes: u64,
+    ) -> Result<AlertSeq> {
         let Some(payload) = alert.alert() else {
             return Err(Error::NotAnAlert);
         };
+        if events.len() > syte_common::limits::ALERT_EVENTS_MAX {
+            return Err(Error::Encode);
+        }
         let key = alert.key();
         let cited = payload.evidence.events.items();
         let mut rows = Vec::with_capacity(events.len());
@@ -503,7 +523,7 @@ impl Store {
             tx.prepare_cached(INSERT_LINK)?
                 .execute(params![seq, boot, id, position])?;
         }
-        tx.commit()?;
+        self.pruning.commit_alert(tx, changed, max_bytes)?;
         u64::try_from(seq)
             .map(AlertSeq)
             .map_err(|_| Error::Malformed("alerts.seq"))
@@ -696,6 +716,20 @@ impl Store {
         count: NonZeroU32,
         last_seen: WallTime,
     ) -> Result<Option<AlertChange>> {
+        self.update_alert_bounded(key, count, last_seen, u64::MAX)
+    }
+
+    /// [`Store::update_alert`] with the same budget and bounded reclamation
+    /// as [`Store::store_alert_bounded`]. A stale repeat is still
+    /// a no-op. [`Error::Capacity`] rolls back the revision and any reopen
+    /// audit record together, leaving the acknowledgement intact.
+    pub fn update_alert_bounded(
+        &mut self,
+        key: EventKey,
+        count: NonZeroU32,
+        last_seen: WallTime,
+        max_bytes: u64,
+    ) -> Result<Option<AlertChange>> {
         let boot = &key.boot_id.as_bytes()[..];
         let id = u64_to_sql(key.event_id.get());
         let tx = self
@@ -739,7 +773,7 @@ impl Store {
             tx.prepare_cached(AUDIT_REOPEN)?
                 .execute(params![last_seen, boot, id])?;
         }
-        tx.commit()?;
+        self.pruning.commit_alert(tx, changed, max_bytes)?;
         Ok(Some(AlertChange {
             changed: ChangeSeq(
                 u64::try_from(changed).map_err(|_| Error::Malformed("alerts.changed_seq"))?,

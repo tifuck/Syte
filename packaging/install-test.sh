@@ -511,7 +511,7 @@ agent version   0.0.1
 
 counters
   rules.pack.default.version  $(awk '$1 == "#version:" { print $2 }' "$repo/rules/pack.manifest")
-  rules.loaded  10
+  rules.loaded  13
   rules.last_pack_refused  0
   sensor.process.built_in  1
   sensor.process.attached  1
@@ -695,10 +695,34 @@ printf '[updates]\npublic_keys = [\n]\n[response] # local\n\tmode=\t"audit"  # k
 cp "$stage/$config" "$work/expected-config"
 apply
 cmp "$work/expected-config" "$stage/$config"
+# The previous commented defaults and explicit monitor settings survive upgrades.
+sed '/^# These monitors /,/^#watch_user_persistence = false$/d' "$config" > "$stage/$config"
+cp "$stage/$config" "$work/expected-config"
+apply
+cmp "$work/expected-config" "$stage/$config"
+printf '%s\n' '[agent] # local' '  dns_queries=true' 'scan_downloads = false' \
+	'udp_monitor = true # needed for DNS' 'watch_user_persistence=true' \
+	'[response]' 'mode = "audit"' '[updates]' 'enabled = true' > "$stage/$config"
+cp "$stage/$config" "$work/expected-config"
+apply
+cmp "$work/expected-config" "$stage/$config"
 bad_config() {
 	printf '%s\n' "$@" > "$stage/$config"
 	unchanged 'cannot safely resolve control.socket_path' apply
 }
+bad_config 'agent.udp_monitor = true'
+bad_config '[agent]' 'dns_queries = true'
+bad_config '[agent]' 'udp_monitor = false # = true' 'dns_queries = true'
+bad_config '[agent]' 'udp_monitor = false' ' udp_monitor=true'
+bad_config '[agent]' 'scan_downloads = true' '[agent]' 'udp_monitor = true'
+bad_config '[agent]' 'scan_downloads = true' 'state_dir = "/var/lib/example"'
+bad_config '[agent]' 'udp_monitor = true' '[control]' 'socket_path = "/run/example.sock"'
+bad_config '[updates]' 'udp_monitor = true'
+bad_config '[updates]' 'base_url = """' '[agent]' 'udp_monitor = true # """'
+for invalid in 'scan_downloads = "true"' 'scan_downloads = 1' '"udp_monitor" = true' \
+	'watch_user_persistence = true extra' 'udp_monitor = true; dns_queries = true' 'udp_watch = true'; do
+	bad_config '[agent]' "$invalid"
+done
 bad_config 'response.mode = "off"'
 bad_config '[control]' 'mode = "audit"'
 bad_config '[updates]' 'mode = "protect"'
@@ -775,10 +799,12 @@ cp "$work/agent" "$agent"
 scan="$pack/ioc/eset-linux.ioc.txt $pack/yara/eset-linux.yar $pack/yara/reversinglabs-linux.yar $pack/yara/syte-test.yar"
 preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
 temp_exec_rules="$pack/behavior/command-and-control/LNX-C2-0002.yaml $pack/behavior/persistence/LNX-PERSIST-0005.yaml"
+v11_rules="$pack/behavior/command-and-control/LNX-C2-0003.yaml $pack/behavior/persistence/LNX-PERSIST-0006.yaml
+$pack/behavior/persistence/LNX-PERSIST-0007.yaml"
 # The behavior rules after the first, absent from receipts of pack v4 and older.
 rules="$pack/behavior/execution/LNX-EXEC-0001.yaml $pack/behavior/execution/LNX-EXEC-0008.yaml
 $pack/behavior/execution/LNX-EXEC-0009.yaml $pack/behavior/command-and-control/LNX-C2-0001.yaml
-$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml $preload_rule $temp_exec_rules"
+$pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-PERSIST-0002.yaml $preload_rule $temp_exec_rules $v11_rules"
 # Turns the installation in $stage into one an older installer left: the
 # files named in $@ and the pack directories they leave empty are gone,
 # and the receipt owns the rest, in the installer's order.
@@ -891,7 +917,7 @@ owns_pack() {
 	cp "$os" "$stage/usr/lib/os-release"
 	manifest 0.0.1
 	apply
-	legacy "$preload_rule" $temp_exec_rules
+	legacy "$preload_rule" $temp_exec_rules $v11_rules
 	echo foreign > "$stage/$preload_rule"
 	manifest 0.0.2
 	unchanged 'foreign packaged content' apply
@@ -899,21 +925,22 @@ owns_pack() {
 	rm "$stage/$preload_rule"
 	apply
 	owns_pack
-	legacy "$preload_rule" $temp_exec_rules
+	legacy "$preload_rule" $temp_exec_rules $v11_rules
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )
-# A pack v8 receipt owns neither new rule. Refuse either foreign file,
-# roll back an interrupted upgrade, then verify both receipt generations.
-(
-	stage=$work/legacy-temp-exec
+# Older receipts do not authorize replacing or removing later rules.
+# Check foreign files, interrupted and successful upgrades and removal.
+legacy_upgrade() (
+	stage=$work/legacy-$1
+	shift
 	mkdir -p "$stage/usr/lib"
 	cp "$os" "$stage/usr/lib/os-release"
 	manifest 0.0.1
 	apply
-	legacy $temp_exec_rules
+	legacy "$@"
 	manifest 0.0.2
-	for rule in $temp_exec_rules; do
+	for rule in "$@"; do
 		echo foreign > "$stage/$rule"
 		unchanged 'foreign packaged content' apply
 		unchanged 'foreign packaged content' sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
@@ -929,10 +956,12 @@ owns_pack() {
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 	apply
-	legacy $temp_exec_rules
+	legacy "$@"
 	sh "$stage/usr/lib/syte/remove.sh" --stage "$stage" --all
 	[ ! -e "$stage/usr/lib/syte" ] && [ ! -e "$stage/usr/share/syte" ] || exit 1
 )
+legacy_upgrade v8 $temp_exec_rules $v11_rules
+legacy_upgrade v10 $v11_rules
 # Fail after linking the old unit, when both binaries have been replaced
 # but the old unit and its backup still refer to the same inode.
 awk '

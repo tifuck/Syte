@@ -3,6 +3,7 @@
 //! (section "Control socket") describe the conversation.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
@@ -950,14 +951,22 @@ pub struct ScanFile {
     /// (never followed), `special` (FIFO, socket or device, never
     /// opened), `not_regular`, `other_filesystem` (never crossed),
     /// `excluded` (a virtual file system such as `/proc`), `unreadable`,
-    /// `changed` (while it was read), `too_deep` or `error` (the scanner
-    /// failed); `null` otherwise.
+    /// `changed` (while it was read), `too_deep`, `no_detector` (no
+    /// applicable check) or `error` (the scanner failed); `null` otherwise.
     pub reason: Option<Ident>,
     /// The content's SHA-256, when the file was read in full.
     pub sha256: Option<Sha256>,
     /// The rule ids that matched, as on the alerts they raise:
     /// `ioc:<list id>` and `yara:<namespace>:<rule>`.
     pub matches: List<NameText, SCAN_MATCHES_MAX>,
+    /// SHA-256 indicator check: `checked`, `unavailable`, `not_target`,
+    /// `timed_out`, `skipped` or `failed`. Missing means unknown, even
+    /// with a digest or a legacy `clean` outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ioc_check: Option<Ident>,
+    /// YARA check, with the same states as `ioc_check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yara_check: Option<Ident>,
 }
 
 /// Body of `scan`: the summary after the `scan_file` lines.
@@ -994,6 +1003,16 @@ pub struct ScanSummary {
     /// `time_limit`, `entry_limit`, `file_limit`, `byte_limit` or
     /// `shutdown`; `null` when it finished.
     pub stopped: Option<Ident>,
+    /// Complete checks and no missing findings at enqueue. Not a verdict
+    /// of no matches or proof of persistence. Missing means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// Findings accepted into the alert inbox, not committed writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_queued: Option<u32>,
+    /// Findings not accepted into the inbox. Missing means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings_dropped: Option<u32>,
 }
 
 /// Most processes in one `observations` sample: the whole live process
@@ -1138,6 +1157,109 @@ impl ObservedSocket {
     }
 }
 
+/// Observed transitions of one outbound TCP socket. Times use `CLOCK_BOOTTIME`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpFlow {
+    /// Original connecting lifetime, not necessarily the holder or sender.
+    pub process: ProcessKey,
+    /// Peer of the outbound attempt.
+    pub remote: SocketAddr,
+    /// Entry into `SYN_SENT`.
+    pub started: MonoTime,
+    /// Observed establishment. Absence does not imply failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established: Option<MonoTime>,
+    /// Observed close, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<MonoTime>,
+    /// Explicit `SYN_SENT` to `CLOSE` transition only.
+    pub failed: bool,
+    /// Socket `bytes_sent` at close, not total wire traffic.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sent: Option<u64>,
+    /// Socket `bytes_received` at close, not total wire traffic.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub received: Option<u64>,
+}
+
+impl TcpFlow {
+    /// Whether the lifetime, transitions and optional close counters agree.
+    pub fn valid(&self) -> bool {
+        let last = self.established.unwrap_or(self.started);
+        self.process.pid() != 0
+            && self.process.start_ns() <= self.started.as_nanos()
+            && self.started.as_nanos() != 0
+            && self.remote.port() != 0
+            && !self.remote.ip().is_unspecified()
+            && !self.remote.ip().is_multicast()
+            && last >= self.started
+            && self.sent.is_some() == self.received.is_some()
+            && match self.closed {
+                Some(end) => end >= last && (!self.failed || self.established.is_none()),
+                None => self.established.is_some() && !self.failed && self.sent.is_none(),
+            }
+    }
+}
+
+/// One local UDP packet observation, not evidence of delivery or a response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpObservation {
+    /// Local endpoint at observation.
+    pub local: SocketAddr,
+    /// Other packet endpoint.
+    pub remote: SocketAddr,
+    /// True for a locally observed outgoing packet.
+    pub outbound: bool,
+    /// When observed on `CLOCK_BOOTTIME`.
+    pub at: MonoTime,
+    /// UDP payload length in bytes.
+    pub bytes: u32,
+    /// Lowercase ASCII question name of a standard DNS query, without a final dot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<NameText>,
+}
+
+impl UdpObservation {
+    /// Check packet bounds and the optional question, not the peer's identity.
+    pub fn valid(&self) -> bool {
+        let max_payload = if self.local.is_ipv4() { 65_507 } else { 65_527 };
+        self.at.as_nanos() != 0
+            && self.local.is_ipv4() == self.remote.is_ipv4()
+            && [self.local, self.remote]
+                .iter()
+                .all(|ep| ep.port() != 0 && !ep.ip().is_unspecified() && !ep.ip().is_multicast())
+            && self.bytes <= max_payload
+            && self.query.as_ref().is_none_or(|name| {
+                // DNS header, label lengths and root, QTYPE and QCLASS.
+                self.outbound
+                    && self.remote.port() == 53
+                    && self.bytes as usize >= 18 + name.len()
+                    && valid_question_name(name)
+            })
+    }
+}
+
+fn valid_question_name(name: &NameText) -> bool {
+    !name.is_truncated()
+        && name.len() <= 253
+        && name.as_bytes().split(|&b| b == b'.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with(b"-")
+                && !label.ends_with(b"-")
+                && label
+                    .iter()
+                    .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+        })
+}
+
 /// Reads that did not count, by cause. Counts of causes, not of distinct
 /// processes; never proof of inactivity. Every field is required.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1196,6 +1318,29 @@ pub struct ObservationSample {
     pub gaps: ObservationGaps,
     /// Descriptor and network table gaps.
     pub socket_gaps: ObservationGaps,
+    /// Recent TCP activity, newest first, independent of the sampled holders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_flows: Option<List<TcpFlow, 64>>,
+    /// Recent UDP observations, newest first, independent of the holder sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_activity: Option<List<UdpObservation, 64>>,
+}
+
+impl ObservationSample {
+    /// Check the optional recent lists independently of process and socket coverage.
+    pub fn valid_activity(&self) -> bool {
+        self.tcp_flows.as_ref().is_none_or(|flows| {
+            !flows.is_truncated()
+                && flows.items().iter().all(TcpFlow::valid)
+                && flows
+                    .items()
+                    .is_sorted_by(|a, b| a.closed.or(a.established) >= b.closed.or(b.established))
+        }) && self.udp_activity.as_ref().is_none_or(|packets| {
+            !packets.is_truncated()
+                && packets.items().iter().all(UdpObservation::valid)
+                && packets.items().is_sorted_by(|a, b| a.at >= b.at)
+        })
+    }
 }
 
 /// Parameters of `events.tail`.
@@ -1857,14 +2002,87 @@ impl SharedBody {
     }
 }
 
+/// Restart-only monitor policy, not evidence that a sensor is attached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSettings {
+    /// Observe local UDP endpoints and packet sizes.
+    pub udp_monitor: bool,
+    /// Include selected outgoing DNS question names.
+    pub dns_queries: bool,
+    /// Check eligible files directly in Downloads.
+    pub scan_downloads: bool,
+    /// Observe selected user persistence paths.
+    pub watch_user_persistence: bool,
+}
+
+/// Alert delivery for this agent boot only. No continuity across restarts
+/// or acknowledgement by a client is implied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryHealth {
+    /// An unresolved delivery failure.
+    pub degraded: bool,
+    /// Failure episodes, including any current episode.
+    #[serde(with = "wire::decimal_u64")]
+    pub episodes: u64,
+    /// Known unrecoverable losses.
+    #[serde(with = "wire::decimal_u64")]
+    pub losses: u64,
+    /// Retry attempts, not successes.
+    #[serde(with = "wire::decimal_u64")]
+    pub retries: u64,
+    /// Age of the last verified write, unknown until one succeeds.
+    pub last_write_age_s: Option<u32>,
+    /// Live bytes measured at the last successful prune exceeded the budget.
+    /// A refused write alone does not set this flag.
+    pub over_budget: bool,
+}
+
+/// One bounded observation. Names and reasons are snake-case codes, not
+/// paths, packet data, rule text or system error messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageCheck {
+    /// Scope, e.g. `process_exec` or the name of a monitor setting.
+    pub name: Ident,
+    /// `live`, `off`, `restart_required`, `paused`, `degraded`, `stale`,
+    /// `unavailable` or `unknown`.
+    pub state: Ident,
+    /// Evidence for the state, scoped to this agent run.
+    pub reason: Ident,
+    /// Whether this check must be live for a healthy summary.
+    pub required: bool,
+    /// Whole seconds since the last known successful check, capped at
+    /// `u32::MAX`. Not the age of an event or proof of current coverage.
+    /// Absent when unmeasured or reported by an older agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_age_s: Option<u32>,
+}
+
+/// Evidence sampled at [`Status::uptime_ns`] within [`Status::boot_id`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// Successful reload count of the running configuration and rules.
+    #[serde(with = "wire::decimal_u64")]
+    pub generation: u64,
+    /// Settings in the last accepted file (or startup defaults).
+    pub requested: MonitorSettings,
+    /// Settings actually applied at startup.
+    pub running: MonitorSettings,
+    /// Observations, distinct from both policy and startup probes.
+    pub checks: List<CoverageCheck, 64>,
+    /// Missing when delivery cannot be observed.
+    pub delivery: Option<DeliveryHealth>,
+    /// Latest manual summary only. Its own generation may be older.
+    pub last_scan: Option<ScanSummary>,
+}
+
 /// Body of `status`: the agent's state.
 ///
 /// Wire form: `{"agent_version":<Text>,"schema_version":1,
 /// "host_id":"<uuid>","boot_id":"<uuid>","uptime_ns":"<decimal>",
 /// "sensors":[<SensorStatus>,...],"pipeline":[<Counter>,...],
-/// "capabilities":[<Capability>,...],"rule_health":<RuleHealth>}`.
-/// `rule_health` is optional. Lists are always written; a missing list
-/// decodes as empty; unknown fields are ignored.
+/// "capabilities":[<Capability>,...],"rule_health":<RuleHealth>,"coverage":<Coverage>}`.
+/// `rule_health` and `coverage` are optional. Top-level lists are always
+/// written; a missing list decodes as empty; unknown fields are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// The agent's version, for example `0.1.0`.
@@ -1893,54 +2111,9 @@ pub struct Status {
     /// to keep every other control response small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_health: Option<Box<RuleHealth>>,
-}
-
-impl Status {
-    /// Why coverage is not complete, from `status`; empty when it is. A
-    /// counter that is not reported (also in a cut list) is not coverage.
-    pub fn health_problems(&self) -> Vec<String> {
-        let value = |name: &str| {
-            self.pipeline
-                .items()
-                .iter()
-                .find(|c| c.name.as_str() == name)
-                .map(|c| c.value)
-        };
-        let not_one = |name: &str| match value(name) {
-            Some(1) => None,
-            Some(v) => Some(format!("{name} {v}")),
-            None => Some(format!("{name} not reported")),
-        };
-        let mut out = Vec::new();
-        for (name, what) in [
-            ("consumer.failed", "the event consumer failed"),
-            ("alerts.failed", "the alert service failed"),
-        ] {
-            if value(name) == Some(1) {
-                out.push(format!("{what} ({name} 1)"));
-            }
-        }
-        if let Some(why) = not_one("alerts.store_available") {
-            out.push(format!("alert store unavailable ({why})"));
-        }
-        if value("sensor.process.built_in") == Some(0) {
-            out.push("no process sensor in this build: process events are not covered".to_owned());
-        } else if let Some(why) = not_one("sensor.process.attached") {
-            out.push(format!("process.exec not covered ({why})"));
-        } else {
-            for hook in ["fork", "exit"] {
-                if let Some(why) = not_one(&format!("sensor.process.{hook}.attached")) {
-                    out.push(format!("process.{hook} not covered ({why})"));
-                }
-            }
-        }
-        for c in self.capabilities.items() {
-            if c.required && !c.available {
-                out.push(format!("required capability {} unavailable", c.name));
-            }
-        }
-        out
-    }
+    /// Absent on older agents: coverage is unknown, not healthy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Box<Coverage>>,
 }
 
 /// Rule input and evaluation counters since startup, as decimal strings.
@@ -3075,6 +3248,8 @@ mod tests {
                 matches: List::from_items(
                     (0..=SCAN_MATCHES_MAX).map(|_| NameText::from_partial_bytes(&[0; 256])),
                 ),
+                ioc_check: Some(ident("checked")),
+                yara_check: Some(ident("timed_out")),
             })),
             Response::Scan(Box::new(ScanSummary {
                 boot_id,
@@ -3089,6 +3264,9 @@ mod tests {
                 bytes: u64::MAX,
                 elapsed_ns: u64::MAX,
                 stopped: Some(ident("time_limit")),
+                complete: Some(false),
+                findings_queued: Some(u32::MAX),
+                findings_dropped: Some(1),
             })),
         ] {
             let line = ResponseLine {
@@ -3165,6 +3343,8 @@ mod tests {
                     ),
                     gaps,
                     socket_gaps: gaps,
+                    tcp_flows: None,
+                    udp_activity: None,
                 })),
             }
         };
@@ -3180,6 +3360,153 @@ mod tests {
         // Escaping makes each control byte six: the agent trims those.
         let escaped = line(&[0; 512], &[0; 255], 0);
         assert_eq!(escaped.encode(), Err(LineError::TooLong));
+    }
+
+    fn flow() -> TcpFlow {
+        TcpFlow {
+            process: ProcessKey::new(7, 10),
+            remote: "[2001:db8::1]:443".parse().unwrap(),
+            started: MonoTime::from_nanos(11),
+            established: None,
+            closed: Some(MonoTime::from_nanos(13)),
+            failed: false,
+            sent: None,
+            received: None,
+        }
+    }
+
+    #[test]
+    fn tcp_close_does_not_imply_failure_or_known_counters() {
+        let mut tcp = flow();
+        assert!(tcp.valid());
+        let wire = serde_json::to_value(&tcp).unwrap();
+        assert_eq!(wire["started"], "11");
+        assert_eq!(wire["closed"], "13");
+        for field in ["established", "sent", "received"] {
+            assert!(wire.get(field).is_none());
+        }
+        tcp.failed = true;
+        assert!(tcp.valid());
+        tcp.established = Some(MonoTime::from_nanos(12));
+        assert!(!tcp.valid());
+        tcp.failed = false;
+        tcp.sent = Some(u64::MAX);
+        assert!(!tcp.valid());
+        tcp.received = Some(0);
+        assert!(tcp.valid());
+        let mut wire = serde_json::to_value(&tcp).unwrap();
+        assert_eq!(wire["sent"], u64::MAX.to_string());
+        assert_eq!(wire["received"], "0");
+        assert_eq!(
+            serde_json::from_value::<TcpFlow>(wire.clone()).unwrap(),
+            tcp
+        );
+        wire["sent"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<TcpFlow>(wire).is_err());
+        tcp.closed = None;
+        assert!(!tcp.valid());
+        tcp.sent = None;
+        tcp.received = None;
+        assert!(tcp.valid());
+        tcp.established = None;
+        assert!(!tcp.valid());
+    }
+
+    #[test]
+    fn tcp_transitions_must_follow_the_connecting_lifetime() {
+        let mut tcp = flow();
+        for at in [9, 14] {
+            tcp.established = Some(MonoTime::from_nanos(at));
+            assert!(!tcp.valid());
+        }
+        tcp.established = None;
+        tcp.process = ProcessKey::new(7, 12);
+        assert!(!tcp.valid());
+        tcp.process = ProcessKey::new(0, 10);
+        assert!(!tcp.valid());
+    }
+
+    fn packet() -> UdpObservation {
+        UdpObservation {
+            local: "192.0.2.1:45678".parse().unwrap(),
+            remote: "192.0.2.2:53".parse().unwrap(),
+            outbound: true,
+            at: MonoTime::from_nanos(20),
+            bytes: 29,
+            query: Some(NameText::from("example.com")),
+        }
+    }
+
+    #[test]
+    fn udp_questions_are_bounded_and_canonical() {
+        let mut udp = packet();
+        assert!(udp.valid());
+        let wire = serde_json::to_value(&udp).unwrap();
+        assert_eq!(wire["bytes"], 29);
+        assert_eq!(wire["at"], "20");
+        assert_eq!(wire["query"], "example.com");
+        udp.outbound = false;
+        assert!(!udp.valid());
+        udp.outbound = true;
+        udp.bytes = 28;
+        assert!(!udp.valid());
+        udp.bytes = 512;
+        for bad in ["", "a.", "a..b", "A", "a b", "a\n", "é", &"a".repeat(64)] {
+            udp.query = Some(NameText::from(bad));
+            assert!(!udp.valid(), "{bad:?}");
+        }
+        udp.query = Some(NameText::from_partial_bytes(b"example"));
+        assert!(!udp.valid());
+        udp.query = None;
+        assert!(udp.valid());
+        assert!(serde_json::to_value(&udp).unwrap().get("query").is_none());
+        udp.bytes = 65_508;
+        assert!(!udp.valid());
+        udp.bytes = 0;
+        udp.remote = "[2001:db8::1]:53".parse().unwrap();
+        assert!(!udp.valid());
+    }
+
+    #[test]
+    fn recent_lists_are_optional_independent_and_never_cut() {
+        let mut sample = ObservationSample {
+            boot_id: BOOT.parse().unwrap(),
+            observed_ns: MonoTime::from_nanos(1),
+            age_ns: 0,
+            stale: false,
+            incomplete: false,
+            eligible: 0,
+            offered: 0,
+            processes: List::new(),
+            sockets: List::new(),
+            gaps: ObservationGaps::default(),
+            socket_gaps: ObservationGaps::default(),
+            tcp_flows: None,
+            udp_activity: None,
+        };
+        let old = serde_json::to_value(&sample).unwrap();
+        assert!(old.get("tcp_flows").is_none() && old.get("udp_activity").is_none());
+        assert_eq!(
+            serde_json::from_value::<ObservationSample>(old).unwrap(),
+            sample
+        );
+        assert!(sample.valid_activity());
+        let mut earlier = flow();
+        earlier.closed = Some(MonoTime::from_nanos(12));
+        sample.tcp_flows = Some(List::from_items([earlier, flow()]));
+        assert!(!sample.valid_activity());
+        sample.tcp_flows = Some(List::from_items(std::iter::repeat_n(flow(), 64)));
+        sample.udp_activity = Some(List::from_items(std::iter::repeat_n(packet(), 64)));
+        assert!(sample.valid_activity());
+        let mut wire = serde_json::to_value(&sample).unwrap();
+        wire["udp_activity"][0]["query"] = serde_json::json!("A");
+        let invalid: ObservationSample = serde_json::from_value(wire).unwrap();
+        assert!(!invalid.valid_activity());
+        sample.tcp_flows = Some(List::from_items(std::iter::repeat_n(flow(), 65)));
+        assert!(!sample.valid_activity());
+        sample.tcp_flows = None;
+        sample.udp_activity = Some(List::from_items(std::iter::repeat_n(packet(), 65)));
+        assert!(!sample.valid_activity());
     }
 
     #[test]
@@ -3410,6 +3737,7 @@ mod tests {
                 },
             ]),
             rule_health: None,
+            coverage: None,
         }
     }
 
@@ -4747,6 +5075,121 @@ mod tests {
                 Err(LineError::InvalidBody)
             );
         }
+    }
+
+    #[test]
+    fn coverage_is_additive_bounded_and_uses_canonical_decimals() {
+        let mut body = status();
+        assert!(body.coverage.is_none());
+        let check = CoverageCheck {
+            name: ident("scan_downloads"),
+            state: ident("restart_required"),
+            reason: ident("still_off"),
+            required: false,
+            last_success_age_s: None,
+        };
+        body.coverage = Some(Box::new(Coverage {
+            generation: u64::MAX,
+            requested: MonitorSettings {
+                scan_downloads: true,
+                ..MonitorSettings::default()
+            },
+            checks: List::from_items(vec![check; 64]),
+            delivery: Some(DeliveryHealth {
+                degraded: true,
+                episodes: u64::MAX,
+                losses: u64::MAX,
+                retries: u64::MAX,
+                last_write_age_s: Some(u32::MAX),
+                over_budget: false,
+            }),
+            ..Coverage::default()
+        }));
+        let line = ResponseLine {
+            id: Some(id(1)),
+            response: Response::Status(body),
+        };
+        let encoded = line.encode().unwrap();
+        assert!(encoded.len() <= LINE_MAX_BYTES);
+        assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+        let old: OldStatus = read_body(std::str::from_utf8(&encoded).unwrap()).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), STATUS_JSON);
+        let mut wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let coverage = &mut wire["body"]["coverage"];
+        assert_eq!(coverage["generation"], u64::MAX.to_string());
+        assert_eq!(coverage["delivery"]["last_write_age_s"], u32::MAX);
+        // The desktop compares the entire coverage object after decoding.
+        // An older check must not acquire even a null field on re-encoding.
+        assert!(coverage["checks"][0].get("last_success_age_s").is_none());
+        let old: Coverage = serde_json::from_value(coverage.clone()).unwrap();
+        assert_eq!(old.checks.items()[0].last_success_age_s, None);
+        assert_eq!(serde_json::to_value(old).unwrap(), *coverage);
+        for age in [0, u32::MAX] {
+            coverage["checks"][0]["last_success_age_s"] = serde_json::json!(age);
+            let read: Coverage = serde_json::from_value(coverage.clone()).unwrap();
+            assert_eq!(read.checks.items()[0].last_success_age_s, Some(age));
+            assert_eq!(serde_json::to_value(read).unwrap(), *coverage);
+        }
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(1_u64 << 32),
+            serde_json::json!("1"),
+        ] {
+            let mut malformed = coverage.clone();
+            malformed["checks"][0]["last_success_age_s"] = bad;
+            assert!(serde_json::from_value::<Coverage>(malformed).is_err());
+        }
+        for key in ["episodes", "losses", "retries"] {
+            assert_eq!(coverage["delivery"][key], u64::MAX.to_string());
+            for bad in [serde_json::json!(1), serde_json::json!("01")] {
+                let mut malformed = coverage.clone();
+                malformed["delivery"][key] = bad;
+                assert!(serde_json::from_value::<Coverage>(malformed).is_err());
+            }
+        }
+        let mut malformed = coverage.clone();
+        malformed["generation"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<Coverage>(malformed).is_err());
+        for key in ["name", "state", "reason"] {
+            let mut malformed = coverage.clone();
+            malformed["checks"][0][key] = serde_json::json!("x".repeat(65));
+            assert!(serde_json::from_value::<Coverage>(malformed).is_err());
+        }
+        let checks = coverage["checks"].as_array_mut().unwrap();
+        checks.push(checks[0].clone());
+        let read: Coverage = serde_json::from_value(coverage.clone()).unwrap();
+        assert!(read.checks.is_truncated());
+        assert_eq!(read.checks.items().len(), 64);
+    }
+
+    #[test]
+    fn legacy_scan_fields_are_unknown_not_successful_or_zero() {
+        let mut file = serde_json::json!({
+            "path": "/tmp/example", "outcome": "clean", "matches": []
+        });
+        let legacy: ScanFile = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!((legacy.ioc_check, legacy.yara_check), (None, None));
+        file["ioc_check"] = serde_json::json!("not valid");
+        assert!(serde_json::from_value::<ScanFile>(file).is_err());
+        let mut wire = serde_json::json!({
+            "boot_id": BOOT, "generation": "2", "ioc_hashes": "0", "yara_rules": "0",
+            "files": 1, "matched": 0, "clean": 1, "skipped": 0, "timed_out": 0,
+            "bytes": "1", "elapsed_ns": "2", "stopped": null
+        });
+        let old: ScanSummary = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(old.complete, None);
+        assert_eq!(old.findings_queued, None);
+        assert_eq!(old.findings_dropped, None);
+        assert_eq!(serde_json::to_value(old).unwrap(), wire);
+        wire["complete"] = serde_json::json!(false);
+        wire["findings_queued"] = serde_json::json!(0);
+        wire["findings_dropped"] = serde_json::json!(1);
+        let new: ScanSummary = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(new.complete, Some(false));
+        assert_eq!(new.findings_queued, Some(0));
+        assert_eq!(new.findings_dropped, Some(1));
+        wire["findings_dropped"] = serde_json::json!(1_u64 << 32);
+        assert!(serde_json::from_value::<ScanSummary>(wire).is_err());
     }
 
     #[test]

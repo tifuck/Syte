@@ -42,7 +42,7 @@
     return box;
   }
 
-  function response(config) {
+  function response(config, values) {
     const box = panel('Response mode', 'response');
     const mode = el('div', 'settings-mode');
     const effective = el('strong', '', config.effective_mode);
@@ -50,37 +50,31 @@
     mode.append(effective, el('span', 'muted', 'Effective global rule mode'));
     box.append(mode, facts([
       ['Configured mode', config.configured_mode],
+      ['Active rules', values.get('rules.active') ?? 'Unknown'],
+      ['Loaded rule overrides', values.get('rules.overrides') ?? 'Unknown'],
       ['Automatic rule enforcement', config.enforcement_supported ? 'Supported' : 'Not supported']
     ]));
     const note = config.effective_mode === 'audit' ? 'Rules report detections without stopping them automatically.' :
-      'The global default is off. Individual rules may have overrides.';
-    box.append(el('p', 'muted', note));
+      'Off is a rule default, not a privacy pause. Collection and content checks can continue.';
+    box.append(el('p', 'muted', note),
+      el('p', 'muted', 'Overrides may change individual rules. Not every loaded override applies. Check effective modes in Rules.'));
     if (config.configured_mode === 'protect') {
       box.append(el('p', 'muted', 'Protect allows a local root operator to confirm manual actions outside this window.'));
     }
     return box;
   }
 
-  function preexec(pipeline, mode) {
+  function preexec(pipeline, state) {
     const box = panel('Experimental pre-exec denial', 'shield');
     const rows = items(pipeline).filter(row => row.name.startsWith('preexec.'));
     if (!rows.length) {
-      box.append(el('p', 'muted', !pipeline || pipeline.truncated ? 'Status unknown: incomplete counters.' :
-        'Not supported by this agent build.'));
+      box.append(el('p', 'muted', state));
       return box;
     }
     const count = key => {
       const matches = rows.filter(row => row.name === `preexec.${key}`);
       return matches.length === 1 ? matches[0].value : 'Not reported';
     };
-    const configured = count('configured');
-    const armed = count('armed');
-    let state = 'Unknown: incomplete or inconsistent counters';
-    if (!pipeline.truncated) {
-      if (configured === '0' && armed === '0') state = 'Disabled: no list selected';
-      if (configured === '1' && armed === '0') state = 'Configured but not armed';
-      if (configured === '1' && armed === '1' && mode === 'protect') state = 'Armed';
-    }
     box.append(facts([['At snapshot', state]]),
       el('p', 'muted', 'Separate opt-in in Protect. Only eligible files directly in /var/tmp matching a known-bad SHA-256 can be denied. Timeouts allow execution.'));
     const totals = el('details', 'shell-details');
@@ -97,6 +91,13 @@
   function running(config) {
     const box = panel('Running configuration', 'host');
     const bytes = n => `${n.toLocaleString()} bytes`;
+    const watches = el('details', 'shell-details');
+    watches.append(el('summary', '', 'Optional home monitoring'),
+      el('p', 'muted', 'Both options default to off and require an agent restart. Directory counts alone cannot establish whether a monitor is running. Coverage is limited to 32 verified homes under /home.'),
+      facts([
+        ['scan_downloads', 'Check eligible files written or moved directly into Downloads. No integrity baseline.'],
+        ['watch_user_persistence', 'Observe SSH authorization and user startup paths without reading their contents.']
+      ]));
     const limits = el('details', 'shell-details');
     limits.append(el('summary', '', 'Identity and buffers'), facts([
       ['Boot ID', config.boot_id], ['Queue memory budget', bytes(config.queue_bytes)],
@@ -105,7 +106,7 @@
     box.append(facts([
       ['Log level', config.log_level], ['Event queue limit', `${config.queue_capacity.toLocaleString()} events`],
       ['Generation', config.generation]
-    ]), el('p', 'muted', 'Generation counts successful reloads since this agent started.'), limits);
+    ]), el('p', 'muted', 'Generation counts successful reloads since this agent started.'), limits, watches);
     return box;
   }
 
@@ -158,7 +159,9 @@
     const heading = el('header');
     heading.append(el('h2', '', 'Local agent'),
       el('p', 'muted', 'Agent policy is read only. List preferences apply to this window.'));
-    if (ctx.configError?.title !== 'Stale snapshot') heading.append(Desktop.health(ctx.status));
+    const snapshot = agentCoverage.snapshot(ctx);
+    const health = Desktop.health(ctx.status);
+    if (!snapshot.stale) heading.append(health);
     const agent = el('div', 'settings-stack');
     const client = el('div', 'settings-stack');
     const state = el('p', 'muted', 'Reading running configuration…');
@@ -167,6 +170,22 @@
     client.append(preferences(), updates(ctx.signal));
     view.append(heading, agent, client);
     root.append(view);
+    function stale() {
+      const notice = panel('Stale snapshot', 'info');
+      notice.setAttribute('role', 'alert');
+      const retry = button('Refresh and retry', refresh);
+      notice.append(el('p', 'muted', 'Refresh to read current settings and coverage.'), retry);
+      const focused = agent.contains(document.activeElement);
+      health.remove();
+      agent.replaceChildren(notice);
+      if (focused) retry.focus();
+    }
+    if (snapshot.stale) return stale();
+    const timer = setTimeout(stale, 60000 - snapshot.age);
+    ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    const coverage = panel('Coverage and delivery', 'overview');
+    coverage.append(agentCoverage.report(ctx, snapshot, true));
+    agent.append(coverage);
     try {
       if (typeof Desktop.config !== 'function') {
         throw new Error('This client cannot read running settings. Check the desktop, CLI and agent versions.');
@@ -182,14 +201,15 @@
           items(probes).some(row => typeof row?.name !== 'string' || typeof row.available !== 'boolean')) {
         throw new Error('The agent returned an incomplete or incompatible configuration. Check the client and agent versions.');
       }
-      agent.replaceChildren(response(config), preexec(ctx.status.pipeline, config.configured_mode),
-        running(config), capabilities(probes));
+      state.replaceWith(response(config, snapshot.values), preexec(ctx.status.pipeline, snapshot.arming));
+      agent.append(running(config), capabilities(probes));
     } catch (error) {
       if (ctx.signal.aborted) return;
+      if (error.title === 'Stale snapshot') return stale();
       const notice = panel(error.title || 'Configuration unavailable', 'info');
       notice.setAttribute('role', 'alert');
       notice.append(el('p', 'muted', error.message), button('Refresh and retry', refresh));
-      agent.replaceChildren(notice);
+      state.replaceWith(notice);
     }
   });
 })();

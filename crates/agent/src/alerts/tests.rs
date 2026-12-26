@@ -18,6 +18,7 @@ use crate::stage::ConsumerStage;
 use crate::stage::lineage::Lineage;
 use crate::test_support::{self, TempDir, WAIT};
 
+mod delivery;
 mod exec_ioc;
 mod first_seen;
 mod manual;
@@ -201,6 +202,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         "pack.manifest",
         "behavior/command-and-control/LNX-C2-0001.yaml",
         "behavior/command-and-control/LNX-C2-0002.yaml",
+        "behavior/command-and-control/LNX-C2-0003.yaml",
         "behavior/execution/LNX-EXEC-0001.yaml",
         "behavior/execution/LNX-EXEC-0004.yaml",
         "behavior/execution/LNX-EXEC-0008.yaml",
@@ -209,6 +211,8 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
         "behavior/persistence/LNX-PERSIST-0002.yaml",
         "behavior/persistence/LNX-PERSIST-0003.yaml",
         "behavior/persistence/LNX-PERSIST-0005.yaml",
+        "behavior/persistence/LNX-PERSIST-0006.yaml",
+        "behavior/persistence/LNX-PERSIST-0007.yaml",
         "fim/sensitive.yaml",
         "fim/system.yaml",
         "ioc/eset-linux.ioc.txt",
@@ -228,7 +232,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 10);
+    assert_eq!(rules.pack().unwrap().version(), 11);
     assert_eq!(
         rules
             .set()
@@ -236,7 +240,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
             .iter()
             .filter(|rule| rule.source() == syte_engine::rules::Source::PackagedPack)
             .count(),
-        10
+        13
     );
     assert_eq!(rules.local_skipped(), 0);
     Arc::new(ConfigState::new(config, Origin::File, rules))
@@ -652,6 +656,13 @@ fn live_without_store_reports_only_packaged_matches_and_keeps_the_tap() {
     consumer.finish(&flags, &mut ids);
     assert_eq!(local.take(), Some((2, 0)));
     assert_eq!(local.take(), None);
+    assert!(!local.stats.available());
+    assert_eq!(status_counters(Some(&local.stats)), status);
+    let delivery = local.stats.delivery();
+    assert!(delivery.degraded);
+    assert_eq!(delivery.episodes, 1);
+    assert_eq!(delivery.losses, 2);
+    assert_eq!(delivery.last_write_age_s, None);
     assert_eq!(ids.stamp(bash(44, None, SCRIPT)).unwrap().key(), key(3));
 }
 
@@ -904,7 +915,6 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         _claim: Claim::take(&dir).unwrap(),
         forget,
         shared,
-        failing: false,
         first_seen_failing: false,
         feed: None,
         manual_allowlist: None,
@@ -956,7 +966,7 @@ fn the_worker_forgets_failed_updates_and_ignores_stale_ones() {
     worker.run(Request::Update(update(key, 2)));
     assert_eq!(forgotten.try_recv(), Ok(key), "not found: forget it");
     assert_eq!(worker.shared.update_failed.load(Ordering::Relaxed), 1);
-    assert!(worker.failing);
+    assert!(worker.shared.delivery.snapshot().degraded);
 
     worker.run(Request::Store {
         alert: Box::new(alert.clone()),
@@ -964,7 +974,10 @@ fn the_worker_forgets_failed_updates_and_ignores_stale_ones() {
         then: Some(update(key, 3)),
         bytes: 0,
     });
-    assert!(!worker.failing, "a success ends the failing state");
+    assert!(
+        !worker.shared.delivery.snapshot().degraded,
+        "a success ends the failing state"
+    );
     assert_eq!(worker.shared.stored.load(Ordering::Relaxed), 1);
     assert_eq!(worker.shared.updated.load(Ordering::Relaxed), 1);
 
@@ -1011,7 +1024,7 @@ fn a_failed_write_with_a_queued_update_stores_nothing_and_later_writes_land() {
         bytes: 0,
     });
     assert!(worker.store.get_alert(next_key).unwrap().is_some());
-    assert!(!worker.failing);
+    assert!(!worker.shared.delivery.snapshot().degraded);
 }
 
 #[test]
@@ -1023,6 +1036,11 @@ fn a_full_feedback_channel_counts_the_lost_key() {
     }
     assert_eq!(worker.shared.forget_lost.load(Ordering::Relaxed), 1);
     assert_eq!(forgotten.try_iter().count(), FEEDBACK_MAX);
+    let delivery = worker.shared.delivery.snapshot();
+    assert_eq!(delivery.losses, FEEDBACK_MAX as u64 + 2);
+    assert_eq!(delivery.episodes, 1);
+    assert_eq!(delivery.retries, 0);
+    assert!(delivery.degraded);
 }
 
 /// A path and a client on one channel with no worker.
@@ -2175,6 +2193,11 @@ fn a_full_subscriber_loses_changes_but_never_a_stored_alert() {
     assert_eq!(count_of(&alerts[0]), 2);
     assert_eq!(hub.pop(&feed.sub), Some(Item::Lost(2)));
     assert_eq!(hub.pop(&feed.sub), None);
+    let delivery = fx.stats().delivery();
+    assert!(delivery.degraded);
+    assert_eq!(delivery.episodes, 1);
+    assert_eq!(delivery.losses, 2);
+    assert!(delivery.last_write_age_s.is_some());
     drop(feed);
     fx.shutdown();
 }
@@ -2356,10 +2379,27 @@ fn a_failed_expiry_keeps_the_set_by_wall_time_and_the_retry_removes_the_row() {
     let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
     allow(&mut worker.store, "rule", b"LOCAL-WRITE", Some(wall(10)));
     allow(&mut worker.store, "path", b"/opt/tool/", None);
+    let mut ids = stamper();
+    let original = health_event(&mut ids, 1);
+    worker.store.store_alert(&original, &[]).unwrap();
     let Some(refusing) = read_only(&dir, || Store::open(&dir).unwrap()) else {
         return;
     };
     let writable = std::mem::replace(&mut worker.store, refusing);
+    let refused = health_event(&mut ids, 700);
+    store(&mut worker, &refused);
+    worker.run(Request::Update(update(original.key(), 2)));
+    assert_eq!(counter(&stats, "alerts.store_failed"), 1);
+    assert_eq!(counter(&stats, "alerts.update_failed"), 1);
+    let health = stats.delivery();
+    assert!(health.degraded);
+    assert_eq!(health.episodes, 1);
+    assert_eq!(health.losses, 2);
+    assert_eq!(health.retries, 0, "the handle remains read-only");
+    assert_eq!(health.last_write_age_s, None);
+    assert!(state(&mut worker, refused.key()).is_none());
+    let stored = state(&mut worker, original.key()).unwrap();
+    assert_eq!(count_of(&stored.alert), 1);
 
     let before = Instant::now();
     worker.refresh_allowlist(wall(20));
@@ -2391,6 +2431,10 @@ fn a_failed_expiry_keeps_the_set_by_wall_time_and_the_retry_removes_the_row() {
     assert_eq!(counter(&stats, "alerts.allowlist_expired"), 1);
     assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
     assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
+    assert!(stats.delivery().degraded, "not an alert write");
+    store(&mut worker, &health_event(&mut ids, 1400));
+    assert!(!stats.delivery().degraded);
+    assert_eq!(stats.delivery().losses, 2);
     assert!(worker.refresh_at.is_none(), "nothing left to expire");
     assert!(worker.manual_allowlist.is_some());
     let rows = worker.store.list_allowlist_entries().unwrap();
@@ -2427,6 +2471,9 @@ fn a_refused_restart_close_is_counted_and_the_next_start_closes_the_incident() {
     let (service, mut path) = started;
     let stats = service.stats();
     assert_eq!(counter(&stats, "alerts.incidents_restart_failed"), 1);
+    assert!(stats.delivery().degraded);
+    assert_eq!(stats.delivery().episodes, 1);
+    assert_eq!(stats.delivery().last_write_age_s, None);
     assert_eq!(counter(&stats, "alerts.incidents_restart_closed"), 0);
     assert_eq!(counter(&stats, "alerts.allowlist_expire_failed"), 1);
     assert_eq!(counter(&stats, "alerts.allowlist_entries"), 1);
@@ -2496,6 +2543,9 @@ fn failed_incident_writes_keep_the_alert_and_are_retried_in_order() {
         worker.group(changes);
     }
     assert!(worker.incidents_failing, "logged once, then counted");
+    assert!(s.delivery.snapshot().degraded);
+    assert_eq!(s.delivery.snapshot().retries, 1);
+    assert_eq!(s.delivery.snapshot().losses, 0);
     assert_eq!(load(&s.incidents_record_failed), 2, "one try per change");
     assert_eq!(load(&s.incidents_recorded), 0);
     assert_eq!(worker.incidents_retry.len(), 2);
@@ -2515,6 +2565,8 @@ fn failed_incident_writes_keep_the_alert_and_are_retried_in_order() {
     worker.clock = just_after;
     worker.expire_incidents();
     assert!(!worker.incidents_failing);
+    assert!(s.delivery.snapshot().degraded, "not an alert write");
+    assert_eq!(s.delivery.snapshot().retries, 2);
     assert_eq!(load(&s.incidents_recorded), 2);
     assert!(worker.incidents_retry.is_empty());
     let stored = incident(&worker, id);
@@ -2524,6 +2576,7 @@ fn failed_incident_writes_keep_the_alert_and_are_retried_in_order() {
 
     let third = write_alert(&mut stamper, 3);
     store(&mut worker, &third);
+    assert!(!s.delivery.snapshot().degraded);
     assert_eq!(
         incident(&worker, id).alerts,
         [id, second.key(), third.key()]
@@ -2575,6 +2628,8 @@ fn waiting_incident_writes_are_bounded_and_the_oldest_is_dropped() {
     let raised = worker.incidents.raised(&gone);
     worker.group(raised);
     assert_eq!(load(&s.incidents_record_lost), lost + 1);
+    assert_eq!(s.delivery.snapshot().losses, lost + 1);
+    assert_eq!(s.delivery.snapshot().episodes, 1);
     assert!(worker.incidents_retry.is_empty());
 }
 
@@ -2601,6 +2656,8 @@ fn a_restart_gives_alerts_whose_incident_writes_were_lost_an_incident() {
     worker.finish_incidents();
     let s = Arc::clone(&worker.shared);
     assert_eq!(s.incidents_record_lost.load(Ordering::Relaxed), 1);
+    assert_eq!(s.delivery.snapshot().losses, 1);
+    assert!(s.delivery.snapshot().degraded);
     assert!(worker.incidents_retry.is_empty());
     drop(worker);
     // A crash between the alert write and its incident write.
@@ -2729,8 +2786,14 @@ fn pruning_counts_what_it_removes_and_raises_the_cap_alert_once_connected() {
         "nothing more: the next run waits"
     );
 
-    // By the cap: the open alert goes with its incident; the health alert
-    // waits for its hook.
+    // By the cap: the newly acknowledged alert goes with its incident;
+    // the health alert waits for its hook. Too young to expire by age.
+    assert!(
+        worker
+            .store
+            .acknowledge_alert(open.key(), &operator(), ten_years_later().1)
+            .unwrap()
+    );
     worker.retention.max_bytes = 0;
     worker.prune();
     assert!(worker.store.get_alert(open.key()).unwrap().is_none());
@@ -2745,7 +2808,8 @@ fn pruning_counts_what_it_removes_and_raises_the_cap_alert_once_connected() {
     }));
     assert!(!flags.raise(AgentAlert::StoreCapped), "raised on connect");
 
-    // Nothing left to remove: the episode ends, no new raise.
+    // Nothing left to remove: no new raise. The database itself is
+    // still over budget, and pruning cannot verify an alert write.
     let flags = Arc::new(HealthFlags::default());
     let hook = Arc::clone(&flags);
     worker.shared.cap_health.connect(Box::new(move |kind| {
@@ -2753,6 +2817,8 @@ fn pruning_counts_what_it_removes_and_raises_the_cap_alert_once_connected() {
     }));
     worker.prune();
     assert!(!worker.capping);
+    assert!(worker.shared.delivery.snapshot().over_budget);
+    assert!(worker.shared.delivery.snapshot().degraded);
     assert!(flags.raise(AgentAlert::StoreCapped), "not raised again");
     assert_eq!(load(&worker, "alerts.prune_failed"), 0);
 }

@@ -36,8 +36,11 @@
 .obs-view .obs-coverage summary::-webkit-details-marker { display: none; }
 .obs-view .obs-coverage summary:hover { color: var(--text); }
 .obs-view .obs-coverage[open] summary svg:last-child { transform: rotate(180deg); }
+.obs-network .obs-reports { grid-column: 1 / -1; display: flex; gap: 8px; width: 100%; min-width: 0; }
+.obs-network .obs-recent { flex: none; font-size: 13px; }
 .obs-network .obs-destination {
-  grid-column: 1 / -1;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -47,6 +50,19 @@
   color: var(--muted);
   border-color: var(--line);
 }
+.obs-activity-filters button { flex: auto; color: var(--muted); }
+.obs-activity-filters button[aria-pressed="true"] { background: var(--picked); color: var(--text); }
+#overlay:has(.obs-activity) { overflow: clip; }
+#overlay-body:has(> .obs-activity) { grid-template-rows: auto minmax(0, 1fr); min-height: 0; overflow: clip; }
+.obs-activity { display: grid; grid-auto-rows: max-content; gap: 8px; font-size: 13px; overflow: auto; }
+.obs-activity [role="status"] small { display: block; }
+.obs-activity ol { margin: 0; padding: 0; list-style: none; }
+.obs-activity li { display: grid; gap: 3px; padding-block: 10px; border-top: 1px solid var(--line); }
+.obs-activity li strong { font-size: 14px; }
+.obs-activity summary { position: relative; min-height: var(--control); line-height: var(--control); color: var(--muted); border-radius: 6px; }
+.obs-activity summary:hover, .obs-activity details[open] summary { color: var(--text); }
+.obs-activity summary:focus-visible { outline-offset: -2px; }
+.obs-activity details .mono { margin-top: 4px; user-select: text; }
 .obs-view .obs-warning, .obs-view summary.obs-warning { color: var(--mid); }
 .obs-view .obs-status:has(.obs-warning) .obs-count { display: none; }
 .obs-view .obs-notes p { margin-top: 10px; color: var(--muted); }
@@ -157,6 +173,7 @@
   .obs-view .obs-bar .obs-brief { display: inline; }
   .obs-view .obs-toggle { padding-inline: 8px; font-size: 13px; }
   .obs-network .obs-destination { padding: 2px 8px; line-height: 1.25; }
+  .obs-network .obs-recent { padding-inline: 8px; }
 }
 @media (max-height: 499px) {
   .obs-view .obs-list { --page-row: 48px; }

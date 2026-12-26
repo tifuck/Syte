@@ -1,9 +1,9 @@
 # Detection content pack format v1
 
-Status: specification v1 (P3.5.6), implemented in `crates/engine`
-(module `pack`). The agent loads behavior rules, IOC lists and YARA
-sources together. FIM files are verified but not yet parsed. Separate
-signed pack updates are P6.7.3. See the [default pack](../../rules/README.md).
+`crates/engine/src/pack/` defines the inventory and replacement checks.
+`crates/agent/src/rules.rs` reads the [default pack](../../rules/README.md)
+and local files. Separate signed pack updates and rollback (P6.7.3) are
+part of the design, not the agent's load path.
 
 Decisions: ADR-0004 (content ships as a versioned pack, signed),
 ADR-0012 (release assets, a manifest with channel, pack version, digests
@@ -17,9 +17,9 @@ failure policy, format versions), [IOC-LISTS.md](IOC-LISTS.md),
 
 ## 1. Overview
 
-A **pack** is everything the agent detects with: behavior rules, IOC
-lists, FIM watchlists and YARA rules, in one directory tree. A
-pack is loaded, replaced and rolled back as one unit. A tampered, partial
+A **pack** groups behavior rules, IOC lists, FIM watchlists and YARA
+rules in one directory tree. The unit of verification and replacement is
+the whole pack, not the local rules and lists beside it. A tampered, partial
 or older pack would blind the agent, so the checks of this document are a
 trust boundary: they run before any content file is parsed.
 
@@ -28,8 +28,9 @@ names the pack and its version, the content format versions it uses, the
 oldest agent that can read it, and the **inventory**: every content file
 with its size and SHA-256. Loading a pack is one sequence (section 8):
 verify the manifest and inventory against the files, decide whether the
-pack may replace the active one, parse every content file with its own
-format's parser, then swap.
+pack may replace the active one, parse the supported content from those
+same bytes, then swap. FIM files are checked against the inventory only;
+they do not select the live watches.
 
 Terms: **loader** is the agent component that reads the pack directory
 (P3.1.6, P3.3.7, P3.4.1); **verifier** is the engine function that checks
@@ -45,8 +46,8 @@ packager.
 | Location | Pack |
 |---|---|
 | `rules/` in this repository | the source of the default pack |
-| `/usr/share/<name>/rules/` | the packaged pack (`rules.packaged_dir`, P5.3.2) |
-| `/var/lib/<name>/` | updated packs, active and previous (P6.7.3) |
+| `/usr/share/syte/rules/` | the packaged pack by default (`rules.packaged_dir`) |
+| `/var/lib/<name>/` | design for updated packs, active and previous (P6.7.3) |
 
 The pack root holds the manifest and one directory per content kind.
 
@@ -118,9 +119,9 @@ engine and is not needed.
 The manifest's identity is the SHA-256 of its exact bytes, as read from
 the file. There is no canonical form and no normalization step: two
 manifests that differ in any byte (a comment, a date) are different
-manifests. P6.7.3 signs and verifies exactly these bytes, and the
-verifier parses exactly the bytes whose signature was checked (the loader
-reads the file once and passes the same buffer to both).
+manifests. In the signed update design (P6.7.3), the signature covers
+exactly these bytes and the loader passes the same buffer to the
+signature check and parser.
 
 ## 4. Header
 
@@ -169,8 +170,8 @@ not one R008 per rule.
 | `yara` | 1 | YARA.md 2.1 |
 
 - The manifest's value is a declaration; each content parser still
-  checks every file's own version (R008, I004, F008). A file whose own
-  version differs from the manifest's fails the pack there. A YARA file
+  checks its file version (R008, I004; F008 in the watchlist design). A
+  version mismatch fails the pack at that stage. A YARA file
   declares no version of its own: the manifest's `format_yara` is the
   only declaration.
 
@@ -307,8 +308,14 @@ mirror goes through `Install` and is refused. A rollback never goes below
 
 ### 6.3 Packaged and updated packs
 
-At startup and on reload the loader verifies the packaged pack and, if
-there is one, the active updated pack, and activates the newer
+The agent checks the pack in `rules.packaged_dir` with `Request::Install`.
+Startup has no active record. On reload the comparison is against the
+running pack, if any. An unchanged pack can be reloaded with different
+local files. The comparison is not a persistent version floor across
+restarts.
+
+In the separate update design, the loader verifies the packaged pack and,
+if there is one, the active updated pack, and activates the newer
 (RULES.md 2.3): `decide(packaged, updated, Install)`. Replace: the
 updated pack; same: either; older: the packaged pack (a package upgrade
 brought a newer pack than the last update); conflict: the packaged pack
@@ -377,39 +384,39 @@ Errors (there are no warnings: every finding refuses the pack):
 
 Any finding refuses the whole pack, as RULES.md 11.3 does for an invalid
 rule in a pack. The verifier returns either a verified pack or the
-findings, never part of a pack. The caller keeps the previously active
-pack (or rolls back, P6.7.3) and raises a critical health alert; a
-packaged pack refused at startup with no other pack loads no pack content
-(local files still load).
+findings, never part of a pack. A refusal with an active pack leaves the
+running configuration and generation unchanged. Without an active pack,
+startup or reload can load local behavior and IOC files alone. A pack
+refusal signals `agent:pack-refused` (critical).
 
 ## 8. Loading sequence
 
-The agent's rule loader implements it (P3.1.6); its bounds, start and
-reload behavior: [OVERVIEW.md](OVERVIEW.md), "Loading detection content".
+For bounds, startup and reload see [OVERVIEW.md](OVERVIEW.md), "Loading
+detection content". `syte-ctl config check` checks `agent.toml`, not the
+pack. `syte-ctl rules list` reports the running pack's id, version and
+manifest digest when present, plus a page of behavior rules.
 
 1. The loader reads `pack.manifest` (at most its size limit plus one
-   byte) and every entry under the pack root: regular files as bytes
-   (7.1 caps), anything else as an entry that is not a regular file. It
+   byte) and walks the pack root. It lists documentation without reading
+   its contents and reads other regular files under the caps in 7.1. It
    recurses at most three levels below the root (the depth of
    `behavior/<tactic-dir>/`); a directory at the third level is passed as
    an entry that is not a regular file.
-2. P6.7.3 only: verify the signature over the manifest bytes.
+2. Signed update design only (P6.7.3): verify the manifest signature.
 3. `verify_pack(manifest, entries, agent version)`: a verified pack (pack
    id, channel, version, format versions, manifest digest, and the content
    files in inventory order, each with its kind) or the findings.
-4. `decide` (6.2, 6.3).
-5. Parse every kind from the verified pack's bytes, without reading the
+4. `decide` with `Request::Install` (6.2, 6.3).
+5. Parse supported kinds from the verified pack's bytes, without reading the
    files again: the behavior files as `RuleFile`s of the pack source
    (paths relative to `behavior/`) into `load_compiled_rules` with the
    local files, candidate mode and home snapshot; the IOC files (paths
    relative to `ioc/`) into `IocSetBuilder`;
    the YARA sources (relative to `yara/`) into `yara::compile`. The
-   inventory covers `fim/` bytes, but watchlist parsing is still P3.4.1.
-6. The pack becomes active only if every kind loaded
-   (`PackStatus::Loaded` or absent for each): a pack is tested as one
-   unit, and new rules with old lists would be a pack nobody tested.
-   Otherwise the previous pack stays (or the agent rolls back) with a
-   critical health alert. The new sets replace the running ones together.
+   `fim/` files contribute only to inventory verification.
+6. Publish the configuration, compiled behavior rules, IOC lists and YARA
+   set together. A pack failure follows section 7.4; a generation-wide
+   compilation failure rejects the whole candidate (RULES.md 11.3).
 
 Verification does not replace the content parsers: it proves the files
 are the listed ones; the parsers prove the files are valid.
@@ -431,10 +438,9 @@ are the listed ones; the parsers prove the files are valid.
 - The inventory detects missing, extra and changed files relative to the
   manifest. Until P6.7.3 adds the signature it proves nothing about who
   wrote the manifest.
-- The packaged pack is trusted as the package is: the package manager
-  verified it at install, and its files are root-owned and not writable
-  by others under `/usr/share/<name>/rules/`. Whoever can change them can
-  change the agent binary too. The manifest still catches partial
+- Trust in the packaged pack comes from the distribution and installation
+  path, not `pack.manifest`. The loader checks ownership and permissions.
+  The inventory still catches partial
   installs, files changed after install by something that did not also
   rewrite the manifest, and stray files.
 - Updated packs (P6.7.3) are trusted only through the Ed25519 signature
@@ -448,8 +454,8 @@ are the listed ones; the parsers prove the files are valid.
 
 ## 11. Example
 
-The manifest of this repository's pack (`rules/pack.manifest`) has this
-shape (digests shortened here):
+Illustrative FIM-only inventory (digests shortened), not the source or
+installed pack version. See `rules/pack.manifest` for the source inventory.
 
 ```text
 #pack-manifest 1

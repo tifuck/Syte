@@ -122,6 +122,100 @@ fn a_restart_only_key_is_reported_and_not_applied() {
 }
 
 #[test]
+fn requested_monitors_follow_only_accepted_publications() {
+    let start = parse("[agent]\nudp_monitor = true\ndns_queries = true");
+    let initial = monitors(&start);
+    let state = ConfigState::new(start, Origin::File, Rules::empty());
+    let first = state.status_counters().2;
+    assert_eq!(first.generation, 0);
+    assert_eq!((first.running, first.requested), (initial, initial));
+    let candidate = parse("[agent]\nscan_downloads = true\nwatch_user_persistence = true");
+    let requested = monitors(&candidate);
+    let outcome = reload(
+        &state,
+        &path(),
+        Ok((candidate, Origin::File)),
+        |_, _| Ok(Rules::empty()),
+        |next| {
+            assert_eq!(monitors(next), initial);
+            assert_eq!(state.status_counters().2, first, "not published yet");
+        },
+    );
+    assert!(matches!(outcome, Outcome::Reloaded { .. }));
+    let (counts, _, applied) = state.status_counters();
+    assert_eq!(applied.generation, 1);
+    assert_eq!(applied.running, initial);
+    assert_eq!(applied.requested, requested);
+    assert!(
+        counts
+            .iter()
+            .any(|c| { c.name.as_str() == "config.reloads" && c.value == applied.generation })
+    );
+    let failed = reload(
+        &state,
+        &path(),
+        file(""),
+        |_, _| {
+            Err(rules::LoadError {
+                reason: "refused".into(),
+                pack_refused: true,
+                home_diagnostics: rules::homes::Diagnostics::default(),
+            })
+        },
+        |_| panic!("must not apply rejected candidate"),
+    );
+    assert!(matches!(failed, Outcome::Refused(_)));
+    assert_eq!(state.status_counters().2, applied);
+    assert_counts(&state, 1, 1, 1);
+    run(
+        &state,
+        file("[agent]\nudp_monitor = true\ndns_queries = true"),
+    );
+    let restored = state.status_counters().2;
+    assert_eq!(restored.generation, 2);
+    assert_eq!(restored.requested, restored.running);
+    assert_counts(&state, 2, 1, 0);
+}
+
+#[test]
+fn active_rules_resolve_overrides_even_with_a_refused_pack_and_global_off() {
+    let tmp = crate::test_support::TempDir::new("active-rules");
+    let config = parse(&format!(
+        "[response]\nmode = 'off'\n[rules]\npackaged_dir = {:?}\nlocal_dir = {:?}",
+        tmp.path().join("pack"),
+        tmp.path().join("local"),
+    ));
+    let rule = "format: 1\nid: LOCAL-A\ntitle: T\ndescription: D\nfalse_positives: [none known]\n\
+                severity: low\nconfidence: low\nevent: process.exec\n";
+    for (suffix, active) in [
+        ("", 0),
+        ("---\nformat: 1\noverride: LOCAL-A\nmode: audit\n", 1),
+        (
+            "status: deprecated\n---\nformat: 1\noverride: LOCAL-A\nmode: audit\n",
+            0,
+        ),
+    ] {
+        let text = format!("{rule}{suffix}");
+        let change = rules::LocalChange {
+            name: "local.rules.yaml",
+            bytes: Some(text.as_bytes()),
+        };
+        let rules =
+            rules::load_changed(&config, None, &tmp.path().join("passwd"), Some(&change)).unwrap();
+        assert!(rules.pack_refused());
+        let state = ConfigState::new(config.clone(), Origin::File, rules);
+        assert_eq!(counter(&state, "rules.loaded"), 1);
+        assert_eq!(counter(&state, "rules.active"), active);
+        let rules = state.rules();
+        let page = rules.page(syte_common::BootId::from_bytes([1; 16]), 0, 0);
+        assert_eq!(
+            page.rules.items()[0].effective_mode != Mode::Off,
+            active > 0
+        );
+    }
+}
+
+#[test]
 fn reloadable_and_restart_only_changes_together() {
     let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let text = "[agent]\nlog_level = \"warn\"\n[control]\nsocket_path = \"/run/x/ctl.sock\"\n\

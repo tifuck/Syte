@@ -31,9 +31,12 @@ Column forms (`src/sql.rs`):
 
 ## `alerts`
 
-One row per alert, identified by the key of its `alert.raise` event. Rows
-stay until acknowledged and then until retention (P5.3.3, `src/retention.rs`)
-removes them; the size cap can remove any row.
+One row per committed alert, identified by its `alert.raise` event key.
+The agent removes only acknowledged alerts. Age pruning skips members of
+open incidents; size pruning and transactional admission do not. The limit
+measures SQLite pages in use, not total disk space. This is agent policy,
+not a schema constraint: the legacy `Store::prune` can also remove
+unacknowledged alerts. See [retention](README.md#retention).
 
 - `seq` INTEGER, primary key, `AUTOINCREMENT`: store order, never reused,
   also after deletes, so clients can page and catch up by it.
@@ -87,7 +90,11 @@ One row: the last change position handed out. A row of its own, not
 `max(alerts.changed_seq)`, so deleting the most recently changed alert
 cannot make a position repeat. Migration 2 started it at the highest
 `alerts.seq` ever assigned. Incident writes (migration 4) take their
-positions from it too, so one cursor catches up on alerts and incidents.
+positions from it too. Page each list separately from a common starting
+position. Queries return the latest retained rows, not a change log;
+pruning takes no position and sends no deletion notice. A bounded alert
+write refused for capacity rolls back the counter with the insert or repeat,
+any reopen audit record and any attempted removals.
 
 - `id` INTEGER, primary key: always 1.
 - `last_seq` INTEGER: the last position taken; each alert or incident
@@ -105,7 +112,8 @@ change; the store merges it so values only move one way.
   (16 bytes).
 - `event_id` INTEGER: incident id, that alert's event id (u64). Unique
   with `boot_id`. No foreign key: the incident can outlive its opening
-  alert. Retention removes a closed incident with its last alert.
+  alert. Pruning deletes the incident with its last alert only if already
+  closed. An incident emptied while open can stay empty even after closure.
 - `severity` INTEGER: rank, `info` 0 to `critical` 4; only rises.
 - `first_seen_ns` INTEGER: earliest first seen of its alerts (u64, wall
   clock); only falls.
@@ -130,7 +138,9 @@ change; the store merges it so values only move one way.
 
 ## `incident_alerts`
 
-Which incident an alert belongs to: at most one, for good.
+At most one incident per alert. The agent writes the link after the alert
+commits; a missing link does not imply a missing alert. The displayed
+alert count reflects surviving links, not all historical members.
 
 - `alert_seq` INTEGER, primary key: the alert (`alerts.seq`); deleting
   the alert deletes its link.
@@ -141,7 +151,8 @@ Which incident an alert belongs to: at most one, for good.
 
 ## `events`
 
-Events cited by alerts, stored once each by event key.
+Cited events supplied when storing an alert, stored once each by event
+key. A reference in the alert does not guarantee a corresponding row.
 
 - `boot_id` BLOB: event key, boot id (16 bytes).
 - `event_id` INTEGER: event key, event id (u64). Primary key with
@@ -170,9 +181,10 @@ Which alert cites which stored event.
 
 ## `action_audit`
 
-Every response action and operator change (RESPONSE.md, safety). Rows
-reference alerts by key, without a foreign key, so the audit outlives
-alert retention.
+Acknowledgements, reopens, allowlist changes and recorded response
+requests and outcomes. Rows reference alerts by key without a foreign
+key, so the audit can outlive alert retention. It is not a log of every
+operator change or a view of current host state.
 
 - `seq` INTEGER, primary key, `AUTOINCREMENT`: record order.
 - `at_ns` INTEGER: when (u64, wall clock).
@@ -211,8 +223,10 @@ are restricted to known names. Only allowlist targets are read, capped at
 looking up a possibly deleted entry. Duplicate top-level target keys are
 rejected, including escaped spellings. For manual actions the reader
 validates a bounded `actor_user` (UID 0) and requires a NULL `actor_rule`.
-It returns neither field nor `detail`. Manual rows never enter the alert's
-acknowledgement/reopen history or advance its change cursor.
+The public projection omits operator identities, targets, `detail` and
+receipt links. Finalization changes the outcome in place, not the `seq`.
+`pending` records intent, not a verified effect. Manual rows never enter
+the alert's acknowledgement/reopen history or advance its change cursor.
 
 A pre-exec intent has `actor_kind` `rule`, `actor_rule` `ioc:<local-id>`,
 `dry_run` 0 and NULL alert key, `actor_user` and `detail`. Its private
@@ -259,8 +273,8 @@ restarts may therefore extend retention.
 
 ## `fim_baseline`
 
-The accepted state of each watched path (DETECTION.md, file integrity
-monitoring). Schema only; P3.4.1 adds the API.
+Reserved for accepted file integrity baselines. The live scanner keeps
+its last observed digests in memory, not in this table.
 
 - `path` BLOB, primary key: the path (bytes); lookups are exact.
 - `class` TEXT: `sensitive`, `system` or `custom`.
@@ -308,8 +322,8 @@ most 16384 `exe_path` rows with 1 MiB of paths together.
 
 ## `scan_history`
 
-One row per scan run, for `ctl report` (P5.1.4). Schema only; P3.3.2 adds
-the API.
+Reserved for scan runs. An on-demand scan returns results to its caller;
+it does not populate this table or `scan_findings`.
 
 - `run_id` INTEGER, primary key, `AUTOINCREMENT`: the run.
 - `profile` TEXT: `quick`, `full`, `custom` or another profile name.
@@ -327,8 +341,8 @@ the API.
 
 ## `scan_findings`
 
-The alerts a scan run raised. References alerts by key without a foreign
-key, so the history outlives alert retention.
+Reserved for links from scan runs to alerts. References alerts by key
+without a foreign key.
 
 - `run_id` INTEGER: the run; deleting the run deletes its findings.
 - `alert_boot_id` BLOB: the alert's boot id.
@@ -337,8 +351,8 @@ key, so the history outlives alert retention.
 
 ## `quarantine`
 
-Index of vault entries (RESPONSE.md, quarantine vault). Schema only; P4.2.2
-adds the API.
+Reserved for a vault index. Manual quarantine uses private vault metadata
+and the audit receipt, not this table.
 
 - `entry_id` INTEGER, primary key, `AUTOINCREMENT`: the vault entry, never
   reused.

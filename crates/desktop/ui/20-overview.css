@@ -139,7 +139,8 @@
   column-gap: 12px;
 }
 .overview .ov-pipeline small { display: block; }
-.overview .ov-pipeline strong { color: var(--text); }
+.overview .ov-pipeline strong:not(.shell-warning) { color: var(--text); }
+.overview .shell-coverage > small { margin-bottom: 4px; }
 .overview .ov-history { display: grid; gap: 3px; margin-top: 8px; }
 .overview .ov-history small { display: flex; flex-wrap: wrap; gap: 3px 18px; }
 .overview .ov-history small > * {
@@ -240,6 +241,9 @@
   .overview { padding-block: 14px; }
   .overview .ov-atlas { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .overview .ov-hive { row-gap: 6px; }
+}
+@media (max-height: 499px) {
+  .overview .ov-scroll { max-height: none; overflow: visible; }
 }
 @media (max-width: 540px) {
   .overview { --cloud: 64px; }

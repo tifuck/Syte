@@ -92,7 +92,13 @@ pub(super) fn owners(
     };
     CACHE.with_borrow_mut(|cache| {
         cache
-            .lookup(&root, 0, &paths, &mut stop, Instant::elapsed)
+            .lookup(
+                &root,
+                0,
+                &paths,
+                &mut stop,
+                checksums::Budget::new(Instant::elapsed),
+            )
             .unwrap_or_default()
     })
 }
@@ -135,7 +141,7 @@ impl Cache {
         uid: u32,
         paths: &[Candidate<'_>],
         stop: &mut dyn FnMut() -> bool,
-        checksum_elapsed: fn(&Instant) -> Duration,
+        budget: checksums::Budget,
     ) -> Option<Owners> {
         let db = Database::open(root, uid)?;
         let valid = match &self.snapshot {
@@ -165,8 +171,8 @@ impl Cache {
                 return None;
             }
             self.previous = current;
+            self.checksums.refresh(&snapshot, valid);
             self.snapshot = Some(snapshot);
-            self.checksums = checksums::Cache::default();
         } else if !valid {
             return None;
         }
@@ -193,9 +199,9 @@ impl Cache {
             return None;
         }
         // Checksum work is optional. A timeout must not discard the owner hints.
-        let matched =
-            self.checksums
-                .compare(root, &db, snapshot, wanted, stop, checksum_elapsed)?;
+        let matched = self
+            .checksums
+            .compare(root, &db, snapshot, wanted, stop, budget)?;
         for &(key, path, _) in paths {
             if let Some((_, result)) = owners.get_mut(&key) {
                 *result = matched.get(path).copied();

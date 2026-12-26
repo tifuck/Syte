@@ -66,7 +66,8 @@ task_struct::exit_state task_struct::group_leader task_struct::start_boottime
 signal_struct::live signal_struct::group_exit_code signal_struct::flags"
 # The outbound TCP connect program in the same object (P2.2.1).
 CONNECT_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_v6_daddr
-sock::sk_protocol task_struct::flags task_struct::group_leader task_struct::start_boottime"
+sock::sk_protocol sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received
+task_struct::flags task_struct::group_leader task_struct::start_boottime"
 
 # check_core LISTING SCOPE FIELDS: print CO-RE records only from the
 # expected program and section. Fail if a required field is missing, even

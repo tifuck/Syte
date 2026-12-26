@@ -8,9 +8,9 @@
 //! commands and the exit codes; `crates/ctl/README.md` repeats them.
 //!
 //! Signals: Rust ignores SIGPIPE, so a closed stdout (`ctl events tail |
-//! head`) shows up as a write error, on which `ctl` exits 0 without a
-//! message. SIGINT keeps its default action: the process ends at once,
-//! silently.
+//! head`) shows up as a write error. Tails exit 0 quietly, but a lost
+//! scan answer or manual action result is not success. SIGINT keeps its
+//! default action: the process ends at once, silently.
 
 mod args;
 mod conn;
@@ -20,7 +20,7 @@ mod output;
 mod spawn;
 mod update;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -37,7 +37,7 @@ use syte_common::{
     INCIDENTS_PAGE_SIZE, IncidentsListParams, IncidentsShowParams, KindFilter, Mode, NAME,
     ObservationsParams, PageSize, PathText, ProcessesListParams, Request, RequestType,
     RespondParams, RespondResult, Response, ResponseLine, RulesResetParams, SCHEMA_VERSION,
-    ScanParams, SkipReason, StatusParams,
+    ScanFile, ScanParams, ScanSummary, SkipReason, StatusParams,
 };
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -86,10 +86,12 @@ pub const EXIT_NOT_APPLIED: u8 = 12;
 /// policy change, so the agent says first when the outcome is unknown.
 pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// How long `scan` waits for each line of its answer: past the agent's
-/// 120 s scan limit and the 10 s it waits beyond, so the agent says first
-/// when a scan ran out of time.
+/// One deadline for connecting, sending and reading the whole scan answer,
+/// past the agent's 120 s scan limit and the 10 s it waits beyond.
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Bound pending output independently of the protocol's per-line limit.
+const SCAN_ANSWER_BYTES: usize = 128 << 20;
 
 /// `scan`: at least one file matched.
 pub const EXIT_SCAN_MATCHED: u8 = 13;
@@ -97,6 +99,10 @@ pub const EXIT_SCAN_MATCHED: u8 = 13;
 pub const EXIT_REFUSED: u8 = 14;
 /// `respond`: the agent reported an action failure.
 pub const EXIT_ACTION_FAILED: u8 = 15;
+/// `scan`: no match reported, but complete coverage was not established.
+pub const EXIT_SCAN_INCOMPLETE: u8 = 16;
+/// `alerts show --json`: the agent explicitly found no alert for this key.
+pub const EXIT_ALERT_NOT_FOUND: u8 = 17;
 
 /// How long `status` waits for its answer, `events tail` and `alerts
 /// tail` for the acknowledgement of their subscription, and `alerts list` and `alerts
@@ -133,8 +139,9 @@ commands:
   config show [--json]            public running settings and capabilities
   observations [--json]           one sample of the live process list:
                                   resources, executable metadata, TCP and UDP
-                                  sockets and both gap counts; refreshed at
-                                  most every 5 s, stale samples flagged
+                                  sockets and both gap counts; optional recent
+                                  TCP flows and UDP activity are independent.
+                                  Refreshed at most every 5 s, stale samples flagged
   allowlist list [--before <id>] [--json]
                                   up to 8 stored entries, newest id first
   actions list [--before <seq>] [--json]
@@ -234,12 +241,13 @@ commands:
                                   See status for the separate pre-exec state.
   scan <path> [--json]            scan a file or directory with the running
                                   IOC lists and YARA rules (root only), one
-                                  line per file (matched, clean, skipped
-                                  with the reason, timed_out) and a summary;
-                                  symlinks are not followed, other file
-                                  systems not entered; matches are also
-                                  raised as alerts; --json prints each line
-                                  as received
+                                  result per file with detector checks and
+                                  a summary; symlinks are not followed,
+                                  other file systems not entered. A digest
+                                  is not a verdict. Queued findings are not
+                                  proof of storage. --json prints valid lines
+                                  as received; unverified success claims
+                                  are withheld
   config check [--file <path>]    check agent.toml as the agent reads it at
                                   start and on reload (default
                                   /etc/syte/agent.toml); works with
@@ -295,9 +303,11 @@ exit codes:
      reopened since): do not retry automatically; check it with alerts show
   12 a change was saved but is not in force: the agent refused the reload,
      or is not running (mode: it applies at the next start)
-  13 scan: at least one file matched
+  13 scan: at least one match, even if coverage was incomplete
   14 respond: action refused by a guard
   15 respond: action failed; check actions list for possible partial effects
+  16 scan: incomplete or unverified; 0 requires complete checks with no match
+  17 alerts show --json: the agent reported no stored alert with this id
   (update: 1 when a release is refused, a download or install fails; 8 and
   9 as for config check)
 
@@ -443,7 +453,8 @@ fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failu
         (RequestType::Observations, Response::Observations(sample))
             if !sample.processes.is_truncated()
                 && !sample.sockets.is_truncated()
-                && sample.sockets.items().iter().all(|s| s.valid_tcp_state()) =>
+                && sample.sockets.items().iter().all(|s| s.valid_tcp_state())
+                && sample.valid_activity() =>
         {
             if !json {
                 return print(&output::observations(&sample));
@@ -767,62 +778,313 @@ fn too_many_events() -> Failure {
     )
 }
 
-/// `scan`: one `scan` request, each line printed as it arrives. Exits
-/// [`EXIT_SCAN_MATCHED`] when a file matched; an answer without its
-/// summary is incomplete.
+/// All rows must agree on the loaded content of this one generation.
+/// The sorted depth-first walk only needs the previous path for comparison.
+#[derive(Default)]
+struct ScanAnswer {
+    previous: Option<PathText>,
+    files: u32,
+    matched: u32,
+    skipped: u32,
+    timed_out: u32,
+    findings: u32,
+    loaded: Option<(bool, bool)>,
+    gap: bool,
+    conflict: bool,
+    summarized: bool,
+}
+
+impl ScanAnswer {
+    fn file(&mut self, file: &ScanFile, root: &Path) {
+        let matches = file.matches.items();
+        let matched = file.outcome.as_str() == "matched" || !matches.is_empty();
+        self.files += 1;
+        self.matched += u32::from(matched);
+        self.findings += u32::try_from(matches.len()).unwrap_or(0);
+        let path = Path::new(OsStr::from_bytes(file.path.as_bytes()));
+        self.conflict |= file.path.is_truncated()
+            || file.path.as_bytes().contains(&0)
+            || !path.strip_prefix(root).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+            || self.previous.as_ref().is_some_and(|last| {
+                let previous = Path::new(OsStr::from_bytes(last.as_bytes()));
+                // Compare components, not joined bytes: a/z precedes a-b.
+                // A reported directory was skipped; it cannot have children.
+                path.components().cmp(previous.components()).is_le() || path.starts_with(previous)
+            });
+        self.previous = Some(file.path.clone());
+        let ioc = file.ioc_check.as_ref().map(syte_common::Ident::as_str);
+        let yara = file.yara_check.as_ref().map(syte_common::Ident::as_str);
+        match file.outcome.as_str() {
+            "skipped" => self.skipped += 1,
+            "timed_out" => self.timed_out += 1,
+            "clean" | "matched" => {}
+            _ => self.conflict = true,
+        }
+        self.conflict |= (file.outcome.as_str() == "matched") == matches.is_empty();
+        if !matches!(file.outcome.as_str(), "clean" | "matched") {
+            self.gap = true;
+            return;
+        }
+        let loaded = match (ioc, yara) {
+            (Some("checked"), Some("checked" | "not_target")) => (true, true),
+            (Some("checked"), Some("unavailable")) => (true, false),
+            (Some("unavailable"), Some("checked")) => (false, true),
+            _ => {
+                self.gap = true;
+                self.conflict |= !matched;
+                return;
+            }
+        };
+        self.conflict |= file.sha256.is_none()
+            || file.reason.is_some()
+            || file.matches.is_truncated()
+            || matches.iter().any(|id| {
+                id.is_truncated()
+                    || match id.as_str().and_then(|s| s.split_once(':')) {
+                        Some(("ioc", list)) => ioc != Some("checked") || list.is_empty(),
+                        Some(("yara", rule)) => yara != Some("checked") || !rule.contains(':'),
+                        _ => true,
+                    }
+            })
+            || *self.loaded.get_or_insert(loaded) != loaded;
+    }
+
+    fn summary(&mut self, summary: &ScanSummary) {
+        self.summarized = true;
+        let total = summary
+            .clean
+            .checked_add(summary.matched)
+            .and_then(|n| n.checked_add(summary.skipped))
+            .and_then(|n| n.checked_add(summary.timed_out));
+        let findings = summary.findings_queued.zip(summary.findings_dropped);
+        self.conflict |= summary.files != self.files
+            || summary.matched != self.matched
+            || summary.skipped != self.skipped
+            || summary.timed_out != self.timed_out
+            || total != Some(self.files)
+            || findings.is_none_or(|(queued, dropped)| {
+                queued > self.findings
+                    || dropped < self.findings - queued
+                    || (self.matched == 0 && dropped != 0)
+            })
+            || self
+                .loaded
+                .is_some_and(|loaded| loaded != (summary.ioc_hashes > 0, summary.yara_rules > 0));
+        self.gap |=
+            summary.stopped.is_some() || self.files == 0 || summary.findings_dropped != Some(0);
+        self.conflict |= summary.complete != Some(!self.gap);
+        self.gap |= self.conflict;
+        // A contradictory summary cannot erase a match, in either direction.
+        self.matched = self.matched.max(summary.matched);
+    }
+
+    fn line(&mut self, response: Response, root: &Path) -> Result<Option<ScanRow>, Failure> {
+        match response {
+            Response::ScanFile(file) if !self.summarized => {
+                self.file(&file, root);
+                Ok(Some(ScanRow::File(file)))
+            }
+            Response::ScanFile(file)
+                if file.outcome.as_str() == "matched" || !file.matches.items().is_empty() =>
+            {
+                // A late match invalidates the summary, not the finding.
+                self.matched = self.matched.max(1);
+                self.conflict = true;
+                self.gap = true;
+                Ok(Some(ScanRow::File(file)))
+            }
+            Response::Scan(summary) if !self.summarized => {
+                self.summary(&summary);
+                Ok(Some(ScanRow::Summary(summary)))
+            }
+            Response::End(end) if end.cursor.is_none() => {
+                answer_ended(&end.reason)?;
+                if !self.summarized {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        "the scan answer ended without its summary".to_owned(),
+                    ));
+                }
+                Ok(None)
+            }
+            other => Err(Failure::unexpected(&other)),
+        }
+    }
+
+    fn code(&self) -> u8 {
+        if self.matched != 0 {
+            EXIT_SCAN_MATCHED
+        } else if self.gap || !self.summarized {
+            EXIT_SCAN_INCOMPLETE
+        } else {
+            EXIT_OK
+        }
+    }
+
+    fn interrupted(&self, mut failure: Failure) -> Failure {
+        if self.matched != 0 {
+            failure.code = EXIT_SCAN_MATCHED;
+        } else if failure.code == EXIT_OK {
+            // A broken pipe can end a tail successfully, not a scan.
+            failure.code = EXIT_SCAN_INCOMPLETE;
+        }
+        failure
+    }
+}
+
+/// Delay verdicts until the summary and final end agree. For valid JSON
+/// reports, keep the exact frame rather than retaining two copies.
+#[derive(Debug)]
+enum ScanRow {
+    File(Box<ScanFile>),
+    Summary(Box<ScanSummary>),
+    Json { raw: Vec<u8>, claims_success: bool },
+}
+
+impl ScanRow {
+    fn raw(self, raw: Vec<u8>, id: Option<syte_common::RequestId>) -> Result<Self, Failure> {
+        let claims_success = matches!(&self, Self::File(f) if f.outcome.as_str() == "clean")
+            || matches!(&self, Self::Summary(s) if s.complete == Some(true));
+        // Only a contradictory clean row needs rewriting: keep its bounded
+        // match IDs without forwarding the untrusted no-match claim.
+        if claims_success
+            && let Self::File(mut file) = self
+            && !file.matches.items().is_empty()
+        {
+            file.outcome =
+                syte_common::Ident::new("matched").map_err(|_| Failure::quiet(EXIT_PROTOCOL))?;
+            let mut raw = ResponseLine {
+                id,
+                response: Response::ScanFile(file),
+            }
+            .encode()
+            .map_err(|e| Failure::new(EXIT_PROTOCOL, format!("cannot encode scan match: {e}")))?;
+            let _ = raw.pop(); // ScanRow::write appends the line terminator.
+            return Ok(Self::Json {
+                raw,
+                claims_success: false,
+            });
+        }
+        Ok(Self::Json {
+            raw,
+            claims_success,
+        })
+    }
+
+    fn write(self, out: &mut impl Write, consistent: bool) -> Result<(), Failure> {
+        match self {
+            Self::File(mut file) => {
+                if !consistent && file.outcome.as_str() == "clean" {
+                    file.outcome = syte_common::Ident::new("unverified")
+                        .map_err(|_| Failure::quiet(EXIT_SCAN_INCOMPLETE))?;
+                }
+                write_out(out, output::scan_file(&file).as_bytes())
+            }
+            Self::Summary(mut summary) => {
+                if !consistent && summary.complete == Some(true) {
+                    summary.complete = Some(false);
+                }
+                write_out(out, output::scan_summary(&summary).as_bytes())
+            }
+            Self::Json {
+                mut raw,
+                claims_success,
+            } => {
+                if consistent || !claims_success {
+                    raw.push(b'\n');
+                    write_out(out, &raw)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn scan(options: &Options, path: &Path, json: bool) -> Result<u8, Failure> {
-    let path = std::path::absolute(path)
+    scan_until(
+        &options.socket,
+        path,
+        json,
+        Instant::now() + SCAN_TIMEOUT,
+        &mut io::stdout().lock(),
+    )
+}
+
+fn scan_until(
+    socket: &Path,
+    path: &Path,
+    json: bool,
+    deadline: Instant,
+    out: &mut impl Write,
+) -> Result<u8, Failure> {
+    let root = std::path::absolute(path)
         .map_err(|e| Failure::new(EXIT_USAGE, format!("cannot resolve the path: {e}")))?;
-    let path = PathText::from_bytes(path.as_os_str().as_bytes());
+    let path = PathText::from_bytes(root.as_os_str().as_bytes());
     if path.is_truncated() {
         return Err(Failure::new(
             EXIT_USAGE,
             format!("the path is longer than {} bytes", PathText::MAX_BYTES),
         ));
     }
-    let mut conn = Conn::connect(&options.socket)?;
-    conn.set_timeout(Some(status_timeout().max(SCAN_TIMEOUT)))?;
+    let mut conn = Conn::connect_until(socket, deadline)?;
     conn.send(Request::Scan(ScanParams { path }))?;
-    let mut out = io::stdout().lock();
-    let mut matched = false;
-    let mut summarized = false;
-    loop {
-        let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
-            (raw, Item::Message(line)) => (raw, line),
-            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
-            (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
-        };
-        let text = match &line.response {
-            Response::ScanFile(file) if !summarized => {
-                matched |= file.outcome.as_str() == "matched";
-                output::scan_file(file)
+    read_scan(|| conn.next_item(), &root, json, out, SCAN_ANSWER_BYTES)
+}
+
+fn read_scan(
+    mut next: impl FnMut() -> Result<Option<(Vec<u8>, Item)>, Failure>,
+    root: &Path,
+    json: bool,
+    out: &mut impl Write,
+    budget: usize,
+) -> Result<u8, Failure> {
+    let mut answer = ScanAnswer::default();
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    let received = (|| {
+        // At most 10,000 entries, one summary and one end. Keep a match
+        // even on the final over-budget frame (itself line-size bounded).
+        for _ in 0..10_002 {
+            let (raw, item) = next()?.ok_or_else(Failure::closed)?;
+            bytes += raw.len() + 1;
+            match item {
+                Item::Message(line) => {
+                    let Some(row) = answer.line(line.response, root)? else {
+                        return Ok(());
+                    };
+                    rows.push(if json { row.raw(raw, line.id)? } else { row });
+                }
+                Item::Skipped(skipped) if skipped.reason == SkipReason::UnknownType => {
+                    answer.gap = true;
+                    answer.conflict = true;
+                }
+                Item::Skipped(_) => return Err(unreadable(&raw)),
             }
-            Response::Scan(summary) if !summarized => {
-                summarized = true;
-                output::scan_summary(summary)
-            }
-            Response::End(end) if summarized => {
-                answer_ended(&end.reason)?;
+            if bytes > budget {
                 break;
             }
-            Response::End(end) => {
-                answer_ended(&end.reason)?;
-                return Err(Failure::new(
-                    EXIT_PROTOCOL,
-                    "the scan answer ended without its summary".to_owned(),
-                ));
-            }
-            other => return Err(Failure::unexpected(other)),
-        };
-        if json {
-            let mut raw = raw;
-            raw.push(b'\n');
-            write_out(&mut out, &raw)?;
-        } else {
-            write_out(&mut out, text.as_bytes())?;
         }
+        Err(Failure::new(
+            EXIT_PROTOCOL,
+            "the scan answer exceeded its line or byte limit".to_owned(),
+        ))
+    })();
+    let consistent = received.is_ok() && !answer.conflict;
+    if answer.conflict && answer.matched != 0 {
+        eprintln!("syte-ctl: scan incomplete; inconsistent protocol evidence, matches retained");
+    } else if answer.gap || (received.is_err() && !rows.is_empty()) {
+        eprintln!("syte-ctl: scan incomplete or unverified; check detector and delivery details");
     }
-    Ok(if matched { EXIT_SCAN_MATCHED } else { EXIT_OK })
+    for row in rows {
+        row.write(out, consistent)
+            .map_err(|failure| answer.interrupted(failure))?;
+    }
+    received.map_err(|failure| answer.interrupted(failure))?;
+    Ok(answer.code())
 }
 
 /// `alerts list`: one page of `alerts.list`, each alert as it arrives.
@@ -838,7 +1100,7 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
     loop {
         let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
             (raw, Item::Message(line)) => (raw, line),
-            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            (_, Item::Skipped(skipped)) if skipped.reason == SkipReason::UnknownType => continue,
             (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
         };
         match line.response {
@@ -1111,7 +1373,9 @@ fn alert_stream(
         };
         let (raw, line) = match next {
             Some((raw, Item::Message(line))) => (raw, line),
-            Some((_, Item::Skipped(SkipReason::UnknownType))) => continue,
+            Some((_, Item::Skipped(skipped))) if skipped.reason == SkipReason::UnknownType => {
+                continue;
+            }
             Some((raw, Item::Skipped(_))) => return Err(unreadable(&raw)),
             None if !live => return Err(Failure::closed()),
             None => {
@@ -1204,6 +1468,15 @@ fn alert_stream(
     }
 }
 
+/// Only a request-scoped refusal before any alert proves the key is absent.
+fn show_failure(mut failure: Failure, json: bool, got_alert: bool) -> Failure {
+    if json && !got_alert && !failure.connection_error && failure.agent == Some(ErrorCode::NotFound)
+    {
+        failure.code = EXIT_ALERT_NOT_FOUND;
+    }
+    failure
+}
+
 /// `alerts show`: `alerts.get`, read whole, then printed.
 fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failure> {
     let mut conn = Conn::connect(&options.socket)?;
@@ -1214,12 +1487,17 @@ fn alerts_show(options: &Options, key: EventKey, json: bool) -> Result<u8, Failu
     let mut unknown = Vec::new();
     let mut raw_lines = Vec::new();
     loop {
-        let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
+        let next = conn
+            .next_item()
+            .map_err(|failure| show_failure(failure, json, item.is_some()))?;
+        let (raw, line) = match next.ok_or_else(Failure::closed)? {
             (raw, Item::Message(line)) => (raw, line),
-            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            (_, Item::Skipped(skipped)) if skipped.reason == SkipReason::UnknownType => continue,
             // A cited event of a kind newer than this ctl: named in the
             // text form, printed as received with --json.
-            (raw, Item::Skipped(SkipReason::UnknownKind)) if item.is_some() => {
+            (raw, Item::Skipped(skipped))
+                if skipped.reason == SkipReason::UnknownKind && item.is_some() =>
+            {
                 let Some(key) = skipped_event(&raw) else {
                     return Err(unreadable(&raw));
                 };
@@ -1339,7 +1617,7 @@ fn ack_answer(conn: &mut Conn, key: EventKey) -> Result<(Vec<u8>, Box<AlertItem>
     loop {
         let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
             (raw, Item::Message(line)) => (raw, line),
-            (_, Item::Skipped(SkipReason::UnknownType)) => continue,
+            (_, Item::Skipped(skipped)) if skipped.reason == SkipReason::UnknownType => continue,
             (raw, Item::Skipped(_)) => return Err(unreadable(&raw)),
         };
         match line.response {
@@ -1803,7 +2081,487 @@ fn permission_message(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use syte_common::{End, Ident, List, NameText, Sha256};
+
     use super::*;
+
+    fn checked_scan() -> (ScanFile, ScanSummary) {
+        let file = ScanFile {
+            path: PathText::from("/fixture/file"),
+            outcome: Ident::new("clean").unwrap(),
+            reason: None,
+            sha256: Some(Sha256::from_bytes([1; 32])),
+            matches: List::new(),
+            ioc_check: Some(Ident::new("checked").unwrap()),
+            yara_check: Some(Ident::new("not_target").unwrap()),
+        };
+        let summary = ScanSummary {
+            boot_id: BootId::from_bytes([2; 16]),
+            generation: 0,
+            ioc_hashes: 1,
+            yara_rules: 1,
+            files: 1,
+            matched: 0,
+            clean: 1,
+            skipped: 0,
+            timed_out: 0,
+            bytes: 0,
+            elapsed_ns: 1,
+            stopped: None,
+            complete: Some(true),
+            findings_queued: Some(0),
+            findings_dropped: Some(0),
+        };
+        (file, summary)
+    }
+
+    fn scan_code(file: &ScanFile, summary: &ScanSummary) -> u8 {
+        let mut answer = ScanAnswer::default();
+        answer.file(file, Path::new("/fixture"));
+        answer.summary(summary);
+        answer.code()
+    }
+
+    #[test]
+    fn scan_success_requires_checks_that_agree_with_the_content_snapshot() {
+        let (mut file, mut summary) = checked_scan();
+        assert_eq!(scan_code(&file, &summary), EXIT_OK);
+        for state in [None, Some("unavailable"), Some("skipped"), Some("future")] {
+            file.ioc_check = state.map(|name| Ident::new(name).unwrap());
+            assert_eq!(scan_code(&file, &summary), EXIT_SCAN_INCOMPLETE);
+        }
+        file.ioc_check = Some(Ident::new("unavailable").unwrap());
+        file.yara_check = Some(Ident::new("checked").unwrap());
+        assert_eq!(scan_code(&file, &summary), EXIT_SCAN_INCOMPLETE);
+        summary.ioc_hashes = 0;
+        assert_eq!(scan_code(&file, &summary), EXIT_OK);
+        file.ioc_check = Some(Ident::new("checked").unwrap());
+        summary.ioc_hashes = 1;
+        assert_eq!(scan_code(&file, &summary), EXIT_OK);
+        for state in ["timed_out", "failed", "skipped", "unavailable", "unknown"] {
+            file.yara_check = Some(Ident::new(state).unwrap());
+            assert_eq!(scan_code(&file, &summary), EXIT_SCAN_INCOMPLETE, "{state}");
+        }
+        summary.yara_rules = 0;
+        file.yara_check = Some(Ident::new("unavailable").unwrap());
+        assert_eq!(scan_code(&file, &summary), EXIT_OK);
+        file.yara_check = None;
+        assert_eq!(scan_code(&file, &summary), EXIT_SCAN_INCOMPLETE);
+    }
+
+    #[test]
+    fn scan_does_not_accept_missing_or_contradictory_evidence() {
+        use serde_json::json;
+
+        let (file, summary) = checked_scan();
+        for (key, value) in [
+            ("files", json!(2)),
+            ("clean", json!(u32::MAX)),
+            ("skipped", json!(1)),
+            ("timed_out", json!(1)),
+            ("stopped", json!("time_limit")),
+            ("complete", json!(false)),
+            ("complete", json!(null)),
+            ("findings_queued", json!(1)),
+            ("findings_queued", json!(null)),
+            ("findings_dropped", json!(1)),
+            ("findings_dropped", json!(null)),
+        ] {
+            let mut body = json!(summary);
+            body[key] = value;
+            let bad = serde_json::from_value(body).unwrap();
+            assert_eq!(scan_code(&file, &bad), EXIT_SCAN_INCOMPLETE, "{key}");
+        }
+        for (key, value) in [
+            ("sha256", json!(null)),
+            ("path", json!("/other")),
+            ("path", json!("/fixture/../other")),
+            ("path", json!(PathText::from_partial_bytes(b"/fixture"))),
+            ("reason", json!("changed")),
+            ("outcome", json!("skipped")),
+            ("outcome", json!("timed_out")),
+            ("outcome", json!("unknown")),
+            ("matches", json!({"items":[], "truncated":true})),
+        ] {
+            let mut body = json!(file);
+            body[key] = value;
+            let bad = serde_json::from_value(body).unwrap();
+            assert_eq!(scan_code(&bad, &summary), EXIT_SCAN_INCOMPLETE, "{key}");
+        }
+        let mut empty = ScanAnswer::default();
+        empty.summary(&ScanSummary {
+            files: 0,
+            clean: 0,
+            ..summary
+        });
+        assert_eq!(empty.code(), EXIT_SCAN_INCOMPLETE);
+    }
+
+    #[test]
+    fn scan_keeps_a_match_despite_incomplete_or_conflicting_reports() {
+        let (mut file, mut summary) = checked_scan();
+        summary.matched = 1;
+        assert_eq!(scan_code(&file, &summary), EXIT_SCAN_MATCHED);
+        summary.matched = 0;
+        file.matches = List::from_items([NameText::from("ioc:fixture")]);
+        assert_eq!(scan_code(&file, &summary), EXIT_SCAN_MATCHED);
+        file.outcome = Ident::new("matched").unwrap();
+        summary.matched = 1;
+        summary.clean = 0;
+        summary.findings_queued = Some(1);
+        let mut valid = ScanAnswer::default();
+        valid.file(&file, Path::new("/fixture"));
+        valid.summary(&summary);
+        assert!(!valid.gap);
+        assert_eq!(valid.code(), EXIT_SCAN_MATCHED);
+        let mut wrong_engine = ScanAnswer::default();
+        file.matches = List::from_items([NameText::from("yara:demo:fixture")]);
+        wrong_engine.file(&file, Path::new("/fixture"));
+        wrong_engine.summary(&summary);
+        assert!(wrong_engine.gap, "YARA did not check this file");
+        assert_eq!(wrong_engine.code(), EXIT_SCAN_MATCHED);
+        file.matches = List::from_items([NameText::from("ioc:fixture")]);
+        file.yara_check = Some(Ident::new("timed_out").unwrap());
+        summary.findings_queued = Some(0);
+        summary.complete = Some(false);
+        summary.findings_dropped = Some(1);
+        assert_eq!(scan_code(&file, &summary), EXIT_SCAN_MATCHED);
+        let mut answer = ScanAnswer::default();
+        answer.file(&file, Path::new("/fixture"));
+        assert_eq!(
+            answer.interrupted(Failure::closed()).code,
+            EXIT_SCAN_MATCHED
+        );
+    }
+
+    #[test]
+    fn scan_needs_one_final_summary_and_a_complete_end() {
+        let (file, summary) = checked_scan();
+        let root = Path::new("/fixture");
+        let mut answer = ScanAnswer::default();
+        let end = |reason| {
+            Response::End(End {
+                reason,
+                cursor: None,
+            })
+        };
+        let row = Response::ScanFile(Box::new(file));
+        assert!(answer.line(row.clone(), root).unwrap().is_some());
+        assert_eq!(
+            answer
+                .line(end(EndReason::Complete), root)
+                .unwrap_err()
+                .code,
+            EXIT_PROTOCOL
+        );
+        let report = Response::Scan(Box::new(summary));
+        assert!(answer.line(report.clone(), root).unwrap().is_some());
+        for extra in [row, report] {
+            assert_eq!(answer.line(extra, root).unwrap_err().code, EXIT_PROTOCOL);
+        }
+        let early = answer.line(end(EndReason::Shutdown), root).unwrap_err();
+        assert_eq!(answer.interrupted(early).code, EXIT_STREAM_ENDED);
+        let pipe = Failure::quiet(EXIT_OK);
+        assert_eq!(answer.interrupted(pipe).code, EXIT_SCAN_INCOMPLETE);
+        assert!(
+            answer
+                .line(end(EndReason::Complete), root)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(answer.code(), EXIT_OK);
+    }
+
+    fn scan_frame(response: Response) -> (Vec<u8>, Item) {
+        let line = ResponseLine {
+            id: Some(syte_common::RequestId::new(1)),
+            response,
+        };
+        let mut raw = line.encode().unwrap();
+        assert_eq!(raw.pop(), Some(b'\n'));
+        raw.insert(0, b' '); // A re-encoded frame would lose this whitespace.
+        (raw, Item::Message(line))
+    }
+
+    fn scan_output(lines: &[Response], json: bool, budget: usize) -> (u8, String) {
+        let mut reply = lines.iter().cloned().map(scan_frame);
+        let mut out = Vec::new();
+        let code = read_scan(
+            || Ok(reply.next()),
+            Path::new("/fixture"),
+            json,
+            &mut out,
+            budget,
+        )
+        .unwrap_or_else(|failure| failure.code);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    fn scan_end(reason: EndReason) -> Response {
+        Response::End(End {
+            reason,
+            cursor: None,
+        })
+    }
+
+    fn assert_no_scan_success(lines: &[Response], code: u8) {
+        for json in [false, true] {
+            let (actual, out) = scan_output(lines, json, SCAN_ANSWER_BYTES);
+            assert_eq!(actual, code, "{out}");
+            assert!(!out.contains("clean"), "{out}");
+            assert!(!out.contains("complete=true"), "{out}");
+            assert!(!out.contains("\"complete\":true"), "{out}");
+        }
+    }
+
+    #[test]
+    fn scan_checks_component_order_duplicate_paths_and_impossible_children() {
+        let (file, mut summary) = checked_scan();
+        summary.files = 2;
+        summary.clean = 2;
+        let pair = |a: &str, b: &str| {
+            let row = |path: &str| {
+                Response::ScanFile(Box::new(ScanFile {
+                    path: PathText::from(path),
+                    ..file.clone()
+                }))
+            };
+            [
+                row(a),
+                row(b),
+                Response::Scan(Box::new(summary.clone())),
+                scan_end(EndReason::Complete),
+            ]
+        };
+        for (a, b) in [
+            ("/fixture/a", "/fixture/a"),
+            ("/fixture", "/fixture/a"),
+            ("/fixture/a", "/fixture"),
+            ("/fixture/a", "/fixture/a/b"),
+            ("/fixture/b", "/fixture/a"),
+        ] {
+            assert_no_scan_success(&pair(a, b), EXIT_SCAN_INCOMPLETE);
+        }
+        let valid = pair("/fixture/a/z", "/fixture/a-b");
+        let (code, text) = scan_output(&valid, false, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(text.matches("clean      /fixture/").count(), 2);
+        assert!(text.contains("scan complete=true"));
+        let (code, json) = scan_output(&valid, true, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_OK);
+        let expected: String = valid[..3]
+            .iter()
+            .cloned()
+            .map(|row| String::from_utf8(scan_frame(row).0).unwrap() + "\n")
+            .collect();
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn partial_scan_preserves_individual_checks_not_an_overall_success() {
+        let (file, mut summary) = checked_scan();
+        let skipped = ScanFile {
+            path: PathText::from("/fixture/link"),
+            outcome: Ident::new("skipped").unwrap(),
+            reason: Some(Ident::new("symlink").unwrap()),
+            sha256: None,
+            matches: List::new(),
+            ioc_check: Some(Ident::new("skipped").unwrap()),
+            yara_check: Some(Ident::new("skipped").unwrap()),
+        };
+        summary.files = 2;
+        summary.skipped = 1;
+        summary.complete = Some(false);
+        let lines = [
+            Response::ScanFile(Box::new(file)),
+            Response::ScanFile(Box::new(skipped)),
+            Response::Scan(Box::new(summary)),
+            scan_end(EndReason::Complete),
+        ];
+        let (code, text) = scan_output(&lines, false, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_SCAN_INCOMPLETE);
+        assert!(text.contains("clean      /fixture/file\n"));
+        assert!(text.contains("skipped    /fixture/link  (symlink)"));
+        assert!(text.contains("scan complete=false"));
+        let (code, json) = scan_output(&lines, true, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_SCAN_INCOMPLETE);
+        assert_eq!(json.lines().count(), 3);
+        assert!(json.contains("\"complete\":false"));
+    }
+
+    #[test]
+    fn scan_withholds_success_until_a_consistent_summary_and_valid_end() {
+        let (file, mut summary) = checked_scan();
+        let row = Response::ScanFile(Box::new(file));
+        let report = Response::Scan(Box::new(summary.clone()));
+        let mut lines = vec![row, report];
+        assert_no_scan_success(&lines, EXIT_PROTOCOL);
+        lines.push(scan_end(EndReason::Shutdown));
+        assert_no_scan_success(&lines, EXIT_STREAM_ENDED);
+        lines[2] = Response::End(End {
+            reason: EndReason::Complete,
+            cursor: Some(Cursor::new("unexpected").unwrap()),
+        });
+        assert_no_scan_success(&lines, EXIT_PROTOCOL);
+        lines[2] = scan_end(EndReason::Complete);
+        summary.ioc_hashes = 0;
+        lines[1] = Response::Scan(Box::new(summary));
+        assert_no_scan_success(&lines, EXIT_SCAN_INCOMPLETE);
+        let (code, text) = scan_output(&lines, false, 1);
+        assert_eq!(code, EXIT_PROTOCOL);
+        assert!(text.starts_with("unverified"));
+    }
+
+    #[test]
+    fn scan_keeps_a_match_after_the_summary_without_endorsing_the_summary() {
+        let (file, summary) = checked_scan();
+        let mut hit = file.clone();
+        hit.path = PathText::from("/fixture/late");
+        hit.outcome = Ident::new("matched").unwrap();
+        hit.matches = List::from_items([NameText::from("ioc:late")]);
+        let lines = [
+            Response::ScanFile(Box::new(file)),
+            Response::Scan(Box::new(summary)),
+            Response::ScanFile(Box::new(hit)),
+            scan_end(EndReason::Complete),
+        ];
+        let (code, text) = scan_output(&lines, false, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_SCAN_MATCHED);
+        assert!(text.contains("matched    /fixture/late  ioc:late"));
+        assert!(text.contains("scan complete=false"));
+        assert!(!text.contains("clean"));
+        let (code, json) = scan_output(&lines, true, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_SCAN_MATCHED);
+        let expected = String::from_utf8(scan_frame(lines[2].clone()).0).unwrap();
+        assert_eq!(json, expected + "\n");
+    }
+
+    #[test]
+    fn contradictory_clean_json_preserves_the_match_ids_not_the_verdict() {
+        let (mut file, summary) = checked_scan();
+        file.yara_check = Some(Ident::new("checked").unwrap());
+        file.matches = List::from_items([NameText::from("ioc:demo"), NameText::from("yara:t:x")]);
+        let lines = [
+            Response::ScanFile(Box::new(file)),
+            Response::Scan(Box::new(summary)),
+            scan_end(EndReason::Complete),
+        ];
+        let (code, json) = scan_output(&lines, true, SCAN_ANSWER_BYTES);
+        assert_eq!(code, EXIT_SCAN_MATCHED);
+        assert_eq!(json.lines().count(), 1);
+        let row: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(row["id"], "1");
+        assert_eq!(row["type"], "scan_file");
+        assert_eq!(row["body"]["outcome"], "matched");
+        assert_eq!(
+            row["body"]["matches"],
+            serde_json::json!(["ioc:demo", "yara:t:x"])
+        );
+        assert!(!json.contains("clean"));
+    }
+
+    #[test]
+    fn scan_keeps_late_ioc_hits_on_a_budget_stop_or_broken_stream() {
+        let (mut file, mut summary) = checked_scan();
+        file.ioc_check = Some(Ident::new("timed_out").unwrap());
+        file.outcome = Ident::new("matched").unwrap();
+        file.matches = List::from_items([NameText::from("ioc:fixture")]);
+        summary.complete = Some(false);
+        summary.matched = 1;
+        summary.clean = 0;
+        summary.findings_queued = Some(1);
+        let lines = [
+            Response::ScanFile(Box::new(file)),
+            Response::Scan(Box::new(summary)),
+            scan_end(EndReason::Complete),
+        ];
+        for (limit, budget) in [(3, 1), (1, SCAN_ANSWER_BYTES), (3, SCAN_ANSWER_BYTES)] {
+            for json in [false, true] {
+                let (code, out) = scan_output(&lines[..limit], json, budget);
+                assert_eq!(code, EXIT_SCAN_MATCHED);
+                assert!(out.contains("ioc:fixture"), "{out}");
+                assert!(out.contains("timed_out"), "{out}");
+                assert!(!out.contains("complete=true"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_trickle_cannot_renew_the_deadline_or_erase_a_match() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::thread;
+
+        for matched in [false, true] {
+            let socket = std::env::temp_dir().join(format!(
+                "syte-scan-deadline-{}-{matched}.sock",
+                std::process::id()
+            ));
+            let listener = UnixListener::bind(&socket).unwrap();
+            let (mut file, _) = checked_scan();
+            if matched {
+                file.outcome = Ident::new("matched").unwrap();
+                file.matches = List::from_items([NameText::from("ioc:fixture")]);
+            }
+            let mut first = scan_frame(Response::ScanFile(Box::new(file))).0;
+            first.extend_from_slice(b"\n{");
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                stream.write_all(&first).unwrap();
+                for _ in 0..60 {
+                    thread::sleep(Duration::from_millis(25));
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut out = Vec::new();
+            let failure = scan_until(
+                &socket,
+                Path::new("/fixture"),
+                false,
+                Instant::now() + Duration::from_millis(750),
+                &mut out,
+            )
+            .unwrap_err();
+            fs::remove_file(&socket).unwrap();
+            assert!(failure.message.contains("in time"), "{failure:?}");
+            peer.join().unwrap();
+            let text = String::from_utf8(out).unwrap();
+            if matched {
+                assert_eq!(failure.code, EXIT_SCAN_MATCHED);
+                assert!(text.starts_with("matched"));
+                assert!(text.contains("ioc:fixture"));
+            } else {
+                assert_eq!(failure.code, EXIT_TIMEOUT);
+                assert!(text.starts_with("unverified"));
+            }
+            assert!(!text.contains("clean"));
+        }
+    }
+
+    #[test]
+    fn only_a_typed_missing_alert_request_has_a_distinct_json_exit() {
+        let generic = Failure::new(EXIT_ERROR, "not_found".to_owned());
+        assert_eq!(show_failure(generic.clone(), true, false), generic);
+        let mut missing = Failure {
+            agent: Some(ErrorCode::NotFound),
+            ..Failure::new(EXIT_ERROR, "no stored row".to_owned())
+        };
+        assert_eq!(show_failure(missing.clone(), false, false), missing);
+        assert_eq!(show_failure(missing.clone(), true, true), missing);
+        assert_eq!(show_failure(missing.clone(), true, false).code, 17);
+        missing.connection_error = true;
+        assert_eq!(show_failure(missing.clone(), true, false), missing);
+        missing.connection_error = false;
+        missing.agent = Some(ErrorCode::Unavailable);
+        assert_eq!(show_failure(missing.clone(), true, false), missing);
+    }
 
     #[test]
     fn only_an_authenticated_stale_refusal_can_cross_the_preview_boot() {

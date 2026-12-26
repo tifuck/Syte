@@ -639,8 +639,8 @@ ranged_int! {
 
 ranged_int! {
     /// How long the store keeps an acknowledged alert after its
-    /// acknowledgement, in milliseconds (P5.3.3). Unacknowledged alerts
-    /// never age out; only the size cap ([`StoreMaxBytes`]) removes them.
+    /// acknowledgement, in milliseconds (P5.3.3). The agent never prunes
+    /// unacknowledged alerts, even under the size cap ([`StoreMaxBytes`]).
     ///
     /// Default 90 days. Minimum 1 day. Maximum 3650 days.
     AlertRetentionMs(u64): 86_400_000, default 7_776_000_000, max 315_360_000_000;
@@ -658,9 +658,9 @@ ranged_int! {
 
 ranged_int! {
     /// The store's size cap: bytes of database pages in use (P5.3.3).
-    /// Above it the store removes the least recently changed alerts,
-    /// acknowledged ones first, whatever their age, counts them and raises
-    /// a health alert.
+    /// The agent reclaims space from the least recently changed acknowledged
+    /// alerts regardless of age. A new alert that would exceed the cap is
+    /// refused, not stored at the expense of an unacknowledged alert.
     ///
     /// Default 256 MiB: tens of thousands of alerts, and the integrity check
     /// on open reads the whole file in about a second. Minimum 16 MiB.
@@ -730,6 +730,19 @@ impl Config {
     /// before parsing it. Never panics.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         let (config, root) = parse::<Self>(text, SECRET_KEYS)?;
+        if config.agent.dns_queries && !config.agent.udp_monitor {
+            let path = [
+                Segment::Key("agent".into()),
+                Segment::Key("dns_queries".into()),
+            ];
+            return Err(ConfigError::at(
+                text,
+                &path,
+                key_pos(root.get_ref(), "agent.dns_queries"),
+                "requires agent.udp_monitor = true",
+                SECRET_KEYS,
+            ));
+        }
         if let Some((first, second)) = config.overlap() {
             // Name the key the document sets; the defaults never overlap.
             let (key, other, pos) = match key_pos(root.get_ref(), second) {
@@ -1023,6 +1036,14 @@ pub struct AgentConfig {
     /// Default `info`.
     #[serde(deserialize_with = "log_level")]
     pub log_level: LogLevel,
+    /// Observe local UDP packets for the activity view. Default false.
+    pub udp_monitor: bool,
+    /// Include standard DNS question names. Requires `udp_monitor`. Default false.
+    pub dns_queries: bool,
+    /// Audit downloaded files. Default false.
+    pub scan_downloads: bool,
+    /// Audit changes to user persistence locations. Default false.
+    pub watch_user_persistence: bool,
 }
 
 impl Default for AgentConfig {
@@ -1030,6 +1051,10 @@ impl Default for AgentConfig {
         Self {
             state_dir: AbsPath::known(concat!("/var/lib/", name!())),
             log_level: LogLevel::default(),
+            udp_monitor: false,
+            dns_queries: false,
+            scan_downloads: false,
+            watch_user_persistence: false,
         }
     }
 }
@@ -1397,6 +1422,26 @@ pub const RELOAD: &[KeyReload] = &[
         reason: "the log filter is one atomic value",
     },
     KeyReload {
+        key: "agent.udp_monitor",
+        reload: Reload::Restart,
+        reason: "the UDP monitor starts with the agent",
+    },
+    KeyReload {
+        key: "agent.dns_queries",
+        reload: Reload::Restart,
+        reason: "the UDP monitor selects DNS parsing at start",
+    },
+    KeyReload {
+        key: "agent.scan_downloads",
+        reload: Reload::Restart,
+        reason: "download monitoring starts with the agent",
+    },
+    KeyReload {
+        key: "agent.watch_user_persistence",
+        reload: Reload::Restart,
+        reason: "user persistence monitoring starts with the agent",
+    },
+    KeyReload {
         key: "store.retention_ms",
         reload: Reload::Restart,
         reason: STORE_REASON,
@@ -1546,6 +1591,13 @@ impl Config {
         [
             ("agent.state_dir", agent.state_dir.to_string()),
             ("agent.log_level", agent.log_level.to_string()),
+            ("agent.udp_monitor", agent.udp_monitor.to_string()),
+            ("agent.dns_queries", agent.dns_queries.to_string()),
+            ("agent.scan_downloads", agent.scan_downloads.to_string()),
+            (
+                "agent.watch_user_persistence",
+                agent.watch_user_persistence.to_string(),
+            ),
             ("store.retention_ms", store.retention_ms.get().to_string()),
             (
                 "store.audit_retention_ms",
@@ -1749,6 +1801,10 @@ mod tests {
 [agent]
 state_dir = "/srv/state"
 log_level = "debug"
+udp_monitor = true
+dns_queries = true
+scan_downloads = true
+watch_user_persistence = true
 
 [store]
 retention_ms = 86_400_000
@@ -1793,11 +1849,38 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     }
 
     #[test]
+    fn dns_queries_require_udp_monitoring() {
+        for udp in ["", "udp_monitor = false"] {
+            check_err(
+                &format!("[agent]\ndns_queries = true\n{udp}"),
+                Some("agent.dns_queries"),
+                2,
+                "requires agent.udp_monitor",
+            );
+        }
+        let udp = parse_ok("[agent]\nudp_monitor = true");
+        assert!(!udp.agent().dns_queries);
+    }
+
+    // Hold prerequisites constant when comparing a single key with its default.
+    fn single_change(section: &str, line: &str) -> (Config, Config) {
+        let base = if line.starts_with("dns_queries = ") {
+            "udp_monitor = true\n"
+        } else {
+            ""
+        };
+        let table = format!("[{section}]\n{base}");
+        (parse_ok(&table), parse_ok(&format!("{table}{line}\n")))
+    }
+
+    #[test]
     fn every_key_is_read() {
         let config = parse_ok(ALL_SET);
         let agent = config.agent();
         assert_eq!(agent.state_dir.as_str(), "/srv/state");
         assert_eq!(agent.log_level, LogLevel::Debug);
+        assert!(agent.udp_monitor && agent.dns_queries);
+        assert!(agent.scan_downloads && agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 86_400_000);
         assert_eq!(store.audit_retention_ms.get(), 172_800_000);
@@ -1829,8 +1912,8 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 .into_iter()
                 .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
                 .unwrap();
-            let one = format!("[{section}]\n{line}\n");
-            assert_ne!(parse_ok(&one), Config::default(), "{one}");
+            let (base, one) = single_change(section, line);
+            assert_ne!(one, base, "{line}");
         }
         for &level in LogLevel::ALL {
             let config = parse_ok(&format!("[agent]\nlog_level = \"{level}\""));
@@ -1912,6 +1995,11 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 "[agent]\nlog_level = true",
                 "agent.log_level",
                 "expected one of `error`",
+            ),
+            (
+                "[agent]\nscan_downloads = 'true'",
+                "agent.scan_downloads",
+                "a boolean",
             ),
             (
                 "[pipeline]\nqueue_capacity = \"4096\"",
@@ -2231,6 +2319,8 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         let agent = config.agent();
         assert_eq!(agent.state_dir.as_str(), "/var/lib/syte");
         assert_eq!(agent.log_level, LogLevel::Info);
+        assert!(!agent.udp_monitor && !agent.dns_queries);
+        assert!(!agent.scan_downloads && !agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 90 * 86_400_000);
         assert_eq!(store.audit_retention_ms.get(), 365 * 86_400_000);
@@ -2793,7 +2883,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 .into_iter()
                 .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
                 .unwrap();
-            let file = parse_ok(&format!("[{section}]\n{line}\n"));
+            let (running, file) = single_change(section, line);
             let key = format!("{section}.{}", line.split(" = ").next().unwrap());
             let changes = running.changes(&file);
             assert_eq!(changes.len(), 1, "{line}: {changes:?}");

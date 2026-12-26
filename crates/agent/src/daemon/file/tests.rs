@@ -18,7 +18,7 @@ fn id(n: u8) -> DirId {
 
 /// Every directory marked; its handle is its index.
 fn ids() -> Ids {
-    [Some(id(0)), Some(id(1)), Some(id(2)), Some(id(3))]
+    std::array::from_fn(|index| Some(id(u8::try_from(index).unwrap())))
 }
 
 /// One information record as the kernel writes it, padded to 4 bytes.
@@ -91,6 +91,10 @@ fn each_change_of_a_direct_child_gives_its_kind_and_path() {
             (CRON, "job", "/etc/cron.d/job"),
             (SYSTEM, "job", "/etc/systemd/system/job"),
             (ETC, "ld.so.preload", "/etc/ld.so.preload"),
+            (ETC, "crontab", "/etc/crontab"),
+            (ETC, "profile", "/etc/profile"),
+            (ETC, "bash.bashrc", "/etc/bash.bashrc"),
+            (PROFILE_D, "env", "/etc/profile.d/env"),
         ] {
             assert_eq!(
                 outcome(&named(mask, dir, name)),
@@ -154,6 +158,55 @@ fn preload_replacement_and_removal_omit_unwatched_names() {
 }
 
 #[test]
+fn startup_paths_exclude_siblings_directories_and_nested_names() {
+    let mask = libc::FAN_CREATE | libc::FAN_CLOSE_WRITE | libc::FAN_MOVED_TO;
+    for (dir, name) in [
+        (ETC, "crontab.bak"),
+        (ETC, ".profile"),
+        (ETC, "PROFILE"),
+        (ETC, "bash.bashrc~"),
+        (SYSTEMD, "profile"),
+    ] {
+        assert_eq!(outcome(&named(mask, dir, name)), Outcome::default());
+    }
+    for (dir, name) in [(ETC, "crontab"), (PROFILE_D, "env")] {
+        let directory = named(mask | libc::FAN_ONDIR, dir, name);
+        assert_eq!(outcome(&directory), Outcome::default());
+    }
+    let nested = named(mask, PROFILE_D, "nested/env");
+    assert_eq!(Records(&nested).next(), Some(Err(Malformed::Record)));
+}
+
+#[test]
+fn startup_replacements_never_expose_unwatched_sources() {
+    for (dir, name, path) in [
+        (ETC, "crontab", "/etc/crontab"),
+        (ETC, "profile", "/etc/profile"),
+        (ETC, "bash.bashrc", "/etc/bash.bashrc"),
+        (PROFILE_D, "env", "/etc/profile.d/env"),
+    ] {
+        let watched = Some((dir, name));
+        for other in [None, Some((ETC, "temp")), Some((SYSTEMD, "temp"))] {
+            assert_eq!(
+                outcome(&renamed(other, watched)),
+                Outcome {
+                    payloads: vec![EventPayload::FileCreate(event(path))],
+                    source_unknown: true,
+                    ..Outcome::default()
+                }
+            );
+            assert_eq!(
+                outcome(&renamed(watched, other)),
+                Outcome {
+                    payloads: vec![EventPayload::FileDelete(event(path))],
+                    ..Outcome::default()
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn merged_changes_come_in_order_and_an_unknown_order_is_counted() {
     let write = libc::FAN_CREATE | libc::FAN_ATTRIB | libc::FAN_CLOSE_WRITE;
     let made = event("/etc/cron.d/x");
@@ -187,6 +240,12 @@ fn renames_name_the_destination_and_never_guess_a_source() {
         replaced.payloads,
         to("/etc/cron.d/job", "/etc/cron.d/.job.tmp")
     );
+    let staged = Some((PROFILE_D, "stage"));
+    let env = Some((PROFILE_D, "env"));
+    assert_eq!(
+        outcome(&renamed(staged, env)).payloads,
+        to("/etc/profile.d/env", "/etc/profile.d/stage")
+    );
     // A watched parent is a known source too.
     let from_etc = outcome(&renamed(Some((ETC, "job")), Some((SYSTEM, "a.service"))));
     assert_eq!(
@@ -196,9 +255,13 @@ fn renames_name_the_destination_and_never_guess_a_source() {
     // A move between a root and the exact entry covers both watches.
     let preload = Some((ETC, "ld.so.preload"));
     let job = Some((CRON, "job"));
+    let profile = Some((ETC, "profile"));
+    let crontab = Some((ETC, "crontab"));
     for (old, new, from, dest) in [
         (preload, job, "/etc/ld.so.preload", "/etc/cron.d/job"),
         (job, preload, "/etc/cron.d/job", "/etc/ld.so.preload"),
+        (preload, profile, "/etc/ld.so.preload", "/etc/profile"),
+        (env, crontab, "/etc/profile.d/env", "/etc/crontab"),
     ] {
         let mut expected = vec![EventPayload::FileDelete(event(from))];
         expected.extend(to(dest, from));
@@ -251,10 +314,32 @@ fn only_the_marked_identity_matches() {
 }
 
 #[test]
+fn missing_profile_root_does_not_match_stale_handles_or_hide_other_watches() {
+    let mut marks = ids();
+    marks[PROFILE_D] = None;
+    for (dir, name, path) in [
+        (PROFILE_D, "env", None),
+        (ETC, "profile", Some("/etc/profile")),
+        (CRON, "job", Some("/etc/cron.d/job")),
+        (SYSTEM, "job", Some("/etc/systemd/system/job")),
+    ] {
+        let bytes = named(libc::FAN_CLOSE_WRITE, dir, name);
+        let record = Records(&bytes).next().unwrap().unwrap();
+        let out = translate(&record, &marks);
+        assert_eq!(out.unmatched, path.is_none());
+        match path {
+            Some(path) => assert_eq!(out.payloads, [EventPayload::FileWriteClose(event(path))]),
+            None => assert!(out.payloads.is_empty()),
+        }
+    }
+}
+
+#[test]
 fn a_changed_root_name_resolves_again_and_directories_give_no_events() {
     for mask in [libc::FAN_CREATE | libc::FAN_ONDIR, libc::FAN_DELETE] {
         for (dir, name, refresh) in [
             (ETC, "cron.d", true),
+            (ETC, "profile.d", true),
             (ETC, "systemd", true),
             (SYSTEMD, "system", true),
             (ETC, "system", false),
@@ -266,6 +351,8 @@ fn a_changed_root_name_resolves_again_and_directories_give_no_events() {
         }
     }
     assert!(outcome(&renamed(None, Some((ETC, "cron.d")))).refresh);
+    assert!(outcome(&renamed(None, Some((ETC, "profile.d")))).refresh);
+    assert!(outcome(&renamed(Some((ETC, "profile.d")), None)).refresh);
     assert!(outcome(&renamed(Some((SYSTEMD, "system")), None)).refresh);
     let subdirectory = outcome(&named(libc::FAN_CREATE | libc::FAN_ONDIR, SYSTEM, "a.d"));
     assert_eq!(subdirectory, Outcome::default());
@@ -320,6 +407,7 @@ fn group() -> Group {
         dirs: [const { None }; SPECS.len()],
         ids: ids(),
         rename_pairs: true,
+        failed: [false; SPECS.len()],
     }
 }
 
@@ -334,6 +422,7 @@ fn etc_mark_watches_both_child_writes_and_directory_changes() {
         assert_eq!(group.mask(SYSTEMD), names | libc::FAN_ONDIR);
         assert_eq!(group.mask(CRON), files);
         assert_eq!(group.mask(SYSTEM), files);
+        assert_eq!(group.mask(PROFILE_D), files);
     }
 }
 
@@ -388,10 +477,12 @@ fn delivery_counts_losses_and_emits_without_a_process() {
     counters.watched[ETC].store(1, Ordering::Relaxed);
     let mut out = Vec::new();
     counters.counters(&mut out);
-    assert_eq!(out.len(), 16);
+    assert_eq!(out.len(), 18);
     for (name, value) in [
         ("cron_d.watched", 0),
         ("ld_so_preload.watched", 1),
+        ("shell_startup.watched", 1),
+        ("profile_d.watched", 0),
         ("records.unmatched", 1),
         ("renames.source_unknown", 1),
         ("records.actor_known", 0),
@@ -583,6 +674,38 @@ fn preload_replacement_without_source_and_close_share_the_verified_destination()
         });
         assert_eq!(known, Some(true));
         assert_eq!(out.payloads, [payload]);
+    }
+}
+
+#[test]
+fn hidden_staging_name_preserves_only_the_verified_startup_destination() {
+    let bytes = record(
+        libc::FAN_RENAME,
+        &[
+            info(libc::FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, ETC, "temp"),
+            info(libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, PROFILE_D, "env"),
+            target_info(),
+        ],
+    );
+    let record = Records(&bytes).next().unwrap().unwrap();
+    let file_id = FileId::from_dev_inode(1, 2);
+    for actual in [id(8), id(9)] {
+        let matches = actual == id(8);
+        let mut out = translate(&record, &ids());
+        let known = attribution::annotate_with(&record, &mut out.payloads, &ids(), |dir, name| {
+            assert_eq!((dir, name), (PROFILE_D, b"env".as_slice()));
+            Some((actual, file_id, metadata()))
+        });
+        assert_eq!(known, Some(matches));
+        assert!(out.source_unknown);
+        assert_eq!(
+            out.payloads,
+            [EventPayload::FileCreate(FileEvent {
+                path: PathText::from("/etc/profile.d/env"),
+                id: matches.then_some(file_id),
+                meta: matches.then_some(metadata()),
+            })]
+        );
     }
 }
 

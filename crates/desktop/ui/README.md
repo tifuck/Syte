@@ -27,9 +27,10 @@ per route, before the shell's `DOMContentLoaded` handler. Example:
 ```
 
 Names: `overview`, `alerts`, `processes`, `network`, `files`, `quarantine`,
-`allowlist`, `response` (Response log), `rules`, `settings`. Without modules,
-Overview, Alerts and Processes provide basic reads; the other entries
-explicitly explain missing views. Never register a dummy render function.
+`allowlist`, `response` (Response log), `rules`, `settings`. The bundled
+modules register all ten. Only a shell without screen modules uses the
+basic Overview, Alerts and Processes reads and missing-view explanations.
+Never register a dummy render function.
 
 `render(root, ctx)` may return a promise. The shell owns loading, failed status,
 retry, stale and partial notices. Each successful refresh, route change and range
@@ -44,26 +45,42 @@ usable. No background polling, command execution or mutations in screens.
   the verdict and reasons from the bridge; absent `health_problems` means
   unavailable, not healthy. `Desktop.capabilityRows(list)` shows the reported
   requirements and probe details. Only `required: true` gets a marker.
-  Overview reports the TCP hook and three file watches separately from
-  health. Its cumulative TCP losses, shared queue drops and missed live
-  checks are not current coverage. Stale or truncated summaries are unknown.
+  Overview and Settings use `agentCoverage` to show required and optional
+  checks, requested versus running monitor settings and observed reasons.
+  `last_success_age_s` dates a successful check, not an event. Missing ages
+  are unknown. Distinguish the last verified write from store availability
+  and cumulative losses. Show the last manual scan as complete only with
+  consistent evidence for this boot and generation. A match can coexist with
+  partial coverage, and a queued finding is not a committed alert. Disabled
+  home and UDP workers have no counters at startup. Treat absence as unknown;
+  Overview labels missing home counters **not reported (off by default)**.
+  Cumulative TCP losses, shared queue drops and missed live checks are
+  not current coverage. Stale or truncated summaries are unknown.
   `ctx.now`: snapshot epoch ms.
-  `ctx.hours`: 1, 24, 168 or 0 (all loaded); `ctx.from`: epoch ms or null.
-  Range applies to alert last-seen **only**, not cumulative counters or uptime.
+  `ctx.hours`: 1, 24 (default), 168 or 0 (all loaded); `ctx.from`: epoch ms
+  or null. The Overview and Alerts selector filters retained records by
+  last seen (fallback: event wall time), not counters or uptime. It also
+  scopes text search, the badge and bell, but not exact ID lookups or the tray.
 - `ctx.allAlerts`: up to 200 records in reverse change order. Alerts take
   priority over activity when the window fills. `ctx.alerts`: all retained
   records in range, including activity. `ctx.findings`: those in range without
-  activity, for alert counts and review. Each refresh reads up to four
-  pages of 100 changes after the last opaque cursor. Continue only after
-  a full page containing nothing but Activity, and only while the 1.5 s
-  catch-up budget lasts. Later rows replace earlier ones by alert ID.
-  A host or boot change or lower uptime resets the window. `ctx.partial`
-  means the last page filled or a continuation failed. On `ctx.newerError`,
-  the shell keeps the last good cursor and records and retries at the next
-  scheduled refresh. Use **Load newer alerts** to retry sooner.
-  `ctx.truncated` means rows were evicted. An initial read failure sets
-  `ctx.alertError`; empty arrays do **not** mean zero alerts.
-  No timestamp is passed as `--since`: it accepts opaque change cursors only.
+  activity, for alert counts and review. Read changes oldest first using
+  the last accepted opaque cursor, not a timestamp. Later rows replace
+  earlier ones by alert ID. A host or boot change or lower uptime resets
+  the window. Confirm the serving run after the list via `config.show` or
+  another status read before accepting progress.
+  Each refresh makes up to four attempts, continuing past full Activity-only
+  pages while the 1.5 s catch-up budget lasts. An oversized page shrinks at
+  the same cursor (100, 25, 6, 1); keep the reduced size until a short page.
+  `ctx.partial` means the last page filled or a continuation failed. On
+  `ctx.newerError`, keep the last good cursor and records. Stop automatic
+  retries on an oversized single record, invalid page, refused cursor or
+  cursor cycle. **Load newer alerts** retries the page. Ctrl+K →
+  **Read alerts from start** resets a blocked continuation. `ctx.truncated`
+  means rows were evicted.
+  An initial read failure sets `ctx.alertError`; empty arrays do **not**
+  mean zero alerts. There is no incident read on the
+  [native bridge](../README.md#read-channel).
 - Each row is `{id, title, rule, severity, activity, state, lastSeen, body}`.
   `activity` is a boolean computed from the original payload, not display text.
   It requires an exact, untruncated rule ID: `LNX-EXEC-0009` with `anomaly`,
@@ -73,7 +90,8 @@ usable. No background polling, command execution or mutations in screens.
   or `unknown`.
   `lastSeen` is epoch ms. `body` is the original `AlertItem` (`body.alert` is
   the event, `body.alert.payload` is the finding). Do not equate unknown to open.
-- For `LNX-C2-0002` and `LNX-PERSIST-0005`, Alerts leads with the timeline.
+- For `LNX-C2-0002`, `LNX-C2-0003` and `LNX-PERSIST-0005`, Alerts leads
+  with the timeline.
   Resolve citations in evidence order by host, boot and event ID, not by
   response order. The summary checks both process keys and the 60-second
   monotonic window. Missing or inconsistent steps warrant a warning, not
@@ -82,14 +100,24 @@ usable. No background polling, command execution or mutations in screens.
   use the full alert id for Alerts. Range changes clear selection. Navigation
   and command search work with the same route names. `Desktop.refresh()` rereads
   status, alerts and running settings. It refreshes after a minute when visible,
-  deferring while a screen control or another dialog is in use. Keep screen
-  filters in module state across renders. The shell preserves the route, range,
-  selection and active search. `Desktop.announce(message)` updates the polite
-  status region.
+  deferring while a screen control or another dialog is in use. A failed
+  status read hides the snapshot and shows Reconnect. The shell keeps the
+  alert window in memory for recovery only on the same host and boot with
+  nondecreasing uptime. Keep screen filters in module state across renders.
+  `Desktop.announce(message)` updates the polite status region.
 - `await Desktop.show(id)` returns `{alert, events}`: normalized row and raw
-  `type: 'event'` lines (the event is in `.body`). `await Desktop.processes()`
-  returns a one-element array containing the CLI snapshot. Compare its boot
-  id before joining records and display seeding, incomplete and truncated flags. Both reject with `title` and `message`.
+  `type: 'event'` lines (the event is in `.body`). Ctrl+K accepts an exact
+  lowercase boot UUID and unpadded decimal event ID separated by `/`.
+  Look up the ID even outside the loaded range without moving the window.
+  A stored alert may be from an earlier boot. Recheck the serving run
+  before showing the detail or `Not found`; a failed or oversized read
+  is not a missing record. Do not offer acknowledgement outside the list.
+  `await Desktop.processes()` returns a one-element array containing the
+  CLI snapshot. Compare its boot id before joining records and display
+  seeding, incomplete and truncated flags.
+  Processes matches non-Activity rows in `ctx.allAlerts` on this host and boot,
+  regardless of range. Suppress those joins on `ctx.newerError`. Both reads
+  reject with `title` and `message`.
   A missing process API is not an empty inventory. Only `00-agent.js` talks to
   the native channel. The UI keeps four reads outstanding at most, ignores late
   replies and times out after 15 seconds per request.
@@ -97,17 +125,20 @@ usable. No background polling, command execution or mutations in screens.
   returned `next_offset` until null. `await Desktop.config()` returns the
   same public configuration body used by the sidebar for this refresh. Both
   reject with `title` and `message` on failure, boot mismatch or a different
-  `config.reloads` value. Compare generation strings without converting to
-  numbers, including across pages if the status counter is absent. The sidebar
-  shows effective and configured modes only with a matching status counter.
+  `config.reloads` or `coverage.generation` value. Compare generation strings
+  without converting to numbers, including across pages if the status counter
+  is absent. The sidebar shows effective and configured modes only with a
+  matching status counter.
   A stale rule or configuration publication clears the cached configuration
   and both routes until refresh; stale is not replaced by unrelated read
   failures, and a deferred refresh keeps it. Buttons explain modes; rule order
   and page size affect this window only.
-  Settings reads `preexec.configured` and `preexec.armed` separately from
-  rule mode. It shows Armed only for a complete pipeline with both flags
-  at 1 and configured `protect`. No lab counters in a complete snapshot
-  means unsupported, not disabled. Inconsistent flags give unknown.
+  **Default: Off** describes inherited rule mode, not a pause in collection.
+  Settings shows active rules, loaded overrides and the `preexec.configured`
+  and `preexec.armed` flags separately. It shows Armed only for a complete
+  pipeline with both flags at 1 and configured `protect`. No lab counters
+  in a complete snapshot means unsupported, not disabled. Inconsistent flags
+  give unknown.
   Rules shows `rule_health.ip_quality` separately from skipped local IOC
   files of all types. Missing counts mean not reported. The generation
   dates of loaded local IP lists are advisory, not an expiry policy.
@@ -117,19 +148,29 @@ usable. No background polling, command execution or mutations in screens.
   `offered`, `stale`, `incomplete`, `observed_ns` and `age_ns`. Compare
   its `boot_id` with `ctx.status`; it rejects like other reads. Fewer offered
   than eligible, unread offered keys and either gap group mean partial
-  coverage, never an empty result. A missing method means unavailable.
+  coverage, never proof of absence. A missing method means unavailable.
+  A refresh can return a cached sample. Show sample age, gaps and staleness
+  separately from status. Files lists executable metadata per sampled process,
+  so several rows can refer to one file. It is not a file event stream.
   Optional socket `tcp_state` requires TCP and `listen` exactly when
   `listening` is true. **Established** matches `established`; **Pending
   (SYN)** matches `syn_sent`, `syn_recv` and `new_syn_recv`. Neither
   includes UDP or unknown states. Older TCP listeners can still match
   **TCP listeners**. Never join holder states to alert evidence.
+  Network → **Recent activity** reads `tcp_flows` and `udp_activity`
+  independently of those holders. Each optional list is newest first,
+  limited to 64. Omitted is not empty. Reject invalid state or time order,
+  unpaired socket counters and malformed DNS names. Show status gaps and
+  stale or partial results separately. A UDP pause can hide packets even
+  with zero reported drops. No history row triggers an action.
   Network and Files details can show `session_leader`, `net_namespace`
   and `executable.package`. Join by full process key. These are a kernel
   session leader, the holder’s namespace and a path owner, not a login,
   the socket’s origin or proof of file integrity. The bridge accepts an
   optional boolean `executable.package_checksum` only with a package.
-  Network shows `Matches`, `Differs` or `Unknown` for the dpkg checksum.
-  An absent comparison means unknown, not a mismatch.
+  Both views show `Matches`, `Differs` or `Unknown` for the dpkg checksum.
+  An absent comparison means unknown, not a mismatch. A large executable
+  may take several samples to check.
 - `await Desktop.updateStatus()` returns the recorded result of the last
   `syte-ctl update check` (seven fields; `checked_at` null when never
   checked). Not an agent read: a failure does not mark the view. Settings
@@ -139,20 +180,18 @@ usable. No background polling, command execution or mutations in screens.
   (no native channel). `Desktop.acknowledge(id, cursor, onState)` starts one
   native acknowledgement of the shown alert line and returns `{cancel, detach}`;
   `onState` gets the progress and outcome names of the [native channel](../README.md#acknowledgement-channel).
-  Only Alerts uses it, for a current open or reopened detail. Never retry;
-  detach on abort so a late outcome cannot reach the next detail.
+  Only Alerts uses it, for a current open or reopened non-Activity detail.
+  The bundle does not install the helper. Keep the button disabled without
+  `available`. Never retry; detach on abort to ignore late outcomes.
 - Call `Desktop.markStale()` only when a reply you actually read has a
   different `boot_id` from `ctx.status` (the agent restarted between reads).
-  It records **Stale snapshot** as the last read error: the notice asks for a
-  refresh, the connection label shows it and connected indicators go off. It
-  does not refresh or retry. A requested selection that is incomplete or names
-  another boot is not a snapshot mismatch: reject it in the screen without
-  substituting a row, and leave the shell state alone. The next completed
-  refresh clears the mark, as it clears any last read error. A refresh deferred
-  while a screen control is in use keeps it. A later failed read replaces it.
-  A lost connection or an alerts failure in the current snapshot takes
-  precedence in the connection label. The mark does not promise that a refresh
-  will succeed or that the boot has settled.
+  It clears cached configuration, sets **Stale snapshot** on Settings and
+  turns off connected indicators without retrying. A later failed read can
+  add a **Last read** error but cannot clear that mark. A disconnect or
+  alerts read failure takes precedence in the connection label. Refresh to
+  replace the snapshot. A requested selection naming another boot or missing
+  part of its key is not a snapshot mismatch: reject it in the screen without
+  substituting a row, and leave the shell state alone.
 
 - `Desktop.text(value)` formats wire Text (including hex/truncation),
   `items(list)` reads wire arrays or `{items,truncated}` (surface truncation),

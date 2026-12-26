@@ -52,11 +52,14 @@
 //! reload causes exactly one more reload afterwards.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use syte_common::{Change, Config, Counter, Ident, KeyReload, RELOAD, Reload, RuleHealth};
+use syte_common::{
+    Change, Config, Counter, Coverage, Ident, KeyReload, MonitorSettings, RELOAD, Reload,
+    RuleHealth,
+};
 use syte_engine::alert::AgentAlert;
 use syte_trusted_files::config_file::{LoadError, Origin};
 
@@ -73,20 +76,31 @@ pub struct ConfigState {
     running: Mutex<Running>,
     #[cfg(feature = "preexec-lab")]
     preexec_cache: Arc<syte_engine::ioc::VerdictCache>,
-    reloads: AtomicU64,
-    failures: AtomicU64,
-    last_failed: AtomicBool,
-    loaded_unix_s: AtomicU64,
-    pack_refusals: AtomicU64,
-    last_pack_refused: AtomicBool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Running {
     config: Arc<Config>,
     origin: Origin,
+    requested: MonitorSettings,
     rules: Arc<Rules>,
     rule_health: RuleHealth,
+    reloads: u64,
+    failures: u64,
+    last_failed: bool,
+    loaded_unix_s: u64,
+    pack_refusals: u64,
+    last_pack_refused: bool,
+}
+
+fn monitors(config: &Config) -> MonitorSettings {
+    let agent = config.agent();
+    MonitorSettings {
+        udp_monitor: agent.udp_monitor,
+        dns_queries: agent.dns_queries,
+        scan_downloads: agent.scan_downloads,
+        watch_user_persistence: agent.watch_user_persistence,
+    }
 }
 
 fn now_unix_s() -> u64 {
@@ -104,19 +118,20 @@ impl ConfigState {
         rules.home_diagnostics().record(&mut rule_health);
         Self {
             running: Mutex::new(Running {
+                requested: monitors(&config),
                 config: Arc::new(config),
                 origin,
                 rules: Arc::new(rules),
                 rule_health,
+                reloads: 0,
+                failures: 0,
+                last_failed: false,
+                loaded_unix_s: now_unix_s(),
+                pack_refusals: u64::from(refused),
+                last_pack_refused: refused,
             }),
             #[cfg(feature = "preexec-lab")]
             preexec_cache: Arc::new(syte_engine::ioc::VerdictCache::new(EXEC_CACHE_ENTRIES)),
-            reloads: AtomicU64::new(0),
-            failures: AtomicU64::new(0),
-            last_failed: AtomicBool::new(false),
-            loaded_unix_s: AtomicU64::new(now_unix_s()),
-            pack_refusals: AtomicU64::new(u64::from(refused)),
-            last_pack_refused: AtomicBool::new(refused),
         }
     }
 
@@ -129,22 +144,30 @@ impl ConfigState {
     /// Read on the publishing thread before considering pre-exec admission.
     #[cfg(feature = "preexec-lab")]
     pub(crate) fn last_reload_failed(&self) -> bool {
-        self.last_failed.load(Ordering::Relaxed)
+        self.lock().last_failed
     }
 
     pub(crate) fn refuse(&self, why: String) -> Outcome {
-        // Whoever sees the log line sees the counters that go with it.
-        self.failures.fetch_add(1, Ordering::Relaxed);
-        self.last_failed.store(true, Ordering::Relaxed);
-        log::error!("reload: configuration refused: {why}; keeping the running configuration");
-        Outcome::Refused(why)
+        self.record_refusal(why, None)
     }
 
-    /// Records whether the latest rule load refused the configured pack.
-    fn note_pack(&self, refused: bool) {
-        self.pack_refusals
-            .fetch_add(u64::from(refused), Ordering::Relaxed);
-        self.last_pack_refused.store(refused, Ordering::Relaxed);
+    fn record_refusal(
+        &self,
+        why: String,
+        load: Option<(bool, rules::homes::Diagnostics)>,
+    ) -> Outcome {
+        {
+            let mut running = self.lock();
+            if let Some((refused, homes)) = load {
+                running.note_pack(refused);
+                homes.record(&mut running.rule_health);
+            }
+            running.failures = running.failures.saturating_add(1);
+            running.last_failed = true;
+        }
+        // Whoever sees the log line sees the counters that go with it.
+        log::error!("reload: configuration refused: {why}; keeping the running configuration");
+        Outcome::Refused(why)
     }
 
     fn lock(&self) -> MutexGuard<'_, Running> {
@@ -172,7 +195,7 @@ impl ConfigState {
     pub(crate) fn published(&self) -> (u64, Arc<Config>, Arc<Rules>) {
         let running = self.lock();
         (
-            self.reloads.load(Ordering::Relaxed),
+            running.reloads,
             Arc::clone(&running.config),
             Arc::clone(&running.rules),
         )
@@ -205,7 +228,7 @@ impl ConfigState {
     /// (`rules.pack_refusals`): the daemon compares it around a reload to
     /// raise the pack health alert.
     pub fn pack_refusals(&self) -> u64 {
-        self.pack_refusals.load(Ordering::Relaxed)
+        self.lock().pack_refusals
     }
 
     /// The counters `status` lists: `config.reloads` (reloads that
@@ -214,48 +237,48 @@ impl ConfigState {
     /// the running configuration is not the file on disk) and
     /// `config.loaded_unix_s` (when the running configuration was last
     /// read, start included, in seconds since the Unix epoch); the running
-    /// rule set's ([`Rules::counters`]), `rules.pack_refusals` (loads,
-    /// start included, that refused the configured pack) and
-    /// `rules.last_pack_refused` (1 if the latest load refused it: the
-    /// agent does not run the configured pack).
+    /// rule set's ([`Rules::counters`]), `rules.active` for a nonempty
+    /// behavior set, `yara.public_rules` for loaded YARA definitions,
+    /// `rules.pack_refusals` (loads, start included, that refused the
+    /// configured pack) and `rules.last_pack_refused` (1 if the latest
+    /// load refused it; a previous verified pack may still be active).
     pub fn counters(&self) -> Vec<Counter> {
-        self.pipeline_counters(&self.rules())
+        let snapshot = self.lock().clone();
+        snapshot.counters()
     }
 
-    /// Sample pack version and content from the same publication across reloads.
-    pub(crate) fn status_counters(&self) -> (Vec<Counter>, RuleHealth) {
-        let (rules, mut health) = {
-            let running = self.lock();
-            (Arc::clone(&running.rules), running.rule_health.clone())
+    /// Take a single publication, then build every list outside the lock
+    /// shared with the event consumer. Keep only four requested booleans.
+    pub(crate) fn status_counters(&self) -> (Vec<Counter>, RuleHealth, Coverage) {
+        let snapshot = self.lock().clone();
+        let coverage = Coverage {
+            generation: snapshot.reloads,
+            requested: snapshot.requested,
+            running: monitors(&snapshot.config),
+            ..Coverage::default()
         };
-        health.content = rules.content_counters();
-        health.ip_quality = Some(rules.ip_quality(SystemTime::now()));
-        (self.pipeline_counters(&rules), health)
+        let counters = snapshot.counters();
+        let mut health = snapshot.rule_health;
+        health.content = snapshot.rules.content_counters();
+        health.ip_quality = Some(snapshot.rules.ip_quality(SystemTime::now()));
+        (counters, health, coverage)
+    }
+}
+
+impl Running {
+    fn note_pack(&mut self, refused: bool) {
+        self.pack_refusals = self.pack_refusals.saturating_add(u64::from(refused));
+        self.last_pack_refused = refused;
     }
 
-    fn pipeline_counters(&self, rules: &Rules) -> Vec<Counter> {
-        [
-            ("config.reloads", self.reloads.load(Ordering::Relaxed)),
-            (
-                "config.reload_failures",
-                self.failures.load(Ordering::Relaxed),
-            ),
-            (
-                "config.last_reload_failed",
-                u64::from(self.last_failed.load(Ordering::Relaxed)),
-            ),
-            (
-                "config.loaded_unix_s",
-                self.loaded_unix_s.load(Ordering::Relaxed),
-            ),
-            (
-                "rules.pack_refusals",
-                self.pack_refusals.load(Ordering::Relaxed),
-            ),
-            (
-                "rules.last_pack_refused",
-                u64::from(self.last_pack_refused.load(Ordering::Relaxed)),
-            ),
+    fn counters(&self) -> Vec<Counter> {
+        let mut counters: Vec<_> = [
+            ("config.reloads", self.reloads),
+            ("config.reload_failures", self.failures),
+            ("config.last_reload_failed", u64::from(self.last_failed)),
+            ("config.loaded_unix_s", self.loaded_unix_s),
+            ("rules.pack_refusals", self.pack_refusals),
+            ("rules.last_pack_refused", u64::from(self.last_pack_refused)),
         ]
         .into_iter()
         .filter_map(|(name, value)| {
@@ -264,8 +287,26 @@ impl ConfigState {
                 value,
             })
         })
-        .chain(rules.counters())
-        .collect()
+        .chain(self.rules.counters())
+        .collect();
+        // For nonempty sets this can be zero: status and overrides matter.
+        if !self.rules.set().rules().is_empty()
+            && let Ok(name) = Ident::new("rules.active")
+        {
+            counters.push(Counter {
+                name,
+                value: self.rules.active_count(),
+            });
+        }
+        if let Some(yara) = self.rules.yara()
+            && let Ok(name) = Ident::new("yara.public_rules")
+        {
+            counters.push(Counter {
+                name,
+                value: u64::try_from(yara.public_rule_count()).unwrap_or(u64::MAX),
+            });
+        }
+        counters
     }
 }
 
@@ -347,31 +388,34 @@ pub fn reload(
     let rules = match load_rules(&next, &running_rules) {
         Ok(rules) => rules,
         Err(error) => {
-            state.note_pack(error.pack_refused);
-            error.home_diagnostics.record(&mut state.lock().rule_health);
-            return state.refuse(error.reason);
+            return state.record_refusal(
+                error.reason,
+                Some((error.pack_refused, error.home_diagnostics)),
+            );
         }
     };
-    state.note_pack(rules.pack_refused());
     let changes = running.changes(&file);
     for change in &changes {
         let (level, line) = describe(change);
         log::log!(level, "{line}");
     }
     apply(&next);
+    let loaded_unix_s = now_unix_s();
+    let requested = monitors(&file);
+    let config = Arc::new(next);
+    let rules = Arc::new(rules);
     {
         let mut running = state.lock();
+        running.note_pack(rules.pack_refused());
         rules.home_diagnostics().record(&mut running.rule_health);
-        *running = Running {
-            config: Arc::new(next),
-            origin,
-            rules: Arc::new(rules),
-            rule_health: running.rule_health.clone(),
-        };
-        state.reloads.fetch_add(1, Ordering::Relaxed);
+        running.config = config;
+        running.requested = requested;
+        running.origin = origin;
+        running.rules = rules;
+        running.reloads = running.reloads.saturating_add(1);
+        running.last_failed = false;
+        running.loaded_unix_s = loaded_unix_s;
     }
-    state.last_failed.store(false, Ordering::Relaxed);
-    state.loaded_unix_s.store(now_unix_s(), Ordering::Relaxed);
     let restart = changes
         .iter()
         .filter(|c| c.reload == Reload::Restart)

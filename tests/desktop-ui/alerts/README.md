@@ -1,7 +1,8 @@
 # Isolated alert detail cases
 
 For browser QA only, append this extension to the [shared fixture](../README.md)
-before the shell starts. Keep all extra assets and output outside the worktree.
+before the shell starts. Notifications here mean the in-window bell, not the
+login helper or tray. Keep all extra assets and output outside the worktree.
 From the repository root:
 
 ```sh
@@ -12,6 +13,39 @@ cp tests/desktop-ui/assemble.sh "$out/tests/desktop-ui/"
 cat tests/desktop-ui/fixture.js tests/desktop-ui/alerts/fixture.js > "$out/tests/desktop-ui/fixture.js"
 sh "$out/tests/desktop-ui/assemble.sh" --fixture > "$out/alerts.html"
 ```
+
+## Alert delivery and exact IDs
+
+Open `alerts.html?case=alert-delivery` in a fresh, visible tab. Wait for the
+first Overview process read, then run `await window.checkActivity()` once.
+It drives the Alerts screen and Ctrl+K with synthetic replies. Repeat at
+1280×800, 900×600 and 450×300. This does not test real writes or pruning.
+
+- Start with 401 Activity records followed by 257 alerts. Four full passive
+  pages create no badge. Reject a repeated cursor and an interrupted page;
+  reconnect on the same run from the last accepted cursor. The loaded window
+  ends with 200 alerts, a truncation notice and no Record 402.
+- Ctrl+K must look up Record 402 by its exact canonical ID: the previous
+  boot's full lowercase hyphenated UUID, `/` and `18446744073709551615`
+  (maximum unsigned 64-bit decimal). Reject uppercase, leading zeroes,
+  overflow, whitespace and extra components before sending a lookup. Never
+  use a cursor as an ID. Show the outside-list warning, no acknowledgement
+  control and no change to the list or range. Escape returns focus to a row.
+- **Not found** may mean pruning only after confirming the same agent run.
+  A refusal is **Read unavailable**; oversized detail is **Response too large**
+  without a retry. Reject mismatched IDs, late replies, a different host or
+  a restart during lookup. A retained alert can predate the current boot.
+- On oversized list replies retry at the same cursor with limits 100, 25, 6, 1.
+  Keep a full reduced page partial. Report an unreadable single record without
+  skipping or automatically retrying it. Explicit refresh retries the blocked
+  record. When config is denied, accept a page only if a second status read
+  confirms the same run. Reset the window on host or boot change or uptime
+  rollback.
+- After cursor refusal, Ctrl+K **Read alerts from start** must request the
+  earliest retained changes without a cursor. A five-page loop must stall
+  even after repeated cursors leave the recent window and on manual retry.
+- Check exact delivery counters and scan totals, rejection of malformed or
+  oversized coverage replies and a stale configuration generation.
 
 ## First-seen activity regression
 
@@ -102,6 +136,16 @@ wrong-host citation, truncated executable or missing file ID must not. The
 wrong-host event must also be absent from Raw event.
 At 450×300, check the long executable and target wrap without horizontal
 scrolling. Repeat `activity` and `activity-files` above on fresh pages.
+
+From a fresh Overview with `chain-fileless`, run `await window.checkActivity()`.
+These synthetic citations test display, not live detection. The corresponding
+[VM scenario](../../scenarios/README.md#lnx-c2-0003-t1071) is a negative control.
+The queue does not infer a chain. Detail links a memfd and a deleted image
+without a path to their respective TCP attempts at exactly 60 seconds. A
+memfd-like name without the marker does not qualify. Check guidance for a
+system profile rename and a user SSH authorization file creation without a
+known actor. Repeat with `chain-fileless-gaps`: no link for a missing ID,
+truncated marker, different peer, reused PID or one nanosecond over 60 seconds.
 
 ## Alert detail and acknowledgement
 

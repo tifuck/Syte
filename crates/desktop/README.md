@@ -1,50 +1,121 @@
 # syte-desktop
 
-Linux, one ordinary user, one resizable GTK 3 window (initially 1280 × 800).
+Linux, one ordinary user, one resizable GTK 3 window (requests 1280 × 800).
 The default GDK backend selects Wayland or X11. The WebKit view gets initial
 keyboard focus; the document owns semantic controls, labels and tab order.
 The window neither starts nor stops the agent. See [ADR-0021](../../docs/decisions/0021-linux-desktop-runtime.md).
 
-The Groups sidebar opens the Atlas overview. In record lists, use Previous,
-Next, Page Up/Down or type a page number and press Enter. Rows fit the
-remaining window height; resize keeps the current row in view. Open a row
-for details. Escape or Back returns to the list. Paging is local: **Load
-newer alerts**, **Load more** rules and **Older** history fetch separate
-batches. Rule page preferences cap the number of visible rows.
+This guide describes the unreleased client in the pack v11 source tree.
+The `v0.1.5` tag uses pack v10. Use matching client and CLI builds.
+
+The bundled app is read-only. Use the Groups sidebar for Overview (Atlas),
+Alerts, Processes, Network, Files, Quarantine, Allowlist, Response log,
+Rules or Settings. **Respond** groups records, not actions. Mode buttons
+explain policy; rule list preferences affect only this window. There is no
+scan, response, policy change or update action. Settings shows the last
+recorded update check, not a live check. The bundle does not install
+the [acknowledgement helper](#acknowledgement-channel).
+
+In record lists, use Previous, Next, Page Up/Down or type a page number and
+press Enter. Lists fit rows to the available height and keep the current row
+in view on resize. Rule preferences cap the row count. Open a row for details.
+Escape or Back returns to the list.
+Paging is local: **Load newer alerts**, **Load more** rules and **Older**
+on the Respond screens fetch separate batches.
+
+Overview and Alerts default to **Last 24 hours** by last seen. The range,
+ordinary Ctrl+K search and bell use records retained in this window, not
+a query of the whole store. The badge and bell count open and reopened
+alerts in range, not Activity, unknown states or incidents.
 
 In Alerts, choose **Activity** to inspect low-confidence first-seen paths
 and informational `fim:content-changed` integrity records separately from
 **All**, **Open** and **Acknowledged**. A first-seen path need not be a new
 file. A changed digest means the observed bytes differ, not that the change
 was malicious. Other integrity alerts still count for review. A refresh
-reads up to four pages of 100 changes, continuing only after a full page
-of Activity while time permits. It retains up to 200 records, alerts first.
-If history is partial, choose **Load newer alerts** to continue.
+makes up to four list requests, starting at 100 changes per page. It
+continues past full Activity pages while time permits and retries oversized
+pages with smaller limits. It retains up to 200 records, alerts first.
+**Load newer alerts** advances through changes, oldest first. An unreadable
+record or broken cursor stops catch-up before that page. Retry explicitly;
+for a blocked continuation, Ctrl+K → **Read alerts from start** replaces
+the window from the earliest retained changes. **All loaded** removes the
+time filter but cannot recover evicted records. There is no older-alert
+browser.
 
-Search with Ctrl+K and a title or
-rule ID to find activity in the selected range. The CLI still lists those
-records as alerts. See [coverage](../../docs/status/README.md#detect-and-investigate).
+Ctrl+K matches titles, rule IDs and alert IDs; type a query to include
+Activity. To open a stored record outside the list or time range, paste
+its full ID (lowercase boot UUID, slash, decimal event ID) and press Enter.
+This does not move the list or widen the range. A record can predate the
+current agent boot. **Not found** means no stored record for that ID;
+it may have been pruned. A failed or oversized read does not mean absence.
+Links from Processes or action history also open individual records.
+Use the CLI to [inspect stored alerts](../ctl/README.md#inspect-alerts)
+(including Activity) or [look up incidents](../ctl/README.md#incidents).
+See [coverage](../../docs/status/README.md#detect-and-investigate).
 
-`LNX-C2-0002` and `LNX-PERSIST-0005` stay in Alerts. Their timeline pairs
-verified execution with an outbound TCP attempt or a watched file event
-observed under the same process key within 60 seconds. The interval is
-between observations; it does not date the file change or identify the
-writer. Check the cited events and parent against expected activity.
-These events do not prove connection success, enablement or malware.
+The separate [login helper](../ctl/README.md#desktop-notifications) sends
+best-effort notifications for unacknowledged high or critical alerts,
+even with the window closed. Each batch names one full alert ID for
+`syte-ctl alerts show` or Ctrl+K. A separate delivery warning can appear
+even when the alert store is unavailable.
+Its tray indicator checks for open alerts needing review across severities,
+not incidents. It excludes Activity, ignores the window's range and can
+report an incomplete check. **Open Syte** launches the app, not a particular
+alert.
 
-Overview separates agent health from the TCP attempt hook, three file
-watches and losses since startup. Refresh stale results. Check Network
-for TCP gaps and IP list dates, and Rules for effective modes. For an
+`LNX-C2-0002`, `LNX-C2-0003` and `LNX-PERSIST-0005` stay in Alerts. With
+complete citations, the timeline pairs verified execution with an outbound
+TCP attempt or a watched file event under the same process key within 60
+seconds. The interval is between observations; it does not date the file
+change or identify the writer. Check the cited events and parent against
+expected activity. These events do not prove connection success, enablement
+or malware.
+
+**Connected** describes reads, not health or complete coverage. Check
+**Local host** for the snapshot time. A failed status refresh hides the
+snapshot; reconnect rather than treating it as an offline view. A failed
+alert continuation can leave previous records visible with a warning.
+Refresh stale or partial results; a missing count is not zero.
+
+Overview and Settings show required and optional **Coverage checks**.
+Compare requested and running settings with observed state. **Default: Off**
+applies to behavior rules, not monitoring. Overrides and content checks
+can remain active. Check Rules for effective modes and Settings for
+pre-exec arming. **Alert delivery** shows verified writes, retries and
+losses since startup; recovery cannot account for earlier gaps.
+**Last manual scan** reports matches and gaps, not file names. A complete
+scan can include matches. Queued findings do not confirm stored alerts.
+
+Check Network for TCP gaps and IP list dates. For an
 outbound `LNX-C2-0001` match, check the process, destination, port and
-whether the listing is current. For `LNX-C2-0002`, compare the parent and
-destination with expected builds or tests. This sequence excludes listed
-IPs even if `LNX-C2-0001` is off.
+whether the listing is current. For `LNX-C2-0002` (shared-memory path) and
+`LNX-C2-0003` (memfd or deleted executable), compare parent and destination
+with expected builds or updates. Both exclude listed IPs even if `LNX-C2-0001`
+is off. Neither confirms when an executable was unlinked.
+
+**Processes** lists observed lifetimes, not a complete inventory. Possible
+alert links use all retained non-Activity alerts for this host and boot,
+not just the selected range. **Files** lists sampled executable metadata per
+process, not a disk inventory or a file-change log. Network and Files may
+reuse a cached sample. Check its age and coverage separately from status.
+
+**Quarantine** filters action history for quarantine and restore records;
+it cannot list vault contents. **Allowlist** shows stored entries, not
+necessarily effective policy.
 
 Network shows sampled holders. **Established** and **Pending (SYN)**
 filter TCP states, not event outcomes. UDP has no TCP state. A peer does
 not establish direction, data transfer or history. Samples trigger no
-alerts or actions. They are not linked to `net.connect` events, which
-include refused attempts.
+alerts or actions. Holders are not joined to `net.connect` attempts.
+
+Open **Recent activity** for independent **TCP outcomes** and **UDP / DNS**
+observations (up to 64 each). A TCP close can be missed. Byte counts at
+close belong to the socket, not necessarily the original connector. UDP
+packets identify neither a process nor successful delivery. DNS names are
+questions, not answers. Disabled [optional workers](../agent/README.md#optional-monitors)
+publish no worker counters at startup. **Unknown** or **Not reported** does
+not establish whether monitoring is active.
 
 ## Build and install boundary
 
@@ -83,6 +154,8 @@ an empty environment and the system default socket:
   from the validated status, replacing any field by that name. This is the
   same ordered list used by `syte-ctl status`: empty means `ok`, otherwise
   `degraded`. It does not change the CLI JSON or the connection indicator.
+  Optional `coverage` must match the bounded public projection exactly;
+  the last manual scan is a summary only. Missing coverage is not healthy.
 - `processes`, `{}`: one observed process document, including `seeding`,
   `incomplete` and `truncated`. An older CLI can report unsupported.
 - `rules.list`, `{offset}`: `rules list --offset <u32> --json`. One page in
@@ -114,12 +187,13 @@ an empty environment and the system default socket:
   offered than eligible is refused; `unavailable` is an error, never empty.
   The [observation fields](../ctl/README.md#process-observations) for
   session leader, network namespace, package, checksum comparison and
-  `tcp_state` are optional. Use matching CLI and desktop versions. An older
-  desktop's strict native bridge can reject a newer CLI sample containing
-  `tcp_state`.
+  `tcp_state` are optional, as are `tcp_flows` and `udp_activity`. The
+  bridge rejects malformed or out-of-order histories. Use matching CLI and
+  desktop versions: an older strict reader can reject newer fields.
 - `alerts.show`, `{id}`: a canonical `boot-uuid/decimal-event-id` string
   (lowercase hyphenated UUID, unsigned decimal without padding); the alert
-  envelope followed by up to 32 cited event envelopes.
+  envelope followed by up to 32 cited event envelopes. CLI exit 17 maps
+  to `Not found`; exit 1 is a refused or unavailable read.
 
 `window.agentReply({id, ok, data, error})` receives an object. `data` is the
 array of [CLI JSON lines](../ctl/README.md), never partial output. `error`
@@ -132,9 +206,9 @@ The worker uses `syte-common` for cursor validation, status and control
 line decoding, lifetime keys and bounded image fields. The CLI projects process
 truncation into a separate boolean and always emits the three status lists.
 An alert detail must match the requested key. Cited events may be absent;
-new event kinds still need a valid envelope. Additive fields survive validation
-except in the two public rule and configuration projections. These must round
-trip through bounded types without adding, dropping or truncating fields.
+new event kinds still need a valid envelope. Rule, configuration, update
+status and observation replies must round trip through typed projections
+without adding, dropping or truncating fields.
 Generations and pack versions are canonical unsigned decimal strings.
 `enforcement_supported` refers to rule automation: `protect` rules run
 as `audit`. Local root confirms manual actions outside the desktop.
@@ -142,9 +216,8 @@ Settings reads [experimental pre-exec status](../ctl/README.md#rules-and-running
 separately; it cannot select a list or arm the agent. An older CLI may not
 provide these reads. The two public record projections (action history
 and allowlist) must also match bounded types with no added, missing or
-truncated field. Store
-keys and cursors are exact decimal strings; wall times and event ids keep the
-full unsigned range.
+truncated field. Action and allowlist keys and cursors are exact decimal
+strings; wall times and event ids keep the full unsigned range.
 
 Only primitive strings enter the channel. Check their immutable length before
 UTF-8 conversion, then reject embedded NULs and requests over 1024 bytes.
@@ -161,7 +234,9 @@ outstanding child. Access denial never elevates.
 
 ## Acknowledgement channel
 
-The only change the window can ask for is one alert acknowledgement, under
+This separate protocol requires a helper outside the desktop bundle. Without
+it, **Acknowledge** stays disabled. With the helper, the only change the
+window can request is one alert acknowledgement under
 [DESKTOP-ACK](../../docs/architecture/DESKTOP-ACK.md) (P10.1.7). The page posts
 to a second handler, `window.webkit.messageHandlers.ack`, one of:
 

@@ -1,90 +1,89 @@
 # Threat model
 
-Status: draft (P0). The agent runs as root on every protected host, so its
-own weaknesses become the host's weaknesses. Review this file whenever a
-component gains a new input, privilege or network surface.
+The production agent runs as root. Review this model whenever a component
+gains a new input, privilege or network surface. Design goals below are not
+security guarantees. See [coverage and limits](../status/README.md).
 
 ## Assets
 
-- Integrity of the protected host (the agent has root and can kill,
-  quarantine and block).
-- Accuracy of alerts (an attacker wants silence or noise).
-- Alert data: contains command lines, paths and IPs; may include secrets typed
-  on command lines. Stored root-only (P1.4.5); the alert file is `0640`;
-  remote outputs redact likely secrets by default.
-- Output credentials: webhook URLs and mail credentials in the config.
+- Host integrity. Rules do not act. Even a [guarded manual action](RESPONSE.md)
+  by root can have irreversible or partial effects.
+- Alert accuracy and availability: missing evidence and noise both matter.
+- Confidentiality of host-wide events, observations, alerts and audit data.
+  Root-only state storage does not make the control socket root-only.
 
 ## Adversaries and mitigations
 
 **Unprivileged local attacker**
-- Floods events to cause drops: bounded queues, priority drop policy, drop
-  counters raise a health alert.
-- Crafts files or archives to crash, OOM or exploit scanners (zip bombs,
-  malformed ELF/YARA inputs): Rust, strict file-size, archive-depth,
-  compression-ratio and scan-time limits (P6.5.1), fuzzing (P6.3.1),
-  sandboxed scanner process (P6.3.2).
-- Tricks the agent into acting on the wrong object (path races): act on file
-  descriptors and file identities, not re-resolved paths.
-- Poisons the clean-file cache: it is a fanotify ignore mark on the inode,
-  cleared by the kernel when the file content is modified (P2.1.6); a rule
-  update flushes all marks.
-- Poisons first-seen or baseline learning: `sensitive` FIM paths and
-  high-severity rules are never auto-suppressed by learning; first-run
-  learning has a finite window and records what was learned for review.
-- Abuses the control socket: root and admin group only, peer credential check
-  per request; the admin group is read-only and changes need uid 0; messages
-  parsed as untrusted input.
-- Hides a malicious change inside a package transaction (a trojanized local
-  package or maintainer script): only transactions run by an unmodified
-  packaged package manager are downgraded, and paths packages never write
-  keep full severity (DETECTION.md, FIM classes).
+- Floods events: bounded queues and priority eviction limit resource use,
+  not loss. Check drop and write counters. Health alerts also depend on
+  queue space and a working store.
+- Supplies hostile files: the agent scans on worker threads **inside the
+  privileged process**. Size limits and time budgets do not isolate a
+  scanner or interrupt blocked kernel I/O. A separate sandbox and limits
+  on archive expansion are design goals, not protections to rely on.
+- Changes the file behind a path: bind checks to descriptors and file
+  identities. A path alone is not a stable target.
+- Poisons cached results: the IOC cache holds digests by file identity,
+  not verdicts. Live exec YARA reuse requires the same digest and rule set.
+  The [fanotify ignore mark](LINUX-SENSORS.md#file-sensor) is a design,
+  not the cache used by these checks.
+- Poisons learning: a learned executable path or an initial file digest
+  records an observation, not a trusted baseline. A package path or checksum
+  hint is not authorization to suppress an alert.
+- Abuses the control socket: the agent assigns access from peer credentials
+  at connection time and checks the role on each request. The configured
+  admin group has read access; changes and on-demand scans require uid 0.
+  Treat all messages as untrusted input.
 
 **Attacker who gained root**
-- Can ultimately disable any userspace agent. Goals: detect the attempt and
-  report it before losing visibility. Signals: agent stop, binary or config
-  change, eBPF detach, module load, `ptrace` of the agent.
-- Last-gasp alert to the configured remote outputs (webhook, email) on stop or
-  tamper (P6.1.2).
-- Self-protection (P6.1.1): fanotify cannot deny writes, unlinks or renames,
-  so file protection uses BPF LSM hooks where the kernel enables them, with
-  FIM tamper alerts and MAC policy guidance elsewhere; passphrase to disable
-  protection.
-- Flushes the firewall ruleset to lift blocks: the agent watches nftables
-  changes, re-applies its table and alerts (P4.3.1).
-- Stopping the agent (`SIGSTOP`) stalls access to permission-marked files
-  until the systemd watchdog kills it (P2.1.7); the stall and the restart are
-  themselves tamper signals.
+- Can ultimately disable any userspace agent. The goal is to report signs
+  of tampering, such as a binary change or sensor detachment, before losing
+  visibility.
+- [Self-protection](../PLAN.md#55-self-protection-v1) and a final remote
+  tamper alert are design goals. Do not assume protected files or delivery.
+- A firewall ruleset flush can remove a [manual block](RESPONSE.md#ip-block-and-firewall-coexistence)
+  before its timeout. The agent does not monitor or repair a flush. An audit
+  receipt is not evidence that the block is still live.
+- Stock builds install no exec permission mark. In the [lab experiment](RESPONSE.md#experimental-pre-exec-denial),
+  an unanswered permission event can stall execution. The service watchdog
+  checks progress of selected threads, not each permission decision. There
+  is no kernel deadline or guarantee of fail-open behavior.
 
 **Network observer or tampered update mirror**
-- Webhooks, email and update fetches use TLS with strict certificate
-  validation.
-- Automatic rule and signature updates (v1, P6.7.3) verify cryptographic
-  signatures before parsing or loading, enforce monotonic pack versions
-  against downgrade attacks, and swap atomically. Signing: Ed25519 with an
-  offline maintainer key (ADR-0012); key rotation: P6.2.2.
+- [Release updates](UPDATES.md#threat-model) use `syte-ctl`, not the agent.
+  Remote fetches use HTTPS. The CLI verifies the signed release manifest
+  before parsing it and checks the bundle's size and SHA-256 before unpacking.
+  A mirror can still withhold updates.
 
 **External scanner integration (optional ClamAV, P6.5.2)**
-- Talks to a local `clamd` unix socket with strict timeouts; a dead or
-  unresponsive `clamd` never stalls the agent or disables native detection.
+- Design requirement: bound local `clamd` socket waits and keep native
+  detection independent of the external scanner.
 
 **Supply chain**
-- Signed releases (P6.2.1) and signed rule packs (P6.7.3, P6.2.2); verify
-  before load.
+- Distinguish signed whole releases from pack loading. The agent checks
+  the local pack inventory, sizes and SHA-256 digests against `pack.manifest`.
+  This checks consistency, not an independent signature on the pack.
 - Dependency review and advisory checks (`cargo deny`, P0.2.3).
 - Reproducible build goal for release artifacts.
 
 **Malicious rule content**
 - Rule files are parsed as untrusted input with limits on size, regex
   complexity and evaluation cost.
-- Compiled YARA-X rules are deserialized only after signature verification,
-  with yara-x 1.19.0 or later (advisory GHSA-2jx3-ff3v-j7jj; research note
-  2026-12-12-plan-review.md).
+- The agent compiles [YARA source](YARA.md#2-rule-files-and-compilation)
+  from the verified inventory. Serialization measures compiled size; the
+  loader does not deserialize externally compiled YARA-X rules.
 
 ## Privacy
 
-The agent sees command lines, file paths and network peers of every user on
-the host. All data stays on the host by default. Remote outputs send alerts
-only, never the raw event stream. Packet capture of flagged flows is
-opt-in, local and size-capped; TLS plaintext inspection is out of scope
-(decided 2026-12-12). Remote outputs redact likely secrets in command lines
-by default.
+Read access is host-wide, not limited to the requester's account. Event and
+alert evidence can contain command-line secrets, paths and network peers.
+[Optional monitors](../../crates/agent/README.md#optional-monitors) can expose
+DNS questions in `observations` and other users' download and persistence
+paths in events or alerts. Samples can be stale or incomplete. UDP activity
+has no process attribution. Grant read access accordingly.
+
+`off` and the tray's **Paused** label describe global rule mode, not a
+privacy switch. Collection, content checks and explicit rule overrides can
+continue. Do not assume sensitive fields are redacted. Remote alert delivery
+with default redaction is a design goal; TLS plaintext inspection is out of scope.

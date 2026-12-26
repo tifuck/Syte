@@ -83,13 +83,18 @@ fn scan(socket: &Path, path: &Path) -> (HashMap<String, ScanFile>, ScanSummary) 
     loop {
         match lines.next() {
             Some(Response::ScanFile(file)) => {
-                files.insert(file.path.to_string(), *file);
+                assert!(files.insert(file.path.to_string(), *file).is_none());
             }
             Some(Response::Scan(summary)) => {
                 let end = lines.next();
                 assert!(
                     matches!(&end, Some(Response::End(e)) if e.reason == EndReason::Complete),
                     "{end:?}"
+                );
+                assert_eq!(usize::try_from(summary.files).unwrap(), files.len());
+                assert_eq!(
+                    summary.files,
+                    summary.clean + summary.matched + summary.skipped + summary.timed_out
                 );
                 return (files, *summary);
             }
@@ -173,9 +178,13 @@ fn generated_fixtures_show_matches_clean_files_and_skips_and_raise_alerts() {
     assert_eq!(bad.outcome.as_str(), "matched");
     assert_eq!(bad.matches.items()[0].to_string(), "ioc:demo-hashes");
     assert_eq!(bad.sha256.map(|d| d.to_string()), Some(hex(KNOWN_BAD)));
+    assert_eq!(bad.ioc_check.as_ref().unwrap().as_str(), "checked");
+    assert_eq!(bad.yara_check.as_ref().unwrap().as_str(), "not_target");
     let marker = &files[dir.join("marker.sh").to_str().unwrap()];
     assert_eq!(marker.outcome.as_str(), "matched");
     assert_eq!(marker.matches.items()[0].to_string(), "yara:demo:marker");
+    assert_eq!(marker.ioc_check.as_ref().unwrap().as_str(), "checked");
+    assert_eq!(marker.yara_check.as_ref().unwrap().as_str(), "checked");
     for (name, expected) in [
         ("clean.sh", owned("clean", None)),
         ("notes.txt", owned("clean", None)),
@@ -204,6 +213,18 @@ fn generated_fixtures_show_matches_clean_files_and_skips_and_raise_alerts() {
         "{summary:?}"
     );
     assert_eq!(summary.stopped, None);
+    assert_eq!(summary.complete, Some(false), "the walk skipped entries");
+    assert_eq!(summary.findings_queued, Some(matched));
+    assert_eq!(summary.findings_dropped, Some(0));
+
+    let (files, summary) = scan(&tmp.socket(), &dir.join("clean.sh"));
+    let clean = files.values().next().unwrap();
+    assert_eq!(clean.ioc_check.as_ref().unwrap().as_str(), "checked");
+    assert_eq!(clean.yara_check.as_ref().unwrap().as_str(), "checked");
+    assert_eq!(summary.clean, 1);
+    assert_eq!(summary.complete, Some(true));
+    assert_eq!(summary.findings_queued, Some(0));
+    assert_eq!(summary.findings_dropped, Some(0));
 
     // Both matches became alerts with the file as evidence.
     let rules = poll("the scan alerts", || {
@@ -236,6 +257,58 @@ fn generated_fixtures_show_matches_clean_files_and_skips_and_raise_alerts() {
 }
 
 #[test]
+fn empty_and_digest_only_scans_are_incomplete_even_with_a_verified_pack() {
+    let tmp = TempDir::new("scan-no-detector");
+    let mut agent = Agent::start(&tmp.config("", 0o600));
+    agent.wait_for(READY);
+    let dir = tmp.0.join("fixtures");
+    fs::create_dir(&dir).unwrap();
+    let (files, summary) = scan(&tmp.socket(), &dir);
+    assert!(files.is_empty());
+    assert_eq!(summary.complete, Some(false));
+    let path = dir.join("marker.sh");
+    fs::write(&path, MARKER).unwrap();
+    let (files, summary) = scan(&tmp.socket(), &path);
+    let file = &files[path.to_str().unwrap()];
+    assert_eq!(result(&files, &path), owned("skipped", Some("no_detector")));
+    assert_eq!(file.sha256.unwrap().to_string(), hex(MARKER));
+    assert_eq!(file.ioc_check.as_ref().unwrap().as_str(), "unavailable");
+    assert_eq!(file.yara_check.as_ref().unwrap().as_str(), "unavailable");
+    assert_eq!((summary.ioc_hashes, summary.yara_rules), (0, 0));
+    assert_eq!((summary.clean, summary.skipped), (0, 1));
+    assert_eq!(summary.complete, Some(false));
+    assert_eq!(summary.findings_queued, Some(0));
+    assert_eq!(summary.findings_dropped, Some(0));
+}
+
+#[test]
+fn private_only_yara_preserves_the_definition_count_without_claiming_a_check() {
+    let tmp = TempDir::new("scan-private");
+    let config = tmp.config("", 0o600);
+    write_pack(
+        &tmp.pack(),
+        1,
+        &[
+            ("fim/demo.yaml", b"verified, not parsed\n"),
+            ("yara/demo.yar", b"private rule helper { condition: true }"),
+        ],
+    );
+    let mut agent = Agent::start(&config);
+    agent.wait_for(READY);
+    let path = tmp.0.join("marker.sh");
+    fs::write(&path, MARKER).unwrap();
+    let (files, summary) = scan(&tmp.socket(), &path);
+    let file = &files[path.to_str().unwrap()];
+    assert_eq!((summary.ioc_hashes, summary.yara_rules), (0, 1));
+    assert_eq!(summary.complete, Some(false));
+    assert_eq!((summary.clean, summary.skipped), (0, 1));
+    assert_eq!(result(&files, &path), owned("skipped", Some("no_detector")));
+    assert_eq!(file.yara_check.as_ref().unwrap().as_str(), "unavailable");
+    assert_eq!(file.sha256.unwrap().to_string(), hex(MARKER));
+    assert!(file.matches.items().is_empty());
+}
+
+#[test]
 fn a_file_out_of_time_is_timed_out_and_bad_paths_are_refused() {
     let tmp = TempDir::new("scan-timeout");
     let mut agent = Agent::start_with(&configure(&tmp), &[("SYTE_TEST_SCAN", "file=0")]);
@@ -249,6 +322,10 @@ fn a_file_out_of_time_is_timed_out_and_bad_paths_are_refused() {
         owned("timed_out", None)
     );
     assert_eq!((summary.files, summary.timed_out), (1, 1));
+    assert_eq!(summary.complete, Some(false));
+    let slow = &files[dir.join("slow.sh").to_str().unwrap()];
+    assert_eq!(slow.ioc_check.as_ref().unwrap().as_str(), "skipped");
+    assert_eq!(slow.yara_check.as_ref().unwrap().as_str(), "timed_out");
 
     let refused = |path: &str| {
         let request = Request::Scan(ScanParams {

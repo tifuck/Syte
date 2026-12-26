@@ -1,3 +1,164 @@
+// Shared by Overview, Network and Settings. The bridge supplies the health verdict;
+// a check, a running setting and a cumulative counter answer different questions.
+const agentCoverage = (() => {
+  'use strict';
+  const { el, text, items } = Desktop;
+  const monitors = ['udp_monitor', 'dns_queries', 'scan_downloads', 'watch_user_persistence'];
+  function monitorSettings(coverage, name) {
+    const setting = value => value === true ? 'on' : value === false ? 'off' : 'unknown';
+    return `Requested: ${setting(coverage.requested[name])} · Running: ${setting(coverage.running[name])}`;
+  }
+
+  function preexec(pipeline, values, mode) {
+    if (!pipeline || pipeline.truncated) return 'Status unknown: incomplete counters.';
+    if (!items(pipeline).some(row => row.name.startsWith('preexec.'))) return 'Not supported by this agent build.';
+    const configured = values.get('preexec.configured');
+    const armed = values.get('preexec.armed');
+    if (configured === 0n && armed === 0n) return 'Disabled: no list selected';
+    if (configured === 1n && armed === 0n) return 'Configured but not armed';
+    if (configured === 1n && armed === 1n && mode === 'protect') return 'Armed';
+    return 'Unknown: incomplete or inconsistent counters';
+  }
+
+  // Only the agent can attest to completed checks. Reject a contradictory
+  // summary even when a single live row survived the read.
+  function consistentScan({ coverage, boot_id }, values) {
+    const s = coverage.last_scan;
+    if (!s || s.boot_id !== boot_id || s.generation !== coverage.generation || s.complete !== true ||
+        s.stopped || s.skipped || s.timed_out || !s.files || s.findings_dropped !== 0) return false;
+    const queued = s.findings_queued;
+    // SCAN_MATCHES_MAX: one IOC and at most sixteen YARA hits per matched file.
+    if (queued == null || queued < s.matched || queued > 17 * s.matched) return false;
+    const publicRules = values.get('yara.public_rules');
+    return s.ioc_hashes !== '0' || (publicRules > 0n && publicRules <= BigInt(s.yara_rules));
+  }
+
+  function snapshot(ctx) {
+    const { pipeline, coverage } = ctx.status;
+    const values = new Map();
+    if (!pipeline?.truncated) {
+      for (const { name, value } of items(pipeline)) values.set(name, values.has(name) ? null : BigInt(value));
+      // Empty behavior sets omit rules.active; missing evidence otherwise stays unknown.
+      const loaded = values.get('rules.loaded');
+      const active = values.get('rules.active');
+      if (loaded === 0n && active === undefined) values.set('rules.active', 0n);
+      else if (loaded == null || active > loaded) values.set('rules.active', null);
+    }
+    const age = Date.now() - ctx.now;
+    const stale = !(age >= 0 && age < 60000) || [ctx.configError, ctx.alertError, ctx.newerError].some(e =>
+      e?.title === 'Stale snapshot' || e?.title === 'Disconnected') ||
+      Boolean(coverage && items(pipeline).some(row => row.name === 'config.reloads' && row.value !== coverage.generation));
+    const checks = new Map();
+    const cut = coverage?.checks.truncated;
+    if (!cut && !stale) {
+      for (const row of items(coverage?.checks)) checks.set(row.name, checks.has(row.name) ? null : row);
+      if (checks.get('last_scan')?.state === 'live' && !consistentScan(ctx.status, values)) checks.set('last_scan', null);
+    }
+    return { values, checks, cut, stale, age, arming: preexec(pipeline, values, ctx.config?.configured_mode) };
+  }
+
+  function checkList(coverage, { checks, cut }, open) {
+    const details = el('details', 'shell-checks');
+    const required = [...checks.values()].filter(row => row?.required).length;
+    const optional = [...checks.values()].filter(row => row?.required === false).length;
+    const names = new Set([...checks.keys(), ...monitors]);
+    const scope = cut ? 'unknown · list truncated' : !checks.size ? 'unknown · not reported' :
+      `${required} required · ${optional} optional${required + optional < names.size ? ' · incomplete' : ''}`;
+    const summary = el('summary', '', `Coverage checks: ${scope}`);
+    details.open = open;
+    const list = el('ul');
+    let attention = 0;
+    for (const name of names) {
+      const row = checks.get(name);
+      const item = el('li');
+      const label = row ? row.required ? 'Required' : 'Optional' : 'Requirement unknown';
+      const state = row ? row.state.replaceAll('_', ' ') : 'unknown';
+      const warn = !row || (row.required ? state !== 'live' :
+        ['paused', 'restart_required', 'degraded', 'stale'].includes(row.state) ||
+        (monitors.includes(name) && state !== 'live' && (coverage.requested[name] || coverage.running[name])));
+      if (warn) attention++;
+      const result = el('span');
+      result.append(el('strong', warn ? 'shell-warning' : '', `Observed: ${state}`),
+        ` · ${row ? row.reason.replaceAll('_', ' ') : 'missing or inconsistent check'}`);
+      const age = row?.last_success_age_s;
+      const last = Number.isInteger(age) && age >= 0 && age <= 0xffffffff ? `${age} s ago` : 'unknown';
+      result.append(el('small', '', `Last successful check: ${last}`));
+      item.append(el('span', 'mono', name), el('span', 'muted', label), result);
+      if (monitors.includes(name)) item.append(el('small', '', monitorSettings(coverage, name)));
+      list.append(item);
+    }
+    if (attention) {
+      summary.classList.add('shell-warning');
+      if (!cut && checks.size) summary.append(` · Review: ${attention}`);
+    }
+    details.append(summary, el('small', '', 'Check ages are measured at the snapshot, not times of observed events.'), list);
+    return details;
+  }
+
+  function delivery(d, { values, checks }) {
+    const details = el('details', 'shell-delivery');
+    const wrote = d?.last_write_age_s != null;
+    const observed = checks.get('delivery')?.state;
+    const state = observed === 'unavailable' ? 'unavailable' :
+      d?.degraded || d?.over_budget || observed === 'degraded' ? 'degraded' :
+        wrote && observed === 'live' ? 'write verified' : 'unknown';
+    const summary = el('summary', state === 'degraded' || state === 'unavailable' ? 'shell-warning' : '', `Alert delivery: ${state}`);
+    if (d) summary.append(` · losses: ${d.losses} · retries: ${d.retries} · episodes: ${d.episodes}`,
+      d.over_budget ? ' · over budget' : '', ` · Last verified write: ${wrote ? `${d.last_write_age_s} s ago` : 'unknown'}`);
+    const count = key => values.get(`alerts.${key}`) ?? 'unknown';
+    details.append(summary, el('p', '', `Committed alerts: ${count('stored')} · updates: ${count('updated')}`),
+      el('p', '', `Writes refused: ${count('store_refused')} · failed: ${count('store_failed')}`),
+      el('p', '', `Updates refused: ${count('update_refused')} · failed: ${count('update_failed')}`),
+      el('p', '', `Lost feedback: ${count('forget_lost')} · Incident writes failed: ${count('incidents_record_failed')} · lost: ${count('incidents_record_lost')}`),
+      el('small', '', 'Since agent start. Counters can overlap. Gaps before restart are unknown.'));
+    return details;
+  }
+
+  function scan({ coverage, boot_id }, checks) {
+    const s = coverage?.last_scan;
+    const box = el('div', 'shell-scan');
+    if (!s) {
+      box.append(el('small', '', 'Last manual scan: not reported'));
+      return box;
+    }
+    if (s.boot_id !== boot_id) {
+      box.append(el('small', 'shell-warning', 'Last manual scan: stale · different agent boot. Current result unknown.'));
+      return box;
+    }
+    const { findings_queued: queued, findings_dropped: dropped } = s;
+    const observed = checks.get('last_scan')?.state;
+    const stale = s.generation !== coverage.generation || observed === 'stale';
+    const partial = observed === 'degraded' || s.complete === false || s.stopped || s.skipped || s.timed_out || dropped > 0;
+    const state = stale ? 'stale' : partial ? 'partial' : observed === 'live' ? 'complete' : 'unknown';
+    const title = el('strong', state === 'complete' ? '' : 'shell-warning', `Last manual scan: ${state}`);
+    box.append(title, ` · generation ${s.generation}${s.generation === coverage.generation ? '' : ' (stale)'}`,
+      ` · entries: ${s.files} · matched: ${s.matched} · skipped: ${s.skipped} · timed out: ${s.timed_out}`,
+      s.stopped ? ` · stopped: ${text(s.stopped).replaceAll('_', ' ')}` : '',
+      el('small', '', `Loaded: ${s.ioc_hashes} IOC hashes, ${s.yara_rules} YARA rules · Findings queued: ${queued ?? 'unknown'} · dropped: ${dropped ?? 'unknown'}. ` +
+        'Queued findings are not proof of committed alerts.'));
+    return box;
+  }
+
+  function report(ctx, snapshot, expanded = false) {
+    const box = el('div', 'shell-coverage');
+    const { coverage, uptime_ns } = ctx.status;
+    if (!expanded) {
+      const mode = ctx.config?.effective_mode;
+      const policy = mode === 'off' ? 'off (not a pause; collection can continue)' : mode === 'audit' ? 'audit (report only)' : 'unknown';
+      box.append(el('small', '', `Rule default: ${policy} · Configured: ${ctx.config?.configured_mode ?? 'unknown'} · ` +
+        `Active rules: ${snapshot.values.get('rules.active') ?? 'unknown'} · Loaded overrides: ${snapshot.values.get('rules.overrides') ?? 'unknown'} · ` +
+        `Pre-exec: ${snapshot.arming}`));
+    }
+    box.append(el('small', '', coverage ? `Generation ${coverage.generation} · Observed at ${uptime_ns} ns of agent uptime` :
+      'Coverage checks unknown · not reported by this agent.'));
+    box.append(delivery(coverage?.delivery, snapshot), scan(ctx.status, snapshot.checks));
+    if (coverage) box.append(checkList(coverage, snapshot, expanded));
+    return box;
+  }
+
+  return { snapshot, report, monitorSettings };
+})();
+
 (() => {
   'use strict';
   const { el, button, icon, text, items, uptime, go, refresh } = window.Desktop;
@@ -27,19 +188,19 @@
   function intro(ctx, title) {
     const head = el('header', 'ov-intro');
     const read = el('div', 'ov-read');
-    read.append(title, el('small', '', `Local host · ${clock.format(ctx.now)} · Up ${uptime(ctx.status.uptime_ns)}`),
-      Desktop.health(ctx.status));
+    const health = Desktop.health(ctx.status);
+    read.append(title, el('small', '', `Local host · ${clock.format(ctx.now)} · Up ${uptime(ctx.status.uptime_ns)}`), health);
     const browse = button('', () => go('processes'), 'ov-browse');
     browse.append(el('span', '', 'Process list'), icon('processes', 18));
     browse.title = 'Process list';
     browse.setAttribute('aria-label', browse.title);
     head.append(read, browse);
-    return head;
+    return { head, health };
   }
 
   let showSensors = false;
 
-  function coverage(ctx) {
+  function coverage(ctx, health) {
     const box = el('div', 'ov-pipeline');
     const report = el('div');
     const links = el('div', 'ov-investigate');
@@ -49,18 +210,21 @@
     links.append(network, host);
     box.append(report, links);
     function stale() {
+      health.remove();
+      if (report.contains(document.activeElement)) network.focus();
       report.replaceChildren(el('small', '', 'Coverage and loss totals unknown. Refresh the stale snapshot.'));
     }
-    const age = Date.now() - ctx.now;
+    const snapshot = agentCoverage.snapshot(ctx);
+    const { age, values } = snapshot;
     const pipeline = ctx.status.pipeline;
-    if (!(age >= 0 && age < 60000) || [ctx.configError, ctx.alertError, ctx.newerError].some(e =>
-      e?.title === 'Stale snapshot' || e?.title === 'Disconnected')) {
+    if (snapshot.stale) {
       stale();
-    } else if (pipeline?.truncated) {
-      report.append(el('small', '', 'Coverage and loss totals unknown. Pipeline counters truncated.'));
+      return { box, stale };
+    }
+    report.append(agentCoverage.report(ctx, snapshot));
+    if (pipeline?.truncated) {
+      report.append(el('small', '', 'Hook flags and loss totals unknown. Pipeline counters truncated.'));
     } else {
-      const values = new Map();
-      for (const { name, value } of items(pipeline)) values.set(name, values.has(name) ? null : BigInt(value));
       const built = values.get('sensor.process.built_in');
       const hook = values.get('sensor.process.connect.attached');
       function flag(label, value) {
@@ -70,10 +234,17 @@
       const tcp = built === 0n && (hook === undefined || hook === 0n) ? el('span', 'ov-warn', 'TCP attempts: not built in') :
         flag('TCP attempts', built === undefined || built === 1n ? hook : null);
       const current = el('small', 'ov-current');
-      current.append(el('strong', '', 'Coverage now'), ' · ', tcp, ' · Watches: ',
+      current.append(el('strong', '', 'Hook and watch flags'), ' · ', tcp, ' · Watches: ',
         flag('preload', values.get('sensor.file.ld_so_preload.watched')), ', ',
         flag('cron.d', values.get('sensor.file.cron_d.watched')), ', ',
         flag('systemd', values.get('sensor.file.systemd_system.watched')));
+      const watches = el('small', 'ov-watches');
+      const homeReported = items(pipeline).some(row => row.name.startsWith('sensor.home.'));
+      const roots = name => values.get(`sensor.home.${name}.watched`)?.toLocaleString() ?? 'unknown';
+      watches.append(flag('profile.d', values.get('sensor.file.profile_d.watched')), ', ',
+        flag('profile, bash.bashrc & crontab', values.get('sensor.file.shell_startup.watched')),
+        ' · Optional home watches: ', homeReported ?
+          `Downloads ${roots('downloads')}, user persistence ${roots('persistence')} directories` : 'not reported (off by default)');
       const history = el('div', 'ov-history');
       history.append(el('div', 'sr-only', 'Since startup: '));
       const groups = [
@@ -92,15 +263,21 @@
       const totals = groups.flat();
       const missing = totals.filter(([, key]) => values.get(key) == null).length;
       if (missing) history.append(el('small', '', missing === totals.length ? 'Loss totals not reported' : 'Some loss totals unknown'));
-      report.append(current, history);
-      // A focused control can defer the shell's refresh.
-      const timer = setTimeout(stale, 60000 - age);
-      ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+      const downloads = el('small', 'ov-downloads', 'Downloads since startup (digests, not scan verdicts) · ');
+      for (const [name, label] of [['checked', 'hashes verified'], ['missed', 'missed'], ['saturated', 'refused at capacity']]) {
+        const value = values.get(`alerts.download_${name}`);
+        if (downloads.childElementCount) downloads.append(' · ');
+        downloads.append(el(value && name !== 'checked' ? 'strong' : 'span', '', `${label}: ${value?.toLocaleString() ?? 'unknown'}`));
+      }
+      report.append(current, watches, history, downloads);
     }
+    // A focused control can defer the shell's refresh.
+    const timer = setTimeout(stale, 60000 - age);
+    ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     return { box, stale };
   }
 
-  function strip(ctx) {
+  function strip(ctx, health) {
     const { status } = ctx;
     const sensors = items(status.sensors);
     const details = sensorPanel(status, sensors);
@@ -128,7 +305,7 @@
     }
     bar.append(stats);
     if (status.sensors?.truncated) bar.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
-    const { box, stale } = coverage(ctx);
+    const { box, stale } = coverage(ctx, health);
     bar.append(box, details);
     return { bar, stale };
   }
@@ -326,7 +503,7 @@
       [snapshot] = await Desktop.processes();
     } catch (error) {
       if (ctx.signal.aborted) return;
-      if (error.title === 'Disconnected') stale();
+      if (error.title === 'Disconnected' || error.title === 'Stale snapshot') stale();
       title.textContent = 'Processes unavailable';
       box.lastElementChild.replaceWith(el('p', 'ov-note', `${error.title}. ${error.message}`), button('Retry', refresh, 'ov-retry'));
       return;
@@ -467,8 +644,20 @@
     }
     if (sensors.length) list.append(el('small', 'ov-note',
       'Bars show the share of all records seen by reported sensors. Drops include refusals and evictions. Evicted events also count as accepted.'));
-    const losses = items(status.pipeline).filter(row => /^alerts\.live_(missed|saturated|abandoned)$/.test(row.name) ||
-      /(?:^|[._])(?:lost|dropped|refused|evicted|failed)(?:[._]|$)/.test(row.name));
+    const pipeline = items(status.pipeline);
+    const seeds = pipeline.filter(row => row.name === 'tree.seeds_rejected');
+    if (seeds.length) {
+      const count = !status.pipeline.truncated && seeds.length === 1 ? seeds[0].value : 'unknown';
+      list.append(el('small', 'ov-note', `tree.seeds_rejected: ${count}. Rejected startup records can include zombies and processes already observed live, not just gaps.`));
+    }
+    // A failed TCP connection is an observed outcome, not a sensor failure.
+    const losses = pipeline.filter(({ name }) => name !== 'sensor.process.tcp.failed' && (
+      /^alerts\.(live_(missed|saturated|abandoned)|download_(missed|saturated))$/.test(name) ||
+      /^sensor\.home\.(roots\.(expired|late|unsupported)|records\.rejected|homes\.limited)$/.test(name) ||
+      /^sensor\.process\.((fork\.|exit\.)?records\.no_key|records\.unknown_kind|exit\.last_thread_unknown|tcp\.(missed|invalid))$/.test(name) ||
+      /^(network\.udp\.invalid|sensor\.file\.(marks\.unsupported_filesystem|roots\.late))$/.test(name) ||
+      /^(queue\.losing|(consumer|alerts)\.unstamped|tree\.(guard_overflow|seed_incomplete))$/.test(name) ||
+      /(?:^|[._])(?:lost|dropped|refused|evicted|failed|malformed)(?:[._]|$)/.test(name)));
     const warnings = losses.filter(row => BigInt(row.value) > 0n).length;
     const coverage = disclosure(null);
     coverage.append(el('summary', warnings ? 'ov-warn' : '', `Loss and failure counters${warnings ? ` · ${warnings} nonzero` : ''}`));
@@ -490,10 +679,23 @@
     const map = panel('By parent', 'ov-map');
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
     atlas.append(map, review(ctx, open));
-    const { bar, stale } = strip(ctx);
-    page.append(intro(ctx, title), atlas, bar);
+    const { head, health } = intro(ctx, title);
+    const { bar, stale } = strip(ctx, health);
+    page.append(head, atlas, bar);
     if (!ctx.alertError && ctx.findings.length) page.append(activity(ctx));
     root.append(page);
+    // Wheeling over the toolbar does not give the scroll region keyboard focus.
+    const main = document.getElementById('main');
+    document.addEventListener('keydown', e => {
+      if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+          !['Home', 'End'].includes(e.key) || !(e.target instanceof Element) ||
+          e.target.closest('select, input, textarea, dialog, #sidebar')) return;
+      const nested = e.target.closest('.ov-scroll');
+      if (nested && nested.scrollHeight > nested.clientHeight) return;
+      e.preventDefault();
+      main.focus({ preventScroll: true });
+      main.scrollTop = e.key === 'Home' ? 0 : main.scrollHeight;
+    }, { signal: ctx.signal });
     await processMap(map, title, ctx, open, stale);
   });
 })();

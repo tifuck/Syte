@@ -11,9 +11,9 @@
 //! Not in the record, so absent here: the resolved exe path and the
 //! working directory (`d_path` is not available to tracepoints), the
 //! environment (never read: it holds secrets), the fileless flag (a memory
-//! file and a deleted file both have no links; P2.3.2), login origin and
-//! container. [`enrich`] adds the exe path from `/proc` where it can prove
-//! it belongs to the record; [`sensor`] is the live reader.
+//! file and a deleted file both have no links), login origin and container.
+//! [`enrich`] adds the exe path and fileless evidence from `/proc` where it
+//! can prove they belong to the record; [`sensor`] is the live reader.
 
 pub use sensor::{
     ConnectSnapshot, ExecCounters, ExecCountersSnapshot, ExecSensor, HookSnapshot,
@@ -75,6 +75,8 @@ pub struct ExecFacts {
     /// program could not read it; the event is kept. Moved to
     /// [`Exec::requested_path`] at delivery only if enrichment is absent.
     pub filename: Option<PathText>,
+    /// Link count at `sched_process_exec`, absent if the exe was not read.
+    pub exe_nlink: Option<u32>,
     /// The exe's inode was read but the device `stat(2)` would report
     /// could not be proven (a filesystem whose `getattr` may report
     /// another device than its superblock's, or btrfs without the
@@ -169,6 +171,7 @@ pub fn facts(record: &ExecRecord<'_>) -> Result<ExecFacts, Rejected> {
         exec,
         stdio_state,
         filename,
+        exe_nlink: has(flags::EXE).then_some(h.exe_nlink),
         exe_id_unverified: has(flags::EXE) && exe_id.is_none(),
     })
 }
@@ -177,6 +180,13 @@ impl ExecFacts {
     /// The `process.exec` event, stamped with [`boot_ns`](Self::boot_ns)
     /// and the given wall time ([`wall_ns`]).
     pub fn into_event(mut self, wall: WallTime) -> SensorEvent {
+        // An unlink after the tracepoint is not evidence of fileless exec.
+        if self.exe_nlink != Some(0)
+            || self.snapshot.exe_id.is_none()
+            || self.snapshot.exe.is_none()
+        {
+            self.exec.fileless = None;
+        }
         if self.snapshot.exe.is_none() {
             self.exec.requested_path = self.filename;
         }
@@ -480,6 +490,41 @@ mod tests {
             (None, None)
         );
         assert_eq!(facts.filename, Some(PathText::from("/bin/bash")));
+    }
+
+    #[test]
+    fn fileless_needs_no_links_at_exec_and_verified_enrichment() {
+        use syte_common::Fileless;
+
+        for (links, enriched, expected) in [
+            (Some(0), true, Some(Fileless::Deleted)),
+            (Some(1), true, None),
+            (None, true, None),
+            (Some(0), false, None),
+        ] {
+            let mut h = with(flags::START | flags::FILENAME);
+            if let Some(n) = links {
+                h.flags |= flags::EXE;
+                h.exe_magic = EXT4_SUPER_MAGIC;
+                h.exe_dev = kdev(8, 1);
+                h.exe_ino = 77;
+                h.exe_nlink = n;
+            }
+            let mut facts = convert(&record(h, b"./tool", b"")).unwrap();
+            assert_eq!(facts.exe_nlink, links);
+            assert_eq!(facts.exec.fileless, None);
+            facts.snapshot.exe = enriched.then(|| PathText::from("/tool (deleted)"));
+            facts.exec.fileless = Some(Fileless::Deleted);
+            let event = facts.into_event(WallTime::from_unix_nanos(0));
+            let EventPayload::ProcessExec(exec) = event.payload else {
+                unreachable!();
+            };
+            assert_eq!(exec.fileless, expected);
+            assert_eq!(
+                exec.requested_path,
+                (!enriched).then(|| PathText::from("./tool"))
+            );
+        }
     }
 
     #[test]

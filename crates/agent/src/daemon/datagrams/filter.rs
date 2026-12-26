@@ -1,0 +1,209 @@
+//! Linux classic socket filter (linux/filter.h). SOCK_DGRAM offsets start
+//! at the IP header. All exits return zero, the exact UDP header boundary,
+//! or the declared length of a small outbound DNS question candidate.
+
+use std::io;
+use std::net::IpAddr;
+
+use libc::sock_filter;
+
+use super::host::Local;
+use super::packet::{DNS_FORBIDDEN, DNS_MAX, IPV4, IPV6};
+
+const LD_W: u16 = 0x20;
+const LD_H: u16 = 0x28;
+const LD_B: u16 = 0x30;
+const LD_LEN: u16 = 0x80;
+const TAX: u16 = 0x07;
+const ADD: u16 = 0x04;
+const SUB: u16 = 0x14;
+const AND: u16 = 0x54;
+const JA: u16 = 0x05;
+const JEQ: u16 = 0x15;
+const JGT: u16 = 0x25;
+const JGE: u16 = 0x35;
+const JEQ_X: u16 = 0x1d;
+const JGT_X: u16 = 0x2d;
+const RET: u16 = 0x06;
+const RET_A: u16 = 0x16;
+
+// SKF_AD_OFF and Linux ancillary loads.
+const PROTOCOL: u32 = 0xffff_f000;
+const PKTTYPE: u32 = PROTOCOL + 4;
+const IFINDEX: u32 = PROTOCOL + 8;
+const HATYPE: u32 = PROTOCOL + 28;
+
+fn op(code: u16, k: u32) -> sock_filter {
+    sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn require(code: u16, k: u32, otherwise: u32) -> [sock_filter; 2] {
+    [
+        sock_filter {
+            jt: 1,
+            ..op(code, k)
+        },
+        op(RET, otherwise),
+    ]
+}
+
+fn skip_to_end(code: &mut [sock_filter], jump: usize) -> io::Result<()> {
+    code[jump].k = u32::try_from(code.len() - jump - 1).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(())
+}
+
+// A successful address + device comparison jumps over the remaining
+// alternatives and their default reject. Never accept the inbound lo copy.
+fn locality(
+    code: &mut Vec<sock_filter>,
+    locals: &[Local],
+    v4: bool,
+    outbound: bool,
+) -> io::Result<()> {
+    let mut matches = Vec::new();
+    for local in locals {
+        if local.ip.is_ipv4() != v4 || (!outbound && local.ip.is_loopback()) {
+            continue;
+        }
+        let index = u32::try_from(local.index).map_err(|_| io::ErrorKind::InvalidData)?;
+        let kind = if local.ip.is_loopback() { 772 } else { 1 };
+        let start = code.len();
+        code.extend([
+            op(LD_W, IFINDEX),
+            op(JEQ, index),
+            op(LD_W, HATYPE),
+            op(JEQ, kind),
+        ]);
+        match local.ip {
+            IpAddr::V4(addr) => {
+                code.extend([
+                    op(LD_W, if outbound { 12 } else { 16 }),
+                    op(JEQ, addr.to_bits()),
+                ]);
+            }
+            IpAddr::V6(addr) => {
+                let mut offset = if outbound { 8 } else { 24 };
+                for bytes in addr.octets().as_chunks::<4>().0 {
+                    code.extend([op(LD_W, offset), op(JEQ, u32::from_be_bytes(*bytes))]);
+                    offset += 4;
+                }
+            }
+        }
+        let end = code.len();
+        for i in (start + 1..end).step_by(2) {
+            code[i].jf = u8::try_from(end - i).map_err(|_| io::ErrorKind::InvalidData)?;
+        }
+        matches.push(end);
+        code.push(op(JA, 0));
+    }
+    code.push(op(RET, 0));
+    for jump in matches {
+        skip_to_end(code, jump)?;
+    }
+    Ok(())
+}
+
+fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, dns: bool) -> io::Result<()> {
+    let ip = if v4 { 20 } else { 40 };
+    let header = ip + 8;
+    code.push(op(LD_B, 0));
+    if v4 {
+        code.extend(require(JEQ, 0x45, 0));
+        code.extend([op(LD_H, 6), op(AND, 0xbfff)]);
+        code.extend(require(JEQ, 0, 0));
+    } else {
+        code.push(op(AND, 0xf0));
+        code.extend(require(JEQ, 0x60, 0));
+    }
+    code.push(op(LD_B, if v4 { 9 } else { 6 }));
+    code.extend(require(JEQ, 17, 0));
+    code.extend([op(LD_LEN, 0), op(TAX, 0), op(LD_H, if v4 { 2 } else { 4 })]);
+    if !v4 {
+        code.push(op(ADD, 40));
+    }
+    code.extend([
+        sock_filter {
+            jf: 1,
+            ..op(JGT_X, 0)
+        },
+        op(RET, 0),
+    ]);
+    code.extend(require(JGE, header, 0));
+    code.extend([op(SUB, ip), op(TAX, 0), op(LD_H, ip + 4)]);
+    code.extend(require(JEQ_X, 0, 0));
+    // Outbound multicast can carry PACKET_OUTGOING rather than PACKET_MULTICAST.
+    for offset in if v4 { [12, 16] } else { [8, 24] } {
+        code.push(op(LD_B, offset));
+        let first = if v4 { 224 } else { 255 };
+        code.extend([
+            sock_filter {
+                jf: 1,
+                ..op(JGE, first)
+            },
+            op(RET, 0),
+        ]);
+    }
+    code.push(op(LD_W, PKTTYPE));
+    code.push(sock_filter {
+        jt: 1,
+        ..op(JEQ, 0)
+    }); // PACKET_HOST
+    let outgoing = code.len();
+    code.push(op(JA, 0));
+    locality(code, locals, v4, false)?;
+    code.push(op(RET, header));
+    skip_to_end(code, outgoing)?;
+    code.extend(require(JEQ, 4, 0)); // PACKET_OUTGOING
+    locality(code, locals, v4, true)?;
+    if !dns {
+        code.push(op(RET, header));
+        return Ok(());
+    }
+    code.push(op(LD_H, ip + 2));
+    code.extend(require(JEQ, 53, header));
+    code.push(op(LD_H, ip + 4));
+    code.extend(require(JGE, 8 + 19, header));
+    let max = u32::try_from(DNS_MAX).map_err(|_| io::ErrorKind::InvalidData)?;
+    code.extend([
+        sock_filter {
+            jf: 1,
+            ..op(JGT, 8 + max)
+        },
+        op(RET, header),
+    ]);
+    code.extend([op(LD_H, header + 2), op(AND, DNS_FORBIDDEN.into())]);
+    code.extend(require(JEQ, 0, header));
+    code.push(op(LD_W, header + 4));
+    code.extend(require(JEQ, 1 << 16, header));
+    code.push(op(LD_W, header + 8));
+    code.extend([
+        sock_filter {
+            jf: 1,
+            ..op(JGT, 1)
+        },
+        op(RET, header),
+    ]);
+    code.extend([op(LD_H, ip + 4), op(ADD, ip), op(RET_A, 0)]);
+    Ok(())
+}
+
+pub(super) fn program(locals: &[Local], dns: bool) -> io::Result<Vec<sock_filter>> {
+    let mut code = vec![
+        op(LD_W, PROTOCOL),
+        sock_filter {
+            jt: 1,
+            ..op(JEQ, IPV4.into())
+        },
+        op(JA, 0),
+    ];
+    family(&mut code, locals, true, dns)?;
+    skip_to_end(&mut code, 2)?;
+    code.extend(require(JEQ, IPV6.into(), 0));
+    family(&mut code, locals, false, dns)?;
+    Ok(code)
+}

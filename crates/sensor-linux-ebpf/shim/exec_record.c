@@ -358,3 +358,27 @@ int am_sock_peer6(const void *sock, struct in6_addr *out)
 		return -2;
 	return BPF_CORE_READ_INTO(out, sk, __sk_common.skc_v6_daddr);
 }
+
+// Private socket association for the lifetime check, never a ring field.
+int am_flow_socket(const void *sock, __u64 *out)
+{
+	const struct sock *sk = sock;
+
+	return BPF_CORE_READ_INTO(out, sk, sk_socket);
+}
+
+// Called only on a verified TCP close. Neither counter is used unless
+// both fields exist and both reads succeed.
+int am_tcp_bytes(const void *sock, __u64 *sent, __u64 *received)
+{
+	const struct tcp_sock *tp = sock;
+	int err;
+
+	if (!bpf_core_field_exists(tp->bytes_sent) ||
+	    !bpf_core_field_exists(tp->bytes_received))
+		return -2;
+	err = BPF_CORE_READ_INTO(sent, tp, bytes_sent);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(received, tp, bytes_received);
+}

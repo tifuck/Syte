@@ -9,15 +9,17 @@ use std::process::{Child, Command, Stdio};
 
 use super::*;
 use crate::status::Limit;
+use crate::tests::policy;
+use syte_common::Mode;
 
 const ALL: [Indication; 6] = [
-    Indication::Watching,
+    Indication::Watching(policy(Mode::Audit)),
     Indication::Alert {
-        paused: false,
-        limited: false,
+        policy: policy(Mode::Audit),
+        limit: None,
     },
-    Indication::Paused,
-    Indication::Limited(Limit::Coverage),
+    Indication::DefaultOff(policy(Mode::Off)),
+    Indication::Limited(Limit::Coverage, policy(Mode::Audit)),
     Indication::Stale,
     Indication::Unavailable(Why::Stopped),
 ];
@@ -37,15 +39,15 @@ fn each_state_draws_a_distinct_watcher_mark() {
             assert_ne!(a, b);
         }
     }
-    let [watching, alert, paused, limited, stale, unavailable] = icons.as_slice() else {
+    let [watching, alert, default_off, limited, stale, unavailable] = icons.as_slice() else {
         unreachable!()
     };
     // Pupil centre, ring (top), a dot centre, and an empty corner.
     assert_eq!(at(watching, 24, 24), [255, 237, 237, 238]);
     assert_eq!(at(alert, 24, 24), [255, 255, 79, 79]);
     assert_eq!(at(alert, 38, 24), at(watching, 38, 24));
-    assert_eq!(at(paused, 24, 24)[0], 102);
-    assert_eq!(at(paused, 38, 24)[0], 102);
+    assert_eq!(at(default_off, 24, 24)[0], 102);
+    assert_eq!(at(default_off, 38, 24)[0], 102);
     assert_eq!(at(limited, 24, 24)[0], 0);
     assert_eq!(at(limited, 24, 17)[0], 255);
     assert_eq!(at(stale, 24, 24)[0], 0);
@@ -57,7 +59,7 @@ fn each_state_draws_a_distinct_watcher_mark() {
     }
     for size in SIZES {
         assert_eq!(
-            pixmap(look(Indication::Watching), size).len(),
+            pixmap(look(Indication::Watching(policy(Mode::Audit))), size).len(),
             size * size * 4
         );
     }
@@ -97,8 +99,8 @@ fn properties_and_menu_are_read_only_and_follow_the_state() {
     );
     assert_eq!(prop(&mut item, "Menu"), Value::Path(MENU_PATH.into()));
     item.state = Indication::Alert {
-        paused: false,
-        limited: false,
+        policy: policy(Mode::Audit),
+        limit: None,
     };
     assert_eq!(prop(&mut item, "Status"), Value::str("NeedsAttention"));
     let now = Instant::now();
@@ -419,8 +421,8 @@ fn private_bus_shows_updates_and_survives_losing_the_host() {
         .with(vec![Value::str("type='signal',path='/StatusNotifierItem'")]);
     first.call(&watch, &mut |_, _| Ok(())).unwrap();
     publisher.set(Indication::Alert {
-        paused: false,
-        limited: false,
+        policy: policy(Mode::Audit),
+        limit: None,
     });
     let status = expect(&mut first, "NewStatus", |m| m.is(SNI, "NewStatus"));
     assert_eq!(status.body, [Value::str("NeedsAttention")]);
@@ -468,7 +470,7 @@ fn dump_icon_states() {
     let names = [
         "watching",
         "alert",
-        "paused",
+        "default_off",
         "limited",
         "stale",
         "unavailable",

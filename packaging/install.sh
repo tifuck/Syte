@@ -98,7 +98,11 @@ $pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-
 preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
 # Pack v8 receipts own the preload rule but neither temporary-exec sequence.
 temp_exec_rules="$pack/behavior/command-and-control/LNX-C2-0002.yaml $pack/behavior/persistence/LNX-PERSIST-0005.yaml"
-core="$base_core $update_units $scan_content $more_rules $preload_rule $temp_exec_rules"
+# Pack v10 receipts end the core list with the temporary-exec sequences.
+v10_core="$base_core $update_units $scan_content $more_rules $preload_rule $temp_exec_rules"
+v11_rules="$pack/behavior/command-and-control/LNX-C2-0003.yaml $pack/behavior/persistence/LNX-PERSIST-0006.yaml
+$pack/behavior/persistence/LNX-PERSIST-0007.yaml"
+core="$v10_core $v11_rules"
 prior_core=$core
 access=usr/lib/syte/desktop-access.sh
 enrollment=usr/lib/syte/desktop-user
@@ -138,6 +142,8 @@ if ! absent "$root/$receipt"; then
 		prior_core="$base_core $update_units $scan_content $more_rules"
 	elif ! grep -Fq "  ${temp_exec_rules%% *}" "$root/$receipt"; then
 		prior_core="$base_core $update_units $scan_content $more_rules $preload_rule"
+	elif ! grep -Fq "  ${v11_rules%% *}" "$root/$receipt"; then
+		prior_core=$v10_core
 	fi
 	case $old in
 		cli) owned=$prior_core ;;
@@ -771,13 +777,13 @@ restore_store() {
 	rmdir "$store_backup"
 }
 
-# Allow only defaults, ASCII comments, bare packaged headers, [updates]
-# and the single literal [response] mode written by ctl. ctl config check
-# does not expose effective paths; never try to parse TOML here. Require
-# unindented known headers even in [updates]. After a possible multi-line
-# string opener there, a later [response] could be string content, so do
-# not trust it to authorize a mode line.
-default_config=933086d739bf7f2cec2d89ef7b993a9fe9c75540047f4c951834cd3f22f94ab3
+# Allow only defaults, ASCII comments, bare packaged headers, [updates],
+# literal [agent] monitor booleans and the single [response] mode written
+# by ctl. ctl config check does not expose effective paths; never try to
+# parse TOML here. Require unindented known headers even in [updates].
+# After a possible multi-line string opener there, a later [response] or
+# [agent] could be string content; do not trust it to authorize settings.
+default_config=b9e0b329c45e066bec6db87cb8fdaf0e4892c4d2525a5f4439331b959d1f11ee
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
@@ -788,7 +794,18 @@ if ! absent "$root/$config"; then
 			/^\[(agent|store|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				updates = ($0 ~ /^\[updates\]/)
 				response = ($0 ~ /^\[response\]/)
+				agent = ($0 ~ /^\[agent\]/)
 				if (response && seen_response++) { bad = 1; exit }
+				if (agent && seen_agent++) { bad = 1; exit }
+				next
+			}
+			agent && !ambiguous &&
+			    /^[[:blank:]]*(udp_monitor|dns_queries|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+				key = $0
+				sub(/^[[:blank:]]*/, "", key)
+				sub(/[[:blank:]=].*$/, "", key)
+				if (key in enabled) { bad = 1; exit }
+				enabled[key] = ($0 ~ /^[^=]*=[[:blank:]]*true/)
 				next
 			}
 			response && !ambiguous && !seen_mode &&
@@ -796,12 +813,12 @@ if ! absent "$root/$config"; then
 				seen_mode = 1; next
 			}
 			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
-				if (/^[^=#]*mode["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/^[^=#]*(mode|udp_monitor|dns_queries|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
 				if (/"""|\047\047\047/) ambiguous = 1
 				next
 			}
 			{ bad = 1; exit }
-			END { exit bad }' "$root/$config" || rc=$?
+			END { exit (bad || (enabled["dns_queries"] && !enabled["udp_monitor"])) }' "$root/$config" || rc=$?
 		case $rc in
 			0) ;;
 			1) die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install' ;;
@@ -810,8 +827,8 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v10 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = 3fe8a5e22bcfdbcd4e0bd6c995d0a35e0386249678d3e8d473832008a63aee6d ] || die 'expected the default v10 pack'
+# Pin the default v11 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = a4f0af1a12272b5e2ad23f5434d1d52182b60fa7dc29782cb56b8dba520a22f4 ] || die 'expected the default v11 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"

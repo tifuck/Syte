@@ -1,22 +1,12 @@
 # crates/store
 
-Local SQLite storage: alerts with the events they cite, the action audit,
-and the schema for the FIM baseline, first-seen records, scan history,
-quarantine index and allowlists. The rolling event window stays in memory
-and is never stored.
+Local SQLite storage for alerts and their supplied evidence, incidents,
+first-seen executable paths, allowlists and action audit records. This is
+not an event archive. The FIM baseline, scan history and quarantine index
+tables are reserved schema, not records of live activity.
 
-Status: schema (migrations 1 to 5) and the alert API (P1.4.5), with
-dedupe updates and catch-up by change (P3.2.1), filtered change pages
-and alert history (P5.1.7); the allowlist API with
-its audit trail (P3.2.3); incidents and their alert links (P3.2.2);
-first-seen executable paths (P3.6.1), which the agent uses for
-`process.first_seen.exe`. The typed APIs for the other tables come with
-their tasks: FIM baseline P3.4.1, the other
-first-seen kinds P3.6.1, scan history P3.3.2 and P5.1.4, quarantine index
-P4.2.2. The action audit supports manual requests, recovery receipts and
-pre-exec intents; retention and the size cap (P5.3.3, below).
-Design: docs/architecture/OVERVIEW.md (local storage). Schema:
-[SCHEMA.md](SCHEMA.md).
+Design: [local storage](../../docs/architecture/OVERVIEW.md#local-storage).
+Schema: [SCHEMA.md](SCHEMA.md). Coverage: [status](../../docs/status/README.md).
 
 ## Layout
 
@@ -30,7 +20,7 @@ Design: docs/architecture/OVERVIEW.md (local storage). Schema:
 - `src/preexec.rs`: private audit of proposed known-bad exec denials.
 - `src/incidents.rs`: the incident API.
 - `src/first_seen.rs`: first-seen executable paths (P3.6.1).
-- `src/retention.rs`: retention and the size cap (P5.3.3).
+- `src/retention.rs`: alert admission and pruning by age and size.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
 - `migrations/`: the SQL of each migration, embedded at build time.
@@ -59,10 +49,9 @@ without writing to the file; damage is `Error::Corrupt`, never a panic.
 
 ## Connection settings
 
-- WAL journal, `synchronous=FULL`: every commit syncs the WAL, so a stored
-  alert survives a power loss or kernel crash right after the call. With
-  `NORMAL` an agent crash loses nothing but a power loss can lose the last
-  commits. Alerts are rare, so one `fsync` per commit is cheap.
+- WAL journal, `synchronous=FULL`: SQLite syncs the WAL on commit.
+  Durability depends on the storage honoring syncs. It does not extend
+  to alerts still queued in the agent.
 - `foreign_keys=ON`; busy timeout 5 s for locks other connections hold.
 - `secure_delete=ON`: deleted rows are zeroed, because alert data holds
   command lines that may carry secrets. Content can remain in the WAL until
@@ -78,20 +67,25 @@ without writing to the file; damage is `Error::Corrupt`, never a panic.
 ## Blocking
 
 The API is synchronous and owns one connection; it is `Send`, not `Sync`.
-Every call blocks its thread until SQLite returns; the agent decides which
-thread that is. A writer holds the database lock for one transaction: the
-largest today is `store_alert`, one alert plus at most 32 cited events and
-their links, then one `fsync`, a few milliseconds on local storage; a full
-`record_exe_paths` batch (256 paths) is of the same order.
-`Store::open` runs `quick_check`, which reads the whole file: its time
-grows with the database size, which the size cap bounds (P5.3.3; about
-half a second for 128 MiB in a debug build).
+The agent opens the store and runs startup recovery before handing the
+connection to the `alerts` thread. `quick_check` and the search for
+unlinked alerts can scan the database. Retention bounds neither startup
+time nor the duration of a transaction.
+
+`alerts.store_available` records whether the alert service started, not
+whether writes are succeeding. Queue refusals (`alerts.store_refused`,
+`alerts.update_refused`) are final. The agent counts failed attempts
+(`alerts.store_failed`, `alerts.update_failed`) even if a bounded retry
+succeeds. Check `alerts.failed` for worker failure and
+[delivery status](../agent/README.md#check-audit-coverage) for known losses
+and the last successful alert write.
 
 ## Rules
 
 - All SQL is string literals; values are always bound parameters, never
   formatted into SQL. Errors therefore carry no stored or monitored data.
-- Every operation of more than one statement runs in one transaction.
+- Keep related writes in one transaction. Incremental vacuum runs after
+  the pruning transaction commits.
 - No `unsafe`; no ORM, query builder, async wrapper, pool or threads.
 - Column forms: a common-crate `u64` is an `INTEGER` with its top bit
   flipped (order kept, `0..=u64::MAX` fits); text from the monitored
@@ -104,6 +98,9 @@ half a second for 128 MiB in a debug build).
 
 ## Alerts
 
+- The agent uses `store_alert_bounded` and `update_alert_bounded` with
+  `store.max_bytes` (see [retention](#retention)). The original `store_alert`
+  and `update_alert` APIs below apply no size limit.
 - An alert is identified by its `alert.raise` event key. `store_alert`
   takes that event and the cited events the caller still holds; each must
   be in the alert's `evidence.events`. Events are stored once each and
@@ -125,14 +122,12 @@ half a second for 128 MiB in a debug build).
   current state. `last_change()` reads the counter itself (one row, no
   scan): the last position handed out, 0 before any; `alerts.tail`
   (P1.6.3) takes it as the live boundary on the store's only writer.
-- Catch-up contract for P1.6.1: the `alerts.list` cursor is the
-  `ChangeSeq` of the last item sent; `alerts.list` after a cursor is
-  `list_alert_changes(after)`; `alerts.tail` sends every alert write as an
-  `alert` item with its new cursor, so a client replaces its copy by alert
-  key and never misses a count update. A client that got `lost` lists
-  again from its last cursor.
-- "Process tree" today is the alert's `evidence.processes`, the bounded
-  chain from the session leader down, kept inside the alert's JSON.
+- `alerts.tail` follows committed changes. After `lost`, list again from
+  the last cursor before the gap and replace rows by alert key. Catch-up
+  returns the latest state of retained rows, not intermediate changes,
+  deletions or writes that never committed.
+- `evidence.processes` is a bounded chain of known processes inside the
+  alert's JSON, not a saved process tree.
 - `list_alerts` returns newest first by `AlertSeq`, the store order (never
   reused), with `after` and `before` cursors, an acknowledged filter, a
   minimum severity and a page of at most `ALERT_PAGE_MAX` (500). It finds
@@ -155,7 +150,7 @@ half a second for 128 MiB in a debug build).
   `ListedAlert` carries `reopened`. `next` is the cursor to continue
   from: the last listed position when the page is full, else the last
   position handed out, never below `after`, so filtered paging skips
-  the alerts left out and misses none that match. `list_alert_changes`
+  the alerts left out. `list_alert_changes`
   is this call without a filter. A filtered page reads index
   `alerts_by_ack_change` (migration 5) in change order, so it stops after
   `limit` matches and never passes the alerts of the other state.
@@ -167,8 +162,8 @@ half a second for 128 MiB in a debug build).
   reopened state and the latest `alert.acknowledge` and `alert.reopen`
   records of exactly that key, at most `ALERT_AUDIT_MAX` (64), oldest
   first in audit order (`action_audit.seq`, not wall time), with
-  `truncated` when older ones exist. Other actions on the alert are
-  left out until their tasks add them.
+  `truncated` when older ones exist. Manual actions appear in action
+  history instead.
 
 ## Action history
 
@@ -184,7 +179,10 @@ an allowlist addition, removal or expiry. Manual actions report their
 `ManualAction` and alert key. The reader also recognizes common `ActionKind`
 names and an optional triggering alert. No actor names, rule ids, paths,
 reasons, raw targets or extra details are returned. Malformed projected
-metadata fails the page.
+metadata fails the page. This projection does not establish current host
+state or receipt eligibility. Finalization updates a row in place; read
+it again to check a `pending` outcome. A pending intent is not proof of
+execution or permission to retry.
 The agent owns the store; desktop and CLI clients do not open the database.
 
 ## Pre-execution audit
@@ -263,21 +261,23 @@ Design: docs/architecture/INCIDENTS.md (section 6).
   non-health alerts without an incident one, oldest first, in one
   transaction: a link to the incident the alert opened (same id) if it
   is stored, else an incident of its own closed at `at` with reason
-  `recovered`. Returns how many were linked, split and left; the agent
-  calls it on start.
+  `recovered`. Returns how many were linked, split and left. The agent
+  tries up to 4096 per start; excess rows wait for another start.
 - `close_open_incidents(at)`: closes every open incident with reason
-  `restart`; the agent calls it on start, after the recovery.
+  `restart`; the agent calls it after the recovery attempt. Failure of
+  either step is logged and counted, not fatal to alert storage.
 - `get_incident(id)`, `list_incident_changes(after, limit)` (oldest
   change first, at most `INCIDENT_PAGE_MAX`, 100): the incident with its
   alert keys in store order. The cursor is the alert cursor: a client
   lists alert changes and incident changes after the same `ChangeSeq`.
-- Deleting an alert deletes its link; the incident stays, unless
-  retention removes it with its last alert (below).
+- The agent commits the alert before recording its incident. Links can
+  lag or be lost. The alert count reflects remaining links, not the
+  number of alerts ever grouped. An incident can have zero links.
 
 ## First-seen executables
 
-Which executable paths have run on this host (P3.6.1), kind `exe_path`.
-Content hashes will be another kind with bounds of their own.
+Verified executable paths recorded on this host (P3.6.1), kind `exe_path`.
+This is not a complete execution history.
 
 - `ExePath::new(&PathText)` accepts a complete, absolute path without a
   NUL, at most `EXE_PATH_MAX_BYTES` (4095). That the path names the file
@@ -295,27 +295,43 @@ Content hashes will be another kind with bounds of their own.
 - `load_exe_paths()`: every path in byte order, within the same bounds,
   and `started`, the earliest first seen, for a cache at startup. A caller
   that skips known paths leaves their count and last seen behind.
-- Rows are never evicted or pruned, and their pages count towards the size
-  cap. Each path is stored twice (row and primary key index): about 3 MiB
-  for 16384 paths of 64 bytes, 6.3 MB for the costliest length tested
-  (1010 bytes, which uses overflow pages worst; `tests/first_seen.rs`
-  asserts 8 MiB), under the smallest cap of 16 MiB.
+- Rows are never evicted or pruned, and their pages count toward the
+  size-based pruning target. Each path is stored twice (row and primary
+  key index). `tests/first_seen.rs` measures that cost on generated paths.
 - A batch with an unknown path reads the path index once to check the
   bounds: a few milliseconds when full, in a debug build.
 
 ## Retention
 
-`prune(&Retention, now, batch)` (P5.3.3) removes, in one immediate
-transaction, at most `batch` (1 to `PRUNE_BATCH_MAX`, 1024) alerts by age
-and as many again by the size cap, then gives back at most 4 MiB of free
-pages. `Pruned` counts what went, the bytes of pages in use and `more`:
-call again while set. The agent calls it from its `alerts` thread.
+**Agent policy in this unreleased source:** only acknowledged alerts can
+be removed, even under size pressure. `max_bytes` measures live SQLite pages
+across all tables and indices: `(page_count - freelist_count) * page_size`.
+It excludes free pages and the WAL. It is not a disk quota.
 
-- By age: acknowledged alerts whose acknowledgement is older than
-  `max_age`, read in acknowledgement order from `alerts_by_ack_change`
-  (an acknowledgement takes a change position, only a reopen another).
-  An alert an open incident holds stays; the walk stops at the first one
-  too young. Unacknowledged alerts never age out.
+**Admission.** The bounded calls check the complete insert or applied repeat
+under the write lock, including evidence links, indices and any reopen audit
+record. They leave 64 KiB (`ACK_HEADROOM_BYTES`) inside `max_bytes` for
+acknowledgements and their audit records. This is not a reservation on disk.
+Other writes, including acknowledgements, incident links and recovery, are
+not subject to this check and can take the store over budget.
+
+If needed, the same transaction tries to remove the least recently changed
+acknowledged alerts, regardless of age or incident. One pass allows up to
+8 alerts, 32 cited-event links and 1 MiB of alert and cited-event JSON,
+with a cooperative 25 ms budget that cannot interrupt SQLite I/O. A repeat
+cannot evict its own target. If the write still cannot fit within these
+limits, `Error::Capacity` rolls back the write, any removals, sequence
+advances and any reopen, leaving the prior acknowledgement intact. The
+store keeps no pending write or request to reclaim space for it.
+
+**Maintenance.** `prune_acknowledged(&Retention, now, batch)` runs one
+immediate transaction. Each call removes at most `batch` alerts by age,
+`batch` audit records and `batch` alerts by size (1 to `PRUNE_BATCH_MAX`,
+1024; the agent uses 256). Both age walks resume past young or protected
+rows on this connection.
+
+- By age: alerts acknowledged more than `max_age` ago, in change order
+  from `alerts_by_ack_change`, unless an open incident holds the alert.
 - Audit records older than `audit_max_age` whose alert is not stored,
   or that name none. The records of a stored alert stay, so its reopened
   state and history do not change. Pending pre-exec intents stay until
@@ -327,25 +343,34 @@ call again while set. The agent calls it from its `alerts` thread.
   connection. A restart resets that observation; a clock jump alone cannot
   expire a receipt. The normal audit age and stored-alert protections still
   apply, and a pending recovery keeps its claim.
-- By the cap: while the pages in use (`page_count - freelist_count`)
-  exceed `max_bytes`, the least recently changed alerts, acknowledged
-  first, whatever their age or incident. Checked after each removal, so
-  it stops once under the cap.
+- By size: only while live pages exceed `max_bytes`, remove the least
+  recently changed acknowledged alerts, even in open incidents. A failed
+  admission below the cap does not lower this threshold. Unacknowledged
+  alerts or other data alone can leave the store over budget.
 - An alert goes with its event and incident links, the cited events no
   other alert cites, and its incident when that is closed and has no
-  alert left. An open incident stays, also without alerts. Removals take
-  no change position: clients catching up do not see them.
+  alert left. If the last alert goes while the incident is open, the
+  empty incident stays. Closing it later does not remove it. Removals
+  take no change position: clients catching up do not see them.
 - A database made by this store uses `auto_vacuum=INCREMENTAL` (set
   before its first table); each call runs `incremental_vacuum` for at
   most 1024 pages. A database made before keeps `NONE`: free pages are
   reused, the file does not shrink (converting needs a whole-file
   `VACUUM`, not run). No schema migration is involved.
-- Bounds: `tests/retention.rs` builds stores of 100k alerts (and 1M,
-  `#[ignore]`) at runtime and times open, the agent's start-up calls,
-  every page and one prune batch; pages and batches take milliseconds at
-  both sizes. `src/retention.rs` checks the plans of the prune
-  statements. The start-up recovery (`recover_unlinked_alerts`) reads
-  every alert, like `quick_check`.
+
+`Pruned` reports removals, live bytes before vacuum and whether to schedule
+another batch (`more`). Being over budget alone does not set `more`. The
+next successful `prune_acknowledged` also reports this connection's committed
+admission removals once in `capped`, `events` and `incidents`, outside the
+batch limits. These counts are not persisted across restarts.
+
+The legacy `prune` API is **not used by the agent**. Its size pass removes
+acknowledged alerts first, then unacknowledged alerts if still over budget.
+Its alert age walk stops at the first young acknowledgement.
+
+`tests/retention.rs` checks admission, rollback and catch-up and times open,
+startup recovery, paging and pruning on generated stores. `src/retention.rs`
+checks the query plans. These fixture timings are not service deadlines.
 
 ## Dependencies
 

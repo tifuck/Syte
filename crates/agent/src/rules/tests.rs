@@ -310,12 +310,13 @@ fn the_repository_pack_loads() {
     let rules = load_at_start(&dirs.config);
     assert!(!rules.pack_refused());
     assert_eq!(rules.pack().map(PackRecord::pack), Some("default"));
-    assert_eq!(rules.pack().map(PackRecord::version), Some(10));
+    assert_eq!(rules.pack().map(PackRecord::version), Some(11));
     assert_eq!(
         ids(&rules),
         [
             "LNX-C2-0001",
             "LNX-C2-0002",
+            "LNX-C2-0003",
             "LNX-EXEC-0001",
             "LNX-EXEC-0004",
             "LNX-EXEC-0008",
@@ -323,10 +324,12 @@ fn the_repository_pack_loads() {
             "LNX-PERSIST-0001",
             "LNX-PERSIST-0002",
             "LNX-PERSIST-0003",
-            "LNX-PERSIST-0005"
+            "LNX-PERSIST-0005",
+            "LNX-PERSIST-0006",
+            "LNX-PERSIST-0007"
         ]
     );
-    assert_eq!(counter(&rules, "rules.loaded"), Some(10));
+    assert_eq!(counter(&rules, "rules.loaded"), Some(13));
     // The starter scan content loads with the pack: every entry of the
     // list and every YARA file.
     let list = fs::read_to_string(root.join("ioc/eset-linux.ioc.txt")).unwrap();

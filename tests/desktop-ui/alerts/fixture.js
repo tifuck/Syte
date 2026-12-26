@@ -178,6 +178,60 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 });
 
+document.addEventListener('DOMContentLoaded', () => {
+  const scenario = new URLSearchParams(location.search).get('case');
+  const gaps = scenario === 'chain-fileless-gaps';
+  if (!gaps && scenario !== 'chain-fileless') return;
+  const deliver = window.agentReply;
+  const now = BigInt(Date.now() - 60000) * 1000000n;
+  window.agentReply = reply => {
+    const rows = reply.data.filter(line => line.type === 'alert');
+    for (const { body } of rows) {
+      const evt = body.alert;
+      const { host_id, boot_id, event_id: id } = evt;
+      const source = { host_id, boot_id, ts_wall: String(now), ts_mono_ns: '9007199254740993' };
+      Object.assign(evt, source);
+      const events = [];
+      const evidence = { processes: [], files: [], connections: [] };
+      if (!gaps && (id === '1' || id === '2')) {
+        const home = id === '1';
+        const file = { path: home ? '/home/<user>/.ssh/authorized_keys2' : '/etc/profile.d/example.sh', id: '12:35' };
+        evt.proc = null;
+        evidence.files.push(file);
+        Object.assign(evt.payload, { evidence, rule_id: home ? 'LNX-PERSIST-0007' : 'LNX-PERSIST-0006',
+          title: 'Startup or authorization file event', severity: 'medium', confidence: 'low' });
+        events.push({ ...source, event_id: '10', kind: home ? 'file.create' : 'file.rename_to', payload: file });
+      } else {
+        const key = { pid: 501, start_ns: '9007199254740900' };
+        const remote = { protocol: 'tcp', direction: 'outbound', remote: '203.0.113.24:443' };
+        const snapshot = { exe_id: '12:34', exe: '/memfd:example (deleted)' };
+        const first = { ...source, event_id: '10', kind: 'process.exec', proc: { key, snapshot }, payload: { argv: [], fileless: 'memfd' } };
+        const last = { ...source, event_id: '11', kind: 'net.connect', proc: { key }, payload: { ...remote } };
+        last.ts_mono_ns = String(BigInt(first.ts_mono_ns) + 60000000000n);
+        if (gaps) {
+          if (id === '5') delete snapshot.exe_id;
+          if (id === '4') first.payload.fileless = { str: 'memfd', truncated: true };
+          if (id === '3') last.payload.remote = '203.0.113.25:443';
+          if (id === '2') first.proc.key = { ...key, start_ns: '9007199254740901' };
+          if (id === '1') last.ts_mono_ns = String(BigInt(last.ts_mono_ns) + 1n);
+        } else if (id === '4') {
+          first.payload.fileless = 'deleted';
+          delete snapshot.exe;
+        } else if (id === '3') delete first.payload.fileless;
+        evt.proc = last.proc;
+        evt.ts_mono_ns = last.ts_mono_ns;
+        evidence.connections.push(remote);
+        Object.assign(evt.payload, { evidence, rule_id: 'LNX-C2-0003',
+          title: 'Fileless execution followed by an outbound TCP attempt', severity: 'high' });
+        events.push(first, last);
+      }
+      evidence.events = events.map(({ boot_id, event_id }) => ({ boot_id, event_id }));
+      if (rows.length === 1) for (const body of events.reverse()) reply.data.push({ v: 1, id: '1', type: 'event', body });
+    }
+    deliver(reply);
+  };
+});
+
 // Run once from a fresh Overview with an activity or sequence case.
 window.checkActivity = async () => {
   'use strict';
@@ -200,6 +254,7 @@ window.checkActivity = async () => {
     assert(log.length === cursors.length && log.every(({ limit, since }, i) => limit === 100 && since === cursors[i]),
       `Unexpected alerts.list reads: ${JSON.stringify(log)}`);
   }
+  if (scenario === 'alert-delivery') return checkAlertDelivery({ get, all, assert, waitFor });
   const retained = new Map([
     ['activity-backlog', 199], ['activity-cap', 199], ['activity-error', 100], ['activity-cycle', 199],
     ['activity-refresh', 2], ['indicator-outbound', 0], ['indicator-mismatch', 0]
@@ -293,6 +348,39 @@ window.checkActivity = async () => {
     const timeline = get('#alert-content').textContent;
     assert(timeline.includes('Connection attempted') && timeline.includes(peer) && !claimsSuccess.test(timeline),
       'Timeline lost the outbound attempt');
+    return;
+  }
+  if (scenario === 'chain-fileless' || scenario === 'chain-fileless-gaps') {
+    const gaps = scenario === 'chain-fileless-gaps';
+    const { allAlerts } = await Agent.alerts();
+    assert(allAlerts.length === 5 && allAlerts.every(row => !row.activity), 'Audit findings lost to Activity');
+    Desktop.go('alerts');
+    assert(get('.alert-row strong').textContent === 'Fileless execution rule match', 'Queue inferred a chain before reading citations');
+    for (const row of allAlerts) {
+      Desktop.go('alerts', row.id);
+      await waitFor('#alert-content');
+      const id = row.body.alert.event_id;
+      const advice = get('.alert-guidance').textContent;
+      const content = get('#alert-content').textContent;
+      if (row.rule !== 'LNX-C2-0003') {
+        const home = id === '1';
+        assert(content.includes(home ? 'file.create' : 'file.rename_to') && content.includes('File actor unknown') &&
+          advice.includes(home ? 'SSH authorization' : 'system shell startup') && advice.includes('does not identify the writer'),
+          'Wrong startup guidance or inferred writer');
+        continue;
+      }
+      const linked = !gaps && (id === '5' || id === '4');
+      const sequence = get('.alert-sequence');
+      assert(sequence.textContent.includes('same process key') === linked && Boolean(sequence.querySelector('.alert-warning')) !== linked &&
+        content.includes('Attempted destination') === linked && content.includes('Connection attempted') === linked, `Wrong link for #${id}`);
+      assert(!/connected to|connection (succeeded|established)|successfully connected/i.test(content), 'Inferred successful contact');
+      if (linked) assert(sequence.textContent.includes(`fileless execution (${id === '5' ? 'memfd' : 'deleted'})`) &&
+        sequence.textContent.includes('60000 ms') && advice.includes('does not prove contact'), 'Missing fileless evidence or caveat');
+      get('#alert-tab-2').click();
+      const steps = all('.alert-sequence li');
+      assert(steps[0].textContent.includes('#10') && steps[1].textContent.includes('#11') &&
+        steps[1].textContent.includes('Connection attempted') === linked, 'Timeline inferred or reordered events');
+    }
     return;
   }
   if (scenario === 'chain-rules' || scenario === 'chain-identities') {
@@ -483,6 +571,277 @@ window.checkActivity = async () => {
   selected('Activity', 31);
   assert(document.activeElement === get('.alert-row[tabindex="0"]'), 'Lost activity row focus');
 };
+
+// Run checkActivity() on a fresh ?case=alert-delivery. Only the channel is
+// synthetic: navigation, paging, status validation and lookup are the real UI.
+async function checkAlertDelivery(helpers) {
+  'use strict';
+  const { get, all, assert, waitFor } = helpers;
+  const ts_wall = String(BigInt(Date.now() - 1000) * 1000000n);
+  Desktop.go('alerts');
+  const bridge = window.webkit.messageHandlers.agent;
+  const send = bridge.postMessage;
+  const host = '11234567-89ab-cdef-0123-456789abcdef';
+  const boot = '2f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
+  const prior = '1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
+  const max = '18446744073709551615';
+  const target = `${prior}/${max}`;
+  const generation = '9007199254740993';
+  const status = { boot_id: boot, host_id: host, uptime_ns: generation, agent_version: '0.1.0', schema_version: 1,
+    pipeline: [{ name: 'config.reloads', value: generation }], sensors: [], capabilities: [],
+    health_problems: ['coverage unknown (not reported)'] };
+  const config = { boot_id: boot, generation, configured_mode: 'off', effective_mode: 'off', enforcement_supported: false,
+    log_level: 'info', queue_capacity: 16384, queue_bytes: 25165824, client_buffer_bytes: 2097152, capabilities: [] };
+  const cursor = n => n ? `page:${n}`.padEnd(128, '!') : undefined;
+  const lists = [];
+  const lookups = [];
+  const count = () => all('.alert-row').length;
+  const partial = () => !get('#newer').hidden;
+  const notice = () => get('#notice-text').textContent;
+  let end = 658; // 401 Activity records followed by 257 alerts.
+  let fault, release, statusReads;
+  function line(n) {
+    const activity = fault !== 'long-cycle' && n <= 401;
+    const alert = { host_id: status.host_id, boot_id: n === 402 ? prior : status.boot_id,
+      event_id: n === 402 ? max : String(n), ts_wall,
+      kind: 'alert.raise', proc: null, payload: { rule_id: activity ? 'fim:content-changed' : 'TEST-1',
+        category: activity ? 'integrity' : 'behavior', severity: activity ? 'info' : 'high',
+        confidence: 'medium', count: 1, title: `Record ${n}`, evidence: { events: [] } } };
+    return { v: 1, id: '1', type: 'alert', body: { cursor: cursor(n), alert, state: {} } };
+  }
+  bridge.postMessage = message => {
+    const { id, op, args } = JSON.parse(message);
+    let error;
+    let data;
+    if (op === 'status') {
+      const trailing = ++statusReads > 1;
+      if (fault === 'disconnect' || (trailing && fault === 'config-offline')) error = 'Agent is not running';
+      const restarted = fault === 'missing-restart' || (trailing && fault === 'config-restart');
+      data = [restarted ? { ...status, boot_id: prior } : status];
+    } else if (op === 'config.show') {
+      if (fault?.startsWith('config-')) error = 'Permission denied on the agent socket';
+      data = [config];
+    } else if (op === 'alerts.list') {
+      lists.push(args);
+      const start = args.since ? parseInt(args.since.slice(5), 10) : 0;
+      if (args.since !== cursor(start)) error = 'Invalid desktop request';
+      data = fault === 'long-cycle' ? Array.from({ length: args.limit }, (_, i) => line((start + i) % 500 + 1)) :
+        Array.from({ length: Math.min(args.limit, end - start) }, (_, i) => line(start + i + 1));
+      if (fault === 'refused') error = 'Agent refused the request or the data is unavailable';
+      if (fault === 'cycle') data.at(-1).body.cursor = cursor(1);
+      if (fault === 'stall') data.at(-1).body.cursor = args.since;
+      if (fault === 'foreign') data.at(-1).body.alert.host_id = prior;
+      if (fault === 'interrupted') error = 'Agent ended the response early; records may be missing';
+      if ((fault === 'large' && args.limit > 25) || fault === 'single') error = 'Response too large; request fewer records';
+    } else if (op === 'alerts.show') {
+      lookups.push(args.id);
+      data = [line(402)];
+      if (fault === 'pruned' || fault === 'missing-restart') error = 'Not found';
+      if (fault === 'large-detail') error = 'Response too large; request fewer records';
+      if (fault === 'refused') error = 'Agent refused the request or the data is unavailable';
+      if (fault === 'foreign' || fault === 'late') data[0].body.alert.host_id = prior;
+      if (fault === 'late') {
+        release = () => window.agentReply({ id, ok: true, data });
+        return;
+      }
+      if (fault === 'wrong') data[0].body.alert.event_id = '42';
+      if (fault === 'restart') status.uptime_ns = '9007199254740992';
+    } else return send(message);
+    queueMicrotask(() => window.agentReply({ id, ok: !error, error, data: structuredClone(data) }));
+  };
+  async function refresh(problem, ...requests) {
+    fault = problem;
+    statusReads = 0;
+    const before = lists.length;
+    await Desktop.refresh();
+    const sent = lists.slice(before);
+    assert(sent.length === requests.length && requests.every(([n, size = 100], i) =>
+      sent[i].limit === size && sent[i].since === cursor(n)), `Incorrect retry for ${problem}: ${JSON.stringify(sent)}`);
+  }
+  const key = (node, key, ctrlKey = false) => node.dispatchEvent(new KeyboardEvent('keydown',
+    { key, ctrlKey, bubbles: true, cancelable: true }));
+  const type = value => {
+    const input = get('#commands');
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    return input;
+  };
+  async function lookup(problem, title) {
+    fault = problem;
+    key(document, 'k', true);
+    const input = type(target);
+    assert(get('[data-result]')?.dataset.result === target, 'Missing exact-ID lookup');
+    key(input, 'Enter');
+    await waitFor(title ? '.alert-body .alert-warning' : '#alert-content');
+    assert(lookups.at(-1) === target && !get('.alert-ack'), 'Looked up another ID or offered review outside the list');
+    if (title) {
+      assert(get('.alert-warning').textContent === title && !get('#alert-content'), `Displayed a ${problem} lookup`);
+    } else {
+      assert(get('.alert-identity code').textContent === target && get('.alert-detail h2').textContent === 'Record 402' &&
+        get('.alert-warning').textContent.includes('outside') && document.activeElement === get('.alert-back'), 'Wrong retained detail');
+    }
+    const message = get('.alert-body').textContent;
+    key(document, 'Escape');
+    assert(!get('.alert-detail') && document.activeElement.matches('.alert-row'), 'Lost keyboard return from detail');
+    return message;
+  }
+  try {
+    for (const invalid of [{ cursor: cursor(1) + '!' }, { cursor: 'two words' }, { pageSize: 101 }, { pageSize: 0 }]) {
+      const error = await Agent.alerts(invalid).then(() => null, error => error);
+      assert(error?.title === 'Invalid request' && !lists.length, 'Sent a bad cursor or page size');
+    }
+    await refresh(null, [0], [100], [200], [300]);
+    assert(partial() && !count() && get('#sections .badge').hidden && get('#effective').textContent === 'Default: Off',
+      'Activity created attention, completed early or off was misreported');
+    await refresh('cycle', [400]);
+    assert(partial() && !count() && notice().includes('cursor stalled'), 'Accepted an evicted cursor from the previous refresh');
+    await refresh(null, [400]);
+    assert(count() === 99 && partial(), 'Missing first alert batch');
+    await refresh('interrupted', [500]);
+    assert(count() === 99 && partial() && notice().includes('Incomplete read'), 'Committed a failed delivery');
+    await refresh('disconnect');
+    assert(!count() && get('#connection').textContent === 'Disconnected', 'Disconnected history still visible');
+    await refresh(null, [500]);
+    assert(count() === 199 && partial(), 'Reconnect lost the last accepted page');
+    await refresh(null, [600]);
+    assert(count() === 200 && !partial() && notice().includes('History truncated') &&
+      !all('.alert-row strong').some(row => row.textContent === 'Record 402'), 'Did not evict the retained target');
+    key(document, 'k', true);
+    for (const bad of [target.toUpperCase(), `${prior}/07`, `${prior}/18446744073709551616`, `${target}/1`, ` ${target}`]) {
+      key(type(bad), 'Enter');
+      const error = await Agent.show(bad).then(() => null, error => error);
+      assert(error?.title === 'Invalid request' && get('#overlay').open && !get('[data-result]') && !lookups.length,
+        'Invalid ID triggered a lookup');
+    }
+    key(get('#commands'), 'Escape');
+    await lookup(null);
+    assert(count() === 200 && !partial() && get('#range').value === '24', 'Lookup moved the window or range');
+    assert((await lookup('pruned', 'Not found')).includes('pruned'), 'Pruned alert not explained');
+    const refused = await lookup('refused', 'Read unavailable');
+    assert(refused.includes('refused') && !refused.includes('pruned'), 'Refusal was reported as confirmed pruning');
+    const before = lookups.length;
+    const oversized = await lookup('large-detail', 'Response too large');
+    assert(oversized.includes('evidence exceed') && lookups.length === before + 1, 'Retried or hid an oversized alert detail');
+    await lookup('wrong', 'Invalid response');
+    fault = 'late';
+    const pending = Desktop.show(target).then(() => null, error => error);
+    Desktop.go('alerts');
+    release();
+    assert((await pending)?.title === 'Stale snapshot' && (await Desktop.config()).boot_id === boot,
+      'Late lookup was accepted or invalidated the replacement view');
+    await lookup('foreign', 'Stale snapshot');
+    end = 688;
+    await refresh('large', [658], [658, 25]);
+    assert(partial() && get('.alert-row strong').textContent === 'Record 683', 'Reduced full page treated as complete');
+    await refresh(null, [683, 25]);
+    assert(!partial() && get('.alert-row strong').textContent === 'Record 688', 'Lost reduced-page continuation');
+    end++;
+    const schedule = window.setTimeout;
+    let tick;
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay === 60000) tick = fn;
+      return schedule(fn, delay, ...args);
+    };
+    try { await refresh('single', [688], [688, 25], [688, 6], [688, 1]); } finally { window.setTimeout = schedule; }
+    assert(partial() && notice().includes('Unreadable alert') && notice().includes('single record'), 'Silently skipped an unreadable row');
+    const attempts = lists.length;
+    get('#refresh').focus();
+    tick();
+    await waitFor('#newer[aria-disabled="false"]');
+    assert(lists.length === attempts && partial() && notice().includes('Unreadable alert'), 'Automatic retry loop on broken record');
+    await refresh('stall', [688, 1]);
+    assert(partial() && notice().includes('cursor stalled'), 'Accepted a non-advancing page');
+    await refresh('foreign', [688, 1]);
+    assert(partial() && notice().includes('Stale snapshot'), 'Accepted a different host');
+    config.boot_id = prior;
+    await refresh(null, [688, 1]);
+    assert(partial() && get('.alert-row strong').textContent === 'Record 688', 'Committed a read across a restart');
+    config.boot_id = boot;
+    await refresh(null, [688, 1]);
+    await refresh(null, [689, 1]);
+    assert(!partial() && get('.alert-row strong').textContent === 'Record 689', 'Did not resume the blocked record');
+    end++;
+    for (const [problem, reason] of [['config-restart', 'Stale snapshot'], ['config-offline', 'Disconnected']]) {
+      await refresh(problem, [689]);
+      assert(statusReads === 2 && partial() && notice().includes(`Partial alert history: ${reason}`) &&
+        get('.alert-row strong').textContent === 'Record 689', 'Accepted changes without confirming the trailing boot');
+    }
+    await refresh('config-denied', [689]);
+    assert(statusReads === 2 && !partial() && get('.alert-row strong').textContent === 'Record 690',
+      'A confirmed same-run page was lost when config was unavailable');
+    await refresh(null, [690]);
+    const missing = await lookup('missing-restart', 'Stale snapshot');
+    assert(statusReads === 2 && !missing.includes('pruned'), 'Reported a missing alert across an agent restart');
+    await refresh(null, [690]);
+    await lookup('restart', 'Stale snapshot');
+    end = 1;
+    await refresh(null, [0]);
+    assert(!count() && notice().includes('Host or agent changed'), 'Uptime rollback kept the old window');
+    status.boot_id = config.boot_id = prior;
+    await refresh(null, [0]);
+    status.host_id = boot;
+    await refresh('single', [0], [0, 25], [0, 6], [0, 1]);
+    assert(notice().includes('Unreadable alert') && get('.alert-error'), 'Initial failure reported as an empty list');
+    await refresh(null, [0, 1], [1, 1]);
+    await refresh('refused', [1]);
+    assert(partial() && notice().includes('saved alert cursor'), 'Refused cursor did not explain the potential gap');
+    fault = null;
+    key(document, 'k', true);
+    key(type('Read alerts from start'), 'Enter');
+    await waitFor('#newer[aria-disabled="false"]');
+    assert(!partial() && notice().includes('Alert history reset') && lists.at(-1).since === undefined,
+      'Explicit reset did not restart from the earliest retained record');
+    // Five full pages per lap, one page per refresh. Every repeated cursor
+    // has left both the last 400 positions and the 200-record window.
+    status.boot_id = config.boot_id = host;
+    let start = 0;
+    for (let page = 0; page < 16; page++) {
+      await refresh('long-cycle', [start]);
+      if (notice().includes('cursor stalled')) {
+        assert(page >= 5, 'Stopped before the first repeated page');
+        break;
+      }
+      start = start % 500 + 100;
+    }
+    assert(partial() && notice().includes('cursor stalled') && start > 0 &&
+      get('.alert-row strong').textContent === `Record ${start}`, 'Long cycle advanced through a repeated checkpoint');
+    await refresh('long-cycle', [start]);
+    assert(partial() && notice().includes('cursor stalled'), 'Manual retry forgot the cycle checkpoint');
+    fault = null;
+    const monitor = { udp_monitor: false, dns_queries: false, scan_downloads: false, watch_user_persistence: false };
+    const evidence = { name: 'udp_monitor', state: 'restart_required', reason: 'still_off', required: false };
+    const coverage = { generation, requested: { ...monitor, udp_monitor: true }, running: monitor,
+      checks: { items: [evidence], truncated: true },
+      delivery: { degraded: true, episodes: '1', losses: max, retries: '0', last_write_age_s: 0xffffffff, over_budget: false },
+      last_scan: { boot_id: prior, generation, files: 1, matched: 1, clean: 0, skipped: 0, timed_out: 0,
+        ioc_hashes: '1', yara_rules: '0', bytes: max, elapsed_ns: '1', stopped: null, complete: false,
+        findings_queued: 0, findings_dropped: 1 } };
+    status.coverage = coverage;
+    status.health_problems = Array(133).fill('coverage unknown (truncated evidence)');
+    const sample = await Agent.status();
+    assert(sample.coverage.delivery.losses === max && sample.coverage.checks.truncated &&
+      sample.coverage.last_scan.findings_dropped === 1, 'Lost coverage or delivery precision');
+    const mismatch = { ...sample, coverage: { ...coverage, generation: '9007199254740992' } };
+    const stale = await Agent.config(mismatch).then(() => null, error => error);
+    assert(stale?.title === 'Stale snapshot', 'Accepted settings from another coverage generation');
+    status.health_problems.push('extra');
+    const excessive = await Agent.status().then(() => null, error => error);
+    assert(excessive?.title === 'Invalid response', 'Accepted an overlong health summary');
+    status.health_problems.pop();
+    for (const bad of [{ generation: '01' }, { checks: Array(65).fill(evidence) },
+      { checks: [{ ...evidence, state: 'healthy' }] }, { requested: { ...monitor, udp_monitor: 1 } },
+      { checks: [{ ...evidence, last_success_age_s: null }] },
+      { checks: [{ ...evidence, last_success_age_s: '1' }] }, { checks: [{ ...evidence, last_success_age_s: 4294967296 }] },
+      { delivery: { ...coverage.delivery, retries: 1 } }, { delivery: { ...coverage.delivery, last_write_age_s: 4294967296 } },
+      { last_scan: { ...coverage.last_scan, files: 2 } }, { last_scan: { ...coverage.last_scan, findings_dropped: -1 } }]) {
+      status.coverage = { ...coverage, ...bad };
+      const error = await Agent.status().then(() => null, error => error);
+      assert(error?.title === 'Invalid response', 'Accepted malformed coverage');
+    }
+  } finally {
+    bridge.postMessage = send;
+  }
+}
 
 // Stand-in for the native acknowledgement channel (ack-* cases only). It
 // replays fixed state sequences; it authenticates nothing and writes nothing.

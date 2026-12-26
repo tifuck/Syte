@@ -1,0 +1,20 @@
+format: 1
+id: LNX-PERSIST-0006
+title: File event at a system shell startup or crontab path
+description: >
+  Syte observed a creation, writable close or move into a system shell
+  startup path or /etc/crontab. This does not identify the writer, show
+  what changed or establish that a command ran or was malicious.
+false_positives:
+  - System package installation and upgrades.
+  - Administrators managing shell defaults or scheduled jobs.
+attack: [T1546.004, T1053.003]
+severity: medium
+confidence: low
+class: sensitive
+status: experimental
+event: [file.create, file.write_close, file.rename_to]
+match:
+  file.path:
+    glob: [/etc/profile, /etc/bash.bashrc, /etc/crontab, '/etc/profile.d/?*.sh']
+response: []

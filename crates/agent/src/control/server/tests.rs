@@ -793,7 +793,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 174);
+    assert_eq!(counters.len(), 184);
     assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters
@@ -804,6 +804,16 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         "sensor.process.fork.attached",
         "sensor.process.exit.attached",
         "sensor.process.connect.attached",
+        "sensor.process.tcp.available",
+        "sensor.process.tcp.established",
+        "sensor.process.tcp.closed",
+        "sensor.process.tcp.failed",
+        "sensor.process.tcp.missed",
+        "sensor.process.tcp.lost",
+        "sensor.process.tcp.invalid",
+        "alerts.download_checked",
+        "alerts.download_missed",
+        "alerts.download_saturated",
         "tree.live_events",
         "tree.exit_visible",
         "tree.expired",
@@ -3145,6 +3155,13 @@ fn lost_scan_clients_release_only_their_own_outstanding_ticket() {
 
 #[test]
 fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use sha2::Digest;
+    use syte_common::{Config, Sha256};
+    use syte_trusted_files::config_file::Origin;
+
     use crate::control::scan::{ScanBounds, Scanner};
 
     let mut fx = Fixture::new();
@@ -3166,6 +3183,31 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
     serve_input(&mut c, &w, &fx, &input("/"));
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
 
+    // A real SHA-256 list can rule out both files below and match the third.
+    let content = TempDir::new("scan-content");
+    let local = content.path().join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let list = local.join("scan.ioc.txt");
+    let fixture = b"generated scan fixture";
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(fixture).into());
+    fs::write(
+        &list,
+        format!(
+            "#ioc-list 1\n#type: sha256\n#id: local-scan\n#source: in-house\n\
+             #license: MIT OR Apache-2.0\n{digest} Fixture\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&list, Permissions::from_mode(0o644)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[rules]\nlocal_dir = {local:?}\npackaged_dir = {:?}\n",
+        content.path().join("pack")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &content.path().join("passwd")).unwrap();
+    assert!(rules.ioc().lookup_sha256(&digest).is_some());
+    fx.status.config = Arc::new(ConfigState::new(config, Origin::File, rules));
     let (scanner, thread) = Scanner::start(
         Arc::clone(&fx.status.config),
         Arc::clone(&fx.hub),
@@ -3174,7 +3216,8 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
         None,
     )
     .unwrap();
-    fx.status.scanner = Some(scanner);
+    assert_eq!(scanner.status_snapshot(), (None, None));
+    fx.status.scanner = Some(Arc::clone(&scanner));
     for bad in ["relative", "/a\0b"] {
         serve_input(&mut c, &w, &fx, &input(bad));
         assert_eq!(
@@ -3207,6 +3250,8 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
         assert_eq!(file.path.to_string(), format!("{root}/{name}"));
         assert_eq!(file.outcome.as_str(), "clean");
         assert!(file.sha256.is_some());
+        assert_eq!(file.ioc_check.as_ref().unwrap().as_str(), "checked");
+        assert_eq!(file.yara_check.as_ref().unwrap().as_str(), "unavailable");
     }
     let line = read_line(&mut r);
     let Response::Scan(summary) = line.response else {
@@ -3214,6 +3259,33 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
     };
     assert_eq!((summary.files, summary.clean, summary.bytes), (2, 2, 2));
     assert_eq!(summary.stopped, None);
+    assert_eq!(summary.complete, Some(true));
+    assert_eq!(summary.findings_queued, Some(0));
+    assert_eq!(summary.findings_dropped, Some(0));
+    let (latest, success) = scanner.status_snapshot();
+    assert_eq!(latest.as_ref(), Some(summary.as_ref()));
+    assert_eq!(success.unwrap().0, summary.generation);
     assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+
+    // No alert consumer here: the matching result still reaches the client.
+    let hit = missing.path().join("hit");
+    fs::write(&hit, fixture).unwrap();
+    serve_until_answered(&mut c, &w, &fx, &input(hit.to_str().unwrap()));
+    let Response::ScanFile(file) = read_line(&mut r).response else {
+        panic!("missing scan file");
+    };
+    assert_eq!(file.outcome.as_str(), "matched");
+    assert_eq!(file.sha256, Some(digest));
+    let Response::Scan(summary) = read_line(&mut r).response else {
+        panic!("missing summary");
+    };
+    assert_eq!(summary.complete, Some(false));
+    assert_eq!(summary.findings_queued, Some(0));
+    assert_eq!(summary.findings_dropped, Some(1));
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+    let status = fx.status.status(&fx.hub, &fx.counters, 1);
+    let coverage = status.coverage.unwrap();
+    assert_eq!(coverage.generation, summary.generation);
+    assert_eq!(coverage.last_scan, Some(*summary));
     assert!(thread.shutdown(Instant::now() + WAIT));
 }

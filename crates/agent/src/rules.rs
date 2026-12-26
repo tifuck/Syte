@@ -105,6 +105,7 @@ const LOCAL_SUFFIX: &str = ".rules.yaml";
 #[derive(Debug)]
 pub struct Rules {
     generation: CompiledRules,
+    active_count: u64,
     ioc: Arc<IocSet>,
     ioc_local_skipped: usize,
     yara: Option<Arc<YaraRules>>,
@@ -133,6 +134,7 @@ impl Rules {
         let homes = homes::Homes::default();
         Self {
             generation: load_compiled_rules(&[], Mode::Audit, &homes.paths()).unwrap(),
+            active_count: 0,
             mode: Mode::Audit,
             homes,
             home_diagnostics: homes::Diagnostics::default(),
@@ -148,6 +150,12 @@ impl Rules {
     /// Matchers and effective per-rule settings for this generation.
     pub fn generation(&self) -> &CompiledRules {
         &self.generation
+    }
+
+    /// Behavior rules enabled after status and override resolution. Compute
+    /// once at publication, never by walking rules on the control thread.
+    pub(crate) fn active_count(&self) -> u64 {
+        self.active_count
     }
 
     /// The IOC set loaded with the rule set: the pack's lists (if the pack
@@ -711,9 +719,15 @@ pub(crate) fn load_changed(
     let local_skipped = local.findings.len() + set.skipped_files().len();
     let ioc_local_skipped = local_ioc.findings.len() + lists.load.skipped_files().len();
     let ioc = Arc::new(lists.load.into_set());
+    let active_count = set
+        .rules()
+        .iter()
+        .filter(|rule| set.effective_mode(rule, mode) != Mode::Off)
+        .count();
     let rules = Rules {
         local_skipped,
         ioc_local_skipped,
+        active_count: len(active_count),
         generation: generation.with_ioc(Arc::clone(&ioc)),
         ioc,
         yara,
@@ -823,6 +837,39 @@ fn verify<'a>(
         ));
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+#[test]
+fn status_separates_public_yara_from_total_definitions() {
+    use syte_trusted_files::config_file::Origin;
+
+    use crate::reload::ConfigState;
+
+    for (extra, public) in [("", 0), ("rule visible { condition: helper }", 1)] {
+        let text = format!("private rule helper {{ condition: true }}\n{extra}");
+        let mut rules = Rules::empty();
+        let set = yara::compile(&[yara::RuleSource {
+            name: "sample.yar",
+            bytes: text.as_bytes(),
+        }])
+        .unwrap();
+        rules.yara = Some(Arc::new(set));
+        let state = ConfigState::new(Config::default(), Origin::File, rules);
+        let (counts, health, _) = state.status_counters();
+        assert!(
+            counts
+                .iter()
+                .any(|c| { c.name.as_str() == "yara.public_rules" && c.value == public })
+        );
+        let content = health.content.unwrap();
+        assert!(
+            content
+                .items()
+                .iter()
+                .any(|c| { c.name.as_str() == "yara.rules" && c.value == public + 1 })
+        );
+    }
 }
 
 #[cfg(test)]

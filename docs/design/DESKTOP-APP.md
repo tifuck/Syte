@@ -1,17 +1,20 @@
 # Desktop app design
 
-P10 starts before v1 by owner request (2026-12-16). The unprivileged Rust
-client uses GTK 3 and WebKitGTK 4.1 with a local, packaged UI. See
-[ADR-0021](../decisions/0021-linux-desktop-runtime.md) for the bridge, runtime
-and installer. The agent runs independently of the window (ADR-0016).
+The unprivileged Rust client uses GTK 3 and WebKitGTK 4.1 with a local,
+packaged UI. See [ADR-0021](../decisions/0021-linux-desktop-runtime.md) for
+the bridge, runtime and installer. The window and agent run independently
+(ADR-0016).
 One desktop install brings the app, `ctl`, agent service and session helper;
 CLI-only installs need none of the GUI components. Removing the app offers
-to keep protection running; non-interactive removal keeps it (Q16, ADR-0017).
+to keep the agent running; unattended desktop removal keeps it unless
+explicitly told otherwise (Q16, ADR-0017).
 
-Reference: [mockup](mockups/desktop-app.html) and screenshots
+Design references only: [mockup](mockups/desktop-app.html) and its screenshots
 ([Overview](screenshots/overview.png),
 [Alert detail](screenshots/alert-detail.png),
-[Processes](screenshots/processes.png)).
+[Processes](screenshots/processes.png)). These three views use fictional
+data. For the installed client, see the [desktop guide](../../crates/desktop/README.md)
+and [coverage](../status/README.md#install-and-use-the-desktop).
 
 ## Identity
 
@@ -21,7 +24,10 @@ Reference: [mockup](mockups/desktop-app.html) and screenshots
   distance 14 from the center; eye ring r 6.6, stroke 2.4; pupil r 2.6. Files
   in [logo/](logo/).
 - Status icon: the eye carries the state. Watching: same color as the dots.
-  Alert: the eye turns red. Paused: the whole mark at 40% opacity.
+  Alert: the eye turns red. Limited: no pupil. Rule default off: the
+  whole mark at 40% opacity, not a pause in monitoring. An alert or
+  limited coverage takes precedence. See the
+  [tray states](../../crates/ctl/README.md#status-indicator).
 - Minimum size: 16 px. Below 24 px use the mark without the app icon tile.
 
 ## Tokens (Monochrome)
@@ -86,24 +92,31 @@ and diagnostic text remain available in a scrollable detail view.
 
 ## Screens and the data they need
 
-The tables are requirements, **not a list of live features**. Bind each
-field to a supported [CLI JSON response](../../crates/ctl/README.md) through
-the bounded Rust bridge. P10.1.2 covers gaps in the read API.
+The tables describe **design targets**, not the contents of the ten
+sidebar screens. Bind each field to a supported
+[CLI JSON response](../../crates/ctl/README.md) through the bounded
+[read channel](../../crates/desktop/README.md#read-channel). The desktop
+reads snapshots and pages, not CLI tails.
 
-- Available reads at this decision: `status --json` for agent uptime, capabilities,
-  sensor and pipeline counters; `alerts list`, `alerts show` and `alerts tail`
-  with `--json` for records, available evidence and changes;
-  `events tail --json` for observed events. A stream is not a historical
-  query. Mark loss and coverage gaps.
-- Process snapshots depend on P5.1.3. Do not infer a full process inventory
-  from event tails or invent scores, rates, time series, groups or health.
-  Show unavailable fields as such, not as zero, empty, healthy or protected.
-  Distinguish an empty successful response from a failed or partial read.
-- Network, Files, Quarantine, Allowlist, Response log, Rules and Settings
-  need their own verified sources (P10.2.5 to P10.2.7). Label unavailable
-  views and explain disabled actions. Never substitute the mockup's data.
-  `alerts ack` is a change, not a read; even an existing CLI write needs the
-  separate authorized mechanism before the GUI can offer it.
+- Keep the scope visible. Overview groups observed processes by parent and
+  plots retained alerts by last seen, not events per hour. The default
+  24-hour range filters loaded records; it does not fetch a day's history.
+  Alert detail follows one alert and its citations, not an incident.
+  Ctrl K with a full alert ID opens that stored record even outside the
+  loaded range. Keep the list position. Distinguish a missing ID from a
+  failed or oversized read; do not skip records to get past a broken page.
+- Overview and Settings separate required health checks, optional monitor
+  settings and actual coverage. Show rule overrides and pre-exec arming
+  separately. Distinguish a digest, a completed check, a queued finding
+  and a committed alert. Keep losses visible after delivery recovers.
+- Distinguish cached, stale, partial and failed reads from empty results.
+  Do not infer health from connection state, invent scores or rates, or
+  substitute mockup data. Files shows sampled process executables, not disk
+  contents. Quarantine shows action history, not a vault inventory.
+- The bundled client is read-only. **Respond** is a navigation group, not
+  authorization. The actions in the tables are not controls in the bundle.
+  Acknowledging an alert from the window requires a
+  [separate helper](../../crates/desktop/README.md#acknowledgement-channel).
 
 ### Overview
 
@@ -141,8 +154,8 @@ the bounded Rust bridge. P10.1.2 covers gaps in the read API.
 
 - Every action goes through the agent and its guards (ADR-0006); the app
   never signals processes or edits files itself.
-- In `audit` mode, action buttons explain that nothing is stopped
-  automatically; manual actions follow the response design in
+- Any proposed action controls must explain that `audit` does not stop
+  anything automatically; manual actions follow the response design in
   `docs/architecture/RESPONSE.md`.
 - The app shows the same names as `ctl` for alerts, modes and states.
 - Keyboard: every screen works without a mouse; Ctrl K opens search.
@@ -153,14 +166,15 @@ the bounded Rust bridge. P10.1.2 covers gaps in the read API.
 
 ## Visual acceptance
 
-This is a **plan**, not a record of passing screenshots. P10.1.3 prepares
-isolated capture; P10.2.8 reviews every reachable surface. Keep a manifest
-of view, tab, overlay, state, input source and capture. Include new surfaces
-as they appear. Mark missing cases unverified, not passed.
+This is a **plan**, not a record of passing screenshots. Separate
+[synthetic UI checks](../../tests/desktop-ui/README.md) from
+[installed-window checks](../../tests/desktop/README.md#installed-ubuntu-desktop-acceptance-p1036).
+Keep a manifest of view, tab, overlay, state, input source and capture.
+Mark missing cases unverified, not passed.
 
 | Surface | Required coverage |
 | --- | --- |
-| Window and shell | Launch, local host details, each selected navigation item, command search (Ctrl K), results and no matches, notifications, mode selector and explanation for off, audit and protect, Watcher watching, alert and paused |
+| Window and shell | Launch, local host details, each selected navigation item, command search (Ctrl K), results and no matches, notification ID lookup, mode definitions for off, audit and protect, Watcher watching, alert, limited, default off, stale and unavailable |
 | Overview | Status, counters, map legend and cell selection, review cards, time range, activity markers, sensor detail and degraded coverage |
 | Alerts | List filters, open, acknowledged, reopened and unknown states; detail header, Summary, Process tree, Timeline, Raw event, graph selections, evidence, missing events, score and actions |
 | Processes | Search, grouping and each filter; map and accessible list, selection, inspector, connections, children, files, exited or vanished process and linked alert |
@@ -187,6 +201,10 @@ as they appear. Mark missing cases unverified, not passed.
   contrast, reduced motion, screen-reader order and keyboard-only operation.
   Fix defects and recapture the same cases. Store sanitized evidence outside
   the reference PNGs; note untested combinations explicitly.
+- At 450 × 300, wheel over the Overview toolbar, then over the content.
+  Only the latter should scroll `#main`. Keep navigation visible and the
+  document fixed. Check End reaches the last panel and Home returns to
+  the top without taking keys from the range selector.
 - Close and reopen the app, verify service continuity and catch-up, and
   check notifications after login. Validate the CLI-only installer separately
   without a display or GUI packages; it needs no screenshot.

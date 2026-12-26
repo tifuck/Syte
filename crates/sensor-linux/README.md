@@ -1,18 +1,24 @@
 # crates/sensor-linux
 
-Userspace Linux telemetry: eBPF process and outbound TCP connect events and
-bounded procfs reads.
+Userspace Linux telemetry: eBPF process events, outbound TCP attempts,
+separate TCP transition observations and bounded procfs reads.
 See the [remaining sensors](../../docs/status/REMAINING.md) for planned coverage.
 
-What exists:
+Interfaces and limits:
 
 - `procfs`: two walks. The full inventory, `procfs::walk(Path::new("/proc"))`,
   returns one record per process read (key, `ProcessSnapshot` fields, `Exec`
   fields including what standard streams 0 to 2 are connected to,
-  kernel-thread and zombie flags, executable mappings), the TCP and UDP
-  sockets each process holds, and counters of what was skipped or cut.
+  kernel-thread and zombie flags, executable mappings), TCP and UDP
+  socket holders matched in the reader's network namespace, and counters
+  of what was skipped or cut. Neither walk is atomic. An exec can change
+  fields without changing the process key.
   - `procfs/parse.rs`: pure parsers for `stat`, `status`, `cmdline`,
-    `cgroup`, `mountinfo`, tty numbers and the fileless rule.
+    `cgroup`, `mountinfo`, tty numbers and the snapshot fileless hint.
+    Both walks use the ` (deleted)` suffix unless the literal path resolves
+    to the same file; `/memfd:` selects `memfd` among those hints. Even
+    missing identity can leave a hint. Neither walk proves zero links at
+    exec or emits a `process.exec` event.
   - `procfs/maps.rs`, `procfs/net.rs`: `maps` lines; fd socket links,
     `/proc/net/{tcp,udp}{,6}` rows and `/proc/net/unix` inodes.
     `SocketRecord.tcp_state` maps Linux TCP codes 1 through 13 to
@@ -42,26 +48,24 @@ What exists:
     its trusted proc root and known keys after pid and time namespace
     checks. No scheduler, cache, IPC, proc-root enumeration or startup
     walk here.
-    - The agent must schedule one worker off the event path and start
-      at most once every five seconds. Keep one
-      sample in flight across all clients: skip ticks while busy, even
-      after a timeout. Serve only authorized readers from the cache.
-    - Record sample start time and set a monotonic deadline before work.
-      Pass a cheap `cancelled` predicate checking shutdown and deadline.
-      Checks run between bounded file reads, descriptor operations and
-      metadata lookups, and before return. They cannot interrupt a blocked
-      syscall. `Some` may be partial; preserve both gap counters. `None`
-      means cancellation, not a partial or empty sample. Recheck deadline
-      and cancellation at publication. Never replace a newer sample with
-      an older one or publish a cancelled or late result. Keep the last
-      sample with its original timestamp marked stale on missed refresh,
-      or report unavailable if there is none.
+    - The agent supplies keys from its bounded `processes.list` projection,
+      not the whole tree or a fresh census. Authorized `observations` readers
+      share one worker and one refresh at a time, at most one start per 5 s.
+      No reader, no refresh. The 2 s deadline runs from the initiating
+      request. A blocked syscall can outlast cancellation; no overlapping
+      retry starts. A missed refresh leaves the prior sample stale or the
+      answer `unavailable` if none exists.
+    - `Some` may be partial; preserve both gap counters. `None` means
+      cancellation, not a partial or empty sample. The agent checks again
+      at publication and discards late results.
     - Both `stat` reads must match pid and start tick and a non-exiting
       process. Use deltas of `cpu_ticks` (user + system, `USER_HZ` per
       second) for the same full key only. RSS is field 24 times the host
       page size. The cgroup v2 service component is a display hint. Exe
-      metadata brackets readlink with device and inode checks. Never open
-      the binary, resolve its link text as a path, or read argv or env.
+      metadata brackets readlink with device and inode checks. The sampler
+      reads no binary contents, argv or environment. Separately, the agent
+      can read eligible host executables for dpkg checksum comparison during
+      the same refresh, then append independent TCP and optional UDP history.
     - `session_id` is a positive kernel session ID stable across both
       `stat` reads, not a login identity. `net_namespace` is the device
       and inode of `ns/net` when both reads agree.
@@ -94,7 +98,7 @@ What exists:
       Retain at most 512 paths of 4096 bytes and service labels of 255
       bytes. Only one table buffer at a time; its index contains only
       requested inodes. These bounds exclude allocator overhead, directory
-      buffering and time blocked in a syscall. Cost not yet measured.
+      buffering, separate package checks and time blocked in a syscall.
   - `procfs/limits.rs`: every read limit.
   - `procfs/mod.rs`: the process-key start-time conversion shared with the
     live sensors (`start_ns_from_ticks`, `start_ns_from_boottime`).
@@ -107,10 +111,17 @@ What exists:
     record's (device and inode). If a rapid exit or another gap leaves no
     resolved path, `into_event` passes the captured filename, if any, as
     `Exec.requested_path`. This unverified hint never supplies `exe`.
+    `Exec.fileless` requires `exe_nlink` to be zero in the exec record,
+    zero links before and after enrichment, and matching pinned link text.
+    An executable unlinked only after exec does not qualify. `memfd` needs
+    the private shmem device; `deleted` requires ext2/3/4, XFS or verified
+    Btrfs and excludes ambiguous anonymous files. A name alone never
+    suffices. Early exits, later execs or busy drains can cost both fields.
+    `enriched` counts successful lookups before the later-exec check.
     No cwd: `/proc` shows only the current one.
   - `exec/sensor.rs`: `ExecSensor`, the `Sensor` that loads the
-    `exec-sensor` object from bytes the caller trusts, waits on its ring
-    buffer (`poll`, at most 100 ms) and reads at most 256 records per pass,
+    `exec-sensor` object from bytes the caller trusts, waits on its main ring
+    (`poll`, at most 100 ms) and reads at most 256 main records per pass,
     including rejects. Fork, exec, exit and connect stay in reservation order through
     exec enrichment and the shutdown drain (attempt every detach first;
     at most 65536 records, stopping at an exec layout mismatch). A fork
@@ -131,8 +142,20 @@ What exists:
     skipped by the kernel before a program executes are not measured.
 
 - `connect` (P2.2.1): converts one connect record into a `net.connect`
-  event: the connecting process's key and the remote address, no outcome
-  and no local address.
+  event: the connecting task's process key and remote address at `SYN_SENT`,
+  no outcome, packet evidence or local address.
+- `exec/sensor/flows.rs`: independently drains up to 32 `FLOW_EVENTS`
+  records per live pass. `ExecCounters::recent_flows()` returns up to 64
+  `TcpFlow` observations, newest transition first. A match needs the same
+  raw lifetime, process key, attempt timestamp and peer; no holder join.
+  `flow_counts()` returns `[available, established, closed, failed, missed,
+  lost, invalid]`. Availability requires the live connect hook and flow maps;
+  older objects can provide attempts alone. Failure means an explicit
+  `SYN_SENT` to `CLOSE`, a subset of closes. Optional socket byte counters
+  belong to the socket at close, not necessarily the connecting process.
+  `invalid` includes failed flow counter reads, separate from the main
+  reader's `count_read_failed`. Missing transitions and uncounted LRU
+  evictions prevent complete accounting. No flow enters the event stream.
 
 - `lifecycle` (P1.3.2): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,
@@ -160,10 +183,8 @@ Dependencies: `syte-common`, the record layouts of
 Tests: unit tests on hand-written fixture text and a fake proc tree in a
 temp dir; `tests/live_proc.rs` walks the real `/proc` unprivileged.
 
-Status: live exec, fork and exit checked on Rocky 9.9 and Fedora 45.
-[Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
-The snapshot library (P1.3.3) includes standard streams (P1.3.5) and
-socket families (P1.2.5). The daemon runs only the bounded
+The daemon uses the bounded
 [startup seed](../../docs/architecture/LINUX-SENSORS.md#startup-lineage-p134),
-not the full inventory.
+not the full inventory, for lineage.
+[Guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15).
 Design: docs/architecture/LINUX-SENSORS.md

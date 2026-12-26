@@ -40,8 +40,10 @@ in the test matrix) and 252 (Rocky 9, ADR-0011) with the meaning it has in
 current systemd; `systemd-analyze verify` accepts the unit on all six
 matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
 
-- Start: `Type=notify`. The agent sends `READY=1` once its pipeline and
-  control socket run, so `systemctl start` returns only then.
+- Start: `Type=notify`. The agent sends `READY=1` after starting its
+  pipeline and attempting to start the control service. It can run
+  without the socket or alert store. Readiness does not wait for all
+  hooks to attach or for the startup process walk to finish.
   `NotifyAccess=main`: child processes that inherit `NOTIFY_SOCKET`
   cannot report readiness or feed the watchdog. Default dependencies
   (after `basic.target`: local file systems, `/run`, `/var`, journald),
@@ -80,9 +82,10 @@ matrix entries (systemd 249 to 262, `tests/integration/systemd-unit.sh`).
   request repeated too quickly") until an admin runs
   `systemctl reset-failed syte-agent` and starts it. systemd 252
   has no restart backoff (`RestartSteps=` arrived in 254).
-- Watchdog: `WatchdogSec=10s`, `WatchdogSignal=SIGKILL`. The agent sends
-  a keep-alive every 2.5 s, only while its consumer, control and sensor
-  threads all make progress (`crates/agent`, `service::watchdog`). Stock
+- Watchdog: `WatchdogSec=10s`, `WatchdogSignal=SIGKILL`. Every 2.5 s
+  the agent checks progress of monitored consumer, control and sensor
+  threads (`crates/agent`, `service::watchdog`). Ended threads do not
+  block keep-alives. This is not a check of coverage or alert writes. Stock
   bundles install no fanotify permission marks. In a lab build, closing
   the permission group releases outstanding execs but cannot reverse a
   [kernel denial during delivery](../docs/architecture/LINUX-SENSORS.md#file-sensor).
@@ -136,8 +139,9 @@ Deliberately not set, each with the reason in the unit:
   for `CAP_DAC_OVERRIDE` and `CAP_SYS_ADMIN`; it does not change ownership.
   A full capability review remains open.
 - `SystemCallFilter`: left to the sandboxed scanner (P6.3.2).
-- `RestrictAddressFamilies`: unix, netlink, inet and later `AF_PACKET`
-  (packet capture, P7) are all needed.
+- `RestrictAddressFamilies`: in addition to unix, netlink and inet, the
+  optional UDP monitor uses a passive `AF_PACKET` socket. Restricting it
+  can leave UDP and DNS observations unavailable.
 - `RestrictNamespaces` (the scanner sandbox may unshare),
   `RestrictSUIDSGID` (the manual vault rejects setuid and setgid files),
   `RestrictRealtime` (the permission responder, P2.1.7, may need it),
@@ -154,8 +158,9 @@ information, not a target.
 **Private testing only.** These artifacts are unsigned. A SHA-256 printed by
 an untrusted source authenticates nothing. Use a trusted build and deliver
 both digests independently of the archive over an authenticated channel.
-Do not publish this output. Release signing (P6.2.1) and signed rule updates
-(ADR-0012, P6.7.3) are separate; the assembler handles no keys.
+Do not publish this output. Release signing covers the whole bundle,
+including the packaged rules, not independent rule downloads. The
+assembler handles no signing keys.
 
 ### Build offline
 
@@ -194,8 +199,10 @@ Each run needs a fresh, empty host target (0700). The script uses the
 no option to supply an ordinary agent. It checks the three lifecycle
 program symbols, the digest string and the complete embedded ELF byte range.
 It remaps build paths (including Cargo registry sources), scans the staged
-files for local paths and test hooks and checks the pinned default v10
-inventory, sizes and hashes. No loose BPF object is installed.
+files for local paths and test hooks and checks the pinned default
+inventory, sizes and hashes. The inventory below is pack v11 in this
+source tree, not pack v10 in the `v0.1.5` release. No loose BPF object
+is installed.
 
 Outputs under `CARGO_TARGET_DIR`: `syte-VERSION-linux-ARCH-MODE.tar.gz`,
 the same-named directory without `.tar.gz` and inspection files outside it.
@@ -258,11 +265,13 @@ Both modes include `/usr/bin/syte-agent`,
 `/usr/bin/syte-ctl`, `/usr/lib/systemd/system/syte-agent.service`,
 `syte-update.service` and `syte-update.timer` next to it,
 `/etc/syte/agent.toml` and `/usr/share/syte/rules/` (manifest,
-`behavior/command-and-control/LNX-C2-0001.yaml` and `LNX-C2-0002.yaml`,
+`behavior/command-and-control/LNX-C2-0001.yaml`, `LNX-C2-0002.yaml` and
+`LNX-C2-0003.yaml`,
 `behavior/execution/LNX-EXEC-0001.yaml`, `LNX-EXEC-0004.yaml`,
 `LNX-EXEC-0008.yaml` and `LNX-EXEC-0009.yaml` next to it,
 `behavior/persistence/LNX-PERSIST-0001.yaml`, `LNX-PERSIST-0002.yaml`,
-`LNX-PERSIST-0003.yaml` and `LNX-PERSIST-0005.yaml`,
+`LNX-PERSIST-0003.yaml`, `LNX-PERSIST-0005.yaml`, `LNX-PERSIST-0006.yaml`
+and `LNX-PERSIST-0007.yaml`,
 `fim/sensitive.yaml`, `fim/system.yaml`,
 `ioc/eset-linux.ioc.txt`, `yara/eset-linux.yar`, `yara/reversinglabs-linux.yar`,
 `yara/syte-test.yar`). A receipt from before the update units owns the
@@ -270,7 +279,9 @@ other files only, and one from 0.1.3 or earlier, before the starter scan content
 does not own the `ioc/` and `yara/` files. A receipt of pack v4 or older owns
 no behavior rule but `LNX-EXEC-0004.yaml`. Receipts through pack v7 do not own
 `LNX-PERSIST-0003.yaml`. Receipts through pack v8 do not own `LNX-C2-0002.yaml`
-or `LNX-PERSIST-0005.yaml`. The next update adds what is missing.
+or `LNX-PERSIST-0005.yaml`. Receipts through pack v10 do not own
+`LNX-C2-0003.yaml`, `LNX-PERSIST-0006.yaml` or `LNX-PERSIST-0007.yaml`.
+The next update adds the missing files but refuses to replace foreign files.
 
 ### Verified support matrix
 
@@ -336,12 +347,13 @@ directory under `/tmp` (or set `TMPDIR` to a private directory under `/tmp`).
 For real verification use a disposable guest, never a workstation. As root,
 place the archive in a private directory and set `ARCHIVE_SHA` and
 `MANIFEST_SHA` from the trusted builder, **not** from the received files.
-Authenticate before extracting or running anything. Example for the current
-x86_64 CLI bundle, from that directory:
+Authenticate before extracting or running anything. For an x86_64 CLI
+bundle, set `VERSION` to the trusted build's version, then run from that
+directory:
 
 ```sh
 set -eu
-name=syte-0.1.0-linux-x86_64-cli
+name=syte-${VERSION:?}-linux-x86_64-cli
 printf '%s  %s.tar.gz\n' "${ARCHIVE_SHA:?}" "$name" | sha256sum --strict -c -
 dest=$(mktemp -d /tmp/portable.XXXXXXXX)
 tar -xzf "$name.tar.gz" -C "$dest"
@@ -392,8 +404,8 @@ No profile is written by this product. Without `apparmor-profiles` or
 `/etc/apparmor.d/bwrap-userns-restrict` that the installer does not own
 stops it too. The receipt mode `desktop-userns` records ownership of that
 file: updates keep it, `remove.sh --desktop` and `--all` unload it
-(`apparmor_parser -R`) and delete it, and a failed install or removal
-unloads or reloads it to match the restored files. The profile applies to
+(`apparmor_parser -R`) and delete it. On failure, rollback attempts to
+restore the previous profile state. The profile applies to
 every user's `bwrap`, not only to this app, the same as installing it by
 hand. Checked 2026-12-17 in an Ubuntu 24.04.5 guest (kernel 6.8.0-155):
 without the profile the window exited at start, with it the window stayed
@@ -425,8 +437,15 @@ membership on each start. It adds a numeric user ACL only on the root-owned
 connect without refreshed groups. A later ACL failure does not fail the
 service. Installation requires the ACL and successful `ctl status` and
 `ctl alerts list` as that uid with no supplementary groups or elevated
-capabilities. Both modes verify the running executable, version, process
-hooks, default v10 pack and store through systemd and `ctl`.
+capabilities.
+
+**Activation gate.** Both modes check the running executable, an active
+service and an unchanged main PID. One `syte-ctl status` sample must show
+the expected agent and default pack versions, no pack refusal, a positive
+`rules.loaded` count, the built-in process sensor with exec, fork and exit
+attached, and `alerts.store_available` set. This is not a test of alert
+writes, individual rules, TCP, file or optional monitor coverage. It does
+not run an initial malware scan or build a persistent file baseline.
 
 Also test from the actual **already logged-in** desktop session without
 sudo, `newgrp` or relogin: check `syte-ctl status --json` and
@@ -439,8 +458,11 @@ Staging uses local fixtures and private recorders for NSS, missing group
 creation, membership, failed starts and stops. It does not run host account
 writers, the hook, binaries or the graphical runtime.
 
-**Portable preflight limits.** Reinstall with independently trusted digests
-only within these boundaries:
+**Portable preflight limits.** Before upgrading, check `syte-ctl actions list`
+and review any unresolved actions against actual host state. Do not perform
+manual actions during an upgrade. The installer does not reconcile pending
+intents. Reinstall with independently trusted digests only within these
+boundaries:
 
 - `portable-v1` cannot prove store compatibility, so an update to
   different agent bytes (even at the same version) keeps the stopped store
@@ -448,9 +470,9 @@ only within these boundaries:
   `-wal`, `-shm` and `-journal` is hard-linked into
   `/var/lib/syte.portable-old/` (`0700`) and a verified copy
   (`cp -p`, then `cmp`) replaces it, so the new agent never opens the
-  original inodes. A successful health check deletes the backup; a failed
-  start moves the originals back and deletes store files the new agent
-  created, before the old agent starts again. A leftover backup directory
+  original inodes. After successful activation the installer discards
+  the backup. On failed activation it tries to restore the saved SQLite
+  files before restarting the old agent. A leftover backup directory
   blocks the next install until it is recovered by hand. A retained
   `store.db` or SQLite side file without a portable receipt still blocks
   install, except for the verified first-start retry described below. Do
@@ -458,21 +480,16 @@ only within these boundaries:
 - The installer accepts a missing, empty or default `agent.toml`, ASCII
   comments, the packaged section headers (unindented), `[updates]` settings
   and one optional `mode = "off"`, `mode = "audit"` or `mode = "protect"`
-  line under `[response]`, as written by `syte-ctl mode`. Spaces, tabs and
-  an inline ASCII comment are allowed. Upgrades preserve the file unchanged.
-  Dotted `response.mode`, duplicate modes and other response settings are
-  refused. Multi-line `public_keys` arrays are allowed. If an `[updates]`
-  setting contains triple quotes, the installer refuses a later mode line:
-  the `[response]` header could be part of a string. The installer checks
-  the default socket `/run/syte/ctl.sock` explicitly. Other configuration
-  blocks an install or update before any changes. `ctl config check`
-  validates but does not return effective paths. Custom paths need a trusted
-  offline query using that reader for `control.socket_path`,
-  `control.admin_group` and `agent.state_dir`. Return effective defaults
-  too, in a bounded machine-readable format with unambiguous escaping.
-  Desktop clients still require the default socket and dedicated group;
-  never enroll into a different configured group. The installer neither
-  sources TOML nor guesses a path.
+  line under `[response]`, as written by `syte-ctl mode`. Under `[agent]`
+  it accepts only the four literal monitor booleans described below.
+  Spaces, tabs and inline ASCII comments are allowed. Dotted equivalents,
+  duplicate monitor keys or modes, and other response settings are refused.
+  Multi-line `public_keys` arrays are allowed. After triple quotes in an
+  `[updates]` setting, later mode and monitor lines are ambiguous and
+  refused. The installer preserves an existing file, including `protect`;
+  it does not merge new defaults into it. Its preflight is narrower than
+  `syte-ctl config check`: it requires the default state directory, admin
+  group and socket. It checks `/run/syte/ctl.sock` explicitly.
 - The receipt records the inode and birth time of the installer-created
   `multi-user.target.wants` symlink. Both are required: without birth time
   the installer refuses to create or claim the link. Only that exact
@@ -487,10 +504,13 @@ only within these boundaries:
   refuses to have systemd change its ownership or permissions.
 
 After staging, the installer explicitly stops the old unit before replacing
-any files. A failed start or health check stops the replacement first, then
-restores files, receipt and boot link, reloads systemd and starts the old
-unit only if it was active. Recovery reverses membership changes, not
-database writes, dedicated group creation or newly created directories.
+managed files. On a failed start or health check it tries to stop the
+replacement, undo enrollment changes, restore files, receipt, boot link
+and any saved SQLite originals, reload systemd and restart a previously
+active unit. Restoring the originals discards writes made to the copies.
+With unchanged agent bytes there is no SQLite backup. Recovery does not
+undo group creation, new directories, vault changes or host actions.
+Verify service and store state after failure; rollback can be incomplete.
 If the first start fails but the replacement stops, a newly created store
 stays in place. A root-only `/usr/lib/syte/portable-retry.sha256`
 records the agent digest and stopped SQLite file set and hashes. Retry the
@@ -499,10 +519,9 @@ agent or store is refused. A successful retry removes the recovery receipt;
 normal removal does not create one.
 
 If the replacement cannot be stopped, recovery leaves `.portable-old`
-backups for manual intervention. Under the hook lock it moves provisional
-enrollment to `desktop-user.portable-new` to prevent another grant and
-revokes the matching socket ACL even for a pre-existing member. Check the
-hook, ACL and group before restoring files after a blocked rollback. A
+backups for manual intervention. For desktop installs it attempts to
+withdraw provisional enrollment and revoke the matching socket ACL.
+Check the hook, ACL and group after a blocked rollback. A
 power loss or `SIGKILL` also needs manual recovery. Test these paths in a guest;
 the unprivileged fixtures exercise file transactions and a service recorder,
 not systemd, SELinux or a running agent.
@@ -524,30 +543,36 @@ not a forced overwrite.
 
 ## Release updates
 
-`syte-ctl update check | status | apply` fetches
-`release-manifest.txt` and its `.minisig` from GitHub Releases (or
-`updates.base_url`: an `https://` mirror or a `file:///` directory laid
-out like a release), verifies the signature with `updates.public_keys`
-(empty: the built-in release key) before reading the manifest, refuses
-downgrades and other architectures or channels, and records the result in
-`/var/lib/syte-update/status.json` (`0644`; the desktop's Settings
-screen reads it). `install.sh` sets an existing `/var/lib/syte-update`
-to `0755` and its `status.json` to `0644` on install and upgrade: ctl
-0.1.0 left them unreadable under a root umask stricter than `022`. `apply` (root) then downloads the archive of the
-installed mode, checks its size and SHA-256 and the bundle's own
-`release.manifest` against the signed manifest, and runs the bundle's
-`install.sh` (same transaction and store backup as above). The manifest
-format and checks match `get-syte.sh`; ctl needs no `minisign` binary
-(Rust verifier) but runs `/usr/bin/curl` and `/usr/bin/tar`.
+`syte-ctl update status` reads the installed version and last saved check
+locally, without root, network access or `agent.toml`. Desktop Settings
+uses the same command. A missing record means no recorded check. Check
+the timestamp and errors: a saved result can be stale, and `verified`
+refers to the manifest, not a successful installation.
+
+`syte-ctl update check` and `syte-ctl update apply` read `agent.toml`
+afresh. Run them as root for the default installation. They fetch
+`release-manifest.txt` and its `.minisig` from GitHub Releases or
+`updates.base_url` (an `https://` mirror or `file:///` directory), verify
+the signature before parsing, and refuse downgrades and other architectures
+or channels. They try to save `/var/lib/syte-update/status.json` (`0644`).
+Use credential-free URLs and paths only: diagnostics and this locally
+readable status can include the URL.
+
+For an eligible update, `apply` downloads the whole archive for the
+installed mode, checks its size, SHA-256 and internal `release.manifest`
+against the signed manifest, then runs the bundle's `install.sh` under
+the activation and rollback limits above. The CLI uses a Rust verifier,
+`/usr/bin/curl` and `/usr/bin/tar`, not the `minisign` binary.
 
 `syte-update.timer` (daily, `RandomizedDelaySec=1h`,
 `Persistent=true`) starts `syte-update.service`, a oneshot of
 `syte-ctl update apply --auto`. It has no enablement link of its
 own: the agent unit `Wants=` it and the timer is `PartOf=` the agent, so it
 runs and stops with the agent, including on `remove.sh --all`, which also
-removes both units, the timer's stamp and the update status. `--auto` does nothing unless `[updates] enabled =
-true` and only checks unless also `auto_apply = true`; both default to
-`false`. Without configured `public_keys`, only releases signed by the
+removes both units, the timer's stamp and the update status. `--auto` reads
+configuration but does not fetch unless `updates.enabled = true`. It only
+checks unless `updates.auto_apply = true` too. Both default to `false`.
+Without configured `public_keys`, only releases signed by the
 built-in release key are accepted (`docs/architecture/UPDATES.md`).
 
 ## GitHub Releases and offline signing
@@ -556,8 +581,12 @@ To prepare an optional draft, run `sh scripts/release.sh` from the repository
 root. See the [release workflow](../scripts/README.md#optional-release) for
 version-only PRs, dry runs, recovery and the separate publication step.
 
-Releases are built by CI and signed offline by the maintainer (ADR-0012):
-no signing key exists in CI or in the repository. Offline tests:
+CI builds the bundles. The maintainer signs `release-manifest.txt`
+offline (ADR-0012); keep signing keys out of CI and the repository.
+The signed archive digests cover the installer and rules inside each
+bundle, not the separate `get-syte.sh` or `SHA256SUMS` files. Obtain the
+bootstrap script and trusted public key independently of an untrusted
+mirror. Offline tests:
 `sh scripts/tests/release-scripts-test.sh` (fake `gh` and `minisign`,
 `file://` fixtures, Ed25519 keys generated at runtime with `openssl`;
 `SYTE_TEST_MINISIGN=/path/to/minisign` adds a cross-check with Minisign
@@ -595,15 +624,14 @@ no signing key exists in CI or in the repository. Offline tests:
   the trusted comment); without either it stops. It prints the verifier
   used. The script embeds the release public key
   (key id `5BA7CA55BA4FDB96`); `--pubkey` or `SYTE_PUBKEY` replaces it.
-  The check is never skipped. Only `--insecure-sha256 MANIFEST_SHA256`
-  replaces it, for private tests. `--base-url` takes `https://`,
-  `http://`, `file:///` or an absolute directory (mirrors, offline
-  hosts).
+  Use signature verification for releases. A digest-only option exists
+  for private fixtures. Use a credential-free HTTPS mirror or a trusted
+  offline directory for `--base-url`.
 
 `release-manifest.txt` v1: the header line, then each key exactly once as
 `key: value`, values limited to `[A-Za-z0-9._+-]`, no other lines.
 Unknown or repeated keys, and archive names with a path, a leading dot or
-dash, or the wrong mode or architecture suffix, are refused.
+dash, or the wrong mode or architecture suffix, are refused. Example only:
 
 ```text
 #syte-release-manifest 1
@@ -621,17 +649,12 @@ desktop_size: <bytes>
 exec_sensor_sha256: <64 lowercase hex>
 ```
 
-The 0.1.x previews use this release flow. In a one-off check
-(2026-12-18, not a committed test), a fixture manifest signed by the real
-`minisign` 2.0.1 (an Ed25519 key, as `sign-release.sh` signs) was
-accepted by `get-syte.sh` and by `syte-ctl update check` with that key,
-and refused by both once tampered.
-
 ## Changing the configuration
 
 `/etc/syte/agent.toml` must stay owned by root and not writable by
 group or others (the packages install it `0600`); the agent refuses it
-otherwise. After an edit, as root:
+otherwise. Do not put credentials in this file. After a reloadable edit,
+as root:
 
 ```sh
 syte-ctl config check          # exit 0: valid; 8: refused; 9: unreadable
@@ -639,16 +662,42 @@ systemctl reload syte-agent
 journalctl -u syte-agent -n 20 # what changed, what needs a restart
 ```
 
-`ctl config check` reads the file with the agent's own reader, so its
-verdict and message are the agent's. `systemctl reload` only sends SIGHUP: it
-succeeds even when the agent refuses the file. A refusal preserves the
-running configuration; the journal has one error line with the key and
-line, the status text (`systemctl status`) says the reload failed, and
+`ctl config check` uses the CLI build's configuration reader. It does
+not verify the pack, sensor coverage or portable installer compatibility.
+`systemctl reload` only sends SIGHUP. It can succeed even when the
+agent refuses the file. A refusal preserves the running configuration;
+the journal reports the reason with the key and line where available. The
+status text (`systemctl status`) says the reload failed, and
 `syte-ctl status` counts it (`config.reload_failures`,
 `config.last_reload_failed` 1 until a reload succeeds).
 
-The default `response.mode` is `audit`. Setting `protect` permits a
-separately confirmed [manual forward action](../docs/architecture/RESPONSE.md)
+**Optional monitors.** Upgrade the agent and CLI together before adding
+these `[agent]` keys. The `v0.1.5` release rejects them as unknown even
+when set to `false`. Older commented configurations remain valid and may
+not list the keys. Each defaults to `false`; use a single literal `true`
+or `false` per key. Validate with `syte-ctl config check`, then run
+`systemctl restart syte-agent`, not just reload, even to opt out. Compare
+`requested` and `running` in `syte-ctl status`; neither proves coverage.
+Authorized readers can see endpoints and DNS names in `observations` and
+home paths and file metadata in `events.tail`.
+
+- `udp_monitor`: bounded local and remote UDP endpoint and payload length
+  observations via `AF_PACKET`, not process attribution or proof of delivery.
+- `dns_queries`: include supported outgoing UDP/53 question names.
+  Requires `udp_monitor = true`. Names can reveal private activity.
+- `scan_downloads`: check eligible direct entries in watched `Downloads`
+  directories after a write closes or a file moves in, not a directory
+  sweep. This can read private file contents.
+- `watch_user_persistence`: observe selected shell startup, SSH authorization,
+  desktop autostart and user unit changes. Home watches cover eligible
+  local accounts only and do not identify the writer.
+
+The default `response.mode` is `audit`. Global `off` sets the behavior
+rule default; a mode override can still enable a non-deprecated rule.
+It does not stop collection, SHA-256 IOC checks or YARA scans.
+
+Setting `protect` permits a separately confirmed
+[manual forward action](../docs/architecture/RESPONSE.md)
 by local root. It does not activate rule enforcement or grant desktop
 access. Recovery requires the original receipt and fresh confirmation in
 any mode. Even preview requires working Linux `SO_PEERPIDFD` on x86_64
@@ -688,5 +737,16 @@ defaults). Sensors and connected clients keep running during a reload.
 - `systemctl show -p NRestarts -p ExecMainStatus -p Result syte-agent`:
   automatic restarts since the last manual start, the last exit status
   and why it ended.
-- `syte-ctl status`: the agent's own view (identity, sensors,
-  counters, `config.*` reload counters).
+- `syte-ctl status`: after first start or restart, check the agent and
+  pack versions, process hooks, store and the individual network, file,
+  home and scan counters. Missing telemetry is unknown, not zero.
+  `alerts.store_available 1` means the store opened. In this unreleased
+  source, `health ok` requires live core checks, including `delivery`:
+  a new alert or changed repeat must have committed this run. Check
+  `delivery_history` and `losses` even after recovery. A failed attempt
+  can succeed on retry; a capacity refusal can occur below `max_bytes`
+  because inserts and repeats must leave 64 KiB for acknowledgements. Check
+  `alerts.store_refused`, `alerts.store_failed`, `alerts.update_refused`
+  and `alerts.update_failed` separately.
+- `syte-ctl alerts list --limit 1`: check read access. An empty result
+  is not evidence that every event was captured or stored.

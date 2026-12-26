@@ -1,240 +1,575 @@
 # Syte: remaining work
 
-[What works today](README.md) defaults to audit and has narrow live
-coverage. Manual response is separate from detection. Use disposable
-guests for privileged checks. IDs refer to the original task details in Git
-history.
+Start with [what works today](README.md). The `v0.1.5` tag has pack v10;
+the source with pack v11 is unreleased. Close the gaps in protection status
+and alert delivery **before adding coverage**. Audit remains the default.
 
 ## Detection handoffs
 
-Run the detection work in sections 1–3 in these waves. Keep the release
-boundaries below: offline enrichment needs attributed traffic and DNS in
-v1; feed ingestion stays after v1.
+Waves 10–20 give implementation priority, not release dates or new task
+IDs. The P numbers retain their [phase and release scope](../PLAN.md#9-roadmap)
+and historical references. Work on a prerequisite does not move a later
+feature into the MVP or v1, authorize a release or supersede an ADR.
 
-Use up to ten workers per wave. One owner settles shared event, evidence,
-store and IPC changes (including unknown values and compatibility) with
-example inputs and outputs first. Split up to seven independent slices by
-file ownership; serialize edits to shared wiring and the pack manifest.
-One worker maintains regression fixtures. Each slice hands its tests and
-expected results to one integrator. Run one combined build and test pass
-per wave, including applicable UI and disposable guest checks, not a build
-per worker. Replay benign installs, upgrades, builds and logins every wave;
-compare alert and notification counts, losses and latency to the baseline.
-Require all expected matches and no unexpected alerts or notifications.
+Apply these rules to **every wave**, including each part of wave 11:
 
-1. **Keep activity separate from alerts.** Regression fixtures must keep
-   low-confidence first-seen paths and informational digest changes distinct
-   in Activity without hiding stronger matches or changing stored evidence.
-   Distinguish TCP coverage from IP list availability. Match the exact
-   `/etc/ld.so.preload` name, not a sibling.
-2. **Now: validate input boundaries.** Exercise rapid exits, optional file
-   probes, missing or ambiguous package owners, PID reuse, namespace
-   changes and absent or old local IP lists. Preserve unknowns. Do not
-   promote a filename, path owner, session leader or date to proof.
-3. **Verify and scan.** Validate file attribution, dpkg comparisons,
-   post-exec checks and watched write-close and rename scans in guests.
-   Test expected upgrades, changed bytes, missing handles, replacement
-   races, baseline reset and scanner stalls independently.
-4. **Correlate and notify.** Validate both shipped sequences end to end in
-   guests, comparing stored citations with the CLI and desktop timeline.
-   Require one notification with a fixed reason and PID for a qualifying
-   chain, none for isolated novelty or a replayed duplicate. Check expiry,
-   out-of-order delivery, reload boundaries and losses under pressure.
-5. **Manual response.** Extend the [stock guest checks](README.md#experimental-manual-response)
-   to partial effects, unknown outcomes, redacted history and the remaining
-   actions and recoveries.
-6. **Lab-only protection.** Validate the permission path separately from live scans.
-   Prove audit never intervenes, protected targets survive and timeouts
-   fail open within the limits in section 3.
+- **One contract owner.** Assign one person to the role named in each wave.
+  Agree on inputs, outputs, unknowns, compatibility and migrations first.
+  The bold work items in each wave are proposed parallel assignments.
+  Split by file, with one writer per shared interface. Serialize wiring,
+  schema, IPC, pack manifest and packaging pins. Allow up to seven assignments
+  alongside the contract owner, fixture owner and integrator. Require
+  independent review before integration.
+- **One acceptance pass.** Each slice includes its CLI and desktop behavior,
+  tests and expected results. Integrate once per wave with the applicable
+  [repository checks](../../AGENTS.md#build-and-test). Never weaken a
+  check, guard, sandbox or fixture to pass. Use [disposable guests](../../tests/README.md)
+  for the agent, installation and privileged checks. Require stock release
+  builds with the matching sensor and pack, no test hooks or lab features.
+  Verify installed UI behavior, not only browser fixtures. Report untested
+  combinations as gaps, not passes.
+- **Default gate.** First use a fresh install with unchanged packaged config,
+  no overrides, local indicators or opt-ins. Set expected counts for Activity,
+  reviewable detections and notifications. Compare with observed counts.
+  Run opt-ins and local content separately with their own expectations.
+  A stock binary with custom settings does not establish default coverage.
+- **Evidence for exit.** Replay a positive, a near miss and benign use for
+  each rule or feature. Include installs, upgrades, builds and logins. Require
+  every expected match and **zero unexpected alerts or notifications**.
+  Exercise hostile and oversized input, slow readers, saturation, loss,
+  reload, disconnect and restart. Account for missing evidence and compare
+  losses, latency, CPU and memory with the [baseline](../research/2026-12-18-core-performance.md).
+  Bound queues, bytes, retention and time; never block collection on a
+  client. Record results in tests and PRs; update [coverage](README.md) and
+  remaining gaps with the code (ADR-0024).
 
 ## 1. Finish the existing Linux paths
 
-- **Verify short-lived execs.** A filename hint cannot recover the verified
-  path when a process exits before the `/proc` read. `process.exe` rules and
-  first-seen tracking still miss it, and hashing needs the live executable.
-  Prove file identity on overlayfs too. (P1.3.1, P3.3.3, P3.6.1)
-- **Bound resource use.** Repeat the [process baseline](../research/2026-12-18-core-performance.md)
-  now that one observation sample covers the whole live list, and extend
-  it to concurrent queue send latency at saturation, rule and allowlist
-  fan-out, and file and connection loads.
-  Databases made before store retention keep `auto_vacuum` off: their file
-  never shrinks. (P1.5.1, P1.5.8, P5.3.3)
-- **Verify the publication settings.** Confirm private vulnerability
-  reporting, PR protections and required checks on pushes and fork PRs.
-  Update preview support and security response guidance. Keep CI pins
-  current. (P0.1.10, P0.2.10)
+### Wave 10. Trustworthy protection status and alert delivery
+
+**Acceptance remains open.** The **common types lead** owns the status and
+delivery contract across existing sensors, store and clients. The [direct
+Debian 13 checks](README.md#monitor-a-host) do not verify installation.
+Build the official CLI and desktop bundles from a clean, trusted checkout;
+`packaging/bundle.sh` rejects a dirty tree. Keep that guard intact.
+
+- **Coverage.** Record the last successful check per sensor, watch, detector
+  and output where it is still missing. Do not infer it from observation
+  time, attachment or cumulative digest counts across generations.
+  Keep missing evidence and gaps before restart unknown. Verify degraded
+  health on the installed service with missing or truncated required evidence,
+  a refused pack, zero effective detectors or an open store without a verified
+  write. Check for a timing gap between `alerts.stored` and verified delivery.
+- **Clients.** Compare health across all four installed clients on GNOME
+  Wayland (`syte-ctl status`, the tray, Overview and Settings). Test missing
+  and truncated counters, stale evidence and unknown last-success ages. Check
+  that the CLI and both screens distinguish unknown ages from zero and that
+  past success never masks failure. The tray shows health, not individual
+  ages. Repeat on failed startup or reload, an unreachable agent and optional
+  monitors paused or awaiting restart. Verify requested versus running settings,
+  overrides, effective report-only behavior and actual arming separately.
+  `off` must not imply a privacy pause. Repeat the [Overview scroll
+  check](../../tests/desktop-ui/overview/README.md) at 450×300 in installed
+  GTK/WebKit: wheel over toolbar then content, reach the last panel and
+  return by keyboard. Only `#main` should scroll. Verify focus, accessible
+  labels and screen reader navigation without a blank window or lost controls.
+- **Scan answers.** Run both phases of the installed
+  [CLI guest case](../../tests/integration/README.md#wave10py): untouched
+  stock first, then separate state for pack refusal, reload, opt-in Downloads
+  and offline replay. Force timeouts, early stops other than the file limit,
+  missing proof and dropped findings. Compare per-file checks, the last
+  manual summary and stored alerts. Require exit 0 only for complete checks
+  with no match, 16 for incomplete results without a match and 13 for a
+  match even with gaps.
+  No `clean` on a digest alone or without an applicable detector. Verify
+  that CLI and UI distinguish queued findings from committed alerts.
+- **Delivery.** Force read-only and full storage, lost feedback, scan inbox
+  overflow and transient insert and update failures within the one-second
+  retry window. A five-second SQLite wait misses that window. Check retry
+  count, bytes, age, ordering, deduplication and losses. Complete the idle
+  close check and force initial incident link retries, queue overflow,
+  expiry and exhaustion. Repeat store-open failure, `alerts.store_refused`
+  and `alerts.update_refused` with installed clients. Require live status,
+  one local warning per episode even without SQLite and a later committed
+  alert write for recovery. No response action may repeat.
+- **Catch-up.** Repeat the [alert cases](../../tests/desktop-ui/alerts/README.md)
+  with installed clients and GNOME notifications. Use 401 Activity rows
+  and 257 high alerts across reconnect and restart. Distinguish live
+  delivery from replay and test failed submission and checkpoint recovery.
+  Check redaction and follow the notice's full ID outside the 200-record
+  window. Verify smaller retries on oversized pages, interrupted reads and
+  explicit failures for an unreadable row, missing target or broken cursor.
+  No loops, silent skips, false completion or duplicate findings.
+- **Retention gate.** Repeat the direct pruning check for
+  [ADR-0016](../decisions/0016-always-on-service-and-clients.md) with the
+  installed service and clients. Disconnect, raise an alert, force size
+  pruning and resume at the saved cursor with and without an agent restart.
+  Require one replay of the unseen open alert with its original evidence.
+  Force refusal of a new alert and an update, then acknowledge eligible
+  records and verify recovery at the same cap. Reconcile incident overflow
+  separately from lost writes and check notification counts under pressure.
+  A [valid cursor](../../crates/store/SCHEMA.md#alert_change_counter)
+  cannot prove replay. Only a superseding ADR may permit a durable, explicit
+  gap instead of retention until acknowledgement.
+
+**Exit.** Require the stock guest, installed UI and notification checks
+above, including failure and recovery. Reach each retained target or show
+its specific gap. Replay cannot restore pruned records, reconstruct unknown
+history or prove a user saw a notification.
+
+### Safety and release gates
+
+- **Before new coverage**, verify the [default scenarios](../../tests/scenarios/README.md)
+  in isolation. During learning, expect one `LNX-EXEC-0004` detection, no
+  Activity and no notification for its fixture. After learning, expect one
+  `LNX-EXEC-0009` Activity row across both launches, no reviewable detection
+  and no notification. Separately verify installed behavior for the two
+  `visibility-files.py` opt-ins with local hashes and listed-peer matches
+  with local IP indicators. Date counters alone do not verify matching.
+- **Also before new coverage**, validate rapid exits, key-only actors, PID
+  reuse, namespace changes, unavailable optional probes, dpkg checksums and
+  ambiguous or absent owners, stale or absent IP lists and exact
+  `/etc/ld.so.preload` versus a sibling. Check post-exec, write-close, rename
+  and download scans with replacement, missing handles, baseline reset and a
+  stalled worker. Compare
+  retained citations, CLI and desktop for all three pack v11 sequences,
+  including expiry, reordering, reload and pressure. Require one fixed-reason
+  notification with PID for each isolated qualifying chain, none for novelty
+  or replay. The [fileless guest case](../../tests/scenarios/README.md#lnx-c2-0003-t1071)
+  is negative only. Require a benign live positive too; constructed events
+  and rule metadata do not close this gate.
+- **Before widening response or releasing an upgrade**, resolve the
+  [rollback risk](../architecture/UPDATES.md#transactional-upgrade). Restoring
+  original SQLite files does not undo host effects. Test whether activation
+  can admit actions against the replacement store before rollback. Require
+  a verified interlock or equivalent proof that no effect loses its audit,
+  receipt or recovery claim across failure, interruption and restart. This
+  is a risk to verify, not a demonstrated lost receipt. Include partial vault
+  moves, failed finalization and actual rescan results in the [stock action
+  checks](#3-validate-guarded-response-and-operator-controls).
+- **Before release**, replace raw mirror URLs, paths and free-form errors in
+  locally public updater diagnostics with bounded safe reasons. Test CLI,
+  saved status, logs and Settings on fetch and activation failures. A saved
+  verification result must not imply a current successful installation.
+  Check [release prerequisites](../../scripts/README.md#optional-release).
+  For the changed pack, bump the agent first, then align `#min_agent`,
+  [bundle and installer pins](../../rules/README.md#pack-manifest) and the
+  `visibility-files.py` fixture pinned to `0.1.5` in a separate PR before
+  drafting. Recheck inventory and stock guests. The release manifest's
+  `min_agent` is a different check.
 
 ## 2. Start live coverage and broader detection
 
-- **Validate file coverage.** Test actual mark behavior and event delivery
-  on each target filesystem in a guest. Startup API checks alone cannot
-  prove coverage. Choose between backends once a fallback exists.
-  (P1.4.3, P6.7.7)
-- **File events.** Extend attribution beyond kernels with usable event
-  pidfds. Load the FIM watchlists and rule-derived paths, and cover
-  subdirectories. Rescan a directory that appears late and notice file
-  systems mounted over one. Retry transient failures when refreshing
-  parent-directory marks, especially if the `/etc` mark is lost after a
-  queue overflow. Add filtered sensitive reads. Test rename, replacement
-  and unreadable handles on each new kind of watch.
-  (P2.1.1, P2.1.2, P3.1.5, P2.1.4)
-- **Integrity.** Extend the in-memory digest history to a persistent
-  watchlist baseline. Show sensitive overrides, flag backwards timestamps,
-  schedule metadata-first checks and verify dpkg/rpm transactions. Distinguish
-  expected updates from tampering. Extend the sampled dpkg checksum check
-  to full package metadata and rpm.
-  Missing proof must never mark it unmodified. (P3.4.1, P3.4.2, P3.4.3)
-- **Live scans.** Keep the permission responder separate from notifications
-  and analysis. Exempt tracked helpers, fail open on timeout and invalidate
-  clean-file marks on change or rule reload. Extend write-close checks
-  beyond fixed watches and post-exec coverage beyond the interpreter to
-  scripts. Prove a stalled scanner cannot hang file opens.
-  (P2.1.7, P2.1.6, P3.3.3)
-- **Scheduled scans.** Build quick, full and custom profiles on the same
-  scanner. Cover running binaries and loaded libraries at install and boot.
-  Throttle background work on battery or under load. (P3.3.4, P3.3.5, P3.3.6)
-- **Connections and identity.** Track actual outbound TCP outcomes. A
-  sampled `established` state cannot confirm a particular attempt, and a
-  missing socket cannot prove refusal. Add live close, accept, listen and
-  UDP events, raw sockets and promiscuous mode. Cover sockets held outside their
-  original network namespace and gaps in bounded snapshots. Link journal
-  authentication events to processes; a sampled session leader alone does
-  not identify a login. Add container context from cgroups and test PID reuse.
-  (P2.2.1, P2.2.4, P2.2.5, P2.4.1, P2.4.2, P2.5.2)
-- **Process and kernel changes.** Extend process telemetry to cross-process
-  access, memory-backed or deleted executables, module/BPF loads, kexec,
-  mounts, credential changes and renames. Check event identity and loss
-  reporting for each source. (P2.3.1, P2.3.2, P2.3.3, P2.3.4, P2.3.5)
-- **Network indicators.** Require a trusted source, licence review and
-  explicit expiry policy before relying on fresh IP indicators. Neither
-  the reported generation date nor reload time proves freshness. Test
-  fresh, expired, untrusted and failed-reload cases; never present stale
-  or unknown data as current, or an attempt as a connection. (P3.5.5)
-- **Rule inputs.** Extend references beyond direct two-step equality and
-  add bounded thresholds. Measure missed out-of-order events and expose
-  per-rule eviction reports. Sequences cannot use asynchronous first-seen
-  results. First-seen history covers executable paths only and stops
-  reporting new ones once full: decide how to make room, then track content
-  hashes, parent-child pairs and, after network and login coverage,
-  destinations, logins and sudo. Derive
-  provenance from package checks and classify suspicious command arguments.
-  (P3.1.4, P3.6.1, P3.6.2, P3.6.3)
-- **Behavior pack.** Extend the few narrow experimental rules. As inputs
-  land, cover execution, persistence, privilege
-  changes, credential access, command and control, exfiltration, impact,
-  path/library hijacking, evasion, discovery and lateral movement. Require a
-  benign scenario, positive test and false-positive check per rule.
-  (P3.5.1, P3.5.2, P3.5.3, P3.5.4, P3.5.5, P3.5.8, P3.5.10, P3.5.11, P3.5.12)
+### Wave 11a. Inbound TCP and connection history
+
+After wave 10, show in Network and the CLI which process listened, accepted
+an inbound connection or attempted an outbound connection and what happened
+next. The **network sensor lead** owns the event and evidence schema.
+(P2.2.1, P3.5.5)
+
+- **Sensor.** Add IPv4/IPv6 listen and inbound accept events. Keep typed
+  attempts, establishment, explicit failure and close in bounded history.
+  Separate history from sampled holders. Measure lost transitions, including
+  uncounted LRU evictions and closes after detachment. Missing outcomes stay
+  unknown.
+- **Identity.** Bind endpoints and direction to socket lifetime, namespace,
+  process key and event time. Handle shared and transferred sockets. A
+  key-only actor before startup seeding can prevent a later snapshot; recover
+  verified context without overwriting live evidence or backdating an image.
+  Rotate or page beyond the first 512 published processes and report gaps.
+- **Indicators and views.** Exercise local IP matching on both `net.connect`
+  and `net.accept`, not a listener alone. Show sensor, list and effective rule
+  status separately. Cite peer, direction, outcome, matched prefix, list,
+  source, generation and match time. Review licences and check trusted
+  provenance and expiry at lookup. A declared date or reload is not proof.
+  Stale, untrusted or disabled inputs must not trigger or suppress
+  independent matches. In particular, disabling `LNX-C2-0001` must not hide
+  `LNX-C2-0002` or `LNX-C2-0003` for a listed address.
+
+**Exit.** Reconcile both families and directions against known guest peers,
+including refusal, close, missing transitions, PID/socket reuse, namespace
+changes and more than 512 stable tasks. Require each eligible task to appear
+within a bounded rotation or have a recorded gap. Check exact and overlapping
+prefixes, mapped IPv4, absent, expired, future and removed lists and failed
+reload. Require one listed-peer match per isolated eligible attempt or
+accept and none from a listener. Both clients must agree. History alone
+cannot prove the sending process or authorize a response.
+
+### Wave 11b. Private traffic accounting and DNS
+
+After 11a, show per-application traffic and name evidence in Network, with
+collection scope, age and pause reason in Settings. The **observations lead**
+owns attribution and retention fields. (P2.2.4, P6.7.1, P6.7.2)
+
+- **Traffic.** Keep UDP opt-in and DNS an additional opt-in. Attribute
+  datagrams and bounded per-peer byte and packet totals by direction,
+  lifetime and network namespace. Socket counts are not wire totals.
+- **DNS.** Separate questions from matching answers. Link only the requesting
+  application and namespace to a corresponding answer within its TTL. Mark
+  shared addresses, retries and encrypted DNS as ambiguous where necessary.
+  No payload storage.
+- **Privacy and clients.** Bound names, entries, bytes and retention time.
+  On pause, disable, access loss or scope change, invalidate affected queues,
+  cached samples and stale desktop details. Explain what remains in history.
+
+**Exit.** Compare known counts and gaps for local traffic, forwarding,
+address changes, tunnels and recovery. Replay malformed, unanswered, expired
+and conflicting responses. Require zero false links and no test names or
+payloads in disabled views, caches, logs or notifications. A question does
+not prove a visit; a resolver process need not identify its caller.
+
+### Wave 11c. Offline address context
+
+Only after application traffic and DNS attribution pass 11b, offer optional
+local IPv4/IPv6 **country, ASN and matched prefix** beside the peer in both
+clients. The **offline data lead** owns the context record. (P6.6.3)
+
+- **Source review.** Follow the [research gates](../research/2026-12-26-offline-network-context-and-intelligence.md)
+  and ADR-0009. Review operator-supplied snapshots, actual schemas, rights,
+  credit, retention and removal. Record credential-free source and terms,
+  edition, digest, trusted publication time, expiry and uncertainty.
+- **Import and display.** Validate immutable generations off the event path.
+  Show country name and code separately from the data provider, ASN and
+  ASN organization. The organization does not identify the service operator.
+  Bound parsing, lookup time, reload memory and offline cache bytes and age.
+  Normalize mapped addresses, skip special-use peers, expire at lookup and
+  invalidate on replacement. Keep only trusted, valid generations.
+
+**Exit.** Use synthetic ranges, boundary addresses, reassignment, malformed
+files, revocation, clock errors and failed reload. Require identical results
+or explicit unknowns, no network requests, and no change in scores, alerts,
+notifications or actions. Measure lookup latency and peak RSS. Never infer a
+person, precise location or risk. Defer approximate city and region. No
+provider, download, redistribution or feed is approved here.
+
+### Wave 12. Installed software and execution
+
+Use coverage and identity from 10 and 11a. Distinguish initial inventory,
+installs, updates, removals and observed launches in Files, Processes and the
+CLI. The **inventory lead** owns provenance records. (P3.6.2, P3.4.3, P6.6.5)
+
+- **Inventory.** Reconcile bounded snapshots and transaction evidence by
+  package, architecture, version, source and time. Cover dpkg/apt, rpm with
+  dnf or zypper, and pacman. Distinguish Flatpak, Snap and language-managed
+  packages from distro records, portable AppImages and manual copies. Never
+  infer installation from execution.
+- **Verification and views.** Extend sampled dpkg checks beyond the 256 MiB
+  limit with fair, incremental work. Check rpm and full package metadata.
+  Invalidate on file or database change. Link verified executions and
+  npm, pip or cargo install-script children to transactions when supported.
+  Never execute package code to inventory it or equate ownership with trust.
+
+**Exit.** Compare install, upgrade, rollback, removal and restart with guest
+package records. Contrast install without launch, launch without install,
+changed bytes, diversions, conflicting owners and unreadable databases.
+Require correct versions, no inferred history and no interruption for
+routine updates. Skipped checks and unsupported sources stay unknown.
+
+### Wave 13. Persistent file integrity
+
+After 12, show in Files and the CLI what changed since a recorded baseline,
+which paths are watched and where reconciliation is overdue. The **FIM lead**
+owns watch scope and the baseline schema. (P1.4.3, P2.1.1, P2.1.2, P3.1.5,
+P3.4.1, P3.4.2, P3.4.3, P6.7.7)
+
+- **Watch coverage.** Load [watchlists](../architecture/FIM-WATCHLISTS.md)
+  and rule paths. Prioritize authentication, privilege, loader, startup,
+  service and package hooks before broader system trees. Add bounded nested
+  watches. Account for the 32-home limit, nonstandard homes, nested mounts
+  and missing roots.
+- **Sensitive user scopes.** Keep home persistence, Downloads, browser
+  extensions and document metadata separately opt-in. Never read document
+  contents for metadata watches. Show exclusions and verify they also apply
+  during reconciliation.
+- **Reconciliation.** Persist versioned metadata and digests, flag backwards
+  timestamps and schedule metadata-first checks. Reconcile on startup, late
+  marks, replacement, mount changes, overflow and restart. Show overrides,
+  expected writers, package evidence and `packages_never_write` exceptions.
+- **Attribution and views.** Test actual event delivery per filesystem before
+  selecting a backend. Extend beyond event pidfds only with lifetime proof.
+  Pin targets, bound marks and hashing, never follow substituted paths.
+
+**Exit.** Check rename, exchange, deletion, missed events, symlinks, unreadable
+handles, reset and upgrade against independent before/after inventories.
+Account for every change or report its gap. An upgrade must not hide an
+unrelated change. A first digest is not known good; a later diff cannot
+identify a missing writer or reconstruct every intermediate edit.
+
+### Wave 14. Explainable baselines and incident scoring
+
+Use attributed network, software and file evidence from 11–13. Show why a
+process tree or incident warrants review, with contributing and missing facts
+in Alerts and the CLI. The **engine lead** owns correlation and scoring.
+(P2.4.1, P2.4.2, P3.1.4, P3.6.1, P3.6.3, P6.6.1, P6.6.2, P6.6.3, P6.6.7)
+
+- **Learning.** Define expiry, reset and fair eviction for full first-seen
+  storage. Extend verified paths to hashes, parent-child pairs and peers.
+  Link journal authentication to session lifetimes before learning logins
+  and sudo. A session leader is not authentication. Do not feed asynchronous
+  first-seen results into sequences as contemporaneous events.
+- **Rules.** Extend two-step equality with bounded references and thresholds.
+  Count late events and per-rule evictions. Combine provenance and argument
+  signals with abnormal logins, new listeners, first network use, unusual
+  uploads, generated domains and miner indicators. Check new destinations,
+  bursts and repeated failed attempts separately from unknown outcomes.
+  Require corroboration; never score address context. Gate deeper scans on
+  evidence and cost.
+- **Scoring and views.** Explain weights, time windows, confidence and dedupe
+  keys. Review [incident escalation](../architecture/INCIDENTS.md#4-severity):
+  low first-seen Activity can count toward three distinct rules; informational
+  digest changes cannot. Separate that vote from actionable risk and delivery.
+
+**Exit.** Replay learning, saturation, clock changes, reversed order, reload,
+expiry and restart. Require reproducible scores with citations. Deduplicate
+exact repeats without extra votes; preserve changes in digest, path or
+severity within the same window. No notification from Activity or escalation
+alone. Keep full host anomaly learning after v1.
+
+### Wave 15. Process, kernel and sensitive access
+
+After 13–14, explain unusual access and system changes in Processes, Files
+and Alerts. The **Linux telemetry lead** owns actor, target and operation
+fields.
+(P1.3.1, P2.1.4, P2.2.5, P2.3.1, P2.3.2, P2.3.3, P2.3.4, P2.3.5, P2.5.2,
+P3.5.1, P3.5.2, P3.5.3, P3.5.4, P3.5.5, P3.5.8, P3.5.10, P3.5.11,
+P3.5.12, P6.6.4, P6.6.6)
+
+- **Processes.** Recover verified short-lived exec and overlayfs identity
+  where possible. Cover cross-process access, memfd creation, credentials,
+  capabilities, renames and cgroup/container context. Filename hints never
+  supply `process.exe`, a hash or a first-seen identity.
+- **System and access.** Cover module and BPF loads, kexec, mounts, raw and
+  packet sockets, promiscuous mode, boot integrity and device access. Filter
+  sensitive reads at source. Record metadata, not secret contents. Bound
+  per-source rates and report missing hooks, portal visibility and losses.
+- **Rules and views.** Extend the [catalog](../architecture/DETECTION.md)
+  across execution, persistence, privilege, credential access, PATH/library
+  hijacking, evasion, discovery, lateral movement, C2, exfiltration and
+  impact. Separate destructive bulk changes from routine administration.
+
+**Exit.** Check identity and outcome for each supported source, including
+short exits, reuse and unavailable hooks. Compare inert mass rewrites,
+renames, deletion and interference with synthetic backups against routine
+backup rotation, restores, builds, sync, compression and upgrades. Require
+zero benign bulk interruptions. Keep ransomware-specific
+canaries, entropy and rate models on the [after-v1 track](#6-after-v1);
+no automatic kill or claim of prevention.
+
+### Wave 16. Automatic and scheduled scans, content and updates
+
+Use verdicts from 10 and verified targets from 12–15. Show scope, progress,
+coverage, content version and history in Files, Rules, Settings and the CLI.
+The **scanner lead** owns job and content-generation records. (P2.1.6,
+P3.3.3, P3.3.4, P3.3.5, P3.3.6, P5.1.2, P5.1.4, P5.1.5, P6.2.1, P6.2.2,
+P6.3.2, P6.5.1, P6.5.2, P6.5.3, P6.5.4, P6.7.3)
+
+- **Scheduling.** Extend verified write-close and rename checks beyond fixed
+  watches and post-exec checks beyond interpreters to scripts. Share quick,
+  full and custom profiles with scheduled, install and boot scans of running
+  binaries and libraries. Add USB alerts and optional mount checks. Throttle
+  on battery or under load; bound concurrent work, cancellation and retries.
+- **Scanning and reports.** Isolate workers with input-only access, no
+  network and resource limits. Cap archive depth, expansion and time. Bound
+  optional ClamAV checks. Separate lower-severity unwanted software. Show
+  per-engine skips and losses in scan history and daily/weekly reports.
+  List profile exclusions and test scope boundaries; excluded is not clean.
+  Invalidate clean-file marks on change or reload. Never hold an open for
+  analysis or use the permission responder for these scans.
+- **Content.** Review licences, source, confidence, positive matches and
+  false positives for each refresh. Deduplicate overlapping indicators
+  without losing source citations or inflating confidence. Distinguish whole
+  releases from independent [signed packs](../decisions/0012-rule-pack-distribution-and-signing.md).
+  Verify signatures, sizes and hashes before parsing, enforce agent and
+  channel versions, reject downgrades, atomically swap and invalidate caches.
+
+**Exit.** Exercise known test matches and benign corpora, oversized archives,
+changed files, stalled workers, busy scans and interrupted schedules. No hung
+opens or false completion. Reject invalid and incompatible updates, keep a
+verified generation on failed replacement and prove rollback and key rotation.
+An automatic scan is not an execution barrier or a guarantee of detection.
 
 ## 3. Validate guarded response and operator controls
 
-- **Manual policy.** Verify [the guards](../architecture/RESPONSE.md) on
-  the production path in disposable guests: peer and namespace checks,
-  preview expiry and reuse, stale or exempt targets, rate limits, store
-  failure before and after intent, recovery after restart and concurrent
-  changes. Resolve stranded receipts and partial effects without automatic
-  replay. (P4.1.1, P4.1.2, P4.1.3)
-- **Local actions.** Live tests of kill, kill-tree and successful quarantine
-  and restore are still needed. Use files already sealed with fs-verity on
-  a supported filesystem. Validate `SO_PEERPIDFD` availability and refusal,
-  suspend-aware expiry, task pins, PID reuse, tree changes, protected
-  processes, operator SSH and incomplete rollback. A same-layout re-exec
-  may be indistinguishable. Multi-member suspension and resume need
-  durable per-member progress. Verify active fs-verity and exact spelling,
-  unsupported earlier vault entries and occupied restore paths. Package
-  ownership, broader file support, vault inventory and retention remain
-  open. (P4.2.1, P4.2.2)
-- **Network actions.** Test block and unblock live in an isolated guest.
-  Validate single-peer evidence, iproute2 JSON and
-  nft compatibility, NEW-only filtering including forwarded container
-  traffic, expiry and receipt ownership alongside other firewall managers.
-  Forward hooks do not prove full coverage. A ruleset flush is not repaired.
-  (P4.3.1)
-- **Release blocker for `preexec-lab` only.** Keep it out of stock builds.
-  [Linux event delivery errors](../architecture/LINUX-SENSORS.md#file-sensor)
-  can deny an exec without a Syte decision or audit. Descriptor headroom
-  checks and group closure do not guarantee fail-open behavior.
-- **Automatic protection is separate.** Keep rules report-only until
-  global and per-rule policy, high confidence and all guards are verified.
-  In isolated disposable guests, verify stock, `off`, `audit` and ineligible
-  configurations install no permission mark. Exercise a synthetic eligible
-  match in `preexec-lab`, scope and actor exclusions, allowlist changes,
-  shutdown and uncertain audits. Verify a refused reload keeps reporting
-  without rearming and a disarm timeout leaves closure unconfirmed.
-  Measure fail-open latency under queue pressure, stalled reads and a slow
-  store. A userspace budget is not a kernel deadline. (P2.1.7, P4.2.3)
-- **CLI and outputs.** Validate `respond` against the guest agent. Connect
-  scan profiles and add scan history and daily/weekly
-  reports. Deliver alerts to journald and JSON lines, then opt-in webhooks
-  with secrets redacted by default. (P5.1.2, P5.1.4, P5.1.5, P5.2.1, P5.2.2)
+### Wave 17. One investigation across clients
+
+Use delivery, grouping and scan evidence from 10, 14 and 16. Open one
+incident timeline from a notification, Alerts or the CLI. The **incident
+lead** owns the read API and notification policy. (P5.2.1, P5.2.2, P6.7.5,
+P10.2.3)
+
+- **Evidence.** Page by stable IDs. Link member findings and Activity to
+  cited events, process lineage, software, file changes, network history,
+  scans and response records. Show observed versus inferred order, missing
+  links, splits, pruning and recovery. Keep health separate from incidents.
+- **Delivery.** Group related changes into one actionable notification with
+  a fixed reason and safe local review target. Define acknowledgement,
+  reopening and meaningful escalation without hiding a new critical finding.
+  Bound retries and dedupe across login and reconnect. Add journald and JSON
+  lines, then opt-in webhooks and email. Redact secrets and sensitive fields
+  by default. No arbitrary links or commands from evidence.
+
+**Exit.** Compare IDs, citations and severity across store, CLI and installed
+window. Verify one interruption per qualifying episode, none for isolated
+Activity, repeat delivery or score alone. Exercise client absence, hostile
+text, large incidents and failed outputs. Expose unavailable evidence;
+replay is retained state, not a complete event log.
+
+### Wave 18. Guarded desktop actions and practical recovery
+
+Use stable targets from 17 and enforce the safety gates in 10 before any
+expansion. Show preview, refusal, audited outcome and recovery eligibility
+separately in Alerts, Quarantine and Response Log. The **response lead**
+owns the action and recovery protocol.
+(P4.1.1, P4.1.2, P4.1.3, P4.2.1, P4.2.2, P4.3.1, P6.7.4, P10.1.7,
+P10.2.6, P10.2.7)
+
+- **Authorization.** Keep reads unprivileged. Resolve the bus name and
+  independently review [proposed ADR-0022](../decisions/0022-desktop-ack-helper.md)
+  and polkit policy before shipping acknowledgement. Bind it to the reviewed
+  alert ID, revision and agent run. Refuse stale acknowledgements after a
+  repeat, reopen or restart. Test that refusal, cancellation and denial write
+  nothing. Require per-action authorization and agent-side guards. No
+  elevated renderer or reconnect replay.
+- **Exceptions.** Preview the exact allowlist scope, reason and expiry.
+  Audit addition, removal and expiry. Verify unrelated matches remain visible
+  and acknowledgement grants no exception.
+- **Stock response.** Finish the [guest checks](README.md#experimental-manual-response)
+  before widening any action. Validate `respond` on the production path:
+  peer and namespace checks, missing `SO_PEERPIDFD`, one-use previews,
+  suspend-aware expiry, changed or exempt targets, rate limits, redacted
+  history and store failure before and after intent. Check actual state and
+  receipts across restart. Resolve stranded claims without replaying effects.
+- **Processes and network.** Verify kill and kill-tree, task pins, PID reuse,
+  membership changes, protected processes, operator SSH and partial stops.
+  Require durable per-member progress before multi-member suspend/resume.
+  Test single-peer block/unblock, iproute2 JSON, nft compatibility, receipt
+  ownership and expiry alongside other firewall managers. Check NEW-only
+  rules including forwarded containers. Keep isolation separate, expiring
+  and safe for loopback, allowlisted traffic and operator SSH.
+- **Vault.** Prove quarantine and restore on a supported filesystem with
+  pre-existing active fs-verity both ways. Verify exact names, pinned identity,
+  metadata, package ownership, occupied paths, unsupported earlier entries,
+  inventory and retention. Inject move, chmod, sync, rollback and audit failures.
+  Inspect both locations and the receipt. Track rescan unavailable, scheduled,
+  incomplete and completed separately, including the 32 MiB scanner versus
+  64 MiB vault limits. Scheduling is not a verdict.
+- **Ordinary files: design investigation only.** Separately review writer and
+  mapping exclusion, descriptor pinning through replacement, crash-safe
+  rollback, no-overwrite restore and package recovery. A copy is not
+  containment. Without proof, refuse; never relax the fs-verity path.
+
+**Exit.** Require live positive and refusal cases for each action and
+recovery in isolated stock guests. No effect without confirmed intent, no
+wrong target, no replay and no success for a partial or unknown outcome.
+Kill is irreversible; identical-layout re-exec may be indistinguishable.
+Forward hooks cannot prove full coverage or repair a flushed ruleset.
+
+### Separate lab gate: pre-execution denial
+
+Keep `preexec-lab` out of stock builds. Keep rules report-only until
+explicit global and per-rule policy, high confidence and all [guards](../architecture/RESPONSE.md)
+are verified. [Kernel delivery failures](../architecture/LINUX-SENSORS.md#file-sensor)
+can deny execution without a Syte decision or audit. Descriptor headroom
+and group closure cannot prevent this. It blocks release of the experiment,
+not stock monitoring. (P2.1.7, P4.2.3)
+
+In isolated disposable guests, prove stock, `off`, `audit` and ineligible
+configurations set no permission mark. Separately exercise a synthetic
+eligible lab match, exclusions for helpers, actors and scope, allowlist
+changes, shutdown and uncertain audits. A refused reload after disarm must
+keep reporting without rearming; a disarm timeout leaves closure unknown.
+Measure full wait and fail-open latency under queue pressure, stalled reads
+and slow storage. A userspace budget is not a kernel deadline.
 
 ## 4. Polish installation and ship the Linux MVP
 
-- **Native packaging.** Build deb and rpm packages with the verified sensor,
-  config, pack and service. Resolve admin membership through NSS. Test boot
-  before login, crash recovery, stop/disable alerts and recovery from failed
-  activation or removal. (P5.3.2, P5.3.7, P5.3.6)
-- **Desktop distribution.** Extend the portable install and removal choices
-  to native packages with icons and AppStream metadata. Verify both removal
-  outcomes, relogin, notification catch-up and no duplicate helper. Only XDG
-  autostart has installed evidence; check the systemd user launcher, lingering
-  sessions, accessibility, HiDPI and other supported desktops. Verify the
-  Groups sidebar, Atlas, health and capability details, hook and drop
-  summaries, TCP filters and adaptive page controls in the installed guest
-  at enlarged text sizes. Check partial alert history and retry after long
-  runs of Activity, beyond the isolated browser checks.
-  (P10.3.2, P10.3.4, P10.3.5, P6.7.8, P10.3.3, P10.3.6, P10.2.8)
-- **Desktop actions are separate from read access.** Before shipping the
-  proposed acknowledgement helper, resolve the bus name, review polkit
-  policy and test authorization, cancellation and stale alerts in an installed
-  guest. Keep other mutations unavailable until their guarded backends and
-  per-action authorization exist. Show real risk scores only once computed.
-  (P10.1.7, P10.2.3, P10.2.6, P10.2.7)
-- **MVP gate.** Combine first-run scans, baseline and first-seen learning in
-  audit mode. Document installation, tuning and safe opt-in protection. Tag
-  the MVP only after the Linux P1–P5 work and release checks pass; a signed
-  preview is not that gate. (P5.3.4, P5.4.1, P5.4.2)
+### Wave 19. Consolidation, installation and accessibility
+
+Use the validated views and guards from 10–18. Give desktop users one
+install, consistent navigation and an accessible path from health to
+review. Preserve headless operation. The **packaging lead** owns the install
+and client lifecycle contract. (P5.3.2, P5.3.4, P5.3.6, P5.3.7, P5.4.1, P5.4.2,
+P6.7.8, P10.2.8, P10.3.2, P10.3.3, P10.3.4, P10.3.5, P10.3.6)
+
+- **Packaging.** Build signed deb and rpm packages with verified sensor,
+  service, config and pack, plus desktop icons and AppStream metadata where
+  requested. Resolve admin membership through NSS. Preserve CLI-only installs
+  and both desktop removal choices; unattended removal keeps the service.
+- **Lifecycle.** Combine first-run scans, baseline and learning in audit.
+  Check boot before login, crash, stop/disable alerts, failed activation and
+  removal, relogin and catch-up. Verify the systemd user launcher as well as
+  XDG autostart, lingering sessions and no duplicate helper.
+- **Desktop.** Consolidate repeated controls without hiding evidence. Verify
+  Groups, Atlas, health, capabilities, hooks, drops, TCP filters, history,
+  partial read retry and adaptive paging. Bound refresh work. Check keyboard,
+  focus, screen reader, contrast, enlarged text and HiDPI on supported
+  desktops. Repeat narrow-window validation in installed GTK/WebKit.
+- **Pre-MVP measurements and retention.** Repeat the process baseline with
+  whole-list sampling, concurrent readers, saturated send latency, rule and
+  allowlist fan-out, file, network, scan and reload loads. Measure queue loss,
+  disk high-water marks and retention lag. Prove safe migration and recovery
+  for older stores without `auto_vacuum`. A page cap is not a disk cap.
+  (P1.5.1, P1.5.8, P5.3.3)
+
+**Exit.** Verify one agent, one helper per session, no duplicate notifications
+and reachable controls after install, upgrade and relogin. Check both removal
+outcomes against the selected service and data retention policy.
+Document support gaps, setup, tuning and safe opt-in protection. One desktop
+session does not establish distribution support.
+
+**MVP gate.** Require the measurements and retention work above before
+tagging, alongside all Linux P1–P5 and applicable pre-tag checks. A signed
+preview, partial feature or lab evidence does not meet this gate.
 
 ## 5. Harden for v1
 
-- **Scanner and service.** Isolate scanning with input-only access, no network
-  and resource limits. Bound archive expansion before fuzzing scanner, rule
-  and socket inputs. With real sensor and action requirements known, reduce
-  service privileges, guard files with LSM or FIM fallback, and test protected
-  disable and remote tamper alerts. (P6.3.2, P6.5.1, P6.3.1, P6.1.3, P6.1.1,
-  P6.1.2)
-- **Updates.** Verify the release helper against GitHub on the next approved
-  release. Extend release signing to native packages. For independent
-  pack updates, verify signatures before parsing, reject downgrades, swap
-  atomically, invalidate caches and test rollback and key rotation.
-  (P6.2.1, P6.7.3, P6.2.2)
-- **Coverage.** Add bounded optional ClamAV checks, USB alerts and mount scans,
-  and lower-severity unwanted software findings. Report gaps on fallback
-  sensor backends. Add redacted email and expiring host isolation that keeps
-  loopback, allowlisted traffic and operator SSH reachable.
-  (P6.5.2, P6.5.3, P6.5.4, P6.7.7, P6.7.5, P6.7.4)
-- **Detection depth.** Attribute traffic totals and DNS to applications before
-  adding offline network intelligence, unusual login, upload and miner rules.
-  Use provenance and first-seen history to score trees and trigger deeper
-  scans. Validate device-access, install-script and boot-integrity alerts
-  against benign workloads. (P6.7.1, P6.7.2, P6.6.3, P6.6.2, P6.6.7, P6.6.1,
-  P6.6.4, P6.6.5, P6.6.6)
-- **v1 gate.** Publish packaged VM matrix results and measurements against
-  targets: idle under 1% of one core, build overhead under 5%, typical RSS
-  under 150 MB, p99 alert latency under 100 ms and permission cache hits
-  under 5 ms. Complete external review and remaining v1 checks before tagging.
-  (P6.4.1, P6.4.2, P6.4.3, P6.4.4)
+### Wave 20. Measured budgets, hardening and release gates
+
+After integrated packaging, show measured support, fallback limits and
+service degradation in `status`, Overview and Settings. The **release lead**
+owns the acceptance matrix. (P0.1.10, P0.2.10, P6.1.1, P6.1.2, P6.1.3,
+P6.3.1, P6.4.1, P6.4.2, P6.4.3, P6.4.4, P6.7.7)
+
+- **Performance.** Repeat the pre-MVP measurements with the full v1 feature
+  set on the packaged [VM matrix](../../tests/README.md#vm-matrix). Compare
+  losses, storage growth and latency with the earlier results.
+- **Hardening.** Fuzz bounded scanner, archive, rule and IPC inputs. Reduce
+  service privileges against actual sensor and action requirements. Verify
+  LSM guards or FIM fallback, protected disable and remote tamper alerts.
+  Measure actual event delivery and unsupported rules on fallback backends.
+- **Release.** Confirm private reporting, branch protections and required
+  checks on pushes and fork PRs. Refresh CI pins and preview support and
+  security guidance. Verify the release helper against GitHub on the next
+  approved release. Do not infer support from startup probes or one benchmark.
+
+**v1 gate.** Before tagging, require the earlier safety gates, independent
+external review, all v1 checks and passing CI on the exact commit. Publish
+packaged VM matrix results against the
+[budgets](../PLAN.md#8-performance-budgets-and-efficiency-design): idle under
+1% of one core, build overhead under 5%, typical RSS under 150 MB and p99
+sensor-to-alert latency under 100 ms. Measure the lab permission path
+separately: p99 cache hit under 5 ms and cache misses against the configured
+budget. Meeting timing targets alone cannot clear the lab safety blocker.
+
+**Publication gate.** The approved tag triggers an unsigned draft. Check
+its assets against the manifest, sign the manifest offline and verify the
+signature before publication. A tag or draft is not a signed release.
 
 ## 6. After v1
 
-- **Advanced Linux detection.** Build on flow and DNS telemetry for metadata,
-  beaconing and tunneling signals. Keep flagged-flow capture opt-in, capped
-  and local. Use host baselines and file events for anomaly and ransomware
-  checks. (P7.1.1, P7.1.2, P7.1.3, P7.2.1, P7.2.2)
+- **Advanced Linux detection.** Gate packet metadata, beaconing and DNS
+  tunneling on attributed flows and DNS. Keep flagged-flow capture opt-in,
+  capped and local. Gate full host baselines and ransomware heuristics on
+  validated file coverage, learning, benign bulk controls and measured false
+  positives. (P7.1.1, P7.1.2, P7.1.3, P7.2.1, P7.2.2)
 - **Host protection.** Use kernel and container context for cross-view and
   escape checks. Validate opt-in memory scans, posture reports, LSM coverage
-  beyond fanotify, snapshot restore and licensed intelligence feeds.
-  (P7.3.1, P7.3.2, P7.3.3, P7.3.4, P7.3.5, P7.4.2, P7.4.3)
+  beyond fanotify and snapshot restore. (P7.3.1, P7.3.2, P7.3.3, P7.3.4,
+  P7.3.5, P7.4.2)
+- **Intelligence feeds.** Require separate licence and redistribution review,
+  authenticated opt-in updates, expiry, delisting and rollback. Validate
+  domain boundaries, reassigned peers and benign traffic. No approval follows
+  from offline context or local IP lists. (P7.4.3)
 - **Windows, then macOS.** Document the Windows sensor and signing design,
   then demonstrate ETW events in the shared engine. Start macOS design and
   entitlement work alongside Windows after that design is set. Once approved,

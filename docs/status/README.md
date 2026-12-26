@@ -1,10 +1,16 @@
 # Syte: what works today
 
-**Signed Linux preview, not the MVP.** Syte records process activity and
-raises local alerts. Live sensors cover **process exec, fork and exit**,
-**outbound TCP connection attempts** and **changes at a few persistence
-paths**. The pack ships a few experimental behavior rules. Audit is the
-default. Even with `protect` selected, rules never act automatically.
+**Linux preview, not the MVP.** The `v0.1.5` tag contains pack v10 (10
+experimental behavior rules, including two sequences). This page describes
+**unreleased source** with pack v11 (13 experimental behavior rules,
+including three sequences). The TCP flow history, extra system watches
+and four optional monitors below are not in `v0.1.5`. Check
+`syte-ctl rules list` for the active pack and modes.
+
+By default the packaged agent attempts to observe **process exec, fork and
+exit**, **outbound TCP attempts**, selected TCP transitions and **changes at
+specific persistence paths**. UDP packets and home watches are opt-in.
+Audit is the default. Even in `protect`, behavior rules never act automatically.
 
 See [remaining work](REMAINING.md) for gaps and release criteria. Task IDs
 connect these summaries to the detailed logs in Git history. Where a feature
@@ -12,81 +18,164 @@ is partly implemented, only the working part is described here.
 
 ## Monitor a host
 
-- The systemd agent runs independently of clients. It validates TOML, reloads
-  configuration on SIGHUP, reports readiness and feeds a watchdog. Queues have
-  count and byte limits. Slow readers can lose events without stopping detection.
+- The systemd agent runs independently of clients. A missing default
+  configuration file selects defaults; an invalid file stops startup.
+  SIGHUP reloads policy and other live settings. A refused reload keeps
+  the previous configuration. Restart-only settings keep their running
+  values. Readiness and watchdog messages do not guarantee a working
+  store, control socket or sensors. Queues have count and byte limits.
+  Slow readers can lose events without stopping detection.
   (P0.1.13, P1.4.1, P1.4.2, P1.4.6, P1.4.7, P1.4.8, P1.4.9, P5.3.1)
-- The Linux eBPF sensor uses a shared CO-RE object. A bounded `/proc` snapshot
-  seeds process ancestry; live observations take precedence. The tree retains
-  exited processes for context. Startup checks the PID and time namespaces
-  and probes BTF, BPF ring buffers, the BPF LSM, cgroup v2, fanotify and
-  systemd. Without BTF or ring buffers the process sensor is not attempted.
+- Packaging requires the eBPF CO-RE object. A source build without it has
+  no process or TCP attempt sensor. After exec attaches, a bounded `/proc`
+  snapshot seeds ancestry; live observations take precedence. The tree keeps
+  some exited processes for context. Fork, exit, TCP attempt and attributed
+  file events carry at most a process key (PID and start time) for the actor,
+  not an executable snapshot. The tree does not fill in `process.exe` on
+  key-only events. Ancestry can be incomplete.
+  Startup checks the PID and time namespaces and probes BTF,
+  BPF ring buffers, the BPF LSM, cgroup v2, fanotify and
+  systemd. Outside the initial PID or time namespace, or without BTF or
+  ring buffers, the process sensor is not attempted.
   The kernel version floor and optional fanotify API checks are diagnostic;
   they do not establish file coverage or enable blocking.
   (P1.1.1, P1.1.2, P1.3.1, P1.3.2, P1.3.3, P1.3.4, P1.3.5, P1.3.6, P1.3.7,
   P1.4.3, P1.4.10)
-- The same sensor reports outbound TCP connection attempts over IPv4 and
-  IPv6 with the process that made them. `net.connect` includes refused
-  attempts without reporting the outcome. The hook sees no UDP, DNS or
-  incoming connections. (P2.2.1)
-- A fanotify sensor reports changes to `/etc/ld.so.preload` and the direct
-  children of `/etc/cron.d` and `/etc/systemd/system`, not subdirectories.
+- The same sensor reports outbound IPv4 and IPv6 TCP attempts at `SYN_SENT`.
+  `net.connect` includes refused attempts without reporting the outcome.
+  Separately, the stock sensor tracks establishment and close for recent
+  outbound attempts in memory, not as additional rule events. Only an
+  observed `SYN_SENT` to `CLOSE` counts as failure. Optional socket byte
+  counters at close are not wire totals or proof of who sent the bytes.
+  Missing transitions are unknown, not current socket state. (P2.2.1)
+- A fanotify sensor reports changes to `/etc/ld.so.preload`, `/etc/crontab`,
+  `/etc/profile`, `/etc/bash.bashrc` and direct children of `/etc/cron.d`,
+  `/etc/profile.d` and `/etc/systemd/system`, not subdirectories.
   Process attribution requires the initial PID and time namespaces and a
-  verified lifetime, never a PID alone.
+  verified lifetime, never a PID alone. This does not identify the writer.
   File identity and metadata require a matching kernel target handle and
   pinned regular child, and are absent on deletes.
   `sensor.file.ld_so_preload.watched` reports coverage of that exact name,
   not whether the file exists. (P2.1.1)
-- `syte-ctl status` and desktop Overview separate agent health, the TCP
-  attempt hook and cumulative drop reports. Even with `health ok`, check
-  the hook and each file watch in Overview or the CLI counters. Compare
-  [loss counters](../../crates/agent/README.md#check-audit-coverage)
+- Four [agent settings](../../crates/agent/README.md#optional-monitors)
+  default off and require a restart and root in host namespaces.
+  `udp_monitor` reports local unicast endpoints and payload lengths.
+  `dns_queries` requires it and adds selected outgoing UDP/53 question names,
+  not answers. Neither attributes packets to processes nor proves delivery.
+  Forwarding, ambiguous addresses, bridges or an unsupported link such as
+  TUN or WireGuard can suspend UDP capture for the whole host.
+- The two home options use inotify on at most 32 eligible local accounts
+  (`/home/<user>`, UIDs 1000–59999). They report writable closes and moves
+  into watched directories, not existing contents, nested trees or writers.
+  `scan_downloads` checks eligible single-link, user-owned files directly
+  in Downloads, excluding common partial-download names.
+  `watch_user_persistence` reports metadata only at selected shell startup,
+  SSH authorization, desktop autostart and user systemd paths.
+- **Health is a snapshot.** A successful `syte-ctl status` can report
+  degraded health. It shows the running generation, observation time in
+  agent uptime and a state and reason per check. For the four optional
+  monitors it separates requested settings, running settings and observed
+  coverage. A pending restart or paused capture can leave optional gaps
+  even with `health ok`.
+- `coverage.checks[].last_success_age_s` gives whole seconds since the last
+  success **at the status snapshot**. For successful startup `probes`, agent
+  uptime approximates the age. `delivery` dates the last verified alert write,
+  `last_scan` the last complete manual scan in the running generation and
+  `observations` the last complete published process sample. Other checks
+  have no measured age. An absent age means unknown, not zero. A later
+  failure or partial result can leave an earlier age intact. It proves
+  neither fresh events nor current success.
+- `health ok` requires live core checks for startup probes, exec, fork, exit,
+  TCP, system watches, the process tree, queues, workers, configuration,
+  rule pack, detectors, store and alert delivery. Missing required evidence,
+  truncated counters or a refused pack prevent it. At least one active
+  behavior rule, SHA-256 indicator or public YARA rule is needed. An open
+  store alone leaves delivery unknown until a verified alert write this run.
+  Compare [loss counters](../../crates/agent/README.md#check-audit-coverage)
   across reads in the same run. Missing counts are unknown; zero does not
-  prove complete capture. `events tail` streams events;
-  the process view shows observed lineage. (P1.4.4, P5.1.3)
-- `syte-ctl observations` samples the live list (up to 512 processes) for
-  resource use, executable metadata and TCP/UDP holders across readable
-  network namespaces. Desktop Network filters sampled TCP holders by
-  **Established** or **Pending (SYN)**. UDP has no TCP state. Holders show neither
-  direction, bytes transferred nor history. No sample is linked to an
-  attempt or used to raise an alert or intervene.
-  A sampled kernel session leader is not a login. A host dpkg path
-  match is only an ownership hint. An optional checksum comparison reports
-  agreement or disagreement with the dpkg record, not a trust verdict.
-  Kernel threads without executables and unix or netlink sockets are not
-  gaps. Past the deadline readers get the last sample marked stale, or
-  `unavailable`. (P10.1.2,
-  P10.1.5, P10.1.8)
+  prove complete capture. `events tail` streams live events without replay.
+  Authentication, kernel module, TCP accept and listen events have schema
+  types but no live producers in stock builds. (P1.4.4, P5.1.3)
+- **Access and mode.** Read access to the control socket exposes host-wide
+  data, including command arguments, paths and network activity. Mode `off`
+  sets the default for behavior rules; explicit rule modes can override it.
+  It does not pause collection, content checks, health alerts or access to
+  cached and stored data. Check `syte-ctl rules list` for effective modes;
+  a loaded override or `protect` setting does not establish pre-exec arming.
+- `syte-ctl observations` samples only the published live list, at most 512
+  processes, not the full internal tree. Repeated samples do not page beyond
+  that list. All clients share a cached sample refreshed on demand at most
+  once every five seconds. It covers resource use, executable metadata and
+  TCP/UDP holders across readable network namespaces. Desktop Network
+  filters TCP holders by **Established** or **Pending (SYN)**. UDP has no
+  TCP state. Holders show neither direction, byte counts nor history.
+  **Recent activity** and the CLI show up to 64 TCP flows and 64 UDP
+  observations independently of the sampled holders. Neither history
+  feeds rules or actions.
+  A response can omit history or process rows to fit. Past the two-second
+  deadline readers get the last sample marked stale, or `unavailable`.
+- A sampled kernel session leader is not a login. The on-demand host dpkg
+  lookup covers sampled executable paths, not an installed package inventory.
+  A unique path match is an ownership hint. An optional checksum comparison
+  reports whether bytes agree with the dpkg record, not a trust verdict.
+  Files up to 256 MiB can take multiple samples (4 MiB and 50 ms per pass).
+  Kernel threads without executables and Unix or netlink sockets are not
+  counted as gaps. (P10.1.2, P10.1.5, P10.1.8)
+
+**Direct guest evidence.** Eight direct Debian 13 KVM runs exited 0. The
+release-mode build and its embedded production sensor were verified
+separately. Not every run independently checked hashes inside the guest.
+The runs used pack v11 where applicable, without installing a bundle.
+Hiding BTF left
+the process sensor detached and health degraded. Other checks covered
+fanotify probes, seeded socket holders, one dpkg owner, IP list date counts
+across reloads and a cited file digest change. Loopback checks covered TCP
+and compared UDP off, UDP alone and UDP with DNS. The home watch fixture
+used both opt-ins and local hashes, not defaults.
 
 ## Detect and investigate
 
-- Default pack v10 requires agent 0.1.5 or newer. It has 16 members,
-  including 10 [behavior rules](../../rules/README.md),
-  all experimental and audit only. A match does not prove malice. A benign VM
-  scenario for
+- Default pack v11 has 19 members. Its `#min_agent: 0.1.5` is a manifest
+  requirement, not evidence that the release supplies the new inputs. The
+  [behavior rules](../../rules/README.md) are experimental and report only.
+  A match does not prove malice. A benign VM scenario for
   [LNX-EXEC-0004](../../rules/behavior/execution/LNX-EXEC-0004.yaml)
   exercises the path from exec through stored alert to CLI.
   (P3.5.1, P3.5.2, P3.5.5, P3.5.13, P1.6.1, P1.6.4)
 - [LNX-PERSIST-0003](../../rules/behavior/persistence/LNX-PERSIST-0003.yaml)
   reports changes to `/etc/ld.so.preload` at high severity. It does not
   inspect the file or establish that a library loaded. (P3.5.10)
-- Two [sequences](../architecture/DETECTION.md) report at high severity
-  with medium confidence. Both require verified execution and a second
+- `LNX-PERSIST-0006` flags system shell startup and crontab paths;
+  `LNX-PERSIST-0007` covers selected user startup and authorization names
+  with home monitoring enabled. Both are medium severity, low confidence:
+  routine administration can trigger them, and neither proves execution.
+- Three [sequences](../architecture/DETECTION.md) report at high severity
+  with medium confidence. All require verified execution and a second
   observation under the same process key within 60 seconds. The timestamps
   do not establish when a file changed or who wrote it.
   `LNX-C2-0002` pairs `/dev/shm` execution
   with an outbound TCP attempt outside excluded CIDRs and IP lists.
+  `LNX-C2-0003` pairs a memfd or deleted executable with the same kind of
+  attempt, excluding complete `/dev/shm` paths covered by `LNX-C2-0002`.
+  The executable must have zero links at exec and before and after
+  enrichment. Unlinking it only after exec does not qualify. A fast exit
+  can prevent verification. Positive matching is tested with constructed
+  events. The live fileless scenario is a **negative control** using a
+  linked executable, not evidence of an end-to-end positive detection.
   `LNX-PERSIST-0005` pairs execution under `/tmp`, `/var/tmp` or `/dev/shm`
   with a write-close or paired rename to an identified direct child of
   `/etc/cron.d` or `/etc/systemd/system`. A move reported as `file.create`
-  does not count. Neither connection success nor enablement is established.
-  The alert cites both events in order. (P3.1.4)
+  does not count. The alert cites both events in order. A shared process
+  key does not prove which image made a connection, that it succeeded or
+  that persistence was enabled. (P3.1.4)
 - The engine validates behavior rules, resolves typed fields and matches
   single events, lineage and bounded sequences. The agent verifies pack
-  inventory, applies local overrides and publishes compiled rules together
-  on reload. Evaluation limits
-  and missing home-directory inputs have health counters. If the verified
-  path is missing, for example after a rapid exit, a rule can explicitly
+  inventory and applies local overrides. At startup or with no active pack,
+  a refused pack can leave only local rules and IOC lists, possibly none.
+  With a pack active, a rejected replacement keeps the running configuration
+  and rules. Invalid local files can be skipped without rejecting a reload.
+  Evaluation limits and missing home-directory inputs have health counters.
+  If the verified path is missing after a rapid exit, a rule can explicitly
   match `process.requested_path` on the exec event. This unverified filename
   never supplies `process.exe`.
   (P3.1.1, P3.1.2, P3.1.3, P3.1.6, P3.1.7, P3.1.8, P3.1.9, P3.1.10, P3.5.6,
@@ -95,62 +184,130 @@ is partly implemented, only the working part is described here.
   reservation it is charged. A pack refused inside the compiler keeps its
   reason and findings when the local fallback fails too, and the running
   generation stays. (P3.1.11, P3.1.12)
-- **File content.** After exec the agent checks SHA-256 indicators of
-  compromise (IOCs) and hands the pinned executable to a separate YARA-X
-  worker. Neither delays execution. Rapid exits, unverified identities
-  (including overlayfs, network and FUSE filesystems) and full queues can
-  leave gaps. Verified `file.write_close` and `file.rename_to` targets in
-  the fixed watches also get bounded IOC and YARA-X checks. A verified
-  `file.create` qualifies only when the path already has an observed digest.
-  The agent loads pack and local IOC lists one local file at a time and compiles
-  YARA from verified pack bytes; reporting keeps the previous generation
-  on a refused reload.
-  The pack ships licensed starter content: 311 Linux malware SHA-256 digests
-  from ESET and 66 ESET and ReversingLabs YARA rules plus an EICAR test rule,
-  with [sources and refresh steps](../../rules/README.md). File integrity
-  monitoring (FIM) compares observed digests by path in memory only. The
-  first digest is not a known-good baseline. File exchanges or missed events
-  can leave gaps. The sensor does not read the packaged watchlists.
+- **File content.** Post-exec checks use the verified image pinned through
+  `/proc/<pid>/exe`. For an interpreted script that is the interpreter,
+  not the script. The agent checks eligible images up to 64 MiB against
+  SHA-256 indicators of compromise (IOCs). A separate worker checks the
+  pinned image with YARA-X. Neither gates execution. YARA-X targets ELF
+  files and scripts up to 32 MiB; script contents can be checked on demand
+  or through eligible file watches. Rapid exits,
+  unverified identities (including overlayfs, network and FUSE filesystems)
+  and full queues can leave gaps. Verified `file.write_close` and
+  `file.rename_to` targets in system watches can also get content checks
+  up to 32 MiB. A verified `file.create` normally needs a previous digest.
+  System shell startup and crontab targets and eligible moved-in downloads
+  can be scanned without one. `alerts.download_checked` counts delivered
+  digests, not completed YARA scans or clean results. A digest can survive
+  a YARA timeout.
+- The agent loads pack and local IOC lists and compiles YARA from verified
+  pack bytes. The pack includes 311 Linux malware SHA-256 digests from ESET.
+  Of 67 YARA definitions, 55 are public ESET and ReversingLabs rules, 11 are
+  private helpers and one is an EICAR test rule. See
+  [sources and refresh steps](../../rules/README.md).
+- File integrity monitoring (FIM) compares digests in memory for up to 4,096
+  watched system paths. Restart loses this history. First observations are
+  not known-good baselines. Neither downloads nor an initial `file.create`
+  seed this history. A content match takes precedence over a change
+  notice. File exchanges or missed events can leave gaps. The sensor does
+  not read the packaged watchlists.
   (P3.3.1, P3.3.2, P3.3.3, P3.3.7, P3.3.9, P3.3.10, P3.5.9, P2.1.3)
 - A connection attempt to an address in an IP IOC list can match a rule.
   The pack ships no IP list: supply one in the local rules directory
   ([format](../architecture/IOC-LISTS.md)). Desktop Network shows TCP hook
   attachment separately from the loaded IP count. Check Rules for the
-  effective modes of `LNX-C2-0001` (listed IP) and `LNX-C2-0002` (the
-  sequence above, which excludes listed IPs even when the first rule is
-  off). Rules and `syte-ctl status` flag loaded local IP lists
+  effective modes of `LNX-C2-0001` (listed IP), `LNX-C2-0002` and
+  `LNX-C2-0003`. Both sequences exclude listed IPs even when the first
+  rule is off. Rules and `syte-ctl status` flag loaded local IP lists
   with missing or unusable dates, future dates or dates over 30 UTC days old.
   These counts neither verify sources nor expire lists. (P3.3.1, P3.3.7, P3.5.5)
-- An executable path new to the host can match a rule, once the store has
-  recorded paths for 24 hours. It is a weak anomaly signal: only the path
-  counts, not the content, and only for an exec with a verified path. The
-  store holds a bounded number of paths and never forgets one; once it is
-  full, no new path is reported. (P3.6.1)
+- **First seen** means the store first recorded a verified executable
+  path after its 24-hour learning period. Learning starts with the first
+  stored executable path. Recorded paths stay known across restarts.
+  This signal does not establish a first-ever execution, a new installation
+  or a change in content. Failed writes and a full path store do not
+  produce a new-path signal. (P3.6.1)
 - **Alerts → Activity** separates two signals by exact, complete rule ID:
   first-seen paths (`LNX-EXEC-0009`, `anomaly`, `low` confidence and `low`
   or `info` severity) and changed content (`fim:content-changed`, `integrity`,
-  `info` severity). Both stay in the alert store and `syte-ctl alerts list`
-  with their evidence, without counting toward Alerts totals, review or
-  indicator attention. All other integrity alerts still count. The desktop
-  retains up to 200 records, favoring alerts. A refresh reads up to four
-  pages of 100 changes, continuing only after a full page of passive
-  Activity while time permits. For partial results use **Load newer alerts**.
-- Root can run `syte-ctl scan <path>` on a file or directory. The agent
-  scans it with the running content on a low-priority thread, one scan at
-  a time, never following symlinks below the requested path's parent or
-  crossing file systems, within
-  limits on size, time, entries and depth. Each file is reported matched,
-  clean, skipped with the reason, or timed out; matches are stored as
-  alerts. (P3.3.8)
-- SQLite stores alerts and evidence. The agent deduplicates repeats, groups
-  incidents, applies expiring allowlists and records health alerts. Failed
-  incident writes are retried; at start, alerts that lost their incident
-  get one back, and losses are counted. The store prunes acknowledged
-  alerts and old audit records by age and enforces a size cap, removing
-  the least recently changed alerts first and raising a health alert;
-  open, pages and prune batches stay bounded on a 100k-alert store
-  (P5.3.3). The CLI
-  lists, shows and tails alerts, inspects incidents and exposes action history.
+  `info` severity). Stored Activity is visible in `syte-ctl alerts list`
+  but does not count toward desktop Alerts totals, review or indicator
+  attention. Other integrity alerts still count. Activity can join incidents.
+  Three distinct rules at `low` or above can raise incident severity one
+  level, at most to `high`. A low first-seen alert can count;
+  an informational change cannot. This does not raise alert severities or
+  trigger a notification for the incident.
+- The desktop retains up to 200 records, favoring alerts. Refresh reads
+  changes oldest first, up to four requests of at most 100 rows. It can
+  continue through full Activity pages or retry oversized replies with
+  smaller pages at the same cursor. **Load newer alerts** resumes a partial
+  read. An unreadable single row or stalled cursor stops catch-up rather
+  than skipping records. After an agent restart the desktop reads from the
+  first retained change. For a blocked cursor use **Ctrl+K → Read alerts
+  from start**.
+- **Ctrl+K** opens a retained alert by full `boot-id/event-id` even outside
+  the loaded window or time range. The CLI can page `syte-ctl alerts list`
+  with `--since` or read `syte-ctl alerts show <id>`. With `--json`, `show`
+  uses exit 17 for a missing target, distinct from a refused read. A missing
+  record does not prove it was pruned.
+- Root can run `syte-ctl scan <path>` on a file or directory. One
+  low-priority scan runs at a time, with limits on size, time, entries
+  and depth. It skips symlinks below the requested path's parent and
+  entries on other devices. Each entry reports SHA-256 indicator and YARA
+  checks separately. `clean` means the applicable checks found no match,
+  not that the file is safe. A digest alone is not a verdict; no applicable
+  detector gives `skipped` with `no_detector`.
+  **Exit 0 requires a complete, nonempty scan with no match.** Incomplete
+  or unverified results without a match give 16, including skips, timeouts
+  and early stops. Request and protocol failures have separate codes.
+  A reported match gives 13 even with gaps. The summary counts queued and
+  dropped findings; a queued finding is not a committed alert. Status shows
+  the last manual summary without paths and marks an older generation stale.
+  (P3.3.8)
+- With unchanged audit defaults, the direct CLI check found no Activity and
+  two reviewable alerts (low exec, high scan). The unseen alert replayed
+  once. Only the scan qualified for a notice; the CLI check did not test
+  notifications. Separate state yielded no Activity and four alerts: pack
+  refusal, a mixed scan and two opt-in Downloads alerts. Both downloads
+  replayed once. Scan exits were 0 for complete clean checks, 16 for skips,
+  no detector or a file limit without a match, and 13 for a match with or
+  without gaps.
+- **Storage is best effort.** If SQLite cannot open, rules can still run
+  without stored alerts or allowlists until restart. The agent deduplicates
+  repeats, applies expiring allowlists and records health alerts. It retries
+  transient alert inserts and updates in place at most twice, subject to
+  size and age limits. Refused work can be lost. Incident changes retry in
+  order with age and attempt limits, dropping the oldest beyond 256 pending
+  changes. Alert retries never repeat a response action. Startup can relink
+  or split up to 4,096 unlinked alerts, not reconstruct every original group.
+- **Delivery** reports failure episodes, retries, known losses, budget
+  pressure and age of the last verified write. The agent logs failures by
+  episode independently of SQLite. Only a committed insert or changed
+  repeat after the failure can confirm recovery. That does not repair
+  earlier losses. Counters can overlap and reset on restart; gaps before
+  this run are unknown.
+- Age pruning targets acknowledged alerts outside open incidents and
+  eligible old audit records. The agent also reclaims **only acknowledged
+  alerts** under size pressure. Inserts and repeats leave 64 KiB of headroom
+  for acknowledgements or roll back if bounded reclamation cannot make room.
+  New findings can be lost, but open alerts stay. The cap measures database
+  pages in use, not disk usage; the store can stay over budget. Size pruning
+  signals `agent:store-capped`. Pruned records cannot be replayed. Store tests
+  cover opening, paging and pruning a 100k-alert store and, separately,
+  replay of an unseen open alert after pruning with and without reopening
+  the store. (P5.3.3)
+- The direct guest reported two lost findings and one warning without a
+  store. At a 16 MiB cap, 44 inserts and four updates failed. After
+  acknowledgements, writes recovered at the same cap. Two unseen Downloads
+  alerts survived forced pruning and replayed once each with their original
+  close citations, one without and one with an agent restart. The incident
+  tracker reported 3,159 overflow closures, distinct from lost writes.
+- A partial contention check (exit 3) showed insert and update queue
+  refusals, SQLite timeouts and recovery only after later commits. In a
+  separate check, retrying an idle incident close succeeded but delivery
+  stayed degraded until a later alert commit. A host timeout left no runner
+  exit status for that check. Neither check counts as a pass.
+- The CLI lists, shows and tails alerts, inspects incidents and exposes
+  action history.
   Root can acknowledge alerts, edit allowlists, set or reset rule overrides
   and change the configured mode. (P1.4.5, P1.6.2, P1.6.3, P1.6.5, P1.6.6,
   P3.2.1, P3.2.2, P3.2.3, P3.2.4, P5.1.1, P5.1.6, P5.1.7, P5.1.8, P5.1.9,
@@ -161,37 +318,67 @@ is partly implemented, only the working part is described here.
 Stock builds have no exec permission responder. The non-default
 [preexec-lab feature](../architecture/RESPONSE.md#experimental-pre-exec-denial)
 adds a separate opt-in for known-bad SHA-256 matches on eligible files
-directly in `/var/tmp`. The bundled list cannot arm it. Check `syte-ctl status`
-for actual arming, not just the configured mode. Use only synthetic fixtures
-in an isolated disposable guest.
+directly in `/var/tmp`. It requires `protect`, an active pack and an
+explicitly selected high-confidence local list of high or critical
+severity. The bundled list cannot arm it. Check `preexec.armed` in
+`syte-ctl status`, not just the configured mode. The responder aims to
+allow uncertain cases. Use only synthetic fixtures in an isolated
+disposable guest.
 
 In an offline Debian 13 KVM guest, earlier stock and lab builds passed the
 [`preexec.py` comparison](../../tests/integration/README.md#preexecpy)
 after an inherited capability was dropped. This does not establish fail-open
-behavior. **Release blocker for the experiment:**
-[Linux can deny an exec before event delivery](../architecture/LINUX-SENSORS.md#file-sensor),
-without a Syte decision or audit.
+behavior. [Denial before delivery](../architecture/LINUX-SENSORS.md#file-sensor)
+can leave no Syte decision or audit. This blocks release of the experiment,
+not stock monitoring.
 
 ## Experimental manual response
 
 Stock builds include [`syte-ctl respond`](../../crates/ctl/README.md#manual-response)
 for local root only. Even preview requires `SO_PEERPIDFD` (Linux 6.5+ or a
 working backport) on x86_64 or aarch64.
-Preview is audited and takes no action. Forward apply requires configured
-`protect` and a separate one-use confirmation within 60 seconds, including
-system suspend. Kill is irreversible. Only `kill-tree` supports multiple tree
-members. Resume needs a `done` suspension, never a pending intent. Vault
-moves require pre-existing active fs-verity. A ten-minute IP block applies
-only to new tracked traffic, including forwarded container traffic. All
-recovery needs a matching receipt and fresh confirmation in any mode.
-`actions list` and the read-only desktop show
-redacted history, not live state. A pending result means the effect is
-unknown. See [limits](../architecture/RESPONSE.md).
+Preview is audited and takes no action. Forward actions require an open
+behavior or malware alert from this agent run, less than five minutes old,
+with high or critical severity, at least medium confidence and triggering
+events. Manual scan results alone do not qualify. Apply requires configured
+`protect` and a one-use confirmation within 60 seconds, including system
+suspend. Recovery in any mode needs a matching receipt and fresh confirmation.
 
-A supplemental Debian 13 KVM check used the stock build, production sensor
-and an inert `sleep` copy in a separate `tty1` login. Suspend and
-receipt-bound resume succeeded. In `audit`, preview returned `simulated`
-and forward apply was refused. The agent also refused a read-only peer,
+- Process actions require a matching live subject and verified executable
+  identity. The guard rejects images marked `(deleted)`. Each target must
+  be single-threaded, untraced and in a separate login from the operator,
+  with a distinct audit session, a systemd user session scope and
+  `NoNewPrivs: 1`. All UIDs, GIDs, supplementary groups and the login UID
+  must match one UID in 1000–59999. Effective, permitted, inheritable and
+  ambient capabilities must be empty.
+- `kill` and `kill-tree` also require high confidence, which no default
+  behavior rule, bundled hash list or YARA alert supplies. Kill is
+  irreversible. Only `kill-tree` supports multiple members. Resume needs a
+  `done` suspension, never a pending intent.
+- `block-ip` needs a single contributing event with one eligible public
+  outbound TCP peer and a verified live host process. Neither a sequence
+  nor passive history qualifies. The default pack alone cannot supply this
+  alert: `LNX-C2-0001` needs a local IP list. A ten-minute block covers new
+  tracked traffic for the address, including forwarded container traffic,
+  not just that process.
+- Quarantine requires one identified, hashed `root:root` regular file up
+  to 64 MiB with one link directly in `/tmp` or `/var/tmp`. Files in
+  Downloads do not qualify. Both preview and apply require `--force` to
+  acknowledge uncertain package ownership. The file and vault must be on
+  the same supported root mount. Both moves require pre-existing active
+  fs-verity. Restore needs the original directory, a vacant name and
+  matching vault evidence. A scheduled rescan is best effort, not a verdict.
+
+`actions list` and the read-only desktop show redacted history, not live
+state or a vault inventory. The desktop cannot apply or undo actions. A
+pending result means the effect is unknown. See
+[limits](../architecture/RESPONSE.md).
+
+**Earlier evidence, not validation of this source.** The `v0.1.5` tag
+already documents a supplemental Debian 13 KVM check with a stock build,
+the production sensor and an inert `sleep` copy in a separate `tty1` login.
+Suspend and receipt-bound resume succeeded. In `audit`, preview returned
+`simulated` and forward apply was refused. The agent also refused a read-only peer,
 token replay, a spent receipt and quarantine preview of an unsealed file.
 The guest root filesystem lacked fs-verity support. Successful quarantine
 and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-validate-guarded-response-and-operator-controls).
@@ -211,22 +398,43 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   publication remain separate maintainer steps. (P6.2.1)
 - The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
   overview, alerts, processes, network, files, quarantine, allowlist, response
-  log, rules and settings. Overview and Settings show the same health and
-  degradation reasons as `syte-ctl status`. Startup probes mark required
-  capabilities and show reported details. Groups navigation and the Atlas
-  overview lead to
+  log, rules and settings. Overview and Settings share the CLI's health
+  assessment and show coverage, delivery and the last manual scan summary.
+  Startup probes mark required capabilities and show reported details.
+  Groups navigation and the Atlas overview lead to
   [eight adaptive lists](../../crates/desktop/ui/README.md#list-pages). Page
   controls stay visible as the list resizes, independently of agent batches.
-  No desktop acknowledgement helper ships. Installed desktop checks cover
-  Ubuntu 24.04 GNOME on X11 and Wayland, not the full CLI
-  matrix. (P10.1.1, P10.1.3, P10.1.4, P10.2.1, P10.2.2, P10.2.3, P10.2.4,
+  No desktop acknowledgement helper ships. Earlier installed desktop checks
+  cover Ubuntu 24.04 GNOME on X11 and Wayland, not the full CLI matrix.
+  They do not validate these unreleased changes.
+  (P10.1.1, P10.1.3, P10.1.4, P10.2.1, P10.2.2, P10.2.3, P10.2.4,
   P10.2.5, P10.2.6, P10.2.7, P10.2.8, P10.3.6)
-- XDG autostart launches the indicator and login helper. It reconnects and
-  notifies on open high or critical alerts, including login catch-up. A batch
-  shows count and highest severity and can include one fixed sequence reason
-  and numeric PID, never command lines, paths or addresses. Closing
-  the window leaves the helper and agent running. (P6.7.6, P6.7.8, P10.3.1,
-  P10.3.3)
+- XDG autostart launches the indicator and login helper. **Watching**
+  requires the same core health assessment as the CLI, consistent policy,
+  a rule default other than `off` and no open alert needing review. The
+  indicator checks up to eight pages of 32 open records per probe. If
+  Activity fills that budget, it reports an incomplete check and verifies
+  the saved position before resuming. The helper can warn of delivery
+  failures from live status even when the alert store is unavailable.
+- Alert notifications are best effort for open high or critical alerts.
+  Login reads up to 32 open alerts, then tails remaining changes. Batches
+  hold up to 256 alerts with at least ten seconds between attempts. The
+  helper holds its checkpoint on failed delivery or unknown alert state
+  and rechecks open alerts on agent restart. Replay reflects retained state,
+  not every change. Bounded in-memory deduplication can allow repeat notices.
+  Each batch names the count, highest severity and one alert's full ID
+  for `syte-ctl alerts show`. It can include a fixed sequence reason and PID,
+  never captured command lines, paths or addresses. Closing the window
+  leaves the helper and agent running. (P6.7.6, P6.7.8, P10.3.1, P10.3.3)
+- Under Xvfb, Dunst received two scan notices across an agent restart.
+  In a separate login backlog of 401 Activity rows and 257 high alerts,
+  the tracker reported two incident overflows. Dunst received two redacted
+  batches (256 + 1), then one notice for a new high alert after restart.
+  No extra notices appeared during observation. The tray signalled attention.
+  Using the full alert ID from a pre-restart notice, **Ctrl+K** opened the
+  alert outside the desktop's 200 rows. At 450×300, native GTK/WebKit
+  Overview matched CLI `health ok`; the toolbar stayed fixed, content
+  scrolled to the last panel and AT-SPI showed focus on Overview after Home.
 
 ## Project foundations
 
