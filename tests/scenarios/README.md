@@ -60,7 +60,7 @@ directory. That interpreter checks isolation and attempts TCP port 9 on
 sent. It prints `pid=<pid> program=<path>`. The copy and directory are
 removed; the namespace disappears on exit. Never remount a `noexec` path.
 
-With pack v9, the exec and connect hooks, verified executable identity and
+With pack v10, the exec and connect hooks, verified executable identity and
 no local IP list, expect one high severity, medium confidence `LNX-C2-0002`
 alert citing the exec and only the `192.0.2.1` attempt under the same process
 key within 60 seconds. A listed destination should yield `LNX-C2-0001`
@@ -115,7 +115,7 @@ alive for attribution. Python prints `pid=<pid> program=<path> path=<path>`,
 checks file identity before unlinking and removes the temporary program.
 No unit, job, `systemctl` call or mount change is involved.
 
-With pack v9, the exec hook and `sensor.file.systemd_system.watched` set to
+With pack v10, the exec hook and `sensor.file.systemd_system.watched` set to
 1, expect one high severity, medium confidence `LNX-PERSIST-0005` alert
 citing the verified exec and identified `file.write_close` under the same
 process key within 60 seconds. Missing actor or file identity must not

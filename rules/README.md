@@ -11,11 +11,11 @@ Third-party content: record source URL and license in the subdirectory README be
 
 ## Pack manifest
 
-This directory is the default pack (pack id `default`). `pack.manifest`
-lists every content file with its SHA-256 and size; the agent refuses the
-whole pack if a file is missing, extra or changed, or if the manifest asks
-for a newer agent or format (docs/architecture/PACKS.md). Documentation
-files (`*.md`) are not listed.
+This directory is the default pack (pack id `default`). Pack v10 requires
+agent 0.1.5 or newer. `pack.manifest` lists every content file with its
+SHA-256 and size. The agent refuses the whole pack if a file is missing,
+extra or changed, or if the manifest asks for a newer agent or format
+(docs/architecture/PACKS.md). Documentation files (`*.md`) are not listed.
 
 Every change to a content file (a rule, list or watchlist added, removed
 or edited) updates the manifest in the same commit:

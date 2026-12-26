@@ -60,7 +60,8 @@ is partly implemented, only the working part is described here.
 
 ## Detect and investigate
 
-- Default pack v9 has 16 members, including 10 [behavior rules](../../rules/README.md),
+- Default pack v10 requires agent 0.1.5 or newer. It has 16 members,
+  including 10 [behavior rules](../../rules/README.md),
   all experimental and audit only. A match does not prove malice. A benign VM
   scenario for
   [LNX-EXEC-0004](../../rules/behavior/execution/LNX-EXEC-0004.yaml)

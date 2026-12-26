@@ -11,8 +11,8 @@ all experimental and audit only. `LNX-C2-0002` and `LNX-PERSIST-0005` need
 sequence evaluation: neither an isolated event nor a new path suffices.
 Each links two observations under the same process key within 60 seconds.
 The key identifies a process lifetime, not a particular executable image.
-`LNX-C2-0001` and `LNX-EXEC-0009` read fields
-that agents before 0.1.4 do not have, so those refuse this pack. Never install
+`LNX-C2-0001` and `LNX-EXEC-0009` read fields that agents before 0.1.4
+do not have. The default pack now requires agent 0.1.5 or newer. Never install
 the pack without the agent it is released with. The repository pack test verifies
 the manifest, parses the verified bytes and checks the resulting alerts:
 `cargo test --locked -p syte-engine --test pack_repository`.
