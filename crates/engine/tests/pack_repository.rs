@@ -95,7 +95,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 9);
+    assert_eq!(verified.manifest().version(), 10);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Ioc), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Yara), Some(1));

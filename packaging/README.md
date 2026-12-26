@@ -194,7 +194,7 @@ Each run needs a fresh, empty host target (0700). The script uses the
 no option to supply an ordinary agent. It checks the three lifecycle
 program symbols, the digest string and the complete embedded ELF byte range.
 It remaps build paths (including Cargo registry sources), scans the staged
-files for local paths and test hooks and checks the pinned default v4
+files for local paths and test hooks and checks the pinned default v10
 inventory, sizes and hashes. No loose BPF object is installed.
 
 Outputs under `CARGO_TARGET_DIR`: `syte-VERSION-linux-ARCH-MODE.tar.gz`,
@@ -426,7 +426,7 @@ connect without refreshed groups. A later ACL failure does not fail the
 service. Installation requires the ACL and successful `ctl status` and
 `ctl alerts list` as that uid with no supplementary groups or elevated
 capabilities. Both modes verify the running executable, version, process
-hooks, default v9 pack and store through systemd and `ctl`.
+hooks, default v10 pack and store through systemd and `ctl`.
 
 Also test from the actual **already logged-in** desktop session without
 sudo, `newgrp` or relogin: check `syte-ctl status --json` and
