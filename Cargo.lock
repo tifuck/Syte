@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "syte-agent"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "log",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "syte-alert-ack"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rustix",
  "syte-common",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "syte-common"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "minisign-verify",
  "serde",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "syte-ctl"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "rustix",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "syte-desktop"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "rustix",
@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "syte-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "syte-response"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "rustix",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "syte-sensor-linux"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aya",
  "rustix",
@@ -1671,14 +1671,14 @@ dependencies = [
 
 [[package]]
 name = "syte-sensor-linux-ebpf"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aya-ebpf",
 ]
 
 [[package]]
 name = "syte-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rusqlite",
  "rustix",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "syte-trusted-files"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rustix",
  "syte-common",
