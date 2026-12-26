@@ -508,6 +508,118 @@ fn pidfd_info(key: i32) -> Vec<u8> {
 }
 
 #[test]
+fn directory_self_is_filtered_without_a_child_lookup_or_loss() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    struct Sink;
+    impl EventSink for Sink {
+        fn try_send(&self, message: SensorEvent) -> Result<(), SendError> {
+            assert_eq!(
+                message.payload,
+                EventPayload::FileCreate(event("/etc/cron.d/job"))
+            );
+            Ok(())
+        }
+    }
+    let mask = libc::FAN_ONDIR | libc::FAN_ATTRIB;
+    let dot = || info(libc::FAN_EVENT_INFO_TYPE_DFID_NAME, ETC, ".");
+    let mut bytes = record(mask, &[dot(), pidfd_info(7)]);
+    let parsed = Records(&bytes).next().unwrap().unwrap();
+    assert!(parsed.directory_self.unwrap().matches(&id(0)));
+    assert!(parsed.entry.is_none());
+    assert_eq!(parsed.pidfd, Some(7));
+    assert_eq!(translate(&parsed, &ids()), Outcome::default());
+    bytes.extend(record(mask, &[pidfd_info(libc::FAN_NOPIDFD), dot()]));
+    bytes.extend(record(mask, &[dot(), pidfd_info(libc::FAN_EPIDFD)]));
+    bytes.extend(named(mask, 99, "."));
+
+    let (sensor, counters, health) = FileSensor::new(true).unwrap();
+    let (own, stop) = (SensorCounters::new(), StopSignal::new());
+    let ctx = SensorContext::new(&Sink, &own, &stop);
+    let (mut peer, owned) = UnixStream::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let fds = HashMap::from([(7, owned.into())]);
+    assert!(sensor.deliver(&bytes, fds, &mut group(), ctx).unwrap());
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    let status = own.status(sensor.name().clone());
+    assert_eq!(
+        (status.seen, status.filtered, status.sent, status.dropped),
+        (4, 4, 0, 0)
+    );
+    assert_eq!(counters.unmatched.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.malformed.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.overflow.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.actor_unknown.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.target_unknown.load(Ordering::Relaxed), 0);
+    assert!(health.0.lock().unwrap().1.is_empty());
+
+    let mut more = named(libc::FAN_ATTRIB, CRON, ".");
+    more.extend(named(libc::FAN_CREATE, CRON, "job"));
+    assert!(
+        sensor
+            .deliver(&more, HashMap::new(), &mut group(), ctx)
+            .unwrap()
+    );
+    assert_eq!(counters.malformed.load(Ordering::Relaxed), 1);
+    assert_eq!(own.status(sensor.name().clone()).sent, 1);
+}
+
+#[test]
+fn directory_self_rejects_entry_changes_and_malformed_info() {
+    let mask = libc::FAN_ONDIR | libc::FAN_ATTRIB;
+    let dot = || info(libc::FAN_EVENT_INFO_TYPE_DFID_NAME, ETC, ".");
+    for change in [
+        libc::FAN_CREATE,
+        libc::FAN_DELETE,
+        libc::FAN_MOVED_FROM,
+        libc::FAN_MOVED_TO,
+        libc::FAN_RENAME,
+        libc::FAN_CLOSE_WRITE,
+        libc::FAN_EVENT_ON_CHILD,
+        libc::FAN_Q_OVERFLOW,
+    ] {
+        for flags in [libc::FAN_ONDIR, mask] {
+            let bad = named(flags | change, ETC, ".");
+            assert_eq!(Records(&bad).next(), Some(Err(Malformed::Record)));
+        }
+    }
+    let old = info(libc::FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, ETC, ".");
+    let new = info(libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, ETC, ".");
+    let child = info(libc::FAN_EVENT_INFO_TYPE_DFID_NAME, ETC, "profile");
+    let mut with_fd = named(mask, ETC, ".");
+    with_fd[16..20].copy_from_slice(&7i32.to_ne_bytes());
+    let mut bad_padding = dot();
+    *bad_padding.last_mut().unwrap() = b'/';
+    let mut cut = dot();
+    cut.pop();
+    let mut short_pidfd = pidfd_info(7);
+    short_pidfd.pop();
+    short_pidfd[2..4].copy_from_slice(&7u16.to_ne_bytes());
+    for bad in [
+        named(libc::FAN_ONDIR, ETC, "."),
+        named(mask, ETC, ""),
+        named(mask, ETC, ".."),
+        named(mask, ETC, "./child"),
+        renamed(Some((ETC, ".")), None),
+        renamed(None, Some((ETC, "."))),
+        with_fd,
+        record(mask, &[old]),
+        record(mask, &[new]),
+        record(mask, &[bad_padding]),
+        record(mask, &[cut]),
+        record(mask, &[dot(), dot()]),
+        record(mask, &[target_info(), dot()]),
+        record(mask, &[dot(), child]),
+        record(mask, &[dot(), short_pidfd]),
+        record(mask, &[dot(), pidfd_info(-3)]),
+        record(mask, &[pidfd_info(7), dot(), pidfd_info(8)]),
+    ] {
+        assert_eq!(Records(&bad).next(), Some(Err(Malformed::Record)));
+    }
+}
+
+#[test]
 fn old_kernels_keep_the_best_supported_group_and_only_retry_einval() {
     for unsupported in [
         0,

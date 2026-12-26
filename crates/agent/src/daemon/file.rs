@@ -196,6 +196,8 @@ struct Record<'a> {
     /// Lookup key only. Parsing bytes never grants ownership.
     pidfd: Option<i32>,
     target: Option<Fid<'a>>,
+    /// The directory itself, never a child name for lookup.
+    directory_self: Option<Fid<'a>>,
     entry: Option<Entry<'a>>,
     /// The source of a `FAN_RENAME`.
     old: Option<Entry<'a>>,
@@ -297,7 +299,7 @@ fn collect_pidfds(
 fn parse_record(record: &[u8]) -> Option<Record<'_>> {
     let mut fields = record.get(8..)?;
     let mask = u64::from_ne_bytes(take(&mut fields)?);
-    let _fd = i32::from_ne_bytes(take(&mut fields)?);
+    let event_fd = i32::from_ne_bytes(take(&mut fields)?);
     let pid = i32::from_ne_bytes(take(&mut fields)?);
     let mut infos = infos(record)?;
     let mut parsed = Record {
@@ -305,20 +307,23 @@ fn parse_record(record: &[u8]) -> Option<Record<'_>> {
         pid,
         pidfd: None,
         target: None,
+        directory_self: None,
         entry: None,
         old: None,
         new: None,
     };
+    let mut non_pidfd_infos = 0;
     while !infos.is_empty() {
         let (kind, mut body) = take_info(&mut infos)?;
-        let slot = match kind {
-            libc::FAN_EVENT_INFO_TYPE_PIDFD => {
-                let fd = i32::from_ne_bytes(body.try_into().ok()?);
-                if parsed.pidfd.replace(fd).is_some() {
-                    return None;
-                }
-                continue;
+        if kind == libc::FAN_EVENT_INFO_TYPE_PIDFD {
+            let fd = i32::from_ne_bytes(body.try_into().ok()?);
+            if parsed.pidfd.replace(fd).is_some() {
+                return None;
             }
+            continue;
+        }
+        non_pidfd_infos += 1;
+        let slot = match kind {
             libc::FAN_EVENT_INFO_TYPE_FID => {
                 if parsed.target.replace(parse_fid(&mut body)?).is_some() {
                     return None;
@@ -330,9 +335,29 @@ fn parse_record(record: &[u8]) -> Option<Record<'_>> {
             libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME => &mut parsed.new,
             _ => continue,
         };
-        if slot.replace(parse_entry(body)?).is_some() {
+        let fid = parse_fid(&mut body)?;
+        // FAN_REPORT_NAME supplies a NUL-terminated, four-byte-padded dot
+        // for the directory itself. Only ATTRIB can do this on our marks.
+        if kind == libc::FAN_EVENT_INFO_TYPE_DFID_NAME
+            && mask == (libc::FAN_ONDIR | libc::FAN_ATTRIB)
+            && body == b".\0\0\0"
+            && !fid.handle.is_empty()
+        {
+            parsed.directory_self = Some(fid);
+            continue;
+        }
+        if slot.replace(parse_entry(fid, body)?).is_some() {
             return None;
         }
+    }
+    // A self notification has no separate target or other name. Check
+    // after parsing every field: the optional PIDFD can come first or last.
+    if parsed.directory_self.is_some()
+        && (non_pidfd_infos != 1
+            || event_fd != libc::FAN_NOFD
+            || parsed.pidfd.is_some_and(|fd| fd < libc::FAN_EPIDFD))
+    {
+        return None;
     }
     Some(parsed)
 }
@@ -353,8 +378,7 @@ fn parse_fid<'a>(body: &mut &'a [u8]) -> Option<Fid<'a>> {
     })
 }
 
-fn parse_entry(mut body: &[u8]) -> Option<Entry<'_>> {
-    let fid = parse_fid(&mut body)?;
+fn parse_entry<'a>(fid: Fid<'a>, body: &'a [u8]) -> Option<Entry<'a>> {
     let name = &body[..body.iter().position(|b| *b == 0)?];
     (!name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/'))
         .then_some(Entry { fid, name })
@@ -395,6 +419,10 @@ fn locate<'a>(entry: Option<Entry<'a>>, ids: &Ids) -> Option<(Entry<'a>, usize)>
 /// Translates one record (module docs, events).
 fn translate(record: &Record<'_>, ids: &Ids) -> Outcome {
     let mut out = Outcome::default();
+    if let Some(dir) = record.directory_self {
+        out.unmatched = !ids.iter().flatten().any(|id| dir.matches(id));
+        return out;
+    }
     let locate = |entry| locate(entry, ids);
     let (entry, old, new) = (locate(record.entry), locate(record.old), locate(record.new));
     out.unmatched = [entry, old, new].iter().all(Option::is_none);
