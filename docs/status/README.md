@@ -125,6 +125,20 @@ is partly implemented, only the working part is described here.
   Kernel threads without executables and Unix or netlink sockets are not
   counted as gaps. (P10.1.2, P10.1.5, P10.1.8)
 
+**Installed watch ages.** Five checks covered four directories, two checks
+sharing `/etc`. After fresh install and again after agent restart, ages
+started unknown, reached zero at the first scheduled recheck near 30
+seconds and then increased. Matching ages cannot prove independence;
+unit tests cover that with staggered rechecks.
+
+- On Debian 13, 13 paired JSON and text CLI samples per run covered two
+  rechecks, near 30 and 60 seconds. The file event counters (`seen`,
+  `filtered`, `sent`) stayed at zero.
+- On GNOME Wayland, the CLI, Overview and Settings covered one recheck
+  per run. Both screens shared the zero-age snapshot. Later, separate
+  snapshots showed 8 seconds in Settings and 9 or 10 in Overview. The
+  keyboard opened the watch details in Overview in all six checks.
+
 **Direct guest evidence.** Eight direct Debian 13 KVM runs exited 0. The
 release-mode build and its embedded production sensor were verified
 separately. Not every run independently checked hashes inside the guest.
@@ -484,6 +498,28 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   - A burst queued 48 findings. There were 33 new commits (34 that boot,
     including the prior write) and 15 refused inserts. The CLI and both
     screens showed `health ok` with all 15 historical losses still visible.
+- **GNOME Wayland opt-ins.** Settings showed unknown write age before a
+  verified write, then zero seconds. Retry refreshed an expired snapshot.
+  With the topology changed before opt-in, UDP and DNS capture started
+  paused. The CLI and both screens showed opt-out pending restart while
+  the running settings stayed on. Restoring both requests and the topology
+  resumed capture without another restart. The tray cleared both gaps.
+  `network.udp.dropped` stayed at zero. **Recent activity** showed UDP
+  and DNS records but flagged a separate sampling gap.
+  In a separate run, changing topology during capture failed the zero-loss
+  check: two UDP drops were reported. Capture resumed, but both monitors
+  retained `loss_since_start` despite overall `health ok`.
+- **GNOME Wayland scans.** Eight CLI and 18 screen checks passed. With
+  throttled reads, a file timeout gave 16 alone or 13 alongside a match.
+  The overall timeout gave 16 and queued nothing. Settings showed one
+  insert that boot from the earlier match. With configured inert rules,
+  the fixed YARA hit cap omitted one hit before queuing. Settings showed
+  17 committed inserts. Neither screen retained stale values on disconnect.
+- At 450×300 on Wayland, wheeling over the toolbar left the page still;
+  wheeling over content scrolled only the main pane. End exposed **Alerts
+  over time** and its legend; Home returned to the top. With the range
+  control focused, End and Home visibly selected **All loaded** and
+  **Last hour**. The original **Last 24 hours** selection was restored.
 - **Earlier desktop build.** The local unsigned pack v11 preview passed the
   [Ubuntu 24.04 GNOME check](../../tests/desktop/README.md#what-a-pass-verifies)
   on X11 and native Wayland. It uses a severity override, not default alert
@@ -502,12 +538,16 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   an alert with acknowledgement disabled. At 450×300 on X11 the toolbar
   stayed fixed, only content scrolled and End/Home reached the last panel
   and returned to the top.
-- **Earlier GNOME Wayland catch-up.** With 401 Activity rows and 257 high
-  alerts, the agent reported two incident overflows. GNOME accepted two redacted
-  batches (256 + 1) and one live notice after reconnect. No extras were
-  observed. Acceptance does not prove display. All three IDs resolved.
-  The desktop opened a prior alert outside the 200 loaded rows and
-  distinguished a missing ID.
+- **GNOME Wayland catch-up.** All 401 Activity rows and 257 high alerts
+  remained open across agent restart before login. Two incidents closed
+  on overflow. GNOME accepted redacted batches of 256 and 1, then a live
+  notice. All three IDs resolved. The desktop opened a prior alert outside
+  the 200 loaded rows and distinguished a missing ID.
+  With the notification client interrupted before submission, the helper
+  retried once. GNOME accepted one redacted batch combining the pending
+  and new alerts and naming the pending alert by ID. No extras were seen.
+  This tested neither GNOME rejection nor display, and did not verify all
+  cited events.
 - **Earlier Debian 13 checks under Xvfb, not GNOME.** The login helper
   recovered from failed submission across agent restart.
   In the final backlog check, 401 Activity rows and 257 high alerts produced
@@ -516,12 +556,25 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   during observation. All three notice IDs resolved. **Ctrl+K** opened a
   prior-boot alert outside the 200 loaded rows. AT-SPI exposed both Settings
   mode pairs. This is not a screen reader test.
-- **Earlier Xvfb checks at 16 MiB.** Without the login helper, the desktop
-  showed 15 failed inserts and two failed updates, then recovery after
-  acknowledgement with all 17 losses still visible. In a separate pruning
-  run the CLI replayed each of two unseen Downloads alerts once with its
-  original close citation, one across agent restart. Desktop and helper
-  replay were confirmed only without restart, with one Dunst notice.
+- **Debian 13 under Xvfb, 16 MiB cap.** Two unseen Downloads alerts
+  survived forced pruning, one across agent restart. The CLI and desktop
+  replayed each once with its original close citation. After restart the
+  desktop read all 32 pages (3,156 records, 200-row window). Dunst showed
+  one replay notice per fresh helper login without live publication.
+  Each login listed open alerts afresh. The helper keeps its checkpoint
+  in memory only.
+- In a separate run at that cap, 15 inserts and two updates failed.
+  The desktop showed all 17 losses after recovery at the same cap. The
+  tray flagged limited coverage during both episodes and cleared it on
+  recovery. Dunst accepted one warning and one recovery per episode.
+  These were failed writes, not queue refusals.
+- **Queue refusals under Xvfb.** Of 64 updates, 34 committed and 30 were
+  refused. Of 48 inserts, 33 committed and 15 were refused. The agent
+  logged two warnings and two recoveries. Only post-commit client states
+  were observed. The desktop distinguished queued work from commits and
+  showed all 45 losses despite `health ok`. The tray showed no coverage
+  limit. Dunst accepted one gap notice per episode, with no duplicates
+  through a second poll.
 
 ## Project foundations
 
