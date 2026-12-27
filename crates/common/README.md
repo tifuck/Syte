@@ -45,6 +45,8 @@ The types describe the wire format, not which events a sensor produces:
   (non-blocking `try_send`), `SensorEvent` and `EventStamper` (the
   pipeline adds the ids), `SensorCounters`, `StopSignal`,
   `SensorContext`, `SensorError`. Drop priorities are in `kind.rs`.
+  `SensorContext::try_emit` distinguishes admission from a full or closed
+  queue. `emit` reports only whether the sink remains open.
   `SensorEvent::size_estimate` gives the bytes an event keeps alive.
 - `heap.rs`: the size estimate behind it (P1.4.8): inline size plus owned
   heap, summed per field by a crate-private trait with exhaustive patterns,
@@ -183,6 +185,10 @@ The types describe the wire format, not which events a sensor produces:
   `restart_required`, `paused`, `degraded`, `stale`, `unavailable` or
   `unknown`). Optional `last_success_age_s` is a number of whole seconds
   at the snapshot, not the age of an event. Absence means unknown.
+  `CheckHistory` records nonzero `CLOCK_BOOTTIME` stamps by `CheckScope`.
+  `CheckTimes` takes the latest per scope for one snapshot, omitting
+  future stamps. Only [ages](../../docs/architecture/OVERVIEW.md#last-successful-checks)
+  cross the wire, not these timestamps. Ages never set check states.
   `Status::health_problems` checks required observations against the
   counters and probes for the CLI, tray and desktop. Missing
   coverage, truncated evidence or an unconfirmed required check cannot

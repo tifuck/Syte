@@ -243,6 +243,7 @@ pub struct Counters {
     store_timeouts: AtomicU64,
     too_slow: AtomicU64,
     panics: AtomicU64,
+    successes: syte_common::CheckHistory,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -360,7 +361,12 @@ impl StatusSource {
             .as_deref()
             .map(Scanner::status_snapshot)
             .unwrap_or_default();
-        let (config, health, mut coverage) = self.config.status_counters();
+        let (config, health, mut coverage, mut times) = self.config.status_with_successes();
+        self.stats.successes(&mut times);
+        times.include(&counters.successes);
+        if let Some(alerts) = &self.alerts {
+            alerts.successes(&mut times);
+        }
         pipeline.extend(config);
         pipeline.extend(alerts::status_counters(self.alerts.as_ref()));
         coverage.delivery = self.alerts.as_ref().and_then(AlertStats::status_delivery);
@@ -385,7 +391,7 @@ impl StatusSource {
             rule_health: Some(Box::new(health)),
             coverage: None,
         };
-        coverage.observe_with_rechecks(
+        coverage.observe_with_successes(
             &status,
             |name| match name {
                 "scanner" => self.scanner.as_deref().is_some_and(Scanner::healthy),
@@ -398,6 +404,7 @@ impl StatusSource {
             last_scan_age_s,
             observation_age_s,
             watches,
+            (&times, alerts::boot_ns()),
         );
         status.coverage = Some(Box::new(coverage));
         status
@@ -591,7 +598,9 @@ struct Client {
     read_closed: bool,
     partial_since: Option<Instant>,
     last_activity: Instant,
-    out: VecDeque<Chunk>,
+    /// Keep stream identity with the line: the mode can change before the last byte.
+    out: VecDeque<(Chunk, Option<syte_common::CheckScope>)>,
+    completed_stream: Option<syte_common::CheckScope>,
     out_off: usize,
     out_bytes: usize,
     /// When the oldest unwritten byte started waiting, or the last write
@@ -627,6 +636,7 @@ impl Client {
             partial_since: None,
             last_activity: now,
             out: VecDeque::new(),
+            completed_stream: None,
             out_off: 0,
             out_bytes: 0,
             write_wait_since: now,
@@ -643,11 +653,15 @@ impl Client {
     }
 
     fn push(&mut self, chunk: Chunk, now: Instant) {
+        self.enqueue(chunk, None, now);
+    }
+
+    fn enqueue(&mut self, chunk: Chunk, stream: Option<syte_common::CheckScope>, now: Instant) {
         if self.out.is_empty() {
             self.write_wait_since = now;
         }
         self.out_bytes += chunk.len();
-        self.out.push_back(chunk);
+        self.out.push_back((chunk, stream));
     }
 
     fn respond(&mut self, line: &ResponseLine, now: Instant) {
@@ -781,7 +795,7 @@ impl Client {
             self.step_manual(ctx, now);
             self.step_scan(ctx, now);
             self.pull(ctx.hub, now);
-            self.flush(now);
+            self.flush_batch(ctx.counters, now);
         }
         self.check(ctx, now);
     }
@@ -1143,10 +1157,18 @@ impl Client {
 
     fn push_item(&mut self, sub: &Subscription, item: Item, now: Instant) {
         match item {
-            Item::Event(body) => self.push(
-                Chunk::Shared(Arc::clone(sub.head().bytes()), Arc::clone(body.bytes())),
-                now,
-            ),
+            Item::Event(body) => {
+                let scope = if self.feed.is_some() {
+                    syte_common::CheckScope::AlertStream
+                } else {
+                    syte_common::CheckScope::EventStream
+                };
+                self.enqueue(
+                    Chunk::Shared(Arc::clone(sub.head().bytes()), Arc::clone(body.bytes())),
+                    Some(scope),
+                    now,
+                );
+            }
             Item::Lost(count) => self.respond(
                 &ResponseLine {
                     id: Some(sub.id()),
@@ -1157,8 +1179,17 @@ impl Client {
         }
     }
 
+    /// A batch carries at most one subscription's data. Read the clock once,
+    /// even when `pull` flushed each item separately or a later write failed.
+    fn flush_batch(&mut self, counters: &Counters, now: Instant) {
+        self.flush(now);
+        if let Some(scope) = self.completed_stream.take() {
+            counters.successes.record(scope, alerts::boot_ns());
+        }
+    }
+
     fn flush(&mut self, now: Instant) {
-        while let Some(front) = self.out.front() {
+        while let Some((front, _)) = self.out.front() {
             let slices = front.slices(self.out_off);
             match (&self.stream).write_vectored(&slices) {
                 Ok(0) => {
@@ -1180,7 +1211,7 @@ impl Client {
     }
 
     fn advance(&mut self, mut written: usize) {
-        while let Some(front) = self.out.front() {
+        while let Some((front, stream)) = self.out.front() {
             let left = front.len() - self.out_off;
             if written < left {
                 self.out_off += written;
@@ -1188,6 +1219,7 @@ impl Client {
             }
             written -= left;
             self.out_bytes -= front.len();
+            self.completed_stream = stream.or(self.completed_stream);
             self.out.pop_front();
             self.out_off = 0;
         }
@@ -1233,7 +1265,7 @@ impl Client {
                     );
                     self.respond(&end_line(sub.id(), EndReason::TooSlow), now);
                     self.close_after_writing();
-                    self.flush(now);
+                    self.flush_batch(ctx.counters, now);
                 }
             }
             Mode::Alerts(op) => {
@@ -1729,10 +1761,15 @@ impl Client {
 
     /// Buffers `line`; if it does not fit in one line, the request's
     /// `internal` error instead, and `false`: the answer ends there.
-    fn emit(&mut self, line: &ResponseLine, now: Instant) -> bool {
+    fn emit(
+        &mut self,
+        line: &ResponseLine,
+        stream: Option<syte_common::CheckScope>,
+        now: Instant,
+    ) -> bool {
         match line.encode() {
             Ok(bytes) => {
-                self.push(Chunk::Owned(bytes), now);
+                self.enqueue(Chunk::Owned(bytes), stream, now);
                 true
             }
             Err(_) => {
@@ -1748,6 +1785,7 @@ impl Client {
         &mut self,
         id: RequestId,
         item: Result<AlertItem, ParseError>,
+        stream: Option<syte_common::CheckScope>,
         now: Instant,
     ) -> bool {
         match item {
@@ -1756,6 +1794,7 @@ impl Client {
                     id: Some(id),
                     response: Response::Alert(Box::new(item)),
                 },
+                stream,
                 now,
             ),
             Err(_) => {
@@ -1817,7 +1856,7 @@ impl Client {
                     };
                     list.left = list.left.saturating_sub(1);
                     let item = alert_item(alert, reopened, AlertHistory::default());
-                    if !self.emit_item(id, item, now) {
+                    if !self.emit_item(id, item, None, now) {
                         return None;
                     }
                 }
@@ -1854,7 +1893,8 @@ impl Client {
                         break;
                     };
                     let item = alert_item(alert, reopened, AlertHistory::default());
-                    if !self.emit_item(id, item, now) {
+                    let stream = Some(syte_common::CheckScope::AlertStream);
+                    if !self.emit_item(id, item, stream, now) {
                         return None;
                     }
                 }
@@ -1886,7 +1926,7 @@ impl Client {
                         id: Some(id),
                         response: Response::Event(Box::new(event)),
                     };
-                    if !self.emit(&line, now) {
+                    if !self.emit(&line, None, now) {
                         return None;
                     }
                 }
@@ -2096,7 +2136,8 @@ impl Client {
                 };
                 let state = *state;
                 *events = state.events.into();
-                self.emit_item(id, alert_item(state.alert, state.reopened, history), now)
+                let item = alert_item(state.alert, state.reopened, history);
+                self.emit_item(id, item, None, now)
             }
             (ClientAnswer::Acknowledge(Ok(Some(done))), AlertWork::Ack) => {
                 let done = *done;
@@ -2109,7 +2150,7 @@ impl Client {
                 }
                 let state = done.state;
                 let item = alert_item(state.alert, state.reopened, AlertHistory::default());
-                if self.emit_item(id, item, now) {
+                if self.emit_item(id, item, None, now) {
                     self.respond(&end_line(id, EndReason::Complete), now);
                 }
                 false
@@ -2694,7 +2735,7 @@ impl Server {
         }
         loop {
             for client in &mut self.clients {
-                client.flush(Instant::now());
+                client.flush_batch(&self.counters, Instant::now());
             }
             self.clients.retain(|c| !c.done && !c.out.is_empty());
             let left = deadline.saturating_duration_since(Instant::now());

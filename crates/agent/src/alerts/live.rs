@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use syte_common::{Event, EventPayload, FileId, PathText, Sha256};
+use syte_common::{CheckScope, Event, EventPayload, FileId, PathText, Sha256};
 use syte_engine::ioc::{FileHasher, FileIdentity, HashLimits};
 use syte_engine::yara::limits::SCAN_MAX_BYTES;
 use syte_engine::yara::{RuleHit, ScanLimits, Skip, YaraRules, YaraScanner, YaraVerdict};
@@ -365,6 +365,7 @@ struct Worker {
     files: files::Files,
     hasher: FileHasher,
     backlog: VecDeque<Job>,
+    publication: Weak<crate::rules::Rules>,
 }
 
 impl Worker {
@@ -406,6 +407,11 @@ impl Worker {
                 };
                 scanner = rules.as_ref().and_then(|r| YaraScanner::new(r, limits));
             }
+            // A blocked read must not keep a whole replaced pack alive.
+            if self.publication.as_ptr() != Arc::as_ptr(&active) {
+                self.publication = Arc::downgrade(&active);
+            }
+            drop(active);
             let slot = job.slot;
             let item = self.check(shared, job, rules.as_ref(), scanner.as_mut());
             // Every accepted job owns one completion slot, including misses.
@@ -475,12 +481,22 @@ impl Worker {
             None if rules.is_some() => Some(YaraVerdict::Failed("scanner unavailable".into())),
             None => None,
         };
-        let Some((digest, hits)) = self.scan(&file, identity, expected, &shared.stats, scan) else {
+        let Some((digest, hits, generation)) =
+            self.scan(&file, identity, expected, &shared.stats, scan)
+        else {
             bump(&shared.stats.missed);
             return None;
         };
         bump(&shared.stats.checked);
         let check_ioc = expected.is_none();
+        if let Some(generation) = generation
+            && let Some(active) = self.publication.upgrade()
+            && active
+                .yara()
+                .is_some_and(|set| set.generation() == generation && set.public_rule_count() != 0)
+        {
+            super::detector_success(&active, &[CheckScope::Yara, CheckScope::LiveFileChecks]);
+        }
         let previous = if !compare {
             None
         } else if check_ioc {
@@ -517,7 +533,7 @@ impl Worker {
         expected: Option<Sha256>,
         stats: &Stats,
         scan: impl FnOnce(&File) -> Option<YaraVerdict>,
-    ) -> Option<(Sha256, Vec<RuleHit>)> {
+    ) -> Option<(Sha256, Vec<RuleHit>, Option<u64>)> {
         if identity.size() > SCAN_MAX_BYTES || FileIdentity::of(file).ok()? != identity {
             return None;
         }
@@ -527,22 +543,25 @@ impl Worker {
             verdict,
             Some(YaraVerdict::TimedOut { .. } | YaraVerdict::Failed(_))
         );
-        let (digest, read, hits) = match verdict {
+        let (digest, read, hits, generation) = match verdict {
             Some(YaraVerdict::Matched {
                 digest,
                 identity,
                 hits,
+                generation,
                 ..
-            }) => (digest, identity, hits),
+            }) => (digest, identity, hits, Some(generation)),
             Some(YaraVerdict::Clean {
-                digest, identity, ..
-            }) => (digest, identity, Vec::new()),
+                digest,
+                identity,
+                generation,
+            }) => (digest, identity, Vec::new(), Some(generation)),
             // Hashing completed before matching timed out. This digest is
             // useful for file IOC/FIM only, never as a clean exec verdict.
             Some(YaraVerdict::TimedOut {
                 digest: Some(digest),
                 ..
-            }) if expected.is_none() => (digest, identity, Vec::new()),
+            }) if expected.is_none() => (digest, identity, Vec::new(), None),
             // Config files are often not YARA targets. They still need a
             // verified digest for IOC comparison and the in-memory baseline.
             None | Some(YaraVerdict::Skipped(Skip::NotTarget(_)) | YaraVerdict::Failed(_))
@@ -553,7 +572,7 @@ impl Worker {
                     deadline: Some(deadline),
                 };
                 let hashed = self.hasher.hash(file, &limits).ok()?;
-                (hashed.digest, hashed.identity, Vec::new())
+                (hashed.digest, hashed.identity, Vec::new(), None)
             }
             _ => return None,
         };
@@ -567,7 +586,7 @@ impl Worker {
         if yara_missed {
             bump(&stats.missed);
         }
-        Some((digest, hits))
+        Some((digest, hits, generation))
     }
 }
 

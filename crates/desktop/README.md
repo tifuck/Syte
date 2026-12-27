@@ -79,6 +79,9 @@ alert continuation can leave previous records visible with a warning.
 Refresh stale or partial results; a missing count is not zero.
 
 Overview and Settings show required and optional **Coverage checks**.
+**Last successful check** names the [operation](../../docs/architecture/OVERVIEW.md#last-successful-checks)
+when its age is known. This is history at the snapshot, not current health
+or proof that a notification appeared.
 Compare requested and running settings with observed state. **Default: Off**
 applies to behavior rules, not monitoring. Overrides and content checks
 can remain active. Check Rules for effective modes and Settings for
@@ -86,6 +89,12 @@ pre-exec arming. **Alert delivery** shows verified writes, retries and
 losses since startup; recovery cannot account for earlier gaps.
 **Last manual scan** reports matches and gaps, not file names. A complete
 scan can include matches. Queued findings do not confirm stored alerts.
+
+In **Network**, open **Recent activity** and choose **TCP outcomes** or
+**UDP / DNS**. When reported, **Drop sources** and **Failed stats reads**
+show [gaps since startup](../../docs/architecture/LINUX-SENSORS.md#udp-gaps),
+not counts for the displayed packets. The **UDP** filter in the main list
+selects socket holders instead.
 
 Check Network for TCP gaps and IP list dates. For an
 outbound `LNX-C2-0001` match, check the process, destination, port and

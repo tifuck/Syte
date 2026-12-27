@@ -273,6 +273,15 @@ local_dir = "{work}/rules.d"
                 counter = 'sensor.process.tcp.' + name
                 require(final[counter] == initial[counter], 'unexpected ' + counter)
             if udp:
+                require(initial['network.udp.stats_failed'] == final['network.udp.stats_failed'] == 0,
+                        'unverified UDP socket statistics')
+                causes = ('network.udp.kernel_dropped', 'network.udp.recheck_discarded',
+                          'network.udp.other_discarded')
+                for counter in causes:
+                    require(final[counter] == initial[counter], 'unexpected ' + counter)
+                for snapshot in (initial, final):
+                    require(snapshot['network.udp.dropped'] == sum(snapshot[key] for key in causes),
+                            'unaccounted UDP drops')
                 require(final['network.udp.received'] >= initial['network.udp.received']
                         and final['network.udp.invalid'] == initial['network.udp.invalid']
                         and final['network.udp.dropped'] == initial['network.udp.dropped'],

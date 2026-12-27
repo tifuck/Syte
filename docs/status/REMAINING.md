@@ -51,15 +51,21 @@ Apply these rules to **every wave**, including each part of wave 11:
 delivery contract across existing sensors, store and clients. The [installed
 CLI](README.md#detect-and-investigate) and [desktop
 checks](README.md#install-and-use-the-desktop) used local, unsigned bundles.
-The corrected agent, CLI and desktop checks used `cde3fbeb`. Only the
-[installed watch ages](README.md#monitor-a-host) were checked on the newer
-`ca366ee0` build, by CLI and on GNOME Wayland. Keep the clean-tree guard
-in `packaging/bundle.sh`. Use disposable guests for remaining checks;
-report faults that cannot be induced safely or deterministically as unverified.
+The corrected agent, CLI and desktop checks used `cde3fbeb`. The newer
+`ca366ee0` covered [installed watch ages](README.md#monitor-a-host) by CLI
+and on GNOME Wayland. Its [pressure and interruption
+check](README.md#mixed-findings-and-interrupted-scans) failed the tray
+comparison. Neither build verifies the new ages, UDP diagnostics or session
+wake-ups. Keep the clean-tree guard in `packaging/bundle.sh`. Use disposable
+guests for remaining checks. Report faults that cannot be induced safely
+or deterministically as unverified.
 
-- **Coverage.** Record the last successful check per sensor, watch, detector
-  and output where it is still missing. Do not infer it from observation
-  time, attachment or cumulative digest counts across generations.
+- **Coverage.** Verify [last successful
+  checks](../architecture/OVERVIEW.md#last-successful-checks) per sensor,
+  watch, detector and output. Record any checks still missing. Do not infer
+  success from observation time, attachment or cumulative digest counts
+  across generations. Confirm that accepted reloads reset detector and
+  manual scan ages, not same-run sensor history.
   On installed guests, verify a failed directory recheck leaves the last
   success unchanged. A replacement mark must start with unknown age without
   resetting other directories.
@@ -70,11 +76,15 @@ report faults that cannot be induced safely or deterministically as unverified.
   recovery from a counter or overlook an outage when delivery is unknown.
 - **Clients.** Compare CLI, tray, Overview and Settings for those gaps on
   installed GNOME Wayland. Investigate the two UDP drops seen when the
-  topology changed during active capture. Check per-rule overrides,
-  effective report-only behavior and actual pre-exec arming separately.
-  `off` must not imply a privacy pause. Verify last-success age bounds at
-  each snapshot. Past success must not mask failure. The tray reports
-  health, not individual ages.
+  topology changed during active capture. Reconcile [new drop
+  counts](../architecture/LINUX-SENSORS.md#udp-gaps) without attributing
+  earlier losses. Check per-rule overrides, effective report-only behavior
+  and actual pre-exec arming separately. `off` must not imply a privacy
+  pause. Verify each age against its clock at the snapshot. Past success
+  must not mask failure. The tray reports health, not individual ages.
+  Check its status and label after disconnect, subscription and restart
+  with the [new wake-ups](../../crates/ctl/README.md#status-indicator).
+  Require agreement after settlement, not just eventual convergence.
 - **Wayland accessibility.** For the [450×300 Overview
   check](../../tests/desktop-ui/overview/README.md), verify the exact last
   section bounds and selected range via AT-SPI. Confirm foreground focus
@@ -85,14 +95,17 @@ report faults that cannot be induced safely or deterministically as unverified.
 - **Scan answers.** Compare file results, the last manual summary and
   stored alerts during mid-scan shutdown, missing or unreported checks
   and inbox overflow. A stopped service alone does not test interruption.
+  The interrupted scan reply was observed, but its status summary was
+  inaccessible during shutdown. A new boot cannot supply that comparison.
   Require exit 0 only for complete checks without a match, 16 for incomplete
   results without a match and 13 for a match even with gaps. No `clean` on
   a digest alone or without an applicable detector. Both clients must
   distinguish queued findings from commits.
-- **Delivery.** Extend mixed IOC/YARA inbox overflow and retry count, byte
-  and age limits from source tests to installed guests. Test lost feedback,
-  ordering, deduplication and losses. Insert and update retries must start
-  within one second; a five-second SQLite wait misses that window. Natural
+- **Delivery.** Repeat mixed IOC/YARA inbox overflow with the new changes
+  installed. Extend retry count, byte and age limits from source tests to
+  installed guests. Test lost feedback, ordering, deduplication and losses.
+  Insert and update retries must start within one second; a five-second
+  SQLite wait misses that window. Natural
   idle expiry did not exercise blocked writes. Force initial incident link
   retries, retry queue overflow, expiry and exhaustion.
   Observe the desktop, tray and helper during `alerts.update_refused` and

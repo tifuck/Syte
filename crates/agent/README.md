@@ -264,17 +264,11 @@ workers and verified alert delivery. Read each `state` and `reason`;
 optional gaps can remain. Missing coverage on older agents is unknown,
 not success.
 
-In `syte-ctl status --json`, `coverage.checks[].last_success_age_s` is the
-age of a successful check in whole seconds, not the age of an event. For
-`probes`, agent uptime bounds the age of successful startup probes. For
-`delivery`, it dates the last verified alert write; for `last_scan`, the
-last complete manual scan in this generation; for `observations`, the last
-complete process sample published. An absent age means unknown, not zero.
-A previous success can coexist with a current failure or incomplete result.
-For system watches the age dates the last check that identified the same
-marked directory, not a file inspection. Both exact-name checks share `/etc`.
-An initial or replacement mark starts with no age; a failed recheck leaves
-prior history visible until a new mark or agent restart.
+Read `coverage.checks[].last_success_age_s` in `syte-ctl status --json`
+against the [operation for that row](../../docs/architecture/OVERVIEW.md#last-successful-checks).
+Compare snapshots within one `boot_id` and, for detectors and manual
+scans, one `coverage.generation`. An absent age is unknown. An age alone
+proves neither recovery nor complete coverage.
 
 Check again after restart:
 
@@ -751,12 +745,12 @@ watch_user_persistence = false
   other than Ethernet or loopback (including TUN or WireGuard) stop UDP
   capture for the whole host. Check `network.udp.active`, `sent`,
   `received`, `invalid`, `dropped` and `pauses`, and `network.dns.enabled`
-  and `queries`. Capture or revalidation failure clears the worker's history
-  and both active flags. Retries back off from 1 to 30 s. `pauses` counts
-  outages, not retries. Cached `observations` can still show earlier packets
-  and names. Drops count reported socket losses and discarded pending
-  packets, not filter exclusions, history rotation or unseen traffic during
-  pauses. A zero count does not prove complete coverage.
+  and `queries`. Capture, address recheck or statistics failure clears
+  recent packets and both active flags, not prior check times. Retries
+  back off from 1 to 30 s. `pauses` counts outages, not retries. Cached
+  `observations` can still show earlier packets and names. Compare the
+  [drop sources and failed reads](../../docs/architecture/LINUX-SENSORS.md#udp-gaps)
+  separately; zero known drops does not establish coverage.
 - **Homes:** `scan_downloads` checks eligible direct children of Downloads
   on writable close and move-in. `watch_user_persistence` reports selected
   startup and SSH authorization metadata only. Both use `daemon::homes`

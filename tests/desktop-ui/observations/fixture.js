@@ -8,6 +8,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const activity = scenario.startsWith('obs-activity');
   const legacy = scenario === 'obs-activity-missing';
   const inactive = scenario === 'obs-activity-off';
+  const split = scenario.startsWith('obs-udp-') ? scenario.slice('obs-udp-'.length) : null;
   const dns = scenario.startsWith('obs-dns-') ? scenario.slice('obs-dns-'.length) : null;
   const tracking = scenario.startsWith('obs-flows-') ? scenario.slice('obs-flows-'.length) : null;
   const cutChecks = dns === 'cut' || tracking === 'cut';
@@ -22,6 +23,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const conflict = ['obs-ip-conflict', 'obs-ip-invalid-built', 'obs-ip-duplicate-built'].includes(scenario);
   const duplicate = scenario === 'obs-ip-duplicate';
   const truncated = scenario === 'obs-ip-truncated';
+  const mixedGeneration = scenario === 'obs-udp-generation-conflict';
+  const duplicateGeneration = scenario === 'obs-udp-generation-duplicate';
+  const udpGeneration = scenario === 'obs-udp-generation' || mixedGeneration || duplicateGeneration;
   const states = [
     ['established', 'Established'], ['syn_sent', 'SYN sent'], ['syn_recv', 'SYN received'],
     ['fin_wait1', 'FIN wait 1'], ['fin_wait2', 'FIN wait 2'], ['time_wait', 'Time wait'], ['close', 'Closed'],
@@ -190,6 +194,19 @@ document.addEventListener('DOMContentLoaded', () => {
   const processReads = new Set();
   const inject = reply => {
     const result = reply.ok && reply.data?.[0];
+    if (split && result?.pipeline) {
+      const add = (key, value) => result.pipeline.push({ name: `network.udp.${key}`, value: String(value) });
+      add('dropped', split === 'saturated' ? '18446744073709551615' : 3);
+      if (split !== 'legacy') {
+        add('kernel_dropped', split === 'saturated' ? '18446744073709551614' : 1);
+        add('recheck_discarded', 2);
+        add('other_discarded', split === 'mismatch' ? 1 : 0);
+        add('stats_failed', 4);
+        if (split === 'duplicate') add('kernel_dropped', 1);
+        if (split === 'stats') add('stats_failed', 4);
+        if (split === 'cut') result.pipeline = { items: result.pipeline, truncated: true };
+      }
+    }
     if (activity && !legacy && result?.pipeline) {
       result.pipeline.push({ name: 'sensor.process.tcp.available', value: '1' },
         { name: 'sensor.process.tcp.missed', value: '0' }, { name: 'sensor.process.tcp.lost', value: '9007199254740993' },
@@ -198,6 +215,16 @@ document.addEventListener('DOMContentLoaded', () => {
         { name: 'network.udp.dropped', value: '3' }, { name: 'network.udp.invalid', value: '0' });
       if (!inactive) result.pipeline.push({ name: 'network.udp.pauses', value: '2' });
       if (cut) result.pipeline = { items: result.pipeline, truncated: true };
+    }
+    if (udpGeneration && result?.pipeline) {
+      // Keep identical, valid drop arithmetic in all three publication cases.
+      const reloads = result.pipeline.find(row => row.name === 'config.reloads');
+      if (duplicateGeneration) result.pipeline.push({ ...reloads });
+      const generation = mixedGeneration ? String(BigInt(reloads.value) - 1n) : reloads.value;
+      const running = { udp_monitor: true, dns_queries: false, scan_downloads: false, watch_user_persistence: false };
+      result.pipeline.push({ name: 'network.udp.active', value: '1' }, { name: 'network.udp.pauses', value: '1' });
+      result.coverage = { generation, requested: { ...running }, running, delivery: null, last_scan: null,
+        checks: [{ name: 'udp_monitor', state: 'degraded', reason: 'loss_since_start', required: false }] };
     }
     if ((inactive || dns || tracking) && result?.pipeline) {
       const active = ['live', 'disabled', 'cut', 'duplicate', 'restart'].includes(dns);
@@ -314,6 +341,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const inspect = () => query('.obs-detail')?.textContent || '';
     const fact = name => [...document.querySelectorAll('.obs-detail dt')].find(dt => dt.textContent === name)?.nextElementSibling.textContent;
     const network = Boolean(query('.obs-network'));
+    if (udpGeneration) {
+      assert(network && query('.obs-recent'), 'Missing Network controls');
+      query('.obs-recent').click();
+      query('.obs-activity-filters button:last-child').click();
+      const report = query('#overlay[open] .obs-activity [role="status"]');
+      const has = text => report.textContent.includes(text);
+      assert(has('Stale status') === mixedGeneration && has(mixedGeneration ? 'UDP: unknown' : 'UDP: degraded') &&
+        has(mixedGeneration ? 'dropped: unknown' : 'dropped: 3'), 'Wrong UDP publication or aggregate');
+      const unknown = mixedGeneration || duplicateGeneration;
+      const sources = unknown ? 'unknown' : 'kernel: 1 · address recheck discards: 2 · other discards: 0';
+      assert(has(`Drop sources — ${sources}`) && has(`Failed stats reads: ${unknown ? 'unknown' : 4} (not packets)`),
+        `Wrong UDP source generation: ${report.textContent}`);
+      query('#close').click();
+      return true;
+    }
     const filter = name => [...document.querySelectorAll('.obs-chips button')].find(b => b.textContent === name).click();
     const search = value => {
       const input = query('.obs-bar input');
@@ -326,6 +368,33 @@ document.addEventListener('DOMContentLoaded', () => {
     const destination = query('.obs-destination');
     const recent = query('.obs-recent');
     if (!network) assert(!destination && !recent, 'Network controls leaked into Files');
+    if (split) {
+      assert(network && recent, 'Missing Network controls');
+      recent.click();
+      const panel = query('#overlay[open] .obs-activity');
+      const has = text => panel.textContent.includes(text);
+      assert(!has('Drop sources') && !has('Failed stats reads'), 'UDP losses on TCP panel');
+      const udp = query('.obs-activity-filters button:last-child');
+      udp.click();
+      const total = split === 'cut' ? 'unknown' : split === 'saturated' ? '18446744073709551615' : '3';
+      assert(has(`dropped: ${total}`) && panel.scrollWidth <= panel.clientWidth + 1, 'Lost UDP total or clipped sources');
+      if (split === 'legacy') assert(!has('Drop sources') && !has('Failed stats reads'), 'Invented historical loss cause');
+      else {
+        const kernel = split === 'saturated' ? '18446744073709551614' : '1';
+        const sources = ['cut', 'duplicate', 'mismatch'].includes(split) ? 'unknown' :
+          `kernel: ${kernel} · address recheck discards: 2 · other discards: 0`;
+        assert(has(`Drop sources — ${sources}`) && has(`Failed stats reads: ${split === 'cut' || split === 'stats' ? 'unknown' : 4} (not packets)`),
+          'Inconsistent UDP loss attribution');
+        const now = Date.now;
+        try {
+          Date.now = () => now() + 60000;
+          udp.click();
+          assert(has('Stale status') && has('Drop sources — unknown') && has('Failed stats reads: unknown'), 'Expired UDP evidence');
+        } finally { Date.now = now; }
+      }
+      query('#close').click();
+      return true;
+    }
     if (dns || tracking) {
       assert(network && rows() === 42 && recent && destination, 'Missing Network controls');
       const before = calls;

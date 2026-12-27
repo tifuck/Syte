@@ -51,8 +51,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use syte_common::{
-    BootId, Config, Counter, Ident, List, Mode, RULE_PAGE_SIZE, RuleInfo, RuleList, RuleOverrides,
-    RulePack, RuleSource, RuleStatus, RulesConfig, Text, TitleText,
+    BootId, CheckHistory, CheckScope, CheckTimes, Config, Counter, Ident, List, Mode,
+    RULE_PAGE_SIZE, RuleInfo, RuleList, RuleOverrides, RulePack, RuleSource, RuleStatus,
+    RulesConfig, Text, TitleText,
 };
 use syte_engine::ioc::IocSet;
 use syte_engine::pack::limits::{
@@ -115,6 +116,7 @@ pub struct Rules {
     pack: Option<PackRecord>,
     local_skipped: usize,
     pack_refusal: Option<String>,
+    successes: CheckHistory,
 }
 
 /// Refusal of the whole candidate, not necessarily of the pack itself.
@@ -143,7 +145,34 @@ impl Rules {
             pack_refusal: None,
             ioc: Arc::new(IocSet::empty()),
             ioc_local_skipped: 0,
+            successes: CheckHistory::default(),
             yara: None,
+        }
+    }
+
+    pub(crate) fn record_success(&self, scope: CheckScope, boot_ns: u64) {
+        self.successes.record(scope, boot_ns);
+    }
+
+    pub(crate) fn successes(&self, times: &mut CheckTimes) {
+        times.include(&self.successes);
+    }
+
+    /// Only the accepted publication, never a candidate or a status read.
+    pub(crate) fn record_publication(&self, now: SystemTime) {
+        // Date quality covers loaded local IP headers, including empty
+        // lists. Skipped files belong to detector health, not this check.
+        let current = matches!(
+            ioc::ip_quality(&self.ioc, now),
+            [(_, 1..), (_, 0), (_, 0), (_, 0)]
+        );
+        let boot_ns = crate::alerts::boot_ns();
+        self.record_success(CheckScope::Configuration, boot_ns);
+        if self.pack.is_some() {
+            self.record_success(CheckScope::RulePack, boot_ns);
+        }
+        if current {
+            self.record_success(CheckScope::IpListDates, boot_ns);
         }
     }
 
@@ -727,6 +756,7 @@ pub(crate) fn load_changed(
     let rules = Rules {
         local_skipped,
         ioc_local_skipped,
+        successes: CheckHistory::default(),
         active_count: len(active_count),
         generation: generation.with_ioc(Arc::clone(&ioc)),
         ioc,
@@ -837,6 +867,71 @@ fn verify<'a>(
         ));
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+#[test]
+fn a_pack_record_dates_publication_not_detector_use() {
+    use syte_trusted_files::config_file::Origin;
+
+    let mut rules = Rules::empty();
+    rules.pack = PackRecord::new("default", 1, syte_common::Sha256::from_bytes([0; 32]));
+    let mut times = CheckTimes::default();
+    rules.successes(&mut times);
+    assert_eq!(times, CheckTimes::default());
+    let state = crate::reload::ConfigState::new(Config::default(), Origin::File, rules);
+    let times = state.status_with_successes().3;
+    let now = crate::alerts::boot_ns();
+    assert!(times.age_s(CheckScope::RulePack, now).is_some());
+    assert_eq!(times.age_s(CheckScope::Detectors, now), None);
+    assert_eq!(times, state.status_with_successes().3);
+}
+
+#[cfg(test)]
+#[test]
+fn local_ip_dates_cover_published_headers_not_entries_or_skipped_files() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let tmp = crate::test_support::TempDir::new("ip-checks");
+    let local = tmp.path().join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {:?}\nlocal_dir = {local:?}",
+        tmp.path().join("pack")
+    ))
+    .unwrap();
+    let put = |name: &str, text: &str| {
+        let path = local.join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let check = |date: &str, net: &str| {
+        let text = format!(
+            "#ioc-list 1\n#type: ip\n#id: local-net\n#source: in-house\n\
+             #license: MIT OR Apache-2.0\n#date: {date}\n{net}\n"
+        );
+        put("net.ioc.txt", &text);
+        let rules = load(&config, None, &tmp.path().join("passwd")).unwrap();
+        rules.record_publication(UNIX_EPOCH + Duration::from_secs(1_711_756_800));
+        let mut times = CheckTimes::default();
+        rules.successes(&mut times);
+        let now = crate::alerts::boot_ns();
+        assert_eq!(times.age_s(CheckScope::RulePack, now), None);
+        times.age_s(CheckScope::IpListDates, now).is_some()
+    };
+    let net = "192.0.2.0/24";
+    assert!(check("2024-02-29", net)); // Exactly 30 days before March 30 UTC.
+    assert!(!check("2024-02-28", net));
+    assert!(!check("2024-03-31", net));
+    assert!(!check("2024-02-30", net));
+    assert!(!check("2024-02-28", ""));
+    assert!(check("2024-03-30", ""));
+    put("bad.ioc.txt", "invalid");
+    assert!(!check("2024-02-28", net));
+    assert!(check("2024-03-30", net));
 }
 
 #[cfg(test)]

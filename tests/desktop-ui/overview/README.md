@@ -22,6 +22,13 @@ visible Fixture label, use UTC and capture the same states at 1280×800,
   Expand both. Four accepted process events were later evicted. These and
   seven refused kernel events are the 11 drops, not 11 more attempts.
   Scroll to the last loss counter using the keyboard.
+- On a fresh `?case=overview` at 450×300 and 400×300, run
+  `window.checkOverviewRange()`. The native selector keeps focus through
+  **Last hour** (2 loaded alerts) and **Last 24 hours** (72). At 400×300
+  the compact labels are `1h` and `24h`; option text and live announcements
+  retain full range names at both sizes. The chart section’s `aria-labelledby`
+  must reference its visible **Alerts over time** heading. This checks the
+  document, not screen reader output.
 - Scroll regression: start at the top of a fresh `?case=overview` at 450×300.
   Wheel down over `#topbar`, then run `window.checkOverviewScroll('toolbar')`.
   Neither the document nor `#main` should move. Next wheel down over the
@@ -80,6 +87,10 @@ pre-exec label is not a live denial.
   observations 4 s ago, probes 273600 s ago; exec, fork, exit and TCP unknown.
   These ages are relative to the snapshot, not event times. Advancing the
   clock one minute removes live verdicts and both Settings mode labels.
+- `protection-ages`: `await window.checkOverviewStatus()` checks the age
+  and operation labels on both screens without horizontal overflow. The
+  exec age is unknown, the fork age is 0 s and past successes do not hide
+  degraded UDP or alert-stream checks. A stream write is not client receipt.
 - `protection-losses`: seven nonzero loss counters and degraded process,
   file and process-tree checks.
 - `protection-seed-race`: two rejected startup records leave optional
@@ -153,6 +164,8 @@ fixture checks navigation, not a socket sample.
   missed checks. Both counters appear separately in the summary and details.
 
 For `partial` and `activity-retention`, run `await window.checkOverviewHistory()`
-instead. It checks the first full page and refreshes. The former returns to
-an unqualified count. The latter keeps the loaded-record scope after
-truncation, including zero open in the last hour.
+instead. It checks the first full page and refreshes. `partial` returns to
+an unqualified count. `activity-retention` keeps **1 open in loaded records**
+after truncation. **Last hour** shows **0 open in loaded records** and
+**Some alerts may be missing.** Expect the live status text:
+`Last hour · 0 loaded alerts · Activity: 60 in selected range · Partial alert history`.

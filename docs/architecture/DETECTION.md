@@ -366,9 +366,12 @@ Planned watchlist design:
   no new alert. `status.coverage.last_scan` retains the last finished
   manual summary, even if the client disconnected. A failed manual job
   clears it. Restore rescans and live checks do not replace it; a different
-  generation makes it stale. The `last_scan` check’s `last_success_age_s`
-  can refer to an earlier complete scan in the same generation, not the
-  latest partial result.
+  generation makes it stale. Both `last_scan` and `scan_worker` can date
+  an earlier complete manual scan in this generation. A single file check
+  can update [detector history](OVERVIEW.md#last-successful-checks) even
+  during a partial scan or a restore rescan. A late manual digest can
+  still match. With `ioc_check=timed_out`, that lookup updates neither
+  `ioc_sha256` nor `detectors`. A separate completed check still counts.
 - **After an exec (P3.3.3):** with SHA-256 entries or YARA-X rules loaded,
   the agent attempts a digest check on verified executables. A listed
   digest can raise a `malware` alert that cites the exec event. This check
@@ -427,6 +430,9 @@ Planned watchlist design:
   out after hashing: the verified
   digest still serves IOC and integrity checks. The consumer checks the
   active IOC lists and discards YARA-X hits from replaced rule sets.
+  Each check belongs to the generation it used. A watched-file IOC
+  lookup can therefore count for a newer generation than the YARA-X scan.
+  A digest alone is not an IOC lookup; a cache hit is not a new YARA scan.
   None of these checks is an exec permission decision.
 - **Experimental pre-exec check:** in [preexec-lab](RESPONSE.md#experimental-pre-exec-denial)
   the analyst and post-exec IOC worker share a bounded digest cache, not

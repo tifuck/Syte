@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aya::Ebpf;
 use aya::maps::{MapData, PerCpuArray, RingBuf};
-use syte_common::{MonoTime, TcpFlow};
+use syte_common::{CheckScope, MonoTime, TcpFlow};
 use syte_sensor_linux_ebpf::connect::{
     DecodeError, FLOW_BYTES, FLOW_CLOSED, FLOW_FAILED, FlowRecord, flow_counts,
 };
@@ -143,6 +143,13 @@ impl Entry {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Transition {
+    New,
+    Stale,
+    Invalid,
+}
+
 /// The reader owns the history. An observer holding the snapshot lock
 /// delays publication until another pass, never processing or merging.
 #[derive(Default)]
@@ -152,19 +159,28 @@ pub(super) struct Recent {
 }
 
 impl Recent {
-    pub(super) fn drain(&mut self, source: &mut dyn Source, c: &Counters, limit: usize) -> bool {
+    /// Only new transitions in this drain count, not a delayed publication.
+    pub(super) fn drain(
+        &mut self,
+        source: &mut dyn Source,
+        c: &Counters,
+        limit: usize,
+    ) -> (bool, Option<CheckScope>) {
+        let mut success = None;
         let mut read = 0;
         while read < limit {
             let Some(record) = source.next_flow() else {
                 break;
             };
             read += 1;
-            if !record.is_ok_and(|r| self.observe(c, r)) {
-                ExecCounters::add(&c.invalid, 1);
+            match record.map_or(Transition::Invalid, |r| self.observe(c, r)) {
+                Transition::New => success = Some(CheckScope::TcpFlows),
+                Transition::Stale => {}
+                Transition::Invalid => ExecCounters::add(&c.invalid, 1),
             }
         }
         self.publish(c);
-        read == limit
+        (read == limit, success)
     }
 
     fn publish(&mut self, c: &Counters) {
@@ -177,22 +193,34 @@ impl Recent {
         }
     }
 
-    fn observe(&mut self, c: &Counters, record: FlowRecord) -> bool {
+    fn observe(&mut self, c: &Counters, record: FlowRecord) -> Transition {
         let Some(mut entry) = Entry::from_record(record) else {
-            return false;
+            return Transition::Invalid;
         };
         let closed = entry.flow.closed.is_some();
         let failed = entry.flow.failed;
+        let mut fresh = true;
         if let Some(i) = self.entries.iter().position(|old| old.same_socket(&entry)) {
             let old = &self.entries[i].flow;
+            // A reordered transition can fill a gap. A replay adds no evidence.
+            fresh = if closed {
+                old.closed.is_none()
+            } else {
+                old.established.is_none()
+            };
             let new = &mut entry.flow;
+            if let (Some(previous), Some(incoming)) = (old.established, new.established)
+                && previous != incoming
+            {
+                return Transition::Invalid;
+            }
             new.established = old.established.or(new.established);
             new.closed = old.closed.or(new.closed);
             new.failed |= old.failed;
             new.sent = old.sent.or(new.sent);
             new.received = old.received.or(new.received);
             if !new.valid() {
-                return false;
+                return Transition::Invalid;
             }
             self.entries.remove(i);
         }
@@ -213,7 +241,11 @@ impl Recent {
             self.entries.insert(i, entry);
             self.dirty = true;
         }
-        true
+        if i < KEEP && fresh {
+            Transition::New
+        } else {
+            Transition::Stale
+        }
     }
 }
 
@@ -245,6 +277,28 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_establishment_times_are_not_new_flow_evidence() {
+        let first = established();
+        let close = FlowRecord {
+            flags: FLOW_CLOSED,
+            at_ns: 30_000_000,
+            established_ns: 25_000_000,
+            ..first
+        };
+        for [seen, conflict] in [[first, close], [close, first]] {
+            let stats = ExecCounters::default();
+            let c = &stats.flows;
+            let mut recent = Recent::default();
+            assert_eq!(recent.observe(c, seen), Transition::New);
+            recent.publish(c);
+            let before = stats.recent_flows();
+            assert_eq!(recent.observe(c, conflict), Transition::Invalid);
+            recent.publish(c);
+            assert_eq!(stats.recent_flows(), before);
+        }
+    }
+
+    #[test]
     fn delayed_publication_and_reordering_preserve_close_and_counters() {
         let first = established();
         let close = FlowRecord {
@@ -261,7 +315,7 @@ mod tests {
             let mut recent = Recent::default();
             let held = c.published.lock().unwrap();
             for r in pair {
-                assert!(recent.observe(c, r));
+                assert_eq!(recent.observe(c, r), Transition::New);
                 recent.publish(c);
             }
             assert!(held.is_empty());
@@ -285,7 +339,7 @@ mod tests {
         let stats = ExecCounters::default();
         let c = &stats.flows;
         let mut recent = Recent::default();
-        assert!(recent.observe(c, established()));
+        assert_eq!(recent.observe(c, established()), Transition::New);
         recent.publish(c);
         let result = std::panic::catch_unwind(|| {
             let _held = c.published.lock().unwrap();
@@ -295,7 +349,7 @@ mod tests {
         assert_eq!(stats.recent_flows().len(), 1);
         let mut another = established();
         another.attempt.remote_port += 1;
-        assert!(recent.observe(c, another));
+        assert_eq!(recent.observe(c, another), Transition::New);
         recent.publish(c);
         assert_eq!(stats.recent_flows().len(), 2);
     }
@@ -312,7 +366,7 @@ mod tests {
         let mut later = first;
         later.attempt.ktime_boot_ns += 1;
         for r in [first, reused, another, later] {
-            assert!(recent.observe(&stats.flows, r));
+            assert_eq!(recent.observe(&stats.flows, r), Transition::New);
         }
         assert_eq!(recent.entries.len(), 4);
     }
@@ -326,7 +380,12 @@ mod tests {
             r.attempt.ktime_boot_ns += i;
             r.at_ns += i;
             r.established_ns += i;
-            assert!(recent.observe(&stats.flows, r));
+            let expected = if i >= 6 {
+                Transition::New
+            } else {
+                Transition::Stale
+            };
+            assert_eq!(recent.observe(&stats.flows, r), expected);
         }
         recent.publish(&stats.flows);
         let snapshot = stats.recent_flows();

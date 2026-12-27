@@ -331,7 +331,7 @@ fn only_a_stable_watched_file_keeps_a_completed_hash_after_yara_timeout() {
     };
     let expected = digest(bytes);
     let result = worker.scan(&file, identity, None, &stats, |_| timeout(Some(expected)));
-    assert_eq!(result, Some((expected, Vec::new())));
+    assert_eq!(result, Some((expected, Vec::new(), None)));
     assert_eq!(stats.missed.load(Ordering::Relaxed), 1);
     let exec = worker.scan(&file, identity, Some(expected), &stats, |_| {
         timeout(Some(expected))
@@ -339,6 +339,22 @@ fn only_a_stable_watched_file_keeps_a_completed_hash_after_yara_timeout() {
     assert!(exec.is_none());
     let incomplete = worker.scan(&file, identity, None, &stats, |_| timeout(None));
     assert!(incomplete.is_none());
+    let clean = |_: &File| {
+        Some(YaraVerdict::Clean {
+            digest: expected,
+            identity,
+            generation: 7,
+        })
+    };
+    assert_eq!(
+        worker.scan(&file, identity, None, &stats, clean),
+        Some((expected, Vec::new(), Some(7)))
+    );
+    assert!(
+        worker
+            .scan(&file, identity, Some(digest(b"other")), &stats, clean)
+            .is_none()
+    );
     let changed = worker.scan(&file, identity, None, &stats, |_| {
         fs::write(&path, b"different size").unwrap();
         timeout(Some(expected))
@@ -357,7 +373,7 @@ fn yara_failure_counts_a_miss_only_when_fallback_returns_a_verified_digest() {
     let stats = Stats::default();
     let failed = || Some(YaraVerdict::Failed("synthetic failure".into()));
     let fallback = worker.scan(&file, identity, None, &stats, |_| failed());
-    assert_eq!(fallback, Some((digest(b"fixture"), Vec::new())));
+    assert_eq!(fallback, Some((digest(b"fixture"), Vec::new(), None)));
     assert_eq!(stats.missed.load(Ordering::Relaxed), 1);
 
     // An invalid fallback returns None; only Worker::check counts that miss.
@@ -389,7 +405,7 @@ fn positional_scan_rejects_changed_files_and_never_reuses_skips_or_hits() {
     let result = worker.scan(&file, identity, None, stats, |f| {
         Some(scanner.scan(text, f))
     });
-    assert_eq!(result, Some((expected, Vec::new())));
+    assert_eq!(result, Some((expected, Vec::new(), None)));
     let limits = ScanLimits {
         max_bytes: SCAN_MAX_BYTES,
         timeout: Duration::ZERO,
@@ -400,6 +416,13 @@ fn positional_scan_rejects_changed_files_and_never_reuses_skips_or_hits() {
         Some(expired.scan(script, f))
     });
     assert!(timeout.is_none());
+    let (_, hits, generation) = worker
+        .scan(&file, identity, Some(expected), stats, |f| {
+            Some(scanner.scan(script, f))
+        })
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(generation, Some(rules.generation()));
     let mut check = |name: &str, want| {
         let job = Job {
             slot: Slot::Exec,

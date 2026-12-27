@@ -71,6 +71,9 @@ use crate::queue::{Queue, Taken};
 pub(crate) mod lineage;
 use lineage::Lineage;
 
+// Bound the gap between samples even if the queue never empties.
+const CONSUMER_BATCH: usize = 64;
+
 /// Receives every stamped event, in order, on the consumer thread.
 ///
 /// Implementations must not block for long (module docs).
@@ -98,6 +101,10 @@ pub trait Consumer: Send {
             None => self.consume(event),
         }
     }
+
+    /// Called by the stage after a nonempty batch of successful
+    /// [`Self::consume_stamped`] returns, never on a wake or a failed stamp.
+    fn batch_consumed(&mut self) {}
 
     /// Called on a queue wake without an event, before [`Self::health`].
     fn idle(&mut self) {}
@@ -197,6 +204,13 @@ impl<C: Consumer> Consumer for Observed<C> {
         self.consumer.consume_stamped(event, tree, flags, stamper);
     }
 
+    fn batch_consumed(&mut self) {
+        self.consumer.batch_consumed();
+        if let Some(lineage) = &self.lineage {
+            lineage.batch_consumed();
+        }
+    }
+
     fn idle(&mut self) {
         if let Some(lineage) = &mut self.lineage {
             lineage.idle(health_clock().0);
@@ -289,15 +303,23 @@ impl ConsumerStage {
                 let _ended = ended_tx;
                 let run = panic::catch_unwind(AssertUnwindSafe(|| {
                     let mut retry = None;
+                    let mut batch = 0;
                     while let Some(taken) = queue.take(retry) {
                         if let Taken::Event(_, event) = taken {
                             match stamper.stamp(event) {
-                                Some(event) => consumer.consume_stamped(
-                                    event,
-                                    None,
-                                    queue.health_flags(),
-                                    &mut stamper,
-                                ),
+                                Some(event) => {
+                                    consumer.consume_stamped(
+                                        event,
+                                        None,
+                                        queue.health_flags(),
+                                        &mut stamper,
+                                    );
+                                    batch += 1;
+                                    if batch == CONSUMER_BATCH || queue.is_empty() {
+                                        consumer.batch_consumed();
+                                        batch = 0;
+                                    }
+                                }
                                 None => {
                                     if shared.unstamped.fetch_add(1, Ordering::Relaxed) == 0 {
                                         log::error!(

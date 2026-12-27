@@ -424,6 +424,96 @@ fn coverage_distinguishes_zero_from_missing_or_ambiguous_counters() {
 }
 
 #[test]
+fn udp_drops_require_a_consistent_split_and_exclude_failed_stats_reads() {
+    let mut status = fixture::healthy();
+    let mut show = |counts: &[(&str, u64)]| {
+        status.pipeline = List::from_items(counts.iter().map(|&(name, value)| Counter {
+            name: ident(name),
+            value,
+        }));
+        output_status(&status)
+    };
+    let mut rows = vec![("config.reloads", 0), ("network.udp.dropped", 3)];
+    assert!(!show(&rows).contains("UDP drops"));
+    rows.extend([
+        ("network.udp.kernel_dropped", 1),
+        ("network.udp.recheck_discarded", 2),
+        ("network.udp.other_discarded", 0),
+        ("network.udp.stats_failed", 4),
+    ]);
+    let text = show(&rows);
+    assert!(text.contains("dropped=3 invalid=?"));
+    assert!(text.contains("UDP drops       kernel=1 address_recheck_discards=2 other_discards=0"));
+    assert!(text.contains("UDP stats       failed reads=4 (not packets)"));
+    rows[1].1 = u64::MAX;
+    assert!(show(&rows).contains("UDP drops       unknown"));
+    rows[2].1 = u64::MAX - 1;
+    assert!(show(&rows).contains("UDP drops       kernel=18446744073709551614"));
+    rows[0].1 = 1;
+    assert!(show(&rows).contains("UDP drops       unknown\nUDP stats       failed reads=unknown"));
+    rows[0].1 = 0;
+    rows.push(rows[3]);
+    assert!(show(&rows).contains("UDP drops       unknown\nUDP stats       failed reads=4"));
+    rows.resize(
+        syte_common::limits::STATUS_COUNTERS_MAX + 1,
+        ("queue.length", 0),
+    );
+    assert!(show(&rows).contains("UDP drops       unknown\nUDP stats       failed reads=unknown"));
+}
+
+#[test]
+fn ages_identify_the_successful_operation() {
+    let mut status = fixture::healthy();
+    let report = status.coverage.as_mut().unwrap();
+    let mut checks = report.checks.items().to_vec();
+    let scopes = [
+        ("configuration", "configuration published"),
+        ("rule_pack", "verified rule pack published"),
+        (
+            "ip_list_dates",
+            "loaded local IP list dates current at load",
+        ),
+        ("detectors", "one applicable detector ran this generation"),
+        ("ioc_sha256", "SHA-256 lookup this generation"),
+        ("ioc_ip", "IP lookup this generation"),
+        ("yara", "public YARA check this generation"),
+        ("behavior_rules", "behavior rule pass this generation"),
+        ("first_seen", "path lookup or write confirmed"),
+        ("consumer", "event processing completed"),
+        ("process_tree", "tree update confirmed"),
+        ("store", "verified write"),
+        ("delivery", "verified write"),
+        ("scan_worker", "complete manual scan in this generation"),
+        ("last_scan", "complete manual scan in this generation"),
+        ("process_exec", "event admitted to queue"),
+        (
+            "tcp_connect",
+            "connect attempt queued; not network delivery",
+        ),
+        ("tcp_flows", "validated TCP transition"),
+        ("shell_startup", "/etc watch root rechecked"),
+        (
+            "live_file_checks",
+            "content check completed in this generation",
+        ),
+        ("event_stream", "stream line written; not client receipt"),
+    ];
+    for (name, _) in scopes {
+        let row = checks.iter_mut().find(|c| c.name.as_str() == name).unwrap();
+        row.last_success_age_s = Some(0);
+    }
+    report.checks = List::from_items(checks);
+    let text = output_status(&status);
+    for (name, scope) in scopes {
+        let (_, row) = text.split_once(&format!(" {name} state=")).unwrap();
+        assert_eq!(
+            row.lines().nth(1).unwrap(),
+            format!("    last_success_age_s=0 ({scope})")
+        );
+    }
+}
+
+#[test]
 fn status_reports_active_rules_only_for_an_unambiguous_inventory() {
     let mut status = fixture::healthy();
     status.coverage = None;

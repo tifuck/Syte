@@ -601,7 +601,8 @@ window.Desktop = (() => {
       applyRange();
       const activity = snapshot.alerts.length - snapshot.findings.length;
       const coverage = snapshot.partial || snapshot.truncated ? ' · Partial alert history' : '';
-      announce(`${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range${coverage}`);
+      const period = range.selectedOptions[0].textContent;
+      announce(`${period} · ${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range${coverage}`);
     });
     byId('search').title = 'Search commands and loaded alerts, or open by full alert ID (Ctrl+K)';
     byId('search').setAttribute('aria-label', byId('search').title);

@@ -57,6 +57,37 @@ const agentCoverage = (() => {
     return { values, checks, cut, stale, age, arming: preexec(pipeline, values, ctx.config?.configured_mode) };
   }
 
+  function successScope(name) {
+    switch (name) {
+      case 'probes': return 'startup probes; uptime bound';
+      case 'delivery': case 'store': return 'verified write';
+      case 'last_scan': case 'scan_worker': return 'complete manual scan in this generation';
+      case 'observations': return 'complete published process sample';
+      case 'configuration': return 'configuration published';
+      case 'rule_pack': return 'verified rule pack published';
+      case 'ip_list_dates': return 'loaded local IP list dates current at load';
+      case 'detectors': return 'one applicable detector ran this generation';
+      case 'ioc_sha256': return 'SHA-256 lookup this generation';
+      case 'ioc_ip': return 'IP lookup this generation';
+      case 'yara': return 'public YARA check this generation';
+      case 'behavior_rules': return 'behavior rule pass this generation';
+      case 'first_seen': return 'path lookup or write confirmed';
+      case 'consumer': return 'event processing completed';
+      case 'process_tree': return 'tree update confirmed';
+      case 'process_exec': case 'process_fork': case 'process_exit': return 'event admitted to queue';
+      case 'tcp_connect': return 'connect attempt queued; not network delivery';
+      case 'tcp_flows': return 'validated TCP transition';
+      case 'udp_monitor': return 'local addresses revalidated';
+      case 'dns_queries': return 'parsed local DNS query';
+      case 'ld_so_preload': case 'shell_startup': return '/etc watch root rechecked';
+      case 'cron_d': case 'profile_d': case 'systemd_system': return 'watch root rechecked';
+      case 'scan_downloads': return 'Downloads watch root rechecked; not a scan';
+      case 'watch_user_persistence': return 'persistence watch root rechecked';
+      case 'exec_ioc_checks': case 'live_file_checks': return 'content check completed in this generation';
+      case 'event_stream': case 'alert_stream': return 'stream line written; not client receipt';
+    }
+  }
+
   function checkList(coverage, { checks, cut }, open) {
     const details = el('details', 'shell-checks');
     const required = [...checks.values()].filter(row => row?.required).length;
@@ -82,7 +113,8 @@ const agentCoverage = (() => {
         ` · ${row ? row.reason.replaceAll('_', ' ') : 'missing or inconsistent check'}`);
       const age = row?.last_success_age_s;
       const last = Number.isInteger(age) && age >= 0 && age <= 0xffffffff ? `${age} s ago` : 'unknown';
-      result.append(el('small', '', `Last successful check: ${last}`));
+      const detail = last !== 'unknown' && successScope(name);
+      result.append(el('small', '', `Last successful check: ${last}${detail ? ` (${detail})` : ''}`));
       item.append(el('span', 'mono', name), el('span', 'muted', label), result);
       if (monitors.includes(name)) item.append(el('small', '', monitorSettings(coverage, name)));
       list.append(item);
@@ -553,6 +585,9 @@ const agentCoverage = (() => {
   function activity(ctx) {
     const title = el('small', '', `${ctx.findings.length} loaded by last seen`);
     const box = panel('Alerts over time', 'ov-activity', title);
+    const heading = box.querySelector('h2');
+    heading.id = 'ov-activity-title';
+    box.setAttribute('aria-labelledby', heading.id);
     const times = ctx.findings.map(a => a.lastSeen);
     const end = ctx.hours ? ctx.now : Math.max(...times);
     const start = ctx.from ?? Math.min(...times);

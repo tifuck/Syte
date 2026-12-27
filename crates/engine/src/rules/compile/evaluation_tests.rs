@@ -164,13 +164,82 @@ fn remote_ioc_separates_listed_unlisted_and_unknown_peers() {
 }
 
 #[test]
+fn event_checks_distinguish_misses_from_skipped_or_invalid_lookups() {
+    let tree = ProcessTree::new(0, 0);
+    let mut scratch = EvaluationScratch::default();
+    let rules = compile(&[REMOTE_IOC[0]]).with_ioc(networks("192.0.2.0/24"));
+    for (remote, count, checked) in [
+        (Some("192.0.2.1:443"), 1, true),
+        (Some("198.51.100.1:443"), 0, true),
+        (None, 0, false),
+        (Some("[::]:443"), 0, false),
+        (Some("192.0.2.1:0"), 1, false),
+    ] {
+        let input = event(P::NetAccept(peer(remote)));
+        let hits = rules.rule_matches(&input, &tree, &mut scratch).unwrap();
+        assert_eq!(hits.iter().len(), count);
+        assert!(hits.evaluated());
+        assert_eq!(hits.ip_checked(), checked);
+    }
+
+    let body = "event: net.connect\nmatch: {process.pid: 4, net.remote.ioc: true}";
+    let short = compile(&[body]).with_ioc(networks("192.0.2.0/24"));
+    let input = event(P::NetConnect(peer(Some("192.0.2.1:443"))));
+    let hits = short.rule_matches(&input, &tree, &mut scratch).unwrap();
+    assert!(hits.evaluated());
+    assert!(!hits.ip_checked());
+    assert_eq!(hits.iter().len(), 0);
+}
+
+#[test]
+fn empty_disarmed_and_unrelated_dispatch_report_no_checks() {
+    let disabled = compile(&[
+        "status: disabled\nevent: net.connect\nmatch: {net.remote.ioc: true}",
+        "status: disabled
+sequence:
+  window: 1m
+  by: [process.key]
+  steps:
+    - event: net.connect
+      match: {net.remote.ioc: true}
+    - event: net.accept",
+    ]);
+    let empty = Arc::new(crate::rules::load_rule_set(&[]));
+    let input = event(P::NetConnect(peer(Some("192.0.2.1:443"))));
+    let mut tree = ProcessTree::new(0, 0);
+    let mut scratch = EvaluationScratch::default();
+    for rules in [
+        CompiledRules::new(empty, Mode::Audit, &[]).unwrap(),
+        disabled,
+        compile(&["event: process.exit"]),
+    ] {
+        let rules = rules.with_ioc(networks("192.0.2.0/24"));
+        let hits = rules.rule_matches(&input, &tree, &mut scratch).unwrap();
+        assert!(!hits.evaluated());
+        assert!(!hits.ip_checked());
+        let mut state = SequenceState::default();
+        let steps = correlate(&rules, &mut state, &mut tree, &input);
+        assert!(!steps.evaluated());
+        assert!(!steps.ip_checked());
+        assert!(state.is_empty());
+    }
+}
+
+#[test]
 fn remote_ioc_is_false_with_empty_lists_and_absent_without_a_set() {
     let tree = ProcessTree::new(0, 0);
     let connect = event(P::NetConnect(peer(Some("192.0.2.1:443"))));
     let unbound = compile(&REMOTE_IOC);
     assert_eq!(indices(&unbound, &connect, &tree), [2, 3]);
+    let mut scratch = EvaluationScratch::default();
+    let hits = unbound.rule_matches(&connect, &tree, &mut scratch).unwrap();
+    assert!(hits.evaluated());
+    assert!(!hits.ip_checked());
     let empty = unbound.with_ioc(Arc::new(IocSet::empty()));
     assert_eq!(indices(&empty, &connect, &tree), [1, 3]);
+    let hits = empty.rule_matches(&connect, &tree, &mut scratch).unwrap();
+    assert!(hits.evaluated());
+    assert!(!hits.ip_checked());
 }
 
 #[test]
@@ -183,9 +252,33 @@ fn remote_ioc_is_absent_on_other_kinds_and_costs_a_direct_read() {
     let remote = Some("192.0.2.1:443");
     let close = event(P::NetClose(peer(remote)));
     assert_eq!(indices(&rules, &close, &ProcessTree::new(0, 0)), [1]);
+    let mut scratch = EvaluationScratch::default();
+    let tree = ProcessTree::new(0, 0);
+    let hits = rules.rule_matches(&close, &tree, &mut scratch).unwrap();
+    assert!(hits.evaluated());
+    assert!(!hits.ip_checked());
     // Each rule: one visit, entry, candidate and operator; a list item too.
     let connect = event(P::NetConnect(peer(remote)));
     exact(&rules, &connect, 4 + 1 + 4, &[0]);
+}
+
+#[test]
+fn kind_only_rule_runs_but_its_alert_is_not_rule_input() {
+    let rules = compile(&["event: process.exit"]);
+    let input = event(P::ProcessExit(Exit::default()));
+    let mut tree = ProcessTree::new(0, 0);
+    let mut scratch = EvaluationScratch::default();
+    let hits = rules.rule_matches(&input, &tree, &mut scratch).unwrap();
+    assert!(hits.evaluated());
+    let (_, hit) = hits.iter().next().unwrap();
+    let raised = event(build_rule_alert(&hit).payload);
+    let ignored = rules.rule_matches(&raised, &tree, &mut scratch).unwrap();
+    assert!(!ignored.evaluated());
+    assert!(!ignored.ip_checked());
+    let mut state = SequenceState::default();
+    let steps = correlate(&rules, &mut state, &mut tree, &raised);
+    assert!(!steps.evaluated());
+    assert!(!steps.ip_checked());
 }
 
 const FIRST_SEEN: [&str; 5] = [
@@ -237,6 +330,9 @@ fn first_seen_matches_hold_only_what_a_new_path_adds() {
     assert_eq!(held.event(), &exec);
     assert!(held.size_estimate() > exec.size_estimate());
     let hits = rules.confirmed(&held);
+    assert!(seen.evaluated());
+    assert!(!hits.evaluated());
+    assert!(!hits.ip_checked());
     assert_eq!(matched(&hits).len(), 2);
     let with = rules
         .rule_matches_with(&exec, &tree, &mut scratch, Some(true))
@@ -333,19 +429,27 @@ fn sequence_keeps_exec_evidence_and_settings_separate_from_first_seen() {
         .correlate(&exec, &tree, &mut scratch, &mut state)
         .unwrap();
     assert!(sequence_ids(&start).is_empty());
+    assert!(start.evaluated());
+    assert!(!start.ip_checked());
     assert!(scratch.balances().unwrap().1 < EVENT_SCAN_LIMIT);
     let listed = peer(Some("192.0.2.1:443"));
     let other_kind = stamped(2, P::NetAccept(listed.clone()));
     let unlisted = stamped(3, P::NetConnect(peer(Some("198.51.100.1:443"))));
-    for event in [other_kind, unlisted] {
+    for (event, checked) in [(other_kind, false), (unlisted, true)] {
         let hits = correlate(&rules, &mut state, &mut tree, &event);
         assert!(sequence_ids(&hits).is_empty());
+        assert_eq!(hits.evaluated(), checked);
+        assert_eq!(hits.ip_checked(), checked);
     }
     let last = stamped(4, P::NetConnect(listed));
     let hits = correlate(&rules, &mut state, &mut tree, &last);
     assert_eq!(sequence_ids(&hits), ["LOCAL-A"]);
+    assert!(hits.evaluated());
+    assert!(hits.ip_checked());
     let replay = correlate(&rules, &mut state, &mut tree, &last);
     assert!(sequence_ids(&replay).is_empty());
+    assert!(!replay.evaluated());
+    assert!(!replay.ip_checked());
     state.clear();
     hits.visit(|mode, hit| {
         assert_eq!(mode, Mode::Audit);
@@ -364,6 +468,50 @@ fn sequence_keeps_exec_evidence_and_settings_separate_from_first_seen() {
             Some(snapshot.clone())
         );
     });
+}
+
+#[test]
+fn sequence_group_stops_before_an_unread_ioc_key() {
+    let rules = compile(&["sequence:
+  window: 1m
+  by: [net.local.port, net.remote.ioc]
+  steps:
+    - event: net.connect
+    - event: net.accept"])
+    .with_ioc(networks("192.0.2.0/24"));
+    let mut state = SequenceState::default();
+    let mut tree = ProcessTree::new(0, 0);
+    let mut connection = peer(Some("192.0.2.1:443"));
+    connection.local = None;
+    let input = stamped(1, P::NetConnect(connection));
+    let hits = correlate(&rules, &mut state, &mut tree, &input);
+    assert!(hits.evaluated());
+    assert!(!hits.ip_checked());
+    assert!(state.is_empty());
+}
+
+#[test]
+fn sequence_group_lookups_count_unless_the_pass_loses_partials() {
+    let rules = compile(&["sequence:
+  window: 1m
+  by: [net.remote.ioc, net.remote.port]
+  steps:
+    - event: net.connect
+    - event: net.accept"])
+    .with_ioc(networks("192.0.2.0/24"));
+    let mut state = SequenceState::default();
+    let mut tree = ProcessTree::new(0, 0);
+    let limit = crate::rules::limits::SEQUENCE_PARTIALS_PER_RULE_MAX;
+    for i in 0..=limit {
+        let port = u16::try_from(i + 1).unwrap();
+        let mut connection = peer(None);
+        connection.remote = Some(([192, 0, 2, 1], port).into());
+        let input = stamped(u64::from(port), P::NetConnect(connection));
+        let hits = correlate(&rules, &mut state, &mut tree, &input);
+        assert_eq!(hits.evaluated(), i < limit);
+        assert_eq!(hits.ip_checked(), i < limit);
+    }
+    assert_eq!(state.evicted(), 1);
 }
 
 #[test]
@@ -388,6 +536,17 @@ fn sequence_reference_requires_a_present_equal_peer() {
     let last = stamped(4, P::NetAccept(peer(Some("[::ffff:192.0.2.1]:80"))));
     let hits = correlate(&rules, &mut state, &mut tree, &last);
     assert_eq!(sequence_ids(&hits), ["LOCAL-R0"]);
+
+    // Comparing IP addresses is not a lookup, even with an IP list bound.
+    let rules = rules.with_ioc(networks("192.0.2.0/24"));
+    let mut state = SequenceState::default();
+    let start = correlate(&rules, &mut state, &mut tree, &first);
+    assert!(start.evaluated());
+    assert!(!start.ip_checked());
+    let end = correlate(&rules, &mut state, &mut tree, &last);
+    assert!(end.evaluated());
+    assert!(!end.ip_checked());
+    assert_eq!(sequence_ids(&end), ["LOCAL-R0"]);
 }
 
 fn create(at: u64, path: &str) -> Event {
@@ -423,7 +582,9 @@ fn sequence_steps_share_text_scans_but_not_hits_or_exhausted_updates() {
     let mut tree = ProcessTree::new(8, 128 * 1024);
     let mut state = SequenceState::default();
     let exec = stamped(1, P::ProcessExec(image(Argv::from_args(["worker"]))));
-    correlate(&rules, &mut state, &mut tree, &exec);
+    let barrier = correlate(&rules, &mut state, &mut tree, &exec);
+    assert!(!barrier.evaluated());
+    assert!(!barrier.ip_checked());
     let start = create(2, "/start");
     let hits = correlate(&rules, &mut state, &mut tree, &start);
     assert!(sequence_ids(&hits).is_empty());

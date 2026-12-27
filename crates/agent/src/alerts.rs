@@ -292,9 +292,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syte_common::{
-    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, DeliveryHealth, Event, EventKey,
-    EventPayload, EventStamper, FileId, Ident, MonoTime, RequestId, SensorEvent, Sha256,
-    SharedBody, StoreConfig, User, WallTime,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, CheckScope, Counter, DeliveryHealth,
+    Event, EventKey, EventPayload, EventStamper, FileId, Ident, MonoTime, RequestId, SensorEvent,
+    Sha256, SharedBody, StoreConfig, User, WallTime,
 };
 use syte_engine::alert::{
     AgentAlert, AlertOutcome, AlertUpdate, Alerter, Cited, Context, KnownBad,
@@ -480,6 +480,16 @@ pub fn health_clock() -> (MonoTime, WallTime) {
 
 pub(crate) fn boot_ns() -> u64 {
     timespec_nanos(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
+}
+
+// The latest applicable check, not an assertion that every detector ran.
+fn detector_success(rules: &Rules, scopes: &[CheckScope]) -> u64 {
+    let at = boot_ns();
+    for &scope in scopes {
+        rules.record_success(scope, at);
+    }
+    rules.record_success(CheckScope::Detectors, at);
+    at
 }
 
 /// A clock reading in nanoseconds; saturating, a negative part as 0.
@@ -1775,6 +1785,10 @@ impl LiveRules {
                 }
             }
         }
+        // Both output paths looked up every verified digest in this publication.
+        if rules.ioc().sha256_len() != 0 {
+            detector_success(&rules, &[CheckScope::IocSha256, CheckScope::ExecIocChecks]);
+        }
     }
 
     /// Bind the ticket and submit its evidence before building the next match.
@@ -1799,6 +1813,7 @@ impl LiveRules {
     }
 
     fn raise_live(&mut self, items: Vec<live::ResultItem>, stamper: &mut EventStamper) {
+        let mut last_ioc = None;
         for item in items {
             let rules = self.state.rules();
             let event = &item.event;
@@ -1806,9 +1821,8 @@ impl LiveRules {
             let file_id = Some(item.file_id);
             let mut matched = false;
             // Exec IOC matches were already handled when the hash arrived.
-            if item.check_ioc
-                && let Some(hit) = rules.ioc().lookup_sha256(&item.digest)
-            {
+            let check_ioc = item.check_ioc && rules.ioc().sha256_len() != 0;
+            if check_ioc && let Some(hit) = rules.ioc().lookup_sha256(&item.digest) {
                 matched = true;
                 self.live_match(event, stamper, |alerter| {
                     alerter.known_bad(&KnownBad {
@@ -1842,6 +1856,13 @@ impl LiveRules {
                     alerter.integrity(event, &item.path, item.file_id, previous, item.digest)
                 });
             }
+            if check_ioc {
+                last_ioc = Some(rules);
+            }
+        }
+        // A reload can split this drain. Only date the last actual lookup.
+        if let Some(rules) = last_ioc {
+            detector_success(&rules, &[CheckScope::IocSha256, CheckScope::LiveFileChecks]);
         }
     }
 }
@@ -1879,8 +1900,24 @@ impl Consumer for LiveRules {
             _ => Ok(None),
         };
         let exhausted = sequences.is_err() || matches.is_err() || held.is_err();
+        let mut checked_at = None;
         if exhausted || lost {
             self.evaluation_loss(flags, exhausted);
+        } else if let (Ok(single), Ok(sequence)) = (&matches, &sequences)
+            && (single.evaluated() || sequence.evaluated())
+        {
+            let at = detector_success(&rules, &[CheckScope::BehaviorRules]);
+            if single.ip_checked() || sequence.ip_checked() {
+                rules.record_success(CheckScope::IocIp, at);
+            }
+            checked_at = Some(at);
+        }
+        // A verified lookup can finish without a rule or a new store batch.
+        if seen == Seen::Known
+            && let Ok(path) = &self.output
+        {
+            let at = checked_at.unwrap_or_else(boot_ns);
+            path.shared.first_seen.checked(at);
         }
         if let Ok(hits) = &sequences {
             self.sequence_hits(hits, stamper);
@@ -2055,6 +2092,10 @@ pub struct AlertStats {
 }
 
 impl AlertStats {
+    pub(crate) fn successes(&self, times: &mut syte_common::CheckTimes) {
+        times.include(&self.shared.first_seen.successes);
+    }
+
     /// Whether this run opened a store, independent of write success.
     pub fn available(&self) -> bool {
         !self.shared.unavailable
@@ -2460,11 +2501,14 @@ impl Worker {
 
     fn record_first_seen(&mut self, batch: Batch) {
         match batch.record(&mut self.store) {
-            Ok(()) if self.first_seen_failing => {
-                log::info!("alert store: first-seen writes succeed again");
-                self.first_seen_failing = false;
+            Ok(true) => {
+                self.shared.first_seen.checked(boot_ns());
+                if self.first_seen_failing {
+                    log::info!("alert store: first-seen writes succeed again");
+                    self.first_seen_failing = false;
+                }
             }
-            Ok(()) => {}
+            Ok(false) => {}
             Err(e) => {
                 self.shared.delivery.failure(0);
                 if !self.first_seen_failing {

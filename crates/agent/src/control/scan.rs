@@ -60,8 +60,8 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
 use syte_common::{
-    BootId, ErrorCode, FileId, Ident, List, MonoTime, NameText, PathText, ScanFile, ScanSummary,
-    Sha256, WallTime,
+    BootId, CheckScope, ErrorCode, FileId, Ident, List, MonoTime, NameText, PathText, ScanFile,
+    ScanSummary, Sha256, WallTime,
 };
 use syte_engine::ioc::{
     FileHasher, FileIdentity, FileKind, HashLimits, IocSet, NotChecked, OpenError, OpenedFile,
@@ -494,6 +494,7 @@ impl Scanner {
     fn scan(&self, job: &Job) -> Answer {
         let start = Instant::now();
         let (generation, _, rules) = self.config.published();
+        let record = |scope, at| rules.record_success(scope, at);
         let mut walk = Walk::new(
             self.bounds,
             start,
@@ -501,6 +502,7 @@ impl Scanner {
             self.alerts.as_ref(),
             rules.ioc(),
             rules.yara().map(Arc::as_ref),
+            &record,
         )?;
         match job {
             Job::Client(_, path) => walk.root(path)?,
@@ -573,6 +575,7 @@ struct Walk<'a> {
     alerts: Option<&'a ScanAlerts>,
     ioc: &'a Arc<IocSet>,
     yara: Option<YaraScanner<'a>>,
+    record: &'a dyn Fn(CheckScope, u64),
     /// Loaded definitions but no reportable YARA rule. Keep IOC matches,
     /// but don't mistake this for a complete scan with no YARA configured.
     private_only: bool,
@@ -615,6 +618,7 @@ impl<'a> Walk<'a> {
         alerts: Option<&'a ScanAlerts>,
         ioc: &'a Arc<IocSet>,
         rules: Option<&'a YaraRules>,
+        record: &'a dyn Fn(CheckScope, u64),
     ) -> Result<Self, (ErrorCode, String)> {
         let limits = ScanLimits {
             max_bytes: bounds.file_bytes,
@@ -635,6 +639,7 @@ impl<'a> Walk<'a> {
             stop,
             alerts,
             ioc,
+            record,
             private_only: rules.is_some() && yara.is_none(),
             yara,
             hasher: FileHasher::new(),
@@ -1032,6 +1037,17 @@ impl<'a> Walk<'a> {
         self.summary.dropped += omitted;
         if let Some(digest) = digest {
             let at = crate::alerts::health_clock();
+            let boot = at.0.as_nanos();
+            let checked_yara = yara_check == "checked" && self.yara.is_some();
+            if ioc_check == "checked" {
+                (self.record)(CheckScope::IocSha256, boot);
+            }
+            if checked_yara {
+                (self.record)(CheckScope::Yara, boot);
+            }
+            if ioc_check == "checked" || checked_yara {
+                (self.record)(CheckScope::Detectors, boot);
+            }
             let file_id = identity.file_id();
             let finding = |matched| Finding {
                 path: shown.clone(),

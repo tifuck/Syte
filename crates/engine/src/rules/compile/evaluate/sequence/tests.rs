@@ -68,7 +68,7 @@ fn feed(
     if !state.begin(event) {
         return None;
     }
-    state.advance(0, sequence, event, fields, mask)
+    state.advance(0, sequence, event, |_| fields, mask)
 }
 
 #[test]
@@ -369,9 +369,9 @@ fn count_pressure_evicts_oldest_in_rule_then_from_largest_rule() {
         let fields = EventFields::new(&input, &tree).unwrap();
         assert!(state.begin(&input));
         let rule = i / SEQUENCE_PARTIALS_PER_RULE_MAX;
-        state.advance(rule, &seq, &input, fields, 1);
+        state.advance(rule, &seq, &input, |_| fields, 1);
         if i == SEQUENCE_PARTIALS_PER_RULE_MAX {
-            state.advance(0, &seq, &input, fields, 1);
+            state.advance(0, &seq, &input, |_| fields, 1);
             let oldest = state.history[&0].entries.first().unwrap();
             assert_eq!(oldest.start, EventId::new(2));
             assert_eq!(state.evicted(), 1);
@@ -406,7 +406,7 @@ fn byte_pressure_evicts_the_largest_byte_owner_not_the_most_entries() {
         large.proc = Some(ProcessRef::new(ProcessKey::new(3, id)));
         let fields = EventFields::new(&large, &tree).unwrap();
         assert!(state.begin(&large));
-        state.advance(1, &seq, &large, fields, 1);
+        state.advance(1, &seq, &large, |_| fields, 1);
     }
     assert_eq!(
         state.history[&0].entries.len(),

@@ -122,6 +122,36 @@ fn a_restart_only_key_is_reported_and_not_applied() {
 }
 
 #[test]
+fn successful_checks_belong_to_the_publication_that_ran_them() {
+    use syte_common::CheckScope;
+
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
+    let held = state.rules();
+    let scope = CheckScope::LiveFileChecks;
+    held.record_success(scope, 1);
+    let (_, _, before, times) = state.status_with_successes();
+    let now = crate::alerts::boot_ns();
+    assert!(times.age_s(CheckScope::Configuration, now).is_some());
+    assert_eq!(times.age_s(CheckScope::RulePack, now), None);
+    assert_eq!(times.age_s(CheckScope::IpListDates, now), None);
+    assert_eq!(times.age_s(scope, 1), Some(0));
+    let outcome = reload(
+        &state,
+        &path(),
+        file(""),
+        |_, _| Ok(Rules::empty()),
+        |_| assert_eq!(state.status_with_successes().3, times),
+    );
+    assert!(matches!(outcome, Outcome::Reloaded { .. }));
+    held.record_success(scope, 2); // Late worker on the previous publication.
+    let (_, _, after, times) = state.status_with_successes();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(times.age_s(scope, 2), None);
+    let now = crate::alerts::boot_ns();
+    assert!(times.age_s(CheckScope::Configuration, now).is_some());
+}
+
+#[test]
 fn requested_monitors_follow_only_accepted_publications() {
     let start = parse("[agent]\nudp_monitor = true\ndns_queries = true");
     let initial = monitors(&start);
@@ -363,6 +393,7 @@ fn requests_coalesce_to_at_most_one_more_reload() {
 fn a_refused_rule_load_keeps_the_running_configuration_and_rules() {
     let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let (config, rules) = (state.current(), state.rules());
+    let times = state.status_with_successes().3;
     let applied = Cell::new(false);
     let outcome = reload(
         &state,
@@ -385,6 +416,7 @@ fn a_refused_rule_load_keeps_the_running_configuration_and_rules() {
     assert_eq!(state.current().agent().log_level, LogLevel::Info);
     assert!(Arc::ptr_eq(&state.current(), &config));
     assert!(Arc::ptr_eq(&state.rules(), &rules));
+    assert_eq!(state.status_with_successes().3, times);
     assert_counts(&state, 0, 1, 1);
     assert_eq!(counter(&state, "rules.pack_refusals"), 1);
     assert_eq!(counter(&state, "rules.last_pack_refused"), 1);

@@ -88,7 +88,7 @@ fn test_walk<'a>(
     ioc: &'a Arc<IocSet>,
     rules: Option<&'a YaraRules>,
 ) -> Walk<'a> {
-    Walk::new(bounds, Instant::now(), stop, alerts, ioc, rules).unwrap()
+    Walk::new(bounds, Instant::now(), stop, alerts, ioc, rules, &|_, _| {}).unwrap()
 }
 
 fn scan_with(
@@ -611,7 +611,10 @@ fn yara_alone_requires_an_actual_target_and_the_empty_walk_is_incomplete() {
     let stop = AtomicBool::new(false);
     let empty = Arc::new(IocSet::empty());
     let rules = yara_rules();
+    let scopes = std::cell::RefCell::new(Vec::new());
+    let record = |scope, at| scopes.borrow_mut().push((scope, at));
     let mut walk = test_walk(ScanBounds::default(), None, &stop, &empty, Some(&rules));
+    walk.record = &record;
     walk.root(tmp.path()).unwrap();
     assert!(!walk.complete());
     let script = tmp.path().join("sample.sh");
@@ -631,6 +634,10 @@ fn yara_alone_requires_an_actual_target_and_the_empty_walk_is_incomplete() {
     assert!(notes.matches.items().is_empty());
     assert_eq!((walk.summary.queued, walk.summary.dropped), (0, 0));
     assert!(!walk.complete());
+    assert!(matches!(
+        scopes.borrow().as_slice(),
+        [(CheckScope::Yara, y), (CheckScope::Detectors, d)] if *y != 0 && y == d
+    ));
 }
 
 #[test]
@@ -650,11 +657,18 @@ fn helpers_alone_cannot_clear_a_file_or_hide_an_ioc_match() {
     let stop = AtomicBool::new(false);
     let bounds = ScanBounds::default();
     let ioc = ioc_set();
+    let scopes = std::cell::RefCell::new(Vec::new());
+    let record = |scope, _| scopes.borrow_mut().push(scope);
     let mut walk = test_walk(bounds, Some(&alerts), &stop, &ioc, Some(&helper));
+    walk.record = &record;
     walk.root(&path).unwrap();
     assert_eq!(checks(&walk.files[0]), ("checked", "unavailable"));
     assert_eq!(walk.files[0].outcome.as_str(), "matched");
     assert_eq!(alerts.inbox.drain().len(), 1);
+    assert!(matches!(
+        scopes.borrow().as_slice(),
+        [CheckScope::IocSha256, CheckScope::Detectors]
+    ));
     assert!(!walk.complete());
     fs::write(&path, MARKER).unwrap();
     walk.root(&path).unwrap();
@@ -681,6 +695,7 @@ fn a_verified_late_digest_can_match_but_never_proves_a_miss() {
     };
     for (ioc, expected) in [(ioc_set_for(b""), "matched"), (ioc_set(), "timed_out")] {
         let mut walk = test_walk(bounds, Some(&alerts), &stop, &ioc, None);
+        walk.record = &|_, _| panic!("late hash dated a check");
         walk.root(&path).unwrap();
         let file = &walk.files[0];
         assert_eq!(checks(file), ("timed_out", "unavailable"));
@@ -714,6 +729,8 @@ fn a_yara_timeout_with_a_digest_preserves_ioc_matches_but_never_proves_a_miss() 
             digest: Some(digest),
             generation: rules.generation(),
         };
+        let scopes = std::cell::RefCell::new(Vec::new());
+        let record = |scope, _| scopes.borrow_mut().push(scope);
         let mut walk = test_walk(
             ScanBounds::default(),
             Some(&alerts),
@@ -721,6 +738,7 @@ fn a_yara_timeout_with_a_digest_preserves_ioc_matches_but_never_proves_a_miss() 
             &ioc,
             Some(&rules),
         );
+        walk.record = &record;
         walk.finish_file(
             &opened,
             path.as_os_str().as_bytes(),
@@ -730,6 +748,10 @@ fn a_yara_timeout_with_a_digest_preserves_ioc_matches_but_never_proves_a_miss() 
         );
         let file = &walk.files[0];
         assert_eq!(checks(file), ("checked", "timed_out"));
+        assert!(matches!(
+            scopes.borrow().as_slice(),
+            [CheckScope::IocSha256, CheckScope::Detectors]
+        ));
         assert_eq!(file.sha256, Some(digest));
         assert!(!walk.complete());
         let found = alerts.inbox.drain();
@@ -801,6 +823,7 @@ fn changed_content_and_failed_detectors_produce_no_verdict_or_finding() {
     let stop = AtomicBool::new(false);
     let rules = yara_rules();
     let mut walk = test_walk(ScanBounds::default(), None, &stop, &ioc, Some(&rules));
+    walk.record = &|_, _| panic!("failed file dated a check");
     let verdict = walk.yara.as_mut().unwrap().scan(&path, opened.file());
     assert!(matches!(verdict, YaraVerdict::Matched { .. }));
     fs::write(&path, KNOWN_BAD).unwrap();

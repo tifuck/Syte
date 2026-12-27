@@ -239,6 +239,17 @@ const observationScreen = (() => {
       }
       report.append(el('small', counts.some(([, n]) => n > 0n) ? 'shell-warning' : '',
         `Gaps since startup — ${counts.map(([name, n]) => `${name}: ${n ?? 'unknown'}`).join(' · ')}`));
+      if (tcp) return;
+      const fields = ['kernel_dropped', 'recheck_discarded', 'other_discarded', 'stats_failed'].map(key => `network.udp.${key}`);
+      if (!Desktop.items(pipeline).some(row => fields.includes(row.name))) return;
+      const current = !ctx.status.coverage || values.get('config.reloads') === BigInt(ctx.status.coverage.generation);
+      const [kernel, recheck, other, statsFailed] = fields.map(key => current ? count(key) : null);
+      const sum = kernel == null || recheck == null || other == null ? null : kernel + recheck + other;
+      const max = 18446744073709551615n;
+      const sources = sum != null && count('network.udp.dropped') === (sum > max ? max : sum) ?
+        `kernel: ${kernel} · address recheck discards: ${recheck} · other discards: ${other}` : 'unknown';
+      report.append(el('small', '', `Drop sources — ${sources}`),
+        el('small', statsFailed > 0n ? 'shell-warning' : '', `Failed stats reads: ${statsFailed ?? 'unknown'} (not packets)`));
     }
 
     function show(isTcp) {

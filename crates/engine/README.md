@@ -128,6 +128,12 @@ I/O; the agent reads the directories.
   lifetime of exec and exit barriers. `len()` and `is_empty()` describe
   live partials. `evicted()` counts partial evictions and `barrier_evicted()`
   counts barrier evictions separately across clears.
+- On `EventMatches` and `SequenceMatches`, `evaluated()` distinguishes
+  an enabled rule or step that ran from an empty dispatch. `ip_checked()`
+  requires a lookup against a nonempty IP set with a nonzero port and a
+  specified, non-multicast address. Misses and grouping lookups count.
+  Sequence replay, barrier maintenance alone and passes that evict
+  partials set neither flag. Replaying held first-seen hits does not count.
 - Each pass has 67,108,864 ordinary work units and a separate 276,824,064
   units for regex and glob scans. Each such scan charges the group
   reservation times the input length in bytes plus one end position,

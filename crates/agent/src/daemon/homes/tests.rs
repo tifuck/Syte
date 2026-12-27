@@ -22,13 +22,16 @@ fn only_unique_direct_unprivileged_passwd_homes_within_the_cap() {
         let uid = 1000 + i;
         entries.push_str(&format!("u{i}:x:{uid}:{uid}::/home/u{i}:/bin/sh\n"));
     }
-    let selected = users(entries.as_bytes(), &stats);
+    let (selected, complete) = users(entries.as_bytes(), &stats);
+    assert!(!complete);
     assert!(!selected.iter().any(|home| home.user == "nested"));
     assert_eq!(selected.len(), MAX_HOMES);
     assert_eq!(selected[0].user, "u0");
     assert_eq!(selected[0].uid, 1000);
     assert_eq!(selected[MAX_HOMES - 1].user, "u31");
     assert_eq!(stats.limited.load(Relaxed), 1);
+    let (_, complete) = users(b"u0:x:1000:1000::/home/u0:/bin/sh\n", &stats);
+    assert!(complete);
 }
 
 #[test]
@@ -207,6 +210,75 @@ fn sensor_exposes_bounded_coverage_and_loss_counters_without_starting_watches() 
 }
 
 #[test]
+fn only_complete_rechecks_advance_each_running_home_scope() {
+    use Scope::*;
+    let stats = Stats::default();
+    let home = account(b"user:x:1000:1000::/home/user:/bin/sh").unwrap();
+    let stamps = || {
+        (
+            stats.downloads_checked.load(Acquire),
+            stats.persistence_checked.load(Acquire),
+        )
+    };
+    let scopes = [Downloads, Shell, Ssh, Autostart, Units];
+    // Model the survivors of identity validation, without opening any watches.
+    let mut watches = HashMap::new();
+    let mut first = Rechecks::default();
+    assert!(!first.any());
+    for (wd, scope) in (1..).zip(scopes) {
+        assert!(!first.existing(&watches, &home, scope));
+        watches.insert(
+            wd,
+            Watch {
+                home: home.clone(),
+                scope,
+                chain: Vec::new(),
+            },
+        );
+        scope.marked(&stats);
+    }
+    first.record(&stats, 10);
+    assert_eq!(stamps(), (0, 0));
+
+    let refresh = |watches: &HashMap<i32, Watch>, now| {
+        let mut pass = Rechecks::default();
+        for scope in scopes {
+            pass.existing(watches, &home, scope);
+        }
+        pass.record(&stats, now);
+    };
+    refresh(&watches, 20);
+    assert_eq!(stamps(), (20, 20));
+    let other = account(b"other:x:1001:1001::/home/other:/bin/sh").unwrap();
+    let mut partial = Rechecks::default();
+    assert!(!partial.existing(&watches, &other, Downloads));
+    assert!(partial.existing(&watches, &home, Downloads));
+    partial.record(&stats, 25);
+    assert_eq!(stamps(), (20, 20));
+
+    let ssh = watches.remove(&3).unwrap();
+    refresh(&watches, 30);
+    assert_eq!(stamps(), (30, 20));
+    watches.insert(6, ssh);
+    Ssh.marked(&stats);
+    assert_eq!(stamps(), (30, 0));
+    watches.get_mut(&1).unwrap().home.uid += 1;
+    refresh(&watches, 40);
+    assert_eq!(stamps(), (30, 40));
+    Downloads.marked(&stats);
+    assert_eq!(stamps(), (0, 40));
+
+    // A reload request cannot start a scope absent from the running sensor.
+    let restarted = Stats::default();
+    let mut downloads_only = Rechecks::default();
+    watches.get_mut(&1).unwrap().home = home.clone();
+    assert!(downloads_only.existing(&watches, &home, Downloads));
+    downloads_only.record(&restarted, 50);
+    assert_eq!(restarted.downloads_checked.load(Acquire), 50);
+    assert_eq!(restarted.persistence_checked.load(Acquire), 0);
+}
+
+#[test]
 fn passwd_loss_invalidates_once_and_schedules_a_bounded_early_retry() {
     let tmp = TempDir::new("home-accounts");
     let root = File::open(tmp.path()).unwrap();
@@ -225,14 +297,17 @@ fn passwd_loss_invalidates_once_and_schedules_a_bounded_early_retry() {
             id: FileIdentity::of(&file).unwrap(),
             _pin: file,
             homes: vec![account(b"user:x:1000:1000::/home/user:/bin/sh").unwrap()],
+            complete: true,
         }),
     };
+    stats.downloads_checked.store(11, Release);
     assert!(!group.refresh_due(PASSWD_RETRY));
     fs::rename(entry, etc.join("old")).unwrap();
     assert!(!group.validate_accounts(&stats).unwrap());
     assert!(group.accounts.is_none());
     assert!(!group.validate_accounts(&stats).unwrap());
     assert_eq!(stats.passwd.load(Relaxed), 1);
+    assert_eq!(stats.downloads_checked.load(Acquire), 11);
     assert!(!group.refresh_due(Duration::ZERO));
     assert!(group.refresh_due(PASSWD_RETRY));
 }

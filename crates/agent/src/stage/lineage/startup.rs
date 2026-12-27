@@ -18,7 +18,7 @@ enum Phase {
     #[default]
     Waiting,
     Attached,
-    Published(Vec<SeedRecord>, bool),
+    Published(Vec<SeedRecord>, bool, bool),
     Draining,
     Cancelled,
 }
@@ -74,24 +74,36 @@ impl Startup {
     }
 
     pub(super) fn publish(&self, snapshot: SeedSnapshot) {
+        // Skipped identities and unresolved parent keys leave a gap even
+        // without a walk limit. Optional image and stdio fields are not keys.
+        let c = snapshot.counters;
+        let identity_gap = c.seen != c.read
+            || c.exited != 0
+            || c.reused != 0
+            || c.denied != 0
+            || c.malformed != 0
+            || c.failed != 0
+            || c.processes_cut != 0
+            || c.parents_unresolved != 0;
         let mut phase = self.lock();
         if matches!(*phase, Phase::Attached) {
-            *phase = Phase::Published(snapshot.processes, snapshot.limit.is_some());
+            *phase = Phase::Published(snapshot.processes, snapshot.limit.is_some(), identity_gap);
             drop(phase);
             self.wake();
         }
     }
 
     /// None until publication, then exactly one move into the consumer.
-    pub(super) fn take(&self) -> Option<(Vec<SeedRecord>, bool)> {
+    /// Return records, the existing incomplete flag and any identity gap.
+    pub(super) fn take(&self) -> Option<(Vec<SeedRecord>, bool, bool)> {
         let mut phase = self.lock();
         match &mut *phase {
-            Phase::Published(records, limited) => {
-                let result = (std::mem::take(records), *limited);
+            Phase::Published(records, limited, identity_gap) => {
+                let result = (std::mem::take(records), *limited, *identity_gap);
                 *phase = Phase::Draining;
                 Some(result)
             }
-            Phase::Cancelled => Some((Vec::new(), true)),
+            Phase::Cancelled => Some((Vec::new(), true, true)),
             _ => None,
         }
     }
@@ -195,7 +207,7 @@ mod tests {
         queue.close();
         assert!(matches!(queue.take(None), Some(Taken::Wake)));
         assert!(queue.take(None).is_none());
-        assert_eq!(startup.take(), Some((Vec::new(), false)));
+        assert_eq!(startup.take(), Some((Vec::new(), false, false)));
         assert!(startup.take().is_none());
     }
 

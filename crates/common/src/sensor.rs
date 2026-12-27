@@ -172,8 +172,8 @@ pub trait EventSink: Send + Sync {
 /// filtered out, sent on and dropped. Shared between the sensor thread and
 /// the pipeline; relaxed atomics, since they are statistics.
 ///
-/// [`SensorContext::emit`] counts `sent` and `dropped`; the sensor counts
-/// `seen` and `filtered` itself, one per raw record of its source.
+/// [`SensorContext::try_emit`] and [`SensorContext::emit`] count `sent` and
+/// `dropped`; the sensor counts `seen` and `filtered` per raw record.
 #[derive(Debug, Default)]
 pub struct SensorCounters {
     seen: AtomicU64,
@@ -263,13 +263,20 @@ impl<'a> SensorContext<'a> {
     /// the sink did not take it. Returns `false` when the sink is closed:
     /// `run` should then return `Ok(())`.
     pub fn emit(&self, event: SensorEvent) -> bool {
-        let (counter, open) = match self.sink.try_send(event) {
-            Ok(()) => (&self.counters.sent, true),
-            Err(SendError::Full) => (&self.counters.dropped, true),
-            Err(SendError::Closed) => (&self.counters.dropped, false),
+        self.try_emit(event) != Err(SendError::Closed)
+    }
+
+    /// Offers `event` once and counts it as sent or dropped. Only `Ok(())`
+    /// means the sink admitted it; the queue may still evict it later.
+    pub fn try_emit(&self, event: SensorEvent) -> Result<(), SendError> {
+        let result = self.sink.try_send(event);
+        let counter = if result.is_ok() {
+            &self.counters.sent
+        } else {
+            &self.counters.dropped
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        open
+        result
     }
 
     /// Counts `records` raw records read from the source.
@@ -504,6 +511,23 @@ mod tests {
             .collect();
         assert_eq!(codes, [Some(0), Some(1), Some(3)], "emission order kept");
         assert_eq!(stamper.stamp(exit_event(9)).unwrap().event_id.get(), 3);
+    }
+
+    #[test]
+    fn admission_and_back_pressure_are_distinct_while_the_sink_is_open() {
+        let sink = MockSink::new(1);
+        let counters = SensorCounters::new();
+        let stop = StopSignal::new();
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        assert_eq!(ctx.try_emit(exit_event(1)), Ok(()));
+        assert_eq!(ctx.try_emit(exit_event(2)), Err(SendError::Full));
+        assert!(ctx.emit(exit_event(3)));
+        sink.closed.store(true, Ordering::Release);
+        assert_eq!(ctx.try_emit(exit_event(4)), Err(SendError::Closed));
+        assert!(!ctx.emit(exit_event(5)));
+        assert_eq!(sink.drain(), [exit_event(1)]);
+        let status = counters.status(ident("process"));
+        assert_eq!((status.sent, status.dropped), (1, 4));
     }
 
     #[test]

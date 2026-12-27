@@ -7,6 +7,27 @@ window.addEventListener('DOMContentLoaded', () => {
   const lossKeys = ['sensor.process.records.no_key', 'sensor.process.fork.records.no_key', 'sensor.process.exit.records.no_key',
     'sensor.process.records.unknown_kind', 'sensor.process.exit.last_thread_unknown', 'sensor.file.roots.late', 'tree.evicted'];
   if (scenario === 'overview') {
+    window.checkOverviewRange = () => {
+      const range = document.getElementById('range');
+      const live = document.querySelector('#announce[role="status"]');
+      const compact = matchMedia('(max-width: 440px)').matches;
+      if (!(range instanceof HTMLSelectElement) || range.disabled || !live) throw new Error('Missing native range or live status');
+      range.focus();
+      for (const [value, label, short, count] of [['1', 'Last hour', '1h', 2], ['24', 'Last 24 hours', '24h', 72]]) {
+        range.value = value;
+        range.dispatchEvent(new Event('change'));
+        const option = range.selectedOptions[0];
+        if (document.activeElement !== range || option.textContent !== label || option.label !== (compact ? short : label) ||
+            live.textContent !== `${label} · ${count} loaded alerts in selected range`) throw new Error(`Wrong range: ${live.textContent}`);
+        const chart = document.querySelector('section.ov-activity');
+        const heading = chart?.querySelector('header > h2');
+        if (!heading?.id || !heading.offsetHeight || heading.textContent !== 'Alerts over time' ||
+            chart.getAttribute('aria-labelledby') !== heading.id || document.getElementById(heading.id) !== heading) {
+          throw new Error('Activity section not named by its visible heading');
+        }
+      }
+      return true;
+    };
     // Check 'toolbar' after the first wheel, then call without arguments
     // after wheeling the content. Synthetic events cannot test hit targeting.
     let toolbarWheel = false;
@@ -84,6 +105,35 @@ window.addEventListener('DOMContentLoaded', () => {
     const yaraOnly = variant === 'private-yara' || variant === 'public-yara';
     const losses = variant === 'losses';
     const seedRace = variant === 'seed-race';
+    const ages = [
+      [0, 'process_fork', 'event admitted to queue'],
+      [1, 'process_exit', 'event admitted to queue'],
+      [2, 'tcp_connect', 'connect attempt queued; not network delivery'],
+      [3, 'tcp_flows', 'validated TCP transition'],
+      [4, 'udp_monitor', 'local addresses revalidated'],
+      [5, 'dns_queries', 'parsed local DNS query'],
+      [6, 'scan_downloads', 'Downloads watch root rechecked; not a scan'],
+      [7, 'watch_user_persistence', 'persistence watch root rechecked'],
+      [8, 'ld_so_preload', '/etc watch root rechecked'],
+      [9, 'cron_d', 'watch root rechecked'],
+      [10, 'exec_ioc_checks', 'content check completed in this generation'],
+      [11, 'alert_stream', 'stream line written; not client receipt'],
+      [32, 'configuration', 'configuration published'],
+      [32, 'rule_pack', 'verified rule pack published'],
+      [32, 'ip_list_dates', 'loaded local IP list dates current at load'],
+      [1, 'detectors', 'one applicable detector ran this generation'],
+      [10, 'ioc_sha256', 'SHA-256 lookup this generation'],
+      [2, 'ioc_ip', 'IP lookup this generation'],
+      [11, 'yara', 'public YARA check this generation'],
+      [1, 'behavior_rules', 'behavior rule pass this generation'],
+      [5, 'first_seen', 'path lookup or write confirmed'],
+      [1, 'consumer', 'event processing completed'],
+      [1, 'process_tree', 'tree update confirmed'],
+      [0, 'store', 'verified write'],
+      [0, 'delivery', 'verified write'],
+      [17, 'scan_worker', 'complete manual scan in this generation'],
+      [17, 'last_scan', 'complete manual scan in this generation']
+    ];
     const probes = ['namespace.pid.initial', 'namespace.time.initial', 'kernel.btf', 'bpf.ring_buffer', 'fanotify']
       .map(name => ({ name, required: true, available: true }));
     let recovered = false;
@@ -220,6 +270,23 @@ window.addEventListener('DOMContentLoaded', () => {
         checks.find(row => row.name === 'observations').last_success_age_s = 4;
       }
       status.coverage = { generation, checks, requested: { ...running, scan_downloads: optional }, running, delivery, last_scan: scan };
+      if (variant === 'ages') {
+        check('exec_ioc_checks alert_stream', 'loss_since_start', 'degraded', false);
+        check('ioc_sha256', 'hashes_loaded', 'live', false);
+        check('ioc_ip', 'networks_loaded', 'live', false);
+        check('ip_list_dates', 'dates_current', 'live', false);
+        check('first_seen', 'no_reported_loss', 'live', false);
+        status.rule_health.content.find(c => c.name === 'ioc.ip').value = '1';
+        status.rule_health.content.find(c => c.name === 'ioc.lists').value = '2';
+        for (const [seconds, name] of ages) {
+          const row = checks.find(row => row.name === name);
+          row.last_success_age_s = seconds;
+          if (Object.hasOwn(running, name)) {
+            running[name] = status.coverage.requested[name] = true;
+            Object.assign(row, { state: 'degraded', reason: name === 'watch_user_persistence' ? 'home_watch_gaps' : 'loss_since_start' });
+          }
+        }
+      }
       status.health_problems = failure && !recovered ? ['delivery degraded (over_budget)'] : missing ? ['delivery unknown (no_verified_write)'] : [];
       if (losses) status.health_problems = ['process_loss degraded (loss_since_start)', 'file_loss degraded (watch_gap_since_start)',
         'process_tree degraded (loss_since_start)'];
@@ -297,6 +364,13 @@ window.addEventListener('DOMContentLoaded', () => {
           return;
         }
         assert(row('process_exec').includes('RequiredObserved: live') && row('udp_monitor').includes('Optional'), 'Lost check requirements');
+        if (variant === 'ages') {
+          for (const [seconds, name, scope] of ages) {
+            assert(row(name).includes(`Last successful check: ${seconds} s ago (${scope})`), `Wrong check scope: ${name}`);
+          }
+          assert(row('process_exec').includes('Last successful check: unknown') && row('udp_monitor').includes('Observed: degraded') &&
+            row('alert_stream').includes('Observed: degraded') && checks.scrollWidth <= checks.clientWidth + 1, 'Age hid a gap or overflowed');
+        }
         if (losses) assert(health.includes('process_loss degraded') && health.includes('file_loss degraded') &&
           row('file_loss').includes('watch gap since start') && row('process_tree').includes('Observed: degraded'), 'Lost required gap evidence');
         if (variant === 'live') assert(health === 'Agent health: ok' && row('process_tree').includes('Observed: live'),
@@ -433,6 +507,10 @@ window.addEventListener('DOMContentLoaded', () => {
         range.value = '1';
         range.dispatchEvent(new Event('change'));
         check('0 open in loaded records', 'Some alerts may be missing.');
+        const announcement = document.getElementById('announce').textContent;
+        if (announcement !== 'Last hour · 0 loaded alerts · Activity: 60 in selected range · Partial alert history') {
+          throw new Error(`Lost activity count or history caveat: ${announcement}`);
+        }
       } else check('100 open');
       return true;
     };

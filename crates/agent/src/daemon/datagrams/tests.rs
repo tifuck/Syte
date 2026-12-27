@@ -217,6 +217,24 @@ fn ipv6_inbound_headers_only_no_transit_or_extension_headers() {
     assert!(parse(&data, &addr).is_none());
 }
 
+fn losses(stats: &Datagrams) -> [u64; 5] {
+    let mut counters = Vec::new();
+    stats.counters(&mut counters);
+    [
+        "network.udp.dropped",
+        "network.udp.kernel_dropped",
+        "network.udp.recheck_discarded",
+        "network.udp.other_discarded",
+        "network.udp.stats_failed",
+    ]
+    .map(|name| {
+        let mut rows = counters.iter().filter(|c| c.name.as_str() == name);
+        let value = rows.next().unwrap().value;
+        assert!(rows.next().is_none(), "duplicate {name}");
+        value
+    })
+}
+
 #[test]
 fn startup_and_revalidation_back_off_without_recounting_outages_or_stale_packets() {
     let stats = Datagrams::default();
@@ -224,29 +242,116 @@ fn startup_and_revalidation_back_off_without_recounting_outages_or_stale_packets
     let mut delay = FIRST_RETRY;
     for secs in [1, 2, 4, 8, 16, 30, 30] {
         assert_eq!(delay, Duration::from_secs(secs));
-        let (next, report) = stats.failed(&mut pending, 0, delay);
+        let (next, report) = stats.failed(&mut pending, Failure::Capture, Ok(0), delay);
         assert_eq!(report, secs == 1);
         delay = next;
     }
     assert_eq!(stats.pauses.load(Ordering::Relaxed), 1);
-    assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(losses(&stats), [0; 5]);
 
     stats.active.store(1, Ordering::Relaxed);
     stats.enabled.store(1, Ordering::Relaxed);
     let row = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
     stats.record(Some(row.clone()));
     pending.extend([Some(row.clone()), Some(row)]);
-    let (delay, report) = stats.failed(&mut pending, 3, delay);
+    let (delay, report) = stats.failed(&mut pending, Failure::Recheck, Ok(3), delay);
     assert!(report);
     assert!(pending.is_empty());
     assert!(stats.recent().is_empty());
     assert_eq!(stats.active.load(Ordering::Relaxed), 0);
     assert_eq!(stats.enabled.load(Ordering::Relaxed), 0);
-    assert_eq!(stats.failed(&mut pending, 0, delay), (MAX_RETRY, false));
+    assert_eq!(losses(&stats), [5, 3, 2, 0, 0]);
+    assert_eq!(
+        stats.failed(&mut pending, Failure::Capture, Ok(0), delay),
+        (MAX_RETRY, false)
+    );
     assert_eq!(stats.sent.load(Ordering::Relaxed), 1);
     assert_eq!(stats.queries.load(Ordering::Relaxed), 1);
-    assert_eq!(stats.dropped.load(Ordering::Relaxed), 5);
+    assert_eq!(losses(&stats), [5, 3, 2, 0, 0]);
     assert_eq!(stats.pauses.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn recheck_discard_is_not_a_kernel_drop_or_a_published_packet() {
+    let stats = Datagrams::default();
+    let row = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
+    let mut pending = vec![Some(row), None];
+    stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+    assert_eq!(losses(&stats), [2, 0, 2, 0, 0]);
+    assert!(pending.is_empty());
+    assert!(stats.recent().is_empty());
+    assert_eq!(stats.sent.load(Ordering::Relaxed), 0);
+    assert_eq!(stats.queries.load(Ordering::Relaxed), 0);
+    assert_eq!(stats.invalid.load(Ordering::Relaxed), 0);
+    stats.active.store(1, Ordering::Release);
+    stats.publish(pending.drain(..), 2);
+    assert_eq!(losses(&stats), [4, 2, 2, 0, 0]);
+    assert!(stats.recent().is_empty());
+}
+
+#[test]
+fn capture_and_statistics_failures_do_not_imply_a_failed_recheck() {
+    let stats = Datagrams::default();
+    let mut pending = vec![None];
+    stats.failed(&mut pending, Failure::Capture, Ok(1), FIRST_RETRY);
+    assert_eq!(losses(&stats), [2, 1, 0, 1, 0]);
+    pending.push(None);
+    stats.failed(&mut pending, Failure::Statistics, Ok(2), FIRST_RETRY);
+    assert_eq!(losses(&stats), [5, 3, 0, 2, 1]);
+    let unreadable = Err(io::ErrorKind::InvalidData.into());
+    stats.failed(&mut pending, Failure::Statistics, unreadable, FIRST_RETRY);
+    assert_eq!(losses(&stats), [5, 3, 0, 2, 3]);
+}
+
+#[test]
+fn checked_batches_stamp_udp_and_only_admitted_questions_stamp_dns() {
+    let stats = Datagrams::default();
+    stats.enabled.store(1, Ordering::Relaxed);
+    let query = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
+    let plain = parse(&loopback(&[]), &link(packet::IPV4)).unwrap();
+    let batch = |rechecked, packets: Vec<_>| {
+        let question = stats.publish(packets.into_iter(), 0);
+        let mut stamps = Vec::new();
+        record_checks(
+            rechecked,
+            question,
+            || {
+                assert!(rechecked);
+                42
+            },
+            |scope, now| stamps.push((scope, now)),
+        );
+        stamps
+    };
+    assert!(batch(false, vec![]).is_empty());
+    let idle = batch(true, vec![]);
+    assert!(matches!(idle.as_slice(), [(CheckScope::UdpMonitor, 42)]));
+    assert!(matches!(
+        batch(true, vec![Some(plain.clone()), None]).as_slice(),
+        [(CheckScope::UdpMonitor, 42)]
+    ));
+    let mixed = vec![Some(query.clone()), Some(plain), Some(query.clone())];
+    assert!(matches!(
+        batch(true, mixed).as_slice(),
+        [(CheckScope::UdpMonitor, 42), (CheckScope::DnsQueries, 42)]
+    ));
+    assert_eq!(stats.sent.load(Ordering::Relaxed), 4);
+    assert_eq!(stats.queries.load(Ordering::Relaxed), 2);
+    stats.clear();
+    assert!(!stats.publish(std::iter::once(Some(query)), 0));
+    assert_eq!(stats.queries.load(Ordering::Relaxed), 2);
+    assert!(stats.recent().is_empty());
+}
+
+#[test]
+fn neither_known_drops_nor_their_total_wrap_to_zero() {
+    let stats = Datagrams::default();
+    stats.publish(std::iter::empty(), u64::MAX - 1);
+    let mut pending = vec![None, None];
+    stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+    assert_eq!(losses(&stats), [u64::MAX, u64::MAX - 1, 2, 0, 0]);
+    stats.publish(std::iter::empty(), 2);
+    assert_eq!(losses(&stats), [u64::MAX, u64::MAX, 2, 0, 0]);
 }
 
 #[test]
@@ -275,6 +380,7 @@ fn reset_on_read_losses_are_additive_and_history_rotation_is_not_loss() {
             .value
     };
     assert_eq!(value("network.udp.dropped"), 5);
+    assert_eq!(losses(&stats), [5, 5, 0, 0, 0]);
     assert_eq!(value("network.udp.invalid"), 1);
     assert_eq!(value("network.udp.sent"), 66);
     assert_eq!(value("network.dns.queries"), 66);

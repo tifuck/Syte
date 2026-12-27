@@ -2,6 +2,8 @@
 //! A startup probe, a running worker, and a completed operation are different
 //! facts. Cumulative counters cover this boot, not an interval or a rate.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{Counter, Coverage, CoverageCheck, Ident, List, Status};
 
 type Finding = (&'static str, &'static str);
@@ -104,6 +106,119 @@ fn monitor(requested: bool, running: bool, observed: Finding) -> Finding {
     }
 }
 
+// A zero aggregate can race the component updates. Only older agents
+// may omit the entire breakdown; partial or duplicate detail is ambiguous.
+fn udp_without_drops(counters: &[Counter]) -> Finding {
+    const DETAILS: [&str; 4] = [
+        "network.udp.kernel_dropped",
+        "network.udp.recheck_discarded",
+        "network.udp.other_discarded",
+        "network.udp.stats_failed",
+    ];
+    let live = ("live", "capture_active");
+    if !counters.iter().any(|c| DETAILS.contains(&c.name.as_str())) {
+        return live;
+    }
+    match DETAILS.map(|key| value(counters, key)) {
+        [_, _, _, Some(1..)] => ("degraded", "drop_stats_failed"),
+        [Some(0), Some(0), Some(0), Some(0)] => live,
+        _ => UNKNOWN,
+    }
+}
+
+// Keep the atomic slots and their coverage row names in one table.
+macro_rules! check_scopes {
+    ($($scope:ident => $name:literal,)+) => {
+        /// The coverage row for a completed operation. The producer must
+        /// choose the scope explicitly; this enum is not sent on the wire.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum CheckScope {
+            $(#[doc = concat!("The `", $name, "` coverage row.")] $scope,)+
+        }
+
+        const CHECK_NAMES: &[&str] = &[$($name,)+];
+
+        impl CheckScope {
+            fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$scope),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+check_scopes! {
+    ProcessExec => "process_exec",
+    ProcessFork => "process_fork",
+    ProcessExit => "process_exit",
+    TcpConnect => "tcp_connect",
+    TcpFlows => "tcp_flows",
+    UdpMonitor => "udp_monitor",
+    DnsQueries => "dns_queries",
+    ScanDownloads => "scan_downloads",
+    WatchUserPersistence => "watch_user_persistence",
+    Configuration => "configuration",
+    RulePack => "rule_pack",
+    BehaviorRules => "behavior_rules",
+    IocSha256 => "ioc_sha256",
+    IocIp => "ioc_ip",
+    Yara => "yara",
+    Detectors => "detectors",
+    IpListDates => "ip_list_dates",
+    ExecIocChecks => "exec_ioc_checks",
+    LiveFileChecks => "live_file_checks",
+    FirstSeen => "first_seen",
+    EventStream => "event_stream",
+    AlertStream => "alert_stream",
+    Consumer => "consumer",
+    ProcessTree => "process_tree",
+}
+
+/// Per-producer completion times. Keep generation-specific history on
+/// the published rules, not on a worker that outlives them.
+#[derive(Debug, Default)]
+pub struct CheckHistory([AtomicU64; CHECK_NAMES.len()]);
+
+impl CheckHistory {
+    /// Record a completion in nanoseconds on `CLOCK_BOOTTIME`. Only the
+    /// maximum nonzero timestamp for this scope is retained.
+    pub fn record(&self, scope: CheckScope, boot_ns: u64) {
+        if boot_ns != 0 {
+            self.0[scope as usize].fetch_max(boot_ns, Ordering::Release);
+        }
+    }
+}
+
+/// In-memory input to one status snapshot. Start empty on each read and
+/// include only producers belonging to the sampled run and publication.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CheckTimes([u64; CHECK_NAMES.len()]);
+
+impl CheckTimes {
+    /// Merge this producer's most recent completions, independently per scope.
+    pub fn include(&mut self, history: &CheckHistory) {
+        for (time, stamp) in self.0.iter_mut().zip(&history.0) {
+            *time = (*time).max(stamp.load(Ordering::Acquire));
+        }
+    }
+
+    /// Whole seconds, capped at `u32::MAX`, at a `CLOCK_BOOTTIME` reading in
+    /// nanoseconds after collection. Missing or future stamps return `None`.
+    pub fn age_s(&self, scope: CheckScope, boot_ns: u64) -> Option<u32> {
+        let stamp = self.0[scope as usize];
+        if stamp == 0 {
+            return None;
+        }
+        Some(seconds(boot_ns.checked_sub(stamp)?))
+    }
+}
+
+fn seconds(ns: u64) -> u32 {
+    u32::try_from(ns / 1_000_000_000).unwrap_or(u32::MAX)
+}
+
 /// Seconds since the last successful same-directory recheck of each
 /// system watch root. These are inputs to status, not pipeline counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -156,22 +271,43 @@ impl Coverage {
         observation_age_s: Option<u32>,
         watches: WatchAges,
     ) {
+        self.observe_with_successes(
+            status,
+            running,
+            last_scan_age_s,
+            observation_age_s,
+            watches,
+            (&CheckTimes::default(), 0),
+        );
+    }
+
+    /// As [`Self::observe_with_rechecks`], with one CLOCK_BOOTTIME reading
+    /// after collecting producer histories. Ages never change check states.
+    pub fn observe_with_successes(
+        &mut self,
+        status: &Status,
+        running: impl Fn(&str) -> bool,
+        last_scan_age_s: Option<u32>,
+        observation_age_s: Option<u32>,
+        watches: WatchAges,
+        (times, boot_ns): (&CheckTimes, u64),
+    ) {
         let mut checks = Vec::new();
         self.visit(status, running, |name, required, (state, reason)| {
             let last_success_age_s = match name {
                 // Startup probes run once. Uptime bounds their age, not
                 // the age of the last event received on a sensor hook.
                 "probes" if state == "live" && !status.capabilities.is_truncated() => {
-                    Some(u32::try_from(status.uptime_ns / 1_000_000_000).unwrap_or(u32::MAX))
+                    Some(seconds(status.uptime_ns))
                 }
-                "delivery" => self.delivery.and_then(|d| d.last_write_age_s),
-                "last_scan" if state != "stale" => last_scan_age_s,
+                "store" | "delivery" => self.delivery.and_then(|d| d.last_write_age_s),
+                "scan_worker" | "last_scan" if !self.stale_scan(status) => last_scan_age_s,
                 "observations" => observation_age_s,
                 "ld_so_preload" | "shell_startup" => watches.etc,
                 "cron_d" => watches.cron_d,
                 "systemd_system" => watches.systemd_system,
                 "profile_d" => watches.profile_d,
-                _ => None,
+                _ => CheckScope::from_name(name).and_then(|scope| times.age_s(scope, boot_ns)),
             };
             if let (Ok(name), Ok(state), Ok(reason)) =
                 (Ident::new(name), Ident::new(state), Ident::new(reason))
@@ -186,6 +322,12 @@ impl Coverage {
             }
         });
         self.checks = List::from_items(checks);
+    }
+
+    fn stale_scan(&self, status: &Status) -> bool {
+        self.last_scan
+            .as_ref()
+            .is_some_and(|s| s.boot_id != status.boot_id || s.generation != self.generation)
     }
 
     fn problems(&self, status: &Status, out: &mut Vec<String>) {
@@ -401,9 +543,7 @@ impl Coverage {
         let max_hits = u32::try_from(crate::SCAN_MATCHES_MAX).unwrap_or(u32::MAX);
         let scan = match &self.last_scan {
             None => ("unknown", "no_scan_summary"),
-            Some(s) if s.boot_id != status.boot_id || s.generation != self.generation => {
-                ("stale", "different_generation")
-            }
+            Some(_) if self.stale_scan(status) => ("stale", "different_generation"),
             Some(s) if s.findings_dropped.is_some_and(|n| n > 0) => ("degraded", "finding_dropped"),
             Some(s) if s.complete == Some(false) => ("degraded", "incomplete_scan"),
             Some(s)
@@ -568,8 +708,10 @@ impl Coverage {
         ) {
             (Some(0), Some(0), _) => ("unavailable", "capture_inactive"),
             (Some(0), Some(_), _) => ("paused", "capture_suspended"),
-            (Some(1), Some(_), Some(0)) => ("live", "capture_active"),
-            (Some(1), Some(_), Some(_)) => LOSS,
+            (Some(1), Some(_), Some(1..)) => LOSS,
+            (Some(1), Some(_), Some(0)) if !status.pipeline.is_truncated() => {
+                udp_without_drops(counters)
+            }
             _ => UNKNOWN,
         };
         let dns = if udp.0 == "live" {

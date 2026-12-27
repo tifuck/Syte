@@ -927,6 +927,71 @@ fn watch_recheck_errors_neither_invent_nor_advance_history() {
 }
 
 #[test]
+fn missing_profile_directory_keeps_history_without_claiming_coverage() {
+    use syte_common::{BootId, HostId, List, NameText, SCHEMA_VERSION, Status};
+
+    const SECOND: u64 = 1_000_000_000;
+    let tmp = crate::test_support::TempDir::new("missing-profile");
+    let mut group = group();
+    group.ids.fill(None);
+    assert_eq!(SPECS[PROFILE_D].parent, Some(ETC));
+    assert_eq!(SPECS[PROFILE_D].name, "profile.d");
+    group.dirs[ETC] = Some(std::fs::File::open(tmp.path()).unwrap().into());
+
+    let (sensor, counters, _) = FileSensor::new(false).unwrap();
+    for (index, seconds) in [(ETC, 1), (CRON, 2), (SYSTEM, 3), (PROFILE_D, 4)] {
+        counters.note_refresh(index, &Ok(false), || seconds * SECOND);
+    }
+    let missing = group.resolve(PROFILE_D).unwrap_err();
+    assert!(matches!(missing, Unmarked::Missing));
+    counters.note_refresh(PROFILE_D, &Err(missing), || 7 * SECOND);
+
+    let mut pipeline = Vec::new();
+    counters.counters(&mut pipeline);
+    let file = SensorCounters::new().status(sensor.name().clone());
+    let status = Status {
+        agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
+        schema_version: SCHEMA_VERSION,
+        host_id: HostId::from_bytes([1; 16]),
+        boot_id: BootId::from_bytes([2; 16]),
+        uptime_ns: 9 * SECOND,
+        sensors: List::from_items([file]),
+        pipeline: List::from_items(pipeline),
+        capabilities: List::default(),
+        rule_health: None,
+        coverage: None,
+    };
+    let check = |profile_age| {
+        let mut coverage = syte_common::Coverage::default();
+        let ages = counters.watch_ages_at(|| status.uptime_ns);
+        coverage.observe_with_rechecks(&status, |name| name == "file", None, None, ages);
+        let rows = coverage.checks.items();
+        let row = |name: &str| rows.iter().find(|r| r.name.as_str() == name).unwrap();
+        let profile = row("profile_d");
+        assert!(profile.required);
+        assert_eq!(profile.state.as_str(), "unavailable");
+        assert_eq!(profile.reason.as_str(), "not_watched");
+        assert_eq!(profile.last_success_age_s, profile_age);
+        assert_eq!(row("ld_so_preload").last_success_age_s, Some(8));
+        assert_eq!(row("shell_startup").last_success_age_s, Some(8));
+        assert_eq!(row("cron_d").last_success_age_s, Some(7));
+        assert_eq!(row("systemd_system").last_success_age_s, Some(6));
+    };
+    check(Some(5));
+
+    // Sample only the history reset, before publication of the new mark gauge.
+    counters.note_refresh(PROFILE_D, &Ok(true), || 9 * SECOND);
+    check(None);
+
+    // A missing parent would still give Missing. Neither lookup can reach a mark.
+    std::fs::File::create_new(tmp.path().join("profile.d")).unwrap();
+    assert!(matches!(
+        group.resolve(PROFILE_D),
+        Err(Unmarked::Failed(e)) if e.raw_os_error() == Some(libc::ENOTDIR)
+    ));
+}
+
+#[test]
 fn an_unclean_end_clears_coverage_and_raises_health() {
     for clean in [true, false] {
         let (sensor, counters, health) = FileSensor::new(true).unwrap();

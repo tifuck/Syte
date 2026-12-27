@@ -575,10 +575,10 @@ strings.
   IP lists or private helpers alone cannot.
   In `status --json`, compare `coverage.requested` (last accepted settings)
   with `coverage.running` (startup settings) and `coverage.checks` (observed
-  state, reason and whether required). `last_success_age_s`, when reported,
-  dates a successful check, not a captured event. For `probes` it reflects
-  agent uptime; for `observations` it refers to the last complete published
-  sample, not necessarily the latest one. Optional monitors can be
+  state, reason and whether required). Text `status` labels each reported
+  `last_success_age_s` with the [operation](../../docs/architecture/OVERVIEW.md#last-successful-checks)
+  it dates. Ages describe the snapshot, not event times or recovery.
+  The tray reports health, not ages. Optional monitors can be
   off, paused or awaiting restart without degrading core health. Check
   `rules.active`, `rules.overrides` and `yara.public_rules` in `pipeline`
   when reported. Text output infers `active=0` from an omitted
@@ -596,6 +596,10 @@ strings.
   `TCP flows`, `UDP packets` and `DNS questions` report separate observation
   coverage. `system watches`, `home watches` and scan counters distinguish
   watched directories from digests read, not detector verdicts.
+  When [UDP diagnostics](../../docs/architecture/LINUX-SENSORS.md#udp-gaps)
+  are reported, `UDP drops` breaks down `dropped` only if the three
+  counts agree with the total. `UDP stats` counts failed reads separately.
+  Missing or inconsistent source counts mean unknown, not zero.
   `session losses` reports TCP attempt gaps and shared queue drops since
   agent startup. Compare reads in one run. `?` means unknown; zero
   does not rule out loss. Even with `ok`, check the
@@ -939,10 +943,16 @@ with no arguments from the bus, at most one child and one start per 2 s
 (an `XDG_ACTIVATION_TOKEN` is passed on only if it is short printable
 ASCII). Nothing changes protection or asks for authentication.
 
-A second thread reads the state on its own short connection every 30 s,
-and at most every 2 s after an alert change on the stream: `status`,
-`config.show` and unacknowledged `alerts.list` pages. The indicator skips
-review for two kinds of activity, each requiring a complete, exact rule ID:
+A second thread polls `status`, `config.show` and unacknowledged
+`alerts.list` pages on its own short connection, normally every 30 s.
+Alert changes, an accepted subscription and the end or disconnect of a
+confirmed stream each request an earlier read. So does a resume reply
+that shows a change from a known serving boot. These nonblocking requests
+coalesce; reads start at least 2 s apart. The alert stream alone never
+establishes health.
+
+The indicator skips review for two kinds of activity, each requiring a
+complete, exact rule ID:
 
 - `LNX-EXEC-0009`: `anomaly`, `low` confidence and `info` or `low` severity.
 - `fim:content-changed`: `integrity` and `info` severity.

@@ -46,6 +46,37 @@ the holder selection is unchanged.
   appear. Expect stale and partial sample notices. Truncated status counters
   cannot establish tracking availability or loss counts.
 
+## UDP drop sources
+
+On a fresh Network view for each case, wait for the socket rows and run
+`await window.checkObservations()`. The helper opens **Recent activity**
+and selects **UDP / DNS**. These three cases check the status report and
+return before the TCP panel, clipping and clock checks:
+
+- `obs-udp-generation`: matching generations show **UDP: degraded**, three
+  drops (one kernel, two address recheck discards, zero other discards)
+  and four failed statistics reads.
+- `obs-udp-generation-conflict`: expect **Stale status**. UDP state, drop
+  total, sources and failed reads are unknown.
+- `obs-udp-generation-duplicate`: a repeated `config.reloads` keeps
+  **UDP: degraded** and **dropped: 3** without a stale warning. Sources
+  and failed reads are unknown.
+
+The following cases check that TCP shows no UDP diagnostics and that the
+UDP panel fits without horizontal clipping:
+
+- `obs-udp-split`: three drops (one kernel, two address recheck discards,
+  zero other discards). Four failed statistics reads are not packets.
+- `obs-udp-saturated`: the sum saturates at `u64::MAX`. `obs-udp-legacy`:
+  show the total alone, without inventing sources or failed reads.
+- `obs-udp-duplicate` and `obs-udp-mismatch`: unknown sources, known total
+  and failed reads. `obs-udp-stats`: only failed reads are unknown.
+  `obs-udp-cut`: all three are unknown.
+
+For this second group except `obs-udp-legacy`, the helper advances the
+clock one minute. Expect stale status, unknown sources and unknown failed
+reads.
+
 ## Monitor coverage
 
 On a fresh Network view for each case, wait for the 42 socket rows and run

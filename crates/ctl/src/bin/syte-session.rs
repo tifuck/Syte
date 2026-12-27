@@ -82,7 +82,7 @@ fn main() -> ExitCode {
 }
 
 /// Starts the indicator and the thread that reads its state; returns the
-/// wake-up for alert changes. Notifications go on without either.
+/// wake-up for alert stream changes. Notifications go on without either.
 fn start_indicator() -> Option<SyncSender<()>> {
     let publisher = indicator::start()
         .inspect_err(|e| eprintln!("syte-session: no status indicator: {e}"))
@@ -389,6 +389,12 @@ struct Session {
 }
 
 impl Session {
+    fn wake_status(&self) {
+        if let Some(changed) = &self.changed {
+            let _ = changed.try_send(());
+        }
+    }
+
     // Re-list open alerts without dispatching stale work or losing delivered marks.
     fn refresh(&mut self) {
         self.pending.clear();
@@ -448,9 +454,13 @@ impl Session {
                 // A replacement store can accept an old cursor even though it
                 // no longer names the same prefix. Relist on every new boot.
                 if resuming && self.boot != Some(ack.boot_id) {
+                    if self.boot.is_some() {
+                        self.wake_status();
+                    }
                     return Err(Stop::Reset);
                 }
                 self.boot = Some(ack.boot_id);
+                self.wake_status();
             }
             _ => return Err(Stop::Protocol),
         }
@@ -484,10 +494,15 @@ impl Session {
                 // A quiet stream and a flood must both allow a fresh read.
                 retry_at.get_or_insert_with(|| Instant::now() + COALESCE);
             }
-            match reader.next(TAIL, true, self.due.or(retry_at))? {
-                None if self.deferred && self.pending.is_empty() => return Err(Stop::Gap),
-                None => self.flush(Instant::now(), &mut deliver),
-                Some(Response::Alert(item)) => {
+            match reader.next(TAIL, true, self.due.or(retry_at)) {
+                Err(Stop::Link) | Ok(Some(Response::End(_))) => {
+                    self.wake_status();
+                    return Err(Stop::Link);
+                }
+                Err(stop) => return Err(stop),
+                Ok(None) if self.deferred && self.pending.is_empty() => return Err(Stop::Gap),
+                Ok(None) => self.flush(Instant::now(), &mut deliver),
+                Ok(Some(Response::Alert(item))) => {
                     // Cursors are opaque. Reject cycles within a rolling
                     // batch, including a return to the subscription cursor.
                     if seen.contains(&item.cursor) {
@@ -497,14 +512,11 @@ impl Session {
                         seen.pop_front();
                     }
                     seen.push_back(item.cursor.clone());
-                    if let Some(changed) = &self.changed {
-                        let _ = changed.try_send(());
-                    }
+                    self.wake_status();
                     self.tail_change(&item, &mut deliver)?;
                     self.advance(item.cursor);
                 }
-                Some(Response::Lost(_)) => return Err(Stop::Gap),
-                Some(Response::End(_)) => return Err(Stop::Link),
+                Ok(Some(Response::Lost(_))) => return Err(Stop::Gap),
                 _ => return Err(Stop::Protocol),
             }
         }

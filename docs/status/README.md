@@ -77,15 +77,26 @@ is partly implemented, only the working part is described here.
   monitors it separates requested settings, running settings and observed
   coverage. A pending restart or paused capture can leave optional gaps
   even with `health ok`.
-- `coverage.checks[].last_success_age_s` gives whole seconds since the last
-  success **at the status snapshot**. For successful startup `probes`, agent
-  uptime approximates the age. `delivery` dates the last verified alert write,
-  `last_scan` the last complete manual scan in the running generation and
-  `observations` the last complete published process sample. System watches
-  date the last successful identity recheck of the marked directory. A new
-  mark starts without an age. Other checks have no measured age. An absent
-  age means unknown, not zero. A later failure or partial result can leave
-  an earlier age intact. It proves neither fresh events nor current success.
+- `coverage.checks[].last_success_age_s` gives whole seconds since a
+  [specific operation](../architecture/OVERVIEW.md#last-successful-checks)
+  at the status snapshot. An absent age is unknown. A later failure can
+  leave the earlier success visible. Uptime bounds the age of successful
+  startup probes. `observations` dates the last complete published sample.
+  System watches date directory rechecks, not file reads. A new mark
+  starts without an age.
+- **New in source, not yet verified on installed guests:** the CLI,
+  Overview and Settings identify the operation behind each age. Examples
+  include process and connect queue admissions, TCP transitions, UDP and
+  DNS checks, home watch rechecks, consumer batches, process list changes,
+  first-seen paths and stream writes. A full socket write does not prove
+  receipt or display. Store and delivery share the verified write age.
+  Accepted reloads reset [detector and manual scan
+  ages](../architecture/DETECTION.md#content-scanning-and-updates), not
+  same-run sensor history. Configuration, pack and IP list date checks
+  are distinct from behavior passes, IOC lookups and public YARA scans.
+  CLI status and Network's **Recent activity** separate [UDP drop
+  sources](../architecture/LINUX-SENSORS.md#udp-gaps) from failed
+  statistics reads. Earlier totals cannot identify a drop's cause.
 - `health ok` requires live core checks for startup probes, exec, fork, exit,
   TCP, system watches, the process tree, queues, workers, configuration,
   rule pack, detectors, store and alert delivery. Missing required evidence,
@@ -470,6 +481,11 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   failures from live status even when the alert store is unavailable.
   A missing delivery sample cannot confirm recovery. Even on retry, the
   helper requires a verified write before reporting that delivery resumed.
+  In source, the [status reader](../../crates/ctl/README.md#status-indicator)
+  also gets a nonblocking wake when a subscription is accepted, a confirmed
+  stream ends or disconnects, or a resume reply reveals a change from a
+  known serving boot. Requests coalesce. Only the separate poll can confirm
+  health, not the stream.
 - Alert notifications are best effort for open high or critical alerts.
   Login reads up to 32 open alerts, then tails remaining changes. Batches
   hold up to 256 alerts with at least ten seconds between attempts. The
@@ -575,6 +591,41 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   showed all 45 losses despite `health ok`. The tray showed no coverage
   limit. Dunst accepted one gap notice per episode, with no duplicates
   through a second poll.
+
+### Mixed findings and interrupted scans
+
+The installed desktop check on `ca366ee0` **did not pass** (overall exit 4).
+It predates the new check ages, UDP breakdown and session wake changes.
+
+All three mixed scans under pressure returned 13 with no omitted hits.
+The second was complete despite refused inserts. The third filled the
+inbox. Status reported `finding_dropped`.
+
+| Files | IOC + YARA findings | Queued | Inbox drops | Stored | Refused inserts | Scan complete |
+|---:|---:|---:|---:|---:|---:|---|
+| 1 | 1 + 16 | 17 | 0 | 17 | 0 | yes |
+| 16 | 16 + 256 | 272 | 0 | 33 | 239 | yes |
+| 32 | 32 + 512 | 511 | 33 | 32 | 479 | no |
+
+Of 833 reported findings, 800 entered the inbox. The 33 inbox drops and
+718 insert refusals account for all 751 recorded losses across two episodes.
+The store retained 82 alerts (6 IOC and 76 YARA), with no updates. The CLI,
+Overview and Settings were checked after settlement. A verified write and
+`health ok` coexisted with historical losses. The 32 stream publications
+and zero reported stream drops do not establish notification delivery.
+The active refusal window was not observed.
+
+With stock settings restored, a complete scan returned 0. Service shutdown
+interrupted the next scan during reads. The CLI returned 16 with five of
+64 files checked, all five clean. The scan reply reported `stopped=shutdown`,
+`complete=false` and no findings queued or dropped. Both screens showed
+disconnection. `status` exited 3, so its copy of the interrupted summary
+could not be checked. After restart there was no scan summary or verified
+write for the new run. All 82 prior alerts remained, with no response actions.
+
+After settlement the tray label disagreed in 15 samples before shutdown.
+Both status and label disagreed in one sample during disconnection.
+The tray eventually agreed in both cases, not throughout the check.
 
 ## Project foundations
 

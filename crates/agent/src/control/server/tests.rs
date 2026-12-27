@@ -113,6 +113,17 @@ impl Fixture {
         (fx, keys)
     }
 
+    fn assert_stream_ages(&self, expected: &[&str]) {
+        let status = self.status.status(&self.hub, &self.counters, 1);
+        let coverage = status.coverage.unwrap();
+        let rows = coverage.checks.items();
+        for name in ["event_stream", "alert_stream"] {
+            let row = rows.iter().find(|row| row.name.as_str() == name).unwrap();
+            let known = row.last_success_age_s.is_some();
+            assert_eq!(known, expected.contains(&name), "{name}");
+        }
+    }
+
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             hub: &self.hub,
@@ -264,6 +275,7 @@ fn processes_read_only_clients_get_real_observed_lifetimes() {
     let first = fx.hub.processes().unwrap();
     let second = fx.hub.processes().unwrap();
     assert!(Arc::ptr_eq(first.bytes(), second.bytes()));
+    fx.assert_stream_ages(&[]);
 }
 
 #[test]
@@ -356,6 +368,7 @@ fn every_request_is_checked_against_the_role() {
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
     assert_eq!(fx.hub.subscribers(), 0);
     assert_eq!(fx.counters.denied.load(Ordering::Relaxed), 2);
+    fx.assert_stream_ages(&[]);
     assert_eq!(c.denied, 2);
     assert!(c.denied_logged.is_some());
 
@@ -1447,6 +1460,7 @@ fn alert_requests_without_a_store_are_unavailable() {
     assert_eq!(fx.hub.alert_subscribers(), 0);
     assert!(matches!(read_line(&mut r).response, Response::Status(_)));
     assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 4);
+    fx.assert_stream_ages(&[]);
 }
 
 #[test]
@@ -1585,6 +1599,7 @@ fn alerts_are_shown_and_acknowledged_as_the_peer() {
     let open = read_line(&mut r);
     assert_eq!(alert_of(&open).alert.key(), keys[1], "only the open one");
     end_of(&read_line(&mut r));
+    fx.assert_stream_ages(&[]);
 }
 
 fn guarded_body(key: EventKey, cursor: &str, agent: BootId) -> String {
@@ -2143,6 +2158,7 @@ fn a_subscription_takes_the_connection_over() {
         fx.hub
             .observe(&stamper.stamp(test_support::event(priority, n)).unwrap());
     }
+    fx.assert_stream_ages(&[]);
     serve_input(&mut c, &w, &fx, b"ignored\n");
     for n in [2, 3] {
         let line = read_line(&mut r);
@@ -2152,6 +2168,7 @@ fn a_subscription_takes_the_connection_over() {
         };
         assert_eq!(test_support::tag_of(&event), n, "only process.exit");
     }
+    fx.assert_stream_ages(&["event_stream"]);
     drop(w);
     drop(r);
     for _ in 0..4 {
@@ -2445,6 +2462,41 @@ fn written_bytes_are_taken_off_the_buffer_exactly() {
     assert_eq!((c.out.len(), c.out_off, c.out_bytes), (1, 2, 5));
     c.advance(3);
     assert_eq!((c.out.len(), c.out_off, c.out_bytes), (0, 0, 0));
+}
+
+#[test]
+fn a_partial_tail_write_needs_the_newline_even_during_shutdown() {
+    let fx = Fixture::new();
+    let mut ids = EventStamper::new(fx.status.boot_id, fx.status.host_id);
+    for broken in [true, false] {
+        let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+        c.mode = Mode::Subscribed(fx.hub.subscribe(RequestId::new(1), None));
+        let event = ids.stamp(test_support::event(Priority::Low, 1)).unwrap();
+        fx.hub.observe(&event);
+        let now = Instant::now();
+        c.shut_down(&fx.hub, now);
+
+        // Stop a real socket write before the newline without relying on buffer sizes.
+        let (line, _) = c.out.front().unwrap();
+        let [head, body] = line.slices(0);
+        let prefix = body.strip_suffix(b"\n").unwrap();
+        (&c.stream).write_all(&head).unwrap();
+        (&c.stream).write_all(prefix).unwrap();
+        c.advance(head.len() + prefix.len());
+        assert!(c.completed_stream.is_none());
+        fx.assert_stream_ages(&[]);
+        if broken {
+            drop((w, r));
+            c.flush_batch(&fx.counters, now);
+            assert!(c.done);
+            fx.assert_stream_ages(&[]);
+            continue;
+        }
+        c.flush_batch(&fx.counters, now);
+        assert!(matches!(read_line(&mut r).response, Response::Event(_)));
+        assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Shutdown);
+        fx.assert_stream_ages(&["event_stream"]);
+    }
 }
 
 #[test]
@@ -2778,6 +2830,7 @@ fn seq_of(item: &AlertItem) -> ChangeSeq {
 fn alerts_tail_replays_after_since_then_streams_live_changes() {
     let (fx, keys) = Fixture::with_store("tail-replay", 3);
     let (before, end) = listed(&fx);
+    fx.assert_stream_ages(&[]);
     let (mut a, wa, mut ra) = pair_with_writer(Access::ReadOnly);
     let body = format!(r#"{{"since":"{}"}}"#, before[0].cursor.as_str());
     serve_input(
@@ -2798,6 +2851,7 @@ fn alerts_tail_replays_after_since_then_streams_live_changes() {
         assert_eq!(alert_of(&line).cursor, stored.cursor);
     }
     assert_eq!(fx.hub.alert_subscribers(), 1);
+    fx.assert_stream_ages(&["alert_stream"]);
 
     // Live: one line per change; acknowledging again is no change.
     acknowledge(&fx, keys[0]);
@@ -2882,6 +2936,7 @@ fn a_slow_alert_subscriber_gets_lost_then_too_slow() {
     assert_eq!(end_of(&read_line(&mut ra)).reason, EndReason::TooSlow);
     assert_eq!(fx.counters.too_slow.load(Ordering::Relaxed), 1);
     assert_eq!(fx.hub.alert_subscribers(), 0);
+    fx.assert_stream_ages(&[]);
 }
 
 #[test]
@@ -3020,12 +3075,14 @@ fn the_boundary_moves_with_activity_and_gaps_are_positions() {
     assert_eq!(change_seq(&boundary).unwrap().get(), ahead);
     // Nothing after it yet: the next line is live.
     acknowledge(&fx, keys[0]);
+    fx.assert_stream_ages(&[]);
     for _ in 0..4 {
         c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
     }
     let line = read_line(&mut r);
     assert_eq!(alert_of(&line).alert.key(), keys[0]);
     assert!(seq_of(alert_of(&line)).get() > ahead);
+    fx.assert_stream_ages(&["alert_stream"]);
 }
 
 #[test]

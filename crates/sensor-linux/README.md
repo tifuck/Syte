@@ -140,6 +140,9 @@ Interfaces and limits:
     (`exec/sensor/records.rs`). Kernel counters are sampled once a
     second and at shutdown; failed reads retain the last values. Runs
     skipped by the kernel before a program executes are not measured.
+  - `ExecCounters::successes` reports queue admissions by kind and new
+    TCP transitions separately. Replaying a retained transition or retrying
+    publication of an older snapshot does not advance the flow check.
 
 - `connect` (P2.2.1): converts one connect record into a `net.connect`
   event: the connecting task's process key and remote address at `SYN_SENT`,

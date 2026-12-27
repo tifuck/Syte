@@ -35,9 +35,9 @@ Other backend options (design only):
 The **capability probe** (P1.4.3) checks BTF, BPF ring buffers, the BPF LSM,
 cgroup v2, fanotify and systemd at startup. The process sensor is not
 attempted when BTF or ring buffers are known missing. `ctl status` lists
-each capability and marks required ones. The health summary checks required
-capabilities and exec, fork and exit coverage, not the connect hook, file
-marks or loss counters. Check those separately.
+each capability and marks required ones. The health summary also checks
+process and TCP hooks, flow tracking, system watches and losses. Attachment
+alone cannot date a [successful check](OVERVIEW.md#last-successful-checks).
 
 Optional checks do not gate the sensors. `kernel.version_floor` compares
 `/proc/sys/kernel/osrelease` with 5.14 (ADR-0011), independently of BTF
@@ -873,18 +873,37 @@ No startup reconstruction or replay.
   rejects more than 32 interfaces or 32 local addresses. No tunnel decoding.
   The socket filter copies only IP and UDP headers except for bounded DNS
   candidates when enabled. The worker timestamps packets at read time and
-  rechecks the address snapshot before publishing a batch. Capture or
-  recheck failure pauses monitoring, clears the worker history and retries
-  with backoff. This does not invalidate a cached `observations` response.
-  `network.udp.dropped` counts reported socket losses and discarded pending
-  packets, not filter exclusions, history rotation or unseen losses during
-  a pause. Unsupported headers and fragments are not covered.
+  rechecks the address snapshot before publishing a batch and when idle.
+  Capture, recheck or statistics failure pauses monitoring, clears recent
+  packets and retries with backoff. This does not invalidate a cached
+  `observations` response. Unsupported headers and fragments are not covered.
   `local`, `remote`, `outbound` and payload length describe the observation,
   not a process, delivery or a reply. With the additional `agent.dns_queries`
   opt-in the filter can copy up to 282 payload bytes from an outbound
   UDP/53 candidate. Only a standard query with one uncompressed IN
   question can supply a lowercase name. No other payload is reported;
   no DNS answers, encrypted DNS or resolver-to-application attribution.
+
+### UDP gaps
+
+Under `network.udp.`, `dropped` is the saturating sum of three counts
+since agent startup:
+
+- `kernel_dropped`: losses reported by the packet socket.
+- `recheck_discarded`: pending packets discarded when the local address
+  check failed, not necessarily because an address changed.
+- `other_discarded`: pending packets discarded after a receive or
+  statistics error.
+
+`stats_failed` counts failed reads, not packets. Both a batch statistics
+read and the final read before closing the socket can fail. Even after
+capture resumes, known drops or failed reads degrade active UDP and enabled
+DNS coverage (`loss_since_start` or `drop_stats_failed`). A pending opt-out
+shows `restart_required` instead of `degraded` but keeps the loss reason.
+With zero drops, partial or conflicting detail cannot establish live coverage.
+Older agents can report just the total; its causes cannot be reconstructed.
+Filtered packets, history rotation and unseen traffic during pauses do not
+count as drops.
 
 ### Planned coverage
 

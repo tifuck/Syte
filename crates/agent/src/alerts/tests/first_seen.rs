@@ -129,6 +129,12 @@ impl Live {
         counter(&self.service.stats(), &format!("alerts.first_seen_{name}"))
     }
 
+    fn checked(&self) -> bool {
+        let mut times = syte_common::CheckTimes::default();
+        self.service.stats().successes(&mut times);
+        times.age_s(CheckScope::FirstSeen, boot_ns()).is_some()
+    }
+
     fn stop(mut self) -> (TempDir, Arc<ConfigState>) {
         self.rules.finish(&self.flags, &mut self.ids);
         assert!(self.service.shutdown(Instant::now() + WAIT));
@@ -168,6 +174,7 @@ fn a_new_path_raises_once_after_learning_and_stays_known_across_restarts() {
     let first = live.run("/opt/a", 0);
     live.run("/opt/b", 23 * HOUR);
     assert_eq!(live.alerts("ABSENT")[0], (first, 1));
+    assert!(live.checked());
     assert!(live.alerts("KNOWN").is_empty());
     let again = live.run("/opt/a", 24 * HOUR - 1);
     assert_eq!(live.alerts("KNOWN"), [(again, 1)]);
@@ -193,7 +200,10 @@ fn a_new_path_raises_once_after_learning_and_stays_known_across_restarts() {
         ts_mono_ns: mono(at),
         ..exec(path, 26 * HOUR + at)
     };
+    assert!(!live.checked(), "loading the baseline is not a path check");
     live.consume(boot("/opt/c", 1));
+    assert_eq!(live.path().first_seen.wait(), None);
+    assert!(live.checked(), "the verified path was already stored");
     let next = live.consume(boot("/opt/d", 2));
     live.settle();
     assert_eq!(live.alerts("NEW"), [(new, 1), (next, 1)]);
@@ -332,6 +342,7 @@ fn execs_without_a_verified_path_have_no_signal() {
     }
     live.settle();
     assert_eq!(live.count("unverified"), unverified);
+    assert!(!live.checked());
     assert_eq!((live.count("paths"), live.count("new")), (1, 0));
     assert!(live.alerts("NEW").is_empty() && live.alerts("KNOWN").is_empty());
     let absent: u32 = live.alerts("ABSENT").iter().map(|(_, n)| n).sum();
@@ -385,6 +396,7 @@ fn a_failed_batch_is_no_new_path_and_a_later_exec_is() {
     });
     live.settle();
     assert_eq!((live.count("failed"), live.count("paths")), (1, 1));
+    assert!(!live.checked());
     // The store refuses it. (No failure as root, whom the mode does not stop.)
     live.consume(exec("/opt/x", 2));
     if let Some(mut refusing) = read_only(&state, || Store::open(&state).unwrap()) {
@@ -400,6 +412,25 @@ fn a_failed_batch_is_no_new_path_and_a_later_exec_is() {
     live.settle();
     assert_eq!((live.count("paths"), live.count("new")), (2, 1));
     assert_eq!(live.alerts("NEW").len(), 1);
+}
+
+fn batch_for(path: &str) -> Batch {
+    let mut seen = FirstSeen::default();
+    seen.add(&stamper().stamp(exec(path, 1)).unwrap(), None);
+    let mut pending = None;
+    seen.poll(true, |batch| {
+        pending = Some(batch);
+        true
+    });
+    pending.unwrap()
+}
+
+#[test]
+fn new_and_existing_paths_both_confirm_a_check() {
+    let tmp = TempDir::new("seen-batch");
+    let mut store = Store::open(&tmp.path().join("state")).unwrap();
+    assert!(batch_for("/opt/a").record(&mut store).unwrap());
+    assert!(batch_for("/opt/a").record(&mut store).unwrap());
 }
 
 #[test]
@@ -419,6 +450,7 @@ fn a_full_store_reports_nothing_and_is_asked_once() {
                 .collect();
             store.record_exe_paths(&seen).unwrap();
         }
+        assert!(!batch_for("/opt/x").record(store).unwrap());
     });
     live.run("/opt/x", 1);
     assert_eq!(live.count("full"), 1);
@@ -428,8 +460,18 @@ fn a_full_store_reports_nothing_and_is_asked_once() {
     assert_eq!(live.path().first_seen.wait(), None, "nothing is sent");
     assert!(live.alerts("NEW").is_empty());
     assert_eq!(live.count("new"), 0);
+    assert!(!live.checked());
     let known = live.run("/n/7", 4);
     assert_eq!(live.alerts("KNOWN"), [(known, 1)]);
+    assert!(live.checked());
+
+    let (tmp, _) = live.stop();
+    let (mut writer, _) = worker(&tmp);
+    writer.first_seen_failing = true;
+    writer.record_first_seen(batch_for("/opt/x"));
+    assert!(writer.first_seen_failing, "a full store did not recover");
+    writer.record_first_seen(batch_for("/n/7"));
+    assert!(!writer.first_seen_failing);
 }
 
 #[test]

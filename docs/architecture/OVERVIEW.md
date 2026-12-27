@@ -999,18 +999,66 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   monitor coverage and the last manual scan can still report gaps. Missing
   coverage on an older agent is unknown; checking status does not trigger
   a write or scan. See [audit coverage](../../crates/agent/README.md#check-audit-coverage).
-- **Last success.** `coverage.checks[].last_success_age_s` measures whole
-  seconds since a successful check, not an event timestamp. `probes` uses
-  uptime as a bound for successful startup probes. `delivery` uses the last
-  verified alert write. `last_scan` tracks the last complete manual scan in
-  the current generation, not restore rescans. `observations` tracks the last
-  complete published process sample. Missing ages are unknown. A later
-  failure or incomplete check can leave the earlier age visible; read the
-  current `state` and `reason` separately.
-  The five system watches date successful directory identity rechecks on
-  `CLOCK_BOOTTIME`. The two exact-name checks share one `/etc` timestamp.
-  Failure preserves history; a new mark clears it until the same directory
-  is identified again. A status request reads only in-memory evidence.
+
+## Last successful checks
+
+`coverage.checks[].last_success_age_s` dates the operation below, not an
+event. Ages are whole seconds at the status snapshot, capped at `u32::MAX`.
+Missing means unknown, not zero. Reading status never records a success.
+The snapshot is not atomic: read `state`, `reason` and losses separately.
+A batch timestamp means at least one success in that scope, not that all
+items succeeded. A later failure can leave an earlier success visible.
+Restart discards all check history.
+
+Ages use `CLOCK_BOOTTIME` (including suspend) except for uptime, manual
+scan completion and observation publication, which use `Instant` on Linux
+(excluding suspend). Do not bound BOOTTIME ages by agent uptime.
+
+**Current generation.** Startup and each accepted reload publish a new
+configuration and rule generation. Detector and manual scan ages start
+unknown. Late results from the old generation cannot update the new one.
+A refused reload preserves history. A completed detector check counts on
+a hit or miss, not on load. Cumulative digest counts do not establish
+a check: `exec_ioc_checks` and `live_file_checks` can still report
+`unknown` with an age.
+
+| Check | What succeeded |
+|---|---|
+| `configuration`, `rule_pack` | The configuration was published. The pack age also requires a verified pack. Reload samples both times before the swap. |
+| `ip_list_dates` | All loaded local IP lists (at least one, even if empty) had current dates at load. Status reassesses dates without resetting this age. |
+| `behavior_rules` | An enabled rule or sequence step ran without exhausting a pass or evicting a sequence partial on that input. |
+| `ioc_ip` | A behavior pass looked up a valid peer in a nonempty IP set, including for sequence grouping. |
+| `ioc_sha256` | A verified digest was checked against a nonempty SHA-256 set. Manual scans require `ioc_check=checked`. |
+| `yara` | A scan with public YARA rules returned a verified clean or matched verdict. |
+| `exec_ioc_checks` | A post-exec SHA-256 lookup completed. |
+| `live_file_checks` | A watched-file SHA-256 lookup (including Downloads) or a live public YARA scan (including post-exec) completed. |
+| `detectors` | At least one applicable behavior or content check ran, not necessarily all of them. |
+| `scan_worker`, `last_scan` | A complete manual scan, with or without matches. Partial scans and restore rescans do not count. |
+
+**Same agent run.** These checks survive reloads.
+
+| Check | What succeeded |
+|---|---|
+| `probes` | Required startup probes passed with an uncut report. Uptime bounds their age. |
+| `process_exec`, `process_fork`, `process_exit`, `tcp_connect` | The queue admitted an event of that kind. Later eviction is possible. A connect is an attempt. |
+| `tcp_flows` | The reader retained a new establishment or close transition, including an explicit failed connection. |
+| `consumer` | The consumer finished a nonempty batch of stamped events (up to 64), not an idle wake. |
+| `process_tree` | After seeding, a complete, untruncated page with changed live process keys was published. Skipped identities or unresolved seed parents prevent this age. |
+| `observations` | A complete process sample was published, not necessarily the latest sample. |
+| `udp_monitor` | Local addresses were revalidated and socket statistics read, even without traffic. |
+| `dns_queries` | A revalidated batch added a parsed outbound question to the worker’s history. |
+| `ld_so_preload`, `shell_startup` | The same marked `/etc` directory was identified again. Both share one age. |
+| `cron_d`, `profile_d`, `systemd_system` | The same marked directory was identified again, independently per root. |
+| `scan_downloads`, `watch_user_persistence` | A complete, stable account refresh found eligible homes. Every expected directory for that option was already marked and its entire path revalidated. |
+| `first_seen` | A verified executable path was already known or the store confirmed at least one new or existing path in a batch. |
+| `store`, `delivery` | An alert insert or changed repeat was verified. Both ages are unknown without a delivery sample. |
+| `event_stream`, `alert_stream` | A full `events.tail` or `alerts.tail` data line, including its newline, was written to a subscriber socket. Alert replay counts. |
+
+A failed directory recheck preserves history. A new mark resets only that
+system root or home option until a later recheck. Neither checks file contents.
+Buffered or partial lines, control messages and list replies do not count
+as stream writes. Writing to one socket does not prove catch-up, client
+receipt or display. Loss, queue and history rows have no success age.
 
 ## Outputs
 

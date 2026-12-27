@@ -8,7 +8,8 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -17,14 +18,15 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use syte_common::{
-    Counter, EventKind, EventPayload, FileEvent, FileMeta, GroupId, Ident, MessageText, PathText,
-    Sensor, SensorContext, SensorError, SensorEvent, UserId, WallTime,
+    CheckHistory, CheckScope, CheckTimes, Counter, EventKind, EventPayload, FileEvent, FileMeta,
+    GroupId, Ident, MessageText, PathText, Sensor, SensorContext, SensorError, SensorEvent, UserId,
+    WallTime,
 };
 use syte_engine::alert::AgentAlert;
 use syte_engine::ioc::FileIdentity;
 
 use super::file::FileHealth;
-use crate::alerts::health_clock;
+use crate::alerts::{boot_ns, health_clock};
 use crate::control::access::{DB_LINE_MAX_BYTES, DB_MAX_BYTES};
 use crate::pipeline::CounterSource;
 use crate::runner::MAX_POLL_TIMEOUT;
@@ -38,6 +40,8 @@ const LOST: u32 = libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_IGNORED |
 struct Stats {
     downloads: AtomicU64,
     persistence: AtomicU64,
+    downloads_checked: AtomicU64,
+    persistence_checked: AtomicU64,
     missing: AtomicU64,
     unsupported: AtomicU64,
     limited: AtomicU64,
@@ -50,6 +54,20 @@ struct Stats {
 }
 
 impl CounterSource for Stats {
+    fn successes(&self, times: &mut CheckTimes) {
+        // A new mark clears only its own scope, so merge the two resettable stamps here.
+        let history = CheckHistory::default();
+        history.record(
+            CheckScope::ScanDownloads,
+            self.downloads_checked.load(Acquire),
+        );
+        history.record(
+            CheckScope::WatchUserPersistence,
+            self.persistence_checked.load(Acquire),
+        );
+        times.include(&history);
+    }
+
     fn counters(&self, out: &mut Vec<Counter>) {
         for (suffix, counter) in [
             ("downloads.watched", &self.downloads),
@@ -142,6 +160,16 @@ impl Scope {
                 Self::Ssh => matches!(name, b"authorized_keys" | b"authorized_keys2"),
                 Self::Autostart => name.ends_with(b".desktop"),
             }
+    }
+
+    fn marked(self, stats: &Stats) {
+        let checked = if self == Self::Downloads {
+            &stats.downloads_checked
+        } else {
+            &stats.persistence_checked
+        };
+        checked.store(0, Release);
+        self.gauge(stats).fetch_add(1, Relaxed);
     }
 
     fn gauge(self, stats: &Stats) -> &AtomicU64 {
@@ -279,15 +307,17 @@ struct Accounts {
     _pin: File,
     id: FileIdentity,
     homes: Vec<Home>,
+    complete: bool,
 }
 
-fn users(bytes: &[u8], stats: &Stats) -> Vec<Home> {
+fn users(bytes: &[u8], stats: &Stats) -> (Vec<Home>, bool) {
+    let mut complete = true;
     let mut homes = Vec::<Home>::new();
     let mut seen = HashSet::new();
     for (index, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
         if index == 65_536 {
             stats.limited.fetch_add(1, Relaxed);
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let Some(user) = line.split(|&b| b == b':').next().filter(|u| leaf(u)) else {
@@ -299,11 +329,12 @@ fn users(bytes: &[u8], stats: &Stats) -> Vec<Home> {
             if homes.len() < MAX_HOMES {
                 homes.push(home);
             } else {
+                complete = false;
                 stats.limited.fetch_add(1, Relaxed);
             }
         }
     }
-    homes
+    (homes, complete)
 }
 
 impl Accounts {
@@ -324,10 +355,12 @@ impl Accounts {
         {
             return None;
         }
+        let (homes, complete) = users(&bytes[..size], stats);
         Some(Self {
             _pin: file,
             id,
-            homes: users(&bytes[..size], stats),
+            homes,
+            complete,
         })
     }
 }
@@ -472,6 +505,42 @@ impl Gaps {
     }
 }
 
+// None means no eligible slots. A single missing slot vetoes its whole
+// scope for this pass, even if we immediately replace the mark.
+#[derive(Default)]
+struct Rechecks {
+    downloads: Option<bool>,
+    persistence: Option<bool>,
+}
+
+impl Rechecks {
+    fn existing(&mut self, watches: &HashMap<i32, Watch>, home: &Home, scope: Scope) -> bool {
+        let found = watches
+            .values()
+            .any(|w| w.home == *home && w.scope == scope);
+        let all = if scope == Scope::Downloads {
+            &mut self.downloads
+        } else {
+            &mut self.persistence
+        };
+        *all.get_or_insert(true) &= found;
+        found
+    }
+
+    fn any(&self) -> bool {
+        self.downloads == Some(true) || self.persistence == Some(true)
+    }
+
+    fn record(self, stats: &Stats, now: u64) {
+        if self.downloads == Some(true) {
+            stats.downloads_checked.fetch_max(now, Release);
+        }
+        if self.persistence == Some(true) {
+            stats.persistence_checked.fetch_max(now, Release);
+        }
+    }
+}
+
 struct Group {
     gaps: Gaps,
     root: File,
@@ -563,16 +632,14 @@ impl Group {
         for wd in stale {
             self.expire(wd, stats)?;
         }
+        // Only watches whose entire pinned chain matched survived the stale pass.
+        let mut rechecks = Rechecks::default();
         for home in &accounts.homes {
             for &scope in &sensor.scopes {
                 if ctx.stop_requested() {
                     return Ok(());
                 }
-                if self
-                    .watches
-                    .values()
-                    .any(|w| w.home == *home && w.scope == scope)
-                {
+                if rechecks.existing(&self.watches, home, scope) {
                     continue;
                 }
                 let new = Watch::resolve(&self.root, home, scope)
@@ -582,7 +649,7 @@ impl Group {
                         if self.watches.insert(wd, watch).is_some() {
                             return Err(io::Error::other("ambiguous home watch"));
                         }
-                        scope.gauge(stats).fetch_add(1, Relaxed);
+                        scope.marked(stats);
                         if late {
                             stats.late.fetch_add(1, Relaxed);
                         }
@@ -600,7 +667,11 @@ impl Group {
         if self.gaps.refreshed(&accounts.homes, &self.watches) {
             sensor.health.raise(AgentAlert::SensorFailed);
         }
+        let complete = accounts.complete && self.accounts.is_some() && rechecks.any();
         self.accounts = Some(accounts);
+        if complete && self.validate_accounts(stats)? && !ctx.stop_requested() {
+            rechecks.record(stats, boot_ns());
+        }
         Ok(())
     }
 

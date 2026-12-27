@@ -429,6 +429,70 @@ fn optional_policy_is_separate_from_actual_capture() {
 }
 
 #[test]
+fn active_udp_needs_consistent_drop_evidence_when_details_are_reported() {
+    let mut status = healthy();
+    let settings = MonitorSettings {
+        udp_monitor: true,
+        dns_queries: true,
+        ..MonitorSettings::default()
+    };
+    let coverage = status.coverage.as_mut().unwrap();
+    coverage.requested = settings;
+    coverage.running = settings;
+    let check = |status: &mut Status, expected: &str| {
+        refresh(status);
+        for name in ["udp_monitor", "dns_queries"] {
+            assert_eq!(row(status, name).state.as_str(), expected, "{name}");
+        }
+    };
+    set(&mut status, "network.udp.active", 1);
+    set(&mut status, "network.dns.enabled", 1);
+    set(&mut status, "network.udp.pauses", 1);
+    set(&mut status, "network.udp.dropped", 0);
+    check(&mut status, "live"); // Older producer, aggregate only.
+    let components = [
+        "network.udp.kernel_dropped",
+        "network.udp.recheck_discarded",
+        "network.udp.other_discarded",
+    ];
+    for name in components {
+        set(&mut status, name, 0);
+    }
+    check(&mut status, "unknown");
+    set(&mut status, "network.udp.stats_failed", 0);
+    check(&mut status, "live");
+    for name in components {
+        set(&mut status, name, 1);
+        check(&mut status, "unknown"); // Contradicts the aggregate.
+        set(&mut status, name, 0);
+    }
+    set(&mut status, "network.udp.dropped", 1);
+    check(&mut status, "degraded");
+    set(&mut status, "network.udp.dropped", 0);
+    status.pipeline = List::from_items(
+        status
+            .pipeline
+            .items()
+            .iter()
+            .cloned()
+            .chain([counter("network.udp.stats_failed", 1)]),
+    );
+    check(&mut status, "unknown");
+    set(&mut status, "network.udp.stats_failed", 1);
+    check(&mut status, "degraded");
+    assert_eq!(
+        row(&status, "udp_monitor").reason.as_str(),
+        "drop_stats_failed"
+    );
+    set(&mut status, "network.udp.active", 0);
+    check(&mut status, "paused");
+    let coverage = status.coverage.as_mut().unwrap();
+    coverage.requested = MonitorSettings::default();
+    coverage.running = MonitorSettings::default();
+    check(&mut status, "off");
+}
+
+#[test]
 fn watched_home_count_is_not_proof_of_complete_or_content_coverage() {
     let mut status = healthy();
     let settings = MonitorSettings {
@@ -512,6 +576,91 @@ fn system_watch_recheck_history_is_not_evidence_of_current_coverage() {
 }
 
 #[test]
+fn current_ip_dates_do_not_hide_skipped_detector_content() {
+    let mut status = healthy();
+    let health = status.rule_health.as_mut().unwrap();
+    health.content = Some(List::from_items([
+        counter("ioc.lists", 1),
+        counter("ioc.ip", 0),
+        counter("ioc.sha256", 0),
+        counter("ioc.local_skipped", 1),
+        counter("yara.rules", 0),
+    ]));
+    health.ip_quality = Some(List::from_items([
+        counter("ioc.ip.local.lists", 1),
+        counter("ioc.ip.local.stale", 0),
+        counter("ioc.ip.local.future", 0),
+        counter("ioc.ip.local.undated", 0),
+    ]));
+    refresh(&mut status);
+    assert_eq!(row(&status, "ip_list_dates").state.as_str(), "live");
+    assert_eq!(row(&status, "ip_list_dates").last_success_age_s, None);
+    let detectors = row(&status, "detectors");
+    assert_eq!(detectors.state.as_str(), "degraded");
+    assert_eq!(detectors.reason.as_str(), "local_input_skipped");
+    assert!(!status.health_problems().is_empty());
+}
+
+#[test]
+fn check_times_merge_latest_completions_and_reject_missing_or_future_stamps() {
+    let a = CheckHistory::default();
+    let b = CheckHistory::default();
+    let scope = CheckScope::ProcessExec;
+    for stamp in [1, 3, 2, 0] {
+        a.record(scope, stamp);
+    }
+    b.record(scope, 2);
+    b.record(CheckScope::ProcessFork, 1);
+    b.record(CheckScope::ProcessExit, 0);
+    for sources in [[&a, &b], [&b, &a]] {
+        let mut times = CheckTimes::default();
+        for source in sources {
+            times.include(source);
+        }
+        assert_eq!(times.age_s(scope, 2), None);
+        assert_eq!(times.age_s(scope, 3), Some(0));
+        assert_eq!(times.age_s(scope, 1_000_000_002), Some(0));
+        assert_eq!(times.age_s(scope, 1_000_000_003), Some(1));
+        assert_eq!(times.age_s(scope, u64::MAX), Some(u32::MAX));
+        assert_eq!(times.age_s(CheckScope::ProcessFork, 1_000_000_001), Some(1));
+        assert_eq!(times.age_s(CheckScope::ProcessExit, u64::MAX), None);
+    }
+}
+
+#[test]
+fn each_completion_dates_only_its_row_without_repairing_health() {
+    let history = CheckHistory::default();
+    let now = 100_000_000_000;
+    for (i, name) in CHECK_NAMES.iter().enumerate() {
+        let scope = CheckScope::from_name(name).unwrap();
+        history.record(scope, now - i as u64 * 1_000_000_000);
+    }
+    let mut times = CheckTimes::default();
+    times.include(&history);
+    let mut status = healthy();
+    set(&mut status, "consumer.failed", 1);
+    let mut coverage = status.coverage.take().unwrap();
+    coverage.observe_with_successes(
+        &status,
+        |_| true,
+        None,
+        None,
+        WatchAges::default(),
+        (&times, now),
+    );
+    status.coverage = Some(coverage);
+    for (i, name) in CHECK_NAMES.iter().enumerate() {
+        let expected = Some(u32::try_from(i).unwrap());
+        assert_eq!(row(&status, name).last_success_age_s, expected, "{name}");
+    }
+    for name in ["process_loss", "queue", "delivery_history", "observations"] {
+        assert_eq!(row(&status, name).last_success_age_s, None, "{name}");
+    }
+    assert_eq!(row(&status, "consumer").state.as_str(), "unavailable");
+    assert!(!status.health_problems().is_empty());
+}
+
+#[test]
 fn successful_check_ages_do_not_date_sensor_events_or_rewrite_current_failures() {
     let mut status = healthy();
     assert_eq!(row(&status, "probes").last_success_age_s, Some(10));
@@ -539,6 +688,7 @@ fn successful_check_ages_do_not_date_sensor_events_or_rewrite_current_failures()
     status.coverage = Some(coverage);
     assert_eq!(row(&status, "probes").last_success_age_s, Some(u32::MAX));
     assert_eq!(row(&status, "delivery").last_success_age_s, Some(13));
+    assert_eq!(row(&status, "store").last_success_age_s, Some(13));
     assert_eq!(row(&status, "delivery").state.as_str(), "degraded");
     assert_eq!(row(&status, "observations").last_success_age_s, Some(9));
     assert_eq!(row(&status, "observations").state.as_str(), "unavailable");
@@ -581,6 +731,7 @@ fn manual_scan_evidence_has_its_own_generation_and_delivery_limits() {
     status.coverage = Some(coverage);
     assert_eq!(row(&status, "last_scan").state.as_str(), "degraded");
     assert_eq!(row(&status, "last_scan").last_success_age_s, Some(7));
+    assert_eq!(row(&status, "scan_worker").last_success_age_s, Some(7));
     set(&mut status, "config.reloads", 1);
     let mut coverage = status.coverage.take().unwrap();
     coverage.generation = 1;
@@ -588,6 +739,18 @@ fn manual_scan_evidence_has_its_own_generation_and_delivery_limits() {
     status.coverage = Some(coverage);
     assert_eq!(row(&status, "last_scan").state.as_str(), "stale");
     assert_eq!(row(&status, "last_scan").last_success_age_s, None);
+    assert_eq!(row(&status, "scan_worker").last_success_age_s, None);
+}
+
+#[test]
+fn an_open_store_and_write_counters_cannot_date_a_commit() {
+    let mut status = healthy();
+    status.coverage.as_mut().unwrap().delivery = None;
+    set(&mut status, "alerts.stored", 1);
+    set(&mut status, "alerts.updated", 1);
+    refresh(&mut status);
+    assert_eq!(row(&status, "store").last_success_age_s, None);
+    assert_eq!(row(&status, "delivery").last_success_age_s, None);
 }
 
 #[test]

@@ -851,6 +851,46 @@ fn coverage(status: &Status, prefix: &str, fields: &str) -> String {
         .join(" ")
 }
 
+fn udp_diagnostics(status: &Status, udp: &mut String) {
+    let pipeline = &status.pipeline;
+    let names = [
+        "network.udp.kernel_dropped",
+        "network.udp.recheck_discarded",
+        "network.udp.other_discarded",
+        "network.udp.stats_failed",
+    ];
+    if !pipeline
+        .items()
+        .iter()
+        .any(|c| names.contains(&c.name.as_str()))
+    {
+        return;
+    }
+    let current = status
+        .coverage
+        .as_ref()
+        .is_none_or(|report| counter(pipeline, "config.reloads") == Some(report.generation));
+    let [kernel, recheck, other, failed] = if current {
+        names.map(|name| counter(pipeline, name))
+    } else {
+        [None; 4]
+    };
+    let dropped = counter(pipeline, "network.udp.dropped");
+    let sources = match (kernel, recheck, other) {
+        (Some(k), Some(r), Some(o)) if Some(k.saturating_add(r).saturating_add(o)) == dropped => {
+            format!("kernel={k} address_recheck_discards={r} other_discards={o}")
+        }
+        _ => "unknown".into(),
+    };
+    let _ = write!(
+        udp,
+        "\n{:<16}{sources}\n{:<16}failed reads={} (not packets)",
+        "UDP drops",
+        "UDP stats",
+        reported(failed),
+    );
+}
+
 fn coverage_report(out: &mut String, status: &Status) {
     let loaded = counter(&status.pipeline, "rules.loaded");
     let counters = status.pipeline.items();
@@ -901,11 +941,39 @@ fn coverage_report(out: &mut String, status: &Status) {
     }
     for check in report.checks.items() {
         let scope = if check.required { "core" } else { "optional" };
-        let success = match check.name.as_str() {
-            "probes" => "startup probes; uptime bound",
-            "delivery" => "verified write",
-            "last_scan" => "complete manual scan in this generation",
-            "observations" => "complete published process sample",
+        let success = match (check.name.as_str(), check.last_success_age_s) {
+            ("probes", _) => "startup probes; uptime bound",
+            ("delivery", _) | ("store", Some(_)) => "verified write",
+            ("last_scan", _) | ("scan_worker", Some(_)) => {
+                "complete manual scan in this generation"
+            }
+            ("observations", _) => "complete published process sample",
+            ("configuration", Some(_)) => "configuration published",
+            ("rule_pack", Some(_)) => "verified rule pack published",
+            ("ip_list_dates", Some(_)) => "loaded local IP list dates current at load",
+            ("detectors", Some(_)) => "one applicable detector ran this generation",
+            ("ioc_sha256", Some(_)) => "SHA-256 lookup this generation",
+            ("ioc_ip", Some(_)) => "IP lookup this generation",
+            ("yara", Some(_)) => "public YARA check this generation",
+            ("behavior_rules", Some(_)) => "behavior rule pass this generation",
+            ("first_seen", Some(_)) => "path lookup or write confirmed",
+            ("consumer", Some(_)) => "event processing completed",
+            ("process_tree", Some(_)) => "tree update confirmed",
+            ("process_exec" | "process_fork" | "process_exit", Some(_)) => {
+                "event admitted to queue"
+            }
+            ("tcp_connect", Some(_)) => "connect attempt queued; not network delivery",
+            ("tcp_flows", Some(_)) => "validated TCP transition",
+            ("udp_monitor", Some(_)) => "local addresses revalidated",
+            ("dns_queries", Some(_)) => "parsed local DNS query",
+            ("ld_so_preload" | "shell_startup", Some(_)) => "/etc watch root rechecked",
+            ("cron_d" | "profile_d" | "systemd_system", Some(_)) => "watch root rechecked",
+            ("scan_downloads", Some(_)) => "Downloads watch root rechecked; not a scan",
+            ("watch_user_persistence", Some(_)) => "persistence watch root rechecked",
+            ("exec_ioc_checks" | "live_file_checks", Some(_)) => {
+                "content check completed in this generation"
+            }
+            ("event_stream" | "alert_stream", Some(_)) => "stream line written; not client receipt",
             _ => "this check, not event age",
         };
         let _ = writeln!(
@@ -952,6 +1020,7 @@ pub fn status(status: &Status) -> String {
     if let Some(pauses) = counter(&status.pipeline, "network.udp.pauses") {
         let _ = write!(udp, " pauses={pauses}");
     }
+    udp_diagnostics(status, &mut udp);
     let rows = [
         ("agent version", text(&status.agent_version)),
         ("schema version", status.schema_version.to_string()),

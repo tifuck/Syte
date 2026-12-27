@@ -824,7 +824,10 @@ fn restart_with_a_valid_but_aliased_cursor_relists_and_only_notifies_unseen_keys
     };
     new_boot.boot_id = BootId::from_bytes([4; 16]);
     let restart = Response::Subscribed(new_boot);
+    let (tx, rx) = mpsc::sync_channel(1);
+    session.changed = Some(tx);
     let requests = exchange(&mut session, [(TAIL, restart.clone())], Stop::Reset);
+    assert_eq!(rx.try_recv(), Ok(()));
     assert_eq!(
         requests,
         [Request::AlertsTail(AlertsTailParams {
@@ -832,6 +835,7 @@ fn restart_with_a_valid_but_aliased_cursor_relists_and_only_notifies_unseen_keys
         })]
     );
     session.refresh();
+    assert_eq!(session.checkpoint, None);
     let mut unseen = alert(u64::MAX, Severity::Critical);
     unseen.cursor = cursor("--icon=/private");
     let requests = exchange(
@@ -1952,6 +1956,80 @@ fn alert_changes_wake_the_status_reader_without_blocking() {
     );
     assert_eq!(rx.try_recv(), Ok(()));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn subscription_alert_and_link_end_wake_status_separately() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut session = Session {
+        changed: Some(tx),
+        ..Session::default()
+    };
+    let shutdown = Some(Response::End(End {
+        reason: EndReason::Shutdown,
+        cursor: None,
+    }));
+    let complete = Some(page_end());
+    for (login, end) in [(true, None), (false, shutdown), (false, complete)] {
+        thread::scope(|scope| {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let mut reply = |id, response| {
+                let line = ResponseLine {
+                    id: Some(id),
+                    response,
+                };
+                peer.write_all(&line.encode().unwrap()).unwrap();
+            };
+            let reader = scope.spawn(|| session.follow(client, |_| unreachable!()));
+            if login {
+                reply(LIST, page_end());
+            }
+            // Drain each wake so the subscription cannot mask a missing alert wake.
+            reply(TAIL, subscribed());
+            assert_eq!(rx.recv_timeout(TIMEOUT), Ok(()));
+            if login {
+                reply(TAIL, change(alert(1, Severity::Low)));
+                assert_eq!(rx.recv_timeout(TIMEOUT), Ok(()));
+            }
+            if let Some(end) = end {
+                reply(TAIL, end);
+            } else {
+                peer.shutdown(Shutdown::Write).unwrap();
+            }
+            assert_eq!(rx.recv_timeout(TIMEOUT), Ok(()));
+            assert_eq!(reader.join().unwrap(), Err(Stop::Link));
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        });
+    }
+}
+
+#[test]
+fn failed_connections_and_unconfirmed_subscriptions_do_not_wake_status() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut session = Session {
+        changed: Some(tx),
+        ..Session::default()
+    };
+    let (interrupted, _peer) = scripted_pair([(LIST, page_end())]);
+    // Resuming the list cursor without a confirmed boot forces a fresh list.
+    let (reset, _reset_peer) = scripted_pair([(TAIL, subscribed())]);
+    let mut attempts = [
+        Err(ErrorKind::ConnectionRefused.into()),
+        Ok(interrupted),
+        Ok(reset),
+        Err(ErrorKind::ConnectionRefused.into()),
+        Err(ErrorKind::PermissionDenied.into()),
+    ]
+    .into_iter();
+    let exit = run(
+        &mut session,
+        || attempts.next().unwrap(),
+        |_| unreachable!(),
+        |_| {},
+    );
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(attempts.next().is_none());
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 #[test]

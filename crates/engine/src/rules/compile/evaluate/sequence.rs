@@ -79,10 +79,14 @@ struct Identity {
     values: Arc<[Value]>,
 }
 
-fn tuple(sequence: &Sequence, fields: EventFields<'_>, start: bool) -> Option<Arc<[Value]>> {
+fn tuple(
+    sequence: &Sequence,
+    read: &mut impl FnMut(Field) -> Option<Value>,
+    start: bool,
+) -> Option<Arc<[Value]>> {
     let mut values = Vec::with_capacity(sequence.by().len());
     for &field in sequence.by() {
-        values.push(value(fields, field)?);
+        values.push(read(field)?);
     }
     // Preflight permits only direct, conjunctive refs in a two-step rule.
     if let [_, last] = sequence.steps()
@@ -97,7 +101,7 @@ fn tuple(sequence: &Sequence, fields: EventFields<'_>, start: bool) -> Option<Ar
                         } else {
                             test.field()
                         };
-                        values.push(value(fields, field)?);
+                        values.push(read(field)?);
                     }
                 }
             }
@@ -230,12 +234,12 @@ impl SequenceState {
         true
     }
 
-    pub(super) fn advance(
+    pub(super) fn advance<'a>(
         &mut self,
         index: usize,
         sequence: &Sequence,
         event: &Event,
-        fields: EventFields<'_>,
+        mut fields: impl FnMut(Field) -> EventFields<'a>,
         mask: u8,
     ) -> Option<Vec<Arc<Event>>> {
         let mut completed = None;
@@ -258,10 +262,12 @@ impl SequenceState {
         } else {
             mask
         };
+        // A missing earlier key can stop the tuple before an IOC lookup.
+        let mut read = |field| value(fields(field), field);
         // Higher steps see only the state before this event. A final hit
         // can also restart the rule, with a different reference tuple.
         if mask & !1 != 0
-            && let Some(values) = tuple(sequence, fields, false)
+            && let Some(values) = tuple(sequence, &mut read, false)
         {
             for matched in (1..count).rev() {
                 if mask & (1 << matched) == 0 {
@@ -300,7 +306,7 @@ impl SequenceState {
         }
         if mask & 1 != 0
             && !(image.is_some() && event.kind() == EventKind::ProcessExit)
-            && let Some(values) = tuple(sequence, fields, true)
+            && let Some(values) = tuple(sequence, &mut read, true)
         {
             let deadline = Deadline {
                 nanos: u128::from(event.ts_mono_ns.as_nanos()) + sequence.window().as_nanos(),

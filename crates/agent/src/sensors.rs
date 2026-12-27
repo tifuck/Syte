@@ -336,6 +336,12 @@ impl fmt::Debug for ProcessCounters {
 }
 
 impl CounterSource for ProcessCounters {
+    fn successes(&self, times: &mut syte_common::CheckTimes) {
+        if let Some(counters) = &self.0 {
+            counters.successes(times);
+        }
+    }
+
     fn counters(&self, out: &mut Vec<Counter>) {
         let Some(counters) = &self.0 else {
             push(out, "built_in", 0);

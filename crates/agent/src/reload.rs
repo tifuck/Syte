@@ -57,8 +57,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use syte_common::{
-    Change, Config, Counter, Coverage, Ident, KeyReload, MonitorSettings, RELOAD, Reload,
-    RuleHealth,
+    Change, CheckTimes, Config, Counter, Coverage, Ident, KeyReload, MonitorSettings, RELOAD,
+    Reload, RuleHealth,
 };
 use syte_engine::alert::AgentAlert;
 use syte_trusted_files::config_file::{LoadError, Origin};
@@ -103,10 +103,8 @@ fn monitors(config: &Config) -> MonitorSettings {
     }
 }
 
-fn now_unix_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+fn unix_s(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 impl ConfigState {
@@ -116,7 +114,8 @@ impl ConfigState {
         let refused = rules.pack_refused();
         let mut rule_health = RuleHealth::default();
         rules.home_diagnostics().record(&mut rule_health);
-        Self {
+        let now = SystemTime::now();
+        let state = Self {
             running: Mutex::new(Running {
                 requested: monitors(&config),
                 config: Arc::new(config),
@@ -126,13 +125,15 @@ impl ConfigState {
                 reloads: 0,
                 failures: 0,
                 last_failed: false,
-                loaded_unix_s: now_unix_s(),
+                loaded_unix_s: unix_s(now),
                 pack_refusals: u64::from(refused),
                 last_pack_refused: refused,
             }),
             #[cfg(feature = "preexec-lab")]
             preexec_cache: Arc::new(syte_engine::ioc::VerdictCache::new(EXEC_CACHE_ENTRIES)),
-        }
+        };
+        state.rules().record_publication(now);
+        state
     }
 
     /// Share only digests across exec checks and reloads, never a policy verdict.
@@ -249,7 +250,7 @@ impl ConfigState {
 
     /// Take a single publication, then build every list outside the lock
     /// shared with the event consumer. Keep only four requested booleans.
-    pub(crate) fn status_counters(&self) -> (Vec<Counter>, RuleHealth, Coverage) {
+    pub(crate) fn status_with_successes(&self) -> (Vec<Counter>, RuleHealth, Coverage, CheckTimes) {
         let snapshot = self.lock().clone();
         let coverage = Coverage {
             generation: snapshot.reloads,
@@ -261,6 +262,14 @@ impl ConfigState {
         let mut health = snapshot.rule_health;
         health.content = snapshot.rules.content_counters();
         health.ip_quality = Some(snapshot.rules.ip_quality(SystemTime::now()));
+        let mut times = CheckTimes::default();
+        snapshot.rules.successes(&mut times);
+        (counters, health, coverage, times)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_counters(&self) -> (Vec<Counter>, RuleHealth, Coverage) {
+        let (counters, health, coverage, _) = self.status_with_successes();
         (counters, health, coverage)
     }
 }
@@ -400,10 +409,12 @@ pub fn reload(
         log::log!(level, "{line}");
     }
     apply(&next);
-    let loaded_unix_s = now_unix_s();
+    let now = SystemTime::now();
+    let loaded_unix_s = unix_s(now);
     let requested = monitors(&file);
     let config = Arc::new(next);
     let rules = Arc::new(rules);
+    rules.record_publication(now);
     {
         let mut running = state.lock();
         running.note_pack(rules.pack_refused());
