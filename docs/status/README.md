@@ -84,8 +84,7 @@ is partly implemented, only the working part is described here.
   startup probes. `observations` dates the last complete published sample.
   System watches date directory rechecks, not file reads. A new mark
   starts without an age.
-- **New in source, not yet verified on installed guests:** the CLI,
-  Overview and Settings identify the operation behind each age. Examples
+- The CLI, Overview and Settings label each reported age. Examples
   include process and connect queue admissions, TCP transitions, UDP and
   DNS checks, home watch rechecks, consumer batches, process list changes,
   first-seen paths and stream writes. A full socket write does not prove
@@ -626,6 +625,102 @@ write for the new run. All 82 prior alerts remained, with no response actions.
 After settlement the tray label disagreed in 15 samples before shutdown.
 Both status and label disagreed in one sample during disconnection.
 The tray eventually agreed in both cases, not throughout the check.
+
+### Wave 10 evidence
+
+On `971ccd1b` the stock network checks passed with binaries staged in a
+Debian KVM guest, **not installed**. Process and TCP attempt ages tracked
+queue admissions separately from TCP transitions. Idle revalidation
+refreshed the UDP check, not DNS. The topology change failed the zero-loss
+check (exit 3): an address recheck discarded two unpublished pending
+slots. No kernel drops or failed statistics reads were reported. On resume,
+UDP and DNS retained `loss_since_start`. The counts identify neither the
+packets nor the cause of the earlier two drops.
+
+A separate staged audit fixture used local rules after pack refusal, not
+an installed stock pack or fixed system roots. For Downloads and user
+persistence in turn, a failed recheck preserved the last success. Only
+the replaced scope lost its age. The next same-root recheck restored it
+without clearing `home_watch_gaps`. A current local IP-list header and a
+later lookup miss dated separate checks. TCP close advanced the flow
+check, not the connection attempt or IP lookup.
+
+The guest exited 0 but the assessment returned 2. An early process page
+had a truncated name, making `found=false` inconclusive. Later tree ages
+lacked a corresponding observed complete page with changed process keys.
+The sample covering 118 keys had one unmatched socket and was incomplete;
+no `observations` success was recorded.
+
+A staged follow-up verified complete process pages on the wire. One key
+entered and left (105 → 106 → 105 keys), with distinct `process_tree`
+success intervals. The separate CLI sample reported 107 keys. Three
+fresh observation samples each offered all 106 eligible keys but reported
+one unmatched socket apiece, not necessarily three distinct sockets. All
+were incomplete. The `observations` age stayed unknown (assessment 2,
+no contradiction).
+
+The installed native status and pressure runs passed the integrity and
+runner checks. Neither passed its strict acceptance check:
+
+- **Native status (exit 1).** CLI, Overview and Settings comparisons
+  covered selected ages, a report-only override with the default off,
+  effective audit under `protect` and a refused reload. A skipped scan
+  preserved the last complete scan age; an accepted reload cleared it.
+  Alert replay retained the key and citation and refreshed the stream age.
+  A rejected seed left the process-tree age unknown.
+  In Network, **Recent activity** opened the dialog but AT-SPI exposed
+  the opener as a combo box. The TCP and UDP selectors were toggle buttons:
+  their pressed states switched as specified by `aria-pressed`. The opener
+  and UDP selector failed the push-button role check. Network showed zero
+  drops with DNS off; traffic was not tested.
+  The installed active-traffic topology follow-up did not run because
+  isolation after guest provisioning was not established. Neither the
+  installed zero-drop control nor earlier tests substitute for it.
+  In an isolated reconnect without alert lines, less than 118 ms elapsed
+  from the last check confirming no subscription to the observed tray
+  refresh. The 14.9 s interval started at the offline probe after service
+  shutdown, not at disconnect. The increase of two in `control.accepted`
+  counts accepted connections, not concurrent clients.
+- **Pressure (exit 4).** Mixed scans again returned 13. The store retained
+  84 alerts; 101 inbox drops and 648 refused inserts accounted for all 749
+  losses. Status briefly showed degraded delivery, then a verified write.
+  No tray or helper read was confirmed during refusal. Updates were not
+  exercised. A scan interrupted by shutdown returned 16; its summary in
+  `status` was again inaccessible.
+  The disconnected tray check passed. Review of the same trace accounted
+  for eight four-row reads per full helper page. It identified possible
+  probe windows before each 36 s deadline after pressure and before
+  shutdown. After restart, 24 early tray readings still showed the service
+  stopped. All readings at or after that phase’s deadline agreed, but the
+  only probe windows the trace could bound came **after** that deadline.
+  This does not prove timely reconnection or a probe during live refusal.
+  The original strict result remains exit 4.
+
+**Default window (trusted result, strict exit 42).** At 1214×721 the
+range kept focus and live text reflected four keyboard changes, including
+the return to **Last 24 hours**. The native selection, AT-SPI value-change
+and live-region events, and speech were unverified. **Notifications**
+exposed a combo box role rather than the push button the check expected.
+The modal took focus on Close. Escape restored focus to the opener and
+Shift+Tab returned through Refresh to the range. Foreground focus held.
+End from Refresh focused the main pane and brought the named **Alerts
+over time** section into view.
+
+The isolated browser smoke and matrix checks passed. They do not verify
+native accessibility or notification delivery.
+
+#### Oversized alert pages
+
+The installed Debian Xvfb check on `971ccd1b` passed. Separate CLI samples
+returned 4,373,264 bytes at row limits 100, 25 and 6, above the desktop
+bridge’s 4 MiB limit, and 728,877 bytes at limit 1. These are CLI output
+sizes, not measurements of the desktop replies.
+
+After loading one baseline alert, the native desktop requested 100, 25,
+6 and then 1 row at the same cursor. Each of six one-row steps advanced
+the cursor but kept catch-up partial. Only the next, empty page marked
+it complete. All seven exact alert IDs were retained, newest first. This
+did not exercise an unreadable single row.
 
 ## Project foundations
 

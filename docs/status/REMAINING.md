@@ -55,17 +55,23 @@ The corrected agent, CLI and desktop checks used `cde3fbeb`. The newer
 `ca366ee0` covered [installed watch ages](README.md#monitor-a-host) by CLI
 and on GNOME Wayland. Its [pressure and interruption
 check](README.md#mixed-findings-and-interrupted-scans) failed the tray
-comparison. Neither build verifies the new ages, UDP diagnostics or session
-wake-ups. Keep the clean-tree guard in `packaging/bundle.sh`. Use disposable
-guests for remaining checks. Report faults that cannot be induced safely
-or deterministically as unverified.
+comparison. The [`971ccd1b` evidence](README.md#wave-10-evidence) covers
+some ages and one isolated reconnect, not all checks or fault paths.
+Keep the clean-tree guard in `packaging/bundle.sh`. Use disposable guests
+for remaining checks. Report faults that cannot be induced safely or
+deterministically as unverified.
 
 - **Coverage.** Verify [last successful
-  checks](../architecture/OVERVIEW.md#last-successful-checks) per sensor,
-  watch, detector and output. Record any checks still missing. Do not infer
+  checks](../architecture/OVERVIEW.md#last-successful-checks) where still
+  missing for sensors, watches, detectors and outputs. Do not infer
   success from observation time, attachment or cumulative digest counts
   across generations. Confirm that accepted reloads reset detector and
-  manual scan ages, not same-run sensor history.
+  manual scan ages, not same-run sensor history. The staged tree result
+  does not establish installed coverage. A positive `observations` age
+  still needs a complete sample.
+  Stock system watches use fixed roots such as `/etc/cron.d`. Replacing
+  a child file or a home watch does not replace the system root. Leave
+  replacement unverified rather than disrupt live system directories.
   On installed guests, verify a failed directory recheck leaves the last
   success unchanged. A replacement mark must start with unknown age without
   resetting other directories.
@@ -75,23 +81,33 @@ or deterministically as unverified.
   verified. The snapshot is not atomic. Verify that clients never infer
   recovery from a counter or overlook an outage when delivery is unknown.
 - **Clients.** Compare CLI, tray, Overview and Settings for those gaps on
-  installed GNOME Wayland. Investigate the two UDP drops seen when the
-  topology changed during active capture. Reconcile [new drop
-  counts](../architecture/LINUX-SENSORS.md#udp-gaps) without attributing
-  earlier losses. Check per-rule overrides, effective report-only behavior
-  and actual pre-exec arming separately. `off` must not imply a privacy
-  pause. Verify each age against its clock at the snapshot. Past success
-  must not mask failure. The tray reports health, not individual ages.
+  installed GNOME Wayland. Exercise topology changes with active UDP and
+  DNS traffic. Reconcile [drop sources](../architecture/LINUX-SENSORS.md#udp-gaps)
+  on the installed clients. The staged result does not explain the earlier
+  losses. Resolve the Network role mismatch separately from checking that
+  the controls work. Distinguish per-rule overrides and report-only behavior
+  from pre-exec arming. Stock builds lack the permission responder even in
+  `protect`. Positive arming belongs to the [separate lab
+  gate](#separate-lab-gate-pre-execution-denial). `off` is not a privacy pause.
+  Verify each age against its clock at the snapshot. Past success must not
+  mask failure. The tray reports health, not individual ages.
   Check its status and label after disconnect, subscription and restart
   with the [new wake-ups](../../crates/ctl/README.md#status-indicator).
-  Require agreement after settlement, not just eventual convergence.
+  Isolate the helper's status read under pressure and on restart. Require
+  agreement after settlement, not just eventual convergence.
 - **Wayland accessibility.** For the [450×300 Overview
   check](../../tests/desktop-ui/overview/README.md), verify the exact last
   section bounds and selected range via AT-SPI. Confirm foreground focus
   during dialog and keyboard navigation, accessible labels and full screen
   reader traversal without blank windows or lost controls. In a five-key
   Orca check, positive SSIP replies covered only key echo, not control or
-  heading labels. This does not prove silence.
+  heading labels. This does not prove silence. Live text alone did not prove
+  the native selection. The Notifications role mismatch, compact layout,
+  foreground activation and full Orca traversal remain open.
+  Neither geometry retry yielded a valid grade: one missed the active-window
+  check and the other the exact viewport. The separate Orca retry stopped
+  at the quiet-start prerequisite. These retries do not establish application
+  behavior.
 - **Scan answers.** Compare file results, the last manual summary and
   stored alerts during mid-scan shutdown, missing or unreported checks
   and inbox overflow. A stopped service alone does not test interruption.
@@ -101,9 +117,10 @@ or deterministically as unverified.
   results without a match and 13 for a match even with gaps. No `clean` on
   a digest alone or without an applicable detector. Both clients must
   distinguish queued findings from commits.
-- **Delivery.** Repeat mixed IOC/YARA inbox overflow with the new changes
-  installed. Extend retry count, byte and age limits from source tests to
-  installed guests. Test lost feedback, ordering, deduplication and losses.
+- **Delivery.** Under mixed IOC/YARA inbox overflow, verify live client
+  behavior before recovery, not just the final totals. Extend retry count,
+  byte and age limits from source tests to installed guests. Test lost
+  feedback, ordering, deduplication and losses.
   Insert and update retries must start within one second; a five-second
   SQLite wait misses that window. Natural
   idle expiry did not exercise blocked writes. Force initial incident link
@@ -114,10 +131,13 @@ or deterministically as unverified.
   Require live status, one local warning per episode even without SQLite
   and a later committed write for recovery. No response action may repeat.
 - **Catch-up.** Extend the [alert cases](../../tests/desktop-ui/alerts/README.md)
-  to GNOME rejection, not just client interruption. Verify original citations
-  across restart, smaller retries for oversized pages, interrupted reads
-  and explicit failures for unreadable rows, missing targets or broken
-  cursors. No loops, silent skips, false completion or duplicate findings.
+  to GNOME rejection, not just client interruption. Suppressing a banner
+  affects display; it does not show that GNOME rejected the submission.
+  The [oversized-page check](README.md#oversized-alert-pages) passed on
+  the installed Debian desktop under Xvfb.
+  Verify original citations across restart, interrupted reads and explicit
+  failures for an unreadable single row, missing targets or broken cursors.
+  No loops, silent skips, false completion or duplicate findings.
 - **Retention gate.** The installed pruning checks for
   [ADR-0016](../decisions/0016-always-on-service-and-clients.md) covered
   fresh helper logins with and without restart.
