@@ -1007,6 +1007,10 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   complete published process sample. Missing ages are unknown. A later
   failure or incomplete check can leave the earlier age visible; read the
   current `state` and `reason` separately.
+  The five system watches date successful directory identity rechecks on
+  `CLOCK_BOOTTIME`. The two exact-name checks share one `/etc` timestamp.
+  Failure preserves history; a new mark clears it until the same directory
+  is identified again. A status request reads only in-memory evidence.
 
 ## Outputs
 

@@ -59,6 +59,8 @@ report faults that cannot be induced safely or deterministically as unverified.
 - **Coverage.** Record the last successful check per sensor, watch, detector
   and output where it is still missing. Do not infer it from observation
   time, attachment or cumulative digest counts across generations.
+  Verify the five system watch ages on installed guests, including the
+  shared `/etc` age and unknown ages after a new mark or agent restart.
   Keep missing evidence and gaps before restart unknown. Verify degraded
   health with missing, truncated, stale or malformed required evidence.
   `alerts.stored` and `alerts.updated` can advance before delivery is

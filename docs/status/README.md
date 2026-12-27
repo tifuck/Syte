@@ -81,10 +81,11 @@ is partly implemented, only the working part is described here.
   success **at the status snapshot**. For successful startup `probes`, agent
   uptime approximates the age. `delivery` dates the last verified alert write,
   `last_scan` the last complete manual scan in the running generation and
-  `observations` the last complete published process sample. Other checks
-  have no measured age. An absent age means unknown, not zero. A later
-  failure or partial result can leave an earlier age intact. It proves
-  neither fresh events nor current success.
+  `observations` the last complete published process sample. System watches
+  date the last successful identity recheck of the marked directory. A new
+  mark starts without an age. Other checks have no measured age. An absent
+  age means unknown, not zero. A later failure or partial result can leave
+  an earlier age intact. It proves neither fresh events nor current success.
 - `health ok` requires live core checks for startup probes, exec, fork, exit,
   TCP, system watches, the process tree, queues, workers, configuration,
   rule pack, detectors, store and alert delivery. Missing required evidence,

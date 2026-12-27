@@ -214,6 +214,7 @@ pub use control::{
     RulesSetParams, SCAN_MATCHES_MAX, ScanFile, ScanParams, ScanSummary, SensorStatus, SharedBody,
     Status, StatusParams, Subscribed, TcpFlow, UdpObservation,
 };
+pub use coverage::WatchAges;
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};

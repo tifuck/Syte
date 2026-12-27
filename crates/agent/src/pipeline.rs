@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use syte_common::{Counter, EventStamper, Ident, Sensor, SensorStatus};
+use syte_common::{Counter, EventStamper, Ident, Sensor, SensorStatus, WatchAges};
 use syte_engine::alert::AgentAlert;
 
 use crate::queue::{Queue, QueueSnapshot};
@@ -50,6 +50,11 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 pub trait CounterSource: fmt::Debug + Send + Sync {
     /// Appends the counters now.
     fn counters(&self, out: &mut Vec<Counter>);
+
+    /// System watch history, only from the file sensor. Never a wire counter.
+    fn watch_ages(&self) -> Option<WatchAges> {
+        None
+    }
 }
 
 /// A running pipeline.
@@ -205,6 +210,15 @@ impl PipelineStats {
     /// `control::scan`). Any thread; never waits beyond the queue lock.
     pub(crate) fn wake_consumer(&self) {
         self.queue.wake();
+    }
+
+    /// Missing or ambiguous sources give no evidence.
+    pub(crate) fn watch_ages(&self) -> WatchAges {
+        let mut reports = self.sources.iter().filter_map(|source| source.watch_ages());
+        match (reports.next(), reports.next()) {
+            (Some(ages), None) => ages,
+            _ => WatchAges::default(),
+        }
     }
 
     /// The counters now.

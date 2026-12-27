@@ -66,11 +66,11 @@ use rustix::fs::{CWD, Mode, OFlags, fstatvfs, openat};
 use rustix::io::Errno;
 use syte_common::{
     Counter, EventKind, EventPayload, FileEvent, FileRename, Ident, MessageText, PathText, Sensor,
-    SensorContext, SensorError, SensorEvent,
+    SensorContext, SensorError, SensorEvent, WatchAges,
 };
 use syte_engine::alert::AgentAlert;
 
-use crate::alerts::health_clock;
+use crate::alerts::{boot_ns, health_clock};
 use crate::pipeline::{CounterSource, PipelineStats};
 use crate::runner::MAX_POLL_TIMEOUT;
 
@@ -105,6 +105,8 @@ struct Spec {
 const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 const ETC: usize = 0;
+const CRON: usize = 2;
+const SYSTEM: usize = 3;
 const PROFILE_D: usize = 4;
 
 const SPECS: [Spec; 5] = [
@@ -734,6 +736,8 @@ fn identify(dir: &OwnedFd) -> Result<DirId, Unmarked> {
 pub(super) struct FileCounters {
     /// Per [`SPECS`] entry: 1 while it is marked.
     watched: [AtomicU64; SPECS.len()],
+    /// Successful identity rechecks in boot nanoseconds plus one; zero is unknown.
+    rechecked: [AtomicU64; SPECS.len()],
     rename_pairs: AtomicU64,
     late: AtomicU64,
     mark_failed: AtomicU64,
@@ -755,7 +759,48 @@ fn add(counter: &AtomicU64, happened: bool) {
     counter.fetch_add(u64::from(happened), Ordering::Relaxed);
 }
 
+impl FileCounters {
+    fn note_refresh(
+        &self,
+        index: usize,
+        result: &Result<bool, Unmarked>,
+        now: impl FnOnce() -> u64,
+    ) {
+        if index != ETC && SPECS[index].root.is_none() {
+            return;
+        }
+        let stamp = match result {
+            // Only a fresh identify matching the marked directory counts.
+            Ok(false) => now().saturating_add(1),
+            // A new mark cannot inherit the previous identity's evidence.
+            Ok(true) => 0,
+            Err(_) => return,
+        };
+        self.rechecked[index].store(stamp, Ordering::Release);
+    }
+
+    fn watch_ages_at(&self, clock: impl FnOnce() -> u64) -> WatchAges {
+        let stamps = self.rechecked.each_ref().map(|v| v.load(Ordering::Acquire));
+        let now = clock();
+        let age = |index: usize| {
+            let stamp = stamps[index].checked_sub(1)?;
+            let elapsed = Duration::from_nanos(now.checked_sub(stamp)?);
+            Some(u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX))
+        };
+        WatchAges {
+            etc: age(ETC),
+            cron_d: age(CRON),
+            systemd_system: age(SYSTEM),
+            profile_d: age(PROFILE_D),
+        }
+    }
+}
+
 impl CounterSource for FileCounters {
+    fn watch_ages(&self) -> Option<WatchAges> {
+        Some(self.watch_ages_at(boot_ns))
+    }
+
     fn counters(&self, out: &mut Vec<Counter>) {
         let roots = SPECS
             .iter()
@@ -779,7 +824,7 @@ impl CounterSource for FileCounters {
             ("records.target_unknown", &self.target_unknown),
         ]) {
             if let Ok(name) = Ident::new(&format!("sensor.file.{name}")) {
-                let value = value.load(Ordering::Relaxed);
+                let value = value.load(Ordering::Acquire);
                 out.push(Counter { name, value });
             }
         }
@@ -875,8 +920,10 @@ impl FileSensor {
             };
             let newly_failed = failed && !group.failed[index];
             group.failed[index] = failed;
+            // Publish the identity change before its gauge can report a new mark.
+            self.counters.note_refresh(index, &result, boot_ns);
             let was = self.counters.watched[index]
-                .swap(u64::from(group.ids[index].is_some()), Ordering::Relaxed);
+                .swap(u64::from(group.ids[index].is_some()), Ordering::Release);
             if newly_failed {
                 self.health.raise(AgentAlert::SensorFailed);
             }

@@ -372,6 +372,7 @@ impl StatusSource {
             .observer
             .as_deref()
             .and_then(Observer::last_success_age_s);
+        let watches = self.stats.watch_ages();
         let mut status = Status {
             agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
             schema_version: SCHEMA_VERSION,
@@ -384,7 +385,7 @@ impl StatusSource {
             rule_health: Some(Box::new(health)),
             coverage: None,
         };
-        coverage.observe_with_ages(
+        coverage.observe_with_rechecks(
             &status,
             |name| match name {
                 "scanner" => self.scanner.as_deref().is_some_and(Scanner::healthy),
@@ -396,6 +397,7 @@ impl StatusSource {
             },
             last_scan_age_s,
             observation_age_s,
+            watches,
         );
         status.coverage = Some(Box::new(coverage));
         status

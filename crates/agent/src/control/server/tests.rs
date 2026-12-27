@@ -606,6 +606,39 @@ fn status_reports_identity_and_counters() {
 }
 
 #[test]
+fn status_uses_only_unambiguous_watch_rechecks() {
+    #[derive(Debug)]
+    struct History;
+
+    impl crate::pipeline::CounterSource for History {
+        fn counters(&self, _: &mut Vec<Counter>) {}
+
+        fn watch_ages(&self) -> Option<syte_common::WatchAges> {
+            Some(syte_common::WatchAges {
+                etc: Some(0),
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut fx = Fixture::new();
+    for n in 0..=2 {
+        if n != 0 {
+            fx._pipeline.add_counters(Arc::new(History));
+            fx.status.stats = fx._pipeline.stats();
+        }
+        let status = fx.status.status(&fx.hub, &fx.counters, 0);
+        let coverage = status.coverage.unwrap();
+        let rows = coverage.checks.items();
+        for name in ["ld_so_preload", "shell_startup"] {
+            let row = rows.iter().find(|row| row.name.as_str() == name).unwrap();
+            assert_eq!(row.last_success_age_s, (n == 1).then_some(0));
+            assert_eq!(row.state.as_str(), "unknown"); // No file sensor.
+        }
+    }
+}
+
+#[test]
 fn status_lists_the_namespace_probe() {
     use crate::probe::{Namespaces, NsState, PID_NS_CAPABILITY, TIME_NS_CAPABILITY};
     let cases = [

@@ -481,6 +481,37 @@ fn watched_home_count_is_not_proof_of_complete_or_content_coverage() {
 }
 
 #[test]
+fn system_watch_recheck_history_is_not_evidence_of_current_coverage() {
+    let mut status = healthy();
+    assert_eq!(row(&status, "cron_d").last_success_age_s, None);
+    set(&mut status, "sensor.file.cron_d.watched", 0);
+    let mut coverage = status.coverage.take().unwrap();
+    let ages = WatchAges {
+        etc: Some(0),
+        cron_d: Some(7),
+        systemd_system: Some(2),
+        profile_d: Some(5),
+    };
+    coverage.observe_with_rechecks(&status, |_| true, None, None, ages);
+    status.coverage = Some(coverage);
+    for (name, age) in [
+        ("ld_so_preload", 0),
+        ("shell_startup", 0),
+        ("cron_d", 7),
+        ("systemd_system", 2),
+        ("profile_d", 5),
+    ] {
+        assert_eq!(row(&status, name).last_success_age_s, Some(age), "{name}");
+    }
+    assert_eq!(row(&status, "file_loss").last_success_age_s, None);
+    assert_eq!(row(&status, "cron_d").state.as_str(), "unavailable");
+    assert_eq!(
+        status.health_problems(),
+        ["cron_d unavailable (not_watched)"]
+    );
+}
+
+#[test]
 fn successful_check_ages_do_not_date_sensor_events_or_rewrite_current_failures() {
     let mut status = healthy();
     assert_eq!(row(&status, "probes").last_success_age_s, Some(10));

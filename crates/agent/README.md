@@ -271,6 +271,10 @@ age of a successful check in whole seconds, not the age of an event. For
 last complete manual scan in this generation; for `observations`, the last
 complete process sample published. An absent age means unknown, not zero.
 A previous success can coexist with a current failure or incomplete result.
+For system watches the age dates the last check that identified the same
+marked directory, not a file inspection. Both exact-name checks share `/etc`.
+An initial or replacement mark starts with no age; a failed recheck leaves
+prior history visible until a new mark or agent restart.
 
 Check again after restart:
 

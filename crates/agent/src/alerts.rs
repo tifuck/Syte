@@ -478,7 +478,7 @@ pub fn health_clock() -> (MonoTime, WallTime) {
     (MonoTime::from_nanos(boot), WallTime::from_unix_nanos(wall))
 }
 
-fn boot_ns() -> u64 {
+pub(crate) fn boot_ns() -> u64 {
     timespec_nanos(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
 }
 

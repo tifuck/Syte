@@ -104,6 +104,20 @@ fn monitor(requested: bool, running: bool, observed: Finding) -> Finding {
     }
 }
 
+/// Seconds since the last successful same-directory recheck of each
+/// system watch root. These are inputs to status, not pipeline counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchAges {
+    /// Both exact-name checks share the `/etc` directory.
+    pub etc: Option<u32>,
+    /// `/etc/cron.d`.
+    pub cron_d: Option<u32>,
+    /// `/etc/systemd/system`.
+    pub systemd_system: Option<u32>,
+    /// `/etc/profile.d`.
+    pub profile_d: Option<u32>,
+}
+
 impl Coverage {
     /// Populate the checks at the status source, before encoding. `running`
     /// supplies the live sensor thread states (`process`, `file`, `home`)
@@ -123,6 +137,25 @@ impl Coverage {
         last_scan_age_s: Option<u32>,
         observation_age_s: Option<u32>,
     ) {
+        self.observe_with_rechecks(
+            status,
+            running,
+            last_scan_age_s,
+            observation_age_s,
+            WatchAges::default(),
+        );
+    }
+
+    /// As [`Self::observe_with_ages`], including system watch history.
+    /// History is independent of the current sensor state and mark gauges.
+    pub fn observe_with_rechecks(
+        &mut self,
+        status: &Status,
+        running: impl Fn(&str) -> bool,
+        last_scan_age_s: Option<u32>,
+        observation_age_s: Option<u32>,
+        watches: WatchAges,
+    ) {
         let mut checks = Vec::new();
         self.visit(status, running, |name, required, (state, reason)| {
             let last_success_age_s = match name {
@@ -134,6 +167,10 @@ impl Coverage {
                 "delivery" => self.delivery.and_then(|d| d.last_write_age_s),
                 "last_scan" if state != "stale" => last_scan_age_s,
                 "observations" => observation_age_s,
+                "ld_so_preload" | "shell_startup" => watches.etc,
+                "cron_d" => watches.cron_d,
+                "systemd_system" => watches.systemd_system,
+                "profile_d" => watches.profile_d,
                 _ => None,
             };
             if let (Ok(name), Ok(state), Ok(reason)) =

@@ -5,8 +5,6 @@ use syte_common::{EventSink, FileId, FileMeta, SendError, SensorCounters, StopSi
 use super::*;
 
 const SYSTEMD: usize = 1;
-const CRON: usize = 2;
-const SYSTEM: usize = 3;
 
 fn id(n: u8) -> DirId {
     DirId {
@@ -475,6 +473,7 @@ fn delivery_counts_losses_and_emits_without_a_process() {
         (5, 2, 2, 1)
     );
     counters.watched[ETC].store(1, Ordering::Relaxed);
+    assert_eq!(counters.watch_ages(), Some(WatchAges::default()));
     let mut out = Vec::new();
     counters.counters(&mut out);
     assert_eq!(out.len(), 18);
@@ -869,6 +868,61 @@ fn rename_metadata_requires_the_exact_destination_handle_not_just_the_name() {
                 meta: matches.then_some(meta),
             })
         );
+    }
+}
+
+#[test]
+fn watch_rechecks_date_only_the_same_directory_and_reset_on_a_new_mark() {
+    const SECOND: u64 = 1_000_000_000;
+    let counters = FileCounters::default();
+    let ages = |now| counters.watch_ages_at(|| now);
+    assert_eq!(ages(0), WatchAges::default());
+    for index in 0..SPECS.len() {
+        counters.note_refresh(index, &Ok(true), || 0);
+    }
+    counters.note_refresh(SYSTEMD, &Ok(false), || 0);
+    assert_eq!(ages(SECOND), WatchAges::default());
+
+    counters.note_refresh(ETC, &Ok(false), || 0);
+    counters.note_refresh(CRON, &Ok(false), || SECOND);
+    counters.note_refresh(SYSTEM, &Ok(false), || 2 * SECOND);
+    counters.note_refresh(PROFILE_D, &Ok(false), || 3 * SECOND);
+    assert_eq!(
+        ages(4 * SECOND - 1),
+        WatchAges {
+            etc: Some(3),
+            cron_d: Some(2),
+            systemd_system: Some(1),
+            profile_d: Some(0),
+        }
+    );
+    counters.note_refresh(ETC, &Ok(true), || 4 * SECOND);
+    assert_eq!(ages(5 * SECOND).etc, None);
+    assert_eq!(ages(5 * SECOND).cron_d, Some(4));
+    counters.note_refresh(ETC, &Ok(false), || 5 * SECOND);
+    assert_eq!(ages(5 * SECOND).etc, Some(0));
+    counters.note_refresh(ETC, &Ok(false), || 8 * SECOND);
+    assert_eq!(ages(9 * SECOND).etc, Some(1));
+    assert_eq!(ages(u64::MAX).etc, Some(u32::MAX));
+}
+
+#[test]
+fn watch_recheck_errors_neither_invent_nor_advance_history() {
+    for error in [
+        Unmarked::Missing,
+        Unmarked::Unsupported(io::ErrorKind::Unsupported.into()),
+        Unmarked::Failed(io::ErrorKind::PermissionDenied.into()),
+    ] {
+        let counters = FileCounters::default();
+        let failure = Err(error);
+        counters.note_refresh(CRON, &failure, || 1);
+        counters.note_refresh(ETC, &Ok(false), || 1);
+        counters.note_refresh(ETC, &failure, || 3_000_000_001);
+        let ages = counters.watch_ages_at(|| 4_000_000_001);
+        assert_eq!(ages.cron_d, None);
+        assert_eq!(ages.etc, Some(4));
+        counters.note_refresh(ETC, &Ok(true), || 5_000_000_001);
+        assert_eq!(counters.watch_ages_at(|| 6_000_000_001).etc, None);
     }
 }
 
