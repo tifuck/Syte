@@ -50,9 +50,10 @@ Apply these rules to **every wave**, including each part of wave 11:
 **Acceptance remains open.** The **common types lead** owns the status and
 delivery contract across existing sensors, store and clients. The [installed
 CLI](README.md#detect-and-investigate) and [desktop
-checks](README.md#install-and-use-the-desktop) cover local preview bundles,
-not a signed release. Keep the clean-tree guard in `packaging/bundle.sh`.
-Use disposable guests for the remaining checks;
+checks](README.md#install-and-use-the-desktop) used local, unsigned bundles.
+The corrected build passed the Debian 13 CLI and focused GNOME Wayland
+checks. Not all installed cases were rerun. Keep the clean-tree guard in
+`packaging/bundle.sh`. Use disposable guests for remaining checks;
 report faults that cannot be induced safely or deterministically as unverified.
 
 - **Coverage.** Record the last successful check per sensor, watch, detector
@@ -60,47 +61,60 @@ report faults that cannot be induced safely or deterministically as unverified.
   time, attachment or cumulative digest counts across generations.
   Keep missing evidence and gaps before restart unknown. Verify degraded
   health with missing, truncated, stale or malformed required evidence.
-  Check for a timing gap between `alerts.stored` and verified delivery.
-- **Clients.** Compare `syte-ctl status`, tray, Overview and Settings on
-  installed GNOME Wayland for those gaps, failed startup, an unreachable
-  agent, pack refusal, zero effective detectors and paused optional monitors.
-  Check that the CLI and both screens distinguish unknown last-success ages
-  from zero and never let past success mask failure. The tray shows health,
-  not individual ages. Verify requested versus running settings, per-rule
-  overrides, effective report-only behavior and actual arming separately.
-  `off` must not imply a privacy pause. Repeat the [450×300 Overview
-  check](../../tests/desktop-ui/overview/README.md) on Wayland: wheel over
-  toolbar then content, reach the last panel and return by keyboard. Only
-  `#main` should scroll. Verify focus, accessible labels and full screen
-  reader navigation without a blank window or lost controls.
-- **Scan answers.** Exercise file and scan timeouts, shutdown, missing or
-  unreported check results and dropped findings. Compare per-file checks,
-  the last manual summary and stored alerts. Require exit 0 only for complete
-  checks with no match, 16 for incomplete results without a match and 13 for
-  a match even with gaps. No `clean` on a digest alone or without an applicable
-  detector. Verify that CLI and UI distinguish queued findings from commits.
-- **Delivery.** Test lost feedback, scan inbox overflow and successful insert
-  and update retries starting within one second. A five-second SQLite wait
-  misses that window. Check retry count, byte and age boundaries, ordering,
-  deduplication and losses. Force initial incident link retries, retry queue
-  overflow, expiry and exhaustion. Check installed desktop and tray behavior
-  on store-open failure, full storage, `alerts.store_refused` and
-  `alerts.update_refused`. Require live status, one local warning per episode
-  even without SQLite and a later committed alert write for recovery. No
-  response action may repeat.
-- **Catch-up.** Repeat the [alert cases](../../tests/desktop-ui/alerts/README.md)
-  with GNOME notifications, 401 Activity rows and 257 high alerts across
-  reconnect and restart. Distinguish live delivery from replay. Test failed
-  submission and checkpoint recovery. Check redaction and follow the full ID
-  outside the 200-record window. Verify smaller retries on oversized pages,
-  interrupted reads and explicit failures for an unreadable row, missing
-  target or broken cursor. No loops, silent skips, false completion or
-  duplicate findings.
-- **Retention gate.** Extend the installed CLI pruning check for
-  [ADR-0016](../decisions/0016-always-on-service-and-clients.md) to the
-  desktop and login helper. Disconnect, raise an alert, force size pruning
-  and resume at the saved cursor with and without an agent restart. Require
-  one replay of the unseen open alert with its original evidence. Reconcile
+  `alerts.stored` and `alerts.updated` can advance before delivery is
+  verified. The snapshot is not atomic. Verify that clients never infer
+  recovery from a counter or overlook an outage when delivery is unknown.
+- **Clients.** Compare CLI, tray, Overview and Settings for those gaps on
+  installed GNOME Wayland. No stock guest demonstrated a topology that
+  paused optional capture. Check requested versus running settings during
+  a pause, per-rule overrides, effective report-only behavior and actual
+  pre-exec arming separately. `off` must not imply a privacy pause.
+  Verify age bounds at each snapshot and distinguish unknown from zero,
+  including a zero write age in Settings. Confirm expiry and refresh there
+  as observed on Overview. Past success must not mask failure. The tray
+  shows health, not individual ages.
+- **Wayland accessibility.** Keyboard and focus checks were partial,
+  including Home/End on the range control. The accessibility tree did
+  not confirm the last panel before wheel testing. No Orca speech could
+  be tied to the controls; this does not establish silence. Repeat the
+  [450×300 Overview check](../../tests/desktop-ui/overview/README.md):
+  wheel over toolbar then content, reach the last panel and return by
+  keyboard. Only `#main` should scroll. Verify focus, accessible labels
+  and full screen reader navigation without a blank window or lost controls.
+- **Scan answers.** Extend CLI checks for per-file and overall deadlines
+  and shutdown to the UI. Include missing or unreported checks and dropped
+  findings. Compare file results, the last manual summary and stored alerts.
+  Require exit 0 only for complete checks without a match, 16 for incomplete
+  results without a match and 13 for a match even with gaps. No `clean` on
+  a digest alone or without an applicable detector. Both clients must
+  distinguish queued findings from commits.
+- **Delivery.** Extend mixed IOC/YARA inbox overflow and retry count, byte
+  and age limits from source tests to installed guests. Test lost feedback,
+  ordering, deduplication and losses. Insert and update retries must start
+  within one second; a five-second SQLite wait misses that window. Natural
+  idle expiry did not exercise blocked writes. Force initial incident link
+  retries, retry queue overflow, expiry and exhaustion.
+  Check desktop and tray behavior on full storage and `alerts.update_refused`.
+  For these and `alerts.store_refused`, verify live status and one local
+  warning per episode, even without SQLite. Recovery requires a later
+  committed alert write. No response action may repeat.
+- **Catch-up.** Extend the [alert cases](../../tests/desktop-ui/alerts/README.md)
+  to GNOME submission failure and checkpoint recovery. Verify the 401
+  Activity rows and 257 high alerts across agent restart, not just reconnect.
+  Distinguish live delivery from replay. Check redaction and follow the full
+  ID outside the 200-record window. Verify smaller retries on oversized
+  pages, interrupted reads and explicit failures for an unreadable row,
+  missing target or broken cursor. No loops, silent skips, false completion
+  or duplicate findings.
+- **Retention gate.** Complete installed desktop and helper replay across
+  restart for [ADR-0016](../decisions/0016-always-on-service-and-clients.md).
+  An earlier run confirmed page one but saw no change when requesting
+  page two. That result was inconclusive. A later run loaded 100 rows
+  after restart, then failed a combined check of the rolling window,
+  reset and truncation. No cause was established.
+  As in the successful same-boot case, disconnect, raise an alert and force
+  size pruning. Resume from the saved cursor after restart. Require one
+  replay of the unseen open alert with its original evidence. Reconcile
   notification counts under pressure, including refused inserts and updates,
   incident overflow and recovery after acknowledgement at the same cap.
   A [valid cursor](../../crates/store/SCHEMA.md#alert_change_counter)

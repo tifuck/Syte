@@ -942,6 +942,11 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
 - **Delivery.** `alerts.store_available` 1 means the service started, not
   that a write succeeded or the worker is still healthy (`alerts.failed`).
   `syte-ctl status --json` reports `coverage.delivery` for this run only.
+  The agent withholds the sample (`null`, unknown) if it detects a
+  concurrent failure or recovery, even if both occur during one read.
+  Pipeline counters and delivery evidence are not an atomic snapshot:
+  the writer increments `alerts.stored` or `alerts.updated` before it
+  publishes the change, groups incidents and records the verified write.
   An unresolved failure sets `degraded`; `episodes` counts transitions
   into failure, logged independently of the alert feed. `retries` counts
   alert and incident retry attempts. `losses` counts known gaps, not

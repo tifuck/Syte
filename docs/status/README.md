@@ -91,6 +91,8 @@ is partly implemented, only the working part is described here.
   truncated counters or a refused pack prevent it. At least one active
   behavior rule, SHA-256 indicator or public YARA rule is needed. An open
   store alone leaves delivery unknown until a verified alert write this run.
+  CLI status shows `active=0` for a known empty behavior rule set and
+  `unknown` for ambiguous counts.
   Compare [loss counters](../../crates/agent/README.md#check-audit-coverage)
   across reads in the same run. Missing counts are unknown; zero does not
   prove complete capture. `events tail` streams live events without replay.
@@ -246,8 +248,11 @@ used both opt-ins and local hashes, not defaults.
   from start**.
 - **Ctrl+K** opens a retained alert by full `boot-id/event-id` even outside
   the loaded window or time range. The CLI can page `syte-ctl alerts list`
-  with `--since` or read `syte-ctl alerts show <id>`. With `--json`, `show`
-  uses exit 17 for a missing target, distinct from a refused read. A missing
+  with `--since` or read `syte-ctl alerts show <id>`. The CLI rejects
+  repeated row cursors within a reply. With `reason=complete`, the end
+  cursor may repeat the current position but not return to an earlier
+  one. Neither error gives a resume hint. With `--json`, `show` uses
+  exit 17 for a missing target, distinct from a refused read. A missing
   record does not prove it was pruned.
 - Root can run `syte-ctl scan <path>` on a file or directory. One
   low-priority scan runs at a time, with limits on size, time, entries
@@ -274,20 +279,41 @@ used both opt-ins and local hashes, not defaults.
   scan and two opt-in Downloads alerts. With no detector the scan returned
   16; a partial match gave 13. A refused reload kept the generation. Both
   downloads replayed once, one across restart. Neither phase tested notices.
+  Both phases passed again with the corrected CLI. Status showed `active=13`
+  with the stock pack and `active=0` after refusal, when no rules
+  loaded and the active count was absent. This retest did not force pruning.
+  Separately, 58 synthetic CLI exchanges covered status, scans and alerts.
+  Synthetic UI checks covered the bridge and Overview text, not a browser
+  or native desktop.
+- **Idle expiry.** In a second Debian 13 guest with stock settings, all
+  256 open incidents reached the 30-minute idle limit naturally. None
+  closed on a timer first. The agent stored the next alert, recorded all
+  256 closures in order, then linked the new alert. All 257 links were
+  verified by full ID. There were no losses, retries, overflows, response
+  actions or restarts.
+- In earlier Debian 13 checks, truncation and shutdown gave 16 without a
+  match, as did file and scan timeouts under throttled guest reads. A
+  match plus a timeout gave 13. With local rules, not shipped signatures,
+  17 YARA hits and one hash match gave 13 and an incomplete summary. One
+  hit exceeded the YARA limit; all 17 queued findings were stored without
+  delivery loss. In source tests, a full scan inbox preserved both reported
+  matches but counted both refused findings as delivery losses.
 - **Storage is best effort.** If SQLite cannot open, rules can still run
   without stored alerts or allowlists until restart. The agent deduplicates
   repeats, applies expiring allowlists and records health alerts. It retries
   transient alert inserts and updates in place at most twice, subject to
   size and age limits. Refused work can be lost. Incident changes retry in
-  order with age and attempt limits, dropping the oldest beyond 256 pending
-  changes. Alert retries never repeat a response action. Startup can relink
-  or split up to 4,096 unlinked alerts, not reconstruct every original group.
+  order with age and attempt limits. At 256 pending changes the agent
+  tries to drain the queue before dropping the oldest. Alert retries never
+  repeat a response action. Startup can relink or split up to 4,096 unlinked
+  alerts, not reconstruct every original group.
 - **Delivery** reports failure episodes, retries, known losses, budget
   pressure and age of the last verified write. The agent logs failures by
   episode independently of SQLite. Only a committed insert or changed
   repeat after the failure can confirm recovery. That does not repair
   earlier losses. Counters can overlap and reset on restart; gaps before
-  this run are unknown.
+  this run are unknown. Status omits a delivery sample when it detects
+  a partially reported failure or a transition into or out of failure.
 - Age pruning targets acknowledged alerts outside open incidents and
   eligible old audit records. The agent also reclaims **only acknowledged
   alerts** under size pressure. Inserts and repeats leave 64 KiB of headroom
@@ -314,6 +340,10 @@ used both opt-ins and local hashes, not defaults.
   original close citations, one without and one with an agent restart. The
   3,159 incident overflow closures were distinct from the 48 lost writes.
   This check did not measure desktop replay or notifications.
+- After brief disk exhaustion in an earlier Debian 13 guest, an insert
+  and an update each succeeded on one retry within a second. The agent
+  logged one warning and recovery per episode. The same alert reopened
+  once in the same incident, with no recorded loss or duplicate action.
 - The CLI lists, shows and tails alerts, inspects incidents and exposes
   action history.
   Root can acknowledge alerts, edit allowlists, set or reset rule overrides
@@ -423,6 +453,8 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   Activity fills that budget, it reports an incomplete check and verifies
   the saved position before resuming. The helper can warn of delivery
   failures from live status even when the alert store is unavailable.
+  A missing delivery sample cannot confirm recovery. Even on retry, the
+  helper requires a verified write before reporting that delivery resumed.
 - Alert notifications are best effort for open high or critical alerts.
   Login reads up to 32 open alerts, then tails remaining changes. Batches
   hold up to 256 alerts with at least ten seconds between attempts. The
@@ -433,16 +465,34 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   for `syte-ctl alerts show`. It can include a fixed sequence reason and PID,
   never captured command lines, paths or addresses. Closing the window
   leaves the helper and agent running. (P6.7.6, P6.7.8, P10.3.1, P10.3.3)
-- **Installed desktop.** The local unsigned pack v11 preview passed the
+- **Corrected build on GNOME Wayland.** Across six phases, 7 CLI checks,
+  6 tray checks, 12 native Overview and Settings checks (live or
+  disconnected) and 8 detail checks passed. When the service stopped or
+  failed to start, the CLI exited 3 and both screens showed disconnection
+  without stale values.
+  - Without a store, health was degraded, one queued finding was lost and
+    write age was unknown. GNOME accepted one warning from the helper.
+    GNOME accepted no duplicate during 33 seconds covering a second poll.
+    Acceptance does not prove display.
+  - After pack refusal, the CLI and both screens agreed on zero active
+    rules and degraded health. This corrects the earlier CLI `unknown`
+    versus Settings `0` mismatch.
+  - After restart, the CLI reported unknown delivery until a verified
+    commit. The CLI and Overview showed a write age of zero seconds;
+    the later Settings snapshot showed 34 seconds.
+  - A burst queued 48 findings. There were 33 new commits (34 that boot,
+    including the prior write) and 15 refused inserts. The CLI and both
+    screens showed `health ok` with all 15 historical losses still visible.
+- **Earlier desktop build.** The local unsigned pack v11 preview passed the
   [Ubuntu 24.04 GNOME check](../../tests/desktop/README.md#what-a-pass-verifies)
   on X11 and native Wayland. It uses a severity override, not default alert
   counts. The earlier baseline passed, but a separate no-loss check failed
   with one malformed file record. An independent observer saw a directory-self
   attribute notification at the same time, not necessarily the same event.
   After the fanotify parser fix, the installed CLI guest case passed again.
-  Only the desktop binary changed after that retest. All 18 final samples
-  had the monitored loss counters present and zero. This does not establish
-  coverage of all optional monitors.
+  Only the desktop binary changed between that retest and the desktop check.
+  All 18 samples had the monitored loss counters present and zero. This
+  does not establish coverage of all optional monitors.
 - On Wayland, 14 supplemental comparisons matched CLI and tray health to
   Overview and Settings across restart without a verified write, a verified
   write, refused reload, restart pending, `off`, configured `protect` with
@@ -451,14 +501,26 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   an alert with acknowledgement disabled. At 450×300 on X11 the toolbar
   stayed fixed, only content scrolled and End/Home reached the last panel
   and returned to the top.
-- **Installed Debian 13 under Xvfb, not GNOME.** In an earlier supplement,
-  the login helper recovered from failed submission across agent restart.
+- **Earlier GNOME Wayland catch-up.** With 401 Activity rows and 257 high
+  alerts, the agent reported two incident overflows. GNOME accepted two redacted
+  batches (256 + 1) and one live notice after reconnect. No extras were
+  observed. Acceptance does not prove display. All three IDs resolved.
+  The desktop opened a prior alert outside the 200 loaded rows and
+  distinguished a missing ID.
+- **Earlier Debian 13 checks under Xvfb, not GNOME.** The login helper
+  recovered from failed submission across agent restart.
   In the final backlog check, 401 Activity rows and 257 high alerts produced
   two incident overflows. Dunst received two redacted batches (256 + 1),
   then one notice for a new high alert after restart. No extras appeared
   during observation. All three notice IDs resolved. **Ctrl+K** opened a
   prior-boot alert outside the 200 loaded rows. AT-SPI exposed both Settings
   mode pairs. This is not a screen reader test.
+- **Earlier Xvfb checks at 16 MiB.** Without the login helper, the desktop
+  showed 15 failed inserts and two failed updates, then recovery after
+  acknowledgement with all 17 losses still visible. In a separate pruning
+  run the CLI replayed each of two unseen Downloads alerts once with its
+  original close citation, one across agent restart. Desktop and helper
+  replay were confirmed only without restart, with one Dunst notice.
 
 ## Project foundations
 

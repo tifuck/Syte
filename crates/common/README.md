@@ -190,6 +190,9 @@ The types describe the wire format, not which events a sensor produces:
   `coverage.delivery` reports `degraded`, `over_budget`, `episodes`,
   `losses`, `retries` (counts as decimal strings) and `last_write_age_s`
   (number or null). These describe this agent run, not client receipt.
+  If the agent detects a race while sampling, `delivery` itself is null.
+  The required delivery check is then `unknown` with a live store, but
+  `unavailable` if the store did not open or the alert service failed.
   `coverage.last_scan` is the latest manual `ScanSummary`, without paths
   or file rows. Compare its boot and generation before use. Either object
   can be absent; neither omission means success.

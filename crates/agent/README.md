@@ -296,6 +296,8 @@ Check again after restart:
   `alerts.store_refused`, `alerts.update_refused`, `alerts.store_failed`,
   `alerts.update_failed`, `alerts.publish_failed` and `evaluations_exhausted`.
 - Read `delivery` (`coverage.delivery` in `syte-ctl status --json`).
+  If delivery is unknown, check again. `alerts.stored` and `alerts.updated`
+  can advance before the write is verified. Neither proves recovery.
   `last_write_age_s` is unknown until an insert or changed repeat commits
   this run. Reads, acknowledgements and pruning do not verify delivery.
   Check `degraded` and `over_budget` even with a recent write. `episodes`,

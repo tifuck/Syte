@@ -581,7 +581,10 @@ strings.
   sample, not necessarily the latest one. Optional monitors can be
   off, paused or awaiting restart without degrading core health. Check
   `rules.active`, `rules.overrides` and `yara.public_rules` in `pipeline`
-  when reported.
+  when reported. Text output infers `active=0` from an omitted
+  `rules.active` only for a known empty set (`rules.loaded` 0). It shows
+  `active=unknown` for other missing or duplicate loaded or active counts,
+  a truncated `pipeline` or an active count above the loaded count.
   `coverage.delivery` distinguishes an open store from a verified write.
   Check `degraded`, `over_budget`, `episodes`, `retries`, `losses` and
   `last_write_age_s`. Recovery does not erase losses. Gaps before this
@@ -634,6 +637,14 @@ strings.
   exactly as received (continue with the last line's `body.cursor` as
   `--since`); nothing else on stdout. An alert updated during paging
   can appear again at a later position. Keep the latest line per id.
+  `ctl` checks opaque cursors for duplicates on this page only. No row
+  may reuse `--since` or a previous row's cursor. The `end` cursor can
+  be new or match the last row (`--since` on an empty page). If the
+  agent omits it, the next-page hint uses the last row's cursor.
+  An invalid repeat in a row or in an `end` with `reason=complete`
+  exits 5 without a hint, even on a short page. For other end reasons,
+  `ctl` exits 7 before checking the end cursor. Earlier rows remain
+  on stdout.
 - `alerts show`: `name  value` lines (rule, title, severity,
   confidence, category, ATT&CK ids, count, first and last seen, state
   with who acknowledged and when, process, user, login address), then
@@ -672,7 +683,7 @@ strings.
   live boundary: without `--since` the stream starts there). The first
   `lost` freezes it: lines after a loss are past the gap, so `ctl` never
   moves the checkpoint past the first loss, also after more losses.
-  Cursors are opaque to `ctl`: kept, never compared. A `lost` line
+  `alerts tail` keeps opaque cursors without comparing them. A `lost` line
   (changes the agent dropped because `ctl` read too slowly) prints on
   stderr the count and `alerts list --since <checkpoint>`; the stream
   goes on. An `end` with `shutdown` exits 0, `too_slow` exits 7; both,
@@ -904,10 +915,15 @@ set looks like a repeat and can be suppressed. Eviction or a fresh login
 can notify again. The store, not the desktop, is the alert record.
 
 The separate status reader can warn of delivery failure even without an
-open store or alert stream. It coalesces repeated observations of the same
-episode and retries failed submissions. Recovery requires a verified write
-in the same agent run. If failure and recovery happened between reads, one
-gap notice can cover both. Recovery does not restore lost alerts.
+open store or alert stream. An unknown delivery sample alone signals
+neither failure nor recovery. A warning based solely on the counters
+`alerts.store_available` 0 or `alerts.failed` 1 covers only the first
+numbered episode seen afterward in the same agent run. The helper
+coalesces repeat warnings and retries failed submissions. If failure and
+recovery happened between reads, one gap notice can cover both. Recovery
+and gap notices, including retries, require a verified write in the same
+agent run, a working store and no current delivery failure or budget
+overrun. Recovery does not restore lost alerts.
 
 ### Status indicator
 

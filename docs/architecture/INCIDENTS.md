@@ -228,8 +228,10 @@ The agent's `alerts` thread, the store's only owner, drives it (P1.6.5,
 - A failed `record_incident` does not undo the alert. The worker counts
   failed attempts (`alerts.incidents_record_failed`) and retries in order
   on the next change or minute check, even with no open incidents. The
-  first retryable failure holds up later changes. The queue holds 256
-  changes, dropping the oldest at overflow. Each change gets at most 256
+  first retryable failure stops writes for that batch. Before appending
+  to a full queue (256 changes), the worker drains it in order unless
+  already blocked. Only a full, blocked queue forces the worker to
+  evict the oldest change. Each change gets at most 256
   retries and expires after 300 s on `CLOCK_BOOTTIME`. A missing alert is
   final. Discarded changes, including those left after a final shutdown
   attempt, count in `alerts.incidents_record_lost` and delivery `losses`.
